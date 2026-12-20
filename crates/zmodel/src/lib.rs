@@ -7,20 +7,24 @@ mod ids;
 mod reduce;
 mod state;
 mod unread;
+mod widget;
 
 pub use ids::{
     AccountId, ChannelId, ConversationKey, DraftKey, DraftText, MessageId, SendState, UserId,
     VisibilityPolicy,
 };
 pub use reduce::{
-    DraftLoaded, Effect, HISTORY_PAGE, HistoryLoaded, ModelInput, QueueReset, SendFinished,
-    UiAction, reduce,
+    CachedMessagesLoaded, ConnectionChanged, DraftLoaded, Effect, HISTORY_PAGE, HistoryLoaded,
+    ModelInput, QueueReset, SendFinished, TopicsLoaded, UiAction, reduce,
 };
 pub use state::{
-    AccountState, AppState, ChannelSummary, ConnectionState, MESSAGE_WINDOW_CAPACITY, MessageView,
-    MessageWindow, TopicSummary, UserSummary, conversation_of,
+    AccountState, AppState, ChannelSummary, ConnectionState, DmSummary, MESSAGE_WINDOW_CAPACITY,
+    MessageView, MessageWindow, TopicSummary, UserSummary, conversation_of,
 };
 pub use unread::UnreadTracker;
+pub use widget::{
+    PollOptionView, PollView, TodoTaskView, TodoView, WidgetView, replay_submessages,
+};
 
 /// Errors from model validation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

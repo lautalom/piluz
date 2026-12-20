@@ -11,10 +11,11 @@ use url::Url;
 use crate::error::scrub_server_message;
 use crate::types::json_string;
 use crate::{
-    ApiError, ApiKeyResponse, Credentials, EventsResponse, FlagOp, FlagsForNarrowRequest,
-    FlagsForNarrowResponse, GetMessagesQuery, GetMessagesResponse, ReactionRequest,
-    RegisterRequest, RegisterResponse, SecretString, SendMessageRequest, SendMessageResponse,
-    ServerSettings, TypingRequest, UpdateMessageRequest, UploadResponse, check_feature_level,
+    ApiError, ApiKeyResponse, ChannelTopicsResponse, Credentials, EventsResponse, FlagOp,
+    FlagsForNarrowRequest, FlagsForNarrowResponse, GetMessagesQuery, GetMessagesResponse,
+    ReactionRequest, RegisterRequest, RegisterResponse, SecretString, SendMessageRequest,
+    SendMessageResponse, ServerSettings, TypingRequest, UpdateMessageRequest, UploadResponse,
+    check_feature_level,
 };
 
 const USER_AGENT: &str = concat!("Zune/", env!("CARGO_PKG_VERSION"));
@@ -27,6 +28,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Clone)]
 pub struct ZulipClient {
     http: reqwest::Client,
+    /// Used by [`ZulipClient::fetch_authorized_bytes`]. Never follows redirects, so the Basic
+    /// auth header cannot be replayed to a `Location` on another host or path.
+    media_http: reqwest::Client,
     realm_url: Url,
     credentials: Option<Credentials>,
 }
@@ -61,6 +65,7 @@ impl ZulipClient {
         let realm_url = normalize_realm_url(credentials.realm_url.clone())?;
         Ok(Self {
             http: build_http()?,
+            media_http: build_media_http()?,
             realm_url,
             credentials: Some(credentials),
         })
@@ -70,6 +75,7 @@ impl ZulipClient {
     pub fn anonymous(realm_url: Url) -> Result<Self, ApiError> {
         Ok(Self {
             http: build_http()?,
+            media_http: build_media_http()?,
             realm_url: normalize_realm_url(realm_url)?,
             credentials: None,
         })
@@ -192,6 +198,21 @@ impl ZulipClient {
         .await
     }
 
+    /// `GET /users/me/{stream_id}/topics`. Set `allow_empty_topic_name` only for servers at
+    /// FL 334 or later; older servers reject the parameter.
+    pub async fn get_channel_topics(
+        &self,
+        stream_id: u64,
+        allow_empty_topic_name: bool,
+    ) -> Result<ChannelTopicsResponse, ApiError> {
+        let path = format!("users/me/{stream_id}/topics");
+        let mut rb = self.authed(Method::GET, &path)?;
+        if allow_empty_topic_name {
+            rb = rb.query(&[("allow_empty_topic_name", "true")]);
+        }
+        self.send(rb).await
+    }
+
     /// `POST /messages`.
     pub async fn send_message(
         &self,
@@ -265,7 +286,8 @@ impl ZulipClient {
     /// Downloads `/user_uploads/...` or `/user_avatars/...` with the Account's credentials.
     ///
     /// `url` may be relative to the realm. Credentials are only sent to the realm's own origin;
-    /// any other host or path prefix is refused.
+    /// any other host or path prefix is refused. Redirects are not followed: a 3xx answer is an
+    /// error, and its `Location` (which may carry a signed token) is not reported.
     pub async fn fetch_authorized_bytes(&self, url: &str) -> Result<Vec<u8>, ApiError> {
         let target = self
             .realm_url
@@ -284,12 +306,18 @@ impl ZulipClient {
         }
         let creds = self.credentials.as_ref().ok_or(ApiError::Unauthorized)?;
         let resp = self
-            .http
+            .media_http
             .get(target)
             .basic_auth(&creds.username, Some(creds.api_key.expose_secret()))
             .send()
             .await?;
         let status = resp.status();
+        if status.is_redirection() {
+            return Err(ApiError::InvalidUrl(format!(
+                "refusing to follow HTTP {} redirect with credentials",
+                status.as_u16()
+            )));
+        }
         if !status.is_success() {
             return Err(map_error(status, None, None));
         }
@@ -377,6 +405,17 @@ fn build_http() -> Result<reqwest::Client, ApiError> {
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .https_only(false)
+        .build()
+        .map_err(ApiError::from)
+}
+
+fn build_media_http() -> Result<reqwest::Client, ApiError> {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .https_only(false)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(ApiError::from)
 }

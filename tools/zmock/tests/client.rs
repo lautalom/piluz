@@ -738,3 +738,142 @@ fn responses_are_plain_json_values() {
     let v: Value = channel_message(1, 2, "c", "t", "<b>&");
     assert_eq!(v["content"], "<p>&lt;b&gt;&amp;</p>");
 }
+
+#[tokio::test]
+async fn channel_topics_are_distinct_and_newest_first() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    for (id, topic) in [
+        (200, "deploys"),
+        (201, "standup"),
+        (202, "Deploys"),
+        (203, ""),
+        (204, "standup"),
+    ] {
+        s.add_message(channel_message(id, 9, "ops", topic, "x"));
+    }
+    s.add_message(channel_message(205, 8, "other", "elsewhere", "x"));
+    let c = client(&s)?;
+    let topics = |resp: zapi::ChannelTopicsResponse| -> Vec<(String, u64)> {
+        resp.topics
+            .into_iter()
+            .map(|t| (t.name, t.max_id))
+            .collect()
+    };
+    assert_eq!(
+        topics(c.get_channel_topics(9, true).await?),
+        vec![
+            ("standup".to_owned(), 204),
+            (String::new(), 203),
+            ("deploys".to_owned(), 202),
+        ]
+    );
+    // Without allow_empty_topic_name the empty Topic uses the display name.
+    assert_eq!(
+        topics(c.get_channel_topics(9, false).await?),
+        vec![
+            ("standup".to_owned(), 204),
+            ("general chat".to_owned(), 203),
+            ("deploys".to_owned(), 202),
+        ]
+    );
+    assert!(c.get_channel_topics(77, true).await?.topics.is_empty());
+
+    let err = wrong_key_client(&s)?
+        .get_channel_topics(9, true)
+        .await
+        .err();
+    assert!(matches!(err, Some(ApiError::Unauthorized)), "got {err:?}");
+    let anon = ZulipClient::anonymous(s.url())?;
+    let err = anon.get_channel_topics(9, true).await.err();
+    assert!(matches!(err, Some(ApiError::Unauthorized)), "got {err:?}");
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn channel_topics_from_recorded_fixtures() -> TestResult {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/zulip-13.5");
+    let mut config = MockConfig::new(FEATURE_LEVEL_13_5);
+    config.fixtures = zmock::Fixtures::load_dir(&root)?;
+    let s = MockServer::spawn(config).await?;
+    let resp = client(&s)?.get_channel_topics(4, true).await?;
+    assert_eq!(
+        resp.topics,
+        vec![zapi::ChannelTopicDto {
+            name: "rich-content".to_owned(),
+            max_id: 25
+        }]
+    );
+    s.shutdown().await;
+    Ok(())
+}
+
+/// Reads one HTTP request head from `stream`.
+async fn read_head(stream: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut head = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        head.extend_from_slice(&buf[..n]);
+    }
+    Ok(head)
+}
+
+#[tokio::test]
+async fn authorized_downloads_do_not_follow_redirects() -> TestResult {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let thief = TcpListener::bind("127.0.0.1:0").await?;
+    let thief_addr = thief.local_addr()?;
+    let stolen = Arc::new(AtomicUsize::new(0));
+    let stolen_in = stolen.clone();
+    let thief_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = thief.accept().await {
+            stolen_in.fetch_add(1, Ordering::SeqCst);
+            let _ = read_head(&mut stream).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                .await;
+        }
+    });
+
+    let realm = TcpListener::bind("127.0.0.1:0").await?;
+    let realm_addr = realm.local_addr()?;
+    let realm_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = realm.accept().await {
+            let _ = read_head(&mut stream).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nlocation: http://{thief_addr}/steal?token=signed-secret\r\n\
+                 content-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let c = ZulipClient::new(Credentials {
+        realm_url: format!("http://{realm_addr}/").parse()?,
+        username: "tester@zune.test".to_owned(),
+        api_key: SecretString::new("redirect-test-key"),
+    })?;
+    let err = c
+        .fetch_authorized_bytes("/user_uploads/1/ab/cat.png")
+        .await
+        .err();
+    assert!(matches!(err, Some(ApiError::InvalidUrl(_))), "got {err:?}");
+    let text = err.map(|e| e.to_string()).unwrap_or_default();
+    assert!(!text.contains("signed-secret"), "{text}");
+    assert!(!text.contains(&thief_addr.port().to_string()), "{text}");
+    // Give a wrongly followed redirect time to land.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(stolen.load(Ordering::SeqCst), 0);
+    thief_task.abort();
+    realm_task.abort();
+    Ok(())
+}

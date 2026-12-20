@@ -15,6 +15,10 @@ use crate::{Fault, MockConfig};
 
 const API: &str = "/api/v1";
 
+/// Shown for the empty Topic to clients that do not send `allow_empty_topic_name=true`
+/// (Zulip's default `realm_empty_topic_display_name`).
+const EMPTY_TOPIC_DISPLAY_NAME: &str = "general chat";
+
 pub(crate) enum Outcome {
     Respond(Response),
     /// Close the connection without answering.
@@ -283,6 +287,9 @@ impl Shared {
                     ("GET", "/api/v1/messages") => self.get_messages(req),
                     ("POST", "/api/v1/messages") => self.send_message(req),
                     ("POST", "/api/v1/messages/flags") => self.update_flags(req),
+                    ("GET", p) if topics_stream_id(p).is_some() => {
+                        self.channel_topics(req, topics_stream_id(p).unwrap_or_default())
+                    }
                     _ => error_json(404, "BAD_REQUEST", "Unknown endpoint"),
                 }
             }
@@ -506,6 +513,49 @@ impl Shared {
         }))
     }
 
+    /// `GET /users/me/{stream_id}/topics`: distinct `subject`s of the Channel's messages with
+    /// their highest message id, newest first. The empty Topic is returned as `""` when the
+    /// client sends `allow_empty_topic_name=true`, and as `"general chat"` otherwise, as
+    /// Zulip does.
+    fn channel_topics(&self, req: &Request, raw_id: &str) -> Response {
+        let Ok(stream_id) = raw_id.parse::<u64>() else {
+            return error_json(400, "BAD_REQUEST", "Invalid channel ID");
+        };
+        let allow_empty = req.param("allow_empty_topic_name").as_deref() == Some("true");
+        let st = self.lock();
+        let mut topics: Vec<(String, u64)> = Vec::new();
+        for m in &st.messages {
+            if m.get("type").and_then(Value::as_str) == Some("private")
+                || m.get("stream_id").and_then(Value::as_u64) != Some(stream_id)
+            {
+                continue;
+            }
+            let mut name = m
+                .get("subject")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if name.is_empty() && !allow_empty {
+                name = EMPTY_TOPIC_DISPLAY_NAME.to_owned();
+            }
+            let id = message_id(m);
+            match topics
+                .iter_mut()
+                .find(|(n, _)| n.eq_ignore_ascii_case(&name))
+            {
+                Some((_, max)) => *max = (*max).max(id),
+                None => topics.push((name, id)),
+            }
+        }
+        drop(st);
+        topics.sort_by_key(|(_, max)| std::cmp::Reverse(*max));
+        let topics: Vec<Value> = topics
+            .into_iter()
+            .map(|(name, max_id)| json!({"name": name, "max_id": max_id}))
+            .collect();
+        ok_json(json!({ "topics": topics }))
+    }
+
     fn send_message(&self, req: &Request) -> Response {
         let kind = req.param("type").unwrap_or_default();
         let to = req.param("to").unwrap_or_default();
@@ -616,6 +666,13 @@ impl Shared {
     }
 }
 
+/// The `{stream_id}` segment of `/api/v1/users/me/{stream_id}/topics`, unparsed.
+fn topics_stream_id(path: &str) -> Option<&str> {
+    path.strip_prefix("/api/v1/users/me/")?
+        .strip_suffix("/topics")
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+}
+
 fn unauthorized() -> Response {
     error_json(401, "UNAUTHORIZED", "Invalid API key")
 }
@@ -709,4 +766,33 @@ fn user_ids(operand: &Value, me: u64) -> Vec<u64> {
     ids.sort_unstable();
     ids.dedup();
     ids
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topics_path_parsing_and_invalid_ids() {
+        assert_eq!(topics_stream_id("/api/v1/users/me/42/topics"), Some("42"));
+        assert_eq!(topics_stream_id("/api/v1/users/me//topics"), None);
+        assert_eq!(topics_stream_id("/api/v1/users/me/4/2/topics"), None);
+        assert_eq!(topics_stream_id("/api/v1/users/me/subscriptions"), None);
+
+        let (_stop, stop_rx) = watch::channel(false);
+        let shared = Shared::new(
+            State::new(MockConfig::default(), "http://127.0.0.1".to_owned()),
+            stop_rx,
+        );
+        let req = Request {
+            method: "GET".to_owned(),
+            path: "/api/v1/users/me/abc/topics".to_owned(),
+            query: Vec::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        assert_eq!(shared.channel_topics(&req, "abc").status, 400);
+        assert_eq!(shared.channel_topics(&req, "-1").status, 400);
+        assert_eq!(shared.channel_topics(&req, "5").status, 200);
+    }
 }
