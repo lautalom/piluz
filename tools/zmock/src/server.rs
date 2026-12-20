@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -47,6 +48,11 @@ pub(crate) struct State {
     pub uploads: HashMap<String, Vec<u8>>,
     rules: Vec<Rule>,
     pub requests: u64,
+    /// While set, every request gets this fault and one-shot rules are left alone.
+    pub blackout: Option<Fault>,
+    /// `(stream_id, topic) -> (visibility_policy, last_updated)`; policy 0 is not stored.
+    user_topics: BTreeMap<(u64, String), (u8, i64)>,
+    next_submessage_id: u64,
 }
 
 pub(crate) struct Shared {
@@ -87,6 +93,9 @@ impl State {
             uploads,
             rules: Vec::new(),
             requests: 0,
+            blackout: None,
+            user_topics: BTreeMap::new(),
+            next_submessage_id: 1,
         }
     }
 
@@ -109,7 +118,7 @@ impl State {
         Some(events.into_iter().map(|event| queue.push(event)).collect())
     }
 
-    fn broadcast(&mut self, event: &Value) {
+    pub fn broadcast(&mut self, event: &Value) {
         for queue in self.queues.values_mut().filter(|q| !q.expired) {
             queue.push(event.clone());
         }
@@ -146,6 +155,382 @@ impl State {
             None => false,
         }
     }
+
+    pub fn pending_faults(&self) -> usize {
+        self.rules.len()
+    }
+
+    pub fn expire_all(&mut self) {
+        for queue in self.queues.values_mut() {
+            queue.expired = true;
+        }
+    }
+
+    fn message_mut(&mut self, id: u64) -> Option<&mut Value> {
+        self.messages.iter_mut().find(|m| message_id(m) == id)
+    }
+
+    /// The `display_recipient` of a Channel, taken from any stored message in it.
+    fn channel_name(&self, stream_id: u64) -> String {
+        self.messages
+            .iter()
+            .find(|m| {
+                !is_direct(m) && m.get("stream_id").and_then(Value::as_u64) == Some(stream_id)
+            })
+            .and_then(|m| m.get("display_recipient").and_then(Value::as_str))
+            .map_or_else(|| format!("channel-{stream_id}"), str::to_owned)
+    }
+
+    fn take_message_id(&mut self) -> u64 {
+        let id = self.next_message_id;
+        self.next_message_id += 1;
+        id
+    }
+
+    /// Stores `message` and queues a `message` event carrying `flags` on every live queue.
+    fn store_and_broadcast(&mut self, message: Value, flags: &[String]) {
+        let event = json!({"type": "message", "message": message, "flags": flags});
+        self.messages.push(message);
+        self.messages.sort_by_key(message_id);
+        self.broadcast(&event);
+    }
+
+    pub fn post_channel(&mut self, post: Post<'_>, channel_id: u64, topic: &str) -> u64 {
+        let id = self.take_message_id();
+        let name = self.channel_name(channel_id);
+        let mut message = fixtures::channel_message(id, channel_id, &name, topic, "");
+        post.apply(&mut message);
+        self.store_and_broadcast(message, &post.flags);
+        id
+    }
+
+    /// The mock user is added to the participants when `recipients` leaves them out, since
+    /// the mock only models that user's view.
+    pub fn post_direct(&mut self, post: Post<'_>, recipients: &[u64]) -> u64 {
+        let id = self.take_message_id();
+        let mut users: Vec<u64> = recipients.to_vec();
+        users.push(post.sender_id);
+        users.push(self.config.user_id);
+        users.sort_unstable();
+        users.dedup();
+        let mut message = fixtures::direct_message(id, post.sender_id, &users, "");
+        post.apply(&mut message);
+        self.store_and_broadcast(message, &post.flags);
+        id
+    }
+
+    /// Replaces a message's rendered HTML and queues `update_message`. With
+    /// `edit_timestamp` set this is a content edit; without it, a rendering-only update that
+    /// leaves `last_edit_timestamp` alone. Returns false when the message does not exist.
+    pub fn edit_content(&mut self, id: u64, html: &str, edit_timestamp: Option<i64>) -> bool {
+        let me = self.config.user_id;
+        let Some(message) = self.message_mut(id) else {
+            return false;
+        };
+        message["content"] = json!(html);
+        if let Some(ts) = edit_timestamp {
+            message["last_edit_timestamp"] = json!(ts);
+        }
+        let mut event = json!({
+            "type": "update_message",
+            "user_id": me,
+            "message_id": id,
+            "message_ids": [id],
+            "rendered_content": html,
+            "rendering_only": edit_timestamp.is_none(),
+            "flags": message.get("flags").cloned().unwrap_or_else(|| json!([])),
+        });
+        if let Some(stream_id) = channel_of(message) {
+            event["stream_id"] = json!(stream_id);
+        }
+        if let Some(ts) = edit_timestamp {
+            event["edit_timestamp"] = json!(ts);
+        }
+        self.broadcast(&event);
+        true
+    }
+
+    pub fn delete_message(&mut self, id: u64) -> bool {
+        let Some(pos) = self.messages.iter().position(|m| message_id(m) == id) else {
+            return false;
+        };
+        let message = self.messages.remove(pos);
+        let mut event = json!({
+            "type": "delete_message",
+            "message_ids": [id],
+            "message_type": message.get("type").cloned().unwrap_or_else(|| json!("stream")),
+        });
+        if let Some(stream_id) = channel_of(&message) {
+            event["stream_id"] = json!(stream_id);
+            event["topic"] = message.get("subject").cloned().unwrap_or_else(|| json!(""));
+        }
+        self.broadcast(&event);
+        true
+    }
+
+    /// Adds or removes one user's reaction. Returns `None` when the message does not exist
+    /// and `Some(changed)` otherwise; the `reaction` event is queued only on a change, so
+    /// repeating a request is harmless.
+    pub fn set_reaction(&mut self, id: u64, add: bool, reaction: &Reaction) -> Option<bool> {
+        let message = self.message_mut(id)?;
+        if !message.get("reactions").is_some_and(Value::is_array) {
+            message["reactions"] = json!([]);
+        }
+        let list = message.get_mut("reactions").and_then(Value::as_array_mut)?;
+        let same = |r: &Value| {
+            r.get("user_id").and_then(Value::as_u64) == Some(reaction.user_id)
+                && r.get("emoji_code").and_then(Value::as_str) == Some(reaction.emoji_code.as_str())
+                && r.get("reaction_type").and_then(Value::as_str)
+                    == Some(reaction.reaction_type.as_str())
+        };
+        let present = list.iter().any(same);
+        let changed = if add && !present {
+            list.push(json!({
+                "emoji_name": reaction.emoji_name,
+                "emoji_code": reaction.emoji_code,
+                "reaction_type": reaction.reaction_type,
+                "user_id": reaction.user_id,
+            }));
+            true
+        } else if !add && present {
+            list.retain(|r| !same(r));
+            true
+        } else {
+            false
+        };
+        if changed {
+            let event = json!({
+                "type": "reaction",
+                "op": if add { "add" } else { "remove" },
+                "message_id": id,
+                "user_id": reaction.user_id,
+                "emoji_name": reaction.emoji_name,
+                "emoji_code": reaction.emoji_code,
+                "reaction_type": reaction.reaction_type,
+            });
+            self.broadcast(&event);
+        }
+        Some(changed)
+    }
+
+    /// Queues a `typing` event. `target` holds `message_type` and either `stream_id` and
+    /// `topic` or `recipients`.
+    pub fn typing(&mut self, sender_id: u64, start: bool, target: Value) {
+        let email = if sender_id == self.config.user_id {
+            self.config.username.clone()
+        } else {
+            String::new()
+        };
+        let mut event = json!({
+            "type": "typing",
+            "op": if start { "start" } else { "stop" },
+            "sender": {"user_id": sender_id, "email": email},
+        });
+        if let (Some(obj), Value::Object(extra)) = (event.as_object_mut(), target) {
+            obj.extend(extra);
+        }
+        self.broadcast(&event);
+    }
+
+    pub fn set_user_topic(&mut self, stream_id: u64, topic: &str, policy: u8) {
+        let now = unix_now();
+        let key = (stream_id, topic.to_owned());
+        if policy == 0 {
+            self.user_topics.remove(&key);
+        } else {
+            self.user_topics.insert(key, (policy, now));
+        }
+        let event = json!({
+            "type": "user_topic",
+            "stream_id": stream_id,
+            "topic_name": topic,
+            "last_updated": now,
+            "visibility_policy": policy,
+        });
+        self.broadcast(&event);
+    }
+
+    pub fn append_submessage(
+        &mut self,
+        id: u64,
+        sender_id: u64,
+        msg_type: &str,
+        content: &str,
+    ) -> Option<u64> {
+        let submessage_id = self.next_submessage_id;
+        let message = self.message_mut(id)?;
+        if !message.get("submessages").is_some_and(Value::is_array) {
+            message["submessages"] = json!([]);
+        }
+        message
+            .get_mut("submessages")
+            .and_then(Value::as_array_mut)?
+            .push(json!({
+                "id": submessage_id,
+                "message_id": id,
+                "sender_id": sender_id,
+                "msg_type": msg_type,
+                "content": content,
+            }));
+        self.next_submessage_id += 1;
+        let event = json!({
+            "type": "submessage",
+            "message_id": id,
+            "sender_id": sender_id,
+            "submessage_id": submessage_id,
+            "msg_type": msg_type,
+            "content": content,
+        });
+        self.broadcast(&event);
+        Some(submessage_id)
+    }
+
+    /// Adds or removes `flag` on the listed messages and queues `update_message_flags`.
+    /// Returns the ids that exist.
+    pub fn apply_flags(&mut self, ids: &[u64], add: bool, flag: &str) -> Vec<u64> {
+        let mut changed = Vec::new();
+        for message in self.messages.iter_mut() {
+            if !ids.contains(&message_id(message)) {
+                continue;
+            }
+            if !message.get("flags").is_some_and(Value::is_array) {
+                message["flags"] = json!([]);
+            }
+            let Some(flags) = message.get_mut("flags").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            let present = flags.iter().any(|f| f.as_str() == Some(flag));
+            if add && !present {
+                flags.push(json!(flag));
+            } else if !add && present {
+                flags.retain(|f| f.as_str() != Some(flag));
+            }
+            changed.push(message_id(message));
+        }
+        let event = json!({
+            "type": "update_message_flags",
+            "op": if add { "add" } else { "remove" },
+            "flag": flag,
+            "messages": changed,
+            "all": false,
+        });
+        self.broadcast(&event);
+        changed
+    }
+
+    /// `unread_msgs` built from the stored messages: every message without the `read` flag.
+    fn unread_msgs(&self) -> Value {
+        let me = self.config.user_id;
+        let mut streams: Vec<(u64, String, Vec<u64>)> = Vec::new();
+        let mut pms: Vec<(u64, Vec<u64>)> = Vec::new();
+        let mut huddles: Vec<(String, Vec<u64>)> = Vec::new();
+        let mut mentions = Vec::new();
+        let mut count = 0u64;
+        for m in self.messages.iter().filter(|m| !has_flag(m, "read")) {
+            let id = message_id(m);
+            count += 1;
+            if has_flag(m, "mentioned") || has_flag(m, "wildcard_mentioned") {
+                mentions.push(id);
+            }
+            if is_direct(m) {
+                let mut users = participants(m);
+                users.push(me);
+                users.sort_unstable();
+                users.dedup();
+                let others: Vec<u64> = users.iter().copied().filter(|u| *u != me).collect();
+                if others.len() <= 1 {
+                    let other = others.first().copied().unwrap_or(me);
+                    match pms.iter_mut().find(|(o, _)| *o == other) {
+                        Some((_, ids)) => ids.push(id),
+                        None => pms.push((other, vec![id])),
+                    }
+                } else {
+                    let key = users
+                        .iter()
+                        .map(u64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    match huddles.iter_mut().find(|(k, _)| *k == key) {
+                        Some((_, ids)) => ids.push(id),
+                        None => huddles.push((key, vec![id])),
+                    }
+                }
+            } else {
+                let stream_id = m.get("stream_id").and_then(Value::as_u64).unwrap_or(0);
+                let topic = m
+                    .get("subject")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                match streams
+                    .iter_mut()
+                    .find(|(s, t, _)| *s == stream_id && *t == topic)
+                {
+                    Some((_, _, ids)) => ids.push(id),
+                    None => streams.push((stream_id, topic, vec![id])),
+                }
+            }
+        }
+        json!({
+            "count": count,
+            "pms": pms
+                .into_iter()
+                .map(|(other, ids)| json!({"other_user_id": other, "unread_message_ids": ids}))
+                .collect::<Vec<_>>(),
+            "streams": streams
+                .into_iter()
+                .map(|(stream_id, topic, ids)| {
+                    json!({"stream_id": stream_id, "topic": topic, "unread_message_ids": ids})
+                })
+                .collect::<Vec<_>>(),
+            "huddles": huddles
+                .into_iter()
+                .map(|(key, ids)| json!({"user_ids_string": key, "unread_message_ids": ids}))
+                .collect::<Vec<_>>(),
+            "mentions": mentions,
+            "old_unreads_missing": false,
+        })
+    }
+
+    fn user_topics_json(&self) -> Value {
+        Value::Array(
+            self.user_topics
+                .iter()
+                .map(|((stream_id, topic), (policy, updated))| {
+                    json!({
+                        "stream_id": stream_id,
+                        "topic_name": topic,
+                        "last_updated": updated,
+                        "visibility_policy": policy,
+                    })
+                })
+                .collect(),
+        )
+    }
+}
+
+/// Sender and body of a message posted by a helper; the HTML is stored as given.
+pub(crate) struct Post<'a> {
+    pub sender_id: u64,
+    pub sender_name: &'a str,
+    pub html: &'a str,
+    pub flags: Vec<String>,
+}
+
+impl Post<'_> {
+    fn apply(&self, message: &mut Value) {
+        message["sender_id"] = json!(self.sender_id);
+        message["sender_full_name"] = json!(self.sender_name);
+        message["content"] = json!(self.html);
+        message["flags"] = json!(self.flags);
+    }
+}
+
+pub(crate) struct Reaction {
+    pub user_id: u64,
+    pub emoji_name: String,
+    pub emoji_code: String,
+    pub reaction_type: String,
 }
 
 impl Queue {
@@ -174,6 +559,70 @@ fn events_path() -> &'static str {
 
 fn message_id(message: &Value) -> u64 {
     message.get("id").and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// The answer for a fault that ends the request at once. `Delay` is handled by the caller.
+/// `OutOfOrderEvents` only reaches here during a blackout, where it means HTTP 503.
+fn fault_outcome(fault: &Fault, req: &Request) -> Outcome {
+    match fault {
+        Fault::DropConnection => Outcome::Drop,
+        Fault::Status(status) => {
+            Outcome::Respond(error_json(*status, "MOCK_FAULT", "injected fault"))
+        }
+        Fault::RateLimit { retry_after_secs } => {
+            let mut resp = Response::json(
+                429,
+                &json!({
+                    "result": "error",
+                    "code": "RATE_LIMIT_HIT",
+                    "msg": "API usage exceeded rate limit",
+                    "retry-after": retry_after_secs,
+                }),
+            );
+            resp.headers
+                .push(("Retry-After", retry_after_secs.to_string()));
+            Outcome::Respond(resp)
+        }
+        Fault::BadEventQueueId => {
+            let queue_id = req.param("queue_id").unwrap_or_default();
+            Outcome::Respond(bad_queue(&queue_id))
+        }
+        Fault::OutOfOrderEvents | Fault::Delay(_) => {
+            Outcome::Respond(error_json(503, "MOCK_FAULT", "injected fault"))
+        }
+    }
+}
+
+fn is_direct(message: &Value) -> bool {
+    message.get("type").and_then(Value::as_str) == Some("private")
+}
+
+/// The Channel id of a channel message, `None` for a Direct Message.
+fn channel_of(message: &Value) -> Option<u64> {
+    if is_direct(message) {
+        return None;
+    }
+    message.get("stream_id").and_then(Value::as_u64)
+}
+
+/// User ids in a Direct Message's `display_recipient`.
+fn participants(message: &Value) -> Vec<u64> {
+    message
+        .get("display_recipient")
+        .and_then(Value::as_array)
+        .map(|people| {
+            people
+                .iter()
+                .filter_map(|p| p.get("id").and_then(Value::as_u64))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 fn error_json(status: u16, code: &str, msg: &str) -> Response {
@@ -226,27 +675,12 @@ impl Shared {
         let fault = {
             let mut st = self.lock();
             st.requests += 1;
-            st.take_fault(&req.method, &req.path)
+            match st.blackout.clone() {
+                Some(fault) => Some(fault),
+                None => st.take_fault(&req.method, &req.path),
+            }
         };
         match fault {
-            Some(Fault::DropConnection) => return Outcome::Drop,
-            Some(Fault::Status(status)) => {
-                return Outcome::Respond(error_json(status, "MOCK_FAULT", "injected fault"));
-            }
-            Some(Fault::RateLimit { retry_after_secs }) => {
-                let mut resp = Response::json(
-                    429,
-                    &json!({
-                        "result": "error",
-                        "code": "RATE_LIMIT_HIT",
-                        "msg": "API usage exceeded rate limit",
-                        "retry-after": retry_after_secs,
-                    }),
-                );
-                resp.headers
-                    .push(("Retry-After", retry_after_secs.to_string()));
-                return Outcome::Respond(resp);
-            }
             Some(Fault::Delay(delay)) => {
                 let mut shutdown = self.shutdown.clone();
                 tokio::select! {
@@ -254,11 +688,8 @@ impl Shared {
                     _ = shutdown.changed() => return Outcome::Drop,
                 }
             }
-            Some(Fault::BadEventQueueId) => {
-                let queue_id = req.param("queue_id").unwrap_or_default();
-                return Outcome::Respond(bad_queue(&queue_id));
-            }
-            Some(Fault::OutOfOrderEvents) | None => {}
+            Some(fault) => return fault_outcome(&fault, req),
+            None => {}
         }
         self.route(req).await
     }
@@ -281,12 +712,24 @@ impl Shared {
                 if !self.is_authorized(req) {
                     return Outcome::Respond(unauthorized());
                 }
+                if let Some((id, rest)) = message_route(path) {
+                    return Outcome::Respond(match (method, rest) {
+                        ("PATCH", "") => self.update_message(req, id),
+                        ("DELETE", "") => self.delete_message(id),
+                        ("POST", "reactions") => self.reaction(req, id, true),
+                        ("DELETE", "reactions") => self.reaction(req, id, false),
+                        _ => error_json(404, "BAD_REQUEST", "Unknown endpoint"),
+                    });
+                }
                 match (method, path) {
                     ("POST", "/api/v1/register") => self.register(),
                     ("DELETE", "/api/v1/events") => self.delete_queue(req),
                     ("GET", "/api/v1/messages") => self.get_messages(req),
                     ("POST", "/api/v1/messages") => self.send_message(req),
                     ("POST", "/api/v1/messages/flags") => self.update_flags(req),
+                    ("POST", "/api/v1/typing") => self.typing(req),
+                    ("POST", "/api/v1/user_topics") => self.user_topic(req),
+                    ("POST", "/api/v1/submessage") => self.submessage(req),
                     ("GET", p) if topics_stream_id(p).is_some() => {
                         self.channel_topics(req, topics_stream_id(p).unwrap_or_default())
                     }
@@ -352,9 +795,19 @@ impl Shared {
 
     fn register(&self) -> Response {
         let mut st = self.lock();
-        let mut body = st.config.fixtures.register.clone().unwrap_or_else(|| {
-            fixtures::canned_register(st.config.feature_level, &st.config.version)
-        });
+        // A fixture register body is replayed as recorded. Without one, unread state and
+        // Topic visibility come from the current server state, so re-registering after a
+        // queue expiry sees edits, deletions, and flag changes made in the meantime.
+        let mut body = match st.config.fixtures.register.clone() {
+            Some(body) => body,
+            None => {
+                let mut body =
+                    fixtures::canned_register(st.config.feature_level, &st.config.version);
+                body["unread_msgs"] = st.unread_msgs();
+                body["user_topics"] = st.user_topics_json();
+                body
+            }
+        };
         let queue_id = format!("mock-queue-{}", st.next_queue);
         st.next_queue += 1;
         let last_event_id = body
@@ -405,6 +858,12 @@ impl Shared {
         loop {
             {
                 let mut st = self.lock();
+                // A blackout that starts while this poll waits ends it the same way.
+                if let Some(fault) = st.blackout.clone()
+                    && !matches!(fault, Fault::Delay(_))
+                {
+                    return fault_outcome(&fault, req);
+                }
                 let pending = match st.queues.get_mut(&queue_id) {
                     Some(queue) if !queue.expired => {
                         queue.events.retain(|e| event_id(e) > last_event_id);
@@ -572,12 +1031,7 @@ impl Shared {
                 let Ok(stream_id) = to.parse::<u64>() else {
                     return error_json(400, "BAD_REQUEST", "Channel does not exist");
                 };
-                let name = st
-                    .messages
-                    .iter()
-                    .find(|m| m.get("stream_id").and_then(Value::as_u64) == Some(stream_id))
-                    .and_then(|m| m.get("display_recipient").and_then(Value::as_str))
-                    .map_or_else(|| format!("channel-{stream_id}"), str::to_owned);
+                let name = st.channel_name(stream_id);
                 fixtures::channel_message(id, stream_id, &name, &topic, &content)
             }
             "direct" | "private" => {
@@ -622,37 +1076,254 @@ impl Shared {
         if !matches!(op.as_str(), "add" | "remove") || flag.is_empty() {
             return error_json(400, "BAD_REQUEST", "Invalid flag operation");
         }
-        let mut st = self.lock();
-        let mut changed = Vec::new();
-        for message in st.messages.iter_mut() {
-            if !ids.contains(&message_id(message)) {
-                continue;
-            }
-            let Some(flags) = message.get_mut("flags").and_then(Value::as_array_mut) else {
-                continue;
-            };
-            let present = flags.iter().any(|f| f.as_str() == Some(flag.as_str()));
-            if op == "add" && !present {
-                flags.push(json!(flag));
-            } else if op == "remove" && present {
-                flags.retain(|f| f.as_str() != Some(flag.as_str()));
-            }
-            changed.push(message_id(message));
-        }
-        let event = json!({
-            "type": "update_message_flags",
-            "op": op,
-            "flag": flag,
-            "messages": changed,
-            "all": false,
-        });
-        st.broadcast(&event);
-        drop(st);
+        let changed = self.lock().apply_flags(&ids, op == "add", &flag);
         self.notify();
         ok_json(json!({
             "messages": changed,
             "ignored_because_not_subscribed_channels": [],
         }))
+    }
+
+    /// `PATCH /messages/{id}`: a content edit, a Topic or Channel move, or both, reported
+    /// as one `update_message` event as Zulip does.
+    fn update_message(&self, req: &Request, id: u64) -> Response {
+        let content = req.param("content");
+        let new_topic = req.param("topic");
+        let new_stream = match req.param("stream_id").map(|v| v.parse::<u64>()) {
+            None => None,
+            Some(Ok(v)) => Some(v),
+            Some(Err(_)) => return error_json(400, "BAD_REQUEST", "Invalid channel ID"),
+        };
+        let mode = req
+            .param("propagate_mode")
+            .unwrap_or_else(|| "change_one".to_owned());
+        if !matches!(mode.as_str(), "change_one" | "change_later" | "change_all") {
+            return error_json(400, "BAD_REQUEST", "Invalid propagate_mode");
+        }
+        if content.is_none() && new_topic.is_none() && new_stream.is_none() {
+            return error_json(400, "BAD_REQUEST", "Nothing to change");
+        }
+        let mut st = self.lock();
+        let me = st.config.user_id;
+        let Some(target) = st.messages.iter().find(|m| message_id(m) == id).cloned() else {
+            return error_json(404, "BAD_REQUEST", "Invalid message(s)");
+        };
+        let moving = new_topic.is_some() || new_stream.is_some();
+        let Some(old_stream) = channel_of(&target) else {
+            if moving {
+                return error_json(400, "BAD_REQUEST", "Direct messages cannot be moved");
+            }
+            drop(st);
+            return self.edit_only(id, content.unwrap_or_default());
+        };
+        let now = unix_now();
+        let mut event = json!({
+            "type": "update_message",
+            "user_id": me,
+            "message_id": id,
+            "message_ids": [id],
+            "stream_id": old_stream,
+            "rendering_only": false,
+            "edit_timestamp": now,
+            "flags": target.get("flags").cloned().unwrap_or_else(|| json!([])),
+        });
+        if let Some(text) = &content {
+            let html = format!("<p>{}</p>", fixtures::escape_html(text));
+            if let Some(m) = st.message_mut(id) {
+                m["content"] = json!(html);
+                m["last_edit_timestamp"] = json!(now);
+            }
+            event["rendered_content"] = json!(html);
+        }
+        if moving {
+            let orig_topic = target
+                .get("subject")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let to_stream = new_stream.unwrap_or(old_stream);
+            let to_topic = new_topic.unwrap_or_else(|| orig_topic.clone());
+            let to_name = st.channel_name(to_stream);
+            let in_thread = |m: &Value| {
+                channel_of(m) == Some(old_stream)
+                    && m.get("subject")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.eq_ignore_ascii_case(&orig_topic))
+            };
+            let mut ids: Vec<u64> = st
+                .messages
+                .iter()
+                .filter(|m| match mode.as_str() {
+                    "change_all" => in_thread(m),
+                    "change_later" => in_thread(m) && message_id(m) >= id,
+                    _ => message_id(m) == id,
+                })
+                .map(message_id)
+                .collect();
+            ids.sort_unstable();
+            for m in st
+                .messages
+                .iter_mut()
+                .filter(|m| ids.contains(&message_id(m)))
+            {
+                m["subject"] = json!(to_topic);
+                m["stream_id"] = json!(to_stream);
+                m["display_recipient"] = json!(to_name);
+            }
+            event["message_ids"] = json!(ids);
+            event["orig_subject"] = json!(orig_topic);
+            event["subject"] = json!(to_topic);
+            event["propagate_mode"] = json!(mode);
+            if to_stream != old_stream {
+                event["new_stream_id"] = json!(to_stream);
+            }
+        }
+        st.broadcast(&event);
+        drop(st);
+        self.notify();
+        ok_json(json!({}))
+    }
+
+    /// A content edit of a Direct Message.
+    fn edit_only(&self, id: u64, text: String) -> Response {
+        let html = format!("<p>{}</p>", fixtures::escape_html(&text));
+        let found = self.lock().edit_content(id, &html, Some(unix_now()));
+        self.notify();
+        if found {
+            ok_json(json!({}))
+        } else {
+            error_json(404, "BAD_REQUEST", "Invalid message(s)")
+        }
+    }
+
+    fn delete_message(&self, id: u64) -> Response {
+        let found = self.lock().delete_message(id);
+        self.notify();
+        if found {
+            ok_json(json!({}))
+        } else {
+            error_json(404, "BAD_REQUEST", "Invalid message(s)")
+        }
+    }
+
+    fn reaction(&self, req: &Request, id: u64, add: bool) -> Response {
+        let Some(emoji_name) = req.param("emoji_name").filter(|n| !n.is_empty()) else {
+            return error_json(
+                400,
+                "REQUEST_VARIABLE_MISSING",
+                "Missing 'emoji_name' argument",
+            );
+        };
+        let mut st = self.lock();
+        let reaction = Reaction {
+            user_id: st.config.user_id,
+            emoji_code: req
+                .param("emoji_code")
+                .unwrap_or_else(|| emoji_name.clone()),
+            emoji_name,
+            reaction_type: req
+                .param("reaction_type")
+                .unwrap_or_else(|| "unicode_emoji".to_owned()),
+        };
+        let result = st.set_reaction(id, add, &reaction);
+        drop(st);
+        self.notify();
+        match result {
+            Some(_) => ok_json(json!({})),
+            None => error_json(404, "BAD_REQUEST", "Invalid message(s)"),
+        }
+    }
+
+    /// `POST /typing` for the mock user. Channel typing needs `stream_id` and `topic`;
+    /// direct typing needs `to`, a JSON list of user ids.
+    fn typing(&self, req: &Request) -> Response {
+        let start = match req.param("op").as_deref() {
+            Some("start") => true,
+            Some("stop") => false,
+            _ => return error_json(400, "BAD_REQUEST", "Invalid 'op' argument"),
+        };
+        let kind = req.param("type").unwrap_or_else(|| "direct".to_owned());
+        let mut st = self.lock();
+        let me = st.config.user_id;
+        let target = match kind.as_str() {
+            "channel" | "stream" => {
+                let Some(stream_id) = req.param("stream_id").and_then(|v| v.parse::<u64>().ok())
+                else {
+                    return error_json(400, "BAD_REQUEST", "Missing or invalid 'stream_id'");
+                };
+                let Some(topic) = req.param("topic") else {
+                    return error_json(400, "REQUEST_VARIABLE_MISSING", "Missing 'topic' argument");
+                };
+                json!({"message_type": "stream", "stream_id": stream_id, "topic": topic})
+            }
+            "direct" | "private" => {
+                let mut users: Vec<u64> = req
+                    .param("to")
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default();
+                if users.is_empty() {
+                    return error_json(400, "BAD_REQUEST", "Invalid 'to' argument");
+                }
+                users.push(me);
+                users.sort_unstable();
+                users.dedup();
+                let email = st.config.username.clone();
+                let recipients: Vec<Value> = users
+                    .iter()
+                    .map(|u| {
+                        let email = if *u == me { email.as_str() } else { "" };
+                        json!({"user_id": u, "email": email})
+                    })
+                    .collect();
+                json!({"message_type": "direct", "recipients": recipients})
+            }
+            _ => return error_json(400, "BAD_REQUEST", "Invalid 'type' argument"),
+        };
+        st.typing(me, start, target);
+        drop(st);
+        self.notify();
+        ok_json(json!({}))
+    }
+
+    fn user_topic(&self, req: &Request) -> Response {
+        let Some(stream_id) = req.param("stream_id").and_then(|v| v.parse::<u64>().ok()) else {
+            return error_json(400, "BAD_REQUEST", "Missing or invalid 'stream_id'");
+        };
+        let Some(topic) = req.param("topic") else {
+            return error_json(400, "REQUEST_VARIABLE_MISSING", "Missing 'topic' argument");
+        };
+        let Some(policy) = req
+            .param("visibility_policy")
+            .and_then(|v| v.parse::<u8>().ok())
+            .filter(|p| *p <= 3)
+        else {
+            return error_json(400, "BAD_REQUEST", "Invalid 'visibility_policy'");
+        };
+        self.lock().set_user_topic(stream_id, &topic, policy);
+        self.notify();
+        ok_json(json!({}))
+    }
+
+    fn submessage(&self, req: &Request) -> Response {
+        let Some(id) = req.param("message_id").and_then(|v| v.parse::<u64>().ok()) else {
+            return error_json(400, "BAD_REQUEST", "Missing or invalid 'message_id'");
+        };
+        let (Some(msg_type), Some(content)) = (req.param("msg_type"), req.param("content")) else {
+            return error_json(
+                400,
+                "REQUEST_VARIABLE_MISSING",
+                "Missing 'msg_type' or 'content' argument",
+            );
+        };
+        let mut st = self.lock();
+        let me = st.config.user_id;
+        let result = st.append_submessage(id, me, &msg_type, &content);
+        drop(st);
+        self.notify();
+        match result {
+            Some(_) => ok_json(json!({})),
+            None => error_json(404, "BAD_REQUEST", "Invalid message(s)"),
+        }
     }
 
     fn download(&self, req: &Request) -> Response {
@@ -664,6 +1335,13 @@ impl Shared {
             None => error_json(404, "BAD_REQUEST", "File not found"),
         }
     }
+}
+
+/// `(id, rest)` for `/api/v1/messages/{id}` (rest `""`) and `/api/v1/messages/{id}/{rest}`.
+fn message_route(path: &str) -> Option<(u64, &str)> {
+    let tail = path.strip_prefix("/api/v1/messages/")?;
+    let (id, rest) = tail.split_once('/').unwrap_or((tail, ""));
+    Some((id.parse().ok()?, rest))
 }
 
 /// The `{stream_id}` segment of `/api/v1/users/me/{stream_id}/topics`, unparsed.
