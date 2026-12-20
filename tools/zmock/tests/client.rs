@@ -1798,3 +1798,86 @@ async fn delay_blackout_keeps_a_queued_out_of_order_rule() -> TestResult {
     s.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn get_message_returns_raw_markdown_through_post_patch_and_delete() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let (status, body) = raw_request(
+        &s,
+        "POST",
+        "/api/v1/messages",
+        "type=channel&to=5&topic=raw&content=%2Abold%2A+%3Cb%3E",
+    )
+    .await?;
+    assert_eq!(status, 200, "{body}");
+    let id = body["id"].as_u64().ok_or("no id")?;
+    let target = format!("/api/v1/messages/{id}");
+
+    let (status, body) = raw_request(&s, "GET", &target, "").await?;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["raw_content"], "*bold* <b>");
+    assert_eq!(body["message"]["id"], id);
+
+    let (status, _) = raw_request(&s, "PATCH", &target, "content=%23+edited").await?;
+    assert_eq!(status, 200);
+    let (_, body) = raw_request(&s, "GET", &target, "").await?;
+    assert_eq!(body["raw_content"], "# edited");
+
+    // A canned message has no stored Markdown, so the `<p>` wrapper is stripped.
+    let (status, body) = raw_request(&s, "GET", "/api/v1/messages/101", "").await?;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        !body["raw_content"]
+            .as_str()
+            .ok_or("no raw")?
+            .contains("<p>")
+    );
+
+    let (status, _) = raw_request(&s, "DELETE", &target, "").await?;
+    assert_eq!(status, 200);
+    for t in [target.as_str(), "/api/v1/messages/987654"] {
+        let (status, body) = raw_request(&s, "GET", t, "").await?;
+        assert_eq!(status, 404);
+        assert_eq!(body["msg"], "Invalid message(s)");
+    }
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn user_uploads_round_trip_binary_bytes_and_sanitize_names() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let mut png = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0xFE, 0x00,
+    ];
+    png.extend_from_slice(b"\r\n--not-a-boundary\r\n");
+    png.extend((0..=255u8).collect::<Vec<_>>());
+    let up = c.upload_file("cat.png", png.clone()).await?;
+    assert_eq!(up.filename.as_deref(), Some("cat.png"));
+    assert_eq!(up.url, "/user_uploads/1/1/cat.png");
+    assert_eq!(c.fetch_authorized_bytes(&up.url).await?, png);
+
+    let evil = c.upload_file("../../evil.png", vec![1, 2, 3]).await?;
+    assert_eq!(evil.filename.as_deref(), Some("evil.png"));
+    assert_eq!(evil.url, "/user_uploads/1/2/evil.png");
+    assert_eq!(c.fetch_authorized_bytes(&evil.url).await?, vec![1, 2, 3]);
+
+    let (status, body) = raw_request(&s, "POST", "/api/v1/user_uploads", "a=b").await?;
+    assert_eq!(status, 400, "{body}");
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn canned_register_lists_realm_emoji_and_the_upload_limit() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let (status, body) = raw_request(&s, "POST", "/api/v1/register", "").await?;
+    assert_eq!(status, 200);
+    assert_eq!(body["max_file_upload_size_mib"], 25);
+    assert_eq!(body["realm_emoji"]["1"]["name"], "zune_party");
+    assert_eq!(body["realm_emoji"]["1"]["deactivated"], false);
+    assert_eq!(body["realm_emoji"]["2"]["deactivated"], true);
+    s.shutdown().await;
+    Ok(())
+}

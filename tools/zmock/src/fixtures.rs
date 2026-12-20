@@ -145,6 +145,10 @@ pub(crate) fn canned_register(feature_level: u32, version: &str) -> Value {
         "realm_name": "Zune Mock",
         "user_id": SELF_USER_ID,
         "max_file_upload_size_mib": 25,
+        "realm_emoji": {
+            "1": {"id": "1", "name": "zune_party", "source_url": "/user_avatars/2/emoji/images/1.png", "deactivated": false},
+            "2": {"id": "2", "name": "retired", "source_url": "/user_avatars/2/emoji/images/2.png", "deactivated": true}
+        },
         "subscriptions": [{"stream_id": CANNED_CHANNEL_ID, "name": "general", "is_muted": false, "pin_to_top": false, "color": "#76ce90"}],
         "user_topics": [],
         "realm_users": [
