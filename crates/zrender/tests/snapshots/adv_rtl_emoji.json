@@ -1,6 +1,6 @@
 {
   "realm": "https://chat.zune.test",
-  "plain_text": "שלום :wave: مرحبا بالعالم :family_man_woman_girl_boy: end\n‮override‬ ‮gpj.exe ‏‏RLM עברית English\nعنوان 🙂",
+  "plain_text": "שלום :wave: مرحبا بالعالم :family_man_woman_girl_boy: end\noverride gpj.exe ‏‏RLM עברית English\nعنوان 🙂",
   "doc": {
     "blocks": [
       {
@@ -33,15 +33,15 @@
       {
         "Paragraph": [
           {
-            "Text": "‮override‬ "
+            "Text": "override "
           },
           {
             "Link": {
-              "href": "https://example.com/%E2%80%AEgpj.exe",
+              "href": "https://example.com/gpj.exe",
               "title": null,
               "content": [
                 {
-                  "Text": "‮gpj.exe"
+                  "Text": "gpj.exe"
                 }
               ]
             }

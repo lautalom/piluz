@@ -2,22 +2,27 @@
 
 use url::Url;
 
-use crate::dom::{self, Element, Node};
+use crate::dom::{self, Element, Node, is_bidi_override, is_dropped};
 use crate::{Block, CodeSpan, Inline, MentionKind, RenderDoc};
 
 /// Converts Zulip message HTML into a [`RenderDoc`].
 ///
-/// Relative URLs resolve against `realm_url`. Link and media targets other than `http`,
-/// `https`, and `mailto` (for example `javascript:`, `data:` and `vbscript:`) are dropped;
-/// media additionally rejects `mailto`. Legacy preview markup (`message_inline_ref`,
-/// `message_inline_image_title`, `message_inline_image_desc`) is pruned, and provider HTML
-/// carried in `data-id` attributes of video embeds is never read.
+/// Relative URLs resolve against `realm_url`, which is used only if it is an `http` or `https`
+/// URL with a host and no embedded username or password. Link and media targets other than
+/// `http`, `https`, and `mailto` (for example `javascript:`, `data:` and `vbscript:`) are
+/// dropped, as are `http(s)` targets with embedded credentials; media additionally rejects
+/// `mailto`. Legacy preview markup (`message_inline_ref`, `message_inline_image_title`,
+/// `message_inline_image_desc`) is pruned, and provider HTML carried in `data-id` attributes
+/// of video embeds is never read.
+///
+/// Bidi embedding, override, and isolate controls (U+202A to U+202E, U+2066 to U+2069) are
+/// removed from all text. Single-token fields (image `alt`, link `title`, mention and link
+/// labels, emoji names, code language, code text) also lose the LRM, RLM, and ALM marks
+/// (U+200E, U+200F, U+061C). Right-to-left letters are kept.
 ///
 /// Total: returns a document for any input and never panics.
 pub fn parse_zulip_html(html: &str, realm_url: &str) -> RenderDoc {
-    let ctx = Ctx {
-        base: Url::parse(realm_url.trim()).ok(),
-    };
+    let ctx = Ctx::new(realm_url);
     let nodes = dom::parse(html);
     RenderDoc {
         blocks: ctx.blocks(&nodes),
@@ -28,29 +33,40 @@ struct Ctx {
     base: Option<Url>,
 }
 
-const PRUNED_CLASSES: &[&str] = &[
-    "message_inline_ref",
-    "message_inline_image_title",
-    "message_inline_image_desc",
-];
+/// Parses the realm URL that relative targets resolve against. Only `http(s)` URLs with a host
+/// and without embedded credentials are accepted. The query and fragment are dropped and the
+/// path gets a trailing `/`, so `join` keeps a subpath such as `/chat/`.
+fn realm_base(realm_url: &str) -> Option<Url> {
+    let mut url = Url::parse(realm_url.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    if !url.path().ends_with('/') {
+        let path = format!("{}/", url.path());
+        url.set_path(&path);
+    }
+    Some(url)
+}
 
-/// Elements whose content is never shown.
-fn is_dropped(el: &Element) -> bool {
-    PRUNED_CLASSES.iter().any(|c| el.has_class(c))
-        || matches!(
-            el.name.as_str(),
-            "script"
-                | "style"
-                | "iframe"
-                | "object"
-                | "embed"
-                | "template"
-                | "noscript"
-                | "textarea"
-                | "title"
-                | "head"
-                | "svg"
-        )
+/// Bidi controls of Unicode category `Cf`: the [overrides](is_bidi_override) plus the LRM,
+/// RLM, and ALM marks.
+fn is_bidi_control(c: char) -> bool {
+    is_bidi_override(c) || matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}')
+}
+
+/// Cleans a single-token field (label, name, `alt`, `title`, code text) of all bidi controls.
+fn token(text: &str) -> String {
+    if text.contains(is_bidi_control) {
+        text.chars().filter(|&c| !is_bidi_control(c)).collect()
+    } else {
+        text.to_owned()
+    }
 }
 
 fn is_block(el: &Element) -> bool {
@@ -86,57 +102,283 @@ fn parse_dimensions(value: Option<&str>) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
-/// Finds `needle` in `haystack` ignoring ASCII case. Returns a byte offset.
-fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
-    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
-    if n.is_empty() || h.len() < n.len() {
-        return None;
-    }
-    (0..=h.len() - n.len()).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
+/// CSS whitespace: space, tab, and the newlines LF, CR, and FF.
+fn is_css_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{c}')
 }
 
-/// Extracts the URL from `background-image: url(...)` in an inline style.
-///
-/// The tokenizer has already decoded HTML entities such as `&quot;`. This handles quoted and
-/// unquoted CSS URLs, including CSS escapes (`\"`, `\6a`), so the caller sees the exact target
-/// a browser would load and can reject unsafe schemes.
-fn style_background_url(style: &str) -> Option<String> {
-    let start = find_ignore_ascii_case(style, "url(")? + "url(".len();
-    let mut chars = style[start..].chars().peekable();
-    while chars.next_if(|c| c.is_whitespace()).is_some() {}
-    let quote = chars.next_if(|c| *c == '"' || *c == '\'');
-    let mut out = String::new();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => {
-                let mut hex = String::new();
-                while hex.len() < 6
-                    && let Some(d) = chars.next_if(char::is_ascii_hexdigit)
-                {
-                    hex.push(d);
-                }
-                if hex.is_empty() {
-                    // `\` followed by a newline is a line continuation; anything else is literal.
-                    match chars.next() {
-                        Some('\n') | None => {}
-                        Some(other) => out.push(other),
-                    }
-                } else {
-                    chars.next_if(|c| c.is_whitespace());
-                    let decoded = u32::from_str_radix(&hex, 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                        .filter(|c| *c != '\0')
-                        .unwrap_or('\u{fffd}');
-                    out.push(decoded);
-                }
+fn is_css_newline(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{c}')
+}
+
+/// A cursor over the characters of an inline `style` attribute.
+struct CssScanner {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl CssScanner {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn peek_at(&self, offset: usize) -> Option<char> {
+        self.chars.get(self.pos + offset).copied()
+    }
+
+    fn at_comment(&self) -> bool {
+        self.peek() == Some('/') && self.peek_at(1) == Some('*')
+    }
+
+    /// Skips a `/* ... */` comment starting at the cursor. An unterminated comment runs to the
+    /// end of the input.
+    fn skip_comment(&mut self) {
+        self.pos += 2;
+        while let Some(c) = self.peek() {
+            if c == '*' && self.peek_at(1) == Some('/') {
+                self.pos += 2;
+                return;
             }
-            c if Some(c) == quote => return Some(out),
-            ')' if quote.is_none() => return Some(out.trim_end().to_owned()),
-            c => out.push(c),
+            self.pos += 1;
         }
     }
-    // Unterminated `url(`: browsers drop the declaration, so do the same.
+
+    fn skip_spaces(&mut self) {
+        while self.peek().is_some_and(is_css_space) {
+            self.pos += 1;
+        }
+    }
+
+    /// Consumes one whitespace character, treating CR LF as one.
+    fn skip_newline(&mut self) {
+        if self.peek() == Some('\r') && self.peek_at(1) == Some('\n') {
+            self.pos += 2;
+        } else {
+            self.pos += 1;
+        }
+    }
+
+    /// Decodes the escape after a `\` that the cursor has just passed. A hex escape takes up
+    /// to six hex digits and one following CSS whitespace (CR LF counts as one). The caller
+    /// handles a newline after the backslash.
+    fn escape(&mut self, out: &mut String) {
+        let mut hex = 0u32;
+        let mut digits = 0;
+        while digits < 6
+            && let Some(d) = self.peek().and_then(|c| c.to_digit(16))
+        {
+            hex = hex * 16 + d;
+            digits += 1;
+            self.pos += 1;
+        }
+        if digits > 0 {
+            if self.peek().is_some_and(is_css_space) {
+                self.skip_newline();
+            }
+            let decoded = char::from_u32(hex)
+                .filter(|c| *c != '\0')
+                .unwrap_or('\u{fffd}');
+            out.push(decoded);
+        } else if let Some(c) = self.peek() {
+            out.push(c);
+            self.pos += 1;
+        }
+    }
+
+    /// Reads a quoted string whose opening quote is at the cursor. Returns `None` for an
+    /// unescaped newline or a missing closing quote, which make the declaration invalid.
+    fn string(&mut self) -> Option<String> {
+        let quote = self.peek()?;
+        self.pos += 1;
+        let mut out = String::new();
+        loop {
+            let c = self.peek()?;
+            match c {
+                c if c == quote => {
+                    self.pos += 1;
+                    return Some(out);
+                }
+                c if is_css_newline(c) => return None,
+                '\\' => {
+                    self.pos += 1;
+                    match self.peek() {
+                        // A backslash before a newline is a line continuation.
+                        Some(n) if is_css_newline(n) => self.skip_newline(),
+                        Some(_) => self.escape(&mut out),
+                        None => {}
+                    }
+                }
+                c => {
+                    out.push(c);
+                    self.pos += 1;
+                }
+            }
+        }
+    }
+
+    /// Reads the contents of `url(` up to and including its `)`; the cursor is just past the
+    /// `(`. Returns `None` for anything a browser would treat as a bad URL.
+    fn url_body(&mut self) -> Option<String> {
+        self.skip_spaces();
+        if matches!(self.peek(), Some('"' | '\'')) {
+            let url = self.string()?;
+            self.skip_spaces();
+            if self.peek() != Some(')') {
+                return None;
+            }
+            self.pos += 1;
+            return Some(url);
+        }
+        let mut out = String::new();
+        loop {
+            let c = self.peek()?;
+            self.pos += 1;
+            match c {
+                ')' => return Some(out),
+                c if is_css_space(c) => {
+                    self.skip_spaces();
+                    return (self.peek() == Some(')')).then(|| {
+                        self.pos += 1;
+                        out
+                    });
+                }
+                '"' | '\'' | '(' => return None,
+                '\u{0}'..='\u{8}' | '\u{b}' | '\u{e}'..='\u{1f}' | '\u{7f}' => return None,
+                '\\' => match self.peek() {
+                    Some(n) if is_css_newline(n) => return None,
+                    Some(_) => self.escape(&mut out),
+                    None => return None,
+                },
+                c => out.push(c),
+            }
+        }
+    }
+
+    /// True if `url(` (any case) starts at the cursor and is not the tail of a longer name.
+    fn at_url_function(&self) -> bool {
+        let starts = self
+            .chars
+            .get(self.pos..self.pos + 4)
+            .is_some_and(|w| w.iter().collect::<String>().eq_ignore_ascii_case("url("));
+        let after_name_char = self.pos > 0
+            && self
+                .chars
+                .get(self.pos - 1)
+                .is_some_and(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '\\'));
+        starts && !after_name_char
+    }
+
+    /// Scans one declaration value up to a top-level `;` or the end. Returns the first
+    /// well-formed `url(...)` in it when `want_url` is set.
+    fn value(&mut self, want_url: bool) -> Option<String> {
+        let mut found = None;
+        let mut depth = 0usize;
+        while let Some(c) = self.peek() {
+            match c {
+                ';' if depth == 0 => {
+                    self.pos += 1;
+                    break;
+                }
+                '/' if self.at_comment() => self.skip_comment(),
+                '"' | '\'' => {
+                    if self.string().is_none() {
+                        // A bad string ends at the newline; skip it and carry on.
+                        self.pos += 1;
+                    }
+                }
+                '\\' => {
+                    self.pos += 1;
+                    if self.peek().is_some() {
+                        self.pos += 1;
+                    }
+                }
+                'u' | 'U' if self.at_url_function() => {
+                    self.pos += 4;
+                    let start = self.pos;
+                    match self.url_body() {
+                        Some(url) if want_url && found.is_none() => found = Some(url),
+                        Some(_) => {}
+                        None => {
+                            // A bad URL consumes up to its closing parenthesis.
+                            self.pos = start;
+                            while let Some(c) = self.peek() {
+                                self.pos += 1;
+                                if c == ')' {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                '(' | '[' | '{' => {
+                    depth += 1;
+                    self.pos += 1;
+                }
+                ')' | ']' | '}' => {
+                    depth = depth.saturating_sub(1);
+                    self.pos += 1;
+                }
+                _ => self.pos += 1,
+            }
+        }
+        found
+    }
+
+    /// Reads a property name up to `:`. Comments are skipped. Returns `None`, after skipping
+    /// the rest of the declaration, when there is no `:` before the next `;`.
+    fn property(&mut self) -> Option<String> {
+        let mut name = String::new();
+        while let Some(c) = self.peek() {
+            match c {
+                ':' => {
+                    self.pos += 1;
+                    return Some(name);
+                }
+                ';' => {
+                    self.pos += 1;
+                    return None;
+                }
+                '/' if self.at_comment() => self.skip_comment(),
+                '"' | '\'' | '(' | '{' | '[' => {
+                    self.value(false);
+                    return None;
+                }
+                c => {
+                    name.push(c);
+                    self.pos += 1;
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Extracts the image URL from the `background-image` or `background` declaration of an
+/// inline style.
+///
+/// The tokenizer has already decoded HTML entities such as `&quot;`. Declarations are split at
+/// top-level semicolons; comments and quoted strings are skipped, so a `url(...)` inside a
+/// comment, a string, or another property (`list-style-image`, `content`) is never returned.
+/// Quoted and unquoted URLs are decoded with CSS escapes (`\"`, `\6a `) and line
+/// continuations, so the caller sees the exact target a browser would load and can reject
+/// unsafe schemes. Malformed URLs (an unterminated string, junk after the closing quote, a
+/// quote or `(` in an unquoted URL) are ignored, as browsers ignore them.
+fn style_background_url(style: &str) -> Option<String> {
+    let mut scanner = CssScanner {
+        chars: style.chars().collect(),
+        pos: 0,
+    };
+    while scanner.peek().is_some() {
+        let Some(name) = scanner.property() else {
+            continue;
+        };
+        let name = name.trim_matches(is_css_space);
+        let wanted = name.eq_ignore_ascii_case("background-image")
+            || name.eq_ignore_ascii_case("background");
+        if let Some(url) = scanner.value(wanted) {
+            return Some(url);
+        }
+    }
     None
 }
 
@@ -240,14 +482,29 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 }
 
 impl Ctx {
+    fn new(realm_url: &str) -> Self {
+        Self {
+            base: realm_base(realm_url),
+        }
+    }
+
     /// Resolves a link or media target. Returns `None` for unsafe or unparseable targets.
     ///
     /// The `url` crate strips leading and trailing C0 controls and spaces and removes tabs and
     /// newlines anywhere, exactly as browsers do, so obfuscated schemes such as
     /// `" java\tscript:"` parse as `javascript:` and fail the allowlist.
+    ///
+    /// Targets containing bidi overrides are refused. Without a usable realm, realm-relative
+    /// targets are returned as written instead of being parsed and percent-encoded, so LRM,
+    /// RLM, and ALM marks are refused as well. `http(s)` targets with
+    /// an embedded username or password are refused because the user name can disguise the
+    /// real host (`https://trusted.test@evil.test/`).
     fn resolve(&self, raw: &str) -> Option<String> {
         let raw = raw.trim();
-        if raw.is_empty() {
+        if raw.is_empty() || raw.contains(is_bidi_override) {
+            return None;
+        }
+        if self.base.is_none() && raw.contains(is_bidi_control) {
             return None;
         }
         let parsed = match &self.base {
@@ -268,7 +525,13 @@ impl Ctx {
                 Err(_) => return None,
             },
         };
-        matches!(parsed.scheme(), "http" | "https" | "mailto").then(|| parsed.to_string())
+        match parsed.scheme() {
+            "http" | "https" if parsed.username().is_empty() && parsed.password().is_none() => {
+                Some(parsed.to_string())
+            }
+            "mailto" => Some(parsed.to_string()),
+            _ => None,
+        }
     }
 
     fn resolve_media(&self, raw: Option<&str>) -> Option<String> {
@@ -278,7 +541,10 @@ impl Ctx {
 
     /// A paragraph holding one link, used when a media embed has no usable media URL.
     fn link_paragraph(href: String, label: Option<&str>) -> Block {
-        let text = label.map_or_else(|| href.clone(), str::to_owned);
+        let text = label
+            .map(token)
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| href.clone());
         Block::Paragraph(vec![Inline::Link {
             href,
             title: None,
@@ -393,19 +659,17 @@ impl Ctx {
                 .map(code_spans)
                 .unwrap_or_default();
             out.push(Block::CodeBlock {
-                language: non_empty(el.attr("data-code-language")).map(str::to_owned),
+                language: non_empty(el.attr("data-code-language"))
+                    .map(token)
+                    .filter(|l| !l.is_empty()),
                 spans,
             });
         } else if el.has_class("spoiler-block") {
-            let part = |class: &str| {
-                el.child_elements()
-                    .find(|e| e.has_class(class))
-                    .or_else(|| el.find(&|e| e.has_class(class)))
-            };
-            let header = part("spoiler-header")
+            let (header, content) = spoiler_parts(el);
+            let header = header
                 .map(|h| self.flat_inlines(&h.children))
                 .unwrap_or_default();
-            let content = part("spoiler-content")
+            let content = content
                 .map(|c| self.blocks(&c.children))
                 .unwrap_or_default();
             out.push(Block::Spoiler { header, content });
@@ -422,7 +686,7 @@ impl Ctx {
                 out.push(Block::Image {
                     src,
                     href,
-                    alt: title.unwrap_or("").to_owned(),
+                    alt: token(title.unwrap_or("")),
                     dimensions: None,
                     placeholder: false,
                 });
@@ -457,10 +721,7 @@ impl Ctx {
                 out.push(Block::Image {
                     src: src.unwrap_or_default(),
                     href,
-                    alt: non_empty(img.attr("alt"))
-                        .or(title)
-                        .unwrap_or("")
-                        .to_owned(),
+                    alt: token(non_empty(img.attr("alt")).or(title).unwrap_or("")),
                     dimensions: parse_dimensions(img.attr("data-original-dimensions")),
                     placeholder,
                 });
@@ -577,7 +838,7 @@ impl Ctx {
             "strong" | "b" => out.push(Inline::Bold(self.inlines(&el.children))),
             "em" | "i" => out.push(Inline::Italic(self.inlines(&el.children))),
             "del" | "s" | "strike" => out.push(Inline::Strike(self.inlines(&el.children))),
-            "code" => out.push(Inline::Code(el.text_content())),
+            "code" => out.push(Inline::Code(token(&el.text_content()))),
             "br" => out.push(Inline::LineBreak),
             "a" => self.anchor(el, out),
             "img" => self.image(el, out),
@@ -601,23 +862,26 @@ impl Ctx {
     }
 
     fn anchor(&self, el: &Element, out: &mut Vec<Inline>) {
-        let label = el.text_content();
+        // The label is computed only for the link kinds that show it, so nested anchors do
+        // not each walk their whole subtree.
+        let label = || token(&el.text_content());
         let channel_id = parse_u64(el.attr("data-stream-id"));
         let href = el.attr("href").and_then(|h| self.resolve(h));
         match href {
             Some(href) if el.has_class("stream") => out.push(Inline::ChannelLink {
                 channel_id,
                 href,
-                label,
+                label: label(),
             }),
             Some(href) if el.has_class("stream-topic") => out.push(Inline::TopicLink {
                 channel_id,
                 href,
-                label,
+                label: label(),
             }),
-            Some(href) if el.has_class("message-link") => {
-                out.push(Inline::MessageLink { href, label })
-            }
+            Some(href) if el.has_class("message-link") => out.push(Inline::MessageLink {
+                href,
+                label: label(),
+            }),
             Some(href) => {
                 let mut content = self.inlines(&el.children);
                 if !has_visible_content(&content) {
@@ -625,7 +889,9 @@ impl Ctx {
                 }
                 out.push(Inline::Link {
                     href,
-                    title: non_empty(el.attr("title")).map(str::to_owned),
+                    title: non_empty(el.attr("title"))
+                        .map(token)
+                        .filter(|t| !t.is_empty()),
                     content,
                 });
             }
@@ -640,11 +906,12 @@ impl Ctx {
     fn image(&self, el: &Element, out: &mut Vec<Inline>) {
         if el.has_class("emoji") {
             // Custom emoji: `title="name"`, `alt=":name:"`.
-            let name = non_empty(el.attr("title"))
-                .or_else(|| non_empty(el.attr("alt")))
-                .unwrap_or("")
-                .trim_matches(':')
-                .to_owned();
+            let name = token(
+                non_empty(el.attr("title"))
+                    .or_else(|| non_empty(el.attr("alt")))
+                    .unwrap_or("")
+                    .trim_matches(':'),
+            );
             match self.resolve_media(el.attr("src")) {
                 Some(src) => out.push(Inline::CustomEmoji { name, src }),
                 None if !name.is_empty() => push_text(out, &format!(":{name}:")),
@@ -652,7 +919,7 @@ impl Ctx {
             }
             return;
         }
-        let alt = el.attr("alt").unwrap_or("").to_owned();
+        let alt = token(el.attr("alt").unwrap_or(""));
         // `img.inline-image` keeps the full-size upload in `data-original-src`; `src` is the
         // thumbnail and is preferred for display.
         let src = self
@@ -666,7 +933,9 @@ impl Ctx {
 
     fn span(&self, el: &Element, out: &mut Vec<Inline>) {
         let silent = el.has_class("silent");
-        let label = el.text_content();
+        // Computed only in the branches that use it, so nested spans do not each walk their
+        // whole subtree.
+        let label = || token(&el.text_content());
         if el.has_class("user-mention") {
             // Servers before the `channel-wildcard-mention` class marked `@all`/`@everyone`
             // only with `data-user-id="*"`.
@@ -681,7 +950,7 @@ impl Ctx {
                 user_id: parse_u64(el.attr("data-user-id")),
                 group_id: None,
                 silent,
-                label,
+                label: label(),
             });
         } else if el.has_class("user-group-mention") {
             out.push(Inline::Mention {
@@ -689,7 +958,7 @@ impl Ctx {
                 user_id: None,
                 group_id: parse_u64(el.attr("data-user-group-id")),
                 silent,
-                label,
+                label: label(),
             });
         } else if el.has_class("topic-mention") {
             out.push(Inline::Mention {
@@ -697,19 +966,21 @@ impl Ctx {
                 user_id: None,
                 group_id: None,
                 silent,
-                label,
+                label: label(),
             });
         } else if el.has_class("emoji") {
             // Messages older than Zulip 1.9.2 lack `aria-label`; fall back to `title`, then to
             // the `:name:` text.
-            let name = non_empty(el.attr("aria-label"))
-                .or_else(|| non_empty(el.attr("title")))
-                .unwrap_or_else(|| label.trim().trim_matches(':'))
-                .to_owned();
+            let fallback = el.text_content();
+            let name = token(
+                non_empty(el.attr("aria-label"))
+                    .or_else(|| non_empty(el.attr("title")))
+                    .unwrap_or_else(|| fallback.trim().trim_matches(':')),
+            );
             out.push(Inline::UnicodeEmoji {
                 codepoints: emoji_codepoints(el),
                 name,
-                fallback: label,
+                fallback,
             });
         } else if el.has_class("katex") || el.has_class("katex-display") {
             // `katex-display` reaches here only inside inline-only containers.
@@ -718,7 +989,7 @@ impl Ctx {
             });
         } else if el.has_class("tex-error") {
             // Invalid TeX: the server shows the source text in the error span.
-            push_text(out, &label);
+            push_text(out, &el.text_content());
         } else if el.has_class("katex-html") {
             // Visual duplicate of the MathML; never shown on its own.
         } else {
@@ -766,24 +1037,66 @@ fn table_rows(table: &Element) -> Vec<Vec<&Element>> {
     rows
 }
 
+/// The header and content of a `div.spoiler-block`: the first descendants with the
+/// `spoiler-header` and `spoiler-content` classes, in document order. The search does not
+/// enter nested spoiler blocks, dropped subtrees, or a part already found, so the two parts
+/// are distinct and disjoint and each element is rendered at most once.
+fn spoiler_parts(block: &Element) -> (Option<&Element>, Option<&Element>) {
+    fn walk<'a>(
+        el: &'a Element,
+        header: &mut Option<&'a Element>,
+        content: &mut Option<&'a Element>,
+    ) {
+        for child in el.child_elements() {
+            if header.is_some() && content.is_some() {
+                return;
+            }
+            if is_dropped(child) || child.has_class("spoiler-block") {
+                continue;
+            }
+            if child.has_class("spoiler-header") {
+                header.get_or_insert(child);
+            } else if child.has_class("spoiler-content") {
+                content.get_or_insert(child);
+            } else {
+                walk(child, header, content);
+            }
+        }
+    }
+    let (mut header, mut content) = (None, None);
+    walk(block, &mut header, &mut content);
+    (header, content)
+}
+
+/// Longest Pygments token class kept on a [`CodeSpan`].
+const MAX_CODE_CLASS_LEN: usize = 16;
+
 fn code_spans(pre: &Element) -> Vec<CodeSpan> {
     fn walk(nodes: &[Node], class: Option<&str>, out: &mut Vec<CodeSpan>) {
         for node in nodes {
             match node {
                 Node::Text(t) if !t.is_empty() => {
                     let class = class.map(str::to_owned);
+                    let text = token(t);
+                    if text.is_empty() {
+                        continue;
+                    }
                     match out.last_mut() {
-                        Some(last) if last.class == class => last.text.push_str(t),
-                        _ => out.push(CodeSpan {
-                            text: t.clone(),
-                            class,
-                        }),
+                        Some(last) if last.class == class => last.text.push_str(&text),
+                        _ => out.push(CodeSpan { text, class }),
                     }
                 }
                 Node::Text(_) => {}
+                Node::Element(el) if is_dropped(el) => {}
                 Node::Element(el) => {
                     // Pygments emits one short class per token span (`k`, `s2`, `hll`, ...).
-                    let own = el.classes().next();
+                    // Longer or unusual names are ignored: every text run below the span
+                    // copies the class, so a long one would multiply the output size.
+                    let own = el.classes().next().filter(|c| {
+                        c.len() <= MAX_CODE_CLASS_LEN
+                            && c.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    });
                     walk(&el.children, own.or(class), out);
                 }
             }
@@ -928,6 +1241,69 @@ mod tests {
             ("background-image: url(\"unterminated", None),
             ("color: red", None),
             ("url(", None),
+            // Only `background` and `background-image` count.
+            ("list-style-image: url(/list.png)", None),
+            ("content: \"url(/content.png)\"", None),
+            ("--x: url(/custom.png)", None),
+            ("background-color: url(/color.png)", None),
+            (
+                "list-style-image: url(/list.png); background-image: url(/bg.png)",
+                Some("/bg.png"),
+            ),
+            (" Background : url(/spaced.png)", Some("/spaced.png")),
+            // Comments and strings hide declarations and URLs.
+            (
+                "color: red /* ; background-image: url(/comment.png) */",
+                None,
+            ),
+            (
+                "color: red /* unterminated ; background-image: url(/x.png)",
+                None,
+            ),
+            (
+                "/* c */background-image/* c */: /* url(/no.png) */ url(/yes.png)",
+                Some("/yes.png"),
+            ),
+            (
+                "font-family: \"a; background-image: url(/string.png)\"",
+                None,
+            ),
+            (
+                "font-family: 'a\\'; background: url(/escaped-quote.png)'",
+                None,
+            ),
+            ("background: myurl(/prefixed.png)", None),
+            (
+                "background: rgb(0 0 0) url(/second.png)",
+                Some("/second.png"),
+            ),
+            // Escapes and line continuations.
+            ("background: url(\"/a\\\nb.png\")", Some("/ab.png")),
+            ("background: url(\"/a\\\r\nb.png\")", Some("/ab.png")),
+            ("background: url(\"/a\\\rb.png\")", Some("/ab.png")),
+            ("background: url(\"/a\\\u{c}b.png\")", Some("/ab.png")),
+            ("background: url(/a\\\nb.png)", None),
+            ("background: url(\"/a\nb.png\")", None),
+            (
+                "background: url(\"\\6a\r\navascript:x\")",
+                Some("javascript:x"),
+            ),
+            ("background: url(\"\\6a\u{a0}x\")", Some("j\u{a0}x")),
+            ("background: url(\"\\110000x\")", Some("\u{fffd}x")),
+            ("background: url(\"\\d800x\")", Some("\u{fffd}x")),
+            ("background: url(/\\28 1\\29.png)", Some("/(1).png")),
+            // Junk after the closing quote, or inside an unquoted URL, voids the URL.
+            ("background: url(\"/a.png\"x)", None),
+            ("background: url(\"/a.png\" x)", None),
+            ("background: url(\"/a.png\"  )", Some("/a.png")),
+            ("background: url(/a b.png)", None),
+            ("background: url(/a\"b.png)", None),
+            ("background: url(/a(b.png)", None),
+            ("background: url(/a\u{1}b.png)", None),
+            (
+                "background: url(\"/bad\"x); background-image: url(/good.png)",
+                Some("/good.png"),
+            ),
         ];
         for (style, expected) in cases {
             assert_eq!(style_background_url(style).as_deref(), expected, "{style}");
@@ -948,6 +1324,156 @@ mod tests {
         ] {
             let url = style_background_url(style).and_then(|u| ctx.resolve_media(Some(&u)));
             assert_eq!(url, None, "{style}");
+        }
+    }
+
+    #[test]
+    fn link_targets_with_credentials_are_refused() {
+        let ctx = Ctx::new(REALM);
+        for raw in [
+            "https://trusted.test@evil.test/",
+            "http://user:pass@evil.test/",
+            "https://:pass@evil.test/",
+            "//user@evil.test/",
+        ] {
+            assert_eq!(ctx.resolve(raw), None, "{raw}");
+        }
+        assert_eq!(
+            ctx.resolve("https://ok.test/a@b").as_deref(),
+            Some("https://ok.test/a@b")
+        );
+        assert_eq!(
+            ctx.resolve("mailto:a@b.test").as_deref(),
+            Some("mailto:a@b.test")
+        );
+    }
+
+    #[test]
+    fn bidi_controls_in_targets() {
+        let with_realm = Ctx::new(REALM);
+        let without = Ctx { base: None };
+        for raw in [
+            "https://ok.test/\u{202e}gpj.exe",
+            "/user_uploads/\u{2066}a.png",
+            "#\u{202a}x",
+        ] {
+            assert_eq!(with_realm.resolve(raw), None, "{raw:?}");
+            assert_eq!(without.resolve(raw), None, "{raw:?}");
+        }
+        for raw in [
+            "/a\u{200e}.png",
+            "#x\u{200f}",
+            "/\u{61c}a",
+            "https://ok.test/\u{200f}",
+        ] {
+            assert_eq!(without.resolve(raw), None, "{raw:?}");
+        }
+        // With a realm, marks are percent-encoded by the URL parser.
+        assert_eq!(
+            with_realm.resolve("/a\u{200f}.png").as_deref(),
+            Some("https://chat.zune.test/a%E2%80%8F.png")
+        );
+    }
+
+    #[test]
+    fn realm_url_validation() {
+        let base = |realm: &str| realm_base(realm).map(|u| u.to_string());
+        assert_eq!(
+            base(" https://chat.zune.test ").as_deref(),
+            Some("https://chat.zune.test/")
+        );
+        assert_eq!(
+            base("https://zune.test/team?x=1#f").as_deref(),
+            Some("https://zune.test/team/")
+        );
+        assert_eq!(
+            base("http://127.0.0.1:9991").as_deref(),
+            Some("http://127.0.0.1:9991/")
+        );
+        for bad in [
+            "",
+            "not a url",
+            "ftp://zune.test/",
+            "file:///etc/",
+            "javascript:alert(1)//",
+            "https://user@zune.test/",
+            "https://user:pw@zune.test/",
+            "mailto:a@zune.test",
+        ] {
+            assert_eq!(base(bad), None, "{bad}");
+        }
+        let doc = parse_zulip_html(
+            "<p><a href=\"user_uploads/1/a.txt\">a</a></p>",
+            "https://zune.test/team",
+        );
+        assert!(
+            matches!(&doc.blocks[..], [Block::Paragraph(i)]
+                if matches!(&i[..], [Inline::Link { href, .. }]
+                    if href == "https://zune.test/team/user_uploads/1/a.txt")),
+            "{doc:?}"
+        );
+    }
+
+    #[test]
+    fn single_token_fields_lose_bidi_marks() {
+        let doc = parse_zulip_html(
+            concat!(
+                "<p><span class=\"user-mention\" data-user-id=\"1\">@\u{200f}Ann</span>",
+                "<a href=\"/x\" title=\"t\u{200e}\">\u{5e9}\u{200f}\u{5dc}</a>",
+                "<img alt=\"a\u{61c}\" src=\"/i.png\"></p>"
+            ),
+            REALM,
+        );
+        let Some(Block::Paragraph(inlines)) = doc.blocks.first() else {
+            panic!("{doc:?}");
+        };
+        assert!(matches!(&inlines[0], Inline::Mention { label, .. } if label == "@Ann"));
+        // Link text is prose and keeps its RLM; the title is a single token.
+        assert!(
+            matches!(&inlines[1], Inline::Link { title: Some(t), content, .. }
+            if t == "t" && content == &vec![Inline::Text("\u{5e9}\u{200f}\u{5dc}".to_owned())])
+        );
+        assert!(matches!(&inlines[2], Inline::InlineImage { alt, .. } if alt == "a"));
+    }
+
+    fn debug_len(doc: &RenderDoc) -> usize {
+        format!("{doc:?}").len()
+    }
+
+    #[test]
+    fn nested_spoilers_do_not_amplify() {
+        for part in [
+            "<div class=\"spoiler-header spoiler-content\">",
+            "<div class=\"spoiler-content\"><div class=\"spoiler-header\">",
+            "<div class=\"spoiler-header\"><div class=\"spoiler-content\">",
+        ] {
+            let level = format!("<div class=\"spoiler-block\">{part}x");
+            let html = level.repeat(24);
+            let doc = parse_zulip_html(&html, REALM);
+            assert!(
+                debug_len(&doc) < 8 * html.len(),
+                "{part}: {} bytes of output from {} bytes",
+                debug_len(&doc),
+                html.len()
+            );
+        }
+    }
+
+    #[test]
+    fn nested_anchors_do_not_amplify() {
+        for open in [
+            "<a href=\"/x\">x",
+            "<a class=\"stream\" href=\"/x\">x",
+            "<a class=\"message-link\" href=\"/x\"><span class=\"user-mention\">x",
+        ] {
+            let html = open.repeat(200);
+            let doc = parse_zulip_html(&html, REALM);
+            assert!(
+                debug_len(&doc) < 8 * html.len(),
+                "{open}: {} bytes of output from {} bytes",
+                debug_len(&doc),
+                html.len()
+            );
         }
     }
 

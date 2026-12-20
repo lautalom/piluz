@@ -351,3 +351,57 @@ fn operational_logs_stay_readable() {
         assert!(out.contains(readable), "{readable:?} missing from:\n{out}");
     }
 }
+
+#[test]
+fn audit_bypasses_are_redacted() {
+    let escaped_json = format!(
+        "{:?}",
+        format!("{{\"api_key\": \"{API_KEY}\", \"note\": \"ok\"}}")
+    );
+    let out = capture(|| {
+        tracing::info!("GET https://zune.test/user_uploads/temporary/TMPTOKEN42abc/a.png");
+        tracing::info!("GET /user_uploads/1/a.png?sig=SIGVALUE1&x=1");
+        tracing::info!("redirect signature=SIGVALUE2 access_token=ACCESSTOK3");
+        tracing::info!("payload {escaped_json}");
+        tracing::info!("Cookie: session=COOKIEONE; csrftoken=COOKIETWO");
+        tracing::info!("Authorization: Digest username=\"u\", response=\"DIGESTRESP\"");
+        tracing::info!("authorization: Token TOKENAUTH9");
+        tracing::info!(sender_email = "alice.smith@company.co.uk", "structured");
+        tracing::info!(user_api_key = API_KEY, "structured");
+        tracing::info!("raw sender_email=SENDERMAIL user_api_key=USERKEY7");
+        tracing::info!("edit content={BODY}");
+        tracing::info!("mail to owner@example.xn--p1ai today");
+        tracing::info!("cache prefix_{API_KEY}");
+        tracing::info!(note = %format!("content={BODY}"), "field");
+    });
+    assert_clean(
+        &out,
+        &[
+            "TMPTOKEN42abc",
+            "SIGVALUE1",
+            "SIGVALUE2",
+            "ACCESSTOK3",
+            API_KEY,
+            "COOKIEONE",
+            "COOKIETWO",
+            "DIGESTRESP",
+            "TOKENAUTH9",
+            "alice.smith",
+            "SENDERMAIL",
+            "USERKEY7",
+            "hello",
+            "secret plan",
+            "line two",
+            "xn--p1ai",
+        ],
+    );
+    for kept in [
+        "x=1",
+        "\\\"note\\\": \\\"ok\\\"",
+        "/user_uploads/temporary/[REDACTED]/a.png",
+        "Cookie: [REDACTED]\n",
+    ] {
+        assert!(out.contains(kept), "{kept:?} missing from:\n{out}");
+    }
+    assert!(!out.contains("[REDACTED]]"), "double redaction in:\n{out}");
+}

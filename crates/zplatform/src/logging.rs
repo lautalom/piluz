@@ -24,17 +24,22 @@ pub const REDACTED_EMAIL: &str = "[REDACTED_EMAIL]";
 /// (`error`, `warn`, `info`, `debug`, `trace`, or `off`). Defaults to `info`.
 pub const LOG_LEVEL_ENV: &str = "ZUNE_LOG";
 
-/// Field names whose values are always redacted, matched case-insensitively at word
-/// boundaries in `key=value`, `key: value`, and JSON `"key": value` forms. Longer names come
-/// first so `otp_encrypted_api_key` wins over `api_key`.
+/// Field names whose values are always redacted, matched case-insensitively against whole
+/// words (ASCII letters, digits, and `_`) in `key=value`, `key: value`, and JSON
+/// `"key": value` forms, including Rust `Debug`-escaped JSON (`\"key\": \"value\"`).
 const SENSITIVE_KEYS: &[&str] = &[
     "prev_rendered_content",
     "otp_encrypted_api_key",
+    "proxy_authorization",
     "rendered_content",
     "mobile_flow_otp",
+    "refresh_token",
     "message_body",
     "orig_content",
     "prev_content",
+    "access_token",
+    "set_cookie",
+    "signature",
     "username",
     "password",
     "api_key",
@@ -45,17 +50,63 @@ const SENSITIVE_KEYS: &[&str] = &[
     "email",
     "draft",
     "body",
+    "pass",
+    "key",
+    "otp",
+    "sig",
+];
+
+/// Name suffixes that make any key or field sensitive (`sender_email`, `user_api_key`).
+const SENSITIVE_SUFFIXES: &[&str] = &[
+    "_api_key",
+    "_token",
+    "_email",
+    "_password",
+    "_secret",
+    "_cookie",
+];
+
+/// Keys holding message text. An unquoted value of one of these runs to the end of the text
+/// being redacted, across line breaks, because message text has spaces and newlines in it.
+const BODY_KEYS: &[&str] = &[
+    "prev_rendered_content",
+    "rendered_content",
+    "message_body",
+    "orig_content",
+    "prev_content",
+    "content",
+    "draft",
+    "body",
+];
+
+/// HTTP header names whose whole value is a credential. An unquoted value runs to the end of
+/// the line, so `Digest`, `Token`, and multi-cookie values (`a=1; b=2`) are covered in full.
+/// `proxy-authorization` and `set-cookie` match through their last word.
+const HEADER_KEYS: &[&str] = &[
+    "authorization",
+    "proxy_authorization",
+    "cookie",
+    "set_cookie",
 ];
 
 /// Structured `tracing` field names whose values are never formatted. Matched
-/// case-insensitively against the whole field name.
+/// case-insensitively against the whole field name; [`SENSITIVE_SUFFIXES`] also apply.
 const SENSITIVE_FIELDS: &[&str] = &[
     "api_key",
     "password",
+    "pass",
     "secret",
     "token",
+    "access_token",
+    "refresh_token",
+    "key",
+    "otp",
+    "sig",
+    "signature",
     "authorization",
+    "proxy_authorization",
     "cookie",
+    "set_cookie",
     "email",
     "username",
     "body",
@@ -70,17 +121,32 @@ const SENSITIVE_FIELDS: &[&str] = &[
     "otp_encrypted_api_key",
 ];
 
+/// Most bytes [`RedactingWriter`] buffers while waiting for a newline. A longer partial line
+/// is redacted and forwarded as it is.
+const MAX_PENDING_BYTES: usize = 64 * 1024;
+
 /// Removes secrets and personal data from `input`.
 ///
-/// Covers HTTP `Authorization` header values (Basic, Bearer, or bare), the values of
-/// [`SENSITIVE_KEYS`] (`api_key`, `otp_encrypted_api_key`, `mobile_flow_otp`, `?api_key=`
-/// query parameters, `password`, and message-body fields such as `content` and `body`), email
-/// addresses, and bare tokens shaped like Zulip API keys (32 ASCII letters and digits) or SSO
-/// one-time pads (64 hex digits).
+/// Covers `Authorization`, `Proxy-Authorization`, `Cookie`, and `Set-Cookie` header values
+/// (any scheme, every cookie), the values of [`SENSITIVE_KEYS`] and of keys ending in
+/// [`SENSITIVE_SUFFIXES`] (`api_key`, `otp_encrypted_api_key`, `?api_key=` and `?signature=`
+/// query parameters, `password`, and message-body fields such as `content` and `body`), the
+/// token in `/user_uploads/temporary/<token>/` URLs, email addresses (including `%40` and
+/// punycode `xn--` domains), and bare tokens shaped like Zulip API keys (32 ASCII letters and
+/// digits) or SSO one-time pads (64 hex digits).
 pub fn redact_str(input: &str) -> String {
-    let s = redact_authorization(input);
+    redact(input, false)
+}
+
+/// [`redact_str`], optionally leaving `key=[REDACTED]` values written by
+/// [`RedactingFieldFormatter`] alone. [`RedactingWriter`] keeps them, so a structured message
+/// body field does not swallow the fields after it. [`redact_str`] does not, so text that
+/// itself starts with `[REDACTED]` cannot shield the rest of a body.
+fn redact(input: &str, keep_markers: bool) -> String {
+    let s = redact_headers(input, keep_markers);
+    let s = redact_temporary_uploads(&s);
     let s = redact_standalone_schemes(&s);
-    let s = redact_sensitive_keys(&s);
+    let s = redact_sensitive_keys(&s, keep_markers);
     let s = redact_emails(&s);
     redact_bare_tokens(&s)
 }
@@ -138,10 +204,16 @@ impl<'writer> FormatFields<'writer> for RedactingFieldFormatter {
     }
 }
 
+fn has_sensitive_suffix(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    SENSITIVE_SUFFIXES.iter().any(|s| lower.ends_with(s))
+}
+
 fn is_sensitive_field(name: &str) -> bool {
     SENSITIVE_FIELDS
         .iter()
         .any(|f| name.eq_ignore_ascii_case(f))
+        || has_sensitive_suffix(name)
 }
 
 struct RedactingVisitor<'writer> {
@@ -180,9 +252,11 @@ pub fn make_redacting_writer<W: Write>(writer: W) -> RedactingWriter<W> {
     }
 }
 
-/// An [`io::Write`] adapter that buffers input until a newline, redacts each complete line
-/// with [`redact_str`], and forwards it. A trailing partial line is redacted and forwarded on
-/// [`flush`](Write::flush), [`into_inner`](RedactingWriter::into_inner), or drop.
+/// An [`io::Write`] adapter that buffers input until a newline and forwards everything up to
+/// the last newline through [`redact_str`] in one piece, so a multi-line event is redacted as a
+/// whole and a message body cannot continue unredacted on its next line. A trailing partial
+/// line is redacted and forwarded on [`flush`](Write::flush),
+/// [`into_inner`](RedactingWriter::into_inner), drop, or once it exceeds 64 KiB.
 pub struct RedactingWriter<W: Write> {
     inner: Option<W>,
     pending: Vec<u8>,
@@ -198,7 +272,7 @@ impl<W: Write> RedactingWriter<W> {
     }
 
     fn emit(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let redacted = redact_str(&String::from_utf8_lossy(bytes));
+        let redacted = redact(&String::from_utf8_lossy(bytes), true);
         match self.inner.as_mut() {
             Some(inner) => inner.write_all(redacted.as_bytes()),
             None => Ok(()),
@@ -206,9 +280,13 @@ impl<W: Write> RedactingWriter<W> {
     }
 
     fn emit_complete_lines(&mut self) -> io::Result<()> {
-        while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = self.pending.drain(..=pos).collect();
-            self.emit(&line)?;
+        if let Some(pos) = self.pending.iter().rposition(|&b| b == b'\n') {
+            let lines: Vec<u8> = self.pending.drain(..=pos).collect();
+            self.emit(&lines)?;
+        }
+        if self.pending.len() > MAX_PENDING_BYTES {
+            let rest = std::mem::take(&mut self.pending);
+            self.emit(&rest)?;
         }
         Ok(())
     }
@@ -275,12 +353,25 @@ fn skip_whitespace(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// After a key name ending at `i`, skips an optional closing quote, whitespace, one `=` or
-/// `:` separator, and whitespace. Returns the index of the value, or `None` without a
-/// separator.
+fn is_quote(b: u8) -> bool {
+    matches!(b, b'"' | b'\'')
+}
+
+/// Length of the quote at `i`: 1 for `"` or `'`, 2 for a `Debug`-escaped `\"` or `\'`.
+fn quote_len(bytes: &[u8], i: usize) -> Option<usize> {
+    match bytes.get(i) {
+        Some(&b) if is_quote(b) => Some(1),
+        Some(b'\\') if bytes.get(i + 1).is_some_and(|&b| is_quote(b)) => Some(2),
+        _ => None,
+    }
+}
+
+/// After a key name ending at `i`, skips an optional closing quote (plain or
+/// `Debug`-escaped), whitespace, one `=` or `:` separator, and whitespace. Returns the index
+/// of the value, or `None` without a separator.
 fn skip_separator(bytes: &[u8], mut i: usize) -> Option<usize> {
-    if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
-        i += 1;
+    if let Some(len) = quote_len(bytes, i) {
+        i += len;
     }
     i = skip_whitespace(bytes, i);
     if i < bytes.len() && matches!(bytes[i], b'=' | b':') {
@@ -305,12 +396,51 @@ fn quoted_end(bytes: &[u8], start: usize) -> usize {
     bytes.len()
 }
 
+/// Finds the end of a `Debug`-escaped quoted string (`\"...\"`) whose opening backslash is at
+/// `start`. Returns the index of the closing backslash, or `bytes.len()` when unterminated.
+fn escaped_quoted_end(bytes: &[u8], start: usize) -> usize {
+    let quote = bytes[start + 1];
+    let mut i = start + 2;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\\' && bytes[i + 1] == quote {
+            return i;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Span of a quoted value at `i`, excluding its quotes, if one starts there.
+fn quoted_span(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    match quote_len(bytes, i)? {
+        1 => Some((i + 1, quoted_end(bytes, i).min(bytes.len()))),
+        _ => Some((i + 2, escaped_quoted_end(bytes, i))),
+    }
+}
+
+/// End of the text at `i` with any trailing line terminator left out.
+fn text_end(bytes: &[u8], i: usize) -> usize {
+    let mut end = bytes.len();
+    while end > i && matches!(bytes[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    end
+}
+
+/// End of the line containing `i`.
+fn line_end(bytes: &[u8], i: usize) -> usize {
+    bytes[i..]
+        .iter()
+        .position(|&b| matches!(b, b'\n' | b'\r'))
+        .map_or(bytes.len(), |p| i + p)
+}
+
 /// Returns `(value_start, value_end)` for the value at `i`. Quoted values exclude their
 /// quotes. Unquoted values run to the next delimiter, treating quoted runs inside them (as in
 /// `Some("a b")`) as opaque.
 fn value_span(bytes: &[u8], i: usize) -> (usize, usize) {
-    if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
-        return (i + 1, quoted_end(bytes, i).min(bytes.len()));
+    if let Some(span) = quoted_span(bytes, i) {
+        return span;
     }
     let mut j = i;
     while j < bytes.len() && !is_value_delimiter(bytes[j]) {
@@ -322,43 +452,59 @@ fn value_span(bytes: &[u8], i: usize) -> (usize, usize) {
     (i, j.min(bytes.len()))
 }
 
-fn redact_authorization(input: &str) -> String {
-    const KEY: &str = "authorization";
+/// The word (ASCII letters, digits, `_`) starting at `i`, if `i` is at a word boundary.
+fn word_at(bytes: &[u8], i: usize) -> Option<&[u8]> {
+    if i > 0 && is_word_byte(bytes[i - 1]) {
+        return None;
+    }
+    let len = bytes[i..].iter().take_while(|&&b| is_word_byte(b)).count();
+    (len > 0).then(|| &bytes[i..i + len])
+}
+
+fn word_in(word: &[u8], names: &[&str]) -> bool {
+    names
+        .iter()
+        .any(|n| word.eq_ignore_ascii_case(n.as_bytes()))
+}
+
+fn is_sensitive_key(word: &[u8]) -> bool {
+    word_in(word, SENSITIVE_KEYS) || has_sensitive_suffix(&String::from_utf8_lossy(word))
+}
+
+/// If the value at `v` is a `[REDACTED]` marker written by an earlier pass (the field
+/// formatter), returns the index after it.
+fn already_redacted(bytes: &[u8], v: usize) -> Option<usize> {
+    let start = v + quote_len(bytes, v).unwrap_or(0);
+    bytes[start..]
+        .starts_with(REDACTED.as_bytes())
+        .then(|| start + REDACTED.len())
+}
+
+fn redact_headers(input: &str, keep_markers: bool) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut copied = 0;
     let mut i = 0;
     while i < bytes.len() {
-        let at_boundary = i == 0 || !is_word_byte(bytes[i - 1]);
-        if at_boundary
-            && starts_with_ignore_case(&bytes[i..], KEY)
-            && bytes.get(i + KEY.len()).is_none_or(|&b| !is_word_byte(b))
-            && let Some(mut v) = skip_separator(bytes, i + KEY.len())
-        {
-            if v < bytes.len() && matches!(bytes[v], b'"' | b'\'') {
-                v += 1;
-            }
-            let mut end = v;
-            while end < bytes.len()
-                && !is_value_delimiter(bytes[end])
-                && !matches!(bytes[end], b'"' | b'\'')
+        if let Some(word) = word_at(bytes, i) {
+            let after = i + word.len();
+            if word_in(word, HEADER_KEYS)
+                && let Some(v) = skip_separator(bytes, after)
             {
-                end += 1;
-            }
-            let scheme = &bytes[v..end];
-            if scheme.eq_ignore_ascii_case(b"basic") || scheme.eq_ignore_ascii_case(b"bearer") {
-                end = skip_whitespace(bytes, end);
-                while end < bytes.len()
-                    && !is_value_delimiter(bytes[end])
-                    && !matches!(bytes[end], b'"' | b'\'')
-                {
-                    end += 1;
+                if keep_markers && let Some(next) = already_redacted(bytes, v) {
+                    i = next;
+                    continue;
                 }
+                let (start, end) = quoted_span(bytes, v).unwrap_or_else(|| (v, line_end(bytes, v)));
+                if end > start {
+                    out.extend_from_slice(&bytes[copied..start]);
+                    out.extend_from_slice(REDACTED.as_bytes());
+                    copied = end;
+                }
+                i = end.max(after);
+                continue;
             }
-            out.extend_from_slice(&bytes[copied..v]);
-            out.extend_from_slice(REDACTED.as_bytes());
-            copied = end;
-            i = end.max(i + 1);
+            i = after;
             continue;
         }
         i += 1;
@@ -367,30 +513,74 @@ fn redact_authorization(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn redact_sensitive_keys(input: &str) -> String {
+/// Redacts the token segment of Zulip's temporary upload URLs,
+/// `/user_uploads/temporary/<token>/<file>`, also when percent-encoded in a query string.
+fn redact_temporary_uploads(input: &str) -> String {
+    const MARKERS: &[&str] = &["/user_uploads/temporary/", "%2fuser_uploads%2ftemporary%2f"];
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut copied = 0;
     let mut i = 0;
     while i < bytes.len() {
-        let at_boundary = i == 0 || !is_word_byte(bytes[i - 1]);
-        if at_boundary {
-            let matched = SENSITIVE_KEYS.iter().find(|key| {
-                starts_with_ignore_case(&bytes[i..], key)
-                    && bytes.get(i + key.len()).is_none_or(|&b| !is_word_byte(b))
-            });
-            if let Some(key) = matched
-                && let Some(v) = skip_separator(bytes, i + key.len())
+        let Some(marker) = MARKERS
+            .iter()
+            .find(|m| starts_with_ignore_case(&bytes[i..], m))
+        else {
+            i += 1;
+            continue;
+        };
+        // The token is URL-safe text; a `[REDACTED]` left by an earlier pass is not.
+        let start = i + marker.len();
+        let mut end = start;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric()
+                || matches!(bytes[end], b'-' | b'_' | b'.' | b'~'))
+        {
+            end += 1;
+        }
+        if end > start {
+            out.extend_from_slice(&bytes[copied..start]);
+            out.extend_from_slice(REDACTED.as_bytes());
+            copied = end;
+        }
+        i = end;
+    }
+    out.extend_from_slice(&bytes[copied..]);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn redact_sensitive_keys(input: &str, keep_markers: bool) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(word) = word_at(bytes, i) {
+            let after = i + word.len();
+            // Header values were handled in full by `redact_headers`.
+            if is_sensitive_key(word)
+                && !word_in(word, HEADER_KEYS)
+                && let Some(v) = skip_separator(bytes, after)
             {
-                let (start, end) = value_span(bytes, v);
+                if keep_markers && let Some(next) = already_redacted(bytes, v) {
+                    i = next;
+                    continue;
+                }
+                let (start, end) = match quoted_span(bytes, v) {
+                    Some(span) => span,
+                    None if word_in(word, BODY_KEYS) => (v, text_end(bytes, v)),
+                    None => value_span(bytes, v),
+                };
                 if end > start {
                     out.extend_from_slice(&bytes[copied..start]);
                     out.extend_from_slice(REDACTED.as_bytes());
                     copied = end;
                 }
-                i = end.max(i + 1);
+                i = end.max(after);
                 continue;
             }
+            i = after;
+            continue;
         }
         i += 1;
     }
@@ -415,6 +605,15 @@ fn at_marker_len(s: &str) -> Option<usize> {
     } else {
         None
     }
+}
+
+/// An IDNA label such as `xn--p1ai`: `xn--` followed by ASCII letters, digits, and `-`.
+fn is_punycode_label(label: &str) -> bool {
+    label.len() > 4
+        && label.as_bytes()[..4].eq_ignore_ascii_case(b"xn--")
+        && label[4..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 fn redact_emails(input: &str) -> String {
@@ -445,7 +644,9 @@ fn redact_emails(input: &str) -> String {
         let domain = &input[domain_start..end];
         let valid_domain = domain.rfind('.').is_some_and(|dot| {
             let tld = &domain[dot + 1..];
-            dot > 0 && tld.chars().count() >= 2 && tld.chars().all(char::is_alphabetic)
+            dot > 0
+                && tld.chars().count() >= 2
+                && (tld.chars().all(char::is_alphabetic) || is_punycode_label(tld))
         });
         if start < i && valid_domain {
             out.push_str(&input[copied..start]);
@@ -525,14 +726,13 @@ fn redact_bare_tokens(input: &str) -> String {
         while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
             i += 1;
         }
+        // Runs are split at `_` too, so `prefix_<key>` is caught.
         let run = &bytes[start..i];
-        let bounded = start == 0 || bytes[start - 1] != b'_';
-        let bounded = bounded && bytes.get(i).is_none_or(|&b| b != b'_');
         let api_key_shaped = run.len() == 32
             && run.iter().any(|b| b.is_ascii_alphabetic())
             && run.iter().any(|b| b.is_ascii_digit());
         let otp_shaped = run.len() == 64 && run.iter().all(|b| b.is_ascii_hexdigit());
-        if bounded && (api_key_shaped || otp_shaped) {
+        if api_key_shaped || otp_shaped {
             out.extend_from_slice(&bytes[copied..start]);
             out.extend_from_slice(REDACTED.as_bytes());
             copied = i;
@@ -644,6 +844,119 @@ mod tests {
             out,
             "zulip://login?otp_encrypted_api_key=[REDACTED]&email=[REDACTED]&user_id=1&realm=x"
         );
+    }
+
+    #[test]
+    fn redacts_temporary_upload_tokens() {
+        let out = redact_str(
+            "GET /user_uploads/temporary/AbC123xyzToken/a.png and https://z.test/user_uploads/temporary/T0k3n?x=1",
+        );
+        assert_eq!(
+            out,
+            "GET /user_uploads/temporary/[REDACTED]/a.png and https://z.test/user_uploads/temporary/[REDACTED]?x=1"
+        );
+        let out = redact_str("next=%2Fuser_uploads%2Ftemporary%2FsecretTok%2Fa.png");
+        assert_eq!(out, "next=%2Fuser_uploads%2Ftemporary%2F[REDACTED]%2Fa.png");
+    }
+
+    #[test]
+    fn redacts_new_keys_and_suffixes() {
+        for (input, leak) in [
+            ("url?sig=s1g&x=1", "s1g"),
+            ("signature=abc123", "abc123"),
+            ("access_token: at-1", "at-1"),
+            ("refresh_token=rt-1", "rt-1"),
+            ("key=k-1", "k-1"),
+            ("otp=0011", "0011"),
+            ("pass=hunter2", "hunter2"),
+            ("set_cookie=sc-1", "sc-1"),
+            ("proxy_authorization=pa-1", "pa-1"),
+            ("sender_email=x-at-y", "x-at-y"),
+            ("user_api_key=uk-1", "uk-1"),
+            ("CSRF_TOKEN=ct-1", "ct-1"),
+            ("db_password=dp-1", "dp-1"),
+            ("client_secret=cs-1", "cs-1"),
+            ("session_cookie=sc-2", "sc-2"),
+        ] {
+            let out = redact_str(input);
+            assert_clean(&out, &[leak]);
+            assert!(out.contains(REDACTED), "{input} -> {out}");
+        }
+        assert!(is_sensitive_field("Sender_Email"));
+        assert!(is_sensitive_field("signature"));
+        assert!(!is_sensitive_field("queue_id"));
+        assert_eq!(redact_str("monkey=1 keystore=2"), "monkey=1 keystore=2");
+    }
+
+    #[test]
+    fn redacts_debug_escaped_json() {
+        let out = redact_str(r#"payload: "{\"api_key\": \"k-1 x\", \"note\": \"ok\"}""#);
+        assert_clean(&out, &["k-1"]);
+        assert!(out.contains(r#"\"note\": \"ok\""#), "{out}");
+    }
+
+    #[test]
+    fn header_values_run_to_end_of_line_or_quote() {
+        for input in [
+            "Cookie: session=s3ss; csrftoken=csrf9",
+            "set-cookie: session=s3ss; Path=/; HttpOnly csrf9",
+            "Authorization: Digest username=\"u\", response=\"s3ss\" csrf9",
+            "authorization: Token s3ss csrf9",
+            "Proxy-Authorization: Basic s3ss csrf9",
+        ] {
+            let out = redact_str(&format!("{input}\nnext line"));
+            assert_clean(&out, &["s3ss", "csrf9"]);
+            assert!(out.ends_with("\nnext line"), "{out}");
+        }
+        let out = redact_str(r#"{"cookie": "a=s3ss; b=csrf9", "host": "z.test"}"#);
+        assert_eq!(out, r#"{"cookie": "[REDACTED]", "host": "z.test"}"#);
+    }
+
+    #[test]
+    fn unquoted_bodies_run_across_lines() {
+        let out = redact_str("event content=hello secret plan\nline two\n");
+        assert_eq!(out, "event content=[REDACTED]\n");
+        // A body that starts with the marker cannot shield the rest.
+        let out = redact_str("content=[REDACTED] secret plan");
+        assert_clean(&out, &["secret"]);
+    }
+
+    #[test]
+    fn redacts_punycode_domains_and_underscore_tokens() {
+        assert_eq!(
+            redact_str("to user@example.xn--p1ai now"),
+            "to [REDACTED_EMAIL] now"
+        );
+        assert_eq!(
+            redact_str("to user@xn--bcher-kva.example"),
+            "to [REDACTED_EMAIL]"
+        );
+        assert_eq!(
+            redact_str(&format!("prefix_{KEY}_suffix")),
+            "prefix_[REDACTED]_suffix"
+        );
+    }
+
+    #[test]
+    fn writer_redacts_multi_line_events_as_a_whole() -> io::Result<()> {
+        let mut writer = make_redacting_writer(Vec::new());
+        writer.write_all(b"INFO content=hello secret\nline two of the body\n")?;
+        let out = String::from_utf8_lossy(&writer.into_inner()?).into_owned();
+        assert_eq!(out, "INFO content=[REDACTED]\n");
+        Ok(())
+    }
+
+    #[test]
+    fn writer_caps_partial_lines() -> io::Result<()> {
+        let mut writer = make_redacting_writer(Vec::new());
+        let chunk = format!("{KEY} ").repeat(1000);
+        for _ in 0..4 {
+            writer.write_all(chunk.as_bytes())?;
+            assert!(writer.pending.len() <= MAX_PENDING_BYTES);
+        }
+        let out = String::from_utf8_lossy(&writer.into_inner()?).into_owned();
+        assert_clean(&out, &[KEY]);
+        Ok(())
     }
 
     #[test]

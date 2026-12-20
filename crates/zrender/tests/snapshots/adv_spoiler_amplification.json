@@ -1,0 +1,49 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "header inside content\ncontent\nouter content",
+  "doc": {
+    "blocks": [
+      {
+        "Spoiler": {
+          "header": [],
+          "content": []
+        }
+      },
+      {
+        "Spoiler": {
+          "header": [],
+          "content": [
+            {
+              "Paragraph": [
+                {
+                  "Text": "header inside content"
+                }
+              ]
+            },
+            {
+              "Paragraph": [
+                {
+                  "Text": "content"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "Spoiler": {
+          "header": [],
+          "content": [
+            {
+              "Paragraph": [
+                {
+                  "Text": "outer content"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

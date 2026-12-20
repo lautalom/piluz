@@ -1,0 +1,40 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "userinfo password at in path mail",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Text": "userinfo password "
+          },
+          {
+            "Link": {
+              "href": "https://evil.test/path@x",
+              "title": null,
+              "content": [
+                {
+                  "Text": "at in path"
+                }
+              ]
+            }
+          },
+          {
+            "Text": " "
+          },
+          {
+            "Link": {
+              "href": "mailto:a@b.test",
+              "title": null,
+              "content": [
+                {
+                  "Text": "mail"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,116 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "file gpj.exe and isolated text end\nשלום ‏עולם‏ and مرحبا؜ prose marks stay\n@Admin #general link :wave: :party: ab\nphoto.png\nif x == 1\nTitle",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Text": "file gpj.exe and isolated text end"
+          }
+        ]
+      },
+      {
+        "Paragraph": [
+          {
+            "Text": "שלום ‏עולם‏ and مرحبا؜ prose marks stay"
+          }
+        ]
+      },
+      {
+        "Paragraph": [
+          {
+            "Mention": {
+              "kind": "User",
+              "user_id": 5,
+              "group_id": null,
+              "silent": false,
+              "label": "@Admin"
+            }
+          },
+          {
+            "Text": " "
+          },
+          {
+            "ChannelLink": {
+              "channel_id": 9,
+              "href": "https://chat.zune.test/#narrow/channel/9-x",
+              "label": "#general"
+            }
+          },
+          {
+            "Text": " "
+          },
+          {
+            "Link": {
+              "href": "https://example.com/a",
+              "title": "title",
+              "content": [
+                {
+                  "Text": "link"
+                }
+              ]
+            }
+          },
+          {
+            "Text": " "
+          },
+          {
+            "UnicodeEmoji": {
+              "codepoints": "1f44b",
+              "name": "wave",
+              "fallback": ":wave:"
+            }
+          },
+          {
+            "Text": " "
+          },
+          {
+            "CustomEmoji": {
+              "name": "party",
+              "src": "https://chat.zune.test/user_avatars/2/emoji/images/1.png"
+            }
+          },
+          {
+            "Text": " "
+          },
+          {
+            "Code": "ab"
+          }
+        ]
+      },
+      {
+        "Image": {
+          "src": "https://chat.zune.test/user_uploads/thumbnail/2/a.png/840x560.webp",
+          "href": "https://chat.zune.test/user_uploads/2/a.png",
+          "alt": "photo.png",
+          "dimensions": null,
+          "placeholder": false
+        }
+      },
+      {
+        "CodeBlock": {
+          "language": "Python",
+          "spans": [
+            {
+              "text": "if",
+              "class": "k"
+            },
+            {
+              "text": " x == 1",
+              "class": null
+            }
+          ]
+        }
+      },
+      {
+        "LinkEmbed": {
+          "href": "https://example.com/",
+          "title": "Title",
+          "description": "",
+          "image_url": null
+        }
+      }
+    ]
+  }
+}

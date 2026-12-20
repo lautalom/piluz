@@ -1,0 +1,77 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "ab\ncd\nef\ngh\nij\nkl\ninside div\nvoid\nbreak a after",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Text": "ab"
+          }
+        ]
+      },
+      {
+        "Paragraph": [
+          {
+            "Text": "cd"
+          }
+        ]
+      },
+      {
+        "Paragraph": [
+          {
+            "Text": "ef"
+          }
+        ]
+      },
+      {
+        "Paragraph": [
+          {
+            "Text": "gh"
+          }
+        ]
+      },
+      {
+        "Paragraph": [
+          {
+            "Text": "ij"
+          }
+        ]
+      },
+      {
+        "Paragraph": [
+          {
+            "Text": "kl"
+          }
+        ]
+      },
+      {
+        "Paragraph": [
+          {
+            "Text": "inside div"
+          }
+        ]
+      },
+      {
+        "Paragraph": [
+          {
+            "Text": "void"
+          },
+          "LineBreak",
+          {
+            "Text": "break "
+          },
+          {
+            "InlineImage": {
+              "src": "https://chat.zune.test/user_uploads/1/a.png",
+              "alt": "a"
+            }
+          },
+          {
+            "Text": " after"
+          }
+        ]
+      }
+    ]
+  }
+}

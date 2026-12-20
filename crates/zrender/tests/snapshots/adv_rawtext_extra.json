@@ -1,0 +1,22 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "abcde\nvisible",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Text": "abcde"
+          }
+        ]
+      },
+      {
+        "Paragraph": [
+          {
+            "Text": "visible"
+          }
+        ]
+      }
+    ]
+  }
+}

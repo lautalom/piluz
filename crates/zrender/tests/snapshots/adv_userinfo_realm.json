@@ -1,0 +1,37 @@
+{
+  "realm": "https://user:pw@chat.zune.test/",
+  "plain_text": "relative absolute",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Link": {
+              "href": "/user_uploads/1/a.txt",
+              "title": null,
+              "content": [
+                {
+                  "Text": "relative"
+                }
+              ]
+            }
+          },
+          {
+            "Text": " "
+          },
+          {
+            "Link": {
+              "href": "https://abs.test/",
+              "title": null,
+              "content": [
+                {
+                  "Text": "absolute"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

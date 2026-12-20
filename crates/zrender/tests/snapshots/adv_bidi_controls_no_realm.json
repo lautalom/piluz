@@ -1,0 +1,26 @@
+{
+  "realm": "not a url",
+  "plain_text": "mark in relative link alm ok",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Text": "mark in relative link alm "
+          },
+          {
+            "Link": {
+              "href": "/ok",
+              "title": null,
+              "content": [
+                {
+                  "Text": "ok"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }
+}
