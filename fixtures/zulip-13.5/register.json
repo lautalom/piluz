@@ -1,0 +1,1135 @@
+{
+  "avatar_source": "J",
+  "avatar_url": "/user_avatars/2/2aba738a2123fc6dd2585d0cc32cb83630f730d0.png",
+  "avatar_url_medium": "/user_avatars/2/2aba738a2123fc6dd2585d0cc32cb83630f730d0-medium.png",
+  "can_create_private_streams": true,
+  "can_create_public_streams": true,
+  "can_create_streams": true,
+  "can_create_web_public_streams": false,
+  "can_invite_others_to_realm": true,
+  "cross_realm_bots": [
+    {
+      "avatar_url": "https://zune-dev.localhost:19980/static/images/static_avatars/emailgateway.7b3c8066a0b8.png",
+      "avatar_version": 1,
+      "bot_owner_id": null,
+      "bot_type": 1,
+      "date_joined": "2026-12-20T05:09+00:00",
+      "delivery_email": "[SCRUBBED]",
+      "email": "[SCRUBBED]",
+      "full_name": "Email Gateway",
+      "is_active": true,
+      "is_admin": false,
+      "is_bot": true,
+      "is_guest": false,
+      "is_imported_stub": false,
+      "is_owner": false,
+      "is_system_bot": true,
+      "role": 400,
+      "timezone": "",
+      "user_id": 1
+    },
+    {
+      "avatar_url": "https://zune-dev.localhost:19980/static/images/static_avatars/notification-bot.36f721bad3d0.png",
+      "avatar_version": 1,
+      "bot_owner_id": null,
+      "bot_type": 1,
+      "date_joined": "2026-12-20T05:09+00:00",
+      "delivery_email": "[SCRUBBED]",
+      "email": "[SCRUBBED]",
+      "full_name": "Notification Bot",
+      "is_active": true,
+      "is_admin": false,
+      "is_bot": true,
+      "is_guest": false,
+      "is_imported_stub": false,
+      "is_owner": false,
+      "is_system_bot": true,
+      "role": 400,
+      "timezone": "",
+      "user_id": 6
+    },
+    {
+      "avatar_url": "https://zune-dev.localhost:19980/static/images/static_avatars/welcome-bot.0c86744b0caf.png",
+      "avatar_version": 1,
+      "bot_owner_id": null,
+      "bot_type": 1,
+      "date_joined": "2026-12-20T05:09+00:00",
+      "delivery_email": "[SCRUBBED]",
+      "email": "[SCRUBBED]",
+      "full_name": "Welcome Bot",
+      "is_active": true,
+      "is_admin": false,
+      "is_bot": true,
+      "is_guest": false,
+      "is_imported_stub": false,
+      "is_owner": false,
+      "is_system_bot": true,
+      "role": 400,
+      "timezone": "",
+      "user_id": 7
+    }
+  ],
+  "delivery_email": "[SCRUBBED]",
+  "development_environment": false,
+  "email": "[SCRUBBED]",
+  "event_queue_longpoll_timeout_seconds": 90,
+  "full_name": "Bob Example",
+  "gif_rating_policy_options": {
+    "disabled": {
+      "id": 0,
+      "name": "Disabled"
+    },
+    "g": {
+      "id": 1,
+      "name": "Allow GIFs rated G (General audience)"
+    },
+    "pg": {
+      "id": 2,
+      "name": "Allow GIFs rated PG (Parental guidance)"
+    },
+    "pg-13": {
+      "id": 3,
+      "name": "Allow GIFs rated PG-13 (Parental guidance - under 13)"
+    },
+    "r": {
+      "id": 4,
+      "name": "Allow GIFs rated R (Restricted)"
+    }
+  },
+  "idle_queue_timeout_secs": 600,
+  "is_admin": false,
+  "is_guest": false,
+  "is_moderator": false,
+  "is_owner": false,
+  "jitsi_server_url": "https://meet.jit.si",
+  "last_event_id": -1,
+  "max_avatar_file_size_mib": 5,
+  "max_bulk_subscription_messages": 100,
+  "max_channel_folder_description_length": 1024,
+  "max_channel_folder_name_length": 60,
+  "max_file_upload_size_mib": 100,
+  "max_icon_file_size_mib": 5,
+  "max_logo_file_size_mib": 5,
+  "max_message_id": 27,
+  "max_message_length": 10000,
+  "max_reminder_note_length": 1000,
+  "max_stream_description_length": 1024,
+  "max_stream_name_length": 60,
+  "max_topic_length": 60,
+  "msg": "",
+  "never_subscribed": [],
+  "password_max_length": 100,
+  "password_min_guesses": 10000,
+  "password_min_length": 8,
+  "queue_id": "7a1fbc3f-e39a-45cd-9de0-e7d8353510f4",
+  "realm_allow_edit_history": true,
+  "realm_allow_message_editing": true,
+  "realm_authentication_methods": {
+    "Email": {
+      "available": true,
+      "enabled": true
+    }
+  },
+  "realm_available_video_chat_providers": {
+    "disabled": {
+      "id": 0,
+      "name": "None"
+    },
+    "jitsi_meet": {
+      "id": 1,
+      "name": "Jitsi Meet"
+    }
+  },
+  "realm_avatar_changes_disabled": false,
+  "realm_bot_domain": "zune-dev.localhost",
+  "realm_can_access_all_users_group": 15,
+  "realm_can_add_custom_emoji_group": 14,
+  "realm_can_add_subscribers_group": 14,
+  "realm_can_create_bots_group": 14,
+  "realm_can_create_groups": 14,
+  "realm_can_create_private_channel_group": 14,
+  "realm_can_create_public_channel_group": 14,
+  "realm_can_create_web_public_channel_group": 10,
+  "realm_can_create_write_only_bots_group": 14,
+  "realm_can_delete_any_message_group": 11,
+  "realm_can_delete_own_message_group": 15,
+  "realm_can_invite_users_group": 14,
+  "realm_can_manage_all_groups": 10,
+  "realm_can_manage_billing_group": 11,
+  "realm_can_mention_many_users_group": 11,
+  "realm_can_move_messages_between_channels_group": 14,
+  "realm_can_move_messages_between_topics_group": 15,
+  "realm_can_resolve_topics_group": 15,
+  "realm_can_set_delete_message_policy_group": 12,
+  "realm_can_set_topics_policy_group": 14,
+  "realm_can_summarize_topics_group": 15,
+  "realm_create_multiuse_invite_group": 11,
+  "realm_create_private_stream_policy": 1,
+  "realm_create_public_stream_policy": 1,
+  "realm_create_web_public_stream_policy": 7,
+  "realm_date_created": 1797743369,
+  "realm_default_avatar_source": "J",
+  "realm_default_code_block_language": "",
+  "realm_default_external_accounts": {
+    "atlassian": {
+      "hint": "",
+      "name": "Atlassian account ID",
+      "text": "Atlassian",
+      "url_pattern": ""
+    },
+    "behance": {
+      "hint": "",
+      "name": "Behance username",
+      "text": "Behance",
+      "url_pattern": "https://www.behance.net/%(username)s"
+    },
+    "bitbucket": {
+      "hint": "",
+      "name": "Bitbucket username",
+      "text": "Bitbucket",
+      "url_pattern": "https://bitbucket.org/%(username)s"
+    },
+    "bluesky": {
+      "hint": "",
+      "name": "Bluesky handle",
+      "text": "Bluesky",
+      "url_pattern": "https://bsky.app/profile/%(username)s"
+    },
+    "codeberg": {
+      "hint": "",
+      "name": "Codeberg username",
+      "text": "Codeberg",
+      "url_pattern": "https://codeberg.org/%(username)s"
+    },
+    "discord": {
+      "hint": "",
+      "name": "Discord tag",
+      "text": "Discord",
+      "url_pattern": ""
+    },
+    "dribbble": {
+      "hint": "",
+      "name": "Dribbble username",
+      "text": "Dribbble",
+      "url_pattern": "https://dribbble.com/%(username)s"
+    },
+    "facebook": {
+      "hint": "",
+      "name": "Facebook username",
+      "text": "Facebook",
+      "url_pattern": "https://www.facebook.com/%(username)s"
+    },
+    "github": {
+      "hint": "",
+      "name": "GitHub username",
+      "text": "GitHub",
+      "url_pattern": "https://github.com/%(username)s"
+    },
+    "gitlab": {
+      "hint": "",
+      "name": "GitLab username",
+      "text": "GitLab",
+      "url_pattern": "https://gitlab.com/%(username)s"
+    },
+    "instagram": {
+      "hint": "",
+      "name": "Instagram username",
+      "text": "Instagram",
+      "url_pattern": "https://www.instagram.com/%(username)s"
+    },
+    "linkedin": {
+      "hint": "",
+      "name": "LinkedIn profile name",
+      "text": "LinkedIn",
+      "url_pattern": "https://www.linkedin.com/in/%(username)s"
+    },
+    "mastodon": {
+      "hint": "The full URL to your profile",
+      "name": "Mastodon profile",
+      "text": "Mastodon",
+      "url_pattern": "%(username)s"
+    },
+    "medium": {
+      "hint": "",
+      "name": "Medium username",
+      "text": "Medium",
+      "url_pattern": "https://%(username)s.medium.com"
+    },
+    "pinterest": {
+      "hint": "",
+      "name": "Pinterest username",
+      "text": "Pinterest",
+      "url_pattern": "https://www.pinterest.com/%(username)s"
+    },
+    "reddit": {
+      "hint": "",
+      "name": "Reddit username",
+      "text": "Reddit",
+      "url_pattern": "https://www.reddit.com/user/%(username)s"
+    },
+    "snapchat": {
+      "hint": "",
+      "name": "Snapchat username",
+      "text": "Snapchat",
+      "url_pattern": "https://www.snapchat.com/@%(username)s"
+    },
+    "threads": {
+      "hint": "",
+      "name": "Threads username",
+      "text": "Threads",
+      "url_pattern": "https://www.threads.com/@%(username)s"
+    },
+    "tiktok": {
+      "hint": "",
+      "name": "TikTok username",
+      "text": "TikTok",
+      "url_pattern": "https://www.tiktok.com/@%(username)s"
+    },
+    "twitch": {
+      "hint": "",
+      "name": "Twitch username",
+      "text": "Twitch",
+      "url_pattern": "https://www.twitch.tv/%(username)s"
+    },
+    "x": {
+      "hint": "",
+      "name": "X username",
+      "text": "X",
+      "url_pattern": "https://x.com/%(username)s"
+    },
+    "youtube": {
+      "hint": "",
+      "name": "YouTube handle",
+      "text": "YouTube",
+      "url_pattern": "https://www.youtube.com/%(username)s"
+    }
+  },
+  "realm_default_language": "en",
+  "realm_description": "",
+  "realm_digest_emails_enabled": false,
+  "realm_digest_weekday": 1,
+  "realm_direct_message_initiator_group": 15,
+  "realm_direct_message_permission_group": 15,
+  "realm_disallow_disposable_email_addresses": true,
+  "realm_email_auth_enabled": true,
+  "realm_email_changes_disabled": false,
+  "realm_emails_restricted_to_domains": false,
+  "realm_empty_topic_display_name": "general chat",
+  "realm_enable_guest_user_dm_warning": true,
+  "realm_enable_guest_user_indicator": true,
+  "realm_enable_read_receipts": true,
+  "realm_enable_spectator_access": false,
+  "realm_gif_rating_policy": 1,
+  "realm_icon_source": "G",
+  "realm_icon_url": "https://secure.gravatar.com/avatar/d41d8cd98f00b204e9800998ecf8427e?d=identicon",
+  "realm_inline_image_preview": true,
+  "realm_inline_url_embed_preview": false,
+  "realm_invite_required": true,
+  "realm_jitsi_server_url": null,
+  "realm_logo_source": "D",
+  "realm_logo_url": "https://zune-dev.localhost:19980/static/images/logo/zulip-org-logo.svg?version=0",
+  "realm_mandatory_topics": false,
+  "realm_media_preview_size": 100,
+  "realm_message_content_allowed_in_email_notifications": true,
+  "realm_message_content_delete_limit_seconds": 600,
+  "realm_message_content_edit_limit_seconds": 600,
+  "realm_message_edit_history_visibility_policy": "all",
+  "realm_message_retention_days": -1,
+  "realm_moderation_request_channel_id": -1,
+  "realm_move_messages_between_streams_limit_seconds": 604800,
+  "realm_move_messages_within_stream_limit_seconds": 604800,
+  "realm_name": "Zune Test",
+  "realm_name_changes_disabled": false,
+  "realm_new_stream_announcements_stream_id": 3,
+  "realm_night_logo_source": "D",
+  "realm_night_logo_url": "https://zune-dev.localhost:19980/static/images/logo/zulip-org-logo.svg?version=0",
+  "realm_non_active_users": [],
+  "realm_org_type": 0,
+  "realm_owner_full_content_access": false,
+  "realm_password_auth_enabled": true,
+  "realm_plan_type": 1,
+  "realm_presence_disabled": false,
+  "realm_push_notifications_enabled": false,
+  "realm_push_notifications_enabled_end_timestamp": null,
+  "realm_require_e2ee_push_notifications": false,
+  "realm_require_unique_names": false,
+  "realm_send_channel_events_messages": false,
+  "realm_send_welcome_emails": true,
+  "realm_signup_announcements_stream_id": -1,
+  "realm_topics_policy": "allow_empty_topic",
+  "realm_upload_quota_mib": null,
+  "realm_uri": "https://zune-dev.localhost:19980",
+  "realm_url": "https://zune-dev.localhost:19980",
+  "realm_users": [
+    {
+      "avatar_url": "/user_avatars/2/d1ba9dcecc11230140aef58fe787c7ad4f9b83be.png",
+      "avatar_version": 1,
+      "date_joined": "2026-12-20T05:09+00:00",
+      "delivery_email": null,
+      "email": "[SCRUBBED]",
+      "full_name": "Alice Example",
+      "is_admin": true,
+      "is_bot": false,
+      "is_guest": false,
+      "is_imported_stub": false,
+      "is_owner": true,
+      "profile_data": {},
+      "role": 100,
+      "timezone": "",
+      "user_id": 8
+    },
+    {
+      "avatar_url": "/user_avatars/2/2aba738a2123fc6dd2585d0cc32cb83630f730d0.png",
+      "avatar_version": 1,
+      "date_joined": "2026-12-20T05:09+00:00",
+      "delivery_email": "[SCRUBBED]",
+      "email": "[SCRUBBED]",
+      "full_name": "Bob Example",
+      "is_admin": false,
+      "is_bot": false,
+      "is_guest": false,
+      "is_imported_stub": false,
+      "is_owner": false,
+      "profile_data": {},
+      "role": 400,
+      "timezone": "",
+      "user_id": 9
+    }
+  ],
+  "realm_uuid": "63180744-133a-40cc-8e7f-5e1b9c41af34",
+  "realm_video_chat_provider": 1,
+  "realm_waiting_period_threshold": 0,
+  "realm_want_advertise_in_communities_directory": false,
+  "realm_welcome_message_custom_text": "",
+  "realm_wildcard_mention_policy": 5,
+  "realm_workplace_users_group": 15,
+  "realm_zulip_update_announcements_stream_id": 3,
+  "result": "success",
+  "server_avatar_changes_disabled": false,
+  "server_can_summarize_topics": false,
+  "server_emoji_data_url": "https://zune-dev.localhost:19980/static/generated/emoji/emoji_api.f38a5354d553.json",
+  "server_generation": 1797743363,
+  "server_google_meet_app_internal": false,
+  "server_inline_image_preview": true,
+  "server_inline_url_embed_preview": true,
+  "server_jitsi_server_url": "https://meet.jit.si",
+  "server_max_deactivated_realm_deletion_days": null,
+  "server_min_deactivated_realm_deletion_days": 14,
+  "server_name_changes_disabled": false,
+  "server_needs_upgrade": false,
+  "server_presence_offline_threshold_seconds": 200,
+  "server_presence_ping_interval_seconds": 60,
+  "server_report_message_types": [
+    {
+      "key": "spam",
+      "name": "Spam"
+    },
+    {
+      "key": "harassment",
+      "name": "Harassment"
+    },
+    {
+      "key": "inappropriate",
+      "name": "Inappropriate content"
+    },
+    {
+      "key": "norms",
+      "name": "Violates community norms"
+    },
+    {
+      "key": "other",
+      "name": "Other reason"
+    }
+  ],
+  "server_supported_permission_settings": {
+    "group": {
+      "can_add_members_group": {
+        "allow_everyone_group": false,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": "role:nobody",
+        "default_group_name": "group_creator",
+        "require_system_group": false
+      },
+      "can_join_group": {
+        "allow_everyone_group": false,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": "role:nobody",
+        "default_group_name": "role:nobody",
+        "require_system_group": false
+      },
+      "can_leave_group": {
+        "allow_everyone_group": true,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": "role:nobody",
+        "default_group_name": "role:everyone",
+        "require_system_group": false
+      },
+      "can_manage_group": {
+        "allow_everyone_group": false,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": "role:nobody",
+        "default_group_name": "group_creator",
+        "require_system_group": false
+      },
+      "can_mention_group": {
+        "allow_everyone_group": true,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": "role:nobody",
+        "default_group_name": "role:everyone",
+        "require_system_group": false
+      },
+      "can_remove_members_group": {
+        "allow_everyone_group": false,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": "role:nobody",
+        "default_group_name": "role:nobody",
+        "require_system_group": false
+      }
+    },
+    "realm": {
+      "can_access_all_users_group": {
+        "allow_everyone_group": true,
+        "allow_internet_group": false,
+        "allow_nobody_group": false,
+        "allowed_system_groups": [
+          "role:everyone",
+          "role:members"
+        ],
+        "default_for_system_groups": null,
+        "default_group_name": "role:everyone",
+        "require_system_group": true
+      },
+      "can_add_custom_emoji_group": {
+        "allow_everyone_group": false,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:members",
+        "require_system_group": false
+      },
+      "can_add_subscribers_group": {
+        "allow_everyone_group": false,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:members",
+        "require_system_group": false
+      },
+      "can_create_bots_group": {
+        "allow_everyone_group": false,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:members",
+        "require_system_group": false
+      },
+      "can_create_groups": {
+        "allow_everyone_group": false,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:members",
+        "require_system_group": false
+      },
+      "can_create_private_channel_group": {
+        "allow_everyone_group": false,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:members",
+        "require_system_group": false
+      },
+      "can_create_public_channel_group": {
+        "allow_everyone_group": false,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:members",
+        "require_system_group": false
+      },
+      "can_create_web_public_channel_group": {
+        "allow_everyone_group": false,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [
+          "role:moderators",
+          "role:administrators",
+          "role:owners",
+          "role:nobody"
+        ],
+        "default_for_system_groups": null,
+        "default_group_name": "role:owners",
+        "require_system_group": true
+      },
+      "can_create_write_only_bots_group": {
+        "allow_everyone_group": false,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:members",
+        "require_system_group": false
+      },
+      "can_delete_any_message_group": {
+        "allow_everyone_group": false,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:administrators",
+        "require_system_group": false
+      },
+      "can_delete_own_message_group": {
+        "allow_everyone_group": true,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:everyone",
+        "require_system_group": false
+      },
+      "can_invite_users_group": {
+        "allow_everyone_group": false,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:members",
+        "require_system_group": false
+      },
+      "can_manage_all_groups": {
+        "allow_everyone_group": false,
+        "allow_internet_group": false,
+        "allow_nobody_group": false,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:owners",
+        "require_system_group": false
+      },
+      "can_manage_billing_group": {
+        "allow_everyone_group": false,
+        "allow_internet_group": false,
+        "allow_nobody_group": false,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:administrators",
+        "require_system_group": false
+      },
+      "can_mention_many_users_group": {
+        "allow_everyone_group": true,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:administrators",
+        "require_system_group": false
+      },
+      "can_move_messages_between_channels_group": {
+        "allow_everyone_group": false,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:members",
+        "require_system_group": false
+      },
+      "can_move_messages_between_topics_group": {
+        "allow_everyone_group": true,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:everyone",
+        "require_system_group": false
+      },
+      "can_resolve_topics_group": {
+        "allow_everyone_group": true,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:everyone",
+        "require_system_group": false
+      },
+      "can_set_delete_message_policy_group": {
+        "allow_everyone_group": false,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:moderators",
+        "require_system_group": false
+      },
+      "can_set_topics_policy_group": {
+        "allow_everyone_group": true,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:members",
+        "require_system_group": false
+      },
+      "can_summarize_topics_group": {
+        "allow_everyone_group": true,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:everyone",
+        "require_system_group": false
+      },
+      "create_multiuse_invite_group": {
+        "allow_everyone_group": false,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:administrators",
+        "require_system_group": false
+      },
+      "direct_message_initiator_group": {
+        "allow_everyone_group": true,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:everyone",
+        "require_system_group": false
+      },
+      "direct_message_permission_group": {
+        "allow_everyone_group": true,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:everyone",
+        "require_system_group": false
+      },
+      "workplace_users_group": {
+        "allow_everyone_group": true,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:everyone",
+        "require_system_group": false
+      }
+    },
+    "stream": {
+      "can_add_subscribers_group": {
+        "allow_everyone_group": false,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:nobody",
+        "require_system_group": false
+      },
+      "can_administer_channel_group": {
+        "allow_everyone_group": false,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "channel_creator",
+        "require_system_group": false
+      },
+      "can_create_topic_group": {
+        "allow_everyone_group": true,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:everyone",
+        "require_system_group": false
+      },
+      "can_delete_any_message_group": {
+        "allow_everyone_group": true,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:nobody",
+        "require_system_group": false
+      },
+      "can_delete_own_message_group": {
+        "allow_everyone_group": true,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:nobody",
+        "require_system_group": false
+      },
+      "can_move_messages_out_of_channel_group": {
+        "allow_everyone_group": true,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:nobody",
+        "require_system_group": false
+      },
+      "can_move_messages_within_channel_group": {
+        "allow_everyone_group": true,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:nobody",
+        "require_system_group": false
+      },
+      "can_remove_subscribers_group": {
+        "allow_everyone_group": true,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:administrators",
+        "require_system_group": false
+      },
+      "can_resolve_topics_group": {
+        "allow_everyone_group": true,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:nobody",
+        "require_system_group": false
+      },
+      "can_send_message_group": {
+        "allow_everyone_group": true,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:everyone",
+        "require_system_group": false
+      },
+      "can_subscribe_group": {
+        "allow_everyone_group": false,
+        "allow_internet_group": false,
+        "allow_nobody_group": true,
+        "allowed_system_groups": [],
+        "default_for_system_groups": null,
+        "default_group_name": "role:nobody",
+        "require_system_group": false
+      }
+    }
+  },
+  "server_thumbnail_formats": [
+    {
+      "animated": true,
+      "format": "webp",
+      "max_height": 560,
+      "max_width": 840,
+      "name": "840x560-anim.webp"
+    },
+    {
+      "animated": false,
+      "format": "webp",
+      "max_height": 560,
+      "max_width": 840,
+      "name": "840x560.webp"
+    }
+  ],
+  "server_typing_started_expiry_period_milliseconds": 45000,
+  "server_typing_started_wait_period_milliseconds": 30000,
+  "server_typing_stopped_wait_period_milliseconds": 12000,
+  "server_web_public_streams_enabled": false,
+  "settings_send_digest_emails": true,
+  "subscriptions": [
+    {
+      "audible_notifications": null,
+      "can_add_subscribers_group": 9,
+      "can_administer_channel_group": 9,
+      "can_create_topic_group": 15,
+      "can_delete_any_message_group": 9,
+      "can_delete_own_message_group": 9,
+      "can_move_messages_out_of_channel_group": 9,
+      "can_move_messages_within_channel_group": 9,
+      "can_remove_subscribers_group": 11,
+      "can_resolve_topics_group": 9,
+      "can_send_message_group": 15,
+      "can_subscribe_group": 9,
+      "color": "#76ce90",
+      "creator_id": null,
+      "date_created": 1797743369,
+      "default_push_notifications": false,
+      "description": "Questions and discussion about using Zulip.",
+      "desktop_notifications": null,
+      "email_notifications": null,
+      "first_message_id": 12,
+      "folder_id": null,
+      "history_public_to_subscribers": true,
+      "in_home_view": true,
+      "invite_only": false,
+      "is_announcement_only": false,
+      "is_archived": false,
+      "is_muted": false,
+      "is_recently_active": true,
+      "is_web_public": false,
+      "message_retention_days": null,
+      "name": "Zulip",
+      "pin_to_top": false,
+      "push_notifications": null,
+      "rendered_description": "<p>Questions and discussion about using Zulip.</p>",
+      "stream_id": 1,
+      "stream_post_policy": 1,
+      "stream_weekly_traffic": null,
+      "subscriber_count": 2,
+      "topics_policy": "inherit",
+      "wildcard_mentions_notify": null
+    },
+    {
+      "audible_notifications": null,
+      "can_add_subscribers_group": 9,
+      "can_administer_channel_group": 9,
+      "can_create_topic_group": 15,
+      "can_delete_any_message_group": 9,
+      "can_delete_own_message_group": 9,
+      "can_move_messages_out_of_channel_group": 9,
+      "can_move_messages_within_channel_group": 9,
+      "can_remove_subscribers_group": 11,
+      "can_resolve_topics_group": 9,
+      "can_send_message_group": 15,
+      "can_subscribe_group": 9,
+      "color": "#a6c7e5",
+      "creator_id": null,
+      "date_created": 1797743369,
+      "default_push_notifications": false,
+      "description": "For team-wide conversations",
+      "desktop_notifications": null,
+      "email_notifications": null,
+      "first_message_id": 9,
+      "folder_id": null,
+      "history_public_to_subscribers": true,
+      "in_home_view": true,
+      "invite_only": false,
+      "is_announcement_only": false,
+      "is_archived": false,
+      "is_muted": false,
+      "is_recently_active": true,
+      "is_web_public": false,
+      "message_retention_days": null,
+      "name": "general",
+      "pin_to_top": false,
+      "push_notifications": null,
+      "rendered_description": "<p>For team-wide conversations</p>",
+      "stream_id": 3,
+      "stream_post_policy": 1,
+      "stream_weekly_traffic": null,
+      "subscriber_count": 2,
+      "topics_policy": "inherit",
+      "wildcard_mentions_notify": null
+    },
+    {
+      "audible_notifications": null,
+      "can_add_subscribers_group": 9,
+      "can_administer_channel_group": 9,
+      "can_create_topic_group": 15,
+      "can_delete_any_message_group": 9,
+      "can_delete_own_message_group": 9,
+      "can_move_messages_out_of_channel_group": 9,
+      "can_move_messages_within_channel_group": 9,
+      "can_remove_subscribers_group": 11,
+      "can_resolve_topics_group": 9,
+      "can_send_message_group": 15,
+      "can_subscribe_group": 9,
+      "color": "#fae589",
+      "creator_id": null,
+      "date_created": 1797743369,
+      "default_push_notifications": false,
+      "description": "Experiment with Zulip here. :test_tube:",
+      "desktop_notifications": null,
+      "email_notifications": null,
+      "first_message_id": 7,
+      "folder_id": null,
+      "history_public_to_subscribers": true,
+      "in_home_view": true,
+      "invite_only": false,
+      "is_announcement_only": false,
+      "is_archived": false,
+      "is_muted": false,
+      "is_recently_active": true,
+      "is_web_public": false,
+      "message_retention_days": null,
+      "name": "sandbox",
+      "pin_to_top": false,
+      "push_notifications": null,
+      "rendered_description": "<p>Experiment with Zulip here. <span aria-label=\"test tube\" class=\"emoji emoji-1f9ea\" role=\"img\" title=\"test tube\">:test_tube:</span></p>",
+      "stream_id": 2,
+      "stream_post_policy": 1,
+      "stream_weekly_traffic": null,
+      "subscriber_count": 2,
+      "topics_policy": "inherit",
+      "wildcard_mentions_notify": null
+    },
+    {
+      "audible_notifications": null,
+      "can_add_subscribers_group": 9,
+      "can_administer_channel_group": {
+        "direct_members": [
+          8
+        ],
+        "direct_subgroups": []
+      },
+      "can_create_topic_group": 15,
+      "can_delete_any_message_group": 9,
+      "can_delete_own_message_group": 9,
+      "can_move_messages_out_of_channel_group": 9,
+      "can_move_messages_within_channel_group": 9,
+      "can_remove_subscribers_group": 11,
+      "can_resolve_topics_group": 9,
+      "can_send_message_group": 15,
+      "can_subscribe_group": 9,
+      "color": "#e79ab5",
+      "creator_id": 8,
+      "date_created": 1797743374,
+      "default_push_notifications": false,
+      "description": "Zune fixture recording",
+      "desktop_notifications": null,
+      "email_notifications": null,
+      "first_message_id": 15,
+      "folder_id": null,
+      "history_public_to_subscribers": true,
+      "in_home_view": true,
+      "invite_only": false,
+      "is_announcement_only": false,
+      "is_archived": false,
+      "is_muted": false,
+      "is_recently_active": true,
+      "is_web_public": false,
+      "message_retention_days": null,
+      "name": "zune-fixtures",
+      "pin_to_top": false,
+      "push_notifications": null,
+      "rendered_description": "<p>Zune fixture recording</p>",
+      "stream_id": 4,
+      "stream_post_policy": 1,
+      "stream_weekly_traffic": null,
+      "subscriber_count": 2,
+      "topics_policy": "inherit",
+      "wildcard_mentions_notify": null
+    }
+  ],
+  "unread_msgs": {
+    "count": 26,
+    "huddles": [],
+    "mentions": [
+      20
+    ],
+    "old_unreads_missing": false,
+    "pms": [
+      {
+        "other_user_id": 7,
+        "sender_id": 7,
+        "unread_message_ids": [
+          14
+        ]
+      },
+      {
+        "other_user_id": 8,
+        "sender_id": 8,
+        "unread_message_ids": [
+          26,
+          27
+        ]
+      }
+    ],
+    "streams": [
+      {
+        "stream_id": 1,
+        "topic": "moving messages",
+        "unread_message_ids": [
+          1,
+          2
+        ]
+      },
+      {
+        "stream_id": 1,
+        "topic": "welcome to Zulip!",
+        "unread_message_ids": [
+          10,
+          11,
+          12
+        ]
+      },
+      {
+        "stream_id": 2,
+        "topic": "experiments",
+        "unread_message_ids": [
+          3,
+          4
+        ]
+      },
+      {
+        "stream_id": 2,
+        "topic": "start a conversation",
+        "unread_message_ids": [
+          5,
+          6,
+          7
+        ]
+      },
+      {
+        "stream_id": 3,
+        "topic": "greetings",
+        "unread_message_ids": [
+          8,
+          9
+        ]
+      },
+      {
+        "stream_id": 4,
+        "topic": "rich-content",
+        "unread_message_ids": [
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25
+        ]
+      }
+    ]
+  },
+  "unsubscribed": [],
+  "upgrade_text_for_wide_organization_logo": "Available on Zulip Cloud Standard. Upgrade to access.",
+  "user_id": 9,
+  "user_topics": [
+    {
+      "last_updated": 1797743375,
+      "stream_id": 4,
+      "topic_name": "rich-content",
+      "visibility_policy": 3
+    }
+  ],
+  "zulip_feature_level": 517,
+  "zulip_merge_base": "",
+  "zulip_plan_is_not_limited": true,
+  "zulip_version": "13.5"
+}

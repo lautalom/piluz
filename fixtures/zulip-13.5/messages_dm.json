@@ -1,0 +1,79 @@
+{
+  "anchor": 10000000000000000,
+  "found_anchor": false,
+  "found_newest": true,
+  "found_oldest": true,
+  "history_limited": false,
+  "messages": [
+    {
+      "avatar_url": "/user_avatars/2/d1ba9dcecc11230140aef58fe787c7ad4f9b83be.png",
+      "client": "zfixture",
+      "content": "<p>Hi Bob, this is a direct message with <strong>formatting</strong>.</p>",
+      "content_type": "text/html",
+      "display_recipient": [
+        {
+          "email": "[SCRUBBED]",
+          "full_name": "Alice Example",
+          "id": 8,
+          "is_mirror_dummy": false
+        },
+        {
+          "email": "[SCRUBBED]",
+          "full_name": "Bob Example",
+          "id": 9,
+          "is_mirror_dummy": false
+        }
+      ],
+      "flags": [],
+      "id": 26,
+      "is_me_message": false,
+      "reactions": [],
+      "recipient_id": 7,
+      "sender_email": "[SCRUBBED]",
+      "sender_full_name": "Alice Example",
+      "sender_id": 8,
+      "sender_realm_str": "",
+      "subject": "",
+      "submessages": [],
+      "timestamp": 1797743375,
+      "topic_links": [],
+      "type": "private"
+    },
+    {
+      "avatar_url": "/user_avatars/2/2aba738a2123fc6dd2585d0cc32cb83630f730d0.png",
+      "client": "zfixture",
+      "content": "<p>Hi Alice, got it <span aria-label=\"wave\" class=\"emoji emoji-1f44b\" role=\"img\" title=\"wave\">:wave:</span></p>",
+      "content_type": "text/html",
+      "display_recipient": [
+        {
+          "email": "[SCRUBBED]",
+          "full_name": "Alice Example",
+          "id": 8,
+          "is_mirror_dummy": false
+        },
+        {
+          "email": "[SCRUBBED]",
+          "full_name": "Bob Example",
+          "id": 9,
+          "is_mirror_dummy": false
+        }
+      ],
+      "flags": [],
+      "id": 27,
+      "is_me_message": false,
+      "reactions": [],
+      "recipient_id": 7,
+      "sender_email": "[SCRUBBED]",
+      "sender_full_name": "Bob Example",
+      "sender_id": 9,
+      "sender_realm_str": "",
+      "subject": "",
+      "submessages": [],
+      "timestamp": 1797743375,
+      "topic_links": [],
+      "type": "private"
+    }
+  ],
+  "msg": "",
+  "result": "success"
+}

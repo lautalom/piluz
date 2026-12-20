@@ -1,0 +1,127 @@
+---
+# Disposable local Zulip 13.5 server for Zune fixture recording.
+# Derived from zulip/docker-zulip compose.yaml at 81357a5 (see docs/ground-truth.md section 2.8).
+# Run it through seed.sh and teardown.sh; both pass --env-file .env.dev and -p zune-zulip.
+#
+# Differences from upstream:
+#   * the zulip service publishes only 127.0.0.1:19980 -> 80 (never 25, 80 or 443 on the host);
+#   * the six secrets and the two settings come from .env.dev, which holds throwaway values;
+#   * no `build:` section.
+name: zune-zulip
+
+services:
+  database:
+    image: "zulip/zulip-postgresql:14"
+    restart: "no"
+    secrets:
+      - zulip__postgres_password
+    environment:
+      POSTGRES_DB: "zulip"
+      POSTGRES_USER: "zulip"
+      POSTGRES_PASSWORD_FILE: /run/secrets/zulip__postgres_password
+    volumes:
+      - "postgresql-14:/var/lib/postgresql/data:rw"
+  memcached:
+    image: "memcached:alpine"
+    restart: "no"
+    command:
+      - "sh"
+      - "-euc"
+      - |
+        echo 'mech_list: plain' > "$$SASL_CONF_PATH"
+        echo "zulip@$$HOSTNAME:$$(cat $$MEMCACHED_PASSWORD_FILE)" > "$$MEMCACHED_SASL_PWDB"
+        echo "zulip@localhost:$$(cat $$MEMCACHED_PASSWORD_FILE)" >> "$$MEMCACHED_SASL_PWDB"
+        exec memcached -S
+    secrets:
+      - zulip__memcached_password
+    environment:
+      SASL_CONF_PATH: "/home/memcache/memcached.conf"
+      MEMCACHED_SASL_PWDB: "/home/memcache/memcached-sasl-db"
+      MEMCACHED_PASSWORD_FILE: /run/secrets/zulip__memcached_password
+  rabbitmq:
+    image: "rabbitmq:4.2"
+    restart: "no"
+    command:
+      - "sh"
+      - "-euc"
+      - |
+        export RABBITMQ_DEFAULT_PASS="$$(cat $$RABBITMQ_PASSWORD_FILE)"
+        echo 'default_user = $$(RABBITMQ_DEFAULT_USER)' >> /etc/rabbitmq/rabbitmq.conf
+        echo 'default_pass = $$(RABBITMQ_DEFAULT_PASS)' >> /etc/rabbitmq/rabbitmq.conf
+        exec docker-entrypoint.sh rabbitmq-server
+    secrets:
+      - zulip__rabbitmq_password
+    environment:
+      RABBITMQ_DEFAULT_USER: "zulip"
+      RABBITMQ_PASSWORD_FILE: /run/secrets/zulip__rabbitmq_password
+    volumes:
+      - "rabbitmq:/var/lib/rabbitmq:rw"
+  redis:
+    image: "redis:alpine"
+    restart: "no"
+    command:
+      - "sh"
+      - "-euc"
+      - '/usr/local/bin/docker-entrypoint.sh --requirepass "$$(cat $$REDIS_PASSWORD_FILE)"'
+    secrets:
+      - zulip__redis_password
+    environment:
+      REDIS_PASSWORD_FILE: /run/secrets/zulip__redis_password
+    volumes:
+      - "redis:/data:rw"
+  zulip:
+    image: "ghcr.io/zulip/zulip-server:13.5-0"
+    restart: "no"
+    ports:
+      - "127.0.0.1:19980:80"
+    secrets:
+      - zulip__postgres_password
+      - zulip__memcached_password
+      - zulip__rabbitmq_password
+      - zulip__redis_password
+      - zulip__secret_key
+      - zulip__email_password
+    environment:
+      SETTING_REMOTE_POSTGRES_HOST: "database"
+      SETTING_MEMCACHED_LOCATION: "memcached:11211"
+      SETTING_RABBITMQ_HOST: "rabbitmq"
+      SETTING_REDIS_HOST: "redis"
+      # *.localhost resolves to 127.0.0.1 without touching /etc/hosts.
+      SETTING_EXTERNAL_HOST: "zune-dev.localhost:19980"
+      SETTING_ZULIP_ADMINISTRATOR: "admin@zune.test"
+      # Zulip refuses plain-HTTP requests that lack proxy headers. Trusting the Docker gateway
+      # lets local clients send "X-Forwarded-Proto: https" themselves (seed.sh and zfixture do).
+      TRUST_GATEWAY_IP: "True"
+      # DISABLE_HTTPS=True is rejected by 13.x ("replaced by CERTIFICATES in 12.x"). With
+      # CERTIFICATES unset the container serves plain HTTP on port 80, which is what we want.
+    volumes:
+      - "zulip:/data:rw"
+    ulimits:
+      nofile:
+        soft: 1000000
+        hard: 1048576
+    depends_on:
+      - database
+      - memcached
+      - rabbitmq
+      - redis
+
+secrets:
+  zulip__postgres_password:
+    environment: "ZULIP__POSTGRES_PASSWORD"
+  zulip__memcached_password:
+    environment: "ZULIP__MEMCACHED_PASSWORD"
+  zulip__rabbitmq_password:
+    environment: "ZULIP__RABBITMQ_PASSWORD"
+  zulip__redis_password:
+    environment: "ZULIP__REDIS_PASSWORD"
+  zulip__secret_key:
+    environment: "ZULIP__SECRET_KEY"
+  zulip__email_password:
+    environment: "ZULIP__EMAIL_PASSWORD"
+
+volumes:
+  zulip:
+  postgresql-14:
+  rabbitmq:
+  redis:

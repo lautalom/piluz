@@ -1,49 +1,47 @@
 //! Records traffic from a disposable docker-zulip server and scrubs it into test fixtures.
 //!
-//! M0 ships the crate skeleton and the scrubber. Recording against
-//! `ghcr.io/zulip/zulip-server:13.5-0` lands in M1. Never point this tool at a real
+//! `zfixture record` runs against `ghcr.io/zulip/zulip-server:13.5-0` started by
+//! `docker/zulip/seed.sh`. It refuses every host except loopback, so it can never reach a real
 //! Organization.
 
 #![forbid(unsafe_code)]
 
-use serde_json::Value;
+mod guard;
+mod http;
+mod record;
+mod scrub;
 
-/// JSON keys whose values are replaced before a fixture is written.
-const SCRUBBED_KEYS: &[&str] = &[
-    "api_key",
-    "email",
-    "delivery_email",
-    "sender_email",
-    "otp_encrypted_api_key",
-    "mobile_flow_otp",
-    "password",
-];
+use std::path::PathBuf;
+
+use serde_json::Value;
+use zapi::SecretString;
 
 #[derive(Debug, thiserror::Error)]
-enum FixtureError {
+pub(crate) enum FixtureError {
     #[error("unknown command {0:?}; try --help")]
     UnknownCommand(String),
-    #[error("invalid JSON on stdin: {0}")]
+    #[error("invalid JSON: {0}")]
     Json(#[from] serde_json::Error),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    #[error("refused: {0}")]
+    Refused(String),
+    #[error("http: {0}")]
+    Http(String),
+    #[error("usage: {0}")]
+    Usage(String),
 }
 
-/// Replaces scrubbed keys anywhere in `value` with `"[SCRUBBED]"`.
-fn scrub(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            for (key, v) in map.iter_mut() {
-                if SCRUBBED_KEYS.contains(&key.as_str()) {
-                    *v = Value::String("[SCRUBBED]".to_owned());
-                } else {
-                    scrub(v);
-                }
-            }
-        }
-        Value::Array(items) => items.iter_mut().for_each(scrub),
-        _ => {}
-    }
+const USAGE: &str = "usage:\n  zfixture scrub < response.json > fixture.json\n  zfixture record --realm-url <http://localhost-url> --alice-email <email> --alice-password <pw> \\\n                  --bob-email <email> --bob-password <pw> --out <dir>\n\nrecord only talks to localhost, *.localhost, 127.0.0.1 and ::1.";
+
+fn flag(args: &[String], name: &str, env: &str) -> Result<String, FixtureError> {
+    let from_args = args
+        .iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1).cloned());
+    from_args
+        .or_else(|| std::env::var(env).ok().filter(|v| !v.is_empty()))
+        .ok_or_else(|| FixtureError::Usage(format!("missing {name} (or {env})")))
 }
 
 fn run(args: &[String]) -> Result<(), FixtureError> {
@@ -54,15 +52,31 @@ fn run(args: &[String]) -> Result<(), FixtureError> {
                 env!("CARGO_PKG_VERSION"),
                 zapi::MIN_FEATURE_LEVEL
             );
-            println!("usage: zfixture scrub < response.json > fixture.json");
+            println!("{USAGE}");
             Ok(())
         }
         Some("scrub") => {
             let mut value: Value = serde_json::from_reader(std::io::stdin().lock())?;
-            scrub(&mut value);
+            scrub::scrub(&mut value);
             serde_json::to_writer_pretty(std::io::stdout().lock(), &value)?;
             println!();
             Ok(())
+        }
+        Some("record") => {
+            let rest = &args[1..];
+            let out = PathBuf::from(flag(rest, "--out", "ZUNE_FIXTURE_OUT")?);
+            record::record(&record::RecordArgs {
+                realm_url: flag(rest, "--realm-url", "ZUNE_REALM_URL")?,
+                alice_email: flag(rest, "--alice-email", "ZUNE_ALICE_EMAIL")?,
+                alice_password: SecretString::new(flag(
+                    rest,
+                    "--alice-password",
+                    "ZUNE_ALICE_PASSWORD",
+                )?),
+                bob_email: flag(rest, "--bob-email", "ZUNE_BOB_EMAIL")?,
+                bob_password: SecretString::new(flag(rest, "--bob-password", "ZUNE_BOB_PASSWORD")?),
+                out,
+            })
         }
         Some(other) => Err(FixtureError::UnknownCommand(other.to_owned())),
     }
@@ -78,17 +92,4 @@ async fn main() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scrubs_nested_secrets() {
-        let mut v = serde_json::json!({
-            "api_key": "k", "messages": [{"sender_email": "a@b.test", "content": "<p>x</p>"}]
-        });
-        scrub(&mut v);
-        assert_eq!(v["api_key"], "[SCRUBBED]");
-        assert_eq!(v["messages"][0]["sender_email"], "[SCRUBBED]");
-        assert_eq!(v["messages"][0]["content"], "<p>x</p>");
-    }
-}
+mod fixture_tests;
