@@ -1,62 +1,97 @@
-//! Mock Zulip server with fault injection for Zune tests.
-//!
-//! M0 ships the crate skeleton and canned responses that round-trip through `zapi` types.
-//! The HTTP server and fault injection (`BAD_EVENT_QUEUE_ID`, rate limits, dropped
-//! connections) land in M1.
+//! `zmock` command line: `check` validates canned responses, `serve` runs the mock server.
 
 #![forbid(unsafe_code)]
 
-use serde_json::json;
+use std::net::SocketAddr;
+use std::path::PathBuf;
 
-#[derive(Debug, thiserror::Error)]
-enum MockError {
-    #[error("unknown command {0:?}; try --help")]
-    UnknownCommand(String),
-    #[error("canned response does not match zapi types: {0}")]
-    Schema(#[from] serde_json::Error),
+use zmock::{Fixtures, MockConfig, MockError, MockServer};
+
+const USAGE: &str = "\
+usage:
+  zmock check [--feature-level N] [--fixtures DIR]
+      validate canned responses (and fixtures) against zapi types
+  zmock serve [--addr 127.0.0.1:9991] [--feature-level 517] [--fixtures DIR]
+              [--username U] [--password P] [--api-key K]
+      run the mock server until Ctrl-C
+feature levels: 517 = Zulip 13.5, 277 = 9.0 (floor), 237 = 8.0 (unsupported)";
+
+fn parse(args: &[String]) -> Result<MockConfig, MockError> {
+    let mut config = MockConfig::new(517);
+    config.addr = SocketAddr::from(([127, 0, 0, 1], 9991));
+    let mut fixtures_dir: Option<PathBuf> = None;
+    let mut iter = args.iter();
+    while let Some(flag) = iter.next() {
+        let mut value = || {
+            iter.next()
+                .cloned()
+                .ok_or_else(|| MockError::Usage(format!("{flag} needs a value")))
+        };
+        match flag.as_str() {
+            "--addr" => {
+                config.addr = value()?
+                    .parse()
+                    .map_err(|_| MockError::Usage("--addr must be host:port".to_owned()))?;
+            }
+            "--feature-level" => {
+                config.feature_level = value()?
+                    .parse()
+                    .map_err(|_| MockError::Usage("--feature-level must be a number".to_owned()))?;
+                config.version = match config.feature_level {
+                    ..=237 => "8.0",
+                    238..=277 => "9.0",
+                    _ => "13.5",
+                }
+                .to_owned();
+            }
+            "--fixtures" => fixtures_dir = Some(PathBuf::from(value()?)),
+            "--username" => config.username = value()?,
+            "--password" => config.password = value()?,
+            "--api-key" => config.api_key = value()?,
+            other => return Err(MockError::Usage(format!("unknown flag {other:?}"))),
+        }
+    }
+    if let Some(dir) = fixtures_dir {
+        config.fixtures = Fixtures::load_dir(&dir)?;
+    }
+    Ok(config)
 }
 
-/// `GET /api/v1/server_settings` for a mock Zulip 13.5 server.
-fn server_settings() -> serde_json::Value {
-    json!({
-        "result": "success",
-        "msg": "",
-        "zulip_feature_level": 517,
-        "zulip_version": "13.5",
-        "realm_url": "http://127.0.0.1:9991",
-        "realm_name": "Zune Mock",
-        "require_email_format_usernames": true,
-        "email_auth_enabled": true,
-        "external_authentication_methods": []
-    })
-}
-
-fn run(args: &[String]) -> Result<(), MockError> {
+async fn run(args: &[String]) -> Result<(), MockError> {
     match args.first().map(String::as_str) {
-        None | Some("--help") | Some("-h") => {
-            println!("zmock {}", env!("CARGO_PKG_VERSION"));
-            println!("usage: zmock check   validate canned responses against zapi types");
+        None | Some("--help" | "-h") => {
+            println!("zmock {}\n{USAGE}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         Some("check") => {
-            let settings: zapi::ServerSettings = serde_json::from_value(server_settings())?;
-            zapi::check_feature_level(settings.zulip_feature_level).map_err(|e| {
-                MockError::Schema(serde_json::Error::io(std::io::Error::other(e.to_string())))
-            })?;
+            let config = parse(&args[1..])?;
+            for line in zmock::check(&config)? {
+                println!("{line}");
+            }
+            Ok(())
+        }
+        Some("serve") => {
+            let config = parse(&args[1..])?;
+            let level = config.feature_level;
+            let server = MockServer::spawn(config).await?;
             println!(
-                "server_settings ok (feature level {})",
-                settings.zulip_feature_level
+                "zmock listening on http://{} (feature level {level}); Ctrl-C to stop",
+                server.addr()
             );
+            tokio::signal::ctrl_c()
+                .await
+                .map_err(|e| MockError::Io(format!("signal: {}", e.kind())))?;
+            server.shutdown().await;
             Ok(())
         }
         Some(other) => Err(MockError::UnknownCommand(other.to_owned())),
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
+#[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(err) = run(&args) {
+    if let Err(err) = run(&args).await {
         eprintln!("zmock: {err}");
         std::process::exit(2);
     }
@@ -66,8 +101,20 @@ async fn main() {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn check_passes_on_canned_responses() -> Result<(), MockError> {
+        run(&["check".to_owned()]).await
+    }
+
     #[test]
-    fn canned_responses_parse() -> Result<(), MockError> {
-        run(&["check".to_owned()])
+    fn parses_flags() -> Result<(), MockError> {
+        let args: Vec<String> = ["--addr", "127.0.0.1:1234", "--feature-level", "277"]
+            .map(str::to_owned)
+            .to_vec();
+        let config = parse(&args)?;
+        assert_eq!(config.addr.port(), 1234);
+        assert_eq!(config.feature_level, 277);
+        assert!(parse(&["--bogus".to_owned()]).is_err());
+        Ok(())
     }
 }
