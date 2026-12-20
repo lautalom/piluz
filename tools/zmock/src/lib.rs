@@ -2,8 +2,10 @@
 //!
 //! [`MockServer::spawn`] starts an HTTP/1.1 server on a local port. It answers the endpoints
 //! `zapi::ZulipClient` calls, replays fixtures, and injects faults (dropped connections,
-//! error statuses, rate limits, delays, queue expiry, out-of-order events). The `zmock` binary
-//! wraps the same server for manual runs.
+//! error statuses, rate limits, delays, queue expiry, out-of-order events, whole-server
+//! blackouts). Helpers such as [`MockServer::post_as`] and [`MockServer::edit_message`] change
+//! server state the way other users and clients would and queue the matching events. The
+//! `zmock` binary wraps the same server for manual runs.
 //!
 //! The server never logs request data: credentials, `Authorization` headers, emails, and
 //! message bodies stay inside the process.
@@ -26,7 +28,7 @@ use url::Url;
 
 pub use fixtures::{Fixtures, channel_message, direct_message};
 
-use server::{Outcome, Shared, State};
+use server::{Outcome, Post, Reaction, Shared, State};
 
 /// `zulip_feature_level` of Zulip 13.5.
 pub const FEATURE_LEVEL_13_5: u32 = 517;
@@ -245,6 +247,169 @@ impl MockServer {
             .insert(format!("/user_uploads/{path}"), bytes);
     }
 
+    /// One-shot fault rules not yet consumed by a request.
+    pub fn pending_faults(&self) -> usize {
+        self.shared.lock().pending_faults()
+    }
+
+    /// Starts or ends a blackout.
+    ///
+    /// While `Some(fault)` is set, every request on every path gets `fault` and the one-shot
+    /// rules from [`MockServer::push_fault`] stay queued. `GET /events` calls already waiting
+    /// are woken and end with the same fault, so a long-poll does not outlive the start of
+    /// an outage. Per fault:
+    ///
+    /// - `DropConnection`, `Status`, and `RateLimit` answer every request that way.
+    /// - `BadEventQueueId` answers every request, `POST /register` included, with HTTP 400
+    ///   `BAD_EVENT_QUEUE_ID`.
+    /// - `Delay` delays every new request and then serves it normally; waiting long-polls
+    ///   are left alone.
+    /// - `OutOfOrderEvents` has no meaning for a whole server, so it answers HTTP 503.
+    ///
+    /// `None` restores normal service. Queues keep their events through a blackout; pair it
+    /// with [`MockServer::expire_all_queues`] to model the server dropping them.
+    pub fn set_blackout(&self, fault: Option<Fault>) {
+        self.shared.lock().blackout = fault;
+        self.shared.notify();
+    }
+
+    /// Marks every queue expired and wakes waiting long-polls, which then get
+    /// `BAD_EVENT_QUEUE_ID`.
+    pub fn expire_all_queues(&self) {
+        self.shared.lock().expire_all();
+        self.shared.notify();
+    }
+
+    /// Runs `f` on the state, then wakes long-polls so queued events go out.
+    fn mutate<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+        let out = f(&mut self.shared.lock());
+        self.shared.notify();
+        out
+    }
+
+    /// Stores a channel message from `sender_id` with `html` as its rendered content and
+    /// `flags` as the mock user's flags, and queues a `message` event on every live queue.
+    /// Returns the new message id.
+    pub fn post_as(
+        &self,
+        sender_id: u64,
+        sender_name: &str,
+        channel_id: u64,
+        topic: &str,
+        html: &str,
+        flags: &[&str],
+    ) -> u64 {
+        let post = Post {
+            sender_id,
+            sender_name,
+            html,
+            flags: flags.iter().map(|f| (*f).to_owned()).collect(),
+        };
+        self.mutate(|st| st.post_channel(post, channel_id, topic))
+    }
+
+    /// Stores a Direct Message from `sender_id` to `recipients` and queues a `message`
+    /// event. The sender and the mock user are always among the participants. Returns the
+    /// new message id.
+    pub fn post_dm_as(
+        &self,
+        sender_id: u64,
+        sender_name: &str,
+        recipients: &[u64],
+        html: &str,
+        flags: &[&str],
+    ) -> u64 {
+        let post = Post {
+            sender_id,
+            sender_name,
+            html,
+            flags: flags.iter().map(|f| (*f).to_owned()).collect(),
+        };
+        self.mutate(|st| st.post_direct(post, recipients))
+    }
+
+    /// Replaces a message's content and `last_edit_timestamp` and queues `update_message`
+    /// with `rendering_only: false`. Returns false when the message does not exist.
+    pub fn edit_message(&self, message_id: u64, html: &str, edit_timestamp: i64) -> bool {
+        self.mutate(|st| st.edit_content(message_id, html, Some(edit_timestamp)))
+    }
+
+    /// Replaces a message's content without touching `last_edit_timestamp` and queues
+    /// `update_message` with `rendering_only: true`, as Zulip does after re-rendering
+    /// (for example once an inline image preview is ready).
+    pub fn inject_render_only_update(&self, message_id: u64, html: &str) -> bool {
+        self.mutate(|st| st.edit_content(message_id, html, None))
+    }
+
+    /// Removes a message and queues `delete_message`. Returns false when it does not exist.
+    pub fn delete_message_server(&self, message_id: u64) -> bool {
+        self.mutate(|st| st.delete_message(message_id))
+    }
+
+    /// Adds `user_id`'s reaction. Returns false when the message does not exist. The
+    /// `reaction` event is queued only when the reaction was not already there.
+    pub fn add_reaction_as(
+        &self,
+        message_id: u64,
+        user_id: u64,
+        emoji_name: &str,
+        emoji_code: &str,
+        reaction_type: &str,
+    ) -> bool {
+        let reaction = reaction(user_id, emoji_name, emoji_code, reaction_type);
+        self.mutate(|st| st.set_reaction(message_id, true, &reaction))
+            .is_some()
+    }
+
+    /// Removes `user_id`'s reaction. Returns false when the message does not exist. The
+    /// `reaction` event is queued only when the reaction was there.
+    pub fn remove_reaction_as(
+        &self,
+        message_id: u64,
+        user_id: u64,
+        emoji_name: &str,
+        emoji_code: &str,
+        reaction_type: &str,
+    ) -> bool {
+        let reaction = reaction(user_id, emoji_name, emoji_code, reaction_type);
+        self.mutate(|st| st.set_reaction(message_id, false, &reaction))
+            .is_some()
+    }
+
+    /// Queues a `typing` start or stop event from `sender_id` in a channel Topic.
+    pub fn send_typing_as(&self, sender_id: u64, channel_id: u64, topic: &str, start: bool) {
+        let target = serde_json::json!({
+            "message_type": "stream",
+            "stream_id": channel_id,
+            "topic": topic,
+        });
+        self.mutate(|st| st.typing(sender_id, start, target));
+    }
+
+    /// Appends a submessage (poll or todo widget event) and queues `submessage`. Returns
+    /// the new submessage id, or `None` when the message does not exist.
+    pub fn append_submessage_as(
+        &self,
+        message_id: u64,
+        sender_id: u64,
+        msg_type: &str,
+        content: &str,
+    ) -> Option<u64> {
+        self.mutate(|st| st.append_submessage(message_id, sender_id, msg_type, content))
+    }
+
+    /// Sets the mock user's visibility policy for a Topic (0 none, 1 muted, 2 unmuted,
+    /// 3 followed) and queues `user_topic`. Later registrations list it in `user_topics`.
+    pub fn set_user_topic_server(&self, channel_id: u64, topic: &str, visibility_policy: u8) {
+        self.mutate(|st| st.set_user_topic(channel_id, topic, visibility_policy));
+    }
+
+    /// Adds or removes a flag on messages as another of the user's clients would, and
+    /// queues `update_message_flags`.
+    pub fn update_flags_server(&self, ids: &[u64], add: bool, flag: &str) {
+        self.mutate(|st| st.apply_flags(ids, add, flag));
+    }
+
     /// Number of requests received, including faulted ones.
     pub fn request_count(&self) -> u64 {
         self.shared.lock().requests
@@ -262,6 +427,15 @@ impl MockServer {
 impl Drop for MockServer {
     fn drop(&mut self) {
         let _ = self.stop.send(true);
+    }
+}
+
+fn reaction(user_id: u64, emoji_name: &str, emoji_code: &str, reaction_type: &str) -> Reaction {
+    Reaction {
+        user_id,
+        emoji_name: emoji_name.to_owned(),
+        emoji_code: emoji_code.to_owned(),
+        reaction_type: reaction_type.to_owned(),
     }
 }
 

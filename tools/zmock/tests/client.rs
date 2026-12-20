@@ -10,7 +10,7 @@ use zapi::{
 };
 use zmock::{
     FEATURE_LEVEL_8_0, FEATURE_LEVEL_9_0, FEATURE_LEVEL_13_5, Fault, MockConfig, MockServer,
-    channel_message,
+    channel_message, direct_message,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -875,5 +875,926 @@ async fn authorized_downloads_do_not_follow_redirects() -> TestResult {
     assert_eq!(stolen.load(Ordering::SeqCst), 0);
     thief_task.abort();
     realm_task.abort();
+    Ok(())
+}
+
+fn base64(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Sends one raw request with the mock Account's Basic auth and returns the status and the
+/// body parsed as JSON. Used where `zapi` types drop fields the test needs to see.
+async fn raw_request(
+    s: &MockServer,
+    method: &str,
+    target: &str,
+    form: &str,
+) -> Result<(u16, Value), Box<dyn Error>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let creds = s.credentials();
+    let auth = base64(format!("{}:{}", creds.username, creds.api_key.expose_secret()).as_bytes());
+    let mut stream = tokio::net::TcpStream::connect(s.addr()).await?;
+    let req = format!(
+        "{method} {target} HTTP/1.1\r\nHost: {}\r\nAuthorization: Basic {auth}\r\n\
+         Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{form}",
+        s.addr(),
+        form.len()
+    );
+    stream.write_all(req.as_bytes()).await?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await?;
+    let text = String::from_utf8(raw)?;
+    let (head, body) = text.split_once("\r\n\r\n").ok_or("no response head")?;
+    let status: u16 = head
+        .split(' ')
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .ok_or("no status")?;
+    Ok((status, serde_json::from_str(body)?))
+}
+
+/// The raw JSON events after `last` on `queue`, without waiting.
+async fn raw_events(s: &MockServer, queue: &str, last: i64) -> Result<Vec<Value>, Box<dyn Error>> {
+    let target = format!("/api/v1/events?queue_id={queue}&last_event_id={last}&dont_block=true");
+    let (status, body) = raw_request(s, "GET", &target, "").await?;
+    assert_eq!(status, 200, "{body}");
+    Ok(body["events"].as_array().cloned().unwrap_or_default())
+}
+
+fn event_types(events: &[Value]) -> Vec<&str> {
+    events
+        .iter()
+        .map(|e| e["type"].as_str().unwrap_or_default())
+        .collect()
+}
+
+#[tokio::test]
+async fn patch_content_edit_updates_history_and_emits_update_message() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let (queue, last) = register_queue(&c).await?;
+    c.update_message(
+        101,
+        &zapi::UpdateMessageRequest {
+            content: Some("edited <b>text</b>".to_owned()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let history = c
+        .get_messages(&GetMessagesQuery {
+            anchor: Anchor::Message(101),
+            num_before: 0,
+            num_after: 0,
+            ..GetMessagesQuery::newest(vec![], 0)
+        })
+        .await?;
+    let edited = &history.messages[0];
+    assert_eq!(edited.content, "<p>edited &lt;b&gt;text&lt;/b&gt;</p>");
+    let edit_ts = edited.last_edit_timestamp.ok_or("no last_edit_timestamp")?;
+
+    let events = c.get_events(&queue, last, POLL).await?;
+    assert_eq!(events.events.len(), 1);
+    assert!(matches!(
+        &events.events[0].event,
+        ZulipEvent::UpdateMessage { message_id: Some(101), message_ids, rendering_only: false,
+            stream_id: Some(5), rendered_content: Some(html), new_stream_id: None, .. }
+            if message_ids == &[101] && html == &edited.content
+    ));
+    let raw = raw_events(&s, &queue, last).await?;
+    assert_eq!(raw[0]["edit_timestamp"], json!(edit_ts));
+    assert_eq!(raw[0]["flags"], json!(["read"]));
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn patch_moves_topics_with_each_propagate_mode() -> TestResult {
+    let mut config = MockConfig::new(FEATURE_LEVEL_13_5);
+    let mut messages: Vec<Value> = (200..=204)
+        .map(|id| channel_message(id, 5, "general", "plans", "m"))
+        .collect();
+    messages.push(channel_message(205, 5, "general", "other", "m"));
+    messages.push(channel_message(206, 7, "design", "mockups", "m"));
+    messages.push(direct_message(207, 11, &[10, 11], "m"));
+    config.fixtures.messages = Some(messages);
+    let s = MockServer::spawn(config).await?;
+    let c = client(&s)?;
+    let (queue, mut last) = register_queue(&c).await?;
+    let topic_of = |id: u64| {
+        let c = c.clone();
+        async move {
+            let resp = c
+                .get_messages(&GetMessagesQuery {
+                    anchor: Anchor::Message(id),
+                    num_before: 0,
+                    num_after: 0,
+                    ..GetMessagesQuery::newest(vec![], 0)
+                })
+                .await?;
+            let m = resp.messages.into_iter().next().ok_or("missing message")?;
+            Ok::<_, Box<dyn Error>>((m.stream_id, m.subject, m.display_recipient))
+        }
+    };
+    let next_update = async |last: &mut i64| -> Result<ZulipEvent, Box<dyn Error>> {
+        let batch = c.get_events(&queue, *last, POLL).await?;
+        assert_eq!(batch.events.len(), 1);
+        *last = batch.events[0].id;
+        Ok(batch.events[0].event.clone())
+    };
+
+    // change_one (the default) moves only the target.
+    c.update_message(
+        201,
+        &zapi::UpdateMessageRequest {
+            topic: Some("solo".to_owned()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert!(matches!(
+        next_update(&mut last).await?,
+        ZulipEvent::UpdateMessage { message_ids, stream_id: Some(5), new_stream_id: None,
+            orig_subject: Some(orig), subject: Some(new), rendering_only: false, .. }
+            if message_ids == [201] && orig == "plans" && new == "solo"
+    ));
+    assert_eq!(topic_of(201).await?.1, "solo");
+    assert_eq!(topic_of(202).await?.1, "plans");
+
+    // change_later moves the target and later messages in the same Topic.
+    c.update_message(
+        202,
+        &zapi::UpdateMessageRequest {
+            topic: Some("later".to_owned()),
+            propagate_mode: Some(zapi::PropagateMode::ChangeLater),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert!(matches!(
+        next_update(&mut last).await?,
+        ZulipEvent::UpdateMessage { message_ids, .. } if message_ids == [202, 203, 204]
+    ));
+    assert_eq!(topic_of(200).await?.1, "plans");
+
+    // change_all with a Channel move takes the whole Topic, earlier messages included.
+    c.update_message(
+        203,
+        &zapi::UpdateMessageRequest {
+            stream_id: Some(7),
+            propagate_mode: Some(zapi::PropagateMode::ChangeAll),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert!(matches!(
+        next_update(&mut last).await?,
+        ZulipEvent::UpdateMessage { message_ids, stream_id: Some(5), new_stream_id: Some(7),
+            orig_subject: Some(orig), subject: Some(new), .. }
+            if message_ids == [202, 203, 204] && orig == "later" && new == "later"
+    ));
+    let (stream, topic, recipient) = topic_of(204).await?;
+    assert_eq!((stream, topic.as_str()), (Some(7), "later"));
+    assert_eq!(
+        recipient,
+        zapi::DisplayRecipient::Channel("design".to_owned())
+    );
+    assert_eq!(topic_of(205).await?.0, Some(5));
+
+    // Direct Messages cannot move, and an empty PATCH is refused.
+    let dm_move = c
+        .update_message(
+            207,
+            &zapi::UpdateMessageRequest {
+                topic: Some("x".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .err();
+    assert!(
+        matches!(dm_move, Some(ApiError::Http { status: 400, .. })),
+        "{dm_move:?}"
+    );
+    let empty = c
+        .update_message(200, &zapi::UpdateMessageRequest::default())
+        .await
+        .err();
+    assert!(
+        matches!(empty, Some(ApiError::Http { status: 400, .. })),
+        "{empty:?}"
+    );
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn delete_message_removes_it_and_unknown_ids_are_404() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let (queue, last) = register_queue(&c).await?;
+    c.delete_message(101).await?;
+    let history = c
+        .get_messages(&GetMessagesQuery::newest(vec![], 10))
+        .await?;
+    assert!(history.messages.iter().all(|m| m.id != 101));
+    let events = c.get_events(&queue, last, POLL).await?;
+    assert!(matches!(
+        &events.events[0].event,
+        ZulipEvent::DeleteMessage { message_ids, message_type: Some(kind), stream_id: Some(5),
+            topic: Some(topic), .. }
+            if message_ids == &[101] && kind == "stream" && topic == "welcome"
+    ));
+
+    for err in [
+        c.delete_message(101).await.err(),
+        c.update_message(
+            9999,
+            &zapi::UpdateMessageRequest {
+                content: Some("x".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .err(),
+    ] {
+        assert!(
+            matches!(err, Some(ApiError::Http { status: 404, .. })),
+            "{err:?}"
+        );
+    }
+    let (status, body) = raw_request(&s, "PATCH", "/api/v1/messages/9999", "content=x").await?;
+    assert_eq!(status, 404);
+    assert_eq!(body["result"], "error");
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reactions_are_idempotent_per_user() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let (queue, last) = register_queue(&c).await?;
+    let thumbs = zapi::ReactionRequest {
+        emoji_name: "thumbs_up".to_owned(),
+        emoji_code: None,
+        reaction_type: None,
+    };
+    c.add_reaction(100, &thumbs).await?;
+    c.add_reaction(100, &thumbs).await?;
+    let history = c
+        .get_messages(&GetMessagesQuery::newest(vec![], 10))
+        .await?;
+    let m = history
+        .messages
+        .iter()
+        .find(|m| m.id == 100)
+        .ok_or("missing")?;
+    assert_eq!(
+        m.reactions,
+        vec![zapi::ReactionDto {
+            emoji_name: "thumbs_up".to_owned(),
+            emoji_code: "thumbs_up".to_owned(),
+            reaction_type: "unicode_emoji".to_owned(),
+            user_id: 10,
+        }]
+    );
+    c.remove_reaction(100, &thumbs).await?;
+    c.remove_reaction(100, &thumbs).await?;
+    let events = c.get_events(&queue, last, POLL).await?;
+    let ops: Vec<&str> = events
+        .events
+        .iter()
+        .filter_map(|e| match &e.event {
+            ZulipEvent::Reaction {
+                op,
+                message_id: 100,
+                user_id: 10,
+                emoji_code,
+                reaction_type,
+                ..
+            } if emoji_code == "thumbs_up" && reaction_type == "unicode_emoji" => Some(op.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ops, ["add", "remove"]);
+    let missing = c.add_reaction(9999, &thumbs).await.err();
+    assert!(
+        matches!(missing, Some(ApiError::Http { status: 404, .. })),
+        "{missing:?}"
+    );
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn typing_events_name_the_sender_and_recipients() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let (queue, last) = register_queue(&c).await?;
+    c.set_typing(&zapi::TypingRequest {
+        op: zapi::TypingOp::Start,
+        to: MessageDestination::Channel {
+            channel_id: 5,
+            topic: "welcome".to_owned(),
+        },
+    })
+    .await?;
+    c.set_typing(&zapi::TypingRequest {
+        op: zapi::TypingOp::Stop,
+        to: MessageDestination::Direct {
+            user_ids: vec![11, 12],
+        },
+    })
+    .await?;
+    let raw = raw_events(&s, &queue, last).await?;
+    assert_eq!(raw.len(), 2);
+    assert_eq!(raw[0]["op"], "start");
+    assert_eq!(raw[0]["message_type"], "stream");
+    assert_eq!(raw[0]["stream_id"], 5);
+    assert_eq!(raw[0]["topic"], "welcome");
+    assert_eq!(
+        raw[0]["sender"],
+        json!({"user_id": 10, "email": "tester@zune.test"})
+    );
+    assert_eq!(raw[1]["op"], "stop");
+    assert_eq!(raw[1]["message_type"], "direct");
+    let recipients: Vec<u64> = raw[1]["recipients"]
+        .as_array()
+        .ok_or("no recipients")?
+        .iter()
+        .filter_map(|r| r["user_id"].as_u64())
+        .collect();
+    assert_eq!(recipients, [10, 11, 12]);
+    let parsed = c.get_events(&queue, last, POLL).await?;
+    assert!(matches!(
+        &parsed.events[0].event,
+        ZulipEvent::Typing { op, stream_id: Some(5), .. } if op == "start"
+    ));
+    let (status, _) =
+        raw_request(&s, "POST", "/api/v1/typing", "op=wave&type=direct&to=[11]").await?;
+    assert_eq!(status, 400);
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn user_topics_are_stored_and_returned_by_register() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let (queue, last) = register_queue(&c).await?;
+    c.update_user_topic(5, "welcome", 1).await?;
+    c.update_user_topic(5, "news", 3).await?;
+    c.update_user_topic(5, "news", 0).await?;
+    let events = c.get_events(&queue, last, POLL).await?;
+    let policies: Vec<(String, u8)> = events
+        .events
+        .iter()
+        .filter_map(|e| match &e.event {
+            ZulipEvent::UserTopic(t) => Some((t.topic_name.clone(), t.visibility_policy)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        policies,
+        [
+            ("welcome".to_owned(), 1),
+            ("news".to_owned(), 3),
+            ("news".to_owned(), 0)
+        ]
+    );
+    let reg = c.register(&RegisterRequest::default()).await?;
+    let topics = reg.user_topics.ok_or("no user_topics")?;
+    assert_eq!(topics.len(), 1);
+    assert_eq!(
+        (topics[0].stream_id, topics[0].topic_name.as_str()),
+        (5, "welcome")
+    );
+    assert_eq!(topics[0].visibility_policy, 1);
+    assert!(topics[0].last_updated > 0);
+    let (status, _) = raw_request(
+        &s,
+        "POST",
+        "/api/v1/user_topics",
+        "stream_id=5&topic=welcome&visibility_policy=4",
+    )
+    .await?;
+    assert_eq!(status, 400);
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn submessages_get_monotonic_ids() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let (queue, last) = register_queue(&c).await?;
+    c.post_submessage(100, "widget", r#"{"type":"vote","key":"1,1","vote":1}"#)
+        .await?;
+    c.post_submessage(101, "widget", r#"{"type":"strike","key":"2"}"#)
+        .await?;
+    let events = c.get_events(&queue, last, POLL).await?;
+    let ids: Vec<(u64, u64, u64)> = events
+        .events
+        .iter()
+        .filter_map(|e| match &e.event {
+            ZulipEvent::Submessage {
+                message_id,
+                sender_id,
+                submessage_id,
+                msg_type,
+                ..
+            } if msg_type == "widget" => Some((*message_id, *sender_id, *submessage_id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, [(100, 10, 1), (101, 10, 2)]);
+    let history = c
+        .get_messages(&GetMessagesQuery::newest(vec![], 10))
+        .await?;
+    let m = history
+        .messages
+        .iter()
+        .find(|m| m.id == 100)
+        .ok_or("missing")?;
+    assert_eq!(m.submessages.len(), 1);
+    assert_eq!(m.submessages[0].id, 1);
+    let missing = c.post_submessage(9999, "widget", "{}").await.err();
+    assert!(
+        matches!(missing, Some(ApiError::Http { status: 404, .. })),
+        "{missing:?}"
+    );
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn blackout_faults_every_request_and_keeps_one_shot_rules() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let (queue, last) = register_queue(&c).await?;
+
+    // A long-poll already waiting ends as soon as the blackout starts.
+    let waiter = tokio::spawn({
+        let c = c.clone();
+        let queue = queue.clone();
+        async move { c.get_events(&queue, last, Duration::from_secs(30)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    s.push_fault(Fault::Status(418));
+    let started = Instant::now();
+    s.set_blackout(Some(Fault::Status(503)));
+    let ended = waiter.await?.err();
+    assert!(
+        matches!(ended, Some(ApiError::Http { status: 503, .. })),
+        "{ended:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    for _ in 0..3 {
+        let err = c
+            .get_messages(&GetMessagesQuery::newest(vec![], 1))
+            .await
+            .err();
+        assert!(
+            matches!(err, Some(ApiError::Http { status: 503, .. })),
+            "{err:?}"
+        );
+    }
+    let settings = ZulipClient::anonymous(s.url())?
+        .server_settings()
+        .await
+        .err();
+    assert!(matches!(settings, Some(ApiError::Http { status: 503, .. })));
+    assert_eq!(
+        s.pending_faults(),
+        1,
+        "blackout must not consume one-shot rules"
+    );
+
+    s.set_blackout(Some(Fault::DropConnection));
+    let dropped = c.register(&RegisterRequest::default()).await.err();
+    assert!(
+        matches!(dropped, Some(ApiError::Transport(_))),
+        "{dropped:?}"
+    );
+
+    s.set_blackout(Some(Fault::RateLimit {
+        retry_after_secs: 0,
+    }));
+    let limited = c.get_events(&queue, last, POLL).await.err();
+    assert!(
+        matches!(
+            limited,
+            Some(ApiError::RateLimited {
+                retry_after_secs: Some(0)
+            })
+        ),
+        "{limited:?}"
+    );
+
+    s.set_blackout(Some(Fault::BadEventQueueId));
+    let expired = c.register(&RegisterRequest::default()).await.err();
+    assert!(
+        matches!(expired, Some(ApiError::BadEventQueueId { .. })),
+        "{expired:?}"
+    );
+
+    s.set_blackout(Some(Fault::OutOfOrderEvents));
+    let odd = c.get_events(&queue, last, POLL).await.err();
+    assert!(
+        matches!(odd, Some(ApiError::Http { status: 503, .. })),
+        "{odd:?}"
+    );
+
+    // A delay blackout slows requests down but still serves them.
+    s.set_blackout(Some(Fault::Delay(Duration::from_millis(300))));
+    let started = Instant::now();
+    c.get_messages(&GetMessagesQuery::newest(vec![], 1)).await?;
+    assert!(started.elapsed() >= Duration::from_millis(300));
+
+    // Service comes back; the queue kept its place and the queued rule applies next.
+    s.set_blackout(None);
+    let teapot = c
+        .get_messages(&GetMessagesQuery::newest(vec![], 1))
+        .await
+        .err();
+    assert!(
+        matches!(teapot, Some(ApiError::Http { status: 418, .. })),
+        "{teapot:?}"
+    );
+    assert_eq!(s.pending_faults(), 0);
+    let id = s.post_as(11, "Mock Friend", 5, "welcome", "<p>back</p>", &[]);
+    let events = c.get_events(&queue, last, POLL).await?;
+    assert!(matches!(
+        &events.events[..],
+        [e] if matches!(&e.event, ZulipEvent::Message { message, .. } if message.id == id)
+    ));
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn expire_all_queues_ends_every_queue_and_wakes_waiters() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let (q1, l1) = register_queue(&c).await?;
+    let (q2, l2) = register_queue(&c).await?;
+    let waiter = tokio::spawn({
+        let c = c.clone();
+        let q1 = q1.clone();
+        async move { c.get_events(&q1, l1, Duration::from_secs(30)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = Instant::now();
+    s.expire_all_queues();
+    assert!(matches!(
+        waiter.await?,
+        Err(ApiError::BadEventQueueId { .. })
+    ));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let err = c.get_events(&q2, l2, POLL).await.err();
+    assert!(matches!(err, Some(ApiError::BadEventQueueId { .. })));
+    assert!(s.live_queues().is_empty());
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn server_side_helpers_change_state_and_queue_events() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let (queue, last) = register_queue(&c).await?;
+
+    let posted = s.post_as(
+        11,
+        "Mock Friend",
+        5,
+        "welcome",
+        "<p>raw <em>html</em></p>",
+        &[],
+    );
+    let dm = s.post_dm_as(12, "Third User", &[11], "<p>group</p>", &["read"]);
+    assert!(dm > posted);
+    assert!(s.edit_message(posted, "<p>edited</p>", 1_700_000_500));
+    assert!(s.inject_render_only_update(posted, "<p>edited, with preview</p>"));
+    assert!(s.add_reaction_as(posted, 11, "tada", "1f389", "unicode_emoji"));
+    assert!(s.add_reaction_as(posted, 11, "tada", "1f389", "unicode_emoji"));
+    assert!(s.remove_reaction_as(posted, 11, "tada", "1f389", "unicode_emoji"));
+    s.send_typing_as(11, 5, "welcome", true);
+    assert_eq!(s.append_submessage_as(posted, 11, "widget", "{}"), Some(1));
+    assert_eq!(s.append_submessage_as(posted, 11, "widget", "{}"), Some(2));
+    s.set_user_topic_server(5, "welcome", 3);
+    s.update_flags_server(&[posted], true, "starred");
+    assert!(s.delete_message_server(dm));
+    assert!(!s.delete_message_server(dm));
+    assert!(!s.edit_message(dm, "<p>gone</p>", 1));
+    assert!(!s.add_reaction_as(dm, 11, "tada", "1f389", "unicode_emoji"));
+    assert_eq!(s.append_submessage_as(dm, 11, "widget", "{}"), None);
+
+    let raw = raw_events(&s, &queue, last).await?;
+    assert_eq!(
+        event_types(&raw),
+        [
+            "message",
+            "message",
+            "update_message",
+            "update_message",
+            "reaction",
+            "reaction",
+            "typing",
+            "submessage",
+            "submessage",
+            "user_topic",
+            "update_message_flags",
+            "delete_message",
+        ]
+    );
+    assert_eq!(raw[0]["message"]["content"], "<p>raw <em>html</em></p>");
+    assert_eq!(raw[0]["message"]["sender_full_name"], "Mock Friend");
+    assert_eq!(raw[0]["flags"], json!([]));
+    let dm_people: Vec<u64> = raw[1]["message"]["display_recipient"]
+        .as_array()
+        .ok_or("no recipients")?
+        .iter()
+        .filter_map(|p| p["id"].as_u64())
+        .collect();
+    assert_eq!(dm_people, [10, 11, 12]);
+    assert_eq!(raw[1]["flags"], json!(["read"]));
+    assert_eq!(raw[2]["rendering_only"], false);
+    assert_eq!(raw[2]["edit_timestamp"], 1_700_000_500);
+    assert_eq!(raw[3]["rendering_only"], true);
+    assert!(raw[3].get("edit_timestamp").is_none());
+    assert_eq!(raw[4]["op"], "add");
+    assert_eq!(raw[5]["op"], "remove");
+    assert_eq!(raw[6]["sender"]["user_id"], 11);
+    assert_eq!(raw[8]["submessage_id"], 2);
+    assert_eq!(raw[9]["visibility_policy"], 3);
+    assert_eq!(raw[11]["message_type"], "private");
+
+    // Every event still parses as a known zapi type.
+    let parsed = c.get_events(&queue, last, POLL).await?;
+    assert!(
+        parsed
+            .events
+            .iter()
+            .all(|e| !matches!(e.event, ZulipEvent::Unknown))
+    );
+
+    let history = c
+        .get_messages(&GetMessagesQuery::newest(vec![], 10))
+        .await?;
+    let m = history
+        .messages
+        .iter()
+        .find(|m| m.id == posted)
+        .ok_or("missing")?;
+    assert_eq!(m.content, "<p>edited, with preview</p>");
+    assert_eq!(m.last_edit_timestamp, Some(1_700_000_500));
+    assert!(m.reactions.is_empty());
+    assert_eq!(m.submessages.len(), 2);
+    assert!(m.flags.iter().any(|f| f == "starred"));
+    assert!(history.messages.iter().all(|m| m.id != dm));
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn re_register_reflects_server_side_unread_state() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let reg = c.register(&RegisterRequest::default()).await?;
+    let unread = reg.unread_msgs.ok_or("no unread_msgs")?;
+    assert_eq!(unread.count, 1);
+    assert_eq!(unread.streams.len(), 1);
+    assert_eq!(unread.streams[0].unread_message_ids, [102]);
+
+    let a = s.post_as(11, "Mock Friend", 5, "welcome", "<p>a</p>", &[]);
+    let b = s.post_as(11, "Mock Friend", 5, "news", "<p>b</p>", &["mentioned"]);
+    let dm = s.post_dm_as(11, "Mock Friend", &[10], "<p>dm</p>", &[]);
+    let group = s.post_dm_as(11, "Mock Friend", &[12], "<p>group</p>", &[]);
+    let read = s.post_as(11, "Mock Friend", 5, "welcome", "<p>seen</p>", &["read"]);
+    s.update_flags_server(&[102], true, "read");
+    let gone = s.post_as(11, "Mock Friend", 5, "welcome", "<p>gone</p>", &[]);
+    assert!(s.delete_message_server(gone));
+    // Muting matches the Topic case-insensitively.
+    s.set_user_topic_server(5, "NEWS", 1);
+
+    // The supervisor re-registers after BAD_EVENT_QUEUE_ID; the new snapshot must match.
+    s.expire_all_queues();
+    let reg = c.register(&RegisterRequest::default()).await?;
+    let unread = reg.unread_msgs.ok_or("no unread_msgs")?;
+    // `b` is in a muted Topic: listed under streams, left out of the count.
+    assert_eq!(unread.count, 3);
+    let streams: Vec<(u64, &str, &[u64])> = unread
+        .streams
+        .iter()
+        .map(|s| {
+            (
+                s.stream_id,
+                s.topic.as_str(),
+                s.unread_message_ids.as_slice(),
+            )
+        })
+        .collect();
+    assert_eq!(streams, [(5, "welcome", &[a][..]), (5, "news", &[b][..])]);
+    assert_eq!(
+        unread.pms,
+        [zapi::UnreadDmDto {
+            other_user_id: 11,
+            unread_message_ids: vec![dm],
+        }]
+    );
+    assert_eq!(
+        unread.huddles,
+        [zapi::UnreadGroupDmDto {
+            user_ids_string: "10,11,12".to_owned(),
+            unread_message_ids: vec![group],
+        }]
+    );
+    assert_eq!(unread.mentions, [b]);
+    assert!(
+        !unread
+            .streams
+            .iter()
+            .any(|s| s.unread_message_ids.contains(&read))
+    );
+    let topics = reg.user_topics.ok_or("no user_topics")?;
+    assert_eq!(topics.len(), 1);
+    assert_eq!(topics[0].topic_name, "NEWS");
+    assert_eq!(topics[0].visibility_policy, 1);
+
+    // Wildcard mentions count only outside muted Topics; a direct mention always counts,
+    // and DMs are never muted. Topic spellings that differ only in case share one entry.
+    let muted_wild = s.post_as(
+        11,
+        "Mock Friend",
+        5,
+        "News",
+        "<p>w</p>",
+        &["stream_wildcard_mentioned"],
+    );
+    let muted_topic_wild = s.post_as(
+        11,
+        "Mock Friend",
+        5,
+        "news",
+        "<p>w</p>",
+        &["topic_wildcard_mentioned"],
+    );
+    let muted_direct = s.post_as(11, "Mock Friend", 5, "news", "<p>m</p>", &["mentioned"]);
+    let open_wild = s.post_as(
+        11,
+        "Mock Friend",
+        5,
+        "Welcome",
+        "<p>w</p>",
+        &["topic_wildcard_mentioned"],
+    );
+    let open_stream_wild = s.post_as(
+        11,
+        "Mock Friend",
+        5,
+        "welcome",
+        "<p>w</p>",
+        &["stream_wildcard_mentioned"],
+    );
+    let dm_wild = s.post_dm_as(
+        11,
+        "Mock Friend",
+        &[10],
+        "<p>w</p>",
+        &["wildcard_mentioned"],
+    );
+    s.expire_all_queues();
+    let unread = c
+        .register(&RegisterRequest::default())
+        .await?
+        .unread_msgs
+        .ok_or("no unread_msgs")?;
+    // a, dm, group from before, plus the two open-Topic wildcards and the DM wildcard.
+    assert_eq!(unread.count, 6);
+    assert_eq!(
+        unread.mentions,
+        [b, muted_direct, open_wild, open_stream_wild, dm_wild]
+    );
+    let streams: Vec<(&str, Vec<u64>)> = unread
+        .streams
+        .iter()
+        .map(|s| (s.topic.as_str(), s.unread_message_ids.clone()))
+        .collect();
+    assert_eq!(
+        streams,
+        [
+            ("welcome", vec![a, open_wild, open_stream_wild]),
+            ("news", vec![b, muted_wild, muted_topic_wild, muted_direct]),
+        ]
+    );
+
+    // Unmuting brings the Topic back into the count and its wildcards into mentions.
+    s.set_user_topic_server(5, "nEwS", 0);
+    let unread = c
+        .register(&RegisterRequest::default())
+        .await?
+        .unread_msgs
+        .ok_or("no unread_msgs")?;
+    assert_eq!(unread.count, 10);
+    assert_eq!(unread.mentions.len(), 7);
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn fixture_register_is_replayed_unchanged_after_mutations() -> TestResult {
+    let mut config = MockConfig::new(FEATURE_LEVEL_13_5);
+    let mut register = json!({
+        "queue_id": "",
+        "last_event_id": -1,
+        "zulip_feature_level": FEATURE_LEVEL_13_5,
+        "unread_msgs": {"count": 7, "pms": [], "streams": [], "huddles": [], "mentions": []},
+        "user_topics": []
+    });
+    register["result"] = json!("success");
+    config.fixtures.register = Some(register);
+    let s = MockServer::spawn(config).await?;
+    let c = client(&s)?;
+    s.post_as(11, "Mock Friend", 5, "welcome", "<p>a</p>", &[]);
+    s.set_user_topic_server(5, "welcome", 1);
+    let reg = c.register(&RegisterRequest::default()).await?;
+    assert_eq!(reg.unread_msgs.map(|u| u.count), Some(7));
+    assert_eq!(reg.user_topics.map(|t| t.len()), Some(0));
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn submessage_ids_continue_after_fixture_submessages() -> TestResult {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/zulip-13.5");
+    let mut config = MockConfig::new(FEATURE_LEVEL_13_5);
+    config.fixtures = zmock::Fixtures::load_dir(&root)?;
+    let s = MockServer::spawn(config).await?;
+    let c = client(&s)?;
+    let history = c
+        .get_messages(&GetMessagesQuery::newest(vec![], 100))
+        .await?;
+    let fixture_max = history
+        .messages
+        .iter()
+        .flat_map(|m| m.submessages.iter().map(|sub| sub.id))
+        .max()
+        .ok_or("the fixtures carry submessages")?;
+    let next = s
+        .append_submessage_as(22, 11, "widget", "{}")
+        .ok_or("message 22")?;
+    assert_eq!(next, fixture_max + 1);
+
+    // A message added later with a higher submessage id moves the counter past it.
+    let mut extra = channel_message(900, 4, "general", "widgets", "poll");
+    extra["submessages"] = json!([{"id": 50, "message_id": 900, "sender_id": 11,
+                                   "msg_type": "widget", "content": "{}"}]);
+    s.add_message(extra);
+    assert_eq!(s.append_submessage_as(900, 11, "widget", "{}"), Some(51));
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn delay_blackout_keeps_a_queued_out_of_order_rule() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let (queue, last) = register_queue(&c).await?;
+    s.post_as(11, "Mock Friend", 5, "welcome", "<p>1</p>", &[]);
+    s.post_as(11, "Mock Friend", 5, "welcome", "<p>2</p>", &[]);
+    s.push_fault(Fault::OutOfOrderEvents);
+    s.set_blackout(Some(Fault::Delay(Duration::from_millis(50))));
+    let slow = c.get_events(&queue, last, POLL).await?;
+    assert_eq!(slow.events.iter().map(|e| e.id).collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(s.pending_faults(), 1);
+    s.set_blackout(None);
+    let reversed = c.get_events(&queue, last, POLL).await?;
+    assert_eq!(
+        reversed.events.iter().map(|e| e.id).collect::<Vec<_>>(),
+        [1, 0]
+    );
+    assert_eq!(s.pending_faults(), 0);
+    s.shutdown().await;
     Ok(())
 }
