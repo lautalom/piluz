@@ -285,7 +285,11 @@ impl<W: Write> RedactingWriter<W> {
             self.emit(&lines)?;
         }
         if self.pending.len() > MAX_PENDING_BYTES {
-            let rest = std::mem::take(&mut self.pending);
+            // Keep a multi-byte character split by the write boundary for the next write, so
+            // it is not decoded as U+FFFD.
+            let keep = incomplete_utf8_tail(&self.pending);
+            let split = self.pending.len() - keep;
+            let rest: Vec<u8> = self.pending.drain(..split).collect();
             self.emit(&rest)?;
         }
         Ok(())
@@ -321,6 +325,24 @@ impl<W: Write> Drop for RedactingWriter<W> {
     fn drop(&mut self) {
         let _ = self.flush();
     }
+}
+
+/// Number of trailing bytes (at most 3) that start a UTF-8 sequence without completing it.
+fn incomplete_utf8_tail(bytes: &[u8]) -> usize {
+    for k in 1..=bytes.len().min(3) {
+        let b = bytes[bytes.len() - k];
+        if b & 0b1100_0000 == 0b1000_0000 {
+            continue;
+        }
+        let needed = match b {
+            0b1100_0000..=0b1101_1111 => 2,
+            0b1110_0000..=0b1110_1111 => 3,
+            0b1111_0000..=0b1111_0111 => 4,
+            _ => 1,
+        };
+        return if needed > k { k } else { 0 };
+    }
+    0
 }
 
 struct RedactingMakeWriter<M>(M);
@@ -397,15 +419,30 @@ fn quoted_end(bytes: &[u8], start: usize) -> usize {
 }
 
 /// Finds the end of a `Debug`-escaped quoted string (`\"...\"`) whose opening backslash is at
-/// `start`. Returns the index of the closing backslash, or `bytes.len()` when unterminated.
+/// `start`, such as a JSON string inside a `{:?}`-formatted string.
+///
+/// The backslashes before each quote decide what it is. One (or five, nine, ...) closes the
+/// inner string: returns the index of that closing backslash. Three (or seven, ...) is an
+/// escaped quote inside the inner string (`\\\"`, from JSON `\"`), which is skipped. An even
+/// number ends the outer `Debug` string itself: returns the index of that quote. Returns
+/// `bytes.len()` when unterminated.
 fn escaped_quoted_end(bytes: &[u8], start: usize) -> usize {
     let quote = bytes[start + 1];
-    let mut i = start + 2;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'\\' && bytes[i + 1] == quote {
-            return i;
+    let content = start + 2;
+    for i in content..bytes.len() {
+        if bytes[i] != quote {
+            continue;
         }
-        i += 1;
+        let run = bytes[content..i]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count();
+        match run % 4 {
+            1 => return i - 1,
+            3 => {}
+            _ => return i,
+        }
     }
     bytes.len()
 }
@@ -943,6 +980,37 @@ mod tests {
         writer.write_all(b"INFO content=hello secret\nline two of the body\n")?;
         let out = String::from_utf8_lossy(&writer.into_inner()?).into_owned();
         assert_eq!(out, "INFO content=[REDACTED]\n");
+        Ok(())
+    }
+
+    #[test]
+    fn escaped_json_strings_end_at_the_right_quote() {
+        let debug = format!("{:?}", r#"{"password": "abc\"TAIL", "note": "ok"}"#);
+        let out = redact_str(&debug);
+        assert_clean(&out, &["abc", "TAIL"]);
+        assert!(out.contains(r#"\"note\": \"ok\""#), "{out}");
+        // An inner string left open ends with the outer Debug string.
+        let out = redact_str(r#"x "{\"password\": \"abc" tail"#);
+        assert_eq!(out, r#"x "{\"password\": \"[REDACTED]" tail"#);
+    }
+
+    #[test]
+    fn writer_keeps_split_characters_whole_at_the_cap() -> io::Result<()> {
+        let mut writer = make_redacting_writer(Vec::new());
+        // Pad so the buffer crosses the cap in the middle of a 4-byte character.
+        let pad = "a".repeat(MAX_PENDING_BYTES - 1);
+        let emoji = "🎉".as_bytes();
+        writer.write_all(pad.as_bytes())?;
+        writer.write_all(&emoji[..3])?;
+        writer.write_all(&emoji[3..])?;
+        let out = String::from_utf8_lossy(&writer.into_inner()?).into_owned();
+        assert!(out.ends_with('🎉'), "{:?}", &out[out.len() - 8..]);
+        assert!(!out.contains('\u{fffd}'));
+        assert_eq!(incomplete_utf8_tail(b"ab"), 0);
+        assert_eq!(incomplete_utf8_tail(&emoji[..1]), 1);
+        assert_eq!(incomplete_utf8_tail(&emoji[..3]), 3);
+        assert_eq!(incomplete_utf8_tail(emoji), 0);
+        assert_eq!(incomplete_utf8_tail("é".as_bytes()), 0);
         Ok(())
     }
 

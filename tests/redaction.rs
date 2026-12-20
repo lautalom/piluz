@@ -405,3 +405,11 @@ fn audit_bypasses_are_redacted() {
     }
     assert!(!out.contains("[REDACTED]]"), "double redaction in:\n{out}");
 }
+
+#[test]
+fn escaped_quote_in_debug_json_does_not_end_the_value() {
+    let escaped = format!("{:?}", r#"{"password": "abc\"TAIL", "note": "ok"}"#);
+    let out = capture(|| tracing::info!("request {escaped}"));
+    assert_clean(&out, &["abc", "TAIL"]);
+    assert!(out.contains(r#"\"note\": \"ok\""#), "{out}");
+}

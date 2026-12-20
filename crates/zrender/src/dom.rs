@@ -360,6 +360,27 @@ impl Builder {
     }
 }
 
+/// Decodes up to [`MAX_ATTRS`] attributes. `class` is always kept when present, since
+/// [`is_dropped`] reads it; it takes the place of the last attribute that would otherwise fit.
+fn capped_attrs<V>(
+    attributes: &std::collections::BTreeMap<html5gum::HtmlString, V>,
+) -> Vec<(String, String)>
+where
+    V: std::ops::Deref<Target = html5gum::HtmlString>,
+{
+    let decode = |(k, v): (&html5gum::HtmlString, &V)| (lossy(k).to_ascii_lowercase(), lossy(v));
+    let is_class = |k: &html5gum::HtmlString| k.eq_ignore_ascii_case(b"class");
+    let class = attributes.iter().find(|(k, _)| is_class(k));
+    let others = MAX_ATTRS - usize::from(class.is_some());
+    attributes
+        .iter()
+        .filter(|(k, _)| !is_class(k))
+        .take(others)
+        .chain(class)
+        .map(decode)
+        .collect()
+}
+
 /// Parses `html` into top-level nodes. Never panics.
 pub(crate) fn parse(html: &str) -> Vec<Node> {
     let mut builder = Builder {
@@ -376,12 +397,7 @@ pub(crate) fn parse(html: &str) -> Vec<Node> {
         match token {
             Token::StartTag(tag) => {
                 let name = lossy(&tag.name).to_ascii_lowercase();
-                let attrs = tag
-                    .attributes
-                    .iter()
-                    .take(MAX_ATTRS)
-                    .map(|(k, v)| (lossy(k).to_ascii_lowercase(), lossy(&v.value)))
-                    .collect();
+                let attrs = capped_attrs(&tag.attributes);
                 builder.start(name, attrs);
             }
             Token::EndTag(tag) => builder.end(&lossy(&tag.name).to_ascii_lowercase()),
@@ -537,6 +553,16 @@ mod tests {
         let attrs: String = (0..200).map(|i| format!(" a{i:03}=\"v\"")).collect();
         let nodes = parse(&format!("<p{attrs}>x</p>"));
         assert_eq!(first_element(&nodes).attrs.len(), MAX_ATTRS);
+        // `class` sorts after `a00`..`a63` but must survive the cap.
+        let attrs: String = (0..64).map(|i| format!(" a{i:02}=\"v\"")).collect();
+        let nodes = parse(&format!(
+            "<div><span{attrs} class=\"message_inline_ref\">LEAK</span>ok</div>"
+        ));
+        let div = first_element(&nodes);
+        let span = first_element(&div.children);
+        assert_eq!(span.attrs.len(), MAX_ATTRS);
+        assert!(span.has_class("message_inline_ref"));
+        assert_eq!(div.text_content(), "ok");
     }
 
     #[test]

@@ -254,6 +254,42 @@ impl CssScanner {
         }
     }
 
+    /// Recovers from a bad `url(`: moves the cursor past the `)` that closes it, with the
+    /// cursor just past the `(`. Quoted strings, comments, and backslash escapes are skipped
+    /// and nested parentheses are counted, so a `)` or `;` inside them cannot end the URL
+    /// early and expose the text after it as a new declaration.
+    fn skip_to_close_paren(&mut self) {
+        let mut depth = 0usize;
+        while let Some(c) = self.peek() {
+            match c {
+                '"' | '\'' => {
+                    if self.string().is_none() {
+                        self.pos += 1;
+                    }
+                }
+                '/' if self.at_comment() => self.skip_comment(),
+                '\\' => {
+                    self.pos += 1;
+                    if self.peek().is_some() {
+                        self.pos += 1;
+                    }
+                }
+                '(' => {
+                    depth += 1;
+                    self.pos += 1;
+                }
+                ')' => {
+                    self.pos += 1;
+                    if depth == 0 {
+                        return;
+                    }
+                    depth -= 1;
+                }
+                _ => self.pos += 1,
+            }
+        }
+    }
+
     /// True if `url(` (any case) starts at the cursor and is not the tail of a longer name.
     fn at_url_function(&self) -> bool {
         let starts = self
@@ -299,14 +335,8 @@ impl CssScanner {
                         Some(url) if want_url && found.is_none() => found = Some(url),
                         Some(_) => {}
                         None => {
-                            // A bad URL consumes up to its closing parenthesis.
                             self.pos = start;
-                            while let Some(c) = self.peek() {
-                                self.pos += 1;
-                                if c == ')' {
-                                    break;
-                                }
-                            }
+                            self.skip_to_close_paren();
                         }
                     }
                 }
@@ -626,7 +656,10 @@ impl Ctx {
             if let Node::Element(li) = &children[i]
                 && li.name == "li"
             {
-                items.push(self.blocks(&li.children));
+                // A pruned item is skipped whole, not shown as an empty item.
+                if !is_dropped(li) {
+                    items.push(self.blocks(&li.children));
+                }
                 i += 1;
                 continue;
             }
@@ -1001,11 +1034,15 @@ impl Ctx {
 }
 
 /// Cells of each table row in document order. Cells placed directly in `<table>` or a row
-/// group, outside any `<tr>`, form an implied row as in HTML parsing.
+/// group, outside any `<tr>`, form an implied row as in HTML parsing. Dropped row groups,
+/// rows, and cells (such as a pruned `<tr class="message_inline_ref">`) are skipped.
 fn table_rows(table: &Element) -> Vec<Vec<&Element>> {
     fn visit<'a>(container: &'a Element, is_table: bool, rows: &mut Vec<Vec<&'a Element>>) {
         let mut loose = Vec::new();
         for child in container.child_elements() {
+            if is_dropped(child) {
+                continue;
+            }
             match child.name.as_str() {
                 "td" | "th" => loose.push(child),
                 "tr" => {
@@ -1015,7 +1052,7 @@ fn table_rows(table: &Element) -> Vec<Vec<&Element>> {
                     rows.push(
                         child
                             .child_elements()
-                            .filter(|c| c.name == "td" || c.name == "th")
+                            .filter(|c| (c.name == "td" || c.name == "th") && !is_dropped(c))
                             .collect(),
                     );
                 }
@@ -1304,6 +1341,20 @@ mod tests {
                 "background: url(\"/bad\"x); background-image: url(/good.png)",
                 Some("/good.png"),
             ),
+            // A bad URL ends at its own closing parenthesis, not at one inside a string or
+            // after an escape.
+            (
+                "list-style-image: url(\"a); background: url(/smuggled.png)\" x);",
+                None,
+            ),
+            (
+                "list-style-image: url(a\\) ; background: url(/smuggled.png) b);",
+                None,
+            ),
+            (
+                "list-style-image: url(a b (c) d); background: url(/after.png)",
+                Some("/after.png"),
+            ),
         ];
         for (style, expected) in cases {
             assert_eq!(style_background_url(style).as_deref(), expected, "{style}");
@@ -1434,6 +1485,33 @@ mod tests {
             if t == "t" && content == &vec![Inline::Text("\u{5e9}\u{200f}\u{5dc}".to_owned())])
         );
         assert!(matches!(&inlines[2], Inline::InlineImage { alt, .. } if alt == "a"));
+    }
+
+    #[test]
+    fn pruned_list_items_and_table_parts_are_skipped() {
+        let doc = parse_zulip_html(
+            "<ul><li>a</li><li class=\"message_inline_ref\">LEAK</li><li>b</li></ul>",
+            REALM,
+        );
+        let Some(Block::List { items, .. }) = doc.blocks.first() else {
+            panic!("{doc:?}");
+        };
+        assert_eq!(items.len(), 2, "{doc:?}");
+        for html in [
+            "<table><tbody class=\"message_inline_ref\"><tr><td>LEAK</td></tr></tbody><tbody><tr><td>ok</td></tr></tbody></table>",
+            "<table><tr class=\"message_inline_image_title\"><td>LEAK</td></tr><tr><td>ok</td></tr></table>",
+            "<table><tr><td class=\"message_inline_image_desc\">LEAK</td><td>ok</td></tr></table>",
+            "<table><td class=\"message_inline_ref\">LEAK</td><td>ok</td></table>",
+        ] {
+            let doc = parse_zulip_html(html, REALM);
+            let text = format!("{doc:?}");
+            assert!(!text.contains("LEAK"), "{html}: {text}");
+            assert!(
+                matches!(doc.blocks.as_slice(), [Block::Table { rows, .. }]
+                    if rows == &vec![vec![vec![Inline::Text("ok".to_owned())]]]),
+                "{html}: {text}"
+            );
+        }
     }
 
     fn debug_len(doc: &RenderDoc) -> usize {
