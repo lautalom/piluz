@@ -180,6 +180,15 @@ fn skeleton_rows(p: &Palette, prefix: &'static str, widths: &[f32]) -> Vec<El> {
         .collect()
 }
 
+fn empty_label(p: &Palette, key: &'static str, label: &'static str) -> El {
+    text(label)
+        .key(key)
+        .font(SMALL)
+        .color(p.text_faint)
+        .px(16.0)
+        .py(6.0)
+}
+
 fn unread_badge(p: &Palette, count: usize) -> Option<El> {
     (count > 0).then(|| {
         el().key("unread")
@@ -197,11 +206,13 @@ fn unread_badge(p: &Palette, count: usize) -> Option<El> {
     })
 }
 
-fn channel_row<S: HasViewState>(p: &Palette, ch: &ChannelRow) -> El {
+fn channel_row<S: HasViewState>(p: &Palette, v: &ZuneViewState, ch: &ChannelRow) -> El {
     let name_color = if ch.muted { p.text_faint } else { p.text };
     let channel_id = ch.id;
-    let topics = ch
-        .expanded
+    // Read the UI-local set, not `ch.expanded`: a header click changes the set at once, while
+    // the projected row only catches up on the next `sync_from_app_state`.
+    let expanded = !v.collapsed_channels.contains(&ch.id);
+    let topics = expanded
         .then(|| {
             ch.topics.iter().enumerate().map(move |(i, t)| {
                 let key = ConversationKey::channel_topic(channel_id, t.name.clone());
@@ -252,16 +263,20 @@ fn channel_row<S: HasViewState>(p: &Palette, ch: &ChannelRow) -> El {
                 .key("header")
                 .role("button")
                 .label(format!("#{}", ch.name))
-                .expanded(ch.expanded)
+                .expanded(expanded)
                 .h(28.0)
                 .px(16.0)
                 .gap(8.0)
                 .center_y()
                 .hover(p.raised)
                 .on_press(move |s: &mut S| {
-                    let collapsed = &mut s.view_state_mut().collapsed_channels;
-                    if !collapsed.remove(&channel_id) {
-                        collapsed.insert(channel_id);
+                    let v = s.view_state_mut();
+                    let expanded = v.collapsed_channels.remove(&channel_id);
+                    if !expanded {
+                        v.collapsed_channels.insert(channel_id);
+                    }
+                    for row in v.sidebar.channels.iter_mut().filter(|c| c.id == channel_id) {
+                        row.expanded = expanded;
                     }
                 })
                 .children(dot)
@@ -326,13 +341,27 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> El {
                 .color(p.text_muted),
         );
 
+    // Skeleton bars only stand in before any Organization exists; a connected Organization
+    // with nothing to list says so.
+    let loading = !v.status.has_accounts;
     let channels: Vec<El> = if s.channels.is_empty() {
-        skeleton_rows(p, "channel-skeleton", &[120.0, 92.0, 140.0, 76.0, 108.0])
+        if loading {
+            skeleton_rows(p, "channel-skeleton", &[120.0, 92.0, 140.0, 76.0, 108.0])
+        } else {
+            vec![empty_label(p, "channels-empty", "No channels yet")]
+        }
     } else {
-        s.channels.iter().map(|c| channel_row::<S>(p, c)).collect()
+        s.channels
+            .iter()
+            .map(|c| channel_row::<S>(p, v, c))
+            .collect()
     };
     let dms: Vec<El> = if s.direct_messages.is_empty() {
-        skeleton_rows(p, "dm-skeleton", &[100.0, 132.0, 84.0])
+        if loading {
+            skeleton_rows(p, "dm-skeleton", &[100.0, 132.0, 84.0])
+        } else {
+            vec![empty_label(p, "dms-empty", "No direct messages yet")]
+        }
     } else {
         s.direct_messages
             .iter()

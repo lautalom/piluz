@@ -401,8 +401,19 @@ fn view_renders_demo_headlessly_and_routes_clicks() {
         )))
     );
 
+    assert!(rt.find("channel-9/topic-0").is_some());
     rt.click("channel-9/header");
     assert!(rt.state.collapsed_channels.contains(&ChannelId(9)));
+    assert!(
+        rt.find("channel-9/topic-0").is_none(),
+        "collapse hides Topics at once"
+    );
+    rt.click("channel-9/header");
+    assert!(!rt.state.collapsed_channels.contains(&ChannelId(9)));
+    assert!(
+        rt.find("channel-9/topic-0").is_some(),
+        "expand shows Topics again"
+    );
 
     rt.click("org-demo");
     assert!(matches!(
@@ -470,4 +481,53 @@ fn spoiler_toggles_and_media_renders_when_decoded() {
     tap(&mut rt, header);
     assert!(rt.state.open_spoilers.is_empty());
     assert!(rt.find("m103/body/b0/content").is_none());
+}
+
+#[test]
+fn insert_media_replaces_a_mounted_image_placeholder() {
+    let state = ZuneViewState::demo_rich();
+    assert!(state.media.is_empty());
+    let image_url = format!("{DEMO_REALM}user_uploads/thumbnail/2/ab/screenshot.png/840x560.webp");
+    let mut rt = runtime(state);
+    let caption = "m103/body/b1/caption";
+    assert!(
+        rt.find(caption).is_some(),
+        "placeholder caption shown before decode"
+    );
+
+    let version = rt.state.messages_version;
+    // `app` delivers decoded images from outside a handler, as `Runtime::update` does.
+    let pixels = Pixels::from_rgba(4, 3, vec![200; 48]);
+    let url = image_url.clone();
+    rt.update(move |s, _tx| s.insert_media(url, pixels));
+    assert_eq!(rt.state.messages_version, version + 1);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.media.contains_key(&image_url));
+    assert!(
+        rt.find(caption).is_none(),
+        "decoded image replaces the placeholder"
+    );
+    assert!(
+        rt.find("m103/body/b1").is_some(),
+        "image element still mounted"
+    );
+}
+
+#[test]
+fn connected_organization_without_rows_shows_empty_labels() {
+    let mut app = demo_app_state();
+    app.accounts[0].channels.clear();
+    app.accounts[0].dm_conversations.clear();
+    let rt = runtime(ZuneViewState::from_app_state(&app));
+    assert!(rt.find("channels-empty").is_some());
+    assert!(rt.find("dms-empty").is_some());
+    assert!(rt.find("channel-skeleton-0").is_none());
+    assert!(rt.find("dm-skeleton-0").is_none());
+
+    let rt = runtime(ZuneViewState::from_app_state(&AppState::default()));
+    assert!(
+        rt.find("channel-skeleton-0").is_some(),
+        "no Organization: skeleton bars"
+    );
+    assert!(rt.find("dms-empty").is_none());
 }

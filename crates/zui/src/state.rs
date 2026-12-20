@@ -399,6 +399,13 @@ impl ZuneViewState {
         }
     }
 
+    /// Stores decoded pixels for `url` and bumps `messages_version`, so message rows that are
+    /// already mounted rebuild and swap their placeholder for the image.
+    pub fn insert_media(&mut self, url: String, pixels: Pixels) {
+        self.media.insert(url, pixels);
+        self.messages_version = self.messages_version.wrapping_add(1);
+    }
+
     /// Every image URL the open Conversation's messages reference, each once, in message
     /// order: block images, link preview thumbnails, custom emoji, and inline images.
     pub fn referenced_media_urls(&self) -> Vec<String> {
