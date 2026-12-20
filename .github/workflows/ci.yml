@@ -1,0 +1,77 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers
+
+      - name: Install Rust 1.99.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Rune pins
+        run: python3 scripts/check_rune_pins.py
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: |
+          cargo test --workspace
+          cargo test -p app --test redaction
+
+      - name: Dependency DAG
+        shell: bash
+        run: |
+          zui_tree="$(cargo tree -p zui --edges normal)"
+          if grep -E '\b(reqwest|tokio|rusqlite|zsync|zstore) v' <<<"$zui_tree"; then
+            echo "zui depends on a crate it must not reach" >&2
+            exit 1
+          fi
+          zapi_tree="$(cargo tree -p zapi --edges normal)"
+          if grep -E '\b(rune|rusqlite) v' <<<"$zapi_tree"; then
+            echo "zapi depends on a crate it must not reach" >&2
+            exit 1
+          fi
+
+      - name: Headless snapshot
+        if: runner.os == 'Linux'
+        run: |
+          tmp_png="$(mktemp --suffix=.png)"
+          cargo run -p app -- --snap "$tmp_png" --scene skeleton
+          test -s "$tmp_png"
+          rm -f "$tmp_png"
+
+      - name: Release build and binary size
+        shell: bash
+        run: |
+          cargo build --release -p app
+          bin=target/release/zune
+          if stat --version >/dev/null 2>&1; then size="$(stat -c %s "$bin")"; else size="$(stat -f %z "$bin")"; fi
+          echo "release binary: $size bytes"

@@ -126,14 +126,14 @@ pub enum DraftKey {
     },
 }
 
-/// Draft or composer text. `Debug` prints only the length so message bodies stay out of
+/// Draft or composer text. `Debug` prints `[REDACTED]` so message bodies stay out of
 /// logs.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftText(pub String);
 
 impl fmt::Debug for DraftText {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "DraftText(len={})", self.0.len())
+        f.write_str("[REDACTED]")
     }
 }
 
@@ -177,7 +177,7 @@ mod tests {
     fn draft_text_debug_hides_content() {
         assert_eq!(
             format!("{:?}", DraftText("secret plan".to_owned())),
-            "DraftText(len=11)"
+            "[REDACTED]"
         );
     }
 }

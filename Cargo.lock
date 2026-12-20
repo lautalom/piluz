@@ -16,7 +16,9 @@ name = "app"
 version = "0.0.0"
 dependencies = [
  "rune",
+ "serde_json",
  "tracing",
+ "tracing-subscriber",
  "zapi",
  "zmodel",
  "zplatform",

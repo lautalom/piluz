@@ -4,10 +4,14 @@
 //! slips through code review still cannot put an API key, `Authorization` header, SSO one-time
 //! pad, email address, or message body into a log file.
 
+use std::fmt;
 use std::io::{self, Write};
 
+use tracing::field::{Field, Visit};
 use tracing::level_filters::LevelFilter;
-use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::field::RecordFields;
+use tracing_subscriber::fmt::format::Writer;
+use tracing_subscriber::fmt::{FormatFields, MakeWriter};
 
 use crate::PlatformError;
 
@@ -31,11 +35,39 @@ const SENSITIVE_KEYS: &[&str] = &[
     "message_body",
     "orig_content",
     "prev_content",
+    "username",
     "password",
     "api_key",
     "content",
+    "cookie",
     "secret",
+    "token",
+    "email",
+    "draft",
     "body",
+];
+
+/// Structured `tracing` field names whose values are never formatted. Matched
+/// case-insensitively against the whole field name.
+const SENSITIVE_FIELDS: &[&str] = &[
+    "api_key",
+    "password",
+    "secret",
+    "token",
+    "authorization",
+    "cookie",
+    "email",
+    "username",
+    "body",
+    "content",
+    "rendered_content",
+    "orig_content",
+    "prev_content",
+    "prev_rendered_content",
+    "message_body",
+    "draft",
+    "mobile_flow_otp",
+    "otp_encrypted_api_key",
 ];
 
 /// Removes secrets and personal data from `input`.
@@ -47,6 +79,7 @@ const SENSITIVE_KEYS: &[&str] = &[
 /// one-time pads (64 hex digits).
 pub fn redact_str(input: &str) -> String {
     let s = redact_authorization(input);
+    let s = redact_standalone_schemes(&s);
     let s = redact_sensitive_keys(&s);
     let s = redact_emails(&s);
     redact_bare_tokens(&s)
@@ -60,12 +93,83 @@ pub fn init_redacting_tracing() -> Result<(), PlatformError> {
         .ok()
         .and_then(|v| v.trim().parse::<LevelFilter>().ok())
         .unwrap_or(LevelFilter::INFO);
+    let subscriber = build_redacting_subscriber(io::stderr as fn() -> io::Stderr, level);
+    tracing::subscriber::set_global_default(subscriber)
+        .map_err(|e| PlatformError::Logging(e.to_string()))
+}
+
+/// Builds the subscriber that [`init_redacting_tracing`] installs, writing to `writer`.
+///
+/// Two layers defend against leaks. [`RedactingFieldFormatter`] drops the value of every
+/// sensitive field before it is formatted, and the [`RedactingWriter`] around `writer` runs
+/// [`redact_str`] over each finished line.
+pub fn build_redacting_subscriber<W>(
+    writer: W,
+    level: LevelFilter,
+) -> impl tracing::Subscriber + Send + Sync
+where
+    W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
     tracing_subscriber::fmt()
         .with_ansi(false)
         .with_max_level(level)
-        .with_writer(RedactingMakeWriter(io::stderr as fn() -> io::Stderr))
-        .try_init()
-        .map_err(|e| PlatformError::Logging(e.to_string()))
+        .fmt_fields(RedactingFieldFormatter)
+        .with_writer(RedactingMakeWriter(writer))
+        .finish()
+}
+
+/// A `tracing` field formatter that writes `[REDACTED]` in place of sensitive field values
+/// and passes every other value through [`redact_str`].
+///
+/// Redacting by field name means a multi-line or unquoted `Display` value such as
+/// `body = %text` cannot leak past the line-based scan in [`redact_str`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RedactingFieldFormatter;
+
+impl<'writer> FormatFields<'writer> for RedactingFieldFormatter {
+    fn format_fields<R: RecordFields>(&self, writer: Writer<'writer>, fields: R) -> fmt::Result {
+        let mut visitor = RedactingVisitor {
+            writer,
+            first: true,
+            result: Ok(()),
+        };
+        fields.record(&mut visitor);
+        visitor.result
+    }
+}
+
+fn is_sensitive_field(name: &str) -> bool {
+    SENSITIVE_FIELDS
+        .iter()
+        .any(|f| name.eq_ignore_ascii_case(f))
+}
+
+struct RedactingVisitor<'writer> {
+    writer: Writer<'writer>,
+    first: bool,
+    result: fmt::Result,
+}
+
+impl Visit for RedactingVisitor<'_> {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if self.result.is_err() {
+            return;
+        }
+        let name = field.name();
+        let sensitive = is_sensitive_field(name);
+        let text = if sensitive {
+            REDACTED.to_owned()
+        } else {
+            redact_str(&format!("{value:?}"))
+        };
+        let sep = if self.first { "" } else { " " };
+        self.first = false;
+        self.result = if name == "message" {
+            write!(self.writer, "{sep}{text}")
+        } else {
+            write!(self.writer, "{sep}{name}={text}")
+        };
+    }
 }
 
 /// Wraps `writer` so everything written to it passes through [`redact_str`] line by line.
@@ -294,49 +398,114 @@ fn redact_sensitive_keys(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn is_email_local_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+fn is_email_local_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-')
 }
 
-fn is_email_domain_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
+fn is_email_domain_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '.' | '-')
+}
+
+/// Length of the `@` marker at the start of `s`: 1 for `@`, 3 for a percent-encoded `%40`.
+fn at_marker_len(s: &str) -> Option<usize> {
+    if s.starts_with('@') {
+        Some(1)
+    } else if s.starts_with("%40") {
+        Some(3)
+    } else {
+        None
+    }
 }
 
 fn redact_emails(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < input.len() {
+        let Some(marker) = at_marker_len(&input[i..]) else {
+            i += input[i..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        };
+        let mut start = i;
+        for (idx, c) in input[copied..i].char_indices().rev() {
+            if !is_email_local_char(c) {
+                break;
+            }
+            start = copied + idx;
+        }
+        let domain_start = i + marker;
+        let mut end = domain_start;
+        for (idx, c) in input[domain_start..].char_indices() {
+            if !is_email_domain_char(c) {
+                break;
+            }
+            end = domain_start + idx + c.len_utf8();
+        }
+        end = domain_start + input[domain_start..end].trim_end_matches(['.', '-']).len();
+        let domain = &input[domain_start..end];
+        let valid_domain = domain.rfind('.').is_some_and(|dot| {
+            let tld = &domain[dot + 1..];
+            dot > 0 && tld.chars().count() >= 2 && tld.chars().all(char::is_alphabetic)
+        });
+        if start < i && valid_domain {
+            out.push_str(&input[copied..start]);
+            out.push_str(REDACTED_EMAIL);
+            copied = end;
+            i = end;
+        } else {
+            i += marker;
+        }
+    }
+    out.push_str(&input[copied..]);
+    out
+}
+
+fn is_base64_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+}
+
+fn is_bearer_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'~' | b'+' | b'/' | b'=' | b'-' | b'_')
+}
+
+/// Redacts `Basic <base64>` and `Bearer <token>` credentials that are not preceded by an
+/// `Authorization` key. Tokens shorter than 8 bytes are left alone.
+fn redact_standalone_schemes(input: &str) -> String {
+    const MIN_TOKEN_LEN: usize = 8;
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut copied = 0;
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] != b'@' {
-            i += 1;
-            continue;
+        let at_boundary = i == 0 || !is_word_byte(bytes[i - 1]);
+        if at_boundary {
+            let rest = &bytes[i..];
+            let scheme = if starts_with_ignore_case(rest, "basic") {
+                Some(("basic", is_base64_byte as fn(u8) -> bool))
+            } else if starts_with_ignore_case(rest, "bearer") {
+                Some(("bearer", is_bearer_byte as fn(u8) -> bool))
+            } else {
+                None
+            };
+            if let Some((name, is_token_byte)) = scheme {
+                let after = i + name.len();
+                let token_start = skip_whitespace(bytes, after);
+                if token_start > after {
+                    let mut end = token_start;
+                    while end < bytes.len() && is_token_byte(bytes[end]) {
+                        end += 1;
+                    }
+                    if end - token_start >= MIN_TOKEN_LEN {
+                        out.extend_from_slice(&bytes[copied..token_start]);
+                        out.extend_from_slice(REDACTED.as_bytes());
+                        copied = end;
+                        i = end;
+                        continue;
+                    }
+                }
+            }
         }
-        let mut start = i;
-        while start > copied && is_email_local_byte(bytes[start - 1]) {
-            start -= 1;
-        }
-        let mut end = i + 1;
-        while end < bytes.len() && is_email_domain_byte(bytes[end]) {
-            end += 1;
-        }
-        while end > i + 1 && matches!(bytes[end - 1], b'.' | b'-') {
-            end -= 1;
-        }
-        let domain = &bytes[i + 1..end];
-        let valid_domain = domain.iter().rposition(|&b| b == b'.').is_some_and(|dot| {
-            dot > 0
-                && domain.len() > dot + 2
-                && domain[dot + 1..].iter().all(|b| b.is_ascii_alphabetic())
-        });
-        if start < i && valid_domain {
-            out.extend_from_slice(&bytes[copied..start]);
-            out.extend_from_slice(REDACTED_EMAIL.as_bytes());
-            copied = end;
-            i = end;
-        } else {
-            i += 1;
-        }
+        i += 1;
     }
     out.extend_from_slice(&bytes[copied..]);
     String::from_utf8_lossy(&out).into_owned()
@@ -449,6 +618,32 @@ mod tests {
         let out = redact_str("tópico ✔ content=\"ünïcode bödy\" 🎉 user@exämple.com");
         assert!(!out.contains("bödy"));
         assert!(out.contains('🎉'));
+    }
+
+    #[test]
+    fn redacts_non_ascii_emails() {
+        for input in ["user@exämple.com", "josé@büro.de", "a%40b.org"] {
+            assert_eq!(redact_str(input), REDACTED_EMAIL, "{input}");
+        }
+        assert_eq!(redact_str("x josé@büro.de."), "x [REDACTED_EMAIL].");
+    }
+
+    #[test]
+    fn redacts_standalone_basic_and_bearer() {
+        let out = redact_str("sent Basic dXNlcjpwYXNz and bearer abc.def-ghi_jkl=");
+        assert_eq!(out, "sent Basic [REDACTED] and bearer [REDACTED]");
+        assert_eq!(redact_str("Basic idea"), "Basic idea");
+    }
+
+    #[test]
+    fn redacts_login_deep_link() {
+        let out = redact_str(
+            "zulip://login?otp_encrypted_api_key=0a1b2c&email=owner%40zune.test&user_id=1&realm=x",
+        );
+        assert_eq!(
+            out,
+            "zulip://login?otp_encrypted_api_key=[REDACTED]&email=[REDACTED]&user_id=1&realm=x"
+        );
     }
 
     #[test]

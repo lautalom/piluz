@@ -12,6 +12,8 @@ use url::Url;
 
 use crate::SecretString;
 
+const REDACTED: &str = "[REDACTED]";
+
 /// `GET /api/v1/server_settings`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerSettings {
@@ -757,7 +759,7 @@ impl<'de> Deserialize<'de> for ZulipEventEnvelope {
 }
 
 /// Generic body for event types Zune does not model field by field yet.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RawEvent {
     #[serde(default)]
     pub op: Option<String>,
@@ -765,9 +767,19 @@ pub struct RawEvent {
     pub fields: Map<String, Value>,
 }
 
+/// Prints `op` and the number of fields. The field values can hold emails and message text.
+impl fmt::Debug for RawEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawEvent")
+            .field("op", &self.op)
+            .field("field_count", &self.fields.len())
+            .finish()
+    }
+}
+
 /// Events from `GET /events` (docs/ground-truth.md §2.2). Unknown future types deserialize to
 /// [`ZulipEvent::Unknown`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ZulipEvent {
     Heartbeat,
@@ -897,6 +909,182 @@ pub enum ZulipEvent {
     WebReloadClient(RawEvent),
     #[serde(other)]
     Unknown,
+}
+
+/// `Debug` never prints `rendered_content`, `Submessage::content`, or the free-form maps of
+/// `Subscription` and `Typing` events (which can carry emails). Raw events print through
+/// [`RawEvent`]'s redacted `Debug`.
+impl fmt::Debug for ZulipEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        macro_rules! raw {
+            ($name:literal, $raw:expr) => {
+                f.debug_tuple($name).field($raw).finish()
+            };
+        }
+        match self {
+            Self::Heartbeat => f.write_str("Heartbeat"),
+            Self::Unknown => f.write_str("Unknown"),
+            Self::Message {
+                message,
+                flags,
+                local_message_id,
+            } => f
+                .debug_struct("Message")
+                .field("message", message)
+                .field("flags", flags)
+                .field("local_message_id", local_message_id)
+                .finish(),
+            Self::UpdateMessage {
+                message_id,
+                message_ids,
+                rendering_only,
+                stream_id,
+                new_stream_id,
+                orig_subject,
+                subject,
+                rendered_content,
+                flags,
+            } => f
+                .debug_struct("UpdateMessage")
+                .field("message_id", message_id)
+                .field("message_ids", message_ids)
+                .field("rendering_only", rendering_only)
+                .field("stream_id", stream_id)
+                .field("new_stream_id", new_stream_id)
+                .field("orig_subject", orig_subject)
+                .field("subject", subject)
+                .field(
+                    "rendered_content",
+                    &rendered_content.as_ref().map(|_| REDACTED),
+                )
+                .field("flags", flags)
+                .finish(),
+            Self::DeleteMessage {
+                message_ids,
+                message_id,
+                message_type,
+                stream_id,
+                topic,
+            } => f
+                .debug_struct("DeleteMessage")
+                .field("message_ids", message_ids)
+                .field("message_id", message_id)
+                .field("message_type", message_type)
+                .field("stream_id", stream_id)
+                .field("topic", topic)
+                .finish(),
+            Self::UpdateMessageFlags {
+                op,
+                flag,
+                messages,
+                all,
+            } => f
+                .debug_struct("UpdateMessageFlags")
+                .field("op", op)
+                .field("flag", flag)
+                .field("messages", messages)
+                .field("all", all)
+                .finish(),
+            Self::Reaction {
+                op,
+                message_id,
+                user_id,
+                emoji_name,
+                emoji_code,
+                reaction_type,
+            } => f
+                .debug_struct("Reaction")
+                .field("op", op)
+                .field("message_id", message_id)
+                .field("user_id", user_id)
+                .field("emoji_name", emoji_name)
+                .field("emoji_code", emoji_code)
+                .field("reaction_type", reaction_type)
+                .finish(),
+            Self::Submessage {
+                message_id,
+                sender_id,
+                submessage_id,
+                msg_type,
+                content: _,
+            } => f
+                .debug_struct("Submessage")
+                .field("message_id", message_id)
+                .field("sender_id", sender_id)
+                .field("submessage_id", submessage_id)
+                .field("msg_type", msg_type)
+                .field("content", &REDACTED)
+                .finish(),
+            Self::UserTopic(dto) => f.debug_tuple("UserTopic").field(dto).finish(),
+            Self::Subscription {
+                op,
+                stream_id,
+                property,
+                value: _,
+                rest,
+            } => f
+                .debug_struct("Subscription")
+                .field("op", op)
+                .field("stream_id", stream_id)
+                .field("property", property)
+                .field("value", &REDACTED)
+                .field("rest_field_count", &rest.len())
+                .finish(),
+            Self::Typing {
+                op,
+                message_type,
+                stream_id,
+                topic,
+                rest,
+            } => f
+                .debug_struct("Typing")
+                .field("op", op)
+                .field("message_type", message_type)
+                .field("stream_id", stream_id)
+                .field("topic", topic)
+                .field("rest_field_count", &rest.len())
+                .finish(),
+            Self::AlertWords(r) => raw!("AlertWords", r),
+            Self::Attachment(r) => raw!("Attachment", r),
+            Self::ChannelFolder(r) => raw!("ChannelFolder", r),
+            Self::CustomProfileFields(r) => raw!("CustomProfileFields", r),
+            Self::DefaultStreamGroups(r) => raw!("DefaultStreamGroups", r),
+            Self::DefaultStreams(r) => raw!("DefaultStreams", r),
+            Self::Device(r) => raw!("Device", r),
+            Self::Drafts(r) => raw!("Drafts", r),
+            Self::HasGoogleMeetToken(r) => raw!("HasGoogleMeetToken", r),
+            Self::HasWebexToken(r) => raw!("HasWebexToken", r),
+            Self::HasZoomToken(r) => raw!("HasZoomToken", r),
+            Self::InvitesChanged(r) => raw!("InvitesChanged", r),
+            Self::MutedTopics(r) => raw!("MutedTopics", r),
+            Self::MutedUsers(r) => raw!("MutedUsers", r),
+            Self::NavigationView(r) => raw!("NavigationView", r),
+            Self::OnboardingSteps(r) => raw!("OnboardingSteps", r),
+            Self::Presence(r) => raw!("Presence", r),
+            Self::Realm(r) => raw!("Realm", r),
+            Self::RealmBot(r) => raw!("RealmBot", r),
+            Self::RealmDomains(r) => raw!("RealmDomains", r),
+            Self::RealmEmoji(r) => raw!("RealmEmoji", r),
+            Self::RealmExport(r) => raw!("RealmExport", r),
+            Self::RealmExportConsent(r) => raw!("RealmExportConsent", r),
+            Self::RealmFilters(r) => raw!("RealmFilters", r),
+            Self::RealmLinkifiers(r) => raw!("RealmLinkifiers", r),
+            Self::RealmPlaygrounds(r) => raw!("RealmPlaygrounds", r),
+            Self::RealmUser(r) => raw!("RealmUser", r),
+            Self::RealmUserSettingsDefaults(r) => raw!("RealmUserSettingsDefaults", r),
+            Self::Reminders(r) => raw!("Reminders", r),
+            Self::Restart(r) => raw!("Restart", r),
+            Self::SavedSnippets(r) => raw!("SavedSnippets", r),
+            Self::ScheduledMessages(r) => raw!("ScheduledMessages", r),
+            Self::Stream(r) => raw!("Stream", r),
+            Self::TypingEditMessage(r) => raw!("TypingEditMessage", r),
+            Self::UrlEmbedData(r) => raw!("UrlEmbedData", r),
+            Self::UserGroup(r) => raw!("UserGroup", r),
+            Self::UserSettings(r) => raw!("UserSettings", r),
+            Self::UserStatus(r) => raw!("UserStatus", r),
+            Self::WebReloadClient(r) => raw!("WebReloadClient", r),
+        }
+    }
 }
 
 #[cfg(test)]

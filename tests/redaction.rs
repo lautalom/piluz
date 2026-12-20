@@ -1,0 +1,256 @@
+//! End-to-end log redaction: every sensitive artifact is logged through the same subscriber
+//! pipeline `init_redacting_tracing` installs, and none of it may appear in the output.
+
+#![allow(clippy::expect_used)]
+
+use std::io;
+use std::sync::{Arc, Mutex};
+
+use tracing::level_filters::LevelFilter;
+use tracing_subscriber::fmt::MakeWriter;
+use zapi::{
+    ApiError, ApiKeyResponse, Credentials, MessageDto, RawEvent, SecretString, SendMessageRequest,
+    UpdateMessageRequest, ZulipEvent,
+};
+use zmodel::{DraftText, MessageView};
+use zplatform::logging::build_redacting_subscriber;
+use zstore::StoredMessage;
+
+const API_KEY: &str = "abcdEFGH1234ijklMNOP5678qrstUVWX";
+const OTP_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const BASIC: &str = "dXNlckBleGFtcGxlLmNvbTpzZWNyZXQ=";
+const BEARER: &str = "tok_9f8e7d6c5b4a.payload-xyz";
+const OWNER: &str = "owner@zune.test";
+const BODY: &str = "hello secret plan\nline two of the body";
+
+#[derive(Clone, Default)]
+struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+impl SharedBuf {
+    fn contents(&self) -> String {
+        let bytes = self.0.lock().map(|g| g.clone()).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+impl io::Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_| io::Error::other("poisoned"))?
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for SharedBuf {
+    type Writer = SharedBuf;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn capture(f: impl FnOnce()) -> String {
+    let buf = SharedBuf::default();
+    let subscriber = build_redacting_subscriber(buf.clone(), LevelFilter::TRACE);
+    tracing::subscriber::with_default(subscriber, f);
+    buf.contents()
+}
+
+fn assert_clean(out: &str, forbidden: &[&str]) {
+    for f in forbidden {
+        assert!(!out.contains(f), "{f:?} leaked in:\n{out}");
+    }
+}
+
+fn message_dto() -> MessageDto {
+    let json = serde_json::json!({
+        "id": 42,
+        "sender_id": 7,
+        "sender_full_name": "Alice Smith",
+        "sender_email": "alice.smith@company.co.uk",
+        "type": "stream",
+        "stream_id": 9,
+        "subject": "planning",
+        "display_recipient": "general",
+        "content": "<p>launch codes: swordfish</p>",
+        "timestamp": 1_700_000_000,
+        "flags": ["read"],
+    });
+    serde_json::from_value(json).expect("fixture message parses")
+}
+
+#[test]
+fn secret_and_message_types_never_reach_the_log() {
+    let dto = message_dto();
+    let view = MessageView::from_dto(&dto, "https://zune.test").expect("conversation resolves");
+    let stored = StoredMessage::from_view(&view, dto.content.clone());
+    let credentials = Credentials {
+        realm_url: "https://zune.test".parse().expect("url"),
+        username: OWNER.to_owned(),
+        api_key: SecretString::new(API_KEY),
+    };
+    let key_response: ApiKeyResponse =
+        serde_json::from_value(serde_json::json!({"api_key": API_KEY, "user_id": 7}))
+            .expect("api key response parses");
+    let send = SendMessageRequest {
+        to: zapi::MessageDestination::Channel {
+            channel_id: 9,
+            topic: "planning".to_owned(),
+        },
+        content: "send body swordfish".to_owned(),
+        queue_id: None,
+        local_id: None,
+        read_by_sender: None,
+    };
+    let update = UpdateMessageRequest {
+        content: Some("edit body swordfish".to_owned()),
+        topic: None,
+        stream_id: None,
+        propagate_mode: None,
+        send_notification_to_old_thread: None,
+        send_notification_to_new_thread: None,
+        prev_content_sha256: None,
+    };
+    let update_event = ZulipEvent::UpdateMessage {
+        message_id: Some(42),
+        message_ids: vec![42],
+        rendering_only: false,
+        stream_id: Some(9),
+        new_stream_id: None,
+        orig_subject: None,
+        subject: None,
+        rendered_content: Some("<p>rendered swordfish</p>".to_owned()),
+        flags: vec![],
+    };
+    let sub_event = ZulipEvent::Submessage {
+        message_id: 42,
+        sender_id: 7,
+        submessage_id: 1,
+        msg_type: "widget".to_owned(),
+        content: "{\"poll\":\"swordfish\"}".to_owned(),
+    };
+    let mut fields = serde_json::Map::new();
+    fields.insert("email".into(), OWNER.into());
+    fields.insert("note".into(), "raw swordfish text".into());
+    let raw = RawEvent {
+        op: Some("update".to_owned()),
+        fields,
+    };
+    let raw_event = ZulipEvent::Presence(raw.clone());
+    let http = ApiError::Http {
+        status: 400,
+        code: Some("BAD_REQUEST".to_owned()),
+        message: format!("Invalid user: {OWNER}"),
+    };
+    let draft = DraftText("draft swordfish".to_owned());
+
+    let out = capture(|| {
+        tracing::info!(secret = ?SecretString::new(API_KEY), "secret {:?} {}", SecretString::new(API_KEY), SecretString::new(API_KEY));
+        tracing::info!("credentials {credentials:?} {credentials}");
+        tracing::info!("api key response {key_response:?}");
+        tracing::info!("dto {dto:?}");
+        tracing::info!("view {view:?}");
+        tracing::info!("stored {stored:?}");
+        tracing::info!("send {send:?}");
+        tracing::info!("update {update:?}");
+        tracing::info!("event {update_event:?}");
+        tracing::info!("event {sub_event:?}");
+        tracing::info!("event {raw_event:?}");
+        tracing::info!("raw {raw:?}");
+        tracing::error!("error {http:?} / {http}");
+        tracing::info!("draft {draft:?}");
+    });
+
+    assert_clean(
+        &out,
+        &[
+            API_KEY,
+            OWNER,
+            "alice.smith",
+            "Alice Smith",
+            "company.co.uk",
+            "swordfish",
+            "launch codes",
+        ],
+    );
+    assert!(out.contains("[REDACTED]"), "{out}");
+}
+
+#[test]
+fn structured_fields_are_redacted_by_name() {
+    let text = BODY.to_owned();
+    let out = capture(|| {
+        tracing::info!(body = %text, "sending");
+        tracing::debug!(content = %text, "editing");
+        tracing::error!(email = ?OWNER, "login failed");
+        tracing::info!(api_key = ?API_KEY, "key stored");
+        tracing::info!(authorization = ?format!("Basic {BASIC}"), "request");
+        tracing::info!(draft = %text, "saving draft");
+        tracing::info!(Body = %text, queue_id = "1517975029:0", "mixed case name");
+    });
+    assert_clean(
+        &out,
+        &["hello", "secret plan", "line two", OWNER, API_KEY, BASIC],
+    );
+    assert!(out.contains("body=[REDACTED]"), "{out}");
+    assert!(out.contains("queue_id=\"1517975029:0\""), "{out}");
+}
+
+#[test]
+fn raw_log_messages_are_scrubbed() {
+    let out = capture(|| {
+        tracing::info!("Authorization: Basic {BASIC}");
+        tracing::info!("header was Basic {BASIC} for the request");
+        tracing::info!("header was Bearer {BEARER} for the request");
+        tracing::info!("GET /user_uploads/1/a.png?api_key={API_KEY}&size=2");
+        tracing::info!(
+            "opened zulip://login?otp_encrypted_api_key={OTP_HEX}&email=owner%40zune.test&user_id=1&realm=https%3A%2F%2Fzune.test"
+        );
+        tracing::info!("mail from alice.smith+tag@company.co.uk today");
+        tracing::info!("mail from josé@exämple.com and josé@büro.de today");
+        tracing::info!("bare key {API_KEY} here");
+        tracing::info!("bare otp {OTP_HEX} here");
+    });
+    assert_clean(
+        &out,
+        &[
+            BASIC,
+            BEARER,
+            API_KEY,
+            OTP_HEX,
+            "owner%40zune.test",
+            "alice.smith",
+            "company.co.uk",
+            "josé",
+            "exämple",
+            "büro",
+        ],
+    );
+    assert!(out.contains("size=2"), "{out}");
+    assert!(out.contains("user_id=1"), "{out}");
+    assert!(out.contains("[REDACTED_EMAIL]"), "{out}");
+}
+
+#[test]
+fn operational_logs_stay_readable() {
+    let out = capture(|| {
+        tracing::info!(feature_level = 277, queue_id = "1517975029:0", "registered");
+        tracing::info!("response content-type: application/json");
+        tracing::info!("ping @mention and a@b");
+    });
+    for readable in [
+        "feature_level=277",
+        "queue_id=\"1517975029:0\"",
+        "content-type: application/json",
+        "@mention",
+        "a@b",
+    ] {
+        assert!(out.contains(readable), "{readable:?} missing from:\n{out}");
+    }
+}

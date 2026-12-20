@@ -21,5 +21,13 @@ zsync.workspace = true
 zui.workspace = true
 tracing.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
+
+[[test]]
+name = "redaction"
+path = "../../tests/redaction.rs"
+
 [lints]
 workspace = true
