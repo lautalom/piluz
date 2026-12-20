@@ -7,8 +7,9 @@
 //! within 1 s.
 //!
 //! `draft_survives_sigkill_mid_typing` re-runs this test binary as a child process that types
-//! a Draft and is then killed with `SIGKILL`, without `shutdown` or `flush_drafts`, and checks
-//! that a fresh host restores the Draft before any network call.
+//! a Draft into an offline host, waits past the 50 ms write debounce, reports `READY`, and
+//! parks. The parent then kills it with `SIGKILL`, so neither `shutdown` nor `flush_drafts`
+//! runs, and checks that a fresh offline host restores the Draft from SQLite.
 //!
 //! Every test writes through the redacting log subscriber, and each asserts that no email,
 //! API key, Draft or message text, file name, local path, or upload URL reached it.
@@ -728,8 +729,9 @@ fn outgoing_typing_starts_on_edit_and_stops_when_idle() {
     );
     let deadline = Instant::now() + SETUP_TIMEOUT;
     let mut seen = Vec::new();
+    // The host is not polled here: `type_draft` already handed `start` to the supervisor,
+    // and a poll past the idle deadline would send `stop` too.
     while !seen.iter().any(|op| op == "start") && Instant::now() < deadline {
-        host.poll_once();
         seen.extend(own_typing_ops(&rt, &observer, &reg.queue_id, &mut last_id));
     }
     assert_eq!(seen, vec!["start".to_owned()], "typing start not sent once");

@@ -827,13 +827,15 @@ impl AppHost {
     }
 
     /// Advances the model clock to `now_ms` (never backwards) and drops expired typing
-    /// indicators, re-projecting the view when one went away. Returns whether any did.
+    /// indicators, re-projecting the view when one went away. Returns whether any did. The
+    /// typing wakeup is re-armed or cancelled either way, since the tick may also have sent
+    /// this client's own typing `stop`.
     pub fn tick_now(&mut self, now_ms: u64) -> bool {
         let changed = self.tick(now_ms);
         if changed {
             self.view.sync_from_app_state(&self.app_state);
-            self.schedule_typing_wakeup();
         }
+        self.schedule_typing_wakeup();
         changed
     }
 
@@ -938,7 +940,13 @@ impl AppHost {
                 filename,
                 result,
             } => {
+                // The read took time: the Account may have lost its connection meanwhile.
+                let online = self
+                    .app_state
+                    .account(&account)
+                    .is_some_and(|a| a.connection == ConnectionState::Connected);
                 let result = match result {
+                    Ok(_) if !online => Err(OFFLINE_UPLOAD.to_owned()),
                     Ok(bytes) => {
                         let command = SyncCommand::UploadFile {
                             key: key.clone(),
@@ -1966,6 +1974,62 @@ mod tests {
         assert!(
             host.typing_wakeup.is_none(),
             "cancelled once typing stopped"
+        );
+    }
+
+    #[test]
+    fn tick_now_past_the_idle_deadline_cancels_the_wakeup() {
+        let (mut host, _) = typing_host();
+        let id = host.app_state.accounts[0].id.clone();
+        host.app_state.active_account = Some(id);
+        host.app_state.accounts[0].connection = ConnectionState::Connected;
+        host.view.pending_actions.push(UiAction::EditDraft {
+            key: DraftKey::Conversation(ConversationKey::channel_topic(ChannelId(1), "t")),
+            text: zmodel::DraftText("h".to_owned()),
+        });
+        host.poll_once();
+        let Some(deadline) = host.typing_wakeup.as_ref().map(|w| w.0) else {
+            panic!("no wakeup armed");
+        };
+        // Only the outgoing typing state changes, which `tick_now` does not report.
+        assert!(!host.tick_now(deadline));
+        assert!(host.app_state.accounts[0].outgoing_typing.is_none());
+        assert!(host.typing_wakeup.is_none(), "stale wakeup left armed");
+        assert_eq!(
+            typing_ops(&host),
+            vec![zapi::TypingOp::Start, zapi::TypingOp::Stop]
+        );
+    }
+
+    #[test]
+    fn a_file_read_finished_after_going_offline_fails_the_upload() {
+        let (mut host, _) = typing_host();
+        let id = host.app_state.accounts[0].id.clone();
+        host.app_state.active_account = Some(id.clone());
+        host.app_state.accounts[0].connection = ConnectionState::Backoff {
+            attempt: 1,
+            retry_in_ms: 500,
+        };
+        let sent = host.events_tx.send(HostEvent::FileRead {
+            account: id,
+            key: DraftKey::Conversation(ConversationKey::channel_topic(ChannelId(1), "t")),
+            filename: "a.png".to_owned(),
+            result: Ok(vec![1, 2, 3]),
+        });
+        assert!(sent.is_ok());
+        host.poll_once();
+        assert_eq!(
+            host.app_state.accounts[0].upload_state,
+            zmodel::UploadState::Failed {
+                reason: OFFLINE_UPLOAD.to_owned()
+            }
+        );
+        assert!(
+            !host
+                .dropped_commands
+                .iter()
+                .any(|c| matches!(c, SyncCommand::UploadFile { .. })),
+            "upload forwarded while offline"
         );
     }
 

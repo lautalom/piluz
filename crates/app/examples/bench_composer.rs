@@ -184,7 +184,7 @@ fn seed(data_dir: &Path) {
     store.upsert_messages(&rows).expect("cache messages");
 }
 
-/// One pass of the typing script: 48 keystrokes.
+/// One pass of the typing script: 45 keystrokes (`SelectNext` sends two).
 fn script_pass() -> Vec<Step> {
     let mut steps: Vec<Step> = "Hello team, ".chars().map(Step::Char).collect();
     steps.extend("@co".chars().map(Step::Char));
