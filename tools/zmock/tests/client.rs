@@ -1595,13 +1595,15 @@ async fn re_register_reflects_server_side_unread_state() -> TestResult {
     s.update_flags_server(&[102], true, "read");
     let gone = s.post_as(11, "Mock Friend", 5, "welcome", "<p>gone</p>", &[]);
     assert!(s.delete_message_server(gone));
-    s.set_user_topic_server(5, "news", 1);
+    // Muting matches the Topic case-insensitively.
+    s.set_user_topic_server(5, "NEWS", 1);
 
     // The supervisor re-registers after BAD_EVENT_QUEUE_ID; the new snapshot must match.
     s.expire_all_queues();
     let reg = c.register(&RegisterRequest::default()).await?;
     let unread = reg.unread_msgs.ok_or("no unread_msgs")?;
-    assert_eq!(unread.count, 4);
+    // `b` is in a muted Topic: listed under streams, left out of the count.
+    assert_eq!(unread.count, 3);
     let streams: Vec<(u64, &str, &[u64])> = unread
         .streams
         .iter()
@@ -1637,7 +1639,85 @@ async fn re_register_reflects_server_side_unread_state() -> TestResult {
     );
     let topics = reg.user_topics.ok_or("no user_topics")?;
     assert_eq!(topics.len(), 1);
-    assert_eq!(topics[0].topic_name, "news");
+    assert_eq!(topics[0].topic_name, "NEWS");
+    assert_eq!(topics[0].visibility_policy, 1);
+
+    // Wildcard mentions count only outside muted Topics; a direct mention always counts,
+    // and DMs are never muted. Topic spellings that differ only in case share one entry.
+    let muted_wild = s.post_as(
+        11,
+        "Mock Friend",
+        5,
+        "News",
+        "<p>w</p>",
+        &["stream_wildcard_mentioned"],
+    );
+    let muted_topic_wild = s.post_as(
+        11,
+        "Mock Friend",
+        5,
+        "news",
+        "<p>w</p>",
+        &["topic_wildcard_mentioned"],
+    );
+    let muted_direct = s.post_as(11, "Mock Friend", 5, "news", "<p>m</p>", &["mentioned"]);
+    let open_wild = s.post_as(
+        11,
+        "Mock Friend",
+        5,
+        "Welcome",
+        "<p>w</p>",
+        &["topic_wildcard_mentioned"],
+    );
+    let open_stream_wild = s.post_as(
+        11,
+        "Mock Friend",
+        5,
+        "welcome",
+        "<p>w</p>",
+        &["stream_wildcard_mentioned"],
+    );
+    let dm_wild = s.post_dm_as(
+        11,
+        "Mock Friend",
+        &[10],
+        "<p>w</p>",
+        &["wildcard_mentioned"],
+    );
+    s.expire_all_queues();
+    let unread = c
+        .register(&RegisterRequest::default())
+        .await?
+        .unread_msgs
+        .ok_or("no unread_msgs")?;
+    // a, dm, group from before, plus the two open-Topic wildcards and the DM wildcard.
+    assert_eq!(unread.count, 6);
+    assert_eq!(
+        unread.mentions,
+        [b, muted_direct, open_wild, open_stream_wild, dm_wild]
+    );
+    let streams: Vec<(&str, Vec<u64>)> = unread
+        .streams
+        .iter()
+        .map(|s| (s.topic.as_str(), s.unread_message_ids.clone()))
+        .collect();
+    assert_eq!(
+        streams,
+        [
+            ("welcome", vec![a, open_wild, open_stream_wild]),
+            ("news", vec![b, muted_wild, muted_topic_wild, muted_direct]),
+        ]
+    );
+
+    // Unmuting brings the Topic back into the count and its wildcards into mentions.
+    s.set_user_topic_server(5, "nEwS", 0);
+    let unread = c
+        .register(&RegisterRequest::default())
+        .await?
+        .unread_msgs
+        .ok_or("no unread_msgs")?;
+    assert_eq!(unread.count, 10);
+    assert_eq!(unread.mentions.len(), 7);
     s.shutdown().await;
     Ok(())
 }
@@ -1661,6 +1741,60 @@ async fn fixture_register_is_replayed_unchanged_after_mutations() -> TestResult 
     let reg = c.register(&RegisterRequest::default()).await?;
     assert_eq!(reg.unread_msgs.map(|u| u.count), Some(7));
     assert_eq!(reg.user_topics.map(|t| t.len()), Some(0));
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn submessage_ids_continue_after_fixture_submessages() -> TestResult {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/zulip-13.5");
+    let mut config = MockConfig::new(FEATURE_LEVEL_13_5);
+    config.fixtures = zmock::Fixtures::load_dir(&root)?;
+    let s = MockServer::spawn(config).await?;
+    let c = client(&s)?;
+    let history = c
+        .get_messages(&GetMessagesQuery::newest(vec![], 100))
+        .await?;
+    let fixture_max = history
+        .messages
+        .iter()
+        .flat_map(|m| m.submessages.iter().map(|sub| sub.id))
+        .max()
+        .ok_or("the fixtures carry submessages")?;
+    let next = s
+        .append_submessage_as(22, 11, "widget", "{}")
+        .ok_or("message 22")?;
+    assert_eq!(next, fixture_max + 1);
+
+    // A message added later with a higher submessage id moves the counter past it.
+    let mut extra = channel_message(900, 4, "general", "widgets", "poll");
+    extra["submessages"] = json!([{"id": 50, "message_id": 900, "sender_id": 11,
+                                   "msg_type": "widget", "content": "{}"}]);
+    s.add_message(extra);
+    assert_eq!(s.append_submessage_as(900, 11, "widget", "{}"), Some(51));
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn delay_blackout_keeps_a_queued_out_of_order_rule() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let (queue, last) = register_queue(&c).await?;
+    s.post_as(11, "Mock Friend", 5, "welcome", "<p>1</p>", &[]);
+    s.post_as(11, "Mock Friend", 5, "welcome", "<p>2</p>", &[]);
+    s.push_fault(Fault::OutOfOrderEvents);
+    s.set_blackout(Some(Fault::Delay(Duration::from_millis(50))));
+    let slow = c.get_events(&queue, last, POLL).await?;
+    assert_eq!(slow.events.iter().map(|e| e.id).collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(s.pending_faults(), 1);
+    s.set_blackout(None);
+    let reversed = c.get_events(&queue, last, POLL).await?;
+    assert_eq!(
+        reversed.events.iter().map(|e| e.id).collect::<Vec<_>>(),
+        [1, 0]
+    );
+    assert_eq!(s.pending_faults(), 0);
     s.shutdown().await;
     Ok(())
 }

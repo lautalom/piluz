@@ -556,11 +556,17 @@ async fn queue_expiry_drops_stale_fetches() -> TestResult {
     let (s, sup, rec) = start(mock, fast_sync(20, 100)).await?;
     connected(&rec).await?;
     s.push_fault_for("/api/v1/messages", Fault::Delay(Duration::from_millis(600)));
+    let requests_before = s.request_count();
     sup.send(SyncCommand::FetchHistory {
         conversation: ConversationKey::channel_topic(ChannelId(CHANNEL), "chaos"),
         query: GetMessagesQuery::newest(vec![], 10),
     })?;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Expire only once the fetch has reached the server and is sitting in its delay: a new
+    // request arrived and it took the delay rule.
+    rec.wait_until("the fetch to reach the server", WAIT, |_| {
+        (s.request_count() > requests_before && s.pending_faults() == 0).then_some(())
+    })
+    .await?;
     s.expire_all_queues();
     rec.wait_until("re-registration", WAIT, |sig| {
         (registrations(sig).len() == 2).then_some(())

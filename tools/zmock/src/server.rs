@@ -50,9 +50,17 @@ pub(crate) struct State {
     pub requests: u64,
     /// While set, every request gets this fault and one-shot rules are left alone.
     pub blackout: Option<Fault>,
-    /// `(stream_id, topic) -> (visibility_policy, last_updated)`; policy 0 is not stored.
-    user_topics: BTreeMap<(u64, String), (u8, i64)>,
+    /// `(stream_id, lower-cased topic) -> policy`. Topic names match case-insensitively, as
+    /// in Zulip; policy 0 is not stored.
+    user_topics: BTreeMap<(u64, String), UserTopic>,
     next_submessage_id: u64,
+}
+
+struct UserTopic {
+    /// The name as last set, which `/register` reports.
+    name: String,
+    policy: u8,
+    last_updated: i64,
 }
 
 pub(crate) struct Shared {
@@ -67,6 +75,7 @@ impl State {
         let mut messages = fixtures.messages.unwrap_or_else(fixtures::canned_messages);
         messages.sort_by_key(message_id);
         let next_message_id = messages.iter().map(message_id).max().unwrap_or(0) + 1;
+        let next_submessage_id = messages.iter().map(max_submessage_id).max().unwrap_or(0) + 1;
         let uploads = fixtures
             .uploads
             .into_iter()
@@ -95,7 +104,7 @@ impl State {
             requests: 0,
             blackout: None,
             user_topics: BTreeMap::new(),
-            next_submessage_id: 1,
+            next_submessage_id,
         }
     }
 
@@ -109,6 +118,7 @@ impl State {
 
     pub fn add_message(&mut self, message: Value) {
         self.next_message_id = self.next_message_id.max(message_id(&message) + 1);
+        self.next_submessage_id = self.next_submessage_id.max(max_submessage_id(&message) + 1);
         self.messages.push(message);
         self.messages.sort_by_key(message_id);
     }
@@ -334,11 +344,16 @@ impl State {
 
     pub fn set_user_topic(&mut self, stream_id: u64, topic: &str, policy: u8) {
         let now = unix_now();
-        let key = (stream_id, topic.to_owned());
+        let key = (stream_id, topic.to_lowercase());
         if policy == 0 {
             self.user_topics.remove(&key);
         } else {
-            self.user_topics.insert(key, (policy, now));
+            let entry = UserTopic {
+                name: topic.to_owned(),
+                policy,
+                last_updated: now,
+            };
+            self.user_topics.insert(key, entry);
         }
         let event = json!({
             "type": "user_topic",
@@ -418,7 +433,17 @@ impl State {
         changed
     }
 
+    /// Whether the mock user muted this Topic. The mock has no Channel muting, so of
+    /// Zulip's rules (docs/ground-truth.md section 2.6) only "topic policy muted (1)" applies.
+    fn topic_muted(&self, stream_id: u64, topic: &str) -> bool {
+        self.user_topics
+            .get(&(stream_id, topic.to_lowercase()))
+            .is_some_and(|t| t.policy == 1)
+    }
+
     /// `unread_msgs` built from the stored messages: every message without the `read` flag.
+    /// Messages in muted Topics are listed under `streams` but left out of `count`, and their
+    /// wildcard mentions are not listed under `mentions`.
     fn unread_msgs(&self) -> Value {
         let me = self.config.user_id;
         let mut streams: Vec<(u64, String, Vec<u64>)> = Vec::new();
@@ -428,8 +453,21 @@ impl State {
         let mut count = 0u64;
         for m in self.messages.iter().filter(|m| !has_flag(m, "read")) {
             let id = message_id(m);
-            count += 1;
-            if has_flag(m, "mentioned") || has_flag(m, "wildcard_mentioned") {
+            let muted = channel_of(m).is_some_and(|stream_id| {
+                let topic = m.get("subject").and_then(Value::as_str).unwrap_or_default();
+                self.topic_muted(stream_id, topic)
+            });
+            if !muted {
+                count += 1;
+            }
+            let wildcard = [
+                "stream_wildcard_mentioned",
+                "topic_wildcard_mentioned",
+                "wildcard_mentioned",
+            ]
+            .iter()
+            .any(|f| has_flag(m, f));
+            if has_flag(m, "mentioned") || (wildcard && !muted) {
                 mentions.push(id);
             }
             if is_direct(m) {
@@ -462,9 +500,11 @@ impl State {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
+                // Zulip groups Topics case-insensitively; the first spelling seen is kept.
+                let folded = topic.to_lowercase();
                 match streams
                     .iter_mut()
-                    .find(|(s, t, _)| *s == stream_id && *t == topic)
+                    .find(|(s, t, _)| *s == stream_id && t.to_lowercase() == folded)
                 {
                     Some((_, _, ids)) => ids.push(id),
                     None => streams.push((stream_id, topic, vec![id])),
@@ -496,12 +536,12 @@ impl State {
         Value::Array(
             self.user_topics
                 .iter()
-                .map(|((stream_id, topic), (policy, updated))| {
+                .map(|((stream_id, _), topic)| {
                     json!({
                         "stream_id": stream_id,
-                        "topic_name": topic,
-                        "last_updated": updated,
-                        "visibility_policy": policy,
+                        "topic_name": topic.name,
+                        "last_updated": topic.last_updated,
+                        "visibility_policy": topic.policy,
                     })
                 })
                 .collect(),
@@ -873,7 +913,9 @@ impl Shared {
                 };
                 if !pending.is_empty() {
                     let mut events = pending;
-                    if st.take_reorder() {
+                    // A Delay blackout serves polls normally but must not use up a queued
+                    // one-shot rule.
+                    if st.blackout.is_none() && st.take_reorder() {
                         events.reverse();
                     }
                     return Outcome::Respond(events_response(events, &queue_id));
@@ -1361,6 +1403,18 @@ fn event_id(event: &Value) -> i64 {
 
 fn events_response(events: Vec<Value>, queue_id: &str) -> Response {
     ok_json(json!({ "events": events, "queue_id": queue_id }))
+}
+
+/// The highest `submessages[].id` of a message, 0 when it has none.
+fn max_submessage_id(message: &Value) -> u64 {
+    message
+        .get("submessages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|sub| sub.get("id").and_then(Value::as_u64))
+        .max()
+        .unwrap_or(0)
 }
 
 fn has_flag(message: &Value, flag: &str) -> bool {
