@@ -1,0 +1,40 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "Comment\nOther property\nContinuation\nTrailing junk",
+  "doc": {
+    "blocks": [
+      {
+        "LinkEmbed": {
+          "href": "https://example.com/",
+          "title": "Comment",
+          "description": "",
+          "image_url": null
+        }
+      },
+      {
+        "LinkEmbed": {
+          "href": "https://example.com/",
+          "title": "Other property",
+          "description": "",
+          "image_url": null
+        }
+      },
+      {
+        "LinkEmbed": {
+          "href": "https://example.com/",
+          "title": "Continuation",
+          "description": "",
+          "image_url": "https://example.com/og.png"
+        }
+      },
+      {
+        "LinkEmbed": {
+          "href": "https://example.com/",
+          "title": "Trailing junk",
+          "description": "",
+          "image_url": null
+        }
+      }
+    ]
+  }
+}

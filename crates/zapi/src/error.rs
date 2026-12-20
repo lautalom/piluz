@@ -36,14 +36,43 @@ impl From<reqwest::Error> for ApiError {
     }
 }
 
-/// Replaces any whitespace-separated word containing `@` with `[REDACTED]`, so server error
-/// text such as "Invalid user: someone@example.com" cannot carry an email address into logs.
+/// Words in server error text that are replaced with `[REDACTED]` when they contain one of
+/// these, compared ignoring ASCII case.
+const SECRET_MARKERS: &[&str] = &["@", "%40", "api_key=", "password=", "otp=", "token="];
+
+/// Shortest run of ASCII letters and digits treated as a secret (Zulip API keys have 32).
+const MIN_TOKEN_RUN: usize = 32;
+
+fn looks_secret(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    if SECRET_MARKERS.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    let mut run = 0;
+    for b in word.bytes() {
+        run = if b.is_ascii_alphanumeric() {
+            run + 1
+        } else {
+            0
+        };
+        if run >= MIN_TOKEN_RUN {
+            return true;
+        }
+    }
+    false
+}
+
+/// Replaces each whitespace-separated word that may hold personal data or a secret with
+/// `[REDACTED]`: words containing `@` or `%40` (email addresses), `api_key=`, `password=`,
+/// `otp=`, or `token=`, and words with a run of 32 or more ASCII letters and digits (API keys,
+/// one-time pads). Server error text such as "Invalid user: someone@example.com" therefore
+/// cannot carry these into logs. Words are rejoined with single spaces.
 #[cfg_attr(not(feature = "client"), allow(dead_code))]
 pub(crate) fn scrub_server_message(message: &str) -> String {
     message
-        .split(' ')
+        .split_whitespace()
         .map(|word| {
-            if word.contains('@') {
+            if looks_secret(word) {
                 "[REDACTED]"
             } else {
                 word
@@ -63,5 +92,38 @@ mod tests {
             scrub_server_message("Invalid user: someone@example.com, try again"),
             "Invalid user: [REDACTED] try again"
         );
+    }
+
+    #[test]
+    fn scrubs_encoded_emails_and_secrets() {
+        let cases = [
+            (
+                "no user someone%40example.com here",
+                "no user [REDACTED] here",
+            ),
+            ("no user someone%40EXAMPLE.com", "no user [REDACTED]"),
+            ("bad ?api_key=abc&x=1 given", "bad [REDACTED] given"),
+            ("PASSWORD=hunter2 rejected", "[REDACTED] rejected"),
+            ("otp=ff00 token=xyz", "[REDACTED] [REDACTED]"),
+            (
+                "key abcdEFGH1234ijklMNOP5678qrstUVWX invalid",
+                "key [REDACTED] invalid",
+            ),
+            (
+                "pad 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.",
+                "pad [REDACTED]",
+            ),
+            ("line\nbreak user@x.test", "line break [REDACTED]"),
+            (
+                "Stream 'general' does not exist",
+                "Stream 'general' does not exist",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(scrub_server_message(input), expected, "{input}");
+        }
+        // 31 characters is below the token threshold.
+        let short = "a".repeat(31);
+        assert_eq!(scrub_server_message(&short), short);
     }
 }

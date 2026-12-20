@@ -199,23 +199,39 @@ fn count_table_rows(doc: &RenderDoc) -> Option<(usize, usize)> {
     })
 }
 
-#[test]
-fn very_large_table_keeps_every_row() {
+fn table_html(rows: usize, cols: usize) -> String {
     let mut html = String::from("<table><thead><tr>");
-    for c in 0..12 {
+    for c in 0..cols {
         html.push_str(&format!("<th>h{c}</th>"));
     }
     html.push_str("</tr></thead><tbody>");
-    for r in 0..5_000 {
+    for r in 0..rows {
         html.push_str("<tr>");
-        for c in 0..12 {
+        for c in 0..cols {
             html.push_str(&format!("<td>{r}:{c}</td>"));
         }
         html.push_str("</tr>");
     }
     html.push_str("</tbody></table>");
-    let doc = parse_zulip_html(&html, DEFAULT_REALM);
-    assert_eq!(count_table_rows(&doc), Some((12, 5_000)));
+    html
+}
+
+#[test]
+fn large_table_keeps_every_row() {
+    // 600 rows of 12 cells is about 15 000 DOM nodes, under the parser's node cap.
+    let doc = parse_zulip_html(&table_html(600, 12), DEFAULT_REALM);
+    assert_eq!(count_table_rows(&doc), Some((12, 600)));
+}
+
+#[test]
+fn oversized_table_is_cut_at_the_node_cap() {
+    // 5 000 rows of 12 cells needs over 120 000 nodes. Rows past the cap are not built.
+    let doc = parse_zulip_html(&table_html(5_000, 12), DEFAULT_REALM);
+    let Some((headers, rows)) = count_table_rows(&doc) else {
+        panic!("expected a table");
+    };
+    assert_eq!(headers, 12);
+    assert!((500..5_000).contains(&rows), "{rows} rows");
 }
 
 #[test]

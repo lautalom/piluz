@@ -1,0 +1,51 @@
+{
+  "realm": "https://chat.zune.test/team",
+  "plain_text": "relative root fragment",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Link": {
+              "href": "https://chat.zune.test/team/user_uploads/1/a.txt",
+              "title": null,
+              "content": [
+                {
+                  "Text": "relative"
+                }
+              ]
+            }
+          },
+          {
+            "Text": " "
+          },
+          {
+            "Link": {
+              "href": "https://chat.zune.test/root",
+              "title": null,
+              "content": [
+                {
+                  "Text": "root"
+                }
+              ]
+            }
+          },
+          {
+            "Text": " "
+          },
+          {
+            "Link": {
+              "href": "https://chat.zune.test/team/#narrow/channel/1-x",
+              "title": null,
+              "content": [
+                {
+                  "Text": "fragment"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

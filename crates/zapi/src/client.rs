@@ -3,10 +3,10 @@
 use std::fmt;
 use std::time::Duration;
 
-use reqwest::{Method, RequestBuilder, StatusCode};
+use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use url::Url;
+use url::{Host, Url};
 
 use crate::error::scrub_server_message;
 use crate::types::json_string;
@@ -21,15 +21,23 @@ use crate::{
 const USER_AGENT: &str = concat!("Zune/", env!("CARGO_PKG_VERSION"));
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Largest API response body read into memory.
+const MAX_API_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+/// Largest upload or avatar body read by [`ZulipClient::fetch_authorized_bytes`].
+const MAX_MEDIA_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// Longest error `code` or `queue_id` copied from a server error body.
+const MAX_ERROR_FIELD_LEN: usize = 64;
 
 /// HTTP client for one Organization, optionally authenticated as one Account.
 ///
 /// Cloning is cheap and shares the connection pool.
+///
+/// Neither HTTP client follows redirects, so a password, API key, or Basic auth header is
+/// never replayed to a `Location` on another host or path.
 #[derive(Clone)]
 pub struct ZulipClient {
     http: reqwest::Client,
-    /// Used by [`ZulipClient::fetch_authorized_bytes`]. Never follows redirects, so the Basic
-    /// auth header cannot be replayed to a `Location` on another host or path.
+    /// Used by [`ZulipClient::fetch_authorized_bytes`].
     media_http: reqwest::Client,
     realm_url: Url,
     credentials: Option<Credentials>,
@@ -61,7 +69,15 @@ struct Ignored {}
 
 impl ZulipClient {
     /// An authenticated client for the Account in `credentials`.
+    ///
+    /// Fails if the username contains `:`, which HTTP Basic auth cannot carry: the server
+    /// would split the username there and read the rest as part of the API key.
     pub fn new(credentials: Credentials) -> Result<Self, ApiError> {
+        if credentials.username.contains(':') {
+            return Err(ApiError::InvalidUrl(
+                "username must not contain ':'".to_owned(),
+            ));
+        }
         let realm_url = normalize_realm_url(credentials.realm_url.clone())?;
         Ok(Self {
             http: build_http()?,
@@ -105,12 +121,15 @@ impl ZulipClient {
     async fn send<T: DeserializeOwned>(&self, rb: RequestBuilder) -> Result<T, ApiError> {
         let resp = rb.send().await?;
         let status = resp.status();
+        if status.is_redirection() {
+            return Err(redirect_error(status));
+        }
         let retry_header = resp
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok());
-        let bytes = resp.bytes().await?;
+        let bytes = read_body_limited(resp, MAX_API_RESPONSE_BYTES).await?;
         if status.is_success() {
             return serde_json::from_slice(&bytes).map_err(|e| {
                 // serde_json errors can quote values; report only the position and category.
@@ -283,27 +302,61 @@ impl ZulipClient {
             .await
     }
 
+    /// True if the Account's credentials may be sent with a request for `url`, which may be
+    /// relative to `realm`.
+    ///
+    /// The target must have the realm's origin, carry no username or password, and have a path
+    /// under the realm's own `user_uploads/` or `user_avatars/` (so `/chat/user_uploads/` for
+    /// a realm served at `/chat/`). Paths containing `%2f`, `%5c`, `%25`, `;`, or `\` are
+    /// refused, since servers and proxies may decode or split them differently and reach a
+    /// path outside those prefixes.
+    pub fn is_authorized_media_url(realm: &Url, url: &str) -> bool {
+        let Ok(realm) = normalize_realm_url(realm.clone()) else {
+            return false;
+        };
+        if url.contains('\\') {
+            return false;
+        }
+        let Ok(target) = realm.join(url) else {
+            return false;
+        };
+        if target.origin() != realm.origin()
+            || !target.username().is_empty()
+            || target.password().is_some()
+        {
+            return false;
+        }
+        let path = target.path();
+        let lower = path.to_ascii_lowercase();
+        if ["%2f", "%5c", "%25", ";", "\\"]
+            .iter()
+            .any(|bad| lower.contains(bad))
+        {
+            return false;
+        }
+        let base = realm.path();
+        ["user_uploads/", "user_avatars/"].iter().any(|prefix| {
+            path.strip_prefix(base)
+                .is_some_and(|p| p.starts_with(prefix))
+        })
+    }
+
     /// Downloads `/user_uploads/...` or `/user_avatars/...` with the Account's credentials.
     ///
-    /// `url` may be relative to the realm. Credentials are only sent to the realm's own origin;
-    /// any other host or path prefix is refused. Redirects are not followed: a 3xx answer is an
-    /// error, and its `Location` (which may carry a signed token) is not reported.
+    /// `url` may be relative to the realm. Credentials are only sent to targets accepted by
+    /// [`ZulipClient::is_authorized_media_url`]. Redirects are not followed: a 3xx answer is
+    /// an error, and its `Location` (which may carry a signed token) is not reported. Bodies
+    /// over 64 MiB are refused.
     pub async fn fetch_authorized_bytes(&self, url: &str) -> Result<Vec<u8>, ApiError> {
+        if !Self::is_authorized_media_url(&self.realm_url, url) {
+            return Err(ApiError::InvalidUrl(
+                "refusing to send credentials outside the realm's uploads and avatars".to_owned(),
+            ));
+        }
         let target = self
             .realm_url
             .join(url)
             .map_err(|e| ApiError::InvalidUrl(e.to_string()))?;
-        if target.origin() != self.realm_url.origin() {
-            return Err(ApiError::InvalidUrl(
-                "refusing to send credentials to another origin".to_owned(),
-            ));
-        }
-        let path = target.path();
-        if !(path.starts_with("/user_uploads/") || path.starts_with("/user_avatars/")) {
-            return Err(ApiError::InvalidUrl(
-                "path is not an upload or avatar".to_owned(),
-            ));
-        }
         let creds = self.credentials.as_ref().ok_or(ApiError::Unauthorized)?;
         let resp = self
             .media_http
@@ -313,15 +366,12 @@ impl ZulipClient {
             .await?;
         let status = resp.status();
         if status.is_redirection() {
-            return Err(ApiError::InvalidUrl(format!(
-                "refusing to follow HTTP {} redirect with credentials",
-                status.as_u16()
-            )));
+            return Err(redirect_error(status));
         }
         if !status.is_success() {
             return Err(map_error(status, None, None));
         }
-        Ok(resp.bytes().await?.to_vec())
+        read_body_limited(resp, MAX_MEDIA_RESPONSE_BYTES).await
     }
 
     /// `POST /typing`.
@@ -405,6 +455,7 @@ fn build_http() -> Result<reqwest::Client, ApiError> {
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .https_only(false)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(ApiError::from)
 }
@@ -420,12 +471,57 @@ fn build_media_http() -> Result<reqwest::Client, ApiError> {
         .map_err(ApiError::from)
 }
 
-/// Requires http(s), drops query and fragment, and ensures a trailing slash so `join` keeps
-/// any path prefix the Organization is served under.
+/// The error for a 3xx answer. The `Location` header is left out: it may name a host the
+/// server wants credentials sent to, or carry a signed token.
+fn redirect_error(status: StatusCode) -> ApiError {
+    ApiError::InvalidUrl(format!(
+        "refusing to follow HTTP {} redirect",
+        status.as_u16()
+    ))
+}
+
+/// Reads a response body of at most `limit` bytes. A larger `Content-Length` is refused before
+/// reading, and a body without one stops at the first chunk that crosses the limit.
+async fn read_body_limited(mut resp: Response, limit: usize) -> Result<Vec<u8>, ApiError> {
+    let too_large = || ApiError::Transport(format!("response body exceeds {limit} bytes"));
+    if resp.content_length().is_some_and(|len| len > limit as u64) {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if body.len() + chunk.len() > limit {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// True for loopback hosts: `127.0.0.0/8`, `::1`, `localhost`, and `*.localhost`.
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(Host::Domain(domain)) => {
+            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+            domain == "localhost" || domain.ends_with(".localhost")
+        }
+        None => false,
+    }
+}
+
+/// Requires `https`, or `http` for a loopback host (a local development server), drops query
+/// and fragment, and ensures a trailing slash so `join` keeps any path prefix the Organization
+/// is served under.
 fn normalize_realm_url(mut url: Url) -> Result<Url, ApiError> {
     if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
         return Err(ApiError::InvalidUrl(
             "realm URL must be http(s) with a host".to_owned(),
+        ));
+    }
+    if url.scheme() == "http" && !is_loopback_host(&url) {
+        return Err(ApiError::InvalidUrl(
+            "realm URL must use https unless the host is loopback".to_owned(),
         ));
     }
     if !url.username().is_empty() || url.password().is_some() {
@@ -442,11 +538,23 @@ fn normalize_realm_url(mut url: Url) -> Result<Url, ApiError> {
     Ok(url)
 }
 
+/// Keeps a server-supplied identifier only if it is short and made of ASCII letters, digits,
+/// and the characters in `extra`, so error values cannot carry free text into logs.
+fn safe_identifier(value: Option<String>, extra: &[u8]) -> Option<String> {
+    value.filter(|v| {
+        !v.is_empty()
+            && v.len() <= MAX_ERROR_FIELD_LEN
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
+    })
+}
+
 fn map_error(status: StatusCode, body: Option<ErrorBody>, retry_header: Option<u64>) -> ApiError {
-    let code = body.as_ref().and_then(|b| b.code.clone());
+    let code = safe_identifier(body.as_ref().and_then(|b| b.code.clone()), b"_-");
     if code.as_deref() == Some("BAD_EVENT_QUEUE_ID") {
+        // Queue ids look like `1517975029:0`, so `:` and `.` are allowed as well.
         return ApiError::BadEventQueueId {
-            queue_id: body.and_then(|b| b.queue_id).unwrap_or_default(),
+            queue_id: safe_identifier(body.and_then(|b| b.queue_id), b"_-:.").unwrap_or_default(),
         };
     }
     match status {
@@ -469,7 +577,275 @@ fn map_error(status: StatusCode, body: Option<ErrorBody>, retry_header: Option<u
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
+    use std::io::{self, Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::thread;
+    use std::time::Instant;
+
     use super::*;
+
+    /// Reads one HTTP request: the head and a `Content-Length` body.
+    fn read_request(stream: &mut TcpStream) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                let body_len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buf.len() >= end + 4 + body_len {
+                    return buf;
+                }
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => return buf,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+    }
+
+    /// Accepts one connection on `listener` within five seconds.
+    fn accept_within_deadline(listener: &TcpListener) -> io::Result<TcpStream> {
+        listener.set_nonblocking(true)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false)?;
+                    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                    return Ok(stream);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Serves `response` to the first connection and returns the request it received.
+    fn serve_once(response: Vec<u8>) -> io::Result<(SocketAddr, thread::JoinHandle<Vec<u8>>)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let handle = thread::spawn(move || {
+            let Ok(mut stream) = accept_within_deadline(&listener) else {
+                return Vec::new();
+            };
+            let request = read_request(&mut stream);
+            let _ = stream.write_all(&response);
+            request
+        });
+        Ok((addr, handle))
+    }
+
+    #[tokio::test]
+    async fn api_client_does_not_follow_redirects() -> Result<(), Box<dyn Error>> {
+        let target = TcpListener::bind("127.0.0.1:0")?;
+        target.set_nonblocking(true)?;
+        let target_addr = target.local_addr()?;
+        for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+            let response = format!(
+                "HTTP/1.1 {status}\r\nLocation: http://{target_addr}/api/v1/fetch_api_key?sig=LOCATIONSECRET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let (addr, server) = serve_once(response.into_bytes())?;
+            let client = ZulipClient::anonymous(Url::parse(&format!("http://{addr}/"))?)?;
+            let result = client
+                .fetch_api_key("owner@zune.test", &SecretString::new("hunter2-password"))
+                .await;
+            let request = server.join().map_err(|_| "server thread panicked")?;
+            let request = String::from_utf8_lossy(&request);
+            assert!(
+                request.starts_with("POST /api/v1/fetch_api_key "),
+                "{request}"
+            );
+            let Err(err) = result else {
+                panic!("{status}: redirect was treated as success");
+            };
+            assert!(matches!(err, ApiError::InvalidUrl(_)), "{status}: {err:?}");
+            let text = format!("{err} {err:?}");
+            assert!(!text.contains("LOCATIONSECRET"), "{text}");
+            assert!(!text.contains(&target_addr.to_string()), "{text}");
+            match target.accept() {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                other => panic!("{status}: redirect target was contacted: {other:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn response_bodies_are_bounded() -> Result<(), Box<dyn Error>> {
+        let body = vec![b'x'; 2000];
+        let mut declared =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2000\r\nConnection: close\r\n\r\n".to_vec();
+        declared.extend_from_slice(&body);
+        let mut chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        for _ in 0..2 {
+            chunked.extend_from_slice(b"3e8\r\n");
+            chunked.extend_from_slice(&body[..1000]);
+            chunked.extend_from_slice(b"\r\n");
+        }
+        chunked.extend_from_slice(b"0\r\n\r\n");
+        let http = reqwest::Client::new();
+        for (name, response, limit, ok) in [
+            ("declared length over limit", declared.clone(), 1000, false),
+            ("chunked body over limit", chunked.clone(), 1000, false),
+            ("declared length at limit", declared, 2000, true),
+            ("chunked body at limit", chunked, 2000, true),
+        ] {
+            let (addr, server) = serve_once(response)?;
+            let resp = http.get(format!("http://{addr}/")).send().await?;
+            let result = read_body_limited(resp, limit).await;
+            server.join().map_err(|_| "server thread panicked")?;
+            match result {
+                Ok(bytes) => assert!(ok && bytes.len() == 2000, "{name}: {} bytes", bytes.len()),
+                Err(err) => assert!(
+                    !ok && matches!(err, ApiError::Transport(_)),
+                    "{name}: {err:?}"
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn plain_http_is_only_allowed_for_loopback() -> Result<(), Box<dyn Error>> {
+        for ok in [
+            "http://127.0.0.1:8080",
+            "http://127.5.5.5/",
+            "http://[::1]:8080",
+            "http://localhost:8080",
+            "http://LOCALHOST/",
+            "http://zune-dev.localhost:19980",
+            "https://chat.example.com",
+            "https://203.0.113.9/",
+        ] {
+            assert!(normalize_realm_url(Url::parse(ok)?).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://chat.example.com",
+            "http://localhost.example.com/",
+            "http://notlocalhost/",
+            "http://10.0.0.1/",
+            "http://[::2]/",
+        ] {
+            assert!(
+                matches!(
+                    normalize_realm_url(Url::parse(bad)?),
+                    Err(ApiError::InvalidUrl(_))
+                ),
+                "{bad}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn authorized_media_urls() -> Result<(), Box<dyn Error>> {
+        let realm = Url::parse("https://chat.zune.test")?;
+        for ok in [
+            "/user_uploads/1/a.png",
+            "/user_avatars/2/x.png?s=50",
+            "user_uploads/1/a%20b.png",
+            "https://chat.zune.test/user_uploads/1/a.png",
+        ] {
+            assert!(ZulipClient::is_authorized_media_url(&realm, ok), "{ok}");
+        }
+        for bad in [
+            "https://evil.test/user_uploads/1/a.png",
+            "//evil.test/user_uploads/1/a.png",
+            "http://chat.zune.test/user_uploads/1/a.png",
+            "https://chat.zune.test:8443/user_uploads/1/a.png",
+            "/api/v1/users/me",
+            "/user_uploadsx/1/a.png",
+            "/user_uploads/../api/v1/users/me",
+            "/user_uploads/%2e%2e/api/v1/users/me",
+            "/user_uploads/..%2fapi",
+            "/user_uploads/..%2Fapi",
+            "/user_uploads/..%5capi",
+            "/user_uploads/%252e%252e/api",
+            "/user_uploads/1/a.png;jsessionid=x",
+            "/user_uploads\\..\\api",
+            "https://u@chat.zune.test/user_uploads/1/a.png",
+            "https://u:p@chat.zune.test/user_uploads/1/a.png",
+            "https://:p@chat.zune.test/user_uploads/1/a.png",
+        ] {
+            assert!(!ZulipClient::is_authorized_media_url(&realm, bad), "{bad}");
+        }
+
+        let subpath = Url::parse("https://zune.test/chat")?;
+        for ok in ["/chat/user_uploads/1/a.png", "user_avatars/2/x.png"] {
+            assert!(ZulipClient::is_authorized_media_url(&subpath, ok), "{ok}");
+        }
+        for bad in [
+            "/user_uploads/1/a.png",
+            "/chat/api/v1/users/me",
+            "/chatuser_uploads/1",
+        ] {
+            assert!(
+                !ZulipClient::is_authorized_media_url(&subpath, bad),
+                "{bad}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn usernames_with_colons_are_refused() -> Result<(), Box<dyn Error>> {
+        let result = ZulipClient::new(Credentials {
+            realm_url: Url::parse("https://chat.zune.test")?,
+            username: "evil:extra@zune.test".to_owned(),
+            api_key: SecretString::new("k"),
+        });
+        let Err(err) = result else {
+            panic!("username with ':' accepted");
+        };
+        assert!(matches!(err, ApiError::InvalidUrl(_)), "{err:?}");
+        assert!(!err.to_string().contains("evil"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn error_codes_and_queue_ids_are_restricted() {
+        let body = |code: &str, queue_id: &str| ErrorBody {
+            code: Some(code.to_owned()),
+            msg: String::new(),
+            queue_id: Some(queue_id.to_owned()),
+            retry_after: None,
+        };
+        assert!(matches!(
+            map_error(StatusCode::BAD_REQUEST, Some(body("BAD_EVENT_QUEUE_ID", "1517975029:0")), None),
+            ApiError::BadEventQueueId { queue_id } if queue_id == "1517975029:0"
+        ));
+        assert!(matches!(
+            map_error(StatusCode::BAD_REQUEST, Some(body("BAD_EVENT_QUEUE_ID", "q1 owner@zune.test")), None),
+            ApiError::BadEventQueueId { queue_id } if queue_id.is_empty()
+        ));
+        for bad in [
+            "BAD REQUEST",
+            "x\ny",
+            "owner@zune.test",
+            &"A".repeat(65),
+            "",
+        ] {
+            assert!(
+                matches!(
+                    map_error(StatusCode::BAD_REQUEST, Some(body(bad, "")), None),
+                    ApiError::Http { code: None, .. }
+                ),
+                "{bad:?}"
+            );
+        }
+        assert!(matches!(
+            map_error(StatusCode::BAD_REQUEST, Some(body("STREAM_DOES-NOT_EXIST1", "")), None),
+            ApiError::Http { code: Some(c), .. } if c == "STREAM_DOES-NOT_EXIST1"
+        ));
+    }
 
     #[test]
     fn realm_url_keeps_path_prefix_and_drops_query() -> Result<(), Box<dyn std::error::Error>> {

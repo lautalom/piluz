@@ -1,0 +1,75 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "shown @Ann #x\ncode tail\nreal\nReal title\nHeading",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Code": "shown"
+          },
+          {
+            "Text": " "
+          },
+          {
+            "Mention": {
+              "kind": "User",
+              "user_id": 1,
+              "group_id": null,
+              "silent": false,
+              "label": "@Ann"
+            }
+          },
+          {
+            "Text": " "
+          },
+          {
+            "ChannelLink": {
+              "channel_id": 9,
+              "href": "https://chat.zune.test/#narrow/channel/9-x",
+              "label": "#x"
+            }
+          }
+        ]
+      },
+      {
+        "CodeBlock": {
+          "language": null,
+          "spans": [
+            {
+              "text": "code tail",
+              "class": null
+            }
+          ]
+        }
+      },
+      {
+        "Image": {
+          "src": "https://chat.zune.test/user_uploads/thumbnail/2/a.png/840x560.webp",
+          "href": "https://chat.zune.test/user_uploads/2/a.png",
+          "alt": "real",
+          "dimensions": null,
+          "placeholder": false
+        }
+      },
+      {
+        "LinkEmbed": {
+          "href": "https://example.com/",
+          "title": "Real title",
+          "description": "",
+          "image_url": null
+        }
+      },
+      {
+        "Heading": {
+          "level": 2,
+          "inlines": [
+            {
+              "Text": "Heading"
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

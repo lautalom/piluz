@@ -1,7 +1,7 @@
 //! Per-user data directory resolution.
 
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::PlatformError;
 
@@ -16,7 +16,8 @@ enum Os {
 
 /// Returns the directory where Zune keeps per-Account databases and other app data.
 ///
-/// - Linux and other Unix: `$XDG_DATA_HOME/zune`, else `$HOME/.local/share/zune`.
+/// - Linux and other Unix: `$XDG_DATA_HOME/zune`, else `$HOME/.local/share/zune`. A relative
+///   `XDG_DATA_HOME` is ignored, as the XDG Base Directory specification requires.
 /// - macOS: `$HOME/Library/Application Support/Zune`.
 /// - Windows: `%LOCALAPPDATA%\Zune`, else `%APPDATA%\Zune`.
 ///
@@ -53,7 +54,7 @@ fn resolve_data_dir(
     let missing = PlatformError::Unavailable(MISSING_HOME);
     match os {
         Os::Unix => {
-            if let Some(xdg) = non_empty(xdg_data_home) {
+            if let Some(xdg) = non_empty(xdg_data_home).filter(|x| Path::new(x).is_absolute()) {
                 return Ok(PathBuf::from(xdg).join("zune"));
             }
             let home = non_empty(home).ok_or(missing)?;
@@ -104,6 +105,19 @@ mod tests {
             resolve_data_dir(Os::Unix, s(""), s("/home/u"), None, None)?,
             expected
         );
+        Ok(())
+    }
+
+    #[test]
+    fn linux_ignores_relative_xdg_data_home() -> Result<(), PlatformError> {
+        let expected = PathBuf::from("/home/u/.local/share/zune");
+        for relative in ["data", "./data", "../data", "~/data"] {
+            assert_eq!(
+                resolve_data_dir(Os::Unix, s(relative), s("/home/u"), None, None)?,
+                expected,
+                "{relative}"
+            );
+        }
         Ok(())
     }
 

@@ -3,12 +3,57 @@
 //! This is not a full HTML5 tree builder. Zulip's renderer emits well-formed markup, so the
 //! builder only needs to survive bad input: unmatched end tags are ignored, unclosed elements
 //! close at the end, and nesting deeper than [`MAX_DEPTH`] is flattened into the parent so the
-//! recursive converter cannot overflow the stack.
+//! recursive converter cannot overflow the stack. Past [`MAX_NODES`] nodes, new start tags are
+//! flattened the same way, and each element keeps at most [`MAX_ATTRS`] attributes.
+//!
+//! Elements matched by [`is_dropped`] are never flattened: when one cannot be kept as structure,
+//! its whole subtree is discarded so its content cannot leak into the parent.
 
 use html5gum::{DefaultEmitter, Token, Tokenizer};
 
 /// Deepest element nesting kept as structure.
 pub(crate) const MAX_DEPTH: usize = 48;
+
+/// Element and text nodes created from markup. Later start tags are flattened into their
+/// parent; text is still kept, which adds at most one text node per element closed afterwards.
+pub(crate) const MAX_NODES: usize = 16_384;
+
+/// Attributes kept per element, in the tokenizer's (sorted, deduplicated) order.
+pub(crate) const MAX_ATTRS: usize = 64;
+
+/// Classes of legacy preview markup that is never shown.
+pub(crate) const PRUNED_CLASSES: &[&str] = &[
+    "message_inline_ref",
+    "message_inline_image_title",
+    "message_inline_image_desc",
+];
+
+/// Elements whose content is never shown: raw-text and embedding elements, document metadata,
+/// SVG, and legacy preview markup.
+pub(crate) fn is_dropped(el: &Element) -> bool {
+    PRUNED_CLASSES.iter().any(|c| el.has_class(c))
+        || matches!(
+            el.name.as_str(),
+            "script"
+                | "style"
+                | "iframe"
+                | "object"
+                | "embed"
+                | "template"
+                | "noscript"
+                | "textarea"
+                | "title"
+                | "head"
+                | "svg"
+                | "xmp"
+                | "noembed"
+                | "noframes"
+                // Not an HTML element, but html5gum's naive state switching treats its body
+                // as raw text, so markup inside it would show as literal text.
+                | "noframe"
+                | "plaintext"
+        )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Node {
@@ -52,9 +97,13 @@ impl Element {
         })
     }
 
-    /// Depth-first search for the first descendant matching `pred`.
+    /// Depth-first search for the first descendant matching `pred`. Subtrees matched by
+    /// [`is_dropped`] are skipped.
     pub fn find(&self, pred: &dyn Fn(&Element) -> bool) -> Option<&Element> {
         for child in self.child_elements() {
+            if is_dropped(child) {
+                continue;
+            }
             if pred(child) {
                 return Some(child);
             }
@@ -70,6 +119,7 @@ fn collect_text(nodes: &[Node], out: &mut String) {
     for node in nodes {
         match node {
             Node::Text(t) => out.push_str(t),
+            Node::Element(e) if is_dropped(e) => {}
             Node::Element(e) => collect_text(&e.children, out),
         }
     }
@@ -152,11 +202,22 @@ fn implied_end(name: &str) -> Option<(&'static [&'static str], &'static [&'stati
     }
 }
 
-/// Decodes tokenizer bytes, replacing invalid UTF-8 and NUL with U+FFFD.
+/// Bidirectional embedding, override, and isolate controls (U+202A to U+202E and U+2066 to
+/// U+2069). They can reorder the visible text around them, for example to disguise a file
+/// extension, so they are removed from all text and attribute values.
+pub(crate) fn is_bidi_override(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Decodes tokenizer bytes, replacing invalid UTF-8 and NUL with U+FFFD and removing
+/// [bidi overrides](is_bidi_override).
 fn lossy(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
-    if text.contains('\0') {
-        text.replace('\0', "\u{fffd}")
+    if text.chars().any(|c| c == '\0' || is_bidi_override(c)) {
+        text.chars()
+            .filter(|&c| !is_bidi_override(c))
+            .map(|c| if c == '\0' { '\u{fffd}' } else { c })
+            .collect()
     } else {
         text.into_owned()
     }
@@ -164,6 +225,11 @@ fn lossy(bytes: &[u8]) -> String {
 
 struct Builder {
     stack: Vec<Element>,
+    /// Names of elements open inside a subtree that is being discarded: a dropped element
+    /// that could not be kept as structure, and everything opened inside it.
+    discarding: Vec<String>,
+    /// Nodes created so far, compared against [`MAX_NODES`].
+    nodes: usize,
 }
 
 impl Builder {
@@ -176,7 +242,7 @@ impl Builder {
     }
 
     fn push_text(&mut self, text: String) {
-        if text.is_empty() {
+        if text.is_empty() || !self.discarding.is_empty() {
             return;
         }
         let top = self.top();
@@ -184,6 +250,7 @@ impl Builder {
             prev.push_str(&text);
         } else {
             top.children.push(Node::Text(text));
+            self.nodes += 1;
         }
     }
 
@@ -216,7 +283,15 @@ impl Builder {
         }
     }
 
-    fn start(&mut self, name: String, attrs: Vec<(String, String)>, self_closing: bool) {
+    /// Handles a start tag. A self-closing flag (`<x/>`) is ignored, as in HTML: only void
+    /// elements are leaves, and `<script/>` or `<div/>` stay open until their end tag.
+    fn start(&mut self, name: String, attrs: Vec<(String, String)>) {
+        if !self.discarding.is_empty() {
+            if !is_void(&name) {
+                self.discarding.push(name);
+            }
+            return;
+        }
         if let Some((targets, boundaries)) = implied_end(&name)
             && let Some(i) = self.open_in_scope(targets, boundaries)
         {
@@ -238,16 +313,35 @@ impl Builder {
             attrs,
             children: Vec::new(),
         };
-        if is_void(&el.name) || self_closing {
+        let over_limit = self.stack.len() > MAX_DEPTH || self.nodes >= MAX_NODES;
+        if over_limit {
+            // Too deep or too many nodes: drop the wrapper and keep its content in the current
+            // parent, unless the content is never shown, in which case discard all of it.
+            if is_dropped(&el) && !is_void(&el.name) {
+                self.discarding.push(el.name);
+            }
+            return;
+        }
+        self.nodes += 1;
+        if is_void(&el.name) {
             self.top().children.push(Node::Element(el));
-        } else if self.stack.len() > MAX_DEPTH {
-            // Too deep: drop the wrapper and keep its content in the current parent.
         } else {
             self.stack.push(el);
         }
     }
 
     fn end(&mut self, name: &str) {
+        if !self.discarding.is_empty() {
+            if let Some(pos) = self.discarding.iter().rposition(|n| n == name) {
+                self.discarding.truncate(pos);
+                return;
+            }
+            // An end tag for an element outside the discarded subtree closes all of it.
+            if !self.stack.iter().skip(1).any(|e| e.name == name) {
+                return;
+            }
+            self.discarding.clear();
+        }
         if let Some(pos) = self.stack.iter().rposition(|e| e.name == name)
             && pos > 0
         {
@@ -266,13 +360,36 @@ impl Builder {
     }
 }
 
+/// Decodes up to [`MAX_ATTRS`] attributes. `class` is always kept when present, since
+/// [`is_dropped`] reads it; it takes the place of the last attribute that would otherwise fit.
+fn capped_attrs<V>(
+    attributes: &std::collections::BTreeMap<html5gum::HtmlString, V>,
+) -> Vec<(String, String)>
+where
+    V: std::ops::Deref<Target = html5gum::HtmlString>,
+{
+    let decode = |(k, v): (&html5gum::HtmlString, &V)| (lossy(k).to_ascii_lowercase(), lossy(v));
+    let is_class = |k: &html5gum::HtmlString| k.eq_ignore_ascii_case(b"class");
+    let class = attributes.iter().find(|(k, _)| is_class(k));
+    let others = MAX_ATTRS - usize::from(class.is_some());
+    attributes
+        .iter()
+        .filter(|(k, _)| !is_class(k))
+        .take(others)
+        .chain(class)
+        .map(decode)
+        .collect()
+}
+
 /// Parses `html` into top-level nodes. Never panics.
 pub(crate) fn parse(html: &str) -> Vec<Node> {
     let mut builder = Builder {
         stack: vec![Element::default()],
+        discarding: Vec::new(),
+        nodes: 0,
     };
-    // Naive state switching keeps `<script>`, `<style>`, `<iframe>` and `<textarea>` bodies as
-    // raw text, so markup inside them cannot open or close elements outside them.
+    // Naive state switching keeps `<script>`, `<style>`, `<iframe>`, `<textarea>` and similar
+    // bodies as raw text, so markup inside them cannot open or close elements outside them.
     let mut emitter = DefaultEmitter::default();
     emitter.naively_switch_states(true);
     for token in Tokenizer::new_with_emitter(html, emitter) {
@@ -280,12 +397,8 @@ pub(crate) fn parse(html: &str) -> Vec<Node> {
         match token {
             Token::StartTag(tag) => {
                 let name = lossy(&tag.name).to_ascii_lowercase();
-                let attrs = tag
-                    .attributes
-                    .iter()
-                    .map(|(k, v)| (lossy(k).to_ascii_lowercase(), lossy(&v.value)))
-                    .collect();
-                builder.start(name, attrs, tag.self_closing);
+                let attrs = capped_attrs(&tag.attributes);
+                builder.start(name, attrs);
             }
             Token::EndTag(tag) => builder.end(&lossy(&tag.name).to_ascii_lowercase()),
             Token::String(s) => builder.push_text(lossy(&s.value)),
@@ -368,6 +481,96 @@ mod tests {
             panic!("expected tr");
         };
         assert_eq!(names(&tr.children), ["td", "td"]);
+    }
+
+    fn first_element(nodes: &[Node]) -> &Element {
+        match nodes.first() {
+            Some(Node::Element(e)) => e,
+            other => panic!("expected element, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn self_closing_flag_only_closes_void_elements() {
+        for tag in ["script", "style", "iframe", "textarea", "title", "noscript"] {
+            let nodes = parse(&format!("<p>a<{tag}/>LEAK</{tag}>b</p>"));
+            let p = first_element(&nodes);
+            assert_eq!(p.text_content(), "ab", "{tag}");
+            assert_eq!(names(&p.children), [tag], "{tag}");
+        }
+        let nodes = parse("<div/><p>x</p></div><br/>");
+        assert_eq!(names(&nodes), ["div", "br"]);
+        assert_eq!(names(&first_element(&nodes).children), ["p"]);
+    }
+
+    #[test]
+    fn dropped_wrapper_past_max_depth_discards_its_subtree() {
+        let deep = "<span>".repeat(MAX_DEPTH + 4);
+        for dropped in [
+            "<script>LEAK</script>",
+            "<div class=\"message_inline_ref\">LEAK<b>LEAK</b><br></div>",
+            "<svg><a><text>LEAK</text></a></svg>",
+            "<xmp>LEAK</xmp>",
+        ] {
+            let nodes = parse(&format!("{deep}top{dropped}bottom"));
+            let text = first_element(&nodes).text_content();
+            assert_eq!(text, "topbottom", "{dropped}");
+        }
+        // An end tag of an element outside the discarded subtree closes all of it.
+        let nodes = parse(&format!(
+            "<blockquote>{deep}<span class=\"message_inline_ref\">LEAK<b>LEAK</blockquote>after"
+        ));
+        let mut text = String::new();
+        collect_text(&nodes, &mut text);
+        assert_eq!(text, "after");
+        assert_eq!(names(&nodes), ["blockquote"]);
+    }
+
+    #[test]
+    fn find_and_text_skip_dropped_subtrees() {
+        let nodes = parse(concat!(
+            "<div><span class=\"message_inline_ref\">LEAK<a href=\"x\">in</a></span>",
+            "<script>LEAK</script><noembed>LEAK</noembed>ok<a href=\"y\">out</a></div>"
+        ));
+        let div = first_element(&nodes);
+        assert_eq!(div.text_content(), "okout");
+        let a = div.find(&|e| e.name == "a");
+        assert_eq!(a.and_then(|a| a.attr("href")), Some("y"));
+    }
+
+    #[test]
+    fn node_and_attribute_caps() {
+        let html = "<b>x</b>".repeat(MAX_NODES);
+        let nodes = parse(&html);
+        let elements = nodes
+            .iter()
+            .filter(|n| matches!(n, Node::Element(_)))
+            .count();
+        assert!(elements <= MAX_NODES / 2 + 1, "{elements} elements");
+        // Text past the cap is kept, merged into the parent.
+        assert!(matches!(nodes.last(), Some(Node::Text(t)) if t.len() > 1));
+
+        let attrs: String = (0..200).map(|i| format!(" a{i:03}=\"v\"")).collect();
+        let nodes = parse(&format!("<p{attrs}>x</p>"));
+        assert_eq!(first_element(&nodes).attrs.len(), MAX_ATTRS);
+        // `class` sorts after `a00`..`a63` but must survive the cap.
+        let attrs: String = (0..64).map(|i| format!(" a{i:02}=\"v\"")).collect();
+        let nodes = parse(&format!(
+            "<div><span{attrs} class=\"message_inline_ref\">LEAK</span>ok</div>"
+        ));
+        let div = first_element(&nodes);
+        let span = first_element(&div.children);
+        assert_eq!(span.attrs.len(), MAX_ATTRS);
+        assert!(span.has_class("message_inline_ref"));
+        assert_eq!(div.text_content(), "ok");
+    }
+
+    #[test]
+    fn bidi_overrides_are_removed_from_text_and_attributes() {
+        let nodes = parse("<a title=\"\u{202e}t\u{2069}\">\u{202a}x\u{2066}y\u{200f}</a>");
+        let a = first_element(&nodes);
+        assert_eq!(a.attr("title"), Some("t"));
+        assert_eq!(a.text_content(), "xy\u{200f}");
     }
 
     #[test]

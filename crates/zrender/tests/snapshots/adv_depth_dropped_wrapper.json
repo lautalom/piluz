@@ -1,0 +1,22 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "topbottom\nafter",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Text": "topbottom"
+          }
+        ]
+      },
+      {
+        "Paragraph": [
+          {
+            "Text": "after"
+          }
+        ]
+      }
+    ]
+  }
+}
