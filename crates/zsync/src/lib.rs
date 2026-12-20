@@ -2,7 +2,8 @@
 //!
 //! An [`AccountSupervisor`] registers a queue, long-polls `GET /events`, reconnects with
 //! jittered exponential backoff, and re-registers after `BAD_EVENT_QUEUE_ID`, reporting
-//! everything as [`SyncSignal`]s. It holds no UI or SQL handles.
+//! everything as [`SyncSignal`]s. Events from one queue are emitted in ascending id order and
+//! at most once, even when the server reorders or repeats them. It holds no UI or SQL handles.
 
 use std::fmt;
 use std::future::Future;
@@ -116,7 +117,8 @@ pub enum SyncSignal {
         result: Result<Vec<u8>, String>,
     },
     /// The queue was garbage-collected; a new `Registered` follows once re-registration
-    /// succeeds, and state derived from the old queue must be replaced.
+    /// succeeds, and state derived from the old queue must be replaced. Fetches still in
+    /// flight are aborted and report nothing, so callers re-issue the ones they need.
     QueueExpired,
     /// A failure description without secrets, emails, URLs, or message bodies.
     Error(String),
@@ -183,6 +185,18 @@ pub fn backoff_delay(attempt: u32, config: &SyncConfig, unit: f64) -> Duration {
         .min(config.max_backoff)
         .max(config.min_backoff.min(config.max_backoff));
     base.mul_f64(0.5 + 0.5 * unit.clamp(0.0, 1.0))
+}
+
+/// The wait before retrying. A server `Retry-After` is used as given but kept within
+/// `[min_backoff, max_backoff]`, so `Retry-After: 0` cannot make the loop spin. Without one,
+/// the jittered [`backoff_delay`] applies.
+fn retry_delay(attempt: u32, retry_after: Option<u64>, config: &SyncConfig, unit: f64) -> Duration {
+    match retry_after {
+        Some(secs) => Duration::from_secs(secs)
+            .max(config.min_backoff)
+            .min(config.max_backoff),
+        None => backoff_delay(attempt, config, unit),
+    }
 }
 
 /// xorshift64* for backoff jitter; not for anything security-related.
@@ -390,10 +404,7 @@ impl Loop {
 
     /// Sleeps for the next backoff delay. Returns `Stop` if shutdown arrives meanwhile.
     async fn backoff(&mut self, attempt: u32, retry_after: Option<u64>) -> Flow {
-        let delay = match retry_after {
-            Some(secs) => Duration::from_secs(secs).min(self.config.max_backoff),
-            None => backoff_delay(attempt, &self.config, self.jitter.next_unit()),
-        };
+        let delay = retry_delay(attempt, retry_after, &self.config, self.jitter.next_unit());
         let state = ConnectionState::Backoff {
             attempt,
             retry_in_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
@@ -480,8 +491,15 @@ impl Loop {
                                 return;
                             }
                         }
-                        for envelope in batch.events {
-                            last_event_id = last_event_id.max(envelope.id);
+                        // Deliver in id order and never twice, whatever order or
+                        // repetition the server sent.
+                        let mut events = batch.events;
+                        events.sort_by_key(|e| e.id);
+                        for envelope in events {
+                            if envelope.id <= last_event_id {
+                                continue;
+                            }
+                            last_event_id = envelope.id;
                             if envelope.event == ZulipEvent::Heartbeat {
                                 continue;
                             }
@@ -492,6 +510,10 @@ impl Loop {
                     }
                     Err(ApiError::BadEventQueueId { .. }) => {
                         tracing::info!("event queue expired; re-registering");
+                        // Results of fetches started against the old queue's state would
+                        // land after the new snapshot, so drop them.
+                        self.fetches.abort_all();
+                        attempt = 0;
                         if let Flow::Stop = self.emit(SyncSignal::QueueExpired) {
                             return;
                         }
@@ -525,6 +547,33 @@ mod tests {
         assert_eq!(backoff_delay(10, &cfg, 1.0), Duration::from_secs(30));
         assert_eq!(backoff_delay(u32::MAX, &cfg, 0.0), Duration::from_secs(15));
         assert_eq!(backoff_delay(0, &cfg, 0.0), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn retry_after_stays_within_the_backoff_bounds() {
+        let cfg = SyncConfig {
+            min_backoff: Duration::from_millis(250),
+            max_backoff: Duration::from_secs(30),
+            longpoll_padding: Duration::from_secs(10),
+        };
+        assert_eq!(
+            retry_delay(1, Some(0), &cfg, 0.0),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            retry_delay(9, Some(0), &cfg, 1.0),
+            Duration::from_millis(250)
+        );
+        assert_eq!(retry_delay(1, Some(3), &cfg, 0.0), Duration::from_secs(3));
+        assert_eq!(
+            retry_delay(1, Some(3600), &cfg, 0.0),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            retry_delay(1, Some(u64::MAX), &cfg, 0.0),
+            Duration::from_secs(30)
+        );
+        assert_eq!(retry_delay(3, None, &cfg, 1.0), Duration::from_secs(1));
     }
 
     #[test]
