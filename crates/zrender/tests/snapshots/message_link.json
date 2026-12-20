@@ -1,0 +1,18 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "#announce > release notes @ 💬",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "MessageLink": {
+              "href": "https://chat.zune.test/#narrow/channel/9-announce/topic/release.20notes/near/214",
+              "label": "#announce > release notes @ 💬"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

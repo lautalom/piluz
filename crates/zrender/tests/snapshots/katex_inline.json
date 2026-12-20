@@ -1,0 +1,31 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "Energy E = mc^2 and a < b inline.",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Text": "Energy "
+          },
+          {
+            "MathInline": {
+              "tex": "E = mc^2"
+            }
+          },
+          {
+            "Text": " and "
+          },
+          {
+            "MathInline": {
+              "tex": "a < b"
+            }
+          },
+          {
+            "Text": " inline."
+          }
+        ]
+      }
+    ]
+  }
+}

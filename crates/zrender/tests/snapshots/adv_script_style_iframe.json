@@ -1,0 +1,22 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "beforeafter\ntail",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Text": "beforeafter"
+          }
+        ]
+      },
+      {
+        "Paragraph": [
+          {
+            "Text": "tail"
+          }
+        ]
+      }
+    ]
+  }
+}

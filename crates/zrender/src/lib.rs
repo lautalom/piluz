@@ -97,11 +97,17 @@ impl Block {
                 }
                 out.push('\n');
             }
-            Block::Quote(blocks)
-            | Block::Spoiler {
-                content: blocks, ..
-            } => {
+            Block::Quote(blocks) => {
                 for b in blocks {
+                    b.push_text(out);
+                }
+            }
+            Block::Spoiler { header, content } => {
+                if !header.is_empty() {
+                    push_inlines(header, out);
+                    out.push('\n');
+                }
+                for b in content {
                     b.push_text(out);
                 }
             }
@@ -129,10 +135,12 @@ impl Block {
             Block::LinkEmbed {
                 title, description, ..
             } => {
-                out.push_str(title);
-                out.push('\n');
-                out.push_str(description);
-                out.push('\n');
+                for field in [title, description] {
+                    if !field.is_empty() {
+                        out.push_str(field);
+                        out.push('\n');
+                    }
+                }
             }
             Block::MathDisplay { tex } => {
                 out.push_str(tex);

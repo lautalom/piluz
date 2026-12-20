@@ -1,0 +1,55 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "\\int_0^1 x\\,dx = \\frac{1}{2}\n\\sum_{i=1}^n i\nx\ny\nTitle z\nq without annotation",
+  "doc": {
+    "blocks": [
+      {
+        "MathDisplay": {
+          "tex": "\\int_0^1 x\\,dx = \\frac{1}{2}"
+        }
+      },
+      {
+        "MathDisplay": {
+          "tex": "\\sum_{i=1}^n i"
+        }
+      },
+      {
+        "MathDisplay": {
+          "tex": "x"
+        }
+      },
+      {
+        "MathDisplay": {
+          "tex": "y"
+        }
+      },
+      {
+        "Heading": {
+          "level": 2,
+          "inlines": [
+            {
+              "Text": "Title "
+            },
+            {
+              "MathInline": {
+                "tex": "z"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "Paragraph": [
+          {
+            "MathInline": {
+              "tex": "q"
+            }
+          },
+          {
+            "Text": " without annotation"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "@support silent design",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Mention": {
+              "kind": "UserGroup",
+              "user_id": null,
+              "group_id": 17,
+              "silent": false,
+              "label": "@support"
+            }
+          },
+          {
+            "Text": " silent "
+          },
+          {
+            "Mention": {
+              "kind": "UserGroup",
+              "user_id": null,
+              "group_id": 18,
+              "silent": true,
+              "label": "design"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

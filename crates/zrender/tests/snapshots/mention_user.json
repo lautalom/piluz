@@ -1,0 +1,45 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "@Example User and silent Other User and unknown id @Ghost",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Mention": {
+              "kind": "User",
+              "user_id": 31,
+              "group_id": null,
+              "silent": false,
+              "label": "@Example User"
+            }
+          },
+          {
+            "Text": " and silent "
+          },
+          {
+            "Mention": {
+              "kind": "User",
+              "user_id": 32,
+              "group_id": null,
+              "silent": true,
+              "label": "Other User"
+            }
+          },
+          {
+            "Text": " and unknown id "
+          },
+          {
+            "Mention": {
+              "kind": "User",
+              "user_id": null,
+              "group_id": null,
+              "silent": false,
+              "label": "@Ghost"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

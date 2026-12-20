@@ -1,0 +1,40 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "No image\nSingle quotes, parens\nOnly image and description",
+  "doc": {
+    "blocks": [
+      {
+        "LinkEmbed": {
+          "href": "https://example.com/noimage",
+          "title": "No image",
+          "description": "",
+          "image_url": null
+        }
+      },
+      {
+        "LinkEmbed": {
+          "href": "https://example.com/single",
+          "title": "Single quotes, parens",
+          "description": "",
+          "image_url": "https://example.com/a(1).png"
+        }
+      },
+      {
+        "LinkEmbed": {
+          "href": "https://example.com/unquoted",
+          "title": "",
+          "description": "Only image and description",
+          "image_url": "https://chat.zune.test/user_uploads/2/og.png"
+        }
+      },
+      {
+        "LinkEmbed": {
+          "href": "https://example.com/unterminated",
+          "title": "",
+          "description": "",
+          "image_url": null
+        }
+      }
+    ]
+  }
+}

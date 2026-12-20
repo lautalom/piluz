@@ -1,0 +1,37 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "outer\ninner quote",
+  "doc": {
+    "blocks": [
+      {
+        "Quote": [
+          {
+            "Paragraph": [
+              {
+                "Text": "outer"
+              }
+            ]
+          },
+          {
+            "Quote": [
+              {
+                "Paragraph": [
+                  {
+                    "Text": "inner "
+                  },
+                  {
+                    "Italic": [
+                      {
+                        "Text": "quote"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

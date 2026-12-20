@@ -1,0 +1,31 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "Meet at 2017-06-05T22:30.\nInvalid: <time:not a date> and no datetime attr",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Text": "Meet at "
+          },
+          {
+            "Timestamp": {
+              "iso": "2017-06-05T22:30:00Z",
+              "display": "2017-06-05T22:30"
+            }
+          },
+          {
+            "Text": "."
+          }
+        ]
+      },
+      {
+        "Paragraph": [
+          {
+            "Text": "Invalid: <time:not a date> and no datetime attr"
+          }
+        ]
+      }
+    ]
+  }
+}

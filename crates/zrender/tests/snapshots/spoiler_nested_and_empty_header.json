@@ -1,0 +1,33 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "inner\ndeep secret",
+  "doc": {
+    "blocks": [
+      {
+        "Spoiler": {
+          "header": [],
+          "content": [
+            {
+              "Spoiler": {
+                "header": [
+                  {
+                    "Text": "inner"
+                  }
+                ],
+                "content": [
+                  {
+                    "Paragraph": [
+                      {
+                        "Text": "deep secret"
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

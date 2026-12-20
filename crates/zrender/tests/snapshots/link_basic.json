@@ -1,0 +1,79 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "absolute, upload, mail, fragment, https://example.com/empty",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Link": {
+              "href": "https://zulip.com/",
+              "title": "Zulip",
+              "content": [
+                {
+                  "Text": "absolute"
+                }
+              ]
+            }
+          },
+          {
+            "Text": ", "
+          },
+          {
+            "Link": {
+              "href": "https://chat.zune.test/user_uploads/2/ab/file.pdf",
+              "title": null,
+              "content": [
+                {
+                  "Text": "upload"
+                }
+              ]
+            }
+          },
+          {
+            "Text": ", "
+          },
+          {
+            "Link": {
+              "href": "mailto:someone@example.com",
+              "title": null,
+              "content": [
+                {
+                  "Text": "mail"
+                }
+              ]
+            }
+          },
+          {
+            "Text": ", "
+          },
+          {
+            "Link": {
+              "href": "https://chat.zune.test/#narrow/channel/9-announce",
+              "title": null,
+              "content": [
+                {
+                  "Text": "fragment"
+                }
+              ]
+            }
+          },
+          {
+            "Text": ", "
+          },
+          {
+            "Link": {
+              "href": "https://example.com/empty",
+              "title": null,
+              "content": [
+                {
+                  "Text": "https://example.com/empty"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

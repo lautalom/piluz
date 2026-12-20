@@ -1,0 +1,32 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "https://www.dropbox.com/s/abc/photo.jpg",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Link": {
+              "href": "https://www.dropbox.com/s/abc/photo.jpg",
+              "title": null,
+              "content": [
+                {
+                  "Text": "https://www.dropbox.com/s/abc/photo.jpg"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "Image": {
+          "src": "https://chat.zune.test/user_uploads/2/ab/x.png",
+          "href": "https://chat.zune.test/user_uploads/2/ab/x.png",
+          "alt": "",
+          "dimensions": null,
+          "placeholder": false
+        }
+      }
+    ]
+  }
+}

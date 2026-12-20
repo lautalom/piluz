@@ -1,0 +1,55 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "nul�in text\nnul in tag name nul in scheme nul id :grin:",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Text": "nul�in text"
+          }
+        ]
+      },
+      {
+        "Paragraph": [
+          {
+            "Text": "nul in tag name "
+          },
+          {
+            "Link": {
+              "href": "https://chat.zune.test/java%EF%BF%BDscript:alert(1)",
+              "title": null,
+              "content": [
+                {
+                  "Text": "nul in scheme"
+                }
+              ]
+            }
+          },
+          {
+            "Text": " "
+          },
+          {
+            "Mention": {
+              "kind": "User",
+              "user_id": null,
+              "group_id": null,
+              "silent": false,
+              "label": "nul id"
+            }
+          },
+          {
+            "Text": " "
+          },
+          {
+            "UnicodeEmoji": {
+              "codepoints": "",
+              "name": "grin",
+              "fallback": ":grin:"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

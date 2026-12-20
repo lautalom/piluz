@@ -1,0 +1,45 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "ok.png\nx :evil: vb\nhttps://ok.test/v",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Link": {
+              "href": "https://chat.zune.test/user_uploads/2/ok.png",
+              "title": null,
+              "content": [
+                {
+                  "Text": "ok.png"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "Paragraph": [
+          {
+            "Text": "x :evil: vb"
+          }
+        ]
+      },
+      {
+        "Paragraph": [
+          {
+            "Link": {
+              "href": "https://ok.test/v",
+              "title": null,
+              "content": [
+                {
+                  "Text": "https://ok.test/v"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

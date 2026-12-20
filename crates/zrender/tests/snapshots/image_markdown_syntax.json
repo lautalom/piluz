@@ -1,0 +1,79 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "Look: diagram inline.\nin list\n\nin cell\t\nlinked",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Text": "Look: "
+          },
+          {
+            "InlineImage": {
+              "src": "https://chat.zune.test/user_uploads/thumbnail/2/ab/diagram.png/840x560.webp",
+              "alt": "diagram"
+            }
+          },
+          {
+            "Text": " inline."
+          }
+        ]
+      },
+      {
+        "List": {
+          "ordered": false,
+          "start": 1,
+          "items": [
+            [
+              {
+                "Paragraph": [
+                  {
+                    "InlineImage": {
+                      "src": "https://chat.zune.test/user_uploads/thumbnail/2/ab/list.png/840x560.webp",
+                      "alt": "in list"
+                    }
+                  }
+                ]
+              }
+            ]
+          ]
+        }
+      },
+      {
+        "Table": {
+          "headers": [],
+          "rows": [
+            [
+              [
+                {
+                  "InlineImage": {
+                    "src": "https://chat.zune.test/user_uploads/2/ab/cell.png",
+                    "alt": "in cell"
+                  }
+                }
+              ]
+            ]
+          ]
+        }
+      },
+      {
+        "Paragraph": [
+          {
+            "Link": {
+              "href": "https://example.com/",
+              "title": null,
+              "content": [
+                {
+                  "InlineImage": {
+                    "src": "https://camo.zune.test/x",
+                    "alt": "linked"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

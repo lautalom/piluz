@@ -1,0 +1,29 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "#announce > release notes and empty topic #announce > general chat",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "TopicLink": {
+              "channel_id": 9,
+              "href": "https://chat.zune.test/#narrow/channel/9-announce/topic/release.20notes/with/214",
+              "label": "#announce > release notes"
+            }
+          },
+          {
+            "Text": " and empty topic "
+          },
+          {
+            "TopicLink": {
+              "channel_id": 9,
+              "href": "https://chat.zune.test/#narrow/channel/9-announce/topic//with/215",
+              "label": "#announce > general chat"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

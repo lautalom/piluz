@@ -1,0 +1,80 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "case 0\ncase 1\ncase 2\ncase 3\ncase 4\ncase 5\ncase 6\ncase 7\ncase 8",
+  "doc": {
+    "blocks": [
+      {
+        "LinkEmbed": {
+          "href": "https://example.com/0",
+          "title": "case 0",
+          "description": "",
+          "image_url": null
+        }
+      },
+      {
+        "LinkEmbed": {
+          "href": "https://example.com/1",
+          "title": "case 1",
+          "description": "",
+          "image_url": null
+        }
+      },
+      {
+        "LinkEmbed": {
+          "href": "https://example.com/2",
+          "title": "case 2",
+          "description": "",
+          "image_url": null
+        }
+      },
+      {
+        "LinkEmbed": {
+          "href": "https://example.com/3",
+          "title": "case 3",
+          "description": "",
+          "image_url": null
+        }
+      },
+      {
+        "LinkEmbed": {
+          "href": "https://example.com/4",
+          "title": "case 4",
+          "description": "",
+          "image_url": null
+        }
+      },
+      {
+        "LinkEmbed": {
+          "href": "https://example.com/5",
+          "title": "case 5",
+          "description": "",
+          "image_url": null
+        }
+      },
+      {
+        "LinkEmbed": {
+          "href": "https://example.com/6",
+          "title": "case 6",
+          "description": "",
+          "image_url": "https://ok.test/a%22b.png"
+        }
+      },
+      {
+        "LinkEmbed": {
+          "href": "https://example.com/7",
+          "title": "case 7",
+          "description": "",
+          "image_url": "https://ok.test/shorthand.png"
+        }
+      },
+      {
+        "LinkEmbed": {
+          "href": "https://example.com/8",
+          "title": "case 8",
+          "description": "",
+          "image_url": "https://chat.zune.test/%EF%BF%BDjavascript:alert(6)"
+        }
+      }
+    ]
+  }
+}

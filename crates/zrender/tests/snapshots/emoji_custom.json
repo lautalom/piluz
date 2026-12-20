@@ -1,0 +1,36 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": ":party parrot: :zulip: :nameless:",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "CustomEmoji": {
+              "name": "party parrot",
+              "src": "https://chat.zune.test/user_avatars/2/emoji/images/42.gif"
+            }
+          },
+          {
+            "Text": " "
+          },
+          {
+            "CustomEmoji": {
+              "name": "zulip",
+              "src": "https://chat.zune.test/static/generated/emoji/images/emoji/unicode/zulip.png"
+            }
+          },
+          {
+            "Text": " "
+          },
+          {
+            "CustomEmoji": {
+              "name": "nameless",
+              "src": "https://chat.zune.test/user_avatars/2/emoji/images/43.png"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

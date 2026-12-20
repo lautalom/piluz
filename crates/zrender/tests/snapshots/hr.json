@@ -1,0 +1,23 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "above\nbelow",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Text": "above"
+          }
+        ]
+      },
+      "Rule",
+      {
+        "Paragraph": [
+          {
+            "Text": "below"
+          }
+        ]
+      }
+    ]
+  }
+}
