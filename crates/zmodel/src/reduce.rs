@@ -1,14 +1,19 @@
 //! Inputs, effects, and the reducer.
 
+use std::collections::BTreeMap;
+use std::fmt;
+
 use zapi::{
-    Anchor, FlagOp, GetMessagesQuery, MessageDestination, MessageDto, NarrowTerm, RegisterResponse,
-    SendMessageRequest, ZulipEvent, ZulipEventEnvelope,
+    Anchor, FlagMessageDetail, FlagOp, GetMessagesQuery, MessageDestination, MessageDto,
+    NarrowTerm, RegisterResponse, SendMessageRequest, SubmessageDto, SubscriptionDto,
+    TypingUserDto, ZulipEvent, ZulipEventEnvelope,
 };
 
-use crate::state::conversation_of;
+use crate::state::{conversation_of, normalize_flags};
 use crate::{
-    AccountId, AccountState, AppState, ChannelId, ConnectionState, ConversationKey, DraftKey,
-    DraftText, MessageId, MessageView, SendState, TopicSummary, UserId, VisibilityPolicy,
+    AccountId, AccountState, AppState, ChannelId, ChannelSummary, ConnectionState, ConversationKey,
+    DraftKey, DraftText, MessageId, MessageView, SendState, TopicSummary, TypingEntry, UserId,
+    VisibilityPolicy,
 };
 
 /// Messages requested per history page: when a Conversation opens, when scrolling back, and
@@ -113,7 +118,36 @@ pub enum ModelInput {
     },
 }
 
+/// A message's new content for the local cache. `Debug` prints lengths only.
+///
+/// When `rendering_only` is true the server re-rendered the message without a user edit, and
+/// the cache must keep its stored edit timestamp even if `last_edit_timestamp` is `None`
+/// (the model only knows the timestamp of messages in the open window).
+#[derive(Clone, PartialEq, Eq)]
+pub struct LocalMessageUpdate {
+    pub message_id: MessageId,
+    pub content_html: String,
+    pub plain_text: String,
+    pub last_edit_timestamp: Option<i64>,
+    pub rendering_only: bool,
+}
+
+impl fmt::Debug for LocalMessageUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalMessageUpdate")
+            .field("message_id", &self.message_id)
+            .field("content_html_len", &self.content_html.len())
+            .field("plain_text_len", &self.plain_text.len())
+            .field("last_edit_timestamp", &self.last_edit_timestamp)
+            .field("rendering_only", &self.rendering_only)
+            .finish()
+    }
+}
+
 /// Commands for `app` to carry out. The model never performs IO itself.
+///
+/// Variants ending in `Local` mirror a server event into the local cache; they never call
+/// the server.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
     FetchHistory {
@@ -170,6 +204,53 @@ pub enum Effect {
     SetTrayBadge {
         count: u32,
     },
+    DeleteMessagesLocal {
+        account: AccountId,
+        message_ids: Vec<MessageId>,
+    },
+    UpdateMessageLocal {
+        account: AccountId,
+        update: LocalMessageUpdate,
+    },
+    /// The messages now belong to `conversation`.
+    MoveMessagesLocal {
+        account: AccountId,
+        message_ids: Vec<MessageId>,
+        conversation: ConversationKey,
+    },
+    /// With `all`, the flag applies to every cached message and `message_ids` is empty.
+    UpdateMessageFlagsLocal {
+        account: AccountId,
+        message_ids: Vec<MessageId>,
+        all: bool,
+        op: FlagOp,
+        flag: String,
+    },
+    UpdateReactionLocal {
+        account: AccountId,
+        message_id: MessageId,
+        add: bool,
+        user_id: UserId,
+        emoji_name: String,
+        emoji_code: String,
+        reaction_type: String,
+    },
+    AppendSubmessageLocal {
+        account: AccountId,
+        submessage: SubmessageDto,
+    },
+    /// The newest history page of `conversation` after a resync. The cache should store
+    /// `messages` and drop cached messages of `conversation` in the range they cover that
+    /// are neither among them nor in `keep_live_ids` (messages that arrived live while the
+    /// page was in flight).
+    ReconcileCachedMessages {
+        account: AccountId,
+        conversation: ConversationKey,
+        messages: Vec<MessageDto>,
+        found_oldest: bool,
+        found_newest: bool,
+        keep_live_ids: Vec<MessageId>,
+    },
 }
 
 /// Applies `input` to `state` and returns the effects to run.
@@ -178,44 +259,29 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
     let mut fx = Vec::new();
     match input {
         ModelInput::Server(account, envelope) => {
+            let now_ms = state.now_ms;
             if let Some(acct) = state.account_mut(&account) {
                 acct.last_event_id = Some(envelope.id);
-                apply_event(acct, envelope.event, &mut fx);
+                apply_event(acct, now_ms, envelope.event, &mut fx);
             }
         }
         ModelInput::HistoryLoaded(h) => {
             if let Some(acct) = state.account_mut(&h.account) {
-                let mut max_id = None;
-                for dto in &h.messages {
-                    if let Some(view) = MessageView::from_dto(dto, &acct.realm_url) {
-                        if view.conversation == h.conversation {
-                            max_id = max_id.max(Some(view.id));
-                        }
-                        acct.messages.upsert(view);
-                    }
-                }
-                if let Some(id) = max_id {
-                    acct.note_conversation(&h.conversation, id);
-                }
-                if !h.messages.is_empty() {
-                    fx.push(Effect::PersistMessages {
-                        account: h.account,
-                        messages: h.messages,
-                    });
-                }
+                history_loaded(acct, h, &mut fx);
             }
         }
         ModelInput::QueueReset(q) => {
             if let Some(acct) = state.account_mut(&q.account) {
+                acct.typing.clear();
                 acct.apply_register(&q.register);
-                let allow_empty_topic_name = acct.feature_level >= 334;
-                for channel in acct.channels.values().filter(|c| c.subscribed) {
-                    fx.push(Effect::FetchChannelTopics {
-                        account: acct.id.clone(),
-                        channel_id: channel.id,
-                        allow_empty_topic_name,
-                    });
-                }
+                acct.messages.begin_resync();
+                let channels: Vec<ChannelId> = acct
+                    .channels
+                    .values()
+                    .filter(|c| c.subscribed)
+                    .map(|c| c.id)
+                    .collect();
+                fx.extend(channels.into_iter().filter_map(|c| fetch_topics(acct, c)));
                 if let Some(conv) = acct.active_conversation.clone() {
                     fx.push(fetch_history(acct, conv));
                 }
@@ -257,7 +323,12 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
                 }
             }
         }
-        ModelInput::Tick { now_ms } => state.now_ms = now_ms,
+        ModelInput::Tick { now_ms } => {
+            state.now_ms = now_ms;
+            for acct in &mut state.accounts {
+                prune_typing(acct, now_ms);
+            }
+        }
     }
     let unread_after = state.total_unread();
     if unread_after != unread_before {
@@ -266,6 +337,55 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
         });
     }
     fx
+}
+
+fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect>) {
+    let resync = acct.messages.conversation.as_ref() == Some(&h.conversation)
+        && acct.messages.is_awaiting_resync();
+    let messages: Vec<MessageDto> = if acct.messages.is_awaiting_resync() {
+        h.messages
+            .into_iter()
+            .filter(|m| !acct.messages.is_deleted_since_resync(MessageId(m.id)))
+            .collect()
+    } else {
+        h.messages
+    };
+    let views: Vec<MessageView> = messages
+        .iter()
+        .filter_map(|dto| MessageView::from_dto(dto, &acct.realm_url))
+        .collect();
+    let max_id = views
+        .iter()
+        .filter(|v| v.conversation == h.conversation)
+        .map(|v| v.id)
+        .max();
+    if resync && h.found_newest {
+        let keep_live_ids = acct.messages.finish_resync(views);
+        if let Some(id) = max_id {
+            acct.note_conversation(&h.conversation, id);
+        }
+        fx.push(Effect::ReconcileCachedMessages {
+            account: h.account,
+            conversation: h.conversation,
+            messages,
+            found_oldest: h.found_oldest,
+            found_newest: h.found_newest,
+            keep_live_ids,
+        });
+        return;
+    }
+    for view in views {
+        acct.messages.upsert(view);
+    }
+    if let Some(id) = max_id {
+        acct.note_conversation(&h.conversation, id);
+    }
+    if !messages.is_empty() {
+        fx.push(Effect::PersistMessages {
+            account: h.account,
+            messages,
+        });
+    }
 }
 
 fn narrow_for(acct: &AccountState, conv: &ConversationKey) -> Vec<NarrowTerm> {
@@ -293,50 +413,181 @@ fn fetch_history(acct: &AccountState, conversation: ConversationKey) -> Effect {
     }
 }
 
-fn apply_event(acct: &mut AccountState, event: ZulipEvent, fx: &mut Vec<Effect>) {
+/// A Topic list refresh for `channel`, if the user is subscribed to it.
+fn fetch_topics(acct: &AccountState, channel: ChannelId) -> Option<Effect> {
+    acct.channels
+        .get(&channel)
+        .filter(|c| c.subscribed)
+        .map(|_| Effect::FetchChannelTopics {
+            account: acct.id.clone(),
+            channel_id: channel,
+            allow_empty_topic_name: acct.feature_level >= 334,
+        })
+}
+
+fn sorted_ids(ids: impl IntoIterator<Item = u64>) -> Vec<MessageId> {
+    let mut ids: Vec<MessageId> = ids.into_iter().map(MessageId).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn has_flag(flags: &[String], flag: &str) -> bool {
+    flags.iter().any(|f| f == flag)
+}
+
+fn is_wildcard_mention(flags: &[String]) -> bool {
+    has_flag(flags, "stream_wildcard_mentioned") || has_flag(flags, "topic_wildcard_mentioned")
+}
+
+/// Records the mention marks of an unread message from its flags. A direct mention wins
+/// over a wildcard one, as for new messages.
+fn set_mentions(acct: &mut AccountState, id: MessageId, flags: &[String]) {
+    let mentioned = has_flag(flags, "mentioned");
+    acct.unread.set_mention(id, mentioned);
+    acct.unread
+        .set_wildcard_mention(id, !mentioned && is_wildcard_mention(flags));
+}
+
+fn remove_typer(acct: &mut AccountState, conv: &ConversationKey, user: UserId) {
+    if let Some(entries) = acct.typing.get_mut(conv) {
+        entries.retain(|e| e.user_id != user);
+        if entries.is_empty() {
+            acct.typing.remove(conv);
+        }
+    }
+}
+
+fn prune_typing(acct: &mut AccountState, now_ms: u64) {
+    acct.typing.retain(|_, entries| {
+        entries.retain(|e| e.expires_at_ms > now_ms);
+        !entries.is_empty()
+    });
+}
+
+fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut Vec<Effect>) {
     match event {
-        ZulipEvent::Message {
-            mut message, flags, ..
+        ZulipEvent::Message { message, flags, .. } => message_event(acct, message, flags, fx),
+        ZulipEvent::UpdateMessage {
+            message_id,
+            message_ids,
+            rendering_only,
+            stream_id,
+            new_stream_id,
+            orig_subject,
+            subject,
+            rendered_content,
+            flags,
+            edit_timestamp,
         } => {
-            message.flags = flags;
-            let Some(conv) = conversation_of(&message) else {
-                return;
-            };
-            let id = MessageId(message.id);
-            let has = |f: &str| message.flags.iter().any(|x| x == f);
-            let unread = !has("read");
-            if unread {
-                acct.unread.add_message(id, &conv);
-                if has("mentioned") {
-                    acct.unread.add_mention(id);
-                } else if has("stream_wildcard_mentioned") || has("topic_wildcard_mentioned") {
-                    acct.unread.add_wildcard_mention(id);
+            if let (Some(id), Some(html)) = (message_id, rendered_content) {
+                content_edit(
+                    acct,
+                    MessageId(id),
+                    html,
+                    rendering_only,
+                    edit_timestamp,
+                    fx,
+                );
+            }
+            if let Some(id) = message_id.filter(|_| !flags.is_empty()) {
+                let id = MessageId(id);
+                let flags = normalize_flags(flags);
+                if acct.unread.is_unread(id) {
+                    set_mentions(acct, id, &flags);
+                }
+                if let Some(view) = acct.messages.get_mut(id) {
+                    view.flags = flags;
                 }
             }
-            acct.note_conversation(&conv, id);
-            let notify = unread
-                && Some(UserId(message.sender_id)) != acct.user_id
-                && match &conv {
-                    ConversationKey::DirectMessage(_) => true,
-                    ConversationKey::ChannelTopic { channel_id, topic } => {
-                        has("mentioned")
-                            || acct.unread.topic_policy(*channel_id, topic)
-                                == VisibilityPolicy::Followed
-                    }
+            if subject.is_some() || new_stream_id.is_some() {
+                let ids = if message_ids.is_empty() {
+                    sorted_ids(message_id)
+                } else {
+                    sorted_ids(message_ids)
                 };
-            if let Some(view) = MessageView::from_dto(&message, &acct.realm_url) {
-                acct.messages.upsert(view);
+                let target_channel = new_stream_id.or(stream_id).map(ChannelId);
+                if let (Some(channel), Some(topic)) = (target_channel, subject.or(orig_subject)) {
+                    let old = stream_id.map(ChannelId);
+                    move_messages(acct, ids, old, channel, topic, fx);
+                }
             }
-            if notify {
-                fx.push(Effect::Notify {
-                    account: acct.id.clone(),
-                    conversation: conv,
-                    message_id: id,
-                });
+        }
+        ZulipEvent::DeleteMessage {
+            message_ids,
+            message_id,
+            stream_id,
+            ..
+        } => {
+            let ids = sorted_ids(message_ids.into_iter().chain(message_id));
+            if ids.is_empty() {
+                return;
             }
-            fx.push(Effect::PersistMessages {
+            acct.unread.mark_read(&ids);
+            for id in &ids {
+                acct.messages.remove(*id);
+                acct.messages.note_live_delete(*id);
+            }
+            fx.push(Effect::DeleteMessagesLocal {
                 account: acct.id.clone(),
-                messages: vec![message],
+                message_ids: ids,
+            });
+            if let Some(effect) = stream_id.and_then(|c| fetch_topics(acct, ChannelId(c))) {
+                fx.push(effect);
+            }
+        }
+        ZulipEvent::Reaction {
+            op,
+            message_id,
+            user_id,
+            emoji_name,
+            emoji_code,
+            reaction_type,
+        } => {
+            let add = match op.as_str() {
+                "add" => true,
+                "remove" => false,
+                _ => return,
+            };
+            let id = MessageId(message_id);
+            let user = UserId(user_id);
+            if let Some(view) = acct.messages.get_mut(id) {
+                if add {
+                    view.add_reaction(&reaction_type, &emoji_code, &emoji_name, user);
+                } else {
+                    view.remove_reaction(&reaction_type, &emoji_code, user);
+                }
+            }
+            fx.push(Effect::UpdateReactionLocal {
+                account: acct.id.clone(),
+                message_id: id,
+                add,
+                user_id: user,
+                emoji_name,
+                emoji_code,
+                reaction_type,
+            });
+        }
+        ZulipEvent::Submessage {
+            message_id,
+            sender_id,
+            submessage_id,
+            msg_type,
+            content,
+        } => {
+            let sub = SubmessageDto {
+                id: submessage_id,
+                message_id,
+                sender_id,
+                msg_type,
+                content,
+            };
+            if let Some(view) = acct.messages.get_mut(MessageId(message_id)) {
+                view.apply_submessage(sub.clone());
+            }
+            fx.push(Effect::AppendSubmessageLocal {
+                account: acct.id.clone(),
+                submessage: sub,
             });
         }
         ZulipEvent::UpdateMessageFlags {
@@ -344,31 +595,18 @@ fn apply_event(acct: &mut AccountState, event: ZulipEvent, fx: &mut Vec<Effect>)
             flag,
             messages,
             all,
-        } if flag == "read" => match op {
-            FlagOp::Add if all => acct.unread.mark_all_read(),
-            FlagOp::Add => {
-                let ids: Vec<MessageId> = messages.into_iter().map(MessageId).collect();
-                acct.unread.mark_read(&ids);
-            }
-            FlagOp::Remove => {
-                let restored: Vec<(MessageId, ConversationKey)> = messages
-                    .into_iter()
-                    .filter_map(|id| {
-                        let id = MessageId(id);
-                        let conv = acct
-                            .messages
-                            .iter()
-                            .find(|m| m.id == id)?
-                            .conversation
-                            .clone();
-                        Some((id, conv))
-                    })
-                    .collect();
-                for (id, conv) in restored {
-                    acct.unread.add_message(id, &conv);
-                }
-            }
-        },
+            message_details,
+        } => {
+            let ids: Vec<MessageId> = messages.into_iter().map(MessageId).collect();
+            flags_event(acct, &ids, all, op, &flag, &message_details);
+            fx.push(Effect::UpdateMessageFlagsLocal {
+                account: acct.id.clone(),
+                message_ids: ids,
+                all,
+                op,
+                flag,
+            });
+        }
         ZulipEvent::UserTopic(t) => {
             if let Ok(policy) = VisibilityPolicy::try_from(t.visibility_policy) {
                 acct.unread
@@ -377,50 +615,343 @@ fn apply_event(acct: &mut AccountState, event: ZulipEvent, fx: &mut Vec<Effect>)
         }
         ZulipEvent::Subscription {
             op,
-            stream_id: Some(stream_id),
-            property: Some(property),
-            value: Some(value),
+            stream_id,
+            property,
+            value,
+            subscriptions,
             ..
-        } if op == "update" => {
-            let muted = match property.as_str() {
-                "is_muted" => value.as_bool(),
-                "in_home_view" => value.as_bool().map(|v| !v),
-                _ => None,
-            };
-            if let Some(muted) = muted {
-                let id = ChannelId(stream_id);
-                acct.unread.set_channel_muted(id, muted);
-                if let Some(ch) = acct.channels.get_mut(&id) {
-                    ch.muted = muted;
+        } => match op.as_str() {
+            "add" => subscribe(acct, subscriptions, fx),
+            "remove" => {
+                let mut ids: Vec<ChannelId> = subscriptions
+                    .iter()
+                    .map(|s| ChannelId(s.stream_id))
+                    .collect();
+                if ids.is_empty() {
+                    ids.extend(stream_id.map(ChannelId));
+                }
+                for id in ids {
+                    acct.channels.remove(&id);
+                    acct.topics.remove(&id);
+                    acct.unread.remove_channel(id);
                 }
             }
-        }
-        ZulipEvent::DeleteMessage {
-            message_ids,
-            message_id,
-            ..
-        } => {
-            let ids: Vec<MessageId> = message_ids
-                .into_iter()
-                .chain(message_id)
-                .map(MessageId)
-                .collect();
-            acct.unread.mark_read(&ids);
-            for id in ids {
-                acct.messages.remove(id);
+            "update" => {
+                if let (Some(id), Some(property), Some(value)) = (stream_id, property, value) {
+                    let update = SubscriptionUpdate {
+                        flag: value.as_bool(),
+                        text: value.as_str().map(str::to_owned),
+                    };
+                    update_subscription(acct, ChannelId(id), &property, update);
+                }
             }
-        }
-        ZulipEvent::UpdateMessage {
-            message_id: Some(message_id),
-            rendered_content: Some(html),
+            _ => {}
+        },
+        ZulipEvent::Typing {
+            op,
+            message_type,
+            stream_id,
+            topic,
+            sender,
+            recipients,
             ..
         } => {
-            let realm = acct.realm_url.clone();
-            if let Some(view) = acct.messages.get_mut(MessageId(message_id)) {
-                view.body = zrender::parse_zulip_html(&html, &realm);
+            let Some(sender_id) = sender.map(|s| UserId(s.user_id)) else {
+                return;
+            };
+            if Some(sender_id) == acct.user_id {
+                return;
+            }
+            let Some(conv) = typing_conversation(
+                acct,
+                message_type.as_deref(),
+                stream_id,
+                topic,
+                sender_id,
+                &recipients,
+            ) else {
+                return;
+            };
+            match op.as_str() {
+                "start" => {
+                    let entry = TypingEntry {
+                        user_id: sender_id,
+                        expires_at_ms: now_ms.saturating_add(acct.typing_expiry_ms),
+                    };
+                    let entries = acct.typing.entry(conv).or_default();
+                    match entries.binary_search_by_key(&sender_id, |e| e.user_id) {
+                        Ok(i) => entries[i] = entry,
+                        Err(i) => entries.insert(i, entry),
+                    }
+                }
+                "stop" => remove_typer(acct, &conv, sender_id),
+                _ => {}
             }
         }
         ZulipEvent::Restart(_) => acct.connection = ConnectionState::Connecting,
+        _ => {}
+    }
+}
+
+fn message_event(
+    acct: &mut AccountState,
+    mut message: MessageDto,
+    flags: Vec<String>,
+    fx: &mut Vec<Effect>,
+) {
+    message.flags = normalize_flags(flags);
+    let Some(conv) = conversation_of(&message) else {
+        return;
+    };
+    let id = MessageId(message.id);
+    remove_typer(acct, &conv, UserId(message.sender_id));
+    if acct.messages.is_awaiting_resync() && acct.messages.conversation.as_ref() == Some(&conv) {
+        acct.messages.note_live_insert(id);
+    }
+    let unread = !has_flag(&message.flags, "read");
+    if unread {
+        acct.unread.add_message(id, &conv);
+        set_mentions(acct, id, &message.flags);
+    }
+    acct.note_conversation(&conv, id);
+    let notify = unread
+        && Some(UserId(message.sender_id)) != acct.user_id
+        && match &conv {
+            ConversationKey::DirectMessage(_) => true,
+            ConversationKey::ChannelTopic { channel_id, topic } => {
+                has_flag(&message.flags, "mentioned")
+                    || acct.unread.topic_policy(*channel_id, topic) == VisibilityPolicy::Followed
+            }
+        };
+    if let Some(view) = MessageView::from_dto(&message, &acct.realm_url) {
+        acct.messages.upsert(view);
+    }
+    if notify {
+        fx.push(Effect::Notify {
+            account: acct.id.clone(),
+            conversation: conv,
+            message_id: id,
+        });
+    }
+    fx.push(Effect::PersistMessages {
+        account: acct.id.clone(),
+        messages: vec![message],
+    });
+}
+
+fn content_edit(
+    acct: &mut AccountState,
+    id: MessageId,
+    html: String,
+    rendering_only: bool,
+    edit_timestamp: Option<i64>,
+    fx: &mut Vec<Effect>,
+) {
+    let body = zrender::parse_zulip_html(&html, &acct.realm_url);
+    let plain_text = body.plain_text();
+    let existing = acct.messages.get(id).and_then(|v| v.last_edit_timestamp);
+    let last_edit_timestamp = if rendering_only {
+        existing
+    } else {
+        edit_timestamp.or(existing)
+    };
+    if let Some(view) = acct.messages.get_mut(id) {
+        view.body = body;
+        view.last_edit_timestamp = last_edit_timestamp;
+    }
+    fx.push(Effect::UpdateMessageLocal {
+        account: acct.id.clone(),
+        update: LocalMessageUpdate {
+            message_id: id,
+            content_html: html,
+            plain_text,
+            last_edit_timestamp,
+            rendering_only,
+        },
+    });
+}
+
+/// Applies a Topic or Channel move of `ids` to `topic` in `channel`.
+fn move_messages(
+    acct: &mut AccountState,
+    ids: Vec<MessageId>,
+    old_channel: Option<ChannelId>,
+    channel: ChannelId,
+    topic: String,
+    fx: &mut Vec<Effect>,
+) {
+    let Some(max_id) = ids.last().copied() else {
+        return;
+    };
+    let target = ConversationKey::channel_topic(channel, topic.clone());
+    acct.unread.move_channel_messages(&ids, channel, &topic);
+    if acct.channels.get(&channel).is_some_and(|c| c.subscribed) {
+        acct.note_topic(channel, &topic, max_id);
+    }
+    if acct.messages.conversation.as_ref() == Some(&target) {
+        fx.push(fetch_history(acct, target.clone()));
+    } else {
+        for id in &ids {
+            acct.messages.remove(*id);
+            acct.messages.note_live_delete(*id);
+        }
+    }
+    let mut refresh: Vec<ChannelId> = old_channel.into_iter().collect();
+    if old_channel != Some(channel) {
+        refresh.push(channel);
+    }
+    fx.extend(refresh.into_iter().filter_map(|c| fetch_topics(acct, c)));
+    fx.push(Effect::MoveMessagesLocal {
+        account: acct.id.clone(),
+        message_ids: ids,
+        conversation: target,
+    });
+}
+
+fn flags_event(
+    acct: &mut AccountState,
+    ids: &[MessageId],
+    all: bool,
+    op: FlagOp,
+    flag: &str,
+    details: &BTreeMap<String, FlagMessageDetail>,
+) {
+    let add = op == FlagOp::Add;
+    if all && add {
+        for view in acct.messages.iter_mut() {
+            view.set_flag(flag, true);
+        }
+    } else {
+        for id in ids {
+            if let Some(view) = acct.messages.get_mut(*id) {
+                view.set_flag(flag, add);
+            }
+        }
+    }
+    if flag != "read" {
+        return;
+    }
+    match op {
+        FlagOp::Add if all => acct.unread.mark_all_read(),
+        FlagOp::Add => acct.unread.mark_read(ids),
+        FlagOp::Remove => {
+            for id in ids {
+                let restored = match details.get(&id.0.to_string()) {
+                    Some(detail) => detail_conversation(acct, detail).map(|conv| {
+                        let flags = if detail.mentioned {
+                            vec!["mentioned".to_owned()]
+                        } else {
+                            Vec::new()
+                        };
+                        (conv, flags)
+                    }),
+                    None => acct
+                        .messages
+                        .get(*id)
+                        .map(|v| (v.conversation.clone(), v.flags.clone())),
+                };
+                if let Some((conv, flags)) = restored {
+                    acct.unread.add_message(*id, &conv);
+                    set_mentions(acct, *id, &flags);
+                }
+            }
+        }
+    }
+}
+
+/// The Conversation named by one `message_details` entry.
+fn detail_conversation(acct: &AccountState, d: &FlagMessageDetail) -> Option<ConversationKey> {
+    match d.message_type.as_str() {
+        "stream" | "channel" => Some(ConversationKey::channel_topic(
+            ChannelId(d.stream_id?),
+            d.topic.clone()?,
+        )),
+        "private" | "direct" => {
+            let users = d.user_ids.iter().copied().map(UserId).chain(acct.user_id);
+            match ConversationKey::direct_message(users) {
+                ConversationKey::DirectMessage(u) if u.is_empty() => None,
+                key => Some(key),
+            }
+        }
+        _ => None,
+    }
+}
+
+fn typing_conversation(
+    acct: &AccountState,
+    message_type: Option<&str>,
+    stream_id: Option<u64>,
+    topic: Option<String>,
+    sender: UserId,
+    recipients: &[TypingUserDto],
+) -> Option<ConversationKey> {
+    let channel = match message_type {
+        Some("stream" | "channel") => true,
+        Some("private" | "direct") => false,
+        Some(_) => return None,
+        None => stream_id.is_some(),
+    };
+    if channel {
+        return Some(ConversationKey::channel_topic(
+            ChannelId(stream_id?),
+            topic?,
+        ));
+    }
+    let users = recipients
+        .iter()
+        .map(|r| UserId(r.user_id))
+        .chain([sender])
+        .chain(acct.user_id);
+    Some(ConversationKey::direct_message(users))
+}
+
+fn subscribe(acct: &mut AccountState, subs: Vec<SubscriptionDto>, fx: &mut Vec<Effect>) {
+    for s in subs {
+        let id = ChannelId(s.stream_id);
+        acct.unread.set_channel_muted(id, s.is_muted);
+        acct.channels.insert(
+            id,
+            ChannelSummary {
+                id,
+                name: s.name,
+                subscribed: true,
+                muted: s.is_muted,
+                pinned: s.pin_to_top,
+                color: s.color,
+            },
+        );
+        fx.extend(fetch_topics(acct, id));
+    }
+}
+
+/// The `value` of a `subscription` update event, read as a boolean or a string.
+struct SubscriptionUpdate {
+    flag: Option<bool>,
+    text: Option<String>,
+}
+
+fn update_subscription(
+    acct: &mut AccountState,
+    id: ChannelId,
+    property: &str,
+    value: SubscriptionUpdate,
+) {
+    let Some(ch) = acct.channels.get_mut(&id) else {
+        return;
+    };
+    match (property, value.flag, value.text) {
+        ("is_muted" | "in_home_view", Some(muted), _) => {
+            let muted = if property == "is_muted" {
+                muted
+            } else {
+                !muted
+            };
+            ch.muted = muted;
+            acct.unread.set_channel_muted(id, muted);
+        }
+        ("pin_to_top", Some(pinned), _) => ch.pinned = pinned,
+        ("color", _, Some(color)) => ch.color = Some(color),
+        ("name", _, Some(name)) => ch.name = name,
         _ => {}
     }
 }
@@ -511,6 +1042,11 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
             let ids = acct.unread.unread_ids(&conv);
             if !ids.is_empty() {
                 acct.unread.mark_read(&ids);
+                for id in &ids {
+                    if let Some(view) = acct.messages.get_mut(*id) {
+                        view.set_flag("read", true);
+                    }
+                }
                 fx.push(Effect::MarkFlags {
                     account: acct.id.clone(),
                     message_ids: ids,
@@ -848,6 +1384,9 @@ mod tests {
             body: zrender::parse_zulip_html(html, "https://chat.zune.test"),
             flags: Vec::new(),
             widget: None,
+            last_edit_timestamp: None,
+            reactions: Vec::new(),
+            submessages: Vec::new(),
         }
     }
 
@@ -942,18 +1481,36 @@ mod tests {
         let fx = reduce(
             &mut state,
             ModelInput::HistoryLoaded(HistoryLoaded {
+                account: id.clone(),
+                conversation: conv.clone(),
+                messages: vec![msg(10)?, msg(31)?, msg(20)?],
+                found_oldest: false,
+                found_newest: true,
+            }),
+        );
+        // The first newest page after opening the Conversation finishes its resync.
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            Effect::ReconcileCachedMessages { messages, keep_live_ids, .. }
+                if messages.len() == 3 && keep_live_ids.is_empty()
+        )));
+        // Older pages are only persisted.
+        let fx = reduce(
+            &mut state,
+            ModelInput::HistoryLoaded(HistoryLoaded {
                 account: id,
                 conversation: conv,
-                messages: vec![msg(10)?, msg(31)?, msg(20)?],
+                messages: vec![msg(5)?],
                 found_oldest: true,
-                found_newest: true,
+                found_newest: false,
             }),
         );
         assert!(
             fx.iter().any(
-                |e| matches!(e, Effect::PersistMessages { messages, .. } if messages.len() == 3)
+                |e| matches!(e, Effect::PersistMessages { messages, .. } if messages.len() == 1)
             )
         );
+        assert_eq!(state.active().map(|a| a.messages.len()), Some(4));
         let max = state
             .active()
             .and_then(|a| a.topics.get(&ChannelId(9)))
@@ -1002,5 +1559,610 @@ mod tests {
         assert!(!shown.contains("Secret question"));
         assert!(!shown.contains("Hidden option"));
         Ok(())
+    }
+
+    fn server(state: &mut AppState, id: &AccountId, event: serde_json::Value) -> Vec<Effect> {
+        let envelope: ZulipEventEnvelope = match serde_json::from_value(event) {
+            Ok(e) => e,
+            Err(err) => panic!("event fixture does not parse: {err}"),
+        };
+        reduce(state, ModelInput::Server(id.clone(), envelope))
+    }
+
+    fn channel_msg(mid: u64, topic: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": mid, "sender_id": 2, "sender_full_name": "Two", "type": "stream",
+            "stream_id": 9, "subject": topic, "display_recipient": "general",
+            "content": format!("<p>m{mid}</p>"), "timestamp": 1
+        })
+    }
+
+    fn history(
+        id: &AccountId,
+        conv: &ConversationKey,
+        messages: Vec<serde_json::Value>,
+    ) -> Result<ModelInput, serde_json::Error> {
+        Ok(ModelInput::HistoryLoaded(HistoryLoaded {
+            account: id.clone(),
+            conversation: conv.clone(),
+            messages: messages
+                .into_iter()
+                .map(serde_json::from_value)
+                .collect::<Result<_, _>>()?,
+            found_oldest: true,
+            found_newest: true,
+        }))
+    }
+
+    fn window(state: &AppState) -> Vec<MessageView> {
+        state
+            .active()
+            .map(|a| a.messages.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn subscribe_general(state: &mut AppState) {
+        if let Some(acct) = state.accounts.first_mut() {
+            acct.channels.insert(
+                ChannelId(9),
+                ChannelSummary {
+                    id: ChannelId(9),
+                    name: "general".to_owned(),
+                    subscribed: true,
+                    muted: false,
+                    pinned: false,
+                    color: None,
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn resync_keeps_live_messages_and_drops_deleted_ones() -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        let conv = ConversationKey::channel_topic(ChannelId(9), "release");
+        reduce(
+            &mut state,
+            ModelInput::Ui(UiAction::OpenConversation(conv.clone())),
+        );
+        reduce(
+            &mut state,
+            history(
+                &id,
+                &conv,
+                vec![channel_msg(1, "release"), channel_msg(2, "release")],
+            )?,
+        );
+        let register = fixture_register(|_| {})?;
+        reduce(
+            &mut state,
+            ModelInput::QueueReset(QueueReset {
+                account: id.clone(),
+                register,
+            }),
+        );
+        // The old messages stay visible while the resync is pending.
+        assert_eq!(window(&state).len(), 2);
+        assert!(
+            state
+                .active()
+                .is_some_and(|a| a.messages.is_awaiting_resync())
+        );
+        // A live message and a live delete arrive before the stale history page.
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 10, "type": "message", "flags": ["read"],
+                               "message": channel_msg(5, "release")}),
+        );
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 11, "type": "delete_message", "message_ids": [2],
+                               "message_type": "stream", "stream_id": 9, "topic": "release"}),
+        );
+        let fx = reduce(
+            &mut state,
+            history(
+                &id,
+                &conv,
+                vec![channel_msg(1, "release"), channel_msg(2, "release")],
+            )?,
+        );
+        let ids: Vec<u64> = window(&state).iter().map(|m| m.id.0).collect();
+        assert_eq!(ids, [1, 5]);
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            Effect::ReconcileCachedMessages { messages, keep_live_ids, .. }
+                if messages.len() == 1 && keep_live_ids == &[MessageId(5)]
+        )));
+        assert!(
+            state
+                .active()
+                .is_some_and(|a| !a.messages.is_awaiting_resync())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reactions_and_submessages_update_the_open_window() -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        let conv = ConversationKey::channel_topic(ChannelId(9), "release");
+        reduce(
+            &mut state,
+            ModelInput::Ui(UiAction::OpenConversation(conv.clone())),
+        );
+        reduce(
+            &mut state,
+            history(&id, &conv, vec![channel_msg(1, "release")])?,
+        );
+        let reaction = |op: &str, user: u64, code: &str| {
+            serde_json::json!({"id": 1, "type": "reaction", "op": op, "message_id": 1,
+                "user_id": user, "emoji_name": format!("e{code}"), "emoji_code": code,
+                "reaction_type": "unicode_emoji"})
+        };
+        for event in [
+            reaction("add", 5, "1f44d"),
+            reaction("add", 3, "1f44d"),
+            reaction("add", 3, "1f44d"),
+            reaction("add", 4, "1f389"),
+        ] {
+            server(&mut state, &id, event);
+        }
+        let fx = server(&mut state, &id, reaction("remove", 4, "1f389"));
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            Effect::UpdateReactionLocal {
+                add: false,
+                message_id: MessageId(1),
+                ..
+            }
+        )));
+        let view = window(&state).remove(0);
+        assert_eq!(view.reactions.len(), 1);
+        assert_eq!(view.reactions[0].emoji_code, "1f44d");
+        assert_eq!(view.reactions[0].user_ids, [UserId(3), UserId(5)]);
+
+        let sub = |sid: u64, content: &str| {
+            serde_json::json!({"id": 2, "type": "submessage", "message_id": 1, "sender_id": 2,
+                "submessage_id": sid, "msg_type": "widget", "content": content})
+        };
+        server(
+            &mut state,
+            &id,
+            sub(4, r#"{"type":"vote","key":"canned,0","vote":1}"#),
+        );
+        server(
+            &mut state,
+            &id,
+            sub(
+                3,
+                r#"{"widget_type":"poll","extra_data":{"question":"Q","options":["a"]}}"#,
+            ),
+        );
+        let fx = server(
+            &mut state,
+            &id,
+            sub(4, r#"{"type":"vote","key":"canned,0","vote":1}"#),
+        );
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, Effect::AppendSubmessageLocal { .. }))
+        );
+        let view = window(&state).remove(0);
+        assert_eq!(
+            view.submessages.iter().map(|s| s.id).collect::<Vec<_>>(),
+            [3, 4]
+        );
+        assert!(matches!(
+            &view.widget,
+            Some(crate::WidgetView::Poll(p)) if p.options[0].voter_ids == [UserId(2)]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn content_edits_keep_the_edit_time_on_rendering_only_updates() -> Result<(), serde_json::Error>
+    {
+        let (mut state, id) = app();
+        let conv = ConversationKey::channel_topic(ChannelId(9), "release");
+        reduce(
+            &mut state,
+            ModelInput::Ui(UiAction::OpenConversation(conv.clone())),
+        );
+        reduce(
+            &mut state,
+            history(&id, &conv, vec![channel_msg(1, "release")])?,
+        );
+        let edit = |html: &str, ts: i64, rendering_only: bool| {
+            serde_json::json!({"id": 3, "type": "update_message", "message_id": 1,
+                "message_ids": [1], "rendered_content": html, "edit_timestamp": ts,
+                "rendering_only": rendering_only, "stream_id": 9})
+        };
+        let fx = server(&mut state, &id, edit("<p>new words</p>", 50, false));
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            Effect::UpdateMessageLocal { update, .. }
+                if update.plain_text == "new words" && update.last_edit_timestamp == Some(50)
+        )));
+        server(&mut state, &id, edit("<p>re-rendered</p>", 90, true));
+        let view = window(&state).remove(0);
+        assert_eq!(view.last_edit_timestamp, Some(50));
+        assert_eq!(view.body.plain_text(), "re-rendered");
+        Ok(())
+    }
+
+    #[test]
+    fn topic_move_carries_unread_mentions_and_refreshes_topics() -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        subscribe_general(&mut state);
+        let old = ConversationKey::channel_topic(ChannelId(9), "old");
+        reduce(
+            &mut state,
+            ModelInput::Ui(UiAction::OpenConversation(old.clone())),
+        );
+        reduce(&mut state, history(&id, &old, vec![])?);
+        for (eid, mid) in [(1, 1), (2, 2)] {
+            server(
+                &mut state,
+                &id,
+                serde_json::json!({"id": eid, "type": "message", "flags": ["mentioned"],
+                                   "message": channel_msg(mid, "old")}),
+            );
+        }
+        let fx = server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 3, "type": "update_message", "message_id": 1,
+                "message_ids": [2, 1], "stream_id": 9, "orig_subject": "old",
+                "subject": "new", "edit_timestamp": 5}),
+        );
+        let fetches = fx
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    Effect::FetchChannelTopics {
+                        channel_id: ChannelId(9),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(fetches, 1);
+        let new = ConversationKey::channel_topic(ChannelId(9), "new");
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            Effect::MoveMessagesLocal { message_ids, conversation, .. }
+                if message_ids == &[MessageId(1), MessageId(2)] && conversation == &new
+        )));
+        assert!(window(&state).is_empty());
+        let acct = state.active();
+        assert_eq!(
+            acct.map(|a| a.unread.unread_ids(&new)),
+            Some(vec![MessageId(1), MessageId(2)])
+        );
+        assert_eq!(acct.map(|a| a.unread.mention_count()), Some(2));
+
+        // Moving into the open Conversation fetches it again.
+        reduce(
+            &mut state,
+            ModelInput::Ui(UiAction::OpenConversation(new.clone())),
+        );
+        let fx = server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 4, "type": "update_message", "message_id": 7,
+                "message_ids": [7], "stream_id": 9, "orig_subject": "elsewhere",
+                "subject": "new"}),
+        );
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            Effect::FetchHistory { conversation, .. } if conversation == &new
+        )));
+        Ok(())
+    }
+
+    #[test]
+    fn mark_unread_uses_message_details_then_the_window() -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        let conv = ConversationKey::channel_topic(ChannelId(9), "release");
+        reduce(
+            &mut state,
+            ModelInput::Ui(UiAction::OpenConversation(conv.clone())),
+        );
+        reduce(
+            &mut state,
+            history(&id, &conv, vec![channel_msg(1, "release")])?,
+        );
+        let fx = server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 1, "type": "update_message_flags", "op": "remove",
+            "flag": "read", "messages": [1, 20, 21, 22], "all": false,
+            "message_details": {
+                "20": {"type": "stream", "stream_id": 4, "topic": "x", "mentioned": true},
+                "21": {"type": "direct", "user_ids": [5]},
+                "22": {"type": "private", "user_ids": []}
+            }}),
+        );
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            Effect::UpdateMessageFlagsLocal {
+                op: FlagOp::Remove,
+                all: false,
+                ..
+            }
+        )));
+        let acct = state.active();
+        let unread = |conv: &ConversationKey| acct.map(|a| a.unread.unread_ids(conv));
+        assert_eq!(unread(&conv), Some(vec![MessageId(1)]));
+        assert_eq!(
+            unread(&ConversationKey::channel_topic(ChannelId(4), "x")),
+            Some(vec![MessageId(20)])
+        );
+        assert_eq!(
+            unread(&ConversationKey::direct_message([UserId(1), UserId(5)])),
+            Some(vec![MessageId(21)])
+        );
+        assert_eq!(
+            unread(&ConversationKey::direct_message([UserId(1)])),
+            Some(vec![MessageId(22)])
+        );
+        assert_eq!(
+            acct.map(|a| a.unread.mention_ids()),
+            Some(vec![MessageId(20)])
+        );
+
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 2, "type": "update_message_flags", "op": "add",
+                "flag": "starred", "messages": [1], "all": false}),
+        );
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 3, "type": "update_message_flags", "op": "add",
+                "flag": "read", "messages": [], "all": true}),
+        );
+        assert_eq!(state.total_unread(), 0);
+        assert_eq!(window(&state)[0].flags, ["read", "starred"]);
+        Ok(())
+    }
+
+    #[test]
+    fn subscription_events_add_update_and_remove_channels() {
+        let (mut state, id) = app();
+        let fx = server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 1, "type": "subscription", "op": "add",
+                "subscriptions": [{"stream_id": 12, "name": "design", "is_muted": true,
+                                   "color": "#fff"}]}),
+        );
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            Effect::FetchChannelTopics {
+                channel_id: ChannelId(12),
+                ..
+            }
+        )));
+        let channel = |state: &AppState| {
+            state
+                .active()
+                .and_then(|a| a.channels.get(&ChannelId(12)).cloned())
+        };
+        assert!(channel(&state).is_some_and(|c| c.muted && c.subscribed));
+        assert!(
+            state
+                .active()
+                .is_some_and(|a| a.unread.is_channel_muted(ChannelId(12)))
+        );
+        for (property, value) in [
+            ("in_home_view", serde_json::json!(true)),
+            ("pin_to_top", serde_json::json!(true)),
+            ("color", serde_json::json!("#000")),
+            ("name", serde_json::json!("design-team")),
+        ] {
+            server(
+                &mut state,
+                &id,
+                serde_json::json!({"id": 2, "type": "subscription", "op": "update",
+                    "stream_id": 12, "property": property, "value": value}),
+            );
+        }
+        assert_eq!(
+            channel(&state),
+            Some(ChannelSummary {
+                id: ChannelId(12),
+                name: "design-team".to_owned(),
+                subscribed: true,
+                muted: false,
+                pinned: true,
+                color: Some("#000".to_owned()),
+            })
+        );
+        reduce(
+            &mut state,
+            ModelInput::TopicsLoaded(TopicsLoaded {
+                account: id.clone(),
+                channel_id: ChannelId(12),
+                topics: vec![],
+            }),
+        );
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 3, "type": "subscription", "op": "remove",
+                "subscriptions": [{"stream_id": 12, "name": "design-team"}]}),
+        );
+        assert_eq!(channel(&state), None);
+        assert!(
+            state
+                .active()
+                .is_some_and(|a| !a.topics.contains_key(&ChannelId(12)))
+        );
+    }
+
+    #[test]
+    fn typing_starts_stops_and_expires_on_tick() {
+        let (mut state, id) = app();
+        reduce(&mut state, ModelInput::Tick { now_ms: 1_000 });
+        let typing = |op: &str, sender: u64| {
+            serde_json::json!({"id": 1, "type": "typing", "op": op, "message_type": "direct",
+                "sender": {"user_id": sender, "email": "x@zune.test"},
+                "recipients": [{"user_id": 1, "email": "me@zune.test"}]})
+        };
+        let dm = |other: u64| ConversationKey::direct_message([UserId(1), UserId(other)]);
+        server(&mut state, &id, typing("start", 5));
+        server(&mut state, &id, typing("start", 1));
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 2, "type": "typing", "op": "start",
+                "message_type": "channel", "sender": {"user_id": 6}, "stream_id": 9,
+                "topic": "release"}),
+        );
+        let channel = ConversationKey::channel_topic(ChannelId(9), "release");
+        let typers = |state: &AppState, conv: &ConversationKey| {
+            state
+                .active()
+                .map(|a| a.active_typers(conv))
+                .unwrap_or_default()
+        };
+        assert_eq!(typers(&state, &dm(5)), [UserId(5)]);
+        assert!(typers(&state, &dm(1)).is_empty(), "own typing is ignored");
+        assert_eq!(typers(&state, &channel), [UserId(6)]);
+
+        server(&mut state, &id, typing("stop", 5));
+        assert!(typers(&state, &dm(5)).is_empty());
+        assert!(
+            state
+                .active()
+                .is_some_and(|a| !a.typing.contains_key(&dm(5)))
+        );
+
+        // Expiry is 15 s by default: still shown just before, gone at the deadline.
+        reduce(&mut state, ModelInput::Tick { now_ms: 15_999 });
+        assert_eq!(typers(&state, &channel), [UserId(6)]);
+        reduce(&mut state, ModelInput::Tick { now_ms: 16_000 });
+        assert!(state.active().is_some_and(|a| a.typing.is_empty()));
+
+        // A new message from the typer clears the indicator.
+        server(&mut state, &id, typing("start", 2));
+        let fx = server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 3, "type": "message", "flags": ["read"],
+                "message": {"id": 70, "sender_id": 2, "type": "private", "content": "",
+                            "timestamp": 1, "display_recipient": [{"id": 1}, {"id": 2}]}}),
+        );
+        assert!(!fx.is_empty());
+        assert!(typers(&state, &dm(2)).is_empty());
+    }
+
+    #[test]
+    fn register_sets_typing_expiry_and_prunes_topics() -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        if let Some(acct) = state.accounts.first_mut() {
+            acct.note_topic(ChannelId(999), "gone", MessageId(1));
+            acct.typing.insert(
+                ConversationKey::channel_topic(ChannelId(1), "t"),
+                vec![TypingEntry {
+                    user_id: UserId(4),
+                    expires_at_ms: 99,
+                }],
+            );
+        }
+        let register = fixture_register(|_| {})?;
+        reduce(
+            &mut state,
+            ModelInput::QueueReset(QueueReset {
+                account: id.clone(),
+                register,
+            }),
+        );
+        let acct = state.active();
+        assert_eq!(acct.map(|a| a.typing_expiry_ms), Some(45_000));
+        assert!(acct.is_some_and(|a| a.typing.is_empty()));
+        assert!(acct.is_some_and(|a| !a.topics.contains_key(&ChannelId(999))));
+
+        let register = fixture_register(|raw| {
+            raw["server_typing_started_expiry_period_milliseconds"] = 0.into();
+        })?;
+        reduce(
+            &mut state,
+            ModelInput::QueueReset(QueueReset {
+                account: id,
+                register,
+            }),
+        );
+        assert_eq!(state.active().map(|a| a.typing_expiry_ms), Some(45_000));
+        Ok(())
+    }
+
+    #[test]
+    fn delete_marks_read_and_refreshes_topics() -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        subscribe_general(&mut state);
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 1, "type": "message", "flags": [],
+                               "message": channel_msg(3, "release")}),
+        );
+        assert_eq!(state.total_unread(), 1);
+        let fx = server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 2, "type": "delete_message", "message_ids": [3, 3],
+                "message_type": "stream", "stream_id": 9, "topic": "release"}),
+        );
+        assert_eq!(state.total_unread(), 0);
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            Effect::DeleteMessagesLocal { message_ids, .. } if message_ids == &[MessageId(3)]
+        )));
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            Effect::FetchChannelTopics {
+                channel_id: ChannelId(9),
+                ..
+            }
+        )));
+        Ok(())
+    }
+
+    #[test]
+    fn mark_conversation_read_sets_the_read_flag_in_the_window() -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        let conv = ConversationKey::channel_topic(ChannelId(9), "release");
+        reduce(
+            &mut state,
+            ModelInput::Ui(UiAction::OpenConversation(conv.clone())),
+        );
+        reduce(&mut state, history(&id, &conv, vec![])?);
+        reduce(&mut state, ModelInput::Server(id, message_event(1, &[])?));
+        reduce(
+            &mut state,
+            ModelInput::Ui(UiAction::MarkConversationRead(conv)),
+        );
+        assert_eq!(window(&state)[0].flags, ["read"]);
+        Ok(())
+    }
+
+    #[test]
+    fn local_message_update_debug_hides_content() {
+        let update = LocalMessageUpdate {
+            message_id: MessageId(4),
+            content_html: "<p>secret words</p>".to_owned(),
+            plain_text: "secret words".to_owned(),
+            last_edit_timestamp: Some(7),
+            rendering_only: true,
+        };
+        let shown = format!("{update:?}");
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(shown.contains("content_html_len: 19"), "{shown}");
     }
 }

@@ -15,11 +15,12 @@ pub use ids::{
 };
 pub use reduce::{
     CachedMessagesLoaded, ConnectionChanged, DraftLoaded, Effect, HISTORY_PAGE, HistoryLoaded,
-    ModelInput, QueueReset, SendFinished, TopicsLoaded, UiAction, reduce,
+    LocalMessageUpdate, ModelInput, QueueReset, SendFinished, TopicsLoaded, UiAction, reduce,
 };
 pub use state::{
-    AccountState, AppState, ChannelSummary, ConnectionState, DmSummary, MESSAGE_WINDOW_CAPACITY,
-    MessageView, MessageWindow, TopicSummary, UserSummary, conversation_of,
+    AccountState, AppState, ChannelSummary, ConnectionState, DEFAULT_TYPING_EXPIRY_MS, DmSummary,
+    MESSAGE_WINDOW_CAPACITY, MessageView, MessageWindow, ReactionView, TopicSummary, TypingEntry,
+    UserSummary, conversation_of,
 };
 pub use unread::UnreadTracker;
 pub use widget::{

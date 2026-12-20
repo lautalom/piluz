@@ -96,6 +96,33 @@ impl UnreadTracker {
         self.muted_channels.contains(&channel)
     }
 
+    /// Forgets an unsubscribed Channel: its mute state and its unread messages. The server
+    /// leaves unsubscribed Channels out of `unread_msgs`, so a resync would drop them too.
+    /// Topic visibility policies are kept, as `/register` still reports them.
+    pub fn remove_channel(&mut self, channel: ChannelId) {
+        self.muted_channels.remove(&channel);
+        let ids: Vec<MessageId> = self
+            .channel_unreads
+            .range((channel, String::new())..)
+            .take_while(|((c, _), _)| *c == channel)
+            .flat_map(|(_, set)| set.iter().copied())
+            .collect();
+        self.mark_read(&ids);
+    }
+
+    /// Muted Channels, ascending.
+    pub fn muted_channels(&self) -> Vec<ChannelId> {
+        self.muted_channels.iter().copied().collect()
+    }
+
+    /// Topic visibility policies other than `None`, keyed by Channel and lowercased Topic.
+    pub fn topic_policies(&self) -> Vec<(ChannelId, String, VisibilityPolicy)> {
+        self.topic_policies
+            .iter()
+            .map(|((c, t), p)| (*c, t.clone(), *p))
+            .collect()
+    }
+
     pub fn set_topic_policy(&mut self, channel: ChannelId, topic: &str, policy: VisibilityPolicy) {
         let key = (channel, topic_key(topic));
         if policy == VisibilityPolicy::None {
@@ -164,6 +191,39 @@ impl UnreadTracker {
         self.wildcard_mentions.insert(id);
     }
 
+    /// Sets whether `id` mentions the user directly or by group.
+    pub fn set_mention(&mut self, id: MessageId, mentioned: bool) {
+        if mentioned {
+            self.mentions.insert(id);
+        } else {
+            self.mentions.remove(&id);
+        }
+    }
+
+    /// Sets whether `id` holds a channel or topic wildcard mention.
+    pub fn set_wildcard_mention(&mut self, id: MessageId, mentioned: bool) {
+        if mentioned {
+            self.wildcard_mentions.insert(id);
+        } else {
+            self.wildcard_mentions.remove(&id);
+        }
+    }
+
+    /// Moves the unread messages among `ids` to `topic` in `channel`, keeping their mention
+    /// and wildcard mention marks. IDs that are not unread are skipped.
+    pub fn move_channel_messages(&mut self, ids: &[MessageId], channel: ChannelId, topic: &str) {
+        for &id in ids {
+            if !self.is_unread(id) {
+                continue;
+            }
+            let mentioned = self.mentions.contains(&id);
+            let wildcard = self.wildcard_mentions.contains(&id);
+            self.add_channel_message(id, channel, topic);
+            self.set_mention(id, mentioned);
+            self.set_wildcard_mention(id, wildcard);
+        }
+    }
+
     pub fn mark_read(&mut self, ids: &[MessageId]) {
         for id in ids {
             self.remove(*id);
@@ -205,6 +265,29 @@ impl UnreadTracker {
 
     pub fn is_unread(&self, id: MessageId) -> bool {
         self.locations.contains_key(&id)
+    }
+
+    /// The Conversation of an unread message. Channel Topics come back lowercased.
+    pub fn conversation_of(&self, id: MessageId) -> Option<ConversationKey> {
+        Some(match self.locations.get(&id)? {
+            Location::Channel(c, t) => ConversationKey::channel_topic(*c, t.clone()),
+            Location::Direct(users) => ConversationKey::DirectMessage(users.clone()),
+        })
+    }
+
+    /// Every unread message ID, ascending.
+    pub fn unread_message_ids(&self) -> Vec<MessageId> {
+        self.locations.keys().copied().collect()
+    }
+
+    /// Unread messages that mention the user directly or by group, ascending. Wildcard
+    /// mentions are not included.
+    pub fn mention_ids(&self) -> Vec<MessageId> {
+        self.mentions
+            .iter()
+            .filter(|id| self.locations.contains_key(id))
+            .copied()
+            .collect()
     }
 
     /// Unread IDs in one Conversation, ascending.
@@ -372,5 +455,41 @@ mod tests {
             t.unread_ids(&ConversationKey::channel_topic(CH, "T")),
             vec![MessageId(11)]
         );
+    }
+
+    #[test]
+    fn moving_unread_messages_keeps_mentions() {
+        let mut t = UnreadTracker::new();
+        t.add_channel_message(MessageId(1), CH, "old");
+        t.add_channel_message(MessageId(2), CH, "old");
+        t.add_mention(MessageId(1));
+        t.add_wildcard_mention(MessageId(2));
+        let other = ChannelId(4);
+        // 3 is not unread and must stay that way.
+        t.move_channel_messages(&[MessageId(1), MessageId(2), MessageId(3)], other, "New");
+        assert_eq!(t.topic_unread_count(CH, "old"), 0);
+        assert_eq!(
+            t.unread_ids(&ConversationKey::channel_topic(other, "new")),
+            vec![MessageId(1), MessageId(2)]
+        );
+        assert!(!t.is_unread(MessageId(3)));
+        assert_eq!(t.mention_ids(), vec![MessageId(1)]);
+        assert_eq!(t.mention_count(), 2);
+    }
+
+    #[test]
+    fn removing_a_channel_drops_its_unreads_and_mute() {
+        let mut t = UnreadTracker::new();
+        t.set_channel_muted(CH, true);
+        t.set_topic_policy(CH, "a", VisibilityPolicy::Followed);
+        t.add_channel_message(MessageId(1), CH, "a");
+        t.add_channel_message(MessageId(2), CH, "b");
+        t.add_mention(MessageId(2));
+        t.add_channel_message(MessageId(3), ChannelId(10), "a");
+        t.remove_channel(CH);
+        assert!(!t.is_channel_muted(CH));
+        assert_eq!(t.unread_message_ids(), vec![MessageId(3)]);
+        assert!(t.mention_ids().is_empty());
+        assert_eq!(t.topic_policy(CH, "a"), VisibilityPolicy::Followed);
     }
 }

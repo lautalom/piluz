@@ -142,6 +142,9 @@ fn message(
         body: zrender::parse_zulip_html(html, DEMO_REALM),
         flags: Vec::new(),
         widget,
+        last_edit_timestamp: None,
+        reactions: Vec::new(),
+        submessages: Vec::new(),
     }
 }
 

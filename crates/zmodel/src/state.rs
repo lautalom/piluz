@@ -1,10 +1,10 @@
 //! Application and per-Account state.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use zapi::{DisplayRecipient, MessageDto, RegisterResponse};
+use zapi::{DisplayRecipient, MessageDto, ReactionDto, RegisterResponse, SubmessageDto};
 use zrender::RenderDoc;
 
 use crate::{
@@ -14,6 +14,10 @@ use crate::{
 
 /// Messages kept in memory for the open Conversation. Older ones stay in `zstore`.
 pub const MESSAGE_WINDOW_CAPACITY: usize = 400;
+
+/// Typing indicator lifetime when `/register` does not send
+/// `server_typing_started_expiry_period_milliseconds`. Zulip's default is 15 seconds.
+pub const DEFAULT_TYPING_EXPIRY_MS: u64 = 15_000;
 
 /// Connection status of one Account's event queue, shown in the status bar.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,7 +64,26 @@ pub struct DmSummary {
     pub max_message_id: MessageId,
 }
 
-/// A message prepared for display. `Debug` omits the body and sender name.
+/// One emoji on a message with everyone who reacted with it. Reactions group by
+/// `(reaction_type, emoji_code)`; `emoji_name` is the name from the first reaction seen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactionView {
+    pub emoji_name: String,
+    pub emoji_code: String,
+    pub reaction_type: String,
+    /// Sorted ascending and deduplicated.
+    pub user_ids: Vec<UserId>,
+}
+
+/// A user typing in a Conversation, shown until `expires_at_ms` unless renewed or stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TypingEntry {
+    pub user_id: UserId,
+    pub expires_at_ms: u64,
+}
+
+/// A message prepared for display. `Debug` omits the body, sender name, flags, reaction
+/// emoji, and submessage content.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageView {
     pub id: MessageId,
@@ -69,9 +92,16 @@ pub struct MessageView {
     pub timestamp: i64,
     pub conversation: ConversationKey,
     pub body: RenderDoc,
+    /// Sorted and deduplicated.
     pub flags: Vec<String>,
-    /// Poll or todo state replayed from the message's submessages.
+    /// Poll or todo state replayed from `submessages`.
     pub widget: Option<WidgetView>,
+    /// Seconds since the epoch of the last content edit; `None` if never edited.
+    pub last_edit_timestamp: Option<i64>,
+    /// Sorted by `(reaction_type, emoji_code)`.
+    pub reactions: Vec<ReactionView>,
+    /// Sorted by `id` and deduplicated.
+    pub submessages: Vec<SubmessageDto>,
 }
 
 impl fmt::Debug for MessageView {
@@ -80,7 +110,10 @@ impl fmt::Debug for MessageView {
             .field("id", &self.id)
             .field("sender_id", &self.sender_id)
             .field("timestamp", &self.timestamp)
+            .field("last_edit_timestamp", &self.last_edit_timestamp)
             .field("blocks", &self.body.blocks.len())
+            .field("flags_len", &self.flags.len())
+            .field("reactions_len", &self.reactions.len())
             .field("has_widget", &self.widget.is_some())
             .finish_non_exhaustive()
     }
@@ -90,17 +123,116 @@ impl MessageView {
     /// Builds a view, rendering the HTML body against `realm_url`. Returns `None` when the
     /// message's Conversation cannot be determined.
     pub fn from_dto(dto: &MessageDto, realm_url: &str) -> Option<Self> {
-        Some(Self {
+        let mut submessages = dto.submessages.clone();
+        submessages.sort_by_key(|s| s.id);
+        submessages.dedup_by_key(|s| s.id);
+        let mut view = Self {
             id: MessageId(dto.id),
             sender_id: UserId(dto.sender_id),
             sender_name: dto.sender_full_name.clone(),
             timestamp: dto.timestamp,
             conversation: conversation_of(dto)?,
             body: zrender::parse_zulip_html(&dto.content, realm_url),
-            flags: dto.flags.clone(),
-            widget: replay_submessages(&dto.submessages),
+            flags: normalize_flags(dto.flags.clone()),
+            widget: replay_submessages(&submessages),
+            last_edit_timestamp: dto.last_edit_timestamp,
+            reactions: Vec::new(),
+            submessages,
+        };
+        for r in &dto.reactions {
+            view.add_reaction_dto(r);
+        }
+        Some(view)
+    }
+
+    fn add_reaction_dto(&mut self, r: &ReactionDto) {
+        self.add_reaction(
+            &r.reaction_type,
+            &r.emoji_code,
+            &r.emoji_name,
+            UserId(r.user_id),
+        );
+    }
+
+    fn reaction_index(&self, reaction_type: &str, emoji_code: &str) -> Result<usize, usize> {
+        self.reactions.binary_search_by(|r| {
+            (r.reaction_type.as_str(), r.emoji_code.as_str()).cmp(&(reaction_type, emoji_code))
         })
     }
+
+    /// Records `user_id` reacting with an emoji. Adding the same reaction twice is a no-op.
+    pub fn add_reaction(
+        &mut self,
+        reaction_type: &str,
+        emoji_code: &str,
+        emoji_name: &str,
+        user_id: UserId,
+    ) {
+        let i = match self.reaction_index(reaction_type, emoji_code) {
+            Ok(i) => i,
+            Err(i) => {
+                self.reactions.insert(
+                    i,
+                    ReactionView {
+                        emoji_name: emoji_name.to_owned(),
+                        emoji_code: emoji_code.to_owned(),
+                        reaction_type: reaction_type.to_owned(),
+                        user_ids: Vec::new(),
+                    },
+                );
+                i
+            }
+        };
+        let users = &mut self.reactions[i].user_ids;
+        if let Err(pos) = users.binary_search(&user_id) {
+            users.insert(pos, user_id);
+        }
+    }
+
+    /// Removes `user_id`'s reaction, dropping the emoji when nobody else used it.
+    pub fn remove_reaction(&mut self, reaction_type: &str, emoji_code: &str, user_id: UserId) {
+        let Ok(i) = self.reaction_index(reaction_type, emoji_code) else {
+            return;
+        };
+        let users = &mut self.reactions[i].user_ids;
+        if let Ok(pos) = users.binary_search(&user_id) {
+            users.remove(pos);
+        }
+        if users.is_empty() {
+            self.reactions.remove(i);
+        }
+    }
+
+    /// Adds a widget submessage and replays the widget. A submessage whose `id` is already
+    /// present is ignored.
+    pub fn apply_submessage(&mut self, sub: SubmessageDto) {
+        if let Err(i) = self.submessages.binary_search_by_key(&sub.id, |s| s.id) {
+            self.submessages.insert(i, sub);
+            self.widget = replay_submessages(&self.submessages);
+        }
+    }
+
+    /// Sets or clears one flag, keeping `flags` sorted and deduplicated.
+    pub fn set_flag(&mut self, flag: &str, add: bool) {
+        match (self.flags.binary_search_by(|f| f.as_str().cmp(flag)), add) {
+            (Err(i), true) => self.flags.insert(i, flag.to_owned()),
+            (Ok(i), false) => {
+                self.flags.remove(i);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn has_flag(&self, flag: &str) -> bool {
+        self.flags.iter().any(|f| f == flag)
+    }
+}
+
+/// Sorts and deduplicates a message's flags.
+pub(crate) fn normalize_flags(mut flags: Vec<String>) -> Vec<String> {
+    flags.sort();
+    flags.dedup();
+    flags
 }
 
 /// The Conversation a message belongs to.
@@ -119,11 +251,19 @@ pub fn conversation_of(dto: &MessageDto) -> Option<ConversationKey> {
 }
 
 /// Bounded, ID-ordered messages for one Conversation.
+///
+/// A window waits for a resync after it is pointed at a Conversation ([`Self::reset`]) or
+/// after the event queue is re-registered ([`Self::begin_resync`]). Until the newest history
+/// page arrives ([`Self::finish_resync`]), it records live inserts and deletes so a history
+/// response fetched before them can neither drop new messages nor bring back deleted ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageWindow {
     pub conversation: Option<ConversationKey>,
     messages: VecDeque<MessageView>,
     capacity: usize,
+    awaiting_resync: bool,
+    live_since_resync: BTreeSet<MessageId>,
+    deleted_since_resync: BTreeSet<MessageId>,
 }
 
 impl Default for MessageWindow {
@@ -138,13 +278,84 @@ impl MessageWindow {
             conversation: None,
             messages: VecDeque::new(),
             capacity: capacity.max(1),
+            awaiting_resync: false,
+            live_since_resync: BTreeSet::new(),
+            deleted_since_resync: BTreeSet::new(),
         }
     }
 
-    /// Clears the window and points it at `conversation`.
+    /// Clears the window and points it at `conversation`, then waits for its history.
     pub fn reset(&mut self, conversation: Option<ConversationKey>) {
+        self.awaiting_resync = conversation.is_some();
         self.conversation = conversation;
         self.messages.clear();
+        self.live_since_resync.clear();
+        self.deleted_since_resync.clear();
+    }
+
+    /// Starts waiting for fresh history after a queue re-registration. The current messages
+    /// stay on screen until [`Self::finish_resync`] replaces them.
+    pub fn begin_resync(&mut self) {
+        self.awaiting_resync = self.conversation.is_some();
+        self.live_since_resync.clear();
+        self.deleted_since_resync.clear();
+    }
+
+    pub fn is_awaiting_resync(&self) -> bool {
+        self.awaiting_resync
+    }
+
+    /// Records a live message event for this window's Conversation. No-op unless awaiting a
+    /// resync.
+    pub fn note_live_insert(&mut self, id: MessageId) {
+        if self.awaiting_resync {
+            self.deleted_since_resync.remove(&id);
+            self.live_since_resync.insert(id);
+        }
+    }
+
+    /// Records a live deletion, or a move out of this Conversation. No-op unless awaiting a
+    /// resync.
+    pub fn note_live_delete(&mut self, id: MessageId) {
+        if self.awaiting_resync {
+            self.live_since_resync.remove(&id);
+            self.deleted_since_resync.insert(id);
+        }
+    }
+
+    pub fn is_deleted_since_resync(&self, id: MessageId) -> bool {
+        self.deleted_since_resync.contains(&id)
+    }
+
+    /// Replaces the window with the newest history page `views`, keeping messages that
+    /// arrived live after the resync began and dropping ones deleted since. Views of other
+    /// Conversations are ignored. Returns the live message IDs that were kept although
+    /// `views` lacked them, ascending.
+    pub fn finish_resync(&mut self, views: Vec<MessageView>) -> Vec<MessageId> {
+        let mut merged: BTreeMap<MessageId, MessageView> = views
+            .into_iter()
+            .filter(|v| self.conversation.as_ref() == Some(&v.conversation))
+            .filter(|v| !self.deleted_since_resync.contains(&v.id))
+            .map(|v| (v.id, v))
+            .collect();
+        let mut keep_live = Vec::new();
+        for id in &self.live_since_resync {
+            if merged.contains_key(id) {
+                continue;
+            }
+            if let Some(view) = self.get(*id) {
+                merged.insert(*id, view.clone());
+                keep_live.push(*id);
+            }
+        }
+        let skip = merged.len().saturating_sub(self.capacity);
+        self.messages = merged.into_values().skip(skip).collect();
+        let oldest = self.messages.front().map(|m| m.id);
+        keep_live.retain(|id| oldest.is_some_and(|o| *id >= o));
+        self.awaiting_resync = false;
+        self.live_since_resync.clear();
+        self.deleted_since_resync.clear();
+        keep_live
     }
 
     /// Inserts or replaces a message of this window's Conversation, keeping ID order and
@@ -173,6 +384,11 @@ impl MessageWindow {
         self.messages.binary_search_by_key(&id, |m| m.id).is_ok()
     }
 
+    pub fn get(&self, id: MessageId) -> Option<&MessageView> {
+        let i = self.messages.binary_search_by_key(&id, |m| m.id).ok()?;
+        self.messages.get(i)
+    }
+
     pub fn get_mut(&mut self, id: MessageId) -> Option<&mut MessageView> {
         let i = self.messages.binary_search_by_key(&id, |m| m.id).ok()?;
         self.messages.get_mut(i)
@@ -180,6 +396,10 @@ impl MessageWindow {
 
     pub fn iter(&self) -> impl Iterator<Item = &MessageView> {
         self.messages.iter()
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut MessageView> {
+        self.messages.iter_mut()
     }
 
     pub fn len(&self) -> usize {
@@ -213,6 +433,12 @@ pub struct AccountState {
     pub messages: MessageWindow,
     pub drafts: BTreeMap<DraftKey, DraftText>,
     pub send_state: SendState,
+    /// From `server_typing_started_expiry_period_milliseconds`, else
+    /// [`DEFAULT_TYPING_EXPIRY_MS`].
+    pub typing_expiry_ms: u64,
+    /// Users typing per Conversation, each list sorted by `user_id`. Pruned on
+    /// [`crate::ModelInput::Tick`] and cleared on queue re-registration.
+    pub typing: BTreeMap<ConversationKey, Vec<TypingEntry>>,
 }
 
 impl AccountState {
@@ -234,7 +460,17 @@ impl AccountState {
             messages: MessageWindow::default(),
             drafts: BTreeMap::new(),
             send_state: SendState::Idle,
+            typing_expiry_ms: DEFAULT_TYPING_EXPIRY_MS,
+            typing: BTreeMap::new(),
         }
+    }
+
+    /// Users currently typing in `conv`, ascending.
+    pub fn active_typers(&self, conv: &ConversationKey) -> Vec<UserId> {
+        self.typing
+            .get(conv)
+            .map(|entries| entries.iter().map(|e| e.user_id).collect())
+            .unwrap_or_default()
     }
 
     /// Replaces queue-derived state with a fresh `/register` snapshot.
@@ -246,6 +482,12 @@ impl AccountState {
         }
         if let Some(id) = reg.user_id {
             self.user_id = Some(UserId(id));
+        }
+        if let Some(ms) = reg
+            .server_typing_started_expiry_period_milliseconds
+            .filter(|ms| *ms > 0)
+        {
+            self.typing_expiry_ms = ms;
         }
         if let Some(users) = &reg.realm_users {
             self.users = users
@@ -283,6 +525,8 @@ impl AccountState {
                     )
                 })
                 .collect();
+            let channels = &self.channels;
+            self.topics.retain(|id, _| channels.contains_key(id));
         } else {
             for ch in self.channels.values() {
                 unread.set_channel_muted(ch.id, ch.muted);

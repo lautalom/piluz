@@ -3,6 +3,7 @@
 //! Field names follow the server's JSON. Zune requires feature level 277 (Zulip 9.0), so only
 //! modern names are modelled: `channel`/`direct` message types, `dm` narrows, and `realm_url`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::de::{DeserializeOwned, Error as _};
@@ -199,6 +200,13 @@ pub struct RegisterResponse {
     /// the server did not send it.
     #[serde(default)]
     pub recent_private_conversations: Option<Vec<RecentDmDto>>,
+    /// How long a typing indicator lasts without a renewed `start` (FL 204).
+    #[serde(default)]
+    pub server_typing_started_expiry_period_milliseconds: Option<u64>,
+    #[serde(default)]
+    pub server_typing_stopped_wait_period_milliseconds: Option<u64>,
+    #[serde(default)]
+    pub server_typing_started_wait_period_milliseconds: Option<u64>,
 }
 
 /// One entry of `recent_private_conversations` from `/register`.
@@ -769,6 +777,44 @@ impl TypingRequest {
     }
 }
 
+/// A user named in a `typing` event. The server also sends `email`, which serde drops during
+/// deserialization so it never reaches memory or `Debug` output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypingUserDto {
+    pub user_id: u64,
+}
+
+/// One entry of `message_details` in an `update_message_flags` event with `op: "remove"`.
+///
+/// `message_type` is `"stream"` or `"private"` on current servers; `"channel"` and `"direct"`
+/// are accepted as synonyms by consumers. `user_ids` lists the other Direct Message
+/// participants and is empty for a self-DM. `Debug` omits the Topic name.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlagMessageDetail {
+    #[serde(rename = "type", default)]
+    pub message_type: String,
+    #[serde(default)]
+    pub mentioned: bool,
+    #[serde(default)]
+    pub stream_id: Option<u64>,
+    #[serde(default)]
+    pub topic: Option<String>,
+    #[serde(default)]
+    pub user_ids: Vec<u64>,
+}
+
+impl fmt::Debug for FlagMessageDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FlagMessageDetail")
+            .field("message_type", &self.message_type)
+            .field("mentioned", &self.mentioned)
+            .field("stream_id", &self.stream_id)
+            .field("user_ids", &self.user_ids)
+            .field("has_topic", &self.topic.is_some())
+            .finish()
+    }
+}
+
 /// `GET /api/v1/events` response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventsResponse {
@@ -858,6 +904,9 @@ pub enum ZulipEvent {
         rendered_content: Option<String>,
         #[serde(default)]
         flags: Vec<String>,
+        /// Seconds since the epoch.
+        #[serde(default)]
+        edit_timestamp: Option<i64>,
     },
     DeleteMessage {
         #[serde(default)]
@@ -878,6 +927,10 @@ pub enum ZulipEvent {
         messages: Vec<u64>,
         #[serde(default)]
         all: bool,
+        /// Keyed by message ID as a decimal string. Sent with `op: "remove"` and
+        /// `flag: "read"` so clients can restore unread state for messages they never loaded.
+        #[serde(default)]
+        message_details: BTreeMap<String, FlagMessageDetail>,
     },
     Reaction {
         op: String,
@@ -903,17 +956,25 @@ pub enum ZulipEvent {
         property: Option<String>,
         #[serde(default)]
         value: Option<Value>,
+        /// Present for `op: "add"` (full objects) and `op: "remove"` (ID and name only).
+        #[serde(default)]
+        subscriptions: Vec<SubscriptionDto>,
         #[serde(flatten)]
         rest: Map<String, Value>,
     },
     Typing {
         op: String,
+        /// `"stream"` or `"direct"` on current servers; older ones send `"private"`.
         #[serde(default)]
         message_type: Option<String>,
         #[serde(default)]
         stream_id: Option<u64>,
         #[serde(default)]
         topic: Option<String>,
+        #[serde(default)]
+        sender: Option<TypingUserDto>,
+        #[serde(default)]
+        recipients: Vec<TypingUserDto>,
         #[serde(flatten)]
         rest: Map<String, Value>,
     },
@@ -960,9 +1021,10 @@ pub enum ZulipEvent {
     Unknown,
 }
 
-/// `Debug` never prints `rendered_content`, `Submessage::content`, or the free-form maps of
-/// `Subscription` and `Typing` events (which can carry emails). Raw events print through
-/// [`RawEvent`]'s redacted `Debug`.
+/// `Debug` never prints `rendered_content`, `Submessage::content`, `message_details`,
+/// `subscriptions`, or the free-form maps of `Subscription` and `Typing` events (which can
+/// carry emails); collections print as counts or IDs. Raw events print through [`RawEvent`]'s
+/// redacted `Debug`.
 impl fmt::Debug for ZulipEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         macro_rules! raw {
@@ -993,6 +1055,7 @@ impl fmt::Debug for ZulipEvent {
                 subject,
                 rendered_content,
                 flags,
+                edit_timestamp,
             } => f
                 .debug_struct("UpdateMessage")
                 .field("message_id", message_id)
@@ -1007,6 +1070,7 @@ impl fmt::Debug for ZulipEvent {
                     &rendered_content.as_ref().map(|_| REDACTED),
                 )
                 .field("flags", flags)
+                .field("edit_timestamp", edit_timestamp)
                 .finish(),
             Self::DeleteMessage {
                 message_ids,
@@ -1027,12 +1091,14 @@ impl fmt::Debug for ZulipEvent {
                 flag,
                 messages,
                 all,
+                message_details,
             } => f
                 .debug_struct("UpdateMessageFlags")
                 .field("op", op)
                 .field("flag", flag)
                 .field("messages", messages)
                 .field("all", all)
+                .field("message_details_count", &message_details.len())
                 .finish(),
             Self::Reaction {
                 op,
@@ -1070,6 +1136,7 @@ impl fmt::Debug for ZulipEvent {
                 stream_id,
                 property,
                 value: _,
+                subscriptions,
                 rest,
             } => f
                 .debug_struct("Subscription")
@@ -1077,6 +1144,7 @@ impl fmt::Debug for ZulipEvent {
                 .field("stream_id", stream_id)
                 .field("property", property)
                 .field("value", &REDACTED)
+                .field("subscriptions_count", &subscriptions.len())
                 .field("rest_field_count", &rest.len())
                 .finish(),
             Self::Typing {
@@ -1084,15 +1152,21 @@ impl fmt::Debug for ZulipEvent {
                 message_type,
                 stream_id,
                 topic,
+                sender,
+                recipients,
                 rest,
-            } => f
-                .debug_struct("Typing")
-                .field("op", op)
-                .field("message_type", message_type)
-                .field("stream_id", stream_id)
-                .field("topic", topic)
-                .field("rest_field_count", &rest.len())
-                .finish(),
+            } => {
+                let recipient_ids: Vec<u64> = recipients.iter().map(|r| r.user_id).collect();
+                f.debug_struct("Typing")
+                    .field("op", op)
+                    .field("message_type", message_type)
+                    .field("stream_id", stream_id)
+                    .field("topic", topic)
+                    .field("sender_id", &sender.map(|s| s.user_id))
+                    .field("recipient_ids", &recipient_ids)
+                    .field("rest_field_count", &rest.len())
+                    .finish()
+            }
             Self::AlertWords(r) => raw!("AlertWords", r),
             Self::Attachment(r) => raw!("Attachment", r),
             Self::ChannelFolder(r) => raw!("ChannelFolder", r),
@@ -1250,6 +1324,274 @@ mod tests {
                 user_ids: vec![9],
                 max_message_id: 42
             }])
+        );
+        Ok(())
+    }
+
+    const EVENTS_SAMPLE: &str = include_str!("../../../fixtures/zulip-13.5/events_sample.json");
+    const EMAIL: &str = "alice@zune.test";
+
+    fn parse_event(json: Value) -> Result<ZulipEvent, serde_json::Error> {
+        Ok(serde_json::from_value::<ZulipEventEnvelope>(json)?.event)
+    }
+
+    #[test]
+    fn events_sample_fixture_parses_edit_timestamp_and_reaction() -> Result<(), serde_json::Error> {
+        let resp: EventsResponse = serde_json::from_str(EVENTS_SAMPLE)?;
+        let by_id = |id: i64| resp.events.iter().find(|e| e.id == id).map(|e| &e.event);
+        assert!(resp.events.iter().all(|e| e.event != ZulipEvent::Unknown));
+        let Some(ZulipEvent::UpdateMessage {
+            message_id,
+            edit_timestamp,
+            rendering_only,
+            rendered_content,
+            ..
+        }) = by_id(11)
+        else {
+            panic!("event 11 is not update_message: {:?}", by_id(11));
+        };
+        assert_eq!(*message_id, Some(25));
+        assert_eq!(*edit_timestamp, Some(1_797_743_375));
+        assert!(!rendering_only);
+        assert!(rendered_content.is_some());
+        let shown = format!("{:?}", by_id(11));
+        assert!(shown.contains("edit_timestamp: Some(1797743375)"));
+        assert!(!shown.contains("edited"));
+
+        let Some(ZulipEvent::Reaction {
+            op,
+            message_id,
+            user_id,
+            emoji_name,
+            emoji_code,
+            reaction_type,
+        }) = by_id(12)
+        else {
+            panic!("event 12 is not reaction: {:?}", by_id(12));
+        };
+        assert_eq!(
+            (op.as_str(), *message_id, *user_id),
+            ("add", 15, 9),
+            "reaction fields"
+        );
+        assert_eq!(
+            (
+                emoji_name.as_str(),
+                emoji_code.as_str(),
+                reaction_type.as_str()
+            ),
+            ("tada", "1f389", "unicode_emoji")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn channel_typing_event_keeps_ids_and_drops_email() -> Result<(), serde_json::Error> {
+        let event = parse_event(serde_json::json!({
+            "id": 1, "type": "typing", "op": "start", "message_type": "stream",
+            "sender": {"user_id": 8, "email": EMAIL}, "stream_id": 4, "topic": "lunch"
+        }))?;
+        let ZulipEvent::Typing {
+            op,
+            message_type,
+            stream_id,
+            topic,
+            sender,
+            recipients,
+            ..
+        } = &event
+        else {
+            panic!("not a typing event: {event:?}");
+        };
+        assert_eq!(op, "start");
+        assert_eq!(message_type.as_deref(), Some("stream"));
+        assert_eq!(*stream_id, Some(4));
+        assert_eq!(topic.as_deref(), Some("lunch"));
+        assert_eq!(*sender, Some(TypingUserDto { user_id: 8 }));
+        assert!(recipients.is_empty());
+        let shown = format!("{event:?}");
+        assert!(!shown.contains(EMAIL), "{shown}");
+        assert!(shown.contains("sender_id: Some(8)"), "{shown}");
+
+        let event = parse_event(serde_json::json!({
+            "id": 2, "type": "typing", "op": "stop", "message_type": "channel",
+            "sender": {"user_id": 8, "email": EMAIL}, "stream_id": 4, "topic": "lunch"
+        }))?;
+        assert!(matches!(
+            &event,
+            ZulipEvent::Typing { op, message_type: Some(t), .. } if op == "stop" && t == "channel"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn direct_typing_event_keeps_recipient_ids_and_drops_emails() -> Result<(), serde_json::Error> {
+        for kind in ["direct", "private"] {
+            let event = parse_event(serde_json::json!({
+                "id": 3, "type": "typing", "op": "start", "message_type": kind,
+                "sender": {"user_id": 8, "email": EMAIL},
+                "recipients": [
+                    {"user_id": 8, "email": EMAIL},
+                    {"user_id": 9, "email": "bob@zune.test"}
+                ]
+            }))?;
+            let ZulipEvent::Typing {
+                message_type,
+                sender,
+                recipients,
+                rest,
+                ..
+            } = &event
+            else {
+                panic!("not a typing event: {event:?}");
+            };
+            assert_eq!(message_type.as_deref(), Some(kind));
+            assert_eq!(*sender, Some(TypingUserDto { user_id: 8 }));
+            assert_eq!(
+                recipients,
+                &[TypingUserDto { user_id: 8 }, TypingUserDto { user_id: 9 }]
+            );
+            assert!(
+                rest.is_empty(),
+                "sender and recipients are not left in rest"
+            );
+            let shown = format!("{event:?}");
+            assert!(!shown.contains(EMAIL), "{shown}");
+            assert!(!shown.contains("bob@zune.test"), "{shown}");
+            assert!(shown.contains("recipient_ids: [8, 9]"), "{shown}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn update_message_flags_parses_message_details() -> Result<(), serde_json::Error> {
+        let event = parse_event(serde_json::json!({
+            "id": 4, "type": "update_message_flags", "op": "remove", "flag": "read",
+            "messages": [30, 31, 32], "all": false,
+            "message_details": {
+                "30": {"type": "stream", "mentioned": true, "stream_id": 4,
+                       "topic": "secret topic", "unmuted_stream_msg": true},
+                "31": {"type": "private", "user_ids": [8]},
+                "32": {"type": "private", "user_ids": []}
+            }
+        }))?;
+        let ZulipEvent::UpdateMessageFlags {
+            op,
+            messages,
+            message_details,
+            ..
+        } = &event
+        else {
+            panic!("not update_message_flags: {event:?}");
+        };
+        assert_eq!(*op, FlagOp::Remove);
+        assert_eq!(messages, &[30, 31, 32]);
+        assert_eq!(message_details.len(), 3);
+        let channel = &message_details["30"];
+        assert_eq!(channel.message_type, "stream");
+        assert!(channel.mentioned);
+        assert_eq!(channel.stream_id, Some(4));
+        assert_eq!(channel.topic.as_deref(), Some("secret topic"));
+        assert_eq!(message_details["31"].user_ids, vec![8]);
+        assert!(!message_details["31"].mentioned);
+        assert!(message_details["32"].user_ids.is_empty());
+
+        let shown = format!("{event:?}");
+        assert!(shown.contains("message_details_count: 3"), "{shown}");
+        assert!(!shown.contains("secret topic"), "{shown}");
+        let detail = format!("{channel:?}");
+        assert!(detail.contains("has_topic: true"), "{detail}");
+        assert!(!detail.contains("secret topic"), "{detail}");
+
+        // Without details (op "add"), the map is empty.
+        let event = parse_event(serde_json::json!({
+            "id": 5, "type": "update_message_flags", "op": "add", "flag": "starred",
+            "messages": [30], "all": false
+        }))?;
+        assert!(matches!(
+            &event,
+            ZulipEvent::UpdateMessageFlags { message_details, .. } if message_details.is_empty()
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn subscription_add_and_remove_parse_subscription_lists() -> Result<(), serde_json::Error> {
+        let event = parse_event(serde_json::json!({
+            "id": 6, "type": "subscription", "op": "add",
+            "subscriptions": [{
+                "stream_id": 12, "name": "design", "is_muted": true, "pin_to_top": false,
+                "color": "#c2c2c2", "email_address": "design.abc@zune.test",
+                "subscribers": [8, 9], "description": "Design talk"
+            }]
+        }))?;
+        let ZulipEvent::Subscription {
+            op, subscriptions, ..
+        } = &event
+        else {
+            panic!("not a subscription event: {event:?}");
+        };
+        assert_eq!(op, "add");
+        assert_eq!(
+            subscriptions,
+            &[SubscriptionDto {
+                stream_id: 12,
+                name: "design".to_owned(),
+                is_muted: true,
+                pin_to_top: false,
+                color: Some("#c2c2c2".to_owned()),
+            }]
+        );
+        let shown = format!("{event:?}");
+        assert!(shown.contains("subscriptions_count: 1"), "{shown}");
+        assert!(!shown.contains("design.abc@zune.test"), "{shown}");
+        assert!(!shown.contains("Design talk"), "{shown}");
+
+        let event = parse_event(serde_json::json!({
+            "id": 7, "type": "subscription", "op": "remove",
+            "subscriptions": [{"stream_id": 12, "name": "design"}]
+        }))?;
+        assert!(matches!(
+            &event,
+            ZulipEvent::Subscription { op, subscriptions, .. }
+                if op == "remove" && subscriptions.len() == 1 && subscriptions[0].stream_id == 12
+        ));
+
+        let event = parse_event(serde_json::json!({
+            "id": 8, "type": "subscription", "op": "update", "stream_id": 12,
+            "property": "is_muted", "value": false
+        }))?;
+        assert!(matches!(
+            &event,
+            ZulipEvent::Subscription { op, subscriptions, stream_id: Some(12), .. }
+                if op == "update" && subscriptions.is_empty()
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn register_reads_typing_periods() -> Result<(), serde_json::Error> {
+        let reg: RegisterResponse = serde_json::from_str(REGISTER)?;
+        assert_eq!(
+            reg.server_typing_started_expiry_period_milliseconds,
+            Some(45_000)
+        );
+        assert_eq!(
+            reg.server_typing_stopped_wait_period_milliseconds,
+            Some(12_000)
+        );
+        assert_eq!(
+            reg.server_typing_started_wait_period_milliseconds,
+            Some(30_000)
+        );
+        let mut raw: Value = serde_json::from_str(REGISTER)?;
+        if let Some(obj) = raw.as_object_mut() {
+            obj.remove("server_typing_started_expiry_period_milliseconds");
+        }
+        let without: RegisterResponse = serde_json::from_value(raw)?;
+        assert_eq!(
+            without.server_typing_started_expiry_period_milliseconds,
+            None
         );
         Ok(())
     }

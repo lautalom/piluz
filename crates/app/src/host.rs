@@ -137,6 +137,9 @@ fn stored_to_view(m: &StoredMessage, realm_url: &str) -> MessageView {
         body: zrender::parse_zulip_html(&m.content_html, realm_url),
         flags: m.flags.clone(),
         widget: None,
+        last_edit_timestamp: None,
+        reactions: Vec::new(),
+        submessages: Vec::new(),
     }
 }
 
@@ -854,7 +857,12 @@ impl AppHost {
                 Effect::FetchMedia { account, url } => {
                     self.send_command(&account, SyncCommand::FetchMedia { url });
                 }
-                Effect::PersistMessages { account, messages } => {
+                Effect::PersistMessages { account, messages }
+                // Until M2 cache reconciliation lands, a resynced page is stored like any
+                // other history page so the offline cache keeps filling.
+                | Effect::ReconcileCachedMessages {
+                    account, messages, ..
+                } => {
                     self.persist_messages(&account, &messages);
                 }
                 Effect::SendMessage { .. }
@@ -863,7 +871,13 @@ impl AppHost {
                 | Effect::MarkFlags { .. }
                 | Effect::UpdateUserTopic { .. }
                 | Effect::Notify { .. }
-                | Effect::SetTrayBadge { .. } => {}
+                | Effect::SetTrayBadge { .. }
+                | Effect::DeleteMessagesLocal { .. }
+                | Effect::UpdateMessageLocal { .. }
+                | Effect::MoveMessagesLocal { .. }
+                | Effect::UpdateMessageFlagsLocal { .. }
+                | Effect::UpdateReactionLocal { .. }
+                | Effect::AppendSubmessageLocal { .. } => {}
             }
         }
     }

@@ -12,7 +12,7 @@ use zapi::{
     ApiError, ApiKeyResponse, Credentials, MessageDto, RawEvent, SecretString, SendMessageRequest,
     UpdateMessageRequest, ZulipEvent,
 };
-use zmodel::{DraftText, MessageView};
+use zmodel::{DraftText, LocalMessageUpdate, MessageId, MessageView};
 use zplatform::logging::build_redacting_subscriber;
 use zstore::StoredMessage;
 
@@ -127,6 +127,7 @@ fn secret_and_message_types_never_reach_the_log() {
         subject: None,
         rendered_content: Some("<p>rendered swordfish</p>".to_owned()),
         flags: vec![],
+        edit_timestamp: Some(1_700_000_100),
     };
     let sub_event = ZulipEvent::Submessage {
         message_id: 42,
@@ -180,6 +181,102 @@ fn secret_and_message_types_never_reach_the_log() {
         ],
     );
     assert!(out.contains("[REDACTED]"), "{out}");
+}
+
+#[test]
+fn m2_events_and_views_never_reach_the_log() {
+    let typing_channel: ZulipEvent =
+        serde_json::from_value::<zapi::ZulipEventEnvelope>(serde_json::json!({
+            "id": 1, "type": "typing", "op": "start", "message_type": "stream",
+            "sender": {"user_id": 7, "email": OWNER}, "stream_id": 9, "topic": "planning"
+        }))
+        .expect("channel typing event parses")
+        .event;
+    let typing_dm: ZulipEvent =
+        serde_json::from_value::<zapi::ZulipEventEnvelope>(serde_json::json!({
+            "id": 2, "type": "typing", "op": "start", "message_type": "direct",
+            "sender": {"user_id": 7, "email": OWNER},
+            "recipients": [
+                {"user_id": 7, "email": OWNER},
+                {"user_id": 8, "email": "alice.smith@company.co.uk"}
+            ]
+        }))
+        .expect("direct typing event parses")
+        .event;
+    assert!(matches!(&typing_dm, ZulipEvent::Typing { recipients, .. } if recipients.len() == 2));
+    let submessage = ZulipEvent::Submessage {
+        message_id: 42,
+        sender_id: 7,
+        submessage_id: 3,
+        msg_type: "widget".to_owned(),
+        content: "{\"type\":\"new_option\",\"idx\":1,\"option\":\"swordfish option\"}".to_owned(),
+    };
+    let flags: ZulipEvent = serde_json::from_value::<zapi::ZulipEventEnvelope>(serde_json::json!({
+        "id": 3, "type": "update_message_flags", "op": "remove", "flag": "read",
+        "messages": [42], "all": false,
+        "message_details": {"42": {"type": "stream", "stream_id": 9,
+                                   "topic": "swordfish topic", "mentioned": true}}
+    }))
+    .expect("flags event parses")
+    .event;
+    let subscription: ZulipEvent =
+        serde_json::from_value::<zapi::ZulipEventEnvelope>(serde_json::json!({
+            "id": 4, "type": "subscription", "op": "add",
+            "subscriptions": [{"stream_id": 9, "name": "general",
+                               "email_address": OWNER, "description": "swordfish channel"}]
+        }))
+        .expect("subscription event parses")
+        .event;
+    let local = LocalMessageUpdate {
+        message_id: MessageId(42),
+        content_html: "<p>edited swordfish</p>".to_owned(),
+        plain_text: "edited swordfish".to_owned(),
+        last_edit_timestamp: Some(1_700_000_100),
+        rendering_only: false,
+    };
+    let mut dto = message_dto();
+    dto.reactions = vec![zapi::ReactionDto {
+        emoji_name: "tada".to_owned(),
+        emoji_code: "1f389".to_owned(),
+        reaction_type: "unicode_emoji".to_owned(),
+        user_id: 8,
+    }];
+    dto.submessages = vec![zapi::SubmessageDto {
+        id: 1,
+        message_id: 42,
+        sender_id: 7,
+        msg_type: "widget".to_owned(),
+        content: "{\"widget_type\":\"poll\",\"extra_data\":{\"question\":\"swordfish question\",\"options\":[\"swordfish answer\"]}}"
+            .to_owned(),
+    }];
+    dto.last_edit_timestamp = Some(1_700_000_100);
+    let view = MessageView::from_dto(&dto, "https://zune.test").expect("conversation resolves");
+    assert!(view.widget.is_some());
+    assert_eq!(view.reactions.len(), 1);
+
+    let out = capture(|| {
+        tracing::info!("event {typing_channel:?}");
+        tracing::info!("event {typing_dm:?}");
+        tracing::info!("event {submessage:?}");
+        tracing::info!("event {flags:?}");
+        tracing::info!("event {subscription:?}");
+        tracing::info!("local {local:?}");
+        tracing::info!("view {view:?}");
+    });
+    assert_clean(
+        &out,
+        &[
+            OWNER,
+            "alice.smith",
+            "company.co.uk",
+            "Alice Smith",
+            "swordfish",
+            "launch codes",
+        ],
+    );
+    assert!(out.contains("recipient_ids: [7, 8]"), "{out}");
+    assert!(out.contains("content_html_len"), "{out}");
+    assert!(out.contains("reactions_len: 1"), "{out}");
 }
 
 #[test]
