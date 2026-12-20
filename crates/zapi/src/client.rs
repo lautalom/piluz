@@ -13,9 +13,9 @@ use crate::types::json_string;
 use crate::{
     ApiError, ApiKeyResponse, ChannelTopicsResponse, Credentials, EventsResponse, FlagOp,
     FlagsForNarrowRequest, FlagsForNarrowResponse, GetMessagesQuery, GetMessagesResponse,
-    ReactionRequest, RegisterRequest, RegisterResponse, SecretString, SendMessageRequest,
-    SendMessageResponse, ServerSettings, TypingRequest, UpdateMessageRequest, UploadResponse,
-    check_feature_level,
+    RawMessageResponse, ReactionRequest, RegisterRequest, RegisterResponse, SecretString,
+    SendMessageRequest, SendMessageResponse, ServerSettings, TypingRequest, UpdateMessageRequest,
+    UploadResponse, check_feature_level,
 };
 
 const USER_AGENT: &str = concat!("Zune/", env!("CARGO_PKG_VERSION"));
@@ -239,6 +239,12 @@ impl ZulipClient {
     ) -> Result<SendMessageResponse, ApiError> {
         self.send(self.authed(Method::POST, "messages")?.form(&req.to_form()))
             .await
+    }
+
+    /// `GET /messages/{id}`, for the Markdown source of a message before editing it.
+    pub async fn get_raw_message(&self, message_id: u64) -> Result<RawMessageResponse, ApiError> {
+        let path = format!("messages/{message_id}");
+        self.send(self.authed(Method::GET, &path)?).await
     }
 
     /// `PATCH /messages/{id}`.

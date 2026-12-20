@@ -356,6 +356,8 @@ impl ReferenceServer {
             server_typing_started_expiry_period_milliseconds: self.typing_expiry,
             server_typing_stopped_wait_period_milliseconds: Some(5_000),
             server_typing_started_wait_period_milliseconds: Some(10_000),
+            realm_emoji: None,
+            realm_allow_message_editing: None,
         }
     }
 

@@ -19,6 +19,18 @@ pub const MESSAGE_WINDOW_CAPACITY: usize = 400;
 /// `server_typing_started_expiry_period_milliseconds`. Zulip's default is 15 seconds.
 pub const DEFAULT_TYPING_EXPIRY_MS: u64 = 15_000;
 
+/// Upload limit when `/register` does not send `max_file_upload_size_mib`.
+pub const DEFAULT_MAX_FILE_UPLOAD_SIZE_MIB: u64 = 25;
+
+/// Minimum gap between repeated typing `start` notifications when `/register` does not send
+/// `server_typing_started_wait_period_milliseconds`. Zulip's default is 10 seconds.
+pub const DEFAULT_TYPING_STARTED_WAIT_MS: u64 = 10_000;
+
+/// Idle time after the last composer edit before a typing `stop` is sent, when `/register`
+/// does not send `server_typing_stopped_wait_period_milliseconds`. Zulip's default is 5
+/// seconds.
+pub const DEFAULT_TYPING_STOPPED_WAIT_MS: u64 = 5_000;
+
 /// Connection status of one Account's event queue, shown in the status bar.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConnectionState {
@@ -80,6 +92,59 @@ pub struct ReactionView {
 pub struct TypingEntry {
     pub user_id: UserId,
     pub expires_at_ms: u64,
+}
+
+/// An active custom emoji of the Organization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomEmoji {
+    pub id: String,
+    pub name: String,
+    pub source_url: String,
+}
+
+/// The message being edited. `Debug` omits the content and the error text.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EditMessageState {
+    pub message_id: MessageId,
+    /// Waiting for the Markdown source from the server.
+    pub loading: bool,
+    /// Waiting for the server to accept the edit.
+    pub saving: bool,
+    pub content: DraftText,
+    pub error: Option<String>,
+}
+
+impl fmt::Debug for EditMessageState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EditMessageState")
+            .field("message_id", &self.message_id)
+            .field("loading", &self.loading)
+            .field("saving", &self.saving)
+            .field("content", &"[REDACTED]")
+            .field("has_error", &self.error.is_some())
+            .finish()
+    }
+}
+
+/// State of the composer's file upload.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum UploadState {
+    #[default]
+    Idle,
+    Uploading,
+    Failed {
+        reason: String,
+    },
+}
+
+/// The Conversation this client last told the server the user is typing in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingTypingState {
+    pub conversation: ConversationKey,
+    /// When the last `start` notification was sent.
+    pub last_sent_ms: u64,
+    /// When the user last changed the Draft.
+    pub last_edited_ms: u64,
 }
 
 /// A message prepared for display. `Debug` omits the body, sender name, flags, reaction
@@ -439,6 +504,27 @@ pub struct AccountState {
     /// Users typing per Conversation, each list sorted by `user_id`. Pruned on
     /// [`crate::ModelInput::Tick`] and cleared on queue re-registration.
     pub typing: BTreeMap<ConversationKey, Vec<TypingEntry>>,
+    /// Active custom emoji, sorted by `(name, id)`.
+    pub custom_emoji: Vec<CustomEmoji>,
+    pub max_file_upload_size_mib: u64,
+    /// From `server_typing_started_wait_period_milliseconds`, else
+    /// [`DEFAULT_TYPING_STARTED_WAIT_MS`].
+    pub typing_started_wait_ms: u64,
+    /// From `server_typing_stopped_wait_period_milliseconds`, else
+    /// [`DEFAULT_TYPING_STOPPED_WAIT_MS`].
+    pub typing_stopped_wait_ms: u64,
+    /// Topic names typed for [`DraftKey::NewTopic`] Drafts. Empty names are removed.
+    pub new_topic_names: BTreeMap<ChannelId, String>,
+    /// Bumped whenever the model replaces, clears, or appends to a Draft on its own (a
+    /// loaded Draft, a finished send, an uploaded file), so the composer knows to reload
+    /// its text. Edits typed by the user never bump it.
+    pub draft_revision: u64,
+    pub editing: Option<EditMessageState>,
+    pub upload_state: UploadState,
+    /// Last failed edit, delete, or reaction outside the edit box, shown until dismissed.
+    pub write_error: Option<String>,
+    /// Set while this client has told the server the user is typing.
+    pub outgoing_typing: Option<OutgoingTypingState>,
 }
 
 impl AccountState {
@@ -462,6 +548,16 @@ impl AccountState {
             send_state: SendState::Idle,
             typing_expiry_ms: DEFAULT_TYPING_EXPIRY_MS,
             typing: BTreeMap::new(),
+            custom_emoji: Vec::new(),
+            max_file_upload_size_mib: DEFAULT_MAX_FILE_UPLOAD_SIZE_MIB,
+            typing_started_wait_ms: DEFAULT_TYPING_STARTED_WAIT_MS,
+            typing_stopped_wait_ms: DEFAULT_TYPING_STOPPED_WAIT_MS,
+            new_topic_names: BTreeMap::new(),
+            draft_revision: 0,
+            editing: None,
+            upload_state: UploadState::Idle,
+            write_error: None,
+            outgoing_typing: None,
         }
     }
 
@@ -488,6 +584,34 @@ impl AccountState {
             .filter(|ms| *ms > 0)
         {
             self.typing_expiry_ms = ms;
+        }
+        if let Some(ms) = reg
+            .server_typing_started_wait_period_milliseconds
+            .filter(|ms| *ms > 0)
+        {
+            self.typing_started_wait_ms = ms;
+        }
+        if let Some(ms) = reg
+            .server_typing_stopped_wait_period_milliseconds
+            .filter(|ms| *ms > 0)
+        {
+            self.typing_stopped_wait_ms = ms;
+        }
+        if let Some(mib) = reg.max_file_upload_size_mib.filter(|n| *n > 0) {
+            self.max_file_upload_size_mib = mib;
+        }
+        if let Some(emoji) = &reg.realm_emoji {
+            let mut active: Vec<CustomEmoji> = emoji
+                .values()
+                .filter(|e| !e.deactivated)
+                .map(|e| CustomEmoji {
+                    id: e.id.clone(),
+                    name: e.name.clone(),
+                    source_url: e.source_url.clone(),
+                })
+                .collect();
+            active.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+            self.custom_emoji = active;
         }
         if let Some(users) = &reg.realm_users {
             self.users = users

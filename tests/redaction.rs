@@ -9,10 +9,13 @@ use std::sync::{Arc, Mutex};
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::fmt::MakeWriter;
 use zapi::{
-    ApiError, ApiKeyResponse, Credentials, MessageDto, RawEvent, SecretString, SendMessageRequest,
-    UpdateMessageRequest, ZulipEvent,
+    ApiError, ApiKeyResponse, Credentials, MessageDto, RawEvent, RawMessageResponse, SecretString,
+    SendMessageRequest, UpdateMessageRequest, UploadResponse, ZulipEvent,
 };
-use zmodel::{DraftText, LocalMessageUpdate, MessageId, MessageView};
+use zmodel::{
+    AccountId, ChannelId, DraftKey, DraftText, EditMessageState, Effect, LocalMessageUpdate,
+    MessageId, MessageView, ModelInput,
+};
 use zplatform::logging::build_redacting_subscriber;
 use zstore::StoredMessage;
 
@@ -277,6 +280,72 @@ fn m2_events_and_views_never_reach_the_log() {
     assert!(out.contains("recipient_ids: [7, 8]"), "{out}");
     assert!(out.contains("content_html_len"), "{out}");
     assert!(out.contains("reactions_len: 1"), "{out}");
+}
+
+#[test]
+fn m3_edits_and_uploads_never_reach_the_log() {
+    let raw: RawMessageResponse = serde_json::from_value(serde_json::json!({
+        "result": "success", "msg": "", "raw_content": BODY
+    }))
+    .expect("raw message parses");
+    let upload: UploadResponse = serde_json::from_value(serde_json::json!({
+        "result": "success", "msg": "",
+        "url": "/user_uploads/2/ab/swordfish-payroll.pdf", "filename": "swordfish-payroll.pdf"
+    }))
+    .expect("upload response parses");
+    let editing = EditMessageState {
+        message_id: MessageId(42),
+        loading: false,
+        saving: true,
+        content: DraftText(BODY.to_owned()),
+        error: Some("swordfish error detail".to_owned()),
+    };
+    let account = AccountId("acct-1".to_owned());
+    let loaded = ModelInput::RawMessageLoaded {
+        account: account.clone(),
+        message_id: MessageId(42),
+        result: Ok(BODY.to_owned()),
+    };
+    let uploaded = ModelInput::FileUploaded {
+        account: account.clone(),
+        key: DraftKey::NewTopic {
+            channel_id: ChannelId(9),
+        },
+        filename: "swordfish-payroll.pdf".to_owned(),
+        result: Ok("/user_uploads/2/ab/swordfish-payroll.pdf".to_owned()),
+    };
+    let edit = Effect::EditMessage {
+        account,
+        message_id: MessageId(42),
+        request: UpdateMessageRequest {
+            content: Some(BODY.to_owned()),
+            ..Default::default()
+        },
+    };
+
+    let out = capture(|| {
+        tracing::info!("raw {raw:?}");
+        tracing::info!("upload {upload:?}");
+        tracing::info!("editing {editing:?}");
+        tracing::info!("input {loaded:?}");
+        tracing::info!("input {uploaded:?}");
+        tracing::info!("effect {edit:?}");
+    });
+    assert_clean(
+        &out,
+        &[
+            "secret plan",
+            "line two",
+            "swordfish",
+            "payroll",
+            "user_uploads",
+        ],
+    );
+    assert!(out.contains("raw_content_len"), "{out}");
+    assert!(out.contains("has_filename: true"), "{out}");
+    assert!(out.contains("has_error: true"), "{out}");
+    assert!(out.contains("filename_len"), "{out}");
+    assert!(out.contains("has_content: true"), "{out}");
 }
 
 #[test]

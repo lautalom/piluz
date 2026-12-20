@@ -207,6 +207,21 @@ pub struct RegisterResponse {
     pub server_typing_stopped_wait_period_milliseconds: Option<u64>,
     #[serde(default)]
     pub server_typing_started_wait_period_milliseconds: Option<u64>,
+    /// Custom emoji keyed by emoji ID, including deactivated ones.
+    #[serde(default)]
+    pub realm_emoji: Option<BTreeMap<String, RealmEmojiDto>>,
+    #[serde(default)]
+    pub realm_allow_message_editing: Option<bool>,
+}
+
+/// One custom emoji from `realm_emoji` in `/register`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RealmEmojiDto {
+    pub id: String,
+    pub name: String,
+    pub source_url: String,
+    #[serde(default)]
+    pub deactivated: bool,
 }
 
 /// One entry of `recent_private_conversations` from `/register`.
@@ -678,11 +693,36 @@ impl ReactionRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `POST /api/v1/user_uploads` response. `Debug` omits the URL and filename.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UploadResponse {
     pub url: String,
     #[serde(default)]
     pub filename: Option<String>,
+}
+
+impl fmt::Debug for UploadResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UploadResponse")
+            .field("url_len", &self.url.len())
+            .field("has_filename", &self.filename.is_some())
+            .finish()
+    }
+}
+
+/// `GET /api/v1/messages/{message_id}`, limited to the Markdown source. `Debug` prints its
+/// length only.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawMessageResponse {
+    pub raw_content: String,
+}
+
+impl fmt::Debug for RawMessageResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawMessageResponse")
+            .field("raw_content_len", &self.raw_content.len())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1593,6 +1633,70 @@ mod tests {
             without.server_typing_started_expiry_period_milliseconds,
             None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn raw_message_debug_hides_content() -> Result<(), serde_json::Error> {
+        let raw: RawMessageResponse = serde_json::from_str(
+            r#"{"result":"success","msg":"","raw_content":"secret **plan**","message":{"id":4}}"#,
+        )?;
+        assert_eq!(raw.raw_content, "secret **plan**");
+        let shown = format!("{raw:?}");
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(shown.contains("raw_content_len: 15"), "{shown}");
+        Ok(())
+    }
+
+    #[test]
+    fn upload_response_debug_hides_url_and_filename() -> Result<(), serde_json::Error> {
+        let upload: UploadResponse = serde_json::from_str(
+            r#"{"result":"success","msg":"","uri":"/user_uploads/1/ab/payroll.pdf",
+                "url":"/user_uploads/1/ab/payroll.pdf","filename":"payroll.pdf"}"#,
+        )?;
+        assert_eq!(upload.url, "/user_uploads/1/ab/payroll.pdf");
+        assert_eq!(upload.filename.as_deref(), Some("payroll.pdf"));
+        let shown = format!("{upload:?}");
+        assert!(!shown.contains("payroll"), "{shown}");
+        assert!(!shown.contains("user_uploads"), "{shown}");
+        assert!(shown.contains("url_len: 30"), "{shown}");
+        assert!(shown.contains("has_filename: true"), "{shown}");
+        Ok(())
+    }
+
+    #[test]
+    fn register_reads_realm_emoji_and_editing_setting() -> Result<(), serde_json::Error> {
+        let mut raw: Value = serde_json::from_str(REGISTER)?;
+        raw["realm_emoji"] = serde_json::json!({
+            "1": {"id": "1", "name": "zune", "source_url": "/user_avatars/2/emoji/images/1.png",
+                  "deactivated": false, "author_id": 5},
+            "2": {"id": "2", "name": "old", "source_url": "/user_avatars/2/emoji/images/2.png",
+                  "deactivated": true}
+        });
+        raw["realm_allow_message_editing"] = true.into();
+        let reg: RegisterResponse = serde_json::from_value(raw)?;
+        let emoji = reg.realm_emoji.unwrap_or_default();
+        assert_eq!(emoji.len(), 2);
+        assert_eq!(
+            emoji.get("1"),
+            Some(&RealmEmojiDto {
+                id: "1".to_owned(),
+                name: "zune".to_owned(),
+                source_url: "/user_avatars/2/emoji/images/1.png".to_owned(),
+                deactivated: false,
+            })
+        );
+        assert!(emoji.get("2").is_some_and(|e| e.deactivated));
+        assert_eq!(reg.realm_allow_message_editing, Some(true));
+
+        let mut raw: Value = serde_json::from_str(REGISTER)?;
+        if let Some(obj) = raw.as_object_mut() {
+            obj.remove("realm_emoji");
+            obj.remove("realm_allow_message_editing");
+        }
+        let without: RegisterResponse = serde_json::from_value(raw)?;
+        assert_eq!(without.realm_emoji, None);
+        assert_eq!(without.realm_allow_message_editing, None);
         Ok(())
     }
 }

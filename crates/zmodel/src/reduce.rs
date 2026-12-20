@@ -5,15 +5,16 @@ use std::fmt;
 
 use zapi::{
     Anchor, FlagMessageDetail, FlagOp, GetMessagesQuery, MessageDestination, MessageDto,
-    NarrowTerm, RegisterResponse, SendMessageRequest, SubmessageDto, SubscriptionDto,
-    TypingUserDto, ZulipEvent, ZulipEventEnvelope,
+    NarrowTerm, ReactionRequest, RegisterResponse, SendMessageRequest, SubmessageDto,
+    SubscriptionDto, TypingOp, TypingRequest, TypingUserDto, UpdateMessageRequest, ZulipEvent,
+    ZulipEventEnvelope,
 };
 
 use crate::state::{conversation_of, normalize_flags};
 use crate::{
     AccountId, AccountState, AppState, ChannelId, ChannelSummary, ConnectionState, ConversationKey,
-    DraftKey, DraftText, MessageId, MessageView, SendState, TopicSummary, TypingEntry, UserId,
-    VisibilityPolicy,
+    DraftKey, DraftText, EditMessageState, MessageId, MessageView, OutgoingTypingState, SendState,
+    TopicSummary, TypingEntry, UploadState, UserId, VisibilityPolicy,
 };
 
 /// Messages requested per history page: when a Conversation opens, when scrolling back, and
@@ -42,6 +43,25 @@ pub enum UiAction {
         topic: String,
         policy: VisibilityPolicy,
     },
+    /// The Topic name typed for the Channel's [`DraftKey::NewTopic`] Draft.
+    SetNewTopicName {
+        channel_id: ChannelId,
+        topic: String,
+    },
+    /// Open the edit box for a message and fetch its Markdown source.
+    BeginEditMessage(MessageId),
+    UpdateEditContent(DraftText),
+    SaveEditMessage,
+    CancelEditMessage,
+    DeleteMessage(MessageId),
+    /// Add the user's reaction, or remove it if they already reacted with this emoji.
+    ToggleReaction {
+        message_id: MessageId,
+        emoji_name: String,
+        emoji_code: String,
+        reaction_type: String,
+    },
+    DismissWriteError,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -100,8 +120,10 @@ pub struct SendFinished {
 ///
 /// `Server` is much larger than the other variants. The contract in docs/contracts.md fixes
 /// its shape, and inputs are consumed one at a time, so the size is accepted.
+///
+/// `Debug` omits raw message content, uploaded filenames, and upload URLs.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum ModelInput {
     Server(AccountId, ZulipEventEnvelope),
     HistoryLoaded(HistoryLoaded),
@@ -116,6 +138,132 @@ pub enum ModelInput {
     Tick {
         now_ms: u64,
     },
+    /// The Markdown source of a message, fetched to start editing it.
+    RawMessageLoaded {
+        account: AccountId,
+        message_id: MessageId,
+        result: Result<String, String>,
+    },
+    EditMessageFinished {
+        account: AccountId,
+        message_id: MessageId,
+        result: Result<(), String>,
+    },
+    DeleteMessageFinished {
+        account: AccountId,
+        message_id: MessageId,
+        result: Result<(), String>,
+    },
+    ReactionFinished {
+        account: AccountId,
+        message_id: MessageId,
+        result: Result<(), String>,
+    },
+    UploadStarted {
+        account: AccountId,
+        key: DraftKey,
+    },
+    /// A file attached to the Draft `key` finished uploading; `Ok` holds the upload URL.
+    FileUploaded {
+        account: AccountId,
+        key: DraftKey,
+        filename: String,
+        result: Result<String, String>,
+    },
+}
+
+/// Formats a result whose `Ok` value must stay out of logs, printing its length instead.
+struct RedactedResult<'a>(&'a Result<String, String>, &'static str);
+
+impl fmt::Debug for RedactedResult<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Ok(value) => f.debug_struct("Ok").field(self.1, &value.len()).finish(),
+            Err(reason) => f.debug_tuple("Err").field(reason).finish(),
+        }
+    }
+}
+
+impl fmt::Debug for ModelInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ModelInput::Server(account, envelope) => f
+                .debug_tuple("Server")
+                .field(account)
+                .field(envelope)
+                .finish(),
+            ModelInput::HistoryLoaded(h) => f.debug_tuple("HistoryLoaded").field(h).finish(),
+            ModelInput::QueueReset(q) => f.debug_tuple("QueueReset").field(q).finish(),
+            ModelInput::TopicsLoaded(t) => f.debug_tuple("TopicsLoaded").field(t).finish(),
+            ModelInput::CachedMessagesLoaded(c) => {
+                f.debug_tuple("CachedMessagesLoaded").field(c).finish()
+            }
+            ModelInput::ConnectionChanged(c) => {
+                f.debug_tuple("ConnectionChanged").field(c).finish()
+            }
+            ModelInput::Ui(action) => f.debug_tuple("Ui").field(action).finish(),
+            ModelInput::DraftLoaded(d) => f.debug_tuple("DraftLoaded").field(d).finish(),
+            ModelInput::SendFinished(s) => f.debug_tuple("SendFinished").field(s).finish(),
+            ModelInput::Tick { now_ms } => f.debug_struct("Tick").field("now_ms", now_ms).finish(),
+            ModelInput::RawMessageLoaded {
+                account,
+                message_id,
+                result,
+            } => f
+                .debug_struct("RawMessageLoaded")
+                .field("account", account)
+                .field("message_id", message_id)
+                .field("result", &RedactedResult(result, "raw_content_len"))
+                .finish(),
+            ModelInput::EditMessageFinished {
+                account,
+                message_id,
+                result,
+            } => f
+                .debug_struct("EditMessageFinished")
+                .field("account", account)
+                .field("message_id", message_id)
+                .field("result", result)
+                .finish(),
+            ModelInput::DeleteMessageFinished {
+                account,
+                message_id,
+                result,
+            } => f
+                .debug_struct("DeleteMessageFinished")
+                .field("account", account)
+                .field("message_id", message_id)
+                .field("result", result)
+                .finish(),
+            ModelInput::ReactionFinished {
+                account,
+                message_id,
+                result,
+            } => f
+                .debug_struct("ReactionFinished")
+                .field("account", account)
+                .field("message_id", message_id)
+                .field("result", result)
+                .finish(),
+            ModelInput::UploadStarted { account, key } => f
+                .debug_struct("UploadStarted")
+                .field("account", account)
+                .field("key", key)
+                .finish(),
+            ModelInput::FileUploaded {
+                account,
+                key,
+                filename,
+                result,
+            } => f
+                .debug_struct("FileUploaded")
+                .field("account", account)
+                .field("key", key)
+                .field("filename_len", &filename.len())
+                .field("result", &RedactedResult(result, "url_len"))
+                .finish(),
+        }
+    }
 }
 
 /// A message's new content for the local cache. `Debug` prints lengths only.
@@ -251,6 +399,32 @@ pub enum Effect {
         found_newest: bool,
         keep_live_ids: Vec<MessageId>,
     },
+    /// Fetch the Markdown source of a message for editing; the result comes back as
+    /// [`ModelInput::RawMessageLoaded`].
+    FetchRawMessage {
+        account: AccountId,
+        message_id: MessageId,
+    },
+    EditMessage {
+        account: AccountId,
+        message_id: MessageId,
+        request: UpdateMessageRequest,
+    },
+    DeleteMessage {
+        account: AccountId,
+        message_id: MessageId,
+    },
+    /// Add the reaction when `add` is true, else remove it.
+    ToggleReaction {
+        account: AccountId,
+        message_id: MessageId,
+        add: bool,
+        request: ReactionRequest,
+    },
+    SetTyping {
+        account: AccountId,
+        request: TypingRequest,
+    },
 }
 
 /// Applies `input` to `state` and returns the effects to run.
@@ -273,6 +447,8 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
         ModelInput::QueueReset(q) => {
             if let Some(acct) = state.account_mut(&q.account) {
                 acct.typing.clear();
+                // The old queue is gone, and the server forgot its typing state with it.
+                acct.outgoing_typing = None;
                 acct.apply_register(&q.register);
                 acct.messages.begin_resync();
                 let channels: Vec<ChannelId> = acct
@@ -304,8 +480,11 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
         }
         ModelInput::Ui(action) => ui_action(state, action, &mut fx),
         ModelInput::DraftLoaded(d) => {
-            if let Some(acct) = state.account_mut(&d.account) {
+            if let Some(acct) = state.account_mut(&d.account)
+                && !d.text.0.is_empty()
+            {
                 acct.drafts.insert(d.key, d.text);
+                acct.draft_revision += 1;
             }
         }
         ModelInput::SendFinished(s) => {
@@ -314,6 +493,10 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
                     Ok(_) => {
                         acct.send_state = SendState::Idle;
                         acct.drafts.remove(&s.key);
+                        if let DraftKey::NewTopic { channel_id } = &s.key {
+                            acct.new_topic_names.remove(channel_id);
+                        }
+                        acct.draft_revision += 1;
                         fx.push(Effect::ClearDraft {
                             account: s.account,
                             key: s.key,
@@ -327,6 +510,114 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
             state.now_ms = now_ms;
             for acct in &mut state.accounts {
                 prune_typing(acct, now_ms);
+                let idle = acct.outgoing_typing.as_ref().is_some_and(|t| {
+                    now_ms.saturating_sub(t.last_edited_ms) >= acct.typing_stopped_wait_ms
+                });
+                if idle {
+                    stop_typing(acct, &mut fx);
+                }
+            }
+        }
+        ModelInput::RawMessageLoaded {
+            account,
+            message_id,
+            result,
+        } => {
+            if let Some(edit) = state
+                .account_mut(&account)
+                .and_then(|a| a.editing.as_mut())
+                .filter(|e| e.message_id == message_id && e.loading)
+            {
+                edit.loading = false;
+                match result {
+                    Ok(raw) => {
+                        edit.content = DraftText(raw);
+                        edit.error = None;
+                    }
+                    Err(e) => edit.error = Some(e),
+                }
+            }
+        }
+        ModelInput::EditMessageFinished {
+            account,
+            message_id,
+            result,
+        } => {
+            if let Some(acct) = state.account_mut(&account)
+                && acct
+                    .editing
+                    .as_ref()
+                    .is_some_and(|e| e.message_id == message_id)
+            {
+                match result {
+                    Ok(()) => acct.editing = None,
+                    Err(e) => {
+                        if let Some(edit) = acct.editing.as_mut() {
+                            edit.saving = false;
+                            edit.error = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+        ModelInput::DeleteMessageFinished {
+            account,
+            message_id,
+            result,
+        } => {
+            if let Some(acct) = state.account_mut(&account) {
+                match result {
+                    Ok(()) => {
+                        if acct
+                            .editing
+                            .as_ref()
+                            .is_some_and(|e| e.message_id == message_id)
+                        {
+                            acct.editing = None;
+                        }
+                    }
+                    Err(e) => acct.write_error = Some(e),
+                }
+            }
+        }
+        ModelInput::ReactionFinished {
+            account, result, ..
+        } => {
+            if let (Some(acct), Err(e)) = (state.account_mut(&account), result) {
+                acct.write_error = Some(e);
+            }
+        }
+        ModelInput::UploadStarted { account, .. } => {
+            if let Some(acct) = state.account_mut(&account) {
+                acct.upload_state = UploadState::Uploading;
+            }
+        }
+        ModelInput::FileUploaded {
+            account,
+            key,
+            filename,
+            result,
+        } => {
+            if let Some(acct) = state.account_mut(&account) {
+                match result {
+                    Ok(url) => {
+                        acct.upload_state = UploadState::Idle;
+                        let mut text = acct.drafts.get(&key).cloned().unwrap_or_default();
+                        if text
+                            .0
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| !c.is_whitespace())
+                        {
+                            text.0.push(' ');
+                        }
+                        text.0.push_str(&upload_link(&filename, &url));
+                        acct.drafts.insert(key.clone(), text.clone());
+                        acct.draft_revision += 1;
+                        fx.push(Effect::PersistDraft { account, key, text });
+                    }
+                    Err(reason) => acct.upload_state = UploadState::Failed { reason },
+                }
             }
         }
     }
@@ -966,32 +1257,184 @@ fn active_account_mut(state: &mut AppState) -> Option<&mut AccountState> {
     state.account_mut(&id)
 }
 
-fn send_request(
-    acct: &AccountState,
-    key: &DraftKey,
-    content: String,
-) -> Option<SendMessageRequest> {
-    let to = match key {
-        DraftKey::Conversation(ConversationKey::ChannelTopic { channel_id, topic }) => {
-            MessageDestination::Channel {
-                channel_id: channel_id.0,
-                topic: topic.clone(),
-            }
+/// The send and typing destination of `conv`.
+fn destination(acct: &AccountState, conv: &ConversationKey) -> Option<MessageDestination> {
+    match conv {
+        ConversationKey::ChannelTopic { channel_id, topic } => Some(MessageDestination::Channel {
+            channel_id: channel_id.0,
+            topic: topic.clone(),
+        }),
+        ConversationKey::DirectMessage(_) => Some(MessageDestination::Direct {
+            user_ids: conv.dm_recipients(acct.user_id)?,
+        }),
+    }
+}
+
+fn set_typing(acct: &AccountState, conv: &ConversationKey, op: TypingOp, fx: &mut Vec<Effect>) {
+    if let Some(to) = destination(acct, conv) {
+        fx.push(Effect::SetTyping {
+            account: acct.id.clone(),
+            request: TypingRequest { op, to },
+        });
+    }
+}
+
+/// Tells the server the user stopped typing, if this client said they were.
+fn stop_typing(acct: &mut AccountState, fx: &mut Vec<Effect>) {
+    if let Some(t) = acct.outgoing_typing.take() {
+        set_typing(acct, &t.conversation, TypingOp::Stop, fx);
+    }
+}
+
+/// Sends typing notifications for an edit of the Draft of `conv` at `now_ms`, following
+/// Zulip's protocol: `start` at most once per `typing_started_wait_ms` while the user keeps
+/// typing, and `stop` when the Draft is cleared. [`ModelInput::Tick`] sends `stop` once the
+/// user has been idle for `typing_stopped_wait_ms`.
+fn note_draft_typing(
+    acct: &mut AccountState,
+    conv: ConversationKey,
+    blank: bool,
+    now_ms: u64,
+    fx: &mut Vec<Effect>,
+) {
+    if blank {
+        if acct
+            .outgoing_typing
+            .as_ref()
+            .is_some_and(|t| t.conversation == conv)
+        {
+            stop_typing(acct, fx);
         }
-        DraftKey::Conversation(conv @ ConversationKey::DirectMessage(_)) => {
-            MessageDestination::Direct {
-                user_ids: conv.dm_recipients(acct.user_id)?,
-            }
+        return;
+    }
+    if acct.connection != ConnectionState::Connected {
+        return;
+    }
+    if acct
+        .outgoing_typing
+        .as_ref()
+        .is_some_and(|t| t.conversation != conv)
+    {
+        stop_typing(acct, fx);
+    }
+    let wait = acct.typing_started_wait_ms;
+    match acct.outgoing_typing.as_mut() {
+        Some(t) if now_ms.saturating_sub(t.last_sent_ms) < wait => t.last_edited_ms = now_ms,
+        _ => {
+            set_typing(acct, &conv, TypingOp::Start, fx);
+            acct.outgoing_typing = Some(OutgoingTypingState {
+                conversation: conv,
+                last_sent_ms: now_ms,
+                last_edited_ms: now_ms,
+            });
         }
-        DraftKey::NewTopic { .. } => return None,
+    }
+}
+
+const OFFLINE_SEND: &str = "Offline. Draft saved; retry once connected.";
+
+/// Handles [`UiAction::SendDraft`] and [`UiAction::RetrySend`]. Sends are online-only (ADR
+/// 0003): offline, the Draft stays and the send fails at once.
+fn send_draft(acct: &mut AccountState, key: DraftKey, fx: &mut Vec<Effect>) {
+    if acct.send_state == SendState::Sending {
+        return;
+    }
+    let Some(content) = acct
+        .drafts
+        .get(&key)
+        .filter(|t| !t.0.trim().is_empty())
+        .map(|t| t.0.clone())
+    else {
+        return;
     };
-    Some(SendMessageRequest {
-        to,
-        content,
-        queue_id: None,
-        local_id: None,
-        read_by_sender: Some(true),
-    })
+    if acct.connection != ConnectionState::Connected {
+        acct.send_state = SendState::Failed {
+            reason: OFFLINE_SEND.to_owned(),
+        };
+        return;
+    }
+    let conv = match &key {
+        DraftKey::Conversation(conv) => conv.clone(),
+        DraftKey::NewTopic { channel_id } => {
+            let topic = acct
+                .new_topic_names
+                .get(channel_id)
+                .map(|s| s.trim())
+                .unwrap_or_default();
+            // Servers before FL 334 reject an empty Topic name.
+            if topic.is_empty() && acct.feature_level < 334 {
+                acct.send_state = SendState::Failed {
+                    reason: "Enter a topic name.".to_owned(),
+                };
+                return;
+            }
+            ConversationKey::channel_topic(*channel_id, topic)
+        }
+    };
+    let Some(to) = destination(acct, &conv) else {
+        return;
+    };
+    acct.send_state = SendState::Sending;
+    fx.push(Effect::SendMessage {
+        account: acct.id.clone(),
+        key,
+        request: SendMessageRequest {
+            to,
+            content,
+            queue_id: None,
+            local_id: None,
+            read_by_sender: Some(true),
+        },
+    });
+    if acct
+        .outgoing_typing
+        .as_ref()
+        .is_some_and(|t| t.conversation == conv)
+    {
+        stop_typing(acct, fx);
+    }
+}
+
+/// `[name](url)` for an uploaded file. The name has line breaks removed and Markdown link
+/// brackets and backslashes escaped; the URL has spaces, parentheses, and line breaks
+/// percent-encoded so the link stays intact.
+fn upload_link(filename: &str, url: &str) -> String {
+    let mut name = String::with_capacity(filename.len());
+    for c in filename.chars() {
+        match c {
+            '\r' | '\n' => {}
+            '\\' | '[' | ']' => {
+                name.push('\\');
+                name.push(c);
+            }
+            _ => name.push(c),
+        }
+    }
+    if name.trim().is_empty() {
+        name = "file".to_owned();
+    }
+    let mut target = String::with_capacity(url.len());
+    for c in url.chars() {
+        match c {
+            ' ' => target.push_str("%20"),
+            '(' => target.push_str("%28"),
+            ')' => target.push_str("%29"),
+            '\r' => target.push_str("%0D"),
+            '\n' => target.push_str("%0A"),
+            _ => target.push(c),
+        }
+    }
+    format!("[{name}]({target})")
+}
+
+/// Whether a write that needs the server can start; otherwise records `offline` as the
+/// Account's write error.
+fn require_online(acct: &mut AccountState, offline: &str) -> bool {
+    let online = acct.connection == ConnectionState::Connected;
+    if !online {
+        acct.write_error = Some(offline.to_owned());
+    }
+    online
 }
 
 fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
@@ -1001,17 +1444,32 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
         }
         return;
     }
+    let now_ms = state.now_ms;
     let Some(acct) = active_account_mut(state) else {
         return;
     };
     match action {
         UiAction::SelectAccount(_) => {}
         UiAction::OpenConversation(conv) => {
+            if matches!(acct.send_state, SendState::Failed { .. }) {
+                acct.send_state = SendState::Idle;
+            }
+            acct.write_error = None;
+            if acct
+                .outgoing_typing
+                .as_ref()
+                .is_some_and(|t| t.conversation != conv)
+            {
+                stop_typing(acct, fx);
+            }
             acct.active_conversation = Some(conv.clone());
             acct.messages.reset(Some(conv.clone()));
             fx.push(fetch_history(acct, conv));
         }
         UiAction::EditDraft { key, text } => {
+            if let DraftKey::Conversation(conv) = &key {
+                note_draft_typing(acct, conv.clone(), text.0.trim().is_empty(), now_ms, fx);
+            }
             if text.0.is_empty() {
                 acct.drafts.remove(&key);
                 fx.push(Effect::ClearDraft {
@@ -1027,22 +1485,7 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
                 });
             }
         }
-        UiAction::SendDraft(key) | UiAction::RetrySend(key) => {
-            if acct.send_state == SendState::Sending {
-                return;
-            }
-            let Some(text) = acct.drafts.get(&key).filter(|t| !t.0.trim().is_empty()) else {
-                return;
-            };
-            if let Some(request) = send_request(acct, &key, text.0.clone()) {
-                acct.send_state = SendState::Sending;
-                fx.push(Effect::SendMessage {
-                    account: acct.id.clone(),
-                    key,
-                    request,
-                });
-            }
-        }
+        UiAction::SendDraft(key) | UiAction::RetrySend(key) => send_draft(acct, key, fx),
         UiAction::MarkConversationRead(conv) => {
             let ids = acct.unread.unread_ids(&conv);
             if !ids.is_empty() {
@@ -1093,6 +1536,96 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
                 policy,
             });
         }
+        UiAction::SetNewTopicName { channel_id, topic } => {
+            if topic.is_empty() {
+                acct.new_topic_names.remove(&channel_id);
+            } else {
+                acct.new_topic_names.insert(channel_id, topic);
+            }
+        }
+        UiAction::BeginEditMessage(message_id) => {
+            if require_online(acct, "Offline. Connect to edit messages.") {
+                acct.editing = Some(EditMessageState {
+                    message_id,
+                    loading: true,
+                    saving: false,
+                    content: DraftText::default(),
+                    error: None,
+                });
+                fx.push(Effect::FetchRawMessage {
+                    account: acct.id.clone(),
+                    message_id,
+                });
+            }
+        }
+        UiAction::UpdateEditContent(text) => {
+            if let Some(edit) = acct.editing.as_mut().filter(|e| !e.saving) {
+                edit.content = text;
+            }
+        }
+        UiAction::SaveEditMessage => {
+            let online = acct.connection == ConnectionState::Connected;
+            let Some(edit) = acct
+                .editing
+                .as_mut()
+                .filter(|e| !e.loading && !e.saving && !e.content.0.trim().is_empty())
+            else {
+                return;
+            };
+            if !online {
+                edit.error = Some("Offline. Connect to save edits.".to_owned());
+                return;
+            }
+            edit.saving = true;
+            edit.error = None;
+            let effect = Effect::EditMessage {
+                account: acct.id.clone(),
+                message_id: edit.message_id,
+                request: UpdateMessageRequest {
+                    content: Some(edit.content.0.clone()),
+                    ..Default::default()
+                },
+            };
+            fx.push(effect);
+        }
+        UiAction::CancelEditMessage => acct.editing = None,
+        UiAction::DeleteMessage(message_id) => {
+            if require_online(acct, "Offline. Connect to delete messages.") {
+                fx.push(Effect::DeleteMessage {
+                    account: acct.id.clone(),
+                    message_id,
+                });
+            }
+        }
+        UiAction::ToggleReaction {
+            message_id,
+            emoji_name,
+            emoji_code,
+            reaction_type,
+        } => {
+            if !require_online(acct, "Offline. Connect to react to messages.") {
+                return;
+            }
+            let me = acct.user_id;
+            let already_reacted = acct.messages.get(message_id).is_some_and(|m| {
+                m.reactions.iter().any(|r| {
+                    r.reaction_type == reaction_type
+                        && r.emoji_code == emoji_code
+                        && me.is_some_and(|u| r.user_ids.contains(&u))
+                })
+            });
+            fx.push(Effect::ToggleReaction {
+                account: acct.id.clone(),
+                message_id,
+                add: !already_reacted,
+                request: ReactionRequest {
+                    emoji_name,
+                    emoji_code: Some(emoji_code),
+                    reaction_type: Some(reaction_type),
+                },
+            });
+        }
+        UiAction::DismissWriteError => acct.write_error = None,
     }
 }
 
@@ -1104,6 +1637,7 @@ mod tests {
         let id = AccountId("acct-1".to_owned());
         let mut acct = AccountState::new(id.clone(), "https://chat.zune.test");
         acct.user_id = Some(UserId(1));
+        acct.connection = ConnectionState::Connected;
         let state = AppState {
             accounts: vec![acct],
             active_account: Some(id.clone()),
@@ -2231,5 +2765,956 @@ mod tests {
         let shown = format!("{update:?}");
         assert!(!shown.contains("secret"), "{shown}");
         assert!(shown.contains("content_html_len: 19"), "{shown}");
+    }
+
+    fn acct(state: &AppState) -> &AccountState {
+        match state.accounts.first() {
+            Some(a) => a,
+            None => panic!("test state has no account"),
+        }
+    }
+
+    fn acct_mut(state: &mut AppState) -> &mut AccountState {
+        match state.accounts.first_mut() {
+            Some(a) => a,
+            None => panic!("test state has no account"),
+        }
+    }
+
+    fn ui(state: &mut AppState, action: UiAction) -> Vec<Effect> {
+        reduce(state, ModelInput::Ui(action))
+    }
+
+    fn tick(state: &mut AppState, now_ms: u64) -> Vec<Effect> {
+        reduce(state, ModelInput::Tick { now_ms })
+    }
+
+    fn edit_draft(state: &mut AppState, key: &DraftKey, text: &str) -> Vec<Effect> {
+        ui(
+            state,
+            UiAction::EditDraft {
+                key: key.clone(),
+                text: DraftText(text.to_owned()),
+            },
+        )
+    }
+
+    fn typing_ops(fx: &[Effect]) -> Vec<(TypingOp, MessageDestination)> {
+        fx.iter()
+            .filter_map(|e| match e {
+                Effect::SetTyping { request, .. } => Some((request.op, request.to.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn release() -> ConversationKey {
+        ConversationKey::channel_topic(ChannelId(9), "release")
+    }
+
+    fn release_dest() -> MessageDestination {
+        MessageDestination::Channel {
+            channel_id: 9,
+            topic: "release".to_owned(),
+        }
+    }
+
+    fn sent_requests(fx: &[Effect]) -> Vec<&SendMessageRequest> {
+        fx.iter()
+            .filter_map(|e| match e {
+                Effect::SendMessage { request, .. } => Some(request),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn offline_send_keeps_the_draft_and_fails_at_once() {
+        let (mut state, id) = app();
+        let key = DraftKey::Conversation(release());
+        edit_draft(&mut state, &key, "hello");
+        acct_mut(&mut state).connection = ConnectionState::Backoff {
+            attempt: 1,
+            retry_in_ms: 500,
+        };
+        let fx = ui(&mut state, UiAction::SendDraft(key.clone()));
+        assert!(fx.is_empty(), "{fx:?}");
+        assert_eq!(
+            acct(&state).send_state,
+            SendState::Failed {
+                reason: "Offline. Draft saved; retry once connected.".to_owned()
+            }
+        );
+        assert_eq!(
+            acct(&state).drafts.get(&key),
+            Some(&DraftText("hello".to_owned()))
+        );
+
+        // Back online, a retry sends; a failure keeps the Draft.
+        acct_mut(&mut state).connection = ConnectionState::Connected;
+        let fx = ui(&mut state, UiAction::RetrySend(key.clone()));
+        assert_eq!(sent_requests(&fx).len(), 1);
+        assert_eq!(acct(&state).send_state, SendState::Sending);
+        // A second send while one is in flight is ignored.
+        assert!(ui(&mut state, UiAction::SendDraft(key.clone())).is_empty());
+        reduce(
+            &mut state,
+            ModelInput::SendFinished(SendFinished {
+                account: id,
+                key: key.clone(),
+                result: Err("server said no".to_owned()),
+            }),
+        );
+        assert_eq!(
+            acct(&state).send_state,
+            SendState::Failed {
+                reason: "server said no".to_owned()
+            }
+        );
+        assert!(acct(&state).drafts.contains_key(&key));
+        assert_eq!(acct(&state).draft_revision, 0);
+
+        // Blank Drafts never send, online or not.
+        edit_draft(&mut state, &key, "   ");
+        acct_mut(&mut state).send_state = SendState::Idle;
+        assert!(ui(&mut state, UiAction::SendDraft(key)).is_empty());
+        assert_eq!(acct(&state).send_state, SendState::Idle);
+    }
+
+    #[test]
+    fn open_conversation_clears_send_failure_and_write_error() {
+        let (mut state, _) = app();
+        acct_mut(&mut state).send_state = SendState::Failed {
+            reason: "x".to_owned(),
+        };
+        acct_mut(&mut state).write_error = Some("y".to_owned());
+        ui(&mut state, UiAction::OpenConversation(release()));
+        assert_eq!(acct(&state).send_state, SendState::Idle);
+        assert_eq!(acct(&state).write_error, None);
+
+        acct_mut(&mut state).send_state = SendState::Sending;
+        ui(&mut state, UiAction::OpenConversation(release()));
+        assert_eq!(acct(&state).send_state, SendState::Sending);
+    }
+
+    #[test]
+    fn new_topic_send_needs_a_name_before_feature_level_334() {
+        let (mut state, id) = app();
+        let key = DraftKey::NewTopic {
+            channel_id: ChannelId(9),
+        };
+        edit_draft(&mut state, &key, "first post");
+
+        acct_mut(&mut state).feature_level = 333;
+        let fx = ui(&mut state, UiAction::SendDraft(key.clone()));
+        assert!(fx.is_empty(), "{fx:?}");
+        assert_eq!(
+            acct(&state).send_state,
+            SendState::Failed {
+                reason: "Enter a topic name.".to_owned()
+            }
+        );
+
+        // A whitespace-only name counts as empty.
+        ui(
+            &mut state,
+            UiAction::SetNewTopicName {
+                channel_id: ChannelId(9),
+                topic: "  ".to_owned(),
+            },
+        );
+        assert!(ui(&mut state, UiAction::SendDraft(key.clone())).is_empty());
+
+        ui(
+            &mut state,
+            UiAction::SetNewTopicName {
+                channel_id: ChannelId(9),
+                topic: " ship it ".to_owned(),
+            },
+        );
+        let fx = ui(&mut state, UiAction::RetrySend(key.clone()));
+        let requests = sent_requests(&fx);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].to,
+            MessageDestination::Channel {
+                channel_id: 9,
+                topic: "ship it".to_owned()
+            }
+        );
+        assert_eq!(requests[0].content, "first post");
+
+        let fx = reduce(
+            &mut state,
+            ModelInput::SendFinished(SendFinished {
+                account: id,
+                key: key.clone(),
+                result: Ok(MessageId(70)),
+            }),
+        );
+        assert!(fx.contains(&Effect::ClearDraft {
+            account: acct(&state).id.clone(),
+            key: key.clone(),
+        }));
+        assert!(acct(&state).new_topic_names.is_empty());
+        assert!(!acct(&state).drafts.contains_key(&key));
+        assert_eq!(acct(&state).draft_revision, 1);
+        assert_eq!(acct(&state).send_state, SendState::Idle);
+
+        // From FL 334 an empty name sends to the general chat Topic.
+        acct_mut(&mut state).feature_level = 334;
+        edit_draft(&mut state, &key, "second post");
+        let fx = ui(&mut state, UiAction::SendDraft(key));
+        let requests = sent_requests(&fx);
+        assert_eq!(
+            requests.first().map(|r| r.to.clone()),
+            Some(MessageDestination::Channel {
+                channel_id: 9,
+                topic: String::new()
+            })
+        );
+    }
+
+    #[test]
+    fn set_new_topic_name_stores_and_removes() {
+        let (mut state, _) = app();
+        let set = |state: &mut AppState, topic: &str| {
+            ui(
+                state,
+                UiAction::SetNewTopicName {
+                    channel_id: ChannelId(4),
+                    topic: topic.to_owned(),
+                },
+            )
+        };
+        assert!(set(&mut state, "plans").is_empty());
+        assert_eq!(
+            acct(&state)
+                .new_topic_names
+                .get(&ChannelId(4))
+                .map(String::as_str),
+            Some("plans")
+        );
+        set(&mut state, "");
+        assert!(acct(&state).new_topic_names.is_empty());
+    }
+
+    #[test]
+    fn outgoing_typing_starts_throttles_and_stops_on_clear() {
+        let (mut state, _) = app();
+        let key = DraftKey::Conversation(release());
+        tick(&mut state, 1_000);
+        let fx = edit_draft(&mut state, &key, "h");
+        assert_eq!(typing_ops(&fx), vec![(TypingOp::Start, release_dest())]);
+        assert_eq!(
+            acct(&state).outgoing_typing,
+            Some(OutgoingTypingState {
+                conversation: release(),
+                last_sent_ms: 1_000,
+                last_edited_ms: 1_000,
+            })
+        );
+
+        // Within typing_started_wait_ms only the edit time moves.
+        tick(&mut state, 4_000);
+        let fx = edit_draft(&mut state, &key, "he");
+        assert!(typing_ops(&fx).is_empty(), "{fx:?}");
+        assert_eq!(
+            acct(&state)
+                .outgoing_typing
+                .as_ref()
+                .map(|t| (t.last_sent_ms, t.last_edited_ms)),
+            Some((1_000, 4_000))
+        );
+
+        // Past it, `start` is sent again.
+        tick(&mut state, 8_000);
+        edit_draft(&mut state, &key, "hel");
+        tick(&mut state, 11_000);
+        let fx = edit_draft(&mut state, &key, "hell");
+        assert_eq!(typing_ops(&fx), vec![(TypingOp::Start, release_dest())]);
+        assert_eq!(
+            acct(&state)
+                .outgoing_typing
+                .as_ref()
+                .map(|t| t.last_sent_ms),
+            Some(11_000)
+        );
+
+        // Clearing the Draft sends `stop`, and the Draft is cleared without a revision bump.
+        let fx = edit_draft(&mut state, &key, "  ");
+        assert_eq!(typing_ops(&fx), vec![(TypingOp::Stop, release_dest())]);
+        assert_eq!(acct(&state).outgoing_typing, None);
+        let fx = edit_draft(&mut state, &key, "");
+        assert!(typing_ops(&fx).is_empty());
+        assert_eq!(acct(&state).draft_revision, 0);
+    }
+
+    #[test]
+    fn outgoing_typing_respects_register_waits_and_connection() -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        let register = fixture_register(|raw| {
+            raw["server_typing_started_wait_period_milliseconds"] = 2_000.into();
+            raw["server_typing_stopped_wait_period_milliseconds"] = 3_000.into();
+        })?;
+        reduce(
+            &mut state,
+            ModelInput::QueueReset(QueueReset {
+                account: id,
+                register,
+            }),
+        );
+        assert_eq!(acct(&state).typing_started_wait_ms, 2_000);
+        assert_eq!(acct(&state).typing_stopped_wait_ms, 3_000);
+
+        let key = DraftKey::Conversation(release());
+        edit_draft(&mut state, &key, "a");
+        tick(&mut state, 1_500);
+        assert!(typing_ops(&edit_draft(&mut state, &key, "ab")).is_empty());
+        assert!(typing_ops(&tick(&mut state, 2_000)).is_empty());
+        let fx = edit_draft(&mut state, &key, "abc");
+        assert_eq!(typing_ops(&fx), vec![(TypingOp::Start, release_dest())]);
+        assert!(typing_ops(&tick(&mut state, 4_999)).is_empty());
+        let fx = tick(&mut state, 5_000);
+        assert_eq!(typing_ops(&fx), vec![(TypingOp::Stop, release_dest())]);
+
+        // Offline edits never start typing.
+        acct_mut(&mut state).connection = ConnectionState::Offline;
+        let fx = edit_draft(&mut state, &key, "abc");
+        assert!(typing_ops(&fx).is_empty());
+        assert_eq!(acct(&state).outgoing_typing, None);
+
+        // New-Topic Drafts have no Conversation to type in yet.
+        acct_mut(&mut state).connection = ConnectionState::Connected;
+        let fx = edit_draft(
+            &mut state,
+            &DraftKey::NewTopic {
+                channel_id: ChannelId(9),
+            },
+            "abc",
+        );
+        assert!(typing_ops(&fx).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn outgoing_typing_moves_with_the_conversation() {
+        let (mut state, _) = app();
+        let dm = ConversationKey::direct_message([UserId(1), UserId(5)]);
+        let dm_dest = MessageDestination::Direct { user_ids: vec![5] };
+        edit_draft(&mut state, &DraftKey::Conversation(release()), "a");
+
+        // Typing in another Conversation's Draft stops the old one first.
+        let fx = edit_draft(&mut state, &DraftKey::Conversation(dm.clone()), "b");
+        assert_eq!(
+            typing_ops(&fx),
+            vec![
+                (TypingOp::Stop, release_dest()),
+                (TypingOp::Start, dm_dest.clone())
+            ]
+        );
+
+        // Opening the same Conversation keeps typing; opening another stops it.
+        let fx = ui(&mut state, UiAction::OpenConversation(dm.clone()));
+        assert!(typing_ops(&fx).is_empty());
+        assert!(acct(&state).outgoing_typing.is_some());
+        let fx = ui(&mut state, UiAction::OpenConversation(release()));
+        assert_eq!(typing_ops(&fx), vec![(TypingOp::Stop, dm_dest)]);
+        assert_eq!(acct(&state).outgoing_typing, None);
+    }
+
+    #[test]
+    fn sending_stops_typing_in_that_conversation_only() {
+        let (mut state, _) = app();
+        let key = DraftKey::Conversation(release());
+        edit_draft(&mut state, &key, "done");
+        let fx = ui(&mut state, UiAction::SendDraft(key));
+        assert!(matches!(fx.first(), Some(Effect::SendMessage { .. })));
+        assert_eq!(typing_ops(&fx), vec![(TypingOp::Stop, release_dest())]);
+        assert_eq!(acct(&state).outgoing_typing, None);
+
+        // A Draft of another Conversation leaves typing alone.
+        let (mut state, _) = app();
+        let other = DraftKey::Conversation(ConversationKey::channel_topic(ChannelId(9), "other"));
+        acct_mut(&mut state)
+            .drafts
+            .insert(other.clone(), DraftText("x".to_owned()));
+        edit_draft(&mut state, &DraftKey::Conversation(release()), "typing");
+        let fx = ui(&mut state, UiAction::SendDraft(other));
+        assert!(typing_ops(&fx).is_empty());
+        assert!(acct(&state).outgoing_typing.is_some());
+    }
+
+    #[test]
+    fn tick_stops_idle_typing_and_queue_reset_forgets_it() -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        let key = DraftKey::Conversation(release());
+        tick(&mut state, 10_000);
+        edit_draft(&mut state, &key, "a");
+        tick(&mut state, 12_000);
+        edit_draft(&mut state, &key, "ab");
+        // 4.9 s after the last edit: not idle yet.
+        assert!(typing_ops(&tick(&mut state, 16_900)).is_empty());
+        let fx = tick(&mut state, 17_000);
+        assert_eq!(typing_ops(&fx), vec![(TypingOp::Stop, release_dest())]);
+        assert_eq!(acct(&state).outgoing_typing, None);
+        assert!(typing_ops(&tick(&mut state, 30_000)).is_empty());
+
+        edit_draft(&mut state, &key, "abc");
+        assert!(acct(&state).outgoing_typing.is_some());
+        let fx = reduce(
+            &mut state,
+            ModelInput::QueueReset(QueueReset {
+                account: id,
+                register: fixture_register(|_| {})?,
+            }),
+        );
+        assert!(typing_ops(&fx).is_empty());
+        assert_eq!(acct(&state).outgoing_typing, None);
+        Ok(())
+    }
+
+    fn edit_state(state: &AppState) -> Option<EditMessageState> {
+        acct(state).editing.clone()
+    }
+
+    #[test]
+    fn edit_message_loads_saves_and_finishes() {
+        let (mut state, id) = app();
+        let fx = ui(&mut state, UiAction::BeginEditMessage(MessageId(5)));
+        assert_eq!(
+            fx,
+            vec![Effect::FetchRawMessage {
+                account: id.clone(),
+                message_id: MessageId(5),
+            }]
+        );
+        assert!(edit_state(&state).is_some_and(|e| e.loading && e.message_id == MessageId(5)));
+
+        // Saving while loading does nothing; a result for another message is ignored.
+        assert!(ui(&mut state, UiAction::SaveEditMessage).is_empty());
+        reduce(
+            &mut state,
+            ModelInput::RawMessageLoaded {
+                account: id.clone(),
+                message_id: MessageId(6),
+                result: Ok("other".to_owned()),
+            },
+        );
+        assert!(edit_state(&state).is_some_and(|e| e.loading));
+
+        reduce(
+            &mut state,
+            ModelInput::RawMessageLoaded {
+                account: id.clone(),
+                message_id: MessageId(5),
+                result: Ok("old **text**".to_owned()),
+            },
+        );
+        assert!(edit_state(&state).is_some_and(|e| !e.loading
+            && e.content == DraftText("old **text**".to_owned())
+            && e.error.is_none()));
+
+        ui(
+            &mut state,
+            UiAction::UpdateEditContent(DraftText("   ".to_owned())),
+        );
+        assert!(ui(&mut state, UiAction::SaveEditMessage).is_empty());
+
+        ui(
+            &mut state,
+            UiAction::UpdateEditContent(DraftText("new text".to_owned())),
+        );
+        let fx = ui(&mut state, UiAction::SaveEditMessage);
+        assert_eq!(
+            fx,
+            vec![Effect::EditMessage {
+                account: id.clone(),
+                message_id: MessageId(5),
+                request: UpdateMessageRequest {
+                    content: Some("new text".to_owned()),
+                    ..Default::default()
+                },
+            }]
+        );
+        assert!(edit_state(&state).is_some_and(|e| e.saving));
+        // While saving, edits and repeated saves are ignored.
+        ui(
+            &mut state,
+            UiAction::UpdateEditContent(DraftText("changed".to_owned())),
+        );
+        assert!(ui(&mut state, UiAction::SaveEditMessage).is_empty());
+        assert!(edit_state(&state).is_some_and(|e| e.content == DraftText("new text".to_owned())));
+
+        reduce(
+            &mut state,
+            ModelInput::EditMessageFinished {
+                account: id.clone(),
+                message_id: MessageId(5),
+                result: Err("Your organization has turned off message editing".to_owned()),
+            },
+        );
+        assert!(edit_state(&state).is_some_and(|e| !e.saving
+            && e.error.as_deref() == Some("Your organization has turned off message editing")));
+
+        // Offline, the save fails in place.
+        acct_mut(&mut state).connection = ConnectionState::Offline;
+        assert!(ui(&mut state, UiAction::SaveEditMessage).is_empty());
+        assert!(edit_state(&state).is_some_and(
+            |e| !e.saving && e.error.as_deref() == Some("Offline. Connect to save edits.")
+        ));
+
+        acct_mut(&mut state).connection = ConnectionState::Connected;
+        assert_eq!(ui(&mut state, UiAction::SaveEditMessage).len(), 1);
+        assert!(edit_state(&state).is_some_and(|e| e.saving && e.error.is_none()));
+        // A finish for another message leaves the edit box alone.
+        reduce(
+            &mut state,
+            ModelInput::EditMessageFinished {
+                account: id.clone(),
+                message_id: MessageId(6),
+                result: Ok(()),
+            },
+        );
+        assert!(edit_state(&state).is_some());
+        reduce(
+            &mut state,
+            ModelInput::EditMessageFinished {
+                account: id,
+                message_id: MessageId(5),
+                result: Ok(()),
+            },
+        );
+        assert_eq!(edit_state(&state), None);
+    }
+
+    #[test]
+    fn edit_message_load_error_offline_start_and_cancel() {
+        let (mut state, id) = app();
+        acct_mut(&mut state).connection = ConnectionState::Connecting;
+        let fx = ui(&mut state, UiAction::BeginEditMessage(MessageId(5)));
+        assert!(fx.is_empty());
+        assert_eq!(edit_state(&state), None);
+        assert_eq!(
+            acct(&state).write_error.as_deref(),
+            Some("Offline. Connect to edit messages.")
+        );
+        ui(&mut state, UiAction::DismissWriteError);
+        assert_eq!(acct(&state).write_error, None);
+
+        acct_mut(&mut state).connection = ConnectionState::Connected;
+        ui(&mut state, UiAction::BeginEditMessage(MessageId(5)));
+        reduce(
+            &mut state,
+            ModelInput::RawMessageLoaded {
+                account: id.clone(),
+                message_id: MessageId(5),
+                result: Err("Invalid message(s)".to_owned()),
+            },
+        );
+        assert!(edit_state(&state).is_some_and(|e| !e.loading
+            && e.error.as_deref() == Some("Invalid message(s)")
+            && e.content.0.is_empty()));
+        assert!(ui(&mut state, UiAction::SaveEditMessage).is_empty());
+
+        ui(&mut state, UiAction::CancelEditMessage);
+        assert_eq!(edit_state(&state), None);
+        // A late result after cancelling does not reopen the edit box.
+        reduce(
+            &mut state,
+            ModelInput::RawMessageLoaded {
+                account: id,
+                message_id: MessageId(5),
+                result: Ok("late".to_owned()),
+            },
+        );
+        assert_eq!(edit_state(&state), None);
+    }
+
+    #[test]
+    fn delete_message_needs_a_connection_and_reports_failures() {
+        let (mut state, id) = app();
+        acct_mut(&mut state).connection = ConnectionState::Offline;
+        assert!(ui(&mut state, UiAction::DeleteMessage(MessageId(5))).is_empty());
+        assert_eq!(
+            acct(&state).write_error.as_deref(),
+            Some("Offline. Connect to delete messages.")
+        );
+
+        acct_mut(&mut state).connection = ConnectionState::Connected;
+        ui(&mut state, UiAction::DismissWriteError);
+        let fx = ui(&mut state, UiAction::DeleteMessage(MessageId(5)));
+        assert_eq!(
+            fx,
+            vec![Effect::DeleteMessage {
+                account: id.clone(),
+                message_id: MessageId(5),
+            }]
+        );
+
+        reduce(
+            &mut state,
+            ModelInput::DeleteMessageFinished {
+                account: id.clone(),
+                message_id: MessageId(5),
+                result: Err("You don't have permission to delete this message".to_owned()),
+            },
+        );
+        assert_eq!(
+            acct(&state).write_error.as_deref(),
+            Some("You don't have permission to delete this message")
+        );
+
+        // Deleting the message being edited closes the edit box; other edits stay open.
+        ui(&mut state, UiAction::BeginEditMessage(MessageId(8)));
+        reduce(
+            &mut state,
+            ModelInput::DeleteMessageFinished {
+                account: id.clone(),
+                message_id: MessageId(5),
+                result: Ok(()),
+            },
+        );
+        assert!(edit_state(&state).is_some());
+        reduce(
+            &mut state,
+            ModelInput::DeleteMessageFinished {
+                account: id,
+                message_id: MessageId(8),
+                result: Ok(()),
+            },
+        );
+        assert_eq!(edit_state(&state), None);
+    }
+
+    #[test]
+    fn toggle_reaction_adds_or_removes_by_own_reaction() -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        let conv = release();
+        ui(&mut state, UiAction::OpenConversation(conv.clone()));
+        let mut msg = channel_msg(3, "release");
+        msg["reactions"] = serde_json::json!([
+            {"emoji_name": "+1", "emoji_code": "1f44d", "reaction_type": "unicode_emoji",
+             "user_id": 1},
+            {"emoji_name": "tada", "emoji_code": "1f389", "reaction_type": "unicode_emoji",
+             "user_id": 2}
+        ]);
+        reduce(&mut state, history(&id, &conv, vec![msg])?);
+        let toggle = |state: &mut AppState, name: &str, code: &str| {
+            ui(
+                state,
+                UiAction::ToggleReaction {
+                    message_id: MessageId(3),
+                    emoji_name: name.to_owned(),
+                    emoji_code: code.to_owned(),
+                    reaction_type: "unicode_emoji".to_owned(),
+                },
+            )
+        };
+        let expect = |name: &str, code: &str, add: bool| Effect::ToggleReaction {
+            account: id.clone(),
+            message_id: MessageId(3),
+            add,
+            request: ReactionRequest {
+                emoji_name: name.to_owned(),
+                emoji_code: Some(code.to_owned()),
+                reaction_type: Some("unicode_emoji".to_owned()),
+            },
+        };
+        // User 1 already reacted with +1, so it is removed.
+        assert_eq!(
+            toggle(&mut state, "+1", "1f44d"),
+            vec![expect("+1", "1f44d", false)]
+        );
+        // Only user 2 reacted with tada, so user 1 adds it.
+        assert_eq!(
+            toggle(&mut state, "tada", "1f389"),
+            vec![expect("tada", "1f389", true)]
+        );
+        // A message outside the window gets an add.
+        let fx = ui(
+            &mut state,
+            UiAction::ToggleReaction {
+                message_id: MessageId(99),
+                emoji_name: "+1".to_owned(),
+                emoji_code: "1f44d".to_owned(),
+                reaction_type: "unicode_emoji".to_owned(),
+            },
+        );
+        assert!(matches!(
+            fx.as_slice(),
+            [Effect::ToggleReaction { add: true, .. }]
+        ));
+
+        reduce(
+            &mut state,
+            ModelInput::ReactionFinished {
+                account: id.clone(),
+                message_id: MessageId(3),
+                result: Ok(()),
+            },
+        );
+        assert_eq!(acct(&state).write_error, None);
+        reduce(
+            &mut state,
+            ModelInput::ReactionFinished {
+                account: id,
+                message_id: MessageId(3),
+                result: Err("Reaction doesn't exist.".to_owned()),
+            },
+        );
+        assert_eq!(
+            acct(&state).write_error.as_deref(),
+            Some("Reaction doesn't exist.")
+        );
+
+        acct_mut(&mut state).connection = ConnectionState::Offline;
+        ui(&mut state, UiAction::DismissWriteError);
+        assert!(toggle(&mut state, "+1", "1f44d").is_empty());
+        assert_eq!(
+            acct(&state).write_error.as_deref(),
+            Some("Offline. Connect to react to messages.")
+        );
+        Ok(())
+    }
+
+    fn uploaded(id: &AccountId, key: &DraftKey, filename: &str, url: &str) -> ModelInput {
+        ModelInput::FileUploaded {
+            account: id.clone(),
+            key: key.clone(),
+            filename: filename.to_owned(),
+            result: Ok(url.to_owned()),
+        }
+    }
+
+    #[test]
+    fn file_upload_appends_a_link_to_the_draft() {
+        let (mut state, id) = app();
+        let key = DraftKey::Conversation(release());
+        reduce(
+            &mut state,
+            ModelInput::UploadStarted {
+                account: id.clone(),
+                key: key.clone(),
+            },
+        );
+        assert_eq!(acct(&state).upload_state, UploadState::Uploading);
+
+        // Into an empty Draft: no leading space.
+        let fx = reduce(
+            &mut state,
+            uploaded(&id, &key, "a.png", "/user_uploads/1/ab/a.png"),
+        );
+        let text = "[a.png](/user_uploads/1/ab/a.png)";
+        assert_eq!(
+            fx,
+            vec![Effect::PersistDraft {
+                account: id.clone(),
+                key: key.clone(),
+                text: DraftText(text.to_owned()),
+            }]
+        );
+        assert_eq!(acct(&state).upload_state, UploadState::Idle);
+        assert_eq!(acct(&state).draft_revision, 1);
+
+        // After text without trailing whitespace, a space separates the link.
+        reduce(&mut state, uploaded(&id, &key, "b.txt", "/u/b.txt"));
+        assert_eq!(
+            acct(&state).drafts.get(&key).map(|t| t.0.as_str()),
+            Some("[a.png](/user_uploads/1/ab/a.png) [b.txt](/u/b.txt)")
+        );
+        assert_eq!(acct(&state).draft_revision, 2);
+
+        // After trailing whitespace, none is added.
+        edit_draft(&mut state, &key, "see:\n");
+        assert_eq!(acct(&state).draft_revision, 2);
+        reduce(&mut state, uploaded(&id, &key, "c.txt", "/u/c.txt"));
+        assert_eq!(
+            acct(&state).drafts.get(&key).map(|t| t.0.as_str()),
+            Some("see:\n[c.txt](/u/c.txt)")
+        );
+        assert_eq!(acct(&state).draft_revision, 3);
+    }
+
+    #[test]
+    fn file_upload_link_escapes_markdown() {
+        assert_eq!(
+            upload_link("a]b[c\\d\r\n.png", "/user_uploads/1/x/a b(1).png"),
+            "[a\\]b\\[c\\\\d.png](/user_uploads/1/x/a%20b%281%29.png)"
+        );
+        assert_eq!(
+            upload_link("evil](javascript:x)\n", "/u/ok"),
+            "[evil\\](javascript:x)](/u/ok)"
+        );
+        assert_eq!(upload_link("\r\n", "/u/x\ny"), "[file](/u/x%0Ay)");
+    }
+
+    #[test]
+    fn file_upload_failure_keeps_the_draft() {
+        let (mut state, id) = app();
+        let key = DraftKey::Conversation(release());
+        edit_draft(&mut state, &key, "draft");
+        let fx = reduce(
+            &mut state,
+            ModelInput::FileUploaded {
+                account: id,
+                key: key.clone(),
+                filename: "big.iso".to_owned(),
+                result: Err("File too large".to_owned()),
+            },
+        );
+        assert!(fx.is_empty());
+        assert_eq!(
+            acct(&state).upload_state,
+            UploadState::Failed {
+                reason: "File too large".to_owned()
+            }
+        );
+        assert_eq!(
+            acct(&state).drafts.get(&key),
+            Some(&DraftText("draft".to_owned()))
+        );
+        assert_eq!(acct(&state).draft_revision, 0);
+    }
+
+    #[test]
+    fn draft_loaded_bumps_the_revision_unless_empty() {
+        let (mut state, id) = app();
+        let key = DraftKey::Conversation(release());
+        let load = |state: &mut AppState, text: &str| {
+            reduce(
+                state,
+                ModelInput::DraftLoaded(DraftLoaded {
+                    account: id.clone(),
+                    key: key.clone(),
+                    text: DraftText(text.to_owned()),
+                }),
+            )
+        };
+        load(&mut state, "");
+        assert!(acct(&state).drafts.is_empty());
+        assert_eq!(acct(&state).draft_revision, 0);
+        load(&mut state, "saved");
+        assert_eq!(
+            acct(&state).drafts.get(&key),
+            Some(&DraftText("saved".to_owned()))
+        );
+        assert_eq!(acct(&state).draft_revision, 1);
+        edit_draft(&mut state, &key, "saved and more");
+        assert_eq!(acct(&state).draft_revision, 1);
+    }
+
+    #[test]
+    fn register_sets_custom_emoji_upload_limit_and_typing_waits() -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        assert_eq!(acct(&state).max_file_upload_size_mib, 25);
+        assert_eq!(acct(&state).typing_started_wait_ms, 10_000);
+        assert_eq!(acct(&state).typing_stopped_wait_ms, 5_000);
+        let register = fixture_register(|raw| {
+            raw["max_file_upload_size_mib"] = 100.into();
+            raw["realm_emoji"] = serde_json::json!({
+                "3": {"id": "3", "name": "zebra", "source_url": "/e/3.png"},
+                "1": {"id": "1", "name": "apple", "source_url": "/e/1.png", "deactivated": true},
+                "2": {"id": "2", "name": "apple", "source_url": "/e/2.png", "deactivated": false},
+                "10": {"id": "10", "name": "apple", "source_url": "/e/10.png"}
+            });
+        })?;
+        reduce(
+            &mut state,
+            ModelInput::QueueReset(QueueReset {
+                account: id.clone(),
+                register,
+            }),
+        );
+        let a = acct(&state);
+        assert_eq!(a.max_file_upload_size_mib, 100);
+        assert_eq!(a.typing_started_wait_ms, 30_000);
+        assert_eq!(a.typing_stopped_wait_ms, 12_000);
+        let emoji: Vec<(&str, &str)> = a
+            .custom_emoji
+            .iter()
+            .map(|e| (e.name.as_str(), e.id.as_str()))
+            .collect();
+        assert_eq!(emoji, [("apple", "10"), ("apple", "2"), ("zebra", "3")]);
+
+        // Zero values keep the previous settings; an absent emoji map keeps the list.
+        let register = fixture_register(|raw| {
+            raw["max_file_upload_size_mib"] = 0.into();
+            raw["server_typing_started_wait_period_milliseconds"] = 0.into();
+            raw["server_typing_stopped_wait_period_milliseconds"] = 0.into();
+            if let Some(obj) = raw.as_object_mut() {
+                obj.remove("realm_emoji");
+            }
+        })?;
+        reduce(
+            &mut state,
+            ModelInput::QueueReset(QueueReset {
+                account: id,
+                register,
+            }),
+        );
+        let a = acct(&state);
+        assert_eq!(a.max_file_upload_size_mib, 100);
+        assert_eq!(a.typing_started_wait_ms, 30_000);
+        assert_eq!(a.typing_stopped_wait_ms, 12_000);
+        assert_eq!(a.custom_emoji.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn m3_model_input_debug_hides_content_filenames_and_urls() {
+        let id = AccountId("acct-1".to_owned());
+        let shown = format!(
+            "{:?}",
+            ModelInput::RawMessageLoaded {
+                account: id.clone(),
+                message_id: MessageId(5),
+                result: Ok("secret plan".to_owned()),
+            }
+        );
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(shown.contains("raw_content_len: 11"), "{shown}");
+
+        let shown = format!(
+            "{:?}",
+            ModelInput::FileUploaded {
+                account: id.clone(),
+                key: DraftKey::NewTopic {
+                    channel_id: ChannelId(9),
+                },
+                filename: "payroll.pdf".to_owned(),
+                result: Ok("/user_uploads/1/ab/payroll.pdf".to_owned()),
+            }
+        );
+        assert!(!shown.contains("payroll"), "{shown}");
+        assert!(shown.contains("filename_len: 11"), "{shown}");
+        assert!(shown.contains("url_len: 30"), "{shown}");
+
+        let shown = format!(
+            "{:?}",
+            ModelInput::FileUploaded {
+                account: id,
+                key: DraftKey::NewTopic {
+                    channel_id: ChannelId(9),
+                },
+                filename: "payroll.pdf".to_owned(),
+                result: Err("File too large".to_owned()),
+            }
+        );
+        assert!(shown.contains("File too large"), "{shown}");
+        assert!(!shown.contains("payroll"), "{shown}");
+
+        let shown = format!(
+            "{:?}",
+            EditMessageState {
+                message_id: MessageId(5),
+                loading: false,
+                saving: true,
+                content: DraftText("secret edit".to_owned()),
+                error: Some("secret error".to_owned()),
+            }
+        );
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(shown.contains("has_error: true"), "{shown}");
     }
 }

@@ -1086,6 +1086,12 @@ impl AppHost {
                 | Effect::UpdateUserTopic { .. }
                 | Effect::Notify { .. }
                 | Effect::SetTrayBadge { .. } => {}
+                // M3 write effects; the host does not run them yet.
+                Effect::FetchRawMessage { .. }
+                | Effect::EditMessage { .. }
+                | Effect::DeleteMessage { .. }
+                | Effect::ToggleReaction { .. }
+                | Effect::SetTyping { .. } => {}
             }
         }
     }
