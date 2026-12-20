@@ -8,12 +8,15 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use zmodel::{ConversationKey, DraftKey, DraftText, MessageId, MessageView, UserId};
+use zmodel::{
+    ChannelId, ChannelSummary, ConversationKey, DraftKey, DraftText, MessageId, MessageView,
+    TopicSummary, UserId, UserSummary, VisibilityPolicy,
+};
 
-use crate::{StoreError, StoreStats};
+use crate::{CachedDmConversation, SidebarSnapshot, StoreError, StoreStats};
 
 /// Current schema version, stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 /// Page cache bound per database, in KiB (`PRAGMA cache_size = -8192`).
 pub const CACHE_SIZE_KIB: i64 = 8 * 1024;
 /// Drafts are written at most this often per key.
@@ -21,7 +24,8 @@ pub const DRAFT_DEBOUNCE: Duration = Duration::from_millis(50);
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Schema migrations, applied in order. Entry `i` upgrades version `i` to `i + 1`.
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE messages (
     id           INTEGER PRIMARY KEY,
     conversation TEXT    NOT NULL,
@@ -60,7 +64,43 @@ CREATE TABLE sync_state (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
-"#];
+"#,
+    r#"
+CREATE TABLE account_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE users (
+    id        INTEGER PRIMARY KEY,
+    full_name TEXT    NOT NULL,
+    is_bot    INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE channels (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT    NOT NULL,
+    subscribed INTEGER NOT NULL,
+    muted      INTEGER NOT NULL,
+    pinned     INTEGER NOT NULL,
+    color      TEXT
+);
+CREATE TABLE topics (
+    channel_id     INTEGER NOT NULL,
+    name           TEXT    NOT NULL,
+    max_message_id INTEGER NOT NULL,
+    PRIMARY KEY (channel_id, name)
+);
+CREATE TABLE user_topics (
+    channel_id        INTEGER NOT NULL,
+    topic_name        TEXT    NOT NULL,
+    visibility_policy INTEGER NOT NULL,
+    PRIMARY KEY (channel_id, topic_name)
+);
+CREATE TABLE dm_conversations (
+    user_ids       TEXT PRIMARY KEY,
+    max_message_id INTEGER NOT NULL
+);
+"#,
+];
 
 /// A cached message row. `Debug` omits the body and sender name.
 #[derive(Clone, PartialEq, Eq)]
@@ -350,6 +390,254 @@ impl AccountStore {
         Ok(out)
     }
 
+    /// Up to `limit` messages of a Conversation with an ID strictly below `before_id`, oldest
+    /// first.
+    pub fn load_messages_before(
+        &self,
+        conversation: &ConversationKey,
+        before_id: MessageId,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, sender_id, sender_name, timestamp, content_html, plain_text, flags
+             FROM messages WHERE conversation = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![encode_key(conversation)?, before_id.0 as i64, limit as i64],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, sender_id, sender_name, timestamp, content_html, plain_text, flags) = row?;
+            out.push(StoredMessage {
+                id: MessageId(id as u64),
+                conversation: conversation.clone(),
+                sender_id: UserId(sender_id as u64),
+                sender_name,
+                timestamp,
+                content_html,
+                plain_text,
+                flags: serde_json::from_str(&flags).unwrap_or_default(),
+            });
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Replaces the cached sidebar state in one transaction, so removed items do not linger.
+    pub fn save_sidebar_snapshot(&mut self, snapshot: &SidebarSnapshot) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut meta = tx.prepare_cached(
+                "INSERT INTO account_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            )?;
+            meta.execute(params!["realm_name", snapshot.realm_name])?;
+            meta.execute(params!["feature_level", snapshot.feature_level.to_string()])?;
+            match snapshot.user_id {
+                Some(id) => meta.execute(params!["user_id", id.0.to_string()])?,
+                None => tx.execute("DELETE FROM account_meta WHERE key = 'user_id'", [])?,
+            };
+        }
+        for table in [
+            "users",
+            "channels",
+            "topics",
+            "user_topics",
+            "dm_conversations",
+        ] {
+            tx.execute(&format!("DELETE FROM {table}"), [])?;
+        }
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO users (id, full_name, is_bot) VALUES (?1, ?2, ?3)",
+            )?;
+            for u in &snapshot.users {
+                stmt.execute(params![u.id.0 as i64, u.full_name, u.is_bot])?;
+            }
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO channels (id, name, subscribed, muted, pinned, color)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for c in &snapshot.channels {
+                stmt.execute(params![
+                    c.id.0 as i64,
+                    c.name,
+                    c.subscribed,
+                    c.muted,
+                    c.pinned,
+                    c.color
+                ])?;
+            }
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO topics (channel_id, name, max_message_id) VALUES (?1, ?2, ?3)",
+            )?;
+            for (channel, topics) in &snapshot.topics {
+                for t in topics {
+                    stmt.execute(params![channel.0 as i64, t.name, t.max_message_id.0 as i64])?;
+                }
+            }
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO user_topics (channel_id, topic_name, visibility_policy)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for (channel, topic, policy) in &snapshot.user_topics {
+                stmt.execute(params![channel.0 as i64, topic, policy.as_api()])?;
+            }
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO dm_conversations (user_ids, max_message_id) VALUES (?1, ?2)",
+            )?;
+            for dm in &snapshot.dm_conversations {
+                let mut ids = dm.user_ids.clone();
+                ids.sort();
+                stmt.execute(params![
+                    serde_json::to_string(&ids)?,
+                    dm.max_message_id.0 as i64
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Reads the cached sidebar state. Users and channels are ordered by ID, topics by
+    /// descending `max_message_id` within each channel, and DM conversations by descending
+    /// `max_message_id`.
+    pub fn load_sidebar_snapshot(&self) -> Result<SidebarSnapshot, StoreError> {
+        let meta = |key: &str| -> Result<Option<String>, StoreError> {
+            Ok(self
+                .conn
+                .query_row(
+                    "SELECT value FROM account_meta WHERE key = ?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        };
+        let realm_name = meta("realm_name")?.unwrap_or_default();
+        let user_id = meta("user_id")?
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(UserId);
+        let feature_level = meta("feature_level")?
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0);
+
+        let users = self
+            .conn
+            .prepare_cached("SELECT id, full_name, is_bot FROM users ORDER BY id")?
+            .query_map([], |r| {
+                Ok(UserSummary {
+                    id: UserId(r.get::<_, i64>(0)? as u64),
+                    full_name: r.get(1)?,
+                    is_bot: r.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let channels = self
+            .conn
+            .prepare_cached(
+                "SELECT id, name, subscribed, muted, pinned, color FROM channels ORDER BY id",
+            )?
+            .query_map([], |r| {
+                Ok(ChannelSummary {
+                    id: ChannelId(r.get::<_, i64>(0)? as u64),
+                    name: r.get(1)?,
+                    subscribed: r.get(2)?,
+                    muted: r.get(3)?,
+                    pinned: r.get(4)?,
+                    color: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut topics: Vec<(ChannelId, Vec<TopicSummary>)> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT channel_id, name, max_message_id FROM topics
+                 ORDER BY channel_id, max_message_id DESC, name",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    ChannelId(r.get::<_, i64>(0)? as u64),
+                    TopicSummary {
+                        name: r.get(1)?,
+                        max_message_id: MessageId(r.get::<_, i64>(2)? as u64),
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (channel, topic) = row?;
+                match topics.last_mut() {
+                    Some((last, list)) if *last == channel => list.push(topic),
+                    _ => topics.push((channel, vec![topic])),
+                }
+            }
+        }
+
+        let user_topics = self
+            .conn
+            .prepare_cached(
+                "SELECT channel_id, topic_name, visibility_policy FROM user_topics
+                 ORDER BY channel_id, topic_name",
+            )?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?
+            .filter_map(|row| match row {
+                Err(e) => Some(Err(StoreError::from(e))),
+                Ok((channel, topic, policy)) => u8::try_from(policy)
+                    .ok()
+                    .and_then(|p| VisibilityPolicy::try_from(p).ok())
+                    .map(|p| Ok((ChannelId(channel), topic, p))),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut dm_conversations = Vec::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT user_ids, max_message_id FROM dm_conversations
+                 ORDER BY max_message_id DESC, user_ids",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            for row in rows {
+                let (ids, max) = row?;
+                match serde_json::from_str::<Vec<UserId>>(&ids) {
+                    Ok(user_ids) => dm_conversations.push(CachedDmConversation {
+                        user_ids,
+                        max_message_id: MessageId(max as u64),
+                    }),
+                    Err(_) => tracing::warn!("skipping DM conversation with unreadable key"),
+                }
+            }
+        }
+
+        Ok(SidebarSnapshot {
+            realm_name,
+            user_id,
+            feature_level,
+            users,
+            channels,
+            topics,
+            user_topics,
+            dm_conversations,
+        })
+    }
+
     /// Queues a draft write; edits to the same key within [`DRAFT_DEBOUNCE`] coalesce into
     /// one write on the background writer thread.
     pub fn save_draft_debounced(&self, key: &DraftKey, text: &DraftText) -> Result<(), StoreError> {
@@ -449,7 +737,6 @@ impl AccountStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zmodel::ChannelId;
 
     fn open_temp() -> Result<(tempfile::TempDir, AccountStore), StoreError> {
         let dir = tempfile::tempdir()?;
@@ -535,6 +822,206 @@ mod tests {
         );
         store.clear_draft(&key)?;
         assert!(store.load_drafts()?.is_empty());
+        Ok(())
+    }
+
+    fn stored(conv: &ConversationKey, id: u64) -> StoredMessage {
+        StoredMessage {
+            id: MessageId(id),
+            conversation: conv.clone(),
+            sender_id: UserId(1),
+            sender_name: "S".to_owned(),
+            timestamp: id as i64,
+            content_html: format!("<p>m{id}</p>"),
+            plain_text: format!("m{id} needle"),
+            flags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn v1_database_migrates_to_v2() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("v1.sqlite3");
+        let conv = ConversationKey::channel_topic(ChannelId(3), "old");
+        let draft_key = DraftKey::NewTopic {
+            channel_id: ChannelId(3),
+        };
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+            conn.execute_batch(MIGRATIONS[0])?;
+            conn.pragma_update(None, "user_version", 1)?;
+            conn.execute(
+                "INSERT INTO messages (id, conversation, sender_id, sender_name, timestamp, content_html, plain_text, flags)
+                 VALUES (7, ?1, 1, 'S', 7, '<p>x</p>', 'legacy zebra', '[]')",
+                params![encode_key(&conv)?],
+            )?;
+            conn.execute(
+                "INSERT INTO drafts (key, text) VALUES (?1, 'draft body')",
+                params![encode_key(&draft_key)?],
+            )?;
+            conn.execute(
+                "INSERT INTO sync_state (key, value) VALUES ('last_event_id', '42')",
+                [],
+            )?;
+        }
+        let store = AccountStore::open(&path)?;
+        assert_eq!(store.schema_version()?, 2);
+        for table in [
+            "account_meta",
+            "users",
+            "channels",
+            "topics",
+            "user_topics",
+            "dm_conversations",
+        ] {
+            let n: i64 = store.conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                params![table],
+                |r| r.get(0),
+            )?;
+            assert_eq!(n, 1, "missing table {table}");
+        }
+        let recent = store.load_recent_messages(&conv, 10)?;
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].plain_text, "legacy zebra");
+        assert_eq!(store.search_fts("zebra", 10)?, vec![MessageId(7)]);
+        assert_eq!(
+            store.load_drafts()?,
+            vec![(draft_key, DraftText("draft body".to_owned()))]
+        );
+        assert_eq!(store.sync_value("last_event_id")?.as_deref(), Some("42"));
+        Ok(())
+    }
+
+    #[test]
+    fn sidebar_snapshot_round_trip_and_replace() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let channel = |id: u64, name: &str| ChannelSummary {
+            id: ChannelId(id),
+            name: name.to_owned(),
+            subscribed: true,
+            muted: id == 2,
+            pinned: id == 1,
+            color: (id == 1).then(|| "#ff0000".to_owned()),
+        };
+        let topic = |name: &str, max: u64| TopicSummary {
+            name: name.to_owned(),
+            max_message_id: MessageId(max),
+        };
+        let snap = SidebarSnapshot {
+            realm_name: "Secret Realm".to_owned(),
+            user_id: Some(UserId(5)),
+            feature_level: 400,
+            users: vec![
+                UserSummary {
+                    id: UserId(5),
+                    full_name: "Alice Hidden".to_owned(),
+                    is_bot: false,
+                },
+                UserSummary {
+                    id: UserId(9),
+                    full_name: "Robo Hidden".to_owned(),
+                    is_bot: true,
+                },
+            ],
+            channels: vec![channel(1, "general-hidden"), channel(2, "random-hidden")],
+            topics: vec![
+                (
+                    ChannelId(1),
+                    vec![
+                        topic("older-hidden", 10),
+                        topic("newest-hidden", 99),
+                        topic("mid", 50),
+                    ],
+                ),
+                (ChannelId(2), vec![topic("solo", 5)]),
+            ],
+            user_topics: vec![
+                (ChannelId(1), "mid".to_owned(), VisibilityPolicy::Muted),
+                (ChannelId(2), "solo".to_owned(), VisibilityPolicy::Followed),
+            ],
+            dm_conversations: vec![
+                CachedDmConversation {
+                    user_ids: vec![UserId(9), UserId(5)],
+                    max_message_id: MessageId(20),
+                },
+                CachedDmConversation {
+                    user_ids: vec![UserId(5), UserId(6)],
+                    max_message_id: MessageId(30),
+                },
+            ],
+        };
+        store.save_sidebar_snapshot(&snap)?;
+        let loaded = store.load_sidebar_snapshot()?;
+        assert_eq!(loaded.realm_name, "Secret Realm");
+        assert_eq!(loaded.user_id, Some(UserId(5)));
+        assert_eq!(loaded.feature_level, 400);
+        assert_eq!(loaded.users, snap.users);
+        assert_eq!(loaded.channels, snap.channels);
+        let names: Vec<&str> = loaded.topics[0].1.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["newest-hidden", "mid", "older-hidden"]);
+        assert_eq!(loaded.topics[1].0, ChannelId(2));
+        assert_eq!(loaded.user_topics, snap.user_topics);
+        assert_eq!(
+            loaded.dm_conversations,
+            vec![
+                CachedDmConversation {
+                    user_ids: vec![UserId(5), UserId(6)],
+                    max_message_id: MessageId(30),
+                },
+                CachedDmConversation {
+                    user_ids: vec![UserId(5), UserId(9)],
+                    max_message_id: MessageId(20),
+                },
+            ]
+        );
+
+        let debug = format!("{snap:?}");
+        for secret in ["Secret", "Alice", "Robo", "hidden", "Hidden", "solo", "mid"] {
+            assert!(!debug.contains(secret), "Debug leaked {secret}: {debug}");
+        }
+
+        let small = SidebarSnapshot {
+            realm_name: "Other".to_owned(),
+            user_id: None,
+            feature_level: 401,
+            users: vec![snap.users[0].clone()],
+            channels: vec![channel(2, "random-hidden")],
+            topics: vec![(ChannelId(2), vec![topic("solo", 6)])],
+            user_topics: Vec::new(),
+            dm_conversations: Vec::new(),
+        };
+        store.save_sidebar_snapshot(&small)?;
+        let loaded = store.load_sidebar_snapshot()?;
+        assert_eq!(loaded, small);
+        Ok(())
+    }
+
+    #[test]
+    fn load_messages_before_pages_oldest_first() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let a = ConversationKey::channel_topic(ChannelId(1), "a");
+        let b = ConversationKey::channel_topic(ChannelId(1), "b");
+        let rows: Vec<StoredMessage> = (1..=10)
+            .map(|id| stored(if id % 2 == 0 { &a } else { &b }, id))
+            .collect();
+        store.upsert_messages(&rows)?;
+        let ids = |v: Vec<StoredMessage>| v.iter().map(|m| m.id.0).collect::<Vec<_>>();
+        assert_eq!(
+            ids(store.load_messages_before(&a, MessageId(10), 2)?),
+            [6, 8]
+        );
+        assert_eq!(
+            ids(store.load_messages_before(&a, MessageId(8), 10)?),
+            [2, 4, 6]
+        );
+        assert_eq!(
+            ids(store.load_messages_before(&b, MessageId(10), 3)?),
+            [5, 7, 9]
+        );
+        assert!(store.load_messages_before(&a, MessageId(2), 5)?.is_empty());
+        assert!(store.load_messages_before(&a, MessageId(10), 0)?.is_empty());
         Ok(())
     }
 }

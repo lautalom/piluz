@@ -10,7 +10,12 @@ mod store;
 
 use std::path::{Path, PathBuf};
 
-use zmodel::AccountId;
+use std::fmt;
+
+use zmodel::{
+    AccountId, ChannelId, ChannelSummary, MessageId, TopicSummary, UserId, UserSummary,
+    VisibilityPolicy,
+};
 
 pub use index::{AccountIndex, AccountIndexEntry};
 pub use media::{DEFAULT_MEDIA_CAPACITY_BYTES, MediaCache};
@@ -38,6 +43,41 @@ pub enum StoreError {
     },
     #[error("draft writer thread stopped")]
     WriterGone,
+}
+
+/// A cached Direct Message conversation with the newest message ID seen in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedDmConversation {
+    pub user_ids: Vec<UserId>,
+    pub max_message_id: MessageId,
+}
+
+/// Everything the sidebar needs to render before the first network call.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SidebarSnapshot {
+    pub realm_name: String,
+    pub user_id: Option<UserId>,
+    pub feature_level: u32,
+    pub users: Vec<UserSummary>,
+    pub channels: Vec<ChannelSummary>,
+    pub topics: Vec<(ChannelId, Vec<TopicSummary>)>,
+    pub user_topics: Vec<(ChannelId, String, VisibilityPolicy)>,
+    pub dm_conversations: Vec<CachedDmConversation>,
+}
+
+/// `Debug` prints counts only, never the realm, user, channel, or topic names.
+impl fmt::Debug for SidebarSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SidebarSnapshot")
+            .field("user_id", &self.user_id)
+            .field("feature_level", &self.feature_level)
+            .field("users", &self.users.len())
+            .field("channels", &self.channels.len())
+            .field("topic_channels", &self.topics.len())
+            .field("user_topics", &self.user_topics.len())
+            .field("dm_conversations", &self.dm_conversations.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Size and health figures for one Account database.

@@ -158,4 +158,39 @@ mod tests {
         cache.remove_all()?;
         Ok(())
     }
+
+    fn set_mtime(cache: &MediaCache, url: &str, secs: u64) -> Result<(), StoreError> {
+        let file = fs::File::options().append(true).open(cache.path_for(url))?;
+        file.set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs))?;
+        Ok(())
+    }
+
+    #[test]
+    fn media_cache_lru_eviction_and_account_removal() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let a1 = AccountId("a1".to_owned());
+        let cache = MediaCache::with_capacity(dir.path(), &a1, 12)?;
+        cache.put("/a", b"aaaaaa")?;
+        cache.put("/b", b"bbbbbb")?;
+        // /a is older than /b on disk, then a read makes /a the most recently used.
+        set_mtime(&cache, "/a", 100)?;
+        set_mtime(&cache, "/b", 200)?;
+        assert!(cache.get("/a")?.is_some());
+        cache.put("/c", b"cccccc")?;
+        assert!(
+            cache.get("/b")?.is_none(),
+            "least recently used entry evicted"
+        );
+        assert!(cache.get("/a")?.is_some());
+        assert!(cache.get("/c")?.is_some());
+        assert!(cache.size_bytes()? <= 12);
+
+        let other = MediaCache::with_capacity(dir.path(), &AccountId("a2".to_owned()), 12)?;
+        other.put("/a", b"keep")?;
+        cache.remove_all()?;
+        assert!(!dir.path().join("media").join("a1").exists());
+        assert!(dir.path().join("media").join("a2").exists());
+        assert_eq!(other.get("/a")?.as_deref(), Some(&b"keep"[..]));
+        Ok(())
+    }
 }
