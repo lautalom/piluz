@@ -2555,6 +2555,7 @@ dependencies = [
 name = "zplatform"
 version = "0.0.0"
 dependencies = [
+ "rune-shell",
  "thiserror",
  "tracing",
  "tracing-subscriber",

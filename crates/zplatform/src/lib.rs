@@ -2,10 +2,13 @@
 //! updates, and the redacting `tracing` setup every binary installs at startup.
 //!
 //! Real backends wrap Rune's shell crates at the pinned revision and arrive in later
-//! milestones. M0 ships the trait contracts plus [`MemorySecretStore`] for headless runs and
-//! unit tests.
+//! milestones. [`RuneSecretStore`] is the OS keychain backend; [`MemorySecretStore`] serves
+//! headless runs and unit tests.
 
 pub mod logging;
+pub mod secrets;
+
+pub use secrets::{RuneSecretStore, SECRET_SERVICE_NAME, default_secret_store};
 
 use std::collections::HashMap;
 use std::fmt;
