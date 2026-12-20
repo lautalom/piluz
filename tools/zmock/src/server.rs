@@ -239,6 +239,9 @@ impl State {
     /// leaves `last_edit_timestamp` alone. Returns false when the message does not exist.
     pub fn edit_content(&mut self, id: u64, html: &str, edit_timestamp: Option<i64>) -> bool {
         let me = self.config.user_id;
+        if edit_timestamp.is_some() {
+            self.raw_contents.remove(&id);
+        }
         let Some(message) = self.message_mut(id) else {
             return false;
         };
@@ -1431,28 +1434,58 @@ impl Shared {
     }
 }
 
-/// The `boundary` parameter of a `multipart/form-data` content type.
-fn multipart_boundary(content_type: &str) -> Option<String> {
-    let mut parts = content_type.split(';');
-    if !parts
-        .next()?
-        .trim()
-        .eq_ignore_ascii_case("multipart/form-data")
-    {
+/// Splits `value` on `;` outside double-quoted strings. `None` when a quote is unclosed.
+/// A backslash escapes the next character inside quotes.
+fn split_params(value: &str) -> Option<Vec<&str>> {
+    let mut out = Vec::new();
+    let (mut start, mut quoted, mut escaped) = (0, false, false);
+    for (i, c) in value.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ';' if !quoted => {
+                out.push(&value[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if quoted {
         return None;
     }
-    parts.find_map(|p| {
-        let (k, v) = p.split_once('=')?;
-        if !k.trim().eq_ignore_ascii_case("boundary") {
-            return None;
-        }
-        let v = v.trim();
-        let v = v
-            .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .unwrap_or(v);
-        (!v.is_empty() && !v.contains(['\r', '\n'])).then(|| v.to_owned())
-    })
+    out.push(&value[start..]);
+    Some(out)
+}
+
+/// The value of one `key=value` parameter, unquoted when it is a quoted string.
+fn param_value(token: &str, key: &str) -> Option<String> {
+    let (k, v) = token.split_once('=')?;
+    if !k.trim_matches([' ', '\t']).eq_ignore_ascii_case(key) {
+        return None;
+    }
+    let v = v.trim_matches([' ', '\t']);
+    let Some(inner) = v.strip_prefix('"') else {
+        return Some(v.to_owned());
+    };
+    let inner = inner.strip_suffix('"')?;
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        out.push(if c == '\\' { chars.next()? } else { c });
+    }
+    Some(out)
+}
+
+/// The `boundary` parameter of a `multipart/form-data` content type.
+fn multipart_boundary(content_type: &str) -> Option<String> {
+    let parts = split_params(content_type)?;
+    let (media, params) = parts.split_first()?;
+    if !media.trim().eq_ignore_ascii_case("multipart/form-data") {
+        return None;
+    }
+    let boundary = params.iter().find_map(|p| param_value(p, "boundary"))?;
+    (!boundary.is_empty() && !boundary.contains(['\r', '\n'])).then_some(boundary)
 }
 
 fn find_bytes(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
@@ -1465,66 +1498,90 @@ fn find_bytes(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         .map(|i| i + from)
 }
 
-/// The filename and content of the first part with a `filename=` (or `name="file"`)
-/// disposition. File bytes are never decoded as text.
-fn multipart_file(body: &[u8], boundary: &str) -> Option<(String, Vec<u8>)> {
-    let delim = format!("--{boundary}").into_bytes();
-    let mut pos = find_bytes(body, &delim, 0)?;
-    loop {
-        let start = pos + delim.len();
-        if body[start..].starts_with(b"--") {
-            return None;
-        }
-        let next = find_bytes(body, &delim, start)?;
-        // The part runs from after the delimiter line to the CRLF before the next delimiter.
-        let part = &body[start..next];
-        let part = part.strip_prefix(b"\r\n").unwrap_or(part);
-        let part = part.strip_suffix(b"\r\n").unwrap_or(part);
-        if let Some(split) = find_bytes(part, b"\r\n\r\n", 0) {
-            let head = String::from_utf8_lossy(&part[..split]);
-            let data = &part[split + 4..];
-            let disposition = head
-                .lines()
-                .find(|l| l.to_ascii_lowercase().starts_with("content-disposition:"));
-            if let Some(line) = disposition
-                && let Some(name) = disposition_param(line, "filename").or_else(|| {
-                    (disposition_param(line, "name").as_deref() == Some("file")).then(String::new)
-                })
-            {
-                return Some((name, data.to_vec()));
-            }
-        }
-        pos = next;
+/// What follows a delimiter: the end of its line, or `--` for the closing delimiter.
+/// `Some((true, after))` is the closing delimiter.
+fn delimiter_tail(body: &[u8], at: usize) -> Option<(bool, usize)> {
+    let rest = &body[at..];
+    if rest.starts_with(b"--") {
+        return Some((true, at + 2));
     }
+    let ws = rest
+        .iter()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count();
+    rest[ws..]
+        .starts_with(b"\r\n")
+        .then_some((false, at + ws + 2))
 }
 
-/// The quoted or bare value of `key=` in a `Content-Disposition` line.
-fn disposition_param(line: &str, key: &str) -> Option<String> {
-    let lower = line.to_ascii_lowercase();
-    let mut from = 0;
-    while let Some(i) = lower[from..].find(key) {
-        let at = from + i;
-        let before_ok = lower[..at].ends_with([';', ' ']);
-        let rest = &line[at + key.len()..];
-        if before_ok && let Some(v) = rest.trim_start().strip_prefix('=') {
-            let v = v.trim_start();
-            return Some(match v.strip_prefix('"') {
-                Some(q) => q.split('"').next().unwrap_or_default().to_owned(),
-                None => v.split(';').next().unwrap_or_default().trim().to_owned(),
-            });
+/// The filename and content of the first part with a `filename=` (or `name="file"`)
+/// disposition. File bytes are never decoded as text. Later delimiters are matched as
+/// `\r\n--boundary` followed by a line end or `--`, so payload bytes stay intact.
+fn multipart_file(body: &[u8], boundary: &str) -> Option<(String, Vec<u8>)> {
+    let first = format!("--{boundary}").into_bytes();
+    let delim = format!("\r\n--{boundary}").into_bytes();
+    if !body.starts_with(&first) {
+        return None;
+    }
+    let (mut closing, mut pos) = delimiter_tail(body, first.len())?;
+    while !closing {
+        // Search from `pos - 2` so a delimiter right after an empty part still has its CRLF.
+        let mut from = pos.saturating_sub(2);
+        let (end, next_closing, next_pos) = loop {
+            let at = find_bytes(body, &delim, from)?;
+            if let Some((c, after)) = delimiter_tail(body, at + delim.len()) {
+                break (at, c, after);
+            }
+            from = at + 1;
+        };
+        let part = &body[pos..end.max(pos)];
+        if let Some(found) = parse_part(part) {
+            return Some(found);
         }
-        from = at + key.len();
+        closing = next_closing;
+        pos = next_pos;
     }
     None
 }
 
-/// The basename of `name` with control characters, path separators and `..` removed.
+/// `(filename, data)` of a part that carries a file.
+fn parse_part(part: &[u8]) -> Option<(String, Vec<u8>)> {
+    let (head, data) = match find_bytes(part, b"\r\n\r\n", 0) {
+        Some(split) => (&part[..split], &part[split + 4..]),
+        None if part.starts_with(b"\r\n") => (&part[..0], &part[2..]),
+        None => return None,
+    };
+    let head = String::from_utf8_lossy(head);
+    let line = head.lines().find(|l| {
+        l.get(..20)
+            .is_some_and(|p| p.eq_ignore_ascii_case("content-disposition:"))
+    })?;
+    let tokens = split_params(line.get(20..)?)?;
+    let find = |key: &str| tokens.iter().skip(1).find_map(|t| param_value(t, key));
+    let name =
+        find("filename").or_else(|| (find("name").as_deref() == Some("file")).then(String::new))?;
+    Some((name, data.to_vec()))
+}
+
+/// A basename of ASCII letters, digits, `.`, `_` and `-`: anything else becomes `_`, then
+/// leading dots and `..` are removed. Falls back to `upload.bin`.
 fn sanitize_filename(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let cleaned: String = base.chars().filter(|c| !c.is_control()).collect();
-    let cleaned = cleaned.replace("..", "");
-    let cleaned = cleaned.trim();
-    if cleaned.is_empty() || cleaned == "." {
+    let mut cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", ".");
+    }
+    let cleaned = cleaned.trim_start_matches('.');
+    if cleaned.is_empty() {
         "upload.bin".to_owned()
     } else {
         cleaned.to_owned()
