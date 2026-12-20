@@ -24,15 +24,16 @@ if grep -E '\b(reqwest|tokio|rusqlite|zsync|zstore) v' <<<"$zui_tree"; then
     exit 1
 fi
 zapi_tree="$(cargo tree -p zapi --edges normal)"
-if grep -E '\b(rune|rusqlite) v' <<<"$zapi_tree"; then
+if grep -E '\b(rune(-[a-z0-9]+)*|rusqlite) v' <<<"$zapi_tree"; then
     echo "zapi depends on a crate it must not reach" >&2
     exit 1
 fi
 echo "DAG ok"
 
 echo "== headless --snap"
-tmp_png="$(mktemp --suffix=.png)"
-trap 'rm -f "$tmp_png"' EXIT
+tmp_dir="$(mktemp -d)"
+tmp_png="$tmp_dir/zune-snap.png"
+trap 'rm -rf "$tmp_dir"' EXIT
 cargo run -p app -- --snap "$tmp_png" --scene skeleton
 if [[ ! -s "$tmp_png" ]]; then
     echo "--snap produced no PNG" >&2
@@ -40,4 +41,4 @@ if [[ ! -s "$tmp_png" ]]; then
 fi
 head -c 8 "$tmp_png" | od -An -tx1 | grep -q '89 50 4e 47 0d 0a 1a 0a' \
     || { echo "--snap output is not a PNG" >&2; exit 1; }
-echo "snap ok: $(stat -c %s "$tmp_png") bytes"
+echo "snap ok: $(wc -c < "$tmp_png" | tr -d ' ') bytes"

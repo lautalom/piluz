@@ -55,7 +55,7 @@ jobs:
             exit 1
           fi
           zapi_tree="$(cargo tree -p zapi --edges normal)"
-          if grep -E '\b(rune|rusqlite) v' <<<"$zapi_tree"; then
+          if grep -E '\b(rune(-[a-z0-9]+)*|rusqlite) v' <<<"$zapi_tree"; then
             echo "zapi depends on a crate it must not reach" >&2
             exit 1
           fi
