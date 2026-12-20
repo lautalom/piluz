@@ -19,13 +19,13 @@ tools/zmock      (mock Zulip server with fault injection; depends on zapi)
 
 | Crate | Path | Allowed internal deps | Forbidden deps |
 |---|---|---|---|
-| `zapi` | `crates/zapi` | none | `rune*`, `rusqlite`, `zui`, `zstore`, `zmodel`, `zsync`, `zplatform` |
+| `zapi` | `crates/zapi` | none (`client` default feature gates `reqwest`/`tokio`; DTOs have no HTTP/async deps) | `rune*`, `rusqlite`, `zui`, `zstore`, `zmodel`, `zsync`, `zplatform` |
 | `zrender` | `crates/zrender` | none | `reqwest`, `tokio`, `rusqlite`, `rune*`, filesystem/network/OS IO |
-| `zmodel` | `crates/zmodel` | `zapi`, `zrender` | `reqwest`, `tokio`, `rusqlite`, `rune*`, filesystem/OS IO, wall-clock calls |
+| `zmodel` | `crates/zmodel` | `zapi` (`default-features = false`, DTOs only), `zrender` | `reqwest`, `tokio`, `rusqlite`, `rune*`, filesystem/OS IO, wall-clock calls |
 | `zstore` | `crates/zstore` | `zmodel` | `reqwest`, `rune*`, `zui`, `zsync` |
 | `zsync` | `crates/zsync` | `zapi`, `zmodel` | `rune*`, `zui`, `rusqlite`, `zstore` |
 | `zplatform` | `crates/zplatform` | none (`rune-shell`, `rune-notify`, `rune-update` allowed at matching rev) | `zapi`, `zstore`, `zsync`, `zrender`, `zui` |
-| `zui` | `crates/zui` | `zmodel`, `zrender` (`rune`, `rune-kit` at matching rev) | `reqwest`, `tokio`, `rusqlite`, `zapi`, `zsync`, `zstore` |
+| `zui` | `crates/zui` | `zmodel`, `zrender` (`rune`, `rune-kit` at matching rev) | `reqwest`, `tokio`, `rusqlite`, `zsync`, `zstore` (`zapi` enters only transitively via `zmodel` with `default-features = false`) |
 | `app` | `crates/app` | all `crates/*` | direct SQL or direct HTTP calls (wiring only) |
 | `zfixture` | `tools/zfixture` | `zapi` | `rune*`, `zui`, `zstore` |
 | `zmock` | `tools/zmock` | `zapi` | `rune*`, `zui`, `zstore` |
@@ -85,6 +85,8 @@ These signatures define the initial M0 contract. Workers implement bodies inside
 - `pub enum DraftKey { Conversation(ConversationKey), NewTopic { channel_id: ChannelId } }`.
 - `pub struct AccountState`: Organization metadata, feature level, sidebar metadata (users, Channels, Topic summaries, subscriptions, `user_topic` visibility policies), `UnreadTracker`, bounded active `ConversationKey` message window, `Drafts` map, `SendState`.
 - `pub struct AppState { pub accounts: Vec<AccountState>, pub active_account: Option<AccountId>, ... }`.
+- `pub enum ConnectionState`: defined in `zmodel` and re-exported by `zsync`.
+- `pub enum UiAction`: defined in `zmodel` (since `ModelInput::Ui` carries it) and re-exported by `zui`.
 - `pub enum ModelInput`: `Server(AccountId, ZulipEventEnvelope)`, `HistoryLoaded(...)`, `QueueReset(...)`, `Ui(UiAction)`, `DraftLoaded(...)`, `SendFinished(...)`, `Tick { now_ms: u64 }`.
 - `pub enum Effect`: commands executed by `app` (`FetchHistory`, `SendMessage`, `PersistDraft`, `PersistMessages`, `MarkFlags`, `FetchMedia`, `Notify`, `SetTrayBadge`, ...).
 - `pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect>`.
@@ -108,7 +110,7 @@ These signatures define the initial M0 contract. Workers implement bodies inside
 ### `zui`
 
 - `pub struct ZuneViewState`: UI projection derived from `AppState` (never holds network clients, SQL handles, or `SecretString`).
-- `pub enum UiAction`: typed user intents dispatched back to `zmodel`.
+- `pub enum UiAction`: re-exported from `zmodel`; typed user intents dispatched back to `zmodel`.
 - `pub fn view(state: &ZuneViewState, cx: &mut Cx<ZuneViewState>) -> El`.
 
 ## Non-negotiable invariants
