@@ -15,6 +15,7 @@ zmodel.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+zmock = { path = "../../tools/zmock" }
 
 [lints]
 workspace = true

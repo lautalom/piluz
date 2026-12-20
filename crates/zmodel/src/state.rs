@@ -9,7 +9,7 @@ use zrender::RenderDoc;
 
 use crate::{
     AccountId, ChannelId, ConversationKey, DraftKey, DraftText, MessageId, SendState,
-    UnreadTracker, UserId,
+    UnreadTracker, UserId, WidgetView, replay_submessages,
 };
 
 /// Messages kept in memory for the open Conversation. Older ones stay in `zstore`.
@@ -53,6 +53,13 @@ pub struct TopicSummary {
     pub max_message_id: MessageId,
 }
 
+/// One Direct Message Conversation in the sidebar list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DmSummary {
+    pub key: ConversationKey,
+    pub max_message_id: MessageId,
+}
+
 /// A message prepared for display. `Debug` omits the body and sender name.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageView {
@@ -63,6 +70,8 @@ pub struct MessageView {
     pub conversation: ConversationKey,
     pub body: RenderDoc,
     pub flags: Vec<String>,
+    /// Poll or todo state replayed from the message's submessages.
+    pub widget: Option<WidgetView>,
 }
 
 impl fmt::Debug for MessageView {
@@ -72,6 +81,7 @@ impl fmt::Debug for MessageView {
             .field("sender_id", &self.sender_id)
             .field("timestamp", &self.timestamp)
             .field("blocks", &self.body.blocks.len())
+            .field("has_widget", &self.widget.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -88,6 +98,7 @@ impl MessageView {
             conversation: conversation_of(dto)?,
             body: zrender::parse_zulip_html(&dto.content, realm_url),
             flags: dto.flags.clone(),
+            widget: replay_submessages(&dto.submessages),
         })
     }
 }
@@ -158,6 +169,10 @@ impl MessageWindow {
         }
     }
 
+    pub fn contains(&self, id: MessageId) -> bool {
+        self.messages.binary_search_by_key(&id, |m| m.id).is_ok()
+    }
+
     pub fn get_mut(&mut self, id: MessageId) -> Option<&mut MessageView> {
         let i = self.messages.binary_search_by_key(&id, |m| m.id).ok()?;
         self.messages.get_mut(i)
@@ -191,6 +206,8 @@ pub struct AccountState {
     pub channels: BTreeMap<ChannelId, ChannelSummary>,
     /// Known Topics per Channel, most recent first.
     pub topics: BTreeMap<ChannelId, Vec<TopicSummary>>,
+    /// Direct Message Conversations, most recent first.
+    pub dm_conversations: Vec<DmSummary>,
     pub unread: UnreadTracker,
     pub active_conversation: Option<ConversationKey>,
     pub messages: MessageWindow,
@@ -211,6 +228,7 @@ impl AccountState {
             users: BTreeMap::new(),
             channels: BTreeMap::new(),
             topics: BTreeMap::new(),
+            dm_conversations: Vec::new(),
             unread: UnreadTracker::new(),
             active_conversation: None,
             messages: MessageWindow::default(),
@@ -279,7 +297,110 @@ impl AccountState {
             unread.load_snapshot(snapshot, self.user_id);
         }
         self.unread = unread;
+        self.load_dm_conversations(reg);
         self.connection = ConnectionState::Connected;
+    }
+
+    /// Rebuilds the Direct Message list from `recent_private_conversations`, then adds any
+    /// Conversation with unread messages that the list lacks.
+    fn load_dm_conversations(&mut self, reg: &RegisterResponse) {
+        let me = self.user_id;
+        if let Some(recent) = &reg.recent_private_conversations {
+            self.dm_conversations.clear();
+            for dm in recent {
+                let users = dm.user_ids.iter().copied().map(UserId).chain(me);
+                self.note_dm(
+                    ConversationKey::direct_message(users),
+                    MessageId(dm.max_message_id),
+                );
+            }
+        }
+        let Some(snapshot) = &reg.unread_msgs else {
+            return;
+        };
+        let max_id = |ids: &[u64]| ids.iter().copied().max().map(MessageId);
+        let mut unread: Vec<(ConversationKey, MessageId)> = Vec::new();
+        for pm in &snapshot.pms {
+            let users = me.into_iter().chain([UserId(pm.other_user_id)]);
+            if let Some(id) = max_id(&pm.unread_message_ids) {
+                unread.push((ConversationKey::direct_message(users), id));
+            }
+        }
+        for group in &snapshot.huddles {
+            let users = group
+                .user_ids_string
+                .split(',')
+                .filter_map(|s| s.trim().parse().ok())
+                .map(UserId)
+                .chain(me);
+            if let Some(id) = max_id(&group.unread_message_ids) {
+                unread.push((ConversationKey::direct_message(users), id));
+            }
+        }
+        for (key, id) in unread {
+            if !self.dm_conversations.iter().any(|d| d.key == key) {
+                self.note_dm(key, id);
+            }
+        }
+    }
+
+    /// Records that the Direct Message Conversation `key` saw message `max_message_id`,
+    /// keeping the list sorted most recent first.
+    pub fn note_dm(&mut self, key: ConversationKey, max_message_id: MessageId) {
+        if !matches!(&key, ConversationKey::DirectMessage(users) if !users.is_empty()) {
+            return;
+        }
+        match self.dm_conversations.iter_mut().find(|d| d.key == key) {
+            Some(summary) => summary.max_message_id = summary.max_message_id.max(max_message_id),
+            None => self.dm_conversations.push(DmSummary {
+                key,
+                max_message_id,
+            }),
+        }
+        self.dm_conversations
+            .sort_by_key(|d| std::cmp::Reverse(d.max_message_id));
+    }
+
+    /// Records the highest message ID seen in `conversation`, as a Topic or a Direct
+    /// Message entry.
+    pub fn note_conversation(&mut self, conversation: &ConversationKey, id: MessageId) {
+        match conversation {
+            ConversationKey::ChannelTopic { channel_id, topic } => {
+                self.note_topic(*channel_id, topic, id);
+            }
+            ConversationKey::DirectMessage(_) => self.note_dm(conversation.clone(), id),
+        }
+    }
+
+    /// Replaces the Topic list of `channel` with a server snapshot, most recent first.
+    pub fn apply_topics(&mut self, channel: ChannelId, mut topics: Vec<TopicSummary>) {
+        topics.sort_by_key(|t| std::cmp::Reverse(t.max_message_id));
+        self.topics.insert(channel, topics);
+    }
+
+    /// Fills the open window with messages loaded from the local cache. Messages already in
+    /// the window are newer (live events or a server fetch) and are kept as they are.
+    pub fn apply_cached_messages(
+        &mut self,
+        conversation: &ConversationKey,
+        messages: Vec<MessageView>,
+    ) {
+        let Some(max_id) = messages
+            .iter()
+            .filter(|m| &m.conversation == conversation)
+            .map(|m| m.id)
+            .max()
+        else {
+            return;
+        };
+        if self.messages.conversation.as_ref() == Some(conversation) {
+            for view in messages {
+                if !self.messages.contains(view.id) {
+                    self.messages.upsert(view);
+                }
+            }
+        }
+        self.note_conversation(conversation, max_id);
     }
 
     /// Records that `topic` in `channel` saw message `id`.

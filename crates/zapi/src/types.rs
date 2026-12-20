@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use serde::de::Error as _;
+use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use url::Url;
@@ -195,6 +195,19 @@ pub struct RegisterResponse {
     pub user_id: Option<u64>,
     #[serde(default)]
     pub max_file_upload_size_mib: Option<u64>,
+    /// Requested with the `recent_private_conversations` event type. Absent or `null` when
+    /// the server did not send it.
+    #[serde(default)]
+    pub recent_private_conversations: Option<Vec<RecentDmDto>>,
+}
+
+/// One entry of `recent_private_conversations` from `/register`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentDmDto {
+    /// The other participants, excluding the current user. Empty for a self-DM.
+    #[serde(default)]
+    pub user_ids: Vec<u64>,
+    pub max_message_id: u64,
 }
 
 /// `unread_msgs` from `/register` (docs/ground-truth.md §2.6).
@@ -417,7 +430,9 @@ pub struct ReactionDto {
     pub user_id: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A poll or todo widget event attached to a message. `Debug` omits `content`, which holds
+/// question, option, and task text.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmessageDto {
     pub id: u64,
     pub message_id: u64,
@@ -425,6 +440,40 @@ pub struct SubmessageDto {
     pub msg_type: String,
     /// JSON string; tolerated when malformed.
     pub content: String,
+}
+
+impl SubmessageDto {
+    /// Parses `content` as JSON into `T`. Returns `None` when it is malformed or does not
+    /// match `T`; the parse error is dropped because it can quote widget text.
+    pub fn parse_content<T: DeserializeOwned>(&self) -> Option<T> {
+        serde_json::from_str(&self.content).ok()
+    }
+}
+
+impl fmt::Debug for SubmessageDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubmessageDto")
+            .field("id", &self.id)
+            .field("message_id", &self.message_id)
+            .field("sender_id", &self.sender_id)
+            .field("msg_type", &self.msg_type)
+            .field("content", &REDACTED)
+            .field("content_len", &self.content.len())
+            .finish()
+    }
+}
+
+/// One Topic from `GET /users/me/{stream_id}/topics`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelTopicDto {
+    pub name: String,
+    pub max_id: u64,
+}
+
+/// `GET /api/v1/users/me/{stream_id}/topics` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelTopicsResponse {
+    pub topics: Vec<ChannelTopicDto>,
 }
 
 /// A message as returned by `GET /messages` and `message` events. `Debug` omits the body,
@@ -1143,5 +1192,65 @@ mod tests {
         assert!(form.contains(&("type", "direct".to_owned())));
         assert!(form.contains(&("to", "[3,4]".to_owned())));
         assert!(!format!("{req:?}").contains("hi\""));
+    }
+
+    #[test]
+    fn submessage_debug_hides_content() {
+        let sub = SubmessageDto {
+            id: 1,
+            message_id: 22,
+            sender_id: 8,
+            msg_type: "widget".to_owned(),
+            content: r#"{"widget_type":"poll","extra_data":{"question":"secret lunch plan"}}"#
+                .to_owned(),
+        };
+        let shown = format!("{sub:?}");
+        assert!(!shown.contains("secret lunch plan"));
+        assert!(!shown.contains("widget_type"));
+        assert!(shown.contains("message_id: 22"));
+        assert!(shown.contains("[REDACTED]"));
+    }
+
+    const MESSAGES_CHANNEL: &str =
+        include_str!("../../../fixtures/zulip-13.5/messages_channel.json");
+    const REGISTER: &str = include_str!("../../../fixtures/zulip-13.5/register.json");
+
+    #[test]
+    fn fixture_widget_messages_carry_submessages() -> Result<(), serde_json::Error> {
+        let resp: GetMessagesResponse = serde_json::from_str(MESSAGES_CHANNEL)?;
+        let find = |id: u64| resp.messages.iter().find(|m| m.id == id);
+        let poll = find(22).map(|m| m.submessages.clone()).unwrap_or_default();
+        assert_eq!(poll.len(), 1);
+        assert_eq!(poll[0].msg_type, "widget");
+        assert_eq!(poll[0].message_id, 22);
+        assert!(poll[0].content.contains("\"poll\""));
+        let todo = find(23).map(|m| m.submessages.clone()).unwrap_or_default();
+        assert_eq!(todo.len(), 1);
+        assert_eq!(todo[0].message_id, 23);
+        assert!(todo[0].content.contains("\"todo\""));
+        Ok(())
+    }
+
+    #[test]
+    fn register_fixture_recent_dms_absent_null_or_populated() -> Result<(), serde_json::Error> {
+        let reg: RegisterResponse = serde_json::from_str(REGISTER)?;
+        assert_eq!(reg.recent_private_conversations, None);
+
+        let mut raw: Value = serde_json::from_str(REGISTER)?;
+        raw["recent_private_conversations"] = Value::Null;
+        let reg: RegisterResponse = serde_json::from_value(raw.clone())?;
+        assert_eq!(reg.recent_private_conversations, None);
+
+        raw["recent_private_conversations"] =
+            serde_json::json!([{"user_ids": [9], "max_message_id": 42}]);
+        let reg: RegisterResponse = serde_json::from_value(raw)?;
+        assert_eq!(
+            reg.recent_private_conversations,
+            Some(vec![RecentDmDto {
+                user_ids: vec![9],
+                max_message_id: 42
+            }])
+        );
+        Ok(())
     }
 }
