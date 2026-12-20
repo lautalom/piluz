@@ -791,7 +791,7 @@ fn reactions_count_highlight_and_disappear() {
     assert_eq!(live.text("m105/reactions/rx-0/count").as_deref(), Some("1"));
     assert_eq!(
         live.rt
-            .find_all_by_role("img", "thumbs_up reaction, 1")
+            .find_all_by_role("button", "thumbs_up reaction, 1")
             .len(),
         1
     );
@@ -804,7 +804,7 @@ fn reactions_count_highlight_and_disappear() {
     assert_eq!(live.text("m105/reactions/rx-0/count").as_deref(), Some("2"));
     assert_eq!(
         live.rt
-            .find_all_by_role("img", "thumbs_up reaction, 2, you reacted")
+            .find_all_by_role("button", "thumbs_up reaction, 2, you reacted")
             .len(),
         1
     );
@@ -1080,4 +1080,785 @@ fn demo_live_shows_edits_reactions_typing_and_unreads() {
         })
         .collect();
     assert!(new_issues.is_empty(), "{new_issues:?}");
+}
+
+/// M3: the composer, autocomplete, the emoji picker, attachments, and message actions.
+mod write {
+    use std::path::PathBuf;
+
+    use rune::{Key, KeyEvent, Mods, Runtime};
+    use zmodel::{
+        AccountId, AppState, ChannelId, ConnectionState, ConversationKey, DraftKey, DraftText,
+        MessageId, ModelInput, SendFinished, SendState, UiAction, UploadState, reduce,
+    };
+
+    use super::{GENERAL, Live, frames, runtime};
+    use crate::{
+        ComposerMode, DEMO_WRITE_DRAFT, EmojiPickerTarget, PendingUpload, ZuneViewState,
+        demo_app_state, demo_live_app_state, demo_write_app_state,
+    };
+
+    const SECRET_DRAFT: &str = "secret draft about the merger";
+    const SECRET_TOPIC: &str = "secret topic name";
+    const SECRET_EDIT: &str = "secret edit text";
+    const SECRET_SEARCH: &str = "secretsearch";
+    const SECRET_PATH: &str = "/home/someone/private/plans.pdf";
+
+    fn open() -> ConversationKey {
+        ConversationKey::channel_topic(GENERAL, "M1 demo")
+    }
+
+    fn open_key() -> DraftKey {
+        DraftKey::Conversation(open())
+    }
+
+    fn account() -> AccountId {
+        AccountId("demo".to_owned())
+    }
+
+    fn press(rt: &mut Runtime<ZuneViewState>, key: Key) {
+        rt.key(KeyEvent::from(key));
+        frames(rt, 1);
+    }
+
+    fn press_shift(rt: &mut Runtime<ZuneViewState>, key: Key) {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        frames(rt, 1);
+    }
+
+    fn type_text(rt: &mut Runtime<ZuneViewState>, s: &str) {
+        for c in s.chars() {
+            rt.key(KeyEvent::from(Key::Text(c.to_string())));
+            frames(rt, 1);
+        }
+    }
+
+    fn body(rt: &Runtime<ZuneViewState>) -> &str {
+        &rt.state.composer.body.text
+    }
+
+    fn take_actions(rt: &mut Runtime<ZuneViewState>) -> Vec<UiAction> {
+        std::mem::take(&mut rt.state.pending_actions)
+    }
+
+    fn sends(actions: &[UiAction]) -> usize {
+        actions
+            .iter()
+            .filter(|a| matches!(a, UiAction::SendDraft(_)))
+            .count()
+    }
+
+    impl Live {
+        /// Reduces the queued intents, as `app` does each turn, and re-projects.
+        fn apply_actions(&mut self) -> Vec<UiAction> {
+            let actions = take_actions(&mut self.rt);
+            for a in &actions {
+                reduce(&mut self.app, ModelInput::Ui(a.clone()));
+            }
+            self.sync();
+            actions
+        }
+
+        fn input(&mut self, input: ModelInput) {
+            reduce(&mut self.app, input);
+            self.sync();
+        }
+    }
+
+    #[test]
+    fn typing_emits_edit_draft_and_leaves_messages_version_alone() {
+        let mut live = Live::new(demo_app_state());
+        let v0 = live.rt.state.messages_version;
+        live.rt.click("composer/body");
+        type_text(&mut live.rt, "hi");
+        assert_eq!(
+            live.rt.state.pending_actions.last(),
+            Some(&UiAction::EditDraft {
+                key: open_key(),
+                text: DraftText("hi".to_owned()),
+            })
+        );
+        assert_eq!(live.rt.state.messages_version, v0);
+
+        // The model takes the Draft; re-projection keeps the text and the version.
+        let actions = live.apply_actions();
+        assert_eq!(actions.len(), 2, "one EditDraft per keystroke");
+        assert_eq!(
+            live.app.accounts[0].drafts.get(&open_key()),
+            Some(&DraftText("hi".to_owned()))
+        );
+        assert_eq!(body(&live.rt), "hi");
+        assert_eq!(live.rt.state.messages_version, v0);
+        live.rt.state.collect_composer_edits();
+        assert!(live.rt.state.pending_actions.is_empty(), "nothing re-sent");
+    }
+
+    #[test]
+    fn shift_return_inserts_a_newline_and_return_sends() {
+        let mut rt = runtime(ZuneViewState::demo_rich());
+        rt.click("composer/body");
+        type_text(&mut rt, "a");
+        press_shift(&mut rt, Key::Enter);
+        type_text(&mut rt, "b");
+        assert_eq!(body(&rt), "a\nb");
+        assert_eq!(sends(&take_actions(&mut rt)), 0);
+        press(&mut rt, Key::Enter);
+        let actions = take_actions(&mut rt);
+        assert_eq!(actions.last(), Some(&UiAction::SendDraft(open_key())));
+        assert_eq!(body(&rt), "a\nb", "the model clears it, not the view");
+
+        // The Send button does the same; a blank Draft sends nothing.
+        rt.click("composer/controls/send");
+        assert_eq!(sends(&take_actions(&mut rt)), 1);
+        rt.state.composer.body.replace_text("   ");
+        rt.click("composer/controls/send");
+        assert_eq!(sends(&take_actions(&mut rt)), 0);
+    }
+
+    #[test]
+    fn draft_revision_clears_after_send_and_appends_uploads() {
+        let mut live = Live::new(demo_app_state());
+        live.rt.click("composer/body");
+        type_text(&mut live.rt, "hello");
+        press(&mut live.rt, Key::Enter);
+        live.apply_actions();
+        assert_eq!(live.app.accounts[0].send_state, SendState::Sending);
+        assert_eq!(live.text("send-status/text").as_deref(), Some("Sending..."));
+        assert!(live.rt.find("composer/controls/send").is_some());
+
+        let v0 = live.rt.state.messages_version;
+        live.input(ModelInput::SendFinished(SendFinished {
+            account: account(),
+            key: open_key(),
+            result: Ok(MessageId(500)),
+        }));
+        assert_eq!(body(&live.rt), "", "a finished send clears the composer");
+        assert!(live.rt.find("send-status").is_none());
+        assert_eq!(live.rt.state.messages_version, v0);
+        live.rt.state.collect_composer_edits();
+        assert!(
+            live.rt.state.pending_actions.is_empty(),
+            "the cleared text is not sent back as an edit"
+        );
+
+        type_text(&mut live.rt, "see");
+        live.apply_actions();
+        live.input(ModelInput::UploadStarted {
+            account: account(),
+            key: open_key(),
+        });
+        assert_eq!(
+            live.text("upload-status/text").as_deref(),
+            Some("Uploading...")
+        );
+        live.input(ModelInput::FileUploaded {
+            account: account(),
+            key: open_key(),
+            filename: "plan.png".to_owned(),
+            result: Ok("/user_uploads/2/ab/plan.png".to_owned()),
+        });
+        assert_eq!(
+            body(&live.rt),
+            "see [plan.png](/user_uploads/2/ab/plan.png)"
+        );
+        assert!(live.rt.find("upload-status").is_none());
+        live.rt.state.collect_composer_edits();
+        assert!(live.rt.state.pending_actions.is_empty());
+
+        live.input(ModelInput::FileUploaded {
+            account: account(),
+            key: open_key(),
+            filename: "big.bin".to_owned(),
+            result: Err("File is larger than 25 MiB.".to_owned()),
+        });
+        assert_eq!(
+            live.text("upload-error/text").as_deref(),
+            Some("File is larger than 25 MiB.")
+        );
+    }
+
+    #[test]
+    fn autocomplete_opens_moves_accepts_and_dismisses() {
+        let mut rt = runtime(ZuneViewState::demo_rich());
+        rt.click("composer/body");
+        type_text(&mut rt, "@");
+        assert!(rt.find("composer/autocomplete").is_some(), "popup opens");
+        let labels: Vec<String> = rt
+            .state
+            .composer
+            .autocomplete
+            .iter()
+            .flat_map(|a| a.items.iter().map(|i| i.label.clone()))
+            .collect();
+        assert_eq!(labels[..3], ["Ada Lovelace", "Cordelia Lear", "Iago"]);
+
+        press(&mut rt, Key::Down);
+        assert_eq!(
+            rt.state.composer.autocomplete.as_ref().map(|a| a.selected),
+            Some(1)
+        );
+        press(&mut rt, Key::Up);
+        press(&mut rt, Key::Up);
+        let last = labels.len() - 1;
+        assert_eq!(
+            rt.state.composer.autocomplete.as_ref().map(|a| a.selected),
+            Some(last),
+            "Up wraps to the end"
+        );
+        press(&mut rt, Key::Down);
+        press(&mut rt, Key::Down);
+        press(&mut rt, Key::Tab);
+        assert_eq!(body(&rt), "@**Cordelia Lear** ");
+        assert!(rt.find("composer/autocomplete").is_none());
+
+        type_text(&mut rt, "#des");
+        assert!(rt.find("composer/autocomplete/ac-0").is_some());
+        press(&mut rt, Key::Enter);
+        assert_eq!(body(&rt), "@**Cordelia Lear** #**design** ");
+        type_text(&mut rt, ":tad");
+        press(&mut rt, Key::Enter);
+        assert_eq!(body(&rt), "@**Cordelia Lear** #**design** :tada: ");
+        assert_eq!(rt.state.composer.body.focus, body(&rt).len());
+        let actions = take_actions(&mut rt);
+        assert_eq!(sends(&actions), 0, "Enter in the popup never sends");
+        assert_eq!(
+            actions.last(),
+            Some(&UiAction::EditDraft {
+                key: open_key(),
+                text: DraftText("@**Cordelia Lear** #**design** :tada: ".to_owned()),
+            })
+        );
+
+        type_text(&mut rt, "@ia");
+        assert!(rt.find("composer/autocomplete").is_some());
+        press(&mut rt, Key::Escape);
+        assert!(rt.find("composer/autocomplete").is_none(), "Escape closes");
+        assert!(rt.state.composer.body.text.ends_with("@ia"));
+        type_text(&mut rt, "g");
+        assert!(
+            rt.find("composer/autocomplete").is_none(),
+            "stays closed for the dismissed trigger"
+        );
+        assert_eq!(sends(&take_actions(&mut rt)), 0);
+        press(&mut rt, Key::Enter);
+        assert_eq!(
+            sends(&take_actions(&mut rt)),
+            1,
+            "closed popup: Return sends"
+        );
+    }
+
+    #[test]
+    fn clicking_a_suggestion_accepts_it() {
+        let mut rt = runtime(ZuneViewState::demo_rich());
+        rt.click("composer/body");
+        type_text(&mut rt, "hi @_ia");
+        rt.click("composer/autocomplete/ac-0");
+        assert_eq!(body(&rt), "hi @_**Iago** ");
+    }
+
+    #[test]
+    fn emoji_picker_inserts_into_the_composer() {
+        let mut rt = runtime(ZuneViewState::demo_rich());
+        rt.click("composer/body");
+        type_text(&mut rt, "ship it");
+        rt.click("composer/controls/emoji");
+        assert!(rt.find("emoji-picker").is_some());
+        rt.click("emoji-picker/emoji-search");
+        type_text(&mut rt, "tada");
+        assert_eq!(rt.find_all_by_role("button", "tada").len(), 1);
+        rt.click("emoji-picker/emoji-grid/emoji-0");
+        assert!(rt.state.emoji_picker.is_none());
+        assert_eq!(body(&rt), "ship it:tada: ");
+
+        // Escape closes the picker without inserting.
+        rt.click("composer/controls/emoji");
+        rt.click("emoji-picker/emoji-search");
+        type_text(&mut rt, "fire");
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.emoji_picker.is_none());
+        assert!(rt.find("emoji-picker").is_none());
+        assert_eq!(body(&rt), "ship it:tada: ");
+    }
+
+    #[test]
+    fn emoji_picker_reacts_with_unicode_and_custom_emoji() {
+        let mut rt = runtime(ZuneViewState::demo_write());
+        rt.click("m107/meta/actions/react");
+        assert_eq!(
+            rt.state.emoji_picker.as_ref().map(|p| p.target),
+            Some(EmojiPickerTarget::Reaction(MessageId(107)))
+        );
+        rt.click("emoji-picker/emoji-search");
+        type_text(&mut rt, "rocket");
+        rt.click("emoji-picker/emoji-grid/emoji-0");
+        assert_eq!(
+            take_actions(&mut rt).last(),
+            Some(&UiAction::ToggleReaction {
+                message_id: MessageId(107),
+                emoji_name: "rocket".to_owned(),
+                emoji_code: "1f680".to_owned(),
+                reaction_type: "unicode_emoji".to_owned(),
+            })
+        );
+        assert!(rt.state.emoji_picker.is_none());
+
+        rt.click("m107/meta/actions/react");
+        rt.click("emoji-picker/emoji-search");
+        type_text(&mut rt, "ship");
+        press(&mut rt, Key::Enter);
+        assert_eq!(
+            take_actions(&mut rt).last(),
+            Some(&UiAction::ToggleReaction {
+                message_id: MessageId(107),
+                emoji_name: "shipit".to_owned(),
+                emoji_code: "2".to_owned(),
+                reaction_type: "realm_emoji".to_owned(),
+            })
+        );
+        assert_eq!(
+            body(&rt),
+            DEMO_WRITE_DRAFT,
+            "reactions leave the Draft alone"
+        );
+    }
+
+    #[test]
+    fn clicking_a_reaction_pill_toggles_it() {
+        let mut rt = runtime(ZuneViewState::demo_live());
+        let pill = rt
+            .state
+            .conversation
+            .messages
+            .iter()
+            .find(|m| m.id == MessageId(106))
+            .and_then(|m| m.reactions.first().cloned());
+        let Some(pill) = pill else {
+            panic!("message 106 has reactions");
+        };
+        rt.click("m106/reactions/rx-0");
+        assert_eq!(
+            take_actions(&mut rt).last(),
+            Some(&UiAction::ToggleReaction {
+                message_id: MessageId(106),
+                emoji_name: pill.emoji_name,
+                emoji_code: pill.emoji_code,
+                reaction_type: pill.reaction_type,
+            })
+        );
+    }
+
+    #[test]
+    fn inline_edit_flow() {
+        let mut live = Live::new(demo_app_state());
+        assert!(
+            live.rt.find("m104/meta/actions/edit").is_none(),
+            "no Edit on other users' messages"
+        );
+        assert!(live.rt.find("m104/meta/actions/delete").is_none());
+        let v0 = live.rt.state.messages_version;
+        live.rt.click("m105/meta/actions/edit");
+        assert_eq!(
+            live.apply_actions(),
+            [UiAction::BeginEditMessage(MessageId(105))]
+        );
+        assert!(
+            live.rt.state.messages_version > v0,
+            "edit box opening bumps it"
+        );
+        assert!(live.rt.find("m105/edit-loading").is_some());
+        assert_eq!(
+            live.text("m105/edit-loading").as_deref(),
+            Some("Loading...")
+        );
+
+        let v1 = live.rt.state.messages_version;
+        live.input(ModelInput::RawMessageLoaded {
+            account: account(),
+            message_id: MessageId(105),
+            result: Ok("/todo M1 launch checklist".to_owned()),
+        });
+        assert!(live.rt.state.messages_version > v1);
+        assert!(live.rt.find("m105/edit/edit-input").is_some());
+        assert_eq!(
+            live.rt.state.edit_box.text.text,
+            "/todo M1 launch checklist"
+        );
+
+        live.rt.click("m105/edit/edit-input");
+        type_text(&mut live.rt, "!");
+        let v2 = live.rt.state.messages_version;
+        assert_eq!(
+            live.rt.state.pending_actions.last(),
+            Some(&UiAction::UpdateEditContent(DraftText(
+                "/todo M1 launch checklist!".to_owned()
+            )))
+        );
+        live.apply_actions();
+        assert_eq!(live.rt.state.messages_version, v2, "typing in the edit box");
+        assert_eq!(
+            live.app.accounts[0]
+                .editing
+                .as_ref()
+                .map(|e| e.content.0.clone()),
+            Some("/todo M1 launch checklist!".to_owned())
+        );
+
+        live.rt.click("m105/edit/edit-actions/save");
+        assert_eq!(live.apply_actions(), [UiAction::SaveEditMessage]);
+        assert_eq!(
+            live.text("m105/edit/edit-actions/save/text").as_deref(),
+            Some("Saving...")
+        );
+        live.input(ModelInput::EditMessageFinished {
+            account: account(),
+            message_id: MessageId(105),
+            result: Err("Your organization has turned off message editing.".to_owned()),
+        });
+        assert_eq!(
+            live.text("m105/edit/edit-error").as_deref(),
+            Some("Your organization has turned off message editing.")
+        );
+
+        live.rt.click("m105/edit/edit-actions/cancel");
+        assert_eq!(live.apply_actions(), [UiAction::CancelEditMessage]);
+        assert!(live.rt.find("m105/edit").is_none());
+        assert!(live.rt.state.edit_box.message_id.is_none());
+        assert!(
+            live.rt.find("m105/body").is_some(),
+            "the message shows again"
+        );
+    }
+
+    #[test]
+    fn delete_asks_for_inline_confirmation() {
+        let mut rt = runtime(ZuneViewState::demo_rich());
+        let v0 = rt.state.messages_version;
+        rt.click("m105/meta/actions/delete");
+        assert_eq!(rt.state.confirm_delete, Some(MessageId(105)));
+        assert_eq!(rt.state.messages_version, v0 + 1);
+        assert!(rt.find("m105/confirm").is_some());
+        assert!(rt.state.pending_actions.is_empty(), "nothing deleted yet");
+
+        rt.click("m105/confirm/cancel-delete");
+        assert_eq!(rt.state.confirm_delete, None);
+        assert!(rt.find("m105/confirm").is_none());
+        assert!(rt.state.pending_actions.is_empty());
+
+        rt.click("m105/meta/actions/delete");
+        rt.click("m105/confirm/confirm-delete");
+        assert_eq!(
+            take_actions(&mut rt),
+            [UiAction::DeleteMessage(MessageId(105))]
+        );
+        assert_eq!(rt.state.confirm_delete, None);
+        assert!(rt.find("m105/confirm").is_none());
+    }
+
+    #[test]
+    fn new_topic_composer_names_the_topic_and_sends() {
+        let mut live = Live::new(demo_app_state());
+        live.rt.click("channel-9/new-topic");
+        assert_eq!(
+            live.rt.state.composer.mode,
+            Some(ComposerMode::NewTopic {
+                channel_id: ChannelId(9),
+                channel_name: "design".to_owned(),
+            })
+        );
+        assert!(live.rt.find("composer/new-topic-row/topic-name").is_some());
+        live.rt.click("composer/new-topic-row/topic-name");
+        type_text(&mut live.rt, "launch");
+        assert_eq!(
+            live.rt.state.pending_actions.last(),
+            Some(&UiAction::SetNewTopicName {
+                channel_id: ChannelId(9),
+                topic: "launch".to_owned(),
+            })
+        );
+        live.rt.click("composer/body");
+        type_text(&mut live.rt, "kickoff");
+        press(&mut live.rt, Key::Enter);
+        let key = DraftKey::NewTopic {
+            channel_id: ChannelId(9),
+        };
+        let actions = live.apply_actions();
+        assert!(actions.contains(&UiAction::EditDraft {
+            key: key.clone(),
+            text: DraftText("kickoff".to_owned()),
+        }));
+        assert_eq!(actions.last(), Some(&UiAction::SendDraft(key.clone())));
+        assert_eq!(live.app.accounts[0].send_state, SendState::Sending);
+        assert_eq!(
+            live.app.accounts[0]
+                .new_topic_names
+                .get(&ChannelId(9))
+                .map(String::as_str),
+            Some("launch")
+        );
+        assert!(
+            matches!(
+                live.rt.state.composer.mode,
+                Some(ComposerMode::NewTopic { .. })
+            ),
+            "re-projection keeps new-Topic mode"
+        );
+
+        live.input(ModelInput::SendFinished(SendFinished {
+            account: account(),
+            key,
+            result: Ok(MessageId(501)),
+        }));
+        assert_eq!(body(&live.rt), "");
+        assert_eq!(live.rt.state.composer.new_topic.text, "");
+
+        // Cancel returns to replying, and a Conversation switch resets the mode too.
+        live.rt.click("composer/new-topic-row/leave-new-topic");
+        assert_eq!(
+            live.rt.state.composer.mode,
+            Some(ComposerMode::Reply(open()))
+        );
+        live.rt.click("channel-9/new-topic");
+        let dm = ConversationKey::direct_message([super::ME, super::IAGO]);
+        live.change(|acct| acct.active_conversation = Some(dm.clone()));
+        assert_eq!(live.rt.state.composer.mode, Some(ComposerMode::Reply(dm)));
+        assert!(live.rt.find("composer/new-topic-row").is_none());
+    }
+
+    #[test]
+    fn switching_conversations_loads_each_draft() {
+        let mut app = demo_app_state();
+        let dm = ConversationKey::direct_message([super::ME, super::IAGO]);
+        app.accounts[0].drafts.insert(
+            DraftKey::Conversation(dm.clone()),
+            DraftText("dm draft".to_owned()),
+        );
+        let mut live = Live::new(app);
+        assert_eq!(body(&live.rt), "");
+        live.change(|acct| acct.active_conversation = Some(dm.clone()));
+        assert_eq!(body(&live.rt), "dm draft");
+        live.rt.state.collect_composer_edits();
+        assert!(
+            live.rt.state.pending_actions.is_empty(),
+            "loading is not an edit"
+        );
+        live.change(|acct| acct.active_conversation = Some(open()));
+        assert_eq!(body(&live.rt), "");
+    }
+
+    #[test]
+    fn attach_and_drop_queue_uploads() {
+        let mut rt = runtime(ZuneViewState::demo_rich());
+        rt.click("composer/controls/attach");
+        assert!(rt.file_dialog().is_some(), "the file picker opens");
+        let picked = PathBuf::from("/tmp/zune-test/report.pdf");
+        assert!(rt.resolve_file_dialog(Some(picked.clone())).is_ok());
+        frames(&mut rt, 2);
+        assert_eq!(
+            rt.state.drain_uploads(),
+            [PendingUpload {
+                key: open_key(),
+                path: picked,
+            }]
+        );
+        assert!(rt.state.drain_uploads().is_empty(), "drained once");
+
+        rt.click("composer/controls/attach");
+        assert!(rt.resolve_file_dialog(None).is_ok());
+        frames(&mut rt, 2);
+        assert!(
+            rt.state.pending_uploads.is_empty(),
+            "cancel attaches nothing"
+        );
+
+        let Some(at) = rt.find("messages") else {
+            panic!("message list mounted");
+        };
+        let dropped = vec![PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.txt")];
+        rt.drop_files(dropped.clone(), Some(at));
+        frames(&mut rt, 2);
+        let uploads = rt.state.drain_uploads();
+        assert_eq!(
+            uploads.iter().map(|u| u.path.clone()).collect::<Vec<_>>(),
+            dropped
+        );
+        assert!(uploads.iter().all(|u| u.key == open_key()));
+    }
+
+    #[test]
+    fn status_banners_show_and_act() {
+        let mut live = Live::new(demo_app_state());
+        assert!(live.rt.find("offline").is_none());
+        live.change(|acct| {
+            acct.send_state = SendState::Failed {
+                reason: "Message too long".to_owned(),
+            };
+            acct.write_error = Some("Could not add the reaction.".to_owned());
+            acct.connection = ConnectionState::Offline;
+        });
+        assert!(live.rt.find("offline").is_some());
+        assert_eq!(
+            live.text("send-error/text").as_deref(),
+            Some("Message too long")
+        );
+        assert_eq!(
+            live.text("write-error/text").as_deref(),
+            Some("Could not add the reaction.")
+        );
+        live.rt.click("send-error/retry");
+        assert_eq!(
+            take_actions(&mut live.rt),
+            [UiAction::RetrySend(open_key())]
+        );
+        live.rt.click("write-error/dismiss");
+        assert_eq!(live.apply_actions(), [UiAction::DismissWriteError]);
+        assert!(live.rt.find("write-error").is_none());
+
+        live.change(|acct| acct.upload_state = UploadState::Uploading);
+        assert!(live.rt.find("upload-status").is_some());
+        live.change(|acct| acct.connection = ConnectionState::Connected);
+        assert!(live.rt.find("offline").is_none());
+    }
+
+    #[test]
+    fn composer_sync_skips_sidebar_and_messages() {
+        let mut app = demo_live_app_state();
+        let mut view = ZuneViewState::from_app_state(&app);
+        let v0 = view.messages_version;
+        let messages = view.conversation.messages.clone();
+        let sidebar = view.sidebar.clone();
+
+        app.accounts[0].messages.remove(MessageId(101));
+        app.accounts[0]
+            .unread
+            .add_channel_message(MessageId(300), ChannelId(3), "welcome");
+        app.accounts[0]
+            .drafts
+            .insert(open_key(), DraftText("loaded".to_owned()));
+        view.sync_composer_from_app_state(&app);
+        assert_eq!(
+            view.composer.body.text, "",
+            "no revision bump, no overwrite"
+        );
+        app.accounts[0].draft_revision += 1;
+        app.accounts[0].send_state = SendState::Sending;
+        view.sync_composer_from_app_state(&app);
+        assert_eq!(view.composer.body.text, "loaded");
+        assert_eq!(view.composer.last_emitted_body, "loaded");
+        assert_eq!(view.composer.send_state, SendState::Sending);
+        assert_eq!(view.conversation.messages, messages, "messages untouched");
+        assert_eq!(view.sidebar, sidebar, "sidebar untouched");
+        assert_eq!(view.messages_version, v0);
+
+        // Typing that the model has not seen yet survives a full sync without a bump.
+        view.composer.body.replace_text("loaded and more");
+        view.sync_from_app_state(&app);
+        assert_eq!(view.composer.body.text, "loaded and more");
+        view.collect_composer_edits();
+        assert_eq!(view.pending_actions.len(), 1);
+
+        // Signing out of everything empties the composer.
+        view.sync_from_app_state(&AppState::default());
+        assert!(view.composer.mode.is_none());
+        assert_eq!(view.composer.body.text, "");
+    }
+
+    #[test]
+    fn demo_write_shows_controls_and_the_open_mention_popup() {
+        let view = ZuneViewState::demo_write();
+        assert_eq!(view.composer.body.text, DEMO_WRITE_DRAFT);
+        assert!(view.composer.body.text.contains('\n'));
+        let labels: Vec<&str> = view
+            .composer
+            .autocomplete
+            .iter()
+            .flat_map(|a| a.items.iter().map(|i| i.label.as_str()))
+            .collect();
+        assert_eq!(labels, ["Cordelia Chase", "Cordelia Lear"]);
+        let app = demo_write_app_state();
+        assert_eq!(app.accounts[0].custom_emoji.len(), 2);
+
+        let rt = runtime(view);
+        for key in [
+            "composer/body",
+            "composer/autocomplete/ac-1",
+            "composer/controls/send",
+            "composer/controls/attach",
+            "composer/controls/emoji",
+            "m107/meta/actions/edit",
+            "m107/meta/actions/delete",
+            "m107/meta/actions/react",
+            "m107/reactions/rx-0",
+            "channel-3/new-topic",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} not shown");
+        }
+        let issues: Vec<_> = rt
+            .a11y_audit()
+            .into_iter()
+            .filter(|i| {
+                i.key.as_deref().is_some_and(|k| {
+                    k.starts_with("ac-")
+                        || [
+                            "body",
+                            "send",
+                            "attach",
+                            "emoji",
+                            "react",
+                            "edit",
+                            "delete",
+                            "autocomplete",
+                        ]
+                        .contains(&k)
+                })
+            })
+            .collect();
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    #[test]
+    fn debug_redacts_drafts_topics_edits_searches_and_paths() {
+        let mut view = ZuneViewState::demo_write();
+        view.composer.body.replace_text(SECRET_DRAFT);
+        view.enter_new_topic(ChannelId(9), "design".to_owned());
+        view.composer.body.replace_text(SECRET_DRAFT);
+        view.composer.new_topic.replace_text(SECRET_TOPIC);
+        view.collect_composer_edits();
+        view.edit_box.message_id = Some(MessageId(107));
+        view.edit_box.text.replace_text(SECRET_EDIT);
+        view.edit_box.error = Some(format!("rejected {SECRET_EDIT}"));
+        view.open_emoji_picker(EmojiPickerTarget::Composer);
+        if let Some(p) = view.emoji_picker.as_mut() {
+            p.search.replace_text(SECRET_SEARCH);
+        }
+        view.pending_uploads.push(PendingUpload {
+            key: DraftKey::Conversation(ConversationKey::channel_topic(
+                ChannelId(3),
+                "secret topic in a key",
+            )),
+            path: PathBuf::from(SECRET_PATH),
+        });
+        view.composer.send_state = SendState::Failed {
+            reason: format!("could not send {SECRET_DRAFT}"),
+        };
+        let dbg = format!("{view:?}");
+        for leaked in [
+            "secret",
+            "merger",
+            "plans.pdf",
+            "private",
+            "Thanks",
+            "Cordelia",
+            "design",
+        ] {
+            assert!(!dbg.contains(leaked), "{leaked:?} leaked: {dbg}");
+        }
+        assert!(dbg.contains("path_len"), "{dbg}");
+    }
 }

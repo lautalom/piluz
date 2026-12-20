@@ -3,12 +3,15 @@
 //! The views read a [`ZuneViewState`], a display projection of [`zmodel::AppState`] that holds
 //! no network clients, database handles, or secrets beyond the login form's own fields. User
 //! intents are queued for `app` to drain: [`UiAction`]s for the reducer, a
-//! [`LoginSubmission`], and URLs to open.
+//! [`LoginSubmission`], URLs to open, and files to upload ([`PendingUpload`]).
 //!
 //! [`view`] is generic over [`HasViewState`], so `app` can run it on `ZuneViewState` directly
 //! or on a host type that owns one.
 
+mod autocomplete;
+mod composer;
 mod demo;
+mod emoji;
 mod login;
 mod render_doc;
 mod state;
@@ -19,7 +22,18 @@ mod widget;
 #[cfg(test)]
 mod tests;
 
-pub use demo::{DEMO_REALM, demo_app_state, demo_live_app_state};
+pub use autocomplete::{
+    AutocompleteSources, Suggestion, Trigger, TriggerKind, WILDCARDS, apply_suggestion,
+    clamp_to_boundary, detect_trigger, replace_range, suggestions,
+};
+pub use composer::{
+    AUTOCOMPLETE_LIMIT, AutocompleteState, ComposerMode, ComposerState, EMOJI_PICKER_LIMIT,
+    EditBoxState, EmojiPickerState, EmojiPickerTarget, PendingUpload,
+};
+pub use demo::{
+    DEMO_REALM, DEMO_WRITE_DRAFT, demo_app_state, demo_live_app_state, demo_write_app_state,
+};
+pub use emoji::{EmojiEntry, UNICODE_EMOJI, UnicodeEmoji, search_emoji};
 pub use state::{
     ChannelRow, ConversationView, DmRow, HasViewState, LoginFormState, LoginSubmission, MessageRow,
     OrgRailItem, ReactionPill, SIDEBAR_TOPIC_CAP, SidebarView, StatusView, TopicRow, ZuneViewState,

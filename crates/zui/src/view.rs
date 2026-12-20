@@ -2,8 +2,12 @@
 
 use std::borrow::Cow;
 
-use rune::{Align, Color, Cx, El, GrowthSpec, ScrollSpec, col, el, row, text};
+use rune::{
+    Align, Color, Cx, El, GrowthSpec, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input,
+};
 use zmodel::{ConversationKey, UiAction};
+
+use crate::composer::{self, EmojiPickerTarget, action_button};
 
 use crate::login::login_view;
 use crate::render_doc::{decode_unicode_emoji, render_doc};
@@ -251,6 +255,29 @@ fn channel_row<S: HasViewState>(p: &Palette, v: &ZuneViewState, ch: &ChannelRow)
         })
         .into_iter()
         .flatten();
+    let channel_name = ch.name.clone();
+    let new_topic = expanded.then(|| {
+        row()
+            .key("new-topic")
+            .role("button")
+            .label(format!("New topic in #{}", ch.name))
+            .h(24.0)
+            .pl(36.0)
+            .pr(12.0)
+            .center_y()
+            .hover(p.raised)
+            .on_press(move |s: &mut S| {
+                s.view_state_mut()
+                    .enter_new_topic(channel_id, channel_name.clone());
+            })
+            .child(
+                text("+ New topic")
+                    .key("text")
+                    .font(SMALL)
+                    .color(p.text_faint)
+                    .a11y_hidden(),
+            )
+    });
     let dot = ch.color.as_deref().and_then(parse_hex_color).map(|c| {
         el().key("color")
             .size(8.0, 8.0)
@@ -294,6 +321,7 @@ fn channel_row<S: HasViewState>(p: &Palette, v: &ZuneViewState, ch: &ChannelRow)
                 .children(unread_badge(p, ch.unread)),
         )
         .children(topics)
+        .children(new_topic)
 }
 
 fn dm_row<S: HasViewState>(p: &Palette, i: usize, dm: &DmRow) -> El {
@@ -397,9 +425,149 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> El {
         )
 }
 
+fn message_actions<S: HasViewState>(p: &Palette, m: &MessageRow) -> El {
+    let id = m.id;
+    let react =
+        action_button(p, "react", "+", "Add reaction").on_press(move |s: &mut S, tx: &mut Tx| {
+            s.view_state_mut()
+                .open_emoji_picker(EmojiPickerTarget::Reaction(id));
+            tx.focus_when_shown("emoji-search", false);
+        });
+    // `AccountState` has no realm message-editing policy yet, so Edit shows on every own
+    // message and the server rejects edits it does not allow.
+    let edit = m.is_mine.then(|| {
+        action_button(p, "edit", "Edit", "Edit message")
+            .on_press(push_action::<S>(UiAction::BeginEditMessage(id)))
+    });
+    let delete = m.is_mine.then(|| {
+        action_button(p, "delete", "Delete", "Delete message").on_press(move |s: &mut S| {
+            let v = s.view_state_mut();
+            v.confirm_delete = Some(id);
+            v.messages_version = v.messages_version.wrapping_add(1);
+        })
+    });
+    row()
+        .key("actions")
+        .gap(4.0)
+        .center_y()
+        .child(react)
+        .children(edit)
+        .children(delete)
+}
+
+fn confirm_delete_row<S: HasViewState>(p: &Palette, id: zmodel::MessageId) -> El {
+    let clear = |s: &mut S| {
+        let v = s.view_state_mut();
+        v.confirm_delete = None;
+        v.messages_version = v.messages_version.wrapping_add(1);
+    };
+    row()
+        .key("confirm")
+        .role("alertdialog")
+        .label("Delete this message?")
+        .gap(8.0)
+        .px(10.0)
+        .py(6.0)
+        .center_y()
+        .radius(6.0)
+        .fill(p.danger.alpha(0.15))
+        .border(1.0, p.danger)
+        .child(
+            text("Delete this message?")
+                .key("text")
+                .font(SMALL)
+                .color(p.text)
+                .a11y_hidden(),
+        )
+        .child(
+            action_button(p, "confirm-delete", "Confirm delete", "Confirm delete").on_press(
+                move |s: &mut S| {
+                    clear(s);
+                    s.view_state_mut()
+                        .pending_actions
+                        .push(UiAction::DeleteMessage(id));
+                },
+            ),
+        )
+        .child(action_button(p, "cancel-delete", "Cancel", "Cancel delete").on_press(clear))
+}
+
+fn edit_box_text<S: HasViewState>(s: &mut S) -> &mut TextEdit {
+    &mut s.view_state_mut().edit_box.text
+}
+
+fn edit_area<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> El {
+    let eb = &v.edit_box;
+    if eb.loading {
+        return text("Loading...")
+            .key("edit-loading")
+            .role("status")
+            .font(SMALL)
+            .color(p.text_muted);
+    }
+    let save = |s: &mut S| {
+        let v = s.view_state_mut();
+        v.collect_composer_edits();
+        v.pending_actions.push(UiAction::SaveEditMessage);
+    };
+    let error = eb.error.as_ref().map(|e| {
+        text(e.clone())
+            .key("edit-error")
+            .role("alert")
+            .font(SMALL)
+            .color(p.danger)
+            .w_full()
+            .wrap()
+    });
+    col()
+        .key("edit")
+        .w_full()
+        .gap(6.0)
+        .child(
+            text_input(&eb.text, BODY)
+                .key("edit-input")
+                .label("Edit message")
+                .color(p.text)
+                .w_full()
+                .min_h(40.0)
+                .max_h(240.0)
+                .px(10.0)
+                .py(8.0)
+                .radius(6.0)
+                .fill(p.raised)
+                .border(1.0, p.accent)
+                .on_edit(edit_box_text::<S>)
+                .on_input_change(|s: &mut S, _tx: &mut Tx| {
+                    s.view_state_mut().collect_composer_edits();
+                })
+                .on_submit(move |s: &mut S, _tx: &mut Tx| save(s)),
+        )
+        .children(error)
+        .child(
+            row()
+                .key("edit-actions")
+                .gap(6.0)
+                .child(
+                    action_button(
+                        p,
+                        "save",
+                        if eb.saving { "Saving..." } else { "Save" },
+                        "Save edit",
+                    )
+                    .disabled(eb.saving)
+                    .on_press(save),
+                )
+                .child(
+                    action_button(p, "cancel", "Cancel", "Cancel edit")
+                        .on_press(push_action::<S>(UiAction::CancelEditMessage)),
+                ),
+        )
+}
+
 fn message_row<S: HasViewState>(p: &Palette, v: &ZuneViewState, m: &MessageRow) -> El {
     let header = row()
         .key("meta")
+        .w_full()
         .gap(8.0)
         .center_y()
         .child(
@@ -419,15 +587,24 @@ fn message_row<S: HasViewState>(p: &Palette, v: &ZuneViewState, m: &MessageRow) 
                 .key("edited")
                 .font(SMALL)
                 .color(p.text_faint)
-        }));
+        }))
+        .child(el().key("spacer").grow(1.0))
+        .child(message_actions::<S>(p, m));
     let reactions = (!m.reactions.is_empty()).then(|| {
         row().key("reactions").flex_wrap().gap(6.0).children(
             m.reactions
                 .iter()
                 .enumerate()
-                .map(|(i, r)| reaction_pill(p, i, r)),
+                .map(|(i, r)| reaction_pill::<S>(p, m.id, i, r)),
         )
     });
+    let editing = v.edit_box.message_id == Some(m.id);
+    let body = if editing {
+        edit_area::<S>(p, v)
+    } else {
+        render_doc::<S>(v, p, m.id, &m.body)
+    };
+    let confirm = (v.confirm_delete == Some(m.id)).then(|| confirm_delete_row::<S>(p, m.id));
     col()
         .key(format!("msg-{}", m.id.0))
         .role("article")
@@ -437,7 +614,8 @@ fn message_row<S: HasViewState>(p: &Palette, v: &ZuneViewState, m: &MessageRow) 
         .px(20.0)
         .py(6.0)
         .child(header)
-        .child(render_doc::<S>(v, p, m.id, &m.body))
+        .children(confirm)
+        .child(body)
         .children(m.widget.as_ref().map(|w| widget_card(p, w)))
         .children(reactions)
 }
@@ -453,7 +631,12 @@ fn reaction_emoji(r: &ReactionPill) -> String {
     }
 }
 
-fn reaction_pill(p: &Palette, i: usize, r: &ReactionPill) -> El {
+fn reaction_pill<S: HasViewState>(
+    p: &Palette,
+    message_id: zmodel::MessageId,
+    i: usize,
+    r: &ReactionPill,
+) -> El {
     let (border, fill) = if r.reacted_by_me {
         (p.accent, p.raised)
     } else {
@@ -463,14 +646,24 @@ fn reaction_pill(p: &Palette, i: usize, r: &ReactionPill) -> El {
     if r.reacted_by_me {
         label.push_str(", you reacted");
     }
+    let action = UiAction::ToggleReaction {
+        message_id,
+        emoji_name: r.emoji_name.clone(),
+        emoji_code: r.emoji_code.clone(),
+        reaction_type: r.reaction_type.clone(),
+    };
     row()
         .key(format!("rx-{i}"))
-        .role("img")
+        .role("button")
         .label(label)
-        .h(22.0)
+        .checked(r.reacted_by_me)
+        .hover(p.hairline)
+        .on_press(push_action::<S>(action))
+        .h(24.0)
+        .min_w(24.0)
         .px(8.0)
         .gap(4.0)
-        .radius(11.0)
+        .radius(12.0)
         .center_y()
         .border(1.0, border)
         .fill(fill)
@@ -667,25 +860,6 @@ fn conversation<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> El {
                     .a11y_hidden(),
             )
     });
-    let composer = row()
-        .key("composer")
-        .role("textbox")
-        .label("Message composer, read-only in this version")
-        .h(40.0)
-        .mx(20.0)
-        .mb(16.0)
-        .px(14.0)
-        .center_y()
-        .radius(10.0)
-        .fill(p.raised)
-        .border(1.0, p.hairline)
-        .child(
-            text("Sending arrives in a later version")
-                .key("placeholder")
-                .font(BODY)
-                .color(p.text_faint),
-        );
-
     col()
         .key("conversation")
         .role("main")
@@ -693,10 +867,11 @@ fn conversation<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> El {
         .min_w(0.0)
         .h_full()
         .fill(p.content)
+        .on_drop_files(composer::drop_files::<S>)
         .child(header)
         .child(body)
         .children(typing)
-        .child(composer)
+        .child(composer::composer::<S>(p, v))
 }
 
 fn status_bar(p: &Palette, v: &ZuneViewState) -> El {

@@ -1,0 +1,1083 @@
+//! The message composer: Draft text, the new-Topic name, autocomplete, the emoji picker,
+//! attachments, the inline message edit box, and the send and error banners.
+//!
+//! Keystrokes stay local. `collect_composer_edits` turns changed text into `UiAction`s, and
+//! `sync_composer_from_app_state` brings model changes back without touching the sidebar or
+//! the message list. Composer text is overwritten from the model only when the active Draft
+//! changes or the model bumps `draft_revision`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
+
+use rune::{
+    Align, El, FileDialogOptions, Key, KeyEvent, TextEdit, Tx, col, el, row, text, text_input,
+};
+use zmodel::{
+    AccountId, AccountState, AppState, ChannelId, ConnectionState, ConversationKey, DraftKey,
+    DraftText, MessageId, SendState, UiAction, UploadState,
+};
+
+use crate::autocomplete::{
+    AutocompleteSources, Suggestion, Trigger, apply_suggestion, detect_trigger, replace_range,
+    suggestions,
+};
+use crate::emoji::{EmojiEntry, search_emoji};
+use crate::state::{HasViewState, ZuneViewState};
+use crate::theme::{BODY, HEADING, Palette, SMALL};
+
+/// Rows the autocomplete popup lists.
+pub const AUTOCOMPLETE_LIMIT: usize = 8;
+/// Emoji the picker shows for one search.
+pub const EMOJI_PICKER_LIMIT: usize = 48;
+
+/// A file the user attached to a Draft, waiting for `app` to upload it. `Debug` prints the
+/// path's length, never the path.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PendingUpload {
+    pub key: DraftKey,
+    pub path: PathBuf,
+}
+
+impl fmt::Debug for PendingUpload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingUpload")
+            .field("key", &DebugDraftKey(&self.key))
+            .field("path_len", &self.path.as_os_str().len())
+            .finish()
+    }
+}
+
+/// A [`DraftKey`] as `Debug` may print it: Topic names and user IDs stay out.
+struct DebugDraftKey<'a>(&'a DraftKey);
+
+impl fmt::Debug for DebugDraftKey<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            DraftKey::Conversation(ConversationKey::ChannelTopic { channel_id, .. }) => f
+                .debug_struct("ChannelTopic")
+                .field("channel_id", channel_id)
+                .finish_non_exhaustive(),
+            DraftKey::Conversation(ConversationKey::DirectMessage(users)) => f
+                .debug_struct("DirectMessage")
+                .field("users", &users.len())
+                .finish(),
+            DraftKey::NewTopic { channel_id } => f
+                .debug_struct("NewTopic")
+                .field("channel_id", channel_id)
+                .finish(),
+        }
+    }
+}
+
+/// Where the composer's text goes.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ComposerMode {
+    /// A reply in the open Conversation.
+    Reply(ConversationKey),
+    /// A message starting a Topic the user names in the composer.
+    NewTopic {
+        channel_id: ChannelId,
+        channel_name: String,
+    },
+}
+
+impl fmt::Debug for ComposerMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ComposerMode::Reply(key) => f
+                .debug_tuple("Reply")
+                .field(&DebugDraftKey(&DraftKey::Conversation(key.clone())))
+                .finish(),
+            ComposerMode::NewTopic { channel_id, .. } => f
+                .debug_struct("NewTopic")
+                .field("channel_id", channel_id)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl ComposerMode {
+    pub fn draft_key(&self) -> DraftKey {
+        match self {
+            ComposerMode::Reply(key) => DraftKey::Conversation(key.clone()),
+            ComposerMode::NewTopic { channel_id, .. } => DraftKey::NewTopic {
+                channel_id: *channel_id,
+            },
+        }
+    }
+}
+
+/// The open autocomplete popup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutocompleteState {
+    pub trigger: Trigger,
+    pub items: Vec<Suggestion>,
+    pub selected: usize,
+}
+
+/// What a pick in the emoji picker does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmojiPickerTarget {
+    /// Insert `:name: ` at the composer caret.
+    Composer,
+    /// Toggle the user's reaction on this message.
+    Reaction(MessageId),
+}
+
+/// The open emoji picker. `Debug` omits the search text.
+#[derive(Clone, PartialEq)]
+pub struct EmojiPickerState {
+    pub target: EmojiPickerTarget,
+    pub search: TextEdit,
+}
+
+impl fmt::Debug for EmojiPickerState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EmojiPickerState")
+            .field("target", &self.target)
+            .field("search_len", &self.search.text.len())
+            .finish()
+    }
+}
+
+/// The composer below the message list. `Debug` omits the Draft text, the Topic name, error
+/// reasons, and every mirrored Draft.
+#[derive(Clone, Default)]
+pub struct ComposerState {
+    /// `None` when no Conversation is open and no new Topic was started.
+    pub mode: Option<ComposerMode>,
+    pub body: TextEdit,
+    /// The Topic name in [`ComposerMode::NewTopic`].
+    pub new_topic: TextEdit,
+    /// The body text last sent to the model as `EditDraft`, or loaded from it.
+    pub last_emitted_body: String,
+    /// The Topic name last sent as `SetNewTopicName`, or loaded from the model.
+    pub last_emitted_topic: String,
+    pub send_state: SendState,
+    pub upload_state: UploadState,
+    /// A failed edit, delete, or reaction, until dismissed.
+    pub write_error: Option<String>,
+    /// The file picker could not open.
+    pub attach_error: Option<String>,
+    pub autocomplete: Option<AutocompleteState>,
+    pub sources: AutocompleteSources,
+    account: Option<AccountId>,
+    conversation: Option<ConversationKey>,
+    loaded_key: Option<DraftKey>,
+    draft_revision: u64,
+    /// The model's Drafts as of `draft_revision`, kept current with the edits sent since.
+    drafts: BTreeMap<DraftKey, String>,
+    topic_names: BTreeMap<ChannelId, String>,
+    sources_signature: (usize, usize, usize, usize),
+    /// Start byte of a trigger the user dismissed with Escape; it stays closed until the
+    /// caret leaves it.
+    dismissed_trigger: Option<usize>,
+}
+
+impl fmt::Debug for ComposerState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ComposerState")
+            .field("mode", &self.mode)
+            .field("body_len", &self.body.text.len())
+            .field("new_topic_len", &self.new_topic.text.len())
+            .field("send_state", &matches!(self.send_state, SendState::Sending))
+            .field(
+                "send_failed",
+                &matches!(self.send_state, SendState::Failed { .. }),
+            )
+            .field(
+                "uploading",
+                &matches!(self.upload_state, UploadState::Uploading),
+            )
+            .field(
+                "upload_failed",
+                &matches!(self.upload_state, UploadState::Failed { .. }),
+            )
+            .field("has_write_error", &self.write_error.is_some())
+            .field("autocomplete", &self.autocomplete)
+            .field("sources", &self.sources)
+            .field("drafts", &self.drafts.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The inline edit box of a message the user is editing. `Debug` omits the text and the
+/// error reason.
+#[derive(Clone, Default)]
+pub struct EditBoxState {
+    pub message_id: Option<MessageId>,
+    pub loading: bool,
+    pub saving: bool,
+    pub error: Option<String>,
+    pub text: TextEdit,
+    /// The text last sent as `UpdateEditContent`, or loaded from the model.
+    pub last_emitted_edit: String,
+}
+
+impl fmt::Debug for EditBoxState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EditBoxState")
+            .field("message_id", &self.message_id)
+            .field("loading", &self.loading)
+            .field("saving", &self.saving)
+            .field("has_error", &self.error.is_some())
+            .field("text_len", &self.text.text.len())
+            .finish()
+    }
+}
+
+fn sources_signature(acct: &AccountState) -> (usize, usize, usize, usize) {
+    (
+        acct.users.len(),
+        acct.channels.values().filter(|c| c.subscribed).count(),
+        acct.topics.values().map(Vec::len).sum(),
+        acct.custom_emoji.len(),
+    )
+}
+
+fn build_sources(acct: &AccountState) -> AutocompleteSources {
+    AutocompleteSources {
+        users: acct
+            .users
+            .values()
+            .map(|u| (u.id, u.full_name.clone()))
+            .collect(),
+        channels: acct
+            .channels
+            .values()
+            .filter(|c| c.subscribed)
+            .map(|c| (c.id, c.name.clone()))
+            .collect(),
+        topics: acct
+            .topics
+            .iter()
+            .map(|(id, topics)| (*id, topics.iter().map(|t| t.name.clone()).collect()))
+            .collect(),
+        custom_emoji: acct.custom_emoji.clone(),
+    }
+}
+
+impl ZuneViewState {
+    /// The Draft the composer writes to, if any.
+    pub fn active_draft_key(&self) -> Option<DraftKey> {
+        self.composer.mode.as_ref().map(ComposerMode::draft_key)
+    }
+
+    /// Files attached since the last call, for `app` to upload.
+    pub fn drain_uploads(&mut self) -> Vec<PendingUpload> {
+        std::mem::take(&mut self.pending_uploads)
+    }
+
+    /// Queues `EditDraft`, `SetNewTopicName`, and `UpdateEditContent` for text that changed
+    /// since it was last sent or loaded, then refreshes autocomplete for the caret.
+    pub fn collect_composer_edits(&mut self) {
+        if let Some(key) = self.active_draft_key() {
+            let c = &mut self.composer;
+            if c.body.text != c.last_emitted_body {
+                c.last_emitted_body.clone_from(&c.body.text);
+                if c.body.text.is_empty() {
+                    c.drafts.remove(&key);
+                } else {
+                    c.drafts.insert(key.clone(), c.body.text.clone());
+                }
+                self.pending_actions.push(UiAction::EditDraft {
+                    key,
+                    text: DraftText(c.body.text.clone()),
+                });
+            }
+        }
+        if let Some(ComposerMode::NewTopic { channel_id, .. }) = self.composer.mode {
+            let c = &mut self.composer;
+            if c.new_topic.text != c.last_emitted_topic {
+                c.last_emitted_topic.clone_from(&c.new_topic.text);
+                if c.new_topic.text.is_empty() {
+                    c.topic_names.remove(&channel_id);
+                } else {
+                    c.topic_names.insert(channel_id, c.new_topic.text.clone());
+                }
+                self.pending_actions.push(UiAction::SetNewTopicName {
+                    channel_id,
+                    topic: c.new_topic.text.clone(),
+                });
+            }
+        }
+        let eb = &mut self.edit_box;
+        if eb.message_id.is_some() && !eb.loading && eb.text.text != eb.last_emitted_edit {
+            eb.last_emitted_edit.clone_from(&eb.text.text);
+            self.pending_actions
+                .push(UiAction::UpdateEditContent(DraftText(eb.text.text.clone())));
+        }
+        self.refresh_autocomplete();
+    }
+
+    /// Opens, updates, or closes the autocomplete popup for the trigger at the caret.
+    pub fn refresh_autocomplete(&mut self) {
+        let c = &mut self.composer;
+        let body = &c.body;
+        let trigger = (c.mode.is_some() && body.anchor == body.focus)
+            .then(|| detect_trigger(&body.text, body.focus))
+            .flatten();
+        let Some(trigger) = trigger else {
+            c.autocomplete = None;
+            c.dismissed_trigger = None;
+            return;
+        };
+        if c.dismissed_trigger == Some(trigger.start) {
+            c.autocomplete = None;
+            return;
+        }
+        c.dismissed_trigger = None;
+        let items = suggestions(&trigger, &c.sources, AUTOCOMPLETE_LIMIT);
+        if items.is_empty() {
+            c.autocomplete = None;
+            return;
+        }
+        let selected = match &c.autocomplete {
+            Some(old) if old.trigger.start == trigger.start && old.trigger.kind == trigger.kind => {
+                old.selected.min(items.len() - 1)
+            }
+            _ => 0,
+        };
+        c.autocomplete = Some(AutocompleteState {
+            trigger,
+            items,
+            selected,
+        });
+    }
+
+    /// Moves the autocomplete selection by `delta`, wrapping at both ends.
+    pub fn move_autocomplete_selection(&mut self, delta: isize) {
+        if let Some(ac) = self.composer.autocomplete.as_mut() {
+            let n = ac.items.len().max(1) as isize;
+            ac.selected = (ac.selected as isize + delta).rem_euclid(n) as usize;
+        }
+    }
+
+    /// Closes the popup until the caret leaves the current trigger.
+    pub fn dismiss_autocomplete(&mut self) {
+        let c = &mut self.composer;
+        if let Some(ac) = c.autocomplete.take() {
+            c.dismissed_trigger = Some(ac.trigger.start);
+        }
+    }
+
+    /// Replaces the trigger with the selected suggestion and moves the caret after it.
+    pub fn accept_autocomplete(&mut self) {
+        let Some(ac) = self.composer.autocomplete.take() else {
+            return;
+        };
+        let Some(choice) = ac.items.get(ac.selected) else {
+            return;
+        };
+        let (text, caret) = apply_suggestion(&self.composer.body.text, &ac.trigger, choice);
+        self.composer.body.replace_text_recorded(text);
+        self.composer.body.set_caret(caret);
+        self.collect_composer_edits();
+    }
+
+    /// Inserts `insert` over the composer selection, as an undoable step.
+    pub fn insert_into_composer(&mut self, insert: &str) {
+        if self.composer.mode.is_none() {
+            return;
+        }
+        let (a, b) = self.composer.body.range();
+        let (text, caret) = replace_range(&self.composer.body.text, a, b, insert);
+        self.composer.body.replace_text_recorded(text);
+        self.composer.body.set_caret(caret);
+        self.collect_composer_edits();
+    }
+
+    /// Queues `SendDraft` for the active Draft when it holds more than whitespace.
+    pub fn submit_draft(&mut self) {
+        self.collect_composer_edits();
+        let Some(key) = self.active_draft_key() else {
+            return;
+        };
+        if self.composer.body.text.trim().is_empty() {
+            return;
+        }
+        self.composer.autocomplete = None;
+        self.pending_actions.push(UiAction::SendDraft(key));
+    }
+
+    /// Switches the composer to a new Topic in `channel_id`, loading any saved Draft for it.
+    pub fn enter_new_topic(&mut self, channel_id: ChannelId, channel_name: String) {
+        self.composer.mode = Some(ComposerMode::NewTopic {
+            channel_id,
+            channel_name,
+        });
+        self.load_composer_text();
+    }
+
+    /// Returns from a new Topic to replying in the open Conversation.
+    pub fn leave_new_topic(&mut self) {
+        self.composer.mode = self.composer.conversation.clone().map(ComposerMode::Reply);
+        self.load_composer_text();
+    }
+
+    /// Picks `entry` for the open emoji picker's target and closes the picker.
+    pub fn pick_emoji(&mut self, entry: &EmojiEntry) {
+        let Some(picker) = self.emoji_picker.take() else {
+            return;
+        };
+        match picker.target {
+            EmojiPickerTarget::Composer => {
+                self.insert_into_composer(&format!(":{}: ", entry.name()));
+            }
+            EmojiPickerTarget::Reaction(message_id) => {
+                self.pending_actions.push(UiAction::ToggleReaction {
+                    message_id,
+                    emoji_name: entry.name().to_owned(),
+                    emoji_code: entry.emoji_code().to_owned(),
+                    reaction_type: entry.reaction_type().to_owned(),
+                });
+            }
+        }
+    }
+
+    /// Opens the emoji picker for `target`, replacing any open one.
+    pub fn open_emoji_picker(&mut self, target: EmojiPickerTarget) {
+        self.emoji_picker = Some(EmojiPickerState {
+            target,
+            search: TextEdit::default(),
+        });
+    }
+
+    /// Fills the body and Topic name from the mirrored Drafts for the active Draft key.
+    fn load_composer_text(&mut self) {
+        let key = self.active_draft_key();
+        let c = &mut self.composer;
+        let body = key
+            .as_ref()
+            .and_then(|k| c.drafts.get(k))
+            .cloned()
+            .unwrap_or_default();
+        if c.body.text != body {
+            c.body.replace_text(body.clone());
+        }
+        c.last_emitted_body = body;
+        let topic = match &c.mode {
+            Some(ComposerMode::NewTopic { channel_id, .. }) => {
+                c.topic_names.get(channel_id).cloned().unwrap_or_default()
+            }
+            _ => String::new(),
+        };
+        if c.new_topic.text != topic {
+            c.new_topic.replace_text(topic.clone());
+        }
+        c.last_emitted_topic = topic;
+        c.loaded_key = key;
+        c.autocomplete = None;
+        c.dismissed_trigger = None;
+    }
+
+    /// Brings composer, Draft, send, upload, write-error, edit-box, status, and autocomplete
+    /// state over from `app`, without projecting the sidebar or the messages.
+    ///
+    /// Composer text is replaced only when the active Draft key changes or the model bumped
+    /// `draft_revision`; ordinary typing never round-trips. `messages_version` changes only
+    /// when the edit box opens, closes, or changes its loading, saving, or error state.
+    pub fn sync_composer_from_app_state(&mut self, app: &AppState) {
+        self.sync_composer_inner(app, false);
+    }
+
+    pub(crate) fn sync_composer_inner(&mut self, app: &AppState, rebuild_sources: bool) {
+        self.status.connection = app.active().map(|a| a.connection).unwrap_or_default();
+        self.status.has_accounts = !app.accounts.is_empty();
+        let Some(acct) = app.active() else {
+            let c = &mut self.composer;
+            let attach_error = c.attach_error.take();
+            *c = ComposerState {
+                attach_error,
+                ..ComposerState::default()
+            };
+            self.load_composer_text();
+            self.sync_edit_box(None);
+            return;
+        };
+        let c = &mut self.composer;
+        let account_changed = c.account.as_ref() != Some(&acct.id);
+        let mut reload = false;
+        if account_changed || c.draft_revision != acct.draft_revision {
+            c.drafts = acct
+                .drafts
+                .iter()
+                .map(|(k, v)| (k.clone(), v.0.clone()))
+                .collect();
+            c.topic_names.clone_from(&acct.new_topic_names);
+            c.account = Some(acct.id.clone());
+            c.draft_revision = acct.draft_revision;
+            reload = true;
+        }
+        if account_changed || c.conversation != acct.active_conversation {
+            c.conversation.clone_from(&acct.active_conversation);
+            c.mode = c.conversation.clone().map(ComposerMode::Reply);
+            reload = true;
+        }
+        if c.send_state != acct.send_state {
+            c.send_state.clone_from(&acct.send_state);
+        }
+        if c.upload_state != acct.upload_state {
+            c.upload_state.clone_from(&acct.upload_state);
+        }
+        if c.write_error != acct.write_error {
+            c.write_error.clone_from(&acct.write_error);
+        }
+        let signature = sources_signature(acct);
+        if rebuild_sources || account_changed || c.sources_signature != signature {
+            let sources = build_sources(acct);
+            if c.sources != sources {
+                c.sources = sources;
+            }
+            c.sources_signature = signature;
+        }
+        let key_changed = c.loaded_key != c.mode.as_ref().map(ComposerMode::draft_key);
+        self.sync_edit_box(acct.editing.as_ref());
+        if reload || key_changed {
+            self.load_composer_text();
+        }
+    }
+
+    fn sync_edit_box(&mut self, editing: Option<&zmodel::EditMessageState>) {
+        let eb = &mut self.edit_box;
+        let message_id = editing.map(|e| e.message_id);
+        let loading = editing.is_some_and(|e| e.loading);
+        let saving = editing.is_some_and(|e| e.saving);
+        let error = editing.and_then(|e| e.error.clone());
+        let changed = eb.message_id != message_id
+            || eb.loading != loading
+            || eb.saving != saving
+            || eb.error != error;
+        if !changed {
+            return;
+        }
+        let reload = eb.message_id != message_id || (eb.loading && !loading);
+        if reload {
+            let content = editing.map(|e| e.content.0.clone()).unwrap_or_default();
+            if eb.text.text != content {
+                eb.text.replace_text(content.clone());
+            }
+            eb.last_emitted_edit = content;
+        }
+        eb.message_id = message_id;
+        eb.loading = loading;
+        eb.saving = saving;
+        eb.error = error;
+        if message_id.is_some() {
+            self.confirm_delete = None;
+        }
+        self.messages_version = self.messages_version.wrapping_add(1);
+    }
+}
+
+// Views.
+
+fn small_button(p: &Palette, key: &'static str, label: &str, primary: bool) -> El {
+    el().key(key)
+        .role("button")
+        .label(label.to_owned())
+        .h(28.0)
+        .px(10.0)
+        .radius(6.0)
+        .center()
+        .fill(if primary { p.accent } else { p.raised })
+        .border(1.0, if primary { p.accent } else { p.hairline })
+        .hover(p.hairline)
+        .child(
+            text(label.to_owned())
+                .key("text")
+                .font(SMALL)
+                .color(if primary { p.accent_text } else { p.text })
+                .a11y_hidden(),
+        )
+}
+
+pub(crate) fn action_button(p: &Palette, key: &'static str, label: &str, a11y: &str) -> El {
+    el().key(key)
+        .role("button")
+        .label(a11y.to_owned())
+        .h(24.0)
+        .min_w(24.0)
+        .px(8.0)
+        .radius(6.0)
+        .center()
+        .border(1.0, p.hairline)
+        .hover(p.raised)
+        .child(
+            text(label.to_owned())
+                .key("text")
+                .font(SMALL)
+                .color(p.text_muted)
+                .a11y_hidden(),
+        )
+}
+
+fn banner(p: &Palette, key: &'static str, role: &'static str, message: &str, danger: bool) -> El {
+    let (fill, border) = if danger {
+        (p.danger.alpha(0.15), p.danger)
+    } else {
+        (p.raised, p.hairline)
+    };
+    row()
+        .key(key)
+        .role(role)
+        .label(message.to_owned())
+        .w_full()
+        .min_h(30.0)
+        .px(10.0)
+        .py(4.0)
+        .gap(8.0)
+        .center_y()
+        .radius(6.0)
+        .fill(fill)
+        .border(1.0, border)
+        .child(
+            text(message.to_owned())
+                .key("text")
+                .font(SMALL)
+                .color(p.text)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap()
+                .a11y_hidden(),
+        )
+}
+
+fn banners<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> Vec<El> {
+    let c = &v.composer;
+    let mut out = Vec::new();
+    if v.status.has_accounts && v.status.connection != ConnectionState::Connected {
+        out.push(banner(
+            p,
+            "offline",
+            "status",
+            "Offline. Drafts are kept; sending waits for a connection.",
+            false,
+        ));
+    }
+    match &c.send_state {
+        SendState::Idle => {}
+        SendState::Sending => out.push(banner(p, "send-status", "status", "Sending...", false)),
+        SendState::Failed { reason } => {
+            let key = v.active_draft_key();
+            let mut b = banner(p, "send-error", "alert", reason, true);
+            if let Some(key) = key {
+                b = b.child(
+                    small_button(p, "retry", "Retry", false).on_press(move |s: &mut S| {
+                        s.view_state_mut()
+                            .pending_actions
+                            .push(UiAction::RetrySend(key.clone()));
+                    }),
+                );
+            }
+            out.push(b);
+        }
+    }
+    match &c.upload_state {
+        UploadState::Idle => {}
+        UploadState::Uploading => {
+            out.push(banner(p, "upload-status", "status", "Uploading...", false));
+        }
+        UploadState::Failed { reason } => {
+            out.push(banner(p, "upload-error", "alert", reason, true));
+        }
+    }
+    if let Some(reason) = &c.attach_error {
+        out.push(banner(p, "attach-error", "alert", reason, true).child(
+            small_button(p, "dismiss", "Dismiss", false).on_press(|s: &mut S| {
+                s.view_state_mut().composer.attach_error = None;
+            }),
+        ));
+    }
+    if let Some(reason) = &c.write_error {
+        out.push(banner(p, "write-error", "alert", reason, true).child(
+            small_button(p, "dismiss", "Dismiss", false).on_press(|s: &mut S| {
+                s.view_state_mut()
+                    .pending_actions
+                    .push(UiAction::DismissWriteError);
+            }),
+        ));
+    }
+    out
+}
+
+/// Routes keys to the open autocomplete popup while the composer body has focus. Keys typed
+/// into another field (the emoji search, a message edit box) pass through.
+fn autocomplete_key(v: &mut ZuneViewState, ev: &KeyEvent) -> bool {
+    if v.composer.autocomplete.is_none() || !v.composer.body.focused {
+        return false;
+    }
+    let m = ev.mods;
+    let plain = !(m.shift || m.cmd || m.alt || m.ctrl || m.logo);
+    match &ev.key {
+        Key::Up if plain => v.move_autocomplete_selection(-1),
+        Key::Down if plain => v.move_autocomplete_selection(1),
+        Key::Tab | Key::Enter if plain => v.accept_autocomplete(),
+        Key::Escape => v.dismiss_autocomplete(),
+        _ => return false,
+    }
+    true
+}
+
+fn autocomplete_popup<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> Option<El> {
+    let ac = v.composer.autocomplete.as_ref()?;
+    let rows = ac.items.iter().enumerate().map(|(i, item)| {
+        let selected = i == ac.selected;
+        row()
+            .key(format!("ac-{i}"))
+            .role("option")
+            .label(item.label.clone())
+            .a11y_selected(selected)
+            .w_full()
+            .h(28.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .radius(4.0)
+            .fill(if selected { p.raised } else { p.sidebar })
+            .hover(p.raised)
+            .on_press(move |s: &mut S| {
+                let v = s.view_state_mut();
+                if let Some(ac) = v.composer.autocomplete.as_mut() {
+                    ac.selected = i;
+                }
+                v.accept_autocomplete();
+            })
+            .children(
+                item.glyph
+                    .clone()
+                    .map(|g| text(g).key("glyph").font(BODY).color(p.text).a11y_hidden()),
+            )
+            .child(
+                text(item.label.clone())
+                    .key("label")
+                    .font(BODY)
+                    .color(p.text)
+                    .min_w(0.0)
+                    .truncate()
+                    .a11y_hidden(),
+            )
+            .children(item.detail.clone().map(|d| {
+                text(d)
+                    .key("detail")
+                    .font(SMALL)
+                    .color(p.text_faint)
+                    .truncate()
+                    .a11y_hidden()
+            }))
+    });
+    Some(
+        col()
+            .key("autocomplete")
+            .role("listbox")
+            .label("Suggestions")
+            .w_full()
+            .padding(4.0)
+            .gap(2.0)
+            .radius(8.0)
+            .fill(p.sidebar)
+            .border(1.0, p.hairline)
+            .key_layer(|s: &mut S, ev: &KeyEvent, _tx: &mut Tx| {
+                autocomplete_key(s.view_state_mut(), ev)
+            })
+            .children(rows),
+    )
+}
+
+fn picker_search<S: HasViewState>(s: &mut S) -> Option<&mut TextEdit> {
+    s.view_state_mut()
+        .emoji_picker
+        .as_mut()
+        .map(|p| &mut p.search)
+}
+
+pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> Option<El> {
+    let picker = v.emoji_picker.as_ref()?;
+    let results = search_emoji(
+        &picker.search.text,
+        &v.composer.sources.custom_emoji,
+        EMOJI_PICKER_LIMIT,
+    );
+    let title = match picker.target {
+        EmojiPickerTarget::Composer => "Insert emoji",
+        EmojiPickerTarget::Reaction(_) => "Add reaction",
+    };
+    let first = results.first().cloned();
+    let cells = results.into_iter().enumerate().map(|(i, entry)| {
+        let shown = entry
+            .glyph()
+            .map_or_else(|| format!(":{}:", entry.name()), str::to_owned);
+        let label = entry.name().to_owned();
+        el().key(format!("emoji-{i}"))
+            .role("button")
+            .label(label.clone())
+            .help(format!(":{label}:"))
+            .min_w(32.0)
+            .h(32.0)
+            .px(4.0)
+            .radius(6.0)
+            .center()
+            .hover(p.raised)
+            .on_press(move |s: &mut S| s.view_state_mut().pick_emoji(&entry))
+            .child(
+                text(shown)
+                    .key("glyph")
+                    .font(HEADING)
+                    .color(p.text)
+                    .a11y_hidden(),
+            )
+    });
+    let search = text_input(&picker.search, BODY)
+        .key("emoji-search")
+        .single_line()
+        .label("Search emoji")
+        .placeholder("Search emoji", p.text_faint)
+        .color(p.text)
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .align_y(Align::Center)
+        .radius(6.0)
+        .fill(p.window)
+        .border(1.0, p.hairline)
+        .on_edit_opt(picker_search::<S>)
+        .on_submit(move |s: &mut S, _tx: &mut Tx| {
+            if let Some(entry) = &first {
+                s.view_state_mut().pick_emoji(entry);
+            }
+        });
+    Some(
+        col()
+            .key("emoji-picker")
+            .role("dialog")
+            .label(title)
+            .w_full()
+            .max_h(260.0)
+            .padding(8.0)
+            .gap(6.0)
+            .radius(8.0)
+            .fill(p.sidebar)
+            .border(1.0, p.hairline)
+            .on_escape(|s: &mut S, _tx: &mut Tx| s.view_state_mut().emoji_picker = None)
+            .child(
+                row()
+                    .key("emoji-header")
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .justify_between()
+                    .child(text(title).key("title").font(HEADING).color(p.text))
+                    .child(
+                        small_button(p, "emoji-close", "Close", false)
+                            .on_press(|s: &mut S| s.view_state_mut().emoji_picker = None),
+                    ),
+            )
+            .child(search)
+            .child(
+                row()
+                    .key("emoji-grid")
+                    .w_full()
+                    .flex_wrap()
+                    .gap(2.0)
+                    .children(cells),
+            ),
+    )
+}
+
+fn composer_body<S: HasViewState>(s: &mut S) -> &mut TextEdit {
+    &mut s.view_state_mut().composer.body
+}
+
+fn composer_topic<S: HasViewState>(s: &mut S) -> &mut TextEdit {
+    &mut s.view_state_mut().composer.new_topic
+}
+
+fn attach<S: HasViewState>(s: &mut S, tx: &mut Tx) {
+    let Some(key) = s.view_state().active_draft_key() else {
+        return;
+    };
+    tx.open_file(
+        FileDialogOptions::default(),
+        move |s: &mut S, result, _tx: &mut Tx| {
+            let v = s.view_state_mut();
+            match result {
+                Ok(Some(path)) => {
+                    v.composer.attach_error = None;
+                    v.pending_uploads.push(PendingUpload { key, path });
+                }
+                Ok(None) => {}
+                Err(e) => v.composer.attach_error = Some(e.to_string()),
+            }
+        },
+    );
+}
+
+/// Queues every dropped file for the active Draft.
+pub(crate) fn drop_files<S: HasViewState>(s: &mut S, paths: &[PathBuf], _tx: &mut Tx) {
+    let v = s.view_state_mut();
+    let Some(key) = v.active_draft_key() else {
+        return;
+    };
+    v.pending_uploads
+        .extend(paths.iter().map(|path| PendingUpload {
+            key: key.clone(),
+            path: path.clone(),
+        }));
+}
+
+/// The composer area: banners, the autocomplete popup, the emoji picker, the Topic name in
+/// new-Topic mode, the body, and the Attach, Emoji, and Send buttons.
+pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> El {
+    let c = &v.composer;
+    let Some(mode) = &c.mode else {
+        return row()
+            .key("composer")
+            .role("note")
+            .label("Pick a Conversation to write a message")
+            .h(40.0)
+            .mx(20.0)
+            .mb(16.0)
+            .px(14.0)
+            .center_y()
+            .radius(10.0)
+            .fill(p.raised)
+            .border(1.0, p.hairline)
+            .child(
+                text("Pick a Conversation to write a message")
+                    .key("placeholder")
+                    .font(BODY)
+                    .color(p.text_faint)
+                    .a11y_hidden(),
+            );
+    };
+    let placeholder = match mode {
+        ComposerMode::Reply(_) if !v.conversation.title.is_empty() => {
+            format!("Message {}", v.conversation.title)
+        }
+        ComposerMode::Reply(_) => "Message".to_owned(),
+        ComposerMode::NewTopic { channel_name, .. } => format!("Message #{channel_name}"),
+    };
+    let topic_row = match mode {
+        ComposerMode::NewTopic { channel_name, .. } => Some(
+            row()
+                .key("new-topic-row")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(format!("New topic in #{channel_name}"))
+                        .key("title")
+                        .font(SMALL)
+                        .color(p.text_muted),
+                )
+                .child(
+                    text_input(&c.new_topic, BODY)
+                        .key("topic-name")
+                        .single_line()
+                        .label("Topic name")
+                        .placeholder("Topic name", p.text_faint)
+                        .color(p.text)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h(30.0)
+                        .px(8.0)
+                        .align_y(Align::Center)
+                        .radius(6.0)
+                        .fill(p.raised)
+                        .border(1.0, p.hairline)
+                        .on_edit(composer_topic::<S>)
+                        .on_input_change(|s: &mut S, _tx: &mut Tx| {
+                            s.view_state_mut().collect_composer_edits();
+                        }),
+                )
+                .child(
+                    small_button(p, "leave-new-topic", "Cancel", false)
+                        .on_press(|s: &mut S| s.view_state_mut().leave_new_topic()),
+                ),
+        ),
+        ComposerMode::Reply(_) => None,
+    };
+    let body = text_input(&c.body, BODY)
+        .key("body")
+        .label("Message")
+        .placeholder(placeholder, p.text_faint)
+        .color(p.text)
+        .w_full()
+        .min_h(40.0)
+        .max_h(200.0)
+        .px(12.0)
+        .py(10.0)
+        .radius(8.0)
+        .fill(p.raised)
+        .border(1.0, p.hairline)
+        .active_descendant(
+            c.autocomplete
+                .as_ref()
+                .map(|a| format!("ac-{}", a.selected))
+                .unwrap_or_default(),
+        )
+        .on_edit(composer_body::<S>)
+        .on_input_change(|s: &mut S, _tx: &mut Tx| s.view_state_mut().collect_composer_edits())
+        .on_input_selection(|s: &mut S, _tx: &mut Tx| s.view_state_mut().refresh_autocomplete())
+        .on_submit(|s: &mut S, _tx: &mut Tx| {
+            let v = s.view_state_mut();
+            if v.composer.autocomplete.is_some() {
+                v.accept_autocomplete();
+            } else {
+                v.submit_draft();
+            }
+        });
+    let sending = c.send_state == SendState::Sending;
+    let controls = row()
+        .key("controls")
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(small_button(p, "attach", "Attach", false).on_press(attach::<S>))
+        .child(
+            small_button(p, "emoji", "Emoji", false)
+                .checked(matches!(
+                    v.emoji_picker.as_ref().map(|e| e.target),
+                    Some(EmojiPickerTarget::Composer)
+                ))
+                .on_press(|s: &mut S, tx: &mut Tx| {
+                    let v = s.view_state_mut();
+                    if matches!(
+                        v.emoji_picker.as_ref().map(|e| e.target),
+                        Some(EmojiPickerTarget::Composer)
+                    ) {
+                        v.emoji_picker = None;
+                    } else {
+                        v.open_emoji_picker(EmojiPickerTarget::Composer);
+                        tx.focus_when_shown("emoji-search", false);
+                    }
+                }),
+        )
+        .child(el().key("spacer").grow(1.0))
+        .child(
+            text("Shift+Return for a new line")
+                .key("hint")
+                .font(SMALL)
+                .color(p.text_faint),
+        )
+        .child(
+            small_button(p, "send", if sending { "Sending..." } else { "Send" }, true)
+                .disabled(sending)
+                .on_press(|s: &mut S| s.view_state_mut().submit_draft()),
+        );
+    col()
+        .key("composer")
+        .role("form")
+        .label("Message composer")
+        .w_full()
+        .px(20.0)
+        .pb(12.0)
+        .gap(6.0)
+        .children(banners::<S>(p, v))
+        .children(emoji_picker::<S>(p, v))
+        .children(autocomplete_popup::<S>(p, v))
+        .children(topic_row)
+        .child(body)
+        .child(controls)
+}

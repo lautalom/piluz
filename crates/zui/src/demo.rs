@@ -1,10 +1,12 @@
 //! A rich M1 demo state built from Zulip 13.5 message HTML, covering every block, inline, and
-//! widget the views draw, and an M2 variant with edits, reactions, typing, and unreads.
+//! widget the views draw, an M2 variant with edits, reactions, typing, and unreads, and an M3
+//! variant with a multi-line Draft and the write controls.
 
 use zmodel::{
     AccountId, AccountState, AppState, ChannelId, ChannelSummary, ConnectionState, ConversationKey,
-    DEFAULT_TYPING_EXPIRY_MS, MessageId, MessageView, PollOptionView, PollView, TodoTaskView,
-    TodoView, TopicSummary, TypingEntry, UserId, UserSummary, WidgetView,
+    CustomEmoji, DEFAULT_TYPING_EXPIRY_MS, DraftKey, DraftText, MessageId, MessageView,
+    PollOptionView, PollView, TodoTaskView, TodoView, TopicSummary, TypingEntry, UserId,
+    UserSummary, WidgetView,
 };
 
 use crate::ZuneViewState;
@@ -316,6 +318,58 @@ pub fn demo_live_app_state() -> AppState {
     app
 }
 
+/// The Draft [`demo_write_app_state`] leaves in the open Topic: two lines with a finished
+/// mention, a Topic link, and an emoji, ending in an open `@` mention for autocomplete.
+pub const DEMO_WRITE_DRAFT: &str =
+    "Thanks @**Iago**, the notes are in #**design>mockups** :tada:\nNext up: a review from @Cor";
+
+/// [`demo_live_app_state`] set up for writing: Organization custom emoji, more users to
+/// mention, a reply of the current user's with reactions, and a multi-line Draft in the open
+/// Topic.
+pub fn demo_write_app_state() -> AppState {
+    let mut app = demo_live_app_state();
+    let acct = &mut app.accounts[0];
+    let open = ConversationKey::channel_topic(GENERAL, TOPIC);
+    acct.custom_emoji = vec![
+        CustomEmoji {
+            id: "2".to_owned(),
+            name: "shipit".to_owned(),
+            source_url: "/user_avatars/2/emoji/images/2.png".to_owned(),
+        },
+        CustomEmoji {
+            id: "3".to_owned(),
+            name: "zune".to_owned(),
+            source_url: "/user_avatars/2/emoji/images/zune.png".to_owned(),
+        },
+    ];
+    acct.users.extend([
+        user(UserId(11), "Cordelia Chase"),
+        user(UserId(12), "Sam Smith"),
+        user(UserId(13), "Sam Smith"),
+    ]);
+    // 2026-12-20 10:30 UTC.
+    let t = 1_797_762_600;
+    let mut reply = message(
+        107,
+        (ME, "Ada Lovelace"),
+        t,
+        &open,
+        "<p>Composer next: mentions, Topic links, emoji, and attachments.</p>",
+        None,
+    );
+    reply.add_reaction("unicode_emoji", "1f680", "rocket", IAGO);
+    reply.add_reaction("unicode_emoji", "1f440", "eyes", CORDELIA);
+    acct.messages.upsert(reply);
+    acct.note_topic(GENERAL, TOPIC, MessageId(107));
+    acct.typing.clear();
+    acct.drafts.insert(
+        DraftKey::Conversation(open),
+        DraftText(DEMO_WRITE_DRAFT.to_owned()),
+    );
+    acct.draft_revision += 1;
+    app
+}
+
 impl ZuneViewState {
     /// A populated window for screenshots and manual checks: [`demo_app_state`] projected with
     /// the login form closed.
@@ -326,5 +380,15 @@ impl ZuneViewState {
     /// [`demo_live_app_state`] projected with the login form closed.
     pub fn demo_live() -> Self {
         Self::from_app_state(&demo_live_app_state())
+    }
+
+    /// [`demo_write_app_state`] projected with the Draft loaded and the caret at its end, so
+    /// the `@Cor` mention popup is open.
+    pub fn demo_write() -> Self {
+        let mut view = Self::from_app_state(&demo_write_app_state());
+        let end = view.composer.body.text.len();
+        view.composer.body.set_caret(end);
+        view.refresh_autocomplete();
+        view
     }
 }
