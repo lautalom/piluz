@@ -39,6 +39,6 @@ if [[ ! -s "$tmp_png" ]]; then
     echo "--snap produced no PNG" >&2
     exit 1
 fi
-head -c 8 "$tmp_png" | od -An -tx1 | grep -q '89 50 4e 47 0d 0a 1a 0a' \
+head -c 8 "$tmp_png" | od -An -tx1 | tr -s '[:space:]' ' ' | grep -q '89 50 4e 47 0d 0a 1a 0a' \
     || { echo "--snap output is not a PNG" >&2; exit 1; }
 echo "snap ok: $(wc -c < "$tmp_png" | tr -d ' ') bytes"

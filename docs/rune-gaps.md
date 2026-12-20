@@ -31,7 +31,8 @@ Gaps in `anomalyco/rune` at pinned commit `f89a243c4c26616d73d5c2773ac441ced71c4
 - What we needed: OS keychain storage for API keys on Linux (Secret Service) and macOS (Keychain), with zero secrets in plain config files.
 - What is missing: in `crates/rune-shell/src/credentials.rs` at `f89a243c`, only the Windows Credential Manager backend has been exercised against a real store. macOS Keychain and Linux Secret Service were compiled and unit-tested behind internal seams without live calls. All calls block and must run off the UI thread.
 - Source: `crates/rune-shell/src/credentials.rs` line 50 at `f89a243c` ([docs/ground-truth.md §1.7](ground-truth.md#17-platform-glue)).
-- Workaround: wrap `rune::credentials` behind `zplatform::SecretStore`, run calls on a background worker, and execute live Secret Service and Keychain smoke tests in M1. Keep a clean swap path to the `keyring` crate if a live backend fails.
+- Workaround: wrap `rune-shell::credentials` behind `zplatform::SecretStore` (`RuneSecretStore` with `rune-shell` features `["dbus", "desktop-shell"]`; `dbus` alone compiles only the stub returning `Unsupported`), run calls on a background worker, and execute live Secret Service and Keychain smoke tests in M1. Keep a clean swap path to the `keyring` crate if a live backend fails.
+- Verification update (`c24302a`): Linux Secret Service (`gnome-keyring-daemon` / `org.freedesktop.secrets`) passed the live `live_os_keychain_round_trip` test with `is_persistent() == true` and no leftover keyring entry. macOS Keychain live test is pending on `macm6`.
 - Upstream status: live test results can inform an upstream report or PR draft if bugs surface.
 
 ## Gap 5: `El::virtual_rows` limits selection, find, and accessibility to mounted rows
