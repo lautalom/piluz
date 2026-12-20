@@ -10,6 +10,8 @@ use zmodel::{
 };
 use zrender::{Block, Inline, RenderDoc};
 
+use crate::composer::{ComposerState, EditBoxState, EmojiPickerState, PendingUpload};
+
 /// Topics listed per Channel in the sidebar, most recent first.
 pub const SIDEBAR_TOPIC_CAP: usize = 50;
 
@@ -92,6 +94,9 @@ pub struct ReactionPill {
 #[derive(Clone, PartialEq, Eq)]
 pub struct MessageRow {
     pub id: MessageId,
+    pub sender_id: UserId,
+    /// Sent by the current user.
+    pub is_mine: bool,
     pub sender: String,
     pub timestamp: i64,
     pub body: RenderDoc,
@@ -106,6 +111,7 @@ impl fmt::Debug for MessageRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MessageRow")
             .field("id", &self.id)
+            .field("is_mine", &self.is_mine)
             .field("timestamp", &self.timestamp)
             .field("has_edited", &self.last_edit_timestamp.is_some())
             .field("blocks", &self.body.blocks.len())
@@ -256,7 +262,8 @@ impl LoginFormState {
 /// Everything the views draw, derived from [`AppState`], plus UI-local state that survives
 /// re-projection.
 ///
-/// `Debug` omits message bodies, decoded media, and login secrets.
+/// `Debug` omits message bodies, decoded media, login secrets, Draft and edit text, emoji
+/// searches, and local file paths.
 #[derive(Clone, Default)]
 pub struct ZuneViewState {
     pub organizations: Vec<OrgRailItem>,
@@ -278,6 +285,14 @@ pub struct ZuneViewState {
     pub pending_open_urls: Vec<String>,
     /// Changes whenever the Conversation or its messages change; keys the virtual list.
     pub messages_version: u64,
+    pub composer: ComposerState,
+    /// The inline edit box for the message being edited.
+    pub edit_box: EditBoxState,
+    pub emoji_picker: Option<EmojiPickerState>,
+    /// The message whose Delete button asked for confirmation.
+    pub confirm_delete: Option<MessageId>,
+    /// Files attached since `app` last called [`ZuneViewState::drain_uploads`].
+    pub pending_uploads: Vec<PendingUpload>,
 }
 
 impl fmt::Debug for ZuneViewState {
@@ -297,6 +312,11 @@ impl fmt::Debug for ZuneViewState {
             .field("pending_login", &self.pending_login)
             .field("pending_open_urls", &self.pending_open_urls.len())
             .field("messages_version", &self.messages_version)
+            .field("composer", &self.composer)
+            .field("edit_box", &self.edit_box)
+            .field("emoji_picker", &self.emoji_picker)
+            .field("confirm_delete", &self.confirm_delete)
+            .field("pending_uploads", &self.pending_uploads)
             .finish()
     }
 }
@@ -355,7 +375,9 @@ impl ZuneViewState {
 
     /// Re-projects `app` into the model-derived fields. UI-local state (media, spoilers,
     /// collapsed Channels, the login form, and pending intents) is kept. `messages_version`
-    /// changes only when the Conversation or its messages do.
+    /// changes only when the Conversation or its messages do, or the edit box or a Delete
+    /// confirmation changes how a row draws. Composer text follows the rules of
+    /// [`ZuneViewState::sync_composer_from_app_state`].
     pub fn sync_from_app_state(&mut self, app: &AppState) {
         self.organizations = app
             .accounts
@@ -391,7 +413,12 @@ impl ZuneViewState {
         {
             self.messages_version = self.messages_version.wrapping_add(1);
         }
+        if conversation.key != self.conversation.key {
+            self.emoji_picker = None;
+            self.confirm_delete = None;
+        }
         self.conversation = conversation;
+        self.sync_composer_inner(app, true);
     }
 
     fn project_sidebar(&self, acct: &AccountState) -> SidebarView {
@@ -496,6 +523,8 @@ fn project_conversation(acct: &AccountState) -> ConversationView {
             .iter()
             .map(|m| MessageRow {
                 id: m.id,
+                sender_id: m.sender_id,
+                is_mine: acct.user_id == Some(m.sender_id),
                 sender: m.sender_name.clone(),
                 timestamp: m.timestamp,
                 body: m.body.clone(),
