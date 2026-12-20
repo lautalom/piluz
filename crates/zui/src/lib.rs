@@ -19,10 +19,10 @@ mod widget;
 #[cfg(test)]
 mod tests;
 
-pub use demo::{DEMO_REALM, demo_app_state};
+pub use demo::{DEMO_REALM, demo_app_state, demo_live_app_state};
 pub use state::{
     ChannelRow, ConversationView, DmRow, HasViewState, LoginFormState, LoginSubmission, MessageRow,
-    OrgRailItem, SIDEBAR_TOPIC_CAP, SidebarView, StatusView, TopicRow, ZuneViewState,
+    OrgRailItem, ReactionPill, SIDEBAR_TOPIC_CAP, SidebarView, StatusView, TopicRow, ZuneViewState,
 };
 pub use view::view;
 pub use zmodel::UiAction;

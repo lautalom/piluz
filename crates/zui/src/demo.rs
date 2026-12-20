@@ -1,10 +1,10 @@
 //! A rich M1 demo state built from Zulip 13.5 message HTML, covering every block, inline, and
-//! widget the views draw.
+//! widget the views draw, and an M2 variant with edits, reactions, typing, and unreads.
 
 use zmodel::{
     AccountId, AccountState, AppState, ChannelId, ChannelSummary, ConnectionState, ConversationKey,
-    MessageId, MessageView, PollOptionView, PollView, TodoTaskView, TodoView, TopicSummary, UserId,
-    UserSummary, WidgetView,
+    DEFAULT_TYPING_EXPIRY_MS, MessageId, MessageView, PollOptionView, PollView, TodoTaskView,
+    TodoView, TopicSummary, TypingEntry, UserId, UserSummary, WidgetView,
 };
 
 use crate::ZuneViewState;
@@ -265,10 +265,66 @@ pub fn demo_app_state() -> AppState {
     }
 }
 
+/// [`demo_app_state`] with live-event state: an edited message, reactions from several users
+/// (some by the current user), Iago typing in the open Topic, and unreads in other Topics and
+/// a Direct Message.
+pub fn demo_live_app_state() -> AppState {
+    let mut app = demo_app_state();
+    let acct = &mut app.accounts[0];
+    let open = ConversationKey::channel_topic(GENERAL, TOPIC);
+    // 2026-12-20 10:20 UTC, after the last rich message.
+    let t = 1_797_762_000;
+    let mut shipping = message(
+        106,
+        (CORDELIA, "Cordelia Lear"),
+        t,
+        &open,
+        "<p>Live updates are in. Reactions and typing show up without a reload.</p>",
+        None,
+    );
+    shipping.last_edit_timestamp = Some(t + 90);
+    for user in [IAGO, CORDELIA, ME] {
+        shipping.add_reaction("unicode_emoji", "1f44d", "thumbs_up", user);
+    }
+    shipping.add_reaction("unicode_emoji", "1f389", "tada", IAGO);
+    shipping.add_reaction("realm_emoji", "2", "shipit", ME);
+    acct.messages.upsert(shipping);
+    acct.note_topic(GENERAL, TOPIC, MessageId(106));
+    if let Some(todo) = acct.messages.get_mut(MessageId(105)) {
+        todo.add_reaction("unicode_emoji", "1f389", "tada", IAGO);
+        todo.add_reaction("unicode_emoji", "1f389", "tada", CORDELIA);
+        todo.add_reaction("zulip_extra_emoji", "zulip", "zulip", CORDELIA);
+    }
+
+    acct.typing.insert(
+        open,
+        vec![TypingEntry {
+            user_id: IAGO,
+            expires_at_ms: DEFAULT_TYPING_EXPIRY_MS,
+        }],
+    );
+
+    acct.unread
+        .add_channel_message(MessageId(88), GENERAL, "welcome");
+    acct.unread
+        .add_channel_message(MessageId(89), GENERAL, "welcome");
+    acct.unread
+        .add_channel_message(MessageId(59), DESIGN, "icons");
+    if let ConversationKey::DirectMessage(users) = ConversationKey::direct_message([ME, IAGO]) {
+        acct.unread.add_dm_message(MessageId(129), &users);
+    }
+    app
+}
+
 impl ZuneViewState {
     /// A populated window for screenshots and manual checks: [`demo_app_state`] projected with
     /// the login form closed.
     pub fn demo_rich() -> Self {
         Self::from_app_state(&demo_app_state())
+    }
+
+    /// [`demo_live_app_state`] projected with the login form closed.
+    pub fn demo_live() -> Self {
+        Self::from_app_state(&demo_live_app_state())
     }
 }

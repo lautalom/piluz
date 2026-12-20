@@ -76,7 +76,19 @@ pub struct SidebarView {
     pub direct_messages: Vec<DmRow>,
 }
 
-/// One message in the Conversation pane. `Debug` omits the sender name and body.
+/// One emoji under a message: how many users reacted with it and whether the current user
+/// is one of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReactionPill {
+    pub emoji_name: String,
+    pub emoji_code: String,
+    pub reaction_type: String,
+    pub count: usize,
+    pub reacted_by_me: bool,
+}
+
+/// One message in the Conversation pane. `Debug` omits the sender name, body, widget text,
+/// and reaction emoji.
 #[derive(Clone, PartialEq, Eq)]
 pub struct MessageRow {
     pub id: MessageId,
@@ -84,6 +96,10 @@ pub struct MessageRow {
     pub timestamp: i64,
     pub body: RenderDoc,
     pub widget: Option<WidgetView>,
+    /// Seconds since the epoch of the last content edit; `None` if never edited.
+    pub last_edit_timestamp: Option<i64>,
+    /// In the model's `(reaction_type, emoji_code)` order.
+    pub reactions: Vec<ReactionPill>,
 }
 
 impl fmt::Debug for MessageRow {
@@ -91,8 +107,10 @@ impl fmt::Debug for MessageRow {
         f.debug_struct("MessageRow")
             .field("id", &self.id)
             .field("timestamp", &self.timestamp)
+            .field("has_edited", &self.last_edit_timestamp.is_some())
             .field("blocks", &self.body.blocks.len())
             .field("has_widget", &self.widget.is_some())
+            .field("reactions", &self.reactions.len())
             .finish_non_exhaustive()
     }
 }
@@ -102,6 +120,8 @@ pub struct ConversationView {
     pub key: Option<ConversationKey>,
     pub title: String,
     pub messages: Vec<MessageRow>,
+    /// "Iago is typing…" and similar, or `None` when nobody else is typing here.
+    pub typing_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -130,7 +150,18 @@ impl StatusView {
     }
 }
 
-/// What the login form hands to `app`. `Debug` prints only the server URL.
+/// The server URL as `Debug` may print it. A URL with userinfo (`@`), a query (`?`), or a
+/// fragment (`#`) can carry a pasted credential, so it prints as `[REDACTED]`.
+fn debug_realm_url(url: &str) -> &str {
+    if url.contains(['@', '?', '#']) {
+        "[REDACTED]"
+    } else {
+        url
+    }
+}
+
+/// What the login form hands to `app`. `Debug` prints only the server URL, and only when it
+/// cannot hold a credential. Dropping it clears the email and API key strings.
 #[derive(Clone, PartialEq, Eq)]
 pub struct LoginSubmission {
     pub realm_url: String,
@@ -138,18 +169,36 @@ pub struct LoginSubmission {
     pub api_key: String,
 }
 
+impl LoginSubmission {
+    /// Moves the email and API key out, leaving empty strings behind. `Drop` forbids
+    /// destructuring the struct, so callers that need owned credentials use this.
+    pub fn into_credentials(mut self) -> (String, String) {
+        (
+            std::mem::take(&mut self.email),
+            std::mem::take(&mut self.api_key),
+        )
+    }
+}
+
+impl Drop for LoginSubmission {
+    fn drop(&mut self) {
+        self.email.clear();
+        self.api_key.clear();
+    }
+}
+
 impl fmt::Debug for LoginSubmission {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LoginSubmission")
-            .field("realm_url", &self.realm_url)
+            .field("realm_url", &debug_realm_url(&self.realm_url))
             .field("email", &"[REDACTED]")
             .field("api_key", &"[REDACTED]")
             .finish()
     }
 }
 
-/// The add-Organization form. `Debug` omits the email and API key, and prints only whether an
-/// error is shown.
+/// The add-Organization form. `Debug` omits the email and API key, redacts a server URL that
+/// could hold a credential, and prints only whether an error is shown.
 #[derive(Clone, PartialEq)]
 pub struct LoginFormState {
     pub open: bool,
@@ -178,7 +227,7 @@ impl fmt::Debug for LoginFormState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LoginFormState")
             .field("open", &self.open)
-            .field("realm_url", &self.realm_url.text)
+            .field("realm_url", &debug_realm_url(&self.realm_url.text))
             .field("email", &"[REDACTED]")
             .field("api_key", &"[REDACTED]")
             .field("submitting", &self.submitting)
@@ -435,6 +484,10 @@ fn project_conversation(acct: &AccountState) -> ConversationView {
         Some(ConversationKey::DirectMessage(users)) => dm_label(acct, users),
         None => String::new(),
     };
+    let typing_label = acct
+        .active_conversation
+        .as_ref()
+        .and_then(|conv| typing_label(acct, conv));
     ConversationView {
         key: acct.active_conversation.clone(),
         title,
@@ -447,8 +500,34 @@ fn project_conversation(acct: &AccountState) -> ConversationView {
                 timestamp: m.timestamp,
                 body: m.body.clone(),
                 widget: m.widget.clone(),
+                last_edit_timestamp: m.last_edit_timestamp,
+                reactions: m
+                    .reactions
+                    .iter()
+                    .map(|r| ReactionPill {
+                        emoji_name: r.emoji_name.clone(),
+                        emoji_code: r.emoji_code.clone(),
+                        reaction_type: r.reaction_type.clone(),
+                        count: r.user_ids.len(),
+                        reacted_by_me: acct.user_id.is_some_and(|me| r.user_ids.contains(&me)),
+                    })
+                    .collect(),
             })
             .collect(),
+        typing_label,
+    }
+}
+
+/// Who is typing in `conv`, by name: one, two, or the first two and a count of the rest.
+fn typing_label(acct: &AccountState, conv: &ConversationKey) -> Option<String> {
+    let typers = acct.active_typers(conv);
+    let names: Vec<&str> = typers.iter().map(|u| user_name(acct, *u)).collect();
+    match names[..] {
+        [] => None,
+        [one] => Some(format!("{one} is typing…")),
+        [a, b] => Some(format!("{a} and {b} are typing…")),
+        [a, b, _] => Some(format!("{a}, {b}, and 1 other are typing…")),
+        [a, b, ref rest @ ..] => Some(format!("{a}, {b}, and {} others are typing…", rest.len())),
     }
 }
 

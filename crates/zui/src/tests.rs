@@ -3,10 +3,15 @@
 use std::collections::BTreeSet;
 
 use rune::{Env, Pixels, Runtime, TextEdit};
-use zmodel::{AppState, ChannelId, ConversationKey, MessageId, UiAction, UserId, WidgetView};
+use zmodel::{
+    AccountState, AppState, ChannelId, ConversationKey, MessageId, MessageView, ModelInput,
+    TypingEntry, UiAction, UserId, UserSummary, VisibilityPolicy, WidgetView,
+};
 use zrender::{Block, Inline};
 
-use crate::{DEMO_REALM, LoginFormState, LoginSubmission, ZuneViewState, demo_app_state};
+use crate::{
+    DEMO_REALM, LoginFormState, LoginSubmission, ReactionPill, ZuneViewState, demo_app_state,
+};
 
 const EMAIL: &str = "owner@zune.test";
 const API_KEY: &str = "abcdEFGH1234ijklMNOP5678qrstUVWX";
@@ -530,4 +535,549 @@ fn connected_organization_without_rows_shows_empty_labels() {
         "no Organization: skeleton bars"
     );
     assert!(rt.find("dms-empty").is_none());
+}
+
+// Live updates. `zui` has no `zapi` dependency, so these tests cannot build `ZulipEvent`s for
+// `zmodel::reduce`. Each helper below makes the change the reducer makes for that event, through
+// public `zmodel` APIs, and re-projects. Typing expiry goes through `reduce(ModelInput::Tick)`.
+
+const ME: UserId = UserId(10);
+const IAGO: UserId = UserId(8);
+const CORDELIA: UserId = UserId(9);
+const GENERAL: ChannelId = ChannelId(3);
+const DESIGN: ChannelId = ChannelId(9);
+
+/// A runtime on a model the test changes, re-projected after every change.
+struct Live {
+    app: AppState,
+    rt: Runtime<ZuneViewState>,
+}
+
+impl Live {
+    fn new(app: AppState) -> Self {
+        let rt = runtime(ZuneViewState::from_app_state(&app));
+        Self { app, rt }
+    }
+
+    fn acct(&mut self) -> &mut AccountState {
+        &mut self.app.accounts[0]
+    }
+
+    /// Re-projects the model, as `app` does after each reduced input, and renders.
+    fn sync(&mut self) {
+        let app = self.app.clone();
+        self.rt.update(move |s, _tx| s.sync_from_app_state(&app));
+        settle(&mut self.rt);
+    }
+
+    fn change(&mut self, f: impl FnOnce(&mut AccountState)) {
+        f(self.acct());
+        self.sync();
+    }
+
+    fn message(&mut self, id: u64, f: impl FnOnce(&mut MessageView)) {
+        self.change(|acct| {
+            let Some(m) = acct.messages.get_mut(MessageId(id)) else {
+                panic!("message {id} not in the window");
+            };
+            f(m);
+        });
+    }
+
+    /// The text of the live element whose path ends with `suffix`.
+    fn text(&self, suffix: &str) -> Option<String> {
+        self.rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.path.ends_with(suffix))
+            .and_then(|e| e.text)
+    }
+
+    /// Every text drawn under the live element `prefix`, joined.
+    fn texts_under(&self, prefix: &str) -> String {
+        let needle = format!("{prefix}/");
+        self.rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.path.contains(&needle))
+            .filter_map(|e| e.text)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Name, count, and highlight of the projected pill `i` under `message`.
+    fn reaction(&self, message: u64, i: usize) -> Option<(&str, usize, bool)> {
+        self.rt
+            .state
+            .conversation
+            .messages
+            .iter()
+            .find(|m| m.id == MessageId(message))
+            .and_then(|m| m.reactions.get(i))
+            .map(|r: &ReactionPill| (r.emoji_name.as_str(), r.count, r.reacted_by_me))
+    }
+}
+
+fn open_topic() -> ConversationKey {
+    ConversationKey::channel_topic(GENERAL, "M1 demo")
+}
+
+fn live_message(id: u64, sender: (UserId, &str), html: &str) -> MessageView {
+    MessageView {
+        id: MessageId(id),
+        sender_id: sender.0,
+        sender_name: sender.1.to_owned(),
+        timestamp: 1_797_765_000,
+        conversation: open_topic(),
+        body: zrender::parse_zulip_html(html, DEMO_REALM),
+        flags: Vec::new(),
+        widget: None,
+        last_edit_timestamp: None,
+        reactions: Vec::new(),
+        submessages: Vec::new(),
+    }
+}
+
+/// What the reducer does for a `message` event: the sender stops typing, the message is
+/// unread unless flagged read, and it joins the open window.
+fn arrive(acct: &mut AccountState, view: MessageView) {
+    let conv = view.conversation.clone();
+    if let Some(entries) = acct.typing.get_mut(&conv) {
+        entries.retain(|e| e.user_id != view.sender_id);
+        if entries.is_empty() {
+            acct.typing.remove(&conv);
+        }
+    }
+    if !view.has_flag("read") {
+        acct.unread.add_message(view.id, &conv);
+    }
+    acct.note_conversation(&conv, view.id);
+    acct.messages.upsert(view);
+}
+
+/// What the reducer does for a `typing` event with `op: "start"`.
+fn start_typing(acct: &mut AccountState, now_ms: u64, user: UserId) {
+    let entry = TypingEntry {
+        user_id: user,
+        expires_at_ms: now_ms + acct.typing_expiry_ms,
+    };
+    let entries = acct.typing.entry(open_topic()).or_default();
+    match entries.binary_search_by_key(&user, |e| e.user_id) {
+        Ok(i) => entries[i] = entry,
+        Err(i) => entries.insert(i, entry),
+    }
+}
+
+/// What the reducer does for a `typing` event with `op: "stop"`.
+fn stop_typing(acct: &mut AccountState, user: UserId) {
+    let conv = open_topic();
+    if let Some(entries) = acct.typing.get_mut(&conv) {
+        entries.retain(|e| e.user_id != user);
+        if entries.is_empty() {
+            acct.typing.remove(&conv);
+        }
+    }
+}
+
+#[test]
+fn live_message_arrival_extends_the_message_list() {
+    let mut live = Live::new(demo_app_state());
+    assert!(live.rt.find("m106").is_none());
+    let version = live.rt.state.messages_version;
+
+    live.change(|acct| {
+        arrive(
+            acct,
+            live_message(
+                106,
+                (CORDELIA, "Cordelia Lear"),
+                "<p>Fresh off the queue</p>",
+            ),
+        );
+    });
+
+    assert_eq!(live.rt.state.messages_version, version + 1);
+    assert_eq!(live.rt.state.conversation.messages.len(), 6);
+    assert_eq!(live.rt.state.conversation.messages[5].id, MessageId(106));
+    assert!(
+        live.rt.find("m106").is_some(),
+        "the list sticks to the new bottom row"
+    );
+    assert!(
+        live.texts_under("m106/body")
+            .contains("Fresh off the queue")
+    );
+    assert!(live.rt.find("m105").is_some(), "older rows keep their keys");
+}
+
+#[test]
+fn content_edits_rerender_and_mark_only_user_edits() {
+    let mut app = demo_app_state();
+    arrive(
+        &mut app.accounts[0],
+        live_message(106, (IAGO, "Iago"), "<p>first draft</p>"),
+    );
+    let mut live = Live::new(app);
+    assert!(live.texts_under("m106/body").contains("first draft"));
+    assert!(live.rt.find("m106/meta/edited").is_none());
+
+    // `rendering_only: true`: the server re-rendered the body; the edit timestamp stays unset.
+    live.message(106, |m| {
+        m.body = zrender::parse_zulip_html("<p>first draft, re-rendered</p>", DEMO_REALM);
+    });
+    assert!(
+        live.texts_under("m106/body")
+            .contains("first draft, re-rendered")
+    );
+    assert!(
+        live.rt.find("m106/meta/edited").is_none(),
+        "a re-render is not an edit"
+    );
+
+    // A user edit sets `last_edit_timestamp`.
+    live.message(106, |m| {
+        m.body = zrender::parse_zulip_html("<p>second draft</p>", DEMO_REALM);
+        m.last_edit_timestamp = Some(1_797_765_060);
+    });
+    let body = live.texts_under("m106/body");
+    assert!(
+        body.contains("second draft") && !body.contains("first draft"),
+        "{body}"
+    );
+    assert!(live.rt.find("m106/meta/edited").is_some());
+    assert_eq!(live.text("m106/meta/edited").as_deref(), Some("(edited)"));
+    assert!(
+        !format!("{:?}", live.rt.state.conversation.messages[5]).contains("second draft"),
+        "MessageRow Debug stays redacted"
+    );
+}
+
+#[test]
+fn deleted_message_leaves_the_view() {
+    let mut live = Live::new(demo_app_state());
+    assert!(live.rt.find("m105").is_some());
+
+    live.change(|acct| {
+        acct.unread.mark_read(&[MessageId(105)]);
+        acct.messages.remove(MessageId(105));
+    });
+
+    assert!(live.rt.find("m105").is_none(), "deleted row unmounted");
+    assert!(live.rt.find("m104").is_some(), "neighbour still shown");
+    assert_eq!(live.rt.state.conversation.messages.len(), 4);
+    assert_eq!(
+        live.rt.state.conversation.messages.last().map(|m| m.id),
+        Some(MessageId(104))
+    );
+}
+
+#[test]
+fn reactions_count_highlight_and_disappear() {
+    let mut live = Live::new(demo_app_state());
+    assert!(
+        live.rt.find("m105/reactions").is_none(),
+        "no reactions row by default"
+    );
+
+    live.message(105, |m| {
+        m.add_reaction("unicode_emoji", "1f44d", "thumbs_up", IAGO)
+    });
+    assert!(live.rt.find("m105/reactions/rx-0").is_some());
+    assert_eq!(live.reaction(105, 0), Some(("thumbs_up", 1, false)));
+    assert_eq!(
+        live.text("m105/reactions/rx-0/emoji").as_deref(),
+        Some("👍")
+    );
+    assert_eq!(live.text("m105/reactions/rx-0/count").as_deref(), Some("1"));
+    assert_eq!(
+        live.rt
+            .find_all_by_role("img", "thumbs_up reaction, 1")
+            .len(),
+        1
+    );
+
+    // The current user's reaction raises the count and highlights the pill.
+    live.message(105, |m| {
+        m.add_reaction("unicode_emoji", "1f44d", "thumbs_up", ME)
+    });
+    assert_eq!(live.reaction(105, 0), Some(("thumbs_up", 2, true)));
+    assert_eq!(live.text("m105/reactions/rx-0/count").as_deref(), Some("2"));
+    assert_eq!(
+        live.rt
+            .find_all_by_role("img", "thumbs_up reaction, 2, you reacted")
+            .len(),
+        1
+    );
+
+    // A custom emoji falls back to its name. `realm_emoji` sorts before `unicode_emoji`.
+    live.message(105, |m| {
+        m.add_reaction("realm_emoji", "2", "shipit", CORDELIA)
+    });
+    assert_eq!(
+        live.text("m105/reactions/rx-0/emoji").as_deref(),
+        Some(":shipit:")
+    );
+    assert_eq!(
+        live.text("m105/reactions/rx-1/emoji").as_deref(),
+        Some("👍")
+    );
+
+    // Removing reactions lowers the count, then drops the pill at zero.
+    live.message(105, |m| m.remove_reaction("unicode_emoji", "1f44d", ME));
+    assert_eq!(live.reaction(105, 1), Some(("thumbs_up", 1, false)));
+    live.message(105, |m| m.remove_reaction("unicode_emoji", "1f44d", IAGO));
+    assert_eq!(live.reaction(105, 0).map(|(name, ..)| name), Some("shipit"));
+    assert!(live.reaction(105, 1).is_none(), "thumbs_up gone at zero");
+    assert!(live.rt.find("m105/reactions/rx-1").is_none());
+    live.message(105, |m| m.remove_reaction("realm_emoji", "2", CORDELIA));
+    assert!(live.reaction(105, 0).is_none());
+    assert!(live.rt.find("m105/reactions/rx-0").is_none());
+    assert!(live.rt.find("m105/reactions").is_none());
+}
+
+#[test]
+fn typing_indicator_follows_start_stop_expiry_and_messages() {
+    let mut live = Live::new(demo_app_state());
+    assert!(live.rt.find("typing-indicator").is_none());
+    assert_eq!(live.rt.state.conversation.typing_label, None);
+    let version = live.rt.state.messages_version;
+
+    live.change(|acct| start_typing(acct, 0, IAGO));
+    assert_eq!(
+        live.text("typing-indicator/label").as_deref(),
+        Some("Iago is typing…")
+    );
+    assert_eq!(
+        live.rt.state.messages_version, version,
+        "typing leaves the list alone"
+    );
+
+    live.change(|acct| stop_typing(acct, IAGO));
+    assert!(live.rt.find("typing-indicator").is_none(), "stop clears it");
+
+    // Expiry: a Tick past `expires_at_ms` prunes the entry.
+    live.change(|acct| start_typing(acct, 1_000, IAGO));
+    assert!(live.rt.find("typing-indicator").is_some());
+    let expiry = 1_000 + live.app.accounts[0].typing_expiry_ms;
+    zmodel::reduce(&mut live.app, ModelInput::Tick { now_ms: expiry - 1 });
+    live.sync();
+    assert!(
+        live.rt.find("typing-indicator").is_some(),
+        "still within expiry"
+    );
+    zmodel::reduce(&mut live.app, ModelInput::Tick { now_ms: expiry });
+    live.sync();
+    assert!(live.rt.find("typing-indicator").is_none(), "expired");
+
+    // A message from the typer clears them; others keep typing.
+    let now = live.app.now_ms;
+    live.change(|acct| {
+        start_typing(acct, now, IAGO);
+        start_typing(acct, now, CORDELIA);
+    });
+    assert_eq!(
+        live.text("typing-indicator/label").as_deref(),
+        Some("Iago and Cordelia Lear are typing…")
+    );
+    live.change(|acct| arrive(acct, live_message(106, (IAGO, "Iago"), "<p>done</p>")));
+    assert_eq!(
+        live.text("typing-indicator/label").as_deref(),
+        Some("Cordelia Lear is typing…")
+    );
+}
+
+#[test]
+fn typing_label_names_two_and_counts_the_rest() {
+    let mut app = demo_app_state();
+    let acct = &mut app.accounts[0];
+    for (id, name) in [(11, "Hamlet"), (12, "Othello"), (13, "Prospero")] {
+        acct.users.insert(
+            UserId(id),
+            UserSummary {
+                id: UserId(id),
+                full_name: name.to_owned(),
+                is_bot: false,
+            },
+        );
+    }
+    let label = |app: &AppState| ZuneViewState::from_app_state(app).conversation.typing_label;
+    start_typing(&mut app.accounts[0], 0, IAGO);
+    start_typing(&mut app.accounts[0], 0, CORDELIA);
+    start_typing(&mut app.accounts[0], 0, UserId(11));
+    assert_eq!(
+        label(&app).as_deref(),
+        Some("Iago, Cordelia Lear, and 1 other are typing…")
+    );
+    start_typing(&mut app.accounts[0], 0, UserId(12));
+    start_typing(&mut app.accounts[0], 0, UserId(13));
+    assert_eq!(
+        label(&app).as_deref(),
+        Some("Iago, Cordelia Lear, and 3 others are typing…")
+    );
+}
+
+fn topic_badge(live: &Live, channel: usize, topic: usize) -> Option<String> {
+    let key = format!("channel-{channel}/topic-{topic}/unread/count");
+    live.text(&key)
+}
+
+fn channel_badge(live: &Live, channel: usize) -> Option<String> {
+    live.text(&format!("channel-{channel}/header/unread/count"))
+}
+
+#[test]
+fn live_topic_mutes_and_read_flags_update_sidebar_counts() {
+    let mut app = demo_app_state();
+    app.accounts[0]
+        .unread
+        .add_channel_message(MessageId(91), DESIGN, "mockups");
+    let mut live = Live::new(app);
+    // design › mockups holds messages 120 and 91.
+    assert_eq!(channel_badge(&live, 9).as_deref(), Some("2"));
+    assert_eq!(topic_badge(&live, 9, 0).as_deref(), Some("2"));
+    assert_eq!(live.rt.state.status.total_unread, 3);
+
+    // `user_topic` with visibility_policy 1 (muted).
+    live.change(|acct| {
+        acct.unread
+            .set_topic_policy(DESIGN, "mockups", VisibilityPolicy::Muted);
+    });
+    let mockups = &live.rt.state.sidebar.channels[1].topics[0];
+    assert!(mockups.muted);
+    assert_eq!(live.rt.state.sidebar.channels[1].unread, 0);
+    assert!(
+        channel_badge(&live, 9).is_none(),
+        "muted Topic leaves the Channel count"
+    );
+    assert!(
+        topic_badge(&live, 9, 0).is_none(),
+        "muted Topic hides its badge"
+    );
+
+    // visibility_policy 0 (none) unmutes it.
+    live.change(|acct| {
+        acct.unread
+            .set_topic_policy(DESIGN, "mockups", VisibilityPolicy::None);
+    });
+    assert!(!live.rt.state.sidebar.channels[1].topics[0].muted);
+    assert_eq!(channel_badge(&live, 9).as_deref(), Some("2"));
+
+    // `update_message_flags` add `read`.
+    live.change(|acct| acct.unread.mark_read(&[MessageId(120)]));
+    assert_eq!(topic_badge(&live, 9, 0).as_deref(), Some("1"));
+    assert_eq!(channel_badge(&live, 9).as_deref(), Some("1"));
+    let dm = ConversationKey::direct_message([ME, IAGO]);
+    live.change(|acct| acct.unread.mark_read(&[MessageId(130)]));
+    assert!(live.text("dm-0/unread/count").is_none());
+    assert_eq!(live.rt.state.status.total_unread, 1);
+
+    // `update_message_flags` remove `read` restores both.
+    live.change(|acct| {
+        acct.unread.add_message(
+            MessageId(120),
+            &ConversationKey::channel_topic(DESIGN, "mockups"),
+        );
+        acct.unread.add_message(MessageId(130), &dm);
+    });
+    assert_eq!(topic_badge(&live, 9, 0).as_deref(), Some("2"));
+    assert_eq!(live.text("dm-0/unread/count").as_deref(), Some("1"));
+    assert_eq!(live.rt.state.status.total_unread, 3);
+}
+
+#[test]
+fn login_debug_redacts_realm_urls_that_can_hold_credentials() {
+    let leaky = [
+        "https://owner%40zune.test:hunter2@chat.zune.test/",
+        "https://chat.zune.test/?api_key=abcdEFGH1234",
+        "https://chat.zune.test/#token=abcdEFGH1234",
+    ];
+    for url in leaky {
+        let sub = LoginSubmission {
+            realm_url: url.to_owned(),
+            email: EMAIL.to_owned(),
+            api_key: API_KEY.to_owned(),
+        };
+        let form = LoginFormState {
+            realm_url: TextEdit::new(url),
+            ..LoginFormState::default()
+        };
+        for dbg in [format!("{sub:?}"), format!("{form:?}")] {
+            assert!(
+                !dbg.contains("hunter2") && !dbg.contains("abcdEFGH1234"),
+                "{dbg}"
+            );
+            assert!(!dbg.contains("chat.zune.test"), "{dbg}");
+            assert!(dbg.contains("[REDACTED]"), "{dbg}");
+        }
+    }
+    let plain = LoginFormState {
+        realm_url: TextEdit::new(DEMO_REALM),
+        ..LoginFormState::default()
+    };
+    assert!(
+        format!("{plain:?}").contains(DEMO_REALM),
+        "a plain URL still prints"
+    );
+}
+
+#[test]
+fn login_submission_hands_over_credentials() {
+    let sub = LoginSubmission {
+        realm_url: DEMO_REALM.to_owned(),
+        email: EMAIL.to_owned(),
+        api_key: API_KEY.to_owned(),
+    };
+    assert_eq!(
+        sub.into_credentials(),
+        (EMAIL.to_owned(), API_KEY.to_owned())
+    );
+}
+
+#[test]
+fn demo_live_shows_edits_reactions_typing_and_unreads() {
+    let view = ZuneViewState::demo_live();
+    let Some(newest) = view.conversation.messages.last() else {
+        panic!("demo_live has no messages");
+    };
+    assert_eq!(newest.id, MessageId(106));
+    assert!(newest.last_edit_timestamp.is_some());
+    let pills: Vec<(&str, usize, bool)> = newest
+        .reactions
+        .iter()
+        .map(|r| (r.emoji_name.as_str(), r.count, r.reacted_by_me))
+        .collect();
+    assert_eq!(
+        pills,
+        [
+            ("shipit", 1, true),
+            ("tada", 1, false),
+            ("thumbs_up", 3, true)
+        ],
+        "model order: reaction type, then emoji code"
+    );
+    assert_eq!(
+        view.conversation.typing_label.as_deref(),
+        Some("Iago is typing…")
+    );
+    assert_eq!(view.sidebar.channels[0].topics[1].name, "welcome");
+    assert_eq!(view.sidebar.channels[0].topics[1].unread, 2);
+    assert_eq!(view.sidebar.direct_messages[0].unread, 2);
+
+    let rt = runtime(view);
+    assert!(rt.find("m106/meta/edited").is_some());
+    assert!(rt.find("m106/reactions/rx-2").is_some());
+    assert!(rt.find("m105/reactions/rx-0").is_some());
+    assert!(rt.find("typing-indicator").is_some());
+    // The audit also flags M1 rows (sidebar badges, spoilers, todo tasks); check only the
+    // elements this milestone adds.
+    let new_issues: Vec<_> = rt
+        .a11y_audit()
+        .into_iter()
+        .filter(|i| {
+            i.key.as_deref().is_some_and(|k| {
+                k.starts_with("rx-") || ["reactions", "edited", "typing-indicator"].contains(&k)
+            })
+        })
+        .collect();
+    assert!(new_issues.is_empty(), "{new_issues:?}");
 }
