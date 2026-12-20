@@ -6,12 +6,19 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+name = "app"
+path = "src/lib.rs"
+
 [[bin]]
 name = "zune"
 path = "src/main.rs"
 
 [dependencies]
 rune.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
+url.workspace = true
 zapi = { workspace = true, features = ["client"] }
 zmodel.workspace = true
 zplatform.workspace = true
@@ -23,11 +30,21 @@ tracing.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+tempfile.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
+zmock = { path = "../../tools/zmock" }
 
 [[test]]
 name = "redaction"
 path = "../../tests/redaction.rs"
+
+[[test]]
+name = "m1_flow"
+path = "../../tests/m1_flow.rs"
+
+[[test]]
+name = "m1_docker"
+path = "../../tests/m1_docker.rs"
 
 [lints]
 workspace = true

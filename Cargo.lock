@@ -17,9 +17,13 @@ version = "0.0.0"
 dependencies = [
  "rune",
  "serde_json",
+ "tempfile",
+ "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
  "zapi",
+ "zmock",
  "zmodel",
  "zplatform",
  "zrender",

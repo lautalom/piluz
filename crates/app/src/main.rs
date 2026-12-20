@@ -1,16 +1,27 @@
-//! Zune desktop client. This crate only wires the other crates together: no SQL or HTTP
+//! Zune desktop client. This binary only wires the other crates together: no SQL or HTTP
 //! calls of its own.
 
 #![forbid(unsafe_code)]
 
-use rune::AppSpec;
-use zmodel::AppState;
-use zui::ZuneViewState;
+use app::AppHost;
+use rune::{AppSpec, Tx, Waker};
 
-/// Initial window state: the empty model projected for the views. M1 replaces this with
-/// cached state loaded from `zstore` before any network reconciliation.
-fn init() -> ZuneViewState {
-    ZuneViewState::from_app_state(&AppState::default())
+/// Cached state from SQLite, painted before any network call.
+fn init() -> AppHost {
+    AppHost::new_from_env()
+}
+
+/// Starts sync and image decoding, except in scripted scenes and headless runs (`--snap`),
+/// which stay off the network and out of the keychain.
+fn setup(host: &mut AppHost, waker: Waker) {
+    if host.offline_scene || rune::is_headless() {
+        return;
+    }
+    host.start_runtime(Some(waker));
+}
+
+fn poll(host: &mut AppHost, _now: f64, _tx: &mut Tx) -> bool {
+    host.poll_once()
 }
 
 fn main() {
@@ -23,7 +34,13 @@ fn main() {
         "starting Zune"
     );
     rune::run(AppSpec {
-        scenes: &[("skeleton", |_| {})],
-        ..AppSpec::new("Zune", (1024.0, 680.0), init, zui::view)
+        scenes: &[
+            ("skeleton", AppHost::reset_offline_scene),
+            ("m1-rich", AppHost::show_demo_rich),
+            ("login", AppHost::show_login),
+        ],
+        setup: Some(setup),
+        poll: Some(poll),
+        ..AppSpec::new("Zune", (1024.0, 680.0), init, zui::view::<AppHost>)
     });
 }
