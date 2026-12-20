@@ -1,0 +1,271 @@
+//! A rich M1 demo state built from Zulip 13.5 message HTML, covering every block, inline, and
+//! widget the views draw.
+
+use zmodel::{
+    AccountId, AccountState, AppState, ChannelId, ChannelSummary, ConnectionState, ConversationKey,
+    MessageId, MessageView, PollOptionView, PollView, TodoTaskView, TodoView, TopicSummary, UserId,
+    UserSummary, WidgetView,
+};
+
+use crate::ZuneViewState;
+
+/// The demo Organization's URL; every relative URL in the demo HTML resolves against it.
+pub const DEMO_REALM: &str = "https://chat.zune.test/";
+
+const ME: UserId = UserId(10);
+const IAGO: UserId = UserId(8);
+const CORDELIA: UserId = UserId(9);
+const GENERAL: ChannelId = ChannelId(3);
+const DESIGN: ChannelId = ChannelId(9);
+const TOPIC: &str = "M1 demo";
+
+/// Inline formatting, mentions, links, emoji, a timestamp, and inline math.
+const INLINE_HTML: &str = concat!(
+    "<h1>Release notes</h1>",
+    "<p>Hi <span class=\"user-mention\" data-user-id=\"8\">@Iago</span> and ",
+    "<span class=\"user-mention silent\" data-user-id=\"9\">Cordelia</span>, see ",
+    "<a class=\"stream\" data-stream-id=\"9\" href=\"/#narrow/channel/9-design\">#design</a> and ",
+    "<a class=\"stream-topic\" data-stream-id=\"9\" href=\"/#narrow/channel/9-design/topic/mockups\">",
+    "#design &gt; mockups</a>. <strong>Bold</strong>, <em>italic</em>, <del>struck</del>, ",
+    "<strong><em>both</em></strong>, <code>inline code</code>, and a ",
+    "<a href=\"https://zulip.com/help/\" title=\"Zulip help\">help link</a> ",
+    "<span aria-label=\"smile\" class=\"emoji emoji-1f604\" role=\"img\" title=\"smile\">:smile:</span> ",
+    "<span aria-label=\"woman shrugging\" class=\"emoji emoji-1f937-200d-2640\" role=\"img\" ",
+    "title=\"woman shrugging\">:woman_shrugging:</span> ",
+    "<img alt=\":zune:\" class=\"emoji\" src=\"/user_avatars/2/emoji/images/zune.png\" title=\"zune\"> ",
+    "due <time datetime=\"2026-12-24T15:00:00Z\">Thu, Dec 24, 2026, 3:00 PM</time><br>",
+    "with math <span class=\"katex\"><span class=\"katex-mathml\"><math><semantics><mrow><mi>E</mi>",
+    "</mrow><annotation encoding=\"application/x-tex\">E=mc^2</annotation></semantics></math>",
+    "</span><span class=\"katex-html\" aria-hidden=\"true\">E=mc2</span></span>. ",
+    "Ping <span class=\"user-group-mention\" data-user-group-id=\"3\">@support</span>, ",
+    "<span class=\"topic-mention\">@topic</span>, and ",
+    "<span class=\"user-mention channel-wildcard-mention\" data-user-id=\"*\">@all</span>. ",
+    "Context: <a class=\"message-link\" href=\"/#narrow/channel/9-design/topic/mockups/near/120\">",
+    "#design &gt; mockups @ 💬</a> <img alt=\":zune:\" class=\"emoji\" ",
+    "src=\"/user_avatars/2/emoji/images/zune.png\" title=\"zune\"></p>",
+    "<h3>Smaller heading</h3>",
+);
+
+/// Code, quote, nested lists, a table, and a rule.
+const STRUCTURE_HTML: &str = concat!(
+    "<div class=\"codehilite\" data-code-language=\"Rust\"><pre><span></span><code>",
+    "<span class=\"k\">fn</span><span class=\"w\"> </span><span class=\"nf\">main</span>",
+    "<span class=\"p\">()</span><span class=\"w\"> </span><span class=\"p\">{</span>\n",
+    "<span class=\"w\">    </span><span class=\"kd\">let</span><span class=\"w\"> </span>",
+    "<span class=\"n\">n</span><span class=\"w\"> </span><span class=\"o\">=</span>",
+    "<span class=\"w\"> </span><span class=\"mi\">42</span><span class=\"p\">;</span>\n",
+    "<span class=\"w\">    </span><span class=\"fm\">println!</span><span class=\"p\">(</span>",
+    "<span class=\"s\">\"n = {n}\"</span><span class=\"p\">);</span><span class=\"w\"> </span>",
+    "<span class=\"c1\">// greet</span>\n<span class=\"p\">}</span>\n</code></pre></div>",
+    "<blockquote>\n<p>Quoted text with <strong>bold</strong>.</p>\n</blockquote>",
+    "<ol start=\"3\">\n<li>third</li>\n<li>fourth<ul>\n<li>nested bullet</li>\n</ul>\n</li>\n</ol>",
+    "<ul>\n<li>plain bullet</li>\n</ul>",
+    "<table>\n<thead>\n<tr>\n<th>Language</th>\n<th>Votes</th>\n</tr>\n</thead>\n<tbody>\n",
+    "<tr>\n<td>Rust</td>\n<td>12</td>\n</tr>\n<tr>\n<td><code>zig</code></td>\n<td>3</td>\n</tr>\n",
+    "</tbody>\n</table>",
+    "<hr>",
+    "<pre><code>plain preformatted text</code></pre>",
+);
+
+/// A spoiler, image, video, audio, a link preview, display math, and an inline image.
+const MEDIA_HTML: &str = concat!(
+    "<div class=\"spoiler-block\"><div class=\"spoiler-header\">\n<p>Plot twist</p>\n</div>",
+    "<div class=\"spoiler-content\" aria-hidden=\"true\">\n<p>The butler did it.</p>\n</div></div>",
+    "<div class=\"message_inline_image\"><a href=\"/user_uploads/2/ab/screenshot.png\" ",
+    "title=\"screenshot.png\"><img data-original-dimensions=\"1920x1080\" ",
+    "src=\"/user_uploads/thumbnail/2/ab/screenshot.png/840x560.webp\"></a></div>",
+    "<div class=\"message_inline_image message_inline_video\"><a href=\"/user_uploads/2/cd/demo.mp4\" ",
+    "title=\"demo.mp4\"><video preload=\"metadata\" src=\"/user_uploads/2/cd/demo.mp4\"></video></a></div>",
+    "<p><audio controls preload=\"metadata\" src=\"/user_uploads/2/ef/voice.m4a\" title=\"voice.m4a\">",
+    "</audio></p>",
+    "<div class=\"message_embed\"><a class=\"message_embed_image\" href=\"https://zulip.com/\" ",
+    "style=\"background-image: url(&quot;https://zulip.com/static/images/logo/zulip-icon-128x128.png&quot;)\">",
+    "</a><div class=\"data-container\"><div class=\"message_embed_title\">",
+    "<a href=\"https://zulip.com/\" title=\"Zulip\">Zulip</a></div>",
+    "<div class=\"message_embed_description\">Organized team chat for distributed teams.</div>",
+    "</div></div>",
+    "<p><span class=\"katex-display\"><span class=\"katex\"><span class=\"katex-mathml\">",
+    "<math display=\"block\"><semantics><mrow><mi>x</mi></mrow>",
+    "<annotation encoding=\"application/x-tex\">\\int_0^1 x\\,dx = \\tfrac12</annotation>",
+    "</semantics></math></span><span class=\"katex-html\" aria-hidden=\"true\">x</span></span></span></p>",
+    "<p>Inline preview: <img alt=\"diagram\" class=\"inline-image\" ",
+    "src=\"/user_uploads/thumbnail/2/gh/diagram.png/840x560.webp\" ",
+    "data-original-src=\"/user_uploads/2/gh/diagram.png\"></p>",
+);
+
+fn user(id: UserId, name: &str) -> (UserId, UserSummary) {
+    (
+        id,
+        UserSummary {
+            id,
+            full_name: name.to_owned(),
+            is_bot: false,
+        },
+    )
+}
+
+fn channel(id: ChannelId, name: &str, color: &str, pinned: bool) -> (ChannelId, ChannelSummary) {
+    (
+        id,
+        ChannelSummary {
+            id,
+            name: name.to_owned(),
+            subscribed: true,
+            muted: false,
+            pinned,
+            color: Some(color.to_owned()),
+        },
+    )
+}
+
+fn topic(name: &str, max: u64) -> TopicSummary {
+    TopicSummary {
+        name: name.to_owned(),
+        max_message_id: MessageId(max),
+    }
+}
+
+fn message(
+    id: u64,
+    sender: (UserId, &str),
+    timestamp: i64,
+    conversation: &ConversationKey,
+    html: &str,
+    widget: Option<WidgetView>,
+) -> MessageView {
+    MessageView {
+        id: MessageId(id),
+        sender_id: sender.0,
+        sender_name: sender.1.to_owned(),
+        timestamp,
+        conversation: conversation.clone(),
+        body: zrender::parse_zulip_html(html, DEMO_REALM),
+        flags: Vec::new(),
+        widget,
+    }
+}
+
+fn poll() -> WidgetView {
+    let option = |key: &str, text: &str, voters: &[u64]| PollOptionView {
+        key: key.to_owned(),
+        text: text.to_owned(),
+        voter_ids: voters.iter().copied().map(UserId).collect(),
+    };
+    WidgetView::Poll(PollView {
+        question: "Where should the team offsite be?".to_owned(),
+        options: vec![
+            option("canned,0", "Lisbon", &[8, 9, 10]),
+            option("canned,1", "Montréal", &[8]),
+            option("10,2", "Online again", &[]),
+        ],
+    })
+}
+
+fn todo() -> WidgetView {
+    let task = |key: &str, task: &str, desc: &str, completed: bool| TodoTaskView {
+        key: key.to_owned(),
+        task: task.to_owned(),
+        desc: desc.to_owned(),
+        completed,
+    };
+    WidgetView::Todo(TodoView {
+        title: "M1 launch checklist".to_owned(),
+        tasks: vec![
+            task(
+                "0,canned",
+                "Ship read-only UI",
+                "Rune views for every block",
+                true,
+            ),
+            task("1,canned", "Wire app to zsync", "", false),
+            task(
+                "2,10",
+                "Write release notes",
+                "Mention the offline cache",
+                false,
+            ),
+        ],
+    })
+}
+
+/// The demo's model: one Account with two Channels, Topics, a Direct Message, and an open
+/// Topic holding the rich messages.
+pub fn demo_app_state() -> AppState {
+    let id = AccountId("demo".to_owned());
+    let mut acct = AccountState::new(id.clone(), DEMO_REALM);
+    acct.realm_name = "Zune Demo".to_owned();
+    acct.user_id = Some(ME);
+    acct.connection = ConnectionState::Connected;
+    acct.users = [
+        user(ME, "Ada Lovelace"),
+        user(IAGO, "Iago"),
+        user(CORDELIA, "Cordelia Lear"),
+    ]
+    .into_iter()
+    .collect();
+    acct.channels = [
+        channel(GENERAL, "general", "#76ce90", true),
+        channel(DESIGN, "design", "#a6c7e5", false),
+    ]
+    .into_iter()
+    .collect();
+    acct.apply_topics(
+        GENERAL,
+        vec![topic(TOPIC, 105), topic("welcome", 90), topic("lunch", 80)],
+    );
+    acct.apply_topics(DESIGN, vec![topic("mockups", 120), topic("icons", 60)]);
+    let dm = ConversationKey::direct_message([ME, IAGO]);
+    acct.note_dm(dm.clone(), MessageId(130));
+    acct.note_dm(ConversationKey::direct_message([ME]), MessageId(40));
+    if let ConversationKey::DirectMessage(users) = &dm {
+        acct.unread.add_dm_message(MessageId(130), users);
+    }
+    acct.unread
+        .add_channel_message(MessageId(120), DESIGN, "mockups");
+
+    let open = ConversationKey::channel_topic(GENERAL, TOPIC);
+    acct.active_conversation = Some(open.clone());
+    acct.messages.reset(Some(open.clone()));
+    let iago = (IAGO, "Iago");
+    let cordelia = (CORDELIA, "Cordelia Lear");
+    let me = (ME, "Ada Lovelace");
+    // 2026-12-20 09:15 UTC and onwards.
+    let t0 = 1_797_758_100;
+    for view in [
+        message(101, iago, t0, &open, INLINE_HTML, None),
+        message(102, cordelia, t0 + 120, &open, STRUCTURE_HTML, None),
+        message(103, me, t0 + 360, &open, MEDIA_HTML, None),
+        message(
+            104,
+            iago,
+            t0 + 600,
+            &open,
+            "<p>/poll Where should the team offsite be?</p>",
+            Some(poll()),
+        ),
+        message(
+            105,
+            me,
+            t0 + 3_660,
+            &open,
+            "<p>/todo M1 launch checklist</p>",
+            Some(todo()),
+        ),
+    ] {
+        acct.messages.upsert(view);
+    }
+
+    AppState {
+        accounts: vec![acct],
+        active_account: Some(id),
+        now_ms: 0,
+    }
+}
+
+impl ZuneViewState {
+    /// A populated window for screenshots and manual checks: [`demo_app_state`] projected with
+    /// the login form closed.
+    pub fn demo_rich() -> Self {
+        Self::from_app_state(&demo_app_state())
+    }
+}
