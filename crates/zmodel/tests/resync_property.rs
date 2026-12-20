@@ -586,7 +586,6 @@ fn compare(
         fresh_views.iter().map(|v| v.id.0).collect::<Vec<_>>()
     );
     for (a, b) in ev_views.iter().zip(&fresh_views) {
-        same!("message view", a, b);
         same!("message body", &a.body, &b.body);
         same!("message flags", &a.flags, &b.flags);
         same!("message reactions", &a.reactions, &b.reactions);
@@ -596,6 +595,7 @@ fn compare(
             a.last_edit_timestamp,
             b.last_edit_timestamp
         );
+        same!("message widget", &a.widget, &b.widget);
         if a != b {
             return Err(format!("message view {} differs in another field", a.id.0));
         }

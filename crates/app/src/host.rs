@@ -126,8 +126,12 @@ fn elapsed_ms(since: Instant) -> u64 {
 }
 
 /// A cached row as the model's view type. Widgets are not cached, so polls and todo lists
-/// appear once the server copy arrives.
+/// appear once the server copy arrives. Flags are sorted and deduplicated because rows cached
+/// before M2 may hold them in server order.
 fn stored_to_view(m: &StoredMessage, realm_url: &str) -> MessageView {
+    let mut flags = m.flags.clone();
+    flags.sort();
+    flags.dedup();
     MessageView {
         id: m.id,
         sender_id: m.sender_id,
@@ -135,7 +139,7 @@ fn stored_to_view(m: &StoredMessage, realm_url: &str) -> MessageView {
         timestamp: m.timestamp,
         conversation: m.conversation.clone(),
         body: zrender::parse_zulip_html(&m.content_html, realm_url),
-        flags: m.flags.clone(),
+        flags,
         widget: None,
         last_edit_timestamp: None,
         reactions: Vec::new(),

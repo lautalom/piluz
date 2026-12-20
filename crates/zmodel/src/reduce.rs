@@ -340,9 +340,11 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
 }
 
 fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect>) {
-    let resync = acct.messages.conversation.as_ref() == Some(&h.conversation)
-        && acct.messages.is_awaiting_resync();
-    let messages: Vec<MessageDto> = if acct.messages.is_awaiting_resync() {
+    // Deletions and moves recorded since the resync began belong to the window's
+    // Conversation; pages for any other Conversation are taken as they are.
+    let same_conv = acct.messages.conversation.as_ref() == Some(&h.conversation);
+    let resync = same_conv && acct.messages.is_awaiting_resync();
+    let messages: Vec<MessageDto> = if resync {
         h.messages
             .into_iter()
             .filter(|m| !acct.messages.is_deleted_since_resync(MessageId(m.id)))
@@ -784,9 +786,12 @@ fn move_messages(
         return;
     };
     let target = ConversationKey::channel_topic(channel, topic.clone());
-    acct.unread.move_channel_messages(&ids, channel, &topic);
     if acct.channels.get(&channel).is_some_and(|c| c.subscribed) {
+        acct.unread.move_channel_messages(&ids, channel, &topic);
         acct.note_topic(channel, &topic, max_id);
+    } else {
+        // The server leaves unsubscribed Channels out of `unread_msgs`.
+        acct.unread.mark_read(&ids);
     }
     if acct.messages.conversation.as_ref() == Some(&target) {
         fx.push(fetch_history(acct, target.clone()));
@@ -1860,6 +1865,68 @@ mod tests {
             e,
             Effect::FetchHistory { conversation, .. } if conversation == &new
         )));
+        Ok(())
+    }
+
+    #[test]
+    fn moves_out_of_a_resyncing_window_do_not_strip_other_history_pages()
+    -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        subscribe_general(&mut state);
+        let a = ConversationKey::channel_topic(ChannelId(9), "a");
+        let b = ConversationKey::channel_topic(ChannelId(9), "b");
+        // The window on `a` is still waiting for its first page.
+        reduce(&mut state, ModelInput::Ui(UiAction::OpenConversation(a)));
+        assert!(
+            state
+                .active()
+                .is_some_and(|acct| acct.messages.is_awaiting_resync())
+        );
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 1, "type": "update_message", "message_id": 7,
+                "message_ids": [7], "stream_id": 9, "orig_subject": "a", "subject": "b"}),
+        );
+        // A page for `b` that was already in flight still carries message 7.
+        let fx = reduce(&mut state, history(&id, &b, vec![channel_msg(7, "b")])?);
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            Effect::PersistMessages { messages, .. }
+                if messages.iter().map(|m| m.id).collect::<Vec<_>>() == [7]
+        )));
+        assert!(
+            state
+                .active()
+                .is_some_and(|acct| acct.messages.is_awaiting_resync())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn moving_unread_messages_to_an_unsubscribed_channel_marks_them_read()
+    -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        subscribe_general(&mut state);
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 1, "type": "message", "flags": ["mentioned"],
+                               "message": channel_msg(3, "old")}),
+        );
+        assert_eq!(state.total_unread(), 1);
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 2, "type": "update_message", "message_id": 3,
+                "message_ids": [3], "stream_id": 9, "new_stream_id": 12,
+                "orig_subject": "old"}),
+        );
+        let acct = state.active();
+        assert_eq!(state.total_unread(), 0);
+        assert!(acct.is_some_and(|a| !a.unread.is_unread(MessageId(3))));
+        assert!(acct.is_some_and(|a| a.unread.mention_ids().is_empty()));
+        assert!(acct.is_some_and(|a| !a.topics.contains_key(&ChannelId(12))));
         Ok(())
     }
 
