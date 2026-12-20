@@ -267,7 +267,7 @@ async fn login(
     realm_url: Url,
     store: Arc<dyn SecretStore>,
 ) -> Result<LoginSuccess, String> {
-    let LoginSubmission { email, api_key, .. } = sub;
+    let (email, api_key) = sub.into_credentials();
     let client = ZulipClient::new(Credentials {
         realm_url,
         username: email.clone(),

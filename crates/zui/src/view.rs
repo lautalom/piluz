@@ -6,8 +6,10 @@ use rune::{Align, Color, Cx, El, GrowthSpec, ScrollSpec, col, el, row, text};
 use zmodel::{ConversationKey, UiAction};
 
 use crate::login::login_view;
-use crate::render_doc::render_doc;
-use crate::state::{ChannelRow, DmRow, HasViewState, MessageRow, OrgRailItem, ZuneViewState};
+use crate::render_doc::{decode_unicode_emoji, render_doc};
+use crate::state::{
+    ChannelRow, DmRow, HasViewState, MessageRow, OrgRailItem, ReactionPill, ZuneViewState,
+};
 use crate::theme::{
     self, BODY, HEADER_HEIGHT, HEADING, MONOGRAM, Palette, RAIL_WIDTH, SECTION, SIDEBAR_WIDTH,
     SMALL, STATUS_HEIGHT, TITLE,
@@ -411,7 +413,21 @@ fn message_row<S: HasViewState>(p: &Palette, v: &ZuneViewState, m: &MessageRow) 
                 .key("time")
                 .font(SMALL)
                 .color(p.text_faint),
-        );
+        )
+        .children(m.last_edit_timestamp.is_some().then(|| {
+            text("(edited)")
+                .key("edited")
+                .font(SMALL)
+                .color(p.text_faint)
+        }));
+    let reactions = (!m.reactions.is_empty()).then(|| {
+        row().key("reactions").flex_wrap().gap(6.0).children(
+            m.reactions
+                .iter()
+                .enumerate()
+                .map(|(i, r)| reaction_pill(p, i, r)),
+        )
+    });
     col()
         .key(format!("msg-{}", m.id.0))
         .role("article")
@@ -423,6 +439,59 @@ fn message_row<S: HasViewState>(p: &Palette, v: &ZuneViewState, m: &MessageRow) 
         .child(header)
         .child(render_doc::<S>(v, p, m.id, &m.body))
         .children(m.widget.as_ref().map(|w| widget_card(p, w)))
+        .children(reactions)
+}
+
+/// The text a reaction pill shows for its emoji: the Unicode character, or `:name:` for
+/// custom and Zulip-specific emoji and for codes that do not decode.
+fn reaction_emoji(r: &ReactionPill) -> String {
+    let name = format!(":{}:", r.emoji_name);
+    if r.reaction_type == "unicode_emoji" {
+        decode_unicode_emoji(&r.emoji_code, &name)
+    } else {
+        name
+    }
+}
+
+fn reaction_pill(p: &Palette, i: usize, r: &ReactionPill) -> El {
+    let (border, fill) = if r.reacted_by_me {
+        (p.accent, p.raised)
+    } else {
+        (p.hairline, p.sidebar)
+    };
+    let mut label = format!("{} reaction, {}", r.emoji_name, r.count);
+    if r.reacted_by_me {
+        label.push_str(", you reacted");
+    }
+    row()
+        .key(format!("rx-{i}"))
+        .role("img")
+        .label(label)
+        .h(22.0)
+        .px(8.0)
+        .gap(4.0)
+        .radius(11.0)
+        .center_y()
+        .border(1.0, border)
+        .fill(fill)
+        .child(
+            text(reaction_emoji(r))
+                .key("emoji")
+                .font(SMALL)
+                .color(p.text)
+                .a11y_hidden(),
+        )
+        .child(
+            text(r.count.to_string())
+                .key("count")
+                .font(SMALL)
+                .color(if r.reacted_by_me {
+                    p.text
+                } else {
+                    p.text_muted
+                })
+                .a11y_hidden(),
+        )
 }
 
 fn load_older_row<S: HasViewState>(p: &Palette) -> El {
@@ -581,6 +650,23 @@ fn conversation<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> El {
             )
     };
 
+    let typing = conv.typing_label.as_ref().map(|label| {
+        row()
+            .key("typing-indicator")
+            .role("status")
+            .label(label.clone())
+            .h(20.0)
+            .px(20.0)
+            .center_y()
+            .child(
+                text(label.clone())
+                    .key("label")
+                    .font(SMALL)
+                    .color(p.text_muted)
+                    .truncate()
+                    .a11y_hidden(),
+            )
+    });
     let composer = row()
         .key("composer")
         .role("textbox")
@@ -609,6 +695,7 @@ fn conversation<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> El {
         .fill(p.content)
         .child(header)
         .child(body)
+        .children(typing)
         .child(composer)
 }
 
