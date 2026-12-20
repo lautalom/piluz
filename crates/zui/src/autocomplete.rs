@@ -388,14 +388,16 @@ pub fn suggestions(
 
 /// Replaces `text[start..end]` with `insert` and returns the new text and the byte offset
 /// just past the insertion. Both offsets are clamped to character boundaries. When `insert`
-/// ends with a space and the text after `end` already starts with whitespace, the extra space
-/// is dropped and the caret lands after the existing one.
+/// ends with a space and the text after `end` already starts with a space or tab, the extra
+/// space is dropped and the caret lands after the existing one. Before a line break the space
+/// is dropped too, but the caret stays on the current line.
 pub fn replace_range(text: &str, start: usize, end: usize, insert: &str) -> (String, usize) {
     let start = clamp_to_boundary(text, start);
     let end = clamp_to_boundary(text, end).max(start);
     let after = &text[end..];
     let (insert, skip) = match insert.strip_suffix(' ') {
-        Some(trimmed) if after.starts_with([' ', '\n', '\t']) => (trimmed, 1),
+        Some(trimmed) if after.starts_with([' ', '\t']) => (trimmed, 1),
+        Some(trimmed) if after.starts_with(['\n', '\r']) => (trimmed, 0),
         _ => (insert, 0),
     };
     let mut out = String::with_capacity(text.len() + insert.len());
@@ -600,6 +602,20 @@ mod tests {
         let (out, caret) = apply_suggestion(text, &t, &list[0]);
         assert_eq!(out, "hi @**Iago** there");
         assert_eq!(&out[caret..], "there");
+    }
+
+    #[test]
+    fn completing_before_a_line_break_keeps_the_caret_on_the_line() {
+        let text = "hi @ia\nnext";
+        let t = trig(text, 6);
+        let list = suggestions(&t, &sources(), 10);
+        let (out, caret) = apply_suggestion(text, &t, &list[0]);
+        assert_eq!(out, "hi @**Iago**\nnext");
+        assert_eq!(caret, "hi @**Iago**".len());
+        assert_eq!(&out[caret..], "\nnext", "caret stays before the line break");
+
+        let (out, caret) = replace_range("a\tb", 1, 1, "x ");
+        assert_eq!((out.as_str(), caret), ("ax\tb", 3), "a tab is reused");
     }
 
     #[test]

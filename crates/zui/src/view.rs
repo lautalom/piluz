@@ -7,7 +7,7 @@ use rune::{
 };
 use zmodel::{ConversationKey, UiAction};
 
-use crate::composer::{self, EmojiPickerTarget, action_button};
+use crate::composer::{self, ComposerMode, EmojiPickerTarget, action_button};
 
 use crate::login::login_view;
 use crate::render_doc::{decode_unicode_emoji, render_doc};
@@ -53,6 +53,19 @@ pub fn view<S: HasViewState>(state: &S, _cx: &mut Cx<S>) -> El {
 
 fn push_action<S: HasViewState>(action: UiAction) -> impl Fn(&mut S) + 'static {
     move |s: &mut S| s.view_state_mut().pending_actions.push(action.clone())
+}
+
+/// Opens `key` from the sidebar. A new Topic in progress goes back to a reply, even when `key`
+/// is already the open Conversation.
+fn open_conversation<S: HasViewState>(key: ConversationKey) -> impl Fn(&mut S) + 'static {
+    move |s: &mut S| {
+        let v = s.view_state_mut();
+        if matches!(v.composer.mode, Some(ComposerMode::NewTopic { .. })) {
+            v.leave_new_topic();
+        }
+        v.pending_actions
+            .push(UiAction::OpenConversation(key.clone()));
+    }
 }
 
 /// `#rrggbb` as a colour; anything else is `None`.
@@ -234,7 +247,7 @@ fn channel_row<S: HasViewState>(p: &Palette, v: &ZuneViewState, ch: &ChannelRow)
                     .justify_between()
                     .fill(if t.active { p.raised } else { p.sidebar })
                     .hover(p.raised)
-                    .on_press(push_action::<S>(UiAction::OpenConversation(key)))
+                    .on_press(open_conversation::<S>(key))
                     .child(
                         text(t.name.clone())
                             .key("name")
@@ -336,7 +349,7 @@ fn dm_row<S: HasViewState>(p: &Palette, i: usize, dm: &DmRow) -> El {
         .justify_between()
         .fill(if dm.active { p.raised } else { p.sidebar })
         .hover(p.raised)
-        .on_press(push_action::<S>(UiAction::OpenConversation(dm.key.clone())))
+        .on_press(open_conversation::<S>(dm.key.clone()))
         .child(
             text(dm.label.clone())
                 .key("name")
@@ -507,6 +520,9 @@ fn edit_area<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> El {
     }
     let save = |s: &mut S| {
         let v = s.view_state_mut();
+        if v.edit_box.saving {
+            return;
+        }
         v.collect_composer_edits();
         v.pending_actions.push(UiAction::SaveEditMessage);
     };
@@ -536,6 +552,7 @@ fn edit_area<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> El {
                 .radius(6.0)
                 .fill(p.raised)
                 .border(1.0, p.accent)
+                .read_only(eb.saving)
                 .on_edit(edit_box_text::<S>)
                 .on_input_change(|s: &mut S, _tx: &mut Tx| {
                     s.view_state_mut().collect_composer_edits();

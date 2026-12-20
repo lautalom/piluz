@@ -1537,6 +1537,152 @@ mod write {
     }
 
     #[test]
+    fn edit_box_is_read_only_while_saving_then_retries() {
+        let mut live = Live::new(demo_app_state());
+        live.rt.click("m105/meta/actions/edit");
+        live.apply_actions();
+        live.input(ModelInput::RawMessageLoaded {
+            account: account(),
+            message_id: MessageId(105),
+            result: Ok("draft one".to_owned()),
+        });
+        live.rt.click("m105/edit/edit-input");
+        type_text(&mut live.rt, "!");
+        live.rt.click("m105/edit/edit-actions/save");
+        let actions = live.apply_actions();
+        assert_eq!(actions.last(), Some(&UiAction::SaveEditMessage));
+        assert!(live.rt.state.edit_box.saving);
+
+        // Typing and Return do nothing while the save is in flight.
+        live.rt.click("m105/edit/edit-input");
+        type_text(&mut live.rt, "x");
+        press(&mut live.rt, Key::Enter);
+        assert_eq!(live.rt.state.edit_box.text.text, "draft one!");
+        assert!(live.rt.state.pending_actions.is_empty(), "nothing queued");
+        let mut detached = live.rt.state.clone();
+        detached.edit_box.text.replace_text("changed during save");
+        detached.collect_composer_edits();
+        assert!(
+            detached.pending_actions.is_empty(),
+            "no UpdateEditContent while saving"
+        );
+
+        // The save fails; the box unlocks with the model's content and can be saved again.
+        live.input(ModelInput::EditMessageFinished {
+            account: account(),
+            message_id: MessageId(105),
+            result: Err("The time limit for editing this message has passed.".to_owned()),
+        });
+        assert!(!live.rt.state.edit_box.saving);
+        assert!(live.rt.find("m105/edit/edit-error").is_some());
+        assert_eq!(live.rt.state.edit_box.text.text, "draft one!");
+        live.rt.click("m105/edit/edit-input");
+        type_text(&mut live.rt, "?");
+        press(&mut live.rt, Key::Enter);
+        let actions = live.apply_actions();
+        assert_eq!(
+            actions,
+            [
+                UiAction::UpdateEditContent(DraftText("draft one!?".to_owned())),
+                UiAction::SaveEditMessage,
+            ]
+        );
+        let editing = live.app.accounts[0].editing.clone();
+        assert_eq!(
+            editing.as_ref().map(|e| (e.content.0.as_str(), e.saving)),
+            Some(("draft one!?", true)),
+            "the retried save carries every keystroke"
+        );
+    }
+
+    #[test]
+    fn switching_organizations_clears_their_ui_state() {
+        let mut app = demo_app_state();
+        let mut other = app.accounts[0].clone();
+        other.id = AccountId("other".to_owned());
+        other.realm_name = "Other Org".to_owned();
+        other
+            .drafts
+            .insert(open_key(), DraftText("other draft".to_owned()));
+        app.accounts[0]
+            .drafts
+            .insert(open_key(), DraftText("demo draft".to_owned()));
+        let editing = |content: &str| zmodel::EditMessageState {
+            message_id: MessageId(105),
+            loading: false,
+            saving: false,
+            content: DraftText(content.to_owned()),
+            error: None,
+        };
+        app.accounts[0].editing = Some(editing("demo edit"));
+        other.editing = Some(editing("other edit"));
+        app.accounts.push(other);
+
+        let mut view = ZuneViewState::from_app_state(&app);
+        assert_eq!(view.composer.body.text, "demo draft");
+        assert_eq!(view.edit_box.text.text, "demo edit");
+        view.open_emoji_picker(EmojiPickerTarget::Reaction(MessageId(104)));
+        view.confirm_delete = Some(MessageId(104));
+        view.composer.attach_error = Some("No file dialog".to_owned());
+        let v0 = view.messages_version;
+
+        // Same ChannelId, Topic, messages, and edited message ID in both Organizations.
+        app.active_account = Some(AccountId("other".to_owned()));
+        view.sync_from_app_state(&app);
+        assert!(view.emoji_picker.is_none());
+        assert_eq!(view.confirm_delete, None);
+        assert!(view.composer.attach_error.is_none());
+        assert!(view.messages_version > v0, "rows drop the confirmation");
+        assert_eq!(view.edit_box.text.text, "other edit");
+        assert_eq!(view.edit_box.last_emitted_edit, "other edit");
+        assert_eq!(view.composer.body.text, "other draft");
+        view.collect_composer_edits();
+        assert!(view.pending_actions.is_empty(), "the switch is not an edit");
+
+        // No active Organization: the same state clears, and the edit box closes.
+        view.open_emoji_picker(EmojiPickerTarget::Composer);
+        view.confirm_delete = Some(MessageId(104));
+        view.composer.attach_error = Some("No file dialog".to_owned());
+        app.active_account = None;
+        view.sync_from_app_state(&app);
+        assert!(view.emoji_picker.is_none());
+        assert_eq!(view.confirm_delete, None);
+        assert!(view.composer.attach_error.is_none());
+        assert!(view.edit_box.message_id.is_none());
+        let v1 = view.messages_version;
+        view.sync_from_app_state(&app);
+        assert_eq!(view.messages_version, v1, "a repeat sync changes nothing");
+    }
+
+    #[test]
+    fn sidebar_rows_leave_new_topic_mode() {
+        let mut rt = runtime(ZuneViewState::demo_rich());
+        rt.click("channel-9/new-topic");
+        assert!(matches!(
+            rt.state.composer.mode,
+            Some(ComposerMode::NewTopic { .. })
+        ));
+        rt.click("channel-3/topic-0");
+        assert_eq!(rt.state.composer.mode, Some(ComposerMode::Reply(open())));
+        assert_eq!(
+            take_actions(&mut rt),
+            [UiAction::OpenConversation(open())],
+            "even the open Topic returns to a reply"
+        );
+        assert!(rt.find("composer/new-topic-row").is_none());
+
+        rt.click("channel-9/new-topic");
+        rt.click("dm-0");
+        assert_eq!(rt.state.composer.mode, Some(ComposerMode::Reply(open())));
+        assert_eq!(
+            take_actions(&mut rt),
+            [UiAction::OpenConversation(ConversationKey::direct_message(
+                [super::ME, super::IAGO]
+            ))]
+        );
+    }
+
+    #[test]
     fn delete_asks_for_inline_confirmation() {
         let mut rt = runtime(ZuneViewState::demo_rich());
         let v0 = rt.state.messages_version;

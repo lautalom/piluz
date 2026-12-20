@@ -347,16 +347,16 @@ mod tests {
 
     #[test]
     fn word_prefix_after_underscore_beats_other_substrings() {
-        let found = search_emoji("up", &[], 20);
+        // `thumbs_up` matches "up" at a word start (rank 2); the custom `pickup` only inside a
+        // word (rank 3). Custom emoji come first within a rank, so only the rank decides here.
+        let org = [custom("9", "pickup")];
+        let found = search_emoji("up", &org, 40);
         let found = names(&found);
         let thumbs = found.iter().position(|n| *n == "thumbs_up");
-        let cup = found
-            .iter()
-            .position(|n| n.contains("cup") && !n.contains("_up"));
+        let pickup = found.iter().position(|n| *n == "pickup");
         assert!(thumbs.is_some(), "{found:?}");
-        if let (Some(t), Some(c)) = (thumbs, cup) {
-            assert!(t < c, "{found:?}");
-        }
+        assert!(pickup.is_some(), "{found:?}");
+        assert!(thumbs < pickup, "{found:?}");
     }
 
     #[test]

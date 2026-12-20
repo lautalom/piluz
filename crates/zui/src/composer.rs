@@ -303,7 +303,13 @@ impl ZuneViewState {
             }
         }
         let eb = &mut self.edit_box;
-        if eb.message_id.is_some() && !eb.loading && eb.text.text != eb.last_emitted_edit {
+        // The model ignores `UpdateEditContent` while a save is in flight, so nothing is sent
+        // then; the edit box is read-only meanwhile.
+        if eb.message_id.is_some()
+            && !eb.loading
+            && !eb.saving
+            && eb.text.text != eb.last_emitted_edit
+        {
             eb.last_emitted_edit.clone_from(&eb.text.text);
             self.pending_actions
                 .push(UiAction::UpdateEditContent(DraftText(eb.text.text.clone())));
@@ -486,18 +492,18 @@ impl ZuneViewState {
         self.status.connection = app.active().map(|a| a.connection).unwrap_or_default();
         self.status.has_accounts = !app.accounts.is_empty();
         let Some(acct) = app.active() else {
-            let c = &mut self.composer;
-            let attach_error = c.attach_error.take();
-            *c = ComposerState {
-                attach_error,
-                ..ComposerState::default()
-            };
+            let signed_out_now = self.composer.account.is_some();
+            self.composer = ComposerState::default();
+            self.clear_account_ui();
             self.load_composer_text();
-            self.sync_edit_box(None);
+            self.sync_edit_box(None, signed_out_now);
             return;
         };
+        let account_changed = self.composer.account.as_ref() != Some(&acct.id);
+        if account_changed {
+            self.clear_account_ui();
+        }
         let c = &mut self.composer;
-        let account_changed = c.account.as_ref() != Some(&acct.id);
         let mut reload = false;
         if account_changed || c.draft_revision != acct.draft_revision {
             c.drafts = acct
@@ -533,13 +539,25 @@ impl ZuneViewState {
             c.sources_signature = signature;
         }
         let key_changed = c.loaded_key != c.mode.as_ref().map(ComposerMode::draft_key);
-        self.sync_edit_box(acct.editing.as_ref());
+        self.sync_edit_box(acct.editing.as_ref(), account_changed);
         if reload || key_changed {
             self.load_composer_text();
         }
     }
 
-    fn sync_edit_box(&mut self, editing: Option<&zmodel::EditMessageState>) {
+    /// Drops UI state that belongs to the Organization being left: the emoji picker, a pending
+    /// Delete confirmation, and a file picker error.
+    fn clear_account_ui(&mut self) {
+        self.emoji_picker = None;
+        self.composer.attach_error = None;
+        if self.confirm_delete.take().is_some() {
+            self.messages_version = self.messages_version.wrapping_add(1);
+        }
+    }
+
+    /// Mirrors the model's edit box. `force` reloads it even when the flags and message ID
+    /// match, as after switching Organizations, where message IDs can collide.
+    fn sync_edit_box(&mut self, editing: Option<&zmodel::EditMessageState>, force: bool) {
         let eb = &mut self.edit_box;
         let message_id = editing.map(|e| e.message_id);
         let loading = editing.is_some_and(|e| e.loading);
@@ -549,10 +567,12 @@ impl ZuneViewState {
             || eb.loading != loading
             || eb.saving != saving
             || eb.error != error;
-        if !changed {
+        // Forcing matters only when an edit box is open: the same message ID in another
+        // Organization holds different content.
+        if !changed && !(force && message_id.is_some()) {
             return;
         }
-        let reload = eb.message_id != message_id || (eb.loading && !loading);
+        let reload = force || eb.message_id != message_id || (eb.loading && !loading);
         if reload {
             let content = editing.map(|e| e.content.0.clone()).unwrap_or_default();
             if eb.text.text != content {
@@ -803,7 +823,6 @@ pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> O
         EmojiPickerTarget::Composer => "Insert emoji",
         EmojiPickerTarget::Reaction(_) => "Add reaction",
     };
-    let first = results.first().cloned();
     let cells = results.into_iter().enumerate().map(|(i, entry)| {
         let shown = entry
             .glyph()
@@ -842,9 +861,14 @@ pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> O
         .fill(p.window)
         .border(1.0, p.hairline)
         .on_edit_opt(picker_search::<S>)
-        .on_submit(move |s: &mut S, _tx: &mut Tx| {
-            if let Some(entry) = &first {
-                s.view_state_mut().pick_emoji(entry);
+        .on_submit(|s: &mut S, _tx: &mut Tx| {
+            let v = s.view_state_mut();
+            let Some(picker) = v.emoji_picker.as_ref() else {
+                return;
+            };
+            let top = search_emoji(&picker.search.text, &v.composer.sources.custom_emoji, 1);
+            if let Some(entry) = top.first() {
+                v.pick_emoji(entry);
             }
         });
     Some(
