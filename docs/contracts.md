@@ -59,12 +59,13 @@ These signatures define the initial M0 contract. Workers implement bodies inside
 - `pub struct SecretString(String)`: `ZeroizeOnDrop`; `Debug` and `Display` always output `"[REDACTED]"`.
 - `pub struct Credentials { pub realm_url: Url, pub username: String, pub api_key: SecretString }` (custom `Debug` redacting `username` and `api_key`).
 - `pub struct ServerSettings { pub zulip_feature_level: u32, pub zulip_version: String, pub realm_url: Url, pub realm_name: String, pub require_email_format_usernames: bool, pub email_auth_enabled: bool, pub external_authentication_methods: Vec<ExternalAuthMethod> }`.
-- `pub struct RegisterRequest`, `pub struct RegisterResponse { pub queue_id: String, pub last_event_id: i64, pub zulip_feature_level: u32, pub event_queue_longpoll_timeout_secs: u64, pub unread_msgs: Option<UnreadMsgsDto>, ... }`.
+- `pub struct RegisterRequest`, `pub struct RegisterResponse { pub queue_id: String, pub last_event_id: i64, pub zulip_feature_level: u32, pub event_queue_longpoll_timeout_secs: u64, pub unread_msgs: Option<UnreadMsgsDto>, pub realm_emoji: Option<BTreeMap<String, RealmEmojiDto>>, pub realm_allow_message_editing: Option<bool>, ... }`.
+- `pub struct RealmEmojiDto`, `pub struct RawMessageResponse`, `pub struct UploadResponse` (`Debug` omits raw message content, filenames, and upload URLs).
 - `pub struct EventsResponse { pub events: Vec<ZulipEventEnvelope> }`.
 - `pub struct ZulipEventEnvelope { pub id: i64, pub event: ZulipEvent }`.
 - `pub enum ZulipEvent`: typed variants for Zulip events in [docs/ground-truth.md §2.2](ground-truth.md#22-real-time-events), plus `#[serde(other)] Unknown` so unknown future events never break deserialization.
 - `pub struct GetMessagesQuery`, `pub struct SendMessageRequest`, `pub struct NarrowTerm`.
-- `pub struct ZulipClient`: async HTTP client (`reqwest` + rustls, `Policy::none()` on both API and media clients, loopback-only plain `http://`) implementing `server_settings`, `fetch_api_key`, `register`, `get_events`, `delete_queue`, `get_messages`, `get_channel_topics`, `send_message`, `update_message`, `delete_message`, `add_reaction`, `remove_reaction`, `upload_file`, `fetch_authorized_bytes` (guarded by `ZulipClient::is_authorized_media_url`, for realm-prefixed `/user_uploads/...` and `/user_avatars/...` without userinfo or encoded separators), `set_typing`, `update_message_flags`, `update_message_flags_for_narrow`, `update_user_topic`, `post_submessage`.
+- `pub struct ZulipClient`: async HTTP client (`reqwest` + rustls, `Policy::none()` on both API and media clients, loopback-only plain `http://`) implementing `server_settings`, `fetch_api_key`, `register`, `get_events`, `delete_queue`, `get_messages`, `get_raw_message`, `get_channel_topics`, `send_message`, `update_message`, `delete_message`, `add_reaction`, `remove_reaction`, `upload_file`, `fetch_authorized_bytes` (guarded by `ZulipClient::is_authorized_media_url`, for realm-prefixed `/user_uploads/...` and `/user_avatars/...` without userinfo or encoded separators), `set_typing`, `update_message_flags`, `update_message_flags_for_narrow`, `update_user_topic`, `post_submessage`.
 - `pub enum ApiError`: `UnsupportedFeatureLevel { found: u32, minimum: u32 }`, `BadEventQueueId { queue_id: String }`, `RateLimited { retry_after_secs: Option<u64> }`, `Unauthorized`, `Http { status: u16, code: Option<String>, message: String }`, `Transport(String)`, `InvalidUrl(String)`.
 - Invariant: `ApiError` and `tracing` spans in `zapi` never include API keys, `Authorization` headers, email addresses, or message bodies; server error codes and queue IDs are restricted to safe identifiers.
 
@@ -83,12 +84,16 @@ These signatures define the initial M0 contract. Workers implement bodies inside
 - `pub enum VisibilityPolicy { None, Muted, Unmuted, Followed }`.
 - `pub enum SendState { Idle, Sending, Failed { reason: String } }` (seam kept for future optimistic local echo and offline outbox per [ADR 0003](adr/0003-online-only-sends-for-m3.md)).
 - `pub enum DraftKey { Conversation(ConversationKey), NewTopic { channel_id: ChannelId } }`.
-- `pub struct AccountState`: Organization metadata, feature level, sidebar metadata (users, Channels, Topic summaries, subscriptions, `user_topic` visibility policies), `UnreadTracker`, bounded active `ConversationKey` message window, `Drafts` map, `SendState`.
+- `pub struct CustomEmoji { pub id: String, pub name: String, pub source_url: String }`.
+- `pub struct EditMessageState { pub message_id: MessageId, pub loading: bool, pub saving: bool, pub content: DraftText, pub error: Option<String> }` (`Debug` redacts `content` and `error`).
+- `pub enum UploadState { Idle, Uploading, Failed { reason: String } }`.
+- `pub struct OutgoingTypingState { pub conversation: ConversationKey, pub last_sent_ms: u64, pub last_edited_ms: u64 }`.
+- `pub struct AccountState`: Organization metadata, feature level, sidebar metadata (users, Channels, Topic summaries, subscriptions, `user_topic` visibility policies), `UnreadTracker`, bounded active `ConversationKey` message window, `drafts` map, `new_topic_names`, `draft_revision` (bumped only on `DraftLoaded`, `SendFinished(Ok)`, and `FileUploaded(Ok)`, never on `EditDraft`), `editing`, `upload_state`, `write_error`, `custom_emoji`, `max_file_upload_size_mib`, `typing_started_wait_ms`, `typing_stopped_wait_ms`, `outgoing_typing`, `SendState`.
 - `pub struct AppState { pub accounts: Vec<AccountState>, pub active_account: Option<AccountId>, ... }`.
 - `pub enum ConnectionState`: defined in `zmodel` and re-exported by `zsync`.
-- `pub enum UiAction`: defined in `zmodel` (since `ModelInput::Ui` carries it) and re-exported by `zui`.
-- `pub enum ModelInput`: `Server(AccountId, ZulipEventEnvelope)`, `HistoryLoaded(...)`, `QueueReset(...)`, `Ui(UiAction)`, `DraftLoaded(...)`, `SendFinished(...)`, `Tick { now_ms: u64 }`.
-- `pub enum Effect`: commands executed by `app` (`FetchHistory`, `SendMessage`, `PersistDraft`, `PersistMessages`, `MarkFlags`, `FetchMedia`, `Notify`, `SetTrayBadge`, ...).
+- `pub enum UiAction`: defined in `zmodel` (since `ModelInput::Ui` carries it) and re-exported by `zui`. Includes `SelectAccount`, `OpenConversation`, `EditDraft`, `SendDraft`, `RetrySend`, `MarkConversationRead`, `LoadOlderMessages`, `SetTopicVisibility`, `SetNewTopicName`, `BeginEditMessage`, `UpdateEditContent`, `SaveEditMessage`, `CancelEditMessage`, `DeleteMessage`, `ToggleReaction`, `DismissWriteError`.
+- `pub enum ModelInput`: `Server(AccountId, ZulipEventEnvelope)`, `HistoryLoaded(...)`, `QueueReset(...)`, `TopicsLoaded(...)`, `CachedMessagesLoaded(...)`, `ConnectionChanged(...)`, `Ui(UiAction)`, `DraftLoaded(...)`, `SendFinished(...)`, `Tick { now_ms: u64 }`, `RawMessageLoaded { ... }`, `EditMessageFinished { ... }`, `DeleteMessageFinished { ... }`, `ReactionFinished { ... }`, `UploadStarted { ... }`, `FileUploaded { ... }` (`Debug` redacts raw message content, filenames, and upload URLs).
+- `pub enum Effect`: commands executed by `app` (`FetchHistory`, `FetchChannelTopics`, `SendMessage`, `PersistDraft`, `ClearDraft`, `PersistMessages`, `MarkFlags`, `UpdateUserTopic`, `FetchMedia`, `Notify`, `SetTrayBadge`, `*Local` cache effects, `FetchRawMessage`, `EditMessage`, `DeleteMessage`, `ToggleReaction`, `SetTyping`).
 - `pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect>`.
 - `pub struct UnreadTracker`: implements Zulip's exact mute/unmute/follow precedence from [docs/ground-truth.md §2.6](ground-truth.md#26-unread-count-rules).
 
@@ -104,15 +109,18 @@ These signatures define the initial M0 contract. Workers implement bodies inside
 ### `zsync`
 
 - `pub struct SyncConfig { pub min_backoff: Duration, pub max_backoff: Duration, pub longpoll_padding: Duration }`.
-- `pub enum SyncCommand { FetchHistory(GetMessagesQuery), Send(SendMessageRequest), Shutdown }`.
-- `pub enum SyncSignal { Registered(RegisterResponse), Event(ZulipEventEnvelope), QueueExpired, Error(String), ConnectionState(ConnectionState) }`.
-- `pub struct AccountSupervisor`: spawns one supervisor loop per Account managing `register`, long-poll `get_events`, jittered exponential backoff, `BAD_EVENT_QUEUE_ID` full re-register + signal, and gap-fill `get_messages` requests.
+- `pub enum SyncCommand`: `FetchHistory { conversation, query }`, `FetchChannelTopics { channel_id, allow_empty_topic_name }`, `FetchMedia { url }`, `Send { key, request }`, `FetchRawMessage { message_id }`, `EditMessage { message_id, request }`, `DeleteMessage { message_id }`, `ToggleReaction { message_id, add, request }`, `UploadFile { key, filename, bytes }`, `SetTyping { request }`, `Shutdown` (`Debug` omits message bodies, raw content, filenames, bytes, and media URLs).
+- `pub enum SyncSignal`: `Registered(RegisterResponse)`, `Event(ZulipEventEnvelope)`, `HistoryLoaded { conversation, response }`, `TopicsLoaded { channel_id, topics }`, `MediaFetched { url, result }`, `SendFinished { key, result }`, `RawMessageLoaded { message_id, result }`, `EditMessageFinished { message_id, result }`, `DeleteMessageFinished { message_id, result }`, `ReactionFinished { message_id, result }`, `FileUploaded { key, filename, result }`, `QueueExpired`, `Error(String)`, `ConnectionState(ConnectionState)` (`Debug` omits raw content, filenames, bytes, and URLs).
+- `pub fn safe_write_error(err: &ApiError) -> String`: drops server message text, `Transport`, `InvalidUrl`, and `queue_id` payloads from write error strings; keeps error kind, HTTP status, validated error code, feature levels, and `retry_after_secs`.
+- `pub struct AccountSupervisor`: spawns one supervisor loop per Account managing `register`, long-poll `get_events`, jittered exponential backoff, and `BAD_EVENT_QUEUE_ID` re-registration. Runs read fetches (`FetchHistory`, `FetchChannelTopics`, `FetchMedia`) and user writes (`Send`, `FetchRawMessage`, `EditMessage`, `DeleteMessage`, `ToggleReaction`, `UploadFile`, `SetTyping`) in separate `JoinSet`s: `BAD_EVENT_QUEUE_ID` aborts fetches only so in-flight writes still finish and report their result; `Shutdown`, channel close, and `stop_with_queue` abort both sets.
 
 ### `zui`
 
-- `pub struct ZuneViewState`: UI projection derived from `AppState` (never holds network clients, SQL handles, or `SecretString`).
+- `pub struct ZuneViewState`: UI projection derived from `AppState` (never holds network clients, SQL handles, or `SecretString`). Methods include `sync_from_app_state(&mut self, app)`, `sync_composer_from_app_state(&mut self, app)` (updates composer, draft, edit box, upload, write-error, and status fields without cloning sidebar or messages and without bumping `messages_version`), `collect_composer_edits(&mut self)`, `drain_uploads(&mut self) -> Vec<PendingUpload>`, and `ZuneViewState::demo_write()`.
+- `pub struct PendingUpload { pub key: DraftKey, pub path: PathBuf }` (`Debug` prints `path_len`, never the path).
+- `pub fn demo_write_app_state() -> AppState`.
 - `pub enum UiAction`: re-exported from `zmodel`; typed user intents dispatched back to `zmodel`.
-- `pub fn view(state: &ZuneViewState, cx: &mut Cx<ZuneViewState>) -> El`.
+- `pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El`.
 
 ## Non-negotiable invariants
 

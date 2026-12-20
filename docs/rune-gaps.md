@@ -86,3 +86,10 @@ Gaps in `anomalyco/rune` at pinned commit `f89a243c4c26616d73d5c2773ac441ced71c4
 - `Runtime::click` calls `settle_all`, which re-sticks `ScrollSpec { stick_bottom: true }` containers to the bottom; tests that click elements after scrolling must send pointer events (`pointer_move`, `pointer_down`, `pointer_up`) instead.
 - `rune::Pixels` does not implement `PartialEq`, so view state holding `Pixels` (`ZuneViewState`) cannot derive `PartialEq`.
 - Release builds omit Rune's `tooling` feature by default, so `--snap` is ignored in release binaries (it works in debug builds).
+
+## Gap 12: `El::key_layer` runs before text input only when focus is outside the layer
+
+- What we needed: intercept `Up`, `Down`, `Tab`, `Enter`, and `Escape` for the composer's autocomplete popup while the composer `TextEdit` keeps focus.
+- What is missing or unexpected: at `f89a243c`, `rune-runtime` runs a `key_layer` before text editing and focus traversal only when focus is outside the element that carries the layer. Wrapping the composer container (which contains the focused `TextEdit`) prevents the layer from intercepting those keys before the editor handles them.
+- Workaround: attach `.key_layer` to the sibling autocomplete popup element instead of the composer container, and guard the handler on `composer.body.focused` so `Enter` inside the emoji search field, topic input, or inline edit box is not captured by the composer popup.
+- Upstream status: not drafted yet.
