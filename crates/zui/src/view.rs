@@ -1,21 +1,39 @@
 //! The window layout: Organization rail, sidebar, Conversation pane, and status bar.
 
-use rune::{Align, Cx, El, TextStyle, col, el, row, text};
+use std::borrow::Cow;
 
-use crate::ZuneViewState;
-use crate::state::{ChannelRow, DmRow, OrgRailItem};
-use crate::theme::{self, HEADER_HEIGHT, Palette, RAIL_WIDTH, SIDEBAR_WIDTH, STATUS_HEIGHT};
+use rune::{Align, Color, Cx, El, GrowthSpec, ScrollSpec, col, el, row, text};
+use zmodel::{ConversationKey, UiAction};
 
-const TITLE: TextStyle = TextStyle::new(15.0, 600.0);
-const HEADING: TextStyle = TextStyle::new(14.0, 600.0);
-const BODY: TextStyle = TextStyle::new(13.0, 400.0);
-const SMALL: TextStyle = TextStyle::new(12.0, 400.0);
-const SECTION: TextStyle = TextStyle::new(11.0, 600.0);
-const MONOGRAM: TextStyle = TextStyle::new(16.0, 700.0);
+use crate::login::login_view;
+use crate::render_doc::render_doc;
+use crate::state::{ChannelRow, DmRow, HasViewState, MessageRow, OrgRailItem, ZuneViewState};
+use crate::theme::{
+    self, BODY, HEADER_HEIGHT, HEADING, MONOGRAM, Palette, RAIL_WIDTH, SECTION, SIDEBAR_WIDTH,
+    SMALL, STATUS_HEIGHT, TITLE,
+};
+use crate::widget::widget_card;
 
-/// Root view for the main window.
-pub fn view(state: &ZuneViewState, _cx: &mut Cx<ZuneViewState>) -> El {
+/// Estimated message row height for rows the virtual list has not measured yet.
+const ESTIMATED_ROW: f32 = 72.0;
+
+/// Root view for the main window. Works with any host state that holds a [`ZuneViewState`].
+pub fn view<S: HasViewState>(state: &S, _cx: &mut Cx<S>) -> El {
+    let v = state.view_state();
     let p = theme::dark();
+    let panes = row()
+        .key("panes")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(org_rail::<S>(&p, v));
+    let panes = if v.login.open {
+        panes.child(login_view::<S>(&p, v))
+    } else {
+        panes
+            .child(sidebar::<S>(&p, v))
+            .child(conversation::<S>(&p, v))
+    };
     col()
         .key("window")
         .role("window")
@@ -23,20 +41,30 @@ pub fn view(state: &ZuneViewState, _cx: &mut Cx<ZuneViewState>) -> El {
         .w_full()
         .h_full()
         .fill(p.window)
-        .child(
-            row()
-                .key("panes")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(org_rail(&p, state))
-                .child(sidebar(&p, state))
-                .child(conversation(&p, state)),
-        )
-        .child(status_bar(&p, state))
+        .child(panes)
+        .child(status_bar(&p, v))
 }
 
-fn org_rail(p: &Palette, state: &ZuneViewState) -> El {
+fn push_action<S: HasViewState>(action: UiAction) -> impl Fn(&mut S) + 'static {
+    move |s: &mut S| s.view_state_mut().pending_actions.push(action.clone())
+}
+
+/// `#rrggbb` as a colour; anything else is `None`.
+pub(crate) fn parse_hex_color(value: &str) -> Option<Color> {
+    let hex = value.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok().map(Color::srgb)
+}
+
+/// `HH:MM` in UTC for Unix seconds.
+pub(crate) fn format_hh_mm(timestamp: i64) -> String {
+    let secs = timestamp.rem_euclid(86_400);
+    format!("{:02}:{:02}", secs / 3_600, (secs % 3_600) / 60)
+}
+
+fn org_rail<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> El {
     let monogram = el()
         .key("monogram")
         .role("img")
@@ -52,15 +80,22 @@ fn org_rail(p: &Palette, state: &ZuneViewState) -> El {
                 .color(p.accent_text)
                 .a11y_hidden(),
         );
-    let tiles = state.organizations.iter().map(|o| org_tile(p, o));
+    let tiles = v.organizations.iter().map(|o| org_tile::<S>(p, o));
     let add = el()
         .key("add-org")
         .role("button")
         .label("Add Organization")
+        .checked(v.login.open)
         .size(40.0, 40.0)
         .radius(12.0)
         .center()
         .border(1.0, p.hairline)
+        .hover(p.raised)
+        .on_press(|s: &mut S| {
+            let login = &mut s.view_state_mut().login;
+            login.open = true;
+            login.error = None;
+        })
         .child(
             text("+")
                 .key("plus")
@@ -85,15 +120,23 @@ fn org_rail(p: &Palette, state: &ZuneViewState) -> El {
         .child(add)
 }
 
-fn org_tile(p: &Palette, org: &OrgRailItem) -> El {
+fn org_tile<S: HasViewState>(p: &Palette, org: &OrgRailItem) -> El {
+    let id = org.account_id.clone();
     el().key(format!("org-{}", org.account_id))
         .role("button")
         .label(org.name.clone())
+        .help(org.name.clone())
         .checked(org.active)
         .size(40.0, 40.0)
         .radius(if org.active { 12.0 } else { 20.0 })
         .center()
         .fill(if org.active { p.raised } else { p.sidebar })
+        .hover(p.hairline)
+        .on_press(move |s: &mut S| {
+            let v = s.view_state_mut();
+            v.login.open = false;
+            v.pending_actions.push(UiAction::SelectAccount(id.clone()));
+        })
         .child(
             text(org.initials.clone())
                 .key("initials")
@@ -154,57 +197,115 @@ fn unread_badge(p: &Palette, count: usize) -> Option<El> {
     })
 }
 
-fn channel_row(p: &Palette, ch: &ChannelRow) -> El {
+fn channel_row<S: HasViewState>(p: &Palette, ch: &ChannelRow) -> El {
     let name_color = if ch.muted { p.text_faint } else { p.text };
-    let topics = ch.topics.iter().enumerate().map(|(i, t)| {
-        row()
-            .key(format!("topic-{i}"))
-            .h(24.0)
-            .pl(36.0)
-            .pr(12.0)
-            .center_y()
-            .justify_between()
-            .child(
-                text(t.name.clone())
-                    .key("name")
-                    .font(SMALL)
-                    .color(if t.muted { p.text_faint } else { p.text_muted }),
-            )
-            .children(unread_badge(p, if t.muted { 0 } else { t.unread }))
+    let channel_id = ch.id;
+    let topics = ch
+        .expanded
+        .then(|| {
+            ch.topics.iter().enumerate().map(move |(i, t)| {
+                let key = ConversationKey::channel_topic(channel_id, t.name.clone());
+                row()
+                    .key(format!("topic-{i}"))
+                    .role("button")
+                    .label(t.name.clone())
+                    .checked(t.active)
+                    .h(24.0)
+                    .pl(36.0)
+                    .pr(12.0)
+                    .center_y()
+                    .justify_between()
+                    .fill(if t.active { p.raised } else { p.sidebar })
+                    .hover(p.raised)
+                    .on_press(push_action::<S>(UiAction::OpenConversation(key)))
+                    .child(
+                        text(t.name.clone())
+                            .key("name")
+                            .font(SMALL)
+                            .color(if t.active {
+                                p.text
+                            } else if t.muted {
+                                p.text_faint
+                            } else {
+                                p.text_muted
+                            })
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .children(unread_badge(p, if t.muted { 0 } else { t.unread }))
+            })
+        })
+        .into_iter()
+        .flatten();
+    let dot = ch.color.as_deref().and_then(parse_hex_color).map(|c| {
+        el().key("color")
+            .size(8.0, 8.0)
+            .radius(4.0)
+            .fill(c)
+            .a11y_hidden()
     });
     col()
         .key(format!("channel-{}", ch.id.0))
         .child(
             row()
                 .key("header")
+                .role("button")
+                .label(format!("#{}", ch.name))
+                .expanded(ch.expanded)
                 .h(28.0)
                 .px(16.0)
+                .gap(8.0)
                 .center_y()
-                .justify_between()
+                .hover(p.raised)
+                .on_press(move |s: &mut S| {
+                    let collapsed = &mut s.view_state_mut().collapsed_channels;
+                    if !collapsed.remove(&channel_id) {
+                        collapsed.insert(channel_id);
+                    }
+                })
+                .children(dot)
                 .child(
                     text(format!("# {}", ch.name))
                         .key("name")
                         .font(BODY)
-                        .color(name_color),
+                        .color(name_color)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
                 )
                 .children(unread_badge(p, ch.unread)),
         )
         .children(topics)
 }
 
-fn dm_row(p: &Palette, i: usize, dm: &DmRow) -> El {
+fn dm_row<S: HasViewState>(p: &Palette, i: usize, dm: &DmRow) -> El {
     row()
         .key(format!("dm-{i}"))
+        .role("button")
+        .label(dm.label.clone())
+        .checked(dm.active)
         .h(28.0)
         .px(16.0)
         .center_y()
         .justify_between()
-        .child(text(dm.label.clone()).key("name").font(BODY).color(p.text))
+        .fill(if dm.active { p.raised } else { p.sidebar })
+        .hover(p.raised)
+        .on_press(push_action::<S>(UiAction::OpenConversation(dm.key.clone())))
+        .child(
+            text(dm.label.clone())
+                .key("name")
+                .font(BODY)
+                .color(p.text)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
         .children(unread_badge(p, dm.unread))
 }
 
-fn sidebar(p: &Palette, state: &ZuneViewState) -> El {
-    let s = &state.sidebar;
+fn sidebar<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> El {
+    let s = &v.sidebar;
     let org_name = if s.organization_name.is_empty() {
         "No Organization".to_owned()
     } else {
@@ -228,7 +329,7 @@ fn sidebar(p: &Palette, state: &ZuneViewState) -> El {
     let channels: Vec<El> = if s.channels.is_empty() {
         skeleton_rows(p, "channel-skeleton", &[120.0, 92.0, 140.0, 76.0, 108.0])
     } else {
-        s.channels.iter().map(|c| channel_row(p, c)).collect()
+        s.channels.iter().map(|c| channel_row::<S>(p, c)).collect()
     };
     let dms: Vec<El> = if s.direct_messages.is_empty() {
         skeleton_rows(p, "dm-skeleton", &[100.0, 132.0, 84.0])
@@ -236,7 +337,7 @@ fn sidebar(p: &Palette, state: &ZuneViewState) -> El {
         s.direct_messages
             .iter()
             .enumerate()
-            .map(|(i, d)| dm_row(p, i, d))
+            .map(|(i, d)| dm_row::<S>(p, i, d))
             .collect()
     };
 
@@ -252,8 +353,12 @@ fn sidebar(p: &Palette, state: &ZuneViewState) -> El {
         .child(
             col()
                 .key("sidebar-lists")
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
                 .grow(1.0)
                 .min_h(0.0)
+                .pb(12.0)
                 .child(section_label(p, "channels-label", "CHANNELS"))
                 .children(channels)
                 .child(section_label(p, "dms-label", "DIRECT MESSAGES"))
@@ -261,12 +366,141 @@ fn sidebar(p: &Palette, state: &ZuneViewState) -> El {
         )
 }
 
-fn conversation(p: &Palette, state: &ZuneViewState) -> El {
-    let conv = &state.conversation;
+fn message_row<S: HasViewState>(p: &Palette, v: &ZuneViewState, m: &MessageRow) -> El {
+    let header = row()
+        .key("meta")
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(m.sender.clone())
+                .key("sender")
+                .font(HEADING)
+                .color(p.text),
+        )
+        .child(
+            text(format_hh_mm(m.timestamp))
+                .key("time")
+                .font(SMALL)
+                .color(p.text_faint),
+        );
+    col()
+        .key(format!("msg-{}", m.id.0))
+        .role("article")
+        .label(m.sender.clone())
+        .w_full()
+        .gap(4.0)
+        .px(20.0)
+        .py(6.0)
+        .child(header)
+        .child(render_doc::<S>(v, p, m.id, &m.body))
+        .children(m.widget.as_ref().map(|w| widget_card(p, w)))
+}
+
+fn load_older_row<S: HasViewState>(p: &Palette) -> El {
+    row()
+        .key("load-older")
+        .w_full()
+        .py(8.0)
+        .justify_center()
+        .child(
+            el().key("button")
+                .role("button")
+                .label("Load older messages")
+                .h(28.0)
+                .px(12.0)
+                .radius(14.0)
+                .center()
+                .border(1.0, p.hairline)
+                .hover(p.raised)
+                .on_press(|s: &mut S| {
+                    let v = s.view_state_mut();
+                    let (Some(conversation), Some(first)) =
+                        (v.conversation.key.clone(), v.conversation.messages.first())
+                    else {
+                        return;
+                    };
+                    let before_id = first.id;
+                    v.pending_actions.push(UiAction::LoadOlderMessages {
+                        conversation,
+                        before_id,
+                    });
+                })
+                .child(
+                    text("Load older messages")
+                        .key("text")
+                        .font(SMALL)
+                        .color(p.text_muted)
+                        .a11y_hidden(),
+                ),
+        )
+}
+
+/// Row keys of the virtual message list: the "Load older" row, then one per message.
+fn message_list_key<S: HasViewState>(s: &S, i: usize) -> Cow<'_, str> {
+    let messages = &s.view_state().conversation.messages;
+    match i.checked_sub(1).and_then(|j| messages.get(j)) {
+        Some(m) => Cow::Owned(format!("m{}", m.id.0)),
+        None if i == 0 => Cow::Borrowed("older"),
+        None => Cow::Owned(format!("gone-{i}")),
+    }
+}
+
+fn message_list_row<S: HasViewState>(s: &S, i: usize) -> El {
+    let v = s.view_state();
+    let p = theme::dark();
+    if i == 0 {
+        return load_older_row::<S>(&p);
+    }
+    match v.conversation.messages.get(i - 1) {
+        Some(m) => message_row::<S>(&p, v, m),
+        None => el().h(0.0),
+    }
+}
+
+fn empty_state(p: &Palette, v: &ZuneViewState) -> El {
+    let (title, body) = if v.conversation.key.is_some() {
+        (
+            "No messages yet",
+            "Messages appear here once they load from the server or the local copy.",
+        )
+    } else if v.status.has_accounts {
+        (
+            "No Conversation selected",
+            "Pick a Topic or Direct Message from the sidebar.",
+        )
+    } else {
+        (
+            "Nothing here yet",
+            "Add an Organization to start reading. Zune keeps a local copy, so saved messages stay readable offline.",
+        )
+    };
+    col()
+        .key("empty-state")
+        .grow(1.0)
+        .min_h(0.0)
+        .center()
+        .gap(8.0)
+        .child(text(title).key("title").font(TITLE).color(p.text))
+        .child(
+            text(body)
+                .key("body")
+                .w(360.0)
+                .wrap()
+                .align(Align::Center)
+                .font(BODY)
+                .color(p.text_muted),
+        )
+}
+
+fn conversation<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> El {
+    let conv = &v.conversation;
     let (title, subtitle) = if conv.key.is_some() {
         (
             conv.title.clone(),
-            format!("{} messages loaded", conv.messages.len()),
+            match conv.messages.len() {
+                1 => "1 message loaded".to_owned(),
+                n => format!("{n} messages loaded"),
+            },
         )
     } else {
         (
@@ -292,57 +526,36 @@ fn conversation(p: &Palette, state: &ZuneViewState) -> El {
         );
 
     let body = if conv.messages.is_empty() {
-        col()
-            .key("empty-state")
-            .grow(1.0)
-            .min_h(0.0)
-            .center()
-            .gap(8.0)
-            .child(text("Nothing here yet").key("title").font(TITLE).color(p.text))
-            .child(
-                text("Add an Organization to start reading. Zune keeps a local copy, so saved messages stay readable offline.")
-                    .key("body")
-                    .w(360.0)
-                    .wrap()
-                    .align(Align::Center)
-                    .font(BODY)
-                    .color(p.text_muted),
-            )
+        empty_state(p, v)
     } else {
         col()
             .key("messages")
             .role("log")
             .label("Messages")
+            .scroll(ScrollSpec { stick_bottom: true })
             .grow(1.0)
             .min_h(0.0)
-            .px(20.0)
-            .py(12.0)
-            .gap(12.0)
-            .children(conv.messages.iter().map(|m| {
+            .w_full()
+            .child(
                 col()
-                    .key(format!("msg-{}", m.id.0))
-                    .gap(2.0)
-                    .child(
-                        text(m.sender.clone())
-                            .key("sender")
-                            .font(HEADING)
-                            .color(p.text),
+                    .key("message-rows")
+                    .w_full()
+                    .pb(8.0)
+                    .growth(GrowthSpec::default())
+                    .virtual_rows::<S>(
+                        conv.messages.len() + 1,
+                        ESTIMATED_ROW,
+                        message_list_key::<S>,
+                        message_list_row::<S>,
                     )
-                    .child(
-                        text(m.body.plain_text())
-                            .key("body")
-                            .w_full()
-                            .wrap()
-                            .font(BODY)
-                            .color(p.text),
-                    )
-            }))
+                    .virtual_rows_version(v.messages_version),
+            )
     };
 
     let composer = row()
         .key("composer")
         .role("textbox")
-        .label("Message composer, unavailable until an Organization is added")
+        .label("Message composer, read-only in this version")
         .h(40.0)
         .mx(20.0)
         .mb(16.0)
@@ -352,7 +565,7 @@ fn conversation(p: &Palette, state: &ZuneViewState) -> El {
         .fill(p.raised)
         .border(1.0, p.hairline)
         .child(
-            text("Message…")
+            text("Sending arrives in a later version")
                 .key("placeholder")
                 .font(BODY)
                 .color(p.text_faint),
@@ -370,9 +583,9 @@ fn conversation(p: &Palette, state: &ZuneViewState) -> El {
         .child(composer)
 }
 
-fn status_bar(p: &Palette, state: &ZuneViewState) -> El {
+fn status_bar(p: &Palette, v: &ZuneViewState) -> El {
     use zmodel::ConnectionState;
-    let status = &state.status;
+    let status = &v.status;
     let dot = match (status.has_accounts, status.connection) {
         (true, ConnectionState::Connected) => p.online,
         (true, ConnectionState::Connecting | ConnectionState::Backoff { .. }) => p.warning,
@@ -409,4 +622,24 @@ fn status_bar(p: &Palette, state: &ZuneViewState) -> El {
                 ),
         )
         .child(text(right).key("right").font(SMALL).color(p.text_faint))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_utc_hours_and_minutes() {
+        assert_eq!(format_hh_mm(0), "00:00");
+        assert_eq!(format_hh_mm(1_797_758_100), "09:15");
+        assert_eq!(format_hh_mm(-60), "23:59");
+    }
+
+    #[test]
+    fn parses_only_rrggbb_colors() {
+        assert!(parse_hex_color("#76ce90").is_some());
+        for bad in ["76ce90", "#fff", "#76ce9g", "#76ce900", ""] {
+            assert!(parse_hex_color(bad).is_none(), "{bad:?}");
+        }
+    }
 }

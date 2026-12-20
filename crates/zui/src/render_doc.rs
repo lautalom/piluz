@@ -1,0 +1,928 @@
+//! Draws a [`RenderDoc`] with native Rune elements.
+
+use std::ops::Range;
+
+use rune::{
+    Color, El, InlineImage, Link, Pixels, Span, SurfaceFit, TextStyle, Tx, col, el, rich, row, text,
+};
+use zmodel::MessageId;
+use zrender::{Block, CodeSpan, Inline, RenderDoc};
+
+use crate::state::{HasViewState, ZuneViewState};
+use crate::theme::{BODY, HEADING, IMAGE_MAX, MONO, MONO_SMALL, Palette, SMALL};
+
+/// Decodes a dash-separated hex codepoint sequence (`1f937-200d-2640`) into the emoji it
+/// names, so the OS colour emoji font draws it. Returns `fallback` when any part is not a
+/// valid Unicode scalar value.
+pub(crate) fn decode_unicode_emoji(codepoints: &str, fallback: &str) -> String {
+    let decoded: Option<String> = codepoints
+        .split('-')
+        .map(|part| {
+            if part.is_empty() || part.len() > 6 {
+                return None;
+            }
+            u32::from_str_radix(part, 16).ok().and_then(char::from_u32)
+        })
+        .collect();
+    match decoded {
+        Some(s) if !s.is_empty() => s,
+        _ => fallback.to_owned(),
+    }
+}
+
+/// Scales `(w, h)` down to fit `max`, keeping the aspect ratio. Never scales up.
+pub(crate) fn fit_within(w: f32, h: f32, max: (f32, f32)) -> (f32, f32) {
+    if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
+        return max;
+    }
+    let scale = (max.0 / w).min(max.1 / h).min(1.0);
+    ((w * scale).max(1.0), (h * scale).max(1.0))
+}
+
+/// The last path segment of a URL, for media card labels.
+fn file_name(url: &str) -> &str {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    path.rsplit('/').find(|s| !s.is_empty()).unwrap_or(path)
+}
+
+fn heading_style(level: u8) -> TextStyle {
+    let size = match level {
+        1 => 20.0,
+        2 => 18.0,
+        3 => 16.0,
+        4 => 15.0,
+        5 => 14.0,
+        _ => 13.0,
+    };
+    TextStyle::new(size, 650.0)
+}
+
+/// Colour for a Pygments token class (`k`, `s2`, `nf`, ...).
+fn token_color(p: &Palette, class: &str) -> Option<Color> {
+    let color = match class {
+        "nf" | "fm" => p.syntax_function,
+        "nc" | "nn" | "nd" | "kt" => p.syntax_type,
+        "nb" | "bp" | "o" | "ow" => p.syntax_builtin,
+        "err" | "gd" => p.danger,
+        "gi" => p.syntax_string,
+        c if c.starts_with('k') => p.syntax_keyword,
+        c if c.starts_with('s') => p.syntax_string,
+        c if c.starts_with('c') => p.syntax_comment,
+        c if c.starts_with('m') || c == "il" => p.syntax_number,
+        _ => return None,
+    };
+    Some(color)
+}
+
+/// The look applied to a run of inline text.
+#[derive(Clone, Copy, Default)]
+struct RunStyle {
+    bold: bool,
+    italic: bool,
+    strike: bool,
+    mono: bool,
+    color: Option<Color>,
+    bg: Option<Color>,
+}
+
+/// Accumulates inlines into one wrapped, selectable rich text element.
+struct RichText<'a> {
+    view: &'a ZuneViewState,
+    p: &'a Palette,
+    text: String,
+    spans: Vec<Span>,
+    strikes: Vec<(usize, usize, Option<Color>)>,
+    links: Vec<(Range<usize>, String)>,
+    images: Vec<(Range<usize>, InlineImage)>,
+}
+
+impl<'a> RichText<'a> {
+    fn new(view: &'a ZuneViewState, p: &'a Palette) -> Self {
+        Self {
+            view,
+            p,
+            text: String::new(),
+            spans: Vec::new(),
+            strikes: Vec::new(),
+            links: Vec::new(),
+            images: Vec::new(),
+        }
+    }
+
+    fn run(&mut self, s: &str, style: RunStyle) -> Range<usize> {
+        let start = self.text.len();
+        self.text.push_str(s);
+        let end = self.text.len();
+        if start == end {
+            return start..end;
+        }
+        let mut span = Span::new(start, end);
+        let mut styled = false;
+        if style.bold {
+            span = span.bold();
+            styled = true;
+        }
+        if style.italic {
+            span = span.italic();
+            styled = true;
+        }
+        if style.mono {
+            span = span.mono();
+            styled = true;
+        }
+        if let Some(c) = style.color {
+            span = span.color(c);
+            styled = true;
+        }
+        if let Some(bg) = style.bg {
+            span = span.bg(bg, 2.0);
+            styled = true;
+        }
+        if styled {
+            self.spans.push(span);
+        }
+        if style.strike {
+            self.strikes.push((start, end, None));
+        }
+        start..end
+    }
+
+    fn link(&mut self, range: Range<usize>, href: &str) {
+        if !range.is_empty() {
+            self.links.push((range, href.to_owned()));
+        }
+    }
+
+    fn media(&self, src: &str) -> Option<&'a Pixels> {
+        self.view.media.get(src)
+    }
+
+    fn inlines(&mut self, inlines: &[Inline], style: RunStyle) {
+        for inline in inlines {
+            self.inline(inline, style);
+        }
+    }
+
+    fn inline(&mut self, inline: &Inline, style: RunStyle) {
+        let p = self.p;
+        match inline {
+            Inline::Text(t) => {
+                self.run(t, style);
+            }
+            Inline::Bold(c) => self.inlines(
+                c,
+                RunStyle {
+                    bold: true,
+                    ..style
+                },
+            ),
+            Inline::Italic(c) => self.inlines(
+                c,
+                RunStyle {
+                    italic: true,
+                    ..style
+                },
+            ),
+            Inline::Strike(c) => self.inlines(
+                c,
+                RunStyle {
+                    strike: true,
+                    color: Some(style.color.unwrap_or(p.text_muted)),
+                    ..style
+                },
+            ),
+            Inline::Code(t) => {
+                self.run(
+                    t,
+                    RunStyle {
+                        mono: true,
+                        bg: Some(p.raised),
+                        ..style
+                    },
+                );
+            }
+            Inline::Link { href, content, .. } => {
+                let start = self.text.len();
+                self.inlines(
+                    content,
+                    RunStyle {
+                        color: Some(p.accent),
+                        ..style
+                    },
+                );
+                let end = self.text.len();
+                self.link(start..end, href);
+            }
+            Inline::Mention { silent, label, .. } => {
+                let look = if *silent {
+                    RunStyle {
+                        color: Some(p.text_muted),
+                        bg: Some(p.raised),
+                        ..style
+                    }
+                } else {
+                    RunStyle {
+                        bold: true,
+                        color: Some(p.mention_text),
+                        bg: Some(p.mention_bg),
+                        ..style
+                    }
+                };
+                self.run(label, look);
+            }
+            Inline::ChannelLink { href, label, .. }
+            | Inline::TopicLink { href, label, .. }
+            | Inline::MessageLink { href, label } => {
+                let range = self.run(
+                    label,
+                    RunStyle {
+                        bold: true,
+                        color: Some(p.accent),
+                        ..style
+                    },
+                );
+                self.link(range, href);
+            }
+            Inline::UnicodeEmoji {
+                codepoints,
+                fallback,
+                ..
+            } => {
+                self.run(&decode_unicode_emoji(codepoints, fallback), style);
+            }
+            Inline::CustomEmoji { name, src } => {
+                let label = format!(":{name}:");
+                match self.media(src) {
+                    Some(px) => {
+                        let range = self.run(&label, style);
+                        let image = InlineImage::new(px.clone(), 18.0, 14.0, 4.0).label(label);
+                        self.images.push((range, image));
+                    }
+                    None => {
+                        self.run(
+                            &label,
+                            RunStyle {
+                                color: Some(p.text_muted),
+                                ..style
+                            },
+                        );
+                    }
+                }
+            }
+            Inline::InlineImage { src, alt } => {
+                let label = if alt.is_empty() {
+                    "image"
+                } else {
+                    alt.as_str()
+                };
+                match self.media(src) {
+                    Some(px) => {
+                        let (w, h) = px.size();
+                        let (w, h) = fit_within(w as f32, h as f32, (200.0, 150.0));
+                        let range = self.run(label, style);
+                        let image = InlineImage::new(px.clone(), w, h, 0.0).label(label);
+                        self.images.push((range, image));
+                    }
+                    None => {
+                        self.run(
+                            &format!("[{label}]"),
+                            RunStyle {
+                                color: Some(p.text_muted),
+                                ..style
+                            },
+                        );
+                    }
+                }
+            }
+            Inline::Timestamp { display, .. } => {
+                self.run(
+                    display,
+                    RunStyle {
+                        color: Some(p.text),
+                        bg: Some(p.raised),
+                        ..style
+                    },
+                );
+            }
+            Inline::MathInline { tex } => {
+                self.run(
+                    tex,
+                    RunStyle {
+                        mono: true,
+                        color: Some(p.syntax_type),
+                        ..style
+                    },
+                );
+            }
+            Inline::LineBreak => self.text.push('\n'),
+        }
+    }
+
+    fn finish<S: HasViewState>(self, font: TextStyle, color: Color, selectable: bool) -> El {
+        let RichText {
+            text: content,
+            spans,
+            strikes,
+            links,
+            images,
+            ..
+        } = self;
+        let mut e = rich(content, spans)
+            .font(font)
+            .color(color)
+            .w_full()
+            .selectable(selectable);
+        if !strikes.is_empty() {
+            e = e.strikes(strikes);
+        }
+        for (range, image) in images {
+            e = e.inline_image(range, image);
+        }
+        if !links.is_empty() {
+            let mut hrefs = Vec::with_capacity(links.len());
+            for (i, (range, href)) in links.into_iter().enumerate() {
+                e = e.link(Link::new(range, i.to_string()).href(href.clone()));
+                hrefs.push(href);
+            }
+            e = e.on_link(move |s: &mut S, id: &str, _tx: &mut Tx| {
+                if let Some(href) = id.parse::<usize>().ok().and_then(|i| hrefs.get(i)) {
+                    s.view_state_mut().pending_open_urls.push(href.clone());
+                }
+            });
+        }
+        e
+    }
+}
+
+/// Counts the spoilers in `blocks`, including nested ones, so a closed spoiler still advances
+/// the spoiler index of those after it.
+fn count_spoilers(blocks: &[Block]) -> usize {
+    blocks
+        .iter()
+        .map(|b| match b {
+            Block::Spoiler { content, .. } => 1 + count_spoilers(content),
+            Block::Quote(inner) => count_spoilers(inner),
+            Block::List { items, .. } => items.iter().map(|i| count_spoilers(i)).sum(),
+            _ => 0,
+        })
+        .sum()
+}
+
+fn open_url<S: HasViewState>(url: String) -> impl Fn(&mut S) + 'static {
+    move |s: &mut S| s.view_state_mut().pending_open_urls.push(url.clone())
+}
+
+/// Per-message rendering context.
+struct DocCx<'a> {
+    view: &'a ZuneViewState,
+    p: &'a Palette,
+    msg: MessageId,
+    /// Index of the next spoiler, in document order.
+    spoiler: usize,
+}
+
+impl DocCx<'_> {
+    fn rich<S: HasViewState>(&self, inlines: &[Inline], font: TextStyle, color: Color) -> El {
+        let mut r = RichText::new(self.view, self.p);
+        r.inlines(inlines, RunStyle::default());
+        r.finish::<S>(font, color, true)
+    }
+
+    fn blocks<S: HasViewState>(&mut self, blocks: &[Block], depth: usize) -> Vec<El> {
+        blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| self.block::<S>(b, depth).key(format!("b{i}")))
+            .collect()
+    }
+
+    fn block<S: HasViewState>(&mut self, block: &Block, depth: usize) -> El {
+        let p = self.p;
+        match block {
+            Block::Paragraph(inlines) => self.rich::<S>(inlines, BODY, p.text),
+            Block::Heading { level, inlines } => self
+                .rich::<S>(inlines, heading_style(*level), p.text)
+                .role("heading")
+                .pt(4.0),
+            Block::CodeBlock { language, spans } => self.code_block(language.as_deref(), spans),
+            Block::Quote(inner) => col()
+                .w_full()
+                .gap(6.0)
+                .pl(12.0)
+                .border_sides([0.0, 0.0, 0.0, 3.0], p.text_faint)
+                .children(self.blocks::<S>(inner, depth)),
+            Block::List {
+                ordered,
+                start,
+                items,
+            } => self.list::<S>(*ordered, *start, items, depth),
+            Block::Table { headers, rows } => self.table::<S>(headers, rows),
+            Block::Spoiler { header, content } => self.spoiler::<S>(header, content, depth),
+            Block::Image {
+                src,
+                href,
+                alt,
+                dimensions,
+                ..
+            } => self.image::<S>(src, href.as_deref(), alt, *dimensions),
+            Block::Video { src, href } => media_card::<S>(
+                p,
+                "▶",
+                "Video",
+                src,
+                href.clone().unwrap_or_else(|| src.clone()),
+            ),
+            Block::Audio { src, original_url } => media_card::<S>(
+                p,
+                "♪",
+                "Audio",
+                src,
+                original_url.clone().unwrap_or_else(|| src.clone()),
+            ),
+            Block::LinkEmbed {
+                href,
+                title,
+                description,
+                image_url,
+            } => self.link_embed::<S>(href, title, description, image_url.as_deref()),
+            Block::MathDisplay { tex } => col()
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .radius(6.0)
+                .fill(p.code_bg)
+                .role("math")
+                .label(tex.clone())
+                .child(
+                    text(tex.clone())
+                        .key("tex")
+                        .font(MONO)
+                        .color(p.syntax_type)
+                        .w_full()
+                        .wrap()
+                        .selectable(true),
+                ),
+            Block::Rule => el()
+                .w_full()
+                .h(1.0)
+                .my(4.0)
+                .fill(p.hairline)
+                .role("separator"),
+        }
+    }
+
+    fn code_block(&self, language: Option<&str>, spans: &[CodeSpan]) -> El {
+        let p = self.p;
+        let mut code = String::new();
+        let mut colored = Vec::new();
+        for span in spans {
+            let start = code.len();
+            code.push_str(&span.text);
+            let end = code.len();
+            if let Some(color) = span.class.as_deref().and_then(|c| token_color(p, c)) {
+                let mut s = Span::new(start, end).color(color);
+                if span.class.as_deref().is_some_and(|c| c.starts_with('c')) {
+                    s = s.italic();
+                }
+                colored.push(s);
+            }
+        }
+        let len = code.trim_end_matches('\n').len();
+        code.truncate(len);
+        colored.retain(|s| (s.start as usize) < len);
+        for s in &mut colored {
+            s.end = s.end.min(len as u32);
+        }
+        let header = language.map(|lang| {
+            row().key("lang").child(
+                el().key("pill")
+                    .h(20.0)
+                    .px(8.0)
+                    .radius(10.0)
+                    .center()
+                    .fill(p.raised)
+                    .child(
+                        text(lang.to_owned())
+                            .key("name")
+                            .font(MONO_SMALL)
+                            .color(p.text_muted),
+                    ),
+            )
+        });
+        col()
+            .w_full()
+            .gap(6.0)
+            .px(12.0)
+            .py(10.0)
+            .radius(6.0)
+            .fill(p.code_bg)
+            .border(1.0, p.hairline)
+            .role("code")
+            .children(header)
+            .child(
+                text(code)
+                    .key("code")
+                    .font(MONO)
+                    .color(p.text)
+                    .spans(colored)
+                    .w_full()
+                    .wrap()
+                    .selectable(true),
+            )
+    }
+
+    fn list<S: HasViewState>(
+        &mut self,
+        ordered: bool,
+        start: u64,
+        items: &[Vec<Block>],
+        depth: usize,
+    ) -> El {
+        let p = self.p;
+        let rows: Vec<El> = items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let marker = if ordered {
+                    format!("{}.", start.saturating_add(i as u64))
+                } else if depth.is_multiple_of(2) {
+                    "•".to_owned()
+                } else {
+                    "◦".to_owned()
+                };
+                row()
+                    .key(format!("item-{i}"))
+                    .w_full()
+                    .gap(6.0)
+                    .items_start()
+                    .child(
+                        text(marker)
+                            .key("marker")
+                            .font(BODY)
+                            .color(p.text_muted)
+                            .w(22.0)
+                            .align(rune::Align::End)
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        col()
+                            .key("content")
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(4.0)
+                            .children(self.blocks::<S>(item, depth + 1)),
+                    )
+            })
+            .collect();
+        col().w_full().gap(2.0).role("list").children(rows)
+    }
+
+    fn table<S: HasViewState>(&self, headers: &[Vec<Inline>], rows: &[Vec<Vec<Inline>>]) -> El {
+        let p = self.p;
+        let columns = rows
+            .iter()
+            .map(Vec::len)
+            .chain([headers.len()])
+            .max()
+            .unwrap_or(0);
+        let empty: Vec<Inline> = Vec::new();
+        let table_row = |cells: &[Vec<Inline>], header: bool| -> Vec<El> {
+            (0..columns)
+                .map(|j| {
+                    let cell = cells.get(j).unwrap_or(&empty);
+                    let font = if header { HEADING } else { BODY };
+                    col()
+                        .key(format!("c{j}"))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .px(8.0)
+                        .py(5.0)
+                        .border_sides([0.0, 0.0, 0.0, if j > 0 { 1.0 } else { 0.0 }], p.hairline)
+                        .child(self.rich::<S>(cell, font, p.text).key("text"))
+                })
+                .collect()
+        };
+        let header = (!headers.is_empty()).then(|| {
+            row()
+                .key("head")
+                .w_full()
+                .fill(p.raised)
+                .children(table_row(headers, true))
+        });
+        let has_header = header.is_some();
+        let body = rows.iter().enumerate().map(|(i, cells)| {
+            let top = if i > 0 || has_header { 1.0 } else { 0.0 };
+            row()
+                .key(format!("r{i}"))
+                .w_full()
+                .border_sides([top, 0.0, 0.0, 0.0], p.hairline)
+                .children(table_row(cells, false))
+        });
+        col()
+            .w_full()
+            .radius(6.0)
+            .border(1.0, p.hairline)
+            .role("table")
+            .children(header)
+            .children(body)
+    }
+
+    fn spoiler<S: HasViewState>(
+        &mut self,
+        header: &[Inline],
+        content: &[Block],
+        depth: usize,
+    ) -> El {
+        let p = self.p;
+        let index = self.spoiler;
+        self.spoiler += 1;
+        let key = (self.msg, index);
+        let open = self.view.open_spoilers.contains(&key);
+        let label = if header.is_empty() {
+            let mut r = RichText::new(self.view, p);
+            r.run("Spoiler", RunStyle::default());
+            r
+        } else {
+            let mut r = RichText::new(self.view, p);
+            r.inlines(header, RunStyle::default());
+            r
+        };
+        let header_row = row()
+            .key("header")
+            .w_full()
+            .gap(8.0)
+            .px(10.0)
+            .py(6.0)
+            .center_y()
+            .role("button")
+            .label(if open { "Hide spoiler" } else { "Show spoiler" })
+            .checked(open)
+            .hover(p.raised)
+            .on_press(move |s: &mut S| {
+                let set = &mut s.view_state_mut().open_spoilers;
+                if !set.remove(&key) {
+                    set.insert(key);
+                }
+            })
+            .child(
+                text(if open { "▾" } else { "▸" })
+                    .key("chevron")
+                    .font(BODY)
+                    .color(p.text_muted)
+                    .a11y_hidden(),
+            )
+            .child(
+                col()
+                    .key("label")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(label.finish::<S>(HEADING, p.text, false)),
+            );
+        let body = if open {
+            Some(
+                col()
+                    .key("content")
+                    .w_full()
+                    .gap(6.0)
+                    .px(10.0)
+                    .pb(8.0)
+                    .children(self.blocks::<S>(content, depth)),
+            )
+        } else {
+            self.spoiler += count_spoilers(content);
+            None
+        };
+        col()
+            .w_full()
+            .radius(6.0)
+            .border(1.0, p.hairline)
+            .child(header_row)
+            .children(body)
+    }
+
+    fn image<S: HasViewState>(
+        &self,
+        src: &str,
+        href: Option<&str>,
+        alt: &str,
+        dimensions: Option<(u32, u32)>,
+    ) -> El {
+        let p = self.p;
+        let target = href.unwrap_or(src).to_owned();
+        let label = if alt.is_empty() { "Image" } else { alt };
+        match self.view.media.get(src) {
+            Some(px) => {
+                let (w, h) = px.size();
+                let (w, h) = fit_within(w as f32, h as f32, IMAGE_MAX);
+                el().size(w, h)
+                    .radius(6.0)
+                    .pixels(px)
+                    .role("img")
+                    .label(label.to_owned())
+                    .on_press(open_url::<S>(target))
+            }
+            None => {
+                let (w, h) = dimensions.map_or((320.0, 180.0), |(w, h)| {
+                    fit_within(w as f32, h as f32, IMAGE_MAX)
+                });
+                let caption = if alt.is_empty() {
+                    "Loading image..."
+                } else {
+                    alt
+                };
+                el().size(w, h)
+                    .radius(6.0)
+                    .center()
+                    .fill(p.raised)
+                    .border(1.0, p.hairline)
+                    .role("img")
+                    .label(label.to_owned())
+                    .on_press(open_url::<S>(target))
+                    .child(
+                        text(caption.to_owned())
+                            .key("caption")
+                            .font(SMALL)
+                            .color(p.text_muted)
+                            .a11y_hidden(),
+                    )
+            }
+        }
+    }
+
+    fn link_embed<S: HasViewState>(
+        &self,
+        href: &str,
+        title: &str,
+        description: &str,
+        image_url: Option<&str>,
+    ) -> El {
+        let p = self.p;
+        let title = if title.is_empty() { href } else { title };
+        let thumb = image_url.and_then(|u| self.view.media.get(u)).map(|px| {
+            el().key("thumb")
+                .size(64.0, 64.0)
+                .radius(6.0)
+                .pixels_fit(px, SurfaceFit::Fill)
+                .a11y_hidden()
+        });
+        let description = (!description.is_empty()).then(|| {
+            text(description.to_owned())
+                .key("description")
+                .font(SMALL)
+                .color(p.text_muted)
+                .w_full()
+                .wrap()
+        });
+        row()
+            .max_w(IMAGE_MAX.0)
+            .gap(10.0)
+            .padding(10.0)
+            .items_start()
+            .radius(6.0)
+            .fill(p.raised)
+            .border_sides([0.0, 0.0, 0.0, 3.0], p.accent)
+            .role("link")
+            .label(title.to_owned())
+            .on_press(open_url::<S>(href.to_owned()))
+            .children(thumb)
+            .child(
+                col()
+                    .key("text")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(4.0)
+                    .child(
+                        text(title.to_owned())
+                            .key("title")
+                            .font(HEADING)
+                            .color(p.accent)
+                            .w_full()
+                            .wrap(),
+                    )
+                    .children(description),
+            )
+    }
+}
+
+fn media_card<S: HasViewState>(
+    p: &Palette,
+    icon: &'static str,
+    kind: &'static str,
+    src: &str,
+    target: String,
+) -> El {
+    row()
+        .w(320.0)
+        .h(48.0)
+        .gap(10.0)
+        .px(12.0)
+        .center_y()
+        .radius(8.0)
+        .fill(p.raised)
+        .border(1.0, p.hairline)
+        .role("link")
+        .label(format!("Open {}", kind.to_lowercase()))
+        .on_press(open_url::<S>(target))
+        .child(
+            el().key("icon")
+                .size(28.0, 28.0)
+                .radius(14.0)
+                .center()
+                .fill(p.accent)
+                .child(
+                    text(icon)
+                        .key("glyph")
+                        .font(SMALL)
+                        .color(p.accent_text)
+                        .a11y_hidden(),
+                ),
+        )
+        .child(
+            col()
+                .key("text")
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(kind).key("kind").font(HEADING).color(p.text))
+                .child(
+                    text(file_name(src).to_owned())
+                        .key("file")
+                        .font(SMALL)
+                        .color(p.text_muted)
+                        .truncate(),
+                ),
+        )
+}
+
+/// A message body as a column of block elements.
+pub(crate) fn render_doc<S: HasViewState>(
+    view: &ZuneViewState,
+    p: &Palette,
+    msg: MessageId,
+    doc: &RenderDoc,
+) -> El {
+    let mut cx = DocCx {
+        view,
+        p,
+        msg,
+        spoiler: 0,
+    };
+    col()
+        .key("body")
+        .w_full()
+        .gap(6.0)
+        .children(cx.blocks::<S>(&doc.blocks, 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_single_codepoint() {
+        assert_eq!(decode_unicode_emoji("1f604", ":smile:"), "\u{1f604}");
+    }
+
+    #[test]
+    fn decodes_zwj_sequence() {
+        assert_eq!(
+            decode_unicode_emoji("1f937-200d-2640", ":woman_shrugging:"),
+            "\u{1f937}\u{200d}\u{2640}"
+        );
+    }
+
+    #[test]
+    fn malformed_codepoints_fall_back() {
+        for bad in ["", "zz", "1f604-", "d800", "110000", "1f604-xyz", "1234567"] {
+            assert_eq!(decode_unicode_emoji(bad, ":x:"), ":x:", "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn fit_within_scales_down_only() {
+        assert_eq!(fit_within(1920.0, 1080.0, (480.0, 320.0)), (480.0, 270.0));
+        assert_eq!(fit_within(100.0, 50.0, (480.0, 320.0)), (100.0, 50.0));
+        assert_eq!(fit_within(0.0, 50.0, (480.0, 320.0)), (480.0, 320.0));
+    }
+
+    #[test]
+    fn file_name_takes_last_segment() {
+        assert_eq!(
+            file_name("https://chat.zune.test/user_uploads/2/cd/demo.mp4?x=1"),
+            "demo.mp4"
+        );
+    }
+
+    #[test]
+    fn counts_nested_spoilers() {
+        let inner = Block::Spoiler {
+            header: Vec::new(),
+            content: Vec::new(),
+        };
+        let outer = Block::Spoiler {
+            header: Vec::new(),
+            content: vec![Block::Quote(vec![inner])],
+        };
+        assert_eq!(count_spoilers(&[outer, Block::Rule]), 2);
+    }
+}
