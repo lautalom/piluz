@@ -19,7 +19,9 @@ use zmodel::{
 
 pub use index::{AccountIndex, AccountIndexEntry};
 pub use media::{DEFAULT_MEDIA_CAPACITY_BYTES, MediaCache};
-pub use store::{AccountStore, CACHE_SIZE_KIB, DRAFT_DEBOUNCE, SCHEMA_VERSION, StoredMessage};
+pub use store::{
+    AccountStore, CACHE_SIZE_KIB, DRAFT_DEBOUNCE, SCHEMA_VERSION, StoredMessage, StoredSubmessage,
+};
 
 /// Errors from the store.
 #[derive(Debug, thiserror::Error)]

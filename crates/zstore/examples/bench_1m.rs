@@ -154,6 +154,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                 content_html: format!("<p>{text}</p>"),
                 plain_text: text,
                 flags: vec!["read".to_owned()],
+                last_edit_timestamp: None,
+                reactions: Vec::new(),
+                submessages: Vec::new(),
             });
             if batch.len() as u64 == BATCH {
                 store.upsert_messages(&batch)?;

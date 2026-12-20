@@ -1,6 +1,6 @@
 //! One Account's SQLite database.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -10,13 +10,13 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, params};
 use zmodel::{
     ChannelId, ChannelSummary, ConversationKey, DraftKey, DraftText, MessageId, MessageView,
-    TopicSummary, UserId, UserSummary, VisibilityPolicy,
+    ReactionView, TopicSummary, UserId, UserSummary, VisibilityPolicy,
 };
 
 use crate::{CachedDmConversation, SidebarSnapshot, StoreError, StoreStats};
 
 /// Current schema version, stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 /// Page cache bound per database, in KiB (`PRAGMA cache_size = -8192`).
 pub const CACHE_SIZE_KIB: i64 = 8 * 1024;
 /// Drafts are written at most this often per key.
@@ -100,6 +100,11 @@ CREATE TABLE dm_conversations (
     max_message_id INTEGER NOT NULL
 );
 "#,
+    r#"
+ALTER TABLE messages ADD COLUMN last_edit_timestamp INTEGER;
+ALTER TABLE messages ADD COLUMN reactions TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE messages ADD COLUMN submessages TEXT NOT NULL DEFAULT '[]';
+"#,
 ];
 
 /// A cached message row. `Debug` omits the body and sender name.
@@ -115,6 +120,12 @@ pub struct StoredMessage {
     /// Visible text, indexed by FTS5.
     pub plain_text: String,
     pub flags: Vec<String>,
+    /// Seconds since the epoch of the last content edit; `None` if never edited.
+    pub last_edit_timestamp: Option<i64>,
+    /// Sorted by `(reaction_type, emoji_code)`.
+    pub reactions: Vec<ReactionView>,
+    /// Sorted by `id` and deduplicated.
+    pub submessages: Vec<StoredSubmessage>,
 }
 
 impl fmt::Debug for StoredMessage {
@@ -123,7 +134,82 @@ impl fmt::Debug for StoredMessage {
             .field("id", &self.id)
             .field("sender_id", &self.sender_id)
             .field("timestamp", &self.timestamp)
+            .field("last_edit_timestamp", &self.last_edit_timestamp)
+            .field("reactions_len", &self.reactions.len())
+            .field("submessages_len", &self.submessages.len())
             .finish_non_exhaustive()
+    }
+}
+
+/// A poll or todo widget event stored with its message. `Debug` omits `content`.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StoredSubmessage {
+    pub id: u64,
+    pub message_id: u64,
+    pub sender_id: u64,
+    pub msg_type: String,
+    pub content: String,
+}
+
+impl fmt::Debug for StoredSubmessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredSubmessage")
+            .field("id", &self.id)
+            .field("message_id", &self.message_id)
+            .field("sender_id", &self.sender_id)
+            .field("msg_type", &self.msg_type)
+            .field("content", &"[REDACTED]")
+            .field("content_len", &self.content.len())
+            .finish()
+    }
+}
+
+const MESSAGE_COLUMNS: &str = "id, sender_id, sender_name, timestamp, content_html, plain_text, \
+     flags, last_edit_timestamp, reactions, submessages";
+
+type MessageRow = (
+    i64,
+    i64,
+    String,
+    i64,
+    String,
+    String,
+    String,
+    Option<i64>,
+    String,
+    String,
+);
+
+fn read_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+        r.get(7)?,
+        r.get(8)?,
+        r.get(9)?,
+    ))
+}
+
+fn stored_from_row(conversation: &ConversationKey, row: MessageRow) -> StoredMessage {
+    let (id, sender_id, sender_name, timestamp, content_html, plain_text, flags, edit, rx, sub) =
+        row;
+    StoredMessage {
+        id: MessageId(id as u64),
+        conversation: conversation.clone(),
+        sender_id: UserId(sender_id as u64),
+        sender_name,
+        timestamp,
+        content_html,
+        plain_text,
+        flags: serde_json::from_str(&flags).unwrap_or_default(),
+        last_edit_timestamp: edit,
+        reactions: serde_json::from_str(&rx).unwrap_or_default(),
+        submessages: serde_json::from_str(&sub).unwrap_or_default(),
     }
 }
 
@@ -139,8 +225,51 @@ impl StoredMessage {
             content_html,
             plain_text: view.body.plain_text(),
             flags: view.flags.clone(),
+            last_edit_timestamp: view.last_edit_timestamp,
+            reactions: view.reactions.clone(),
+            submessages: view
+                .submessages
+                .iter()
+                .map(|s| StoredSubmessage {
+                    id: s.id,
+                    message_id: s.message_id,
+                    sender_id: s.sender_id,
+                    msg_type: s.msg_type.clone(),
+                    content: s.content.clone(),
+                })
+                .collect(),
         }
     }
+}
+
+fn upsert_in(tx: &rusqlite::Transaction<'_>, messages: &[StoredMessage]) -> Result<(), StoreError> {
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO messages (id, conversation, sender_id, sender_name, timestamp, content_html,
+                               plain_text, flags, last_edit_timestamp, reactions, submessages)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT (id) DO UPDATE SET
+            conversation = excluded.conversation, sender_id = excluded.sender_id,
+            sender_name = excluded.sender_name, timestamp = excluded.timestamp,
+            content_html = excluded.content_html, plain_text = excluded.plain_text,
+            flags = excluded.flags, last_edit_timestamp = excluded.last_edit_timestamp,
+            reactions = excluded.reactions, submessages = excluded.submessages",
+    )?;
+    for m in messages {
+        stmt.execute(params![
+            m.id.0 as i64,
+            encode_key(&m.conversation)?,
+            m.sender_id.0 as i64,
+            m.sender_name,
+            m.timestamp,
+            m.content_html,
+            m.plain_text,
+            serde_json::to_string(&m.flags)?,
+            m.last_edit_timestamp,
+            serde_json::to_string(&m.reactions)?,
+            serde_json::to_string(&m.submessages)?,
+        ])?;
+    }
+    Ok(())
 }
 
 fn encode_key<T: serde::Serialize>(key: &T) -> Result<String, StoreError> {
@@ -324,29 +453,7 @@ impl AccountStore {
     /// Inserts or replaces messages in one transaction.
     pub fn upsert_messages(&mut self, messages: &[StoredMessage]) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
-        {
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO messages (id, conversation, sender_id, sender_name, timestamp, content_html, plain_text, flags)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT (id) DO UPDATE SET
-                    conversation = excluded.conversation, sender_id = excluded.sender_id,
-                    sender_name = excluded.sender_name, timestamp = excluded.timestamp,
-                    content_html = excluded.content_html, plain_text = excluded.plain_text,
-                    flags = excluded.flags",
-            )?;
-            for m in messages {
-                stmt.execute(params![
-                    m.id.0 as i64,
-                    encode_key(&m.conversation)?,
-                    m.sender_id.0 as i64,
-                    m.sender_name,
-                    m.timestamp,
-                    m.content_html,
-                    m.plain_text,
-                    serde_json::to_string(&m.flags)?,
-                ])?;
-            }
-        }
+        upsert_in(&tx, messages)?;
         tx.commit()?;
         Ok(())
     }
@@ -357,34 +464,17 @@ impl AccountStore {
         conversation: &ConversationKey,
         limit: usize,
     ) -> Result<Vec<StoredMessage>, StoreError> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT id, sender_id, sender_name, timestamp, content_html, plain_text, flags
-             FROM messages WHERE conversation = ?1 ORDER BY id DESC LIMIT ?2",
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE conversation = ?1
+             ORDER BY id DESC LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(
+            params![encode_key(conversation)?, limit as i64],
+            read_message_row,
         )?;
-        let rows = stmt.query_map(params![encode_key(conversation)?, limit as i64], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-            ))
-        })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, sender_id, sender_name, timestamp, content_html, plain_text, flags) = row?;
-            out.push(StoredMessage {
-                id: MessageId(id as u64),
-                conversation: conversation.clone(),
-                sender_id: UserId(sender_id as u64),
-                sender_name,
-                timestamp,
-                content_html,
-                plain_text,
-                flags: serde_json::from_str(&flags).unwrap_or_default(),
-            });
+            out.push(stored_from_row(conversation, row?));
         }
         out.reverse();
         Ok(out)
@@ -398,40 +488,269 @@ impl AccountStore {
         before_id: MessageId,
         limit: usize,
     ) -> Result<Vec<StoredMessage>, StoreError> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT id, sender_id, sender_name, timestamp, content_html, plain_text, flags
-             FROM messages WHERE conversation = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
-        )?;
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE conversation = ?1 AND id < ?2
+             ORDER BY id DESC LIMIT ?3"
+        ))?;
         let rows = stmt.query_map(
             params![encode_key(conversation)?, before_id.0 as i64, limit as i64],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                ))
-            },
+            read_message_row,
         )?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, sender_id, sender_name, timestamp, content_html, plain_text, flags) = row?;
-            out.push(StoredMessage {
-                id: MessageId(id as u64),
-                conversation: conversation.clone(),
-                sender_id: UserId(sender_id as u64),
-                sender_name,
-                timestamp,
-                content_html,
-                plain_text,
-                flags: serde_json::from_str(&flags).unwrap_or_default(),
-            });
+            out.push(stored_from_row(conversation, row?));
         }
         out.reverse();
         Ok(out)
+    }
+
+    /// Deletes messages by ID in one transaction. Unknown IDs are ignored.
+    pub fn delete_messages(&mut self, ids: &[MessageId]) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached("DELETE FROM messages WHERE id = ?1")?;
+            for id in ids {
+                stmt.execute(params![id.0 as i64])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Replaces a message's rendered content. The FTS5 update trigger refreshes the index.
+    /// With `rendering_only`, `last_edit_timestamp` is left alone; otherwise `Some(ts)` records
+    /// the edit time and `None` keeps any earlier one.
+    pub fn update_message_content(
+        &mut self,
+        id: MessageId,
+        content_html: &str,
+        plain_text: &str,
+        last_edit_timestamp: Option<i64>,
+        rendering_only: bool,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        if rendering_only {
+            tx.execute(
+                "UPDATE messages SET content_html = ?2, plain_text = ?3 WHERE id = ?1",
+                params![id.0 as i64, content_html, plain_text],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE messages SET content_html = ?2, plain_text = ?3,
+                    last_edit_timestamp = COALESCE(?4, last_edit_timestamp)
+                 WHERE id = ?1",
+                params![id.0 as i64, content_html, plain_text, last_edit_timestamp],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Moves messages to another Conversation in one transaction.
+    pub fn move_messages(
+        &mut self,
+        ids: &[MessageId],
+        conversation: &ConversationKey,
+    ) -> Result<(), StoreError> {
+        let key = encode_key(conversation)?;
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt =
+                tx.prepare_cached("UPDATE messages SET conversation = ?2 WHERE id = ?1")?;
+            for id in ids {
+                stmt.execute(params![id.0 as i64, key])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Adds or removes `flag` on the listed messages, or on every stored message when `all`
+    /// is set. Flag arrays stay sorted and deduplicated.
+    pub fn update_message_flags(
+        &mut self,
+        ids: &[MessageId],
+        all: bool,
+        add: bool,
+        flag: &str,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let targets: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare_cached("SELECT id, flags FROM messages WHERE id = ?1")?;
+            if all {
+                let mut all_stmt = tx.prepare_cached("SELECT id, flags FROM messages")?;
+                all_stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?
+            } else {
+                let mut out = Vec::new();
+                for id in ids {
+                    if let Some(row) = stmt
+                        .query_row(params![id.0 as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .optional()?
+                    {
+                        out.push(row);
+                    }
+                }
+                out
+            }
+        };
+        {
+            let mut update = tx.prepare_cached("UPDATE messages SET flags = ?2 WHERE id = ?1")?;
+            for (id, raw) in targets {
+                let mut flags: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+                if add {
+                    flags.push(flag.to_owned());
+                } else {
+                    flags.retain(|f| f != flag);
+                }
+                flags.sort();
+                flags.dedup();
+                let encoded = serde_json::to_string(&flags)?;
+                if encoded != raw {
+                    update.execute(params![id, encoded])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Adds or removes one user's reaction, with the same grouping and ordering rules as
+    /// `zmodel::MessageView::{add_reaction, remove_reaction}`.
+    pub fn update_message_reaction(
+        &mut self,
+        id: MessageId,
+        add: bool,
+        reaction_type: &str,
+        emoji_code: &str,
+        emoji_name: &str,
+        user_id: UserId,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT reactions FROM messages WHERE id = ?1",
+                params![id.0 as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(());
+        };
+        let mut reactions: Vec<ReactionView> = serde_json::from_str(&raw).unwrap_or_default();
+        let pos = reactions
+            .iter()
+            .position(|r| r.reaction_type == reaction_type && r.emoji_code == emoji_code);
+        if add {
+            let i = match pos {
+                Some(i) => i,
+                None => {
+                    reactions.push(ReactionView {
+                        emoji_name: emoji_name.to_owned(),
+                        emoji_code: emoji_code.to_owned(),
+                        reaction_type: reaction_type.to_owned(),
+                        user_ids: Vec::new(),
+                    });
+                    reactions.len() - 1
+                }
+            };
+            let users = &mut reactions[i].user_ids;
+            if let Err(at) = users.binary_search(&user_id) {
+                users.insert(at, user_id);
+            }
+        } else if let Some(i) = pos {
+            reactions[i].user_ids.retain(|u| *u != user_id);
+            if reactions[i].user_ids.is_empty() {
+                reactions.remove(i);
+            }
+        }
+        reactions.sort_by(|a, b| {
+            (&a.reaction_type, &a.emoji_code).cmp(&(&b.reaction_type, &b.emoji_code))
+        });
+        tx.execute(
+            "UPDATE messages SET reactions = ?2 WHERE id = ?1",
+            params![id.0 as i64, serde_json::to_string(&reactions)?],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Appends a widget event to its message unless one with the same `id` is stored.
+    pub fn append_submessage(&mut self, sub: &StoredSubmessage) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT submessages FROM messages WHERE id = ?1",
+                params![sub.message_id as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(());
+        };
+        let mut subs: Vec<StoredSubmessage> = serde_json::from_str(&raw).unwrap_or_default();
+        if subs.iter().any(|s| s.id == sub.id) {
+            return Ok(());
+        }
+        subs.push(sub.clone());
+        subs.sort_by_key(|s| s.id);
+        tx.execute(
+            "UPDATE messages SET submessages = ?2 WHERE id = ?1",
+            params![sub.message_id as i64, serde_json::to_string(&subs)?],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Replaces a fetched range of a Conversation with `messages` in one transaction.
+    ///
+    /// Rows in the covered range that the server no longer returns are deleted, except those
+    /// in `keep_live_ids` (messages that arrived by event while the fetch was in flight).
+    /// With `found_oldest && found_newest` the range is the whole Conversation; with only
+    /// `found_newest` it is every ID from the smallest fetched one upward; otherwise it is the
+    /// span from the smallest to the largest fetched ID. Other Conversations are untouched.
+    pub fn reconcile_conversation_messages(
+        &mut self,
+        conversation: &ConversationKey,
+        messages: &[StoredMessage],
+        found_oldest: bool,
+        found_newest: bool,
+        keep_live_ids: &[MessageId],
+    ) -> Result<(), StoreError> {
+        let key = encode_key(conversation)?;
+        let keep: BTreeSet<i64> = messages
+            .iter()
+            .map(|m| m.id)
+            .chain(keep_live_ids.iter().copied())
+            .map(|id| id.0 as i64)
+            .collect();
+        let min_id = messages.iter().map(|m| m.id.0 as i64).min();
+        let max_id = messages.iter().map(|m| m.id.0 as i64).max();
+        let range = if found_oldest && found_newest {
+            Some((i64::MIN, i64::MAX))
+        } else if found_newest {
+            min_id.map(|lo| (lo, i64::MAX))
+        } else {
+            min_id.zip(max_id)
+        };
+        let tx = self.conn.transaction()?;
+        if let Some((lo, hi)) = range {
+            let doomed: Vec<i64> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT id FROM messages WHERE conversation = ?1 AND id BETWEEN ?2 AND ?3",
+                )?;
+                stmt.query_map(params![key, lo, hi], |r| r.get::<_, i64>(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let mut delete = tx.prepare_cached("DELETE FROM messages WHERE id = ?1")?;
+            for id in doomed.into_iter().filter(|id| !keep.contains(id)) {
+                delete.execute(params![id])?;
+            }
+        }
+        upsert_in(&tx, messages)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Replaces the cached sidebar state in one transaction, so removed items do not linger.
@@ -785,6 +1104,9 @@ mod tests {
             content_html: format!("<p>{text}</p>"),
             plain_text: text.to_owned(),
             flags: vec!["read".to_owned()],
+            last_edit_timestamp: None,
+            reactions: Vec::new(),
+            submessages: Vec::new(),
         };
         store.upsert_messages(&[
             msg(1, "ship the build"),
@@ -835,6 +1157,9 @@ mod tests {
             content_html: format!("<p>m{id}</p>"),
             plain_text: format!("m{id} needle"),
             flags: Vec::new(),
+            last_edit_timestamp: None,
+            reactions: Vec::new(),
+            submessages: Vec::new(),
         }
     }
 
@@ -866,7 +1191,7 @@ mod tests {
             )?;
         }
         let store = AccountStore::open(&path)?;
-        assert_eq!(store.schema_version()?, 2);
+        assert_eq!(store.schema_version()?, 3);
         for table in [
             "account_meta",
             "users",
@@ -1022,6 +1347,364 @@ mod tests {
         );
         assert!(store.load_messages_before(&a, MessageId(2), 5)?.is_empty());
         assert!(store.load_messages_before(&a, MessageId(10), 0)?.is_empty());
+        Ok(())
+    }
+
+    fn sub(id: u64, message_id: u64) -> StoredSubmessage {
+        StoredSubmessage {
+            id,
+            message_id,
+            sender_id: 1,
+            msg_type: "widget".to_owned(),
+            content: format!("secret-sub-{id}"),
+        }
+    }
+
+    fn ids(store: &AccountStore, conv: &ConversationKey) -> Result<Vec<u64>, StoreError> {
+        Ok(store
+            .load_recent_messages(conv, 100)?
+            .iter()
+            .map(|m| m.id.0)
+            .collect())
+    }
+
+    #[test]
+    fn v2_database_migrates_to_v3() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("v2.sqlite3");
+        let conv = ConversationKey::channel_topic(ChannelId(3), "old");
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+            for sql in &MIGRATIONS[..2] {
+                conn.execute_batch(sql)?;
+            }
+            conn.pragma_update(None, "user_version", 2)?;
+            conn.execute(
+                "INSERT INTO messages (id, conversation, sender_id, sender_name, timestamp, content_html, plain_text, flags)
+                 VALUES (7, ?1, 1, 'S', 7, '<p>x</p>', 'legacy zebra', '[\"read\"]')",
+                params![encode_key(&conv)?],
+            )?;
+        }
+        let store = AccountStore::open(&path)?;
+        assert_eq!(store.schema_version()?, 3);
+        let rows = store.load_recent_messages(&conv, 10)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].plain_text, "legacy zebra");
+        assert_eq!(rows[0].flags, vec!["read".to_owned()]);
+        assert_eq!(rows[0].last_edit_timestamp, None);
+        assert!(rows[0].reactions.is_empty());
+        assert!(rows[0].submessages.is_empty());
+        assert_eq!(store.search_fts("zebra", 10)?, vec![MessageId(7)]);
+        Ok(())
+    }
+
+    #[test]
+    fn new_fields_round_trip() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let conv = ConversationKey::channel_topic(ChannelId(1), "t");
+        let mut m = stored(&conv, 1);
+        m.last_edit_timestamp = Some(99);
+        m.reactions = vec![ReactionView {
+            emoji_name: "smile".to_owned(),
+            emoji_code: "1f642".to_owned(),
+            reaction_type: "unicode_emoji".to_owned(),
+            user_ids: vec![UserId(2)],
+        }];
+        m.submessages = vec![sub(5, 1)];
+        store.upsert_messages(std::slice::from_ref(&m))?;
+        assert_eq!(store.load_recent_messages(&conv, 5)?, vec![m.clone()]);
+        assert_eq!(store.load_messages_before(&conv, MessageId(2), 5)?, vec![m]);
+        Ok(())
+    }
+
+    #[test]
+    fn debug_redacts_message_content() {
+        let conv = ConversationKey::channel_topic(ChannelId(1), "t");
+        let mut m = stored(&conv, 1);
+        m.sender_name = "Alice Private".to_owned();
+        m.content_html = "<p>html-secret</p>".to_owned();
+        m.plain_text = "plain-secret".to_owned();
+        m.submessages = vec![sub(5, 1)];
+        let out = format!("{m:?}");
+        for hidden in ["Alice Private", "html-secret", "plain-secret", "secret-sub"] {
+            assert!(!out.contains(hidden), "{hidden} leaked: {out}");
+        }
+        assert!(out.contains("submessages_len"));
+        let sub_out = format!("{:?}", sub(5, 1));
+        assert!(!sub_out.contains("secret-sub"));
+        assert!(sub_out.contains("[REDACTED]"));
+        assert!(sub_out.contains("content_len"));
+    }
+
+    #[test]
+    fn delete_messages_removes_rows_and_fts() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let conv = ConversationKey::channel_topic(ChannelId(1), "t");
+        store.upsert_messages(&[stored(&conv, 1), stored(&conv, 2), stored(&conv, 3)])?;
+        store.delete_messages(&[MessageId(1), MessageId(3), MessageId(99)])?;
+        assert_eq!(ids(&store, &conv)?, vec![2]);
+        assert_eq!(store.search_fts("needle", 10)?, vec![MessageId(2)]);
+        Ok(())
+    }
+
+    #[test]
+    fn update_message_content_edit_and_rendering_only() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let conv = ConversationKey::channel_topic(ChannelId(1), "t");
+        store.upsert_messages(&[stored(&conv, 1)])?;
+        store.update_message_content(
+            MessageId(1),
+            "<p>new</p>",
+            "fresh walrus",
+            Some(50),
+            false,
+        )?;
+        let m = &store.load_recent_messages(&conv, 1)?[0];
+        assert_eq!(m.content_html, "<p>new</p>");
+        assert_eq!(m.last_edit_timestamp, Some(50));
+        assert_eq!(store.search_fts("walrus", 10)?, vec![MessageId(1)]);
+        assert!(store.search_fts("needle", 10)?.is_empty());
+
+        store.update_message_content(MessageId(1), "<p>r</p>", "rendered otter", Some(77), true)?;
+        let m = &store.load_recent_messages(&conv, 1)?[0];
+        assert_eq!(m.plain_text, "rendered otter");
+        assert_eq!(m.last_edit_timestamp, Some(50));
+        assert_eq!(store.search_fts("otter", 10)?, vec![MessageId(1)]);
+
+        store.update_message_content(MessageId(1), "<p>n</p>", "none edit", None, false)?;
+        assert_eq!(
+            store.load_recent_messages(&conv, 1)?[0].last_edit_timestamp,
+            Some(50)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn move_messages_changes_conversation() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let a = ConversationKey::channel_topic(ChannelId(1), "a");
+        let b = ConversationKey::channel_topic(ChannelId(1), "b");
+        store.upsert_messages(&[stored(&a, 1), stored(&a, 2), stored(&a, 3)])?;
+        store.move_messages(&[MessageId(1), MessageId(3)], &b)?;
+        assert_eq!(ids(&store, &a)?, vec![2]);
+        assert_eq!(ids(&store, &b)?, vec![1, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn update_message_flags_variants() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let conv = ConversationKey::channel_topic(ChannelId(1), "t");
+        store.upsert_messages(&[stored(&conv, 1), stored(&conv, 2), stored(&conv, 3)])?;
+        let flags = |store: &AccountStore| -> Result<Vec<Vec<String>>, StoreError> {
+            Ok(store
+                .load_recent_messages(&conv, 10)?
+                .into_iter()
+                .map(|m| m.flags)
+                .collect())
+        };
+        store.update_message_flags(&[MessageId(2)], false, true, "starred")?;
+        store.update_message_flags(&[MessageId(2)], false, true, "read")?;
+        store.update_message_flags(&[MessageId(2)], false, true, "read")?;
+        assert_eq!(
+            flags(&store)?,
+            vec![
+                vec![],
+                vec!["read".to_owned(), "starred".to_owned()],
+                vec![]
+            ]
+        );
+        store.update_message_flags(&[MessageId(1), MessageId(3)], false, true, "read")?;
+        assert_eq!(flags(&store)?[0], vec!["read".to_owned()]);
+        assert_eq!(flags(&store)?[2], vec!["read".to_owned()]);
+        store.update_message_flags(&[], true, false, "read")?;
+        assert_eq!(
+            flags(&store)?,
+            vec![vec![], vec!["starred".to_owned()], vec![]]
+        );
+        store.update_message_flags(&[], true, true, "mentioned")?;
+        assert!(
+            flags(&store)?
+                .iter()
+                .all(|f| f.contains(&"mentioned".to_owned()))
+        );
+        store.update_message_flags(&[MessageId(2)], false, false, "starred")?;
+        assert_eq!(flags(&store)?[1], vec!["mentioned".to_owned()]);
+        Ok(())
+    }
+
+    #[test]
+    fn update_message_reaction_groups_and_cleans_up() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let conv = ConversationKey::channel_topic(ChannelId(1), "t");
+        store.upsert_messages(&[stored(&conv, 1)])?;
+        let get = |store: &AccountStore| -> Result<Vec<ReactionView>, StoreError> {
+            Ok(store.load_recent_messages(&conv, 1)?.remove(0).reactions)
+        };
+        store.update_message_reaction(
+            MessageId(1),
+            true,
+            "unicode_emoji",
+            "1f44d",
+            "+1",
+            UserId(9),
+        )?;
+        store.update_message_reaction(
+            MessageId(1),
+            true,
+            "unicode_emoji",
+            "1f44d",
+            "+1",
+            UserId(3),
+        )?;
+        store.update_message_reaction(
+            MessageId(1),
+            true,
+            "unicode_emoji",
+            "1f44d",
+            "+1",
+            UserId(3),
+        )?;
+        store.update_message_reaction(
+            MessageId(1),
+            true,
+            "realm_emoji",
+            "12",
+            "party",
+            UserId(4),
+        )?;
+        store.update_message_reaction(
+            MessageId(1),
+            true,
+            "unicode_emoji",
+            "1f389",
+            "tada",
+            UserId(4),
+        )?;
+        let r = get(&store)?;
+        let keys: Vec<_> = r
+            .iter()
+            .map(|r| (r.reaction_type.as_str(), r.emoji_code.as_str()))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("realm_emoji", "12"),
+                ("unicode_emoji", "1f389"),
+                ("unicode_emoji", "1f44d")
+            ]
+        );
+        assert_eq!(r[2].user_ids, vec![UserId(3), UserId(9)]);
+        store.update_message_reaction(
+            MessageId(1),
+            false,
+            "unicode_emoji",
+            "1f44d",
+            "+1",
+            UserId(3),
+        )?;
+        assert_eq!(get(&store)?[2].user_ids, vec![UserId(9)]);
+        store.update_message_reaction(
+            MessageId(1),
+            false,
+            "unicode_emoji",
+            "1f44d",
+            "+1",
+            UserId(9),
+        )?;
+        store.update_message_reaction(
+            MessageId(1),
+            false,
+            "unicode_emoji",
+            "1f44d",
+            "+1",
+            UserId(9),
+        )?;
+        assert_eq!(get(&store)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn append_submessage_dedupes_and_sorts() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let conv = ConversationKey::channel_topic(ChannelId(1), "t");
+        store.upsert_messages(&[stored(&conv, 1)])?;
+        store.append_submessage(&sub(9, 1))?;
+        store.append_submessage(&sub(4, 1))?;
+        store.append_submessage(&sub(9, 1))?;
+        store.append_submessage(&sub(6, 1))?;
+        let subs = store.load_recent_messages(&conv, 1)?.remove(0).submessages;
+        assert_eq!(subs.iter().map(|s| s.id).collect::<Vec<_>>(), vec![4, 6, 9]);
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_full_range_replaces_conversation() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let a = ConversationKey::channel_topic(ChannelId(1), "a");
+        let b = ConversationKey::channel_topic(ChannelId(1), "b");
+        store.upsert_messages(&[stored(&a, 1), stored(&a, 2), stored(&a, 3), stored(&b, 10)])?;
+        store.reconcile_conversation_messages(
+            &a,
+            &[stored(&a, 2), stored(&a, 4)],
+            true,
+            true,
+            &[],
+        )?;
+        assert_eq!(ids(&store, &a)?, vec![2, 4]);
+        assert_eq!(ids(&store, &b)?, vec![10]);
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_newest_only_keeps_live_ids() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let a = ConversationKey::channel_topic(ChannelId(1), "a");
+        store.upsert_messages(&[
+            stored(&a, 1),
+            stored(&a, 5),
+            stored(&a, 6),
+            stored(&a, 7),
+            stored(&a, 8),
+        ])?;
+        store.reconcile_conversation_messages(
+            &a,
+            &[stored(&a, 5), stored(&a, 7)],
+            false,
+            true,
+            &[MessageId(8)],
+        )?;
+        assert_eq!(ids(&store, &a)?, vec![1, 5, 7, 8]);
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_middle_range_and_cross_conversation_safety() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let a = ConversationKey::channel_topic(ChannelId(1), "a");
+        let b = ConversationKey::channel_topic(ChannelId(1), "b");
+        store.upsert_messages(&[
+            stored(&a, 1),
+            stored(&a, 3),
+            stored(&a, 4),
+            stored(&a, 5),
+            stored(&a, 9),
+            stored(&b, 4_000),
+        ])?;
+        // Row 4 is in a's range [3, 5] and not returned, so it goes; b is untouched.
+        store.reconcile_conversation_messages(
+            &a,
+            &[stored(&a, 3), stored(&a, 5)],
+            false,
+            false,
+            &[],
+        )?;
+        assert_eq!(ids(&store, &a)?, vec![1, 3, 5, 9]);
+        assert_eq!(ids(&store, &b)?, vec![4_000]);
+        // An empty fetch without found flags deletes nothing.
+        store.reconcile_conversation_messages(&a, &[], false, false, &[])?;
+        assert_eq!(ids(&store, &a)?, vec![1, 3, 5, 9]);
         Ok(())
     }
 }
