@@ -919,6 +919,15 @@ impl AppHost {
             SyncSignal::Error(summary) => {
                 tracing::warn!(account = %id, error = %summary, "sync error");
             }
+            // Write results are not wired into the app yet.
+            SyncSignal::SendFinished { .. }
+            | SyncSignal::RawMessageLoaded { .. }
+            | SyncSignal::EditMessageFinished { .. }
+            | SyncSignal::DeleteMessageFinished { .. }
+            | SyncSignal::ReactionFinished { .. }
+            | SyncSignal::FileUploaded { .. } => {
+                tracing::debug!(account = %id, "write result not handled yet");
+            }
         }
     }
 

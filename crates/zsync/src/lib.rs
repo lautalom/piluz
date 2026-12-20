@@ -3,7 +3,8 @@
 //! An [`AccountSupervisor`] registers a queue, long-polls `GET /events`, reconnects with
 //! jittered exponential backoff, and re-registers after `BAD_EVENT_QUEUE_ID`, reporting
 //! everything as [`SyncSignal`]s. Events from one queue are emitted in ascending id order and
-//! at most once, even when the server reorders or repeats them. It holds no UI or SQL handles.
+//! at most once, even when the server reorders or repeats them. It also runs the fetches and
+//! writes requested with [`SyncCommand`]s. It holds no UI or SQL handles.
 
 use std::fmt;
 use std::future::Future;
@@ -12,10 +13,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 use zapi::{
-    ApiError, ChannelTopicDto, GetMessagesQuery, GetMessagesResponse, RegisterRequest,
-    RegisterResponse, SendMessageRequest, ZulipClient, ZulipEvent, ZulipEventEnvelope,
+    ApiError, ChannelTopicDto, GetMessagesQuery, GetMessagesResponse, ReactionRequest,
+    RegisterRequest, RegisterResponse, SendMessageRequest, TypingRequest, UpdateMessageRequest,
+    ZulipClient, ZulipEvent, ZulipEventEnvelope,
 };
-use zmodel::{AccountId, ChannelId, ConversationKey};
+use zmodel::{AccountId, ChannelId, ConversationKey, DraftKey, MessageId};
 
 pub use zmodel::ConnectionState;
 
@@ -43,9 +45,13 @@ impl Default for SyncConfig {
 
 /// Requests sent to a running supervisor.
 ///
-/// Fetches run as separate tasks next to the event long-poll, so a slow fetch never delays
-/// events and a command never restarts the long-poll. `Debug` omits media URLs, which can
-/// carry signed tokens.
+/// Fetches and writes run as separate tasks next to the event long-poll, so a slow request
+/// never delays events and a command never restarts the long-poll. Fetches are
+/// `FetchHistory`, `FetchChannelTopics`, and `FetchMedia`; every other command except
+/// `Shutdown` is a write. A queue expiry aborts fetches but lets writes finish and report.
+///
+/// `Debug` prints IDs, Draft keys, and lengths only: no message bodies, filenames, file
+/// bytes, or URLs (media URLs can carry signed tokens).
 #[derive(Clone, PartialEq)]
 pub enum SyncCommand {
     FetchHistory {
@@ -58,11 +64,40 @@ pub enum SyncCommand {
         allow_empty_topic_name: bool,
     },
     /// Downloads `/user_uploads/...` or `/user_avatars/...` with the Account's credentials.
-    FetchMedia {
-        url: String,
+    FetchMedia { url: String },
+    /// `POST /messages`. Reports [`SyncSignal::SendFinished`] with the same `key`.
+    Send {
+        key: DraftKey,
+        request: SendMessageRequest,
     },
-    Send(SendMessageRequest),
-    /// Deletes the queue and stops the supervisor. In-flight fetches are aborted.
+    /// `GET /messages/{id}` for the Markdown source. Reports
+    /// [`SyncSignal::RawMessageLoaded`].
+    FetchRawMessage { message_id: MessageId },
+    /// `PATCH /messages/{id}`. Reports [`SyncSignal::EditMessageFinished`].
+    EditMessage {
+        message_id: MessageId,
+        request: UpdateMessageRequest,
+    },
+    /// `DELETE /messages/{id}`. Reports [`SyncSignal::DeleteMessageFinished`].
+    DeleteMessage { message_id: MessageId },
+    /// Adds the reaction when `add` is true and removes it otherwise. Reports
+    /// [`SyncSignal::ReactionFinished`].
+    ToggleReaction {
+        message_id: MessageId,
+        add: bool,
+        request: ReactionRequest,
+    },
+    /// `POST /user_uploads`. Reports [`SyncSignal::FileUploaded`] with the same `key` and
+    /// `filename`.
+    UploadFile {
+        key: DraftKey,
+        filename: String,
+        bytes: Vec<u8>,
+    },
+    /// `POST /typing`. Reports nothing; a failure is only logged.
+    SetTyping { request: TypingRequest },
+    /// Deletes the queue and stops the supervisor. In-flight fetches and writes are
+    /// aborted.
     Shutdown,
 }
 
@@ -89,7 +124,51 @@ impl fmt::Debug for SyncCommand {
                 .debug_struct("FetchMedia")
                 .field("url_len", &url.len())
                 .finish_non_exhaustive(),
-            Self::Send(req) => f.debug_tuple("Send").field(req).finish(),
+            Self::Send { key, request } => f
+                .debug_struct("Send")
+                .field("key", key)
+                .field("request", request)
+                .finish(),
+            Self::FetchRawMessage { message_id } => f
+                .debug_struct("FetchRawMessage")
+                .field("message_id", message_id)
+                .finish(),
+            Self::EditMessage {
+                message_id,
+                request,
+            } => f
+                .debug_struct("EditMessage")
+                .field("message_id", message_id)
+                .field("request", request)
+                .finish(),
+            Self::DeleteMessage { message_id } => f
+                .debug_struct("DeleteMessage")
+                .field("message_id", message_id)
+                .finish(),
+            Self::ToggleReaction {
+                message_id,
+                add,
+                request,
+            } => f
+                .debug_struct("ToggleReaction")
+                .field("message_id", message_id)
+                .field("add", add)
+                .field("emoji_name", &request.emoji_name)
+                .finish_non_exhaustive(),
+            Self::UploadFile {
+                key,
+                filename,
+                bytes,
+            } => f
+                .debug_struct("UploadFile")
+                .field("key", key)
+                .field("filename_len", &filename.len())
+                .field("bytes_len", &bytes.len())
+                .finish(),
+            Self::SetTyping { request } => f
+                .debug_struct("SetTyping")
+                .field("op", &request.op)
+                .finish_non_exhaustive(),
             Self::Shutdown => f.write_str("Shutdown"),
         }
     }
@@ -97,7 +176,8 @@ impl fmt::Debug for SyncCommand {
 
 /// Reports from a supervisor, tagged with the Account on the shared channel.
 ///
-/// `Debug` prints sizes and IDs only: no media URLs or bytes, and no message content.
+/// `Debug` prints sizes and IDs only: no media or upload URLs, no bytes, no filenames, and
+/// no message content. The `Err` text of write results comes from [`safe_write_error`].
 #[derive(Clone, PartialEq)]
 pub enum SyncSignal {
     Registered(RegisterResponse),
@@ -116,9 +196,39 @@ pub enum SyncSignal {
         url: String,
         result: Result<Vec<u8>, String>,
     },
+    /// The result of [`SyncCommand::Send`]: the new message's ID.
+    SendFinished {
+        key: DraftKey,
+        result: Result<MessageId, String>,
+    },
+    /// The result of [`SyncCommand::FetchRawMessage`]: the message's Markdown source.
+    RawMessageLoaded {
+        message_id: MessageId,
+        result: Result<String, String>,
+    },
+    EditMessageFinished {
+        message_id: MessageId,
+        result: Result<(), String>,
+    },
+    DeleteMessageFinished {
+        message_id: MessageId,
+        result: Result<(), String>,
+    },
+    ReactionFinished {
+        message_id: MessageId,
+        result: Result<(), String>,
+    },
+    /// The result of [`SyncCommand::UploadFile`]: the upload's URL, usually relative to the
+    /// realm. `filename` is the one given in the command; the error text never holds it.
+    FileUploaded {
+        key: DraftKey,
+        filename: String,
+        result: Result<String, String>,
+    },
     /// The queue was garbage-collected; a new `Registered` follows once re-registration
     /// succeeds, and state derived from the old queue must be replaced. Fetches still in
     /// flight are aborted and report nothing, so callers re-issue the ones they need.
+    /// Writes in flight keep running and still report their result.
     QueueExpired,
     /// A failure description without secrets, emails, URLs, or message bodies.
     Error(String),
@@ -157,6 +267,51 @@ impl fmt::Debug for SyncSignal {
                 f.debug_struct("MediaFetched")
                     .field("url_len", &url.len())
                     .field("result_bytes", &result)
+                    .finish()
+            }
+            Self::SendFinished { key, result } => f
+                .debug_struct("SendFinished")
+                .field("key", key)
+                .field("result", result)
+                .finish(),
+            Self::RawMessageLoaded { message_id, result } => {
+                let result: Result<usize, &str> = match result {
+                    Ok(raw) => Ok(raw.len()),
+                    Err(err) => Err(err.as_str()),
+                };
+                f.debug_struct("RawMessageLoaded")
+                    .field("message_id", message_id)
+                    .field("raw_content_len", &result)
+                    .finish()
+            }
+            Self::EditMessageFinished { message_id, result } => f
+                .debug_struct("EditMessageFinished")
+                .field("message_id", message_id)
+                .field("result", result)
+                .finish(),
+            Self::DeleteMessageFinished { message_id, result } => f
+                .debug_struct("DeleteMessageFinished")
+                .field("message_id", message_id)
+                .field("result", result)
+                .finish(),
+            Self::ReactionFinished { message_id, result } => f
+                .debug_struct("ReactionFinished")
+                .field("message_id", message_id)
+                .field("result", result)
+                .finish(),
+            Self::FileUploaded {
+                key,
+                filename,
+                result,
+            } => {
+                let result: Result<usize, &str> = match result {
+                    Ok(url) => Ok(url.len()),
+                    Err(err) => Err(err.as_str()),
+                };
+                f.debug_struct("FileUploaded")
+                    .field("key", key)
+                    .field("filename_len", &filename.len())
+                    .field("url_len", &result)
                     .finish()
             }
             Self::QueueExpired => f.write_str("QueueExpired"),
@@ -251,6 +406,7 @@ impl AccountSupervisor {
                 commands: rx,
                 signals,
                 fetches: JoinSet::new(),
+                writes: JoinSet::new(),
             }
             .run(),
         );
@@ -301,8 +457,13 @@ struct Loop {
     commands: mpsc::UnboundedReceiver<SyncCommand>,
     signals: SignalSender,
     jitter: Jitter,
-    /// Fetch tasks started by commands. Dropping the set (when the loop returns) aborts them.
+    /// Fetch tasks started by commands. A queue expiry aborts them, since their results
+    /// would land after the new snapshot. Dropping the set (when the loop returns) aborts
+    /// them too.
     fetches: JoinSet<()>,
+    /// Write tasks started by commands. A queue expiry leaves them running so each still
+    /// reports its result; shutdown aborts them.
+    writes: JoinSet<()>,
 }
 
 /// Runs one fetch and reports it. A closed signal channel just drops the result.
@@ -343,7 +504,121 @@ async fn run_fetch(
                 .map_err(|err| err.to_string());
             SyncSignal::MediaFetched { url, result }
         }
-        SyncCommand::Send(_) | SyncCommand::Shutdown => return,
+        _ => return,
+    };
+    let _ = signals.send((account, signal));
+}
+
+/// A description of a failed write that is safe to show and log.
+///
+/// It holds the error kind, the HTTP status, and the server's error code, which `zapi`
+/// limits to identifier characters. The server's message text is left out because it can
+/// quote request data such as filenames or message content, and transport and URL errors
+/// are reduced to fixed text so no URL, credential, or local path can appear.
+pub fn safe_write_error(err: &ApiError) -> String {
+    match err {
+        ApiError::UnsupportedFeatureLevel { found, minimum } => {
+            format!("server feature level {found} is below the supported minimum {minimum}")
+        }
+        ApiError::BadEventQueueId { .. } => "event queue expired".to_owned(),
+        ApiError::RateLimited {
+            retry_after_secs: Some(secs),
+        } => format!("rate limited (retry after {secs} s)"),
+        ApiError::RateLimited {
+            retry_after_secs: None,
+        } => "rate limited".to_owned(),
+        ApiError::Unauthorized => "unauthorized".to_owned(),
+        ApiError::Http {
+            status,
+            code: Some(code),
+            ..
+        } => format!("HTTP {status} ({code})"),
+        ApiError::Http {
+            status, code: None, ..
+        } => format!("HTTP {status}"),
+        ApiError::Transport(_) => "network error".to_owned(),
+        ApiError::InvalidUrl(_) => "invalid URL".to_owned(),
+    }
+}
+
+/// Runs one write and reports it. `SetTyping` reports nothing and only logs a failure. A
+/// closed signal channel just drops the result.
+async fn run_write(
+    client: ZulipClient,
+    account: AccountId,
+    signals: SignalSender,
+    command: SyncCommand,
+) {
+    let signal = match command {
+        SyncCommand::Send { key, request } => {
+            let result = client
+                .send_message(&request)
+                .await
+                .map(|resp| MessageId(resp.id))
+                .map_err(|err| safe_write_error(&err));
+            SyncSignal::SendFinished { key, result }
+        }
+        SyncCommand::FetchRawMessage { message_id } => {
+            let result = client
+                .get_raw_message(message_id.0)
+                .await
+                .map(|resp| resp.raw_content)
+                .map_err(|err| safe_write_error(&err));
+            SyncSignal::RawMessageLoaded { message_id, result }
+        }
+        SyncCommand::EditMessage {
+            message_id,
+            request,
+        } => {
+            let result = client
+                .update_message(message_id.0, &request)
+                .await
+                .map_err(|err| safe_write_error(&err));
+            SyncSignal::EditMessageFinished { message_id, result }
+        }
+        SyncCommand::DeleteMessage { message_id } => {
+            let result = client
+                .delete_message(message_id.0)
+                .await
+                .map_err(|err| safe_write_error(&err));
+            SyncSignal::DeleteMessageFinished { message_id, result }
+        }
+        SyncCommand::ToggleReaction {
+            message_id,
+            add,
+            request,
+        } => {
+            let result = if add {
+                client.add_reaction(message_id.0, &request).await
+            } else {
+                client.remove_reaction(message_id.0, &request).await
+            };
+            let result = result.map_err(|err| safe_write_error(&err));
+            SyncSignal::ReactionFinished { message_id, result }
+        }
+        SyncCommand::UploadFile {
+            key,
+            filename,
+            bytes,
+        } => {
+            let result = client
+                .upload_file(&filename, bytes)
+                .await
+                .map(|resp| resp.url)
+                .map_err(|err| safe_write_error(&err));
+            SyncSignal::FileUploaded {
+                key,
+                filename,
+                result,
+            }
+        }
+        SyncCommand::SetTyping { request } => {
+            if let Err(err) = client.set_typing(&request).await {
+                tracing::debug!(error = %safe_write_error(&err), "typing notification failed");
+            }
+            return;
+        }
+        _ => return,
     };
     let _ = signals.send((account, signal));
 }
@@ -356,17 +631,20 @@ impl Loop {
         }
     }
 
-    /// Handles a command received while a request or backoff is pending. Fetches start as
-    /// their own tasks. Returns `Stop` on shutdown or when every handle is gone.
+    /// Aborts every fetch and write task.
+    fn abort_tasks(&mut self) {
+        self.fetches.abort_all();
+        self.writes.abort_all();
+    }
+
+    /// Handles a command received while a request or backoff is pending. Fetches and
+    /// writes start as their own tasks. Returns `Stop` on shutdown or when every handle is
+    /// gone.
     fn on_command(&mut self, command: Option<SyncCommand>) -> Flow {
         match command {
             None | Some(SyncCommand::Shutdown) => {
-                self.fetches.abort_all();
+                self.abort_tasks();
                 Flow::Stop
-            }
-            Some(SyncCommand::Send(_)) => {
-                tracing::debug!("send requested; sending lands in M3");
-                Flow::Continue
             }
             Some(
                 command @ (SyncCommand::FetchHistory { .. }
@@ -374,6 +652,23 @@ impl Loop {
                 | SyncCommand::FetchMedia { .. }),
             ) => {
                 self.fetches.spawn(run_fetch(
+                    self.client.clone(),
+                    self.account.clone(),
+                    self.signals.clone(),
+                    command,
+                ));
+                Flow::Continue
+            }
+            Some(
+                command @ (SyncCommand::Send { .. }
+                | SyncCommand::FetchRawMessage { .. }
+                | SyncCommand::EditMessage { .. }
+                | SyncCommand::DeleteMessage { .. }
+                | SyncCommand::ToggleReaction { .. }
+                | SyncCommand::UploadFile { .. }
+                | SyncCommand::SetTyping { .. }),
+            ) => {
+                self.writes.spawn(run_write(
                     self.client.clone(),
                     self.account.clone(),
                     self.signals.clone(),
@@ -396,8 +691,9 @@ impl Loop {
                         return None;
                     }
                 }
-                // Reap finished fetches so the set does not grow without bound.
+                // Reap finished tasks so the sets do not grow without bound.
                 Some(_) = self.fetches.join_next(), if !self.fetches.is_empty() => {}
+                Some(_) = self.writes.join_next(), if !self.writes.is_empty() => {}
             }
         }
     }
@@ -435,9 +731,10 @@ impl Loop {
         self.backoff(*attempt, retry_after).await
     }
 
-    /// Aborts fetches and deletes the queue, giving the server a bounded time to answer.
+    /// Aborts fetches and writes and deletes the queue, giving the server a bounded time to
+    /// answer.
     async fn stop_with_queue(&mut self, client: &ZulipClient, queue_id: &str) {
-        self.fetches.abort_all();
+        self.abort_tasks();
         let _ = tokio::time::timeout(DELETE_QUEUE_TIMEOUT, client.delete_queue(queue_id)).await;
     }
 
@@ -511,7 +808,8 @@ impl Loop {
                     Err(ApiError::BadEventQueueId { .. }) => {
                         tracing::info!("event queue expired; re-registering");
                         // Results of fetches started against the old queue's state would
-                        // land after the new snapshot, so drop them.
+                        // land after the new snapshot, so drop them. Writes keep running:
+                        // aborting one would leave its caller waiting for a result.
                         self.fetches.abort_all();
                         attempt = 0;
                         if let Flow::Stop = self.emit(SyncSignal::QueueExpired) {
@@ -574,6 +872,34 @@ mod tests {
             Duration::from_secs(30)
         );
         assert_eq!(retry_delay(3, None, &cfg, 1.0), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn safe_write_error_keeps_status_and_code_only() {
+        let http = ApiError::Http {
+            status: 413,
+            code: Some("FILE_TOO_LARGE".to_owned()),
+            message: "secret-report.pdf is too large".to_owned(),
+        };
+        assert_eq!(safe_write_error(&http), "HTTP 413 (FILE_TOO_LARGE)");
+        let http = ApiError::Http {
+            status: 400,
+            code: None,
+            message: "Content: draft body".to_owned(),
+        };
+        assert_eq!(safe_write_error(&http), "HTTP 400");
+        let transport = ApiError::Transport("error at /home/me/upload.png".to_owned());
+        assert_eq!(safe_write_error(&transport), "network error");
+        let url = ApiError::InvalidUrl("https://user:pw@chat.example.test/x".to_owned());
+        assert_eq!(safe_write_error(&url), "invalid URL");
+        let queue = ApiError::BadEventQueueId {
+            queue_id: "1517975029:0".to_owned(),
+        };
+        assert_eq!(safe_write_error(&queue), "event queue expired");
+        let limited = ApiError::RateLimited {
+            retry_after_secs: Some(3),
+        };
+        assert_eq!(safe_write_error(&limited), "rate limited (retry after 3 s)");
     }
 
     #[test]
