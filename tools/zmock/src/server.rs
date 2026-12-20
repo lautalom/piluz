@@ -46,6 +46,9 @@ pub(crate) struct State {
     pub queues: BTreeMap<String, Queue>,
     next_queue: u64,
     pub uploads: HashMap<String, Vec<u8>>,
+    next_upload_id: u64,
+    /// The Markdown submitted for each message sent or edited through the API.
+    raw_contents: HashMap<u64, String>,
     rules: Vec<Rule>,
     pub requests: u64,
     /// While set, every request gets this fault and one-shot rules are left alone.
@@ -100,6 +103,8 @@ impl State {
             queues: BTreeMap::new(),
             next_queue: 1,
             uploads,
+            next_upload_id: 1,
+            raw_contents: HashMap::new(),
             rules: Vec::new(),
             requests: 0,
             blackout: None,
@@ -234,6 +239,9 @@ impl State {
     /// leaves `last_edit_timestamp` alone. Returns false when the message does not exist.
     pub fn edit_content(&mut self, id: u64, html: &str, edit_timestamp: Option<i64>) -> bool {
         let me = self.config.user_id;
+        if edit_timestamp.is_some() {
+            self.raw_contents.remove(&id);
+        }
         let Some(message) = self.message_mut(id) else {
             return false;
         };
@@ -265,6 +273,7 @@ impl State {
             return false;
         };
         let message = self.messages.remove(pos);
+        self.raw_contents.remove(&id);
         let mut event = json!({
             "type": "delete_message",
             "message_ids": [id],
@@ -754,6 +763,7 @@ impl Shared {
                 }
                 if let Some((id, rest)) = message_route(path) {
                     return Outcome::Respond(match (method, rest) {
+                        ("GET", "") => self.get_message(id),
                         ("PATCH", "") => self.update_message(req, id),
                         ("DELETE", "") => self.delete_message(id),
                         ("POST", "reactions") => self.reaction(req, id, true),
@@ -766,6 +776,7 @@ impl Shared {
                     ("DELETE", "/api/v1/events") => self.delete_queue(req),
                     ("GET", "/api/v1/messages") => self.get_messages(req),
                     ("POST", "/api/v1/messages") => self.send_message(req),
+                    ("POST", "/api/v1/user_uploads") => self.upload_file(req),
                     ("POST", "/api/v1/messages/flags") => self.update_flags(req),
                     ("POST", "/api/v1/typing") => self.typing(req),
                     ("POST", "/api/v1/user_topics") => self.user_topic(req),
@@ -1091,6 +1102,7 @@ impl Shared {
         message["sender_id"] = json!(me);
         message["sender_full_name"] = json!("Mock User");
         st.next_message_id += 1;
+        st.raw_contents.insert(id, content);
         st.messages.push(message.clone());
         let local_id = req.param("local_id");
         let target_queue = req.param("queue_id");
@@ -1175,6 +1187,7 @@ impl Shared {
                 m["content"] = json!(html);
                 m["last_edit_timestamp"] = json!(now);
             }
+            st.raw_contents.insert(id, text.clone());
             event["rendered_content"] = json!(html);
         }
         if moving {
@@ -1229,13 +1242,55 @@ impl Shared {
     /// A content edit of a Direct Message.
     fn edit_only(&self, id: u64, text: String) -> Response {
         let html = format!("<p>{}</p>", fixtures::escape_html(&text));
-        let found = self.lock().edit_content(id, &html, Some(unix_now()));
+        let mut st = self.lock();
+        let found = st.edit_content(id, &html, Some(unix_now()));
+        if found {
+            st.raw_contents.insert(id, text);
+        }
+        drop(st);
         self.notify();
         if found {
             ok_json(json!({}))
         } else {
             error_json(404, "BAD_REQUEST", "Invalid message(s)")
         }
+    }
+
+    /// `GET /messages/{id}`: the stored message plus the Markdown it was sent or edited with.
+    fn get_message(&self, id: u64) -> Response {
+        let st = self.lock();
+        let Some(message) = st.messages.iter().find(|m| message_id(m) == id) else {
+            return error_json(404, "BAD_REQUEST", "Invalid message(s)");
+        };
+        let raw_content = st.raw_contents.get(&id).cloned().unwrap_or_else(|| {
+            let html = message
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            html.strip_prefix("<p>")
+                .and_then(|h| h.strip_suffix("</p>"))
+                .unwrap_or(html)
+                .to_owned()
+        });
+        ok_json(json!({ "raw_content": raw_content, "message": message }))
+    }
+
+    /// `POST /user_uploads`: stores the first file part of a `multipart/form-data` body
+    /// byte for byte and answers with its path.
+    fn upload_file(&self, req: &Request) -> Response {
+        let Some(boundary) = req.header("content-type").and_then(multipart_boundary) else {
+            return error_json(400, "BAD_REQUEST", "Invalid multipart boundary");
+        };
+        let Some((name, bytes)) = multipart_file(&req.body, &boundary) else {
+            return error_json(400, "BAD_REQUEST", "No file in upload");
+        };
+        let safe_name = sanitize_filename(&name);
+        let mut st = self.lock();
+        let id = st.next_upload_id;
+        st.next_upload_id += 1;
+        let path = format!("/user_uploads/1/{id}/{safe_name}");
+        st.uploads.insert(path.clone(), bytes);
+        ok_json(json!({ "url": path, "filename": safe_name }))
     }
 
     fn delete_message(&self, id: u64) -> Response {
@@ -1376,6 +1431,160 @@ impl Shared {
             Some(bytes) => Response::bytes(bytes.clone()),
             None => error_json(404, "BAD_REQUEST", "File not found"),
         }
+    }
+}
+
+/// Splits `value` on `;` outside double-quoted strings. `None` when a quote is unclosed.
+/// A backslash escapes the next character inside quotes.
+fn split_params(value: &str) -> Option<Vec<&str>> {
+    let mut out = Vec::new();
+    let (mut start, mut quoted, mut escaped) = (0, false, false);
+    for (i, c) in value.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ';' if !quoted => {
+                out.push(&value[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if quoted {
+        return None;
+    }
+    out.push(&value[start..]);
+    Some(out)
+}
+
+/// The value of one `key=value` parameter, unquoted when it is a quoted string.
+fn param_value(token: &str, key: &str) -> Option<String> {
+    let (k, v) = token.split_once('=')?;
+    if !k.trim_matches([' ', '\t']).eq_ignore_ascii_case(key) {
+        return None;
+    }
+    let v = v.trim_matches([' ', '\t']);
+    let Some(inner) = v.strip_prefix('"') else {
+        return Some(v.to_owned());
+    };
+    let inner = inner.strip_suffix('"')?;
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        out.push(if c == '\\' { chars.next()? } else { c });
+    }
+    Some(out)
+}
+
+/// The `boundary` parameter of a `multipart/form-data` content type.
+fn multipart_boundary(content_type: &str) -> Option<String> {
+    let parts = split_params(content_type)?;
+    let (media, params) = parts.split_first()?;
+    if !media.trim().eq_ignore_ascii_case("multipart/form-data") {
+        return None;
+    }
+    let boundary = params.iter().find_map(|p| param_value(p, "boundary"))?;
+    (!boundary.is_empty() && !boundary.contains(['\r', '\n'])).then_some(boundary)
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || from > hay.len() {
+        return None;
+    }
+    hay[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|i| i + from)
+}
+
+/// What follows a delimiter: the end of its line, or `--` for the closing delimiter.
+/// `Some((true, after))` is the closing delimiter.
+fn delimiter_tail(body: &[u8], at: usize) -> Option<(bool, usize)> {
+    let rest = &body[at..];
+    if rest.starts_with(b"--") {
+        return Some((true, at + 2));
+    }
+    let ws = rest
+        .iter()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count();
+    rest[ws..]
+        .starts_with(b"\r\n")
+        .then_some((false, at + ws + 2))
+}
+
+/// The filename and content of the first part with a `filename=` (or `name="file"`)
+/// disposition. File bytes are never decoded as text. Later delimiters are matched as
+/// `\r\n--boundary` followed by a line end or `--`, so payload bytes stay intact.
+fn multipart_file(body: &[u8], boundary: &str) -> Option<(String, Vec<u8>)> {
+    let first = format!("--{boundary}").into_bytes();
+    let delim = format!("\r\n--{boundary}").into_bytes();
+    if !body.starts_with(&first) {
+        return None;
+    }
+    let (mut closing, mut pos) = delimiter_tail(body, first.len())?;
+    while !closing {
+        // Search from `pos - 2` so a delimiter right after an empty part still has its CRLF.
+        let mut from = pos.saturating_sub(2);
+        let (end, next_closing, next_pos) = loop {
+            let at = find_bytes(body, &delim, from)?;
+            if let Some((c, after)) = delimiter_tail(body, at + delim.len()) {
+                break (at, c, after);
+            }
+            from = at + 1;
+        };
+        let part = &body[pos..end.max(pos)];
+        if let Some(found) = parse_part(part) {
+            return Some(found);
+        }
+        closing = next_closing;
+        pos = next_pos;
+    }
+    None
+}
+
+/// `(filename, data)` of a part that carries a file.
+fn parse_part(part: &[u8]) -> Option<(String, Vec<u8>)> {
+    let (head, data) = match find_bytes(part, b"\r\n\r\n", 0) {
+        Some(split) => (&part[..split], &part[split + 4..]),
+        None if part.starts_with(b"\r\n") => (&part[..0], &part[2..]),
+        None => return None,
+    };
+    let head = String::from_utf8_lossy(head);
+    let line = head.lines().find(|l| {
+        l.get(..20)
+            .is_some_and(|p| p.eq_ignore_ascii_case("content-disposition:"))
+    })?;
+    let tokens = split_params(line.get(20..)?)?;
+    let find = |key: &str| tokens.iter().skip(1).find_map(|t| param_value(t, key));
+    let name =
+        find("filename").or_else(|| (find("name").as_deref() == Some("file")).then(String::new))?;
+    Some((name, data.to_vec()))
+}
+
+/// A basename of ASCII letters, digits, `.`, `_` and `-`: anything else becomes `_`, then
+/// leading dots and `..` are removed. Falls back to `upload.bin`.
+fn sanitize_filename(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let mut cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", ".");
+    }
+    let cleaned = cleaned.trim_start_matches('.');
+    if cleaned.is_empty() {
+        "upload.bin".to_owned()
+    } else {
+        cleaned.to_owned()
     }
 }
 

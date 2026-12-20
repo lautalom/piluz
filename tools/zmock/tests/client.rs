@@ -1798,3 +1798,315 @@ async fn delay_blackout_keeps_a_queued_out_of_order_rule() -> TestResult {
     s.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn get_message_returns_raw_markdown_through_post_patch_and_delete() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let (status, body) = raw_request(
+        &s,
+        "POST",
+        "/api/v1/messages",
+        "type=channel&to=5&topic=raw&content=%2Abold%2A+%3Cb%3E",
+    )
+    .await?;
+    assert_eq!(status, 200, "{body}");
+    let id = body["id"].as_u64().ok_or("no id")?;
+    let target = format!("/api/v1/messages/{id}");
+
+    let (status, body) = raw_request(&s, "GET", &target, "").await?;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["raw_content"], "*bold* <b>");
+    assert_eq!(body["message"]["id"], id);
+
+    let (status, _) = raw_request(&s, "PATCH", &target, "content=%23+edited").await?;
+    assert_eq!(status, 200);
+    let (_, body) = raw_request(&s, "GET", &target, "").await?;
+    assert_eq!(body["raw_content"], "# edited");
+
+    // A canned message has no stored Markdown, so the `<p>` wrapper is stripped.
+    let (status, body) = raw_request(&s, "GET", "/api/v1/messages/101", "").await?;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        !body["raw_content"]
+            .as_str()
+            .ok_or("no raw")?
+            .contains("<p>")
+    );
+
+    let (status, _) = raw_request(&s, "DELETE", &target, "").await?;
+    assert_eq!(status, 200);
+    for t in [target.as_str(), "/api/v1/messages/987654"] {
+        let (status, body) = raw_request(&s, "GET", t, "").await?;
+        assert_eq!(status, 404);
+        assert_eq!(body["msg"], "Invalid message(s)");
+    }
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn user_uploads_round_trip_binary_bytes_and_sanitize_names() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let mut png = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0xFE, 0x00,
+    ];
+    png.extend_from_slice(b"\r\n--not-a-boundary\r\n");
+    png.extend((0..=255u8).collect::<Vec<_>>());
+    let up = c.upload_file("cat.png", png.clone()).await?;
+    assert_eq!(up.filename.as_deref(), Some("cat.png"));
+    assert_eq!(up.url, "/user_uploads/1/1/cat.png");
+    assert_eq!(c.fetch_authorized_bytes(&up.url).await?, png);
+
+    let evil = c.upload_file("../../evil.png", vec![1, 2, 3]).await?;
+    assert_eq!(evil.filename.as_deref(), Some("evil.png"));
+    assert_eq!(evil.url, "/user_uploads/1/2/evil.png");
+    assert_eq!(c.fetch_authorized_bytes(&evil.url).await?, vec![1, 2, 3]);
+
+    let (status, body) = raw_request(&s, "POST", "/api/v1/user_uploads", "a=b").await?;
+    assert_eq!(status, 400, "{body}");
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn canned_register_lists_realm_emoji_and_the_upload_limit() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let (status, body) = raw_request(&s, "POST", "/api/v1/register", "").await?;
+    assert_eq!(status, 200);
+    assert_eq!(body["max_file_upload_size_mib"], 25);
+    assert_eq!(body["realm_emoji"]["1"]["name"], "zune_party");
+    assert_eq!(body["realm_emoji"]["1"]["deactivated"], false);
+    assert_eq!(body["realm_emoji"]["2"]["deactivated"], true);
+    s.shutdown().await;
+    Ok(())
+}
+
+/// POSTs a hand-built multipart body with Basic auth (unless `auth` is false).
+async fn raw_multipart(
+    s: &MockServer,
+    content_type: &str,
+    body: &[u8],
+    auth: bool,
+) -> Result<(u16, Value), Box<dyn Error>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let creds = s.credentials();
+    let token = base64(format!("{}:{}", creds.username, creds.api_key.expose_secret()).as_bytes());
+    let auth_line = if auth {
+        format!("Authorization: Basic {token}\r\n")
+    } else {
+        String::new()
+    };
+    let mut stream = tokio::net::TcpStream::connect(s.addr()).await?;
+    let head = format!(
+        "POST /api/v1/user_uploads HTTP/1.1\r\nHost: {}\r\n{auth_line}Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        s.addr(),
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await?;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").ok_or("no response head")?;
+    let status: u16 = head
+        .split(' ')
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .ok_or("no status")?;
+    Ok((status, serde_json::from_str(body)?))
+}
+
+fn multipart_body(boundary: &str, disposition: &str, data: &[u8]) -> Vec<u8> {
+    let mut body = format!(
+        "--{boundary}\r\nContent-Disposition: {disposition}\r\n\
+         Content-Type: application/octet-stream\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(data);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+#[tokio::test]
+async fn message_lookup_and_uploads_need_credentials() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let (status, _) = raw_multipart(
+        &s,
+        "multipart/form-data; boundary=b",
+        &multipart_body("b", "form-data; name=\"file\"; filename=\"a.png\"", b"x"),
+        false,
+    )
+    .await?;
+    assert_eq!(status, 401);
+    let mut stream = tokio::net::TcpStream::connect(s.addr()).await?;
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        stream
+            .write_all(
+                format!(
+                    "GET /api/v1/messages/101 HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                    s.addr()
+                )
+                .as_bytes(),
+            )
+            .await?;
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await?;
+        assert!(String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 401"));
+    }
+    let bad = wrong_key_client(&s)?;
+    assert!(matches!(
+        bad.upload_file("a.png", vec![1]).await.err(),
+        Some(ApiError::Unauthorized | ApiError::Http { status: 401, .. })
+    ));
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn multipart_payloads_survive_boundary_lookalikes_and_trailing_crlf() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let payloads: [Vec<u8>; 3] = [
+        b"data ending in crlf\r\n".to_vec(),
+        b"a--zune-b-oundary and --zune-b-oundary-x\r\n--zune-b-oundaryX more".to_vec(),
+        b"\r\n\r\n--zune-b-oundary\0\xff".to_vec(),
+    ];
+    // The real boundary never appears inside these payloads, so lookalikes must not split.
+    for (i, bytes) in payloads.into_iter().enumerate() {
+        let body = multipart_body(
+            "zune-b-oundary",
+            "form-data; name=\"file\"; filename=\"p.bin\"",
+            &bytes,
+        );
+        let (status, resp) = raw_multipart(
+            &s,
+            "multipart/form-data; boundary=zune-b-oundary",
+            &body,
+            true,
+        )
+        .await?;
+        assert_eq!(status, 200, "{resp}");
+        let url = resp["url"].as_str().ok_or("no url")?;
+        assert_eq!(c.fetch_authorized_bytes(url).await?, bytes, "payload {i}");
+    }
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn multipart_boundary_may_be_quoted_or_uppercase() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let body = multipart_body("q;b", "form-data; name=\"file\"; filename=\"a.png\"", b"hi");
+    for ct in [
+        "multipart/form-data; boundary=\"q;b\"",
+        "Multipart/Form-Data; BOUNDARY=\"q;b\"",
+        "multipart/form-data;boundary=\"q;b\"; charset=utf-8",
+    ] {
+        let (status, resp) = raw_multipart(&s, ct, &body, true).await?;
+        assert_eq!(status, 200, "{ct}: {resp}");
+    }
+    for ct in [
+        "multipart/form-data; boundary=\"q;b",
+        "multipart/form-data",
+        "multipart/form-data; boundary=",
+        "text/plain; boundary=q;b",
+    ] {
+        let (status, _) = raw_multipart(&s, ct, &body, true).await?;
+        assert_eq!(status, 400, "{ct}");
+    }
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn multipart_without_a_file_part_is_rejected() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let ct = "multipart/form-data; boundary=b";
+    for body in [
+        multipart_body("b", "form-data; name=\"other\"", b"text"),
+        multipart_body("b", "form-data; name=\"x filename=y\"", b"text"),
+        b"--b--\r\n".to_vec(),
+        b"not multipart".to_vec(),
+        Vec::new(),
+    ] {
+        let (status, resp) = raw_multipart(&s, ct, &body, true).await?;
+        assert_eq!(status, 400, "{resp}");
+    }
+    // A `filename=` hidden inside another parameter's quoted value is not a filename.
+    let tricky = multipart_body(
+        "b",
+        "form-data; name=\"foo filename=bar\"; filename=\"real.png\"",
+        b"z",
+    );
+    let (status, resp) = raw_multipart(&s, ct, &tricky, true).await?;
+    assert_eq!(status, 200);
+    assert_eq!(resp["filename"], "real.png");
+    let tabbed = multipart_body(
+        "b",
+        "form-data;\tname=\"file\";\tfilename=\"tab.png\"",
+        b"z",
+    );
+    let (status, resp) = raw_multipart(&s, ct, &tabbed, true).await?;
+    assert_eq!(status, 200);
+    assert_eq!(resp["filename"], "tab.png");
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn uploaded_filenames_are_reduced_to_safe_ascii() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let cases = [
+        ("..%2f..%2fevil.png", "_2f._2fevil.png"),
+        ("%2e%2e/x.png", "x.png"),
+        ("a;b.png", "a_b.png"),
+        ("my cat.png", "my_cat.png"),
+        ("caf\u{e9}.png", "caf_.png"),
+        ("ctl\u{1}\u{7f}.png", "ctl__.png"),
+        ("q?#.png", "q__.png"),
+        ("..", "upload.bin"),
+        (".", "upload.bin"),
+        ("", "upload.bin"),
+        ("/", "upload.bin"),
+        ("a..b.png", "a.b.png"),
+        (".hidden", "hidden"),
+    ];
+    for (input, expected) in cases {
+        let bytes = format!("bytes for {input:?}").into_bytes();
+        let up = c.upload_file(input, bytes.clone()).await?;
+        assert_eq!(up.filename.as_deref(), Some(expected), "{input:?}");
+        assert!(
+            ZulipClient::is_authorized_media_url(&s.credentials().realm_url, &up.url),
+            "{input:?} -> {}",
+            up.url
+        );
+        assert_eq!(c.fetch_authorized_bytes(&up.url).await?, bytes, "{input:?}");
+    }
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_message_edit_updates_raw_content() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let (status, body) = raw_request(
+        &s,
+        "POST",
+        "/api/v1/messages",
+        "type=direct&to=%5B11%5D&content=first",
+    )
+    .await?;
+    assert_eq!(status, 200, "{body}");
+    let id = body["id"].as_u64().ok_or("no id")?;
+    let target = format!("/api/v1/messages/{id}");
+    let (status, _) = raw_request(&s, "PATCH", &target, "content=%2Asecond%2A").await?;
+    assert_eq!(status, 200);
+    let (_, body) = raw_request(&s, "GET", &target, "").await?;
+    assert_eq!(body["raw_content"], "*second*");
+    s.shutdown().await;
+    Ok(())
+}
