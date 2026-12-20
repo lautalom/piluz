@@ -6,9 +6,14 @@
 //! headless runs and unit tests.
 
 pub mod logging;
+pub mod paths;
 pub mod secrets;
 
-pub use secrets::{RuneSecretStore, SECRET_SERVICE_NAME, default_secret_store};
+pub use paths::default_data_dir;
+pub use secrets::{
+    RuneSecretStore, SECRET_SERVICE_NAME, StoredCredentials, default_secret_store,
+    load_credentials, store_credentials,
+};
 
 use std::collections::HashMap;
 use std::fmt;

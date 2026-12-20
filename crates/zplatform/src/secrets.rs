@@ -92,6 +92,106 @@ pub fn default_secret_store() -> Box<dyn SecretStore> {
     Box::new(RuneSecretStore::system())
 }
 
+/// Username and API key for one Account, stored as a single keychain secret.
+///
+/// Wire format: `v1\n<username>\n<api_key>`. The fields cannot contain `\n`, `\r`, or `\0`.
+/// `zeroize` is not a dependency of `zplatform`, so [`Drop`] only clears the strings, which is a
+/// best-effort wipe: it does not touch copies made by reallocation or by the caller.
+pub struct StoredCredentials {
+    pub username: String,
+    pub api_key: String,
+}
+
+impl fmt::Debug for StoredCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredCredentials")
+            .field("username", &"[REDACTED]")
+            .field("api_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for StoredCredentials {
+    fn drop(&mut self) {
+        self.username.clear();
+        self.api_key.clear();
+    }
+}
+
+const CREDENTIALS_VERSION: &str = "v1";
+
+fn invalid_credentials(reason: &'static str) -> PlatformError {
+    PlatformError::Backend(format!("invalid stored credentials: {reason}"))
+}
+
+impl StoredCredentials {
+    /// Serializes to the keychain wire format.
+    pub fn encode(&self) -> Result<String, PlatformError> {
+        for field in [&self.username, &self.api_key] {
+            if field.is_empty() {
+                return Err(invalid_credentials("empty field"));
+            }
+            if field.contains(['\n', '\r', '\0']) {
+                return Err(invalid_credentials("forbidden control character"));
+            }
+        }
+        Ok(format!(
+            "{CREDENTIALS_VERSION}\n{}\n{}",
+            self.username, self.api_key
+        ))
+    }
+
+    /// Parses the keychain wire format. Error messages never contain the input.
+    pub fn decode(raw: &str) -> Result<Self, PlatformError> {
+        let mut lines = raw.split('\n');
+        let (Some(version), Some(username), Some(api_key), None) =
+            (lines.next(), lines.next(), lines.next(), lines.next())
+        else {
+            return Err(invalid_credentials("wrong number of lines"));
+        };
+        if version != CREDENTIALS_VERSION {
+            return Err(invalid_credentials("unsupported version"));
+        }
+        for field in [username, api_key] {
+            if field.is_empty() {
+                return Err(invalid_credentials("empty field"));
+            }
+            if field.contains(['\r', '\0']) {
+                return Err(invalid_credentials("forbidden control character"));
+            }
+        }
+        Ok(Self {
+            username: username.to_owned(),
+            api_key: api_key.to_owned(),
+        })
+    }
+}
+
+/// Encodes `creds` and stores them under `account_id`.
+pub fn store_credentials(
+    store: &dyn SecretStore,
+    account_id: &str,
+    creds: &StoredCredentials,
+) -> Result<(), PlatformError> {
+    let mut encoded = creds.encode()?;
+    let result = store.set(account_id, &encoded);
+    encoded.clear();
+    result
+}
+
+/// Loads and decodes the credentials stored under `account_id`, if any.
+pub fn load_credentials(
+    store: &dyn SecretStore,
+    account_id: &str,
+) -> Result<Option<StoredCredentials>, PlatformError> {
+    let Some(mut raw) = store.get(account_id)? else {
+        return Ok(None);
+    };
+    let decoded = StoredCredentials::decode(&raw);
+    raw.clear();
+    decoded.map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,5 +322,85 @@ mod tests {
         store.delete(account)?;
         assert_eq!(store.get(account)?, None);
         Ok(())
+    }
+
+    mod credentials {
+        use super::super::*;
+        use crate::MemorySecretStore;
+
+        fn creds(u: &str, k: &str) -> StoredCredentials {
+            StoredCredentials {
+                username: u.into(),
+                api_key: k.into(),
+            }
+        }
+
+        #[test]
+        fn round_trips_through_memory_store() -> Result<(), PlatformError> {
+            let store = MemorySecretStore::new();
+            store_credentials(&store, "acct", &creds("alice@example.org", "k3y"))?;
+            let loaded = load_credentials(&store, "acct")?;
+            let loaded = loaded.ok_or(PlatformError::Poisoned)?;
+            assert_eq!(loaded.username, "alice@example.org");
+            assert_eq!(loaded.api_key, "k3y");
+            Ok(())
+        }
+
+        #[test]
+        fn missing_account_is_none() -> Result<(), PlatformError> {
+            let store = MemorySecretStore::new();
+            assert!(load_credentials(&store, "nope")?.is_none());
+            Ok(())
+        }
+
+        #[test]
+        fn encode_rejects_bad_fields_without_leaking() {
+            let cases = [
+                creds("", "SECRETKEY"),
+                creds("SECRETUSER", ""),
+                creds("SECRET\nUSER", "SECRETKEY"),
+                creds("SECRETUSER", "SECRET\rKEY"),
+                creds("SECRETUSER", "SECRET\0KEY"),
+            ];
+            for c in &cases {
+                let err = c.encode().err();
+                assert!(err.is_some());
+                let shown = format!("{err:?}");
+                assert!(!shown.contains("SECRET"), "{shown}");
+            }
+        }
+
+        #[test]
+        fn decode_rejects_malformed_without_leaking() {
+            let cases = [
+                "v2\nSECRETUSER\nSECRETKEY",
+                "v1\nSECRETUSER",
+                "v1\nSECRETUSER\nSECRETKEY\nSECRETEXTRA",
+                "v1\nSECRETUSER\nSECRETKEY\n",
+                "v1\n\nSECRETKEY",
+                "v1\nSECRETUSER\n",
+                "v1\nSECRET\rUSER\nSECRETKEY",
+                "v1\nSECRETUSER\nSECRET\0KEY",
+                "SECRETUSER",
+                "",
+            ];
+            for raw in cases {
+                let err = StoredCredentials::decode(raw).err();
+                assert!(err.is_some(), "accepted {raw:?}");
+                let shown = format!(
+                    "{err:?} {}",
+                    err.as_ref().map(|e| e.to_string()).unwrap_or_default()
+                );
+                assert!(!shown.contains("SECRET"), "{shown}");
+            }
+        }
+
+        #[test]
+        fn debug_omits_values() {
+            let shown = format!("{:?}", creds("alice-user", "very-secret-key"));
+            assert!(!shown.contains("alice-user"));
+            assert!(!shown.contains("very-secret-key"));
+            assert!(shown.contains("[REDACTED]"));
+        }
     }
 }
