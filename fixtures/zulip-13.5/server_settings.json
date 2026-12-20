@@ -1,0 +1,33 @@
+{
+  "authentication_methods": {
+    "apple": false,
+    "azuread": false,
+    "dev": false,
+    "discord": false,
+    "email": true,
+    "github": false,
+    "gitlab": false,
+    "google": false,
+    "ldap": false,
+    "openid connect": false,
+    "password": true,
+    "remoteuser": false,
+    "saml": false
+  },
+  "email_auth_enabled": true,
+  "external_authentication_methods": [],
+  "is_incompatible": false,
+  "msg": "",
+  "push_notifications_enabled": false,
+  "realm_description": "<p>The coolest place in the universe.</p>",
+  "realm_icon": "https://secure.gravatar.com/avatar/d41d8cd98f00b204e9800998ecf8427e?d=identicon",
+  "realm_name": "Zune Test",
+  "realm_uri": "https://zune-dev.localhost:19980",
+  "realm_url": "https://zune-dev.localhost:19980",
+  "realm_web_public_access_enabled": false,
+  "require_email_format_usernames": true,
+  "result": "success",
+  "zulip_feature_level": 517,
+  "zulip_merge_base": "",
+  "zulip_version": "13.5"
+}
