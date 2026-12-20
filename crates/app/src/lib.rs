@@ -42,8 +42,24 @@ pub fn derive_account_id(realm_url: &str, user_id: u64) -> AccountId {
     AccountId(format!("acct-{:016x}", fnv1a(input.as_bytes())))
 }
 
-/// Parses a server URL typed into the login form: `http` or `https`, with a host, and without
-/// embedded credentials. The error text is shown to the user and never repeats the input.
+/// Whether `url`'s host is the local machine: `localhost`, a `*.localhost` name, an address in
+/// `127.0.0.0/8`, or `::1`. Names compare case-insensitively.
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(name)) => {
+            let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+            name == "localhost" || name.ends_with(".localhost")
+        }
+        None => false,
+    }
+}
+
+/// Parses a server URL typed into the login form: `https` for any host, or `http` for a
+/// loopback host only, with a host name and without embedded credentials. Plain `http` to
+/// another machine would send the API key in the clear. The error text is shown to the user
+/// and never repeats the input.
 pub fn validate_realm_url(raw: &str) -> Result<Url, String> {
     let url = Url::parse(raw.trim())
         .map_err(|_| "Enter the full server URL, such as https://chat.example.com.".to_owned())?;
@@ -56,11 +72,19 @@ pub fn validate_realm_url(raw: &str) -> Result<Url, String> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err("The server URL must not contain a user name or password.".to_owned());
     }
+    if url.scheme() == "http" && !is_loopback_host(&url) {
+        return Err(
+            "Use https:// for this server. Plain http:// is only allowed for a server on \
+             this computer, because it would send your API key unencrypted."
+                .to_owned(),
+        );
+    }
     Ok(url)
 }
 
 /// Resolves a clicked link against the active Organization and allows only `http` and
-/// `https` targets. Returns `None` for `javascript:`, `file:`, and anything unparsable.
+/// `https` targets without an embedded user name or password. Returns `None` for
+/// `javascript:`, `file:`, `https://user:pw@host/`, and anything unparsable.
 pub fn resolve_external_url(raw: &str, realm_url: Option<&str>) -> Option<Url> {
     let url = match Url::parse(raw) {
         Ok(url) => url,
@@ -69,7 +93,10 @@ pub fn resolve_external_url(raw: &str, realm_url: Option<&str>) -> Option<Url> {
         }
         Err(_) => return None,
     };
-    matches!(url.scheme(), "http" | "https").then_some(url)
+    let allowed = matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none();
+    allowed.then_some(url)
 }
 
 #[cfg(test)]
@@ -99,6 +126,41 @@ mod tests {
     }
 
     #[test]
+    fn plain_http_is_limited_to_loopback_hosts() {
+        for ok in [
+            "http://127.0.0.1:9991/",
+            "http://127.8.9.10/",
+            "http://[::1]:9991/",
+            "http://localhost:9991",
+            "http://LOCALHOST/",
+            "http://zulip.localhost/",
+            "http://Chat.Dev.LocalHost:8080/",
+            "https://chat.zune.test",
+            "https://192.0.2.7/",
+        ] {
+            assert!(validate_realm_url(ok).is_ok(), "{ok} refused");
+        }
+        for bad in [
+            "http://chat.zune.test",
+            "http://192.0.2.7/",
+            "http://[2001:db8::1]/",
+            "http://localhost.evil.test/",
+            "http://notlocalhost/",
+            "http://128.0.0.1/",
+        ] {
+            let err = validate_realm_url(bad).err().unwrap_or_default();
+            assert!(err.contains("https://"), "{bad}: {err:?}");
+            let host = Url::parse(bad)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned));
+            assert!(
+                host.is_some_and(|h| !err.contains(h.as_str())),
+                "{bad}: error repeats the host"
+            );
+        }
+    }
+
+    #[test]
     fn external_urls_allow_only_http() {
         let realm = Some("https://chat.zune.test/");
         assert_eq!(
@@ -109,5 +171,15 @@ mod tests {
         assert!(resolve_external_url("javascript:alert(1)", realm).is_none());
         assert!(resolve_external_url("file:///etc/passwd", realm).is_none());
         assert!(resolve_external_url("/relative", None).is_none());
+    }
+
+    #[test]
+    fn external_urls_with_credentials_are_refused() {
+        let realm = Some("https://chat.zune.test/");
+        assert!(resolve_external_url("https://user:pw@zulip.com/", realm).is_none());
+        assert!(resolve_external_url("https://user@zulip.com/", realm).is_none());
+        assert!(resolve_external_url("http://:pw@zulip.com/", realm).is_none());
+        assert!(resolve_external_url("//user@evil.test/x", realm).is_none());
+        assert!(resolve_external_url("https://zulip.com/@user", realm).is_some());
     }
 }

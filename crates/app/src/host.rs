@@ -11,8 +11,8 @@ use rune::{Image, ImageCache, Waker};
 use tokio::sync::mpsc;
 use url::Url;
 use zapi::{
-    ApiError, ChannelTopicDto, Credentials, MessageDto, RegisterRequest, RegisterResponse,
-    SecretString, ZulipClient, ZulipEvent,
+    ApiError, ChannelTopicDto, Credentials, FlagOp, MessageDto, RegisterRequest, RegisterResponse,
+    SecretString, SubmessageDto, ZulipClient, ZulipEvent,
 };
 use zmodel::{
     AccountId, AccountState, AppState, CachedMessagesLoaded, ChannelId, ConnectionChanged,
@@ -22,7 +22,7 @@ use zmodel::{
 use zplatform::{SecretStore, StoredCredentials};
 use zstore::{
     AccountIndex, AccountIndexEntry, AccountStore, CachedDmConversation, MediaCache,
-    SidebarSnapshot, StoredMessage, account_db_path,
+    SidebarSnapshot, StoredMessage, StoredSubmessage, account_db_path,
 };
 use zsync::{AccountSupervisor, SignalSender, SyncCommand, SyncConfig, SyncSignal};
 use zui::{HasViewState, LoginFormState, LoginSubmission, ZuneViewState};
@@ -45,6 +45,8 @@ struct AccountRes {
     /// the sidebar snapshot stores them.
     user_topics: UserTopics,
     supervisor: Option<AccountSupervisor>,
+    /// The queue of the newest `Registered` signal.
+    last_queue_id: Option<String>,
 }
 
 /// A login that passed every server check, with the API key already in the secret store.
@@ -91,6 +93,10 @@ pub struct AppHost {
     media_inflight: BTreeSet<String>,
     media_failed: BTreeSet<String>,
     media_dirty: bool,
+    /// Origin of the model clock passed in [`ModelInput::Tick`].
+    started_at: Instant,
+    /// Model time of the typing expiry a wakeup timer is already set for.
+    typing_wakeup_at: Option<u64>,
 }
 
 /// Counts only: no URLs, names, or message content.
@@ -125,13 +131,24 @@ fn elapsed_ms(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// A cached row as the model's view type. Widgets are not cached, so polls and todo lists
-/// appear once the server copy arrives. Flags are sorted and deduplicated because rows cached
-/// before M2 may hold them in server order.
+/// A cached row as the model's view type, with its poll or todo state replayed from the
+/// stored submessages. Flags are sorted and deduplicated because rows cached before M2 may
+/// hold them in server order.
 fn stored_to_view(m: &StoredMessage, realm_url: &str) -> MessageView {
     let mut flags = m.flags.clone();
     flags.sort();
     flags.dedup();
+    let submessages: Vec<SubmessageDto> = m
+        .submessages
+        .iter()
+        .map(|s| SubmessageDto {
+            id: s.id,
+            message_id: s.message_id,
+            sender_id: s.sender_id,
+            msg_type: s.msg_type.clone(),
+            content: s.content.clone(),
+        })
+        .collect();
     MessageView {
         id: m.id,
         sender_id: m.sender_id,
@@ -140,11 +157,52 @@ fn stored_to_view(m: &StoredMessage, realm_url: &str) -> MessageView {
         conversation: m.conversation.clone(),
         body: zrender::parse_zulip_html(&m.content_html, realm_url),
         flags,
-        widget: None,
-        last_edit_timestamp: None,
-        reactions: Vec::new(),
-        submessages: Vec::new(),
+        widget: zmodel::replay_submessages(&submessages),
+        last_edit_timestamp: m.last_edit_timestamp,
+        reactions: m.reactions.clone(),
+        submessages,
     }
+}
+
+fn stored_submessage(s: SubmessageDto) -> StoredSubmessage {
+    StoredSubmessage {
+        id: s.id,
+        message_id: s.message_id,
+        sender_id: s.sender_id,
+        msg_type: s.msg_type,
+        content: s.content,
+    }
+}
+
+/// Server messages as cache rows. Messages the model cannot place in a Conversation are
+/// skipped.
+fn stored_rows(messages: &[MessageDto], realm_url: &str) -> Vec<StoredMessage> {
+    messages
+        .iter()
+        .filter_map(|dto| {
+            MessageView::from_dto(dto, realm_url)
+                .map(|view| StoredMessage::from_view(&view, dto.content.clone()))
+        })
+        .collect()
+}
+
+/// Total typing entries across Accounts. A tick only removes entries, so a change in this
+/// count is exactly a change in what the typing indicators show.
+fn typing_entries(app: &AppState) -> usize {
+    app.accounts
+        .iter()
+        .flat_map(|a| a.typing.values())
+        .map(Vec::len)
+        .sum()
+}
+
+/// The earliest typing expiry across Accounts, if anyone is typing.
+fn earliest_typing_expiry(app: &AppState) -> Option<u64> {
+    app.accounts
+        .iter()
+        .flat_map(|a| a.typing.values().flatten())
+        .map(|e| e.expires_at_ms)
+        .min()
 }
 
 fn user_topics_of(reg: &RegisterResponse) -> UserTopics {
@@ -234,18 +292,7 @@ fn newest_cached_conversation(acct: &AccountState) -> Option<ConversationKey> {
         .map(|(_, key)| key)
 }
 
-/// Whether `url` is an upload or avatar on the Account's own origin, the only media the
-/// supervisor may fetch with credentials.
-fn is_fetchable_media(url: &str, realm: &Url) -> bool {
-    let Ok(target) = realm.join(url) else {
-        return false;
-    };
-    target.origin() == realm.origin()
-        && (target.path().starts_with("/user_uploads/")
-            || target.path().starts_with("/user_avatars/"))
-}
-
-/// Text for the login form. `ApiError` messages carry no keys, emails, or bodies.
+/// Text for the login form, with keys, emails, and message bodies redacted.
 fn login_error(err: &ApiError) -> String {
     match err {
         ApiError::UnsupportedFeatureLevel { found, minimum } => format!(
@@ -256,7 +303,9 @@ fn login_error(err: &ApiError) -> String {
         ApiError::Http { status: 401, .. } => {
             "The server did not accept this email and API key.".to_owned()
         }
-        other => format!("Could not sign in: {other}"),
+        // Transport errors can quote server text, so the message goes through the log
+        // redactor before the form shows it.
+        other => zplatform::logging::redact_str(&format!("Could not sign in: {other}")),
     }
 }
 
@@ -267,11 +316,14 @@ async fn login(
     realm_url: Url,
     store: Arc<dyn SecretStore>,
 ) -> Result<LoginSuccess, String> {
-    let (email, api_key) = sub.into_credentials();
+    let (username, api_key) = sub.into_credentials();
+    // The plain key lives only inside `StoredCredentials`, which clears it on drop; the
+    // client gets its own copy as a `SecretString`.
+    let creds = StoredCredentials { username, api_key };
     let client = ZulipClient::new(Credentials {
         realm_url,
-        username: email.clone(),
-        api_key: SecretString::new(api_key.clone()),
+        username: creds.username.clone(),
+        api_key: SecretString::new(creds.api_key.clone()),
     })
     .map_err(|e| login_error(&e))?;
     let settings = client
@@ -299,10 +351,6 @@ async fn login(
         .map(|u| u.full_name.clone())
         .or_else(|| register.realm_name.clone())
         .unwrap_or_else(|| realm.clone());
-    let creds = StoredCredentials {
-        username: email,
-        api_key,
-    };
     let key = account_id.0.clone();
     tokio::task::spawn_blocking(move || zplatform::store_credentials(store.as_ref(), &key, &creds))
         .await
@@ -320,44 +368,34 @@ async fn login(
     })
 }
 
-/// Hands `url` (already limited to http and https) to the OS opener without waiting on it.
-fn open_external(url: &str) {
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("open");
-        c.arg(url);
-        c
-    };
+/// Hands `url` to the OS opener without waiting on it. Anything but `http` and `https` is
+/// refused. The URL is passed as a single argument, never through a shell.
+fn open_external(url: &Url) {
+    if !matches!(url.scheme(), "http" | "https") {
+        tracing::info!("refused to open a link with an unsupported scheme");
+        return;
+    }
     #[cfg(target_os = "windows")]
-    let mut cmd = {
-        // `start` runs through cmd's parser, so its metacharacters are escaped with `^`.
-        let escaped: String = url
-            .chars()
-            .flat_map(|ch| {
-                let caret = matches!(
-                    ch,
-                    '^' | '&' | '|' | '<' | '>' | '(' | ')' | '%' | '!' | '"'
-                );
-                caret.then_some('^').into_iter().chain([ch])
-            })
-            .collect();
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", "\"\""]).arg(escaped);
-        c
-    };
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let mut cmd = {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(url);
-        c
-    };
-    match cmd.spawn() {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+    {
+        // `cmd /C start` re-parses its arguments, so it cannot carry an untrusted URL.
+        // Windows support is deferred (docs/roadmap.md) until `ShellExecuteW` is wired.
+        tracing::warn!("external links are not yet enabled on Windows");
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        #[cfg(target_os = "macos")]
+        let mut cmd = std::process::Command::new("open");
+        #[cfg(not(target_os = "macos"))]
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(url.as_str());
+        match cmd.spawn() {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(err) => tracing::warn!(error = %err.kind(), "could not start the URL opener"),
         }
-        Err(err) => tracing::warn!(error = %err.kind(), "could not start the URL opener"),
     }
 }
 
@@ -383,6 +421,8 @@ impl AppHost {
             media_inflight: BTreeSet::new(),
             media_failed: BTreeSet::new(),
             media_dirty: true,
+            started_at: Instant::now(),
+            typing_wakeup_at: None,
         }
     }
 
@@ -480,6 +520,7 @@ impl AppHost {
                 realm: Url::parse(&entry.realm_url).ok(),
                 user_topics,
                 supervisor: None,
+                last_queue_id: None,
             },
         );
         let Some(conv) = active else {
@@ -554,6 +595,13 @@ impl AppHost {
         self.view = ZuneViewState::demo_rich();
     }
 
+    /// The `m2-live` scene: the demo Organization with edits, reactions, and a typing user.
+    pub fn show_demo_live(&mut self) {
+        self.reset_offline_scene();
+        self.app_state = zui::demo_live_app_state();
+        self.view = ZuneViewState::demo_live();
+    }
+
     /// The `login` scene: no Organization, login form open.
     pub fn show_login(&mut self) {
         self.reset_offline_scene();
@@ -607,7 +655,7 @@ impl AppHost {
                     zplatform::load_credentials(store.as_ref(), &key)
                 })
                 .await;
-                let creds = match loaded {
+                let mut creds = match loaded {
                     Ok(Ok(Some(creds))) => creds,
                     Ok(Ok(None)) => {
                         tracing::info!(account = %account, "no stored credentials; staying offline");
@@ -624,8 +672,10 @@ impl AppHost {
                     .and_then(|realm_url| {
                         ZulipClient::new(Credentials {
                             realm_url,
-                            username: creds.username.clone(),
-                            api_key: SecretString::new(creds.api_key.clone()),
+                            // Taken rather than cloned: `StoredCredentials` clears what is
+                            // left when it drops.
+                            username: std::mem::take(&mut creds.username),
+                            api_key: SecretString::new(std::mem::take(&mut creds.api_key)),
                         })
                     });
                 match client {
@@ -663,11 +713,65 @@ impl AppHost {
         }
     }
 
-    /// Runs one round of UI-thread work and returns whether the view changed: applies
-    /// background results, drains the view's queued intents, re-projects the view, requests
-    /// media for the open Conversation, and inserts decoded images.
+    /// The event queue ID of the newest registration for `id`, once the supervisor has
+    /// registered.
+    pub fn last_queue_id(&self, id: &AccountId) -> Option<&str> {
+        self.accounts.get(id)?.last_queue_id.as_deref()
+    }
+
+    /// Advances the model clock to `now_ms` (never backwards) and drops expired typing
+    /// indicators, re-projecting the view when one went away. Returns whether any did.
+    pub fn tick_now(&mut self, now_ms: u64) -> bool {
+        let changed = self.tick(now_ms);
+        if changed {
+            self.view.sync_from_app_state(&self.app_state);
+        }
+        changed
+    }
+
+    /// [`Self::tick_now`] without the view projection, which [`Self::poll_once`] does once
+    /// for everything it applied.
+    fn tick(&mut self, now_ms: u64) -> bool {
+        let now_ms = now_ms.max(self.app_state.now_ms);
+        let before = typing_entries(&self.app_state);
+        let fx = reduce(&mut self.app_state, ModelInput::Tick { now_ms });
+        self.run_effects(fx);
+        typing_entries(&self.app_state) != before
+    }
+
+    /// Sets one timer that wakes the UI thread when the earliest typing indicator expires.
+    /// Nothing is scheduled while nobody is typing, and an already scheduled deadline is not
+    /// scheduled again.
+    fn schedule_typing_wakeup(&mut self) {
+        let Some(deadline) = earliest_typing_expiry(&self.app_state) else {
+            self.typing_wakeup_at = None;
+            return;
+        };
+        if self.typing_wakeup_at == Some(deadline) {
+            return;
+        }
+        let (Some(runtime), Some(waker)) = (&self.runtime, &self.waker) else {
+            return;
+        };
+        // Measured against the real clock, plus 1 ms so the tick after the wakeup is past
+        // the deadline even when `tick_now` moved the model clock ahead.
+        let delay = deadline
+            .saturating_sub(elapsed_ms(self.started_at))
+            .saturating_add(1);
+        let waker = Some(waker.clone());
+        runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            wake(&waker);
+        });
+        self.typing_wakeup_at = Some(deadline);
+    }
+
+    /// Runs one round of UI-thread work and returns whether the view changed: advances the
+    /// model clock, applies background results, drains the view's queued intents, re-projects
+    /// the view, requests media for the open Conversation, and inserts decoded images.
     pub fn poll_once(&mut self) -> bool {
-        let mut changed = false;
+        // An idle tick changes nothing visible, so only expired typing counts as a change.
+        let mut changed = self.tick(elapsed_ms(self.started_at));
         while let Ok(event) = self.events_rx.try_recv() {
             self.handle_event(event);
             changed = true;
@@ -683,6 +787,7 @@ impl AppHost {
             self.request_media();
         }
         changed |= self.poll_pending_images();
+        self.schedule_typing_wakeup();
         changed
     }
 
@@ -703,6 +808,7 @@ impl AppHost {
             SyncSignal::Registered(reg) => {
                 if let Some(res) = self.accounts.get_mut(&id) {
                     res.user_topics = user_topics_of(&reg);
+                    res.last_queue_id = Some(reg.queue_id.clone());
                 }
                 let fx = reduce(
                     &mut self.app_state,
@@ -734,12 +840,19 @@ impl AppHost {
                 self.run_effects(fx);
             }
             SyncSignal::Event(envelope) => {
-                let sidebar = matches!(
-                    envelope.event,
+                // Events that change Topic lists, unread counts, or visibility policies.
+                let sidebar = match &envelope.event {
                     ZulipEvent::Message { .. }
-                        | ZulipEvent::Subscription { .. }
-                        | ZulipEvent::UserTopic(_)
-                );
+                    | ZulipEvent::Subscription { .. }
+                    | ZulipEvent::UserTopic(_)
+                    | ZulipEvent::DeleteMessage { .. } => true,
+                    ZulipEvent::UpdateMessage {
+                        subject,
+                        new_stream_id,
+                        ..
+                    } => subject.is_some() || new_stream_id.is_some(),
+                    _ => false,
+                };
                 if let (ZulipEvent::UserTopic(t), Some(res)) =
                     (&envelope.event, self.accounts.get_mut(&id))
                 {
@@ -831,8 +944,9 @@ impl AppHost {
         }
     }
 
-    /// Carries out model effects. M1 is read-only, so sending, drafts, flags, Topic
-    /// visibility, notifications, and the tray badge are not wired yet.
+    /// Carries out model effects: fetches go to the supervisor and `*Local` effects to the
+    /// Account's cache. Sending, drafts, flags, Topic visibility, notifications, and the tray
+    /// badge are not wired yet.
     fn run_effects(&mut self, fx: Vec<Effect>) {
         for effect in fx {
             match effect {
@@ -861,13 +975,94 @@ impl AppHost {
                 Effect::FetchMedia { account, url } => {
                     self.send_command(&account, SyncCommand::FetchMedia { url });
                 }
-                Effect::PersistMessages { account, messages }
-                // Until M2 cache reconciliation lands, a resynced page is stored like any
-                // other history page so the offline cache keeps filling.
-                | Effect::ReconcileCachedMessages {
-                    account, messages, ..
-                } => {
+                Effect::PersistMessages { account, messages } => {
                     self.persist_messages(&account, &messages);
+                }
+                Effect::ReconcileCachedMessages {
+                    account,
+                    conversation,
+                    messages,
+                    found_oldest,
+                    found_newest,
+                    keep_live_ids,
+                } => {
+                    let Some(realm_url) = self
+                        .app_state
+                        .account(&account)
+                        .map(|a| a.realm_url.clone())
+                    else {
+                        continue;
+                    };
+                    let rows = stored_rows(&messages, &realm_url);
+                    self.with_store(&account, "reconcile cached messages", |store| {
+                        store.reconcile_conversation_messages(
+                            &conversation,
+                            &rows,
+                            found_oldest,
+                            found_newest,
+                            &keep_live_ids,
+                        )
+                    });
+                }
+                Effect::DeleteMessagesLocal {
+                    account,
+                    message_ids,
+                } => self.with_store(&account, "delete cached messages", |store| {
+                    store.delete_messages(&message_ids)
+                }),
+                Effect::UpdateMessageLocal { account, update } => {
+                    self.with_store(&account, "update a cached message", |store| {
+                        store.update_message_content(
+                            update.message_id,
+                            &update.content_html,
+                            &update.plain_text,
+                            update.last_edit_timestamp,
+                            update.rendering_only,
+                        )
+                    });
+                }
+                Effect::MoveMessagesLocal {
+                    account,
+                    message_ids,
+                    conversation,
+                } => self.with_store(&account, "move cached messages", |store| {
+                    store.move_messages(&message_ids, &conversation)
+                }),
+                Effect::UpdateMessageFlagsLocal {
+                    account,
+                    message_ids,
+                    all,
+                    op,
+                    flag,
+                } => self.with_store(&account, "update cached flags", |store| {
+                    store.update_message_flags(&message_ids, all, op == FlagOp::Add, &flag)
+                }),
+                Effect::UpdateReactionLocal {
+                    account,
+                    message_id,
+                    add,
+                    user_id,
+                    emoji_name,
+                    emoji_code,
+                    reaction_type,
+                } => self.with_store(&account, "update a cached reaction", |store| {
+                    store.update_message_reaction(
+                        message_id,
+                        add,
+                        &reaction_type,
+                        &emoji_code,
+                        &emoji_name,
+                        user_id,
+                    )
+                }),
+                Effect::AppendSubmessageLocal {
+                    account,
+                    submessage,
+                } => {
+                    let stored = stored_submessage(submessage);
+                    self.with_store(&account, "cache a widget event", |store| {
+                        store.append_submessage(&stored)
+                    });
                 }
                 Effect::SendMessage { .. }
                 | Effect::PersistDraft { .. }
@@ -875,14 +1070,24 @@ impl AppHost {
                 | Effect::MarkFlags { .. }
                 | Effect::UpdateUserTopic { .. }
                 | Effect::Notify { .. }
-                | Effect::SetTrayBadge { .. }
-                | Effect::DeleteMessagesLocal { .. }
-                | Effect::UpdateMessageLocal { .. }
-                | Effect::MoveMessagesLocal { .. }
-                | Effect::UpdateMessageFlagsLocal { .. }
-                | Effect::UpdateReactionLocal { .. }
-                | Effect::AppendSubmessageLocal { .. } => {}
+                | Effect::SetTrayBadge { .. } => {}
             }
+        }
+    }
+
+    /// Runs one write on the Account's cache and logs a failure with the Account ID and the
+    /// store error only.
+    fn with_store(
+        &mut self,
+        id: &AccountId,
+        what: &'static str,
+        write: impl FnOnce(&mut AccountStore) -> Result<(), zstore::StoreError>,
+    ) {
+        let Some(res) = self.accounts.get_mut(id) else {
+            return;
+        };
+        if let Err(err) = write(&mut res.store) {
+            tracing::warn!(account = %id, error = %err, "could not {what}");
         }
     }
 
@@ -901,18 +1106,8 @@ impl AppHost {
         let Some(realm_url) = self.app_state.account(id).map(|a| a.realm_url.clone()) else {
             return;
         };
-        let rows: Vec<StoredMessage> = messages
-            .iter()
-            .filter_map(|dto| {
-                MessageView::from_dto(dto, &realm_url)
-                    .map(|view| StoredMessage::from_view(&view, dto.content.clone()))
-            })
-            .collect();
-        if let Some(res) = self.accounts.get_mut(id)
-            && let Err(err) = res.store.upsert_messages(&rows)
-        {
-            tracing::warn!(account = %id, error = %err, "could not cache messages");
-        }
+        let rows = stored_rows(messages, &realm_url);
+        self.with_store(id, "cache messages", |store| store.upsert_messages(&rows));
     }
 
     fn save_snapshot(&mut self, id: &AccountId) {
@@ -1069,6 +1264,7 @@ impl AppHost {
                 realm: Url::parse(&entry.realm_url).ok(),
                 user_topics: user_topics_of(&register),
                 supervisor: None,
+                last_queue_id: None,
             },
         );
         reduce(
@@ -1097,7 +1293,7 @@ impl AppHost {
         let realm = self.app_state.active().map(|a| a.realm_url.clone());
         for raw in urls {
             match resolve_external_url(&raw, realm.as_deref()) {
-                Some(url) if self.allow_external_open => open_external(url.as_str()),
+                Some(url) if self.allow_external_open => open_external(&url),
                 Some(_) => tracing::debug!("external links are disabled"),
                 None => tracing::info!("refused to open a link with an unsupported scheme"),
             }
@@ -1145,7 +1341,7 @@ impl AppHost {
                 && res
                     .realm
                     .as_ref()
-                    .is_some_and(|r| is_fetchable_media(&url, r))
+                    .is_some_and(|r| ZulipClient::is_authorized_media_url(r, &url))
             {
                 fetches.push(url);
             }
@@ -1223,5 +1419,115 @@ impl AppHost {
 impl Drop for AppHost {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use zmodel::TypingEntry;
+    use zplatform::MemorySecretStore;
+
+    use super::*;
+
+    fn typing_host() -> (AppHost, Arc<AtomicUsize>) {
+        let mut host = AppHost::empty(None, Arc::new(MemorySecretStore::new()));
+        host.app_state.accounts.push(AccountState::new(
+            AccountId("acct-typing".to_owned()),
+            "https://chat.zune.test/",
+        ));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = wakes.clone();
+        host.start_runtime(Some(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })));
+        (host, wakes)
+    }
+
+    fn set_typing(host: &mut AppHost, expires_at_ms: u64) {
+        let conv = ConversationKey::channel_topic(ChannelId(1), "typing");
+        host.app_state.accounts[0].typing.insert(
+            conv,
+            vec![TypingEntry {
+                user_id: UserId(2),
+                expires_at_ms,
+            }],
+        );
+    }
+
+    #[test]
+    fn typing_expiry_wakes_once_and_idle_never_wakes() {
+        let (mut host, wakes) = typing_host();
+        assert!(!host.poll_once(), "an idle poll is not a change");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(wakes.load(Ordering::SeqCst), 0, "woke with nobody typing");
+
+        let deadline = elapsed_ms(host.started_at) + 150;
+        set_typing(&mut host, deadline);
+        for _ in 0..5 {
+            assert!(!host.poll_once(), "typing expired early");
+        }
+        assert_eq!(host.typing_wakeup_at, Some(deadline));
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(wakes.load(Ordering::SeqCst), 1, "one timer per deadline");
+        assert!(host.poll_once(), "expiry is a change");
+        assert!(host.app_state.accounts[0].typing.is_empty());
+        assert_eq!(host.typing_wakeup_at, None);
+
+        assert!(!host.poll_once());
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(wakes.load(Ordering::SeqCst), 1, "woke after typing ended");
+    }
+
+    #[test]
+    fn tick_now_never_moves_the_clock_back() {
+        let (mut host, _) = typing_host();
+        set_typing(&mut host, 10_000);
+        assert!(!host.tick_now(9_999));
+        assert!(host.tick_now(10_001));
+        assert!(!host.tick_now(5));
+        assert_eq!(host.app_state.now_ms, 10_001);
+    }
+
+    #[test]
+    fn cached_rows_keep_edits_reactions_and_widgets() {
+        let conv = ConversationKey::channel_topic(ChannelId(1), "t");
+        let init = r#"{"widget_type":"poll","extra_data":{"question":"Q","options":["A","B"]}}"#;
+        let vote = r#"{"type":"vote","key":"canned,1","vote":1}"#;
+        let sub = |id: u64, sender_id: u64, content: &str| StoredSubmessage {
+            id,
+            message_id: 7,
+            sender_id,
+            msg_type: "widget".to_owned(),
+            content: content.to_owned(),
+        };
+        let row = StoredMessage {
+            id: MessageId(7),
+            conversation: conv,
+            sender_id: UserId(2),
+            sender_name: "Sender".to_owned(),
+            timestamp: 1,
+            content_html: "<p>hi</p>".to_owned(),
+            plain_text: "hi".to_owned(),
+            flags: vec!["starred".to_owned(), "read".to_owned(), "read".to_owned()],
+            last_edit_timestamp: Some(5),
+            reactions: vec![zmodel::ReactionView {
+                emoji_name: "tada".to_owned(),
+                emoji_code: "1f389".to_owned(),
+                reaction_type: "unicode_emoji".to_owned(),
+                user_ids: vec![UserId(3)],
+            }],
+            submessages: vec![sub(1, 2, init), sub(2, 3, vote)],
+        };
+        let view = stored_to_view(&row, "https://chat.zune.test/");
+        assert_eq!(view.flags, vec!["read".to_owned(), "starred".to_owned()]);
+        assert_eq!(view.last_edit_timestamp, Some(5));
+        assert_eq!(view.reactions, row.reactions);
+        assert_eq!(view.submessages.len(), 2);
+        let Some(zmodel::WidgetView::Poll(poll)) = view.widget else {
+            panic!("no poll replayed");
+        };
+        assert_eq!(poll.options[1].voter_ids, vec![UserId(3)]);
     }
 }

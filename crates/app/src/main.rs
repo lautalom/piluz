@@ -37,6 +37,7 @@ fn main() {
         scenes: &[
             ("skeleton", AppHost::reset_offline_scene),
             ("m1-rich", AppHost::show_demo_rich),
+            ("m2-live", AppHost::show_demo_live),
             ("login", AppHost::show_login),
         ],
         setup: Some(setup),
