@@ -14,8 +14,12 @@ URL="http://$LISTEN"
 COMPOSE=(docker compose -p zune-zulip -f docker/zulip/compose.yaml --env-file docker/zulip/.env.dev)
 
 proxy_pid=""
+record_dir=""
 cleanup() {
     status=$?
+    if [[ -n "${record_dir:-}" ]]; then
+        rm -rf "$record_dir"
+    fi
     if [[ -n "$proxy_pid" ]] && kill -0 "$proxy_pid" 2>/dev/null; then
         kill "$proxy_pid" 2>/dev/null || true
         wait "$proxy_pid" 2>/dev/null || true
@@ -82,6 +86,7 @@ if [[ "$subscribed" != yes ]]; then
         --bob-email "$ZUNE_BOB_EMAIL" --bob-password "$ZUNE_BOB_PASSWORD" \
         --out "$record_dir"
     rm -rf "$record_dir"
+    record_dir=""
 fi
 
 echo "== cargo test -p app --test m2_docker"

@@ -31,6 +31,8 @@ use crate::{derive_account_id, resolve_data_dir, resolve_external_url, validate_
 
 /// `sync_state` key holding the open Conversation as JSON.
 const ACTIVE_CONVERSATION_KEY: &str = "active_conversation";
+/// Longest typing wakeup timer. A later expiry is re-armed by the poll after the wakeup.
+const MAX_TYPING_WAKEUP_MS: u64 = 3_600_000;
 /// Upper bound for stopping every supervisor (each deletes its queue with a 5 s limit).
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -95,8 +97,9 @@ pub struct AppHost {
     media_dirty: bool,
     /// Origin of the model clock passed in [`ModelInput::Tick`].
     started_at: Instant,
-    /// Model time of the typing expiry a wakeup timer is already set for.
-    typing_wakeup_at: Option<u64>,
+    /// The typing expiry (model time) the pending wakeup timer is set for, and the handle
+    /// that cancels it.
+    typing_wakeup: Option<(u64, tokio::task::AbortHandle)>,
 }
 
 /// Counts only: no URLs, names, or message content.
@@ -422,7 +425,7 @@ impl AppHost {
             media_failed: BTreeSet::new(),
             media_dirty: true,
             started_at: Instant::now(),
-            typing_wakeup_at: None,
+            typing_wakeup: None,
         }
     }
 
@@ -725,6 +728,7 @@ impl AppHost {
         let changed = self.tick(now_ms);
         if changed {
             self.view.sync_from_app_state(&self.app_state);
+            self.schedule_typing_wakeup();
         }
         changed
     }
@@ -739,31 +743,42 @@ impl AppHost {
         typing_entries(&self.app_state) != before
     }
 
-    /// Sets one timer that wakes the UI thread when the earliest typing indicator expires.
-    /// Nothing is scheduled while nobody is typing, and an already scheduled deadline is not
-    /// scheduled again.
+    /// Keeps one timer that wakes the UI thread when the earliest typing indicator expires.
+    /// Nothing is scheduled while nobody is typing, a deadline whose timer is still pending
+    /// is not scheduled again, and a timer whose deadline no longer applies is aborted.
     fn schedule_typing_wakeup(&mut self) {
-        let Some(deadline) = earliest_typing_expiry(&self.app_state) else {
-            self.typing_wakeup_at = None;
-            return;
-        };
-        if self.typing_wakeup_at == Some(deadline) {
+        let deadline = earliest_typing_expiry(&self.app_state);
+        // A finished timer for the same deadline was capped short of it, so it is re-armed.
+        if let (Some(deadline), Some((scheduled, handle))) = (deadline, &self.typing_wakeup)
+            && deadline == *scheduled
+            && !handle.is_finished()
+        {
             return;
         }
-        let (Some(runtime), Some(waker)) = (&self.runtime, &self.waker) else {
+        self.cancel_typing_wakeup();
+        let (Some(deadline), Some(runtime), Some(waker)) = (deadline, &self.runtime, &self.waker)
+        else {
             return;
         };
         // Measured against the real clock, plus 1 ms so the tick after the wakeup is past
-        // the deadline even when `tick_now` moved the model clock ahead.
+        // the deadline even when `tick_now` moved the model clock ahead. Capped at an hour so
+        // an extreme server typing expiry cannot overflow the timer's `Instant`.
         let delay = deadline
             .saturating_sub(elapsed_ms(self.started_at))
-            .saturating_add(1);
+            .saturating_add(1)
+            .min(MAX_TYPING_WAKEUP_MS);
         let waker = Some(waker.clone());
-        runtime.spawn(async move {
+        let task = runtime.spawn(async move {
             tokio::time::sleep(Duration::from_millis(delay)).await;
             wake(&waker);
         });
-        self.typing_wakeup_at = Some(deadline);
+        self.typing_wakeup = Some((deadline, task.abort_handle()));
+    }
+
+    fn cancel_typing_wakeup(&mut self) {
+        if let Some((_, handle)) = self.typing_wakeup.take() {
+            handle.abort();
+        }
     }
 
     /// Runs one round of UI-thread work and returns whether the view changed: advances the
@@ -1374,6 +1389,7 @@ impl AppHost {
     /// Stops every supervisor (each deletes its event queue) within a bounded time, then the
     /// runtime. Also run on drop.
     pub fn shutdown(&mut self) {
+        self.cancel_typing_wakeup();
         let supervisors: Vec<AccountSupervisor> = self
             .accounts
             .values_mut()
@@ -1468,16 +1484,73 @@ mod tests {
         for _ in 0..5 {
             assert!(!host.poll_once(), "typing expired early");
         }
-        assert_eq!(host.typing_wakeup_at, Some(deadline));
+        assert_eq!(host.typing_wakeup.as_ref().map(|w| w.0), Some(deadline));
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(wakes.load(Ordering::SeqCst), 1, "one timer per deadline");
         assert!(host.poll_once(), "expiry is a change");
         assert!(host.app_state.accounts[0].typing.is_empty());
-        assert_eq!(host.typing_wakeup_at, None);
+        assert!(host.typing_wakeup.is_none());
 
         assert!(!host.poll_once());
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(wakes.load(Ordering::SeqCst), 1, "woke after typing ended");
+    }
+
+    #[test]
+    fn stopped_or_dropped_typers_cancel_their_wakeup() {
+        let (mut host, wakes) = typing_host();
+        let conv = ConversationKey::channel_topic(ChannelId(1), "typing");
+        let soon = elapsed_ms(host.started_at) + 150;
+        let later = soon + 60_000;
+        let entry = |user: u64, expires_at_ms: u64| TypingEntry {
+            user_id: UserId(user),
+            expires_at_ms,
+        };
+        host.app_state.accounts[0]
+            .typing
+            .insert(conv.clone(), vec![entry(2, soon), entry(3, later)]);
+        host.poll_once();
+        assert_eq!(host.typing_wakeup.as_ref().map(|w| w.0), Some(soon));
+
+        // The earlier typer goes away: its timer is replaced by one for the later typer.
+        host.app_state.accounts[0]
+            .typing
+            .insert(conv.clone(), vec![entry(3, later)]);
+        host.poll_once();
+        assert_eq!(host.typing_wakeup.as_ref().map(|w| w.0), Some(later));
+
+        // Typing stops: no timer is left.
+        host.app_state.accounts[0].typing.clear();
+        host.poll_once();
+        assert!(host.typing_wakeup.is_none());
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(wakes.load(Ordering::SeqCst), 0, "a cancelled timer fired");
+
+        // Shutdown aborts a pending timer too.
+        let deadline = elapsed_ms(host.started_at) + 150;
+        set_typing(&mut host, deadline);
+        host.poll_once();
+        assert!(host.typing_wakeup.is_some());
+        host.shutdown();
+        assert!(host.typing_wakeup.is_none());
+    }
+
+    #[test]
+    fn extreme_typing_expiry_leaves_a_live_timer() {
+        let (mut host, wakes) = typing_host();
+        set_typing(&mut host, u64::MAX - 1);
+        host.poll_once();
+        let pending = host.typing_wakeup.as_ref().map(|w| w.0);
+        assert_eq!(pending, Some(u64::MAX - 1), "extreme expiry scheduled");
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        // A timer task that panicked on its deadline would already be finished.
+        assert!(
+            host.typing_wakeup
+                .as_ref()
+                .is_some_and(|w| !w.1.is_finished()),
+            "timer task ended early"
+        );
     }
 
     #[test]
