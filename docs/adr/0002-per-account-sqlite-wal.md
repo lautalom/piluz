@@ -1,0 +1,3 @@
+# Store each Account in its own SQLite WAL database
+
+Each Account uses a separate SQLite database file in WAL mode (`<data_dir>/accounts/<account_id>.sqlite3`) alongside a small non-secret account index file, while secrets stay strictly in the OS keychain. Separate files match the per-Account state array, remove `account_id` composite keys from every table and FTS5 index, let five active Organizations write concurrently without single-file write lock contention, make Account removal a single file deletion with no `VACUUM`, and bound memory cleanly with per-database `PRAGMA cache_size`. Multi-Organization support in M4 requires no schema changes; cross-Organization queries, if added later, will fan out across open database handles in Rust.
