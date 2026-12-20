@@ -38,6 +38,7 @@ fn main() {
             ("skeleton", AppHost::reset_offline_scene),
             ("m1-rich", AppHost::show_demo_rich),
             ("m2-live", AppHost::show_demo_live),
+            ("m3-write", AppHost::show_demo_write),
             ("login", AppHost::show_login),
         ],
         setup: Some(setup),

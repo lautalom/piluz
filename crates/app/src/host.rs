@@ -3,7 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,8 +17,9 @@ use zapi::{
 };
 use zmodel::{
     AccountId, AccountState, AppState, CachedMessagesLoaded, ChannelId, ConnectionChanged,
-    ConversationKey, Effect, HISTORY_PAGE, HistoryLoaded, MessageId, MessageView, ModelInput,
-    QueueReset, TopicSummary, TopicsLoaded, UiAction, UserId, VisibilityPolicy, reduce,
+    ConnectionState, ConversationKey, DraftKey, DraftLoaded, Effect, HISTORY_PAGE, HistoryLoaded,
+    MessageId, MessageView, ModelInput, QueueReset, SendFinished, TopicSummary, TopicsLoaded,
+    UiAction, UserId, VisibilityPolicy, reduce,
 };
 use zplatform::{SecretStore, StoredCredentials};
 use zstore::{
@@ -25,7 +27,7 @@ use zstore::{
     SidebarSnapshot, StoredMessage, StoredSubmessage, account_db_path,
 };
 use zsync::{AccountSupervisor, SignalSender, SyncCommand, SyncConfig, SyncSignal};
-use zui::{HasViewState, LoginFormState, LoginSubmission, ZuneViewState};
+use zui::{HasViewState, LoginFormState, LoginSubmission, PendingUpload, ZuneViewState};
 
 use crate::{derive_account_id, resolve_data_dir, resolve_external_url, validate_realm_url};
 
@@ -35,6 +37,12 @@ const ACTIVE_CONVERSATION_KEY: &str = "active_conversation";
 const MAX_TYPING_WAKEUP_MS: u64 = 3_600_000;
 /// Upper bound for stopping every supervisor (each deletes its queue with a 5 s limit).
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
+/// Shown when a file is attached while the Account has no live connection.
+const OFFLINE_UPLOAD: &str = "Offline. Connect to upload files.";
+/// Shown when a write could not be handed to the Account's supervisor.
+const OFFLINE_WRITE: &str = "Offline. Connect and try again.";
+/// Name sent for an attachment whose file name is not valid UTF-8.
+const FALLBACK_UPLOAD_NAME: &str = "upload.bin";
 
 type UserTopics = Vec<(ChannelId, String, VisibilityPolicy)>;
 
@@ -67,6 +75,13 @@ enum HostEvent {
     },
     LoginSucceeded(Box<LoginSuccess>),
     LoginFailed(String),
+    /// An attachment read off the UI thread. The error text names no path or file.
+    FileRead {
+        account: AccountId,
+        key: DraftKey,
+        filename: String,
+        result: Result<Vec<u8>, String>,
+    },
 }
 
 /// The state Rune runs: model, view projection, stores, and background work.
@@ -97,9 +112,13 @@ pub struct AppHost {
     media_dirty: bool,
     /// Origin of the model clock passed in [`ModelInput::Tick`].
     started_at: Instant,
-    /// The typing expiry (model time) the pending wakeup timer is set for, and the handle
+    /// The typing deadline (model time) the pending wakeup timer is set for, and the handle
     /// that cancels it.
     typing_wakeup: Option<(u64, tokio::task::AbortHandle)>,
+    /// Commands that found no supervisor, kept so unit tests can see what the model asked
+    /// for while offline.
+    #[cfg(test)]
+    dropped_commands: Vec<SyncCommand>,
 }
 
 /// Counts only: no URLs, names, or message content.
@@ -199,13 +218,72 @@ fn typing_entries(app: &AppState) -> usize {
         .sum()
 }
 
-/// The earliest typing expiry across Accounts, if anyone is typing.
+/// The earliest typing deadline across Accounts: an incoming typing indicator expiring, or
+/// the moment this client's own typing notice goes idle and a `stop` is due.
 fn earliest_typing_expiry(app: &AppState) -> Option<u64> {
-    app.accounts
+    let incoming = app
+        .accounts
         .iter()
         .flat_map(|a| a.typing.values().flatten())
-        .map(|e| e.expires_at_ms)
-        .min()
+        .map(|e| e.expires_at_ms);
+    let outgoing = app.accounts.iter().filter_map(|a| {
+        a.outgoing_typing
+            .as_ref()
+            .map(|o| o.last_edited_ms.saturating_add(a.typing_stopped_wait_ms))
+    });
+    incoming.chain(outgoing).min()
+}
+
+/// Whether `action` only edits composer or edit-box text, so the view needs the composer
+/// re-projected but not the sidebar or the message rows.
+fn is_text_edit(action: &UiAction) -> bool {
+    matches!(
+        action,
+        UiAction::EditDraft { .. }
+            | UiAction::SetNewTopicName { .. }
+            | UiAction::UpdateEditContent(_)
+    )
+}
+
+/// The file name part of an attachment path, without any directory component.
+fn upload_filename(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(FALLBACK_UPLOAD_NAME)
+        .to_owned()
+}
+
+/// Reads an attachment of at most `max_bytes`. Runs on a blocking thread. Directories,
+/// FIFOs, and devices are refused, and the read stops one byte past the limit so a file that
+/// grows after the size check cannot be read whole. The error text never holds the path or
+/// the file name.
+fn read_upload(path: &Path, max_bytes: u64, limit_mib: u64) -> Result<Vec<u8>, String> {
+    let too_big = || format!("File exceeds the {limit_mib} MiB server limit.");
+    let unreadable = || "Could not read the selected file.".to_owned();
+    let not_regular = || "Only regular files can be uploaded.".to_owned();
+    // Checked before opening too, because opening a FIFO blocks until a writer appears.
+    if !std::fs::metadata(path).map_err(|_| unreadable())?.is_file() {
+        return Err(not_regular());
+    }
+    let file = std::fs::File::open(path).map_err(|_| unreadable())?;
+    let meta = file.metadata().map_err(|_| unreadable())?;
+    if !meta.is_file() {
+        return Err(not_regular());
+    }
+    if meta.len() > max_bytes {
+        return Err(too_big());
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| unreadable())?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(too_big());
+    }
+    if bytes.is_empty() {
+        return Err("Selected file is empty.".to_owned());
+    }
+    Ok(bytes)
 }
 
 fn user_topics_of(reg: &RegisterResponse) -> UserTopics {
@@ -426,6 +504,8 @@ impl AppHost {
             media_dirty: true,
             started_at: Instant::now(),
             typing_wakeup: None,
+            #[cfg(test)]
+            dropped_commands: Vec::new(),
         }
     }
 
@@ -515,6 +595,22 @@ impl AppHost {
             .and_then(|json| serde_json::from_str::<ConversationKey>(&json).ok())
             .or_else(|| newest_cached_conversation(&acct));
         self.app_state.accounts.push(acct);
+        // Saved Drafts show at once, before any network call.
+        match store.load_drafts() {
+            Ok(drafts) => {
+                for (key, text) in drafts {
+                    reduce(
+                        &mut self.app_state,
+                        ModelInput::DraftLoaded(DraftLoaded {
+                            account: id.clone(),
+                            key,
+                            text,
+                        }),
+                    );
+                }
+            }
+            Err(err) => tracing::warn!(account = %id, error = %err, "could not read drafts"),
+        }
         self.accounts.insert(
             id.clone(),
             AccountRes {
@@ -603,6 +699,14 @@ impl AppHost {
         self.reset_offline_scene();
         self.app_state = zui::demo_live_app_state();
         self.view = ZuneViewState::demo_live();
+    }
+
+    /// The `m3-write` scene: the demo Organization with a multi-line Draft, custom emoji,
+    /// and the write controls.
+    pub fn show_demo_write(&mut self) {
+        self.reset_offline_scene();
+        self.app_state = zui::demo_write_app_state();
+        self.view = ZuneViewState::demo_write();
     }
 
     /// The `login` scene: no Organization, login form open.
@@ -743,9 +847,11 @@ impl AppHost {
         typing_entries(&self.app_state) != before
     }
 
-    /// Keeps one timer that wakes the UI thread when the earliest typing indicator expires.
-    /// Nothing is scheduled while nobody is typing, a deadline whose timer is still pending
-    /// is not scheduled again, and a timer whose deadline no longer applies is aborted.
+    /// Keeps one timer that wakes the UI thread at the earliest typing deadline: an incoming
+    /// typing indicator expiring, or this client's own typing going idle so the next tick
+    /// sends `stop`. Nothing is scheduled while nobody is typing, a deadline whose timer is
+    /// still pending is not scheduled again, and a timer whose deadline no longer applies
+    /// (another keystroke moved it, or typing stopped) is aborted.
     fn schedule_typing_wakeup(&mut self) {
         let deadline = earliest_typing_expiry(&self.app_state);
         // A finished timer for the same deadline was capped short of it, so it is re-armed.
@@ -782,22 +888,33 @@ impl AppHost {
     }
 
     /// Runs one round of UI-thread work and returns whether the view changed: advances the
-    /// model clock, applies background results, drains the view's queued intents, re-projects
-    /// the view, requests media for the open Conversation, and inserts decoded images.
+    /// model clock, applies background results, drains the view's queued intents and
+    /// attachments, re-projects the view, requests media for the open Conversation, and
+    /// inserts decoded images.
+    ///
+    /// A round that only carried composer or edit-box text edits re-projects just the
+    /// composer, so typing never rebuilds the sidebar or clones message rows.
     pub fn poll_once(&mut self) -> bool {
         // An idle tick changes nothing visible, so only expired typing counts as a change.
-        let mut changed = self.tick(elapsed_ms(self.started_at));
+        let mut full = self.tick(elapsed_ms(self.started_at));
         while let Ok(event) = self.events_rx.try_recv() {
             self.handle_event(event);
-            changed = true;
+            full = true;
         }
-        changed |= self.drain_actions();
-        changed |= self.drain_login();
+        self.view.collect_composer_edits();
+        let (acted, text_only) = self.drain_actions();
+        full |= acted && !text_only;
+        full |= self.drain_login();
+        full |= self.drain_uploads();
         self.drain_open_urls();
-        if changed {
+        let mut changed = full || acted;
+        if full {
             self.view.sync_from_app_state(&self.app_state);
+        } else if acted {
+            self.view.sync_composer_from_app_state(&self.app_state);
         }
-        if changed || self.media_dirty {
+        // Text edits never change which images the messages reference.
+        if full || self.media_dirty {
             self.media_dirty = false;
             self.request_media();
         }
@@ -815,7 +932,98 @@ impl AppHost {
                 tracing::info!("sign-in failed");
                 self.fail_login(reason);
             }
+            HostEvent::FileRead {
+                account,
+                key,
+                filename,
+                result,
+            } => {
+                let result = match result {
+                    Ok(bytes) => {
+                        let command = SyncCommand::UploadFile {
+                            key: key.clone(),
+                            filename: filename.clone(),
+                            bytes,
+                        };
+                        if self.send_command(&account, command) {
+                            return;
+                        }
+                        Err(OFFLINE_UPLOAD.to_owned())
+                    }
+                    Err(reason) => {
+                        tracing::info!(account = %account, "attachment refused before upload");
+                        Err(reason)
+                    }
+                };
+                self.reduce_and_run(ModelInput::FileUploaded {
+                    account,
+                    key,
+                    filename,
+                    result,
+                });
+            }
         }
+    }
+
+    fn reduce_and_run(&mut self, input: ModelInput) {
+        let fx = reduce(&mut self.app_state, input);
+        self.run_effects(fx);
+    }
+
+    /// Starts uploading the files attached since the last round, for the active Account.
+    /// Each file is read on a blocking thread of the network runtime and comes back as
+    /// [`HostEvent::FileRead`]. Only the file name, never the directory, is kept or sent.
+    /// Returns whether any attachment was handled.
+    fn drain_uploads(&mut self) -> bool {
+        let uploads = self.view.drain_uploads();
+        if uploads.is_empty() {
+            return false;
+        }
+        let Some(id) = self.app_state.active_account.clone() else {
+            return true;
+        };
+        for PendingUpload { key, path } in uploads {
+            let filename = upload_filename(&path);
+            let Some(acct) = self.app_state.account(&id) else {
+                break;
+            };
+            let limit_mib = acct.max_file_upload_size_mib;
+            let max_bytes = limit_mib.saturating_mul(1024 * 1024);
+            let online = acct.connection == ConnectionState::Connected
+                && self
+                    .accounts
+                    .get(&id)
+                    .is_some_and(|r| r.supervisor.is_some());
+            let runtime = self.runtime.as_ref().filter(|_| online);
+            let Some(runtime) = runtime else {
+                self.reduce_and_run(ModelInput::FileUploaded {
+                    account: id.clone(),
+                    key,
+                    filename,
+                    result: Err(OFFLINE_UPLOAD.to_owned()),
+                });
+                continue;
+            };
+            let events = self.events_tx.clone();
+            let waker = self.waker.clone();
+            let account = id.clone();
+            let task_key = key.clone();
+            runtime.spawn_blocking(move || {
+                let result = read_upload(&path, max_bytes, limit_mib);
+                let _ = events.send(HostEvent::FileRead {
+                    account,
+                    key: task_key,
+                    filename,
+                    result,
+                });
+                wake(&waker);
+            });
+            self.reduce_and_run(ModelInput::UploadStarted {
+                account: id.clone(),
+                key,
+            });
+        }
+        true
     }
 
     fn on_signal(&mut self, id: AccountId, signal: SyncSignal) {
@@ -919,14 +1127,52 @@ impl AppHost {
             SyncSignal::Error(summary) => {
                 tracing::warn!(account = %id, error = %summary, "sync error");
             }
-            // Write results are not wired into the app yet.
-            SyncSignal::SendFinished { .. }
-            | SyncSignal::RawMessageLoaded { .. }
-            | SyncSignal::EditMessageFinished { .. }
-            | SyncSignal::DeleteMessageFinished { .. }
-            | SyncSignal::ReactionFinished { .. }
-            | SyncSignal::FileUploaded { .. } => {
-                tracing::debug!(account = %id, "write result not handled yet");
+            SyncSignal::SendFinished { key, result } => {
+                self.reduce_and_run(ModelInput::SendFinished(SendFinished {
+                    account: id,
+                    key,
+                    result,
+                }));
+            }
+            SyncSignal::RawMessageLoaded { message_id, result } => {
+                self.reduce_and_run(ModelInput::RawMessageLoaded {
+                    account: id,
+                    message_id,
+                    result,
+                });
+            }
+            SyncSignal::EditMessageFinished { message_id, result } => {
+                self.reduce_and_run(ModelInput::EditMessageFinished {
+                    account: id,
+                    message_id,
+                    result,
+                });
+            }
+            SyncSignal::DeleteMessageFinished { message_id, result } => {
+                self.reduce_and_run(ModelInput::DeleteMessageFinished {
+                    account: id,
+                    message_id,
+                    result,
+                });
+            }
+            SyncSignal::ReactionFinished { message_id, result } => {
+                self.reduce_and_run(ModelInput::ReactionFinished {
+                    account: id,
+                    message_id,
+                    result,
+                });
+            }
+            SyncSignal::FileUploaded {
+                key,
+                filename,
+                result,
+            } => {
+                self.reduce_and_run(ModelInput::FileUploaded {
+                    account: id,
+                    key,
+                    filename,
+                    result,
+                });
             }
         }
     }
@@ -968,34 +1214,123 @@ impl AppHost {
         }
     }
 
-    /// Carries out model effects: fetches go to the supervisor and `*Local` effects to the
-    /// Account's cache. Sending, drafts, flags, Topic visibility, notifications, and the tray
-    /// badge are not wired yet.
+    /// Carries out model effects: fetches and writes go to the supervisor, Drafts and
+    /// `*Local` effects to the Account's cache. A write that finds no supervisor fails at
+    /// once, so the model never waits on a result that cannot come. Flags, Topic visibility,
+    /// notifications, and the tray badge are not wired yet.
     fn run_effects(&mut self, fx: Vec<Effect>) {
         for effect in fx {
             match effect {
+                Effect::PersistDraft { account, key, text } => {
+                    self.with_store(&account, "save draft", |s| {
+                        s.save_draft_debounced(&key, &text)
+                    });
+                }
+                Effect::ClearDraft { account, key } => {
+                    self.with_store(&account, "clear draft", |s| s.clear_draft(&key));
+                }
+                Effect::SendMessage {
+                    account,
+                    key,
+                    request,
+                } => {
+                    let command = SyncCommand::Send {
+                        key: key.clone(),
+                        request,
+                    };
+                    if !self.send_command(&account, command) {
+                        self.reduce_and_run(ModelInput::SendFinished(SendFinished {
+                            account,
+                            key,
+                            result: Err(OFFLINE_WRITE.to_owned()),
+                        }));
+                    }
+                }
+                Effect::FetchRawMessage {
+                    account,
+                    message_id,
+                } => {
+                    if !self.send_command(&account, SyncCommand::FetchRawMessage { message_id }) {
+                        self.reduce_and_run(ModelInput::RawMessageLoaded {
+                            account,
+                            message_id,
+                            result: Err(OFFLINE_WRITE.to_owned()),
+                        });
+                    }
+                }
+                Effect::EditMessage {
+                    account,
+                    message_id,
+                    request,
+                } => {
+                    let command = SyncCommand::EditMessage {
+                        message_id,
+                        request,
+                    };
+                    if !self.send_command(&account, command) {
+                        self.reduce_and_run(ModelInput::EditMessageFinished {
+                            account,
+                            message_id,
+                            result: Err(OFFLINE_WRITE.to_owned()),
+                        });
+                    }
+                }
+                Effect::DeleteMessage {
+                    account,
+                    message_id,
+                } => {
+                    if !self.send_command(&account, SyncCommand::DeleteMessage { message_id }) {
+                        self.reduce_and_run(ModelInput::DeleteMessageFinished {
+                            account,
+                            message_id,
+                            result: Err(OFFLINE_WRITE.to_owned()),
+                        });
+                    }
+                }
+                Effect::ToggleReaction {
+                    account,
+                    message_id,
+                    add,
+                    request,
+                } => {
+                    let command = SyncCommand::ToggleReaction {
+                        message_id,
+                        add,
+                        request,
+                    };
+                    if !self.send_command(&account, command) {
+                        self.reduce_and_run(ModelInput::ReactionFinished {
+                            account,
+                            message_id,
+                            result: Err(OFFLINE_WRITE.to_owned()),
+                        });
+                    }
+                }
+                Effect::SetTyping { account, request } => {
+                    self.send_command(&account, SyncCommand::SetTyping { request });
+                }
                 Effect::FetchHistory {
                     account,
                     conversation,
                     query,
-                } => self.send_command(
-                    &account,
-                    SyncCommand::FetchHistory {
+                } => {
+                    let command = SyncCommand::FetchHistory {
                         conversation,
                         query,
-                    },
-                ),
+                    };
+                    self.send_command(&account, command);
+                }
                 Effect::FetchChannelTopics {
                     account,
                     channel_id,
                     allow_empty_topic_name,
-                } => self.send_command(
-                    &account,
-                    SyncCommand::FetchChannelTopics {
+                } => {
+                    let command = SyncCommand::FetchChannelTopics {
                         channel_id,
                         allow_empty_topic_name,
-                    },
-                ),
+                    };
+                    self.send_command(&account, command);
+                }
                 Effect::FetchMedia { account, url } => {
                     self.send_command(&account, SyncCommand::FetchMedia { url });
                 }
@@ -1088,19 +1423,10 @@ impl AppHost {
                         store.append_submessage(&stored)
                     });
                 }
-                Effect::SendMessage { .. }
-                | Effect::PersistDraft { .. }
-                | Effect::ClearDraft { .. }
-                | Effect::MarkFlags { .. }
+                Effect::MarkFlags { .. }
                 | Effect::UpdateUserTopic { .. }
                 | Effect::Notify { .. }
                 | Effect::SetTrayBadge { .. } => {}
-                // M3 write effects; the host does not run them yet.
-                Effect::FetchRawMessage { .. }
-                | Effect::EditMessage { .. }
-                | Effect::DeleteMessage { .. }
-                | Effect::ToggleReaction { .. }
-                | Effect::SetTyping { .. } => {}
             }
         }
     }
@@ -1121,14 +1447,23 @@ impl AppHost {
         }
     }
 
-    fn send_command(&self, id: &AccountId, command: SyncCommand) {
+    /// Hands `command` to the Account's supervisor. Returns false when there is none or it
+    /// has stopped, in which case the command is dropped.
+    fn send_command(&mut self, id: &AccountId, command: SyncCommand) -> bool {
         match self.accounts.get(id).and_then(|r| r.supervisor.as_ref()) {
             Some(supervisor) => {
-                if supervisor.send(command).is_err() {
+                let sent = supervisor.send(command).is_ok();
+                if !sent {
                     tracing::debug!(account = %id, "supervisor stopped; command dropped");
                 }
+                sent
             }
-            None => tracing::debug!(account = %id, "offline; command dropped"),
+            None => {
+                tracing::debug!(account = %id, "offline; command dropped");
+                #[cfg(test)]
+                self.dropped_commands.push(command);
+                false
+            }
         }
     }
 
@@ -1151,9 +1486,12 @@ impl AppHost {
         }
     }
 
-    fn drain_actions(&mut self) -> bool {
+    /// Applies the view's queued intents. Returns whether there were any, and whether all of
+    /// them were text edits (see [`is_text_edit`]).
+    fn drain_actions(&mut self) -> (bool, bool) {
         let actions = std::mem::take(&mut self.view.pending_actions);
-        let changed = !actions.is_empty();
+        let acted = !actions.is_empty();
+        let text_only = actions.iter().all(is_text_edit);
         for action in actions {
             match action {
                 UiAction::OpenConversation(conv) => self.open_conversation(conv),
@@ -1173,13 +1511,10 @@ impl AppHost {
                     );
                     self.run_effects(fx);
                 }
-                other => {
-                    let fx = reduce(&mut self.app_state, ModelInput::Ui(other));
-                    self.run_effects(fx);
-                }
+                other => self.reduce_and_run(ModelInput::Ui(other)),
             }
         }
-        changed
+        (acted, text_only)
     }
 
     /// Opens `conv` in the active Account: shows cached messages at once, remembers it for
@@ -1405,6 +1740,13 @@ impl AppHost {
     /// runtime. Also run on drop.
     pub fn shutdown(&mut self) {
         self.cancel_typing_wakeup();
+        // A clean exit commits debounced Drafts now rather than leaving them to the writer
+        // thread's timer.
+        for (id, res) in &self.accounts {
+            if let Err(err) = res.store.flush_drafts() {
+                tracing::warn!(account = %id, error = %err, "could not flush drafts");
+            }
+        }
         let supervisors: Vec<AccountSupervisor> = self
             .accounts
             .values_mut()
@@ -1566,6 +1908,156 @@ mod tests {
                 .is_some_and(|w| !w.1.is_finished()),
             "timer task ended early"
         );
+    }
+
+    fn typing_ops(host: &AppHost) -> Vec<zapi::TypingOp> {
+        host.dropped_commands
+            .iter()
+            .filter_map(|c| match c {
+                SyncCommand::SetTyping { request } => Some(request.op),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn idle_outgoing_typing_wakes_and_sends_stop() {
+        let (mut host, wakes) = typing_host();
+        let id = host.app_state.accounts[0].id.clone();
+        host.app_state.active_account = Some(id);
+        let acct = &mut host.app_state.accounts[0];
+        acct.connection = ConnectionState::Connected;
+        acct.typing_stopped_wait_ms = 150;
+        let conv = ConversationKey::channel_topic(ChannelId(1), "typing");
+        host.view.pending_actions.push(UiAction::EditDraft {
+            key: DraftKey::Conversation(conv),
+            text: zmodel::DraftText("h".to_owned()),
+        });
+        host.poll_once();
+        assert_eq!(typing_ops(&host), vec![zapi::TypingOp::Start]);
+        let Some(edited) = host.app_state.accounts[0]
+            .outgoing_typing
+            .as_ref()
+            .map(|o| o.last_edited_ms)
+        else {
+            panic!("typing did not start");
+        };
+        assert_eq!(
+            host.typing_wakeup.as_ref().map(|w| w.0),
+            Some(edited + 150),
+            "idle deadline armed"
+        );
+
+        // Idle polls before the deadline send nothing more.
+        assert!(!host.poll_once());
+        assert_eq!(typing_ops(&host).len(), 1);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            1,
+            "one wakeup for the idle deadline"
+        );
+        host.poll_once();
+        assert_eq!(
+            typing_ops(&host),
+            vec![zapi::TypingOp::Start, zapi::TypingOp::Stop]
+        );
+        assert!(host.app_state.accounts[0].outgoing_typing.is_none());
+        assert!(
+            host.typing_wakeup.is_none(),
+            "cancelled once typing stopped"
+        );
+    }
+
+    #[test]
+    fn writes_without_a_supervisor_fail_at_once() {
+        let (mut host, _) = typing_host();
+        let id = host.app_state.accounts[0].id.clone();
+        host.app_state.active_account = Some(id.clone());
+        host.app_state.accounts[0].connection = ConnectionState::Connected;
+        let key = DraftKey::Conversation(ConversationKey::channel_topic(ChannelId(1), "t"));
+        host.view.pending_actions.extend([
+            UiAction::EditDraft {
+                key: key.clone(),
+                text: zmodel::DraftText("body".to_owned()),
+            },
+            UiAction::SendDraft(key.clone()),
+            UiAction::BeginEditMessage(MessageId(4)),
+        ]);
+        host.poll_once();
+        let acct = &host.app_state.accounts[0];
+        assert!(matches!(acct.send_state, zmodel::SendState::Failed { .. }));
+        assert!(acct.drafts.contains_key(&key), "the Draft stays");
+        assert!(
+            acct.editing
+                .as_ref()
+                .is_some_and(|e| !e.loading && e.error.is_some())
+        );
+    }
+
+    #[test]
+    fn attachments_offline_fail_without_naming_the_file() {
+        let (mut host, _) = typing_host();
+        let id = host.app_state.accounts[0].id.clone();
+        host.app_state.active_account = Some(id);
+        let key = DraftKey::Conversation(ConversationKey::channel_topic(ChannelId(1), "t"));
+        host.view.pending_uploads.push(PendingUpload {
+            key,
+            path: PathBuf::from("/home/someone/private/plans.pdf"),
+        });
+        assert!(host.poll_once());
+        match &host.app_state.accounts[0].upload_state {
+            zmodel::UploadState::Failed { reason } => {
+                assert_eq!(reason, OFFLINE_UPLOAD);
+            }
+            other => panic!("upload not refused: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn upload_reads_are_bounded_and_name_no_path() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("secret-plans.txt");
+        let path_text = path.to_string_lossy().into_owned();
+        let dir_text = dir.path().to_string_lossy().into_owned();
+        let leaks = |e: &str| e.contains("secret-plans") || e.contains(&dir_text);
+        let refused = |p: &Path| match read_upload(p, 10, 1) {
+            Ok(_) => panic!("read accepted"),
+            Err(e) => e,
+        };
+
+        std::fs::write(&path, b"")?;
+        assert_eq!(refused(&path), "Selected file is empty.");
+
+        std::fs::write(&path, b"0123456789A")?;
+        let err = refused(&path);
+        assert_eq!(err, "File exceeds the 1 MiB server limit.");
+        assert!(!leaks(&err) && !err.contains(&path_text));
+
+        std::fs::write(&path, b"0123456789")?;
+        assert_eq!(read_upload(&path, 10, 1).as_deref(), Ok(&b"0123456789"[..]));
+
+        let err = refused(dir.path());
+        assert_eq!(err, "Only regular files can be uploaded.");
+        assert!(!leaks(&err));
+        assert_eq!(
+            refused(&dir.path().join("missing")),
+            "Could not read the selected file."
+        );
+
+        assert_eq!(upload_filename(&path), "secret-plans.txt");
+        assert_eq!(upload_filename(Path::new("/")), FALLBACK_UPLOAD_NAME);
+
+        // A FIFO is refused without opening it, which would block until a writer appears.
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("pipe");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            if made.is_ok_and(|s| s.success()) {
+                assert_eq!(refused(&fifo), "Only regular files can be uploaded.");
+            }
+        }
+        Ok(())
     }
 
     #[test]
