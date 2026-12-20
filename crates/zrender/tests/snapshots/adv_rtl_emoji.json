@@ -1,0 +1,80 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "שלום :wave: مرحبا بالعالم :family_man_woman_girl_boy: end\n‮override‬ ‮gpj.exe ‏‏RLM עברית English\nعنوان 🙂",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Text": "שלום "
+          },
+          {
+            "UnicodeEmoji": {
+              "codepoints": "1f44b",
+              "name": "wave",
+              "fallback": ":wave:"
+            }
+          },
+          {
+            "Text": " مرحبا بالعالم "
+          },
+          {
+            "UnicodeEmoji": {
+              "codepoints": "1f468-200d-1f469-200d-1f467-200d-1f466",
+              "name": "family man woman girl boy",
+              "fallback": ":family_man_woman_girl_boy:"
+            }
+          },
+          {
+            "Text": " end"
+          }
+        ]
+      },
+      {
+        "Paragraph": [
+          {
+            "Text": "‮override‬ "
+          },
+          {
+            "Link": {
+              "href": "https://example.com/%E2%80%AEgpj.exe",
+              "title": null,
+              "content": [
+                {
+                  "Text": "‮gpj.exe"
+                }
+              ]
+            }
+          },
+          {
+            "Text": " ‏‏RLM "
+          },
+          {
+            "Bold": [
+              {
+                "Text": "עברית "
+              },
+              {
+                "Italic": [
+                  {
+                    "Text": "English"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "Heading": {
+          "level": 3,
+          "inlines": [
+            {
+              "Text": "عنوان 🙂"
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

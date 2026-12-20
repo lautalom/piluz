@@ -1,0 +1,16 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "Article title\nA short description of the article.",
+  "doc": {
+    "blocks": [
+      {
+        "LinkEmbed": {
+          "href": "https://example.com/article",
+          "title": "Article title",
+          "description": "A short description of the article.",
+          "image_url": "https://camo.zune.test/img?url=https%3A%2F%2Fexample.com%2Fog.png"
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "Big Buck Bunny",
+  "doc": {
+    "blocks": [
+      {
+        "Image": {
+          "src": "https://camo.zune.test/vimeo?url=https%3A%2F%2Fi.vimeocdn.com%2Fvideo%2F1.jpg",
+          "href": "https://vimeo.com/58336187",
+          "alt": "Big Buck Bunny",
+          "dimensions": null,
+          "placeholder": false
+        }
+      }
+    ]
+  }
+}

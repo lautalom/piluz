@@ -1,0 +1,29 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "pending.png\nnosrc.png",
+  "doc": {
+    "blocks": [
+      {
+        "Image": {
+          "src": "https://chat.zune.test/static/images/loading/loader-black.svg",
+          "href": "https://chat.zune.test/user_uploads/2/ab/pending.png",
+          "alt": "pending.png",
+          "dimensions": [
+            4032,
+            3024
+          ],
+          "placeholder": true
+        }
+      },
+      {
+        "Image": {
+          "src": "",
+          "href": "https://chat.zune.test/user_uploads/2/ab/nosrc.png",
+          "alt": "nosrc.png",
+          "dimensions": null,
+          "placeholder": true
+        }
+      }
+    ]
+  }
+}

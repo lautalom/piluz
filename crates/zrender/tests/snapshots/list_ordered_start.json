@@ -1,0 +1,77 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "third\nfourth\nloose item one\nloose item two\nnested seven",
+  "doc": {
+    "blocks": [
+      {
+        "List": {
+          "ordered": true,
+          "start": 3,
+          "items": [
+            [
+              {
+                "Paragraph": [
+                  {
+                    "Text": "third"
+                  }
+                ]
+              }
+            ],
+            [
+              {
+                "Paragraph": [
+                  {
+                    "Text": "fourth"
+                  }
+                ]
+              }
+            ]
+          ]
+        }
+      },
+      {
+        "List": {
+          "ordered": true,
+          "start": 1,
+          "items": [
+            [
+              {
+                "Paragraph": [
+                  {
+                    "Text": "loose item one"
+                  }
+                ]
+              }
+            ],
+            [
+              {
+                "Paragraph": [
+                  {
+                    "Text": "loose item two"
+                  }
+                ]
+              },
+              {
+                "List": {
+                  "ordered": true,
+                  "start": 7,
+                  "items": [
+                    [
+                      {
+                        "Paragraph": [
+                          {
+                            "Text": "nested seven"
+                          }
+                        ]
+                      }
+                    ]
+                  ]
+                }
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  }
+}

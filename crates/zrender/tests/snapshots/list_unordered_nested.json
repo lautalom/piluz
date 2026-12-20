@@ -1,0 +1,93 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "one\ntwo\ntwo.a\ntwo.b\ndeep bold\nthree",
+  "doc": {
+    "blocks": [
+      {
+        "List": {
+          "ordered": false,
+          "start": 1,
+          "items": [
+            [
+              {
+                "Paragraph": [
+                  {
+                    "Text": "one"
+                  }
+                ]
+              }
+            ],
+            [
+              {
+                "Paragraph": [
+                  {
+                    "Text": "two"
+                  }
+                ]
+              },
+              {
+                "List": {
+                  "ordered": false,
+                  "start": 1,
+                  "items": [
+                    [
+                      {
+                        "Paragraph": [
+                          {
+                            "Text": "two.a"
+                          }
+                        ]
+                      }
+                    ],
+                    [
+                      {
+                        "Paragraph": [
+                          {
+                            "Text": "two.b"
+                          }
+                        ]
+                      },
+                      {
+                        "List": {
+                          "ordered": false,
+                          "start": 1,
+                          "items": [
+                            [
+                              {
+                                "Paragraph": [
+                                  {
+                                    "Text": "deep "
+                                  },
+                                  {
+                                    "Bold": [
+                                      {
+                                        "Text": "bold"
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            ]
+                          ]
+                        }
+                      }
+                    ]
+                  ]
+                }
+              }
+            ],
+            [
+              {
+                "Paragraph": [
+                  {
+                    "Text": "three"
+                  }
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,5 @@
+<p>before<script>document.write("</p><p>injected</p>")</script>after</p>
+<style>p { color: red } </style>
+<iframe src="https://evil.test/"><p>iframe body</p></iframe>
+<p>tail <object data="x.swf">obj</object><embed src="x.swf"><svg><a href="javascript:alert(1)"><text>svg link</text></a></svg></p>
+<noscript><p>noscript</p></noscript><textarea><b>raw</b></textarea>

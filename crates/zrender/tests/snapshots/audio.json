@@ -1,0 +1,35 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "fallback.ogg",
+  "doc": {
+    "blocks": [
+      {
+        "Audio": {
+          "src": "https://chat.zune.test/user_uploads/2/ab/voice.m4a",
+          "original_url": null
+        }
+      },
+      {
+        "Audio": {
+          "src": "https://camo.zune.test/a?url=song.mp3",
+          "original_url": "https://example.com/song.mp3"
+        }
+      },
+      {
+        "Paragraph": [
+          {
+            "Link": {
+              "href": "https://example.com/fallback.ogg",
+              "title": null,
+              "content": [
+                {
+                  "Text": "fallback.ogg"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "https://www.youtube.com/watch?v=dQw4w9WgXcQ\nNo thumbnail",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Link": {
+              "href": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+              "title": null,
+              "content": [
+                {
+                  "Text": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "Image": {
+          "src": "https://camo.zune.test/yt?url=https%3A%2F%2Fi.ytimg.com%2Fvi%2FdQw4w9WgXcQ%2Fdefault.jpg",
+          "href": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+          "alt": "",
+          "dimensions": null,
+          "placeholder": false
+        }
+      },
+      {
+        "Paragraph": [
+          {
+            "Link": {
+              "href": "https://www.youtube.com/watch?v=nothumb",
+              "title": null,
+              "content": [
+                {
+                  "Text": "No thumbnail"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "#announce and #design",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "ChannelLink": {
+              "channel_id": 9,
+              "href": "https://chat.zune.test/#narrow/channel/9-announce",
+              "label": "#announce"
+            }
+          },
+          {
+            "Text": " and "
+          },
+          {
+            "ChannelLink": {
+              "channel_id": null,
+              "href": "https://chat.zune.test/#narrow/channel/12-design",
+              "label": "#design"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

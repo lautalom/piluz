@@ -1,0 +1,63 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "Iago said:\nOriginal message :wave:\nMy reply.",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Mention": {
+              "kind": "User",
+              "user_id": 8,
+              "group_id": null,
+              "silent": true,
+              "label": "Iago"
+            }
+          },
+          {
+            "Text": " "
+          },
+          {
+            "Link": {
+              "href": "https://chat.zune.test/#narrow/channel/9-announce/topic/greetings/near/214",
+              "title": null,
+              "content": [
+                {
+                  "Text": "said"
+                }
+              ]
+            }
+          },
+          {
+            "Text": ":"
+          }
+        ]
+      },
+      {
+        "Quote": [
+          {
+            "Paragraph": [
+              {
+                "Text": "Original message "
+              },
+              {
+                "UnicodeEmoji": {
+                  "codepoints": "1f44b",
+                  "name": "wave",
+                  "fallback": ":wave:"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "Paragraph": [
+          {
+            "Text": "My reply."
+          }
+        ]
+      }
+    ]
+  }
+}

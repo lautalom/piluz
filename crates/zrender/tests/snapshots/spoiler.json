@@ -1,0 +1,50 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "Plot twist\nThe butler did it.\nclue",
+  "doc": {
+    "blocks": [
+      {
+        "Spoiler": {
+          "header": [
+            {
+              "Text": "Plot "
+            },
+            {
+              "Bold": [
+                {
+                  "Text": "twist"
+                }
+              ]
+            }
+          ],
+          "content": [
+            {
+              "Paragraph": [
+                {
+                  "Text": "The butler did it."
+                }
+              ]
+            },
+            {
+              "List": {
+                "ordered": false,
+                "start": 1,
+                "items": [
+                  [
+                    {
+                      "Paragraph": [
+                        {
+                          "Text": "clue"
+                        }
+                      ]
+                    }
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

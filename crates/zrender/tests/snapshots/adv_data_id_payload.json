@@ -1,0 +1,56 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "clip\nhttps://vimeo.com/2\nplain link with data-id",
+  "doc": {
+    "blocks": [
+      {
+        "Image": {
+          "src": "https://i.ytimg.com/vi/abc/default.jpg",
+          "href": "https://www.youtube.com/watch?v=abc",
+          "alt": "",
+          "dimensions": null,
+          "placeholder": false
+        }
+      },
+      {
+        "Image": {
+          "src": "https://i.vimeocdn.com/1.jpg",
+          "href": "https://vimeo.com/1",
+          "alt": "clip",
+          "dimensions": null,
+          "placeholder": false
+        }
+      },
+      {
+        "Paragraph": [
+          {
+            "Link": {
+              "href": "https://vimeo.com/2",
+              "title": null,
+              "content": [
+                {
+                  "Text": "https://vimeo.com/2"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "Paragraph": [
+          {
+            "Link": {
+              "href": "https://ok.test/",
+              "title": null,
+              "content": [
+                {
+                  "Text": "plain link with data-id"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

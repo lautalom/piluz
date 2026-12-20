@@ -1,0 +1,40 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "js mixed case entity tab newline leading control named colon vbscript data file protocol relative resolves to realm scheme #channel msg ok",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Text": "js mixed case entity tab newline leading control named colon vbscript data file "
+          },
+          {
+            "Link": {
+              "href": "https://evil.test/x",
+              "title": null,
+              "content": [
+                {
+                  "Text": "protocol relative resolves to realm scheme"
+                }
+              ]
+            }
+          },
+          {
+            "Text": " #channel msg "
+          },
+          {
+            "Link": {
+              "href": "https://ok.test/",
+              "title": null,
+              "content": [
+                {
+                  "Text": "ok"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

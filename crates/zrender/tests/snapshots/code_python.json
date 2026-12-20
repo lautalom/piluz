@@ -1,0 +1,139 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "import os\n\ndef greet(name: str) -> None:\n    # say hi & leave\n    print(f\"hi {name}\")",
+  "doc": {
+    "blocks": [
+      {
+        "CodeBlock": {
+          "language": "Python",
+          "spans": [
+            {
+              "text": "import",
+              "class": "kn"
+            },
+            {
+              "text": " ",
+              "class": null
+            },
+            {
+              "text": "os",
+              "class": "nn"
+            },
+            {
+              "text": "\n\n",
+              "class": null
+            },
+            {
+              "text": "def",
+              "class": "k"
+            },
+            {
+              "text": " ",
+              "class": null
+            },
+            {
+              "text": "greet",
+              "class": "nf"
+            },
+            {
+              "text": "(",
+              "class": "p"
+            },
+            {
+              "text": "name",
+              "class": "n"
+            },
+            {
+              "text": ":",
+              "class": "p"
+            },
+            {
+              "text": " ",
+              "class": null
+            },
+            {
+              "text": "str",
+              "class": "nb"
+            },
+            {
+              "text": ")",
+              "class": "p"
+            },
+            {
+              "text": " ",
+              "class": null
+            },
+            {
+              "text": "->",
+              "class": "o"
+            },
+            {
+              "text": " ",
+              "class": null
+            },
+            {
+              "text": "None",
+              "class": "kc"
+            },
+            {
+              "text": ":",
+              "class": "p"
+            },
+            {
+              "text": "\n    ",
+              "class": null
+            },
+            {
+              "text": "# say hi & leave",
+              "class": "c1"
+            },
+            {
+              "text": "\n    ",
+              "class": null
+            },
+            {
+              "text": "print",
+              "class": "nb"
+            },
+            {
+              "text": "(",
+              "class": "p"
+            },
+            {
+              "text": "f",
+              "class": "sa"
+            },
+            {
+              "text": "\"hi ",
+              "class": "s2"
+            },
+            {
+              "text": "{",
+              "class": "si"
+            },
+            {
+              "text": "name",
+              "class": "n"
+            },
+            {
+              "text": "}",
+              "class": "si"
+            },
+            {
+              "text": "\"",
+              "class": "s2"
+            },
+            {
+              "text": ")",
+              "class": "p"
+            },
+            {
+              "text": "\n",
+              "class": null
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

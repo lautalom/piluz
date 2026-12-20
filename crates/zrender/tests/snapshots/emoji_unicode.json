@@ -1,0 +1,59 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": ":smile: :woman_shrugging: :flag_us: :heart: :bad:",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "UnicodeEmoji": {
+              "codepoints": "1f604",
+              "name": "smile",
+              "fallback": ":smile:"
+            }
+          },
+          {
+            "Text": " "
+          },
+          {
+            "UnicodeEmoji": {
+              "codepoints": "1f937-200d-2640",
+              "name": "woman shrugging",
+              "fallback": ":woman_shrugging:"
+            }
+          },
+          {
+            "Text": " "
+          },
+          {
+            "UnicodeEmoji": {
+              "codepoints": "1f1fa-1f1f8",
+              "name": "flag us",
+              "fallback": ":flag_us:"
+            }
+          },
+          {
+            "Text": " "
+          },
+          {
+            "UnicodeEmoji": {
+              "codepoints": "2764",
+              "name": "heart",
+              "fallback": ":heart:"
+            }
+          },
+          {
+            "Text": " "
+          },
+          {
+            "UnicodeEmoji": {
+              "codepoints": "",
+              "name": "bad",
+              "fallback": ":bad:"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

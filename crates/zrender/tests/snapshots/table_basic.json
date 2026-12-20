@@ -1,0 +1,62 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "Name\tCount\t\napples\t3\t\npears\t7",
+  "doc": {
+    "blocks": [
+      {
+        "Table": {
+          "headers": [
+            [
+              {
+                "Text": "Name"
+              }
+            ],
+            [
+              {
+                "Text": "Count"
+              }
+            ]
+          ],
+          "rows": [
+            [
+              [
+                {
+                  "Bold": [
+                    {
+                      "Text": "apples"
+                    }
+                  ]
+                }
+              ],
+              [
+                {
+                  "Text": "3"
+                }
+              ]
+            ],
+            [
+              [
+                {
+                  "Link": {
+                    "href": "https://example.com/pears",
+                    "title": null,
+                    "content": [
+                      {
+                        "Text": "pears"
+                      }
+                    ]
+                  }
+                }
+              ],
+              [
+                {
+                  "Code": "7"
+                }
+              ]
+            ]
+          ]
+        }
+      }
+    ]
+  }
+}

@@ -5,7 +5,7 @@
 //! close at the end, and nesting deeper than [`MAX_DEPTH`] is flattened into the parent so the
 //! recursive converter cannot overflow the stack.
 
-use html5gum::{Token, Tokenizer};
+use html5gum::{DefaultEmitter, Token, Tokenizer};
 
 /// Deepest element nesting kept as structure.
 pub(crate) const MAX_DEPTH: usize = 48;
@@ -99,8 +99,67 @@ fn closes_same(name: &str) -> bool {
     matches!(name, "p" | "li" | "tr" | "td" | "th" | "option")
 }
 
+/// Start tags that close an open `<p>` (HTML "close a p element" rule).
+fn closes_p(name: &str) -> bool {
+    matches!(
+        name,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "details"
+            | "div"
+            | "dl"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hr"
+            | "li"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "section"
+            | "table"
+            | "ul"
+    )
+}
+
+/// Elements that stop the search for an open `<p>` (HTML "button scope").
+const P_SCOPE: &[&str] = &[
+    "applet", "button", "caption", "html", "marquee", "object", "table", "td", "template", "th",
+];
+
+/// Open elements a start tag implicitly ends, and the elements that bound the search.
+fn implied_end(name: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
+    match name {
+        "li" => Some((&["li"], &["ul", "ol", "table", "td", "th"])),
+        "td" | "th" => Some((&["td", "th"], &["tr", "table"])),
+        "tr" => Some((&["tr"], &["table", "thead", "tbody", "tfoot"])),
+        "thead" | "tbody" | "tfoot" => Some((&["thead", "tbody", "tfoot"], &["table"])),
+        _ => None,
+    }
+}
+
+/// Decodes tokenizer bytes, replacing invalid UTF-8 and NUL with U+FFFD.
 fn lossy(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+    let text = String::from_utf8_lossy(bytes);
+    if text.contains('\0') {
+        text.replace('\0', "\u{fffd}")
+    } else {
+        text.into_owned()
+    }
 }
 
 struct Builder {
@@ -137,7 +196,37 @@ impl Builder {
         }
     }
 
+    /// Index of the innermost open element named in `targets`, unless an element named in
+    /// `boundaries` is open inside it. The root (index 0) never matches.
+    fn open_in_scope(&self, targets: &[&str], boundaries: &[&str]) -> Option<usize> {
+        for (i, el) in self.stack.iter().enumerate().skip(1).rev() {
+            if targets.contains(&el.name.as_str()) {
+                return Some(i);
+            }
+            if boundaries.contains(&el.name.as_str()) {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn pop_to(&mut self, index: usize) {
+        while self.stack.len() > index.max(1) {
+            self.pop();
+        }
+    }
+
     fn start(&mut self, name: String, attrs: Vec<(String, String)>, self_closing: bool) {
+        if let Some((targets, boundaries)) = implied_end(&name)
+            && let Some(i) = self.open_in_scope(targets, boundaries)
+        {
+            self.pop_to(i);
+        }
+        if closes_p(&name)
+            && let Some(i) = self.open_in_scope(&["p"], P_SCOPE)
+        {
+            self.pop_to(i);
+        }
         if closes_same(&name)
             && self.stack.len() > 1
             && self.stack.last().is_some_and(|e| e.name == name)
@@ -162,9 +251,7 @@ impl Builder {
         if let Some(pos) = self.stack.iter().rposition(|e| e.name == name)
             && pos > 0
         {
-            while self.stack.len() > pos {
-                self.pop();
-            }
+            self.pop_to(pos);
         }
     }
 
@@ -184,7 +271,11 @@ pub(crate) fn parse(html: &str) -> Vec<Node> {
     let mut builder = Builder {
         stack: vec![Element::default()],
     };
-    for token in Tokenizer::new(html) {
+    // Naive state switching keeps `<script>`, `<style>`, `<iframe>` and `<textarea>` bodies as
+    // raw text, so markup inside them cannot open or close elements outside them.
+    let mut emitter = DefaultEmitter::default();
+    emitter.naively_switch_states(true);
+    for token in Tokenizer::new_with_emitter(html, emitter) {
         let Ok(token) = token;
         match token {
             Token::StartTag(tag) => {
@@ -237,5 +328,55 @@ mod tests {
                 .unwrap_or(0)
         }
         assert!(depth(&nodes) <= MAX_DEPTH);
+    }
+
+    fn names(nodes: &[Node]) -> Vec<String> {
+        nodes
+            .iter()
+            .filter_map(|n| match n {
+                Node::Element(e) => Some(e.name.clone()),
+                Node::Text(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn block_start_tags_close_an_open_paragraph() {
+        let nodes = parse("<p>a <strong>b<ul><li>c</ul><p>d<blockquote>e</blockquote>");
+        assert_eq!(names(&nodes), ["p", "ul", "p", "blockquote"]);
+    }
+
+    #[test]
+    fn paragraph_inside_table_cell_is_not_closed_from_outside() {
+        let nodes = parse("<p>x<table><tr><td><p>y<div>z</div></td></tr></table>");
+        assert_eq!(names(&nodes), ["p", "table"]);
+    }
+
+    #[test]
+    fn list_items_and_cells_close_their_open_siblings() {
+        let nodes =
+            parse("<ul><li>a<strong>b<li>c</ul><table><tr><td>1<em>x<td>2<tr><td>3</table>");
+        let Some(Node::Element(ul)) = nodes.first() else {
+            panic!("expected ul");
+        };
+        assert_eq!(names(&ul.children), ["li", "li"]);
+        let Some(Node::Element(table)) = nodes.get(1) else {
+            panic!("expected table");
+        };
+        assert_eq!(names(&table.children), ["tr", "tr"]);
+        let Some(Node::Element(tr)) = table.children.first() else {
+            panic!("expected tr");
+        };
+        assert_eq!(names(&tr.children), ["td", "td"]);
+    }
+
+    #[test]
+    fn script_bodies_are_raw_text_and_nul_is_replaced() {
+        let nodes = parse("<script></p><b>x</b></script><p>a\u{0}b</p>");
+        assert_eq!(names(&nodes), ["script", "p"]);
+        let Some(Node::Element(p)) = nodes.get(1) else {
+            panic!("expected p");
+        };
+        assert_eq!(p.text_content(), "a\u{fffd}b");
     }
 }

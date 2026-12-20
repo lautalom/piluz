@@ -1,0 +1,57 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "open bold both \nitem link quote hdr",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Text": "open "
+          },
+          {
+            "Bold": [
+              {
+                "Text": "bold "
+              },
+              {
+                "Italic": [
+                  {
+                    "Text": "both "
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "List": {
+          "ordered": false,
+          "start": 1,
+          "items": [
+            [
+              {
+                "Paragraph": [
+                  {
+                    "Text": "item "
+                  },
+                  {
+                    "Link": {
+                      "href": "https://ok.test/",
+                      "title": null,
+                      "content": [
+                        {
+                          "Text": "link quote hdr "
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  }
+}

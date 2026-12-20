@@ -1,0 +1,84 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "fn main() {}\n// next\n\nplain <b>text</b>\n  indented\n\nblank language\nbare pre",
+  "doc": {
+    "blocks": [
+      {
+        "CodeBlock": {
+          "language": "Rust",
+          "spans": [
+            {
+              "text": "fn",
+              "class": "k"
+            },
+            {
+              "text": " ",
+              "class": "hll"
+            },
+            {
+              "text": "main",
+              "class": "nf"
+            },
+            {
+              "text": "()",
+              "class": "p"
+            },
+            {
+              "text": " ",
+              "class": "hll"
+            },
+            {
+              "text": "{}",
+              "class": "p"
+            },
+            {
+              "text": "\n",
+              "class": "hll"
+            },
+            {
+              "text": "// next",
+              "class": "c1"
+            },
+            {
+              "text": "\n",
+              "class": null
+            }
+          ]
+        }
+      },
+      {
+        "CodeBlock": {
+          "language": null,
+          "spans": [
+            {
+              "text": "plain <b>text</b>\n  indented\n",
+              "class": null
+            }
+          ]
+        }
+      },
+      {
+        "CodeBlock": {
+          "language": null,
+          "spans": [
+            {
+              "text": "blank language",
+              "class": null
+            }
+          ]
+        }
+      },
+      {
+        "CodeBlock": {
+          "language": null,
+          "spans": [
+            {
+              "text": "bare pre",
+              "class": null
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

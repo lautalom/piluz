@@ -1,0 +1,79 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "Hello bold, italic, struck and inline <code>.\nSecond line with nested emphasis.\nSecond paragraph & entities \"quoted\" 😀",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Text": "Hello "
+          },
+          {
+            "Bold": [
+              {
+                "Text": "bold"
+              }
+            ]
+          },
+          {
+            "Text": ", "
+          },
+          {
+            "Italic": [
+              {
+                "Text": "italic"
+              }
+            ]
+          },
+          {
+            "Text": ", "
+          },
+          {
+            "Strike": [
+              {
+                "Text": "struck"
+              }
+            ]
+          },
+          {
+            "Text": " and "
+          },
+          {
+            "Code": "inline <code>"
+          },
+          {
+            "Text": "."
+          },
+          "LineBreak",
+          {
+            "Text": "Second line with "
+          },
+          {
+            "Bold": [
+              {
+                "Italic": [
+                  {
+                    "Text": "nested"
+                  }
+                ]
+              },
+              {
+                "Text": " emphasis"
+              }
+            ]
+          },
+          {
+            "Text": "."
+          }
+        ]
+      },
+      {
+        "Paragraph": [
+          {
+            "Text": "Second paragraph & entities \"quoted\" 😀"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,76 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "h1\th2\t\na\tb\t\ntotal\t2\t\n\nno thead\trow\t\nlate th",
+  "doc": {
+    "blocks": [
+      {
+        "Table": {
+          "headers": [
+            [
+              {
+                "Text": "h1"
+              }
+            ],
+            [
+              {
+                "Text": "h2"
+              }
+            ]
+          ],
+          "rows": [
+            [
+              [
+                {
+                  "Text": "a"
+                }
+              ],
+              [
+                {
+                  "Text": "b"
+                }
+              ]
+            ],
+            [
+              [
+                {
+                  "Text": "total"
+                }
+              ],
+              [
+                {
+                  "Text": "2"
+                }
+              ]
+            ]
+          ]
+        }
+      },
+      {
+        "Table": {
+          "headers": [],
+          "rows": [
+            [
+              [
+                {
+                  "Text": "no thead"
+                }
+              ],
+              [
+                {
+                  "Text": "row"
+                }
+              ]
+            ],
+            [
+              [
+                {
+                  "Text": "late th"
+                }
+              ]
+            ]
+          ]
+        }
+      }
+    ]
+  }
+}

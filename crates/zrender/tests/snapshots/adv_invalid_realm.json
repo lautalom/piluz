@@ -1,0 +1,55 @@
+{
+  "realm": "not a url",
+  "plain_text": "relative protocol relative backslash absolute :x:",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Link": {
+              "href": "/#narrow/channel/9-announce",
+              "title": null,
+              "content": [
+                {
+                  "Text": "relative"
+                }
+              ]
+            }
+          },
+          {
+            "Text": " protocol relative backslash "
+          },
+          {
+            "Link": {
+              "href": "https://abs.test/",
+              "title": null,
+              "content": [
+                {
+                  "Text": "absolute"
+                }
+              ]
+            }
+          },
+          {
+            "Text": " "
+          },
+          {
+            "CustomEmoji": {
+              "name": "x",
+              "src": "/user_avatars/2/emoji/images/1.png"
+            }
+          }
+        ]
+      },
+      {
+        "Image": {
+          "src": "/user_uploads/thumbnail/2/a.png/840x560.webp",
+          "href": "/user_uploads/2/a.png",
+          "alt": "",
+          "dimensions": null,
+          "placeholder": false
+        }
+      }
+    ]
+  }
+}

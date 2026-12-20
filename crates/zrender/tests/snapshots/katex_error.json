@@ -1,0 +1,29 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "$$\\notacommand{x}$$\ninline error $$\\frac{1}$$ keeps its text\n```math\n\\begin{bad}\n```",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Text": "$$\\notacommand{x}$$"
+          }
+        ]
+      },
+      {
+        "Paragraph": [
+          {
+            "Text": "inline error $$\\frac{1}$$ keeps its text"
+          }
+        ]
+      },
+      {
+        "Paragraph": [
+          {
+            "Text": "```math\n\\begin{bad}\n```"
+          }
+        ]
+      }
+    ]
+  }
+}

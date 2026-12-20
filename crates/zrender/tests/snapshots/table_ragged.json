@@ -1,0 +1,45 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "only header\t\na\tb\tc\t\norphan cell",
+  "doc": {
+    "blocks": [
+      {
+        "Table": {
+          "headers": [
+            [
+              {
+                "Text": "only header"
+              }
+            ]
+          ],
+          "rows": [
+            [
+              [
+                {
+                  "Text": "a"
+                }
+              ],
+              [
+                {
+                  "Text": "b"
+                }
+              ],
+              [
+                {
+                  "Text": "c"
+                }
+              ]
+            ],
+            [
+              [
+                {
+                  "Text": "orphan cell"
+                }
+              ]
+            ]
+          ]
+        }
+      }
+    ]
+  }
+}

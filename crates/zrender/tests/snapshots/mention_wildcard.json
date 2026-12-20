@@ -1,0 +1,57 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "@channel all legacy @all topic @topic",
+  "doc": {
+    "blocks": [
+      {
+        "Paragraph": [
+          {
+            "Mention": {
+              "kind": "ChannelWildcard",
+              "user_id": null,
+              "group_id": null,
+              "silent": false,
+              "label": "@channel"
+            }
+          },
+          {
+            "Text": " "
+          },
+          {
+            "Mention": {
+              "kind": "ChannelWildcard",
+              "user_id": null,
+              "group_id": null,
+              "silent": true,
+              "label": "all"
+            }
+          },
+          {
+            "Text": " legacy "
+          },
+          {
+            "Mention": {
+              "kind": "ChannelWildcard",
+              "user_id": null,
+              "group_id": null,
+              "silent": false,
+              "label": "@all"
+            }
+          },
+          {
+            "Text": " topic "
+          },
+          {
+            "Mention": {
+              "kind": "TopicWildcard",
+              "user_id": null,
+              "group_id": null,
+              "silent": false,
+              "label": "@topic"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

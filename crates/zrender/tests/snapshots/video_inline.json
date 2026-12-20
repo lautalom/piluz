@@ -1,0 +1,20 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "",
+  "doc": {
+    "blocks": [
+      {
+        "Video": {
+          "src": "https://chat.zune.test/user_uploads/2/ab/clip.mp4",
+          "href": "https://chat.zune.test/user_uploads/2/ab/clip.mp4"
+        }
+      },
+      {
+        "Video": {
+          "src": "https://camo.zune.test/vid?url=movie.webm",
+          "href": "https://example.com/movie.webm"
+        }
+      }
+    ]
+  }
+}

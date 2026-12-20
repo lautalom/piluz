@@ -1,0 +1,75 @@
+{
+  "realm": "https://chat.zune.test",
+  "plain_text": "a\nnested directly in ul\nb\nstray text\nnegative start falls back",
+  "doc": {
+    "blocks": [
+      {
+        "List": {
+          "ordered": false,
+          "start": 1,
+          "items": [
+            [
+              {
+                "Paragraph": [
+                  {
+                    "Text": "a"
+                  }
+                ]
+              },
+              {
+                "List": {
+                  "ordered": false,
+                  "start": 1,
+                  "items": [
+                    [
+                      {
+                        "Paragraph": [
+                          {
+                            "Text": "nested directly in ul"
+                          }
+                        ]
+                      }
+                    ]
+                  ]
+                }
+              }
+            ],
+            [
+              {
+                "Paragraph": [
+                  {
+                    "Text": "b"
+                  }
+                ]
+              },
+              {
+                "Paragraph": [
+                  {
+                    "Text": "stray text"
+                  }
+                ]
+              }
+            ]
+          ]
+        }
+      },
+      {
+        "List": {
+          "ordered": true,
+          "start": 1,
+          "items": [
+            [
+              {
+                "Paragraph": [
+                  {
+                    "Text": "negative start falls back"
+                  }
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    ]
+  }
+}
