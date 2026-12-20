@@ -1,0 +1,959 @@
+//! Request and response types for the Zulip REST API (`/api/v1/`).
+//!
+//! Field names follow the server's JSON. Zune requires feature level 277 (Zulip 9.0), so only
+//! modern names are modelled: `channel`/`direct` message types, `dm` narrows, and `realm_url`.
+
+use std::fmt;
+
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
+use url::Url;
+
+use crate::SecretString;
+
+/// `GET /api/v1/server_settings`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerSettings {
+    /// Missing on very old servers, which means 0.
+    #[serde(default)]
+    pub zulip_feature_level: u32,
+    #[serde(default)]
+    pub zulip_version: String,
+    pub realm_url: Url,
+    #[serde(default)]
+    pub realm_name: String,
+    #[serde(default)]
+    pub require_email_format_usernames: bool,
+    #[serde(default)]
+    pub email_auth_enabled: bool,
+    #[serde(default)]
+    pub external_authentication_methods: Vec<ExternalAuthMethod>,
+}
+
+/// One browser SSO option from `external_authentication_methods`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalAuthMethod {
+    pub name: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub display_icon: Option<String>,
+    pub login_url: String,
+    pub signup_url: String,
+}
+
+/// `POST /api/v1/fetch_api_key` response. The server also returns the email, which is not
+/// kept.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiKeyResponse {
+    pub api_key: SecretString,
+    #[serde(default)]
+    pub user_id: Option<u64>,
+}
+
+/// Capabilities sent with `POST /register`. Zune handles every modern format, so all default
+/// to `true`; older servers ignore unknown keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientCapabilities {
+    pub notification_settings_null: bool,
+    pub bulk_message_deletion: bool,
+    pub user_avatar_url_field_optional: bool,
+    pub stream_typing_notifications: bool,
+    pub user_settings_object: bool,
+    pub linkifier_url_template: bool,
+    pub user_list_incomplete: bool,
+    pub include_deactivated_groups: bool,
+    pub archived_channels: bool,
+    pub empty_topic_name: bool,
+    pub simplified_presence_events: bool,
+    pub individual_emoji_changes: bool,
+}
+
+impl Default for ClientCapabilities {
+    fn default() -> Self {
+        Self {
+            notification_settings_null: true,
+            bulk_message_deletion: true,
+            user_avatar_url_field_optional: true,
+            stream_typing_notifications: true,
+            user_settings_object: true,
+            linkifier_url_template: true,
+            user_list_incomplete: true,
+            include_deactivated_groups: true,
+            archived_channels: true,
+            empty_topic_name: true,
+            simplified_presence_events: true,
+            individual_emoji_changes: true,
+        }
+    }
+}
+
+/// `POST /api/v1/register` parameters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegisterRequest {
+    /// `None` subscribes to every event type.
+    pub event_types: Option<Vec<String>>,
+    pub fetch_event_types: Option<Vec<String>>,
+    pub narrow: Vec<NarrowTerm>,
+    pub client_capabilities: ClientCapabilities,
+    pub apply_markdown: bool,
+    pub client_gravatar: bool,
+    pub slim_presence: bool,
+    pub all_public_streams: bool,
+    /// `"partial"` (FL 412), `true`, or `false`, sent as JSON.
+    pub include_subscribers: Option<Value>,
+    /// Seconds to keep an idle queue (FL 481).
+    pub idle_queue_timeout: Option<u64>,
+}
+
+impl Default for RegisterRequest {
+    fn default() -> Self {
+        Self {
+            event_types: None,
+            fetch_event_types: None,
+            narrow: Vec::new(),
+            client_capabilities: ClientCapabilities::default(),
+            apply_markdown: true,
+            client_gravatar: true,
+            slim_presence: true,
+            all_public_streams: false,
+            include_subscribers: None,
+            idle_queue_timeout: None,
+        }
+    }
+}
+
+impl RegisterRequest {
+    /// Form fields; structured values are JSON-encoded as the API expects.
+    pub fn to_form(&self) -> Vec<(&'static str, String)> {
+        let mut form = vec![
+            ("narrow", json_string(&self.narrow)),
+            (
+                "client_capabilities",
+                json_string(&self.client_capabilities),
+            ),
+            ("apply_markdown", self.apply_markdown.to_string()),
+            ("client_gravatar", self.client_gravatar.to_string()),
+            ("slim_presence", self.slim_presence.to_string()),
+            ("all_public_streams", self.all_public_streams.to_string()),
+        ];
+        if let Some(types) = &self.event_types {
+            form.push(("event_types", json_string(types)));
+        }
+        if let Some(types) = &self.fetch_event_types {
+            form.push(("fetch_event_types", json_string(types)));
+        }
+        if let Some(subs) = &self.include_subscribers {
+            form.push(("include_subscribers", subs.to_string()));
+        }
+        if let Some(secs) = self.idle_queue_timeout {
+            form.push(("idle_queue_timeout", secs.to_string()));
+        }
+        form
+    }
+}
+
+pub(crate) fn json_string<T: Serialize + ?Sized>(value: &T) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "null".to_owned())
+}
+
+fn default_longpoll_timeout() -> u64 {
+    90
+}
+
+/// `POST /api/v1/register` response, limited to the fields Zune reads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegisterResponse {
+    #[serde(default)]
+    pub queue_id: String,
+    pub last_event_id: i64,
+    #[serde(default)]
+    pub zulip_feature_level: u32,
+    #[serde(default)]
+    pub zulip_version: Option<String>,
+    /// Long-poll HTTP timeout. Present when `realm` state is fetched (FL 74); 90 s otherwise.
+    #[serde(
+        rename = "event_queue_longpoll_timeout_seconds",
+        default = "default_longpoll_timeout"
+    )]
+    pub event_queue_longpoll_timeout_secs: u64,
+    #[serde(default)]
+    pub idle_queue_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub unread_msgs: Option<UnreadMsgsDto>,
+    #[serde(default)]
+    pub subscriptions: Option<Vec<SubscriptionDto>>,
+    #[serde(default)]
+    pub user_topics: Option<Vec<UserTopicDto>>,
+    #[serde(default)]
+    pub realm_users: Option<Vec<UserDto>>,
+    #[serde(default)]
+    pub realm_name: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<u64>,
+    #[serde(default)]
+    pub max_file_upload_size_mib: Option<u64>,
+}
+
+/// `unread_msgs` from `/register` (docs/ground-truth.md §2.6).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadMsgsDto {
+    #[serde(default)]
+    pub count: u64,
+    #[serde(default)]
+    pub pms: Vec<UnreadDmDto>,
+    #[serde(default)]
+    pub streams: Vec<UnreadChannelDto>,
+    #[serde(default)]
+    pub huddles: Vec<UnreadGroupDmDto>,
+    #[serde(default)]
+    pub mentions: Vec<u64>,
+    #[serde(default)]
+    pub old_unreads_missing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadDmDto {
+    /// The user's own ID for self-DMs.
+    pub other_user_id: u64,
+    pub unread_message_ids: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadChannelDto {
+    pub stream_id: u64,
+    pub topic: String,
+    pub unread_message_ids: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadGroupDmDto {
+    /// User IDs sorted numerically and comma-joined, including the current user.
+    pub user_ids_string: String,
+    pub unread_message_ids: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionDto {
+    pub stream_id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub is_muted: bool,
+    #[serde(default)]
+    pub pin_to_top: bool,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserTopicDto {
+    pub stream_id: u64,
+    pub topic_name: String,
+    #[serde(default)]
+    pub last_updated: i64,
+    /// 0 none, 1 muted, 2 unmuted, 3 followed.
+    pub visibility_policy: u8,
+}
+
+/// A user from `realm_users`. Email fields are not modelled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserDto {
+    pub user_id: u64,
+    pub full_name: String,
+    #[serde(default)]
+    pub is_bot: bool,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+}
+
+/// One narrow term, serialized in the `{operator, operand, negated}` form.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NarrowTerm {
+    pub operator: String,
+    pub operand: Value,
+    #[serde(default)]
+    pub negated: bool,
+}
+
+impl NarrowTerm {
+    pub fn new(operator: impl Into<String>, operand: impl Into<Value>) -> Self {
+        Self {
+            operator: operator.into(),
+            operand: operand.into(),
+            negated: false,
+        }
+    }
+
+    pub fn channel(channel_id: u64) -> Self {
+        Self::new("channel", channel_id)
+    }
+
+    pub fn topic(topic: impl Into<String>) -> Self {
+        Self::new("topic", topic.into())
+    }
+
+    /// Direct Message narrow; omit the current user except for a self-DM.
+    pub fn dm(user_ids: &[u64]) -> Self {
+        Self::new("dm", user_ids.to_vec())
+    }
+
+    pub fn is(operand: impl Into<String>) -> Self {
+        Self::new("is", operand.into())
+    }
+}
+
+/// `anchor` for `GET /messages`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Anchor {
+    Newest,
+    Oldest,
+    FirstUnread,
+    Message(u64),
+}
+
+impl Anchor {
+    pub fn as_param(&self) -> String {
+        match self {
+            Anchor::Newest => "newest".to_owned(),
+            Anchor::Oldest => "oldest".to_owned(),
+            Anchor::FirstUnread => "first_unread".to_owned(),
+            Anchor::Message(id) => id.to_string(),
+        }
+    }
+}
+
+/// `GET /api/v1/messages` parameters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetMessagesQuery {
+    pub anchor: Anchor,
+    pub include_anchor: bool,
+    pub num_before: u32,
+    pub num_after: u32,
+    pub narrow: Vec<NarrowTerm>,
+    pub apply_markdown: bool,
+    pub client_gravatar: bool,
+    /// Only sent to servers at FL 334 or later.
+    pub allow_empty_topic_name: bool,
+}
+
+impl GetMessagesQuery {
+    pub fn newest(narrow: Vec<NarrowTerm>, num_before: u32) -> Self {
+        Self {
+            anchor: Anchor::Newest,
+            include_anchor: true,
+            num_before,
+            num_after: 0,
+            narrow,
+            apply_markdown: true,
+            client_gravatar: true,
+            allow_empty_topic_name: false,
+        }
+    }
+
+    pub fn to_query(&self) -> Vec<(&'static str, String)> {
+        let mut q = vec![
+            ("anchor", self.anchor.as_param()),
+            ("include_anchor", self.include_anchor.to_string()),
+            ("num_before", self.num_before.to_string()),
+            ("num_after", self.num_after.to_string()),
+            ("narrow", json_string(&self.narrow)),
+            ("apply_markdown", self.apply_markdown.to_string()),
+            ("client_gravatar", self.client_gravatar.to_string()),
+        ];
+        if self.allow_empty_topic_name {
+            q.push(("allow_empty_topic_name", "true".to_owned()));
+        }
+        q
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetMessagesResponse {
+    pub messages: Vec<MessageDto>,
+    #[serde(default)]
+    pub found_anchor: bool,
+    #[serde(default)]
+    pub found_oldest: bool,
+    #[serde(default)]
+    pub found_newest: bool,
+}
+
+/// `display_recipient`: a channel name, or the Direct Message participants.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum DisplayRecipient {
+    Channel(String),
+    Users(Vec<RecipientUser>),
+}
+
+impl fmt::Debug for DisplayRecipient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DisplayRecipient::Channel(name) => f.debug_tuple("Channel").field(name).finish(),
+            DisplayRecipient::Users(users) => {
+                let ids: Vec<u64> = users.iter().map(|u| u.id).collect();
+                f.debug_tuple("Users").field(&ids).finish()
+            }
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecipientUser {
+    pub id: u64,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub full_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactionDto {
+    pub emoji_name: String,
+    pub emoji_code: String,
+    pub reaction_type: String,
+    pub user_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmessageDto {
+    pub id: u64,
+    pub message_id: u64,
+    pub sender_id: u64,
+    pub msg_type: String,
+    /// JSON string; tolerated when malformed.
+    pub content: String,
+}
+
+/// A message as returned by `GET /messages` and `message` events. `Debug` omits the body,
+/// sender email, and names.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct MessageDto {
+    pub id: u64,
+    pub sender_id: u64,
+    #[serde(default)]
+    pub sender_full_name: String,
+    #[serde(default)]
+    pub sender_email: String,
+    /// `"stream"` or `"private"` in message objects, even on current servers.
+    #[serde(rename = "type")]
+    pub message_type: String,
+    #[serde(default)]
+    pub stream_id: Option<u64>,
+    /// The Topic name (`subject` on the wire). Empty for Direct Messages.
+    #[serde(default)]
+    pub subject: String,
+    pub display_recipient: DisplayRecipient,
+    /// Rendered HTML when `apply_markdown` is set.
+    #[serde(default)]
+    pub content: String,
+    pub timestamp: i64,
+    #[serde(default)]
+    pub flags: Vec<String>,
+    #[serde(default)]
+    pub reactions: Vec<ReactionDto>,
+    #[serde(default)]
+    pub submessages: Vec<SubmessageDto>,
+    #[serde(default)]
+    pub last_edit_timestamp: Option<i64>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+}
+
+impl MessageDto {
+    pub fn is_channel_message(&self) -> bool {
+        self.message_type == "stream" || self.message_type == "channel"
+    }
+}
+
+impl fmt::Debug for MessageDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageDto")
+            .field("id", &self.id)
+            .field("sender_id", &self.sender_id)
+            .field("message_type", &self.message_type)
+            .field("stream_id", &self.stream_id)
+            .field("content_len", &self.content.len())
+            .field("timestamp", &self.timestamp)
+            .field("flags", &self.flags)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Where a new message goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MessageDestination {
+    Channel { channel_id: u64, topic: String },
+    Direct { user_ids: Vec<u64> },
+}
+
+/// `POST /api/v1/messages`. `Debug` omits the content.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendMessageRequest {
+    pub to: MessageDestination,
+    pub content: String,
+    pub queue_id: Option<String>,
+    pub local_id: Option<String>,
+    pub read_by_sender: Option<bool>,
+}
+
+impl SendMessageRequest {
+    pub fn to_form(&self) -> Vec<(&'static str, String)> {
+        let mut form = match &self.to {
+            MessageDestination::Channel { channel_id, topic } => vec![
+                ("type", "channel".to_owned()),
+                ("to", channel_id.to_string()),
+                ("topic", topic.clone()),
+            ],
+            MessageDestination::Direct { user_ids } => {
+                vec![("type", "direct".to_owned()), ("to", json_string(user_ids))]
+            }
+        };
+        form.push(("content", self.content.clone()));
+        if let (Some(queue_id), Some(local_id)) = (&self.queue_id, &self.local_id) {
+            form.push(("queue_id", queue_id.clone()));
+            form.push(("local_id", local_id.clone()));
+        }
+        if let Some(read) = self.read_by_sender {
+            form.push(("read_by_sender", read.to_string()));
+        }
+        form
+    }
+}
+
+impl fmt::Debug for SendMessageRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SendMessageRequest")
+            .field("to", &self.to)
+            .field("content_len", &self.content.len())
+            .field("has_local_id", &self.local_id.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendMessageResponse {
+    pub id: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PropagateMode {
+    ChangeOne,
+    ChangeLater,
+    ChangeAll,
+}
+
+/// `PATCH /api/v1/messages/{message_id}`. `Debug` omits the content.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateMessageRequest {
+    pub content: Option<String>,
+    pub topic: Option<String>,
+    pub stream_id: Option<u64>,
+    pub propagate_mode: Option<PropagateMode>,
+    pub send_notification_to_old_thread: Option<bool>,
+    pub send_notification_to_new_thread: Option<bool>,
+    /// FL 379.
+    pub prev_content_sha256: Option<String>,
+}
+
+impl UpdateMessageRequest {
+    pub fn to_form(&self) -> Vec<(&'static str, String)> {
+        let mut form = Vec::new();
+        if let Some(v) = &self.content {
+            form.push(("content", v.clone()));
+        }
+        if let Some(v) = &self.topic {
+            form.push(("topic", v.clone()));
+        }
+        if let Some(v) = self.stream_id {
+            form.push(("stream_id", v.to_string()));
+        }
+        if let Some(v) = self.propagate_mode {
+            form.push((
+                "propagate_mode",
+                json_string(&v).trim_matches('"').to_owned(),
+            ));
+        }
+        if let Some(v) = self.send_notification_to_old_thread {
+            form.push(("send_notification_to_old_thread", v.to_string()));
+        }
+        if let Some(v) = self.send_notification_to_new_thread {
+            form.push(("send_notification_to_new_thread", v.to_string()));
+        }
+        if let Some(v) = &self.prev_content_sha256 {
+            form.push(("prev_content_sha256", v.clone()));
+        }
+        form
+    }
+}
+
+impl fmt::Debug for UpdateMessageRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateMessageRequest")
+            .field("has_content", &self.content.is_some())
+            .field("stream_id", &self.stream_id)
+            .field("propagate_mode", &self.propagate_mode)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An emoji reaction to add or remove.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactionRequest {
+    pub emoji_name: String,
+    pub emoji_code: Option<String>,
+    pub reaction_type: Option<String>,
+}
+
+impl ReactionRequest {
+    pub fn to_form(&self) -> Vec<(&'static str, String)> {
+        let mut form = vec![("emoji_name", self.emoji_name.clone())];
+        if let Some(code) = &self.emoji_code {
+            form.push(("emoji_code", code.clone()));
+        }
+        if let Some(kind) = &self.reaction_type {
+            form.push(("reaction_type", kind.clone()));
+        }
+        form
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadResponse {
+    pub url: String,
+    #[serde(default)]
+    pub filename: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlagOp {
+    Add,
+    Remove,
+}
+
+impl FlagOp {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FlagOp::Add => "add",
+            FlagOp::Remove => "remove",
+        }
+    }
+}
+
+/// `POST /api/v1/messages/flags/narrow` (FL 155).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlagsForNarrowRequest {
+    pub anchor: Anchor,
+    pub include_anchor: bool,
+    pub num_before: u32,
+    pub num_after: u32,
+    pub narrow: Vec<NarrowTerm>,
+    pub op: FlagOp,
+    pub flag: String,
+}
+
+impl FlagsForNarrowRequest {
+    pub fn to_form(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("anchor", self.anchor.as_param()),
+            ("include_anchor", self.include_anchor.to_string()),
+            ("num_before", self.num_before.to_string()),
+            ("num_after", self.num_after.to_string()),
+            ("narrow", json_string(&self.narrow)),
+            ("op", self.op.as_str().to_owned()),
+            ("flag", self.flag.clone()),
+        ]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlagsForNarrowResponse {
+    pub processed_count: u64,
+    pub updated_count: u64,
+    #[serde(default)]
+    pub first_processed_id: Option<u64>,
+    #[serde(default)]
+    pub last_processed_id: Option<u64>,
+    #[serde(default)]
+    pub found_oldest: bool,
+    #[serde(default)]
+    pub found_newest: bool,
+}
+
+/// `POST /api/v1/typing`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypingRequest {
+    pub op: TypingOp,
+    pub to: MessageDestination,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TypingOp {
+    Start,
+    Stop,
+}
+
+impl TypingRequest {
+    pub fn to_form(&self) -> Vec<(&'static str, String)> {
+        let op = match self.op {
+            TypingOp::Start => "start",
+            TypingOp::Stop => "stop",
+        };
+        match &self.to {
+            MessageDestination::Channel { channel_id, topic } => vec![
+                ("op", op.to_owned()),
+                ("type", "channel".to_owned()),
+                ("stream_id", channel_id.to_string()),
+                ("topic", topic.clone()),
+            ],
+            MessageDestination::Direct { user_ids } => vec![
+                ("op", op.to_owned()),
+                ("type", "direct".to_owned()),
+                ("to", json_string(user_ids)),
+            ],
+        }
+    }
+}
+
+/// `GET /api/v1/events` response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventsResponse {
+    pub events: Vec<ZulipEventEnvelope>,
+}
+
+/// One event with its queue position.
+///
+/// Deserialization never fails on the event body: an event of a known type whose fields do not
+/// match the model becomes [`ZulipEvent::Unknown`], so one odd event cannot stall the queue.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ZulipEventEnvelope {
+    pub id: i64,
+    #[serde(flatten)]
+    pub event: ZulipEvent,
+}
+
+impl<'de> Deserialize<'de> for ZulipEventEnvelope {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = Map::<String, Value>::deserialize(deserializer)?;
+        let id = map
+            .remove("id")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| D::Error::missing_field("id"))?;
+        let event_type = map
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let event = ZulipEvent::deserialize(Value::Object(map)).unwrap_or_else(|_| {
+            // The serde error can quote field values, so only the type name is logged.
+            tracing::warn!(event_id = id, event_type = %event_type, "event did not match its schema");
+            ZulipEvent::Unknown
+        });
+        Ok(Self { id, event })
+    }
+}
+
+/// Generic body for event types Zune does not model field by field yet.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RawEvent {
+    #[serde(default)]
+    pub op: Option<String>,
+    #[serde(flatten)]
+    pub fields: Map<String, Value>,
+}
+
+/// Events from `GET /events` (docs/ground-truth.md §2.2). Unknown future types deserialize to
+/// [`ZulipEvent::Unknown`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ZulipEvent {
+    Heartbeat,
+    Message {
+        message: MessageDto,
+        #[serde(default)]
+        flags: Vec<String>,
+        #[serde(default)]
+        local_message_id: Option<String>,
+    },
+    UpdateMessage {
+        #[serde(default)]
+        message_id: Option<u64>,
+        #[serde(default)]
+        message_ids: Vec<u64>,
+        #[serde(default)]
+        rendering_only: bool,
+        #[serde(default)]
+        stream_id: Option<u64>,
+        #[serde(default)]
+        new_stream_id: Option<u64>,
+        #[serde(default)]
+        orig_subject: Option<String>,
+        #[serde(default)]
+        subject: Option<String>,
+        #[serde(default)]
+        rendered_content: Option<String>,
+        #[serde(default)]
+        flags: Vec<String>,
+    },
+    DeleteMessage {
+        #[serde(default)]
+        message_ids: Vec<u64>,
+        #[serde(default)]
+        message_id: Option<u64>,
+        #[serde(default)]
+        message_type: Option<String>,
+        #[serde(default)]
+        stream_id: Option<u64>,
+        #[serde(default)]
+        topic: Option<String>,
+    },
+    UpdateMessageFlags {
+        op: FlagOp,
+        flag: String,
+        #[serde(default)]
+        messages: Vec<u64>,
+        #[serde(default)]
+        all: bool,
+    },
+    Reaction {
+        op: String,
+        message_id: u64,
+        user_id: u64,
+        emoji_name: String,
+        emoji_code: String,
+        reaction_type: String,
+    },
+    Submessage {
+        message_id: u64,
+        sender_id: u64,
+        submessage_id: u64,
+        msg_type: String,
+        content: String,
+    },
+    UserTopic(UserTopicDto),
+    Subscription {
+        op: String,
+        #[serde(default)]
+        stream_id: Option<u64>,
+        #[serde(default)]
+        property: Option<String>,
+        #[serde(default)]
+        value: Option<Value>,
+        #[serde(flatten)]
+        rest: Map<String, Value>,
+    },
+    Typing {
+        op: String,
+        #[serde(default)]
+        message_type: Option<String>,
+        #[serde(default)]
+        stream_id: Option<u64>,
+        #[serde(default)]
+        topic: Option<String>,
+        #[serde(flatten)]
+        rest: Map<String, Value>,
+    },
+    AlertWords(RawEvent),
+    Attachment(RawEvent),
+    ChannelFolder(RawEvent),
+    CustomProfileFields(RawEvent),
+    DefaultStreamGroups(RawEvent),
+    DefaultStreams(RawEvent),
+    Device(RawEvent),
+    Drafts(RawEvent),
+    HasGoogleMeetToken(RawEvent),
+    HasWebexToken(RawEvent),
+    HasZoomToken(RawEvent),
+    InvitesChanged(RawEvent),
+    MutedTopics(RawEvent),
+    MutedUsers(RawEvent),
+    NavigationView(RawEvent),
+    OnboardingSteps(RawEvent),
+    Presence(RawEvent),
+    Realm(RawEvent),
+    RealmBot(RawEvent),
+    RealmDomains(RawEvent),
+    RealmEmoji(RawEvent),
+    RealmExport(RawEvent),
+    RealmExportConsent(RawEvent),
+    RealmFilters(RawEvent),
+    RealmLinkifiers(RawEvent),
+    RealmPlaygrounds(RawEvent),
+    RealmUser(RawEvent),
+    RealmUserSettingsDefaults(RawEvent),
+    Reminders(RawEvent),
+    Restart(RawEvent),
+    SavedSnippets(RawEvent),
+    ScheduledMessages(RawEvent),
+    Stream(RawEvent),
+    TypingEditMessage(RawEvent),
+    UrlEmbedData(RawEvent),
+    UserGroup(RawEvent),
+    UserSettings(RawEvent),
+    UserStatus(RawEvent),
+    WebReloadClient(RawEvent),
+    #[serde(other)]
+    Unknown,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_parse_known_unknown_and_malformed() -> Result<(), serde_json::Error> {
+        let body = r#"{"result":"success","msg":"","events":[
+            {"id":1,"type":"heartbeat"},
+            {"id":2,"type":"some_future_event","x":1},
+            {"id":3,"type":"update_message_flags","op":"add","flag":"read","messages":[5,6],"all":false},
+            {"id":4,"type":"reaction","op":"add"},
+            {"id":5,"type":"user_topic","stream_id":9,"topic_name":"t","last_updated":1,"visibility_policy":3},
+            {"id":6,"type":"restart","zulip_version":"13.5","immediate":false}
+        ]}"#;
+        let parsed: EventsResponse = serde_json::from_str(body)?;
+        let events: Vec<_> = parsed.events.into_iter().map(|e| (e.id, e.event)).collect();
+        assert_eq!(events[0], (1, ZulipEvent::Heartbeat));
+        assert_eq!(events[1], (2, ZulipEvent::Unknown));
+        assert!(
+            matches!(&events[2].1, ZulipEvent::UpdateMessageFlags { op: FlagOp::Add, messages, .. } if messages == &[5, 6])
+        );
+        assert_eq!(events[3], (4, ZulipEvent::Unknown));
+        assert!(matches!(&events[4].1, ZulipEvent::UserTopic(t) if t.visibility_policy == 3));
+        assert!(matches!(&events[5].1, ZulipEvent::Restart(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn message_debug_hides_body_and_email() -> Result<(), serde_json::Error> {
+        let msg: MessageDto = serde_json::from_str(
+            r#"{"id":7,"sender_id":2,"sender_full_name":"Owner One","sender_email":"owner@zune.test",
+                "type":"stream","stream_id":9,"subject":"t","display_recipient":"general",
+                "content":"<p>private words</p>","timestamp":1}"#,
+        )?;
+        let shown = format!("{msg:?}");
+        assert!(!shown.contains("private words"));
+        assert!(!shown.contains("owner@zune.test"));
+        assert!(msg.is_channel_message());
+        Ok(())
+    }
+
+    #[test]
+    fn send_request_form_uses_modern_types() {
+        let req = SendMessageRequest {
+            to: MessageDestination::Direct {
+                user_ids: vec![3, 4],
+            },
+            content: "hi".to_owned(),
+            queue_id: None,
+            local_id: None,
+            read_by_sender: Some(true),
+        };
+        let form = req.to_form();
+        assert!(form.contains(&("type", "direct".to_owned())));
+        assert!(form.contains(&("to", "[3,4]".to_owned())));
+        assert!(!format!("{req:?}").contains("hi\""));
+    }
+}

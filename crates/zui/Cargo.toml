@@ -1,0 +1,15 @@
+[package]
+name = "zui"
+description = "Rune views for Zune"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rune.workspace = true
+zmodel.workspace = true
+zrender.workspace = true
+
+[lints]
+workspace = true

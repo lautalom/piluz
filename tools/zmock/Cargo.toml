@@ -1,0 +1,16 @@
+[package]
+name = "zmock"
+description = "Mock Zulip server with fault injection for Zune tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+zapi = { workspace = true, features = ["client"] }
+
+[lints]
+workspace = true

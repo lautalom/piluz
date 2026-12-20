@@ -1,0 +1,164 @@
+//! OS integration seams for Zune: secret storage, notifications, tray badge, URL schemes,
+//! updates, and the redacting `tracing` setup every binary installs at startup.
+//!
+//! Real backends wrap Rune's shell crates at the pinned revision and arrive in later
+//! milestones. M0 ships the trait contracts plus [`MemorySecretStore`] for headless runs and
+//! unit tests.
+
+pub mod logging;
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Mutex;
+
+/// Errors raised by platform backends.
+#[derive(Debug, thiserror::Error)]
+pub enum PlatformError {
+    /// The current OS, session, or packaging cannot provide this service.
+    #[error("platform service unavailable: {0}")]
+    Unavailable(&'static str),
+    /// The OS backend reported a failure. The message never contains secret material.
+    #[error("platform backend failed: {0}")]
+    Backend(String),
+    /// A global `tracing` subscriber could not be installed.
+    #[error("logging setup failed: {0}")]
+    Logging(String),
+    /// A lock guarding in-process state was poisoned by a panicking thread.
+    #[error("platform state lock poisoned")]
+    Poisoned,
+}
+
+/// Stores Account API keys in the OS keychain.
+///
+/// Real implementations block on OS calls, so callers must run them off the UI thread.
+pub trait SecretStore: Send + Sync {
+    /// Reads the secret stored for `account_id`, if any.
+    fn get(&self, account_id: &str) -> Result<Option<String>, PlatformError>;
+    /// Stores or replaces the secret for `account_id`.
+    fn set(&self, account_id: &str, secret: &str) -> Result<(), PlatformError>;
+    /// Removes the secret for `account_id`. Deleting a missing entry succeeds.
+    fn delete(&self, account_id: &str) -> Result<(), PlatformError>;
+}
+
+/// A desktop notification. Callers decide what goes in `body`; message bodies should only be
+/// included when the user has opted into notification previews.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NotificationRequest {
+    pub title: String,
+    pub body: String,
+    /// A `zune://` link opened when the user clicks the notification.
+    pub deep_link: Option<String>,
+    /// Replaces an earlier notification with the same tag, such as one per Conversation.
+    pub tag: Option<String>,
+}
+
+impl fmt::Debug for NotificationRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NotificationRequest")
+            .field("title", &"[REDACTED]")
+            .field("body", &"[REDACTED]")
+            .field("has_deep_link", &self.deep_link.is_some())
+            .field("tag", &self.tag.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+/// Posts system notifications.
+pub trait Notifier: Send + Sync {
+    /// Whether notifications can be shown at all (macOS needs a bundled `.app`).
+    fn is_available(&self) -> bool;
+    fn notify(&self, req: NotificationRequest) -> Result<(), PlatformError>;
+}
+
+/// Controls the tray or dock badge.
+pub trait TrayController: Send {
+    fn set_badge_count(&mut self, count: u32) -> Result<(), PlatformError>;
+}
+
+/// Registers URL schemes (ADR 0005).
+pub trait DeepLinkHandler: Send + Sync {
+    /// Registers `zune://` for notification clicks and internal links.
+    fn register_zune_scheme(&self) -> Result<(), PlatformError>;
+    /// Registers `zulip://` for system-browser SSO. Only called after the user opts in, since
+    /// the official Zulip desktop app may already own the scheme.
+    fn register_zulip_sso_scheme_opt_in(&self) -> Result<(), PlatformError>;
+}
+
+/// A release newer than the running build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub notes_url: Option<String>,
+}
+
+/// Checks for application updates.
+pub trait Updater: Send + Sync {
+    fn check_for_updates(&self) -> Result<Option<UpdateInfo>, PlatformError>;
+}
+
+/// In-memory [`SecretStore`] for headless runs and tests. Contents vanish on drop.
+#[derive(Default)]
+pub struct MemorySecretStore {
+    entries: Mutex<HashMap<String, String>>,
+}
+
+impl MemorySecretStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl fmt::Debug for MemorySecretStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let len = self.entries.lock().map(|e| e.len()).unwrap_or(0);
+        f.debug_struct("MemorySecretStore")
+            .field("entries", &len)
+            .finish()
+    }
+}
+
+impl SecretStore for MemorySecretStore {
+    fn get(&self, account_id: &str) -> Result<Option<String>, PlatformError> {
+        let entries = self.entries.lock().map_err(|_| PlatformError::Poisoned)?;
+        Ok(entries.get(account_id).cloned())
+    }
+
+    fn set(&self, account_id: &str, secret: &str) -> Result<(), PlatformError> {
+        let mut entries = self.entries.lock().map_err(|_| PlatformError::Poisoned)?;
+        entries.insert(account_id.to_owned(), secret.to_owned());
+        Ok(())
+    }
+
+    fn delete(&self, account_id: &str) -> Result<(), PlatformError> {
+        let mut entries = self.entries.lock().map_err(|_| PlatformError::Poisoned)?;
+        entries.remove(account_id);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_secret_store_round_trips() -> Result<(), PlatformError> {
+        let store = MemorySecretStore::new();
+        assert_eq!(store.get("a")?, None);
+        store.set("a", "k1")?;
+        assert_eq!(store.get("a")?.as_deref(), Some("k1"));
+        store.delete("a")?;
+        assert_eq!(store.get("a")?, None);
+        store.delete("a")?;
+        Ok(())
+    }
+
+    #[test]
+    fn memory_secret_store_debug_hides_values() -> Result<(), PlatformError> {
+        let store = MemorySecretStore::new();
+        store.set("acct", "very-secret-key")?;
+        let shown = format!("{store:?}");
+        assert!(!shown.contains("very-secret-key"));
+        assert!(!shown.contains("acct"));
+        Ok(())
+    }
+}

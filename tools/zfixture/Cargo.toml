@@ -1,0 +1,16 @@
+[package]
+name = "zfixture"
+description = "Records and scrubs traffic from a local docker-zulip server for test fixtures"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+zapi = { workspace = true, features = ["client"] }
+
+[lints]
+workspace = true

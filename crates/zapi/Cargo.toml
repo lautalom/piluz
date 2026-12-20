@@ -1,0 +1,29 @@
+[package]
+name = "zapi"
+description = "Typed async client for the Zulip REST and events API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# The HTTP client. DTO-only consumers (zmodel, and zui through it) disable default features so
+# reqwest and tokio stay out of their dependency graph.
+default = ["client"]
+client = ["dep:reqwest", "dep:tokio"]
+
+[dependencies]
+reqwest = { workspace = true, optional = true, features = ["rustls", "json", "multipart", "form", "query"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, optional = true, features = ["time"] }
+tracing.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

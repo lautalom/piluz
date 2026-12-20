@@ -1,0 +1,25 @@
+[package]
+name = "app"
+description = "Zune desktop client binary (wiring only)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "zune"
+path = "src/main.rs"
+
+[dependencies]
+rune.workspace = true
+zapi = { workspace = true, features = ["client"] }
+zmodel.workspace = true
+zplatform.workspace = true
+zrender.workspace = true
+zstore.workspace = true
+zsync.workspace = true
+zui.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

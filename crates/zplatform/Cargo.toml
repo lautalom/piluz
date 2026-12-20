@@ -1,0 +1,15 @@
+[package]
+name = "zplatform"
+description = "OS integration traits and redacting logging for Zune"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
+
+[lints]
+workspace = true

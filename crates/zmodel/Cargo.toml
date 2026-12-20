@@ -1,0 +1,19 @@
+[package]
+name = "zmodel"
+description = "Pure Zune application state and reducers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+zapi.workspace = true
+zrender.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
