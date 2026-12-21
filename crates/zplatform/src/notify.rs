@@ -92,7 +92,7 @@ fn build_notification(req: NotificationRequest) -> Notification {
         deep_link,
         tag,
     } = req;
-    let id = tag.unwrap_or_else(|| {
+    let id = tag.filter(|t| !t.is_empty()).unwrap_or_else(|| {
         let n = NEXT_UNTAGGED_ID.fetch_add(1, Ordering::Relaxed);
         format!("untagged-{n}")
     });
@@ -212,7 +212,8 @@ pub fn default_notifier() -> Box<dyn Notifier> {
 /// - `piluz://conversation/<account_id>/dm/<user_id>,<user_id>,...`
 ///
 /// A self-DM lists one user id. Ids are positive decimal integers without leading zeros, and a
-/// DM list has no duplicates. Empty account ids and topics have no link form.
+/// DM list has no duplicates. An empty topic (Zulip's "general chat") leaves the final segment
+/// empty, as in `.../topic/`. Empty account ids have no link form.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum DeepLinkTarget {
     ChannelTopic {
@@ -280,7 +281,7 @@ pub fn format_deep_link(target: &DeepLinkTarget) -> String {
 /// Parses a link made by [`format_deep_link`]. Returns `None` for any other scheme (including
 /// `zulip://` and `http://`), userinfo, ports, queries, fragments, raw characters outside the
 /// encoded alphabet, malformed or non-UTF-8 percent-encoding, decoded control characters, empty
-/// segments, invalid or duplicate ids, and unknown paths.
+/// segments other than an empty topic, invalid or duplicate ids, and unknown paths.
 pub fn parse_deep_link(raw: &str) -> Option<DeepLinkTarget> {
     if raw.len() > MAX_LINK_LEN {
         return None;
@@ -294,7 +295,7 @@ pub fn parse_deep_link(raw: &str) -> Option<DeepLinkTarget> {
             if segments.next()? != "topic" {
                 return None;
             }
-            let topic = decode_segment(segments.next()?)?;
+            let topic = decode_text(segments.next()?)?;
             DeepLinkTarget::ChannelTopic {
                 account_id,
                 channel_id,
@@ -346,11 +347,17 @@ fn hex_value(b: u8) -> Option<u8> {
 }
 
 /// Decodes one percent-encoded path segment into non-empty UTF-8 text without control
-/// characters. Raw bytes other than unreserved characters and `%XX` escapes are rejected.
+/// characters.
 fn decode_segment(segment: &str) -> Option<String> {
     if segment.is_empty() {
         return None;
     }
+    decode_text(segment)
+}
+
+/// Decodes one percent-encoded path segment, possibly empty, into UTF-8 text without control
+/// characters. Raw bytes other than unreserved characters and `%XX` escapes are rejected.
+fn decode_text(segment: &str) -> Option<String> {
     let bytes = segment.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -496,6 +503,14 @@ mod tests {
     }
 
     #[test]
+    fn build_notification_treats_empty_tag_as_untagged() {
+        let a = build_notification(request(Some(""), None));
+        let b = build_notification(request(Some(""), None));
+        assert_ne!(a, b);
+        assert_ne!(a, Notification::new("", "secret-title").body("secret-body"));
+    }
+
+    #[test]
     fn click_deep_link_reads_the_deep_link_key() {
         let click = Click {
             id: "conv-1".into(),
@@ -552,6 +567,9 @@ mod tests {
         let second = RuneNotifier::system();
         let _ = first.is_available();
         let _ = second.is_available();
+        // macOS reads NSApplication here with no main-thread check, so only Linux runs it on a
+        // test thread.
+        #[cfg(target_os = "linux")]
         let _ = app_focused();
         let boxed = default_notifier();
         let _ = boxed.is_available();
@@ -594,6 +612,16 @@ mod tests {
         }
         assert_round_trip(channel("user@example.com|https://chat.example", 1, "t"));
         assert_round_trip(channel("acct", u64::MAX, "t"));
+    }
+
+    #[test]
+    fn deep_link_round_trips_empty_topic() {
+        let target = channel("acct-1", 42, "");
+        assert_eq!(
+            format_deep_link(&target),
+            "piluz://conversation/acct-1/channel/42/topic/"
+        );
+        assert_round_trip(target);
     }
 
     #[test]
@@ -707,6 +735,8 @@ mod tests {
         for raw in [
             "piluz://conversation/",
             "piluz://conversation//dm/1",
+            "piluz://conversation//channel/1/topic/",
+            "piluz://conversation//channel/1/topic/t",
             "piluz://conversation/a",
             "piluz://conversation/a/",
             "piluz://conversation/a/dm",
@@ -714,7 +744,7 @@ mod tests {
             "piluz://conversation/a/dm/1/extra",
             "piluz://conversation/a/channel/1",
             "piluz://conversation/a/channel/1/topic",
-            "piluz://conversation/a/channel/1/topic/",
+            "piluz://conversation/a/channel/1/topic//",
             "piluz://conversation/a/channel/1/topic/t/",
             "piluz://conversation/a/channel/1/subject/t",
             "piluz://conversation/a/stream/1/topic/t",

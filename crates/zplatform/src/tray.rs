@@ -196,14 +196,52 @@ mod tests {
         Ok(())
     }
 
+    /// A backend that returns `results` in order, then succeeds.
+    fn scripted(results: Vec<Result<(), AppBadgeError>>) -> (RuneTrayController, Calls) {
+        let calls: Calls = Arc::default();
+        let sink = Arc::clone(&calls);
+        let mut results = results.into_iter();
+        let controller = RuneTrayController::with_backend(Box::new(move |badge| {
+            sink.lock().unwrap_or_else(|e| e.into_inner()).push(badge);
+            results.next().unwrap_or(Ok(()))
+        }));
+        (controller, calls)
+    }
+
     #[test]
     fn rune_tray_retries_transient_failures() -> Result<(), PlatformError> {
-        let (mut tray, calls) = recording(Err(AppBadgeError::NotMainThread));
-        tray.set_badge_count(4)?;
-        tray.set_badge_count(4)?;
+        for err in [AppBadgeError::NotMainThread, AppBadgeError::NoApplication] {
+            let (mut tray, calls) = recording(Err(err));
+            tray.set_badge_count(4)?;
+            tray.set_badge_count(4)?;
+            assert_eq!(
+                calls_of(&calls),
+                vec![Some(AppBadge::Count(4)), Some(AppBadge::Count(4))],
+                "{err:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rune_tray_dedupes_after_a_transient_failure_recovers() -> Result<(), PlatformError> {
+        let (mut tray, calls) = scripted(vec![
+            Err(AppBadgeError::NoApplication),
+            Err(AppBadgeError::NotMainThread),
+        ]);
+        for _ in 0..4 {
+            tray.set_badge_count(6)?;
+        }
+        tray.set_badge_count(0)?;
+        tray.set_badge_count(0)?;
         assert_eq!(
             calls_of(&calls),
-            vec![Some(AppBadge::Count(4)), Some(AppBadge::Count(4))]
+            vec![
+                Some(AppBadge::Count(6)),
+                Some(AppBadge::Count(6)),
+                Some(AppBadge::Count(6)),
+                None,
+            ]
         );
         Ok(())
     }
