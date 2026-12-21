@@ -1,19 +1,28 @@
 //! OS integration seams for Piluz: secret storage, notifications, tray badge, URL schemes,
 //! updates, and the redacting `tracing` setup every binary installs at startup.
 //!
-//! Real backends wrap Rune's shell crates at the pinned revision and arrive in later
-//! milestones. [`RuneSecretStore`] is the OS keychain backend; [`MemorySecretStore`] serves
-//! headless runs and unit tests.
+//! Real backends wrap Rune's shell crates at the pinned revision. [`RuneSecretStore`] is the OS
+//! keychain backend, [`RuneNotifier`] posts system notifications, and [`RuneTrayController`]
+//! sets the app-wide unread badge. [`MemorySecretStore`], [`MemoryNotifier`], and
+//! [`MemoryTrayController`] serve headless runs and unit tests. URL scheme registration and
+//! updates arrive in later milestones.
 
 pub mod logging;
+pub mod notify;
 pub mod paths;
 pub mod secrets;
+pub mod tray;
 
+pub use notify::{
+    APP_IDENTITY_ID, DeepLinkTarget, MemoryNotifier, RuneNotifier, app_focused, bring_to_front,
+    default_notifier, format_deep_link, install_click_handler, parse_deep_link,
+};
 pub use paths::default_data_dir;
 pub use secrets::{
     RuneSecretStore, SECRET_SERVICE_NAME, StoredCredentials, default_secret_store,
     load_credentials, store_credentials,
 };
+pub use tray::{MemoryTrayController, RuneTrayController, default_tray_controller};
 
 use std::collections::HashMap;
 use std::fmt;
