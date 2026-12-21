@@ -358,6 +358,7 @@ impl ReferenceServer {
             server_typing_started_wait_period_milliseconds: Some(10_000),
             realm_emoji: None,
             realm_allow_message_editing: None,
+            starred_messages: None,
         }
     }
 

@@ -4,6 +4,7 @@
 //! [`ModelInput::Tick`], and every side effect leaves as an [`Effect`] for `app` to run.
 
 mod ids;
+mod narrow;
 mod reduce;
 mod state;
 mod unread;
@@ -13,18 +14,19 @@ pub use ids::{
     AccountId, ChannelId, ConversationKey, DraftKey, DraftText, MessageId, SendState, UserId,
     VisibilityPolicy,
 };
+pub use narrow::{ParsedSearch, parse_search_query};
 pub use reduce::{
     CachedMessagesLoaded, ConnectionChanged, DraftLoaded, Effect, HISTORY_PAGE, HistoryLoaded,
     LocalMessageUpdate, ModelInput, QueueReset, SendFinished, TopicsLoaded, UiAction, reduce,
 };
 pub use state::{
-    AccountState, AppState, ChannelSummary, ConnectionState, CustomEmoji,
+    AccountState, ActiveView, AppState, ChannelSummary, ConnectionState, CustomEmoji,
     DEFAULT_MAX_FILE_UPLOAD_SIZE_MIB, DEFAULT_TYPING_EXPIRY_MS, DEFAULT_TYPING_STARTED_WAIT_MS,
     DEFAULT_TYPING_STOPPED_WAIT_MS, DmSummary, EditMessageState, MESSAGE_WINDOW_CAPACITY,
     MessageView, MessageWindow, OutgoingTypingState, ReactionView, TopicSummary, TypingEntry,
     UploadState, UserSummary, conversation_of,
 };
-pub use unread::UnreadTracker;
+pub use unread::{InboxEntry, UnreadTracker};
 pub use widget::{
     PollOptionView, PollView, TodoTaskView, TodoView, WidgetView, replay_submessages,
 };

@@ -67,6 +67,10 @@ struct LoginSuccess {
 }
 
 /// Results that background tasks hand back to the UI thread.
+///
+/// `Sync` carries `SyncSignal::Registered`, an unboxed `RegisterResponse`. Events are
+/// handled one at a time, so the size is accepted.
+#[allow(clippy::large_enum_variant)]
 enum HostEvent {
     Sync(AccountId, SyncSignal),
     ClientReady {
@@ -1435,6 +1439,12 @@ impl AppHost {
                 | Effect::UpdateUserTopic { .. }
                 | Effect::Notify { .. }
                 | Effect::SetTrayBadge { .. } => {}
+                // M4 effects; the host wiring lands in a later wave.
+                Effect::FetchFeed { .. }
+                | Effect::SearchLocal { .. }
+                | Effect::MarkFlagsForNarrow { .. }
+                | Effect::PostSubmessage { .. }
+                | Effect::PersistAutoMarkRead { .. } => {}
             }
         }
     }
