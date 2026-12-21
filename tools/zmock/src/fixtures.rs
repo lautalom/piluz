@@ -151,6 +151,7 @@ pub(crate) fn canned_register(feature_level: u32, version: &str) -> Value {
         },
         "subscriptions": [{"stream_id": CANNED_CHANNEL_ID, "name": "general", "is_muted": false, "pin_to_top": false, "color": "#76ce90"}],
         "user_topics": [],
+        "starred_messages": [],
         "realm_users": [
             {"user_id": SELF_USER_ID, "full_name": "Mock User", "is_bot": false},
             {"user_id": 11, "full_name": "Mock Friend", "is_bot": false}

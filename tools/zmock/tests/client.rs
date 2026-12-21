@@ -2374,3 +2374,305 @@ async fn post_submessage_round_trip() -> TestResult {
     s.shutdown().await;
     Ok(())
 }
+
+fn narrow_req(
+    anchor: Anchor,
+    include_anchor: bool,
+    before: u32,
+    after: u32,
+    narrow: Vec<NarrowTerm>,
+    op: FlagOp,
+    flag: &str,
+) -> zapi::FlagsForNarrowRequest {
+    zapi::FlagsForNarrowRequest {
+        anchor,
+        include_anchor,
+        num_before: before,
+        num_after: after,
+        narrow,
+        op,
+        flag: flag.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn malformed_narrow_is_a_400() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    for bad in ["notjson", "%7B%22operator%22%3A%22is%22%7D", "42"] {
+        let (status, body) = raw_request(
+            &s,
+            "GET",
+            &format!("/api/v1/messages?anchor=newest&num_before=5&narrow={bad}"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, 400, "{bad}: {body}");
+        assert_eq!(body["code"], "BAD_REQUEST");
+        let form = format!("anchor=newest&num_before=5&op=add&flag=read&narrow={bad}");
+        let (status, _) = raw_request(&s, "POST", "/api/v1/messages/flags/narrow", &form).await?;
+        assert_eq!(status, 400, "{bad}");
+    }
+    let (status, _) =
+        raw_request(&s, "GET", "/api/v1/messages?anchor=newest&num_before=5", "").await?;
+    assert_eq!(status, 200);
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn flags_for_narrow_rejects_bad_op_and_empty_flag() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    for form in [
+        "anchor=newest&num_before=5&op=toggle&flag=read&narrow=%5B%5D",
+        "anchor=newest&num_before=5&op=add&flag=&narrow=%5B%5D",
+        "anchor=newest&num_before=5&narrow=%5B%5D",
+    ] {
+        let (status, _) = raw_request(&s, "POST", "/api/v1/messages/flags/narrow", form).await?;
+        assert_eq!(status, 400, "{form}");
+    }
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn flags_for_narrow_windows_and_found_markers() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let none = vec![NarrowTerm::topic("nothing")];
+
+    // Empty matching set.
+    let r = c
+        .update_message_flags_for_narrow(&narrow_req(
+            Anchor::Newest,
+            true,
+            5,
+            0,
+            none,
+            FlagOp::Add,
+            "read",
+        ))
+        .await?;
+    assert_eq!((r.processed_count, r.updated_count), (0, 0));
+    assert_eq!((r.first_processed_id, r.last_processed_id), (None, None));
+    assert!(r.found_oldest && r.found_newest);
+
+    // Anchor::Newest with num_before 0 processes nothing, but a Message anchor is not found_*.
+    let r = c
+        .update_message_flags_for_narrow(&narrow_req(
+            Anchor::Newest,
+            true,
+            0,
+            0,
+            vec![],
+            FlagOp::Add,
+            "read",
+        ))
+        .await?;
+    assert_eq!(r.processed_count, 0);
+    assert!(!r.found_oldest);
+    assert!(r.found_newest);
+
+    // Anchor::Newest takes the last two.
+    let r = c
+        .update_message_flags_for_narrow(&narrow_req(
+            Anchor::Newest,
+            true,
+            2,
+            0,
+            vec![],
+            FlagOp::Add,
+            "custom",
+        ))
+        .await?;
+    assert_eq!(
+        (r.first_processed_id, r.last_processed_id),
+        (Some(102), Some(103))
+    );
+    assert_eq!(r.updated_count, 2);
+    assert!(!r.found_oldest && r.found_newest);
+
+    // include_anchor=false skips the anchor itself.
+    let r = c
+        .update_message_flags_for_narrow(&narrow_req(
+            Anchor::Message(101),
+            false,
+            1,
+            1,
+            vec![],
+            FlagOp::Add,
+            "starred",
+        ))
+        .await?;
+    assert_eq!(r.processed_count, 2);
+    assert_eq!(
+        (r.first_processed_id, r.last_processed_id),
+        (Some(100), Some(102))
+    );
+    assert!(r.found_oldest && !r.found_newest);
+    assert_eq!(
+        ids_for(&c, vec![NarrowTerm::is("starred")]).await?,
+        [100, 102]
+    );
+
+    // Oldest with include_anchor=false still starts at the first message.
+    let r = c
+        .update_message_flags_for_narrow(&narrow_req(
+            Anchor::Oldest,
+            false,
+            0,
+            2,
+            vec![],
+            FlagOp::Add,
+            "custom",
+        ))
+        .await?;
+    assert_eq!(
+        (r.first_processed_id, r.last_processed_id),
+        (Some(100), Some(101))
+    );
+    assert!(r.found_oldest && !r.found_newest);
+
+    // Paging past either end reports the end.
+    let r = c
+        .update_message_flags_for_narrow(&narrow_req(
+            Anchor::Message(103),
+            true,
+            0,
+            10,
+            vec![],
+            FlagOp::Add,
+            "custom",
+        ))
+        .await?;
+    assert_eq!(r.processed_count, 1);
+    assert!(r.found_newest);
+    let r = c
+        .update_message_flags_for_narrow(&narrow_req(
+            Anchor::Message(100),
+            true,
+            10,
+            0,
+            vec![],
+            FlagOp::Add,
+            "custom",
+        ))
+        .await?;
+    assert_eq!(r.processed_count, 1);
+    assert!(r.found_oldest);
+
+    // FirstUnread with everything read falls back to the newest end.
+    c.update_message_flags(&[102], FlagOp::Add, "read").await?;
+    let r = c
+        .update_message_flags_for_narrow(&narrow_req(
+            Anchor::FirstUnread,
+            true,
+            2,
+            2,
+            vec![],
+            FlagOp::Add,
+            "custom",
+        ))
+        .await?;
+    assert_eq!(
+        (r.first_processed_id, r.last_processed_id),
+        (Some(102), Some(103))
+    );
+    assert!(r.found_newest && !r.found_oldest);
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn get_messages_found_markers_at_the_edges() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let mut q = GetMessagesQuery::newest(vec![], 0);
+    q.anchor = Anchor::Oldest;
+    q.include_anchor = false;
+    q.num_after = 2;
+    let r = c.get_messages(&q).await?;
+    assert_eq!(narrow_ids(&r), [100, 101]);
+    assert!(r.found_oldest && !r.found_newest && !r.found_anchor);
+
+    q.anchor = Anchor::Message(103);
+    q.num_before = 10;
+    q.num_after = 10;
+    let r = c.get_messages(&q).await?;
+    assert_eq!(narrow_ids(&r), [100, 101, 102]);
+    assert!(r.found_oldest && r.found_newest);
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn narrow_edge_cases_for_mentions_aliases_topics_and_images() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let mut stream_wild = channel_message(120, 5, "general", "wild", "a");
+    stream_wild["flags"] = json!(["read", "stream_wildcard_mentioned"]);
+    let mut topic_wild = channel_message(121, 5, "general", "wild", "b");
+    topic_wild["flags"] = json!(["read", "topic_wildcard_mentioned"]);
+    let mut img_tag = channel_message(122, 5, "general", "img", "c");
+    img_tag["content"] = json!(r#"<p><img src="/y"></p>"#);
+    let mut inline = channel_message(123, 5, "general", "img", "d");
+    inline["content"] = json!(r#"<div class="message_inline_image">x</div>"#);
+    for m in [stream_wild, topic_wild, img_tag, inline] {
+        s.add_message(m);
+    }
+    assert_eq!(
+        ids_for(&c, vec![NarrowTerm::is("mentioned")]).await?,
+        [120, 121]
+    );
+    assert_eq!(
+        ids_for(&c, vec![NarrowTerm::new("has", "image")]).await?,
+        [122, 123]
+    );
+    assert_eq!(
+        ids_for(&c, vec![NarrowTerm::new("stream", "GENERAL")]).await?,
+        [100, 101, 102, 120, 121, 122, 123]
+    );
+    // An empty Topic does not match Direct Messages (103 has subject "").
+    assert_eq!(ids_for(&c, vec![NarrowTerm::topic("")]).await?.len(), 0);
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_and_invalid_terms_match_nothing_even_when_negated() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let terms = [
+        ("bogus", json!("x")),
+        ("is", json!("bogus")),
+        ("has", json!("bogus")),
+        ("is", json!(5)),
+        ("channel", json!(true)),
+        ("topic", json!(5)),
+        ("sender", json!([1])),
+        ("search", json!(5)),
+        ("dm", json!({})),
+    ];
+    for (op, operand) in terms {
+        for negated in [false, true] {
+            let mut t = NarrowTerm::new(op, operand.clone());
+            t.negated = negated;
+            let ids = ids_for(&c, vec![t]).await?;
+            assert!(ids.is_empty(), "{op} {operand} negated={negated}: {ids:?}");
+        }
+    }
+    // Valid terms still invert.
+    let cases = [
+        (NarrowTerm::is("starred"), 4),
+        (NarrowTerm::is("unread"), 3),
+        (NarrowTerm::is("mentioned"), 4),
+        (NarrowTerm::new("sender", 11), 0),
+        (NarrowTerm::new("search", "first"), 3),
+    ];
+    for (mut t, expected) in cases {
+        t.negated = true;
+        let ids = ids_for(&c, vec![t.clone()]).await?;
+        assert_eq!(ids.len(), expected, "{t:?}");
+    }
+    s.shutdown().await;
+    Ok(())
+}
