@@ -30,6 +30,20 @@ pub(crate) fn decode_unicode_emoji(codepoints: &str, fallback: &str) -> String {
     }
 }
 
+/// The longest run of consecutive backticks in `s`.
+pub(crate) fn max_backtick_run(s: &str) -> usize {
+    s.split(|c| c != '`').map(str::len).max().unwrap_or(0)
+}
+
+/// `tex` inside a ```` ```math ```` fence for rune-kit's sandboxed math renderer. The fence is
+/// one backtick longer than any backtick run in `tex` (and at least three), so TeX from a
+/// message cannot close the fence early and inject Markdown after it.
+pub(crate) fn math_fence(tex: &str) -> String {
+    let n = max_backtick_run(tex).max(2) + 1;
+    let fence = "`".repeat(n);
+    format!("{fence}math\n{tex}\n{fence}\n")
+}
+
 /// Scales `(w, h)` down to fit `max`, keeping the aspect ratio. Never scales up.
 pub(crate) fn fit_within(w: f32, h: f32, max: (f32, f32)) -> (f32, f32) {
     if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
@@ -445,23 +459,11 @@ impl DocCx<'_> {
                 description,
                 image_url,
             } => self.link_embed::<S>(href, title, description, image_url.as_deref()),
-            Block::MathDisplay { tex } => col()
-                .w_full()
-                .px(12.0)
-                .py(8.0)
-                .radius(6.0)
-                .fill(p.code_bg)
-                .role("math")
-                .label(tex.clone())
-                .child(
-                    text(tex.clone())
-                        .key("tex")
-                        .font(MONO)
-                        .color(p.syntax_type)
-                        .w_full()
-                        .wrap()
-                        .selectable(true),
-                ),
+            Block::MathDisplay { tex } => col().w_full().role("math").label(tex.clone()).child(
+                rune_kit::Markdown::new(math_fence(tex))
+                    .build(&rune_kit::Kit::neutral(true))
+                    .key("tex"),
+            ),
             Block::Rule => el()
                 .w_full()
                 .h(1.0)
@@ -877,6 +879,18 @@ pub(crate) fn render_doc<S: HasViewState>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn math_fence_outgrows_every_backtick_run() {
+        assert_eq!(max_backtick_run("no ticks"), 0);
+        assert_eq!(max_backtick_run("a ` b `` c"), 2);
+        assert_eq!(max_backtick_run("``````"), 6);
+        assert_eq!(math_fence("x^2"), "```math\nx^2\n```\n");
+        assert_eq!(math_fence("a``b"), "```math\na``b\n```\n");
+        let fenced = math_fence("x\n```\n# h\n````");
+        assert!(fenced.starts_with("`````math\n"), "{fenced}");
+        assert!(fenced.ends_with("\n`````\n"), "{fenced}");
+    }
 
     #[test]
     fn decodes_single_codepoint() {

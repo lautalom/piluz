@@ -1,0 +1,222 @@
+//! Keyboard shortcuts for the main window.
+//!
+//! Two handlers on the `"window"` element share the work, because Rune routes a key
+//! differently depending on where focus is (see Gap 12 in `docs/rune-gaps.md`):
+//!
+//! - [`preview_key`] is the window's `on_key_preview`. It runs from the root down to the
+//!   focused element before text editing, so it sees keys typed into any text field. It
+//!   handles the chords that must work while typing (`Cmd/Ctrl+1` to `Cmd/Ctrl+9` and
+//!   `Escape`) and the autocomplete popup's keys while the composer body has focus.
+//! - [`layer_key`] is the window's `key_layer`, the only `key_layer` outside the shortcuts
+//!   help dialog. Rune runs one layer at a time, so a second layer elsewhere would switch this
+//!   one off while it is mounted. With nothing focused it runs first; with focus inside the
+//!   window it runs at the window boundary, after the focused element passed the key on. It
+//!   handles the chords above plus the single-key shortcuts, and checks [`Tx::text_focused`]
+//!   and the edit box so typing `i` or `j` into a text field never fires them.
+
+use rune::{Key, KeyEvent, Tx};
+use zmodel::{ActiveView, ConversationKey, UiAction, VisibilityPolicy};
+
+use crate::composer::{ComposerMode, autocomplete_key};
+use crate::state::{HasViewState, PiluzViewState};
+
+/// Key of the search field in the Conversation pane header.
+pub(crate) const SEARCH_INPUT: &str = "search-input";
+
+/// Every shortcut with its description, for the help overlay.
+pub(crate) const SHORTCUTS: &[(&str, &str)] = &[
+    ("Ctrl+1 … Ctrl+9", "Switch to Organization 1–9"),
+    ("i", "Inbox"),
+    ("a", "Combined Feed"),
+    ("*", "Starred messages"),
+    ("@", "Mentions"),
+    ("/", "Search"),
+    ("j / Down", "Next message"),
+    ("k / Up", "Previous message"),
+    ("r", "Open the selected message's Conversation, or reply"),
+    ("c", "New Topic in this Channel"),
+    ("Shift+M", "Mute or unmute this Topic"),
+    ("?", "Show or hide this list"),
+    ("Escape", "Close, dismiss, or leave search"),
+];
+
+/// The Organization index (0-based) for `Cmd/Ctrl+1` to `Cmd/Ctrl+9`.
+fn account_chord(ev: &KeyEvent) -> Option<usize> {
+    ('1'..='9')
+        .position(|c| ev.is_command(c))
+        .filter(|_| !(ev.mods.alt || ev.mods.shift))
+}
+
+fn select_account(v: &mut PiluzViewState, index: usize) -> bool {
+    let Some(org) = v.organizations.get(index) else {
+        return false;
+    };
+    let id = org.account_id.clone();
+    v.login.open = false;
+    v.pending_actions.push(UiAction::SelectAccount(id));
+    true
+}
+
+/// Escape closes the innermost open thing: the shortcuts help, the emoji picker, the
+/// autocomplete popup, then the search (cleared, or unfocused when already empty). Returns
+/// false when none of those is open, so Escape keeps its default meaning.
+fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
+    if v.show_shortcuts_help {
+        v.show_shortcuts_help = false;
+        return true;
+    }
+    if v.emoji_picker.is_some() {
+        v.emoji_picker = None;
+        return true;
+    }
+    if v.composer.autocomplete.is_some() {
+        v.dismiss_autocomplete();
+        return true;
+    }
+    if v.login.open {
+        return false;
+    }
+    let search_focused = tx.focus_within(SEARCH_INPUT);
+    // Escape typed into another field (the composer, an edit box) is that field's.
+    if tx.text_focused() && !search_focused {
+        return false;
+    }
+    let in_search = matches!(v.active_view, Some(ActiveView::Search { .. }));
+    if !v.search.text.is_empty() || in_search {
+        v.search.replace_text(String::new());
+        if in_search {
+            v.pending_actions.push(UiAction::ClearSearch);
+        }
+        return true;
+    }
+    if search_focused {
+        tx.blur();
+        return true;
+    }
+    false
+}
+
+/// The root's `on_key_preview`: chords that work while a text field has focus.
+pub(crate) fn preview_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let v = s.view_state_mut();
+    if let Some(index) = account_chord(ev) {
+        return select_account(v, index);
+    }
+    if ev.key == Key::Escape && !has_command_mods(ev) && escape(v, tx) {
+        return true;
+    }
+    autocomplete_key(v, ev)
+}
+
+fn has_command_mods(ev: &KeyEvent) -> bool {
+    let m = ev.mods;
+    m.cmd || m.ctrl || m.alt || m.logo
+}
+
+/// The root's `key_layer`: every shortcut, single keys only while no text field has focus.
+pub(crate) fn layer_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let v = s.view_state_mut();
+    if let Some(index) = account_chord(ev) {
+        return select_account(v, index);
+    }
+    if has_command_mods(ev) {
+        return false;
+    }
+    if ev.key == Key::Escape {
+        return escape(v, tx);
+    }
+    // `Tx::text_focused` is false for a read-only field, and the edit box turns read-only
+    // while a save is in flight, so check it by name too.
+    if tx.text_focused() || v.login.open || v.edit_box.text.focused || tx.focus_within("edit-input")
+    {
+        return false;
+    }
+    match &ev.key {
+        Key::Down if !ev.mods.shift => v.move_message_selection(1),
+        Key::Up if !ev.mods.shift => v.move_message_selection(-1),
+        Key::Text(t) => return single_key(v, t, tx),
+        _ => return false,
+    }
+    true
+}
+
+fn single_key(v: &mut PiluzViewState, key: &str, tx: &mut Tx) -> bool {
+    match key {
+        "i" => open_view(v, ActiveView::Inbox),
+        "a" => open_view(v, ActiveView::CombinedFeed),
+        "*" => open_view(v, ActiveView::Starred),
+        "@" => open_view(v, ActiveView::Mentions),
+        "/" => tx.focus(SEARCH_INPUT, true),
+        "j" => v.move_message_selection(1),
+        "k" => v.move_message_selection(-1),
+        "r" => reply(v, tx),
+        "c" => return new_topic(v, tx),
+        "M" => return toggle_topic_mute(v),
+        "?" => v.show_shortcuts_help = !v.show_shortcuts_help,
+        _ => return false,
+    }
+    true
+}
+
+/// Switches the main pane to `view`, leaving a new Topic in progress as the sidebar does.
+pub(crate) fn open_view(v: &mut PiluzViewState, view: ActiveView) {
+    if matches!(v.composer.mode, Some(ComposerMode::NewTopic { .. })) {
+        v.leave_new_topic();
+    }
+    v.pending_actions.push(UiAction::OpenView(view));
+}
+
+/// In a feed with a selected message, opens that message's Conversation; otherwise focuses
+/// the composer.
+fn reply(v: &mut PiluzViewState, tx: &mut Tx) {
+    if v.is_feed_view()
+        && let Some(m) = v
+            .selected_message_index
+            .and_then(|i| v.conversation.messages.get(i))
+    {
+        let key = m.conversation.clone();
+        v.pending_actions.push(UiAction::OpenConversation(key));
+        return;
+    }
+    tx.focus_in("composer", "body", true);
+}
+
+/// Starts a new Topic in the open Conversation's Channel.
+fn new_topic(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
+    let Some(ConversationKey::ChannelTopic { channel_id, .. }) = &v.conversation.key else {
+        return false;
+    };
+    let channel_id = *channel_id;
+    let Some(name) = v
+        .sidebar
+        .channels
+        .iter()
+        .find(|c| c.id == channel_id)
+        .map(|c| c.name.clone())
+    else {
+        return false;
+    };
+    v.enter_new_topic(channel_id, name);
+    tx.focus_when_shown("topic-name", true);
+    true
+}
+
+/// Mutes the open Topic, or unmutes it. In a muted Channel, unmuting a Topic needs the
+/// explicit `Unmuted` policy; elsewhere it goes back to the default.
+fn toggle_topic_mute(v: &mut PiluzViewState) -> bool {
+    let Some(ConversationKey::ChannelTopic { channel_id, topic }) = &v.conversation.key else {
+        return false;
+    };
+    let policy = match (v.conversation.topic_muted, v.conversation.channel_muted) {
+        (false, _) => VisibilityPolicy::Muted,
+        (true, true) => VisibilityPolicy::Unmuted,
+        (true, false) => VisibilityPolicy::None,
+    };
+    let action = UiAction::SetTopicVisibility {
+        channel_id: *channel_id,
+        topic: topic.clone(),
+        policy,
+    };
+    v.pending_actions.push(action);
+    true
+}

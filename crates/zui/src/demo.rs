@@ -1,12 +1,13 @@
 //! A rich M1 demo state built from Zulip 13.5 message HTML, covering every block, inline, and
-//! widget the views draw, an M2 variant with edits, reactions, typing, and unreads, and an M3
-//! variant with a multi-line Draft and the write controls.
+//! widget the views draw, an M2 variant with edits, reactions, typing, and unreads, an M3
+//! variant with a multi-line Draft and the write controls, and an M4 variant with two
+//! Organizations, starred messages, mentions, and display math.
 
 use zmodel::{
-    AccountId, AccountState, AppState, ChannelId, ChannelSummary, ConnectionState, ConversationKey,
-    CustomEmoji, DEFAULT_TYPING_EXPIRY_MS, DraftKey, DraftText, MessageId, MessageView,
-    PollOptionView, PollView, TodoTaskView, TodoView, TopicSummary, TypingEntry, UserId,
-    UserSummary, WidgetView,
+    AccountId, AccountState, ActiveView, AppState, ChannelId, ChannelSummary, ConnectionState,
+    ConversationKey, CustomEmoji, DEFAULT_TYPING_EXPIRY_MS, DraftKey, DraftText, MessageId,
+    MessageView, PollOptionView, PollView, TodoTaskView, TodoView, TopicSummary, TypingEntry,
+    UserId, UserSummary, WidgetView,
 };
 
 use crate::PiluzViewState;
@@ -370,6 +371,70 @@ pub fn demo_write_app_state() -> AppState {
     app
 }
 
+/// A short message with display math, starred in [`demo_daily_driver_app_state`].
+const MATH_HTML: &str = concat!(
+    "<p>Budget check for the offsite:</p>",
+    "<p><span class=\"katex-display\"><span class=\"katex\"><span class=\"katex-mathml\">",
+    "<math display=\"block\"><semantics><mrow><mi>c</mi></mrow>",
+    "<annotation encoding=\"application/x-tex\">\\sum_{i=1}^{3} c_i \\le 4200</annotation>",
+    "</semantics></math></span><span class=\"katex-html\" aria-hidden=\"true\">c</span></span></span></p>",
+);
+
+/// The second Organization in [`demo_daily_driver_app_state`].
+const LABS_REALM: &str = "https://labs.zune.test/";
+
+/// [`demo_live_app_state`] for the M4 daily-driver scene: a second Organization with unreads,
+/// a starred message with display math, an unread mention, and the Topic opened through
+/// `ActiveView::Conversation`, with auto-mark-read on.
+pub fn demo_daily_driver_app_state() -> AppState {
+    let mut app = demo_live_app_state();
+    let acct = &mut app.accounts[0];
+    let open = ConversationKey::channel_topic(GENERAL, TOPIC);
+    acct.typing.clear();
+    // 2026-12-20 10:40 UTC.
+    let t = 1_797_763_200;
+    acct.messages.upsert(message(
+        107,
+        (CORDELIA, "Cordelia Lear"),
+        t,
+        &open,
+        MATH_HTML,
+        None,
+    ));
+    acct.note_topic(GENERAL, TOPIC, MessageId(107));
+    acct.starred_ids.extend([MessageId(104), MessageId(107)]);
+    acct.unread
+        .add_channel_message(MessageId(121), DESIGN, "mockups");
+    acct.unread.add_mention(MessageId(121));
+    acct.auto_mark_read = true;
+    acct.set_active_view(Some(ActiveView::Conversation(open)));
+
+    let labs_id = AccountId("labs".to_owned());
+    let mut labs = AccountState::new(labs_id, LABS_REALM);
+    labs.realm_name = "Zune Labs".to_owned();
+    labs.user_id = Some(ME);
+    labs.connection = ConnectionState::Connected;
+    labs.users = [user(ME, "Ada Lovelace"), user(UserId(20), "Grace Hopper")]
+        .into_iter()
+        .collect();
+    let research = ChannelId(4);
+    labs.channels = [channel(research, "research", "#e4a5a5", false)]
+        .into_iter()
+        .collect();
+    labs.apply_topics(research, vec![topic("compilers", 52), topic("papers", 40)]);
+    for (id, name) in [
+        (50, "compilers"),
+        (51, "compilers"),
+        (52, "compilers"),
+        (40, "papers"),
+    ] {
+        labs.unread
+            .add_channel_message(MessageId(id), research, name);
+    }
+    app.accounts.push(labs);
+    app
+}
+
 impl PiluzViewState {
     /// A populated window for screenshots and manual checks: [`demo_app_state`] projected with
     /// the login form closed.
@@ -390,5 +455,10 @@ impl PiluzViewState {
         view.composer.body.set_caret(end);
         view.refresh_autocomplete();
         view
+    }
+
+    /// [`demo_daily_driver_app_state`] projected for the `m4-daily` scene.
+    pub fn demo_daily_driver() -> Self {
+        Self::from_app_state(&demo_daily_driver_app_state())
     }
 }

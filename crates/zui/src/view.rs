@@ -3,20 +3,26 @@
 use std::borrow::Cow;
 
 use rune::{
-    Align, Color, Cx, El, GrowthSpec, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input,
+    Align, Color, Cx, El, GrowthSpec, ScrollSpec, TextEdit, Tx, VisibleRows, col, el, row, text,
+    text_input,
 };
-use zmodel::{ConversationKey, UiAction};
+use zmodel::{ActiveView, ConversationKey, UiAction};
 
 use crate::composer::{self, ComposerMode, EmojiPickerTarget, action_button};
 
 use crate::login::login_view;
 use crate::render_doc::{decode_unicode_emoji, render_doc};
+use crate::shortcuts;
 use crate::state::{
     ChannelRow, DmRow, HasViewState, MessageRow, OrgRailItem, PiluzViewState, ReactionPill,
 };
 use crate::theme::{
     self, BODY, HEADER_HEIGHT, HEADING, MONOGRAM, Palette, RAIL_WIDTH, SECTION, SIDEBAR_WIDTH,
     SMALL, STATUS_HEIGHT, TITLE,
+};
+use crate::virtual_views::{
+    composer_hint, conversation_badge, feed_empty, inbox_view, local_search_badge, search_bar,
+    shortcuts_help, toggle_button, views_section,
 };
 use crate::widget::widget_card;
 
@@ -40,6 +46,7 @@ pub fn view<S: HasViewState>(state: &S, _cx: &mut Cx<S>) -> El {
             .child(sidebar::<S>(&p, v))
             .child(conversation::<S>(&p, v))
     };
+    let help = v.show_shortcuts_help.then(|| shortcuts_help::<S>(&p));
     col()
         .key("window")
         .role("window")
@@ -47,17 +54,22 @@ pub fn view<S: HasViewState>(state: &S, _cx: &mut Cx<S>) -> El {
         .w_full()
         .h_full()
         .fill(p.window)
+        .on_key_preview(shortcuts::preview_key::<S>)
+        .key_layer(shortcuts::layer_key::<S>)
         .child(panes)
         .child(status_bar(&p, v))
+        .children(help)
 }
 
-fn push_action<S: HasViewState>(action: UiAction) -> impl Fn(&mut S) + 'static {
+pub(crate) fn push_action<S: HasViewState>(action: UiAction) -> impl Fn(&mut S) + 'static {
     move |s: &mut S| s.view_state_mut().pending_actions.push(action.clone())
 }
 
 /// Opens `key` from the sidebar. A new Topic in progress goes back to a reply, even when `key`
 /// is already the open Conversation.
-fn open_conversation<S: HasViewState>(key: ConversationKey) -> impl Fn(&mut S) + 'static {
+pub(crate) fn open_conversation<S: HasViewState>(
+    key: ConversationKey,
+) -> impl Fn(&mut S) + 'static {
     move |s: &mut S| {
         let v = s.view_state_mut();
         if matches!(v.composer.mode, Some(ComposerMode::NewTopic { .. })) {
@@ -163,9 +175,37 @@ fn org_tile<S: HasViewState>(p: &Palette, org: &OrgRailItem) -> El {
                 .color(p.text)
                 .a11y_hidden(),
         )
+        .children((org.unread > 0).then(|| {
+            el().key("unread")
+                .absolute(24.0, -4.0)
+                .h(16.0)
+                .min_w(16.0)
+                .px(4.0)
+                .radius(8.0)
+                .center()
+                .fill(p.accent)
+                .role("status")
+                .label(format!("{} unread", org.unread))
+                .child(
+                    text(badge_count(org.unread))
+                        .key("count")
+                        .font(SMALL)
+                        .color(p.accent_text)
+                        .a11y_hidden(),
+                )
+        }))
 }
 
-fn section_label(p: &Palette, key: &'static str, label: &'static str) -> El {
+/// A badge count, capped at `99+`.
+fn badge_count(n: usize) -> String {
+    if n > 99 {
+        "99+".to_owned()
+    } else {
+        n.to_string()
+    }
+}
+
+pub(crate) fn section_label(p: &Palette, key: &'static str, label: &'static str) -> El {
     text(label)
         .key(key)
         .font(SECTION)
@@ -208,7 +248,7 @@ fn empty_label(p: &Palette, key: &'static str, label: &'static str) -> El {
         .py(6.0)
 }
 
-fn unread_badge(p: &Palette, count: usize) -> Option<El> {
+pub(crate) fn unread_badge(p: &Palette, count: usize) -> Option<El> {
     (count > 0).then(|| {
         el().key("unread")
             .h(18.0)
@@ -298,6 +338,16 @@ fn channel_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, ch: &ChannelRow
             .fill(c)
             .a11y_hidden()
     });
+    let mark_read = (ch.unread > 0).then(|| {
+        action_button(
+            p,
+            "mark-read",
+            "Mark read",
+            &format!("Mark #{} read", ch.name),
+        )
+        .on_press(push_action::<S>(UiAction::MarkChannelRead(channel_id)))
+        .mr(8.0)
+    });
     col()
         .key(format!("channel-{}", ch.id.0))
         .child(
@@ -331,7 +381,8 @@ fn channel_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, ch: &ChannelRow
                         .min_w(0.0)
                         .truncate(),
                 )
-                .children(unread_badge(p, ch.unread)),
+                .children(unread_badge(p, ch.unread))
+                .children(mark_read),
         )
         .children(topics)
         .children(new_topic)
@@ -431,6 +482,7 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .pb(12.0)
+                .children(views_section::<S>(p, v))
                 .child(section_label(p, "channels-label", "CHANNELS"))
                 .children(channels)
                 .child(section_label(p, "dms-label", "DIRECT MESSAGES"))
@@ -440,6 +492,18 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
 
 fn message_actions<S: HasViewState>(p: &Palette, m: &MessageRow) -> El {
     let id = m.id;
+    let star = action_button(
+        p,
+        "star",
+        if m.starred { "★" } else { "☆" },
+        if m.starred {
+            "Unstar message"
+        } else {
+            "Star message"
+        },
+    )
+    .checked(m.starred)
+    .on_press(push_action::<S>(UiAction::ToggleStar(id)));
     let react =
         action_button(p, "react", "+", "Add reaction").on_press(move |s: &mut S, tx: &mut Tx| {
             s.view_state_mut()
@@ -463,6 +527,7 @@ fn message_actions<S: HasViewState>(p: &Palette, m: &MessageRow) -> El {
         .key("actions")
         .gap(4.0)
         .center_y()
+        .child(star)
         .child(react)
         .children(edit)
         .children(delete)
@@ -622,18 +687,26 @@ fn message_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, m: &MessageRow)
         render_doc::<S>(v, p, m.id, &m.body)
     };
     let confirm = (v.confirm_delete == Some(m.id)).then(|| confirm_delete_row::<S>(p, m.id));
+    let badge = v.is_feed_view().then(|| conversation_badge::<S>(p, m));
+    let selected = v
+        .selected_message_index
+        .and_then(|i| v.conversation.messages.get(i))
+        .is_some_and(|s| s.id == m.id);
     col()
         .key(format!("msg-{}", m.id.0))
         .role("article")
         .label(m.sender.clone())
+        .a11y_selected(selected)
         .w_full()
         .gap(4.0)
         .px(20.0)
         .py(6.0)
+        .border_sides([0.0, 0.0, 0.0, if selected { 3.0 } else { 0.0 }], p.accent)
+        .children(badge)
         .child(header)
         .children(confirm)
         .child(body)
-        .children(m.widget.as_ref().map(|w| widget_card(p, w)))
+        .children(m.widget.as_ref().map(|w| widget_card::<S>(p, v, m.id, w)))
         .children(reactions)
 }
 
@@ -757,6 +830,9 @@ fn message_list_row<S: HasViewState>(s: &S, i: usize) -> El {
     let v = s.view_state();
     let p = theme::dark();
     if i == 0 {
+        if v.conversation.key.is_none() {
+            return el().key("older").h(0.0);
+        }
         return load_older_row::<S>(&p);
     }
     match v.conversation.messages.get(i - 1) {
@@ -800,65 +876,117 @@ fn empty_state(p: &Palette, v: &PiluzViewState) -> El {
         )
 }
 
-fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
-    let conv = &v.conversation;
-    let (title, subtitle) = if conv.key.is_some() {
-        (
-            conv.title.clone(),
-            match conv.messages.len() {
-                1 => "1 message loaded".to_owned(),
-                n => format!("{n} messages loaded"),
-            },
+/// Hands the visible rows to [`PiluzViewState::record_visible_rows`]. Returns false, as this
+/// is bookkeeping the view does not draw, so no frame or rebuild follows.
+fn note_visible_rows<S: HasViewState>(s: &mut S, rows: VisibleRows) -> bool {
+    s.view_state_mut().record_visible_rows(rows);
+    false
+}
+
+fn message_list<S: HasViewState>(v: &PiluzViewState) -> El {
+    col()
+        .key("messages")
+        .role("log")
+        .label("Messages")
+        .scroll(ScrollSpec { stick_bottom: true })
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .child(
+            col()
+                .key("message-rows")
+                .w_full()
+                .pb(8.0)
+                .growth(GrowthSpec::default())
+                .virtual_rows::<S>(
+                    v.conversation.messages.len() + 1,
+                    ESTIMATED_ROW,
+                    message_list_key::<S>,
+                    message_list_row::<S>,
+                )
+                .virtual_rows_version(v.messages_version)
+                .on_visible_rows_detail::<S>(note_visible_rows::<S>),
         )
+}
+
+fn conversation_header<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let conv = &v.conversation;
+    let in_view = v.active_view.is_some() && conv.key.is_none();
+    let (title, subtitle) = if conv.key.is_some() || in_view {
+        let subtitle = match (&v.active_view, conv.messages.len()) {
+            (Some(ActiveView::Inbox), _) => match v.inbox.len() {
+                1 => "1 unread Conversation".to_owned(),
+                n => format!("{n} unread Conversations"),
+            },
+            (_, 1) => "1 message loaded".to_owned(),
+            (_, n) => format!("{n} messages loaded"),
+        };
+        (conv.title.clone(), subtitle)
     } else {
         (
             "No Conversation selected".to_owned(),
             "Pick a Channel, Topic, or Direct Message".to_owned(),
         )
     };
-    let header = col()
+    let mark_read = conv.key.clone().filter(|_| conv.unread > 0).map(|key| {
+        action_button(p, "mark-read", "Mark read", "Mark Conversation read")
+            .on_press(push_action::<S>(UiAction::MarkConversationRead(key)))
+    });
+    let auto_mark = v.status.has_accounts.then(|| {
+        let on = v.auto_mark_read;
+        toggle_button(p, "auto-mark-read", "Auto-mark read", on)
+            .help(if on {
+                "Messages are marked read as you scroll past them"
+            } else {
+                "Messages stay unread until you mark them"
+            })
+            .on_press(push_action::<S>(UiAction::SetAutoMarkRead(!on)))
+    });
+    let search = v.status.has_accounts.then(|| search_bar::<S>(p, v));
+    row()
         .key("conversation-header")
-        .role("heading")
-        .label(title.clone())
         .h(HEADER_HEIGHT)
         .px(20.0)
-        .gap(2.0)
-        .justify_center()
+        .gap(8.0)
+        .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
-        .child(text(title).key("title").font(HEADING).color(p.text))
         .child(
-            text(subtitle)
-                .key("subtitle")
-                .font(SMALL)
-                .color(p.text_muted),
-        );
+            col()
+                .key("heading")
+                .role("heading")
+                .label(title.clone())
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(title)
+                        .key("title")
+                        .font(HEADING)
+                        .color(p.text)
+                        .truncate(),
+                )
+                .child(
+                    text(subtitle)
+                        .key("subtitle")
+                        .font(SMALL)
+                        .color(p.text_muted)
+                        .truncate(),
+                ),
+        )
+        .children(mark_read)
+        .children(auto_mark)
+        .children(search)
+}
 
-    let body = if conv.messages.is_empty() {
-        empty_state(p, v)
-    } else {
-        col()
-            .key("messages")
-            .role("log")
-            .label("Messages")
-            .scroll(ScrollSpec { stick_bottom: true })
-            .grow(1.0)
-            .min_h(0.0)
-            .w_full()
-            .child(
-                col()
-                    .key("message-rows")
-                    .w_full()
-                    .pb(8.0)
-                    .growth(GrowthSpec::default())
-                    .virtual_rows::<S>(
-                        conv.messages.len() + 1,
-                        ESTIMATED_ROW,
-                        message_list_key::<S>,
-                        message_list_row::<S>,
-                    )
-                    .virtual_rows_version(v.messages_version),
-            )
+fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let conv = &v.conversation;
+    let body = match &v.active_view {
+        Some(ActiveView::Inbox) => inbox_view::<S>(p, v),
+        _ if v.is_feed_view() && conv.messages.is_empty() => feed_empty(p, v),
+        _ if conv.messages.is_empty() => empty_state(p, v),
+        _ => message_list::<S>(v),
     };
+    let local_badge = v.is_feed_view().then(|| local_search_badge(p, v)).flatten();
 
     let typing = conv.typing_label.as_ref().map(|label| {
         row()
@@ -877,6 +1005,26 @@ fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                     .a11y_hidden(),
             )
     });
+    let composer = if v.hides_composer() {
+        composer_hint(p)
+    } else {
+        composer::composer::<S>(p, v)
+    };
+    // The emoji picker (reactions work in every view) and the write-error banner, outside the
+    // composer so the read-only views show them. The wrapper exists only while one is open.
+    let overlays: Vec<El> = composer::emoji_picker::<S>(p, v)
+        .into_iter()
+        .chain(composer::write_error_banner::<S>(p, v))
+        .collect();
+    let overlays = (!overlays.is_empty()).then(|| {
+        col()
+            .key("composer-overlays")
+            .w_full()
+            .px(20.0)
+            .pb(6.0)
+            .gap(6.0)
+            .children(overlays)
+    });
     col()
         .key("conversation")
         .role("main")
@@ -885,10 +1033,12 @@ fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .h_full()
         .fill(p.content)
         .on_drop_files(composer::drop_files::<S>)
-        .child(header)
+        .child(conversation_header::<S>(p, v))
+        .children(local_badge)
         .child(body)
         .children(typing)
-        .child(composer::composer::<S>(p, v))
+        .children(overlays)
+        .child(composer)
 }
 
 fn status_bar(p: &Palette, v: &PiluzViewState) -> El {
