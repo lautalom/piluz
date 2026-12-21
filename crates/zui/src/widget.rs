@@ -1,15 +1,103 @@
-//! Read-only poll and todo cards.
+//! Poll and todo cards: vote, add an option, tick a task, add a task.
+//!
+//! The "Add option" and "Add task" fields keep their text in
+//! [`PiluzViewState::widget_drafts`] by message, so a draft survives the row scrolling out of
+//! the virtual list.
 
-use rune::{El, col, el, row, text};
-use zmodel::{PollView, TodoView, WidgetView};
+use rune::{Align, El, TextEdit, Tx, col, el, row, text, text_input};
+use zmodel::{MessageId, PollView, TodoView, UiAction, UserId, WidgetView};
 
+use crate::composer::action_button;
+use crate::state::{HasViewState, PiluzViewState};
 use crate::theme::{BODY, HEADING, MONO, Palette, SMALL};
 
-pub(crate) fn widget_card(p: &Palette, widget: &WidgetView) -> El {
+pub(crate) fn widget_card<S: HasViewState>(
+    p: &Palette,
+    v: &PiluzViewState,
+    message_id: MessageId,
+    widget: &WidgetView,
+) -> El {
+    let draft = v.widget_drafts.get(&message_id);
     match widget {
-        WidgetView::Poll(poll) => poll_card(p, poll),
-        WidgetView::Todo(todo) => todo_card(p, todo),
+        WidgetView::Poll(poll) => poll_card::<S>(p, message_id, v.current_user, draft, poll),
+        WidgetView::Todo(todo) => todo_card::<S>(p, message_id, draft, todo),
     }
+}
+
+/// What submitting an "Add" field queues, given its trimmed text.
+#[derive(Clone, Copy)]
+enum AddKind {
+    PollOption,
+    TodoTask,
+}
+
+/// Takes the trimmed draft of `message_id`'s add field and queues the matching action. A blank
+/// draft queues nothing.
+fn submit_widget_draft(v: &mut PiluzViewState, message_id: MessageId, kind: AddKind) {
+    let Some(draft) = v.widget_drafts.get_mut(&message_id) else {
+        return;
+    };
+    let entry = draft.text.trim().to_owned();
+    if entry.is_empty() {
+        return;
+    }
+    draft.replace_text(String::new());
+    v.pending_actions.push(match kind {
+        AddKind::PollOption => UiAction::PollAddOption {
+            message_id,
+            option_text: entry,
+        },
+        AddKind::TodoTask => UiAction::TodoAddTask {
+            message_id,
+            task: entry,
+            desc: String::new(),
+        },
+    });
+}
+
+/// The inline "Add option" or "Add task" field with its Add button.
+fn add_row<S: HasViewState>(
+    p: &Palette,
+    message_id: MessageId,
+    draft: Option<&TextEdit>,
+    kind: AddKind,
+) -> El {
+    let empty = TextEdit::default();
+    let edit = draft.unwrap_or(&empty);
+    let (key, placeholder, button_label) = match kind {
+        AddKind::PollOption => ("add-option", "Add option", "Add poll option"),
+        AddKind::TodoTask => ("add-task", "Add task", "Add task"),
+    };
+    let submit = move |s: &mut S| submit_widget_draft(s.view_state_mut(), message_id, kind);
+    row()
+        .key(key)
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(
+            text_input(edit, BODY)
+                .key("input")
+                .single_line()
+                .label(placeholder)
+                .placeholder(placeholder, p.text_faint)
+                .color(p.text)
+                .grow(1.0)
+                .min_w(0.0)
+                .h(28.0)
+                .px(8.0)
+                .align_y(Align::Center)
+                .radius(6.0)
+                .fill(p.window)
+                .border(1.0, p.hairline)
+                .on_edit(move |s: &mut S| {
+                    s.view_state_mut()
+                        .widget_drafts
+                        .entry(message_id)
+                        .or_default()
+                })
+                .on_submit(move |s: &mut S, _tx: &mut Tx| submit(s)),
+        )
+        .child(action_button(p, "submit", "Add", button_label).on_press(submit))
 }
 
 fn card(p: &Palette) -> El {
@@ -23,7 +111,13 @@ fn card(p: &Palette) -> El {
         .border(1.0, p.hairline)
 }
 
-fn poll_card(p: &Palette, poll: &PollView) -> El {
+fn poll_card<S: HasViewState>(
+    p: &Palette,
+    message_id: MessageId,
+    me: Option<UserId>,
+    draft: Option<&TextEdit>,
+    poll: &PollView,
+) -> El {
     let total: usize = poll.options.iter().map(|o| o.voter_ids.len()).sum();
     let question = if poll.question.is_empty() {
         "Poll"
@@ -32,6 +126,11 @@ fn poll_card(p: &Palette, poll: &PollView) -> El {
     };
     let options = poll.options.iter().enumerate().map(|(i, o)| {
         let votes = o.voter_ids.len();
+        let voted_by_me = me.is_some_and(|me| o.voter_ids.contains(&me));
+        let vote = UiAction::PollVote {
+            message_id,
+            option_key: o.key.clone(),
+        };
         let (filled, rest) = if total == 0 {
             (0.0, 1.0)
         } else {
@@ -52,16 +151,26 @@ fn poll_card(p: &Palette, poll: &PollView) -> El {
                     .fill(p.accent)
             }))
             .children((rest > 0.0).then(|| el().key("rest").grow(rest).h(4.0)));
+        let mut label = format!(
+            "{}: {votes} vote{}",
+            o.text,
+            if votes == 1 { "" } else { "s" }
+        );
+        if voted_by_me {
+            label.push_str(", your vote");
+        }
         col()
             .key(format!("option-{i}"))
             .w_full()
             .gap(4.0)
-            .role("listitem")
-            .label(format!(
-                "{}: {votes} vote{}",
-                o.text,
-                if votes == 1 { "" } else { "s" }
-            ))
+            .padding(6.0)
+            .radius(6.0)
+            .role("button")
+            .label(label)
+            .checked(voted_by_me)
+            .border(1.0, if voted_by_me { p.accent } else { p.raised })
+            .hover(p.hairline)
+            .on_press(move |s: &mut S| s.view_state_mut().pending_actions.push(vote.clone()))
             .child(
                 row()
                     .key("line")
@@ -108,18 +217,21 @@ fn poll_card(p: &Palette, poll: &PollView) -> El {
                 .wrap(),
         )
         .children(options)
+        .child(add_row::<S>(p, message_id, draft, AddKind::PollOption))
         .child(
-            text(format!(
-                "{total} vote{} · read-only",
-                if total == 1 { "" } else { "s" }
-            ))
-            .key("total")
-            .font(SMALL)
-            .color(p.text_faint),
+            text(format!("{total} vote{}", if total == 1 { "" } else { "s" }))
+                .key("total")
+                .font(SMALL)
+                .color(p.text_faint),
         )
 }
 
-fn todo_card(p: &Palette, todo: &TodoView) -> El {
+fn todo_card<S: HasViewState>(
+    p: &Palette,
+    message_id: MessageId,
+    draft: Option<&TextEdit>,
+    todo: &TodoView,
+) -> El {
     let title = if todo.title.is_empty() {
         "Task list"
     } else {
@@ -146,15 +258,23 @@ fn todo_card(p: &Palette, todo: &TodoView) -> El {
                 .w_full()
                 .wrap()
         });
+        let toggle = UiAction::TodoToggleTask {
+            message_id,
+            task_key: t.key.clone(),
+        };
         row()
             .key(format!("task-{i}"))
             .w_full()
             .gap(8.0)
+            .padding(4.0)
+            .radius(6.0)
             .items_start()
             .role("checkbox")
             .label(t.task.clone())
             .checked(t.completed)
-            .read_only(true)
+            .read_only(false)
+            .hover(p.hairline)
+            .on_press(move |s: &mut S| s.view_state_mut().pending_actions.push(toggle.clone()))
             .child(
                 text(if t.completed { "[x]" } else { "[ ]" })
                     .key("box")
@@ -184,4 +304,5 @@ fn todo_card(p: &Palette, todo: &TodoView) -> El {
                 .wrap(),
         )
         .children(tasks)
+        .child(add_row::<S>(p, message_id, draft, AddKind::TodoTask))
 }

@@ -5,8 +5,8 @@ use std::fmt;
 
 use rune::{Pixels, TextEdit};
 use zmodel::{
-    AccountId, AccountState, AppState, ChannelId, ConnectionState, ConversationKey, MessageId,
-    UiAction, UserId, WidgetView,
+    AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionState, ConversationKey,
+    MessageId, MessageView, UiAction, UserId, WidgetView,
 };
 use zrender::{Block, Inline, RenderDoc};
 
@@ -76,6 +76,42 @@ pub struct SidebarView {
     pub organization_name: String,
     pub channels: Vec<ChannelRow>,
     pub direct_messages: Vec<DmRow>,
+    /// Unread messages outside muted Topics and Channels, for the Inbox badge.
+    pub inbox_unread: usize,
+    /// Unread mentions, for the Mentions badge.
+    pub mention_count: usize,
+    /// Starred messages, for the Starred badge.
+    pub starred_count: usize,
+}
+
+/// One unread Conversation in the Inbox view. `Debug` omits the label, which holds the
+/// Topic name or the Direct Message participants.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InboxRow {
+    pub conversation: ConversationKey,
+    /// `#channel › topic` with the Topic's display casing, or the Direct Message label.
+    pub label: String,
+    pub unread: usize,
+    /// A direct or group mention of the user among the unread messages.
+    pub has_mention: bool,
+    /// A channel or topic wildcard mention among the unread messages.
+    pub has_wildcard_mention: bool,
+}
+
+impl fmt::Debug for InboxRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.conversation {
+            ConversationKey::ChannelTopic { .. } => "ChannelTopic",
+            ConversationKey::DirectMessage(_) => "DirectMessage",
+        };
+        f.debug_struct("InboxRow")
+            .field("kind", &kind)
+            .field("label_len", &self.label.len())
+            .field("unread", &self.unread)
+            .field("has_mention", &self.has_mention)
+            .field("has_wildcard_mention", &self.has_wildcard_mention)
+            .finish()
+    }
 }
 
 /// One emoji under a message: how many users reacted with it and whether the current user
@@ -105,6 +141,12 @@ pub struct MessageRow {
     pub last_edit_timestamp: Option<i64>,
     /// In the model's `(reaction_type, emoji_code)` order.
     pub reactions: Vec<ReactionPill>,
+    pub starred: bool,
+    pub unread: bool,
+    /// The Conversation the message belongs to; feed views show it above the message.
+    pub conversation: ConversationKey,
+    /// `#channel › topic` or the Direct Message label.
+    pub conversation_label: String,
 }
 
 impl fmt::Debug for MessageRow {
@@ -117,6 +159,8 @@ impl fmt::Debug for MessageRow {
             .field("blocks", &self.body.blocks.len())
             .field("has_widget", &self.widget.is_some())
             .field("reactions", &self.reactions.len())
+            .field("starred", &self.starred)
+            .field("unread", &self.unread)
             .finish_non_exhaustive()
     }
 }
@@ -128,6 +172,8 @@ pub struct ConversationView {
     pub messages: Vec<MessageRow>,
     /// "Iago is typing…" and similar, or `None` when nobody else is typing here.
     pub typing_label: Option<String>,
+    /// Unread messages in the open Conversation; 0 in the virtual views.
+    pub unread: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -293,6 +339,31 @@ pub struct PiluzViewState {
     pub confirm_delete: Option<MessageId>,
     /// Files attached since `app` last called [`PiluzViewState::drain_uploads`].
     pub pending_uploads: Vec<PendingUpload>,
+    /// What the main pane shows, as the model last said.
+    pub active_view: Option<ActiveView>,
+    /// Unread Conversations for the Inbox view, newest unread first.
+    pub inbox: Vec<InboxRow>,
+    /// The active feed view waits for its first page.
+    pub feed_loading: bool,
+    /// The feed holds offline search results from the local cache.
+    pub search_is_local: bool,
+    /// Mark messages read as they scroll into view.
+    pub auto_mark_read: bool,
+    /// The signed-in user of the active Organization, for poll votes.
+    pub current_user: Option<UserId>,
+    /// The search field in the Conversation pane header.
+    pub search: TextEdit,
+    /// The query of the last `ActiveView::Search` copied into `search`.
+    search_synced: Option<String>,
+    /// The message `j`, `k`, and the arrow keys moved to, by index into
+    /// `conversation.messages`.
+    pub selected_message_index: Option<usize>,
+    pub show_shortcuts_help: bool,
+    /// Unread messages that were on screen while auto-mark-read was on, waiting for `app` to
+    /// drain them with [`PiluzViewState::drain_seen_messages`].
+    pub pending_seen_messages: Vec<MessageId>,
+    /// The "Add option" and "Add task" fields of poll and todo cards, by message.
+    pub widget_drafts: BTreeMap<MessageId, TextEdit>,
 }
 
 impl fmt::Debug for PiluzViewState {
@@ -317,6 +388,16 @@ impl fmt::Debug for PiluzViewState {
             .field("emoji_picker", &self.emoji_picker)
             .field("confirm_delete", &self.confirm_delete)
             .field("pending_uploads", &self.pending_uploads)
+            .field("active_view", &self.active_view)
+            .field("inbox", &self.inbox)
+            .field("feed_loading", &self.feed_loading)
+            .field("search_is_local", &self.search_is_local)
+            .field("auto_mark_read", &self.auto_mark_read)
+            .field("search_len", &self.search.text.len())
+            .field("selected_message_index", &self.selected_message_index)
+            .field("show_shortcuts_help", &self.show_shortcuts_help)
+            .field("pending_seen_messages", &self.pending_seen_messages.len())
+            .field("widget_drafts", &self.widget_drafts.len())
             .finish()
     }
 }
@@ -375,9 +456,10 @@ impl PiluzViewState {
 
     /// Re-projects `app` into the model-derived fields. UI-local state (media, spoilers,
     /// collapsed Channels, the login form, and pending intents) is kept. `messages_version`
-    /// changes only when the Conversation or its messages do, or the edit box or a Delete
-    /// confirmation changes how a row draws. Composer text follows the rules of
-    /// [`PiluzViewState::sync_composer_from_app_state`].
+    /// changes only when the view, the Conversation, or its messages do, or the edit box, a
+    /// Delete confirmation, or the selected message changes how a row draws. Composer text
+    /// follows the rules of [`PiluzViewState::sync_composer_from_app_state`]. The search field
+    /// takes the model's query only when that query changes.
     pub fn sync_from_app_state(&mut self, app: &AppState) {
         self.organizations = app
             .accounts
@@ -403,22 +485,135 @@ impl PiluzViewState {
             total_unread: app.total_unread(),
         };
 
-        let (sidebar, conversation) = match app.active() {
+        let acct = app.active();
+        let (sidebar, conversation) = match acct {
             Some(acct) => (self.project_sidebar(acct), project_conversation(acct)),
             None => (SidebarView::default(), ConversationView::default()),
         };
+        let active_view = acct.and_then(|a| a.active_view.clone());
         self.sidebar = sidebar;
-        if conversation.key != self.conversation.key
-            || conversation.messages != self.conversation.messages
-        {
+        self.inbox = acct.map(project_inbox).unwrap_or_default();
+        self.feed_loading = acct.is_some_and(|a| a.feed_loading);
+        self.search_is_local = acct.is_some_and(|a| a.search_is_local);
+        self.auto_mark_read = acct.is_some_and(|a| a.auto_mark_read);
+        self.current_user = acct.and_then(|a| a.user_id);
+        let view_changed =
+            conversation.key != self.conversation.key || active_view != self.active_view;
+        if view_changed || conversation.messages != self.conversation.messages {
             self.messages_version = self.messages_version.wrapping_add(1);
         }
-        if conversation.key != self.conversation.key {
+        if view_changed {
             self.emoji_picker = None;
             self.confirm_delete = None;
+            self.selected_message_index = None;
+        } else if let Some(i) = self.selected_message_index {
+            self.selected_message_index = conversation
+                .messages
+                .len()
+                .checked_sub(1)
+                .map(|last| i.min(last));
         }
+        self.active_view = active_view;
         self.conversation = conversation;
         self.sync_composer_inner(app, true);
+        self.sync_search_from_view();
+    }
+
+    /// Copies the model's search query into the search field when it differs from the query
+    /// copied last time, so typing in the field is never overwritten by the same query.
+    fn sync_search_from_view(&mut self) {
+        let query = match &self.active_view {
+            Some(ActiveView::Search { query }) => Some(query),
+            _ => None,
+        };
+        if query == self.search_synced.as_ref() {
+            return;
+        }
+        if let Some(query) = query
+            && self.search.text != *query
+        {
+            self.search.replace_text(query.clone());
+            self.search.set_caret(query.len());
+        }
+        self.search_synced = query.cloned();
+    }
+
+    /// Drops UI state tied to the Organization being left: search text, widget drafts, the
+    /// selected message, and messages seen but not yet drained.
+    pub(crate) fn clear_virtual_view_ui(&mut self) {
+        if !self.search.text.is_empty() {
+            self.search.replace_text(String::new());
+        }
+        self.search_synced = None;
+        self.widget_drafts.clear();
+        self.pending_seen_messages.clear();
+        self.selected_message_index = None;
+    }
+
+    /// Messages that scrolled into view while auto-mark-read was on, for `app` to mark read.
+    pub fn drain_seen_messages(&mut self) -> Vec<MessageId> {
+        std::mem::take(&mut self.pending_seen_messages)
+    }
+
+    /// Whether the main pane shows a feed of messages from many Conversations.
+    pub fn is_feed_view(&self) -> bool {
+        matches!(
+            self.active_view,
+            Some(
+                ActiveView::CombinedFeed
+                    | ActiveView::Starred
+                    | ActiveView::Mentions
+                    | ActiveView::Search { .. }
+            )
+        )
+    }
+
+    /// Whether the main pane has no reply composer: the Inbox and the read-only feeds.
+    pub fn hides_composer(&self) -> bool {
+        matches!(
+            self.active_view,
+            Some(
+                ActiveView::Inbox
+                    | ActiveView::Starred
+                    | ActiveView::Mentions
+                    | ActiveView::Search { .. }
+            )
+        )
+    }
+
+    /// Moves the selected message by `delta`, clamped to the list, and redraws the rows.
+    pub fn move_message_selection(&mut self, delta: isize) {
+        let n = self.conversation.messages.len();
+        if n == 0 {
+            return;
+        }
+        let next = match self.selected_message_index {
+            None if delta < 0 => n - 1,
+            None => 0,
+            Some(i) => i.saturating_add_signed(delta).min(n - 1),
+        };
+        if self.selected_message_index != Some(next) {
+            self.selected_message_index = Some(next);
+            self.messages_version = self.messages_version.wrapping_add(1);
+        }
+    }
+
+    /// Queues unread messages among `ids` for [`PiluzViewState::drain_seen_messages`], each
+    /// once, when auto-mark-read is on.
+    pub(crate) fn note_seen(&mut self, ids: impl IntoIterator<Item = MessageId>) {
+        if !self.auto_mark_read {
+            return;
+        }
+        for id in ids {
+            let unread = self
+                .conversation
+                .messages
+                .iter()
+                .any(|m| m.id == id && m.unread);
+            if unread && !self.pending_seen_messages.contains(&id) {
+                self.pending_seen_messages.push(id);
+            }
+        }
     }
 
     fn project_sidebar(&self, acct: &AccountState) -> SidebarView {
@@ -472,6 +667,9 @@ impl PiluzViewState {
             organization_name: acct.realm_name.clone(),
             channels,
             direct_messages,
+            inbox_unread: acct.unread.total_unread_count(),
+            mention_count: acct.unread.mention_count(),
+            starred_count: acct.starred_ids.len(),
         }
     }
 
@@ -499,52 +697,124 @@ impl PiluzViewState {
     }
 }
 
-fn project_conversation(acct: &AccountState) -> ConversationView {
-    let title = match &acct.active_conversation {
-        Some(ConversationKey::ChannelTopic { channel_id, topic }) => {
+/// `#channel › topic` for a Channel Topic, or the Direct Message label.
+pub(crate) fn conversation_label(acct: &AccountState, key: &ConversationKey) -> String {
+    match key {
+        ConversationKey::ChannelTopic { channel_id, topic } => {
             let channel = acct
                 .channels
                 .get(channel_id)
                 .map_or("unknown", |c| c.name.as_str());
             format!("#{channel} › {topic}")
         }
-        Some(ConversationKey::DirectMessage(users)) => dm_label(acct, users),
-        None => String::new(),
-    };
+        ConversationKey::DirectMessage(users) => dm_label(acct, users),
+    }
+}
+
+fn project_message(acct: &AccountState, m: &MessageView) -> MessageRow {
+    MessageRow {
+        id: m.id,
+        sender_id: m.sender_id,
+        is_mine: acct.user_id == Some(m.sender_id),
+        sender: m.sender_name.clone(),
+        timestamp: m.timestamp,
+        body: m.body.clone(),
+        widget: m.widget.clone(),
+        last_edit_timestamp: m.last_edit_timestamp,
+        reactions: m
+            .reactions
+            .iter()
+            .map(|r| ReactionPill {
+                emoji_name: r.emoji_name.clone(),
+                emoji_code: r.emoji_code.clone(),
+                reaction_type: r.reaction_type.clone(),
+                count: r.user_ids.len(),
+                reacted_by_me: acct.user_id.is_some_and(|me| r.user_ids.contains(&me)),
+            })
+            .collect(),
+        starred: acct.starred_ids.contains(&m.id),
+        unread: acct.unread.is_unread(m.id),
+        conversation: m.conversation.clone(),
+        conversation_label: conversation_label(acct, &m.conversation),
+    }
+}
+
+/// The title of a virtual view's pane header.
+fn view_title(view: &ActiveView) -> &'static str {
+    match view {
+        ActiveView::Inbox => "Inbox",
+        ActiveView::CombinedFeed => "Combined Feed",
+        ActiveView::Starred => "Starred messages",
+        ActiveView::Mentions => "Mentions",
+        ActiveView::Search { .. } => "Search results",
+        ActiveView::Conversation(_) => "",
+    }
+}
+
+fn project_conversation(acct: &AccountState) -> ConversationView {
+    match &acct.active_view {
+        Some(view @ ActiveView::Inbox) => {
+            return ConversationView {
+                title: view_title(view).to_owned(),
+                ..ConversationView::default()
+            };
+        }
+        Some(
+            view @ (ActiveView::CombinedFeed
+            | ActiveView::Starred
+            | ActiveView::Mentions
+            | ActiveView::Search { .. }),
+        ) => {
+            return ConversationView {
+                title: view_title(view).to_owned(),
+                messages: acct
+                    .feed_messages
+                    .iter()
+                    .map(|m| project_message(acct, m))
+                    .collect(),
+                ..ConversationView::default()
+            };
+        }
+        Some(ActiveView::Conversation(_)) | None => {}
+    }
+    let title = acct
+        .active_conversation
+        .as_ref()
+        .map(|key| conversation_label(acct, key))
+        .unwrap_or_default();
     let typing_label = acct
         .active_conversation
         .as_ref()
         .and_then(|conv| typing_label(acct, conv));
+    let unread = acct
+        .active_conversation
+        .as_ref()
+        .map_or(0, |conv| acct.unread.unread_ids(conv).len());
     ConversationView {
         key: acct.active_conversation.clone(),
         title,
         messages: acct
             .messages
             .iter()
-            .map(|m| MessageRow {
-                id: m.id,
-                sender_id: m.sender_id,
-                is_mine: acct.user_id == Some(m.sender_id),
-                sender: m.sender_name.clone(),
-                timestamp: m.timestamp,
-                body: m.body.clone(),
-                widget: m.widget.clone(),
-                last_edit_timestamp: m.last_edit_timestamp,
-                reactions: m
-                    .reactions
-                    .iter()
-                    .map(|r| ReactionPill {
-                        emoji_name: r.emoji_name.clone(),
-                        emoji_code: r.emoji_code.clone(),
-                        reaction_type: r.reaction_type.clone(),
-                        count: r.user_ids.len(),
-                        reacted_by_me: acct.user_id.is_some_and(|me| r.user_ids.contains(&me)),
-                    })
-                    .collect(),
-            })
+            .map(|m| project_message(acct, m))
             .collect(),
         typing_label,
+        unread,
     }
+}
+
+fn project_inbox(acct: &AccountState) -> Vec<InboxRow> {
+    acct.unread
+        .inbox_entries()
+        .into_iter()
+        .map(|e| InboxRow {
+            label: conversation_label(acct, &e.conversation),
+            conversation: e.conversation,
+            unread: e.unread_count,
+            has_mention: e.has_mention,
+            has_wildcard_mention: e.has_wildcard_mention,
+        })
+        .collect()
 }
 
 /// Who is typing in `conv`, by name: one, two, or the first two and a count of the rest.

@@ -14,9 +14,11 @@ mod demo;
 mod emoji;
 mod login;
 mod render_doc;
+mod shortcuts;
 mod state;
 mod theme;
 mod view;
+mod virtual_views;
 mod widget;
 
 #[cfg(test)]
@@ -31,13 +33,15 @@ pub use composer::{
     EditBoxState, EmojiPickerState, EmojiPickerTarget, PendingUpload,
 };
 pub use demo::{
-    DEMO_REALM, DEMO_WRITE_DRAFT, demo_app_state, demo_live_app_state, demo_write_app_state,
+    DEMO_REALM, DEMO_WRITE_DRAFT, demo_app_state, demo_daily_driver_app_state, demo_live_app_state,
+    demo_write_app_state,
 };
 pub use emoji::{EmojiEntry, UNICODE_EMOJI, UnicodeEmoji, search_emoji};
+pub use rune_kit::math::Client as MathClient;
 pub use state::{
-    ChannelRow, ConversationView, DmRow, HasViewState, LoginFormState, LoginSubmission, MessageRow,
-    OrgRailItem, PiluzViewState, ReactionPill, SIDEBAR_TOPIC_CAP, SidebarView, StatusView,
-    TopicRow,
+    ChannelRow, ConversationView, DmRow, HasViewState, InboxRow, LoginFormState, LoginSubmission,
+    MessageRow, OrgRailItem, PiluzViewState, ReactionPill, SIDEBAR_TOPIC_CAP, SidebarView,
+    StatusView, TopicRow,
 };
 pub use view::view;
 pub use zmodel::UiAction;

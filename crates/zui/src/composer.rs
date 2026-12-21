@@ -546,13 +546,15 @@ impl PiluzViewState {
     }
 
     /// Drops UI state that belongs to the Organization being left: the emoji picker, a pending
-    /// Delete confirmation, and a file picker error.
+    /// Delete confirmation, a file picker error, and the virtual-view state listed on
+    /// `clear_virtual_view_ui`.
     fn clear_account_ui(&mut self) {
         self.emoji_picker = None;
         self.composer.attach_error = None;
         if self.confirm_delete.take().is_some() {
             self.messages_version = self.messages_version.wrapping_add(1);
         }
+        self.clear_virtual_view_ui();
     }
 
     /// Mirrors the model's edit box. `force` reloads it even when the flags and message ID
