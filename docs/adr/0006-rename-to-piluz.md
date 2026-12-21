@@ -1,6 +1,6 @@
 # Rename the product from Zune to Piluz
 
-The product name is Piluz. The working name Zune collided with existing software and with a Microsoft product name, so every user-visible identity moved to Piluz: the binary (`piluz`), the keyring service (`io.piluz.client`), the data directory (`piluz` on Unix, `Piluz` on macOS and Windows), the data directory override (`PILUZ_DATA_DIR`), the URL scheme (`piluz://`), `PiluzViewState`, and `DeepLinkHandler::register_piluz_scheme`. Cargo package names (`app`, `zapi`, `zmodel`, `zsync`, `zstore`, `zrender`, `zui`, `zplatform`, `zfixture`, `zmock`) are unchanged, so `Cargo.lock` is unchanged.
+The product name is Piluz. The working name Zune collided with existing software and with a Microsoft product name, so every user-visible identity moved to Piluz: the binary (`piluz`), the keyring service (`io.piluz.client`), the data directory (`piluz` on Unix, `Piluz` on macOS and Windows), the data directory override (`PILUZ_DATA_DIR`), the log level variable (`PILUZ_LOG`), the URL scheme (`piluz://`), `PiluzViewState`, and `DeepLinkHandler::register_piluz_scheme`. Cargo package names (`app`, `zapi`, `zmodel`, `zsync`, `zstore`, `zrender`, `zui`, `zplatform`, `zfixture`, `zmock`) are unchanged, so `Cargo.lock` is unchanged.
 
 ## Name search
 

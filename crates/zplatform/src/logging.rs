@@ -22,7 +22,7 @@ pub const REDACTED_EMAIL: &str = "[REDACTED_EMAIL]";
 
 /// Environment variable read by [`init_redacting_tracing`] to pick the log level
 /// (`error`, `warn`, `info`, `debug`, `trace`, or `off`). Defaults to `info`.
-pub const LOG_LEVEL_ENV: &str = "ZUNE_LOG";
+pub const LOG_LEVEL_ENV: &str = "PILUZ_LOG";
 
 /// Field names whose values are always redacted, matched case-insensitively against whole
 /// words (ASCII letters, digits, and `_`) in `key=value`, `key: value`, and JSON
