@@ -712,22 +712,27 @@ fn banners<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
             }),
         ));
     }
-    if let Some(reason) = &c.write_error {
-        out.push(banner(p, "write-error", "alert", reason, true).child(
-            small_button(p, "dismiss", "Dismiss", false).on_press(|s: &mut S| {
-                s.view_state_mut()
-                    .pending_actions
-                    .push(UiAction::DismissWriteError);
-            }),
-        ));
-    }
     out
 }
 
+/// A failed edit, delete, or reaction with its Dismiss button. Drawn above the composer by
+/// the Conversation pane, so it shows in the read-only views too.
+pub(crate) fn write_error_banner<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
+    let reason = v.composer.write_error.as_ref()?;
+    Some(banner(p, "write-error", "alert", reason, true).child(
+        small_button(p, "dismiss", "Dismiss", false).on_press(|s: &mut S| {
+            s.view_state_mut()
+                .pending_actions
+                .push(UiAction::DismissWriteError);
+        }),
+    ))
+}
+
 /// Routes keys to the open autocomplete popup while the composer body has focus. Keys typed
-/// into another field (the emoji search, a message edit box) pass through.
-fn autocomplete_key(v: &mut PiluzViewState, ev: &KeyEvent) -> bool {
-    if v.composer.autocomplete.is_none() || !v.composer.body.focused {
+/// into another field (the emoji search, a message edit box) pass through, and so does
+/// everything while the emoji picker is open. The window's `on_key_preview` calls it.
+pub(crate) fn autocomplete_key(v: &mut PiluzViewState, ev: &KeyEvent) -> bool {
+    if v.composer.autocomplete.is_none() || !v.composer.body.focused || v.emoji_picker.is_some() {
         return false;
     }
     let m = ev.mods;
@@ -800,9 +805,6 @@ fn autocomplete_popup<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Optio
             .radius(8.0)
             .fill(p.sidebar)
             .border(1.0, p.hairline)
-            .key_layer(|s: &mut S, ev: &KeyEvent, _tx: &mut Tx| {
-                autocomplete_key(s.view_state_mut(), ev)
-            })
             .children(rows),
     )
 }
@@ -952,8 +954,9 @@ pub(crate) fn drop_files<S: HasViewState>(s: &mut S, paths: &[PathBuf], _tx: &mu
         }));
 }
 
-/// The composer area: banners, the autocomplete popup, the emoji picker, the Topic name in
-/// new-Topic mode, the body, and the Attach, Emoji, and Send buttons.
+/// The composer area: banners, the autocomplete popup, the Topic name in new-Topic mode, the
+/// body, and the Attach, Emoji, and Send buttons. The emoji picker and the write-error banner
+/// sit above it in the Conversation pane, which also draws them where the composer is hidden.
 pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let c = &v.composer;
     let Some(mode) = &c.mode else {
@@ -1101,7 +1104,6 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .pb(12.0)
         .gap(6.0)
         .children(banners::<S>(p, v))
-        .children(emoji_picker::<S>(p, v))
         .children(autocomplete_popup::<S>(p, v))
         .children(topic_row)
         .child(body)

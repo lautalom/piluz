@@ -1,23 +1,23 @@
 //! Keyboard shortcuts for the main window.
 //!
-//! Two handlers on the root element share the work, because Rune routes a key differently
-//! depending on where focus is (see Gap 12 in `docs/rune-gaps.md`):
+//! Two handlers on the `"window"` element share the work, because Rune routes a key
+//! differently depending on where focus is (see Gap 12 in `docs/rune-gaps.md`):
 //!
-//! - [`preview_key`] is the root's `on_key_preview`. It runs from the root down to the focused
-//!   element before text editing, so it sees keys typed into any text field. It handles only
-//!   the chords that must work while typing: `Cmd/Ctrl+1` to `Cmd/Ctrl+9` and `Escape`.
-//! - [`layer_key`] is the root's `key_layer`. With nothing focused it runs first; with focus
-//!   inside the window it runs at the window boundary, after the focused element passed the
-//!   key on. It handles the chords above plus the single-key shortcuts, and checks
-//!   [`Tx::text_focused`] so typing `i` or `j` into a text field never fires them.
-//!
-//! While the autocomplete popup is open its own `key_layer` is the active one, and the
-//! window's layer does not run; the preview still does.
+//! - [`preview_key`] is the window's `on_key_preview`. It runs from the root down to the
+//!   focused element before text editing, so it sees keys typed into any text field. It
+//!   handles the chords that must work while typing (`Cmd/Ctrl+1` to `Cmd/Ctrl+9` and
+//!   `Escape`) and the autocomplete popup's keys while the composer body has focus.
+//! - [`layer_key`] is the window's `key_layer`, the only `key_layer` outside the shortcuts
+//!   help dialog. Rune runs one layer at a time, so a second layer elsewhere would switch this
+//!   one off while it is mounted. With nothing focused it runs first; with focus inside the
+//!   window it runs at the window boundary, after the focused element passed the key on. It
+//!   handles the chords above plus the single-key shortcuts, and checks [`Tx::text_focused`]
+//!   and the edit box so typing `i` or `j` into a text field never fires them.
 
 use rune::{Key, KeyEvent, Tx};
 use zmodel::{ActiveView, ConversationKey, UiAction, VisibilityPolicy};
 
-use crate::composer::ComposerMode;
+use crate::composer::{ComposerMode, autocomplete_key};
 use crate::state::{HasViewState, PiluzViewState};
 
 /// Key of the search field in the Conversation pane header.
@@ -102,10 +102,10 @@ pub(crate) fn preview_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx
     if let Some(index) = account_chord(ev) {
         return select_account(v, index);
     }
-    if ev.key == Key::Escape && !has_command_mods(ev) {
-        return escape(v, tx);
+    if ev.key == Key::Escape && !has_command_mods(ev) && escape(v, tx) {
+        return true;
     }
-    false
+    autocomplete_key(v, ev)
 }
 
 fn has_command_mods(ev: &KeyEvent) -> bool {
@@ -125,7 +125,10 @@ pub(crate) fn layer_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) 
     if ev.key == Key::Escape {
         return escape(v, tx);
     }
-    if tx.text_focused() || v.login.open {
+    // `Tx::text_focused` is false for a read-only field, and the edit box turns read-only
+    // while a save is in flight, so check it by name too.
+    if tx.text_focused() || v.login.open || v.edit_box.text.focused || tx.focus_within("edit-input")
+    {
         return false;
     }
     match &ev.key {
@@ -204,12 +207,7 @@ fn toggle_topic_mute(v: &mut PiluzViewState) -> bool {
     let Some(ConversationKey::ChannelTopic { channel_id, topic }) = &v.conversation.key else {
         return false;
     };
-    let channel = v.sidebar.channels.iter().find(|c| c.id == *channel_id);
-    let channel_muted = channel.is_some_and(|c| c.muted);
-    let topic_muted = channel
-        .and_then(|c| c.topics.iter().find(|t| t.name == *topic))
-        .map_or(channel_muted, |t| t.muted);
-    let policy = match (topic_muted, channel_muted) {
+    let policy = match (v.conversation.topic_muted, v.conversation.channel_muted) {
         (false, _) => VisibilityPolicy::Muted,
         (true, true) => VisibilityPolicy::Unmuted,
         (true, false) => VisibilityPolicy::None,

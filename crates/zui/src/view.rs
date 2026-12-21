@@ -876,24 +876,10 @@ fn empty_state(p: &Palette, v: &PiluzViewState) -> El {
         )
 }
 
-/// Queues the unread messages on screen for auto-mark-read: every fully visible message, or a
-/// single message taller than the viewport. Row 0 is the "Load older" row. Returns false, as
-/// this is bookkeeping the view does not draw, so no frame or rebuild follows.
+/// Hands the visible rows to [`PiluzViewState::record_visible_rows`]. Returns false, as this
+/// is bookkeeping the view does not draw, so no frame or rebuild follows.
 fn note_visible_rows<S: HasViewState>(s: &mut S, rows: VisibleRows) -> bool {
-    let v = s.view_state_mut();
-    if !v.auto_mark_read || (v.conversation.key.is_none() && !v.is_feed_view()) {
-        return false;
-    }
-    let range = if rows.fully_visible.is_empty() && rows.overlapping.len() == 1 {
-        rows.overlapping
-    } else {
-        rows.fully_visible
-    };
-    let ids: Vec<_> = range
-        .filter_map(|i| i.checked_sub(1))
-        .filter_map(|j| v.conversation.messages.get(j).map(|m| m.id))
-        .collect();
-    v.note_seen(ids);
+    s.view_state_mut().record_visible_rows(rows);
     false
 }
 
@@ -1024,6 +1010,21 @@ fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     } else {
         composer::composer::<S>(p, v)
     };
+    // The emoji picker (reactions work in every view) and the write-error banner, outside the
+    // composer so the read-only views show them. The wrapper exists only while one is open.
+    let overlays: Vec<El> = composer::emoji_picker::<S>(p, v)
+        .into_iter()
+        .chain(composer::write_error_banner::<S>(p, v))
+        .collect();
+    let overlays = (!overlays.is_empty()).then(|| {
+        col()
+            .key("composer-overlays")
+            .w_full()
+            .px(20.0)
+            .pb(6.0)
+            .gap(6.0)
+            .children(overlays)
+    });
     col()
         .key("conversation")
         .role("main")
@@ -1036,6 +1037,7 @@ fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .children(local_badge)
         .child(body)
         .children(typing)
+        .children(overlays)
         .child(composer)
 }
 

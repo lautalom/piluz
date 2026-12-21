@@ -3,14 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use rune::{Pixels, TextEdit};
+use rune::{Pixels, TextEdit, VisibleRows};
 use zmodel::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionState, ConversationKey,
     MessageId, MessageView, UiAction, UserId, WidgetView,
 };
 use zrender::{Block, Inline, RenderDoc};
 
-use crate::composer::{ComposerState, EditBoxState, EmojiPickerState, PendingUpload};
+use crate::composer::{ComposerMode, ComposerState, EditBoxState, EmojiPickerState, PendingUpload};
 
 /// Topics listed per Channel in the sidebar, most recent first.
 pub const SIDEBAR_TOPIC_CAP: usize = 50;
@@ -174,6 +174,10 @@ pub struct ConversationView {
     pub typing_label: Option<String>,
     /// Unread messages in the open Conversation; 0 in the virtual views.
     pub unread: usize,
+    /// The open Channel Topic is muted, by its own policy or its Channel's.
+    pub topic_muted: bool,
+    /// The open Channel Topic's Channel is muted.
+    pub channel_muted: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -364,6 +368,37 @@ pub struct PiluzViewState {
     pub pending_seen_messages: Vec<MessageId>,
     /// The "Add option" and "Add task" fields of poll and todo cards, by message.
     pub widget_drafts: BTreeMap<MessageId, TextEdit>,
+    /// The message list's last visible rows and the `messages_version` they were measured at,
+    /// replayed when auto-mark-read turns on without a scroll.
+    last_visible_rows: Option<(u64, VisibleRows)>,
+}
+
+/// An [`ActiveView`] as `Debug` may print it: Topic names, Direct Message participants, and
+/// search queries stay out.
+struct DebugActiveView<'a>(&'a ActiveView);
+
+impl fmt::Debug for DebugActiveView<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            ActiveView::Conversation(ConversationKey::ChannelTopic { channel_id, topic }) => f
+                .debug_struct("ChannelTopic")
+                .field("channel_id", channel_id)
+                .field("topic_len", &topic.len())
+                .finish(),
+            ActiveView::Conversation(ConversationKey::DirectMessage(users)) => f
+                .debug_struct("DirectMessage")
+                .field("users", &users.len())
+                .finish(),
+            ActiveView::Search { query } => f
+                .debug_struct("Search")
+                .field("query_len", &query.len())
+                .finish(),
+            ActiveView::CombinedFeed => f.write_str("CombinedFeed"),
+            ActiveView::Inbox => f.write_str("Inbox"),
+            ActiveView::Starred => f.write_str("Starred"),
+            ActiveView::Mentions => f.write_str("Mentions"),
+        }
+    }
 }
 
 impl fmt::Debug for PiluzViewState {
@@ -388,7 +423,10 @@ impl fmt::Debug for PiluzViewState {
             .field("emoji_picker", &self.emoji_picker)
             .field("confirm_delete", &self.confirm_delete)
             .field("pending_uploads", &self.pending_uploads)
-            .field("active_view", &self.active_view)
+            .field(
+                "active_view",
+                &self.active_view.as_ref().map(DebugActiveView),
+            )
             .field("inbox", &self.inbox)
             .field("feed_loading", &self.feed_loading)
             .field("search_is_local", &self.search_is_local)
@@ -495,6 +533,7 @@ impl PiluzViewState {
         self.inbox = acct.map(project_inbox).unwrap_or_default();
         self.feed_loading = acct.is_some_and(|a| a.feed_loading);
         self.search_is_local = acct.is_some_and(|a| a.search_is_local);
+        let auto_mark_was_on = self.auto_mark_read;
         self.auto_mark_read = acct.is_some_and(|a| a.auto_mark_read);
         self.current_user = acct.and_then(|a| a.user_id);
         let view_changed =
@@ -506,6 +545,7 @@ impl PiluzViewState {
             self.emoji_picker = None;
             self.confirm_delete = None;
             self.selected_message_index = None;
+            self.last_visible_rows = None;
         } else if let Some(i) = self.selected_message_index {
             self.selected_message_index = conversation
                 .messages
@@ -517,6 +557,9 @@ impl PiluzViewState {
         self.conversation = conversation;
         self.sync_composer_inner(app, true);
         self.sync_search_from_view();
+        if self.auto_mark_read && !auto_mark_was_on {
+            self.recheck_visible_rows();
+        }
     }
 
     /// Copies the model's search query into the search field when it differs from the query
@@ -548,6 +591,7 @@ impl PiluzViewState {
         self.widget_drafts.clear();
         self.pending_seen_messages.clear();
         self.selected_message_index = None;
+        self.last_visible_rows = None;
     }
 
     /// Messages that scrolled into view while auto-mark-read was on, for `app` to mark read.
@@ -568,8 +612,12 @@ impl PiluzViewState {
         )
     }
 
-    /// Whether the main pane has no reply composer: the Inbox and the read-only feeds.
+    /// Whether the main pane has no reply composer: the Inbox and the read-only feeds, unless
+    /// the user started a new Topic from the sidebar.
     pub fn hides_composer(&self) -> bool {
+        if matches!(self.composer.mode, Some(ComposerMode::NewTopic { .. })) {
+            return false;
+        }
         matches!(
             self.active_view,
             Some(
@@ -596,6 +644,48 @@ impl PiluzViewState {
             self.selected_message_index = Some(next);
             self.messages_version = self.messages_version.wrapping_add(1);
         }
+    }
+
+    /// Records the message list's visible rows and, with auto-mark-read on, queues the unread
+    /// messages among them. Only a Conversation or a feed view records rows.
+    pub(crate) fn record_visible_rows(&mut self, rows: VisibleRows) {
+        if self.conversation.key.is_none() && !self.is_feed_view() {
+            return;
+        }
+        self.queue_visible_rows(&rows);
+        self.last_visible_rows = Some((self.messages_version, rows));
+    }
+
+    /// Queues the unread messages on screen again, as after turning auto-mark-read on, when the
+    /// rows were last measured for the list as it is drawn now.
+    pub fn recheck_visible_rows(&mut self) {
+        if !self.auto_mark_read {
+            return;
+        }
+        if let Some((version, rows)) = self.last_visible_rows.clone()
+            && version == self.messages_version
+        {
+            self.queue_visible_rows(&rows);
+        }
+    }
+
+    /// Queues every fully visible message, or a single message taller than the viewport. Row
+    /// 0 is the "Load older" row, so it never counts.
+    fn queue_visible_rows(&mut self, rows: &VisibleRows) {
+        if !self.auto_mark_read {
+            return;
+        }
+        let full = rows.fully_visible.start.max(1)..rows.fully_visible.end.max(1);
+        let overlap = rows.overlapping.start.max(1)..rows.overlapping.end.max(1);
+        let range = if full.is_empty() && overlap.len() == 1 {
+            overlap
+        } else {
+            full
+        };
+        let ids: Vec<_> = range
+            .filter_map(|i| self.conversation.messages.get(i - 1).map(|m| m.id))
+            .collect();
+        self.note_seen(ids);
     }
 
     /// Queues unread messages among `ids` for [`PiluzViewState::drain_seen_messages`], each
@@ -790,6 +880,13 @@ fn project_conversation(acct: &AccountState) -> ConversationView {
         .active_conversation
         .as_ref()
         .map_or(0, |conv| acct.unread.unread_ids(conv).len());
+    let (topic_muted, channel_muted) = match &acct.active_conversation {
+        Some(ConversationKey::ChannelTopic { channel_id, topic }) => (
+            acct.unread.is_topic_muted(*channel_id, topic),
+            acct.channels.get(channel_id).is_some_and(|c| c.muted),
+        ),
+        _ => (false, false),
+    };
     ConversationView {
         key: acct.active_conversation.clone(),
         title,
@@ -800,6 +897,8 @@ fn project_conversation(acct: &AccountState) -> ConversationView {
             .collect(),
         typing_label,
         unread,
+        topic_muted,
+        channel_muted,
     }
 }
 

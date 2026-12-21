@@ -2016,9 +2016,10 @@ mod write {
 /// M4: virtual views, search, keyboard shortcuts, stars, mark-read controls, interactive
 /// widgets, visible-row tracking, and display math.
 mod daily_driver {
-    use rune::{Key, KeyEvent, Mods, Runtime, TextEdit};
+    use rune::{Key, KeyEvent, Mods, Runtime, TextEdit, VisibleRows};
     use zmodel::{
-        AccountId, ActiveView, AppState, MessageId, ModelInput, UiAction, VisibilityPolicy, reduce,
+        AccountId, ActiveView, AppState, ConversationKey, DraftText, EditMessageState, MessageId,
+        ModelInput, UiAction, UserId, VisibilityPolicy, reduce,
     };
     use zrender::{Block, RenderDoc};
 
@@ -2707,5 +2708,260 @@ mod daily_driver {
                 .iter()
                 .all(|r| !format!("{r:?}").contains("design"))
         );
+
+        // Conversation views print the Channel ID and lengths, never the Topic or the people.
+        for (active, shown) in [
+            (
+                ActiveView::Conversation(ConversationKey::channel_topic(
+                    GENERAL,
+                    "secret offsite plans",
+                )),
+                "ChannelTopic { channel_id: ChannelId(3), topic_len: 20 }",
+            ),
+            (
+                ActiveView::Conversation(ConversationKey::direct_message([UserId(8), UserId(10)])),
+                "DirectMessage { users: 2 }",
+            ),
+            (
+                ActiveView::Search {
+                    query: "secretquery".to_owned(),
+                },
+                "Search { query_len: 11 }",
+            ),
+            (ActiveView::Starred, "Starred"),
+        ] {
+            view.active_view = Some(active);
+            let dbg = format!("{view:?}");
+            assert!(dbg.contains(shown), "{shown:?} missing: {dbg}");
+            for leaked in ["secret", "offsite", "UserId"] {
+                assert!(!dbg.contains(leaked), "{leaked:?} leaked: {dbg}");
+            }
+        }
+    }
+
+    #[test]
+    fn read_only_feeds_show_the_emoji_picker_and_write_errors() {
+        let mut live = Live::new(demo_daily_driver_app_state());
+        live.rt.click("view-starred");
+        apply(&mut live);
+        let page: Vec<_> = demo_daily_driver_app_state().accounts[0]
+            .messages
+            .iter()
+            .filter(|m| m.id == MessageId(107))
+            .cloned()
+            .collect();
+        live.change(|acct| acct.apply_feed_page(page, false));
+        assert!(live.rt.find("composer/hint").is_some());
+        assert!(
+            live.rt.find("composer-overlays").is_none(),
+            "no empty wrapper"
+        );
+
+        tap(&mut live.rt, "m107/meta/actions/react");
+        frames(&mut live.rt, 2);
+        assert!(live.rt.find("emoji-picker").is_some());
+        live.rt.click("emoji-picker/emoji-grid/emoji-0");
+        let actions = take(&mut live.rt);
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [UiAction::ToggleReaction { message_id, .. }] if *message_id == MessageId(107)
+            ),
+            "{actions:?}"
+        );
+        assert!(live.rt.state.emoji_picker.is_none());
+
+        live.change(|acct| acct.write_error = Some("Could not add the reaction".to_owned()));
+        assert_eq!(
+            live.text("write-error/text").as_deref(),
+            Some("Could not add the reaction")
+        );
+        live.rt.click("write-error/dismiss");
+        assert_eq!(apply(&mut live), [UiAction::DismissWriteError]);
+        frames(&mut live.rt, 30);
+        assert!(live.rt.find("write-error").is_none());
+    }
+
+    #[test]
+    fn shortcuts_work_while_autocomplete_is_open_outside_the_composer() {
+        let mut live = Live::new(demo_daily_driver_app_state());
+        live.rt.click("composer/body");
+        type_text(&mut live.rt, "@Co");
+        assert!(live.rt.state.composer.autocomplete.is_some());
+        take(&mut live.rt);
+        // Focus moves to a non-text element; the popup stays open.
+        live.rt.click("conversation-header/heading");
+        assert!(!live.rt.state.composer.body.focused);
+        assert!(live.rt.state.composer.autocomplete.is_some());
+        assert!(live.rt.find("autocomplete").is_some());
+        type_text(&mut live.rt, "j");
+        assert_eq!(live.rt.state.selected_message_index, Some(0));
+        ctrl(&mut live.rt, '2');
+        assert_eq!(take(&mut live.rt), [UiAction::SelectAccount(labs())]);
+        type_text(&mut live.rt, "i");
+        assert_eq!(take(&mut live.rt), [UiAction::OpenView(ActiveView::Inbox)]);
+        assert_eq!(live.rt.state.composer.body.text, "@Co");
+    }
+
+    #[test]
+    fn escape_closes_the_emoji_picker_before_autocomplete_in_the_composer() {
+        let mut live = Live::new(demo_daily_driver_app_state());
+        live.rt.click("composer/body");
+        type_text(&mut live.rt, "@Co");
+        live.rt.update(|s, _tx| {
+            s.open_emoji_picker(crate::EmojiPickerTarget::Composer);
+        });
+        frames(&mut live.rt, 2);
+        assert!(live.rt.state.composer.body.focused);
+        assert!(live.rt.state.composer.autocomplete.is_some());
+        // Down is the composer's own while the picker is open.
+        let selected = live
+            .rt
+            .state
+            .composer
+            .autocomplete
+            .as_ref()
+            .map(|a| a.selected);
+        press(&mut live.rt, Key::Down);
+        assert_eq!(
+            live.rt
+                .state
+                .composer
+                .autocomplete
+                .as_ref()
+                .map(|a| a.selected),
+            selected
+        );
+        press(&mut live.rt, Key::Escape);
+        assert!(live.rt.state.emoji_picker.is_none());
+        assert!(live.rt.state.composer.autocomplete.is_some());
+        press(&mut live.rt, Key::Escape);
+        assert!(live.rt.state.composer.autocomplete.is_none());
+        assert_eq!(live.rt.state.composer.body.text, "@Co");
+    }
+
+    #[test]
+    fn a_tall_first_message_below_the_older_row_counts_as_seen() {
+        let mut view = PiluzViewState::from_app_state(&with_unread_tail(&[101]));
+        assert_eq!(view.conversation.messages[0].id, MessageId(101));
+        view.record_visible_rows(VisibleRows {
+            overlapping: 0..2,
+            fully_visible: 0..1,
+        });
+        assert_eq!(view.drain_seen_messages(), [MessageId(101)]);
+        // Only the "Load older" row fully visible, with two messages partly shown: neither
+        // counts.
+        view.record_visible_rows(VisibleRows {
+            overlapping: 0..3,
+            fully_visible: 0..1,
+        });
+        assert!(view.drain_seen_messages().is_empty());
+    }
+
+    #[test]
+    fn single_keys_stay_off_while_a_saving_edit_box_has_focus() {
+        let mut live = Live::new(demo_daily_driver_app_state());
+        live.change(|acct| {
+            acct.editing = Some(EditMessageState {
+                message_id: MessageId(105),
+                loading: false,
+                saving: false,
+                content: DraftText("/todo M1 launch checklist".to_owned()),
+                error: None,
+            });
+        });
+        assert!(scroll_into_view(&mut live.rt, "m105/edit/edit-input"));
+        tap(&mut live.rt, "m105/edit/edit-input");
+        assert!(live.rt.state.edit_box.text.focused);
+        live.change(|acct| {
+            if let Some(e) = acct.editing.as_mut() {
+                e.saving = true;
+            }
+        });
+        assert!(live.rt.state.edit_box.saving);
+        take(&mut live.rt);
+        type_text(&mut live.rt, "ij?");
+        assert_eq!(
+            live.rt.state.edit_box.text.text, "/todo M1 launch checklist",
+            "read-only while saving"
+        );
+        assert!(take(&mut live.rt).is_empty());
+        assert_eq!(live.rt.state.selected_message_index, None);
+        assert!(!live.rt.state.show_shortcuts_help);
+    }
+
+    #[test]
+    fn new_topic_composer_opens_from_a_virtual_view() {
+        let mut live = Live::new(demo_daily_driver_app_state());
+        live.rt.click("view-inbox");
+        apply(&mut live);
+        assert!(live.rt.find("composer/hint").is_some());
+        live.rt.click("channel-3/new-topic");
+        assert!(live.rt.find("composer/new-topic-row/topic-name").is_some());
+        live.rt.click("composer/new-topic-row/leave-new-topic");
+        assert!(live.rt.find("composer/hint").is_some());
+        assert!(live.rt.find("composer/new-topic-row").is_none());
+    }
+
+    #[test]
+    fn shift_m_reads_mute_state_for_topics_missing_from_the_sidebar() {
+        let mut live = Live::new(demo_daily_driver_app_state());
+        let unlisted = ConversationKey::channel_topic(GENERAL, "Unlisted Plans");
+        live.change(|acct| {
+            acct.unread
+                .set_topic_policy(GENERAL, "unlisted plans", VisibilityPolicy::Muted);
+            acct.messages.reset(Some(unlisted.clone()));
+            acct.set_active_view(Some(ActiveView::Conversation(unlisted)));
+        });
+        assert!(live.rt.state.conversation.topic_muted);
+        assert!(!live.rt.state.conversation.channel_muted);
+        press_with(&mut live.rt, Key::Text("M".to_owned()), shift());
+        assert_eq!(
+            take(&mut live.rt),
+            [UiAction::SetTopicVisibility {
+                channel_id: GENERAL,
+                topic: "Unlisted Plans".to_owned(),
+                policy: VisibilityPolicy::None,
+            }]
+        );
+
+        // In a muted Channel, unmuting a Topic needs the explicit policy.
+        let hidden = ConversationKey::channel_topic(DESIGN, "Hidden");
+        live.change(|acct| {
+            if let Some(c) = acct.channels.get_mut(&DESIGN) {
+                c.muted = true;
+            }
+            acct.unread.set_channel_muted(DESIGN, true);
+            acct.messages.reset(Some(hidden.clone()));
+            acct.set_active_view(Some(ActiveView::Conversation(hidden)));
+        });
+        assert!(live.rt.state.conversation.topic_muted);
+        assert!(live.rt.state.conversation.channel_muted);
+        press_with(&mut live.rt, Key::Text("M".to_owned()), shift());
+        assert_eq!(
+            take(&mut live.rt),
+            [UiAction::SetTopicVisibility {
+                channel_id: DESIGN,
+                topic: "Hidden".to_owned(),
+                policy: VisibilityPolicy::Unmuted,
+            }]
+        );
+    }
+
+    #[test]
+    fn turning_auto_mark_read_on_queues_rows_already_on_screen() {
+        let mut app = with_unread_tail(&[106, 107]);
+        app.accounts[0].auto_mark_read = false;
+        let mut live = Live::new(app);
+        assert!(live.rt.state.drain_seen_messages().is_empty());
+        let v0 = live.rt.state.messages_version;
+        live.change(|acct| acct.auto_mark_read = true);
+        assert_eq!(live.rt.state.messages_version, v0);
+        let mut seen = live.rt.state.drain_seen_messages();
+        seen.sort();
+        assert!(seen.contains(&MessageId(107)), "{seen:?}");
+        // Re-projecting with it still on queues nothing new.
+        live.sync();
+        assert!(live.rt.state.drain_seen_messages().is_empty());
     }
 }
