@@ -212,6 +212,9 @@ pub struct RegisterResponse {
     pub realm_emoji: Option<BTreeMap<String, RealmEmojiDto>>,
     #[serde(default)]
     pub realm_allow_message_editing: Option<bool>,
+    /// IDs of every message the user starred. Sent with the `starred_messages` event type.
+    #[serde(default)]
+    pub starred_messages: Option<Vec<u64>>,
 }
 
 /// One custom emoji from `realm_emoji` in `/register`.
@@ -305,7 +308,11 @@ pub struct UserDto {
 }
 
 /// One narrow term, serialized in the `{operator, operand, negated}` form.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// `Debug` prints numeric operands and the text operands of `channel`, `stream`, `topic`,
+/// `is`, `has`, `in`, and `streams`. Any other text operand, such as a `search` query or a
+/// `sender` email, prints as its length.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct NarrowTerm {
     pub operator: String,
     pub operand: Value,
@@ -337,6 +344,64 @@ impl NarrowTerm {
 
     pub fn is(operand: impl Into<String>) -> Self {
         Self::new("is", operand.into())
+    }
+
+    pub fn has(operand: impl Into<String>) -> Self {
+        Self::new("has", operand.into())
+    }
+
+    pub fn sender_id(user_id: u64) -> Self {
+        Self::new("sender", user_id)
+    }
+
+    pub fn sender_email(email: impl Into<String>) -> Self {
+        Self::new("sender", email.into())
+    }
+
+    /// Full-text search over message content and Topic names.
+    pub fn search(query: impl Into<String>) -> Self {
+        Self::new("search", query.into())
+    }
+
+    /// A Channel named rather than identified by ID.
+    pub fn channel_name(name: impl Into<String>) -> Self {
+        Self::new("channel", name.into())
+    }
+
+    /// The same term with `negated` set.
+    pub fn negated(mut self) -> Self {
+        self.negated = true;
+        self
+    }
+
+    /// Whether `Debug` may print this term's text operand.
+    fn operand_is_loggable(&self) -> bool {
+        match &self.operand {
+            Value::String(_) => matches!(
+                self.operator.as_str(),
+                "channel" | "stream" | "topic" | "is" | "has" | "in" | "streams"
+            ),
+            Value::Array(items) => items.iter().all(Value::is_number),
+            Value::Null | Value::Bool(_) | Value::Number(_) => true,
+            Value::Object(_) => false,
+        }
+    }
+}
+
+impl fmt::Debug for NarrowTerm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut d = f.debug_struct("NarrowTerm");
+        d.field("operator", &self.operator);
+        if self.operand_is_loggable() {
+            d.field("operand", &self.operand);
+        } else {
+            let len = match &self.operand {
+                Value::String(s) => s.len(),
+                other => other.to_string().len(),
+            };
+            d.field("operand_len", &len);
+        }
+        d.field("negated", &self.negated).finish()
     }
 }
 
@@ -1253,6 +1318,58 @@ impl fmt::Debug for ZulipEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_term_constructors_serialize_in_operator_form() {
+        let terms = vec![
+            NarrowTerm::has("link"),
+            NarrowTerm::sender_id(7),
+            NarrowTerm::sender_email("a@b.test"),
+            NarrowTerm::search("release notes"),
+            NarrowTerm::channel_name("my chan"),
+            NarrowTerm::is("muted").negated(),
+        ];
+        let json = serde_json::to_value(&terms).unwrap_or_default();
+        assert_eq!(
+            json,
+            serde_json::json!([
+                {"operator": "has", "operand": "link", "negated": false},
+                {"operator": "sender", "operand": 7, "negated": false},
+                {"operator": "sender", "operand": "a@b.test", "negated": false},
+                {"operator": "search", "operand": "release notes", "negated": false},
+                {"operator": "channel", "operand": "my chan", "negated": false},
+                {"operator": "is", "operand": "muted", "negated": true},
+            ])
+        );
+    }
+
+    #[test]
+    fn narrow_term_debug_hides_search_and_email_operands() {
+        let terms = [
+            NarrowTerm::search("swordfish plan"),
+            NarrowTerm::sender_email("owner@zune.test").negated(),
+            NarrowTerm::new("dm", "owner@zune.test"),
+            NarrowTerm::new("dm", serde_json::json!(["owner@zune.test"])),
+        ];
+        let query = GetMessagesQuery::newest(terms.to_vec(), 10);
+        let out = format!("{terms:?} {query:?}");
+        assert!(!out.contains("swordfish"), "{out}");
+        assert!(!out.contains("owner@"), "{out}");
+        assert!(out.contains("operand_len: 14"), "{out}");
+        let shown = format!(
+            "{:?}",
+            [
+                NarrowTerm::channel(9),
+                NarrowTerm::is("starred"),
+                NarrowTerm::dm(&[3, 4]),
+                NarrowTerm::sender_id(5),
+            ]
+        );
+        assert!(
+            shown.contains("starred") && shown.contains("Number(9)"),
+            "{shown}"
+        );
+    }
 
     #[test]
     fn events_parse_known_unknown_and_malformed() -> Result<(), serde_json::Error> {

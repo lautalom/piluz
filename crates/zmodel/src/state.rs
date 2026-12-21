@@ -476,6 +476,39 @@ impl MessageWindow {
     }
 }
 
+/// What the main pane shows.
+///
+/// `Debug` prints the length of a search query, never its text.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ActiveView {
+    Conversation(ConversationKey),
+    /// Every message, newest last.
+    CombinedFeed,
+    /// Unread Conversations from [`UnreadTracker::inbox_entries`].
+    Inbox,
+    Starred,
+    Mentions,
+    Search {
+        query: String,
+    },
+}
+
+impl fmt::Debug for ActiveView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ActiveView::Conversation(conv) => f.debug_tuple("Conversation").field(conv).finish(),
+            ActiveView::CombinedFeed => f.write_str("CombinedFeed"),
+            ActiveView::Inbox => f.write_str("Inbox"),
+            ActiveView::Starred => f.write_str("Starred"),
+            ActiveView::Mentions => f.write_str("Mentions"),
+            ActiveView::Search { query } => f
+                .debug_struct("Search")
+                .field("query_len", &query.len())
+                .finish(),
+        }
+    }
+}
+
 /// Everything the client knows about one Account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountState {
@@ -494,8 +527,22 @@ pub struct AccountState {
     /// Direct Message Conversations, most recent first.
     pub dm_conversations: Vec<DmSummary>,
     pub unread: UnreadTracker,
+    /// `Some(k)` exactly when `active_view` is `Some(ActiveView::Conversation(k))`. Change
+    /// both through [`AccountState::set_active_view`].
     pub active_conversation: Option<ConversationKey>,
+    pub active_view: Option<ActiveView>,
     pub messages: MessageWindow,
+    /// Messages of the feed views (Combined Feed, Starred, Mentions, Search), ascending by
+    /// ID and capped at [`MESSAGE_WINDOW_CAPACITY`], newest kept.
+    pub feed_messages: Vec<MessageView>,
+    /// Waiting for the first page of the active feed view.
+    pub feed_loading: bool,
+    /// `feed_messages` holds offline search results from the local cache.
+    pub search_is_local: bool,
+    /// Every starred message, from `/register` and kept current by events.
+    pub starred_ids: BTreeSet<MessageId>,
+    /// Mark messages read as they are shown. Persisted per Account.
+    pub auto_mark_read: bool,
     pub drafts: BTreeMap<DraftKey, DraftText>,
     pub send_state: SendState,
     /// From `server_typing_started_expiry_period_milliseconds`, else
@@ -543,7 +590,13 @@ impl AccountState {
             dm_conversations: Vec::new(),
             unread: UnreadTracker::new(),
             active_conversation: None,
+            active_view: None,
             messages: MessageWindow::default(),
+            feed_messages: Vec::new(),
+            feed_loading: false,
+            search_is_local: false,
+            starred_ids: BTreeSet::new(),
+            auto_mark_read: true,
             drafts: BTreeMap::new(),
             send_state: SendState::Idle,
             typing_expiry_ms: DEFAULT_TYPING_EXPIRY_MS,
@@ -558,6 +611,75 @@ impl AccountState {
             upload_state: UploadState::Idle,
             write_error: None,
             outgoing_typing: None,
+        }
+    }
+
+    /// Switches the main pane, keeping `active_conversation` in step.
+    pub fn set_active_view(&mut self, view: Option<ActiveView>) {
+        self.active_conversation = match &view {
+            Some(ActiveView::Conversation(conv)) => Some(conv.clone()),
+            _ => None,
+        };
+        self.active_view = view;
+    }
+
+    /// Inserts or replaces a feed message, keeping ID order and dropping the oldest past
+    /// [`MESSAGE_WINDOW_CAPACITY`].
+    pub fn feed_upsert(&mut self, view: MessageView) {
+        match self.feed_messages.binary_search_by_key(&view.id, |m| m.id) {
+            Ok(i) => self.feed_messages[i] = view,
+            Err(i) => self.feed_messages.insert(i, view),
+        }
+        let excess = self
+            .feed_messages
+            .len()
+            .saturating_sub(MESSAGE_WINDOW_CAPACITY);
+        self.feed_messages.drain(..excess);
+    }
+
+    /// Replaces the feed with `views`, sorted, deduplicated, and capped.
+    pub fn set_feed(&mut self, views: Vec<MessageView>) {
+        let merged: BTreeMap<MessageId, MessageView> =
+            views.into_iter().map(|v| (v.id, v)).collect();
+        let skip = merged.len().saturating_sub(MESSAGE_WINDOW_CAPACITY);
+        self.feed_messages = merged.into_values().skip(skip).collect();
+    }
+
+    pub fn feed_get(&self, id: MessageId) -> Option<&MessageView> {
+        let i = self
+            .feed_messages
+            .binary_search_by_key(&id, |m| m.id)
+            .ok()?;
+        self.feed_messages.get(i)
+    }
+
+    pub fn feed_get_mut(&mut self, id: MessageId) -> Option<&mut MessageView> {
+        let i = self
+            .feed_messages
+            .binary_search_by_key(&id, |m| m.id)
+            .ok()?;
+        self.feed_messages.get_mut(i)
+    }
+
+    pub fn feed_remove(&mut self, id: MessageId) {
+        if let Ok(i) = self.feed_messages.binary_search_by_key(&id, |m| m.id) {
+            self.feed_messages.remove(i);
+        }
+    }
+
+    /// A message from the open Conversation or the feed.
+    pub fn open_message(&self, id: MessageId) -> Option<&MessageView> {
+        self.messages.get(id).or_else(|| self.feed_get(id))
+    }
+
+    /// Runs `f` on every in-memory copy of message `id`: the Conversation window's and the
+    /// feed's.
+    pub fn update_open_message(&mut self, id: MessageId, mut f: impl FnMut(&mut MessageView)) {
+        if let Some(view) = self.messages.get_mut(id) {
+            f(view);
+        }
+        if let Some(view) = self.feed_get_mut(id) {
+            f(view);
         }
     }
 
@@ -665,6 +787,9 @@ impl AccountState {
             unread.load_snapshot(snapshot, self.user_id);
         }
         self.unread = unread;
+        if let Some(starred) = &reg.starred_messages {
+            self.starred_ids = starred.iter().copied().map(MessageId).collect();
+        }
         self.load_dm_conversations(reg);
         self.connection = ConnectionState::Connected;
     }

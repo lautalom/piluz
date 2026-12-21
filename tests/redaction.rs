@@ -9,12 +9,14 @@ use std::sync::{Arc, Mutex};
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::fmt::MakeWriter;
 use zapi::{
-    ApiError, ApiKeyResponse, Credentials, MessageDto, RawEvent, RawMessageResponse, SecretString,
-    SendMessageRequest, UpdateMessageRequest, UploadResponse, ZulipEvent,
+    Anchor, ApiError, ApiKeyResponse, Credentials, FlagOp, FlagsForNarrowRequest, GetMessagesQuery,
+    MessageDto, NarrowTerm, RawEvent, RawMessageResponse, SecretString, SendMessageRequest,
+    UpdateMessageRequest, UploadResponse, ZulipEvent,
 };
 use zmodel::{
-    AccountId, ChannelId, DraftKey, DraftText, EditMessageState, Effect, LocalMessageUpdate,
-    MessageId, MessageView, ModelInput,
+    AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionState, DraftKey, DraftText,
+    EditMessageState, Effect, LocalMessageUpdate, MessageId, MessageView, ModelInput, UiAction,
+    parse_search_query, reduce,
 };
 use zplatform::logging::build_redacting_subscriber;
 use zstore::StoredMessage;
@@ -346,6 +348,138 @@ fn m3_edits_and_uploads_never_reach_the_log() {
     assert!(out.contains("has_error: true"), "{out}");
     assert!(out.contains("filename_len"), "{out}");
     assert!(out.contains("has_content: true"), "{out}");
+}
+
+#[test]
+fn m4_searches_and_widget_writes_never_reach_the_log() {
+    let query = format!("swordfish sender:{OWNER} \"launch codes\"");
+    let account = AccountId("acct-1".to_owned());
+    let mut acct = AccountState::new(account.clone(), "https://zune.test");
+    acct.user_id = Some(zmodel::UserId(1));
+    acct.connection = ConnectionState::Connected;
+    let parsed = parse_search_query(&query, &acct);
+    assert!(
+        parsed
+            .terms
+            .contains(&NarrowTerm::sender_email(OWNER.to_owned())),
+        "{:?}",
+        parsed.terms
+    );
+    let mut state = AppState {
+        accounts: vec![acct],
+        active_account: Some(account.clone()),
+        now_ms: 0,
+    };
+    let search_fx = reduce(&mut state, ModelInput::Ui(UiAction::Search(query.clone())));
+    assert!(matches!(search_fx.as_slice(), [Effect::FetchFeed { .. }]));
+    if let Some(a) = state.accounts.first_mut() {
+        a.connection = ConnectionState::Offline;
+    }
+    let local_fx = reduce(&mut state, ModelInput::Ui(UiAction::Search(query.clone())));
+    assert!(matches!(local_fx.as_slice(), [Effect::SearchLocal { .. }]));
+
+    let view = ActiveView::Search {
+        query: query.clone(),
+    };
+    let inputs = [
+        ModelInput::Ui(UiAction::Search(query.clone())),
+        ModelInput::Ui(UiAction::OpenView(view.clone())),
+        ModelInput::Ui(UiAction::PollVote {
+            message_id: MessageId(42),
+            option_key: "swordfish-key".to_owned(),
+        }),
+        ModelInput::Ui(UiAction::PollAddOption {
+            message_id: MessageId(42),
+            option_text: "swordfish option".to_owned(),
+        }),
+        ModelInput::Ui(UiAction::TodoToggleTask {
+            message_id: MessageId(42),
+            task_key: "swordfish-task".to_owned(),
+        }),
+        ModelInput::Ui(UiAction::TodoAddTask {
+            message_id: MessageId(42),
+            task: "swordfish task".to_owned(),
+            desc: "launch codes desc".to_owned(),
+        }),
+        ModelInput::FeedLoaded {
+            account: account.clone(),
+            view: view.clone(),
+            messages: vec![message_dto()],
+            found_oldest: true,
+            found_newest: true,
+        },
+        ModelInput::LocalSearchLoaded {
+            account: account.clone(),
+            query: query.clone(),
+            messages: Vec::new(),
+        },
+    ];
+    let effects = [
+        Effect::FetchFeed {
+            account: account.clone(),
+            view,
+            query: GetMessagesQuery::newest(parsed.terms.clone(), 50),
+        },
+        Effect::SearchLocal {
+            account: account.clone(),
+            query: query.clone(),
+            fts_query: parsed.fts_query.clone().unwrap_or_default(),
+        },
+        Effect::MarkFlagsForNarrow {
+            account: account.clone(),
+            request: FlagsForNarrowRequest {
+                anchor: Anchor::Oldest,
+                include_anchor: true,
+                num_before: 0,
+                num_after: 10,
+                narrow: parsed.terms.clone(),
+                op: FlagOp::Add,
+                flag: "read".to_owned(),
+            },
+        },
+        Effect::PostSubmessage {
+            account: account.clone(),
+            message_id: MessageId(42),
+            msg_type: "widget".to_owned(),
+            content: r#"{"type":"new_task","key":0,"task":"swordfish","desc":"launch codes","completed":false}"#
+                .to_owned(),
+        },
+    ];
+    let forbidden = ["swordfish", "launch codes", OWNER];
+
+    // The types themselves must not print the text; the log scrubber is a second layer.
+    let mut direct = vec![
+        format!("{parsed:?}"),
+        format!("{:?}", parsed.terms),
+        format!("{search_fx:?}"),
+        format!("{local_fx:?}"),
+        format!("{:?}", state.accounts),
+    ];
+    direct.extend(inputs.iter().map(|i| format!("{i:?}")));
+    direct.extend(effects.iter().map(|e| format!("{e:?}")));
+    for shown in &direct {
+        assert_clean(shown, &forbidden);
+    }
+
+    let out = capture(|| {
+        tracing::info!("parsed {parsed:?}");
+        tracing::info!("terms {:?}", parsed.terms);
+        tracing::info!("effects {search_fx:?} {local_fx:?}");
+        tracing::info!("state {:?}", state.accounts);
+        for input in &inputs {
+            tracing::info!("input {input:?}");
+        }
+        for effect in &effects {
+            tracing::info!("effect {effect:?}");
+        }
+    });
+    assert_clean(&out, &forbidden);
+    assert!(out.contains("query_len"), "{out}");
+    assert!(out.contains("fts_query_len"), "{out}");
+    assert!(out.contains("narrow_len"), "{out}");
+    assert!(out.contains("content_len"), "{out}");
+    assert!(out.contains("option_text_len"), "{out}");
+    assert!(out.contains("operand_len"), "{out}");
 }
 
 #[test]

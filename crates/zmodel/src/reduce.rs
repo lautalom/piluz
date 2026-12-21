@@ -4,17 +4,18 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use zapi::{
-    Anchor, FlagMessageDetail, FlagOp, GetMessagesQuery, MessageDestination, MessageDto,
-    NarrowTerm, ReactionRequest, RegisterResponse, SendMessageRequest, SubmessageDto,
+    Anchor, FlagMessageDetail, FlagOp, FlagsForNarrowRequest, GetMessagesQuery, MessageDestination,
+    MessageDto, NarrowTerm, ReactionRequest, RegisterResponse, SendMessageRequest, SubmessageDto,
     SubscriptionDto, TypingOp, TypingRequest, TypingUserDto, UpdateMessageRequest, ZulipEvent,
     ZulipEventEnvelope,
 };
 
 use crate::state::{conversation_of, normalize_flags};
 use crate::{
-    AccountId, AccountState, AppState, ChannelId, ChannelSummary, ConnectionState, ConversationKey,
-    DraftKey, DraftText, EditMessageState, MessageId, MessageView, OutgoingTypingState, SendState,
-    TopicSummary, TypingEntry, UploadState, UserId, VisibilityPolicy,
+    AccountId, AccountState, ActiveView, AppState, ChannelId, ChannelSummary, ConnectionState,
+    ConversationKey, DraftKey, DraftText, EditMessageState, MessageId, MessageView,
+    OutgoingTypingState, SendState, TopicSummary, TypingEntry, UploadState, UserId,
+    VisibilityPolicy, WidgetView, parse_search_query,
 };
 
 /// Messages requested per history page: when a Conversation opens, when scrolling back, and
@@ -22,7 +23,9 @@ use crate::{
 pub const HISTORY_PAGE: u32 = 50;
 
 /// User intents raised by the UI. `zui` re-exports this type.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` omits Draft text, search queries, and poll option and todo task text.
+#[derive(Clone, PartialEq, Eq)]
 pub enum UiAction {
     SelectAccount(AccountId),
     OpenConversation(ConversationKey),
@@ -62,6 +65,149 @@ pub enum UiAction {
         reaction_type: String,
     },
     DismissWriteError,
+    /// Switch the main pane. Opening a Conversation this way is the same as
+    /// [`UiAction::OpenConversation`].
+    OpenView(ActiveView),
+    /// Search for `query`; an empty query opens the Combined Feed.
+    Search(String),
+    /// Leave a search for the Inbox.
+    ClearSearch,
+    /// Star the message, or unstar it if starred.
+    ToggleStar(MessageId),
+    /// Mark the given messages read, for example as they scroll into view.
+    MarkMessagesRead(Vec<MessageId>),
+    /// Mark every message in the Channel read, muted Topics included.
+    MarkChannelRead(ChannelId),
+    SetAutoMarkRead(bool),
+    /// Vote for a poll option, or take the vote back if the user already voted for it.
+    PollVote {
+        message_id: MessageId,
+        option_key: String,
+    },
+    PollAddOption {
+        message_id: MessageId,
+        option_text: String,
+    },
+    /// Toggle a todo task between done and not done.
+    TodoToggleTask {
+        message_id: MessageId,
+        task_key: String,
+    },
+    TodoAddTask {
+        message_id: MessageId,
+        task: String,
+        desc: String,
+    },
+}
+
+impl fmt::Debug for UiAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UiAction::SelectAccount(id) => f.debug_tuple("SelectAccount").field(id).finish(),
+            UiAction::OpenConversation(conv) => {
+                f.debug_tuple("OpenConversation").field(conv).finish()
+            }
+            UiAction::EditDraft { key, text } => f
+                .debug_struct("EditDraft")
+                .field("key", key)
+                .field("text", text)
+                .finish(),
+            UiAction::SendDraft(key) => f.debug_tuple("SendDraft").field(key).finish(),
+            UiAction::RetrySend(key) => f.debug_tuple("RetrySend").field(key).finish(),
+            UiAction::MarkConversationRead(conv) => {
+                f.debug_tuple("MarkConversationRead").field(conv).finish()
+            }
+            UiAction::LoadOlderMessages {
+                conversation,
+                before_id,
+            } => f
+                .debug_struct("LoadOlderMessages")
+                .field("conversation", conversation)
+                .field("before_id", before_id)
+                .finish(),
+            UiAction::SetTopicVisibility {
+                channel_id,
+                topic,
+                policy,
+            } => f
+                .debug_struct("SetTopicVisibility")
+                .field("channel_id", channel_id)
+                .field("topic", topic)
+                .field("policy", policy)
+                .finish(),
+            UiAction::SetNewTopicName { channel_id, topic } => f
+                .debug_struct("SetNewTopicName")
+                .field("channel_id", channel_id)
+                .field("topic", topic)
+                .finish(),
+            UiAction::BeginEditMessage(id) => f.debug_tuple("BeginEditMessage").field(id).finish(),
+            UiAction::UpdateEditContent(text) => {
+                f.debug_tuple("UpdateEditContent").field(text).finish()
+            }
+            UiAction::SaveEditMessage => f.write_str("SaveEditMessage"),
+            UiAction::CancelEditMessage => f.write_str("CancelEditMessage"),
+            UiAction::DeleteMessage(id) => f.debug_tuple("DeleteMessage").field(id).finish(),
+            UiAction::ToggleReaction {
+                message_id,
+                emoji_name,
+                emoji_code,
+                reaction_type,
+            } => f
+                .debug_struct("ToggleReaction")
+                .field("message_id", message_id)
+                .field("emoji_name", emoji_name)
+                .field("emoji_code", emoji_code)
+                .field("reaction_type", reaction_type)
+                .finish(),
+            UiAction::DismissWriteError => f.write_str("DismissWriteError"),
+            UiAction::OpenView(view) => f.debug_tuple("OpenView").field(view).finish(),
+            UiAction::Search(query) => f
+                .debug_struct("Search")
+                .field("query_len", &query.len())
+                .finish(),
+            UiAction::ClearSearch => f.write_str("ClearSearch"),
+            UiAction::ToggleStar(id) => f.debug_tuple("ToggleStar").field(id).finish(),
+            UiAction::MarkMessagesRead(ids) => {
+                f.debug_tuple("MarkMessagesRead").field(ids).finish()
+            }
+            UiAction::MarkChannelRead(id) => f.debug_tuple("MarkChannelRead").field(id).finish(),
+            UiAction::SetAutoMarkRead(on) => f.debug_tuple("SetAutoMarkRead").field(on).finish(),
+            UiAction::PollVote {
+                message_id,
+                option_key,
+            } => f
+                .debug_struct("PollVote")
+                .field("message_id", message_id)
+                .field("option_key_len", &option_key.len())
+                .finish(),
+            UiAction::PollAddOption {
+                message_id,
+                option_text,
+            } => f
+                .debug_struct("PollAddOption")
+                .field("message_id", message_id)
+                .field("option_text_len", &option_text.len())
+                .finish(),
+            UiAction::TodoToggleTask {
+                message_id,
+                task_key,
+            } => f
+                .debug_struct("TodoToggleTask")
+                .field("message_id", message_id)
+                .field("task_key_len", &task_key.len())
+                .finish(),
+            UiAction::TodoAddTask {
+                message_id,
+                task,
+                desc,
+            } => f
+                .debug_struct("TodoAddTask")
+                .field("message_id", message_id)
+                .field("task_len", &task.len())
+                .field("desc_len", &desc.len())
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -121,7 +267,7 @@ pub struct SendFinished {
 /// `Server` is much larger than the other variants. The contract in docs/contracts.md fixes
 /// its shape, and inputs are consumed one at a time, so the size is accepted.
 ///
-/// `Debug` omits raw message content, uploaded filenames, and upload URLs.
+/// `Debug` omits raw message content, uploaded filenames, upload URLs, and search queries.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, PartialEq)]
 pub enum ModelInput {
@@ -169,6 +315,35 @@ pub enum ModelInput {
         key: DraftKey,
         filename: String,
         result: Result<String, String>,
+    },
+    /// The first page of a feed view. Ignored unless `view` is still the active view.
+    FeedLoaded {
+        account: AccountId,
+        view: ActiveView,
+        messages: Vec<MessageDto>,
+        found_oldest: bool,
+        found_newest: bool,
+    },
+    /// Offline search results from the local cache. Ignored unless a search for `query` is
+    /// still the active view.
+    LocalSearchLoaded {
+        account: AccountId,
+        query: String,
+        messages: Vec<MessageView>,
+    },
+    /// The persisted auto-mark-read setting.
+    AutoMarkReadLoaded {
+        account: AccountId,
+        enabled: bool,
+    },
+    SubmessagePosted {
+        account: AccountId,
+        message_id: MessageId,
+        result: Result<(), String>,
+    },
+    FlagsUpdated {
+        account: AccountId,
+        result: Result<(), String>,
     },
 }
 
@@ -262,6 +437,50 @@ impl fmt::Debug for ModelInput {
                 .field("filename_len", &filename.len())
                 .field("result", &RedactedResult(result, "url_len"))
                 .finish(),
+            ModelInput::FeedLoaded {
+                account,
+                view,
+                messages,
+                found_oldest,
+                found_newest,
+            } => f
+                .debug_struct("FeedLoaded")
+                .field("account", account)
+                .field("view", view)
+                .field("messages_len", &messages.len())
+                .field("found_oldest", found_oldest)
+                .field("found_newest", found_newest)
+                .finish(),
+            ModelInput::LocalSearchLoaded {
+                account,
+                query,
+                messages,
+            } => f
+                .debug_struct("LocalSearchLoaded")
+                .field("account", account)
+                .field("query_len", &query.len())
+                .field("messages_len", &messages.len())
+                .finish(),
+            ModelInput::AutoMarkReadLoaded { account, enabled } => f
+                .debug_struct("AutoMarkReadLoaded")
+                .field("account", account)
+                .field("enabled", enabled)
+                .finish(),
+            ModelInput::SubmessagePosted {
+                account,
+                message_id,
+                result,
+            } => f
+                .debug_struct("SubmessagePosted")
+                .field("account", account)
+                .field("message_id", message_id)
+                .field("result", result)
+                .finish(),
+            ModelInput::FlagsUpdated { account, result } => f
+                .debug_struct("FlagsUpdated")
+                .field("account", account)
+                .field("result", result)
+                .finish(),
         }
     }
 }
@@ -296,7 +515,10 @@ impl fmt::Debug for LocalMessageUpdate {
 ///
 /// Variants ending in `Local` mirror a server event into the local cache; they never call
 /// the server.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `Debug` prints lengths and counts instead of search narrows, FTS queries, and submessage
+/// content.
+#[derive(Clone, PartialEq)]
 pub enum Effect {
     FetchHistory {
         account: AccountId,
@@ -425,6 +647,304 @@ pub enum Effect {
         account: AccountId,
         request: TypingRequest,
     },
+    /// Fetch the newest page of a feed view; the result comes back as
+    /// [`ModelInput::FeedLoaded`] with the same `view`.
+    FetchFeed {
+        account: AccountId,
+        view: ActiveView,
+        query: GetMessagesQuery,
+    },
+    /// Search the local cache with the FTS5 expression `fts_query`; the result comes back as
+    /// [`ModelInput::LocalSearchLoaded`] with the same `query`.
+    SearchLocal {
+        account: AccountId,
+        query: String,
+        fts_query: String,
+    },
+    /// `POST /messages/flags/narrow`; the result comes back as [`ModelInput::FlagsUpdated`].
+    MarkFlagsForNarrow {
+        account: AccountId,
+        request: FlagsForNarrowRequest,
+    },
+    /// `POST /submessage`; the result comes back as [`ModelInput::SubmessagePosted`].
+    PostSubmessage {
+        account: AccountId,
+        message_id: MessageId,
+        msg_type: String,
+        content: String,
+    },
+    PersistAutoMarkRead {
+        account: AccountId,
+        enabled: bool,
+    },
+}
+
+impl fmt::Debug for Effect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Effect::FetchHistory {
+                account,
+                conversation,
+                query,
+            } => f
+                .debug_struct("FetchHistory")
+                .field("account", account)
+                .field("conversation", conversation)
+                .field("query", query)
+                .finish(),
+            Effect::FetchChannelTopics {
+                account,
+                channel_id,
+                allow_empty_topic_name,
+            } => f
+                .debug_struct("FetchChannelTopics")
+                .field("account", account)
+                .field("channel_id", channel_id)
+                .field("allow_empty_topic_name", allow_empty_topic_name)
+                .finish(),
+            Effect::SendMessage {
+                account,
+                key,
+                request,
+            } => f
+                .debug_struct("SendMessage")
+                .field("account", account)
+                .field("key", key)
+                .field("request", request)
+                .finish(),
+            Effect::PersistDraft { account, key, text } => f
+                .debug_struct("PersistDraft")
+                .field("account", account)
+                .field("key", key)
+                .field("text", text)
+                .finish(),
+            Effect::ClearDraft { account, key } => f
+                .debug_struct("ClearDraft")
+                .field("account", account)
+                .field("key", key)
+                .finish(),
+            Effect::PersistMessages { account, messages } => f
+                .debug_struct("PersistMessages")
+                .field("account", account)
+                .field("messages", messages)
+                .finish(),
+            Effect::MarkFlags {
+                account,
+                message_ids,
+                op,
+                flag,
+            } => f
+                .debug_struct("MarkFlags")
+                .field("account", account)
+                .field("message_ids", message_ids)
+                .field("op", op)
+                .field("flag", flag)
+                .finish(),
+            Effect::UpdateUserTopic {
+                account,
+                channel_id,
+                topic,
+                policy,
+            } => f
+                .debug_struct("UpdateUserTopic")
+                .field("account", account)
+                .field("channel_id", channel_id)
+                .field("topic", topic)
+                .field("policy", policy)
+                .finish(),
+            Effect::FetchMedia { account, url } => f
+                .debug_struct("FetchMedia")
+                .field("account", account)
+                .field("url", url)
+                .finish(),
+            Effect::Notify {
+                account,
+                conversation,
+                message_id,
+            } => f
+                .debug_struct("Notify")
+                .field("account", account)
+                .field("conversation", conversation)
+                .field("message_id", message_id)
+                .finish(),
+            Effect::SetTrayBadge { count } => f
+                .debug_struct("SetTrayBadge")
+                .field("count", count)
+                .finish(),
+            Effect::DeleteMessagesLocal {
+                account,
+                message_ids,
+            } => f
+                .debug_struct("DeleteMessagesLocal")
+                .field("account", account)
+                .field("message_ids", message_ids)
+                .finish(),
+            Effect::UpdateMessageLocal { account, update } => f
+                .debug_struct("UpdateMessageLocal")
+                .field("account", account)
+                .field("update", update)
+                .finish(),
+            Effect::MoveMessagesLocal {
+                account,
+                message_ids,
+                conversation,
+            } => f
+                .debug_struct("MoveMessagesLocal")
+                .field("account", account)
+                .field("message_ids", message_ids)
+                .field("conversation", conversation)
+                .finish(),
+            Effect::UpdateMessageFlagsLocal {
+                account,
+                message_ids,
+                all,
+                op,
+                flag,
+            } => f
+                .debug_struct("UpdateMessageFlagsLocal")
+                .field("account", account)
+                .field("message_ids", message_ids)
+                .field("all", all)
+                .field("op", op)
+                .field("flag", flag)
+                .finish(),
+            Effect::UpdateReactionLocal {
+                account,
+                message_id,
+                add,
+                user_id,
+                emoji_name,
+                emoji_code,
+                reaction_type,
+            } => f
+                .debug_struct("UpdateReactionLocal")
+                .field("account", account)
+                .field("message_id", message_id)
+                .field("add", add)
+                .field("user_id", user_id)
+                .field("emoji_name", emoji_name)
+                .field("emoji_code", emoji_code)
+                .field("reaction_type", reaction_type)
+                .finish(),
+            Effect::AppendSubmessageLocal {
+                account,
+                submessage,
+            } => f
+                .debug_struct("AppendSubmessageLocal")
+                .field("account", account)
+                .field("submessage", submessage)
+                .finish(),
+            Effect::ReconcileCachedMessages {
+                account,
+                conversation,
+                messages,
+                found_oldest,
+                found_newest,
+                keep_live_ids,
+            } => f
+                .debug_struct("ReconcileCachedMessages")
+                .field("account", account)
+                .field("conversation", conversation)
+                .field("messages", messages)
+                .field("found_oldest", found_oldest)
+                .field("found_newest", found_newest)
+                .field("keep_live_ids", keep_live_ids)
+                .finish(),
+            Effect::FetchRawMessage {
+                account,
+                message_id,
+            } => f
+                .debug_struct("FetchRawMessage")
+                .field("account", account)
+                .field("message_id", message_id)
+                .finish(),
+            Effect::EditMessage {
+                account,
+                message_id,
+                request,
+            } => f
+                .debug_struct("EditMessage")
+                .field("account", account)
+                .field("message_id", message_id)
+                .field("request", request)
+                .finish(),
+            Effect::DeleteMessage {
+                account,
+                message_id,
+            } => f
+                .debug_struct("DeleteMessage")
+                .field("account", account)
+                .field("message_id", message_id)
+                .finish(),
+            Effect::ToggleReaction {
+                account,
+                message_id,
+                add,
+                request,
+            } => f
+                .debug_struct("ToggleReaction")
+                .field("account", account)
+                .field("message_id", message_id)
+                .field("add", add)
+                .field("request", request)
+                .finish(),
+            Effect::SetTyping { account, request } => f
+                .debug_struct("SetTyping")
+                .field("account", account)
+                .field("request", request)
+                .finish(),
+            Effect::FetchFeed {
+                account,
+                view,
+                query,
+            } => f
+                .debug_struct("FetchFeed")
+                .field("account", account)
+                .field("view", view)
+                .field("anchor", &query.anchor)
+                .field("num_before", &query.num_before)
+                .field("num_after", &query.num_after)
+                .field("narrow_len", &query.narrow.len())
+                .finish_non_exhaustive(),
+            Effect::SearchLocal {
+                account,
+                query,
+                fts_query,
+            } => f
+                .debug_struct("SearchLocal")
+                .field("account", account)
+                .field("query_len", &query.len())
+                .field("fts_query_len", &fts_query.len())
+                .finish(),
+            Effect::MarkFlagsForNarrow { account, request } => f
+                .debug_struct("MarkFlagsForNarrow")
+                .field("account", account)
+                .field("anchor", &request.anchor)
+                .field("num_before", &request.num_before)
+                .field("num_after", &request.num_after)
+                .field("narrow_len", &request.narrow.len())
+                .field("op", &request.op)
+                .field("flag", &request.flag)
+                .finish_non_exhaustive(),
+            Effect::PostSubmessage {
+                account,
+                message_id,
+                msg_type,
+                content,
+            } => f
+                .debug_struct("PostSubmessage")
+                .field("account", account)
+                .field("message_id", message_id)
+                .field("msg_type", msg_type)
+                .field("content_len", &content.len())
+                .finish(),
+            Effect::PersistAutoMarkRead { account, enabled } => f
+                .debug_struct("PersistAutoMarkRead")
+                .field("account", account)
+                .field("enabled", enabled)
+                .finish(),
+        }
+    }
 }
 
 /// Applies `input` to `state` and returns the effects to run.
@@ -460,6 +980,9 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
                 fx.extend(channels.into_iter().filter_map(|c| fetch_topics(acct, c)));
                 if let Some(conv) = acct.active_conversation.clone() {
                     fx.push(fetch_history(acct, conv));
+                }
+                if let Some(view) = acct.active_view.clone() {
+                    start_feed(acct, view, &mut fx);
                 }
             }
         }
@@ -618,6 +1141,59 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
                     }
                     Err(reason) => acct.upload_state = UploadState::Failed { reason },
                 }
+            }
+        }
+        ModelInput::FeedLoaded {
+            account,
+            view,
+            messages,
+            ..
+        } => {
+            if let Some(acct) = state
+                .account_mut(&account)
+                .filter(|a| a.active_view.as_ref() == Some(&view))
+            {
+                let mut views: Vec<MessageView> = messages
+                    .iter()
+                    .filter_map(|dto| MessageView::from_dto(dto, &acct.realm_url))
+                    .collect();
+                // Whatever the feed holds arrived live after the fetch started, so it is
+                // at least as new as the page.
+                views.append(&mut acct.feed_messages);
+                acct.set_feed(views);
+                acct.feed_loading = false;
+                acct.search_is_local = false;
+                if !messages.is_empty() {
+                    fx.push(Effect::PersistMessages { account, messages });
+                }
+            }
+        }
+        ModelInput::LocalSearchLoaded {
+            account,
+            query,
+            messages,
+        } => {
+            let view = ActiveView::Search { query };
+            if let Some(acct) = state
+                .account_mut(&account)
+                .filter(|a| a.active_view.as_ref() == Some(&view))
+            {
+                acct.set_feed(messages);
+                acct.feed_loading = false;
+                acct.search_is_local = true;
+            }
+        }
+        ModelInput::AutoMarkReadLoaded { account, enabled } => {
+            if let Some(acct) = state.account_mut(&account) {
+                acct.auto_mark_read = enabled;
+            }
+        }
+        ModelInput::SubmessagePosted {
+            account, result, ..
+        }
+        | ModelInput::FlagsUpdated { account, result } => {
+            if let (Some(acct), Err(e)) = (state.account_mut(&account), result) {
+                acct.write_error = Some(e);
             }
         }
     }
@@ -789,9 +1365,12 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
                 if acct.unread.is_unread(id) {
                     set_mentions(acct, id, &flags);
                 }
-                if let Some(view) = acct.messages.get_mut(id) {
-                    view.flags = flags;
+                if has_flag(&flags, "starred") {
+                    acct.starred_ids.insert(id);
+                } else {
+                    acct.starred_ids.remove(&id);
                 }
+                acct.update_open_message(id, |view| view.flags = flags.clone());
             }
             if subject.is_some() || new_stream_id.is_some() {
                 let ids = if message_ids.is_empty() {
@@ -820,6 +1399,8 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
             for id in &ids {
                 acct.messages.remove(*id);
                 acct.messages.note_live_delete(*id);
+                acct.feed_remove(*id);
+                acct.starred_ids.remove(id);
             }
             fx.push(Effect::DeleteMessagesLocal {
                 account: acct.id.clone(),
@@ -844,13 +1425,13 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
             };
             let id = MessageId(message_id);
             let user = UserId(user_id);
-            if let Some(view) = acct.messages.get_mut(id) {
+            acct.update_open_message(id, |view| {
                 if add {
                     view.add_reaction(&reaction_type, &emoji_code, &emoji_name, user);
                 } else {
                     view.remove_reaction(&reaction_type, &emoji_code, user);
                 }
-            }
+            });
             fx.push(Effect::UpdateReactionLocal {
                 account: acct.id.clone(),
                 message_id: id,
@@ -875,9 +1456,9 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
                 msg_type,
                 content,
             };
-            if let Some(view) = acct.messages.get_mut(MessageId(message_id)) {
+            acct.update_open_message(MessageId(message_id), |view| {
                 view.apply_submessage(sub.clone());
-            }
+            });
             fx.push(Effect::AppendSubmessageLocal {
                 account: acct.id.clone(),
                 submessage: sub,
@@ -1016,7 +1597,13 @@ fn message_event(
                     || acct.unread.topic_policy(*channel_id, topic) == VisibilityPolicy::Followed
             }
         };
+    if has_flag(&message.flags, "starred") {
+        acct.starred_ids.insert(id);
+    }
     if let Some(view) = MessageView::from_dto(&message, &acct.realm_url) {
+        if feed_accepts(acct, &message.flags) {
+            acct.feed_upsert(view.clone());
+        }
         acct.messages.upsert(view);
     }
     if notify {
@@ -1032,6 +1619,17 @@ fn message_event(
     });
 }
 
+/// Whether a new message with `flags` belongs in the active feed view. Search results are
+/// not matched live.
+fn feed_accepts(acct: &AccountState, flags: &[String]) -> bool {
+    match acct.active_view {
+        Some(ActiveView::CombinedFeed) => true,
+        Some(ActiveView::Mentions) => has_flag(flags, "mentioned") || is_wildcard_mention(flags),
+        Some(ActiveView::Starred) => has_flag(flags, "starred"),
+        _ => false,
+    }
+}
+
 fn content_edit(
     acct: &mut AccountState,
     id: MessageId,
@@ -1042,16 +1640,16 @@ fn content_edit(
 ) {
     let body = zrender::parse_zulip_html(&html, &acct.realm_url);
     let plain_text = body.plain_text();
-    let existing = acct.messages.get(id).and_then(|v| v.last_edit_timestamp);
+    let existing = acct.open_message(id).and_then(|v| v.last_edit_timestamp);
     let last_edit_timestamp = if rendering_only {
         existing
     } else {
         edit_timestamp.or(existing)
     };
-    if let Some(view) = acct.messages.get_mut(id) {
-        view.body = body;
+    acct.update_open_message(id, |view| {
+        view.body = body.clone();
         view.last_edit_timestamp = last_edit_timestamp;
-    }
+    });
     fx.push(Effect::UpdateMessageLocal {
         account: acct.id.clone(),
         update: LocalMessageUpdate {
@@ -1092,6 +1690,11 @@ fn move_messages(
             acct.messages.note_live_delete(*id);
         }
     }
+    for id in &ids {
+        if let Some(view) = acct.feed_get_mut(*id) {
+            view.conversation = target.clone();
+        }
+    }
     let mut refresh: Vec<ChannelId> = old_channel.into_iter().collect();
     if old_channel != Some(channel) {
         refresh.push(channel);
@@ -1117,12 +1720,17 @@ fn flags_event(
         for view in acct.messages.iter_mut() {
             view.set_flag(flag, true);
         }
+        for view in &mut acct.feed_messages {
+            view.set_flag(flag, true);
+        }
     } else {
         for id in ids {
-            if let Some(view) = acct.messages.get_mut(*id) {
-                view.set_flag(flag, add);
-            }
+            acct.update_open_message(*id, |view| view.set_flag(flag, add));
         }
+    }
+    if flag == "starred" {
+        starred_event(acct, ids, all, add);
+        return;
     }
     if flag != "read" {
         return;
@@ -1149,6 +1757,39 @@ fn flags_event(
                 if let Some((conv, flags)) = restored {
                     acct.unread.add_message(*id, &conv);
                     set_mentions(acct, *id, &flags);
+                }
+            }
+        }
+    }
+}
+
+/// Keeps `starred_ids` and the Starred view in step with a `starred` flag event.
+fn starred_event(acct: &mut AccountState, ids: &[MessageId], all: bool, add: bool) {
+    let starred_view = acct.active_view == Some(ActiveView::Starred);
+    match (add, all) {
+        // The server never stars every message at once; there are no IDs to record.
+        (true, true) => {}
+        (true, false) => {
+            acct.starred_ids.extend(ids.iter().copied());
+            if starred_view {
+                for id in ids {
+                    if let Some(view) = acct.messages.get(*id).cloned() {
+                        acct.feed_upsert(view);
+                    }
+                }
+            }
+        }
+        (false, true) => {
+            acct.starred_ids.clear();
+            if starred_view {
+                acct.feed_messages.clear();
+            }
+        }
+        (false, false) => {
+            for id in ids {
+                acct.starred_ids.remove(id);
+                if starred_view {
+                    acct.feed_remove(*id);
                 }
             }
         }
@@ -1437,6 +2078,248 @@ fn require_online(acct: &mut AccountState, offline: &str) -> bool {
     online
 }
 
+/// Clears per-view composer state before the main pane switches to `next`.
+fn leave_view(acct: &mut AccountState, next: Option<&ConversationKey>, fx: &mut Vec<Effect>) {
+    if matches!(acct.send_state, SendState::Failed { .. }) {
+        acct.send_state = SendState::Idle;
+    }
+    acct.write_error = None;
+    if acct
+        .outgoing_typing
+        .as_ref()
+        .is_some_and(|t| Some(&t.conversation) != next)
+    {
+        stop_typing(acct, fx);
+    }
+}
+
+fn open_conversation(acct: &mut AccountState, conv: ConversationKey, fx: &mut Vec<Effect>) {
+    leave_view(acct, Some(&conv), fx);
+    acct.set_active_view(Some(ActiveView::Conversation(conv.clone())));
+    acct.feed_messages.clear();
+    acct.feed_loading = false;
+    acct.search_is_local = false;
+    acct.messages.reset(Some(conv.clone()));
+    fx.push(fetch_history(acct, conv));
+}
+
+/// Handles [`UiAction::OpenView`].
+fn open_view(acct: &mut AccountState, view: ActiveView, fx: &mut Vec<Effect>) {
+    let view = match view {
+        ActiveView::Conversation(conv) => return open_conversation(acct, conv, fx),
+        ActiveView::Search { query } if query.trim().is_empty() => ActiveView::CombinedFeed,
+        other => other,
+    };
+    leave_view(acct, None, fx);
+    acct.messages.reset(None);
+    acct.set_active_view(Some(view.clone()));
+    start_feed(acct, view, fx);
+}
+
+fn fetch_feed(acct: &AccountState, view: ActiveView, narrow: Vec<NarrowTerm>) -> Effect {
+    let mut query = GetMessagesQuery::newest(narrow, HISTORY_PAGE);
+    query.allow_empty_topic_name = acct.feature_level >= 334;
+    Effect::FetchFeed {
+        account: acct.id.clone(),
+        view,
+        query,
+    }
+}
+
+/// Empties the feed and requests the first page of `view`. Searches go to the server when
+/// connected and to the local cache otherwise. Does nothing for Conversations.
+fn start_feed(acct: &mut AccountState, view: ActiveView, fx: &mut Vec<Effect>) {
+    let narrow = match &view {
+        ActiveView::Conversation(_) => return,
+        ActiveView::Inbox => {
+            acct.feed_messages.clear();
+            acct.feed_loading = false;
+            acct.search_is_local = false;
+            return;
+        }
+        ActiveView::CombinedFeed => Vec::new(),
+        ActiveView::Starred => vec![NarrowTerm::is("starred")],
+        ActiveView::Mentions => vec![NarrowTerm::is("mentioned")],
+        ActiveView::Search { query } => {
+            let parsed = parse_search_query(query, acct);
+            if acct.connection == ConnectionState::Connected {
+                parsed.terms
+            } else {
+                acct.feed_messages.clear();
+                acct.search_is_local = false;
+                acct.feed_loading = parsed.fts_query.is_some();
+                if let Some(fts_query) = parsed.fts_query {
+                    fx.push(Effect::SearchLocal {
+                        account: acct.id.clone(),
+                        query: query.clone(),
+                        fts_query,
+                    });
+                }
+                return;
+            }
+        }
+    };
+    acct.feed_messages.clear();
+    acct.feed_loading = true;
+    acct.search_is_local = false;
+    fx.push(fetch_feed(acct, view, narrow));
+}
+
+/// Marks `ids` read in the unread counts and on every in-memory copy of the messages.
+fn mark_read_locally(acct: &mut AccountState, ids: &[MessageId]) {
+    acct.unread.mark_read(ids);
+    for id in ids {
+        acct.update_open_message(*id, |view| view.set_flag("read", true));
+    }
+}
+
+/// `s` as a JSON string literal.
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The user's ID if they can post widget events: logged in and online. Records an offline
+/// write error otherwise.
+fn widget_writer(acct: &mut AccountState, offline: &str) -> Option<UserId> {
+    let me = acct.user_id?;
+    require_online(acct, offline).then_some(me)
+}
+
+fn post_widget(acct: &AccountState, message_id: MessageId, content: String, fx: &mut Vec<Effect>) {
+    fx.push(Effect::PostSubmessage {
+        account: acct.id.clone(),
+        message_id,
+        msg_type: "widget".to_owned(),
+        content,
+    });
+}
+
+fn poll_of(acct: &AccountState, id: MessageId) -> Option<&crate::PollView> {
+    match acct.open_message(id)?.widget.as_ref()? {
+        WidgetView::Poll(poll) => Some(poll),
+        WidgetView::Todo(_) => None,
+    }
+}
+
+fn todo_of(acct: &AccountState, id: MessageId) -> Option<&crate::TodoView> {
+    match acct.open_message(id)?.widget.as_ref()? {
+        WidgetView::Todo(todo) => Some(todo),
+        WidgetView::Poll(_) => None,
+    }
+}
+
+const OFFLINE_WIDGET: &str = "Offline. Connect to update polls and todo lists.";
+
+/// Handles the poll and todo actions of [`UiAction`].
+fn widget_action(acct: &mut AccountState, action: UiAction, fx: &mut Vec<Effect>) {
+    let Some(me) = widget_writer(acct, OFFLINE_WIDGET) else {
+        return;
+    };
+    let content = match action {
+        UiAction::PollVote {
+            message_id,
+            option_key,
+        } => {
+            let Some(option) = poll_of(acct, message_id)
+                .and_then(|p| p.options.iter().find(|o| o.key == option_key))
+            else {
+                return;
+            };
+            let vote = if option.voter_ids.contains(&me) {
+                -1
+            } else {
+                1
+            };
+            let content = format!(
+                "{{\"type\":\"vote\",\"key\":{},\"vote\":{vote}}}",
+                json_str(&option_key)
+            );
+            (message_id, content)
+        }
+        UiAction::PollAddOption {
+            message_id,
+            option_text,
+        } => {
+            let text = option_text.trim();
+            let Some(poll) = poll_of(acct, message_id) else {
+                return;
+            };
+            if text.is_empty() || poll.options.iter().any(|o| o.text == text) {
+                return;
+            }
+            let prefix = format!("{},", me.0);
+            let used: Vec<u64> = poll
+                .options
+                .iter()
+                .filter_map(|o| o.key.strip_prefix(&prefix)?.parse().ok())
+                .collect();
+            let Some(idx) = (0..=crate::widget::MAX_OPTION_IDX).find(|i| !used.contains(i)) else {
+                return;
+            };
+            let content = format!(
+                "{{\"type\":\"new_option\",\"idx\":{idx},\"option\":{}}}",
+                json_str(text)
+            );
+            (message_id, content)
+        }
+        UiAction::TodoToggleTask {
+            message_id,
+            task_key,
+        } => {
+            if !todo_of(acct, message_id).is_some_and(|t| t.tasks.iter().any(|t| t.key == task_key))
+            {
+                return;
+            }
+            let content = format!("{{\"type\":\"strike\",\"key\":{}}}", json_str(&task_key));
+            (message_id, content)
+        }
+        UiAction::TodoAddTask {
+            message_id,
+            task,
+            desc,
+        } => {
+            let task = task.trim();
+            let Some(todo) = todo_of(acct, message_id) else {
+                return;
+            };
+            if task.is_empty() || todo.tasks.iter().any(|t| t.task == task) {
+                return;
+            }
+            let suffix = format!(",{}", me.0);
+            let used: Vec<u64> = todo
+                .tasks
+                .iter()
+                .filter_map(|t| t.key.strip_suffix(&suffix)?.parse().ok())
+                .collect();
+            let Some(idx) = (0u64..).find(|i| !used.contains(i)) else {
+                return;
+            };
+            let content = format!(
+                "{{\"type\":\"new_task\",\"key\":{idx},\"task\":{},\"desc\":{},\"completed\":false}}",
+                json_str(task),
+                json_str(desc.trim())
+            );
+            (message_id, content)
+        }
+        _ => return,
+    };
+    post_widget(acct, content.0, content.1, fx);
+}
+
 fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
     if let UiAction::SelectAccount(id) = &action {
         if state.account(id).is_some() {
@@ -1450,22 +2333,7 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
     };
     match action {
         UiAction::SelectAccount(_) => {}
-        UiAction::OpenConversation(conv) => {
-            if matches!(acct.send_state, SendState::Failed { .. }) {
-                acct.send_state = SendState::Idle;
-            }
-            acct.write_error = None;
-            if acct
-                .outgoing_typing
-                .as_ref()
-                .is_some_and(|t| t.conversation != conv)
-            {
-                stop_typing(acct, fx);
-            }
-            acct.active_conversation = Some(conv.clone());
-            acct.messages.reset(Some(conv.clone()));
-            fx.push(fetch_history(acct, conv));
-        }
+        UiAction::OpenConversation(conv) => open_conversation(acct, conv, fx),
         UiAction::EditDraft { key, text } => {
             if let DraftKey::Conversation(conv) = &key {
                 note_draft_typing(acct, conv.clone(), text.0.trim().is_empty(), now_ms, fx);
@@ -1489,12 +2357,7 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
         UiAction::MarkConversationRead(conv) => {
             let ids = acct.unread.unread_ids(&conv);
             if !ids.is_empty() {
-                acct.unread.mark_read(&ids);
-                for id in &ids {
-                    if let Some(view) = acct.messages.get_mut(*id) {
-                        view.set_flag("read", true);
-                    }
-                }
+                mark_read_locally(acct, &ids);
                 fx.push(Effect::MarkFlags {
                     account: acct.id.clone(),
                     message_ids: ids,
@@ -1626,12 +2489,88 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
             });
         }
         UiAction::DismissWriteError => acct.write_error = None,
+        UiAction::OpenView(view) => open_view(acct, view, fx),
+        UiAction::Search(query) => open_view(acct, ActiveView::Search { query }, fx),
+        UiAction::ClearSearch => {
+            if matches!(acct.active_view, Some(ActiveView::Search { .. })) {
+                open_view(acct, ActiveView::Inbox, fx);
+            }
+        }
+        UiAction::ToggleStar(id) => {
+            if !require_online(acct, "Offline. Connect to star messages.") {
+                return;
+            }
+            let add = !acct.starred_ids.contains(&id);
+            if add {
+                acct.starred_ids.insert(id);
+            } else {
+                acct.starred_ids.remove(&id);
+            }
+            acct.update_open_message(id, |view| view.set_flag("starred", add));
+            fx.push(Effect::MarkFlags {
+                account: acct.id.clone(),
+                message_ids: vec![id],
+                op: if add { FlagOp::Add } else { FlagOp::Remove },
+                flag: "starred".to_owned(),
+            });
+        }
+        UiAction::MarkMessagesRead(ids) => {
+            let mut ids: Vec<MessageId> = ids
+                .into_iter()
+                .filter(|id| acct.unread.is_unread(*id))
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            if ids.is_empty() {
+                return;
+            }
+            mark_read_locally(acct, &ids);
+            fx.push(Effect::MarkFlags {
+                account: acct.id.clone(),
+                message_ids: ids,
+                op: FlagOp::Add,
+                flag: "read".to_owned(),
+            });
+        }
+        UiAction::MarkChannelRead(channel) => {
+            if !require_online(acct, "Offline. Connect to mark channels as read.") {
+                return;
+            }
+            let ids = acct.unread.channel_all_unread_ids(channel);
+            mark_read_locally(acct, &ids);
+            // Limited to unread messages, as Zulip's web client does, so one batch from the
+            // oldest unread covers the Channel unless it has over `num_after` of them.
+            fx.push(Effect::MarkFlagsForNarrow {
+                account: acct.id.clone(),
+                request: FlagsForNarrowRequest {
+                    anchor: Anchor::Oldest,
+                    include_anchor: true,
+                    num_before: 0,
+                    num_after: 5000,
+                    narrow: vec![NarrowTerm::channel(channel.0), NarrowTerm::is("unread")],
+                    op: FlagOp::Add,
+                    flag: "read".to_owned(),
+                },
+            });
+        }
+        UiAction::SetAutoMarkRead(enabled) => {
+            acct.auto_mark_read = enabled;
+            fx.push(Effect::PersistAutoMarkRead {
+                account: acct.id.clone(),
+                enabled,
+            });
+        }
+        action @ (UiAction::PollVote { .. }
+        | UiAction::PollAddOption { .. }
+        | UiAction::TodoToggleTask { .. }
+        | UiAction::TodoAddTask { .. }) => widget_action(acct, action, fx),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MESSAGE_WINDOW_CAPACITY;
 
     fn app() -> (AppState, AccountId) {
         let id = AccountId("acct-1".to_owned());
@@ -3716,5 +4655,774 @@ mod tests {
         );
         assert!(!shown.contains("secret"), "{shown}");
         assert!(shown.contains("has_error: true"), "{shown}");
+    }
+
+    fn dtos(messages: Vec<serde_json::Value>) -> Result<Vec<MessageDto>, serde_json::Error> {
+        messages.into_iter().map(serde_json::from_value).collect()
+    }
+
+    fn feed_ids(state: &AppState) -> Vec<u64> {
+        acct(state).feed_messages.iter().map(|m| m.id.0).collect()
+    }
+
+    fn fetch_feeds(fx: &[Effect]) -> Vec<(ActiveView, Vec<NarrowTerm>)> {
+        fx.iter()
+            .filter_map(|e| match e {
+                Effect::FetchFeed { view, query, .. } => Some((view.clone(), query.narrow.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn assert_view_synced(state: &AppState) {
+        let a = acct(state);
+        match &a.active_view {
+            Some(ActiveView::Conversation(k)) => {
+                assert_eq!(a.active_conversation.as_ref(), Some(k))
+            }
+            _ => assert_eq!(a.active_conversation, None),
+        }
+    }
+
+    #[test]
+    fn open_view_conversation_runs_open_conversation_and_syncs_both_fields() {
+        let (mut state, _) = app();
+        let fx = ui(
+            &mut state,
+            UiAction::OpenView(ActiveView::Conversation(release())),
+        );
+        assert!(
+            matches!(fx.as_slice(), [Effect::FetchHistory { conversation, .. }] if *conversation == release())
+        );
+        assert_eq!(
+            acct(&state).active_view,
+            Some(ActiveView::Conversation(release()))
+        );
+        assert_view_synced(&state);
+
+        let dm = ConversationKey::direct_message([UserId(1), UserId(5)]);
+        ui(&mut state, UiAction::OpenConversation(dm.clone()));
+        assert_eq!(acct(&state).active_view, Some(ActiveView::Conversation(dm)));
+        assert_view_synced(&state);
+
+        acct_mut(&mut state).feed_loading = true;
+        let fx = ui(&mut state, UiAction::OpenView(ActiveView::Inbox));
+        assert!(fx.is_empty(), "{fx:?}");
+        let a = acct(&state);
+        assert_eq!(a.active_view, Some(ActiveView::Inbox));
+        assert!(!a.feed_loading);
+        assert_eq!(a.messages.conversation, None);
+        assert_view_synced(&state);
+    }
+
+    #[test]
+    fn open_view_feed_variants_fetch_matching_narrows() {
+        for (view, narrow) in [
+            (ActiveView::CombinedFeed, vec![]),
+            (ActiveView::Starred, vec![NarrowTerm::is("starred")]),
+            (ActiveView::Mentions, vec![NarrowTerm::is("mentioned")]),
+        ] {
+            let (mut state, _) = app();
+            ui(&mut state, UiAction::OpenConversation(release()));
+            acct_mut(&mut state).feed_messages = vec![view_of(7)];
+            let fx = ui(&mut state, UiAction::OpenView(view.clone()));
+            assert_eq!(fetch_feeds(&fx), vec![(view.clone(), narrow)]);
+            let Some(Effect::FetchFeed { query, .. }) = fx.first() else {
+                panic!("expected FetchFeed, got {fx:?}");
+            };
+            assert_eq!(query.anchor, Anchor::Newest);
+            assert_eq!(query.num_before, HISTORY_PAGE);
+            let a = acct(&state);
+            assert!(a.feed_loading && a.feed_messages.is_empty() && !a.search_is_local);
+            assert_eq!(a.active_view, Some(view));
+            assert_view_synced(&state);
+        }
+    }
+
+    fn view_of(id: u64) -> MessageView {
+        view(id, &release(), "<p>x</p>")
+    }
+
+    #[test]
+    fn search_goes_to_the_server_online_and_the_cache_offline() {
+        let (mut state, _) = app();
+        let query = "deploy is:starred".to_owned();
+        let fx = ui(&mut state, UiAction::Search(query.clone()));
+        let search = ActiveView::Search {
+            query: query.clone(),
+        };
+        assert_eq!(
+            fetch_feeds(&fx),
+            vec![(
+                search.clone(),
+                vec![NarrowTerm::is("starred"), NarrowTerm::search("deploy")]
+            )]
+        );
+        assert_eq!(acct(&state).active_view, Some(search.clone()));
+        assert!(acct(&state).feed_loading);
+
+        acct_mut(&mut state).connection = ConnectionState::Offline;
+        let fx = ui(&mut state, UiAction::OpenView(search.clone()));
+        assert_eq!(
+            fx,
+            vec![Effect::SearchLocal {
+                account: acct(&state).id.clone(),
+                query: query.clone(),
+                fts_query: "\"deploy\"".to_owned(),
+            }]
+        );
+        assert!(acct(&state).feed_loading);
+
+        // Operators alone cannot be searched locally.
+        let fx = ui(&mut state, UiAction::Search("is:starred".to_owned()));
+        assert!(fx.is_empty(), "{fx:?}");
+        assert!(!acct(&state).feed_loading);
+
+        acct_mut(&mut state).connection = ConnectionState::Connected;
+        let fx = ui(&mut state, UiAction::Search("   ".to_owned()));
+        assert_eq!(fetch_feeds(&fx), vec![(ActiveView::CombinedFeed, vec![])]);
+        assert_eq!(acct(&state).active_view, Some(ActiveView::CombinedFeed));
+
+        // ClearSearch only leaves a search.
+        assert!(ui(&mut state, UiAction::ClearSearch).is_empty());
+        assert_eq!(acct(&state).active_view, Some(ActiveView::CombinedFeed));
+        ui(&mut state, UiAction::Search("x".to_owned()));
+        assert!(ui(&mut state, UiAction::ClearSearch).is_empty());
+        assert_eq!(acct(&state).active_view, Some(ActiveView::Inbox));
+        assert_view_synced(&state);
+    }
+
+    #[test]
+    fn feed_loaded_drops_stale_views_and_merges_live_messages() -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        ui(&mut state, UiAction::OpenView(ActiveView::CombinedFeed));
+        let page = dtos(vec![channel_msg(5, "release"), channel_msg(3, "release")])?;
+        let loaded = |view: ActiveView, messages: Vec<MessageDto>| ModelInput::FeedLoaded {
+            account: id.clone(),
+            view,
+            messages,
+            found_oldest: true,
+            found_newest: true,
+        };
+        let fx = reduce(&mut state, loaded(ActiveView::Starred, page.clone()));
+        assert!(fx.is_empty());
+        assert!(acct(&state).feed_loading && feed_ids(&state).is_empty());
+
+        // A live message lands while the page is in flight.
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({
+                "id": 1, "type": "message", "flags": ["read"], "message": channel_msg(9, "release")
+            }),
+        );
+        assert_eq!(feed_ids(&state), [9]);
+        let fx = reduce(&mut state, loaded(ActiveView::CombinedFeed, page.clone()));
+        assert_eq!(feed_ids(&state), [3, 5, 9]);
+        assert!(!acct(&state).feed_loading && !acct(&state).search_is_local);
+        assert!(
+            matches!(fx.as_slice(), [Effect::PersistMessages { messages, .. }] if messages.len() == 2)
+        );
+
+        // Local results apply only to the search still on screen.
+        ui(&mut state, UiAction::Search("new".to_owned()));
+        let local = |query: &str| ModelInput::LocalSearchLoaded {
+            account: id.clone(),
+            query: query.to_owned(),
+            messages: vec![view_of(40), view_of(20)],
+        };
+        reduce(&mut state, local("old"));
+        assert!(feed_ids(&state).is_empty() && acct(&state).feed_loading);
+        reduce(&mut state, local("new"));
+        assert_eq!(feed_ids(&state), [20, 40]);
+        assert!(acct(&state).search_is_local && !acct(&state).feed_loading);
+        // A server page for the same search replaces the local results.
+        reduce(
+            &mut state,
+            loaded(
+                ActiveView::Search {
+                    query: "new".to_owned(),
+                },
+                page,
+            ),
+        );
+        assert!(!acct(&state).search_is_local);
+        Ok(())
+    }
+
+    #[test]
+    fn feed_is_capped_to_the_newest_messages() {
+        let (mut state, _) = app();
+        let a = acct_mut(&mut state);
+        a.set_feed(
+            (0..MESSAGE_WINDOW_CAPACITY as u64 + 10)
+                .rev()
+                .map(view_of)
+                .collect(),
+        );
+        assert_eq!(a.feed_messages.len(), MESSAGE_WINDOW_CAPACITY);
+        assert_eq!(a.feed_messages.first().map(|m| m.id), Some(MessageId(10)));
+        a.feed_upsert(view_of(10_000));
+        assert_eq!(a.feed_messages.len(), MESSAGE_WINDOW_CAPACITY);
+        assert_eq!(a.feed_messages.first().map(|m| m.id), Some(MessageId(11)));
+        assert_eq!(
+            a.feed_messages.last().map(|m| m.id),
+            Some(MessageId(10_000))
+        );
+    }
+
+    #[test]
+    fn live_events_reach_the_feed() -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        ui(&mut state, UiAction::OpenView(ActiveView::Mentions));
+        let msg = |mid: u64, flags: &[&str]| {
+            serde_json::json!({"id": 1, "type": "message", "flags": flags,
+                "message": channel_msg(mid, "release")})
+        };
+        server(&mut state, &id, msg(1, &["mentioned"]));
+        server(&mut state, &id, msg(2, &[]));
+        server(&mut state, &id, msg(3, &["stream_wildcard_mentioned"]));
+        assert_eq!(feed_ids(&state), [1, 3]);
+
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 2, "type": "update_message",
+            "message_id": 1, "message_ids": [1], "rendered_content": "<p>edited</p>",
+            "edit_timestamp": 50, "rendering_only": false}),
+        );
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 3, "type": "reaction", "op": "add",
+            "message_id": 1, "user_id": 4, "emoji_name": "x", "emoji_code": "1f44d",
+            "reaction_type": "unicode_emoji"}),
+        );
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 4, "type": "update_message_flags",
+            "op": "add", "flag": "read", "messages": [1], "all": false}),
+        );
+        let first = acct(&state).feed_get(MessageId(1)).cloned();
+        let Some(first) = first else {
+            panic!("message 1 left the feed");
+        };
+        assert_eq!(first.body.plain_text(), "edited");
+        assert_eq!(first.last_edit_timestamp, Some(50));
+        assert_eq!(first.reactions.len(), 1);
+        assert!(first.has_flag("read"));
+
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 5, "type": "delete_message",
+            "message_ids": [3], "message_type": "stream", "stream_id": 9, "topic": "release"}),
+        );
+        assert_eq!(feed_ids(&state), [1]);
+
+        // Starred view: unstarring removes the message, starring adds it, and the starred
+        // set follows both.
+        ui(&mut state, UiAction::OpenView(ActiveView::Starred));
+        server(&mut state, &id, msg(7, &["starred"]));
+        server(&mut state, &id, msg(8, &[]));
+        assert_eq!(feed_ids(&state), [7]);
+        assert!(acct(&state).starred_ids.contains(&MessageId(7)));
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 6, "type": "update_message_flags",
+            "op": "remove", "flag": "starred", "messages": [7], "all": false}),
+        );
+        assert!(feed_ids(&state).is_empty());
+        assert!(acct(&state).starred_ids.is_empty());
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 7, "type": "update_message_flags",
+            "op": "add", "flag": "starred", "messages": [8], "all": false}),
+        );
+        assert!(acct(&state).starred_ids.contains(&MessageId(8)));
+        Ok(())
+    }
+
+    #[test]
+    fn register_loads_starred_and_queue_reset_refetches_the_feed() -> Result<(), serde_json::Error>
+    {
+        let (mut state, id) = app();
+        ui(&mut state, UiAction::OpenView(ActiveView::Starred));
+        acct_mut(&mut state).feed_loading = false;
+        let register = fixture_register(|raw| raw["starred_messages"] = serde_json::json!([4, 2]))?;
+        let fx = reduce(
+            &mut state,
+            ModelInput::QueueReset(QueueReset {
+                account: id,
+                register,
+            }),
+        );
+        assert_eq!(
+            acct(&state)
+                .starred_ids
+                .iter()
+                .map(|m| m.0)
+                .collect::<Vec<_>>(),
+            [2, 4]
+        );
+        assert_eq!(
+            fetch_feeds(&fx),
+            vec![(ActiveView::Starred, vec![NarrowTerm::is("starred")])]
+        );
+        assert!(acct(&state).feed_loading);
+        Ok(())
+    }
+
+    #[test]
+    fn toggle_star_flips_membership_and_the_open_copies() -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        ui(&mut state, UiAction::OpenConversation(release()));
+        reduce(
+            &mut state,
+            history(&id, &release(), vec![channel_msg(5, "release")])?,
+        );
+        acct_mut(&mut state).feed_messages = vec![view_of(5)];
+        acct_mut(&mut state).starred_ids.insert(MessageId(5));
+
+        let fx = ui(&mut state, UiAction::ToggleStar(MessageId(5)));
+        assert_eq!(
+            fx,
+            vec![Effect::MarkFlags {
+                account: id.clone(),
+                message_ids: vec![MessageId(5)],
+                op: FlagOp::Remove,
+                flag: "starred".to_owned(),
+            }]
+        );
+        assert!(acct(&state).starred_ids.is_empty());
+        let fx = ui(&mut state, UiAction::ToggleStar(MessageId(5)));
+        assert!(matches!(
+            fx.as_slice(),
+            [Effect::MarkFlags {
+                op: FlagOp::Add,
+                ..
+            }]
+        ));
+        assert!(window(&state)[0].has_flag("starred"));
+        assert!(acct(&state).feed_messages[0].has_flag("starred"));
+
+        acct_mut(&mut state).connection = ConnectionState::Offline;
+        assert!(ui(&mut state, UiAction::ToggleStar(MessageId(5))).is_empty());
+        assert!(acct(&state).write_error.is_some());
+        assert!(acct(&state).starred_ids.contains(&MessageId(5)));
+        Ok(())
+    }
+
+    #[test]
+    fn mark_messages_read_sends_only_unread_ids() -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        ui(&mut state, UiAction::OpenConversation(release()));
+        for mid in [1, 2] {
+            server(
+                &mut state,
+                &id,
+                serde_json::json!({"id": mid, "type": "message",
+                "flags": [], "message": channel_msg(mid, "release")}),
+            );
+        }
+        acct_mut(&mut state).feed_messages = vec![view_of(2)];
+        let fx = ui(
+            &mut state,
+            UiAction::MarkMessagesRead(vec![MessageId(2), MessageId(99), MessageId(2)]),
+        );
+        assert!(fx.contains(&Effect::MarkFlags {
+            account: id,
+            message_ids: vec![MessageId(2)],
+            op: FlagOp::Add,
+            flag: "read".to_owned(),
+        }));
+        assert_eq!(acct(&state).unread.unread_message_ids(), [MessageId(1)]);
+        assert!(
+            acct(&state)
+                .messages
+                .get(MessageId(2))
+                .is_some_and(|m| m.has_flag("read"))
+        );
+        assert!(acct(&state).feed_messages[0].has_flag("read"));
+        assert!(ui(&mut state, UiAction::MarkMessagesRead(vec![MessageId(2)])).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn mark_channel_read_covers_muted_topics_and_uses_the_narrow_endpoint() {
+        let (mut state, id) = app();
+        let a = acct_mut(&mut state);
+        a.unread
+            .add_channel_message(MessageId(1), ChannelId(9), "a");
+        a.unread
+            .add_channel_message(MessageId(2), ChannelId(9), "muted");
+        a.unread
+            .set_topic_policy(ChannelId(9), "muted", VisibilityPolicy::Muted);
+        a.unread
+            .add_channel_message(MessageId(3), ChannelId(10), "a");
+
+        acct_mut(&mut state).connection = ConnectionState::Offline;
+        assert!(ui(&mut state, UiAction::MarkChannelRead(ChannelId(9))).is_empty());
+        assert_eq!(acct(&state).unread.unread_message_ids().len(), 3);
+        assert!(acct(&state).write_error.is_some());
+
+        acct_mut(&mut state).connection = ConnectionState::Connected;
+        let fx = ui(&mut state, UiAction::MarkChannelRead(ChannelId(9)));
+        assert_eq!(acct(&state).unread.unread_message_ids(), [MessageId(3)]);
+        let request = fx.iter().find_map(|e| match e {
+            Effect::MarkFlagsForNarrow { account, request } if *account == id => Some(request),
+            _ => None,
+        });
+        assert_eq!(
+            request,
+            Some(&FlagsForNarrowRequest {
+                anchor: Anchor::Oldest,
+                include_anchor: true,
+                num_before: 0,
+                num_after: 5000,
+                narrow: vec![NarrowTerm::channel(9), NarrowTerm::is("unread")],
+                op: FlagOp::Add,
+                flag: "read".to_owned(),
+            })
+        );
+        assert!(fx.contains(&Effect::SetTrayBadge { count: 1 }));
+    }
+
+    #[test]
+    fn auto_mark_read_setting_persists_and_loads() {
+        let (mut state, id) = app();
+        assert!(acct(&state).auto_mark_read);
+        let fx = ui(&mut state, UiAction::SetAutoMarkRead(false));
+        assert_eq!(
+            fx,
+            vec![Effect::PersistAutoMarkRead {
+                account: id.clone(),
+                enabled: false,
+            }]
+        );
+        assert!(!acct(&state).auto_mark_read);
+        reduce(
+            &mut state,
+            ModelInput::AutoMarkReadLoaded {
+                account: id,
+                enabled: true,
+            },
+        );
+        assert!(acct(&state).auto_mark_read);
+    }
+
+    #[test]
+    fn write_results_report_failures() {
+        let (mut state, id) = app();
+        reduce(
+            &mut state,
+            ModelInput::SubmessagePosted {
+                account: id.clone(),
+                message_id: MessageId(1),
+                result: Ok(()),
+            },
+        );
+        assert_eq!(acct(&state).write_error, None);
+        reduce(
+            &mut state,
+            ModelInput::SubmessagePosted {
+                account: id.clone(),
+                message_id: MessageId(1),
+                result: Err("poll closed".to_owned()),
+            },
+        );
+        assert_eq!(acct(&state).write_error.as_deref(), Some("poll closed"));
+        reduce(
+            &mut state,
+            ModelInput::FlagsUpdated {
+                account: id,
+                result: Err("rate limited".to_owned()),
+            },
+        );
+        assert_eq!(acct(&state).write_error.as_deref(), Some("rate limited"));
+    }
+
+    /// Opens a Conversation holding message 1 with a widget created by user 2.
+    fn widget_state(init: &str) -> Result<(AppState, AccountId), serde_json::Error> {
+        let (mut state, id) = app();
+        ui(&mut state, UiAction::OpenConversation(release()));
+        let mut msg = channel_msg(1, "release");
+        msg["submessages"] = serde_json::json!([{"id": 1, "message_id": 1, "sender_id": 2,
+            "msg_type": "widget", "content": init}]);
+        reduce(&mut state, history(&id, &release(), vec![msg])?);
+        Ok((state, id))
+    }
+
+    /// The single `PostSubmessage` in `fx`, echoed back as the server would, as user 1.
+    fn echo_submessage(
+        state: &mut AppState,
+        id: &AccountId,
+        fx: &[Effect],
+        submessage_id: u64,
+    ) -> serde_json::Value {
+        let [
+            Effect::PostSubmessage {
+                message_id,
+                msg_type,
+                content,
+                ..
+            },
+        ] = fx
+        else {
+            panic!("expected one PostSubmessage, got {fx:?}");
+        };
+        assert_eq!(msg_type, "widget");
+        let parsed: serde_json::Value = match serde_json::from_str(content) {
+            Ok(v) => v,
+            Err(e) => panic!("submessage content is not JSON: {e}"),
+        };
+        // The content must replay the same way on its own as through the reducer.
+        let mut subs = acct(state)
+            .open_message(*message_id)
+            .map(|m| m.submessages.clone())
+            .unwrap_or_default();
+        subs.push(SubmessageDto {
+            id: submessage_id,
+            message_id: message_id.0,
+            sender_id: 1,
+            msg_type: msg_type.clone(),
+            content: content.clone(),
+        });
+        let replayed = crate::replay_submessages(&subs);
+        server(
+            state,
+            id,
+            serde_json::json!({"id": submessage_id, "type": "submessage",
+            "message_id": message_id.0, "sender_id": 1, "submessage_id": submessage_id,
+            "msg_type": msg_type, "content": content}),
+        );
+        assert_eq!(
+            acct(state)
+                .open_message(*message_id)
+                .and_then(|m| m.widget.clone()),
+            replayed
+        );
+        parsed
+    }
+
+    fn poll(state: &AppState) -> crate::PollView {
+        match acct(state)
+            .open_message(MessageId(1))
+            .and_then(|m| m.widget.clone())
+        {
+            Some(WidgetView::Poll(p)) => p,
+            other => panic!("expected a poll, got {other:?}"),
+        }
+    }
+
+    fn todo(state: &AppState) -> crate::TodoView {
+        match acct(state)
+            .open_message(MessageId(1))
+            .and_then(|m| m.widget.clone())
+        {
+            Some(WidgetView::Todo(t)) => t,
+            other => panic!("expected a todo list, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn poll_votes_toggle_and_new_options_take_free_indices() -> Result<(), serde_json::Error> {
+        let (mut state, id) = widget_state(
+            r#"{"widget_type":"poll","extra_data":{"question":"Q","options":["a"]}}"#,
+        )?;
+        let vote = |key: &str| UiAction::PollVote {
+            message_id: MessageId(1),
+            option_key: key.to_owned(),
+        };
+        let fx = ui(&mut state, vote("canned,0"));
+        let sent = echo_submessage(&mut state, &id, &fx, 2);
+        assert_eq!(
+            sent,
+            serde_json::json!({"type": "vote", "key": "canned,0", "vote": 1})
+        );
+        assert_eq!(poll(&state).options[0].voter_ids, [UserId(1)]);
+
+        let fx = ui(&mut state, vote("canned,0"));
+        let sent = echo_submessage(&mut state, &id, &fx, 3);
+        assert_eq!(sent["vote"], -1);
+        assert!(poll(&state).options[0].voter_ids.is_empty());
+        assert!(ui(&mut state, vote("nope")).is_empty());
+
+        let add = |text: &str| UiAction::PollAddOption {
+            message_id: MessageId(1),
+            option_text: text.to_owned(),
+        };
+        let fx = ui(&mut state, add("  say \"hi\"\n "));
+        let sent = echo_submessage(&mut state, &id, &fx, 4);
+        assert_eq!(
+            sent,
+            serde_json::json!({"type": "new_option", "idx": 0, "option": "say \"hi\""})
+        );
+        let fx = ui(&mut state, add("b"));
+        assert_eq!(echo_submessage(&mut state, &id, &fx, 5)["idx"], 1);
+        let keys: Vec<String> = poll(&state).options.iter().map(|o| o.key.clone()).collect();
+        assert_eq!(keys, ["canned,0", "1,0", "1,1"]);
+        // Blank and duplicate options are not sent.
+        assert!(ui(&mut state, add("   ")).is_empty());
+        assert!(ui(&mut state, add("b")).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn todo_tasks_add_with_free_keys_and_strike() -> Result<(), serde_json::Error> {
+        let (mut state, id) = widget_state(
+            r#"{"widget_type":"todo","extra_data":{"task_list_title":"T","tasks":[{"task":"x","desc":""}]}}"#,
+        )?;
+        let add = |task: &str, desc: &str| UiAction::TodoAddTask {
+            message_id: MessageId(1),
+            task: task.to_owned(),
+            desc: desc.to_owned(),
+        };
+        let fx = ui(&mut state, add(" ship ", " by friday "));
+        let sent = echo_submessage(&mut state, &id, &fx, 2);
+        assert_eq!(
+            sent,
+            serde_json::json!({"type": "new_task", "key": 0, "task": "ship",
+                "desc": "by friday", "completed": false})
+        );
+        let fx = ui(&mut state, add("test", ""));
+        assert_eq!(echo_submessage(&mut state, &id, &fx, 3)["key"], 1);
+        let keys: Vec<String> = todo(&state).tasks.iter().map(|t| t.key.clone()).collect();
+        assert_eq!(keys, ["0,canned", "0,1", "1,1"]);
+        assert!(ui(&mut state, add("ship", "")).is_empty());
+        assert!(ui(&mut state, add("  ", "d")).is_empty());
+
+        let strike = |key: &str| UiAction::TodoToggleTask {
+            message_id: MessageId(1),
+            task_key: key.to_owned(),
+        };
+        let fx = ui(&mut state, strike("0,1"));
+        let sent = echo_submessage(&mut state, &id, &fx, 4);
+        assert_eq!(sent, serde_json::json!({"type": "strike", "key": "0,1"}));
+        assert!(todo(&state).tasks[1].completed);
+        assert!(ui(&mut state, strike("9,9")).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn widget_actions_need_a_connection_and_a_user() -> Result<(), serde_json::Error> {
+        let (mut state, _) = widget_state(
+            r#"{"widget_type":"poll","extra_data":{"question":"Q","options":["a"]}}"#,
+        )?;
+        let vote = UiAction::PollVote {
+            message_id: MessageId(1),
+            option_key: "canned,0".to_owned(),
+        };
+        acct_mut(&mut state).connection = ConnectionState::Offline;
+        assert!(ui(&mut state, vote.clone()).is_empty());
+        assert_eq!(acct(&state).write_error.as_deref(), Some(OFFLINE_WIDGET));
+        let a = acct_mut(&mut state);
+        a.connection = ConnectionState::Connected;
+        a.write_error = None;
+        a.user_id = None;
+        assert!(ui(&mut state, vote).is_empty());
+        assert_eq!(acct(&state).write_error, None);
+        Ok(())
+    }
+
+    #[test]
+    fn m4_inputs_and_effects_debug_without_user_text() {
+        let id = AccountId("acct-1".to_owned());
+        let search = ActiveView::Search {
+            query: "swordfish sender:owner@zune.test".to_owned(),
+        };
+        let shown = [
+            format!("{:?}", UiAction::Search("swordfish".to_owned())),
+            format!("{:?}", UiAction::OpenView(search.clone())),
+            format!(
+                "{:?}",
+                UiAction::PollAddOption {
+                    message_id: MessageId(1),
+                    option_text: "swordfish".to_owned(),
+                }
+            ),
+            format!(
+                "{:?}",
+                UiAction::TodoAddTask {
+                    message_id: MessageId(1),
+                    task: "swordfish".to_owned(),
+                    desc: "swordfish".to_owned(),
+                }
+            ),
+            format!(
+                "{:?}",
+                Effect::FetchFeed {
+                    account: id.clone(),
+                    view: search.clone(),
+                    query: GetMessagesQuery::newest(
+                        vec![
+                            NarrowTerm::search("swordfish"),
+                            NarrowTerm::sender_email("owner@zune.test")
+                        ],
+                        50,
+                    ),
+                }
+            ),
+            format!(
+                "{:?}",
+                Effect::SearchLocal {
+                    account: id.clone(),
+                    query: "swordfish".to_owned(),
+                    fts_query: "\"swordfish\"".to_owned(),
+                }
+            ),
+            format!(
+                "{:?}",
+                Effect::MarkFlagsForNarrow {
+                    account: id.clone(),
+                    request: FlagsForNarrowRequest {
+                        anchor: Anchor::Oldest,
+                        include_anchor: true,
+                        num_before: 0,
+                        num_after: 10,
+                        narrow: vec![NarrowTerm::search("swordfish")],
+                        op: FlagOp::Add,
+                        flag: "read".to_owned(),
+                    },
+                }
+            ),
+            format!(
+                "{:?}",
+                Effect::PostSubmessage {
+                    account: id.clone(),
+                    message_id: MessageId(1),
+                    msg_type: "widget".to_owned(),
+                    content: r#"{"type":"new_option","idx":0,"option":"swordfish"}"#.to_owned(),
+                }
+            ),
+            format!(
+                "{:?}",
+                ModelInput::LocalSearchLoaded {
+                    account: id.clone(),
+                    query: "swordfish".to_owned(),
+                    messages: Vec::new(),
+                }
+            ),
+            format!(
+                "{:?}",
+                ModelInput::FeedLoaded {
+                    account: id,
+                    view: search,
+                    messages: Vec::new(),
+                    found_oldest: false,
+                    found_newest: true,
+                }
+            ),
+        ];
+        for out in &shown {
+            assert!(!out.contains("swordfish"), "{out}");
+            assert!(!out.contains("owner@"), "{out}");
+        }
+        assert!(shown[0].contains("query_len: 9"), "{}", shown[0]);
+        assert!(shown[4].contains("narrow_len: 2"), "{}", shown[4]);
+        assert!(shown[7].contains("content_len:"), "{}", shown[7]);
     }
 }

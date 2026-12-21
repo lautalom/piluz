@@ -19,7 +19,7 @@ use zapi::SubmessageDto;
 use crate::UserId;
 
 /// Zulip rejects poll option indices outside this range.
-const MAX_OPTION_IDX: u64 = 1000;
+pub(crate) const MAX_OPTION_IDX: u64 = 1000;
 
 /// A widget attached to a message.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

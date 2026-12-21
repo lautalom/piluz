@@ -1,5 +1,6 @@
 //! Unread counts with Zulip's mute, unmute, and follow precedence (docs/ground-truth.md §2.6).
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use zapi::UnreadMsgsDto;
@@ -9,6 +10,20 @@ use crate::{ChannelId, ConversationKey, MessageId, UserId, VisibilityPolicy};
 /// Topic names group case-insensitively on the server, so they are keyed lowercased.
 fn topic_key(topic: &str) -> String {
     topic.to_lowercase()
+}
+
+/// One unread Conversation for the Inbox view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxEntry {
+    /// Channel Topics carry the name as last seen on an unread message.
+    pub conversation: ConversationKey,
+    pub unread_count: usize,
+    /// A direct or group mention of the user among the unread messages.
+    pub has_mention: bool,
+    /// A channel or topic wildcard mention among the unread messages.
+    pub has_wildcard_mention: bool,
+    pub muted: bool,
+    pub latest_unread_id: MessageId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +53,9 @@ pub struct UnreadTracker {
     mentions: BTreeSet<MessageId>,
     wildcard_mentions: BTreeSet<MessageId>,
     locations: BTreeMap<MessageId, Location>,
+    /// Topic names as last seen, keyed like `channel_unreads`. Kept only while the Topic has
+    /// unread messages.
+    topic_names: BTreeMap<(ChannelId, String), String>,
 }
 
 impl UnreadTracker {
@@ -53,6 +71,7 @@ impl UnreadTracker {
         self.mentions.clear();
         self.wildcard_mentions.clear();
         self.locations.clear();
+        self.topic_names.clear();
         for s in &dto.streams {
             for id in &s.unread_message_ids {
                 self.add_channel_message(MessageId(*id), ChannelId(s.stream_id), &s.topic);
@@ -159,6 +178,8 @@ impl UnreadTracker {
             .entry((channel, key.clone()))
             .or_default()
             .insert(id);
+        self.topic_names
+            .insert((channel, key.clone()), topic.to_owned());
         self.locations.insert(id, Location::Channel(channel, key));
     }
 
@@ -236,6 +257,7 @@ impl UnreadTracker {
         self.mentions.clear();
         self.wildcard_mentions.clear();
         self.locations.clear();
+        self.topic_names.clear();
     }
 
     fn remove(&mut self, id: MessageId) {
@@ -248,6 +270,7 @@ impl UnreadTracker {
                     set.remove(&id);
                     if set.is_empty() {
                         self.channel_unreads.remove(&key);
+                        self.topic_names.remove(&key);
                     }
                 }
             }
@@ -316,6 +339,83 @@ impl UnreadTracker {
             .filter(|((c, topic), _)| !self.is_topic_muted(*c, topic))
             .map(|(_, set)| set.len())
             .sum()
+    }
+
+    /// Unread message IDs in a Channel's unmuted Topics, ascending.
+    pub fn channel_unread_ids(&self, channel: ChannelId) -> Vec<MessageId> {
+        self.collect_channel_ids(channel, false)
+    }
+
+    /// Unread message IDs in every Topic of a Channel, muted or not, ascending. For marking a
+    /// whole Channel as read on request.
+    pub fn channel_all_unread_ids(&self, channel: ChannelId) -> Vec<MessageId> {
+        self.collect_channel_ids(channel, true)
+    }
+
+    fn collect_channel_ids(&self, channel: ChannelId, include_muted: bool) -> Vec<MessageId> {
+        let mut ids: Vec<MessageId> = self
+            .channel_unreads
+            .range((channel, String::new())..)
+            .take_while(|((c, _), _)| *c == channel)
+            .filter(|((c, topic), _)| include_muted || !self.is_topic_muted(*c, topic))
+            .flat_map(|(_, set)| set.iter().copied())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn any_mention(&self, ids: &BTreeSet<MessageId>) -> bool {
+        ids.iter().any(|id| self.mentions.contains(id))
+    }
+
+    fn any_wildcard_mention(&self, ids: &BTreeSet<MessageId>) -> bool {
+        ids.iter().any(|id| self.wildcard_mentions.contains(id))
+    }
+
+    /// Whether an unread message in this Topic mentions the user directly or by group.
+    pub fn topic_has_mention(&self, channel: ChannelId, topic: &str) -> bool {
+        self.channel_unreads
+            .get(&(channel, topic_key(topic)))
+            .is_some_and(|ids| self.any_mention(ids))
+    }
+
+    /// Whether an unread message in this Direct Message Conversation mentions the user
+    /// directly or by group. `users` must be sorted and deduplicated.
+    pub fn dm_has_mention(&self, users: &[UserId]) -> bool {
+        self.dm_unreads
+            .get(users)
+            .is_some_and(|ids| self.any_mention(ids))
+    }
+
+    /// Direct Message Conversations and unmuted Channel Topics with unread messages, newest
+    /// unread message first.
+    pub fn inbox_entries(&self) -> Vec<InboxEntry> {
+        let entry = |conversation: ConversationKey, ids: &BTreeSet<MessageId>| {
+            let latest_unread_id = ids.last().copied()?;
+            Some(InboxEntry {
+                conversation,
+                unread_count: ids.len(),
+                has_mention: self.any_mention(ids),
+                has_wildcard_mention: self.any_wildcard_mention(ids),
+                muted: false,
+                latest_unread_id,
+            })
+        };
+        let dms = self
+            .dm_unreads
+            .iter()
+            .filter_map(|(users, ids)| entry(ConversationKey::DirectMessage(users.clone()), ids));
+        let topics = self
+            .channel_unreads
+            .iter()
+            .filter(|((c, topic), _)| !self.is_topic_muted(*c, topic))
+            .filter_map(|(key, ids)| {
+                let name = self.topic_names.get(key).unwrap_or(&key.1);
+                entry(ConversationKey::channel_topic(key.0, name.clone()), ids)
+            });
+        let mut entries: Vec<InboxEntry> = dms.chain(topics).collect();
+        entries.sort_by_key(|e| Reverse(e.latest_unread_id));
+        entries
     }
 
     pub fn dm_unread_count(&self, users: &[UserId]) -> usize {
@@ -475,6 +575,90 @@ mod tests {
         assert!(!t.is_unread(MessageId(3)));
         assert_eq!(t.mention_ids(), vec![MessageId(1)]);
         assert_eq!(t.mention_count(), 2);
+    }
+
+    #[test]
+    fn channel_unread_ids_skip_muted_topics_unless_asked() {
+        let mut t = UnreadTracker::new();
+        t.set_topic_policy(CH, "muted", VisibilityPolicy::Muted);
+        t.add_channel_message(MessageId(5), CH, "a");
+        t.add_channel_message(MessageId(2), CH, "Muted");
+        t.add_channel_message(MessageId(3), CH, "b");
+        t.add_channel_message(MessageId(1), ChannelId(10), "a");
+        assert_eq!(t.channel_unread_ids(CH), vec![MessageId(3), MessageId(5)]);
+        assert_eq!(
+            t.channel_all_unread_ids(CH),
+            vec![MessageId(2), MessageId(3), MessageId(5)]
+        );
+        t.set_channel_muted(CH, true);
+        assert!(t.channel_unread_ids(CH).is_empty());
+        assert_eq!(t.channel_all_unread_ids(CH).len(), 3);
+        assert_eq!(t.channel_all_unread_ids(ChannelId(10)), vec![MessageId(1)]);
+    }
+
+    #[test]
+    fn inbox_entries_sort_newest_first_and_flag_mentions() {
+        let mut t = UnreadTracker::new();
+        let dm = [UserId(1), UserId(5)];
+        t.add_dm_message(MessageId(4), &dm);
+        t.add_channel_message(MessageId(7), CH, "Release");
+        t.add_channel_message(MessageId(2), CH, "release");
+        t.add_channel_message(MessageId(9), CH, "chat");
+        t.add_wildcard_mention(MessageId(9));
+        t.add_channel_message(MessageId(12), CH, "hidden");
+        t.set_topic_policy(CH, "hidden", VisibilityPolicy::Muted);
+        t.add_mention(MessageId(2));
+
+        let entries = t.inbox_entries();
+        let summary: Vec<(ConversationKey, usize, bool, bool, u64)> = entries
+            .iter()
+            .map(|e| {
+                assert!(!e.muted);
+                (
+                    e.conversation.clone(),
+                    e.unread_count,
+                    e.has_mention,
+                    e.has_wildcard_mention,
+                    e.latest_unread_id.0,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    ConversationKey::channel_topic(CH, "chat"),
+                    1,
+                    false,
+                    true,
+                    9
+                ),
+                // The Topic keeps the name it was last seen with.
+                (
+                    ConversationKey::channel_topic(CH, "release"),
+                    2,
+                    true,
+                    false,
+                    7
+                ),
+                (
+                    ConversationKey::DirectMessage(dm.to_vec()),
+                    1,
+                    false,
+                    false,
+                    4
+                ),
+            ]
+        );
+        assert!(t.topic_has_mention(CH, "RELEASE"));
+        assert!(!t.topic_has_mention(CH, "chat"));
+        assert!(!t.dm_has_mention(&dm));
+        t.add_mention(MessageId(4));
+        assert!(t.dm_has_mention(&dm));
+
+        t.mark_read(&[MessageId(2), MessageId(7)]);
+        assert!(!t.topic_has_mention(CH, "release"));
+        assert_eq!(t.inbox_entries().len(), 2);
     }
 
     #[test]
