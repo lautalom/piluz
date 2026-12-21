@@ -1,5 +1,7 @@
 # Zune ground truth
 
+The project was renamed from Zune to Piluz in [ADR 0006](adr/0006-rename-to-piluz.md). The text below is the historical research and keeps the old name.
+
 Facts for Project Zune, checked on 2026-12-19 against the primary sources below. Every claim links to a file at a pinned commit or to an official documentation page. Where a source contradicts another source, both are cited.
 
 ## Sources and pinned revisions

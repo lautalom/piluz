@@ -9,7 +9,7 @@ use zmodel::{
     UserSummary, WidgetView,
 };
 
-use crate::ZuneViewState;
+use crate::PiluzViewState;
 
 /// The demo Organization's URL; every relative URL in the demo HTML resolves against it.
 pub const DEMO_REALM: &str = "https://chat.zune.test/";
@@ -198,7 +198,7 @@ fn todo() -> WidgetView {
 pub fn demo_app_state() -> AppState {
     let id = AccountId("demo".to_owned());
     let mut acct = AccountState::new(id.clone(), DEMO_REALM);
-    acct.realm_name = "Zune Demo".to_owned();
+    acct.realm_name = "Piluz Demo".to_owned();
     acct.user_id = Some(ME);
     acct.connection = ConnectionState::Connected;
     acct.users = [
@@ -370,7 +370,7 @@ pub fn demo_write_app_state() -> AppState {
     app
 }
 
-impl ZuneViewState {
+impl PiluzViewState {
     /// A populated window for screenshots and manual checks: [`demo_app_state`] projected with
     /// the login form closed.
     pub fn demo_rich() -> Self {

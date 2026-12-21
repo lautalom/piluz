@@ -126,7 +126,7 @@ pub(crate) fn canned_server_settings(feature_level: u32, version: &str, realm: &
         "zulip_feature_level": feature_level,
         "zulip_version": version,
         "realm_url": realm,
-        "realm_name": "Zune Mock",
+        "realm_name": "Piluz Mock",
         "require_email_format_usernames": true,
         "email_auth_enabled": true,
         "external_authentication_methods": []
@@ -142,7 +142,7 @@ pub(crate) fn canned_register(feature_level: u32, version: &str) -> Value {
         "zulip_feature_level": feature_level,
         "zulip_version": version,
         "event_queue_longpoll_timeout_seconds": 90,
-        "realm_name": "Zune Mock",
+        "realm_name": "Piluz Mock",
         "user_id": SELF_USER_ID,
         "max_file_upload_size_mib": 25,
         "realm_emoji": {

@@ -1,6 +1,6 @@
 [package]
 name = "zmock"
-description = "Mock Zulip server with fault injection for Zune tests"
+description = "Mock Zulip server with fault injection for Piluz tests"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -23,7 +23,7 @@ use crate::autocomplete::{
     suggestions,
 };
 use crate::emoji::{EmojiEntry, search_emoji};
-use crate::state::{HasViewState, ZuneViewState};
+use crate::state::{HasViewState, PiluzViewState};
 use crate::theme::{BODY, HEADING, Palette, SMALL};
 
 /// Rows the autocomplete popup lists.
@@ -258,7 +258,7 @@ fn build_sources(acct: &AccountState) -> AutocompleteSources {
     }
 }
 
-impl ZuneViewState {
+impl PiluzViewState {
     /// The Draft the composer writes to, if any.
     pub fn active_draft_key(&self) -> Option<DraftKey> {
         self.composer.mode.as_ref().map(ComposerMode::draft_key)
@@ -664,7 +664,7 @@ fn banner(p: &Palette, key: &'static str, role: &'static str, message: &str, dan
         )
 }
 
-fn banners<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> Vec<El> {
+fn banners<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
     let c = &v.composer;
     let mut out = Vec::new();
     if v.status.has_accounts && v.status.connection != ConnectionState::Connected {
@@ -724,7 +724,7 @@ fn banners<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> Vec<El> {
 
 /// Routes keys to the open autocomplete popup while the composer body has focus. Keys typed
 /// into another field (the emoji search, a message edit box) pass through.
-fn autocomplete_key(v: &mut ZuneViewState, ev: &KeyEvent) -> bool {
+fn autocomplete_key(v: &mut PiluzViewState, ev: &KeyEvent) -> bool {
     if v.composer.autocomplete.is_none() || !v.composer.body.focused {
         return false;
     }
@@ -740,7 +740,7 @@ fn autocomplete_key(v: &mut ZuneViewState, ev: &KeyEvent) -> bool {
     true
 }
 
-fn autocomplete_popup<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> Option<El> {
+fn autocomplete_popup<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
     let ac = v.composer.autocomplete.as_ref()?;
     let rows = ac.items.iter().enumerate().map(|(i, item)| {
         let selected = i == ac.selected;
@@ -812,7 +812,7 @@ fn picker_search<S: HasViewState>(s: &mut S) -> Option<&mut TextEdit> {
         .map(|p| &mut p.search)
 }
 
-pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> Option<El> {
+pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
     let picker = v.emoji_picker.as_ref()?;
     let results = search_emoji(
         &picker.search.text,
@@ -952,7 +952,7 @@ pub(crate) fn drop_files<S: HasViewState>(s: &mut S, paths: &[PathBuf], _tx: &mu
 
 /// The composer area: banners, the autocomplete popup, the emoji picker, the Topic name in
 /// new-Topic mode, the body, and the Attach, Emoji, and Send buttons.
-pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> El {
+pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let c = &v.composer;
     let Some(mode) = &c.mode else {
         return row()

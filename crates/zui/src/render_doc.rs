@@ -8,7 +8,7 @@ use rune::{
 use zmodel::MessageId;
 use zrender::{Block, CodeSpan, Inline, RenderDoc};
 
-use crate::state::{HasViewState, ZuneViewState};
+use crate::state::{HasViewState, PiluzViewState};
 use crate::theme::{BODY, HEADING, IMAGE_MAX, MONO, MONO_SMALL, Palette, SMALL};
 
 /// Decodes a dash-separated hex codepoint sequence (`1f937-200d-2640`) into the emoji it
@@ -87,7 +87,7 @@ struct RunStyle {
 
 /// Accumulates inlines into one wrapped, selectable rich text element.
 struct RichText<'a> {
-    view: &'a ZuneViewState,
+    view: &'a PiluzViewState,
     p: &'a Palette,
     text: String,
     spans: Vec<Span>,
@@ -97,7 +97,7 @@ struct RichText<'a> {
 }
 
 impl<'a> RichText<'a> {
-    fn new(view: &'a ZuneViewState, p: &'a Palette) -> Self {
+    fn new(view: &'a PiluzViewState, p: &'a Palette) -> Self {
         Self {
             view,
             p,
@@ -374,7 +374,7 @@ fn open_url<S: HasViewState>(url: String) -> impl Fn(&mut S) + 'static {
 
 /// Per-message rendering context.
 struct DocCx<'a> {
-    view: &'a ZuneViewState,
+    view: &'a PiluzViewState,
     p: &'a Palette,
     msg: MessageId,
     /// Index of the next spoiler, in document order.
@@ -856,7 +856,7 @@ fn media_card<S: HasViewState>(
 
 /// A message body as a column of block elements.
 pub(crate) fn render_doc<S: HasViewState>(
-    view: &ZuneViewState,
+    view: &PiluzViewState,
     p: &Palette,
     msg: MessageId,
     doc: &RenderDoc,

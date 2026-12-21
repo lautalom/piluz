@@ -2,7 +2,7 @@
 
 use rune::{Align, Autofill, El, TextEdit, col, el, row, text, text_input};
 
-use crate::state::{HasViewState, LoginFormState, ZuneViewState};
+use crate::state::{HasViewState, LoginFormState, PiluzViewState};
 use crate::theme::{BODY, HEADING, Palette, SMALL, TITLE};
 
 /// Validates the form and queues the login for `app`.
@@ -89,7 +89,7 @@ fn button(p: &Palette, key: &'static str, label: &'static str, primary: bool) ->
 }
 
 /// The login panel, centred in the area right of the Organization rail.
-pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &ZuneViewState) -> El {
+pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) -> El {
     let login = &view.login;
     let can_cancel = !view.organizations.is_empty();
     let error = login.error.as_ref().map(|msg| {

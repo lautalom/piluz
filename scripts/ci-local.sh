@@ -32,7 +32,7 @@ echo "DAG ok"
 
 echo "== headless --snap"
 tmp_dir="$(mktemp -d)"
-tmp_png="$tmp_dir/zune-snap.png"
+tmp_png="$tmp_dir/piluz-snap.png"
 trap 'rm -rf "$tmp_dir"' EXIT
 cargo run -p app -- --snap "$tmp_png" --scene skeleton
 if [[ ! -s "$tmp_png" ]]; then

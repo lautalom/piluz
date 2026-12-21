@@ -1,6 +1,6 @@
 [package]
 name = "zmodel"
-description = "Pure Zune application state and reducers"
+description = "Pure Piluz application state and reducers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

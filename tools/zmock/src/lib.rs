@@ -1,4 +1,4 @@
-//! Mock Zulip server with fault injection for Zune tests.
+//! Mock Zulip server with fault injection for Piluz tests.
 //!
 //! [`MockServer::spawn`] starts an HTTP/1.1 server on a local port. It answers the endpoints
 //! `zapi::ZulipClient` calls, replays fixtures, and injects faults (dropped connections,
@@ -34,7 +34,7 @@ use server::{Outcome, Post, Reaction, Shared, State};
 pub const FEATURE_LEVEL_13_5: u32 = 517;
 /// `zulip_feature_level` of Zulip 9.0, the supported floor.
 pub const FEATURE_LEVEL_9_0: u32 = 277;
-/// `zulip_feature_level` of Zulip 8.0, which Zune rejects.
+/// `zulip_feature_level` of Zulip 8.0, which Piluz rejects.
 pub const FEATURE_LEVEL_8_0: u32 = 237;
 
 #[derive(Debug, thiserror::Error)]

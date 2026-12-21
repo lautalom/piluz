@@ -12,7 +12,7 @@ use crate::composer::{self, ComposerMode, EmojiPickerTarget, action_button};
 use crate::login::login_view;
 use crate::render_doc::{decode_unicode_emoji, render_doc};
 use crate::state::{
-    ChannelRow, DmRow, HasViewState, MessageRow, OrgRailItem, ReactionPill, ZuneViewState,
+    ChannelRow, DmRow, HasViewState, MessageRow, OrgRailItem, PiluzViewState, ReactionPill,
 };
 use crate::theme::{
     self, BODY, HEADER_HEIGHT, HEADING, MONOGRAM, Palette, RAIL_WIDTH, SECTION, SIDEBAR_WIDTH,
@@ -23,7 +23,7 @@ use crate::widget::widget_card;
 /// Estimated message row height for rows the virtual list has not measured yet.
 const ESTIMATED_ROW: f32 = 72.0;
 
-/// Root view for the main window. Works with any host state that holds a [`ZuneViewState`].
+/// Root view for the main window. Works with any host state that holds a [`PiluzViewState`].
 pub fn view<S: HasViewState>(state: &S, _cx: &mut Cx<S>) -> El {
     let v = state.view_state();
     let p = theme::dark();
@@ -43,7 +43,7 @@ pub fn view<S: HasViewState>(state: &S, _cx: &mut Cx<S>) -> El {
     col()
         .key("window")
         .role("window")
-        .label("Zune")
+        .label("Piluz")
         .w_full()
         .h_full()
         .fill(p.window)
@@ -83,17 +83,17 @@ pub(crate) fn format_hh_mm(timestamp: i64) -> String {
     format!("{:02}:{:02}", secs / 3_600, (secs % 3_600) / 60)
 }
 
-fn org_rail<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> El {
+fn org_rail<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let monogram = el()
         .key("monogram")
         .role("img")
-        .label("Zune")
+        .label("Piluz")
         .size(40.0, 40.0)
         .radius(12.0)
         .center()
         .fill(p.accent)
         .child(
-            text("Z")
+            text("P")
                 .key("letter")
                 .font(MONOGRAM)
                 .color(p.accent_text)
@@ -225,7 +225,7 @@ fn unread_badge(p: &Palette, count: usize) -> Option<El> {
     })
 }
 
-fn channel_row<S: HasViewState>(p: &Palette, v: &ZuneViewState, ch: &ChannelRow) -> El {
+fn channel_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, ch: &ChannelRow) -> El {
     let name_color = if ch.muted { p.text_faint } else { p.text };
     let channel_id = ch.id;
     // Read the UI-local set, not `ch.expanded`: a header click changes the set at once, while
@@ -362,7 +362,7 @@ fn dm_row<S: HasViewState>(p: &Palette, i: usize, dm: &DmRow) -> El {
         .children(unread_badge(p, dm.unread))
 }
 
-fn sidebar<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> El {
+fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let s = &v.sidebar;
     let org_name = if s.organization_name.is_empty() {
         "No Organization".to_owned()
@@ -376,7 +376,7 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> El {
         .gap(2.0)
         .justify_center()
         .border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
-        .child(text("Zune").key("app-name").font(TITLE).color(p.text))
+        .child(text("Piluz").key("app-name").font(TITLE).color(p.text))
         .child(
             text(org_name)
                 .key("org-name")
@@ -509,7 +509,7 @@ fn edit_box_text<S: HasViewState>(s: &mut S) -> &mut TextEdit {
     &mut s.view_state_mut().edit_box.text
 }
 
-fn edit_area<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> El {
+fn edit_area<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let eb = &v.edit_box;
     if eb.loading {
         return text("Loading...")
@@ -581,7 +581,7 @@ fn edit_area<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> El {
         )
 }
 
-fn message_row<S: HasViewState>(p: &Palette, v: &ZuneViewState, m: &MessageRow) -> El {
+fn message_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, m: &MessageRow) -> El {
     let header = row()
         .key("meta")
         .w_full()
@@ -765,7 +765,7 @@ fn message_list_row<S: HasViewState>(s: &S, i: usize) -> El {
     }
 }
 
-fn empty_state(p: &Palette, v: &ZuneViewState) -> El {
+fn empty_state(p: &Palette, v: &PiluzViewState) -> El {
     let (title, body) = if v.conversation.key.is_some() {
         (
             "No messages yet",
@@ -779,7 +779,7 @@ fn empty_state(p: &Palette, v: &ZuneViewState) -> El {
     } else {
         (
             "Nothing here yet",
-            "Add an Organization to start reading. Zune keeps a local copy, so saved messages stay readable offline.",
+            "Add an Organization to start reading. Piluz keeps a local copy, so saved messages stay readable offline.",
         )
     };
     col()
@@ -800,7 +800,7 @@ fn empty_state(p: &Palette, v: &ZuneViewState) -> El {
         )
 }
 
-fn conversation<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> El {
+fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let conv = &v.conversation;
     let (title, subtitle) = if conv.key.is_some() {
         (
@@ -891,7 +891,7 @@ fn conversation<S: HasViewState>(p: &Palette, v: &ZuneViewState) -> El {
         .child(composer::composer::<S>(p, v))
 }
 
-fn status_bar(p: &Palette, v: &ZuneViewState) -> El {
+fn status_bar(p: &Palette, v: &PiluzViewState) -> El {
     use zmodel::ConnectionState;
     let status = &v.status;
     let dot = match (status.has_accounts, status.connection) {
@@ -902,7 +902,7 @@ fn status_bar(p: &Palette, v: &ZuneViewState) -> El {
     let right = if status.total_unread > 0 {
         format!("{} unread", status.total_unread)
     } else {
-        format!("Zune {}", env!("CARGO_PKG_VERSION"))
+        format!("Piluz {}", env!("CARGO_PKG_VERSION"))
     };
     row()
         .key("status-bar")

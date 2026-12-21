@@ -1,4 +1,4 @@
-//! Zune desktop client. This binary only wires the other crates together: no SQL or HTTP
+//! Piluz desktop client. This binary only wires the other crates together: no SQL or HTTP
 //! calls of its own.
 
 #![forbid(unsafe_code)]
@@ -26,12 +26,12 @@ fn poll(host: &mut AppHost, _now: f64, _tx: &mut Tx) -> bool {
 
 fn main() {
     if let Err(err) = zplatform::logging::init_redacting_tracing() {
-        eprintln!("zune: {err}");
+        eprintln!("piluz: {err}");
     }
     tracing::info!(
         min_feature_level = zapi::MIN_FEATURE_LEVEL,
         store_schema = zstore::SCHEMA_VERSION,
-        "starting Zune"
+        "starting Piluz"
     );
     rune::run(AppSpec {
         scenes: &[
@@ -43,6 +43,6 @@ fn main() {
         ],
         setup: Some(setup),
         poll: Some(poll),
-        ..AppSpec::new("Zune", (1024.0, 680.0), init, zui::view::<AppHost>)
+        ..AppSpec::new("Piluz", (1024.0, 680.0), init, zui::view::<AppHost>)
     });
 }

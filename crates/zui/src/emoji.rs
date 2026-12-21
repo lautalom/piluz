@@ -332,9 +332,9 @@ mod tests {
 
     #[test]
     fn search_is_case_insensitive_and_includes_custom_emoji() {
-        let org = [custom("7", "Zune"), custom("8", "zulip_party")];
-        let found = search_emoji("ZU", &org, 5);
-        assert_eq!(names(&found), ["Zune", "zulip_party"]);
+        let org = [custom("7", "Piluz"), custom("8", "pilu_party")];
+        let found = search_emoji("PILU", &org, 5);
+        assert_eq!(names(&found), ["Piluz", "pilu_party"]);
         assert_eq!(found[0].reaction_type(), "realm_emoji");
         assert_eq!(found[0].emoji_code(), "7");
         assert_eq!(found[0].glyph(), None);

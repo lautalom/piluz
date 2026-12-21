@@ -1,6 +1,6 @@
 # Workspace contracts
 
-Lead-engineer contract for Project Zune's Cargo workspace. Crates may only change their public API or dependency edges through the lead engineer. Domain terminology matches [GLOSSARY.md](../GLOSSARY.md).
+Lead-engineer contract for Project Piluz's Cargo workspace. Crates may only change their public API or dependency edges through the lead engineer. Domain terminology matches [GLOSSARY.md](../GLOSSARY.md).
 
 ## Dependency DAG
 
@@ -12,7 +12,7 @@ zmodel           (pure state + reducers; depends on zapi DTOs + zrender)
 zstore           (per-Account SQLite WAL + media LRU; depends on zmodel)
 zsync            (event-queue supervisor; depends on zapi + zmodel)
 zui              (Rune views; depends on rune, rune-kit, zmodel, zrender)
-app (bin: zune)  (wiring only; depends on all crates above)
+app (bin: piluz)  (wiring only; depends on all crates above)
 tools/zfixture   (records/scrubs docker-zulip traffic; depends on zapi)
 tools/zmock      (mock Zulip server with fault injection; depends on zapi)
 ```
@@ -49,7 +49,7 @@ These signatures define the initial M0 contract. Workers implement bodies inside
   - All real OS calls run off the UI thread (Rune's `credentials` backends block).
 - `pub trait Notifier: Send + Sync`: `fn is_available(&self) -> bool`, `fn notify(&self, req: NotificationRequest) -> Result<(), PlatformError>`.
 - `pub trait TrayController: Send`: `fn set_badge_count(&mut self, count: u32) -> Result<(), PlatformError>`.
-- `pub trait DeepLinkHandler: Send + Sync`: `fn register_zune_scheme(&self) -> Result<(), PlatformError>`, `fn register_zulip_sso_scheme_opt_in(&self) -> Result<(), PlatformError>`.
+- `pub trait DeepLinkHandler: Send + Sync`: `fn register_piluz_scheme(&self) -> Result<(), PlatformError>`, `fn register_zulip_sso_scheme_opt_in(&self) -> Result<(), PlatformError>`.
 - `pub trait Updater: Send + Sync`: `fn check_for_updates(&self) -> Result<Option<UpdateInfo>, PlatformError>`.
 - `pub enum PlatformError` (`thiserror::Error`).
 
@@ -116,7 +116,7 @@ These signatures define the initial M0 contract. Workers implement bodies inside
 
 ### `zui`
 
-- `pub struct ZuneViewState`: UI projection derived from `AppState` (never holds network clients, SQL handles, or `SecretString`). Methods include `sync_from_app_state(&mut self, app)`, `sync_composer_from_app_state(&mut self, app)` (updates composer, draft, edit box, upload, write-error, and status fields without cloning sidebar or messages and without bumping `messages_version`), `collect_composer_edits(&mut self)`, `drain_uploads(&mut self) -> Vec<PendingUpload>`, and `ZuneViewState::demo_write()`.
+- `pub struct PiluzViewState`: UI projection derived from `AppState` (never holds network clients, SQL handles, or `SecretString`). Methods include `sync_from_app_state(&mut self, app)`, `sync_composer_from_app_state(&mut self, app)` (updates composer, draft, edit box, upload, write-error, and status fields without cloning sidebar or messages and without bumping `messages_version`), `collect_composer_edits(&mut self)`, `drain_uploads(&mut self) -> Vec<PendingUpload>`, and `PiluzViewState::demo_write()`.
 - `pub struct PendingUpload { pub key: DraftKey, pub path: PathBuf }` (`Debug` prints `path_len`, never the path).
 - `pub fn demo_write_app_state() -> AppState`.
 - `pub enum UiAction`: re-exported from `zmodel`; typed user intents dispatched back to `zmodel`.

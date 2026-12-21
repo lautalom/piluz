@@ -1,6 +1,6 @@
 # Roadmap
 
-Project Zune builds a native Rust and Rune desktop client for Zulip (`zulip_feature_level >= 277`, Zulip 9.0+). Decisions behind this plan live in [docs/adr/](adr/) and [GLOSSARY.md](../GLOSSARY.md); verified platform and API facts live in [docs/ground-truth.md](ground-truth.md).
+Project Piluz builds a native Rust and Rune desktop client for Zulip (`zulip_feature_level >= 277`, Zulip 9.0+). Decisions behind this plan live in [docs/adr/](adr/) and [GLOSSARY.md](../GLOSSARY.md); verified platform and API facts live in [docs/ground-truth.md](ground-truth.md).
 
 ## Platform order
 
@@ -25,7 +25,7 @@ Each milestone ends with a runnable demo, full local test results, binary size r
 ### M0: Skeleton
 
 - Workspace matching [docs/contracts.md](contracts.md) builds on Rust `1.99.1` with Rune pinned at `f89a243c4c26616d73d5c2773ac441ced71c4ae3` and zero `[patch.crates-io]` entries.
-- `zune` opens a Rune window on Linux and passes a `--snap` headless frame smoke check. Mac laptop runs verify a live macOS window early before committing further UI work ([ADR 0004](adr/0004-pin-rune-dev-post-rewrite.md)).
+- `piluz` opens a Rune window on Linux and passes a `--snap` headless frame smoke check. Mac laptop runs verify a live macOS window early before committing further UI work ([ADR 0004](adr/0004-pin-rune-dev-post-rewrite.md)).
 - `zplatform::logging` redacting `tracing` subscriber and `tests/redaction.rs` exist and pass.
 - `scripts/check_rune_pins.py`, `scripts/ci-local.sh`, and a local `.github/workflows/ci.yml` (Linux + macOS matrix; no remote push) are committed.
 - Release binary size recorded.
@@ -67,12 +67,12 @@ Each milestone ends with a runnable demo, full local test results, binary size r
 
 ### M5: Ship
 
-- Opt-in `zulip://` registration for system-browser SSO (`mobile_flow_otp` / `otp_encrypted_api_key`), keeping `zune://` for Zune deep links and manual API-key paste as fallback ([ADR 0005](adr/0005-sso-callback-and-url-schemes.md)).
+- Opt-in `zulip://` registration for system-browser SSO (`mobile_flow_otp` / `otp_encrypted_api_key`), keeping `piluz://` for Piluz deep links and manual API-key paste as fallback ([ADR 0005](adr/0005-sso-callback-and-url-schemes.md)).
 - Signed Linux/macOS builds and auto-update evaluation (`zplatform::Updater` wrapping `rune-update` or replacement).
 - Accessibility pass (screen-reader labels, focus order, contrast, `virtual_rows` limits checked).
 - Every locale Rune supports, with RTL verified.
 - Scoped Red Team review across `zrender`, auth/SSO/redaction, and `zsync`.
-- Ask Kandra Labs regarding use of the compatibility phrase "Zune — a client for Zulip" before any public release (no published trademark policy exists as of 2026-12-19).
+- Ask Kandra Labs regarding use of the compatibility phrase "Piluz — a client for Zulip" before any public release (no published trademark policy exists as of 2026-12-19).
 
 ## Performance budgets
 

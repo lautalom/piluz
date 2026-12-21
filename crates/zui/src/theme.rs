@@ -1,4 +1,4 @@
-//! Zune's dark palette and metrics.
+//! Piluz's dark palette and metrics.
 
 use rune::{Color, TextStyle};
 

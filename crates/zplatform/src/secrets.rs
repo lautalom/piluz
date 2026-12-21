@@ -7,9 +7,9 @@ use rune_shell::credentials::{CredentialError, Credentials};
 
 use crate::{PlatformError, SecretStore};
 
-/// Service name every Zune secret is stored under. Each Account gets its own entry, keyed by
+/// Service name every Piluz secret is stored under. Each Account gets its own entry, keyed by
 /// its account id.
-pub const SECRET_SERVICE_NAME: &str = "io.zune.client";
+pub const SECRET_SERVICE_NAME: &str = "io.piluz.client";
 
 /// [`SecretStore`] over [`rune_shell::credentials::Credentials`].
 ///
@@ -273,7 +273,7 @@ mod tests {
         assert!(!shown.contains("very-secret-key"));
 
         let leaky = map_error(CredentialError::Failed(
-            "acct-id-42 at io.zune.client".into(),
+            "acct-id-42 at io.piluz.client".into(),
         ));
         assert!(!format!("{leaky:?} {leaky}").contains("acct-id-42"));
         assert!(matches!(
@@ -306,7 +306,7 @@ mod tests {
     fn live_os_keychain_round_trip() -> Result<(), PlatformError> {
         let guard = Cleanup {
             store: RuneSecretStore::system(),
-            account: format!("zune-live-test-{}", std::process::id()),
+            account: format!("piluz-live-test-{}", std::process::id()),
         };
         let store = &guard.store;
         let account = guard.account.as_str();

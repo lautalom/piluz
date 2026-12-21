@@ -1,4 +1,4 @@
-//! Zune desktop client wiring: `network -> zsync -> zmodel -> zstore + zui`.
+//! Piluz desktop client wiring: `network -> zsync -> zmodel -> zstore + zui`.
 //!
 //! This crate owns no SQL or HTTP of its own. [`AppHost`] holds the model, the view projection,
 //! the per-Account stores, and the sync supervisors, and the binary runs it as a Rune app.
@@ -15,9 +15,9 @@ use zmodel::AccountId;
 pub use host::AppHost;
 
 /// Environment variable that overrides the data directory.
-pub const DATA_DIR_ENV: &str = "ZUNE_DATA_DIR";
+pub const DATA_DIR_ENV: &str = "PILUZ_DATA_DIR";
 
-/// `ZUNE_DATA_DIR` when set and non-empty, else [`zplatform::default_data_dir`].
+/// `PILUZ_DATA_DIR` when set and non-empty, else [`zplatform::default_data_dir`].
 pub fn resolve_data_dir() -> Result<PathBuf, zplatform::PlatformError> {
     match std::env::var_os(DATA_DIR_ENV) {
         Some(dir) if !dir.is_empty() => Ok(PathBuf::from(dir)),
@@ -110,7 +110,7 @@ mod tests {
         assert_ne!(a, derive_account_id("https://chat.zune.test/", 8));
         assert!(a.as_str().starts_with("acct-"));
         assert_eq!(a.as_str().len(), 21);
-        assert!(!a.as_str().contains("zune"));
+        assert!(!a.as_str().contains("piluz"));
     }
 
     #[test]

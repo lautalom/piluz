@@ -15,19 +15,19 @@ use crate::composer::{ComposerState, EditBoxState, EmojiPickerState, PendingUplo
 /// Topics listed per Channel in the sidebar, most recent first.
 pub const SIDEBAR_TOPIC_CAP: usize = 50;
 
-/// Gives the views access to the [`ZuneViewState`] inside whatever state type the window runs
-/// on, so [`crate::view`] works with `AppSpec<ZuneViewState>` and with a larger app host alike.
+/// Gives the views access to the [`PiluzViewState`] inside whatever state type the window runs
+/// on, so [`crate::view`] works with `AppSpec<PiluzViewState>` and with a larger app host alike.
 pub trait HasViewState: 'static {
-    fn view_state(&self) -> &ZuneViewState;
-    fn view_state_mut(&mut self) -> &mut ZuneViewState;
+    fn view_state(&self) -> &PiluzViewState;
+    fn view_state_mut(&mut self) -> &mut PiluzViewState;
 }
 
-impl HasViewState for ZuneViewState {
-    fn view_state(&self) -> &ZuneViewState {
+impl HasViewState for PiluzViewState {
+    fn view_state(&self) -> &PiluzViewState {
         self
     }
 
-    fn view_state_mut(&mut self) -> &mut ZuneViewState {
+    fn view_state_mut(&mut self) -> &mut PiluzViewState {
         self
     }
 }
@@ -265,7 +265,7 @@ impl LoginFormState {
 /// `Debug` omits message bodies, decoded media, login secrets, Draft and edit text, emoji
 /// searches, and local file paths.
 #[derive(Clone, Default)]
-pub struct ZuneViewState {
+pub struct PiluzViewState {
     pub organizations: Vec<OrgRailItem>,
     pub sidebar: SidebarView,
     pub conversation: ConversationView,
@@ -291,13 +291,13 @@ pub struct ZuneViewState {
     pub emoji_picker: Option<EmojiPickerState>,
     /// The message whose Delete button asked for confirmation.
     pub confirm_delete: Option<MessageId>,
-    /// Files attached since `app` last called [`ZuneViewState::drain_uploads`].
+    /// Files attached since `app` last called [`PiluzViewState::drain_uploads`].
     pub pending_uploads: Vec<PendingUpload>,
 }
 
-impl fmt::Debug for ZuneViewState {
+impl fmt::Debug for PiluzViewState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ZuneViewState")
+        f.debug_struct("PiluzViewState")
             .field("organizations", &self.organizations.len())
             .field("channels", &self.sidebar.channels.len())
             .field("direct_messages", &self.sidebar.direct_messages.len())
@@ -358,7 +358,7 @@ fn dm_label(acct: &AccountState, users: &[UserId]) -> String {
     }
 }
 
-impl ZuneViewState {
+impl PiluzViewState {
     /// A fresh projection with the login form closed.
     pub fn from_app_state(app: &AppState) -> Self {
         let mut view = Self::default();
@@ -377,7 +377,7 @@ impl ZuneViewState {
     /// collapsed Channels, the login form, and pending intents) is kept. `messages_version`
     /// changes only when the Conversation or its messages do, or the edit box or a Delete
     /// confirmation changes how a row draws. Composer text follows the rules of
-    /// [`ZuneViewState::sync_composer_from_app_state`].
+    /// [`PiluzViewState::sync_composer_from_app_state`].
     pub fn sync_from_app_state(&mut self, app: &AppState) {
         self.organizations = app
             .accounts
@@ -616,7 +616,7 @@ mod tests {
 
     #[test]
     fn empty_app_state_projects_offline_skeleton() {
-        let view = ZuneViewState::from_app_state(&AppState::default());
+        let view = PiluzViewState::from_app_state(&AppState::default());
         assert!(view.organizations.is_empty());
         assert!(!view.status.has_accounts);
         assert!(!view.login.open);
@@ -625,10 +625,10 @@ mod tests {
 
     #[test]
     fn open_login_if_empty_only_opens_without_organizations() {
-        let mut view = ZuneViewState::from_app_state(&AppState::default());
+        let mut view = PiluzViewState::from_app_state(&AppState::default());
         view.open_login_if_empty();
         assert!(view.login.open);
-        let mut demo = ZuneViewState::demo_rich();
+        let mut demo = PiluzViewState::demo_rich();
         demo.open_login_if_empty();
         assert!(!demo.login.open);
     }
@@ -637,7 +637,7 @@ mod tests {
     fn projects_active_account_sidebar() {
         let id = AccountId("a1".to_owned());
         let mut acct = AccountState::new(id.clone(), "https://chat.zune.test/");
-        acct.realm_name = "Zune Test".to_owned();
+        acct.realm_name = "Piluz Test".to_owned();
         acct.channels.insert(
             ChannelId(9),
             ChannelSummary {
@@ -654,8 +654,8 @@ mod tests {
             active_account: Some(id),
             now_ms: 0,
         };
-        let view = ZuneViewState::from_app_state(&app);
-        assert_eq!(view.organizations[0].initials, "ZT");
+        let view = PiluzViewState::from_app_state(&app);
+        assert_eq!(view.organizations[0].initials, "PT");
         assert!(view.organizations[0].active);
         assert_eq!(view.sidebar.channels[0].name, "general");
         assert!(view.sidebar.channels[0].expanded);

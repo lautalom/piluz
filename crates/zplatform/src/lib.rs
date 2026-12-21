@@ -1,4 +1,4 @@
-//! OS integration seams for Zune: secret storage, notifications, tray badge, URL schemes,
+//! OS integration seams for Piluz: secret storage, notifications, tray badge, URL schemes,
 //! updates, and the redacting `tracing` setup every binary installs at startup.
 //!
 //! Real backends wrap Rune's shell crates at the pinned revision and arrive in later
@@ -54,7 +54,7 @@ pub trait SecretStore: Send + Sync {
 pub struct NotificationRequest {
     pub title: String,
     pub body: String,
-    /// A `zune://` link opened when the user clicks the notification.
+    /// A `piluz://` link opened when the user clicks the notification.
     pub deep_link: Option<String>,
     /// Replaces an earlier notification with the same tag, such as one per Conversation.
     pub tag: Option<String>,
@@ -85,8 +85,8 @@ pub trait TrayController: Send {
 
 /// Registers URL schemes (ADR 0005).
 pub trait DeepLinkHandler: Send + Sync {
-    /// Registers `zune://` for notification clicks and internal links.
-    fn register_zune_scheme(&self) -> Result<(), PlatformError>;
+    /// Registers `piluz://` for notification clicks and internal links.
+    fn register_piluz_scheme(&self) -> Result<(), PlatformError>;
     /// Registers `zulip://` for system-browser SSO. Only called after the user opts in, since
     /// the official Zulip desktop app may already own the scheme.
     fn register_zulip_sso_scheme_opt_in(&self) -> Result<(), PlatformError>;

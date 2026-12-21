@@ -18,7 +18,7 @@ use crate::{
     UploadResponse, check_feature_level,
 };
 
-const USER_AGENT: &str = concat!("Zune/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!("Piluz/", env!("CARGO_PKG_VERSION"));
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Largest API response body read into memory.

@@ -1,6 +1,6 @@
 [package]
 name = "zui"
-description = "Rune views for Zune"
+description = "Rune views for Piluz"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

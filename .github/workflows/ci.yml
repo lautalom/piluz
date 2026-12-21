@@ -72,6 +72,6 @@ jobs:
         shell: bash
         run: |
           cargo build --release -p app
-          bin=target/release/zune
+          bin=target/release/piluz
           if stat --version >/dev/null 2>&1; then size="$(stat -c %s "$bin")"; else size="$(stat -f %z "$bin")"; fi
           echo "release binary: $size bytes"

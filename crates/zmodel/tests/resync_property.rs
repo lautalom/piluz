@@ -349,7 +349,7 @@ impl ReferenceServer {
                     })
                     .collect(),
             ),
-            realm_name: Some("Zune test".to_owned()),
+            realm_name: Some("Piluz test".to_owned()),
             user_id: Some(ME),
             max_file_upload_size_mib: None,
             recent_private_conversations: None,

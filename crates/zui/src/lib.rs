@@ -1,11 +1,11 @@
-//! Rune views for Zune.
+//! Rune views for Piluz.
 //!
-//! The views read a [`ZuneViewState`], a display projection of [`zmodel::AppState`] that holds
+//! The views read a [`PiluzViewState`], a display projection of [`zmodel::AppState`] that holds
 //! no network clients, database handles, or secrets beyond the login form's own fields. User
 //! intents are queued for `app` to drain: [`UiAction`]s for the reducer, a
 //! [`LoginSubmission`], URLs to open, and files to upload ([`PendingUpload`]).
 //!
-//! [`view`] is generic over [`HasViewState`], so `app` can run it on `ZuneViewState` directly
+//! [`view`] is generic over [`HasViewState`], so `app` can run it on `PiluzViewState` directly
 //! or on a host type that owns one.
 
 mod autocomplete;
@@ -36,7 +36,8 @@ pub use demo::{
 pub use emoji::{EmojiEntry, UNICODE_EMOJI, UnicodeEmoji, search_emoji};
 pub use state::{
     ChannelRow, ConversationView, DmRow, HasViewState, LoginFormState, LoginSubmission, MessageRow,
-    OrgRailItem, ReactionPill, SIDEBAR_TOPIC_CAP, SidebarView, StatusView, TopicRow, ZuneViewState,
+    OrgRailItem, PiluzViewState, ReactionPill, SIDEBAR_TOPIC_CAP, SidebarView, StatusView,
+    TopicRow,
 };
 pub use view::view;
 pub use zmodel::UiAction;

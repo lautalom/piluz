@@ -10,7 +10,7 @@ use zmodel::{
 use zrender::{Block, Inline};
 
 use crate::{
-    DEMO_REALM, LoginFormState, LoginSubmission, ReactionPill, ZuneViewState, demo_app_state,
+    DEMO_REALM, LoginFormState, LoginSubmission, PiluzViewState, ReactionPill, demo_app_state,
 };
 
 const EMAIL: &str = "owner@zune.test";
@@ -88,10 +88,10 @@ fn walk_blocks(blocks: &[Block], out: &mut BTreeSet<&'static str>) {
 
 #[test]
 fn demo_rich_exercises_every_block_inline_and_widget() {
-    let view = ZuneViewState::demo_rich();
+    let view = PiluzViewState::demo_rich();
     assert!(!view.login.open);
     assert_eq!(view.organizations.len(), 1);
-    assert_eq!(view.sidebar.organization_name, "Zune Demo");
+    assert_eq!(view.sidebar.organization_name, "Piluz Demo");
 
     let names: Vec<&str> = view
         .sidebar
@@ -180,7 +180,7 @@ fn demo_rich_exercises_every_block_inline_and_widget() {
 
 #[test]
 fn referenced_media_urls_are_distinct_and_cover_every_image_kind() {
-    let view = ZuneViewState::demo_rich();
+    let view = PiluzViewState::demo_rich();
     let urls = view.referenced_media_urls();
     let expected = [
         format!("{DEMO_REALM}user_avatars/2/emoji/images/zune.png"),
@@ -194,7 +194,7 @@ fn referenced_media_urls_are_distinct_and_cover_every_image_kind() {
 #[test]
 fn sync_preserves_ui_state_and_bumps_version_only_on_message_changes() {
     let mut app = demo_app_state();
-    let mut view = ZuneViewState::from_app_state(&app);
+    let mut view = PiluzViewState::from_app_state(&app);
     let v0 = view.messages_version;
 
     view.media
@@ -295,7 +295,7 @@ fn debug_output_omits_secrets_and_message_bodies() {
         "{form_dbg}"
     );
 
-    let mut view = ZuneViewState::demo_rich();
+    let mut view = PiluzViewState::demo_rich();
     view.login = form;
     view.pending_login = Some(sub);
     let view_dbg = format!("{view:?}");
@@ -320,21 +320,21 @@ fn login_form_api_key_is_secure_by_default() {
     assert!(LoginFormState::default().api_key.is_secure());
 }
 
-fn runtime(state: ZuneViewState) -> Runtime<ZuneViewState> {
+fn runtime(state: PiluzViewState) -> Runtime<PiluzViewState> {
     let mut rt = Runtime::new(state, crate::view, (1100.0, 760.0), Env::new(true, 1.0));
     settle(&mut rt);
     rt
 }
 
 /// Runs frames until the virtual list has mounted its window around the viewport.
-fn settle(rt: &mut Runtime<ZuneViewState>) {
+fn settle(rt: &mut Runtime<PiluzViewState>) {
     for _ in 0..12 {
         rt.settle_all();
         rt.frame(1.0 / 60.0);
     }
 }
 
-fn frames(rt: &mut Runtime<ZuneViewState>, n: usize) {
+fn frames(rt: &mut Runtime<PiluzViewState>, n: usize) {
     for _ in 0..n {
         rt.frame(1.0 / 60.0);
     }
@@ -343,7 +343,7 @@ fn frames(rt: &mut Runtime<ZuneViewState>, n: usize) {
 /// Wheels the message list until the element `key` sits inside the viewport. `Runtime::click`
 /// settles animations first, which re-sticks the list to its bottom, so clicks after a scroll
 /// go through [`tap`].
-fn scroll_into_view(rt: &mut Runtime<ZuneViewState>, key: &str) -> bool {
+fn scroll_into_view(rt: &mut Runtime<PiluzViewState>, key: &str) -> bool {
     let Some((x, y)) = rt.find("messages") else {
         return false;
     };
@@ -361,7 +361,7 @@ fn scroll_into_view(rt: &mut Runtime<ZuneViewState>, key: &str) -> bool {
 }
 
 /// A primary click at the centre of `key`, without settling animations first.
-fn tap(rt: &mut Runtime<ZuneViewState>, key: &str) {
+fn tap(rt: &mut Runtime<PiluzViewState>, key: &str) {
     let Some((x, y)) = rt.find(key) else {
         panic!("no live element {key:?}");
     };
@@ -373,7 +373,7 @@ fn tap(rt: &mut Runtime<ZuneViewState>, key: &str) {
 
 #[test]
 fn view_renders_demo_headlessly_and_routes_clicks() {
-    let mut rt = runtime(ZuneViewState::demo_rich());
+    let mut rt = runtime(PiluzViewState::demo_rich());
     assert!(
         rt.find("message-rows").is_some(),
         "virtual message list mounted"
@@ -435,7 +435,7 @@ fn view_renders_demo_headlessly_and_routes_clicks() {
 
 #[test]
 fn login_form_queues_a_trimmed_submission() {
-    let mut state = ZuneViewState::from_app_state(&AppState::default());
+    let mut state = PiluzViewState::from_app_state(&AppState::default());
     state.open_login_if_empty();
     let mut rt = runtime(state);
     assert!(rt.find("login-card").is_some());
@@ -467,7 +467,7 @@ fn login_form_queues_a_trimmed_submission() {
 
 #[test]
 fn spoiler_toggles_and_media_renders_when_decoded() {
-    let mut state = ZuneViewState::demo_rich();
+    let mut state = PiluzViewState::demo_rich();
     let png = |w: u32, h: u32| Pixels::from_rgba(w, h, vec![200; (w * h * 4) as usize]);
     for url in state.referenced_media_urls() {
         state.media.insert(url, png(4, 3));
@@ -490,7 +490,7 @@ fn spoiler_toggles_and_media_renders_when_decoded() {
 
 #[test]
 fn insert_media_replaces_a_mounted_image_placeholder() {
-    let state = ZuneViewState::demo_rich();
+    let state = PiluzViewState::demo_rich();
     assert!(state.media.is_empty());
     let image_url = format!("{DEMO_REALM}user_uploads/thumbnail/2/ab/screenshot.png/840x560.webp");
     let mut rt = runtime(state);
@@ -523,13 +523,13 @@ fn connected_organization_without_rows_shows_empty_labels() {
     let mut app = demo_app_state();
     app.accounts[0].channels.clear();
     app.accounts[0].dm_conversations.clear();
-    let rt = runtime(ZuneViewState::from_app_state(&app));
+    let rt = runtime(PiluzViewState::from_app_state(&app));
     assert!(rt.find("channels-empty").is_some());
     assert!(rt.find("dms-empty").is_some());
     assert!(rt.find("channel-skeleton-0").is_none());
     assert!(rt.find("dm-skeleton-0").is_none());
 
-    let rt = runtime(ZuneViewState::from_app_state(&AppState::default()));
+    let rt = runtime(PiluzViewState::from_app_state(&AppState::default()));
     assert!(
         rt.find("channel-skeleton-0").is_some(),
         "no Organization: skeleton bars"
@@ -550,12 +550,12 @@ const DESIGN: ChannelId = ChannelId(9);
 /// A runtime on a model the test changes, re-projected after every change.
 struct Live {
     app: AppState,
-    rt: Runtime<ZuneViewState>,
+    rt: Runtime<PiluzViewState>,
 }
 
 impl Live {
     fn new(app: AppState) -> Self {
-        let rt = runtime(ZuneViewState::from_app_state(&app));
+        let rt = runtime(PiluzViewState::from_app_state(&app));
         Self { app, rt }
     }
 
@@ -900,7 +900,11 @@ fn typing_label_names_two_and_counts_the_rest() {
             },
         );
     }
-    let label = |app: &AppState| ZuneViewState::from_app_state(app).conversation.typing_label;
+    let label = |app: &AppState| {
+        PiluzViewState::from_app_state(app)
+            .conversation
+            .typing_label
+    };
     start_typing(&mut app.accounts[0], 0, IAGO);
     start_typing(&mut app.accounts[0], 0, CORDELIA);
     start_typing(&mut app.accounts[0], 0, UserId(11));
@@ -1035,7 +1039,7 @@ fn login_submission_hands_over_credentials() {
 
 #[test]
 fn demo_live_shows_edits_reactions_typing_and_unreads() {
-    let view = ZuneViewState::demo_live();
+    let view = PiluzViewState::demo_live();
     let Some(newest) = view.conversation.messages.last() else {
         panic!("demo_live has no messages");
     };
@@ -1094,7 +1098,7 @@ mod write {
 
     use super::{GENERAL, Live, frames, runtime};
     use crate::{
-        ComposerMode, DEMO_WRITE_DRAFT, EmojiPickerTarget, PendingUpload, ZuneViewState,
+        ComposerMode, DEMO_WRITE_DRAFT, EmojiPickerTarget, PendingUpload, PiluzViewState,
         demo_app_state, demo_live_app_state, demo_write_app_state,
     };
 
@@ -1116,12 +1120,12 @@ mod write {
         AccountId("demo".to_owned())
     }
 
-    fn press(rt: &mut Runtime<ZuneViewState>, key: Key) {
+    fn press(rt: &mut Runtime<PiluzViewState>, key: Key) {
         rt.key(KeyEvent::from(key));
         frames(rt, 1);
     }
 
-    fn press_shift(rt: &mut Runtime<ZuneViewState>, key: Key) {
+    fn press_shift(rt: &mut Runtime<PiluzViewState>, key: Key) {
         rt.key(KeyEvent {
             key,
             mods: Mods {
@@ -1132,18 +1136,18 @@ mod write {
         frames(rt, 1);
     }
 
-    fn type_text(rt: &mut Runtime<ZuneViewState>, s: &str) {
+    fn type_text(rt: &mut Runtime<PiluzViewState>, s: &str) {
         for c in s.chars() {
             rt.key(KeyEvent::from(Key::Text(c.to_string())));
             frames(rt, 1);
         }
     }
 
-    fn body(rt: &Runtime<ZuneViewState>) -> &str {
+    fn body(rt: &Runtime<PiluzViewState>) -> &str {
         &rt.state.composer.body.text
     }
 
-    fn take_actions(rt: &mut Runtime<ZuneViewState>) -> Vec<UiAction> {
+    fn take_actions(rt: &mut Runtime<PiluzViewState>) -> Vec<UiAction> {
         std::mem::take(&mut rt.state.pending_actions)
     }
 
@@ -1201,7 +1205,7 @@ mod write {
 
     #[test]
     fn shift_return_inserts_a_newline_and_return_sends() {
-        let mut rt = runtime(ZuneViewState::demo_rich());
+        let mut rt = runtime(PiluzViewState::demo_rich());
         rt.click("composer/body");
         type_text(&mut rt, "a");
         press_shift(&mut rt, Key::Enter);
@@ -1285,7 +1289,7 @@ mod write {
 
     #[test]
     fn autocomplete_opens_moves_accepts_and_dismisses() {
-        let mut rt = runtime(ZuneViewState::demo_rich());
+        let mut rt = runtime(PiluzViewState::demo_rich());
         rt.click("composer/body");
         type_text(&mut rt, "@");
         assert!(rt.find("composer/autocomplete").is_some(), "popup opens");
@@ -1356,7 +1360,7 @@ mod write {
 
     #[test]
     fn clicking_a_suggestion_accepts_it() {
-        let mut rt = runtime(ZuneViewState::demo_rich());
+        let mut rt = runtime(PiluzViewState::demo_rich());
         rt.click("composer/body");
         type_text(&mut rt, "hi @_ia");
         rt.click("composer/autocomplete/ac-0");
@@ -1365,7 +1369,7 @@ mod write {
 
     #[test]
     fn emoji_picker_inserts_into_the_composer() {
-        let mut rt = runtime(ZuneViewState::demo_rich());
+        let mut rt = runtime(PiluzViewState::demo_rich());
         rt.click("composer/body");
         type_text(&mut rt, "ship it");
         rt.click("composer/controls/emoji");
@@ -1389,7 +1393,7 @@ mod write {
 
     #[test]
     fn emoji_picker_reacts_with_unicode_and_custom_emoji() {
-        let mut rt = runtime(ZuneViewState::demo_write());
+        let mut rt = runtime(PiluzViewState::demo_write());
         rt.click("m107/meta/actions/react");
         assert_eq!(
             rt.state.emoji_picker.as_ref().map(|p| p.target),
@@ -1431,7 +1435,7 @@ mod write {
 
     #[test]
     fn clicking_a_reaction_pill_toggles_it() {
-        let mut rt = runtime(ZuneViewState::demo_live());
+        let mut rt = runtime(PiluzViewState::demo_live());
         let pill = rt
             .state
             .conversation
@@ -1618,7 +1622,7 @@ mod write {
         other.editing = Some(editing("other edit"));
         app.accounts.push(other);
 
-        let mut view = ZuneViewState::from_app_state(&app);
+        let mut view = PiluzViewState::from_app_state(&app);
         assert_eq!(view.composer.body.text, "demo draft");
         assert_eq!(view.edit_box.text.text, "demo edit");
         view.open_emoji_picker(EmojiPickerTarget::Reaction(MessageId(104)));
@@ -1656,7 +1660,7 @@ mod write {
 
     #[test]
     fn sidebar_rows_leave_new_topic_mode() {
-        let mut rt = runtime(ZuneViewState::demo_rich());
+        let mut rt = runtime(PiluzViewState::demo_rich());
         rt.click("channel-9/new-topic");
         assert!(matches!(
             rt.state.composer.mode,
@@ -1684,7 +1688,7 @@ mod write {
 
     #[test]
     fn delete_asks_for_inline_confirmation() {
-        let mut rt = runtime(ZuneViewState::demo_rich());
+        let mut rt = runtime(PiluzViewState::demo_rich());
         let v0 = rt.state.messages_version;
         rt.click("m105/meta/actions/delete");
         assert_eq!(rt.state.confirm_delete, Some(MessageId(105)));
@@ -1800,7 +1804,7 @@ mod write {
 
     #[test]
     fn attach_and_drop_queue_uploads() {
-        let mut rt = runtime(ZuneViewState::demo_rich());
+        let mut rt = runtime(PiluzViewState::demo_rich());
         rt.click("composer/controls/attach");
         assert!(rt.file_dialog().is_some(), "the file picker opens");
         let picked = PathBuf::from("/tmp/zune-test/report.pdf");
@@ -1875,7 +1879,7 @@ mod write {
     #[test]
     fn composer_sync_skips_sidebar_and_messages() {
         let mut app = demo_live_app_state();
-        let mut view = ZuneViewState::from_app_state(&app);
+        let mut view = PiluzViewState::from_app_state(&app);
         let v0 = view.messages_version;
         let messages = view.conversation.messages.clone();
         let sidebar = view.sidebar.clone();
@@ -1917,7 +1921,7 @@ mod write {
 
     #[test]
     fn demo_write_shows_controls_and_the_open_mention_popup() {
-        let view = ZuneViewState::demo_write();
+        let view = PiluzViewState::demo_write();
         assert_eq!(view.composer.body.text, DEMO_WRITE_DRAFT);
         assert!(view.composer.body.text.contains('\n'));
         let labels: Vec<&str> = view
@@ -1970,7 +1974,7 @@ mod write {
 
     #[test]
     fn debug_redacts_drafts_topics_edits_searches_and_paths() {
-        let mut view = ZuneViewState::demo_write();
+        let mut view = PiluzViewState::demo_write();
         view.composer.body.replace_text(SECRET_DRAFT);
         view.enter_new_topic(ChannelId(9), "design".to_owned());
         view.composer.body.replace_text(SECRET_DRAFT);

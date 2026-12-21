@@ -1,4 +1,4 @@
-//! Pure Zune state and reducers.
+//! Pure Piluz state and reducers.
 //!
 //! No network, filesystem, async runtime, UI, or clock access: time arrives as
 //! [`ModelInput::Tick`], and every side effect leaves as an [`Effect`] for `app` to run.

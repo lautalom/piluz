@@ -27,7 +27,7 @@ use zstore::{
     SidebarSnapshot, StoredMessage, StoredSubmessage, account_db_path,
 };
 use zsync::{AccountSupervisor, SignalSender, SyncCommand, SyncConfig, SyncSignal};
-use zui::{HasViewState, LoginFormState, LoginSubmission, PendingUpload, ZuneViewState};
+use zui::{HasViewState, LoginFormState, LoginSubmission, PendingUpload, PiluzViewState};
 
 use crate::{derive_account_id, resolve_data_dir, resolve_external_url, validate_realm_url};
 
@@ -91,7 +91,7 @@ enum HostEvent {
 /// thread, which is also the only place the model and SQLite are touched.
 pub struct AppHost {
     pub app_state: AppState,
-    pub view: ZuneViewState,
+    pub view: PiluzViewState,
     /// A scripted or preview scene: no supervisors, no keychain reads, no network.
     pub offline_scene: bool,
     /// Whether clicked links go to the OS opener. Off in tests.
@@ -134,11 +134,11 @@ impl fmt::Debug for AppHost {
 }
 
 impl HasViewState for AppHost {
-    fn view_state(&self) -> &ZuneViewState {
+    fn view_state(&self) -> &PiluzViewState {
         &self.view
     }
 
-    fn view_state_mut(&mut self) -> &mut ZuneViewState {
+    fn view_state_mut(&mut self) -> &mut PiluzViewState {
         &mut self.view
     }
 }
@@ -377,7 +377,7 @@ fn newest_cached_conversation(acct: &AccountState) -> Option<ConversationKey> {
 fn login_error(err: &ApiError) -> String {
     match err {
         ApiError::UnsupportedFeatureLevel { found, minimum } => format!(
-            "This server is too old: feature level {found}. Zune needs Zulip 9.0 or later \
+            "This server is too old: feature level {found}. Piluz needs Zulip 9.0 or later \
              (feature level {minimum})."
         ),
         ApiError::Unauthorized => "The server did not accept this email and API key.".to_owned(),
@@ -485,7 +485,7 @@ impl AppHost {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         Self {
             app_state: AppState::default(),
-            view: ZuneViewState::default(),
+            view: PiluzViewState::default(),
             offline_scene: false,
             allow_external_open: false,
             data_dir,
@@ -534,7 +534,7 @@ impl AppHost {
             messages += host.load_cached_account(entry);
         }
         host.app_state.active_account = host.app_state.accounts.first().map(|a| a.id.clone());
-        host.view = ZuneViewState::from_app_state(&host.app_state);
+        host.view = PiluzViewState::from_app_state(&host.app_state);
         host.view.open_login_if_empty();
         tracing::info!(
             cold_load_ms = elapsed_ms(started),
@@ -545,7 +545,7 @@ impl AppHost {
         host
     }
 
-    /// [`Self::new_offline`] on `ZUNE_DATA_DIR` (or the platform data directory) with the OS
+    /// [`Self::new_offline`] on `PILUZ_DATA_DIR` (or the platform data directory) with the OS
     /// keychain as the secret store. Used by the binary's `AppSpec::init`.
     pub fn new_from_env() -> Self {
         let secret_store: Arc<dyn SecretStore> = Arc::from(zplatform::default_secret_store());
@@ -554,7 +554,7 @@ impl AppHost {
             Err(err) => {
                 tracing::warn!(error = %err, "no data directory; nothing is saved");
                 let mut host = Self::empty(None, secret_store);
-                host.view = ZuneViewState::from_app_state(&host.app_state);
+                host.view = PiluzViewState::from_app_state(&host.app_state);
                 host.view.open_login_if_empty();
                 host
             }
@@ -679,7 +679,7 @@ impl AppHost {
         self.accounts.clear();
         self.index = None;
         self.app_state = AppState::default();
-        self.view = ZuneViewState::from_app_state(&self.app_state);
+        self.view = PiluzViewState::from_app_state(&self.app_state);
         self.view.login.open = false;
         self.offline_scene = true;
         self.pending_images.clear();
@@ -691,14 +691,14 @@ impl AppHost {
     pub fn show_demo_rich(&mut self) {
         self.reset_offline_scene();
         self.app_state = zui::demo_app_state();
-        self.view = ZuneViewState::demo_rich();
+        self.view = PiluzViewState::demo_rich();
     }
 
     /// The `m2-live` scene: the demo Organization with edits, reactions, and a typing user.
     pub fn show_demo_live(&mut self) {
         self.reset_offline_scene();
         self.app_state = zui::demo_live_app_state();
-        self.view = ZuneViewState::demo_live();
+        self.view = PiluzViewState::demo_live();
     }
 
     /// The `m3-write` scene: the demo Organization with a multi-line Draft, custom emoji,
@@ -706,7 +706,7 @@ impl AppHost {
     pub fn show_demo_write(&mut self) {
         self.reset_offline_scene();
         self.app_state = zui::demo_write_app_state();
-        self.view = ZuneViewState::demo_write();
+        self.view = PiluzViewState::demo_write();
     }
 
     /// The `login` scene: no Organization, login form open.
@@ -724,7 +724,7 @@ impl AppHost {
         }
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .thread_name("zune-net")
+            .thread_name("piluz-net")
             .enable_all()
             .build()
         {

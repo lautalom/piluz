@@ -14,12 +14,12 @@ enum Os {
     Windows,
 }
 
-/// Returns the directory where Zune keeps per-Account databases and other app data.
+/// Returns the directory where Piluz keeps per-Account databases and other app data.
 ///
-/// - Linux and other Unix: `$XDG_DATA_HOME/zune`, else `$HOME/.local/share/zune`. A relative
+/// - Linux and other Unix: `$XDG_DATA_HOME/piluz`, else `$HOME/.local/share/piluz`. A relative
 ///   `XDG_DATA_HOME` is ignored, as the XDG Base Directory specification requires.
-/// - macOS: `$HOME/Library/Application Support/Zune`.
-/// - Windows: `%LOCALAPPDATA%\Zune`, else `%APPDATA%\Zune`.
+/// - macOS: `$HOME/Library/Application Support/Piluz`.
+/// - Windows: `%LOCALAPPDATA%\Piluz`, else `%APPDATA%\Piluz`.
 ///
 /// The directory is not created.
 pub fn default_data_dir() -> Result<PathBuf, PlatformError> {
@@ -55,26 +55,26 @@ fn resolve_data_dir(
     match os {
         Os::Unix => {
             if let Some(xdg) = non_empty(xdg_data_home).filter(|x| Path::new(x).is_absolute()) {
-                return Ok(PathBuf::from(xdg).join("zune"));
+                return Ok(PathBuf::from(xdg).join("piluz"));
             }
             let home = non_empty(home).ok_or(missing)?;
             Ok(PathBuf::from(home)
                 .join(".local")
                 .join("share")
-                .join("zune"))
+                .join("piluz"))
         }
         Os::Mac => {
             let home = non_empty(home).ok_or(missing)?;
             Ok(PathBuf::from(home)
                 .join("Library")
                 .join("Application Support")
-                .join("Zune"))
+                .join("Piluz"))
         }
         Os::Windows => {
             let base = non_empty(local_app_data)
                 .or(non_empty(app_data))
                 .ok_or(missing)?;
-            Ok(PathBuf::from(base).join("Zune"))
+            Ok(PathBuf::from(base).join("Piluz"))
         }
     }
 }
@@ -90,13 +90,13 @@ mod tests {
     #[test]
     fn linux_prefers_xdg_data_home() -> Result<(), PlatformError> {
         let dir = resolve_data_dir(Os::Unix, s("/x/data"), s("/home/u"), None, None)?;
-        assert_eq!(dir, PathBuf::from("/x/data/zune"));
+        assert_eq!(dir, PathBuf::from("/x/data/piluz"));
         Ok(())
     }
 
     #[test]
     fn linux_falls_back_to_home_when_xdg_missing_or_empty() -> Result<(), PlatformError> {
-        let expected = PathBuf::from("/home/u/.local/share/zune");
+        let expected = PathBuf::from("/home/u/.local/share/piluz");
         assert_eq!(
             resolve_data_dir(Os::Unix, None, s("/home/u"), None, None)?,
             expected
@@ -110,7 +110,7 @@ mod tests {
 
     #[test]
     fn linux_ignores_relative_xdg_data_home() -> Result<(), PlatformError> {
-        let expected = PathBuf::from("/home/u/.local/share/zune");
+        let expected = PathBuf::from("/home/u/.local/share/piluz");
         for relative in ["data", "./data", "../data", "~/data"] {
             assert_eq!(
                 resolve_data_dir(Os::Unix, s(relative), s("/home/u"), None, None)?,
@@ -134,7 +134,7 @@ mod tests {
         let dir = resolve_data_dir(Os::Mac, s("/ignored"), s("/Users/u"), None, None)?;
         assert_eq!(
             dir,
-            PathBuf::from("/Users/u/Library/Application Support/Zune")
+            PathBuf::from("/Users/u/Library/Application Support/Piluz")
         );
         Ok(())
     }
@@ -149,10 +149,10 @@ mod tests {
     #[test]
     fn windows_prefers_local_app_data_then_app_data() -> Result<(), PlatformError> {
         let local = resolve_data_dir(Os::Windows, None, None, s("C:\\L"), s("C:\\A"))?;
-        assert_eq!(local, PathBuf::from("C:\\L").join("Zune"));
+        assert_eq!(local, PathBuf::from("C:\\L").join("Piluz"));
         for empty_local in [None, s("")] {
             let roaming = resolve_data_dir(Os::Windows, None, None, empty_local, s("C:\\A"))?;
-            assert_eq!(roaming, PathBuf::from("C:\\A").join("Zune"));
+            assert_eq!(roaming, PathBuf::from("C:\\A").join("Piluz"));
         }
         Ok(())
     }

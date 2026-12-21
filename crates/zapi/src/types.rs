@@ -1,6 +1,6 @@
 //! Request and response types for the Zulip REST API (`/api/v1/`).
 //!
-//! Field names follow the server's JSON. Zune requires feature level 277 (Zulip 9.0), so only
+//! Field names follow the server's JSON. Piluz requires feature level 277 (Zulip 9.0), so only
 //! modern names are modelled: `channel`/`direct` message types, `dm` narrows, and `realm_url`.
 
 use std::collections::BTreeMap;
@@ -54,7 +54,7 @@ pub struct ApiKeyResponse {
     pub user_id: Option<u64>,
 }
 
-/// Capabilities sent with `POST /register`. Zune handles every modern format, so all default
+/// Capabilities sent with `POST /register`. Piluz handles every modern format, so all default
 /// to `true`; older servers ignore unknown keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientCapabilities {
@@ -164,7 +164,7 @@ fn default_longpoll_timeout() -> u64 {
     90
 }
 
-/// `POST /api/v1/register` response, limited to the fields Zune reads.
+/// `POST /api/v1/register` response, limited to the fields Piluz reads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RegisterResponse {
     #[serde(default)]
@@ -893,7 +893,7 @@ impl<'de> Deserialize<'de> for ZulipEventEnvelope {
     }
 }
 
-/// Generic body for event types Zune does not model field by field yet.
+/// Generic body for event types Piluz does not model field by field yet.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RawEvent {
     #[serde(default)]

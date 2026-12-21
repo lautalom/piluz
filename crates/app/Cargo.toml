@@ -1,6 +1,6 @@
 [package]
 name = "app"
-description = "Zune desktop client binary (wiring only)"
+description = "Piluz desktop client binary (wiring only)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,7 +11,7 @@ name = "app"
 path = "src/lib.rs"
 
 [[bin]]
-name = "zune"
+name = "piluz"
 path = "src/main.rs"
 
 [dependencies]

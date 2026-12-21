@@ -1,4 +1,4 @@
-# Zune
+# Piluz
 
 A native desktop client for Zulip organizations.
 
