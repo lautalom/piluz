@@ -57,12 +57,13 @@ struct Token {
 }
 
 impl Token {
-    /// The token as typed, for free text: the `-` and `operator:` prefixes restored.
-    fn literal(&self) -> String {
-        let mut out = String::new();
-        if self.negated {
-            out.push('-');
+    /// The token as free text, without a leading `-`: a quoted phrase's contents, or the
+    /// token as typed with its `operator:` prefix restored.
+    fn text(&self) -> String {
+        if self.quoted && self.operator.is_none() {
+            return self.value.clone();
         }
+        let mut out = String::new();
         if let Some(op) = &self.operator {
             out.push_str(op);
             out.push(':');
@@ -174,6 +175,10 @@ fn operator_term(acct: &AccountState, operator: &str, value: &str) -> Option<Nar
                 Some(mut ids) if !ids.is_empty() => {
                     ids.sort_unstable();
                     ids.dedup();
+                    // The narrow names the other participants; the user alone is a self-DM.
+                    if let Some(me) = acct.user_id.filter(|_| ids.len() > 1) {
+                        ids.retain(|id| *id != me.0);
+                    }
                     NarrowTerm::dm(&ids)
                 }
                 // Comma-separated emails, which the server also accepts.
@@ -216,13 +221,17 @@ fn fts5_string(s: &str) -> String {
 /// double-quoted, as in `channel:"my chan"`. Channel names resolve to subscribed Channel IDs
 /// and user names to user IDs where `acct` knows them.
 ///
-/// Every other word and quoted phrase is free text. It becomes a `search` term for the
-/// server and an FTS5 query in which each word or phrase is a quoted string, so no input can
-/// produce an FTS5 syntax error.
+/// Every other word and quoted phrase is free text. Together they become one `search` term
+/// for the server, and each word or phrase negated with a leading `-` becomes a negated
+/// `search` term of its own. The FTS5 query quotes every word and phrase as a string, so no
+/// input can produce an FTS5 syntax error, and appends `NOT "phrase"` for each negated one.
+/// FTS5 cannot match on negations alone, so `fts_query` is `None` without a plain word.
 pub fn parse_search_query(input: &str, acct: &AccountState) -> ParsedSearch {
     let mut terms = Vec::new();
     let mut server_words: Vec<String> = Vec::new();
     let mut fts_words: Vec<String> = Vec::new();
+    let mut negated_terms: Vec<NarrowTerm> = Vec::new();
+    let mut fts_negated: Vec<String> = Vec::new();
     for token in tokenize(input) {
         if let Some(operator) = &token.operator {
             if token.value.trim().is_empty() {
@@ -233,32 +242,32 @@ pub fn parse_search_query(input: &str, acct: &AccountState) -> ParsedSearch {
                 continue;
             }
         }
-        let text = strip_control(&if token.quoted && token.operator.is_none() {
-            token.value.clone()
-        } else {
-            token.literal()
-        });
+        let text = strip_control(&token.text());
         if text.trim().is_empty() {
             continue;
         }
-        if token.quoted {
-            server_words.push(format!("\"{}\"", text.replace('"', "")));
+        let server_word = if token.quoted {
+            format!("\"{}\"", text.replace('"', ""))
         } else {
-            server_words.push(text.clone());
-        }
-        fts_words.push(fts5_string(&text));
-    }
-    if server_words.is_empty() {
-        return ParsedSearch {
-            terms,
-            fts_query: None,
+            text.clone()
         };
+        if token.negated {
+            negated_terms.push(NarrowTerm::search(server_word).negated());
+            fts_negated.push(format!("NOT {}", fts5_string(&text)));
+        } else {
+            server_words.push(server_word);
+            fts_words.push(fts5_string(&text));
+        }
     }
-    terms.push(NarrowTerm::search(server_words.join(" ")));
-    ParsedSearch {
-        terms,
-        fts_query: Some(fts_words.join(" ")),
+    let fts_query = (!fts_words.is_empty()).then(|| {
+        fts_words.extend(fts_negated);
+        fts_words.join(" ")
+    });
+    if !server_words.is_empty() {
+        terms.push(NarrowTerm::search(server_words.join(" ")));
     }
+    terms.extend(negated_terms);
+    ParsedSearch { terms, fts_query }
 }
 
 #[cfg(test)]
@@ -399,6 +408,46 @@ mod tests {
         assert_eq!(
             parse("dm:alice@y.test,3").terms,
             vec![NarrowTerm::new("dm", "alice@y.test,3")]
+        );
+    }
+
+    #[test]
+    fn dm_leaves_out_the_user_except_for_a_self_dm() {
+        assert_eq!(
+            parse("dm:me,\"alice smith\"").terms,
+            vec![NarrowTerm::dm(&[5])]
+        );
+        assert_eq!(parse("dm:1,5,6").terms, vec![NarrowTerm::dm(&[5, 6])]);
+        assert_eq!(parse("dm:me").terms, vec![NarrowTerm::dm(&[1])]);
+    }
+
+    #[test]
+    fn negated_free_text_becomes_negated_search_terms() {
+        let parsed = parse("deploy -\"exact phrase\" -noise is:starred");
+        assert_eq!(
+            parsed.terms,
+            vec![
+                NarrowTerm::is("starred"),
+                NarrowTerm::search("deploy"),
+                NarrowTerm::search("\"exact phrase\"").negated(),
+                NarrowTerm::search("noise").negated(),
+            ]
+        );
+        assert_eq!(
+            parsed.fts_query.as_deref(),
+            Some("\"deploy\" NOT \"exact phrase\" NOT \"noise\"")
+        );
+        // FTS5 cannot match on a negation alone.
+        let parsed = parse("-\"exact phrase\"");
+        assert_eq!(
+            parsed.terms,
+            vec![NarrowTerm::search("\"exact phrase\"").negated()]
+        );
+        assert_eq!(parsed.fts_query, None);
+        // An unknown operator keeps its prefix as text.
+        assert_eq!(
+            parse("-foo:bar").terms,
+            vec![NarrowTerm::search("foo:bar").negated()]
         );
     }
 

@@ -539,6 +539,9 @@ pub struct AccountState {
     pub feed_loading: bool,
     /// `feed_messages` holds offline search results from the local cache.
     pub search_is_local: bool,
+    /// Messages deleted, or unstarred in the Starred view, while the feed was loading. The
+    /// page that arrives next leaves them out, since it may predate the change.
+    pub feed_dropped: BTreeSet<MessageId>,
     /// Every starred message, from `/register` and kept current by events.
     pub starred_ids: BTreeSet<MessageId>,
     /// Mark messages read as they are shown. Persisted per Account.
@@ -595,6 +598,7 @@ impl AccountState {
             feed_messages: Vec::new(),
             feed_loading: false,
             search_is_local: false,
+            feed_dropped: BTreeSet::new(),
             starred_ids: BTreeSet::new(),
             auto_mark_read: true,
             drafts: BTreeMap::new(),
@@ -621,6 +625,39 @@ impl AccountState {
             _ => None,
         };
         self.active_view = view;
+    }
+
+    /// Empties the feed for a new view or fetch.
+    pub fn clear_feed(&mut self, loading: bool) {
+        self.feed_messages.clear();
+        self.feed_dropped.clear();
+        self.feed_loading = loading;
+        self.search_is_local = false;
+    }
+
+    /// Removes a message from the feed and, while a page is loading, keeps it out of that
+    /// page.
+    pub fn drop_from_feed(&mut self, id: MessageId) {
+        self.feed_remove(id);
+        if self.feed_loading {
+            self.feed_dropped.insert(id);
+        }
+    }
+
+    /// Fills the feed with a loaded page, leaving out messages dropped while it loaded. With
+    /// `merge_live`, messages already in the feed are kept and win over page copies, as they
+    /// arrived live after the fetch started.
+    pub fn apply_feed_page(&mut self, page: Vec<MessageView>, merge_live: bool) {
+        let mut views: Vec<MessageView> = page
+            .into_iter()
+            .filter(|v| !self.feed_dropped.contains(&v.id))
+            .collect();
+        if merge_live {
+            views.append(&mut self.feed_messages);
+        }
+        self.set_feed(views);
+        self.feed_dropped.clear();
+        self.feed_loading = false;
     }
 
     /// Inserts or replaces a feed message, keeping ID order and dropping the oldest past

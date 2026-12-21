@@ -1149,19 +1149,20 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
             messages,
             ..
         } => {
+            // Only the first page after a fetch starts applies. A later response for the
+            // same view would replace messages that have since arrived live.
             if let Some(acct) = state
                 .account_mut(&account)
-                .filter(|a| a.active_view.as_ref() == Some(&view))
+                .filter(|a| a.feed_loading && a.active_view.as_ref() == Some(&view))
             {
-                let mut views: Vec<MessageView> = messages
+                let views: Vec<MessageView> = messages
                     .iter()
                     .filter_map(|dto| MessageView::from_dto(dto, &acct.realm_url))
                     .collect();
-                // Whatever the feed holds arrived live after the fetch started, so it is
-                // at least as new as the page.
-                views.append(&mut acct.feed_messages);
-                acct.set_feed(views);
-                acct.feed_loading = false;
+                // Server feeds hold only live arrivals while loading; local search results
+                // are not live and are replaced.
+                let merge_live = !acct.search_is_local;
+                acct.apply_feed_page(views, merge_live);
                 acct.search_is_local = false;
                 if !messages.is_empty() {
                     fx.push(Effect::PersistMessages { account, messages });
@@ -1176,10 +1177,9 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
             let view = ActiveView::Search { query };
             if let Some(acct) = state
                 .account_mut(&account)
-                .filter(|a| a.active_view.as_ref() == Some(&view))
+                .filter(|a| a.feed_loading && a.active_view.as_ref() == Some(&view))
             {
-                acct.set_feed(messages);
-                acct.feed_loading = false;
+                acct.apply_feed_page(messages, false);
                 acct.search_is_local = true;
             }
         }
@@ -1369,6 +1369,9 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
                     acct.starred_ids.insert(id);
                 } else {
                     acct.starred_ids.remove(&id);
+                    if acct.active_view == Some(ActiveView::Starred) {
+                        acct.drop_from_feed(id);
+                    }
                 }
                 acct.update_open_message(id, |view| view.flags = flags.clone());
             }
@@ -1399,7 +1402,7 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
             for id in &ids {
                 acct.messages.remove(*id);
                 acct.messages.note_live_delete(*id);
-                acct.feed_remove(*id);
+                acct.drop_from_feed(*id);
                 acct.starred_ids.remove(id);
             }
             fx.push(Effect::DeleteMessagesLocal {
@@ -1769,16 +1772,9 @@ fn starred_event(acct: &mut AccountState, ids: &[MessageId], all: bool, add: boo
     match (add, all) {
         // The server never stars every message at once; there are no IDs to record.
         (true, true) => {}
-        (true, false) => {
-            acct.starred_ids.extend(ids.iter().copied());
-            if starred_view {
-                for id in ids {
-                    if let Some(view) = acct.messages.get(*id).cloned() {
-                        acct.feed_upsert(view);
-                    }
-                }
-            }
-        }
+        // The Starred view has no Conversation window to copy the message from; it shows
+        // up on the next fetch.
+        (true, false) => acct.starred_ids.extend(ids.iter().copied()),
         (false, true) => {
             acct.starred_ids.clear();
             if starred_view {
@@ -1789,7 +1785,7 @@ fn starred_event(acct: &mut AccountState, ids: &[MessageId], all: bool, add: boo
             for id in ids {
                 acct.starred_ids.remove(id);
                 if starred_view {
-                    acct.feed_remove(*id);
+                    acct.drop_from_feed(*id);
                 }
             }
         }
@@ -2096,9 +2092,7 @@ fn leave_view(acct: &mut AccountState, next: Option<&ConversationKey>, fx: &mut 
 fn open_conversation(acct: &mut AccountState, conv: ConversationKey, fx: &mut Vec<Effect>) {
     leave_view(acct, Some(&conv), fx);
     acct.set_active_view(Some(ActiveView::Conversation(conv.clone())));
-    acct.feed_messages.clear();
-    acct.feed_loading = false;
-    acct.search_is_local = false;
+    acct.clear_feed(false);
     acct.messages.reset(Some(conv.clone()));
     fx.push(fetch_history(acct, conv));
 }
@@ -2132,9 +2126,7 @@ fn start_feed(acct: &mut AccountState, view: ActiveView, fx: &mut Vec<Effect>) {
     let narrow = match &view {
         ActiveView::Conversation(_) => return,
         ActiveView::Inbox => {
-            acct.feed_messages.clear();
-            acct.feed_loading = false;
-            acct.search_is_local = false;
+            acct.clear_feed(false);
             return;
         }
         ActiveView::CombinedFeed => Vec::new(),
@@ -2145,9 +2137,7 @@ fn start_feed(acct: &mut AccountState, view: ActiveView, fx: &mut Vec<Effect>) {
             if acct.connection == ConnectionState::Connected {
                 parsed.terms
             } else {
-                acct.feed_messages.clear();
-                acct.search_is_local = false;
-                acct.feed_loading = parsed.fts_query.is_some();
+                acct.clear_feed(parsed.fts_query.is_some());
                 if let Some(fts_query) = parsed.fts_query {
                     fx.push(Effect::SearchLocal {
                         account: acct.id.clone(),
@@ -2159,9 +2149,7 @@ fn start_feed(acct: &mut AccountState, view: ActiveView, fx: &mut Vec<Effect>) {
             }
         }
     };
-    acct.feed_messages.clear();
-    acct.feed_loading = true;
-    acct.search_is_local = false;
+    acct.clear_feed(true);
     fx.push(fetch_feed(acct, view, narrow));
 }
 
@@ -4836,17 +4824,86 @@ mod tests {
         reduce(&mut state, local("new"));
         assert_eq!(feed_ids(&state), [20, 40]);
         assert!(acct(&state).search_is_local && !acct(&state).feed_loading);
-        // A server page for the same search replaces the local results.
+        let search = ActiveView::Search {
+            query: "new".to_owned(),
+        };
+        // No fetch is in flight, so a late page is dropped.
+        reduce(&mut state, loaded(search.clone(), page.clone()));
+        assert_eq!(feed_ids(&state), [20, 40]);
+        // A server page fetched while local results are on screen replaces them.
+        acct_mut(&mut state).feed_loading = true;
+        reduce(&mut state, loaded(search.clone(), page.clone()));
+        assert_eq!(feed_ids(&state), [3, 5]);
+        assert!(!acct(&state).search_is_local && !acct(&state).feed_loading);
+        // A second response for the same fetch cannot replace the applied page.
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({
+                "id": 2, "type": "delete_message", "message_ids": [3],
+                "message_type": "stream", "stream_id": 9, "topic": "release"
+            }),
+        );
+        reduce(&mut state, loaded(search, page));
+        assert_eq!(feed_ids(&state), [5]);
+        Ok(())
+    }
+
+    #[test]
+    fn starred_page_does_not_bring_back_messages_dropped_while_loading()
+    -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        acct_mut(&mut state).starred_ids = [2, 4, 6, 8].map(MessageId).into_iter().collect();
+        ui(&mut state, UiAction::OpenView(ActiveView::Starred));
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 1, "type": "update_message_flags", "op": "remove",
+                "flag": "starred", "messages": [2], "all": false}),
+        );
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 2, "type": "delete_message", "message_ids": [4],
+                "message_type": "stream", "stream_id": 9, "topic": "release"}),
+        );
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 3, "type": "update_message", "message_id": 6,
+                "message_ids": [6], "flags": ["read"], "rendering_only": false}),
+        );
+        let page = dtos([2, 4, 6, 8].map(|m| channel_msg(m, "release")).to_vec())?;
         reduce(
             &mut state,
-            loaded(
-                ActiveView::Search {
-                    query: "new".to_owned(),
-                },
-                page,
-            ),
+            ModelInput::FeedLoaded {
+                account: id.clone(),
+                view: ActiveView::Starred,
+                messages: page,
+                found_oldest: true,
+                found_newest: true,
+            },
         );
-        assert!(!acct(&state).search_is_local);
+        assert_eq!(feed_ids(&state), [8]);
+        assert!(acct(&state).feed_dropped.is_empty());
+        assert_eq!(
+            acct(&state)
+                .starred_ids
+                .iter()
+                .map(|m| m.0)
+                .collect::<Vec<_>>(),
+            [8]
+        );
+
+        // Once loaded, a flags update without `starred` removes the message directly.
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 4, "type": "update_message", "message_id": 8,
+                "message_ids": [8], "flags": ["read"], "rendering_only": false}),
+        );
+        assert!(feed_ids(&state).is_empty());
+        assert!(acct(&state).feed_dropped.is_empty());
         Ok(())
     }
 

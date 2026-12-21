@@ -53,9 +53,9 @@ pub struct UnreadTracker {
     mentions: BTreeSet<MessageId>,
     wildcard_mentions: BTreeSet<MessageId>,
     locations: BTreeMap<MessageId, Location>,
-    /// Topic names as last seen, keyed like `channel_unreads`. Kept only while the Topic has
-    /// unread messages.
-    topic_names: BTreeMap<(ChannelId, String), String>,
+    /// Each Topic's name as spelled on its highest unread message ID seen so far, keyed like
+    /// `channel_unreads`. Kept only while the Topic has unread messages.
+    topic_names: BTreeMap<(ChannelId, String), (MessageId, String)>,
 }
 
 impl UnreadTracker {
@@ -178,8 +178,13 @@ impl UnreadTracker {
             .entry((channel, key.clone()))
             .or_default()
             .insert(id);
-        self.topic_names
-            .insert((channel, key.clone()), topic.to_owned());
+        let name = self
+            .topic_names
+            .entry((channel, key.clone()))
+            .or_insert_with(|| (id, topic.to_owned()));
+        if id >= name.0 {
+            *name = (id, topic.to_owned());
+        }
         self.locations.insert(id, Location::Channel(channel, key));
     }
 
@@ -410,7 +415,7 @@ impl UnreadTracker {
             .iter()
             .filter(|((c, topic), _)| !self.is_topic_muted(*c, topic))
             .filter_map(|(key, ids)| {
-                let name = self.topic_names.get(key).unwrap_or(&key.1);
+                let name = self.topic_names.get(key).map_or(&key.1, |(_, n)| n);
                 entry(ConversationKey::channel_topic(key.0, name.clone()), ids)
             });
         let mut entries: Vec<InboxEntry> = dms.chain(topics).collect();
@@ -603,6 +608,7 @@ mod tests {
         t.add_dm_message(MessageId(4), &dm);
         t.add_channel_message(MessageId(7), CH, "Release");
         t.add_channel_message(MessageId(2), CH, "release");
+        t.add_channel_message(MessageId(5), CH, "RELEASE");
         t.add_channel_message(MessageId(9), CH, "chat");
         t.add_wildcard_mention(MessageId(9));
         t.add_channel_message(MessageId(12), CH, "hidden");
@@ -633,10 +639,10 @@ mod tests {
                     true,
                     9
                 ),
-                // The Topic keeps the name it was last seen with.
+                // The Topic keeps the name of its highest unread message.
                 (
-                    ConversationKey::channel_topic(CH, "release"),
-                    2,
+                    ConversationKey::channel_topic(CH, "Release"),
+                    3,
                     true,
                     false,
                     7
@@ -656,7 +662,7 @@ mod tests {
         t.add_mention(MessageId(4));
         assert!(t.dm_has_mention(&dm));
 
-        t.mark_read(&[MessageId(2), MessageId(7)]);
+        t.mark_read(&[MessageId(2), MessageId(5), MessageId(7)]);
         assert!(!t.topic_has_mention(CH, "release"));
         assert_eq!(t.inbox_entries().len(), 2);
     }
