@@ -104,7 +104,7 @@ fn registrations(signals: &[SyncSignal]) -> Vec<&zapi::RegisterResponse> {
     signals
         .iter()
         .filter_map(|s| match s {
-            SyncSignal::Registered(reg) => Some(reg),
+            SyncSignal::Registered(reg) => Some(&**reg),
             _ => None,
         })
         .collect()

@@ -103,7 +103,7 @@ async fn next_media(rx: &mut Signals) -> Result<SyncSignal, Box<dyn Error>> {
 
 async fn registered(rx: &mut Signals) -> Result<zapi::RegisterResponse, Box<dyn Error>> {
     next_matching(rx, |s| match s {
-        SyncSignal::Registered(reg) => Some(reg),
+        SyncSignal::Registered(reg) => Some(*reg),
         _ => None,
     })
     .await

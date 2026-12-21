@@ -1,0 +1,729 @@
+//! M4 commands against `zmock`: feed fetches (`FetchFeed`), flag writes (`MarkFlags`,
+//! `MarkFlagsForNarrow`), Topic visibility (`UpdateUserTopic`), and widget submessages
+//! (`PostSubmessage`). Also covers how a queue expiry treats each kind and the `Debug`
+//! redaction of the new commands and signals.
+
+use std::error::Error;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use zapi::{
+    Anchor, DisplayRecipient, FlagOp, FlagsForNarrowRequest, GetMessagesQuery, GetMessagesResponse,
+    MessageDto, NarrowTerm, RegisterRequest, ZulipClient, ZulipEvent,
+};
+use zmock::{FEATURE_LEVEL_13_5, Fault, MockConfig, MockServer};
+use zmodel::{AccountId, ActiveView, ChannelId, MessageId, VisibilityPolicy};
+use zsync::{AccountSupervisor, ConnectionState, SyncCommand, SyncConfig, SyncSignal};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+const CHANNEL: u64 = 5;
+const FRIEND: u64 = 11;
+/// Upper bound for any single wait.
+const WAIT: Duration = Duration::from_secs(20);
+/// How long a delayed request is held by the mock in the queue-expiry tests.
+const HOLD: Duration = Duration::from_millis(1500);
+
+fn account() -> AccountId {
+    AccountId("acct-m4".to_owned())
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Drains the signal channel in the background so tests can inspect the full history.
+struct Recorder {
+    signals: Arc<Mutex<Vec<SyncSignal>>>,
+    task: JoinHandle<()>,
+}
+
+impl Recorder {
+    fn spawn(mut rx: mpsc::UnboundedReceiver<(AccountId, SyncSignal)>) -> Self {
+        let signals = Arc::new(Mutex::new(Vec::new()));
+        let sink = signals.clone();
+        let task = tokio::spawn(async move {
+            while let Some((acct, signal)) = rx.recv().await {
+                assert_eq!(acct, account(), "signal tagged with another account");
+                lock(&sink).push(signal);
+            }
+        });
+        Self { signals, task }
+    }
+
+    fn snapshot(&self) -> Vec<SyncSignal> {
+        lock(&self.signals).clone()
+    }
+
+    /// Polls the history until `pick` returns `Some`, failing after [`WAIT`].
+    async fn wait_until<T>(
+        &self,
+        what: &str,
+        mut pick: impl FnMut(&[SyncSignal]) -> Option<T>,
+    ) -> Result<T, Box<dyn Error>> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(found) = pick(&self.snapshot()) {
+                return Ok(found);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("timed out waiting for {what}").into());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+struct Harness {
+    server: MockServer,
+    /// A client of its own for checking server state directly.
+    client: ZulipClient,
+    sup: AccountSupervisor,
+    rec: Recorder,
+}
+
+impl Harness {
+    /// Starts a mock server and a supervisor, and waits until the queue is connected.
+    async fn connected() -> Result<Self, Box<dyn Error>> {
+        let server = MockServer::spawn(MockConfig::new(FEATURE_LEVEL_13_5)).await?;
+        let client = ZulipClient::new(server.credentials())?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let sync = SyncConfig {
+            min_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(200),
+            ..SyncConfig::default()
+        };
+        let sup = AccountSupervisor::spawn(
+            account(),
+            client.clone(),
+            RegisterRequest::default(),
+            sync,
+            tx,
+        );
+        let rec = Recorder::spawn(rx);
+        rec.wait_until("connected", |s| {
+            s.iter()
+                .any(|sig| matches!(sig, SyncSignal::ConnectionState(ConnectionState::Connected)))
+                .then_some(())
+        })
+        .await?;
+        Ok(Self {
+            server,
+            client,
+            sup,
+            rec,
+        })
+    }
+
+    fn send(&self, command: SyncCommand) -> TestResult {
+        self.sup.send(command)?;
+        Ok(())
+    }
+
+    /// Stops the supervisor, drains every signal, and asserts that none was an error.
+    async fn finish(self) -> TestResult {
+        let Self {
+            server,
+            client: _,
+            sup,
+            rec,
+        } = self;
+        tokio::time::timeout(WAIT, sup.shutdown()).await?;
+        tokio::time::timeout(WAIT, rec.task).await??;
+        let errors: Vec<String> = lock(&rec.signals)
+            .iter()
+            .filter_map(|s| match s {
+                SyncSignal::Error(e) => Some(e.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(errors.is_empty(), "unexpected sync errors: {errors:?}");
+        server.shutdown().await;
+        Ok(())
+    }
+
+    /// Waits for the first signal `pick` accepts.
+    async fn wait_for<T>(
+        &self,
+        what: &str,
+        mut pick: impl FnMut(&SyncSignal) -> Option<T>,
+    ) -> Result<T, Box<dyn Error>> {
+        self.rec
+            .wait_until(what, |s| s.iter().find_map(&mut pick))
+            .await
+    }
+
+    /// Waits for the `n`th (1-based) signal `pick` accepts and returns it with its index.
+    async fn wait_nth<T>(
+        &self,
+        what: &str,
+        n: usize,
+        mut pick: impl FnMut(&SyncSignal) -> Option<T>,
+    ) -> Result<(usize, T), Box<dyn Error>> {
+        self.rec
+            .wait_until(what, |s| {
+                s.iter()
+                    .enumerate()
+                    .filter_map(|(i, sig)| pick(sig).map(|t| (i, t)))
+                    .nth(n - 1)
+            })
+            .await
+    }
+
+    /// Waits for the `n`th `FlagsUpdated` and returns its result.
+    async fn flags_updated(&self, n: usize) -> Result<Result<(), String>, Box<dyn Error>> {
+        let (_, result) = self
+            .wait_nth("FlagsUpdated", n, |s| match s {
+                SyncSignal::FlagsUpdated { result } => Some(result.clone()),
+                _ => None,
+            })
+            .await?;
+        Ok(result)
+    }
+
+    /// Fetches `view` with `narrow` and returns the response.
+    async fn fetch_feed(
+        &self,
+        view: ActiveView,
+        narrow: Vec<NarrowTerm>,
+    ) -> Result<GetMessagesResponse, Box<dyn Error>> {
+        self.send(SyncCommand::FetchFeed {
+            view: view.clone(),
+            query: GetMessagesQuery::newest(narrow, 100),
+        })?;
+        self.wait_for("FeedLoaded", |s| match s {
+            SyncSignal::FeedLoaded { view: v, response } if *v == view => Some(response.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Posts a channel message from a friend in `topic` with the user's `flags`.
+    fn post(&self, topic: &str, html: &str, flags: &[&str]) -> MessageId {
+        MessageId(
+            self.server
+                .post_as(FRIEND, "Mock Friend", CHANNEL, topic, html, flags),
+        )
+    }
+
+    /// IDs in `narrow` that the server lists without the `read` flag.
+    async fn unread_in(&self, narrow: Vec<NarrowTerm>) -> Result<Vec<u64>, Box<dyn Error>> {
+        let resp = self
+            .client
+            .get_messages(&GetMessagesQuery::newest(narrow, 1000))
+            .await?;
+        Ok(resp
+            .messages
+            .iter()
+            .filter(|m| !m.flags.iter().any(|f| f == "read"))
+            .map(|m| m.id)
+            .collect())
+    }
+}
+
+fn ids(response: &GetMessagesResponse) -> Vec<u64> {
+    response.messages.iter().map(|m| m.id).collect()
+}
+
+/// The `update_message_flags` events seen so far, as `(op, flag, messages)`.
+fn flag_events(signals: &[SyncSignal]) -> Vec<(FlagOp, String, Vec<u64>)> {
+    signals
+        .iter()
+        .filter_map(|s| match s {
+            SyncSignal::Event(e) => match &e.event {
+                ZulipEvent::UpdateMessageFlags {
+                    op, flag, messages, ..
+                } => Some((*op, flag.clone(), messages.clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+fn topic_narrow(topic: &str) -> Vec<NarrowTerm> {
+    vec![NarrowTerm::channel(CHANNEL), NarrowTerm::topic(topic)]
+}
+
+fn mark_read_request(narrow: Vec<NarrowTerm>, num_after: u32) -> FlagsForNarrowRequest {
+    FlagsForNarrowRequest {
+        anchor: Anchor::Oldest,
+        include_anchor: false,
+        num_before: 0,
+        num_after,
+        narrow,
+        op: FlagOp::Add,
+        flag: "read".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn fetch_feed_loads_combined_starred_mentions_and_search() -> TestResult {
+    let h = Harness::connected().await?;
+    let plain = h.post("feeds", "<p>plain message</p>", &["read"]);
+    let starred = h.post("feeds", "<p>keep this one</p>", &["read", "starred"]);
+    let mentioned = h.post("feeds", "<p>@**Mock User** look</p>", &["mentioned"]);
+    let found = h.post("feeds", "<p>the swordfish plan</p>", &["read"]);
+
+    let combined = h.fetch_feed(ActiveView::CombinedFeed, Vec::new()).await?;
+    let combined_ids = ids(&combined);
+    for id in [plain, starred, mentioned, found] {
+        assert!(
+            combined_ids.contains(&id.0),
+            "{id:?} missing: {combined_ids:?}"
+        );
+    }
+    assert!(combined.found_newest);
+
+    let cases = [
+        (
+            ActiveView::Starred,
+            vec![NarrowTerm::is("starred")],
+            starred,
+        ),
+        (
+            ActiveView::Mentions,
+            vec![NarrowTerm::is("mentioned")],
+            mentioned,
+        ),
+        (
+            ActiveView::Search {
+                query: "swordfish".to_owned(),
+            },
+            vec![NarrowTerm::search("swordfish")],
+            found,
+        ),
+    ];
+    for (view, narrow, want) in cases {
+        let resp = h.fetch_feed(view.clone(), narrow).await?;
+        assert_eq!(ids(&resp), vec![want.0], "{view:?}");
+        assert!(resp.found_oldest && resp.found_newest, "{view:?}");
+    }
+    h.finish().await
+}
+
+#[tokio::test]
+async fn queue_expiry_aborts_a_delayed_feed_fetch() -> TestResult {
+    let h = Harness::connected().await?;
+    h.server
+        .push_fault_for("/api/v1/messages", Fault::Delay(HOLD));
+    h.send(SyncCommand::FetchFeed {
+        view: ActiveView::CombinedFeed,
+        query: GetMessagesQuery::newest(Vec::new(), 50),
+    })?;
+    h.rec
+        .wait_until("delay taken", |_| {
+            (h.server.pending_faults() == 0).then_some(())
+        })
+        .await?;
+
+    h.server.expire_all_queues();
+    h.wait_for("QueueExpired", |s| {
+        matches!(s, SyncSignal::QueueExpired).then_some(())
+    })
+    .await?;
+    h.wait_nth("second Registered", 2, |s| {
+        matches!(s, SyncSignal::Registered(_)).then_some(())
+    })
+    .await?;
+
+    // The held request would have answered by now if its task were still running.
+    tokio::time::sleep(HOLD + Duration::from_millis(500)).await;
+    let signals = h.rec.snapshot();
+    let feeds = signals
+        .iter()
+        .filter(|s| matches!(s, SyncSignal::FeedLoaded { .. }))
+        .count();
+    assert_eq!(feeds, 0, "the stale feed fetch reported: {signals:?}");
+
+    // A fetch issued after re-registration still works.
+    let resp = h.fetch_feed(ActiveView::CombinedFeed, Vec::new()).await?;
+    assert!(!resp.messages.is_empty());
+    h.finish().await
+}
+
+#[tokio::test]
+async fn mark_flags_stars_unstars_and_marks_read() -> TestResult {
+    let h = Harness::connected().await?;
+    let id = h.post("flags", "<p>flag me</p>", &[]);
+
+    let steps = [
+        (FlagOp::Add, "starred"),
+        (FlagOp::Remove, "starred"),
+        (FlagOp::Add, "read"),
+    ];
+    for (n, (op, flag)) in steps.into_iter().enumerate() {
+        h.send(SyncCommand::MarkFlags {
+            message_ids: vec![id],
+            op,
+            flag: flag.to_owned(),
+        })?;
+        assert_eq!(h.flags_updated(n + 1).await?, Ok(()), "{op:?} {flag}");
+        h.rec
+            .wait_until("update_message_flags event", |s| {
+                (flag_events(s).len() > n).then_some(())
+            })
+            .await?;
+        let (got_op, got_flag, messages) = flag_events(&h.rec.snapshot())[n].clone();
+        assert_eq!((got_op, got_flag.as_str()), (op, flag));
+        assert_eq!(messages, vec![id.0]);
+
+        if flag == "starred" {
+            let starred = h
+                .client
+                .get_messages(&GetMessagesQuery::newest(
+                    vec![NarrowTerm::is("starred")],
+                    100,
+                ))
+                .await?;
+            let want = if op == FlagOp::Add {
+                vec![id.0]
+            } else {
+                vec![]
+            };
+            assert_eq!(ids(&starred), want, "after {op:?}");
+        }
+    }
+    assert!(h.unread_in(topic_narrow("flags")).await?.is_empty());
+
+    h.server
+        .push_fault_for("/api/v1/messages/flags", Fault::Status(500));
+    h.send(SyncCommand::MarkFlags {
+        message_ids: vec![id],
+        op: FlagOp::Add,
+        flag: "starred".to_owned(),
+    })?;
+    let err = h
+        .flags_updated(steps.len() + 1)
+        .await?
+        .err()
+        .ok_or("faulted MarkFlags should fail")?;
+    assert!(err.contains("500"), "{err}");
+    h.finish().await
+}
+
+#[tokio::test]
+async fn mark_flags_for_narrow_marks_one_page() -> TestResult {
+    let h = Harness::connected().await?;
+    let topic = "bulk-one";
+    let posted: Vec<u64> = (0..3)
+        .map(|i| h.post(topic, &format!("<p>unread {i}</p>"), &[]).0)
+        .collect();
+    assert_eq!(h.unread_in(topic_narrow(topic)).await?, posted);
+
+    h.send(SyncCommand::MarkFlagsForNarrow {
+        request: mark_read_request(topic_narrow(topic), 100),
+    })?;
+    assert_eq!(h.flags_updated(1).await?, Ok(()));
+    let events = h
+        .rec
+        .wait_until("update_message_flags event", |s| {
+            let events = flag_events(s);
+            (!events.is_empty()).then_some(events)
+        })
+        .await?;
+    assert_eq!(events, vec![(FlagOp::Add, "read".to_owned(), posted)]);
+    assert!(h.unread_in(topic_narrow(topic)).await?.is_empty());
+    h.finish().await
+}
+
+#[tokio::test]
+async fn mark_flags_for_narrow_pages_until_found_newest() -> TestResult {
+    let h = Harness::connected().await?;
+    let topic = "bulk-many";
+    let page = 5;
+    let posted: Vec<u64> = (0..12)
+        .map(|i| h.post(topic, &format!("<p>unread {i}</p>"), &[]).0)
+        .collect();
+    // Untouched: another Topic in the same Channel.
+    let other = h.post("bulk-other", "<p>leave me unread</p>", &[]);
+
+    // Three pages are expected (5, 5, 2). The fourth fault fails any request after the
+    // page that reports `found_newest`, which would turn the result into an error.
+    let path = "/api/v1/messages/flags/narrow";
+    for _ in 0..3 {
+        h.server
+            .push_fault_for(path, Fault::Delay(Duration::from_millis(1)));
+    }
+    h.server.push_fault_for(path, Fault::Status(500));
+
+    h.send(SyncCommand::MarkFlagsForNarrow {
+        request: mark_read_request(topic_narrow(topic), page),
+    })?;
+    assert_eq!(h.flags_updated(1).await?, Ok(()));
+    assert_eq!(h.server.pending_faults(), 1, "expected exactly three pages");
+    h.server.clear_faults();
+
+    let events = h
+        .rec
+        .wait_until("three update_message_flags events", |s| {
+            let events = flag_events(s);
+            (events.len() >= 3).then_some(events)
+        })
+        .await?;
+    let pages: Vec<Vec<u64>> = events
+        .into_iter()
+        .map(|(op, flag, messages)| {
+            assert_eq!((op, flag.as_str()), (FlagOp::Add, "read"));
+            messages
+        })
+        .collect();
+    assert_eq!(
+        pages,
+        vec![
+            posted[0..5].to_vec(),
+            posted[5..10].to_vec(),
+            posted[10..].to_vec()
+        ]
+    );
+    assert!(h.unread_in(topic_narrow(topic)).await?.is_empty());
+    assert_eq!(
+        h.unread_in(topic_narrow("bulk-other")).await?,
+        vec![other.0]
+    );
+    h.finish().await
+}
+
+#[tokio::test]
+async fn update_user_topic_reports_and_echoes_each_policy() -> TestResult {
+    let h = Harness::connected().await?;
+    let topic = "visibility";
+    let policies = [
+        VisibilityPolicy::Muted,
+        VisibilityPolicy::Unmuted,
+        VisibilityPolicy::Followed,
+    ];
+    for (n, policy) in policies.into_iter().enumerate() {
+        h.send(SyncCommand::UpdateUserTopic {
+            channel_id: ChannelId(CHANNEL),
+            topic: topic.to_owned(),
+            policy,
+        })?;
+        let (_, result) = h
+            .wait_nth("UserTopicUpdated", n + 1, |s| match s {
+                SyncSignal::UserTopicUpdated { result } => Some(result.clone()),
+                _ => None,
+            })
+            .await?;
+        assert_eq!(result, Ok(()), "{policy:?}");
+        h.wait_for("user_topic event", |s| match s {
+            SyncSignal::Event(e) => match &e.event {
+                ZulipEvent::UserTopic(t)
+                    if t.stream_id == CHANNEL
+                        && t.topic_name == topic
+                        && t.visibility_policy == policy.as_api() =>
+                {
+                    Some(())
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .await?;
+    }
+    h.finish().await
+}
+
+/// Waits for the `submessage` event carrying `content` on `message_id`.
+async fn submessage_event(h: &Harness, message_id: MessageId, content: &str) -> TestResult {
+    h.wait_for("submessage event", |s| match s {
+        SyncSignal::Event(e) => match &e.event {
+            ZulipEvent::Submessage {
+                message_id: m,
+                msg_type,
+                content: c,
+                ..
+            } if *m == message_id.0 && msg_type == "widget" && c == content => Some(()),
+            _ => None,
+        },
+        _ => None,
+    })
+    .await
+}
+
+async fn submessage_posted(
+    h: &Harness,
+    message_id: MessageId,
+) -> Result<(usize, Result<(), String>), Box<dyn Error>> {
+    h.wait_nth("SubmessagePosted", 1, |s| match s {
+        SyncSignal::SubmessagePosted {
+            message_id: m,
+            result,
+        } if *m == message_id => Some(result.clone()),
+        _ => None,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn post_submessage_votes_and_strikes_with_live_events() -> TestResult {
+    let h = Harness::connected().await?;
+    let poll = h.post("widgets", "<p>/poll Lunch?</p>", &["read"]);
+    let todo = h.post("widgets", "<p>/todo Chores</p>", &["read"]);
+    let vote = r#"{"type":"vote","key":"canned,1","vote":1}"#;
+    let strike = r#"{"type":"strike","key":"0,canned"}"#;
+
+    for (message_id, content) in [(poll, vote), (todo, strike)] {
+        h.send(SyncCommand::PostSubmessage {
+            message_id,
+            msg_type: "widget".to_owned(),
+            content: content.to_owned(),
+        })?;
+        let (_, result) = submessage_posted(&h, message_id).await?;
+        assert_eq!(result, Ok(()), "{message_id:?}");
+        submessage_event(&h, message_id, content).await?;
+    }
+
+    let missing = MessageId(9_999_997);
+    h.send(SyncCommand::PostSubmessage {
+        message_id: missing,
+        msg_type: "widget".to_owned(),
+        content: vote.to_owned(),
+    })?;
+    let (_, result) = submessage_posted(&h, missing).await?;
+    let err = result.err().ok_or("a missing message should fail")?;
+    assert!(err.contains("404"), "{err}");
+    assert!(!err.contains("vote"), "{err}");
+    h.finish().await
+}
+
+#[tokio::test]
+async fn queue_expiry_lets_a_delayed_submessage_finish() -> TestResult {
+    let h = Harness::connected().await?;
+    let poll = h.post("widgets", "<p>/poll Dinner?</p>", &["read"]);
+    let vote = r#"{"type":"vote","key":"canned,0","vote":1}"#;
+    h.server
+        .push_fault_for("/api/v1/submessage", Fault::Delay(HOLD));
+    h.send(SyncCommand::PostSubmessage {
+        message_id: poll,
+        msg_type: "widget".to_owned(),
+        content: vote.to_owned(),
+    })?;
+    h.rec
+        .wait_until("delay taken", |_| {
+            (h.server.pending_faults() == 0).then_some(())
+        })
+        .await?;
+
+    h.server.expire_all_queues();
+    let (expired_at, ()) = h
+        .wait_nth("QueueExpired", 1, |s| {
+            matches!(s, SyncSignal::QueueExpired).then_some(())
+        })
+        .await?;
+    let (posted_at, result) = submessage_posted(&h, poll).await?;
+    assert!(
+        posted_at > expired_at,
+        "the write finished after the expiry"
+    );
+    assert_eq!(result, Ok(()));
+    // The re-registered queue receives the vote.
+    submessage_event(&h, poll, vote).await?;
+    h.finish().await
+}
+
+#[test]
+fn debug_omits_queries_emails_topics_and_widget_text() {
+    let query = "SECRETQUERY swordfish";
+    let email = "boss@SECRETMAIL.test";
+    let topic = "SECRETTOPIC layoffs";
+    let narrow = vec![
+        NarrowTerm::search(query),
+        NarrowTerm::sender_email(email),
+        NarrowTerm::new("dm", email),
+    ];
+    let view = ActiveView::Search {
+        query: query.to_owned(),
+    };
+
+    let commands = [
+        SyncCommand::FetchFeed {
+            view: view.clone(),
+            query: GetMessagesQuery::newest(narrow.clone(), 50),
+        },
+        SyncCommand::MarkFlagsForNarrow {
+            request: mark_read_request(narrow, 100),
+        },
+        SyncCommand::UpdateUserTopic {
+            channel_id: ChannelId(CHANNEL),
+            topic: topic.to_owned(),
+            policy: VisibilityPolicy::Muted,
+        },
+        SyncCommand::PostSubmessage {
+            message_id: MessageId(42),
+            msg_type: "widget".to_owned(),
+            content: r#"{"type":"new_option","idx":1,"option":"SECRETOPTION"}"#.to_owned(),
+        },
+        SyncCommand::PostSubmessage {
+            message_id: MessageId(43),
+            msg_type: "widget".to_owned(),
+            content: r#"{"type":"new_task","key":"1,10","task":"SECRETTASK","desc":"SECRETDESC"}"#
+                .to_owned(),
+        },
+    ];
+    let message = MessageDto {
+        id: 7,
+        sender_id: FRIEND,
+        sender_full_name: "Mock Friend".to_owned(),
+        sender_email: email.to_owned(),
+        message_type: "stream".to_owned(),
+        stream_id: Some(CHANNEL),
+        subject: topic.to_owned(),
+        display_recipient: DisplayRecipient::Channel("general".to_owned()),
+        content: "<p>SECRETBODY swordfish</p>".to_owned(),
+        timestamp: 1_700_000_000,
+        flags: vec!["read".to_owned()],
+        reactions: Vec::new(),
+        submessages: Vec::new(),
+        last_edit_timestamp: None,
+        avatar_url: None,
+    };
+    let signals = [
+        SyncSignal::FeedLoaded {
+            view,
+            response: GetMessagesResponse {
+                messages: vec![message],
+                found_anchor: false,
+                found_oldest: true,
+                found_newest: true,
+            },
+        },
+        SyncSignal::FlagsUpdated {
+            result: Err("HTTP 400 (BAD_REQUEST)".to_owned()),
+        },
+        SyncSignal::UserTopicUpdated { result: Ok(()) },
+        SyncSignal::SubmessagePosted {
+            message_id: MessageId(42),
+            result: Ok(()),
+        },
+    ];
+    let mut texts: Vec<String> = commands.iter().map(|c| format!("{c:?}")).collect();
+    texts.extend(signals.iter().map(|s| format!("{s:?}")));
+    for text in &texts {
+        for secret in [
+            "SECRETQUERY",
+            "swordfish",
+            "SECRETMAIL",
+            "boss@",
+            "SECRETTOPIC",
+            "SECRETOPTION",
+            "SECRETTASK",
+            "SECRETDESC",
+            "SECRETBODY",
+        ] {
+            assert!(!text.contains(secret), "{secret} leaked in {text}");
+        }
+    }
+    assert!(texts[0].contains("query_len"), "{}", texts[0]);
+    assert!(texts[0].contains("operand_len"), "{}", texts[0]);
+    assert!(texts[1].contains("operand_len"), "{}", texts[1]);
+    assert!(texts[2].contains("topic_len"), "{}", texts[2]);
+    assert!(texts[2].contains("Muted"), "{}", texts[2]);
+    assert!(texts[3].contains("content_len"), "{}", texts[3]);
+    assert!(texts[5].contains("messages: 1"), "{}", texts[5]);
+    assert!(texts[5].contains("found_newest: true"), "{}", texts[5]);
+    assert!(texts[6].contains("HTTP 400"), "{}", texts[6]);
+    assert!(texts[8].contains("MessageId(42)"), "{}", texts[8]);
+}

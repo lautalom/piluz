@@ -107,20 +107,20 @@ impl Harness {
         Ok(())
     }
 
+    /// Stops the supervisor, drains every signal, and asserts that none was an error.
     async fn finish(self) -> TestResult {
-        let errors: Vec<String> = self
-            .rec
-            .snapshot()
-            .into_iter()
+        let Self { server, sup, rec } = self;
+        tokio::time::timeout(WAIT, sup.shutdown()).await?;
+        tokio::time::timeout(WAIT, rec.task).await??;
+        let errors: Vec<String> = lock(&rec.signals)
+            .iter()
             .filter_map(|s| match s {
-                SyncSignal::Error(e) => Some(e),
+                SyncSignal::Error(e) => Some(e.clone()),
                 _ => None,
             })
             .collect();
         assert!(errors.is_empty(), "unexpected sync errors: {errors:?}");
-        tokio::time::timeout(WAIT, self.sup.shutdown()).await?;
-        tokio::time::timeout(WAIT, self.rec.task).await??;
-        self.server.shutdown().await;
+        server.shutdown().await;
         Ok(())
     }
 
@@ -470,6 +470,15 @@ async fn upload_errors_do_not_name_the_file() -> TestResult {
     h.finish().await
 }
 
+fn is_typing_start(signal: &SyncSignal) -> bool {
+    match signal {
+        SyncSignal::Event(e) => {
+            matches!(&e.event, ZulipEvent::Typing { op, .. } if op == "start")
+        }
+        _ => false,
+    }
+}
+
 #[tokio::test]
 async fn typing_reaches_the_server_without_blocking_events_or_reporting_errors() -> TestResult {
     let h = Harness::connected().await?;
@@ -483,17 +492,45 @@ async fn typing_reaches_the_server_without_blocking_events_or_reporting_errors()
         },
     };
 
-    // The mock echoes the user's own typing to its queues, so the event proves the request
-    // arrived and the long-poll kept running.
+    // The server holds the typing request. A message posted meanwhile must still arrive,
+    // before the typing request has been answered.
+    let hold = Duration::from_millis(1500);
+    h.server
+        .push_fault_for("/api/v1/typing", Fault::Delay(hold));
+    let sent_at = Instant::now();
     h.send(typing(TypingOp::Start))?;
-    h.wait_for("typing start event", |s| match s {
-        SyncSignal::Event(e) => match &e.event {
-            ZulipEvent::Typing { op, .. } if op == "start" => Some(()),
-            _ => None,
-        },
-        _ => None,
-    })
-    .await?;
+    h.rec
+        .wait_until("typing delay taken", |_| {
+            (h.server.pending_faults() == 0).then_some(())
+        })
+        .await?;
+    let during = h.server.post_as(
+        FRIEND,
+        "Mock Friend",
+        CHANNEL,
+        TOPIC,
+        "<p>during typing</p>",
+        &[],
+    );
+    let signals = h
+        .rec
+        .wait_until("message while typing is held", |s| {
+            message_event_ids(s).contains(&during).then(|| s.to_vec())
+        })
+        .await?;
+    assert!(
+        sent_at.elapsed() < hold,
+        "the message waited for the typing request"
+    );
+    assert!(
+        !signals.iter().any(is_typing_start),
+        "typing was answered before the message arrived"
+    );
+
+    // The mock echoes the user's own typing to its queues, so the event proves the held
+    // request arrived and the long-poll kept running.
+    h.wait_for("typing start event", |s| is_typing_start(s).then_some(()))
+        .await?;
 
     // A failed typing request is logged only.
     h.server
@@ -531,7 +568,8 @@ async fn typing_reaches_the_server_without_blocking_events_or_reporting_errors()
         typing_stops, 0,
         "the faulted stop never reached the handler"
     );
-    // `finish` asserts that no `SyncSignal::Error` was emitted.
+    // `finish` shuts down, drains the signals, then asserts that no `SyncSignal::Error` was
+    // emitted.
     h.finish().await
 }
 

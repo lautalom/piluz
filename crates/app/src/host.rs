@@ -67,10 +67,6 @@ struct LoginSuccess {
 }
 
 /// Results that background tasks hand back to the UI thread.
-///
-/// `Sync` carries `SyncSignal::Registered`, an unboxed `RegisterResponse`. Events are
-/// handled one at a time, so the size is accepted.
-#[allow(clippy::large_enum_variant)]
 enum HostEvent {
     Sync(AccountId, SyncSignal),
     ClientReady {
@@ -1049,7 +1045,7 @@ impl AppHost {
                     &mut self.app_state,
                     ModelInput::QueueReset(QueueReset {
                         account: id.clone(),
-                        register: Box::new(reg),
+                        register: reg,
                     }),
                 );
                 self.save_snapshot(&id);
@@ -1185,6 +1181,13 @@ impl AppHost {
                     filename,
                     result,
                 });
+            }
+            // Not routed to the model yet.
+            signal @ (SyncSignal::FeedLoaded { .. }
+            | SyncSignal::FlagsUpdated { .. }
+            | SyncSignal::UserTopicUpdated { .. }
+            | SyncSignal::SubmessagePosted { .. }) => {
+                tracing::debug!(?signal, "sync signal not handled yet");
             }
         }
     }

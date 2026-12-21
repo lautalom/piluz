@@ -13,16 +13,22 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 use zapi::{
-    ApiError, ChannelTopicDto, GetMessagesQuery, GetMessagesResponse, ReactionRequest,
-    RegisterRequest, RegisterResponse, SendMessageRequest, TypingRequest, UpdateMessageRequest,
-    ZulipClient, ZulipEvent, ZulipEventEnvelope,
+    Anchor, ApiError, ChannelTopicDto, FlagOp, FlagsForNarrowRequest, GetMessagesQuery,
+    GetMessagesResponse, ReactionRequest, RegisterRequest, RegisterResponse, SendMessageRequest,
+    TypingRequest, UpdateMessageRequest, ZulipClient, ZulipEvent, ZulipEventEnvelope,
 };
-use zmodel::{AccountId, ChannelId, ConversationKey, DraftKey, MessageId};
+use zmodel::{
+    AccountId, ActiveView, ChannelId, ConversationKey, DraftKey, MessageId, VisibilityPolicy,
+};
 
 pub use zmodel::ConnectionState;
 
 /// How long shutdown waits for `DELETE /events` before giving up on it.
 const DELETE_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Most `POST /messages/flags/narrow` requests one [`SyncCommand::MarkFlagsForNarrow`]
+/// sends before it stops paging.
+const MAX_FLAG_NARROW_PAGES: usize = 20;
 
 /// Reconnect and long-poll timing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,15 +53,23 @@ impl Default for SyncConfig {
 ///
 /// Fetches and writes run as separate tasks next to the event long-poll, so a slow request
 /// never delays events and a command never restarts the long-poll. Fetches are
-/// `FetchHistory`, `FetchChannelTopics`, and `FetchMedia`; every other command except
-/// `Shutdown` is a write. A queue expiry aborts fetches but lets writes finish and report.
+/// `FetchHistory`, `FetchFeed`, `FetchChannelTopics`, and `FetchMedia`; every other command
+/// except `Shutdown` is a write. A queue expiry aborts fetches but lets writes finish and
+/// report.
 ///
 /// `Debug` prints IDs, Draft keys, and lengths only: no message bodies, filenames, file
-/// bytes, or URLs (media URLs can carry signed tokens).
+/// bytes, URLs (media URLs can carry signed tokens), search queries, emails in narrows,
+/// Topic names, or submessage content.
 #[derive(Clone, PartialEq)]
 pub enum SyncCommand {
     FetchHistory {
         conversation: ConversationKey,
+        query: GetMessagesQuery,
+    },
+    /// `GET /messages` for a feed view such as the Combined Feed, Starred, Mentions, or a
+    /// search. Reports [`SyncSignal::FeedLoaded`] with the same `view`.
+    FetchFeed {
+        view: ActiveView,
         query: GetMessagesQuery,
     },
     /// Set `allow_empty_topic_name` only for servers at FL 334 or later.
@@ -96,6 +110,29 @@ pub enum SyncCommand {
     },
     /// `POST /typing`. Reports nothing; a failure is only logged.
     SetTyping { request: TypingRequest },
+    /// `POST /messages/flags`. Reports [`SyncSignal::FlagsUpdated`].
+    MarkFlags {
+        message_ids: Vec<MessageId>,
+        op: FlagOp,
+        flag: String,
+    },
+    /// `POST /messages/flags/narrow`, repeated for up to 20 pages while the server reports
+    /// more matching messages after the last one it processed. Pages after the first start
+    /// just after that message. Reports one [`SyncSignal::FlagsUpdated`].
+    MarkFlagsForNarrow { request: FlagsForNarrowRequest },
+    /// `POST /user_topics`. Reports [`SyncSignal::UserTopicUpdated`].
+    UpdateUserTopic {
+        channel_id: ChannelId,
+        topic: String,
+        policy: VisibilityPolicy,
+    },
+    /// `POST /submessage` for a poll or todo widget; `content` is a JSON string. Reports
+    /// [`SyncSignal::SubmessagePosted`].
+    PostSubmessage {
+        message_id: MessageId,
+        msg_type: String,
+        content: String,
+    },
     /// Deletes the queue and stops the supervisor. In-flight fetches and writes are
     /// aborted.
     Shutdown,
@@ -110,6 +147,11 @@ impl fmt::Debug for SyncCommand {
             } => f
                 .debug_struct("FetchHistory")
                 .field("conversation", conversation)
+                .field("query", query)
+                .finish(),
+            Self::FetchFeed { view, query } => f
+                .debug_struct("FetchFeed")
+                .field("view", view)
                 .field("query", query)
                 .finish(),
             Self::FetchChannelTopics {
@@ -169,6 +211,40 @@ impl fmt::Debug for SyncCommand {
                 .debug_struct("SetTyping")
                 .field("op", &request.op)
                 .finish_non_exhaustive(),
+            Self::MarkFlags {
+                message_ids,
+                op,
+                flag,
+            } => f
+                .debug_struct("MarkFlags")
+                .field("messages", &message_ids.len())
+                .field("op", op)
+                .field("flag", flag)
+                .finish(),
+            Self::MarkFlagsForNarrow { request } => f
+                .debug_struct("MarkFlagsForNarrow")
+                .field("request", request)
+                .finish(),
+            Self::UpdateUserTopic {
+                channel_id,
+                topic,
+                policy,
+            } => f
+                .debug_struct("UpdateUserTopic")
+                .field("channel_id", channel_id)
+                .field("topic_len", &topic.len())
+                .field("policy", policy)
+                .finish(),
+            Self::PostSubmessage {
+                message_id,
+                msg_type,
+                content,
+            } => f
+                .debug_struct("PostSubmessage")
+                .field("message_id", message_id)
+                .field("msg_type", msg_type)
+                .field("content_len", &content.len())
+                .finish(),
             Self::Shutdown => f.write_str("Shutdown"),
         }
     }
@@ -176,14 +252,25 @@ impl fmt::Debug for SyncCommand {
 
 /// Reports from a supervisor, tagged with the Account on the shared channel.
 ///
-/// `Debug` prints sizes and IDs only: no media or upload URLs, no bytes, no filenames, and
-/// no message content. The `Err` text of write results comes from [`safe_write_error`].
+/// `Debug` prints sizes and IDs only: no media or upload URLs, no bytes, no filenames, no
+/// message content, and no search queries. The `Err` text of write results comes from
+/// [`safe_write_error`].
 #[derive(Clone, PartialEq)]
+// `Event` (about 360 bytes) is the largest variant and also the most frequent one, so
+// boxing it would cost an allocation per event to shrink the rare signals.
+#[allow(clippy::large_enum_variant)]
 pub enum SyncSignal {
-    Registered(RegisterResponse),
+    /// Boxed: a `RegisterResponse` is far larger than any other variant and arrives once per
+    /// queue.
+    Registered(Box<RegisterResponse>),
     Event(ZulipEventEnvelope),
     HistoryLoaded {
         conversation: ConversationKey,
+        response: GetMessagesResponse,
+    },
+    /// The result of [`SyncCommand::FetchFeed`] for `view`.
+    FeedLoaded {
+        view: ActiveView,
         response: GetMessagesResponse,
     },
     TopicsLoaded {
@@ -225,6 +312,19 @@ pub enum SyncSignal {
         filename: String,
         result: Result<String, String>,
     },
+    /// The result of [`SyncCommand::MarkFlags`] or [`SyncCommand::MarkFlagsForNarrow`].
+    FlagsUpdated {
+        result: Result<(), String>,
+    },
+    /// The result of [`SyncCommand::UpdateUserTopic`].
+    UserTopicUpdated {
+        result: Result<(), String>,
+    },
+    /// The result of [`SyncCommand::PostSubmessage`].
+    SubmessagePosted {
+        message_id: MessageId,
+        result: Result<(), String>,
+    },
     /// The queue was garbage-collected; a new `Registered` follows once re-registration
     /// succeeds, and state derived from the old queue must be replaced. Fetches still in
     /// flight are aborted and report nothing, so callers re-issue the ones they need.
@@ -250,6 +350,13 @@ impl fmt::Debug for SyncSignal {
             } => f
                 .debug_struct("HistoryLoaded")
                 .field("conversation", conversation)
+                .field("messages", &response.messages.len())
+                .field("found_oldest", &response.found_oldest)
+                .field("found_newest", &response.found_newest)
+                .finish(),
+            Self::FeedLoaded { view, response } => f
+                .debug_struct("FeedLoaded")
+                .field("view", view)
                 .field("messages", &response.messages.len())
                 .field("found_oldest", &response.found_oldest)
                 .field("found_newest", &response.found_newest)
@@ -314,6 +421,19 @@ impl fmt::Debug for SyncSignal {
                     .field("url_len", &result)
                     .finish()
             }
+            Self::FlagsUpdated { result } => f
+                .debug_struct("FlagsUpdated")
+                .field("result", result)
+                .finish(),
+            Self::UserTopicUpdated { result } => f
+                .debug_struct("UserTopicUpdated")
+                .field("result", result)
+                .finish(),
+            Self::SubmessagePosted { message_id, result } => f
+                .debug_struct("SubmessagePosted")
+                .field("message_id", message_id)
+                .field("result", result)
+                .finish(),
             Self::QueueExpired => f.write_str("QueueExpired"),
             Self::Error(err) => f.debug_tuple("Error").field(err).finish(),
             Self::ConnectionState(state) => f.debug_tuple("ConnectionState").field(state).finish(),
@@ -429,7 +549,8 @@ impl AccountSupervisor {
         self.task.is_finished()
     }
 
-    /// Asks the loop to abort its fetches, delete its queue, and stop, then waits for it.
+    /// Asks the loop to abort its fetches and writes, delete its queue, and stop, then waits
+    /// for it.
     pub async fn shutdown(self) {
         let _ = self.commands.send(SyncCommand::Shutdown);
         let _ = self.task.await;
@@ -483,6 +604,12 @@ async fn run_fetch(
                 response,
             },
             Err(err) => SyncSignal::Error(err.to_string()),
+        },
+        // The server's error text can quote a search query, so only the status and code
+        // are reported.
+        SyncCommand::FetchFeed { view, query } => match client.get_messages(&query).await {
+            Ok(response) => SyncSignal::FeedLoaded { view, response },
+            Err(err) => SyncSignal::Error(safe_write_error(&err)),
         },
         SyncCommand::FetchChannelTopics {
             channel_id,
@@ -541,7 +668,8 @@ pub fn safe_write_error(err: &ApiError) -> String {
     }
 }
 
-/// Runs one write and reports it. `SetTyping` reports nothing and only logs a failure. A
+/// Runs one write and reports it. Every error text goes through [`safe_write_error`].
+/// `SetTyping` reports nothing and only logs a failure. A
 /// closed signal channel just drops the result.
 async fn run_write(
     client: ZulipClient,
@@ -618,9 +746,84 @@ async fn run_write(
             }
             return;
         }
+        SyncCommand::MarkFlags {
+            message_ids,
+            op,
+            flag,
+        } => {
+            let ids: Vec<u64> = message_ids.iter().map(|id| id.0).collect();
+            let result = client
+                .update_message_flags(&ids, op, &flag)
+                .await
+                .map_err(|err| safe_write_error(&err));
+            SyncSignal::FlagsUpdated { result }
+        }
+        SyncCommand::MarkFlagsForNarrow { request } => {
+            let result = mark_flags_for_narrow(&client, request)
+                .await
+                .map_err(|err| safe_write_error(&err));
+            SyncSignal::FlagsUpdated { result }
+        }
+        SyncCommand::UpdateUserTopic {
+            channel_id,
+            topic,
+            policy,
+        } => {
+            let result = client
+                .update_user_topic(channel_id.0, &topic, policy.as_api())
+                .await
+                .map_err(|err| safe_write_error(&err));
+            SyncSignal::UserTopicUpdated { result }
+        }
+        SyncCommand::PostSubmessage {
+            message_id,
+            msg_type,
+            content,
+        } => {
+            let result = client
+                .post_submessage(message_id.0, &msg_type, &content)
+                .await
+                .map_err(|err| safe_write_error(&err));
+            SyncSignal::SubmessagePosted { message_id, result }
+        }
         _ => return,
     };
     let _ = signals.send((account, signal));
+}
+
+/// Sends `request`, then keeps paging forward while the server reports matching messages
+/// after the last one it processed. Paging stops after [`MAX_FLAG_NARROW_PAGES`] requests,
+/// when the request does not look forward (`num_after` is 0), or when the server stops
+/// moving forward, so a server that repeats itself cannot loop forever.
+async fn mark_flags_for_narrow(
+    client: &ZulipClient,
+    mut request: FlagsForNarrowRequest,
+) -> Result<(), ApiError> {
+    let mut cursor: Option<u64> = None;
+    for _ in 0..MAX_FLAG_NARROW_PAGES {
+        let resp = client.update_message_flags_for_narrow(&request).await?;
+        if resp.found_newest || request.num_after == 0 {
+            return Ok(());
+        }
+        match resp.last_processed_id {
+            Some(last) if cursor.is_none_or(|prev| last > prev) => {
+                cursor = Some(last);
+                request.anchor = Anchor::Message(last);
+                request.include_anchor = false;
+                // Messages before the cursor were handled by an earlier page.
+                request.num_before = 0;
+            }
+            _ => {
+                tracing::debug!("flags-for-narrow paging stopped without reaching the newest");
+                return Ok(());
+            }
+        }
+    }
+    tracing::debug!(
+        pages = MAX_FLAG_NARROW_PAGES,
+        "flags-for-narrow paging hit its page limit"
+    );
+    Ok(())
 }
 
 impl Loop {
@@ -648,6 +851,7 @@ impl Loop {
             }
             Some(
                 command @ (SyncCommand::FetchHistory { .. }
+                | SyncCommand::FetchFeed { .. }
                 | SyncCommand::FetchChannelTopics { .. }
                 | SyncCommand::FetchMedia { .. }),
             ) => {
@@ -666,7 +870,11 @@ impl Loop {
                 | SyncCommand::DeleteMessage { .. }
                 | SyncCommand::ToggleReaction { .. }
                 | SyncCommand::UploadFile { .. }
-                | SyncCommand::SetTyping { .. }),
+                | SyncCommand::SetTyping { .. }
+                | SyncCommand::MarkFlags { .. }
+                | SyncCommand::MarkFlagsForNarrow { .. }
+                | SyncCommand::UpdateUserTopic { .. }
+                | SyncCommand::PostSubmessage { .. }),
             ) => {
                 self.writes.spawn(run_write(
                     self.client.clone(),
@@ -766,7 +974,7 @@ impl Loop {
                 feature_level = reg.zulip_feature_level,
                 "event queue registered"
             );
-            if let Flow::Stop = self.emit(SyncSignal::Registered(reg)) {
+            if let Flow::Stop = self.emit(SyncSignal::Registered(Box::new(reg))) {
                 return;
             }
             if let Flow::Stop = self.emit(SyncSignal::ConnectionState(ConnectionState::Connected)) {
