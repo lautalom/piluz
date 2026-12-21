@@ -2110,3 +2110,267 @@ async fn direct_message_edit_updates_raw_content() -> TestResult {
     s.shutdown().await;
     Ok(())
 }
+
+fn narrow_ids(resp: &zapi::GetMessagesResponse) -> Vec<u64> {
+    resp.messages.iter().map(|m| m.id).collect()
+}
+
+async fn ids_for(c: &ZulipClient, narrow: Vec<NarrowTerm>) -> Result<Vec<u64>, ApiError> {
+    Ok(narrow_ids(
+        &c.get_messages(&GetMessagesQuery::newest(narrow, 100))
+            .await?,
+    ))
+}
+
+#[tokio::test]
+async fn update_message_flags_for_narrow() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let (queue, last) = register_queue(&c).await?;
+
+    // Marking the Channel read touches only the unread message 102.
+    let req = zapi::FlagsForNarrowRequest {
+        anchor: Anchor::Oldest,
+        include_anchor: true,
+        num_before: 0,
+        num_after: 100,
+        narrow: vec![NarrowTerm::channel(5)],
+        op: FlagOp::Add,
+        flag: "read".to_owned(),
+    };
+    let resp = c.update_message_flags_for_narrow(&req).await?;
+    assert_eq!(resp.processed_count, 3);
+    assert_eq!(resp.updated_count, 1);
+    assert_eq!(resp.first_processed_id, Some(100));
+    assert_eq!(resp.last_processed_id, Some(102));
+    assert!(resp.found_oldest && resp.found_newest);
+    assert_eq!(ids_for(&c, vec![NarrowTerm::is("unread")]).await?.len(), 0);
+
+    let events = raw_events(&s, &queue, last).await?;
+    let flag_events: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "update_message_flags")
+        .collect();
+    assert_eq!(flag_events.len(), 1);
+    assert_eq!(flag_events[0]["op"], "add");
+    assert_eq!(flag_events[0]["flag"], "read");
+    assert_eq!(flag_events[0]["messages"], json!([102]));
+
+    // Starring a window around message 101: one before, the anchor, one after.
+    let star = zapi::FlagsForNarrowRequest {
+        anchor: Anchor::Message(101),
+        include_anchor: true,
+        num_before: 1,
+        num_after: 1,
+        narrow: vec![],
+        op: FlagOp::Add,
+        flag: "starred".to_owned(),
+    };
+    let resp = c.update_message_flags_for_narrow(&star).await?;
+    assert_eq!(resp.processed_count, 3);
+    assert_eq!(resp.updated_count, 3);
+    assert_eq!(resp.first_processed_id, Some(100));
+    assert_eq!(resp.last_processed_id, Some(102));
+    assert!(!resp.found_newest);
+    assert_eq!(
+        ids_for(&c, vec![NarrowTerm::is("starred")]).await?,
+        [100, 101, 102]
+    );
+
+    // Starring again changes nothing and emits no event.
+    let (_, after_first) = {
+        let evs = raw_events(&s, &queue, last).await?;
+        let id = evs.last().and_then(|e| e["id"].as_i64()).unwrap_or(last);
+        (evs, id)
+    };
+    let again = c.update_message_flags_for_narrow(&star).await?;
+    assert_eq!((again.processed_count, again.updated_count), (3, 0));
+    assert!(raw_events(&s, &queue, after_first).await?.is_empty());
+
+    // Removing works through the same endpoint.
+    let unstar = zapi::FlagsForNarrowRequest {
+        op: FlagOp::Remove,
+        ..star
+    };
+    let resp = c.update_message_flags_for_narrow(&unstar).await?;
+    assert_eq!(resp.updated_count, 3);
+    assert_eq!(ids_for(&c, vec![NarrowTerm::is("starred")]).await?.len(), 0);
+
+    // first_unread anchors on the oldest unread message in the narrow.
+    s.update_flags_server(&[103], false, "read");
+    let unread = zapi::FlagsForNarrowRequest {
+        anchor: Anchor::FirstUnread,
+        include_anchor: true,
+        num_before: 0,
+        num_after: 5,
+        narrow: vec![],
+        op: FlagOp::Add,
+        flag: "read".to_owned(),
+    };
+    let resp = c.update_message_flags_for_narrow(&unread).await?;
+    assert_eq!(resp.first_processed_id, Some(103));
+
+    let bad = wrong_key_client(&s)?
+        .update_message_flags_for_narrow(&req)
+        .await
+        .err();
+    assert!(matches!(bad, Some(ApiError::Unauthorized)), "{bad:?}");
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn narrow_operators_filter_get_messages() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+
+    let mut linked = channel_message(110, 5, "general", "Links", "see <a>");
+    linked["content"] = json!(r#"<p><a href="https://example.org/x">x</a></p>"#);
+    linked["flags"] = json!(["read", "starred", "mentioned"]);
+    linked["sender_id"] = json!(12);
+    linked["sender_email"] = json!("Zed@Example.org");
+    let mut image = channel_message(111, 6, "Random", "pics", "picture");
+    image["content"] =
+        json!(r#"<div class="message_inline_image"><a href="/x"><img src="/y"></a></div>"#);
+    image["flags"] = json!(["read", "wildcard_mentioned"]);
+    let mut file = channel_message(112, 6, "Random", "files", "upload");
+    file["content"] = json!(r#"<p>file /user_uploads/2/ab/report.pdf</p>"#);
+    file["flags"] = json!([]);
+    for m in [linked, image, file] {
+        s.add_message(m);
+    }
+
+    // Empty narrow is the Combined Feed.
+    assert_eq!(
+        ids_for(&c, vec![]).await?,
+        [100, 101, 102, 103, 110, 111, 112]
+    );
+    assert_eq!(ids_for(&c, vec![NarrowTerm::is("starred")]).await?, [110]);
+    assert_eq!(
+        ids_for(&c, vec![NarrowTerm::is("mentioned")]).await?,
+        [110, 111]
+    );
+    assert_eq!(
+        ids_for(&c, vec![NarrowTerm::is("unread")]).await?,
+        [102, 112]
+    );
+    assert_eq!(ids_for(&c, vec![NarrowTerm::is("dm")]).await?, [103]);
+    assert_eq!(ids_for(&c, vec![NarrowTerm::is("private")]).await?, [103]);
+    assert_eq!(
+        ids_for(&c, vec![NarrowTerm::new("has", "link")]).await?,
+        [110, 111]
+    );
+    assert_eq!(
+        ids_for(&c, vec![NarrowTerm::new("has", "image")]).await?,
+        [111]
+    );
+    assert_eq!(
+        ids_for(&c, vec![NarrowTerm::new("has", "attachment")]).await?,
+        [112]
+    );
+    assert_eq!(
+        ids_for(&c, vec![NarrowTerm::new("sender", 12)]).await?,
+        [110]
+    );
+    assert_eq!(
+        ids_for(&c, vec![NarrowTerm::new("sender", "zed@example.ORG")]).await?,
+        [110]
+    );
+    assert_eq!(
+        ids_for(&c, vec![NarrowTerm::new("search", "SECOND")]).await?,
+        [101]
+    );
+    // Search also looks at the topic.
+    assert_eq!(
+        ids_for(&c, vec![NarrowTerm::new("search", "pics")]).await?,
+        [111]
+    );
+    // Channel by name ignores case; with and without a topic.
+    assert_eq!(
+        ids_for(&c, vec![NarrowTerm::new("channel", "RANDOM")]).await?,
+        [111, 112]
+    );
+    assert_eq!(
+        ids_for(
+            &c,
+            vec![
+                NarrowTerm::new("channel", "random"),
+                NarrowTerm::topic("FILES")
+            ]
+        )
+        .await?,
+        [112]
+    );
+    let mut not_random = NarrowTerm::new("channel", "random");
+    not_random.negated = true;
+    assert_eq!(
+        ids_for(&c, vec![not_random]).await?,
+        [100, 101, 102, 103, 110]
+    );
+    let mut not_link = NarrowTerm::new("has", "link");
+    not_link.negated = true;
+    assert_eq!(
+        ids_for(&c, vec![not_link]).await?,
+        [100, 101, 102, 103, 112]
+    );
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn register_lists_starred_messages_in_ascending_order() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let (status, body) = raw_request(&s, "POST", "/api/v1/register", "").await?;
+    assert_eq!(status, 200);
+    assert_eq!(body["starred_messages"], json!([]));
+
+    c.update_message_flags(&[102, 100], FlagOp::Add, "starred")
+        .await?;
+    let (_, body) = raw_request(&s, "POST", "/api/v1/register", "").await?;
+    assert_eq!(body["starred_messages"], json!([100, 102]));
+
+    c.update_message_flags(&[100], FlagOp::Remove, "starred")
+        .await?;
+    let (_, body) = raw_request(&s, "POST", "/api/v1/register", "").await?;
+    assert_eq!(body["starred_messages"], json!([102]));
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn post_submessage_round_trip() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let (queue, last) = register_queue(&c).await?;
+
+    let bad = wrong_key_client(&s)?
+        .post_submessage(100, "widget", "{}")
+        .await
+        .err();
+    assert!(matches!(bad, Some(ApiError::Unauthorized)), "{bad:?}");
+
+    c.post_submessage(100, "widget", r#"{"type":"vote"}"#)
+        .await?;
+    let history = c
+        .get_messages(&GetMessagesQuery::newest(vec![], 10))
+        .await?;
+    let m = history
+        .messages
+        .iter()
+        .find(|m| m.id == 100)
+        .ok_or("missing message")?;
+    assert_eq!(m.submessages.len(), 1);
+    assert_eq!(m.submessages[0].content, r#"{"type":"vote"}"#);
+
+    let events = raw_events(&s, &queue, last).await?;
+    let sub: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "submessage")
+        .collect();
+    assert_eq!(sub.len(), 1);
+    assert_eq!(sub[0]["message_id"], 100);
+    assert_eq!(sub[0]["msg_type"], "widget");
+    s.shutdown().await;
+    Ok(())
+}

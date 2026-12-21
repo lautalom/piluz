@@ -442,6 +442,18 @@ impl State {
         changed
     }
 
+    /// Ascending ids of the messages carrying the `starred` flag.
+    fn starred_ids(&self) -> Value {
+        let mut ids: Vec<u64> = self
+            .messages
+            .iter()
+            .filter(|m| has_flag(m, "starred"))
+            .map(message_id)
+            .collect();
+        ids.sort_unstable();
+        json!(ids)
+    }
+
     /// Whether the mock user muted this Topic. The mock has no Channel muting, so of
     /// Zulip's rules (docs/ground-truth.md section 2.6) only "topic policy muted (1)" applies.
     fn topic_muted(&self, stream_id: u64, topic: &str) -> bool {
@@ -778,6 +790,7 @@ impl Shared {
                     ("POST", "/api/v1/messages") => self.send_message(req),
                     ("POST", "/api/v1/user_uploads") => self.upload_file(req),
                     ("POST", "/api/v1/messages/flags") => self.update_flags(req),
+                    ("POST", "/api/v1/messages/flags/narrow") => self.update_flags_for_narrow(req),
                     ("POST", "/api/v1/typing") => self.typing(req),
                     ("POST", "/api/v1/user_topics") => self.user_topic(req),
                     ("POST", "/api/v1/submessage") => self.submessage(req),
@@ -856,6 +869,7 @@ impl Shared {
                     fixtures::canned_register(st.config.feature_level, &st.config.version);
                 body["unread_msgs"] = st.unread_msgs();
                 body["user_topics"] = st.user_topics_json();
+                body["starred_messages"] = st.starred_ids();
                 body
             }
         };
@@ -968,10 +982,7 @@ impl Shared {
         };
         let (num_before, num_after) = (num("num_before"), num("num_after"));
         let include_anchor = req.param("include_anchor").as_deref() != Some("false");
-        let narrow: Vec<Value> = req
-            .param("narrow")
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        let narrow = parse_narrow(req);
         let anchor = req.param("anchor").unwrap_or_else(|| "newest".to_owned());
         let st = self.lock();
         let me = st.config.user_id;
@@ -980,42 +991,9 @@ impl Shared {
             .iter()
             .filter(|m| narrow.iter().all(|term| matches_term(m, term, me)))
             .collect();
-        let pivot: Option<u64> = match anchor.as_str() {
-            "oldest" => matching.first().map(|m| message_id(m)),
-            "first_unread" => matching
-                .iter()
-                .find(|m| !has_flag(m, "read"))
-                .map(|m| message_id(m)),
-            "newest" => None,
-            other => other.parse().ok(),
-        };
-        let pivot_id = pivot.unwrap_or(u64::MAX);
-        let before: Vec<&Value> = matching
-            .iter()
-            .copied()
-            .filter(|m| message_id(m) < pivot_id)
-            .collect();
-        let anchor_msg = pivot.and_then(|p| matching.iter().copied().find(|m| message_id(m) == p));
-        let after: Vec<&Value> = matching
-            .iter()
-            .copied()
-            .filter(|m| message_id(m) > pivot_id)
-            .collect();
-        let mut out: Vec<&Value> = before[before.len().saturating_sub(num_before)..].to_vec();
-        if include_anchor && let Some(m) = anchor_msg {
-            out.push(m);
-        }
-        out.extend(after.iter().take(num_after));
-        let found_oldest = match (matching.first(), out.first()) {
-            (None, _) => true,
-            (Some(a), Some(b)) => message_id(a) == message_id(b),
-            _ => false,
-        };
-        let found_newest = match (matching.last(), out.last()) {
-            (None, _) => true,
-            (Some(a), Some(b)) => message_id(a) == message_id(b),
-            _ => false,
-        };
+        let win = window(&matching, &anchor, include_anchor, num_before, num_after);
+        let (out, anchor_msg, found_oldest, found_newest) =
+            (win.out, win.anchor_msg, win.found_oldest, win.found_newest);
         ok_json(json!({
             "messages": out,
             "found_anchor": anchor_msg.is_some(),
@@ -1135,6 +1113,66 @@ impl Shared {
         ok_json(json!({
             "messages": changed,
             "ignored_because_not_subscribed_channels": [],
+        }))
+    }
+
+    /// `POST /messages/flags/narrow`: applies `op` for `flag` to the window of matching
+    /// messages around `anchor`.
+    fn update_flags_for_narrow(&self, req: &Request) -> Response {
+        let num = |name: &str| -> usize {
+            req.param(name)
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_default()
+        };
+        let op = req.param("op").unwrap_or_default();
+        let flag = req.param("flag").unwrap_or_default();
+        if !matches!(op.as_str(), "add" | "remove") || flag.is_empty() {
+            return error_json(400, "BAD_REQUEST", "Invalid flag operation");
+        }
+        let include_anchor = req.param("include_anchor").as_deref() != Some("false");
+        let narrow = parse_narrow(req);
+        let anchor = req.param("anchor").unwrap_or_else(|| "newest".to_owned());
+        let add = op == "add";
+        let mut st = self.lock();
+        let me = st.config.user_id;
+        let (processed, found_oldest, found_newest) = {
+            let matching: Vec<&Value> = st
+                .messages
+                .iter()
+                .filter(|m| narrow.iter().all(|term| matches_term(m, term, me)))
+                .collect();
+            let win = window(
+                &matching,
+                &anchor,
+                include_anchor,
+                num("num_before"),
+                num("num_after"),
+            );
+            let ids: Vec<u64> = win.out.iter().map(|m| message_id(m)).collect();
+            (ids, win.found_oldest, win.found_newest)
+        };
+        let updated: Vec<u64> = processed
+            .iter()
+            .copied()
+            .filter(|id| {
+                st.messages
+                    .iter()
+                    .find(|m| message_id(m) == *id)
+                    .is_some_and(|m| has_flag(m, &flag) != add)
+            })
+            .collect();
+        if !updated.is_empty() {
+            st.apply_flags(&updated, add, &flag);
+        }
+        drop(st);
+        self.notify();
+        ok_json(json!({
+            "processed_count": processed.len(),
+            "updated_count": updated.len(),
+            "first_processed_id": processed.first(),
+            "last_processed_id": processed.last(),
+            "found_oldest": found_oldest,
+            "found_newest": found_newest,
         }))
     }
 
@@ -1626,6 +1664,73 @@ fn max_submessage_id(message: &Value) -> u64 {
         .unwrap_or(0)
 }
 
+/// The slice of `matching` that a `GET /messages` style request selects.
+struct Window<'a> {
+    out: Vec<&'a Value>,
+    anchor_msg: Option<&'a Value>,
+    found_oldest: bool,
+    found_newest: bool,
+}
+
+fn window<'a>(
+    matching: &[&'a Value],
+    anchor: &str,
+    include_anchor: bool,
+    num_before: usize,
+    num_after: usize,
+) -> Window<'a> {
+    let pivot: Option<u64> = match anchor {
+        "oldest" => matching.first().map(|m| message_id(m)),
+        "first_unread" => matching
+            .iter()
+            .find(|m| !has_flag(m, "read"))
+            .map(|m| message_id(m)),
+        "newest" => None,
+        other => other.parse().ok(),
+    };
+    let pivot_id = pivot.unwrap_or(u64::MAX);
+    let before: Vec<&Value> = matching
+        .iter()
+        .copied()
+        .filter(|m| message_id(m) < pivot_id)
+        .collect();
+    let anchor_msg = pivot.and_then(|p| matching.iter().copied().find(|m| message_id(m) == p));
+    let after: Vec<&Value> = matching
+        .iter()
+        .copied()
+        .filter(|m| message_id(m) > pivot_id)
+        .collect();
+    let mut out: Vec<&Value> = before[before.len().saturating_sub(num_before)..].to_vec();
+    if include_anchor && let Some(m) = anchor_msg {
+        out.push(m);
+    }
+    out.extend(after.iter().take(num_after));
+    let found_oldest = match (matching.first(), out.first()) {
+        (None, _) => true,
+        (Some(a), Some(b)) => message_id(a) == message_id(b),
+        _ => false,
+    };
+    let found_newest = match (matching.last(), out.last()) {
+        (None, _) => true,
+        (Some(a), Some(b)) => message_id(a) == message_id(b),
+        _ => false,
+    };
+    Window {
+        out,
+        anchor_msg,
+        found_oldest,
+        found_newest,
+    }
+}
+
+/// Parses the `narrow` form parameter. An absent or invalid value is the empty narrow
+/// (Combined Feed).
+fn parse_narrow(req: &Request) -> Vec<Value> {
+    req.param("narrow")
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
 fn has_flag(message: &Value, flag: &str) -> bool {
     message
         .get("flags")
@@ -1648,24 +1753,29 @@ fn matches_term(message: &Value, term: &Value, me: u64) -> bool {
         _ => return true,
     };
     let is_private = message.get("type").and_then(Value::as_str) == Some("private");
+    let str_field = |name: &str| message.get(name).and_then(Value::as_str).unwrap_or("");
+    let content = str_field("content");
     let hit = match operator {
-        "channel" | "stream" => match &operand {
-            Value::Number(n) => message.get("stream_id").and_then(Value::as_u64) == n.as_u64(),
-            Value::String(s) => {
-                !is_private
-                    && (message.get("display_recipient").and_then(Value::as_str)
-                        == Some(s.as_str())
-                        || message.get("stream_id").and_then(Value::as_u64)
-                            == s.parse::<u64>().ok())
+        "channel" | "stream" => {
+            if is_private {
+                false
+            } else {
+                match &operand {
+                    Value::Number(n) => {
+                        message.get("stream_id").and_then(Value::as_u64) == n.as_u64()
+                    }
+                    Value::String(s) => {
+                        str_field("display_recipient").eq_ignore_ascii_case(s)
+                            || message.get("stream_id").and_then(Value::as_u64)
+                                == s.parse::<u64>().ok()
+                    }
+                    _ => false,
+                }
             }
-            _ => false,
-        },
-        "topic" | "subject" => operand.as_str().is_some_and(|t| {
-            message
-                .get("subject")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.eq_ignore_ascii_case(t))
-        }),
+        }
+        "topic" | "subject" => operand
+            .as_str()
+            .is_some_and(|t| str_field("subject").eq_ignore_ascii_case(t)),
         "dm" | "direct" | "pm-with" => {
             let wanted = user_ids(&operand, me);
             let have = message
@@ -1687,10 +1797,34 @@ fn matches_term(message: &Value, term: &Value, me: u64) -> bool {
             Some("dm" | "private") => is_private,
             Some("unread") => !has_flag(message, "read"),
             Some("starred") => has_flag(message, "starred"),
-            Some("mentioned") => has_flag(message, "mentioned"),
+            Some("mentioned") => [
+                "mentioned",
+                "stream_wildcard_mentioned",
+                "topic_wildcard_mentioned",
+                "wildcard_mentioned",
+            ]
+            .iter()
+            .any(|f| has_flag(message, f)),
             _ => true,
         },
-        "sender" => message.get("sender_id").and_then(Value::as_u64) == operand.as_u64(),
+        "has" => match operand.as_str() {
+            Some("link") => content.contains("<a "),
+            Some("image") => content.contains("<img ") || content.contains("message_inline_image"),
+            Some("attachment") => content.contains("/user_uploads/"),
+            _ => true,
+        },
+        "sender" => match &operand {
+            Value::Number(n) => message.get("sender_id").and_then(Value::as_u64) == n.as_u64(),
+            Value::String(s) => {
+                message.get("sender_id").and_then(Value::as_u64) == s.parse::<u64>().ok()
+                    || (!s.is_empty() && str_field("sender_email").eq_ignore_ascii_case(s))
+            }
+            _ => false,
+        },
+        "search" => operand.as_str().is_some_and(|q| {
+            let q = q.to_lowercase();
+            content.to_lowercase().contains(&q) || str_field("subject").to_lowercase().contains(&q)
+        }),
         _ => true,
     };
     hit != negated
