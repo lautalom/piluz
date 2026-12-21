@@ -1234,6 +1234,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-notify"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=f89a243c4c26616d73d5c2773ac441ced71c4ae3#f89a243c4c26616d73d5c2773ac441ced71c4ae3"
+dependencies = [
+ "js-sys",
+ "rune-core",
+ "rune-dbus",
+ "rune-objc",
+ "rune-win32",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "rune-objc"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=f89a243c4c26616d73d5c2773ac441ced71c4ae3#f89a243c4c26616d73d5c2773ac441ced71c4ae3"
@@ -2573,6 +2586,7 @@ dependencies = [
 name = "zplatform"
 version = "0.0.0"
 dependencies = [
+ "rune-notify",
  "rune-shell",
  "thiserror",
  "tracing",
