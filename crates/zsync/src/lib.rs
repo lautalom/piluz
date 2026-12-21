@@ -57,9 +57,11 @@ impl Default for SyncConfig {
 /// except `Shutdown` is a write. A queue expiry aborts fetches but lets writes finish and
 /// report.
 ///
-/// `Debug` prints IDs, Draft keys, and lengths only: no message bodies, filenames, file
-/// bytes, URLs (media URLs can carry signed tokens), search queries, emails in narrows,
-/// Topic names, or submessage content.
+/// `Debug` never prints message bodies, filenames, file bytes, media URLs (they can carry
+/// signed tokens), search queries, emails in narrows, or submessage content. `FetchFeed`,
+/// `MarkFlagsForNarrow`, and `UpdateUserTopic` also leave out narrow operands and Topic
+/// names, printing lengths instead. Other commands print their `ConversationKey` or
+/// `DraftKey`, which name the Topic, and `FetchHistory` prints its query.
 #[derive(Clone, PartialEq)]
 pub enum SyncCommand {
     FetchHistory {
@@ -152,8 +154,11 @@ impl fmt::Debug for SyncCommand {
             Self::FetchFeed { view, query } => f
                 .debug_struct("FetchFeed")
                 .field("view", view)
-                .field("query", query)
-                .finish(),
+                .field("anchor", &query.anchor)
+                .field("num_before", &query.num_before)
+                .field("num_after", &query.num_after)
+                .field("narrow_len", &query.narrow.len())
+                .finish_non_exhaustive(),
             Self::FetchChannelTopics {
                 channel_id,
                 allow_empty_topic_name,
@@ -223,8 +228,13 @@ impl fmt::Debug for SyncCommand {
                 .finish(),
             Self::MarkFlagsForNarrow { request } => f
                 .debug_struct("MarkFlagsForNarrow")
-                .field("request", request)
-                .finish(),
+                .field("anchor", &request.anchor)
+                .field("num_before", &request.num_before)
+                .field("num_after", &request.num_after)
+                .field("narrow_len", &request.narrow.len())
+                .field("op", &request.op)
+                .field("flag", &request.flag)
+                .finish_non_exhaustive(),
             Self::UpdateUserTopic {
                 channel_id,
                 topic,

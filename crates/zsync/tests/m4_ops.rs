@@ -124,6 +124,13 @@ impl Harness {
 
     /// Stops the supervisor, drains every signal, and asserts that none was an error.
     async fn finish(self) -> TestResult {
+        let errors = self.finish_with_errors().await?;
+        assert!(errors.is_empty(), "unexpected sync errors: {errors:?}");
+        Ok(())
+    }
+
+    /// Stops the supervisor, drains every signal, and returns the `SyncSignal::Error` texts.
+    async fn finish_with_errors(self) -> Result<Vec<String>, Box<dyn Error>> {
         let Self {
             server,
             client: _,
@@ -139,9 +146,8 @@ impl Harness {
                 _ => None,
             })
             .collect();
-        assert!(errors.is_empty(), "unexpected sync errors: {errors:?}");
         server.shutdown().await;
-        Ok(())
+        Ok(errors)
     }
 
     /// Waits for the first signal `pick` accepts.
@@ -345,6 +351,37 @@ async fn queue_expiry_aborts_a_delayed_feed_fetch() -> TestResult {
 }
 
 #[tokio::test]
+async fn fetch_feed_reports_a_server_error_without_the_query() -> TestResult {
+    let h = Harness::connected().await?;
+    h.server
+        .push_fault_for("/api/v1/messages", Fault::Status(500));
+    h.send(SyncCommand::FetchFeed {
+        view: ActiveView::Search {
+            query: "SECRETQUERY".to_owned(),
+        },
+        query: GetMessagesQuery::newest(vec![NarrowTerm::search("SECRETQUERY")], 50),
+    })?;
+    let err = h
+        .wait_for("Error", |s| match s {
+            SyncSignal::Error(e) => Some(e.clone()),
+            _ => None,
+        })
+        .await?;
+    assert!(err.contains("500"), "{err}");
+    assert!(!err.contains("SECRETQUERY"), "{err}");
+    let signals = h.rec.snapshot();
+    assert!(
+        !signals
+            .iter()
+            .any(|s| matches!(s, SyncSignal::FeedLoaded { .. })),
+        "a failed fetch reported a feed: {signals:?}"
+    );
+    let errors = h.finish_with_errors().await?;
+    assert_eq!(errors, vec![err]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn mark_flags_stars_unstars_and_marks_read() -> TestResult {
     let h = Harness::connected().await?;
     let id = h.post("flags", "<p>flag me</p>", &[]);
@@ -483,6 +520,58 @@ async fn mark_flags_for_narrow_pages_until_found_newest() -> TestResult {
         h.unread_in(topic_narrow("bulk-other")).await?,
         vec![other.0]
     );
+    h.finish().await
+}
+
+#[tokio::test]
+async fn mark_flags_for_narrow_stops_paging_when_a_page_fails() -> TestResult {
+    let h = Harness::connected().await?;
+    let topic = "SECRETTOPIC bulk-fail";
+    let posted: Vec<u64> = (0..12)
+        .map(|i| h.post(topic, &format!("<p>unread {i}</p>"), &[]).0)
+        .collect();
+
+    // Page 1 passes, page 2 fails. The third fault would be taken by a page 3, which must
+    // never be sent.
+    let path = "/api/v1/messages/flags/narrow";
+    h.server
+        .push_fault_for(path, Fault::Delay(Duration::from_millis(1)));
+    h.server.push_fault_for(path, Fault::Status(500));
+    h.server
+        .push_fault_for(path, Fault::Delay(Duration::from_millis(1)));
+
+    h.send(SyncCommand::MarkFlagsForNarrow {
+        request: mark_read_request(topic_narrow(topic), 5),
+    })?;
+    let err = h
+        .flags_updated(1)
+        .await?
+        .err()
+        .ok_or("a failed page should fail the command")?;
+    assert!(err.contains("500"), "{err}");
+    for secret in ["SECRETTOPIC", "bulk-fail", "read"] {
+        assert!(!err.contains(secret), "{secret} leaked in {err}");
+    }
+    assert_eq!(
+        h.server.pending_faults(),
+        1,
+        "paging went on after the failure"
+    );
+    h.server.clear_faults();
+
+    // Only page 1 was applied, and only one result is reported.
+    assert_eq!(
+        h.unread_in(topic_narrow(topic)).await?,
+        posted[5..].to_vec()
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let results = h
+        .rec
+        .snapshot()
+        .iter()
+        .filter(|s| matches!(s, SyncSignal::FlagsUpdated { .. }))
+        .count();
+    assert_eq!(results, 1);
     h.finish().await
 }
 
@@ -633,6 +722,8 @@ fn debug_omits_queries_emails_topics_and_widget_text() {
         NarrowTerm::search(query),
         NarrowTerm::sender_email(email),
         NarrowTerm::new("dm", email),
+        NarrowTerm::topic(topic),
+        NarrowTerm::channel_name("SECRETCHANNEL"),
     ];
     let view = ActiveView::Search {
         query: query.to_owned(),
@@ -706,6 +797,7 @@ fn debug_omits_queries_emails_topics_and_widget_text() {
             "SECRETQUERY",
             "swordfish",
             "SECRETMAIL",
+            "SECRETCHANNEL",
             "boss@",
             "SECRETTOPIC",
             "SECRETOPTION",
@@ -717,8 +809,8 @@ fn debug_omits_queries_emails_topics_and_widget_text() {
         }
     }
     assert!(texts[0].contains("query_len"), "{}", texts[0]);
-    assert!(texts[0].contains("operand_len"), "{}", texts[0]);
-    assert!(texts[1].contains("operand_len"), "{}", texts[1]);
+    assert!(texts[0].contains("narrow_len: 5"), "{}", texts[0]);
+    assert!(texts[1].contains("narrow_len: 5"), "{}", texts[1]);
     assert!(texts[2].contains("topic_len"), "{}", texts[2]);
     assert!(texts[2].contains("Muted"), "{}", texts[2]);
     assert!(texts[3].contains("content_len"), "{}", texts[3]);
