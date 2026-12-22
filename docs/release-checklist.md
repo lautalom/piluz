@@ -1,0 +1,48 @@
+# Release checklist
+
+Piluz is an unofficial native desktop client for Zulip and is not affiliated with Kandra Labs, Inc. Work through this list before publishing the draft release that `.github/workflows/release.yml` creates.
+
+## Before the first public release
+
+- [ ] Send the courtesy notice to `support@zulip.com` (ADR 0006) and record the date and any reply.
+- [ ] Ask Kandra Labs about the compatibility phrase (`docs/roadmap.md`, M5).
+- [ ] Confirm that the repository and artifacts contain no Zulip logo or wordmark.
+
+## Version and checks
+
+- [ ] Set `version` under `[workspace.package]` in `Cargo.toml` to the release version. The release job fails if it differs from the `v*` tag.
+- [ ] Run `./scripts/ci-local.sh` with no warnings, and confirm CI passes on Linux and macOS.
+- [ ] Check `THIRD_PARTY_NOTICES.md` against `cargo tree -p app -e normal --target all -f '{p} {l}'`.
+
+## Signing and notarization
+
+- [ ] These repository secrets are set: `MACOS_CERTIFICATE_P12` (base64), `MACOS_CERTIFICATE_PASSWORD`, `MACOS_CODESIGN_IDENTITY`, `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD`, `PILUZ_UPDATE_ED25519_KEY`. Without them the job can still succeed, producing an ad hoc signed app and no `latest.json`.
+- [ ] The Developer ID certificate has not expired.
+- [ ] On the downloaded build, `codesign --verify --deep --strict Piluz.app`, `spctl --assess --type execute -vv Piluz.app` and `xcrun stapler validate` on the DMG all pass.
+
+## Ed25519 update key
+
+- [ ] The seed has an offline backup outside GitHub.
+- [ ] The public key embedded in the app matches the seed in `PILUZ_UPDATE_ED25519_KEY`.
+- [ ] To rotate: generate a seed with `rune-update-sign keygen --out <file>`, ship one release that trusts both public keys, replace the secret, then remove the old public key in a later release. If the old seed leaked, remove its public key in the next build and tell users to reinstall by hand.
+- [ ] `latest.json` has a higher `sequence` than the previous release.
+- [ ] An installed previous version updates to this one on Linux and macOS (ADR 0007 lists the open items).
+
+## macOS, on a real machine
+
+- [ ] Install `Piluz.app` from the DMG, open it from Finder, and confirm Gatekeeper accepts it.
+- [ ] Log in, quit and reopen. The API key loads from Keychain without a new login.
+- [ ] The `UNUserNotificationCenter` permission prompt appears, a test message posts a notification, and clicking it opens the Conversation.
+- [ ] A `piluz://` link opens Piluz. With the official Zulip app installed, `zulip://` links still open it unless you opted in to SSO in Piluz.
+
+## Linux
+
+- [ ] AppImage: package on a machine with `appimagetool` installed (the hosted runner does not have it), then start the image on Wayland and on X11.
+- [ ] Flatpak: build `packaging/linux/io.piluz.client.yml`, then check login, the Secret Service and notifications inside the sandbox.
+- [ ] `desktop-file-validate packaging/linux/io.piluz.client.desktop` and `appstreamcli validate --no-net packaging/linux/io.piluz.client.metainfo.xml` pass.
+
+## Size and publishing
+
+- [ ] Record the Piluz binary and installed sizes on Linux and macOS next to the installed size of the current Zulip desktop (Electron) release, with its version number.
+- [ ] Download the artifacts and run `sha256sum -c SHA256SUMS.txt`.
+- [ ] Publish the draft release.

@@ -1,0 +1,184 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # An older hosted Ubuntu image keeps the required glibc low.
+          - os: ubuntu-22.04
+            platform: linux
+          - os: macos-14
+            platform: macos
+    env:
+      HAS_MAC_CERT: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}
+      HAS_NOTARY: ${{ secrets.APPLE_ID != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag against the workspace version
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          cargo_version="$(sed -n '/^\[workspace\.package\]/,/^\[workspace\.dependencies\]/s/^version *= *"\(.*\)"$/\1/p' Cargo.toml)"
+          if [[ "$version" != "$cargo_version" ]]; then
+            echo "tag $GITHUB_REF_NAME does not match workspace version $cargo_version" >&2
+            exit 1
+          fi
+          echo "VERSION=$version" >>"$GITHUB_ENV"
+
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers zstd
+
+      - name: Install zstd
+        if: runner.os == 'macOS'
+        run: command -v zstd || brew install zstd
+
+      - name: Install Rust 1.99.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+
+      - name: Rune pins
+        run: python3 scripts/check_rune_pins.py
+
+      - name: Release build
+        run: cargo build --release --locked -p app
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" scripts/package-linux.sh --version "$VERSION"
+
+      - name: Import the Developer ID certificate
+        if: runner.os == 'macOS' && env.HAS_MAC_CERT == 'true'
+        env:
+          P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+        run: |
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          printf '%s' "$P12" | base64 --decode >"$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm -f "${RUNNER_TEMP:?}/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          echo "PILUZ_CODESIGN_IDENTITY=$IDENTITY" >>"$GITHUB_ENV"
+
+      - name: Store notarization credentials
+        if: runner.os == 'macOS' && env.HAS_MAC_CERT == 'true' && env.HAS_NOTARY == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          xcrun notarytool store-credentials piluz-notary \
+            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_PASSWORD"
+          echo "PILUZ_NOTARY_PROFILE=piluz-notary" >>"$GITHUB_ENV"
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: scripts/package-macos.sh --version "$VERSION"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: piluz-${{ matrix.platform }}
+          if-no-files-found: error
+          path: |
+            dist/${{ matrix.platform }}/*.tar.gz
+            dist/${{ matrix.platform }}/*.tar.zst
+            dist/${{ matrix.platform }}/*.AppImage
+            dist/${{ matrix.platform }}/*.dmg
+
+  publish:
+    name: checksums, update manifest, draft release
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      HAS_UPDATE_KEY: ${{ secrets.PILUZ_UPDATE_ED25519_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: piluz-*
+          merge-multiple: true
+          path: dist
+
+      - name: Install Rust 1.99.1
+        if: env.HAS_UPDATE_KEY == 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+
+      - name: Build rune-update-sign at the pinned Rune revision
+        if: env.HAS_UPDATE_KEY == 'true'
+        run: |
+          rev="$(python3 -c 'import sys; sys.path.insert(0, "scripts"); import check_rune_pins as c; print(c.PINNED_REV)')"
+          cargo install --locked --git https://github.com/anomalyco/rune --rev "$rev" \
+            --features manifest-sign --bin rune-update-sign rune-update
+
+      - name: Sign the update manifest
+        if: env.HAS_UPDATE_KEY == 'true'
+        env:
+          PILUZ_UPDATE_ED25519_KEY: ${{ secrets.PILUZ_UPDATE_ED25519_KEY }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          channel=stable
+          if [[ "$version" == *-* ]]; then channel=beta; fi
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          linux="piluz-$version-linux-x86_64.tar.zst"
+          macos="Piluz-$version-macos-arm64.app.tar.zst"
+          # The signing time in seconds is the sequence, so each release gets a higher one.
+          rune-update-sign manifest \
+            --app piluz --artifact desktop --channel "$channel" \
+            --version "$version" --sequence "$(date -u +%s)" \
+            --target "linux-x86_64=dist/$linux@$url/$linux" \
+            --target "darwin-aarch64=dist/$macos@$url/$macos" \
+            --key-env PILUZ_UPDATE_ED25519_KEY \
+            --out dist/latest.json
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum -- * >"$RUNNER_TEMP/SHA256SUMS.txt"
+          mv "$RUNNER_TEMP/SHA256SUMS.txt" .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: piluz-release
+          if-no-files-found: error
+          path: dist/*
+
+      # A draft is visible to maintainers only. Publish it after docs/release-checklist.md.
+      - name: Draft the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=(--draft --verify-tag)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" dist/* "${flags[@]}" \
+            --title "Piluz ${GITHUB_REF_NAME#v}" \
+            --notes "Piluz, an unofficial native desktop client for Zulip. Not affiliated with or endorsed by Kandra Labs, Inc."

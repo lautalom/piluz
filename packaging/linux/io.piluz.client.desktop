@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Piluz
+Comment=Unofficial native desktop client for Zulip
+Exec=piluz %u
+Icon=io.piluz.client
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+StartupWMClass=io.piluz.client
+MimeType=x-scheme-handler/piluz;

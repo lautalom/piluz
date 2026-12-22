@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.piluz.client</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <name>Piluz</name>
+  <summary>Unofficial native desktop client for Zulip</summary>
+  <description>
+    <p>Piluz, an unofficial native desktop client for Zulip.</p>
+    <p>Piluz is not affiliated with, endorsed by, or sponsored by Kandra Labs, Inc. or the Zulip project. Zulip is a trademark of Kandra Labs, Inc.</p>
+  </description>
+  <launchable type="desktop-id">io.piluz.client.desktop</launchable>
+  <icon type="stock">io.piluz.client</icon>
+  <developer id="io.piluz">
+    <name>Piluz contributors</name>
+  </developer>
+  <categories>
+    <category>Network</category>
+    <category>InstantMessaging</category>
+    <category>Chat</category>
+  </categories>
+  <provides>
+    <binary>piluz</binary>
+    <mediatype>x-scheme-handler/piluz</mediatype>
+  </provides>
+  <content_rating type="oars-1.1">
+    <content_attribute id="social-chat">intense</content_attribute>
+  </content_rating>
+</component>
