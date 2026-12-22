@@ -6,9 +6,10 @@ use std::time::Duration;
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use url::{Host, Url};
+use url::Url;
 
 use crate::error::scrub_server_message;
+use crate::sso::is_loopback_host;
 use crate::types::json_string;
 use crate::{
     ApiError, ApiKeyResponse, ChannelTopicsResponse, Credentials, EventsResponse, FlagOp,
@@ -21,6 +22,8 @@ use crate::{
 const USER_AGENT: &str = concat!("Piluz/", env!("CARGO_PKG_VERSION"));
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Timeout for the pre-login [`ZulipClient::fetch_server_settings`] probe.
+const SERVER_SETTINGS_TIMEOUT: Duration = Duration::from_secs(30);
 /// Largest API response body read into memory.
 const MAX_API_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 /// Largest upload or avatar body read by [`ZulipClient::fetch_authorized_bytes`].
@@ -149,6 +152,28 @@ impl ZulipClient {
     pub async fn server_settings(&self) -> Result<ServerSettings, ApiError> {
         self.send(self.request(Method::GET, "server_settings")?)
             .await
+    }
+
+    /// `GET /server_settings` for `realm_url` without credentials, before an Account exists:
+    /// the probe that reports the feature level and `external_authentication_methods` for
+    /// browser SSO. Uses the same realm URL checks, TLS, no-redirect policy, and body limit as
+    /// every other request, with a 30 s timeout.
+    ///
+    /// Returns [`ApiError::UnsupportedFeatureLevel`] for servers below [`MIN_FEATURE_LEVEL`],
+    /// so the caller can say which version was found before offering any login method.
+    ///
+    /// [`MIN_FEATURE_LEVEL`]: crate::MIN_FEATURE_LEVEL
+    pub async fn fetch_server_settings(realm_url: &Url) -> Result<ServerSettings, ApiError> {
+        let client = Self::anonymous(realm_url.clone())?;
+        let settings: ServerSettings = client
+            .send(
+                client
+                    .request(Method::GET, "server_settings")?
+                    .timeout(SERVER_SETTINGS_TIMEOUT),
+            )
+            .await?;
+        check_feature_level(settings.zulip_feature_level)?;
+        Ok(settings)
     }
 
     /// `POST /fetch_api_key` with a username and password.
@@ -501,19 +526,6 @@ async fn read_body_limited(mut resp: Response, limit: usize) -> Result<Vec<u8>, 
         body.extend_from_slice(&chunk);
     }
     Ok(body)
-}
-
-/// True for loopback hosts: `127.0.0.0/8`, `::1`, `localhost`, and `*.localhost`.
-fn is_loopback_host(url: &Url) -> bool {
-    match url.host() {
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(Host::Domain(domain)) => {
-            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-            domain == "localhost" || domain.ends_with(".localhost")
-        }
-        None => false,
-    }
 }
 
 /// Requires `https`, or `http` for a loopback host (a local development server), drops query

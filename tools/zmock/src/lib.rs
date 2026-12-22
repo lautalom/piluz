@@ -82,6 +82,9 @@ pub struct MockConfig {
     pub user_id: u64,
     /// How long `GET /events` waits for events before returning an empty list.
     pub poll_wait: Duration,
+    /// Browser SSO options reported by `GET /server_settings`. Empty by default; when set,
+    /// they replace whatever the server settings fixture lists.
+    pub external_authentication_methods: Vec<zapi::ExternalAuthMethod>,
     pub fixtures: Fixtures,
 }
 
@@ -93,9 +96,11 @@ impl MockConfig {
             version: version_for(feature_level).to_owned(),
             username: "tester@zune.test".to_owned(),
             password: "mock-password".to_owned(),
-            api_key: "mock-api-key-0123456789abcdef".to_owned(),
+            // 32 printable characters, like a real Zulip API key, so SSO callbacks can carry it.
+            api_key: "mock-api-key-0123456789abcdefghi".to_owned(),
             user_id: fixtures::SELF_USER_ID,
             poll_wait: Duration::from_secs(2),
+            external_authentication_methods: Vec::new(),
             fixtures: Fixtures::default(),
         }
     }
@@ -176,6 +181,27 @@ impl MockServer {
             st.config.username.clone(),
             zapi::SecretString::new(st.config.password.clone()),
         )
+    }
+
+    /// The `zulip://login` URL a Zulip server redirects the browser to at the end of a
+    /// `mobile_flow_otp` SSO login: the mock Account's API key encrypted with `otp_hex` (as
+    /// sent in `mobile_flow_otp`), its email and user id, and this server's realm URL.
+    ///
+    /// If `otp_hex` is not 64 hex characters, or the configured API key is not 32 printable
+    /// ASCII characters, `otp_encrypted_api_key` is left empty, which
+    /// `zapi::parse_sso_callback` rejects.
+    pub fn sso_callback_url(&self, otp_hex: &str) -> String {
+        let st = self.shared.lock();
+        let encrypted = decode_otp_hex(otp_hex)
+            .and_then(|otp| zapi::encrypt_sso_api_key(&st.config.api_key, &otp).ok())
+            .unwrap_or_default();
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("otp_encrypted_api_key", &encrypted)
+            .append_pair("email", &st.config.username)
+            .append_pair("user_id", &st.config.user_id.to_string())
+            .append_pair("realm", &st.realm_url)
+            .finish();
+        format!("zulip://login?{query}")
     }
 
     /// Queues a fault for the next request, whatever its path.
@@ -478,13 +504,28 @@ async fn serve_connection(mut stream: TcpStream, shared: Arc<Shared>) {
     }
 }
 
+/// Decodes the 64 hex characters of a `mobile_flow_otp` value.
+fn decode_otp_hex(hex: &str) -> Option<zapi::SsoOtp> {
+    let hex = hex.as_bytes();
+    if hex.len() != zapi::SSO_OTP_BYTES * 2 {
+        return None;
+    }
+    let mut bytes = [0u8; zapi::SSO_OTP_BYTES];
+    for (out, pair) in bytes.iter_mut().zip(hex.as_chunks::<2>().0) {
+        let pair = std::str::from_utf8(pair).ok()?;
+        *out = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(zapi::SsoOtp::from_bytes(bytes))
+}
+
 /// Validates the canned (or fixture-backed) responses against `zapi` DTOs and returns one
 /// report line per response.
 pub fn check(config: &MockConfig) -> Result<Vec<String>, MockError> {
     let realm = format!("http://{}", config.addr);
-    let settings = config.fixtures.server_settings.clone().unwrap_or_else(|| {
+    let mut settings = config.fixtures.server_settings.clone().unwrap_or_else(|| {
         fixtures::canned_server_settings(config.feature_level, &config.version, &realm)
     });
+    server::apply_auth_methods(&mut settings, &config.external_authentication_methods);
     let register = config
         .fixtures
         .register

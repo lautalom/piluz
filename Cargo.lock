@@ -2578,6 +2578,7 @@ dependencies = [
 name = "zapi"
 version = "0.0.0"
 dependencies = [
+ "getrandom 0.4.4",
  "reqwest",
  "serde",
  "serde_json",

@@ -2676,3 +2676,237 @@ async fn unknown_and_invalid_terms_match_nothing_even_when_negated() -> TestResu
     s.shutdown().await;
     Ok(())
 }
+
+fn sso_method(name: &str, login_url: &str) -> zapi::ExternalAuthMethod {
+    zapi::ExternalAuthMethod {
+        name: name.to_owned(),
+        display_name: name.to_owned(),
+        display_icon: None,
+        login_url: login_url.to_owned(),
+        signup_url: format!("/accounts/register/social/{name}"),
+    }
+}
+
+fn mock_user_id() -> u64 {
+    MockConfig::default().user_id
+}
+
+async fn sso_server(feature_level: u32) -> Result<MockServer, Box<dyn Error>> {
+    let mut config = MockConfig::new(feature_level);
+    config.external_authentication_methods = vec![
+        sso_method("google", "/accounts/login/social/google"),
+        sso_method("saml:okta", "/accounts/login/social/saml/okta"),
+    ];
+    Ok(MockServer::spawn(config).await?)
+}
+
+#[tokio::test]
+async fn fetch_server_settings_is_unauthenticated_and_lists_sso_methods() -> TestResult {
+    let s = sso_server(FEATURE_LEVEL_13_5).await?;
+    let before = s.request_count();
+    let settings = ZulipClient::fetch_server_settings(&s.url()).await?;
+    assert_eq!(s.request_count(), before + 1);
+    assert_eq!(settings.zulip_feature_level, FEATURE_LEVEL_13_5);
+    assert_eq!(settings.realm_url, s.url());
+    let names: Vec<_> = settings
+        .external_authentication_methods
+        .iter()
+        .map(|m| m.name.as_str())
+        .collect();
+    assert_eq!(names, ["google", "saml:okta"]);
+
+    // Without configured methods the canned list is empty.
+    let plain = server(FEATURE_LEVEL_9_0).await?;
+    let settings = ZulipClient::fetch_server_settings(&plain.url()).await?;
+    assert_eq!(settings.zulip_feature_level, FEATURE_LEVEL_9_0);
+    assert!(settings.external_authentication_methods.is_empty());
+    s.shutdown().await;
+    plain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn fetch_server_settings_rejects_old_servers_and_bad_realms() -> TestResult {
+    let s = sso_server(FEATURE_LEVEL_8_0).await?;
+    let err = ZulipClient::fetch_server_settings(&s.url()).await.err();
+    assert!(
+        matches!(
+            err,
+            Some(ApiError::UnsupportedFeatureLevel {
+                found: 237,
+                minimum: 277
+            })
+        ),
+        "got {err:?}"
+    );
+    for bad in [
+        "http://chat.zune.test/",
+        "ftp://127.0.0.1/",
+        "http://u:p@127.0.0.1/",
+    ] {
+        let err = ZulipClient::fetch_server_settings(&url::Url::parse(bad)?)
+            .await
+            .err();
+        assert!(
+            matches!(err, Some(ApiError::InvalidUrl(_))),
+            "{bad}: {err:?}"
+        );
+    }
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sso_login_url_and_callback_round_trip_against_the_mock() -> TestResult {
+    let s = sso_server(FEATURE_LEVEL_13_5).await?;
+    let settings = ZulipClient::fetch_server_settings(&s.url()).await?;
+    let method = settings
+        .external_authentication_methods
+        .first()
+        .ok_or("no SSO method")?;
+    let otp = zapi::SsoOtp::generate()?;
+    let otp_hex = otp.to_hex();
+
+    let login = zapi::build_sso_login_url(&s.url(), method, &otp)?;
+    assert_eq!(login.origin(), s.url().origin());
+    assert_eq!(login.path(), "/accounts/login/social/google");
+    let pads: Vec<_> = login
+        .query_pairs()
+        .filter(|(k, _)| k == "mobile_flow_otp")
+        .map(|(_, v)| v.into_owned())
+        .collect();
+    assert_eq!(pads, [otp_hex.expose_secret()]);
+
+    let raw = s.sso_callback_url(otp_hex.expose_secret());
+    assert!(zapi::is_zulip_sso_callback(&raw));
+    let callback = zapi::parse_sso_callback(&raw, &s.url(), &otp)?;
+    let creds = s.credentials();
+    assert_eq!(callback.api_key, creds.api_key);
+    assert_eq!(callback.email, creds.username);
+    assert_eq!(callback.user_id, Some(mock_user_id()));
+    assert_eq!(callback.realm_url, s.url());
+
+    // The decrypted key logs in.
+    let client = ZulipClient::new(Credentials {
+        realm_url: callback.realm_url.clone(),
+        username: callback.email.clone(),
+        api_key: callback.api_key.clone(),
+    })?;
+    let reg = client.register(&RegisterRequest::default()).await?;
+    assert_eq!(reg.zulip_feature_level, FEATURE_LEVEL_13_5);
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sso_rejects_off_origin_login_urls_from_the_server() -> TestResult {
+    let mut config = MockConfig::new(FEATURE_LEVEL_13_5);
+    config.external_authentication_methods = vec![
+        sso_method("evil", "https://evil.test/accounts/login/social/google"),
+        sso_method("relative", "//evil.test/accounts/login/social/google"),
+        sso_method("script", "javascript:alert(1)"),
+        sso_method("userinfo", "http://u:p@127.0.0.1/accounts/login"),
+        sso_method("preset", "/accounts/login/social/google?mobile_flow_otp=00"),
+        sso_method("control", "/accounts/login/\nsocial/google"),
+    ];
+    let s = MockServer::spawn(config).await?;
+    let settings = ZulipClient::fetch_server_settings(&s.url()).await?;
+    assert_eq!(settings.external_authentication_methods.len(), 6);
+    let otp = zapi::SsoOtp::generate()?;
+    let otp_hex = otp.to_hex();
+    for method in &settings.external_authentication_methods {
+        let result = zapi::build_sso_login_url(&s.url(), method, &otp);
+        let Err(err) = result else {
+            panic!("{} accepted", method.name);
+        };
+        assert!(
+            matches!(err, ApiError::InvalidUrl(_)),
+            "{}: {err:?}",
+            method.name
+        );
+        assert!(!format!("{err:?}").contains(otp_hex.expose_secret()));
+    }
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sso_callbacks_from_the_mock_fail_closed() -> TestResult {
+    let s = sso_server(FEATURE_LEVEL_13_5).await?;
+    let other = server(FEATURE_LEVEL_13_5).await?;
+    let otp = zapi::SsoOtp::generate()?;
+    let otp_hex = otp.to_hex();
+    let raw = s.sso_callback_url(otp_hex.expose_secret());
+    let (email, key) = {
+        let creds = s.credentials();
+        (creds.username, creds.api_key)
+    };
+
+    let mut cases: Vec<(&str, Result<zapi::SsoCallback, ApiError>)> = Vec::new();
+    let wrong = zapi::SsoOtp::from_bytes([0xff; zapi::SSO_OTP_BYTES]);
+    cases.push((
+        "wrong otp",
+        zapi::parse_sso_callback(&raw, &s.url(), &wrong),
+    ));
+    cases.push((
+        "other realm",
+        zapi::parse_sso_callback(&raw, &other.url(), &otp),
+    ));
+    let dup_email = format!("{raw}&email=intruder%40evil.test");
+    cases.push((
+        "duplicate email",
+        zapi::parse_sso_callback(&dup_email, &s.url(), &otp),
+    ));
+    let dup_realm = format!("{raw}&realm=https%3A%2F%2Fevil.test");
+    cases.push((
+        "duplicate realm",
+        zapi::parse_sso_callback(&dup_realm, &s.url(), &otp),
+    ));
+    let fragment = format!("{raw}#x");
+    cases.push((
+        "fragment",
+        zapi::parse_sso_callback(&fragment, &s.url(), &otp),
+    ));
+    let userinfo = raw.replacen("zulip://login", "zulip://me@login", 1);
+    cases.push((
+        "userinfo",
+        zapi::parse_sso_callback(&userinfo, &s.url(), &otp),
+    ));
+    let oversized = format!("{raw}&pad={}", "a".repeat(4096));
+    cases.push((
+        "oversized",
+        zapi::parse_sso_callback(&oversized, &s.url(), &otp),
+    ));
+    let uid = format!("user_id={}", mock_user_id());
+    for (case, replacement) in [
+        ("user_id zero", "user_id=0"),
+        ("user_id text", "user_id=abc"),
+        ("control", "user_id=1%0A\n"),
+    ] {
+        let bad = raw.replace(&uid, replacement);
+        cases.push((case, zapi::parse_sso_callback(&bad, &s.url(), &otp)));
+    }
+    cases.push((
+        "bad otp hex",
+        zapi::parse_sso_callback(&s.sso_callback_url("not-hex"), &s.url(), &otp),
+    ));
+
+    for (case, result) in cases {
+        let Err(err) = result else {
+            panic!("{case}: accepted");
+        };
+        assert!(matches!(err, ApiError::InvalidUrl(_)), "{case}: {err:?}");
+        let text = format!("{err} {err:?}");
+        for secret in [
+            key.expose_secret(),
+            otp_hex.expose_secret(),
+            email.as_str(),
+            raw.as_str(),
+        ] {
+            assert!(!text.contains(secret), "{case}: leaked in {text}");
+        }
+    }
+    s.shutdown().await;
+    other.shutdown().await;
+    Ok(())
+}

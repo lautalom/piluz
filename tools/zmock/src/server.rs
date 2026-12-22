@@ -31,6 +31,17 @@ struct Rule {
     fault: Fault,
 }
 
+/// Replaces `external_authentication_methods` in a server settings body when `methods` is
+/// not empty.
+pub(crate) fn apply_auth_methods(settings: &mut Value, methods: &[zapi::ExternalAuthMethod]) {
+    if methods.is_empty() {
+        return;
+    }
+    if let Some(obj) = settings.as_object_mut() {
+        obj.insert("external_authentication_methods".to_owned(), json!(methods));
+    }
+}
+
 pub(crate) struct Queue {
     pub events: Vec<Value>,
     pub next_id: i64,
@@ -833,6 +844,7 @@ impl Shared {
             obj.insert("zulip_version".to_owned(), json!(st.config.version));
             obj.insert("realm_url".to_owned(), json!(st.realm_url));
         }
+        apply_auth_methods(&mut body, &st.config.external_authentication_methods);
         ok_json(body)
     }
 
