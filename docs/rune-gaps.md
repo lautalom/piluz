@@ -48,7 +48,7 @@ Gaps in `anomalyco/rune` at pinned commit `f89a243c4c26616d73d5c2773ac441ced71c4
 - What we needed: render Zulip KaTeX inline and display math from server HTML.
 - What is missing: Rune has no KaTeX HTML renderer. `rune-kit-core`'s optional `math` feature runs sandboxed RaTeX inside `wasmi` with OFL-1.1 KaTeX fonts, and targets closed `latex`/`math` display fences only.
 - Source: `crates/rune-kit-core/Cargo.toml` at `f89a243c` ([docs/ground-truth.md §1.6](ground-truth.md#16-rich-content), [§1.9](ground-truth.md#19-early-gaps-for-docsrune-gapsmd)).
-- Workaround: extract `<annotation encoding="application/x-tex">` in `zrender` and render styled TeX text in M1. Enable `rune-kit-core`'s `math` feature for display math blocks in M3/M4. Inline KaTeX typesetting is listed in [docs/roadmap.md](roadmap.md).
+- Workaround: extract `<annotation encoding="application/x-tex">` in `zrender` and render styled TeX text in M1. M4 enabled `rune-kit` (`default-features = false, features = ["markdown", "math"]`) for `Block::MathDisplay` via dynamic backtick-fenced `rune_kit::Markdown` (since `rune-kit-core`'s `poll_or_enqueue` and `poll_inline` are `pub(crate)`), driven by `MathClient::set_waker` and `MathClient::changed()` in `app`'s `setup`/`poll` (`--snap` needs `--at 3` so typesetting completes before capture). Enabling `rune-kit` math and `rune-notify` grew the stripped Linux x86_64 release binary from 42,997,240 bytes (M3) to 47,057,528 bytes (+4,060,288 bytes, +9.44%); macOS arm64 measurement is pending `macm6` coming back online (M3 baseline was 38,194,160 bytes). Inline KaTeX typesetting is listed in [docs/roadmap.md](roadmap.md).
 - Upstream status: not drafted yet.
 
 ## Gap 7: No bundled emoji or CJK fonts
@@ -90,6 +90,27 @@ Gaps in `anomalyco/rune` at pinned commit `f89a243c4c26616d73d5c2773ac441ced71c4
 ## Gap 12: `El::key_layer` runs before text input only when focus is outside the layer
 
 - What we needed: intercept `Up`, `Down`, `Tab`, `Enter`, and `Escape` for the composer's autocomplete popup while the composer `TextEdit` keeps focus.
-- What is missing or unexpected: at `f89a243c`, `rune-runtime` runs a `key_layer` before text editing and focus traversal only when focus is outside the element that carries the layer. Wrapping the composer container (which contains the focused `TextEdit`) prevents the layer from intercepting those keys before the editor handles them.
-- Workaround: attach `.key_layer` to the sibling autocomplete popup element instead of the composer container, and guard the handler on `composer.body.focused` so `Enter` inside the emoji search field, topic input, or inline edit box is not captured by the composer popup.
+- What is missing or unexpected: at `f89a243c`, `rune-runtime` runs a `key_layer` before text editing and focus traversal only when focus is outside the element that carries the layer, and it runs only the single last mounted `key_layer` (`rune-runtime/src/runtime/input/focus/keys.rs:14-26, 147-152`). Wrapping the composer container prevents intercepting keys before the editor handles them, and attaching a second `key_layer` to the autocomplete popup shadows the window's shortcut `key_layer` whenever focus leaves the composer.
+- Workaround: keep a single `.key_layer` on the `"window"` root element and route autocomplete keys (`Up`, `Down`, `Tab`, `Enter`, `Escape`) inside `"window"`'s `on_key_preview`, guarded on `composer.body.focused` and `emoji_picker.is_none()` so `Enter` inside the emoji search field, topic input, or inline edit box is never captured and `Escape` dismisses help, emoji picker, autocomplete, and search in order.
+- Upstream status: not drafted yet.
+
+## Gap 13: App-wide unread badge returns `Unsupported` on Linux and Windows
+
+- What we needed: show the summed unread count across Organizations on the dock, launcher, or taskbar badge on Linux and macOS.
+- What is missing: `rune_shell::taskbar::set_badge` returns `Err(AppBadgeError::Unsupported)` on Linux and Windows at `f89a243c` (only macOS Dock and `wasm32` implement it). Linux `com.canonical.Unity.LauncherEntry` badges are exposed only on `WindowHandle::set_taskbar` (`crates/rune-host/src/window/handle.rs:564`), which `AppSpec`-launched single windows do not expose to `poll` or `Tx`.
+- Workaround: `RuneTrayController` applies the count to the macOS Dock and stops calling the backend after the first `Unsupported` error on Linux, treating it as a quiet no-op.
+- Upstream status: not drafted yet.
+
+## Gap 14: `rune_notify::app_focused()` returns `false` on Linux and lacks a main-thread check on macOS; `post` ignores headless mode
+
+- What we needed: suppress notifications while Piluz is focused on the active Conversation, and keep headless runs from posting real desktop notifications.
+- What is missing: `rune_notify::app_focused()` always returns `false` on Linux (`crates/rune-notify/src/lib.rs:594-597`) and calls `+[NSApplication sharedApplication]` without a main-thread check on macOS (`mac.rs:521-530`). `rune_notify::post` also ignores `rune::is_headless()`.
+- Workaround: track window focus through `El::on_window_focus` in `app::view`, and keep `MemoryNotifier` and `MemoryTrayController` in `AppHost::new_from_env` whenever `rune::is_headless()` is true.
+- Upstream status: not drafted yet.
+
+## Gap 15: `El::on_visible_rows_detail` runs after `poll` and skips unchanged ranges
+
+- What we needed: debounced auto-mark-as-read on scroll, on live unread arrival in a focused idle window, and when toggling `Auto-mark read` from off to on.
+- What is missing: `deliver_visible_rows` runs after `poll` in Rune's frame loop (`rune-runtime/src/runtime/frame/step.rs`), returning `false` from `on_visible_rows_detail` does not trigger another `poll`, and `virtual_list/window.rs:379` suppresses re-emission when `VisibleRows` matches the previously reported range.
+- Workaround: cache `last_visible_rows` tagged by `messages_version` (`PiluzViewState::recheck_visible_rows`) to replay rows when focus returns or `auto_mark_read` turns on, and notify the host via `HasViewState::on_seen_messages_queued` so `AppHost` ingests newly queued IDs and arms its debounce timer inside the callback.
 - Upstream status: not drafted yet.

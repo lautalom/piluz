@@ -2196,13 +2196,24 @@ impl AppHost {
             &mut self.app_state,
             ModelInput::Ui(UiAction::SelectAccount(id.clone())),
         );
-        let fx = reduce(
+        let mut fx = reduce(
             &mut self.app_state,
             ModelInput::QueueReset(QueueReset {
                 account: id.clone(),
                 register: Box::new(register),
             }),
         );
+        // The supervisor spawned below registers its own live queue right away and its
+        // `Registered` signal runs `QueueReset` again. Dropping network fetches here avoids
+        // racing two topic/history fetches against early writes.
+        fx.retain(|e| {
+            !matches!(
+                e,
+                Effect::FetchChannelTopics { .. }
+                    | Effect::FetchHistory { .. }
+                    | Effect::FetchFeed { .. }
+            )
+        });
         self.save_snapshot(&id);
         self.view.login = LoginFormState::default();
         self.spawn_supervisor(&id, client);
