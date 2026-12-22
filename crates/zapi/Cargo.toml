@@ -13,6 +13,7 @@ default = ["client"]
 client = ["dep:reqwest", "dep:tokio"]
 
 [dependencies]
+getrandom.workspace = true
 reqwest = { workspace = true, optional = true, features = ["rustls", "json", "multipart", "form", "query"] }
 serde.workspace = true
 serde_json.workspace = true

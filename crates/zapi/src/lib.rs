@@ -4,18 +4,23 @@
 //! features off the crate provides only the DTOs and error types.
 //!
 //! Errors and `tracing` output from this crate never include API keys,
-//! `Authorization` headers, email addresses, or message bodies.
+//! `Authorization` headers, email addresses, message bodies, or SSO one-time pads.
 
 #[cfg(feature = "client")]
 mod client;
 mod error;
 mod secret;
+mod sso;
 mod types;
 
 #[cfg(feature = "client")]
 pub use client::ZulipClient;
 pub use error::ApiError;
 pub use secret::{Credentials, SecretString};
+pub use sso::{
+    SSO_OTP_BYTES, SsoCallback, SsoOtp, build_sso_login_url, encrypt_sso_api_key,
+    is_zulip_sso_callback, parse_sso_callback,
+};
 pub use types::*;
 
 /// Minimum supported `zulip_feature_level`: Zulip 9.0 (ADR 0001).

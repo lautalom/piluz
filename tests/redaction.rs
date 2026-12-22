@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex};
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::fmt::MakeWriter;
 use zapi::{
-    Anchor, ApiError, ApiKeyResponse, Credentials, FlagOp, FlagsForNarrowRequest, GetMessagesQuery,
-    MessageDto, NarrowTerm, RawEvent, RawMessageResponse, SecretString, SendMessageRequest,
-    UpdateMessageRequest, UploadResponse, ZulipEvent,
+    Anchor, ApiError, ApiKeyResponse, Credentials, ExternalAuthMethod, FlagOp,
+    FlagsForNarrowRequest, GetMessagesQuery, MessageDto, NarrowTerm, RawEvent, RawMessageResponse,
+    SSO_OTP_BYTES, SecretString, SendMessageRequest, SsoOtp, UpdateMessageRequest, UploadResponse,
+    ZulipEvent, build_sso_login_url, encrypt_sso_api_key, parse_sso_callback,
 };
 use zmodel::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionState, DraftKey, DraftText,
@@ -480,6 +481,63 @@ fn m4_searches_and_widget_writes_never_reach_the_log() {
     assert!(out.contains("content_len"), "{out}");
     assert!(out.contains("option_text_len"), "{out}");
     assert!(out.contains("operand_len"), "{out}");
+}
+
+#[test]
+fn m5_sso_otp_and_callbacks_never_reach_the_log() {
+    let mut pad = [0u8; SSO_OTP_BYTES];
+    for (byte, pair) in pad.iter_mut().zip(OTP_HEX.as_bytes().as_chunks::<2>().0) {
+        let pair = std::str::from_utf8(pair).expect("ascii");
+        *byte = u8::from_str_radix(pair, 16).expect("hex");
+    }
+    let otp = SsoOtp::from_bytes(pad);
+    assert_eq!(otp.to_hex().expose_secret(), OTP_HEX);
+    let encrypted = encrypt_sso_api_key(API_KEY, &otp).expect("valid key");
+    let realm = url::Url::parse("https://zune.test/").expect("realm");
+    let method = ExternalAuthMethod {
+        name: "saml:okta".to_owned(),
+        display_name: "Okta".to_owned(),
+        display_icon: None,
+        login_url: "/accounts/login/social/saml/okta".to_owned(),
+        signup_url: "/accounts/register/social/saml/okta".to_owned(),
+    };
+    let login_url = build_sso_login_url(&realm, &method, &otp).expect("login URL");
+    assert!(login_url.as_str().contains(OTP_HEX));
+    let raw_callback = format!(
+        "zulip://login?otp_encrypted_api_key={encrypted}&email=owner%40zune.test&user_id=7&realm=https%3A%2F%2Fzune.test"
+    );
+    let callback = parse_sso_callback(&raw_callback, &realm, &otp).expect("callback");
+    assert_eq!(callback.api_key.expose_secret(), API_KEY);
+    assert_eq!(callback.email, OWNER);
+    let wrong = SsoOtp::from_bytes([0xff; SSO_OTP_BYTES]);
+    let rejected = parse_sso_callback(&raw_callback, &realm, &wrong).expect_err("wrong pad");
+
+    let out = capture(|| {
+        tracing::info!(?otp, "generated SSO pad");
+        tracing::info!("pad {otp:?} / {otp:#?}");
+        tracing::info!(?callback, "SSO callback accepted");
+        tracing::info!("callback {callback:?} / {callback:#?}");
+        tracing::info!("opening {login_url}");
+        tracing::info!(url = %login_url, "opening browser");
+        tracing::info!(url = ?login_url, "opening browser (debug)");
+        tracing::info!("deep link {raw_callback}");
+        tracing::info!(link = %raw_callback, "deep link received");
+        tracing::info!(link = ?raw_callback, "deep link received (debug)");
+        tracing::warn!(error = %rejected, "SSO callback rejected");
+        tracing::warn!("SSO callback rejected: {rejected:?}");
+    });
+    assert_clean(
+        &out,
+        &[
+            OTP_HEX,
+            &encrypted,
+            API_KEY,
+            OWNER,
+            "owner%40zune.test",
+            "mobile_flow_otp=0123",
+        ],
+    );
+    assert!(out.contains("user_id"), "{out}");
 }
 
 #[test]
