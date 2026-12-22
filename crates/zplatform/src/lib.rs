@@ -112,10 +112,22 @@ pub trait DeepLinkHandler: Send + Sync {
 }
 
 /// A release newer than the running build.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct UpdateInfo {
     pub version: String,
     pub notes_url: Option<String>,
+}
+
+impl fmt::Debug for UpdateInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateInfo")
+            .field("version", &self.version)
+            .field(
+                "notes_url",
+                &self.notes_url.as_deref().map(updater::redact_url),
+            )
+            .finish()
+    }
 }
 
 /// Checks for application updates.

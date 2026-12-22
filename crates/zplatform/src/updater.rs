@@ -11,6 +11,7 @@
 //! Nothing in this module logs or formats `state_path`, and URLs only appear with their
 //! userinfo, query, and fragment replaced by `[REDACTED]`.
 
+use std::cmp::Ordering as CmpOrdering;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -30,7 +31,10 @@ use rune_update::trust::{
 use rune_update::{Ed25519Verifier, SigningKeySet};
 use serde::{Deserialize, Serialize};
 
-use crate::fsutil::{TempFileGuard, create_private_new, temp_path_in, write_private_atomic};
+use crate::fsutil::{
+    MAX_PRIVATE_FILE_BYTES, TempFileGuard, create_private_temp, read_private_bounded,
+    write_private_atomic,
+};
 use crate::logging::{REDACTED, redact_str};
 use crate::{PlatformError, UpdateInfo, Updater};
 
@@ -117,6 +121,9 @@ pub struct RuneUpdater {
     keys: SigningKeySet,
     transport: Arc<dyn Transport>,
     platform: TargetPlatform,
+    /// Serializes the final sequence check, file promotion, and state write of concurrent
+    /// downloads on this updater.
+    state_lock: Mutex<()>,
 }
 
 impl fmt::Debug for RuneUpdater {
@@ -179,6 +186,7 @@ impl RuneUpdater {
             keys: SigningKeySet::from_ed25519_keys(&raw_keys),
             transport,
             platform,
+            state_lock: Mutex::new(()),
         })
     }
 
@@ -227,6 +235,11 @@ impl RuneUpdater {
             .offer
             .sequence
             .ok_or_else(|| PlatformError::Backend("update manifest has no sequence".into()))?;
+        if sequence == 0 {
+            return Err(PlatformError::Backend(
+                "update manifest rejected: release sequence is zero".into(),
+            ));
+        }
         let payload = candidate
             .offer
             .payload
@@ -267,6 +280,13 @@ impl RuneUpdater {
             return Err(PlatformError::Backend(
                 "update manifest rejected: release version is not SemVer".into(),
             ));
+        }
+        // The feed already applied `SemverNewer`; confirm it so a lenient comparison there can
+        // never offer the running version or an older one.
+        if rune_update::feed::compare_semver(&candidate.offer.version, &self.config.current_version)
+            != Some(CmpOrdering::Greater)
+        {
+            return Ok(None);
         }
         validate_update_url(
             &payload.url,
@@ -311,16 +331,17 @@ impl RuneUpdater {
         if update.size_bytes == 0 {
             return Err(PlatformError::Backend("update payload size is zero".into()));
         }
+        if update.sequence == 0 {
+            return Err(PlatformError::Backend(
+                "update download refused: release sequence is zero".into(),
+            ));
+        }
         let checksum = Checksum::from_hex_sha256(&update.sha256_hex).map_err(|_| {
             PlatformError::Backend("update payload checksum is not SHA-256 hex".into())
         })?;
-        let previous = self.load_sequence()?;
-        let next = check_monotonic_sequence(
-            previous.as_ref(),
-            update.sequence,
-            &checksum.to_tagged_string(),
-        )
-        .map_err(|e| update_error("update download refused", &e))?;
+        let digest = checksum.to_tagged_string();
+        // Fail fast before fetching; the check is repeated under `state_lock` after download.
+        self.next_sequence(update.sequence, &digest)?;
 
         fs::create_dir_all(dest_dir).map_err(|e| io_error("creating update directory", &e))?;
         let response = self
@@ -343,9 +364,8 @@ impl RuneUpdater {
             )));
         }
 
-        let temp = temp_path_in(dest_dir, "piluz-update", ".part");
-        let mut file =
-            create_private_new(&temp).map_err(|e| io_error("creating update file", &e))?;
+        let (temp, mut file) = create_private_temp(dest_dir, "piluz-update", ".part")
+            .map_err(|e| io_error("creating update file", &e))?;
         let guard = TempFileGuard::new(temp.clone());
         let mut reader = VerifiedBodyReader::new(response.body, update.size_bytes, checksum);
         io::copy(&mut reader, &mut file).map_err(|e| payload_error(&e))?;
@@ -354,6 +374,13 @@ impl RuneUpdater {
             .map_err(|e| io_error("writing update file", &e))?;
         drop(file);
 
+        // Another download may have recorded a newer sequence while this one was in flight.
+        // Re-check under the lock; on failure `guard` deletes the temporary file.
+        let _state = self
+            .state_lock
+            .lock()
+            .map_err(|_| PlatformError::Poisoned)?;
+        let next = self.next_sequence(update.sequence, &digest)?;
         let final_path =
             dest_dir.join(artifact_file_name(&update.info.version, &update.target_key));
         fs::rename(&temp, &final_path).map_err(|e| io_error("promoting update file", &e))?;
@@ -365,8 +392,16 @@ impl RuneUpdater {
         Ok(final_path)
     }
 
+    /// The state to record for `sequence`, or an error when it is below the stored sequence
+    /// (or equal to it with a different digest).
+    fn next_sequence(&self, sequence: u64, digest: &str) -> Result<SequenceState, PlatformError> {
+        let previous = self.load_sequence()?;
+        check_monotonic_sequence(previous.as_ref(), sequence, digest)
+            .map_err(|e| update_error("update download refused", &e))
+    }
+
     fn load_sequence(&self) -> Result<Option<SequenceState>, PlatformError> {
-        let bytes = match fs::read(&self.config.state_path) {
+        let bytes = match read_private_bounded(&self.config.state_path, MAX_PRIVATE_FILE_BYTES) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(io_error("reading update state", &e)),
@@ -542,33 +577,88 @@ pub(crate) fn redact_url(raw: &str) -> String {
     out
 }
 
-/// Replaces every `http://` or `https://` URL in `text` with [`redact_url`]'s form.
-fn redact_urls_in_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    loop {
-        let lower = rest.to_ascii_lowercase();
-        let found = ["https://", "http://"]
-            .iter()
-            .filter_map(|scheme| lower.find(scheme))
-            .min();
-        let Some(start) = found else {
-            out.push_str(rest);
-            return out;
-        };
-        out.push_str(&rest[..start]);
-        let tail = &rest[start..];
-        let end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
-            .unwrap_or(tail.len());
-        out.push_str(&redact_url(&tail[..end]));
-        rest = &tail[end..];
-    }
+/// Bytes that end a URL or path token in an error message.
+fn ends_token(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`')
 }
 
-/// An error message from `rune-update` with URLs and secrets removed.
+/// Replaces every `scheme://` URL in `text` (any RFC 3986 scheme: an ASCII letter followed by
+/// letters, digits, `+`, `-`, or `.`) with [`redact_url`]'s form.
+fn redact_urls_in_text(text: &str) -> String {
+    let is_scheme_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.');
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut search = 0;
+    while let Some(found) = text[search..].find("://") {
+        let colon = search + found;
+        let mut start = colon;
+        while start > copied && is_scheme_byte(bytes[start - 1]) {
+            start -= 1;
+        }
+        while start < colon && !bytes[start].is_ascii_alphabetic() {
+            start += 1;
+        }
+        if start == colon {
+            search = colon + 3;
+            continue;
+        }
+        let end = text[colon..]
+            .find(ends_token)
+            .map_or(text.len(), |p| colon + p);
+        out.push_str(&text[copied..start]);
+        out.push_str(&redact_url(&text[start..end]));
+        copied = end;
+        search = end.max(colon + 3);
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// Replaces the `?query` and `#fragment` tails of tokens that are not URLs, such as a relative
+/// asset path `../pkg?tok=x#frag`, with `[REDACTED]`. A trailing `?` or `#` with nothing after
+/// it is left alone.
+fn redact_relative_tails(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let token_len = rest.find(ends_token).unwrap_or(rest.len());
+        let (token, after) = rest.split_at(token_len);
+        out.push_str(&redact_token_tail(token));
+        let sep_len = after.chars().next().map_or(0, char::len_utf8);
+        out.push_str(&after[..sep_len]);
+        rest = &after[sep_len..];
+    }
+    out
+}
+
+fn redact_token_tail(token: &str) -> String {
+    if token.contains("://") {
+        return token.to_owned();
+    }
+    let Some(mark) = token.find(['?', '#']) else {
+        return token.to_owned();
+    };
+    if mark + 1 == token.len() {
+        return token.to_owned();
+    }
+    let mut out = token[..mark].to_owned();
+    let tail = &token[mark..];
+    if tail.starts_with('?') {
+        out.push('?');
+        out.push_str(REDACTED);
+    }
+    if tail.contains('#') {
+        out.push('#');
+        out.push_str(REDACTED);
+    }
+    out
+}
+
+/// An error message from `rune-update` with URLs, query strings, fragments, and secrets
+/// removed.
 fn sanitize_detail(message: &str) -> String {
-    redact_str(&redact_urls_in_text(message))
+    redact_str(&redact_relative_tails(&redact_urls_in_text(message)))
 }
 
 fn update_error(context: &str, err: &UpdateError) -> PlatformError {
@@ -609,10 +699,11 @@ fn is_semver(version: &str) -> bool {
     let numeric = |s: &str| {
         !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))
     };
+    let core_number = |s: &str| numeric(s) && s.parse::<u64>().is_ok();
     let identifier =
         |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
     let parts: Vec<&str> = core.split('.').collect();
-    if parts.len() != 3 || !parts.iter().all(|p| numeric(p)) {
+    if parts.len() != 3 || !parts.iter().all(|p| core_number(p)) {
         return false;
     }
     if let Some(pre) = pre
@@ -751,6 +842,8 @@ mod tests {
     struct FakeTransport {
         routes: Mutex<HashMap<String, Vec<u8>>>,
         requests: Mutex<Vec<String>>,
+        /// Runs once, inside the next `get`, to simulate work racing a download.
+        on_get: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl FakeTransport {
@@ -772,6 +865,10 @@ mod tests {
         fn get(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
             if let Ok(mut requests) = self.requests.lock() {
                 requests.push(req.url.clone());
+            }
+            let hook = self.on_get.lock().ok().and_then(|mut h| h.take());
+            if let Some(hook) = hook {
+                hook();
             }
             let body = self
                 .routes
@@ -1308,14 +1405,8 @@ mod tests {
     #[test]
     fn debug_output_hides_state_path_and_url_secrets() -> TestResult {
         let key = generate_keypair()?;
-        let cfg = UpdateConfig {
-            manifest_url:
-                "https://user:hunter2@updates.piluz.test:8443/latest.json?token=s3cret#frag".into(),
-            state_path: PathBuf::from("/home/someone/.local/share/piluz/update_state.json"),
-            ..config(&key, MANIFEST_URL, Path::new("/x"), false)
-        };
-        let shown = format!("{cfg:?}");
-        for leak in [
+        let secret_path = PathBuf::from("/home/someone/.local/share/piluz/update_state.json");
+        let leaks = [
             "hunter2",
             "user",
             "s3cret",
@@ -1323,9 +1414,21 @@ mod tests {
             "frag",
             "someone",
             "update_state",
-        ] {
-            assert!(!shown.contains(leak), "{leak} leaked in {shown}");
-        }
+        ];
+        let assert_hidden = |shown: &str| {
+            for leak in leaks {
+                assert!(!shown.contains(leak), "{leak} leaked in {shown}");
+            }
+        };
+
+        let cfg = UpdateConfig {
+            manifest_url:
+                "https://user:hunter2@updates.piluz.test:8443/latest.json?token=s3cret#frag".into(),
+            state_path: secret_path.clone(),
+            ..config(&key, MANIFEST_URL, Path::new("/x"), false)
+        };
+        let shown = format!("{cfg:?}");
+        assert_hidden(&shown);
         assert!(
             shown.contains(
                 "https://[REDACTED]@updates.piluz.test:8443/latest.json?[REDACTED]#[REDACTED]"
@@ -1334,10 +1437,198 @@ mod tests {
         );
         assert!(!shown.contains(&key.public_key_base64()));
 
+        // new() refuses userinfo, but a query and fragment are allowed and must stay hidden.
+        let updater = RuneUpdater::new(
+            UpdateConfig {
+                manifest_url: "https://updates.piluz.test/latest.json?token=s3cret#frag".into(),
+                state_path: secret_path,
+                ..config(&key, MANIFEST_URL, Path::new("/x"), false)
+            },
+            Arc::new(FakeTransport::default()),
+        )?;
+        let shown = format!("{updater:?}");
+        assert_hidden(&shown);
+        assert!(
+            shown.contains("https://updates.piluz.test/latest.json?[REDACTED]#[REDACTED]"),
+            "{shown}"
+        );
+
+        let info = UpdateInfo {
+            version: "1.2.0".into(),
+            notes_url: Some("https://user:hunter2@piluz.test/notes?token=s3cret#frag".into()),
+        };
+        let shown = format!("{info:?}");
+        assert_hidden(&shown);
+        assert!(
+            shown.contains("https://[REDACTED]@piluz.test/notes?[REDACTED]#[REDACTED]"),
+            "{shown}"
+        );
+
+        let update = VerifiedUpdate {
+            info,
+            sequence: 5,
+            asset_url: "https://user:hunter2@cdn.piluz.test/p.tar.zst?token=s3cret#frag".into(),
+            sha256_hex: "00".repeat(32),
+            size_bytes: 1,
+            target_key: target_key().into(),
+        };
+        let shown = format!("{update:?}");
+        assert_hidden(&shown);
+        assert!(
+            shown.contains("https://[REDACTED]@cdn.piluz.test/p.tar.zst?[REDACTED]#[REDACTED]"),
+            "{shown}"
+        );
+
         let msg = sanitize_detail("refusing insecure manifest URL: http://a:b@h.test/p?q=1 end");
         assert_eq!(
             msg,
             "refusing insecure manifest URL: http://[REDACTED]@h.test/p?[REDACTED] end"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn error_details_hide_any_scheme_and_relative_tails() {
+        let msg = sanitize_detail(
+            "refusing insecure or invalid asset URL: ftp://alice:hunter2@files/pkg.tar.zst?tok=xyz#frag",
+        );
+        assert_eq!(
+            msg,
+            "refusing insecure or invalid asset URL: ftp://[REDACTED]@files/pkg.tar.zst?[REDACTED]#[REDACTED]"
+        );
+        let msg = sanitize_detail("refusing traversal in asset URL: ../pkg?tok=xyz#frag");
+        assert_eq!(
+            msg,
+            "refusing traversal in asset URL: ../pkg?[REDACTED]#[REDACTED]"
+        );
+        let msg = sanitize_detail("bad asset \"pkg#frag\" and s3+x.y://u:p@h/x?y=1, done?");
+        assert_eq!(
+            msg,
+            "bad asset \"pkg#[REDACTED]\" and s3+x.y://[REDACTED]@h/x?[REDACTED] done?"
+        );
+        for leak in ["hunter2", "tok=", "xyz", "frag", "alice"] {
+            assert!(!msg.contains(leak), "{leak}");
+        }
+        // A scheme must start with a letter, and text without URLs is unchanged.
+        assert_eq!(
+            redact_urls_in_text("odd 1://x?y and ://z"),
+            "odd 1://x?y and ://z"
+        );
+        assert_eq!(sanitize_detail("plain words."), "plain words.");
+    }
+
+    #[test]
+    fn overflowing_versions_and_zero_sequences_are_rejected() -> TestResult {
+        assert!(is_semver("18446744073709551615.0.0"));
+        for version in [
+            "18446744073709551616.0.0",
+            "0.18446744073709551616.0",
+            "0.0.99999999999999999999",
+        ] {
+            assert!(!is_semver(version), "{version}");
+        }
+
+        let key = generate_keypair()?;
+        let dir = tempfile::tempdir()?;
+        let state = dir.path().join("state.json");
+        let cfg = UpdateConfig {
+            current_version: "18446744073709551616.0.0".into(),
+            ..config(&key, MANIFEST_URL, &state, false)
+        };
+        assert!(RuneUpdater::new(cfg, Arc::new(FakeTransport::default())).is_err());
+
+        let h = harness(&key)?;
+        let body = payload();
+        let huge = "18446744073709551616.0.0";
+        h.transport.serve(
+            MANIFEST_URL,
+            signed(&release(5, huge, ASSET_URL, &body), &key)?,
+        );
+        let err = err_text(h.updater.check_verified());
+        assert!(err.contains("release version is not SemVer"), "{err}");
+
+        h.transport.serve(
+            MANIFEST_URL,
+            signed(&release(0, "1.2.0", ASSET_URL, &body), &key)?,
+        );
+        let err = err_text(h.updater.check_verified());
+        assert!(err.contains("release sequence is zero"), "{err}");
+
+        h.transport.serve(ASSET_URL, body.clone());
+        let zero = VerifiedUpdate {
+            info: UpdateInfo {
+                version: "1.2.0".into(),
+                notes_url: None,
+            },
+            sequence: 0,
+            asset_url: ASSET_URL.into(),
+            sha256_hex: sha256_checksum(&body).to_hex(),
+            size_bytes: body.len() as u64,
+            target_key: target_key().into(),
+        };
+        let err = err_text(h.updater.download_and_verify(&zero, &h.downloads));
+        assert!(err.contains("release sequence is zero"), "{err}");
+        assert!(!h.transport.requested(ASSET_URL));
+        Ok(())
+    }
+
+    #[test]
+    fn sequence_recorded_during_download_is_not_rolled_back() -> TestResult {
+        let key = generate_keypair()?;
+        let h = harness(&key)?;
+        let body = payload();
+        h.transport.serve(
+            MANIFEST_URL,
+            signed(&release(5, "1.2.0", ASSET_URL, &body), &key)?,
+        );
+        h.transport.serve(ASSET_URL, body.clone());
+        let update = h.updater.check_verified()?.ok_or("expected an update")?;
+
+        // While the payload is being fetched, another download records sequence 9.
+        let state_path = h.state_path.clone();
+        let newer = br#"{"last_sequence":9,"last_digest":"sha256:abc"}"#;
+        *h.transport.on_get.lock().map_err(|_| "poisoned")? = Some(Box::new(move || {
+            let _ = write_private_atomic(&state_path, newer);
+        }));
+
+        let err = err_text(h.updater.download_and_verify(&update, &h.downloads));
+        assert!(err.contains("rollback rejected (5 < 9)"), "{err}");
+        assert_eq!(fs::read(&h.state_path)?, newer);
+        assert_eq!(dir_entries(&h.downloads), Vec::<String>::new());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_or_oversized_state_is_refused() -> TestResult {
+        let key = generate_keypair()?;
+        let h = harness(&key)?;
+        let body = payload();
+        h.transport.serve(
+            MANIFEST_URL,
+            signed(&release(5, "1.2.0", ASSET_URL, &body), &key)?,
+        );
+        let state_dir = h.state_path.parent().ok_or("no parent")?;
+        fs::create_dir_all(state_dir)?;
+
+        let elsewhere = state_dir.join("elsewhere.json");
+        fs::write(
+            &elsewhere,
+            br#"{"last_sequence":1,"last_digest":"sha256:abc"}"#,
+        )?;
+        std::os::unix::fs::symlink(&elsewhere, &h.state_path)?;
+        let err = err_text(h.updater.check_verified());
+        assert!(err.contains("reading update state failed"), "{err}");
+
+        fs::remove_file(&h.state_path)?;
+        fs::write(
+            &h.state_path,
+            vec![b' '; MAX_PRIVATE_FILE_BYTES as usize + 1],
+        )?;
+        let err = err_text(h.updater.check_verified());
+        assert!(
+            err.contains("reading update state failed: InvalidData"),
+            "{err}"
         );
         Ok(())
     }

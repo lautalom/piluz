@@ -6,14 +6,13 @@
 //! atomically and readable only by the owner on Unix.
 
 use std::fmt;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::fsutil::write_private_atomic;
+use crate::fsutil::{MAX_PRIVATE_FILE_BYTES, read_private_bounded, write_private_atomic};
 use crate::logging::REDACTED;
 use crate::{DeepLinkHandler, PlatformError};
 
@@ -119,9 +118,10 @@ impl UrlSchemeConsentStore {
     }
 
     /// The stored consent, or the default (not opted in) when no file exists yet. A file that
-    /// is not valid JSON is an error, so callers decide whether to fall back to the default.
+    /// is a symlink or not a regular file, is over 64 KiB, or is not valid JSON is an error, so
+    /// callers decide whether to fall back to the default.
     pub fn load(&self) -> Result<UrlSchemeConsent, PlatformError> {
-        let bytes = match fs::read(&self.path) {
+        let bytes = match read_private_bounded(&self.path, MAX_PRIVATE_FILE_BYTES) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Ok(UrlSchemeConsent::default());
@@ -149,6 +149,8 @@ impl UrlSchemeConsentStore {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -229,6 +231,37 @@ mod tests {
         let loaded = store.load()?;
         assert!(loaded.zulip_sso_opt_in);
         assert_eq!(loaded.restore_token, None);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_file_is_an_error() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = UrlSchemeConsentStore::new(dir.path());
+        let mut big = br#"{"zulip_sso_opt_in": true, "pad": ""#.to_vec();
+        big.resize(MAX_PRIVATE_FILE_BYTES as usize + 1, b'x');
+        fs::write(store.path(), big)?;
+        let err = store.load().err().ok_or("expected an error")?;
+        assert!(err.to_string().contains("InvalidData"), "{err}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_file_is_refused() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let elsewhere = dir.path().join("elsewhere.json");
+        fs::write(&elsewhere, br#"{"zulip_sso_opt_in": true}"#)?;
+        let data_dir = dir.path().join("piluz");
+        fs::create_dir_all(&data_dir)?;
+        let store = UrlSchemeConsentStore::new(&data_dir);
+        std::os::unix::fs::symlink(&elsewhere, store.path())?;
+        let err = store.load().err().ok_or("expected an error")?;
+        assert!(
+            err.to_string()
+                .contains("reading URL scheme consent failed"),
+            "{err}"
+        );
         Ok(())
     }
 
