@@ -12,6 +12,7 @@ mod autocomplete;
 mod composer;
 mod demo;
 mod emoji;
+mod i18n;
 mod login;
 mod render_doc;
 mod shortcuts;
@@ -21,6 +22,12 @@ mod view;
 mod virtual_views;
 mod widget;
 
+#[cfg(test)]
+mod a11y_tests;
+#[cfg(test)]
+mod i18n_tests;
+#[cfg(test)]
+mod sso_tests;
 #[cfg(test)]
 mod tests;
 
@@ -34,14 +41,18 @@ pub use composer::{
 };
 pub use demo::{
     DEMO_REALM, DEMO_WRITE_DRAFT, demo_app_state, demo_daily_driver_app_state, demo_live_app_state,
-    demo_write_app_state,
+    demo_rtl_app_state, demo_write_app_state,
 };
 pub use emoji::{EmojiEntry, UNICODE_EMOJI, UnicodeEmoji, search_emoji};
+pub use i18n::{
+    DEFAULT_LOCALE, is_rtl_locale, negotiate_locale, resolve_locale, supported_locales,
+};
 pub use rune_kit::math::Client as MathClient;
 pub use state::{
     ChannelRow, ConversationView, DmRow, HasViewState, InboxRow, LoginFormState, LoginSubmission,
-    MessageRow, OrgRailItem, PiluzViewState, ReactionPill, SIDEBAR_TOPIC_CAP, SidebarView,
-    StatusView, TopicRow,
+    MessageRow, OrgRailItem, PendingSsoCheck, PendingSsoStart, PiluzViewState, ReactionPill,
+    SIDEBAR_TOPIC_CAP, SidebarView, SsoMethodItem, StatusView, TopicRow, UpdateNotice,
+    UrlSchemeAction,
 };
 pub use view::view;
 pub use zmodel::UiAction;

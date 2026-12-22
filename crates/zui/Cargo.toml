@@ -9,8 +9,12 @@ publish.workspace = true
 [dependencies]
 rune.workspace = true
 rune-kit.workspace = true
+rune-i18n = { workspace = true, features = ["runtime"] }
 zmodel.workspace = true
 zrender.workspace = true
+
+[build-dependencies]
+rune-i18n = { workspace = true, features = ["codegen"] }
 
 [lints]
 workspace = true

@@ -320,7 +320,7 @@ fn login_form_api_key_is_secure_by_default() {
     assert!(LoginFormState::default().api_key.is_secure());
 }
 
-fn runtime(state: PiluzViewState) -> Runtime<PiluzViewState> {
+pub(crate) fn runtime(state: PiluzViewState) -> Runtime<PiluzViewState> {
     let mut rt = Runtime::new(state, crate::view, (1100.0, 760.0), Env::new(true, 1.0));
     settle(&mut rt);
     rt
@@ -334,7 +334,7 @@ fn settle(rt: &mut Runtime<PiluzViewState>) {
     }
 }
 
-fn frames(rt: &mut Runtime<PiluzViewState>, n: usize) {
+pub(crate) fn frames(rt: &mut Runtime<PiluzViewState>, n: usize) {
     for _ in 0..n {
         rt.frame(1.0 / 60.0);
     }
@@ -361,7 +361,7 @@ fn scroll_into_view(rt: &mut Runtime<PiluzViewState>, key: &str) -> bool {
 }
 
 /// A primary click at the centre of `key`, without settling animations first.
-fn tap(rt: &mut Runtime<PiluzViewState>, key: &str) {
+pub(crate) fn tap(rt: &mut Runtime<PiluzViewState>, key: &str) {
     let Some((x, y)) = rt.find(key) else {
         panic!("no live element {key:?}");
     };

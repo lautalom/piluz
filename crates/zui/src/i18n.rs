@@ -1,0 +1,188 @@
+//! The UI message catalog: 36 locales generated at build time from `i18n/` by
+//! `rune_i18n::codegen`, with every message checked as ICU MessageFormat.
+//!
+//! Views look strings up through a [`Tr`], the resolved locale of one [`PiluzViewState`], with
+//! the [`t!`] macro. The macro turns a key name into a catalog index in a `const`, so a key
+//! missing from `i18n/app/en.json` fails the build. A message missing from a locale falls back
+//! along its BCP 47 parents to English.
+//!
+//! [`PiluzViewState`]: crate::PiluzViewState
+
+use std::sync::OnceLock;
+
+use rune_i18n::{Arg, I18n, Key, LocaleFormats, LocaleInfo};
+
+#[allow(dead_code, clippy::all)]
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/i18n.rs"));
+}
+
+pub(crate) use generated::{CATALOG, KEYS};
+
+/// The source locale, and the fallback for anything unknown.
+pub const DEFAULT_LOCALE: &str = "en";
+
+/// Resolves messages along each locale's fallback chain. The translator's own "current locale"
+/// is never used: every lookup names its locale, so two windows can show two languages.
+static I18N: I18n = I18n::new(&CATALOG);
+
+fn locales() -> &'static [LocaleInfo] {
+    CATALOG.locales()
+}
+
+/// The catalog's locale IDs in `locales.json` order, `en` first.
+pub fn supported_locales() -> &'static [&'static str] {
+    static IDS: OnceLock<Box<[&'static str]>> = OnceLock::new();
+    IDS.get_or_init(|| locales().iter().map(LocaleInfo::id).collect())
+}
+
+/// The index of the catalog locale whose ID or tag is `id`, ignoring ASCII case and treating
+/// `_` as `-`.
+fn find_exact(id: &str) -> Option<usize> {
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let same = |a: &str| {
+        a.len() == id.len()
+            && a.bytes().zip(id.bytes()).all(|(x, y)| {
+                let y = if y == b'_' { b'-' } else { y };
+                x.eq_ignore_ascii_case(&y)
+            })
+    };
+    locales().iter().position(|l| same(l.id()) || same(l.tag()))
+}
+
+/// The best catalog locale for `preferred` BCP 47 tags, most wanted first. Pseudo-locales
+/// (`en-XA`, `ar-XB`) never match. `rune_i18n::negotiate` drops them only from the supported
+/// list, so a preferred `en-XA` would still match `en`; they are skipped here first.
+fn negotiate_index<'a>(preferred: impl IntoIterator<Item = &'a str>) -> Option<usize> {
+    let tags: Vec<&str> = locales().iter().map(LocaleInfo::tag).collect();
+    rune_i18n::negotiate(preferred.into_iter().filter(|t| !is_pseudo_tag(t)), &tags)
+}
+
+/// Whether a BCP 47 tag carries a pseudo-locale region subtag (`XA` or `XB`).
+fn is_pseudo_tag(tag: &str) -> bool {
+    tag.split(['-', '_'])
+        .skip(1)
+        .any(|sub| sub.eq_ignore_ascii_case("XA") || sub.eq_ignore_ascii_case("XB"))
+}
+
+/// The catalog index for `locale`: an exact ID first, then CLDR matching (`pt-BR` is `pt`,
+/// `zh-TW` is `zh-Hant`), else English.
+fn resolve_index(locale: &str) -> usize {
+    find_exact(locale)
+        .or_else(|| negotiate_index([locale.trim()]))
+        .unwrap_or(0)
+}
+
+/// The catalog locale ID that best serves `locale`, or `"en"` for anything unknown.
+pub fn resolve_locale(locale: &str) -> &'static str {
+    locales()
+        .get(resolve_index(locale))
+        .map_or(DEFAULT_LOCALE, LocaleInfo::id)
+}
+
+/// The catalog locale ID that best matches the user's languages, most preferred first, or
+/// `"en"` when none matches.
+pub fn negotiate_locale(langs: &[String]) -> &'static str {
+    negotiate_index(langs.iter().map(String::as_str))
+        .and_then(|i| locales().get(i))
+        .map_or(DEFAULT_LOCALE, LocaleInfo::id)
+}
+
+/// Whether `locale` resolves to a right-to-left catalog locale (Arabic or Hebrew).
+pub fn is_rtl_locale(locale: &str) -> bool {
+    locales()
+        .get(resolve_index(locale))
+        .is_some_and(LocaleInfo::rtl)
+}
+
+/// A resolved catalog locale for message lookups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Tr(usize);
+
+impl Tr {
+    pub(crate) fn new(locale: &str) -> Self {
+        Self(resolve_index(locale))
+    }
+
+    pub(crate) fn text(self, key: Key) -> &'static str {
+        I18N.text_in(self.0, key)
+    }
+
+    /// The message for `key` rendered as ICU MessageFormat with this locale's plural rules and
+    /// digits.
+    pub(crate) fn format(self, key: Key, args: &[(&str, Arg<'_>)]) -> String {
+        formats(self.0).format_icu(self.text(key), args)
+    }
+}
+
+fn formats(index: usize) -> &'static LocaleFormats {
+    static ALL: OnceLock<Box<[OnceLock<LocaleFormats>]>> = OnceLock::new();
+    let all = ALL.get_or_init(|| locales().iter().map(|_| OnceLock::new()).collect());
+    let index = index.min(all.len().saturating_sub(1));
+    let tag = locales().get(index).map_or(DEFAULT_LOCALE, LocaleInfo::tag);
+    match all.get(index) {
+        Some(cell) => cell.get_or_init(|| LocaleFormats::new(tag)),
+        None => {
+            static ROOT: OnceLock<LocaleFormats> = OnceLock::new();
+            ROOT.get_or_init(|| LocaleFormats::new(DEFAULT_LOCALE))
+        }
+    }
+}
+
+/// A value passed to an ICU placeholder.
+pub(crate) trait ToArg {
+    fn to_arg(&self) -> Arg<'_>;
+}
+
+impl ToArg for str {
+    fn to_arg(&self) -> Arg<'_> {
+        Arg::Text(self)
+    }
+}
+
+impl ToArg for String {
+    fn to_arg(&self) -> Arg<'_> {
+        Arg::Text(self)
+    }
+}
+
+impl<T: ToArg + ?Sized> ToArg for &T {
+    fn to_arg(&self) -> Arg<'_> {
+        (**self).to_arg()
+    }
+}
+
+impl ToArg for usize {
+    fn to_arg(&self) -> Arg<'_> {
+        Arg::Plural(*self as u64)
+    }
+}
+
+impl ToArg for u64 {
+    fn to_arg(&self) -> Arg<'_> {
+        Arg::Plural(*self)
+    }
+}
+
+pub(crate) fn arg<T: ToArg + ?Sized>(value: &T) -> Arg<'_> {
+    value.to_arg()
+}
+
+/// Looks up a catalog message: `t!(tr, "key")` for plain text, or
+/// `t!(tr, "key", name = value, ...)` to render ICU placeholders. The key is checked at
+/// compile time.
+macro_rules! t {
+    ($tr:expr, $key:literal) => {{
+        const KEY: ::rune_i18n::Key = ::rune_i18n::Key::named($crate::i18n::KEYS, $key);
+        $tr.text(KEY)
+    }};
+    ($tr:expr, $key:literal, $($name:ident = $value:expr),+ $(,)?) => {{
+        const KEY: ::rune_i18n::Key = ::rune_i18n::Key::named($crate::i18n::KEYS, $key);
+        $tr.format(KEY, &[$((stringify!($name), $crate::i18n::arg(&$value))),+])
+    }};
+}
+
+pub(crate) use t;

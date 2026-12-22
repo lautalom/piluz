@@ -3,11 +3,13 @@
 use std::ops::Range;
 
 use rune::{
-    Color, El, InlineImage, Link, Pixels, Span, SurfaceFit, TextStyle, Tx, col, el, rich, row, text,
+    Color, Direction, El, InlineImage, Link, Pixels, Span, SurfaceFit, TextStyle, Tx, col, el,
+    rich, row, text,
 };
 use zmodel::MessageId;
 use zrender::{Block, CodeSpan, Inline, RenderDoc};
 
+use crate::i18n::{Tr, t};
 use crate::state::{HasViewState, PiluzViewState};
 use crate::theme::{BODY, HEADING, IMAGE_MAX, MONO, MONO_SMALL, Palette, SMALL};
 
@@ -99,10 +101,19 @@ struct RunStyle {
     bg: Option<Color>,
 }
 
+/// First strong isolate and pop directional isolate: text between them lays out left to right
+/// whatever surrounds it, as HTML's `<bdi dir="ltr">` does.
+const LRI: char = '\u{2066}';
+const PDI: char = '\u{2069}';
+
 /// Accumulates inlines into one wrapped, selectable rich text element.
 struct RichText<'a> {
     view: &'a PiluzViewState,
     p: &'a Palette,
+    tr: Tr,
+    /// The window lays out right to left, so inline code and bare URLs are isolated as
+    /// left-to-right runs, keeping `-p zui` or a trailing `/` where they belong.
+    isolate_ltr: bool,
     text: String,
     spans: Vec<Span>,
     strikes: Vec<(usize, usize, Option<Color>)>,
@@ -115,6 +126,8 @@ impl<'a> RichText<'a> {
         Self {
             view,
             p,
+            tr: view.tr(),
+            isolate_ltr: view.is_rtl(),
             text: String::new(),
             spans: Vec::new(),
             strikes: Vec::new(),
@@ -159,6 +172,17 @@ impl<'a> RichText<'a> {
             self.strikes.push((start, end, None));
         }
         start..end
+    }
+
+    /// Pushes `s` as one run, wrapped in LRI and PDI when the window is right to left.
+    fn ltr_run(&mut self, s: &str, style: RunStyle) -> Range<usize> {
+        if !self.isolate_ltr {
+            return self.run(s, style);
+        }
+        self.text.push(LRI);
+        let range = self.run(s, style);
+        self.text.push(PDI);
+        range
     }
 
     fn link(&mut self, range: Range<usize>, href: &str) {
@@ -206,7 +230,7 @@ impl<'a> RichText<'a> {
                 },
             ),
             Inline::Code(t) => {
-                self.run(
+                self.ltr_run(
                     t,
                     RunStyle {
                         mono: true,
@@ -216,16 +240,21 @@ impl<'a> RichText<'a> {
                 );
             }
             Inline::Link { href, content, .. } => {
-                let start = self.text.len();
-                self.inlines(
-                    content,
-                    RunStyle {
-                        color: Some(p.accent),
-                        ..style
-                    },
-                );
-                let end = self.text.len();
-                self.link(start..end, href);
+                let look = RunStyle {
+                    color: Some(p.accent),
+                    ..style
+                };
+                // A bare URL, where the link text is the address itself, stays left to right.
+                let bare_url = matches!(&content[..], [Inline::Text(t)] if t == href);
+                if bare_url {
+                    let range = self.ltr_run(href, look);
+                    self.link(range, href);
+                } else {
+                    let start = self.text.len();
+                    self.inlines(content, look);
+                    let end = self.text.len();
+                    self.link(start..end, href);
+                }
             }
             Inline::Mention { silent, label, .. } => {
                 let look = if *silent {
@@ -285,7 +314,7 @@ impl<'a> RichText<'a> {
             }
             Inline::InlineImage { src, alt } => {
                 let label = if alt.is_empty() {
-                    "image"
+                    t!(self.tr, "doc.image_inline")
                 } else {
                     alt.as_str()
                 };
@@ -319,7 +348,7 @@ impl<'a> RichText<'a> {
                 );
             }
             Inline::MathInline { tex } => {
-                self.run(
+                self.ltr_run(
                     tex,
                     RunStyle {
                         mono: true,
@@ -345,6 +374,7 @@ impl<'a> RichText<'a> {
             .font(font)
             .color(color)
             .w_full()
+            .dir(Direction::Auto)
             .selectable(selectable);
         if !strikes.is_empty() {
             e = e.strikes(strikes);
@@ -390,6 +420,7 @@ fn open_url<S: HasViewState>(url: String) -> impl Fn(&mut S) + 'static {
 struct DocCx<'a> {
     view: &'a PiluzViewState,
     p: &'a Palette,
+    tr: Tr,
     msg: MessageId,
     /// Index of the next spoiler, in document order.
     spoiler: usize,
@@ -442,14 +473,14 @@ impl DocCx<'_> {
             Block::Video { src, href } => media_card::<S>(
                 p,
                 "▶",
-                "Video",
+                t!(self.tr, "doc.video"),
                 src,
                 href.clone().unwrap_or_else(|| src.clone()),
             ),
             Block::Audio { src, original_url } => media_card::<S>(
                 p,
                 "♪",
-                "Audio",
+                t!(self.tr, "doc.audio"),
                 src,
                 original_url.clone().unwrap_or_else(|| src.clone()),
             ),
@@ -459,11 +490,16 @@ impl DocCx<'_> {
                 description,
                 image_url,
             } => self.link_embed::<S>(href, title, description, image_url.as_deref()),
-            Block::MathDisplay { tex } => col().w_full().role("math").label(tex.clone()).child(
-                rune_kit::Markdown::new(math_fence(tex))
-                    .build(&rune_kit::Kit::neutral(true))
-                    .key("tex"),
-            ),
+            Block::MathDisplay { tex } => col()
+                .w_full()
+                .role("math")
+                .label(tex.clone())
+                .dir(Direction::Ltr)
+                .child(
+                    rune_kit::Markdown::new(math_fence(tex))
+                        .build(&rune_kit::Kit::neutral(true))
+                        .key("tex"),
+                ),
             Block::Rule => el()
                 .w_full()
                 .h(1.0)
@@ -496,7 +532,7 @@ impl DocCx<'_> {
             s.end = s.end.min(len as u32);
         }
         let header = language.map(|lang| {
-            row().key("lang").child(
+            row().key("lang").a11y_hidden().child(
                 el().key("pill")
                     .h(20.0)
                     .px(8.0)
@@ -520,6 +556,11 @@ impl DocCx<'_> {
             .fill(p.code_bg)
             .border(1.0, p.hairline)
             .role("code")
+            .label(match language {
+                Some(lang) => t!(self.tr, "doc.code_in", language = lang),
+                None => t!(self.tr, "doc.code").to_owned(),
+            })
+            .dir(Direction::Ltr)
             .children(header)
             .child(
                 text(code)
@@ -640,14 +681,22 @@ impl DocCx<'_> {
         self.spoiler += 1;
         let key = (self.msg, index);
         let open = self.view.open_spoilers.contains(&key);
-        let label = if header.is_empty() {
-            let mut r = RichText::new(self.view, p);
-            r.run("Spoiler", RunStyle::default());
-            r
+        let mut label = RichText::new(self.view, p);
+        if header.is_empty() {
+            label.run(t!(self.tr, "doc.spoiler"), RunStyle::default());
         } else {
-            let mut r = RichText::new(self.view, p);
-            r.inlines(header, RunStyle::default());
-            r
+            label.inlines(header, RunStyle::default());
+        }
+        // The button's name is the header text it shows; `expanded` says whether it is open.
+        let name: String = label
+            .text
+            .chars()
+            .filter(|c| !matches!(*c, LRI | PDI))
+            .collect();
+        let chevron = match (open, self.view.is_rtl()) {
+            (true, _) => "▾",
+            (false, false) => "▸",
+            (false, true) => "◂",
         };
         let header_row = row()
             .key("header")
@@ -657,8 +706,8 @@ impl DocCx<'_> {
             .py(6.0)
             .center_y()
             .role("button")
-            .label(if open { "Hide spoiler" } else { "Show spoiler" })
-            .checked(open)
+            .label(name)
+            .expanded(open)
             .hover(p.raised)
             .on_press(move |s: &mut S| {
                 let set = &mut s.view_state_mut().open_spoilers;
@@ -667,7 +716,7 @@ impl DocCx<'_> {
                 }
             })
             .child(
-                text(if open { "▾" } else { "▸" })
+                text(chevron)
                     .key("chevron")
                     .font(BODY)
                     .color(p.text_muted)
@@ -711,7 +760,11 @@ impl DocCx<'_> {
     ) -> El {
         let p = self.p;
         let target = href.unwrap_or(src).to_owned();
-        let label = if alt.is_empty() { "Image" } else { alt };
+        let label = if alt.is_empty() {
+            t!(self.tr, "doc.image")
+        } else {
+            alt
+        };
         match self.view.media.get(src) {
             Some(px) => {
                 let (w, h) = px.size();
@@ -728,7 +781,7 @@ impl DocCx<'_> {
                     fit_within(w as f32, h as f32, IMAGE_MAX)
                 });
                 let caption = if alt.is_empty() {
-                    "Loading image..."
+                    t!(self.tr, "doc.loading_image")
                 } else {
                     alt
                 };
@@ -767,14 +820,21 @@ impl DocCx<'_> {
                 .pixels_fit(px, SurfaceFit::Fill)
                 .a11y_hidden()
         });
-        let description = (!description.is_empty()).then(|| {
+        let description_text = (!description.is_empty()).then(|| {
             text(description.to_owned())
                 .key("description")
                 .font(SMALL)
                 .color(p.text_muted)
+                .dir(Direction::Auto)
                 .w_full()
                 .wrap()
+                .a11y_hidden()
         });
+        let label = if description.is_empty() {
+            title.to_owned()
+        } else {
+            format!("{title}: {description}")
+        };
         row()
             .max_w(IMAGE_MAX.0)
             .gap(10.0)
@@ -784,7 +844,7 @@ impl DocCx<'_> {
             .fill(p.raised)
             .border_sides([0.0, 0.0, 0.0, 3.0], p.accent)
             .role("link")
-            .label(title.to_owned())
+            .label(label)
             .on_press(open_url::<S>(href.to_owned()))
             .children(thumb)
             .child(
@@ -798,10 +858,12 @@ impl DocCx<'_> {
                             .key("title")
                             .font(HEADING)
                             .color(p.accent)
+                            .dir(Direction::Auto)
                             .w_full()
-                            .wrap(),
+                            .wrap()
+                            .a11y_hidden(),
                     )
-                    .children(description),
+                    .children(description_text),
             )
     }
 }
@@ -813,6 +875,7 @@ fn media_card<S: HasViewState>(
     src: &str,
     target: String,
 ) -> El {
+    let file = file_name(src);
     row()
         .w(320.0)
         .h(48.0)
@@ -823,7 +886,7 @@ fn media_card<S: HasViewState>(
         .fill(p.raised)
         .border(1.0, p.hairline)
         .role("link")
-        .label(format!("Open {}", kind.to_lowercase()))
+        .label(format!("{kind} {file}"))
         .on_press(open_url::<S>(target))
         .child(
             el().key("icon")
@@ -831,6 +894,7 @@ fn media_card<S: HasViewState>(
                 .radius(14.0)
                 .center()
                 .fill(p.accent)
+                .a11y_hidden()
                 .child(
                     text(icon)
                         .key("glyph")
@@ -847,10 +911,11 @@ fn media_card<S: HasViewState>(
                 .gap(2.0)
                 .child(text(kind).key("kind").font(HEADING).color(p.text))
                 .child(
-                    text(file_name(src).to_owned())
+                    text(file.to_owned())
                         .key("file")
                         .font(SMALL)
                         .color(p.text_muted)
+                        .dir(Direction::Ltr)
                         .truncate(),
                 ),
         )
@@ -866,12 +931,14 @@ pub(crate) fn render_doc<S: HasViewState>(
     let mut cx = DocCx {
         view,
         p,
+        tr: view.tr(),
         msg,
         spoiler: 0,
     };
     col()
         .key("body")
         .w_full()
+        .dir(Direction::Auto)
         .gap(6.0)
         .children(cx.blocks::<S>(&doc.blocks, 0))
 }

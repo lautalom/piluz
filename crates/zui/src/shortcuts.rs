@@ -23,21 +23,64 @@ use crate::state::{HasViewState, PiluzViewState};
 /// Key of the search field in the Conversation pane header.
 pub(crate) const SEARCH_INPUT: &str = "search-input";
 
+/// The keys of one shortcut in the help overlay. Key names that read differently by locale
+/// are looked up when the overlay draws.
+#[derive(Clone, Copy)]
+pub(crate) enum ShortcutKeys {
+    Literal(&'static str),
+    /// A letter, then the localized name of an arrow key.
+    LetterOr(&'static str, ArrowKey),
+    Escape,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ArrowKey {
+    Down,
+    Up,
+}
+
+/// What a shortcut does, as a catalog key looked up when the overlay draws.
+#[derive(Clone, Copy)]
+pub(crate) enum ShortcutAction {
+    SwitchOrg,
+    Inbox,
+    Feed,
+    Starred,
+    Mentions,
+    Search,
+    Next,
+    Previous,
+    Reply,
+    NewTopic,
+    Mute,
+    Help,
+    Escape,
+}
+
 /// Every shortcut with its description, for the help overlay.
-pub(crate) const SHORTCUTS: &[(&str, &str)] = &[
-    ("Ctrl+1 … Ctrl+9", "Switch to Organization 1–9"),
-    ("i", "Inbox"),
-    ("a", "Combined Feed"),
-    ("*", "Starred messages"),
-    ("@", "Mentions"),
-    ("/", "Search"),
-    ("j / Down", "Next message"),
-    ("k / Up", "Previous message"),
-    ("r", "Open the selected message's Conversation, or reply"),
-    ("c", "New Topic in this Channel"),
-    ("Shift+M", "Mute or unmute this Topic"),
-    ("?", "Show or hide this list"),
-    ("Escape", "Close, dismiss, or leave search"),
+pub(crate) const SHORTCUTS: &[(ShortcutKeys, ShortcutAction)] = &[
+    (
+        ShortcutKeys::Literal("Ctrl+1 … Ctrl+9"),
+        ShortcutAction::SwitchOrg,
+    ),
+    (ShortcutKeys::Literal("i"), ShortcutAction::Inbox),
+    (ShortcutKeys::Literal("a"), ShortcutAction::Feed),
+    (ShortcutKeys::Literal("*"), ShortcutAction::Starred),
+    (ShortcutKeys::Literal("@"), ShortcutAction::Mentions),
+    (ShortcutKeys::Literal("/"), ShortcutAction::Search),
+    (
+        ShortcutKeys::LetterOr("j", ArrowKey::Down),
+        ShortcutAction::Next,
+    ),
+    (
+        ShortcutKeys::LetterOr("k", ArrowKey::Up),
+        ShortcutAction::Previous,
+    ),
+    (ShortcutKeys::Literal("r"), ShortcutAction::Reply),
+    (ShortcutKeys::Literal("c"), ShortcutAction::NewTopic),
+    (ShortcutKeys::Literal("Shift+M"), ShortcutAction::Mute),
+    (ShortcutKeys::Literal("?"), ShortcutAction::Help),
+    (ShortcutKeys::Escape, ShortcutAction::Escape),
 ];
 
 /// The Organization index (0-based) for `Cmd/Ctrl+1` to `Cmd/Ctrl+9`.

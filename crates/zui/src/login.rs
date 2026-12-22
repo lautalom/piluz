@@ -1,13 +1,22 @@
-//! The add-Organization form: server URL, email, and API key.
+//! The add-Organization form: server URL, browser sign-in, and the email and API key fields.
+//!
+//! "Check server" asks `app` for the server's browser sign-in methods. Browser sign-in returns
+//! through a `zulip://` link, so its buttons stay disabled until the user lets Piluz handle
+//! those links; Piluz never claims the scheme on its own.
 
-use rune::{Align, Autofill, El, TextEdit, col, el, row, text, text_input};
+use rune::{Align, Autofill, Direction, El, TextEdit, col, el, row, text, text_input};
 
-use crate::state::{HasViewState, LoginFormState, PiluzViewState};
+use crate::i18n::{Tr, t};
+use crate::state::{
+    HasViewState, LoginFormState, PendingSsoCheck, PendingSsoStart, PiluzViewState, UrlSchemeAction,
+};
 use crate::theme::{BODY, HEADING, Palette, SMALL, TITLE};
 
 /// Validates the form and queues the login for `app`.
 fn submit<S: HasViewState>(s: &mut S) {
-    let login = &mut s.view_state_mut().login;
+    let v = s.view_state_mut();
+    let tr = v.tr();
+    let login = &mut v.login;
     if login.submitting {
         return;
     }
@@ -15,14 +24,66 @@ fn submit<S: HasViewState>(s: &mut S) {
         Some(sub) => {
             login.error = None;
             login.submitting = true;
-            s.view_state_mut().pending_login = Some(sub);
+            v.pending_login = Some(sub);
         }
         None => {
-            login.error = Some("Fill in the server URL, email, and API key.".to_owned());
+            login.error = Some(t!(tr, "login.missing_fields").to_owned());
         }
     }
 }
 
+/// Whether "Check server" can run now.
+fn can_check_server(login: &LoginFormState) -> bool {
+    !(login.sso_checking || login.submitting || login.sso_in_progress.is_some())
+}
+
+/// Queues a sign-in method check for the trimmed server URL, or explains that it is blank.
+fn check_server<S: HasViewState>(s: &mut S) {
+    let v = s.view_state_mut();
+    let tr = v.tr();
+    let login = &mut v.login;
+    if !can_check_server(login) {
+        return;
+    }
+    let realm_url = login.realm_url.text.trim().to_owned();
+    if realm_url.is_empty() {
+        login.sso_error = Some(t!(tr, "login.missing_url").to_owned());
+        return;
+    }
+    login.sso_error = None;
+    login.sso_checking = true;
+    v.pending_sso_check = Some(PendingSsoCheck { realm_url });
+}
+
+/// Queues the browser sign-in for method `index`, when the `zulip://` handler is allowed and
+/// nothing else is in flight.
+fn start_sso<S: HasViewState>(s: &mut S, index: usize) {
+    let v = s.view_state_mut();
+    let login = &mut v.login;
+    if !login.zulip_scheme_opted_in || login.sso_in_progress.is_some() || login.submitting {
+        return;
+    }
+    let Some(method) = login.sso_methods.get(index) else {
+        return;
+    };
+    let start = PendingSsoStart {
+        realm_url: login.realm_url.text.trim().to_owned(),
+        method_name: method.name.clone(),
+        login_url: method.login_url.clone(),
+    };
+    login.sso_in_progress = Some(method.display_name.clone());
+    login.sso_error = None;
+    v.pending_sso_start = Some(start);
+}
+
+fn cancel_sso<S: HasViewState>(s: &mut S) {
+    let v = s.view_state_mut();
+    if v.login.sso_in_progress.take().is_some() {
+        v.pending_sso_cancel = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn field<S: HasViewState>(
     p: &Palette,
     key: &'static str,
@@ -32,6 +93,7 @@ fn field<S: HasViewState>(
     autofill: Autofill,
     bind: fn(&mut LoginFormState) -> &mut TextEdit,
 ) -> El {
+    // URLs, email addresses, and API keys read left to right in every locale.
     let input = text_input(edit, BODY)
         .autofill(autofill)
         .key("input")
@@ -39,6 +101,7 @@ fn field<S: HasViewState>(
         .label(label)
         .placeholder(placeholder, p.text_faint)
         .color(p.text)
+        .dir(Direction::Ltr)
         .w_full()
         .h(34.0)
         .px(10.0)
@@ -69,18 +132,20 @@ fn field<S: HasViewState>(
         .child(input)
 }
 
-fn button(p: &Palette, key: &'static str, label: &'static str, primary: bool) -> El {
-    el().key(key)
+/// A form button. `a11y` is its accessible name and starts with the visible `label`.
+fn button(p: &Palette, key: impl Into<String>, label: &str, a11y: &str, primary: bool) -> El {
+    el().key(key.into())
         .role("button")
-        .label(label)
+        .label(a11y.to_owned())
         .h(34.0)
+        .min_w(34.0)
         .px(16.0)
         .radius(6.0)
         .center()
         .fill(if primary { p.accent } else { p.raised })
         .border(1.0, if primary { p.accent } else { p.hairline })
         .child(
-            text(label)
+            text(label.to_owned())
                 .key("text")
                 .font(HEADING)
                 .color(if primary { p.accent_text } else { p.text })
@@ -88,61 +153,223 @@ fn button(p: &Palette, key: &'static str, label: &'static str, primary: bool) ->
         )
 }
 
-/// The login panel, centred in the area right of the Organization rail.
-pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) -> El {
-    let login = &view.login;
-    let can_cancel = !view.organizations.is_empty();
-    let error = login.error.as_ref().map(|msg| {
+/// A message box: an error (`role="alert"`) or a notice (`role="note"`).
+fn message_box(p: &Palette, key: &'static str, msg: &str, alert: bool) -> El {
+    let (fill, border) = if alert {
+        (p.danger.alpha(0.15), p.danger)
+    } else {
+        (p.raised, p.hairline)
+    };
+    row()
+        .key(key)
+        .role(if alert { "alert" } else { "note" })
+        .label(msg.to_owned())
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .radius(6.0)
+        .fill(fill)
+        .border(1.0, border)
+        .child(
+            text(msg.to_owned())
+                .key("text")
+                .font(SMALL)
+                .color(p.text)
+                .w_full()
+                .wrap()
+                .a11y_hidden(),
+        )
+}
+
+/// The browser sign-in section: the `zulip://` opt-in or restore control, one button per
+/// method, and the waiting message with its Cancel button.
+fn sso_section<S: HasViewState>(p: &Palette, tr: Tr, login: &LoginFormState) -> Option<El> {
+    if login.sso_methods.is_empty() {
+        return None;
+    }
+    let scheme = if login.zulip_scheme_opted_in {
         row()
-            .key("error")
-            .role("alert")
-            .label(msg.clone())
+            .key("zulip-scheme")
             .w_full()
-            .px(10.0)
-            .py(8.0)
-            .radius(6.0)
-            .fill(p.danger.alpha(0.15))
-            .border(1.0, p.danger)
+            .gap(8.0)
+            .center_y()
             .child(
-                text(msg.clone())
+                text(t!(tr, "login.sso_scheme_ready"))
                     .key("text")
                     .font(SMALL)
+                    .color(p.text_muted)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(
+                button(
+                    p,
+                    "zulip-sso-restore",
+                    t!(tr, "login.sso_restore"),
+                    t!(tr, "login.sso_restore"),
+                    false,
+                )
+                .disabled(login.sso_in_progress.is_some())
+                .on_press(|s: &mut S| {
+                    s.view_state_mut().pending_url_scheme_action =
+                        Some(UrlSchemeAction::RestoreZulipSso);
+                }),
+            )
+    } else {
+        let mut notice = t!(tr, "login.sso_scheme_notice").to_owned();
+        if login.zulip_scheme_owned_by_other {
+            notice.push(' ');
+            notice.push_str(t!(tr, "login.sso_scheme_owned"));
+        }
+        col()
+            .key("zulip-scheme")
+            .w_full()
+            .gap(8.0)
+            .child(message_box(p, "notice", &notice, false))
+            .child(
+                row().key("opt-in-row").w_full().justify_end().child(
+                    button(
+                        p,
+                        "zulip-sso-opt-in",
+                        t!(tr, "login.sso_opt_in"),
+                        t!(tr, "login.sso_opt_in"),
+                        false,
+                    )
+                    .on_press(|s: &mut S| {
+                        s.view_state_mut().pending_url_scheme_action =
+                            Some(UrlSchemeAction::OptInZulipSso);
+                    }),
+                ),
+            )
+    };
+    let status = login
+        .zulip_scheme_status
+        .as_deref()
+        .map(|msg| message_box(p, "zulip-scheme-status", msg, false).role("status"));
+    let methods_disabled =
+        !login.zulip_scheme_opted_in || login.sso_in_progress.is_some() || login.submitting;
+    let methods = login.sso_methods.iter().enumerate().map(|(i, m)| {
+        let label = t!(tr, "login.sso_method", name = m.display_name);
+        button(p, format!("sso-method-{i}"), &label, &label, false)
+            .w_full()
+            .disabled(methods_disabled)
+            .on_press(move |s: &mut S| start_sso(s, i))
+    });
+    let waiting = login.sso_in_progress.as_deref().map(|name| {
+        row()
+            .key("sso-waiting")
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(t!(tr, "login.sso_waiting", name = name))
+                    .key("text")
+                    .role("status")
+                    .font(SMALL)
                     .color(p.text)
-                    .w_full()
-                    .wrap()
-                    .a11y_hidden(),
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(
+                button(
+                    p,
+                    "sso-cancel",
+                    t!(tr, "login.cancel"),
+                    t!(tr, "login.sso_cancel"),
+                    false,
+                )
+                .on_press(|s: &mut S| cancel_sso(s)),
             )
     });
+    Some(
+        col()
+            .key("sso")
+            .role("group")
+            .label(t!(tr, "login.sso_title"))
+            .w_full()
+            .gap(8.0)
+            .child(
+                text(t!(tr, "login.sso_title"))
+                    .key("title")
+                    .role("heading")
+                    .font(HEADING)
+                    .color(p.text),
+            )
+            .child(scheme)
+            .children(status)
+            .child(col().key("methods").w_full().gap(6.0).children(methods))
+            .children(waiting),
+    )
+}
+
+/// The login panel, centred in the area right of the Organization rail.
+pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) -> El {
+    let tr = view.tr();
+    let login = &view.login;
+    let can_cancel = !view.organizations.is_empty();
+    let error = login
+        .error
+        .as_deref()
+        .map(|msg| message_box(p, "error", msg, true));
+    let sso_error = login
+        .sso_error
+        .as_deref()
+        .map(|msg| message_box(p, "sso-error", msg, true));
     let api_key = field::<S>(
         p,
         "api-key",
-        "API key",
-        "Personal API key",
+        t!(tr, "login.api_key"),
+        t!(tr, "login.api_key_placeholder"),
         &login.api_key,
         Autofill::CurrentPassword,
         |l| &mut l.api_key,
     );
     let sign_in_label = if login.submitting {
-        "Signing in…"
+        t!(tr, "login.signing_in")
     } else {
-        "Sign in"
+        t!(tr, "login.sign_in")
     };
-    let sign_in = button(p, "sign-in", sign_in_label, true)
+    let sign_in = button(p, "sign-in", sign_in_label, sign_in_label, true)
         .disabled(login.submitting)
         .on_press(|s: &mut S| submit(s));
     let cancel = can_cancel.then(|| {
-        button(p, "cancel", "Cancel", false).on_press(|s: &mut S| {
+        button(
+            p,
+            "cancel",
+            t!(tr, "login.cancel"),
+            t!(tr, "login.cancel"),
+            false,
+        )
+        .on_press(|s: &mut S| {
             let login = &mut s.view_state_mut().login;
             login.open = false;
             login.error = None;
         })
     });
+    let check_label = if login.sso_checking {
+        t!(tr, "login.checking_server")
+    } else {
+        t!(tr, "login.check_server")
+    };
+    let check = button(p, "check-server", check_label, check_label, false)
+        .disabled(!can_check_server(login))
+        .on_press(|s: &mut S| check_server(s));
+    let sso = sso_section::<S>(p, tr, login);
+    let api_key_title = sso.is_some().then(|| {
+        text(t!(tr, "login.api_key_title"))
+            .key("api-key-title")
+            .role("heading")
+            .font(HEADING)
+            .color(p.text)
+    });
 
     let card = col()
         .key("login-card")
         .role("dialog")
-        .label("Add an Organization")
-        .w(380.0)
+        .label(t!(tr, "login.title"))
+        .w(400.0)
         .gap(14.0)
         .padding(24.0)
         .radius(12.0)
@@ -153,13 +380,14 @@ pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) ->
                 .key("intro")
                 .gap(4.0)
                 .child(
-                    text("Add an Organization")
+                    text(t!(tr, "login.title"))
                         .key("title")
+                        .role("heading")
                         .font(TITLE)
                         .color(p.text),
                 )
                 .child(
-                    text("Sign in with your Zulip email and API key (Settings › Account & privacy › API key).")
+                    text(t!(tr, "login.hint"))
                         .key("hint")
                         .font(SMALL)
                         .color(p.text_muted)
@@ -168,28 +396,34 @@ pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) ->
                 ),
         )
         .children(error)
+        .child(field::<S>(
+            p,
+            "server-url",
+            t!(tr, "login.server_url"),
+            "https://chat.example.com",
+            &login.realm_url,
+            Autofill::Url,
+            |l| &mut l.realm_url,
+        ))
         .child(
-            field::<S>(
-                p,
-                "server-url",
-                "Server URL",
-                "https://chat.example.com",
-                &login.realm_url,
-                Autofill::Url,
-                |l| &mut l.realm_url,
-            ),
+            row()
+                .key("server-actions")
+                .w_full()
+                .justify_end()
+                .child(check),
         )
-        .child(
-            field::<S>(
-                p,
-                "email",
-                "Email",
-                "you@example.com",
-                &login.email,
-                Autofill::Email,
-                |l| &mut l.email,
-            ),
-        )
+        .children(sso_error)
+        .children(sso)
+        .children(api_key_title)
+        .child(field::<S>(
+            p,
+            "email",
+            t!(tr, "login.email"),
+            "you@example.com",
+            &login.email,
+            Autofill::Email,
+            |l| &mut l.email,
+        ))
         .child(api_key)
         .child(
             row()
@@ -208,5 +442,16 @@ pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) ->
         .h_full()
         .center()
         .fill(p.content)
-        .child(card)
+        .child(
+            col()
+                .key("login-scroll")
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                })
+                .w_full()
+                .max_h_full()
+                .items_center()
+                .py(16.0)
+                .child(card),
+        )
 }

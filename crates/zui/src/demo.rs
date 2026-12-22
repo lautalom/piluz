@@ -10,7 +10,7 @@ use zmodel::{
     UserId, UserSummary, WidgetView,
 };
 
-use crate::PiluzViewState;
+use crate::{PiluzViewState, SsoMethodItem, UpdateNotice};
 
 /// The demo Organization's URL; every relative URL in the demo HTML resolves against it.
 pub const DEMO_REALM: &str = "https://chat.zune.test/";
@@ -435,6 +435,79 @@ pub fn demo_daily_driver_app_state() -> AppState {
     app
 }
 
+/// The Organization in [`demo_rtl_app_state`].
+const RTL_REALM: &str = "https://shams.zune.test/";
+
+/// An Arabic message mixing a URL, inline code, and an English product name into the text.
+const RTL_MIXED_HTML: &str = concat!(
+    "<p>صباح الخير يا فريق! نسخة Piluz 0.2 جاهزة للتجربة على ",
+    "<a href=\"https://shams.zune.test/releases/0.2\">https://shams.zune.test/releases/0.2</a>. ",
+    "شغّلوا <code>cargo test -p zui</code> قبل الدمج من فضلكم.</p>",
+);
+
+/// Arabic text around a code block that must stay left to right.
+const RTL_CODE_HTML: &str = concat!(
+    "<p>هذا هو التغيير في دالة <code>set_locale</code>:</p>",
+    "<div class=\"codehilite\" data-code-language=\"Rust\"><pre><span></span><code>",
+    "<span class=\"k\">fn</span><span class=\"w\"> </span><span class=\"nf\">main</span>",
+    "<span class=\"p\">()</span><span class=\"w\"> </span><span class=\"p\">{</span>\n",
+    "<span class=\"w\">    </span><span class=\"n\">view</span><span class=\"p\">.</span>",
+    "<span class=\"n\">set_locale</span><span class=\"p\">(</span>",
+    "<span class=\"s\">\"ar\"</span><span class=\"p\">);</span>",
+    "<span class=\"w\"> </span><span class=\"c1\">// RTL</span>\n",
+    "<span class=\"p\">}</span>\n</code></pre></div>",
+);
+
+/// An English message in the Arabic Organization, which keeps its own direction.
+const RTL_ENGLISH_HTML: &str =
+    "<p>Thanks! I checked the layout in Hebrew too, and the sidebar mirrors correctly.</p>";
+
+/// A right-to-left demo model: an Arabic Organization with Arabic Channel and Topic names,
+/// and messages that mix Arabic with English, inline code, a URL, and a code block.
+pub fn demo_rtl_app_state() -> AppState {
+    let id = AccountId("shams".to_owned());
+    let mut acct = AccountState::new(id.clone(), RTL_REALM);
+    acct.realm_name = "فريق شمس".to_owned();
+    acct.user_id = Some(ME);
+    acct.connection = ConnectionState::Connected;
+    let layla = (IAGO, "ليلى حداد");
+    let omar = (CORDELIA, "عمر الخطيب");
+    let me = (ME, "Ada Lovelace");
+    acct.users = [user(ME, me.1), user(IAGO, layla.1), user(CORDELIA, omar.1)]
+        .into_iter()
+        .collect();
+    acct.channels = [
+        channel(GENERAL, "عام", "#76ce90", true),
+        channel(DESIGN, "التصميم", "#a6c7e5", false),
+    ]
+    .into_iter()
+    .collect();
+    let topic_name = "إطلاق النسخة 0.2";
+    acct.apply_topics(GENERAL, vec![topic(topic_name, 203), topic("ترحيب", 150)]);
+    acct.apply_topics(DESIGN, vec![topic("الأيقونات", 120)]);
+    acct.note_dm(ConversationKey::direct_message([ME, IAGO]), MessageId(140));
+    acct.unread
+        .add_channel_message(MessageId(120), DESIGN, "الأيقونات");
+
+    let open = ConversationKey::channel_topic(GENERAL, topic_name);
+    acct.active_conversation = Some(open.clone());
+    acct.messages.reset(Some(open.clone()));
+    // 2026-12-20 09:15 UTC and onwards.
+    let t0 = 1_797_758_100;
+    for view in [
+        message(201, layla, t0, &open, RTL_MIXED_HTML, None),
+        message(202, omar, t0 + 240, &open, RTL_CODE_HTML, None),
+        message(203, me, t0 + 600, &open, RTL_ENGLISH_HTML, None),
+    ] {
+        acct.messages.upsert(view);
+    }
+    AppState {
+        accounts: vec![acct],
+        active_account: Some(id),
+        now_ms: 0,
+    }
+}
+
 impl PiluzViewState {
     /// A populated window for screenshots and manual checks: [`demo_app_state`] projected with
     /// the login form closed.
@@ -460,5 +533,40 @@ impl PiluzViewState {
     /// [`demo_daily_driver_app_state`] projected for the `m4-daily` scene.
     pub fn demo_daily_driver() -> Self {
         Self::from_app_state(&demo_daily_driver_app_state())
+    }
+
+    /// [`demo_rtl_app_state`] drawn in Arabic, right to left.
+    pub fn demo_rtl() -> Self {
+        let mut view = Self::default();
+        view.set_locale("ar");
+        view.sync_from_app_state(&demo_rtl_app_state());
+        view
+    }
+
+    /// The login form for `https://chat.example.org` after "Check server" found two browser
+    /// sign-in methods, with `zulip://` owned by another app and not yet allowed, plus an
+    /// update notice in the status bar.
+    pub fn demo_login_sso() -> Self {
+        let mut view = Self::from_app_state(&AppState::default());
+        view.login.open = true;
+        view.login.realm_url = rune::TextEdit::new("https://chat.example.org");
+        view.login.sso_methods = vec![
+            SsoMethodItem {
+                name: "github".to_owned(),
+                display_name: "GitHub".to_owned(),
+                login_url: "https://chat.example.org/accounts/login/social/github".to_owned(),
+            },
+            SsoMethodItem {
+                name: "saml:okta".to_owned(),
+                display_name: "SAML SSO".to_owned(),
+                login_url: "https://chat.example.org/accounts/login/social/saml/okta".to_owned(),
+            },
+        ];
+        view.login.zulip_scheme_owned_by_other = true;
+        view.available_update = Some(UpdateNotice {
+            version: "0.2.0".to_owned(),
+            notes_url: Some("https://piluz.zune.test/releases/0.2.0".to_owned()),
+        });
+        view
     }
 }

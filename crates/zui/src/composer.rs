@@ -11,7 +11,8 @@ use std::fmt;
 use std::path::PathBuf;
 
 use rune::{
-    Align, El, FileDialogOptions, Key, KeyEvent, TextEdit, Tx, col, el, row, text, text_input,
+    Align, Direction, El, FileDialogOptions, Key, KeyEvent, TextEdit, Tx, col, el, row, text,
+    text_input,
 };
 use zmodel::{
     AccountId, AccountState, AppState, ChannelId, ConnectionState, ConversationKey, DraftKey,
@@ -23,6 +24,7 @@ use crate::autocomplete::{
     suggestions,
 };
 use crate::emoji::{EmojiEntry, search_emoji};
+use crate::i18n::t;
 use crate::state::{HasViewState, PiluzViewState};
 use crate::theme::{BODY, HEADING, Palette, SMALL};
 
@@ -595,10 +597,11 @@ impl PiluzViewState {
 
 // Views.
 
-fn small_button(p: &Palette, key: &'static str, label: &str, primary: bool) -> El {
+/// A labelled button. `a11y` is its accessible name, which starts with the visible `label`.
+fn small_button(p: &Palette, key: &'static str, label: &str, a11y: &str, primary: bool) -> El {
     el().key(key)
         .role("button")
-        .label(label.to_owned())
+        .label(a11y.to_owned())
         .h(28.0)
         .px(10.0)
         .radius(6.0)
@@ -667,6 +670,7 @@ fn banner(p: &Palette, key: &'static str, role: &'static str, message: &str, dan
 }
 
 fn banners<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
+    let tr = v.tr();
     let c = &v.composer;
     let mut out = Vec::new();
     if v.status.has_accounts && v.status.connection != ConnectionState::Connected {
@@ -674,24 +678,32 @@ fn banners<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
             p,
             "offline",
             "status",
-            "Offline. Drafts are kept; sending waits for a connection.",
+            t!(tr, "composer.offline"),
             false,
         ));
     }
+    let retry = t!(tr, "composer.retry");
+    let dismiss = t!(tr, "composer.dismiss");
     match &c.send_state {
         SendState::Idle => {}
-        SendState::Sending => out.push(banner(p, "send-status", "status", "Sending...", false)),
+        SendState::Sending => out.push(banner(
+            p,
+            "send-status",
+            "status",
+            t!(tr, "composer.sending"),
+            false,
+        )),
         SendState::Failed { reason } => {
             let key = v.active_draft_key();
             let mut b = banner(p, "send-error", "alert", reason, true);
             if let Some(key) = key {
-                b = b.child(
-                    small_button(p, "retry", "Retry", false).on_press(move |s: &mut S| {
+                b = b.child(small_button(p, "retry", retry, retry, false).on_press(
+                    move |s: &mut S| {
                         s.view_state_mut()
                             .pending_actions
                             .push(UiAction::RetrySend(key.clone()));
-                    }),
-                );
+                    },
+                ));
             }
             out.push(b);
         }
@@ -699,7 +711,13 @@ fn banners<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
     match &c.upload_state {
         UploadState::Idle => {}
         UploadState::Uploading => {
-            out.push(banner(p, "upload-status", "status", "Uploading...", false));
+            out.push(banner(
+                p,
+                "upload-status",
+                "status",
+                t!(tr, "composer.uploading"),
+                false,
+            ));
         }
         UploadState::Failed { reason } => {
             out.push(banner(p, "upload-error", "alert", reason, true));
@@ -707,7 +725,7 @@ fn banners<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
     }
     if let Some(reason) = &c.attach_error {
         out.push(banner(p, "attach-error", "alert", reason, true).child(
-            small_button(p, "dismiss", "Dismiss", false).on_press(|s: &mut S| {
+            small_button(p, "dismiss", dismiss, dismiss, false).on_press(|s: &mut S| {
                 s.view_state_mut().composer.attach_error = None;
             }),
         ));
@@ -719,8 +737,9 @@ fn banners<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
 /// the Conversation pane, so it shows in the read-only views too.
 pub(crate) fn write_error_banner<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
     let reason = v.composer.write_error.as_ref()?;
+    let dismiss = t!(v.tr(), "composer.dismiss");
     Some(banner(p, "write-error", "alert", reason, true).child(
-        small_button(p, "dismiss", "Dismiss", false).on_press(|s: &mut S| {
+        small_button(p, "dismiss", dismiss, dismiss, false).on_press(|s: &mut S| {
             s.view_state_mut()
                 .pending_actions
                 .push(UiAction::DismissWriteError);
@@ -798,7 +817,7 @@ fn autocomplete_popup<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Optio
         col()
             .key("autocomplete")
             .role("listbox")
-            .label("Suggestions")
+            .label(t!(v.tr(), "composer.suggestions"))
             .w_full()
             .padding(4.0)
             .gap(2.0)
@@ -818,14 +837,15 @@ fn picker_search<S: HasViewState>(s: &mut S) -> Option<&mut TextEdit> {
 
 pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
     let picker = v.emoji_picker.as_ref()?;
+    let tr = v.tr();
     let results = search_emoji(
         &picker.search.text,
         &v.composer.sources.custom_emoji,
         EMOJI_PICKER_LIMIT,
     );
     let title = match picker.target {
-        EmojiPickerTarget::Composer => "Insert emoji",
-        EmojiPickerTarget::Reaction(_) => "Add reaction",
+        EmojiPickerTarget::Composer => t!(tr, "composer.insert_emoji"),
+        EmojiPickerTarget::Reaction(_) => t!(tr, "message.react"),
     };
     let cells = results.into_iter().enumerate().map(|(i, entry)| {
         let shown = entry
@@ -854,8 +874,8 @@ pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
     let search = text_input(&picker.search, BODY)
         .key("emoji-search")
         .single_line()
-        .label("Search emoji")
-        .placeholder("Search emoji", p.text_faint)
+        .label(t!(tr, "composer.search_emoji"))
+        .placeholder(t!(tr, "composer.search_emoji"), p.text_faint)
         .color(p.text)
         .w_full()
         .h(30.0)
@@ -897,8 +917,14 @@ pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
                     .justify_between()
                     .child(text(title).key("title").font(HEADING).color(p.text))
                     .child(
-                        small_button(p, "emoji-close", "Close", false)
-                            .on_press(|s: &mut S| s.view_state_mut().emoji_picker = None),
+                        small_button(
+                            p,
+                            "emoji-close",
+                            t!(tr, "composer.close"),
+                            t!(tr, "composer.close_picker"),
+                            false,
+                        )
+                        .on_press(|s: &mut S| s.view_state_mut().emoji_picker = None),
                     ),
             )
             .child(search)
@@ -958,12 +984,13 @@ pub(crate) fn drop_files<S: HasViewState>(s: &mut S, paths: &[PathBuf], _tx: &mu
 /// body, and the Attach, Emoji, and Send buttons. The emoji picker and the write-error banner
 /// sit above it in the Conversation pane, which also draws them where the composer is hidden.
 pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let tr = v.tr();
     let c = &v.composer;
     let Some(mode) = &c.mode else {
         return row()
             .key("composer")
             .role("note")
-            .label("Pick a Conversation to write a message")
+            .label(t!(tr, "composer.pick_conversation"))
             .h(40.0)
             .mx(20.0)
             .mb(16.0)
@@ -973,7 +1000,7 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
             .fill(p.raised)
             .border(1.0, p.hairline)
             .child(
-                text("Pick a Conversation to write a message")
+                text(t!(tr, "composer.pick_conversation"))
                     .key("placeholder")
                     .font(BODY)
                     .color(p.text_faint)
@@ -982,10 +1009,12 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     };
     let placeholder = match mode {
         ComposerMode::Reply(_) if !v.conversation.title.is_empty() => {
-            format!("Message {}", v.conversation.title)
+            t!(tr, "composer.message_to", title = v.conversation.title)
         }
-        ComposerMode::Reply(_) => "Message".to_owned(),
-        ComposerMode::NewTopic { channel_name, .. } => format!("Message #{channel_name}"),
+        ComposerMode::Reply(_) => t!(tr, "composer.message").to_owned(),
+        ComposerMode::NewTopic { channel_name, .. } => {
+            t!(tr, "composer.message_channel", channel = channel_name)
+        }
     };
     let topic_row = match mode {
         ComposerMode::NewTopic { channel_name, .. } => Some(
@@ -995,7 +1024,7 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(
-                    text(format!("New topic in #{channel_name}"))
+                    text(t!(tr, "sidebar.new_topic_in", channel = channel_name))
                         .key("title")
                         .font(SMALL)
                         .color(p.text_muted),
@@ -1004,8 +1033,9 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                     text_input(&c.new_topic, BODY)
                         .key("topic-name")
                         .single_line()
-                        .label("Topic name")
-                        .placeholder("Topic name", p.text_faint)
+                        .label(t!(tr, "composer.topic_name"))
+                        .placeholder(t!(tr, "composer.topic_name"), p.text_faint)
+                        .dir(Direction::Auto)
                         .color(p.text)
                         .grow(1.0)
                         .min_w(0.0)
@@ -1021,16 +1051,23 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                         }),
                 )
                 .child(
-                    small_button(p, "leave-new-topic", "Cancel", false)
-                        .on_press(|s: &mut S| s.view_state_mut().leave_new_topic()),
+                    small_button(
+                        p,
+                        "leave-new-topic",
+                        t!(tr, "composer.cancel"),
+                        t!(tr, "composer.cancel_new_topic"),
+                        false,
+                    )
+                    .on_press(|s: &mut S| s.view_state_mut().leave_new_topic()),
                 ),
         ),
         ComposerMode::Reply(_) => None,
     };
     let body = text_input(&c.body, BODY)
         .key("body")
-        .label("Message")
+        .label(t!(tr, "composer.message"))
         .placeholder(placeholder, p.text_faint)
+        .dir(Direction::Auto)
         .color(p.text)
         .w_full()
         .min_h(40.0)
@@ -1063,42 +1100,71 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .w_full()
         .gap(6.0)
         .center_y()
-        .child(small_button(p, "attach", "Attach", false).on_press(attach::<S>))
         .child(
-            small_button(p, "emoji", "Emoji", false)
-                .checked(matches!(
+            small_button(
+                p,
+                "attach",
+                t!(tr, "composer.attach"),
+                t!(tr, "composer.attach_label"),
+                false,
+            )
+            .on_press(attach::<S>),
+        )
+        .child(
+            small_button(
+                p,
+                "emoji",
+                t!(tr, "composer.emoji"),
+                t!(tr, "composer.emoji_label"),
+                false,
+            )
+            .checked(matches!(
+                v.emoji_picker.as_ref().map(|e| e.target),
+                Some(EmojiPickerTarget::Composer)
+            ))
+            .on_press(|s: &mut S, tx: &mut Tx| {
+                let v = s.view_state_mut();
+                if matches!(
                     v.emoji_picker.as_ref().map(|e| e.target),
                     Some(EmojiPickerTarget::Composer)
-                ))
-                .on_press(|s: &mut S, tx: &mut Tx| {
-                    let v = s.view_state_mut();
-                    if matches!(
-                        v.emoji_picker.as_ref().map(|e| e.target),
-                        Some(EmojiPickerTarget::Composer)
-                    ) {
-                        v.emoji_picker = None;
-                    } else {
-                        v.open_emoji_picker(EmojiPickerTarget::Composer);
-                        tx.focus_when_shown("emoji-search", false);
-                    }
-                }),
+                ) {
+                    v.emoji_picker = None;
+                } else {
+                    v.open_emoji_picker(EmojiPickerTarget::Composer);
+                    tx.focus_when_shown("emoji-search", false);
+                }
+            }),
         )
         .child(el().key("spacer").grow(1.0))
         .child(
-            text("Shift+Return for a new line")
+            text(t!(tr, "composer.newline_hint"))
                 .key("hint")
                 .font(SMALL)
                 .color(p.text_faint),
         )
         .child(
-            small_button(p, "send", if sending { "Sending..." } else { "Send" }, true)
-                .disabled(sending)
-                .on_press(|s: &mut S| s.view_state_mut().submit_draft()),
+            small_button(
+                p,
+                "send",
+                if sending {
+                    t!(tr, "composer.sending")
+                } else {
+                    t!(tr, "composer.send")
+                },
+                if sending {
+                    t!(tr, "composer.sending")
+                } else {
+                    t!(tr, "composer.send")
+                },
+                true,
+            )
+            .disabled(sending)
+            .on_press(|s: &mut S| s.view_state_mut().submit_draft()),
         );
     col()
         .key("composer")
         .role("form")
-        .label("Message composer")
+        .label(t!(tr, "composer.label"))
         .w_full()
         .px(20.0)
         .pb(12.0)

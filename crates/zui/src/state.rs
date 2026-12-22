@@ -11,6 +11,7 @@ use zmodel::{
 use zrender::{Block, Inline, RenderDoc};
 
 use crate::composer::{ComposerMode, ComposerState, EditBoxState, EmojiPickerState, PendingUpload};
+use crate::i18n::{self, DEFAULT_LOCALE, Tr, t};
 
 /// Topics listed per Channel in the sidebar, most recent first.
 pub const SIDEBAR_TOPIC_CAP: usize = 50;
@@ -194,19 +195,26 @@ pub struct StatusView {
 }
 
 impl StatusView {
+    /// The connection status in English.
     pub fn label(&self) -> String {
+        self.label_in(DEFAULT_LOCALE)
+    }
+
+    /// The connection status in `locale`, or English when the catalog has no such locale.
+    pub fn label_in(&self, locale: &str) -> String {
+        self.label_tr(Tr::new(locale))
+    }
+
+    pub(crate) fn label_tr(&self, tr: Tr) -> String {
         if !self.has_accounts {
-            return "Offline · no Organization added".to_owned();
+            return t!(tr, "status.no_org").to_owned();
         }
         match self.connection {
-            ConnectionState::Offline => "Offline · showing saved messages".to_owned(),
-            ConnectionState::Connecting => "Connecting…".to_owned(),
-            ConnectionState::Connected => "Connected".to_owned(),
+            ConnectionState::Offline => t!(tr, "status.offline").to_owned(),
+            ConnectionState::Connecting => t!(tr, "status.connecting").to_owned(),
+            ConnectionState::Connected => t!(tr, "status.connected").to_owned(),
             ConnectionState::Backoff { retry_in_ms, .. } => {
-                format!(
-                    "Reconnecting in {} s · showing saved messages",
-                    retry_in_ms.div_ceil(1000)
-                )
+                t!(tr, "status.backoff", seconds = retry_in_ms.div_ceil(1000))
             }
         }
     }
@@ -219,6 +227,120 @@ fn debug_realm_url(url: &str) -> &str {
         "[REDACTED]"
     } else {
         url
+    }
+}
+
+/// A URL as `Debug` may print it: the scheme and host, without userinfo, path, query, or
+/// fragment, followed by `/…` when anything was cut. Login and release-note URLs can carry
+/// one-time tokens in any of those parts.
+struct DebugUrl<'a>(&'a str);
+
+impl fmt::Debug for DebugUrl<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let url = self.0.trim();
+        let Some((scheme, rest)) = url.split_once("://") else {
+            return f.write_str(if url.is_empty() {
+                "\"\""
+            } else {
+                "\"[REDACTED]\""
+            });
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = authority.rsplit('@').next().unwrap_or("");
+        let valid = |s: &str| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '+'))
+        };
+        let host_ok = !host.is_empty()
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':' | '[' | ']'));
+        if !valid(scheme) || !host_ok {
+            return f.write_str("\"[REDACTED]\"");
+        }
+        let cut = rest.len() > authority.len() || authority.len() > host.len();
+        write!(f, "\"{scheme}://{host}{}\"", if cut { "/…" } else { "" })
+    }
+}
+
+/// One browser sign-in method the server offers, as `app` found it. `Debug` prints the login
+/// URL's scheme and host only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SsoMethodItem {
+    /// The server's identifier for the method, such as `github` or `saml:okta`.
+    pub name: String,
+    /// What the button says, such as "GitHub".
+    pub display_name: String,
+    pub login_url: String,
+}
+
+impl fmt::Debug for SsoMethodItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SsoMethodItem")
+            .field("name", &self.name)
+            .field("display_name", &self.display_name)
+            .field("login_url", &DebugUrl(&self.login_url))
+            .finish()
+    }
+}
+
+/// A "Check server" click waiting for `app` to fetch the server's sign-in methods.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PendingSsoCheck {
+    pub realm_url: String,
+}
+
+impl fmt::Debug for PendingSsoCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingSsoCheck")
+            .field("realm_url", &debug_realm_url(&self.realm_url))
+            .finish()
+    }
+}
+
+/// A browser sign-in the user started, waiting for `app` to open `login_url`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PendingSsoStart {
+    pub realm_url: String,
+    pub method_name: String,
+    pub login_url: String,
+}
+
+impl fmt::Debug for PendingSsoStart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingSsoStart")
+            .field("realm_url", &debug_realm_url(&self.realm_url))
+            .field("method_name", &self.method_name)
+            .field("login_url", &DebugUrl(&self.login_url))
+            .finish()
+    }
+}
+
+/// A change to the `zulip://` link handler the user asked for. Piluz never claims the scheme
+/// without [`UrlSchemeAction::OptInZulipSso`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlSchemeAction {
+    /// Make Piluz the `zulip://` handler, for browser sign-in callbacks.
+    OptInZulipSso,
+    /// Give `zulip://` back to the handler it had before the opt-in.
+    RestoreZulipSso,
+}
+
+/// A newer Piluz release, shown in the status bar. `Debug` prints only whether release notes
+/// exist, never their URL.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UpdateNotice {
+    pub version: String,
+    pub notes_url: Option<String>,
+}
+
+impl fmt::Debug for UpdateNotice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateNotice")
+            .field("version", &self.version)
+            .field("has_notes_url", &self.notes_url.is_some())
+            .finish()
     }
 }
 
@@ -270,6 +392,19 @@ pub struct LoginFormState {
     pub api_key: TextEdit,
     pub submitting: bool,
     pub error: Option<String>,
+    /// A "Check server" request is in flight.
+    pub sso_checking: bool,
+    /// Browser sign-in methods the server offers, from the last check.
+    pub sso_methods: Vec<SsoMethodItem>,
+    /// The display name of the method waiting for its browser callback.
+    pub sso_in_progress: Option<String>,
+    pub sso_error: Option<String>,
+    /// Piluz handles `zulip://` links because the user allowed it.
+    pub zulip_scheme_opted_in: bool,
+    /// Another app, such as Zulip Desktop, handles `zulip://` links now.
+    pub zulip_scheme_owned_by_other: bool,
+    /// The result of the last opt-in or restore, when `app` has one to show.
+    pub zulip_scheme_status: Option<String>,
 }
 
 impl Default for LoginFormState {
@@ -281,6 +416,13 @@ impl Default for LoginFormState {
             api_key: TextEdit::default().secure(),
             submitting: false,
             error: None,
+            sso_checking: false,
+            sso_methods: Vec::new(),
+            sso_in_progress: None,
+            sso_error: None,
+            zulip_scheme_opted_in: false,
+            zulip_scheme_owned_by_other: false,
+            zulip_scheme_status: None,
         }
     }
 }
@@ -294,6 +436,19 @@ impl fmt::Debug for LoginFormState {
             .field("api_key", &"[REDACTED]")
             .field("submitting", &self.submitting)
             .field("has_error", &self.error.is_some())
+            .field("sso_checking", &self.sso_checking)
+            .field("sso_methods", &self.sso_methods)
+            .field("sso_in_progress", &self.sso_in_progress.is_some())
+            .field("has_sso_error", &self.sso_error.is_some())
+            .field("zulip_scheme_opted_in", &self.zulip_scheme_opted_in)
+            .field(
+                "zulip_scheme_owned_by_other",
+                &self.zulip_scheme_owned_by_other,
+            )
+            .field(
+                "has_zulip_scheme_status",
+                &self.zulip_scheme_status.is_some(),
+            )
             .finish()
     }
 }
@@ -319,8 +474,8 @@ impl LoginFormState {
 /// re-projection.
 ///
 /// `Debug` omits message bodies, decoded media, login secrets, Draft and edit text, emoji
-/// searches, and local file paths.
-#[derive(Clone, Default)]
+/// searches, local file paths, and sign-in or release-note URLs.
+#[derive(Clone)]
 pub struct PiluzViewState {
     pub organizations: Vec<OrgRailItem>,
     pub sidebar: SidebarView,
@@ -377,6 +532,66 @@ pub struct PiluzViewState {
     /// The message list's last visible rows and the `messages_version` they were measured at,
     /// replayed when auto-mark-read turns on without a scroll.
     last_visible_rows: Option<(u64, VisibleRows)>,
+    /// The catalog locale the views draw in, `"en"` by default. Set it with
+    /// [`PiluzViewState::set_locale`]; an unknown value draws in English.
+    pub locale: String,
+    /// A "Check server" click waiting for `app` to fetch the server's sign-in methods.
+    pub pending_sso_check: Option<PendingSsoCheck>,
+    /// A browser sign-in waiting for `app` to open its login URL.
+    pub pending_sso_start: Option<PendingSsoStart>,
+    /// The user cancelled the browser sign-in in progress.
+    pub pending_sso_cancel: bool,
+    /// A `zulip://` handler change the user asked for.
+    pub pending_url_scheme_action: Option<UrlSchemeAction>,
+    /// A newer release for the status bar to announce.
+    pub available_update: Option<UpdateNotice>,
+    /// The user clicked the update notice. `app` opens the notice's release notes after
+    /// checking the URL, so an unchecked URL never reaches `pending_open_urls`.
+    pub pending_open_update: bool,
+}
+
+impl Default for PiluzViewState {
+    fn default() -> Self {
+        Self {
+            organizations: Vec::new(),
+            sidebar: SidebarView::default(),
+            conversation: ConversationView::default(),
+            status: StatusView::default(),
+            media: BTreeMap::new(),
+            open_spoilers: BTreeSet::new(),
+            collapsed_channels: BTreeSet::new(),
+            login: LoginFormState::default(),
+            pending_actions: Vec::new(),
+            pending_login: None,
+            pending_open_urls: Vec::new(),
+            messages_version: 0,
+            composer: ComposerState::default(),
+            edit_box: EditBoxState::default(),
+            emoji_picker: None,
+            confirm_delete: None,
+            pending_uploads: Vec::new(),
+            active_view: None,
+            inbox: Vec::new(),
+            feed_loading: false,
+            search_is_local: false,
+            auto_mark_read: false,
+            current_user: None,
+            search: TextEdit::default(),
+            search_synced: None,
+            selected_message_index: None,
+            show_shortcuts_help: false,
+            pending_seen_messages: Vec::new(),
+            widget_drafts: BTreeMap::new(),
+            last_visible_rows: None,
+            locale: DEFAULT_LOCALE.to_owned(),
+            pending_sso_check: None,
+            pending_sso_start: None,
+            pending_sso_cancel: false,
+            pending_url_scheme_action: None,
+            available_update: None,
+            pending_open_update: false,
+        }
+    }
 }
 
 /// An [`ActiveView`] as `Debug` may print it: Topic names, Direct Message participants, and
@@ -442,6 +657,13 @@ impl fmt::Debug for PiluzViewState {
             .field("show_shortcuts_help", &self.show_shortcuts_help)
             .field("pending_seen_messages", &self.pending_seen_messages.len())
             .field("widget_drafts", &self.widget_drafts.len())
+            .field("locale", &self.locale)
+            .field("pending_sso_check", &self.pending_sso_check)
+            .field("pending_sso_start", &self.pending_sso_start)
+            .field("pending_sso_cancel", &self.pending_sso_cancel)
+            .field("pending_url_scheme_action", &self.pending_url_scheme_action)
+            .field("available_update", &self.available_update)
+            .field("pending_open_update", &self.pending_open_update)
             .finish()
     }
 }
@@ -460,26 +682,26 @@ fn initials(name: &str) -> String {
     }
 }
 
-fn user_name(acct: &AccountState, id: UserId) -> &str {
+fn user_name(acct: &AccountState, tr: Tr, id: UserId) -> &str {
     acct.users
         .get(&id)
-        .map_or("Unknown user", |u| u.full_name.as_str())
+        .map_or(t!(tr, "people.unknown_user"), |u| u.full_name.as_str())
 }
 
 /// The sidebar and title label of a Direct Message: the other participants, or the current
 /// user marked "(you)" for a self-DM.
-fn dm_label(acct: &AccountState, users: &[UserId]) -> String {
+fn dm_label(acct: &AccountState, tr: Tr, users: &[UserId]) -> String {
     let others: Vec<&str> = users
         .iter()
         .filter(|u| Some(**u) != acct.user_id)
-        .map(|u| user_name(acct, *u))
+        .map(|u| user_name(acct, tr, *u))
         .collect();
     if !others.is_empty() {
         return others.join(", ");
     }
     match acct.user_id.and_then(|me| acct.users.get(&me)) {
-        Some(me) => format!("{} (you)", me.full_name),
-        None => "You".to_owned(),
+        Some(me) => t!(tr, "people.you_suffix", name = me.full_name),
+        None => t!(tr, "people.you").to_owned(),
     }
 }
 
@@ -496,6 +718,39 @@ impl PiluzViewState {
         if self.organizations.is_empty() {
             self.login.open = true;
         }
+    }
+
+    /// The catalog locale the views draw in: [`PiluzViewState::locale`] resolved against the
+    /// catalog, `"en"` when it is empty or unknown.
+    pub fn effective_locale(&self) -> &'static str {
+        i18n::resolve_locale(&self.locale)
+    }
+
+    /// Switches the views to `locale`, matched against the catalog (`pt-BR` draws in `pt`,
+    /// an unknown tag in English). Message rows redraw at once. Labels the projection builds,
+    /// such as Direct Message names and the typing line, follow on the next
+    /// [`PiluzViewState::sync_from_app_state`].
+    pub fn set_locale(&mut self, locale: &str) {
+        let id = i18n::resolve_locale(locale);
+        if self.locale != id {
+            self.locale = id.to_owned();
+            self.messages_version = self.messages_version.wrapping_add(1);
+        }
+    }
+
+    /// Picks the catalog locale that best matches the user's languages, most preferred first,
+    /// as the OS lists them.
+    pub fn set_locale_from_languages(&mut self, langs: &[String]) {
+        self.set_locale(i18n::negotiate_locale(langs));
+    }
+
+    /// Whether the views lay out right to left.
+    pub fn is_rtl(&self) -> bool {
+        i18n::is_rtl_locale(self.effective_locale())
+    }
+
+    pub(crate) fn tr(&self) -> Tr {
+        Tr::new(&self.locale)
     }
 
     /// Re-projects `app` into the model-derived fields. UI-local state (media, spoilers,
@@ -531,12 +786,17 @@ impl PiluzViewState {
 
         let acct = app.active();
         let (sidebar, conversation) = match acct {
-            Some(acct) => (self.project_sidebar(acct), project_conversation(acct)),
+            Some(acct) => (
+                self.project_sidebar(acct),
+                project_conversation(acct, self.tr()),
+            ),
             None => (SidebarView::default(), ConversationView::default()),
         };
         let active_view = acct.and_then(|a| a.active_view.clone());
         self.sidebar = sidebar;
-        self.inbox = acct.map(project_inbox).unwrap_or_default();
+        self.inbox = acct
+            .map(|a| project_inbox(a, self.tr()))
+            .unwrap_or_default();
         self.feed_loading = acct.is_some_and(|a| a.feed_loading);
         self.search_is_local = acct.is_some_and(|a| a.search_is_local);
         let auto_mark_was_on = self.auto_mark_read;
@@ -757,7 +1017,7 @@ impl PiluzViewState {
                 };
                 Some(DmRow {
                     key: dm.key.clone(),
-                    label: dm_label(acct, users),
+                    label: dm_label(acct, self.tr(), users),
                     unread: acct.unread.dm_unread_count(users),
                     active: active == Some(&dm.key),
                 })
@@ -798,20 +1058,20 @@ impl PiluzViewState {
 }
 
 /// `#channel › topic` for a Channel Topic, or the Direct Message label.
-pub(crate) fn conversation_label(acct: &AccountState, key: &ConversationKey) -> String {
+fn conversation_label(acct: &AccountState, tr: Tr, key: &ConversationKey) -> String {
     match key {
         ConversationKey::ChannelTopic { channel_id, topic } => {
             let channel = acct
                 .channels
                 .get(channel_id)
-                .map_or("unknown", |c| c.name.as_str());
+                .map_or(t!(tr, "people.unknown_channel"), |c| c.name.as_str());
             format!("#{channel} › {topic}")
         }
-        ConversationKey::DirectMessage(users) => dm_label(acct, users),
+        ConversationKey::DirectMessage(users) => dm_label(acct, tr, users),
     }
 }
 
-fn project_message(acct: &AccountState, m: &MessageView) -> MessageRow {
+fn project_message(acct: &AccountState, tr: Tr, m: &MessageView) -> MessageRow {
     MessageRow {
         id: m.id,
         sender_id: m.sender_id,
@@ -835,27 +1095,27 @@ fn project_message(acct: &AccountState, m: &MessageView) -> MessageRow {
         starred: acct.starred_ids.contains(&m.id),
         unread: acct.unread.is_unread(m.id),
         conversation: m.conversation.clone(),
-        conversation_label: conversation_label(acct, &m.conversation),
+        conversation_label: conversation_label(acct, tr, &m.conversation),
     }
 }
 
 /// The title of a virtual view's pane header.
-fn view_title(view: &ActiveView) -> &'static str {
+pub(crate) fn view_title(tr: Tr, view: &ActiveView) -> &'static str {
     match view {
-        ActiveView::Inbox => "Inbox",
-        ActiveView::CombinedFeed => "Combined Feed",
-        ActiveView::Starred => "Starred messages",
-        ActiveView::Mentions => "Mentions",
-        ActiveView::Search { .. } => "Search results",
+        ActiveView::Inbox => t!(tr, "view.inbox"),
+        ActiveView::CombinedFeed => t!(tr, "view.feed"),
+        ActiveView::Starred => t!(tr, "view.starred_title"),
+        ActiveView::Mentions => t!(tr, "view.mentions"),
+        ActiveView::Search { .. } => t!(tr, "view.search_title"),
         ActiveView::Conversation(_) => "",
     }
 }
 
-fn project_conversation(acct: &AccountState) -> ConversationView {
+fn project_conversation(acct: &AccountState, tr: Tr) -> ConversationView {
     match &acct.active_view {
         Some(view @ ActiveView::Inbox) => {
             return ConversationView {
-                title: view_title(view).to_owned(),
+                title: view_title(tr, view).to_owned(),
                 ..ConversationView::default()
             };
         }
@@ -866,11 +1126,11 @@ fn project_conversation(acct: &AccountState) -> ConversationView {
             | ActiveView::Search { .. }),
         ) => {
             return ConversationView {
-                title: view_title(view).to_owned(),
+                title: view_title(tr, view).to_owned(),
                 messages: acct
                     .feed_messages
                     .iter()
-                    .map(|m| project_message(acct, m))
+                    .map(|m| project_message(acct, tr, m))
                     .collect(),
                 ..ConversationView::default()
             };
@@ -880,12 +1140,12 @@ fn project_conversation(acct: &AccountState) -> ConversationView {
     let title = acct
         .active_conversation
         .as_ref()
-        .map(|key| conversation_label(acct, key))
+        .map(|key| conversation_label(acct, tr, key))
         .unwrap_or_default();
     let typing_label = acct
         .active_conversation
         .as_ref()
-        .and_then(|conv| typing_label(acct, conv));
+        .and_then(|conv| typing_label(acct, tr, conv));
     let unread = acct
         .active_conversation
         .as_ref()
@@ -903,7 +1163,7 @@ fn project_conversation(acct: &AccountState) -> ConversationView {
         messages: acct
             .messages
             .iter()
-            .map(|m| project_message(acct, m))
+            .map(|m| project_message(acct, tr, m))
             .collect(),
         typing_label,
         unread,
@@ -912,12 +1172,12 @@ fn project_conversation(acct: &AccountState) -> ConversationView {
     }
 }
 
-fn project_inbox(acct: &AccountState) -> Vec<InboxRow> {
+fn project_inbox(acct: &AccountState, tr: Tr) -> Vec<InboxRow> {
     acct.unread
         .inbox_entries()
         .into_iter()
         .map(|e| InboxRow {
-            label: conversation_label(acct, &e.conversation),
+            label: conversation_label(acct, tr, &e.conversation),
             conversation: e.conversation,
             unread: e.unread_count,
             has_mention: e.has_mention,
@@ -927,15 +1187,14 @@ fn project_inbox(acct: &AccountState) -> Vec<InboxRow> {
 }
 
 /// Who is typing in `conv`, by name: one, two, or the first two and a count of the rest.
-fn typing_label(acct: &AccountState, conv: &ConversationKey) -> Option<String> {
+fn typing_label(acct: &AccountState, tr: Tr, conv: &ConversationKey) -> Option<String> {
     let typers = acct.active_typers(conv);
-    let names: Vec<&str> = typers.iter().map(|u| user_name(acct, *u)).collect();
+    let names: Vec<&str> = typers.iter().map(|u| user_name(acct, tr, *u)).collect();
     match names[..] {
         [] => None,
-        [one] => Some(format!("{one} is typing…")),
-        [a, b] => Some(format!("{a} and {b} are typing…")),
-        [a, b, _] => Some(format!("{a}, {b}, and 1 other are typing…")),
-        [a, b, ref rest @ ..] => Some(format!("{a}, {b}, and {} others are typing…", rest.len())),
+        [one] => Some(t!(tr, "typing.one", a = one)),
+        [a, b] => Some(t!(tr, "typing.two", a = a, b = b)),
+        [a, b, ref rest @ ..] => Some(t!(tr, "typing.many", a = a, b = b, count = rest.len())),
     }
 }
 

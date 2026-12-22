@@ -1,0 +1,555 @@
+//! WCAG 2.2 AA: Rune's full accessibility audit over every major UI state, and keyboard
+//! operation of the main controls.
+//!
+//! The message list is a virtual list, so the audit sees only the rows mounted around the
+//! viewport. [`audit_message_list`] scrolls from the newest message to the "Load older" row
+//! and audits each window on the way.
+
+use rune::{A11yAuditOptions, A11yIssue, Key, KeyEvent, Mods, Runtime, TextEdit};
+use zmodel::{
+    ActiveView, AppState, ConnectionState, DraftText, EditMessageState, MessageId, MessageView,
+    SendState, UploadState,
+};
+
+use crate::tests::{frames, runtime};
+use crate::{
+    EmojiPickerTarget, PiluzViewState, UpdateNotice, demo_daily_driver_app_state,
+    demo_write_app_state,
+};
+
+fn describe(issue: &A11yIssue) -> String {
+    format!(
+        "{:?} key={:?} role={} {}",
+        issue.rule, issue.key, issue.role, issue.detail
+    )
+}
+
+/// Roles whose accessible name WCAG 2.5.3 (label in name) applies to.
+const CONTROL_ROLES: &[&str] = &[
+    "button", "link", "checkbox", "switch", "tab", "menuitem", "radio", "option",
+];
+
+fn words(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// The `[x]` / `[ ]` box a task checkbox draws, after trimming its brackets.
+fn is_checkbox_glyph(t: &str) -> bool {
+    t.eq_ignore_ascii_case("x")
+}
+
+/// WCAG 2.5.3 for controls whose visible text is hidden from the accessibility tree.
+///
+/// Rune's `LabelInNameMismatch` compares a control's label with its *exposed* descendant text,
+/// so a button that draws "Edit" through an `a11y_hidden` text child is never checked. Here the
+/// first drawn word inside each labelled control must start its label. Counts, emoji glyphs,
+/// avatar initials and the task checkbox box are not text labels and are skipped; punctuation
+/// around a word (`+ New topic`, `:shipit:`) is trimmed.
+fn hidden_label_in_name(rt: &Runtime<PiluzViewState>) -> Vec<String> {
+    let elements = rt.elements();
+    let mut issues = Vec::new();
+    for control in elements
+        .iter()
+        .filter(|e| !e.exiting && CONTROL_ROLES.contains(&e.role))
+    {
+        let Some(label) = control.label.as_deref() else {
+            continue;
+        };
+        let prefix = format!("{}/", control.path);
+        let shown = elements
+            .iter()
+            .filter(|e| !e.exiting && e.path.starts_with(&prefix))
+            .filter(|e| e.key.as_deref() != Some("initials"))
+            .filter_map(|e| e.text.as_deref())
+            .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric()))
+            .find(|t| t.chars().any(char::is_alphabetic) && !is_checkbox_glyph(t));
+        if let Some(shown) = shown
+            && !words(label.trim_start_matches(|c: char| !c.is_alphanumeric()))
+                .starts_with(&words(shown))
+        {
+            issues.push(format!(
+                "HiddenLabelInName path={:?} role={} label {label:?} does not start with drawn text {shown:?}",
+                control.path, control.role
+            ));
+        }
+    }
+    issues
+}
+
+fn audit(rt: &Runtime<PiluzViewState>) -> Vec<String> {
+    let mut issues: Vec<String> = rt
+        .a11y_audit_with(&A11yAuditOptions::all())
+        .iter()
+        .map(describe)
+        .collect();
+    issues.extend(hidden_label_in_name(rt));
+    issues
+}
+
+/// Every issue the audit reports on the current frame and on each window of the message list,
+/// without repeats.
+fn audit_message_list(rt: &mut Runtime<PiluzViewState>) -> Vec<String> {
+    let mut all = audit(rt);
+    let Some((x, y)) = rt.find("messages") else {
+        return all;
+    };
+    rt.pointer_move(x, y);
+    frames(rt, 1);
+    for _ in 0..60 {
+        let reached_top = rt.find("older").is_some();
+        rt.wheel(x, y, 240.0);
+        frames(rt, 3);
+        for issue in audit(rt) {
+            if !all.contains(&issue) {
+                all.push(issue);
+            }
+        }
+        if reached_top {
+            break;
+        }
+    }
+    all
+}
+
+fn assert_clean(name: &str, state: PiluzViewState) {
+    let mut rt = runtime(state);
+    let issues = audit_message_list(&mut rt);
+    assert!(
+        issues.is_empty(),
+        "{name}: {} WCAG 2.2 AA issue(s):\n  {}",
+        issues.len(),
+        issues.join("\n  ")
+    );
+}
+
+fn skeleton() -> PiluzViewState {
+    PiluzViewState::from_app_state(&AppState::default())
+}
+
+fn login_open() -> PiluzViewState {
+    let mut v = skeleton();
+    v.open_login_if_empty();
+    v
+}
+
+#[test]
+fn skeleton_passes_the_audit() {
+    assert_clean("skeleton", skeleton());
+}
+
+#[test]
+fn login_form_states_pass_the_audit() {
+    assert_clean("login", login_open());
+
+    let mut with_error = login_open();
+    with_error.login.error = Some("The server rejected the API key.".to_owned());
+    with_error.login.submitting = true;
+    assert_clean("login error, submitting", with_error);
+
+    assert_clean("login SSO", PiluzViewState::demo_login_sso());
+
+    let mut sso_error = PiluzViewState::demo_login_sso();
+    sso_error.login.sso_error = Some("The server did not answer.".to_owned());
+    sso_error.login.zulip_scheme_status = Some("Another app still owns zulip:// links.".into());
+    assert_clean("login SSO error", sso_error);
+
+    let mut checking = PiluzViewState::demo_login_sso();
+    checking.login.sso_methods.clear();
+    checking.login.sso_checking = true;
+    assert_clean("login SSO checking", checking);
+
+    let mut opted_in = PiluzViewState::demo_login_sso();
+    opted_in.login.zulip_scheme_opted_in = true;
+    opted_in.login.zulip_scheme_owned_by_other = false;
+    assert_clean("login SSO opted in", opted_in.clone());
+
+    let mut waiting = opted_in;
+    waiting.login.sso_in_progress = Some("GitHub".to_owned());
+    assert_clean("login SSO in progress", waiting);
+}
+
+#[test]
+fn rich_and_live_demos_pass_the_audit() {
+    assert_clean("demo_rich", PiluzViewState::demo_rich());
+    assert_clean("demo_live", PiluzViewState::demo_live());
+}
+
+#[test]
+fn write_demo_states_pass_the_audit() {
+    let write = PiluzViewState::demo_write();
+    assert!(write.composer.autocomplete.is_some());
+    assert_clean("demo_write autocomplete", write);
+
+    let mut picker = PiluzViewState::demo_write();
+    picker.open_emoji_picker(EmojiPickerTarget::Composer);
+    assert_clean("demo_write emoji picker", picker);
+
+    let mut reaction = PiluzViewState::demo_write();
+    reaction.open_emoji_picker(EmojiPickerTarget::Reaction(MessageId(107)));
+    assert_clean("demo_write reaction picker", reaction);
+
+    let mut confirm = PiluzViewState::demo_write();
+    confirm.confirm_delete = Some(MessageId(107));
+    assert_clean("demo_write delete confirmation", confirm);
+
+    let mut new_topic = PiluzViewState::demo_write();
+    new_topic.enter_new_topic(zmodel::ChannelId(3), "general".to_owned());
+    assert_clean("demo_write new topic", new_topic);
+
+    let mut app = demo_write_app_state();
+    app.accounts[0].editing = Some(EditMessageState {
+        message_id: MessageId(107),
+        loading: false,
+        saving: false,
+        content: DraftText("Composer next: mentions and emoji.".to_owned()),
+        error: Some("The server refused the edit.".to_owned()),
+    });
+    assert_clean("demo_write edit box", PiluzViewState::from_app_state(&app));
+
+    let mut app = demo_write_app_state();
+    let acct = &mut app.accounts[0];
+    acct.connection = ConnectionState::Offline;
+    acct.send_state = SendState::Failed {
+        reason: "Offline. Connect and try again.".to_owned(),
+    };
+    acct.upload_state = UploadState::Failed {
+        reason: "The file is too large.".to_owned(),
+    };
+    acct.write_error = Some("The reaction did not save.".to_owned());
+    let mut banners = PiluzViewState::from_app_state(&app);
+    banners.composer.attach_error = Some("The file picker did not open.".to_owned());
+    assert_clean("demo_write banners", banners);
+}
+
+/// The daily-driver demo with `view` open, its feed filled with the open Topic's messages.
+fn daily_view(view: ActiveView) -> PiluzViewState {
+    let mut app = demo_daily_driver_app_state();
+    let acct = &mut app.accounts[0];
+    let messages: Vec<MessageView> = acct.messages.iter().cloned().collect();
+    let search = matches!(view, ActiveView::Search { .. });
+    let inbox = matches!(view, ActiveView::Inbox);
+    acct.set_active_view(Some(view));
+    if !inbox {
+        acct.feed_messages = messages;
+    }
+    acct.search_is_local = search;
+    PiluzViewState::from_app_state(&app)
+}
+
+#[test]
+fn daily_driver_views_pass_the_audit() {
+    assert_clean("demo_daily_driver", PiluzViewState::demo_daily_driver());
+    for view in [
+        ActiveView::Inbox,
+        ActiveView::Mentions,
+        ActiveView::Starred,
+        ActiveView::CombinedFeed,
+        ActiveView::Search {
+            query: "offsite".to_owned(),
+        },
+    ] {
+        let name = format!("demo_daily_driver {view:?}");
+        assert_clean(&name, daily_view(view));
+    }
+
+    let mut empty = demo_daily_driver_app_state();
+    empty.accounts[0].set_active_view(Some(ActiveView::Starred));
+    assert_clean(
+        "demo_daily_driver empty Starred",
+        PiluzViewState::from_app_state(&empty),
+    );
+    empty.accounts[0].feed_loading = true;
+    assert_clean(
+        "demo_daily_driver loading feed",
+        PiluzViewState::from_app_state(&empty),
+    );
+
+    let mut help = PiluzViewState::demo_daily_driver();
+    help.show_shortcuts_help = true;
+    assert_clean("demo_daily_driver shortcuts help", help);
+
+    let mut update = PiluzViewState::demo_daily_driver();
+    update.available_update = Some(UpdateNotice {
+        version: "0.2.0".to_owned(),
+        notes_url: None,
+    });
+    assert_clean("demo_daily_driver update notice", update);
+}
+
+#[test]
+fn rtl_demos_pass_the_audit() {
+    assert_clean("demo_rtl ar", PiluzViewState::demo_rtl());
+    let mut he = PiluzViewState::demo_rtl();
+    he.set_locale("he");
+    assert_clean("demo_rtl he", he);
+
+    let mut daily_ar = PiluzViewState::demo_daily_driver();
+    daily_ar.set_locale("ar");
+    daily_ar.show_shortcuts_help = true;
+    assert_clean("demo_daily_driver ar shortcuts help", daily_ar);
+
+    let mut login_he = PiluzViewState::demo_login_sso();
+    login_he.set_locale("he");
+    assert_clean("login SSO he", login_he);
+}
+
+/// The 20 locales with real translations, so their text, not the English fallback, is audited.
+const TRANSLATED: [&str; 20] = [
+    "ar", "he", "es", "fr", "de", "pt", "ja", "zh-Hans", "zh-Hant", "ko", "ru", "uk", "pl", "it",
+    "nl", "tr", "hi", "el", "th", "vi",
+];
+
+fn in_locale(mut v: PiluzViewState, locale: &str) -> PiluzViewState {
+    v.set_locale(locale);
+    v
+}
+
+#[test]
+fn translated_states_pass_the_audit() {
+    for locale in TRANSLATED {
+        let states = [
+            ("demo_live", PiluzViewState::demo_live()),
+            ("login SSO", PiluzViewState::demo_login_sso()),
+            ("demo_write autocomplete", PiluzViewState::demo_write()),
+            ("demo_write emoji picker", {
+                let mut v = PiluzViewState::demo_write();
+                v.open_emoji_picker(EmojiPickerTarget::Composer);
+                v
+            }),
+            ("demo_write delete confirmation", {
+                let mut v = PiluzViewState::demo_write();
+                v.confirm_delete = Some(MessageId(107));
+                v
+            }),
+            ("demo_write new topic", {
+                let mut v = PiluzViewState::demo_write();
+                v.enter_new_topic(zmodel::ChannelId(3), "general".to_owned());
+                v
+            }),
+            ("demo_daily_driver Inbox", daily_view(ActiveView::Inbox)),
+            (
+                "demo_daily_driver Search",
+                daily_view(ActiveView::Search {
+                    query: "offsite".to_owned(),
+                }),
+            ),
+            ("demo_daily_driver shortcuts help", {
+                let mut v = PiluzViewState::demo_daily_driver();
+                v.show_shortcuts_help = true;
+                v.available_update = Some(UpdateNotice {
+                    version: "0.2.0".to_owned(),
+                    notes_url: None,
+                });
+                v
+            }),
+        ];
+        for (name, v) in states {
+            assert_clean(&format!("{name} {locale}"), in_locale(v, locale));
+        }
+    }
+}
+
+#[test]
+fn mounted_virtual_rows_cover_every_message() {
+    let mut rt = runtime(PiluzViewState::demo_daily_driver());
+    let ids: Vec<u64> = rt
+        .state
+        .conversation
+        .messages
+        .iter()
+        .map(|m| m.id.0)
+        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let Some((x, y)) = rt.find("messages") else {
+        panic!("message list mounted");
+    };
+    rt.pointer_move(x, y);
+    frames(&mut rt, 1);
+    for _ in 0..60 {
+        for id in &ids {
+            if rt.find(&format!("m{id}")).is_some() {
+                seen.insert(*id);
+            }
+        }
+        if rt.find("older").is_some() {
+            break;
+        }
+        rt.wheel(x, y, 240.0);
+        frames(&mut rt, 3);
+    }
+    assert_eq!(
+        seen.into_iter().collect::<Vec<_>>(),
+        ids,
+        "scrolling mounts every row for the audit"
+    );
+}
+
+// Keyboard operation.
+
+fn press(rt: &mut Runtime<PiluzViewState>, key: Key) {
+    rt.key(KeyEvent::from(key));
+    frames(rt, 1);
+}
+
+fn press_shift_tab(rt: &mut Runtime<PiluzViewState>) {
+    rt.key(KeyEvent {
+        key: Key::Tab,
+        mods: Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    });
+    frames(rt, 1);
+}
+
+/// The key path of the focused element, or an empty string.
+fn focused(rt: &Runtime<PiluzViewState>) -> String {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.focused && !e.exiting)
+        .map(|e| e.path)
+        .unwrap_or_default()
+}
+
+/// Presses Tab until the element whose key path ends with `key` has focus.
+fn tab_to(rt: &mut Runtime<PiluzViewState>, key: &str) -> bool {
+    for _ in 0..200 {
+        if focused(rt).ends_with(key) {
+            return true;
+        }
+        press(rt, Key::Tab);
+    }
+    false
+}
+
+#[test]
+fn tab_and_shift_tab_walk_the_login_form() {
+    let mut rt = runtime(login_open());
+    assert!(tab_to(&mut rt, "server-url/input"), "{}", focused(&rt));
+    press(&mut rt, Key::Tab);
+    assert!(focused(&rt).ends_with("check-server"), "{}", focused(&rt));
+    press(&mut rt, Key::Tab);
+    assert!(focused(&rt).ends_with("email/input"), "{}", focused(&rt));
+    press(&mut rt, Key::Tab);
+    assert!(focused(&rt).ends_with("api-key/input"), "{}", focused(&rt));
+    press(&mut rt, Key::Tab);
+    assert!(focused(&rt).ends_with("sign-in"), "{}", focused(&rt));
+    press_shift_tab(&mut rt);
+    assert!(focused(&rt).ends_with("api-key/input"), "{}", focused(&rt));
+
+    // Space presses the focused Sign in button: the blank form explains what is missing.
+    assert!(tab_to(&mut rt, "sign-in"));
+    press(&mut rt, Key::Text(" ".to_owned()));
+    assert!(rt.state.login.error.is_some());
+    assert!(rt.state.pending_login.is_none());
+
+    // Return on the focused Check server button queues the check.
+    rt.state.login.realm_url = TextEdit::new("https://chat.example.org");
+    frames(&mut rt, 1);
+    assert!(tab_to(&mut rt, "check-server"));
+    press(&mut rt, Key::Enter);
+    assert_eq!(
+        rt.state
+            .pending_sso_check
+            .as_ref()
+            .map(|c| c.realm_url.as_str()),
+        Some("https://chat.example.org")
+    );
+}
+
+#[test]
+fn keyboard_operates_the_sso_buttons() {
+    let mut rt = runtime(PiluzViewState::demo_login_sso());
+    assert!(tab_to(&mut rt, "zulip-sso-opt-in"), "{}", focused(&rt));
+    press(&mut rt, Key::Enter);
+    assert_eq!(
+        rt.state.pending_url_scheme_action,
+        Some(crate::UrlSchemeAction::OptInZulipSso)
+    );
+    rt.state.login.zulip_scheme_opted_in = true;
+    frames(&mut rt, 1);
+    assert!(tab_to(&mut rt, "sso-method-1"), "{}", focused(&rt));
+    press(&mut rt, Key::Text(" ".to_owned()));
+    assert_eq!(rt.state.login.sso_in_progress.as_deref(), Some("SAML SSO"));
+    assert!(tab_to(&mut rt, "sso-cancel"), "{}", focused(&rt));
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.pending_sso_cancel);
+    assert!(rt.state.login.sso_in_progress.is_none());
+}
+
+#[test]
+fn keyboard_operates_the_rail_and_sidebar() {
+    let mut rt = runtime(PiluzViewState::demo_daily_driver());
+    assert!(tab_to(&mut rt, "org-labs"), "{}", focused(&rt));
+    press(&mut rt, Key::Enter);
+    assert!(matches!(
+        rt.state.pending_actions.pop(),
+        Some(zmodel::UiAction::SelectAccount(id)) if id.0 == "labs"
+    ));
+    press_shift_tab(&mut rt);
+    assert!(focused(&rt).ends_with("org-demo"), "{}", focused(&rt));
+
+    assert!(tab_to(&mut rt, "view-inbox"), "{}", focused(&rt));
+    press(&mut rt, Key::Text(" ".to_owned()));
+    assert_eq!(
+        rt.state.pending_actions.pop(),
+        Some(zmodel::UiAction::OpenView(ActiveView::Inbox))
+    );
+
+    assert!(tab_to(&mut rt, "channel-9/header"), "{}", focused(&rt));
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.collapsed_channels.contains(&zmodel::ChannelId(9)));
+}
+
+#[test]
+fn keyboard_operates_the_composer_and_message_actions() {
+    let mut rt = runtime(PiluzViewState::demo_write());
+    rt.state.composer.autocomplete = None;
+    frames(&mut rt, 1);
+    assert!(
+        tab_to(&mut rt, "composer/controls/emoji"),
+        "{}",
+        focused(&rt)
+    );
+    press(&mut rt, Key::Text(" ".to_owned()));
+    assert!(rt.state.emoji_picker.is_some());
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.emoji_picker.is_none());
+
+    assert!(
+        tab_to(&mut rt, "m107/meta/actions/star"),
+        "{}",
+        focused(&rt)
+    );
+    press(&mut rt, Key::Enter);
+    assert_eq!(
+        rt.state.pending_actions.pop(),
+        Some(zmodel::UiAction::ToggleStar(MessageId(107)))
+    );
+    press(&mut rt, Key::Tab);
+    assert!(
+        focused(&rt).ends_with("m107/meta/actions/react"),
+        "{}",
+        focused(&rt)
+    );
+    press_shift_tab(&mut rt);
+    assert!(
+        focused(&rt).ends_with("m107/meta/actions/star"),
+        "{}",
+        focused(&rt)
+    );
+}
+
+#[test]
+fn keyboard_toggles_a_todo_task() {
+    let mut rt = runtime(PiluzViewState::demo_rich());
+    assert!(tab_to(&mut rt, "task-1"), "{}", focused(&rt));
+    press(&mut rt, Key::Text(" ".to_owned()));
+    assert!(matches!(
+        rt.state.pending_actions.pop(),
+        Some(zmodel::UiAction::TodoToggleTask { .. })
+    ));
+}

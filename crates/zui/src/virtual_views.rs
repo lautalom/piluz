@@ -2,15 +2,17 @@
 //! and Conversation badges, the search field, and the shortcuts help overlay.
 
 use rune::{
-    Align, Color, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input,
+    Align, Color, Direction, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text,
+    text_input,
 };
 use zmodel::{ActiveView, UiAction};
 
 use crate::composer::action_button;
-use crate::shortcuts::{self, SEARCH_INPUT, SHORTCUTS};
+use crate::i18n::{Tr, t};
+use crate::shortcuts::{self, ArrowKey, SEARCH_INPUT, SHORTCUTS, ShortcutAction, ShortcutKeys};
 use crate::state::{HasViewState, InboxRow, MessageRow, PiluzViewState};
 use crate::theme::{BODY, HEADING, MONO, Palette, SMALL, TITLE};
-use crate::view::{open_conversation, push_action, section_label, unread_badge};
+use crate::view::{open_conversation, push_action, section_label, unread_badge, with_unread};
 
 /// One row of the VIEWS section.
 fn view_row<S: HasViewState>(
@@ -28,7 +30,7 @@ fn view_row<S: HasViewState>(
     row()
         .key(key)
         .role("button")
-        .label(label)
+        .label(with_unread(v.tr(), label, badge))
         .checked(active)
         .h(28.0)
         .px(16.0)
@@ -56,13 +58,14 @@ pub(crate) fn views_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
         return Vec::new();
     }
     let s = &v.sidebar;
+    let tr = v.tr();
     vec![
-        section_label(p, "views-label", "VIEWS"),
+        section_label(p, "views-label", t!(tr, "sidebar.views")),
         view_row::<S>(
             p,
             v,
             "view-inbox",
-            "Inbox",
+            t!(tr, "view.inbox"),
             ActiveView::Inbox,
             s.inbox_unread,
         ),
@@ -70,7 +73,7 @@ pub(crate) fn views_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
             p,
             v,
             "view-feed",
-            "Combined Feed",
+            t!(tr, "view.feed"),
             ActiveView::CombinedFeed,
             0,
         ),
@@ -78,7 +81,7 @@ pub(crate) fn views_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
             p,
             v,
             "view-mentions",
-            "Mentions",
+            t!(tr, "view.mentions"),
             ActiveView::Mentions,
             s.mention_count,
         ),
@@ -86,25 +89,30 @@ pub(crate) fn views_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
             p,
             v,
             "view-starred",
-            "Starred",
+            t!(tr, "view.starred"),
             ActiveView::Starred,
             s.starred_count,
         ),
     ]
 }
 
-fn mention_marker(p: &Palette, row: &InboxRow) -> Option<El> {
-    let (glyph, help) = if row.has_mention {
-        ("@", "Mentions you")
+/// What the Inbox row's `@` marker means, when it shows.
+fn mention_text(tr: Tr, row: &InboxRow) -> Option<(&'static str, &'static str)> {
+    if row.has_mention {
+        Some(("@", t!(tr, "inbox.mentions_you")))
     } else if row.has_wildcard_mention {
-        ("@all", "Mentions everyone")
+        Some(("@all", t!(tr, "inbox.mentions_all")))
     } else {
-        return None;
-    };
+        None
+    }
+}
+
+fn mention_marker(p: &Palette, tr: Tr, row: &InboxRow) -> Option<El> {
+    let (glyph, _) = mention_text(tr, row)?;
+    // The row's accessible name says who is mentioned, so the marker is decoration.
     Some(
         el().key("mention")
-            .role("img")
-            .label(help)
+            .a11y_hidden()
             .h(18.0)
             .px(6.0)
             .radius(9.0)
@@ -120,12 +128,17 @@ fn mention_marker(p: &Palette, row: &InboxRow) -> Option<El> {
     )
 }
 
-fn inbox_row<S: HasViewState>(p: &Palette, i: usize, r: &InboxRow) -> El {
+fn inbox_row<S: HasViewState>(p: &Palette, tr: Tr, i: usize, r: &InboxRow) -> El {
     let key = r.conversation.clone();
+    let mut label = with_unread(tr, &r.label, r.unread);
+    if let Some((_, mention)) = mention_text(tr, r) {
+        label.push_str(", ");
+        label.push_str(mention);
+    }
     let open = row()
         .key("open")
         .role("button")
-        .label(r.label.clone())
+        .label(label)
         .grow(1.0)
         .min_w(0.0)
         .h(32.0)
@@ -140,12 +153,13 @@ fn inbox_row<S: HasViewState>(p: &Palette, i: usize, r: &InboxRow) -> El {
                 .key("label")
                 .font(BODY)
                 .color(p.text)
+                .dir(Direction::Auto)
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate()
                 .a11y_hidden(),
         )
-        .children(mention_marker(p, r))
+        .children(mention_marker(p, tr, r))
         .children(unread_badge(p, r.unread));
     row()
         .key(format!("inbox-{i}"))
@@ -154,20 +168,31 @@ fn inbox_row<S: HasViewState>(p: &Palette, i: usize, r: &InboxRow) -> El {
         .center_y()
         .child(open)
         .child(
-            action_button(p, "mark-read", "Mark read", "Mark Conversation read")
-                .on_press(push_action::<S>(UiAction::MarkConversationRead(key))),
+            action_button(
+                p,
+                "mark-read",
+                t!(tr, "sidebar.mark_read"),
+                &crate::view::name_for(t!(tr, "sidebar.mark_read"), &r.label),
+            )
+            .on_press(push_action::<S>(UiAction::MarkConversationRead(key))),
         )
 }
 
 /// The Inbox: one row per unread Conversation, or "All caught up".
 pub(crate) fn inbox_view<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let tr = v.tr();
     if v.inbox.is_empty() {
-        return pane_message(p, "inbox-empty", "All caught up", "No unread messages.");
+        return pane_message(
+            p,
+            "inbox-empty",
+            t!(tr, "inbox.caught_up"),
+            t!(tr, "inbox.no_unread"),
+        );
     }
     col()
         .key("inbox")
         .role("list")
-        .label("Unread Conversations")
+        .label(t!(tr, "inbox.list"))
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
@@ -181,7 +206,7 @@ pub(crate) fn inbox_view<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El
             v.inbox
                 .iter()
                 .enumerate()
-                .map(|(i, r)| inbox_row::<S>(p, i, r)),
+                .map(|(i, r)| inbox_row::<S>(p, tr, i, r)),
         )
 }
 
@@ -212,8 +237,9 @@ pub(crate) fn pane_message(p: &Palette, key: &'static str, title: &str, body: &s
 
 /// The message pane of a feed view with no messages: loading or empty.
 pub(crate) fn feed_empty(p: &Palette, v: &PiluzViewState) -> El {
+    let tr = v.tr();
     if v.feed_loading {
-        return text("Loading...")
+        return text(t!(tr, "feed.loading"))
             .key("feed-loading")
             .role("status")
             .font(BODY)
@@ -221,21 +247,22 @@ pub(crate) fn feed_empty(p: &Palette, v: &PiluzViewState) -> El {
             .padding(20.0);
     }
     let body = match &v.active_view {
-        Some(ActiveView::Starred) => "Star a message to keep it here.",
-        Some(ActiveView::Mentions) => "Messages that mention you show up here.",
-        Some(ActiveView::Search { .. }) => "No messages match this search.",
-        _ => "Messages show up here once they load.",
+        Some(ActiveView::Starred) => t!(tr, "feed.starred_empty"),
+        Some(ActiveView::Mentions) => t!(tr, "feed.mentions_empty"),
+        Some(ActiveView::Search { .. }) => t!(tr, "feed.search_empty"),
+        _ => t!(tr, "feed.empty"),
     };
-    pane_message(p, "feed-empty", "No messages", body)
+    pane_message(p, "feed-empty", t!(tr, "feed.no_messages"), body)
 }
 
 /// The "Offline search (local cache)" badge over offline search results.
 pub(crate) fn local_search_badge(p: &Palette, v: &PiluzViewState) -> Option<El> {
+    let tr = v.tr();
     v.search_is_local.then(|| {
         row()
             .key("search-local")
             .role("status")
-            .label("Offline search (local cache)")
+            .label(t!(tr, "feed.local_search"))
             .h(24.0)
             .mx(20.0)
             .mt(8.0)
@@ -245,7 +272,7 @@ pub(crate) fn local_search_badge(p: &Palette, v: &PiluzViewState) -> Option<El> 
             .fill(p.warning.alpha(0.15))
             .border(1.0, p.warning)
             .child(
-                text("Offline search (local cache)")
+                text(t!(tr, "feed.local_search"))
                     .key("text")
                     .font(SMALL)
                     .color(p.text)
@@ -259,10 +286,11 @@ pub(crate) fn conversation_badge<S: HasViewState>(p: &Palette, m: &MessageRow) -
     row().key("conversation-badge").child(
         el().key("open")
             .role("link")
-            .label(format!("Open {}", m.conversation_label))
-            .h(20.0)
+            .label(m.conversation_label.clone())
+            .h(24.0)
+            .min_w(24.0)
             .px(8.0)
-            .radius(10.0)
+            .radius(12.0)
             .center()
             .fill(p.raised)
             .hover(p.hairline)
@@ -279,17 +307,17 @@ pub(crate) fn conversation_badge<S: HasViewState>(p: &Palette, m: &MessageRow) -
 }
 
 /// What replaces the composer where there is nothing to reply to.
-pub(crate) fn composer_hint(p: &Palette) -> El {
+pub(crate) fn composer_hint(p: &Palette, tr: Tr) -> El {
     row()
         .key("composer")
         .role("note")
-        .label("Open a Conversation to reply")
+        .label(t!(tr, "composer.reply_hint"))
         .h(32.0)
         .mx(20.0)
         .mb(12.0)
         .center_y()
         .child(
-            text("Open a Conversation to reply")
+            text(t!(tr, "composer.reply_hint"))
                 .key("hint")
                 .font(SMALL)
                 .color(p.text_faint)
@@ -314,8 +342,9 @@ fn submit_search<S: HasViewState>(s: &mut S, _tx: &mut Tx) {
 
 /// The search field with its clear button.
 pub(crate) fn search_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let tr = v.tr();
     let clear = (!v.search.text.is_empty()).then(|| {
-        action_button(p, "search-clear", "×", "Clear search").on_press(|s: &mut S| {
+        action_button(p, "search-clear", "×", t!(tr, "search.clear")).on_press(|s: &mut S| {
             let v = s.view_state_mut();
             v.search.replace_text(String::new());
             v.pending_actions.push(UiAction::ClearSearch);
@@ -324,6 +353,7 @@ pub(crate) fn search_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El
     row()
         .key("search")
         .role("search")
+        .label(t!(tr, "search.label"))
         .w(320.0)
         .gap(4.0)
         .center_y()
@@ -331,11 +361,9 @@ pub(crate) fn search_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El
             text_input(&v.search, BODY)
                 .key(SEARCH_INPUT)
                 .single_line()
-                .label("Search messages")
-                .placeholder(
-                    "Search (channel:, topic:, sender:, is:starred, ...)",
-                    p.text_faint,
-                )
+                .label(t!(tr, "search.label"))
+                .placeholder(t!(tr, "search.placeholder"), p.text_faint)
+                .dir(Direction::Auto)
                 .color(p.text)
                 .grow(1.0)
                 .min_w(0.0)
@@ -391,17 +419,57 @@ fn help_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     close
 }
 
+fn shortcut_keys(tr: Tr, keys: ShortcutKeys) -> String {
+    match keys {
+        ShortcutKeys::Literal(s) => s.to_owned(),
+        ShortcutKeys::LetterOr(letter, arrow) => {
+            let arrow = match arrow {
+                ArrowKey::Down => t!(tr, "key.down"),
+                ArrowKey::Up => t!(tr, "key.up"),
+            };
+            format!("{letter} / {arrow}")
+        }
+        ShortcutKeys::Escape => t!(tr, "key.escape").to_owned(),
+    }
+}
+
+fn shortcut_action(tr: Tr, action: ShortcutAction) -> &'static str {
+    match action {
+        ShortcutAction::SwitchOrg => t!(tr, "shortcut.switch_org"),
+        ShortcutAction::Inbox => t!(tr, "shortcut.inbox"),
+        ShortcutAction::Feed => t!(tr, "shortcut.feed"),
+        ShortcutAction::Starred => t!(tr, "shortcut.starred"),
+        ShortcutAction::Mentions => t!(tr, "shortcut.mentions"),
+        ShortcutAction::Search => t!(tr, "shortcut.search"),
+        ShortcutAction::Next => t!(tr, "shortcut.next"),
+        ShortcutAction::Previous => t!(tr, "shortcut.previous"),
+        ShortcutAction::Reply => t!(tr, "shortcut.reply"),
+        ShortcutAction::NewTopic => t!(tr, "shortcut.new_topic"),
+        ShortcutAction::Mute => t!(tr, "shortcut.mute"),
+        ShortcutAction::Help => t!(tr, "shortcut.help"),
+        ShortcutAction::Escape => t!(tr, "shortcut.escape"),
+    }
+}
+
 /// The keyboard shortcuts overlay.
-pub(crate) fn shortcuts_help<S: HasViewState>(p: &Palette) -> El {
+pub(crate) fn shortcuts_help<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let tr = v.tr();
     let rows = SHORTCUTS.iter().enumerate().map(|(i, (keys, what))| {
         row()
             .key(format!("shortcut-{i}"))
             .w_full()
             .gap(12.0)
             .center_y()
-            .child(text(*keys).key("keys").font(MONO).color(p.text).w(140.0))
             .child(
-                text(*what)
+                text(shortcut_keys(tr, *keys))
+                    .key("keys")
+                    .font(MONO)
+                    .color(p.text)
+                    .dir(Direction::Ltr)
+                    .w(140.0),
+            )
+            .child(
+                text(shortcut_action(tr, *what))
                     .key("what")
                     .font(BODY)
                     .color(p.text_muted)
@@ -421,7 +489,7 @@ pub(crate) fn shortcuts_help<S: HasViewState>(p: &Palette) -> El {
             col()
                 .key("shortcuts-help")
                 .role("dialog")
-                .label("Keyboard shortcuts")
+                .label(t!(tr, "help.title"))
                 .modal(true, close)
                 .key_layer(help_key::<S>)
                 .w(440.0)
@@ -437,13 +505,19 @@ pub(crate) fn shortcuts_help<S: HasViewState>(p: &Palette) -> El {
                         .center_y()
                         .justify_between()
                         .child(
-                            text("Keyboard shortcuts")
+                            text(t!(tr, "help.title"))
                                 .key("title")
                                 .font(HEADING)
                                 .color(p.text),
                         )
                         .child(
-                            action_button(p, "close", "Close", "Close shortcuts").on_press(close),
+                            action_button(
+                                p,
+                                "close",
+                                t!(tr, "help.close"),
+                                t!(tr, "help.close_label"),
+                            )
+                            .on_press(close),
                         ),
                 )
                 .children(rows),

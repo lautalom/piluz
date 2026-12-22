@@ -1,4 +1,7 @@
 //! Piluz's dark palette and metrics.
+//!
+//! Text colours meet WCAG 2.2 AA contrast (4.5:1) on every surface they are drawn on, raised
+//! rows and cards included; `tests::palette_text_meets_wcag_aa` checks the pairs.
 
 use rune::{Color, TextStyle};
 
@@ -40,8 +43,10 @@ pub(crate) fn dark() -> Palette {
         raised: Color::srgb(0x22262e),
         hairline: Color::srgb(0x2a2e37),
         text: Color::srgb(0xe6e8ec),
-        text_muted: Color::srgb(0x9aa1ad),
-        text_faint: Color::srgb(0x666d79),
+        // `text_faint` was #666d79 (2.91:1 on `raised`); `text_muted` moved up with it so the two
+        // stay distinct.
+        text_muted: Color::srgb(0xa8aeb9),
+        text_faint: Color::srgb(0x9097a4),
         accent: Color::srgb(0x6c8cff),
         accent_text: Color::srgb(0x0b0c0f),
         skeleton: Color::srgb(0x252931),
@@ -54,7 +59,8 @@ pub(crate) fn dark() -> Palette {
         mention_text: Color::srgb(0xc3d0ff),
         syntax_keyword: Color::srgb(0xc792ea),
         syntax_string: Color::srgb(0xc3e88d),
-        syntax_comment: Color::srgb(0x697098),
+        // Was #697098 (3.80:1 on `code_bg`).
+        syntax_comment: Color::srgb(0x8b93c4),
         syntax_number: Color::srgb(0xf78c6c),
         syntax_function: Color::srgb(0x82aaff),
         syntax_type: Color::srgb(0xffcb6b),
@@ -78,3 +84,65 @@ pub(crate) const SECTION: TextStyle = TextStyle::new(11.0, 600.0);
 pub(crate) const MONOGRAM: TextStyle = TextStyle::new(16.0, 700.0);
 pub(crate) const MONO: TextStyle = TextStyle::new(12.5, 400.0).mono();
 pub(crate) const MONO_SMALL: TextStyle = TextStyle::new(11.0, 500.0).mono();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contrast(a: Color, b: Color) -> f32 {
+        let (la, lb) = (a.luminance() + 0.05, b.luminance() + 0.05);
+        la.max(lb) / la.min(lb)
+    }
+
+    #[test]
+    fn palette_text_meets_wcag_aa() {
+        let p = dark();
+        let surfaces = [
+            ("window", p.window),
+            ("rail", p.rail),
+            ("sidebar", p.sidebar),
+            ("content", p.content),
+            ("raised", p.raised),
+            ("hairline (hover)", p.hairline),
+            ("code_bg", p.code_bg),
+        ];
+        let texts = [
+            ("text", p.text),
+            ("text_muted", p.text_muted),
+            ("text_faint", p.text_faint),
+            ("warning", p.warning),
+            ("online", p.online),
+        ];
+        let mut pairs: Vec<(&str, Color, &str, Color)> = Vec::new();
+        for (fg_name, fg) in texts {
+            for (bg_name, bg) in surfaces {
+                pairs.push((fg_name, fg, bg_name, bg));
+            }
+        }
+        // Error text and links are drawn on panes and raised cards, never on hover fills.
+        for (fg_name, fg) in [("danger", p.danger), ("accent", p.accent)] {
+            for (bg_name, bg) in &surfaces[..5] {
+                pairs.push((fg_name, fg, bg_name, *bg));
+            }
+        }
+        pairs.push(("accent_text", p.accent_text, "accent", p.accent));
+        pairs.push(("mention_text", p.mention_text, "mention_bg", p.mention_bg));
+        for (name, c) in [
+            ("syntax_keyword", p.syntax_keyword),
+            ("syntax_string", p.syntax_string),
+            ("syntax_comment", p.syntax_comment),
+            ("syntax_number", p.syntax_number),
+            ("syntax_function", p.syntax_function),
+            ("syntax_type", p.syntax_type),
+            ("syntax_builtin", p.syntax_builtin),
+        ] {
+            pairs.push((name, c, "code_bg", p.code_bg));
+        }
+        let failing: Vec<String> = pairs
+            .iter()
+            .filter(|(_, fg, _, bg)| contrast(*fg, *bg) < 4.5)
+            .map(|(f, fg, b, bg)| format!("{f} on {b}: {:.2}:1", contrast(*fg, *bg)))
+            .collect();
+        assert!(failing.is_empty(), "below 4.5:1: {failing:#?}");
+    }
+}
