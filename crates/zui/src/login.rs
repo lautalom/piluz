@@ -250,7 +250,7 @@ fn sso_section<S: HasViewState>(p: &Palette, tr: Tr, login: &LoginFormState) -> 
         col()
             .key("zulip-scheme")
             .w_full()
-            .gap(8.0)
+            .gap(6.0)
             .child(message_box(p, "notice", &notice, false))
             .child(
                 row().key("opt-in-row").w_full().justify_end().child(
@@ -313,7 +313,7 @@ fn sso_section<S: HasViewState>(p: &Palette, tr: Tr, login: &LoginFormState) -> 
             .role("group")
             .label(t!(tr, "login.sso_title"))
             .w_full()
-            .gap(8.0)
+            .gap(6.0)
             .child(
                 text(t!(tr, "login.sso_title"))
                     .key("title")
@@ -377,7 +377,8 @@ pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) ->
         .disabled(!can_check_server(login))
         .on_press(|s: &mut S| check_server(s));
     let sso = sso_section::<S>(p, tr, login);
-    let api_key_title = sso.is_some().then(|| {
+    let has_sso = sso.is_some();
+    let api_key_title = has_sso.then(|| {
         text(t!(tr, "login.api_key_title"))
             .key("api-key-title")
             .role("heading")
@@ -385,13 +386,15 @@ pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) ->
             .color(p.text)
     });
 
+    // Widen and tighten the card when browser SSO is shown so it fits at 1024x680 without
+    // clipping; `login-scroll` still handles shorter windows or longer method lists.
     let card = col()
         .key("login-card")
         .role("dialog")
         .label(t!(tr, "login.title"))
-        .w(400.0)
-        .gap(14.0)
-        .padding(24.0)
+        .w(if has_sso { 480.0 } else { 400.0 })
+        .gap(if has_sso { 8.0 } else { 14.0 })
+        .padding(if has_sso { 16.0 } else { 24.0 })
         .radius(12.0)
         .fill(p.sidebar)
         .border(1.0, p.hairline)
@@ -471,7 +474,7 @@ pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) ->
                 .w_full()
                 .max_h_full()
                 .items_center()
-                .py(16.0)
+                .py(if has_sso { 10.0 } else { 16.0 })
                 .child(card),
         )
 }
