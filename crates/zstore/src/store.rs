@@ -180,18 +180,27 @@ type MessageRow = (
     String,
 );
 
+/// [`MESSAGE_COLUMNS`] qualified with the `m` alias of `messages`, for joins.
+const JOINED_MESSAGE_COLUMNS: &str = "m.id, m.sender_id, m.sender_name, m.timestamp, \
+     m.content_html, m.plain_text, m.flags, m.last_edit_timestamp, m.reactions, m.submessages";
+
 fn read_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
+    read_message_row_at(r, 0)
+}
+
+/// Reads [`MESSAGE_COLUMNS`] starting at column `at`.
+fn read_message_row_at(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<MessageRow> {
     Ok((
-        r.get(0)?,
-        r.get(1)?,
-        r.get(2)?,
-        r.get(3)?,
-        r.get(4)?,
-        r.get(5)?,
-        r.get(6)?,
-        r.get(7)?,
-        r.get(8)?,
-        r.get(9)?,
+        r.get(at)?,
+        r.get(at + 1)?,
+        r.get(at + 2)?,
+        r.get(at + 3)?,
+        r.get(at + 4)?,
+        r.get(at + 5)?,
+        r.get(at + 6)?,
+        r.get(at + 7)?,
+        r.get(at + 8)?,
+        r.get(at + 9)?,
     ))
 }
 
@@ -1015,6 +1024,37 @@ impl AccountStore {
         Ok(ids)
     }
 
+    /// The newest `limit` cached messages matching the FTS5 `MATCH` expression `fts_expr`,
+    /// from any Conversation, oldest first. Phrases, `NOT`, and the other operators apply
+    /// before the limit. Rows whose Conversation key cannot be read are skipped.
+    pub fn search_messages_fts(
+        &self,
+        fts_expr: &str,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>, StoreError> {
+        if fts_expr.trim().is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT m.conversation, {JOINED_MESSAGE_COLUMNS}
+             FROM messages_fts f JOIN messages m ON m.id = f.rowid
+             WHERE messages_fts MATCH ?1 ORDER BY m.id DESC LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![fts_expr, limit as i64], |r| {
+            Ok((r.get::<_, String>(0)?, read_message_row_at(r, 1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (key, row) = row?;
+            match serde_json::from_str::<ConversationKey>(&key) {
+                Ok(conversation) => out.push(stored_from_row(&conversation, row)),
+                Err(_) => tracing::warn!("skipping a search hit with an unreadable conversation"),
+            }
+        }
+        out.reverse();
+        Ok(out)
+    }
+
     /// Reads a value from the `sync_state` table (for example the last event ID).
     pub fn sync_value(&self, key: &str) -> Result<Option<String>, StoreError> {
         Ok(self
@@ -1126,6 +1166,107 @@ mod tests {
         );
         assert_eq!(store.search_fts("\"really", 10)?, vec![MessageId(2)]);
         assert!(store.search_fts("  ", 10)?.is_empty());
+        Ok(())
+    }
+
+    fn text_row(id: u64, conversation: &ConversationKey, text: &str) -> StoredMessage {
+        StoredMessage {
+            id: MessageId(id),
+            conversation: conversation.clone(),
+            sender_id: UserId(2),
+            sender_name: "Two".to_owned(),
+            timestamp: id as i64,
+            content_html: format!("<p>{text}</p>"),
+            plain_text: text.to_owned(),
+            flags: vec!["read".to_owned()],
+            last_edit_timestamp: None,
+            reactions: Vec::new(),
+            submessages: Vec::new(),
+        }
+    }
+
+    fn hit_ids(hits: &[StoredMessage]) -> Vec<u64> {
+        hits.iter().map(|m| m.id.0).collect()
+    }
+
+    #[test]
+    fn fts_search_matches_exact_phrases_only() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let conv = ConversationKey::channel_topic(ChannelId(9), "animals");
+        store.upsert_messages(&[
+            text_row(1, &conv, "the red fox"),
+            text_row(2, &conv, "fox red"),
+            text_row(3, &conv, "a red and brown fox"),
+        ])?;
+        let hits = store.search_messages_fts("\"red fox\"", 10)?;
+        assert_eq!(hit_ids(&hits), vec![1]);
+        assert_eq!(hits[0].conversation, conv);
+        assert_eq!(
+            hit_ids(&store.search_messages_fts("\"red\" \"fox\"", 10)?),
+            vec![1, 2, 3]
+        );
+        assert!(store.search_messages_fts("  ", 10)?.is_empty());
+        assert!(store.search_messages_fts("\"fox\"", 0)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn fts_search_applies_negation_before_the_limit() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let conv = ConversationKey::channel_topic(ChannelId(9), "zoo");
+        store.upsert_messages(&[
+            text_row(1, &conv, "zebra one"),
+            text_row(2, &conv, "zebra two"),
+            text_row(3, &conv, "zebra three"),
+            text_row(4, &conv, "zebra cat"),
+            text_row(5, &conv, "zebra cat again"),
+            text_row(6, &conv, "zebra notes"),
+            text_row(7, &conv, "zebra no"),
+        ])?;
+        // The two newest matches are older than the newest `zebra cat` rows.
+        assert_eq!(
+            hit_ids(&store.search_messages_fts("\"zebra\" NOT \"cat\"", 2)?),
+            vec![6, 7]
+        );
+        let hits = store.search_messages_fts("\"zebra\" NOT \"cat\" NOT \"no\"", 3)?;
+        assert_eq!(
+            hit_ids(&hits),
+            vec![2, 3, 6],
+            "`no` must not exclude `notes`"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fts_search_spans_conversations_and_keeps_row_details() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let topic = ConversationKey::channel_topic(ChannelId(9), "release");
+        let dm = ConversationKey::direct_message([UserId(2), UserId(3)]);
+        let mut rich = text_row(10, &dm, "otter in a direct message");
+        rich.flags = vec!["read".to_owned(), "starred".to_owned()];
+        rich.last_edit_timestamp = Some(99);
+        rich.reactions = vec![zmodel::ReactionView {
+            emoji_name: "tada".to_owned(),
+            emoji_code: "1f389".to_owned(),
+            reaction_type: "unicode_emoji".to_owned(),
+            user_ids: vec![UserId(3)],
+        }];
+        rich.submessages = vec![StoredSubmessage {
+            id: 1,
+            message_id: 10,
+            sender_id: 2,
+            msg_type: "widget".to_owned(),
+            content: "{}".to_owned(),
+        }];
+        store.upsert_messages(&[
+            text_row(4, &topic, "otter in a topic"),
+            rich.clone(),
+            text_row(11, &topic, "no match here"),
+        ])?;
+        let hits = store.search_messages_fts("\"otter\"", 10)?;
+        assert_eq!(hit_ids(&hits), vec![4, 10]);
+        assert_eq!(hits[0].conversation, topic);
+        assert_eq!(hits[1], rich);
         Ok(())
     }
 

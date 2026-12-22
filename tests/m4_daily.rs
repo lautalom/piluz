@@ -13,7 +13,7 @@
 
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use app::AppHost;
@@ -51,6 +51,13 @@ const VIEW_BODY: &str = "m4 view body: lantern stork";
 const STARRED_BODY: &str = "m4 starred body: lantern crane";
 const MENTION_BODY: &str = "m4 mention body: lantern ibis";
 const SEARCH_TOKEN: &str = "quokkasearchtoken";
+/// Words in the offline search fixtures: every one carries `FTS_WORD`, the older ones
+/// `KEEP_WORD`, and a newer page of them `CAT_WORD`.
+const FTS_WORD: &str = "aardvarkfts";
+const KEEP_WORD: &str = "aardvarkkeep";
+const CAT_WORD: &str = "aardvarkcat";
+/// A Channel the account is not subscribed to, so its Topics never reach `acct.topics`.
+const OTHER_CHANNEL: u64 = 77;
 const SEEN_BODY: &str = "m4 seen body: lantern rail";
 const POLL_QUESTION: &str = "m4 poll question: lantern dinner";
 const POLL_OPTIONS: [&str; 2] = ["lantern tacos", "lantern soup"];
@@ -69,6 +76,7 @@ const TEXT_SNIPPETS: &[&str] = &[
     STARRED_BODY,
     MENTION_BODY,
     SEARCH_TOKEN,
+    "aardvark",
     SEEN_BODY,
     POLL_QUESTION,
     POLL_ADDED,
@@ -396,6 +404,39 @@ fn virtual_views_search_star_and_mark_channel_read() {
         message["flags"] = serde_json::json!([]);
         server.add_message(message);
     }
+    // Offline search fixtures, all read. The first sits in a Channel the sidebar never lists.
+    let read_message = |id: u64, channel: u64, topic: &str, text: String| {
+        let mut message = zmock::channel_message(id, channel, "general", topic, &text);
+        message["flags"] = serde_json::json!(["read"]);
+        server.add_message(message);
+    };
+    read_message(
+        8_000,
+        OTHER_CHANNEL,
+        "elsewhere",
+        format!("{FTS_WORD} {KEEP_WORD} red fox notes"),
+    );
+    read_message(
+        8_001,
+        CHANNEL.0,
+        "fts",
+        format!("{FTS_WORD} {KEEP_WORD} fox red"),
+    );
+    read_message(
+        8_002,
+        CHANNEL.0,
+        "fts",
+        format!("{FTS_WORD} {KEEP_WORD} no"),
+    );
+    // A full page of newer matches that a negation must drop before the LIMIT applies.
+    for n in 0..u64::from(zmodel::HISTORY_PAGE) {
+        read_message(
+            8_010 + n,
+            CHANNEL.0,
+            "fts",
+            format!("{FTS_WORD} {CAT_WORD} cat"),
+        );
+    }
     let plain = server.post_as(
         FRIEND,
         FRIEND_NAME,
@@ -481,6 +522,14 @@ fn virtual_views_search_star_and_mark_channel_read() {
     load_feed(&mut host, UiAction::Search(SEARCH_TOKEN.to_owned()));
     assert_eq!(feed_ids(&host), vec![MessageId(token)]);
     assert!(!active(&host).search_is_local);
+    // These server searches cache the offline fixtures.
+    load_feed(&mut host, UiAction::Search(KEEP_WORD.to_owned()));
+    assert_eq!(
+        feed_ids(&host),
+        vec![MessageId(8_000), MessageId(8_001), MessageId(8_002)]
+    );
+    load_feed(&mut host, UiAction::Search(CAT_WORD.to_owned()));
+    assert_eq!(feed_ids(&host).len(), zmodel::HISTORY_PAGE as usize);
 
     // Starring updates the Starred view, through the server's flag event.
     push(&mut host, UiAction::ToggleStar(MessageId(plain)));
@@ -529,6 +578,39 @@ fn virtual_views_search_star_and_mark_channel_read() {
     }));
     assert!(feed_ids(&host).is_empty(), "negated word ignored offline");
 
+    let search_offline = |host: &mut AppHost, query: String| -> Vec<MessageId> {
+        push(host, UiAction::Search(query));
+        assert!(poll_until(host, LIVE_TIMEOUT, |h| {
+            let a = active(h);
+            a.search_is_local && !a.feed_loading
+        }));
+        feed_ids(host)
+    };
+    // A quoted phrase needs its words adjacent and in order. The hit is in a Conversation
+    // the sidebar does not list.
+    assert!(
+        !active(&host)
+            .topics
+            .values()
+            .flatten()
+            .any(|t| t.name == "elsewhere"),
+        "the unsubscribed Topic reached the sidebar"
+    );
+    assert_eq!(
+        search_offline(&mut host, format!("{FTS_WORD} \"red fox\"")),
+        vec![MessageId(8_000)]
+    );
+    // The negation applies before the page limit: a full page of newer matches holds "cat".
+    assert_eq!(
+        search_offline(&mut host, format!("{FTS_WORD} -cat")),
+        vec![MessageId(8_000), MessageId(8_001), MessageId(8_002)]
+    );
+    // A negated word drops only whole tokens: "notes" survives `-no`.
+    assert_eq!(
+        search_offline(&mut host, format!("{KEEP_WORD} -no")),
+        vec![MessageId(8_000), MessageId(8_001)]
+    );
+
     drop(host);
     assert_logs_clean(logs, &[data.path()]);
 }
@@ -563,31 +645,104 @@ fn pump_for(rt: &mut Runtime<AppHost>, duration: Duration) {
     pump_until(rt, duration, |_| false);
 }
 
+/// A host whose runtime fires `wakes` whenever it wants a poll, as the real event loop's
+/// waker does.
+fn woken_host(data_dir: &Path) -> (AppHost, mpsc::Receiver<()>) {
+    let (tx, rx) = mpsc::channel();
+    let mut host = AppHost::new_offline(data_dir.to_path_buf(), Arc::new(MemorySecretStore::new()));
+    host.start_runtime(Some(Arc::new(move || {
+        let _ = tx.send(());
+    })));
+    (host, rx)
+}
+
+/// zmock with a minute-long event poll, so an idle host gets no heartbeat wakes and only
+/// its own timers wake it.
+fn spawn_quiet(rt: &tokio::runtime::Runtime, email: &str, api_key: &str) -> MockServer {
+    let mut config = mock_config(email, api_key);
+    config.poll_wait = Duration::from_secs(60);
+    rt.block_on(MockServer::spawn(config))
+        .expect("zmock starts")
+}
+
+/// Runs the UI like the real event loop: sleep until the host's waker fires, then poll the
+/// host and draw a frame. Returns whether `done` held before `timeout`.
+fn run_woken_until(
+    rt: &mut Runtime<AppHost>,
+    wakes: &mpsc::Receiver<()>,
+    timeout: Duration,
+    done: impl Fn(&AppHost) -> bool,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if done(&rt.state) {
+            return true;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if wakes.recv_timeout(left).is_err() {
+            return done(&rt.state);
+        }
+        while wakes.try_recv().is_ok() {}
+        pump(rt);
+    }
+}
+
+/// The message IDs a fresh `/register` on `server` reports unread in Channels.
+fn server_unread_ids(rt: &tokio::runtime::Runtime, server: &MockServer) -> Vec<u64> {
+    fresh_register(rt, server)
+        .unread_msgs
+        .iter()
+        .flat_map(|u| u.streams.iter())
+        .flat_map(|s| s.unread_message_ids.iter().copied())
+        .collect()
+}
+
+/// Waits until the server reports none of `ids` unread.
+fn wait_server_read(rt: &tokio::runtime::Runtime, server: &MockServer, ids: &[u64]) {
+    let deadline = Instant::now() + LIVE_TIMEOUT;
+    loop {
+        let unread = server_unread_ids(rt, server);
+        let left: Vec<u64> = ids
+            .iter()
+            .copied()
+            .filter(|id| unread.contains(id))
+            .collect();
+        if left.is_empty() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{left:?} unread on the server");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Messages posted to the "seen" Topic: more than one screen, so the oldest start off it.
+const SEEN_COUNT: usize = 30;
+
+fn post_seen(server: &MockServer) -> u64 {
+    server.post_as(
+        FRIEND,
+        FRIEND_NAME,
+        CHANNEL.0,
+        "seen",
+        &html(SEEN_BODY),
+        &[],
+    )
+}
+
 #[test]
 fn auto_mark_read_waits_for_focus_and_the_debounce() {
     let logs = log_capture();
     let rt = tokio_rt();
-    let server = spawn(&rt, EMAIL_A, API_KEY_A);
-    let seen: Vec<u64> = (0..3)
-        .map(|_| {
-            server.post_as(
-                FRIEND,
-                FRIEND_NAME,
-                CHANNEL.0,
-                "seen",
-                &html(SEEN_BODY),
-                &[],
-            )
-        })
-        .collect();
+    let server = spawn_quiet(&rt, EMAIL_A, API_KEY_A);
+    let seen: Vec<u64> = (0..SEEN_COUNT).map(|_| post_seen(&server)).collect();
     let data = tempfile::tempdir().expect("tempdir");
     let data_dir = data.path().to_path_buf();
-    let (mut host, _, _) = host_with_platform(&data_dir);
+    let (mut host, wakes) = woken_host(&data_dir);
     let id = login(&mut host, &server, EMAIL_A, API_KEY_A);
     assert_eq!(host.view.conversation.key, Some(topic("seen")));
     host.set_seen_debounce(Duration::from_millis(40));
     let unread_in_topic = |h: &AppHost| account(h, &id).unread.topic_unread_count(CHANNEL, "seen");
-    assert_eq!(unread_in_topic(&host), 3);
+    assert_eq!(unread_in_topic(&host), SEEN_COUNT);
 
     let mut ui = Runtime::new(host, app::view, (1100.0, 760.0), Env::new(true, 1.0));
     for _ in 0..12 {
@@ -596,14 +751,21 @@ fn auto_mark_read_waits_for_focus_and_the_debounce() {
     }
     // On screen but unfocused: nothing is marked read.
     pump_for(&mut ui, Duration::from_millis(200));
-    assert_eq!(unread_in_topic(&ui.state), 3, "marked read while unfocused");
+    assert_eq!(
+        unread_in_topic(&ui.state),
+        SEEN_COUNT,
+        "marked read while unfocused"
+    );
+    while wakes.try_recv().is_ok() {}
 
-    // Focus re-queues the rows on screen; they are marked read after the debounce.
+    // From here the host is polled only when its waker fires. Focus re-queues the rows on
+    // screen; the debounce timer wakes the host to mark them read.
     let focused_at = Instant::now();
     ui.window_focus(true);
     ui.frame(1.0 / 60.0);
     assert!(
-        pump_until(&mut ui, LIVE_TIMEOUT, |h| unread_in_topic(h) == 0),
+        run_woken_until(&mut ui, &wakes, LIVE_TIMEOUT, |h| unread_in_topic(h)
+            < SEEN_COUNT),
         "focused rows not marked read"
     );
     let waited = focused_at.elapsed();
@@ -611,29 +773,32 @@ fn auto_mark_read_waits_for_focus_and_the_debounce() {
         waited >= Duration::from_millis(40),
         "marked before the debounce: {waited:?}"
     );
-    let reg = fresh_register(&rt, &server);
-    let still_unread: Vec<u64> = reg
-        .unread_msgs
-        .iter()
-        .flat_map(|u| u.streams.iter())
-        .flat_map(|s| s.unread_message_ids.iter().copied())
-        .collect();
-    for want in &seen {
-        assert!(!still_unread.contains(want), "{want} unread on the server");
-    }
+    let off_screen = unread_in_topic(&ui.state);
+    assert!(off_screen > 0, "every row fit on one screen");
+    let on_screen = &seen[off_screen..];
+    wait_server_read(&rt, &server, on_screen);
+
+    // A live message arriving at the bottom of the open, focused Conversation.
+    let live = post_seen(&server);
+    assert!(
+        run_woken_until(&mut ui, &wakes, LIVE_TIMEOUT, |h| {
+            h.view
+                .conversation
+                .messages
+                .iter()
+                .any(|m| m.id == MessageId(live))
+                && unread_in_topic(h) == off_screen
+        }),
+        "live message not marked read: {} unread",
+        unread_in_topic(&ui.state)
+    );
+    wait_server_read(&rt, &server, &[live]);
 
     // A message arriving while the window is in the background stays unread.
     ui.window_focus(false);
     ui.frame(1.0 / 60.0);
-    let late = server.post_as(
-        FRIEND,
-        FRIEND_NAME,
-        CHANNEL.0,
-        "seen",
-        &html(SEEN_BODY),
-        &[],
-    );
-    assert!(pump_until(&mut ui, LIVE_TIMEOUT, |h| {
+    let late = post_seen(&server);
+    assert!(run_woken_until(&mut ui, &wakes, LIVE_TIMEOUT, |h| {
         h.view
             .conversation
             .messages
@@ -641,9 +806,9 @@ fn auto_mark_read_waits_for_focus_and_the_debounce() {
             .any(|m| m.id == MessageId(late))
     }));
     pump_for(&mut ui, Duration::from_millis(200));
-    assert_eq!(unread_in_topic(&ui.state), 1);
+    assert_eq!(unread_in_topic(&ui.state), off_screen + 1);
 
-    // Turned off, focus no longer marks anything, and the setting survives a restart.
+    // Turned off, focus no longer marks anything.
     ui.state
         .view
         .pending_actions
@@ -655,16 +820,200 @@ fn auto_mark_read_waits_for_focus_and_the_debounce() {
     pump_for(&mut ui, Duration::from_millis(200));
     assert_eq!(
         unread_in_topic(&ui.state),
-        1,
+        off_screen + 1,
         "marked read with the setting off"
     );
-    drop(ui);
 
+    // Turned back on, the rows on screen are queued during that poll and the timer marks
+    // them read.
+    while wakes.try_recv().is_ok() {}
+    ui.state
+        .view
+        .pending_actions
+        .push(UiAction::SetAutoMarkRead(true));
+    pump(&mut ui);
+    assert!(
+        run_woken_until(&mut ui, &wakes, LIVE_TIMEOUT, |h| unread_in_topic(h)
+            == off_screen),
+        "turning the setting on did not mark the late message"
+    );
+    wait_server_read(&rt, &server, &[late]);
+
+    // Scrolling up brings the older rows on screen, one wheel step and frame at a time; no
+    // poll runs until the debounce timer wakes the host.
+    let at = ui.find("messages").expect("message list");
+    ui.pointer_move(at.0, at.1);
+    for _ in 0..40 {
+        ui.wheel(at.0, at.1, 120.0);
+        ui.frame(1.0 / 60.0);
+    }
+    assert!(
+        run_woken_until(&mut ui, &wakes, LIVE_TIMEOUT, |h| unread_in_topic(h) == 0),
+        "scrolled rows not marked read: {} unread",
+        unread_in_topic(&ui.state)
+    );
+    wait_server_read(&rt, &server, &seen);
+
+    // The setting survives a restart.
+    ui.state
+        .view
+        .pending_actions
+        .push(UiAction::SetAutoMarkRead(false));
+    pump(&mut ui);
+    drop(ui);
     let restarted = AppHost::new_offline(data_dir.clone(), Arc::new(MemorySecretStore::new()));
     assert!(!account(&restarted, &id).auto_mark_read);
     assert!(!restarted.view.auto_mark_read);
     drop(restarted);
     assert_logs_clean(logs, &[&data_dir]);
+}
+
+/// Polls the host without drawing, so no row can be seen and queued again.
+fn poll_only_for(rt: &mut Runtime<AppHost>, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        rt.update(|host, _tx| {
+            host.poll_once();
+        });
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn pending_marks_are_dropped_on_blur_toggle_and_account_switch() {
+    const DEBOUNCE: Duration = Duration::from_millis(400);
+    const PAST_DEBOUNCE: Duration = Duration::from_millis(900);
+    let logs = log_capture();
+    let rt = tokio_rt();
+    let alpha = spawn(&rt, EMAIL_A, API_KEY_A);
+    let bravo = spawn(&rt, EMAIL_B, API_KEY_B);
+    // Both servers hand out the same IDs, so A's three unread messages share their IDs with
+    // B's first three. B has two more, so its Conversation draws differently from A's.
+    let alpha_seen: Vec<u64> = (0..3).map(|_| post_seen(&alpha)).collect();
+    let bravo_seen: Vec<u64> = (0..5).map(|_| post_seen(&bravo)).collect();
+    assert_eq!(alpha_seen, bravo_seen[..3]);
+    let data = tempfile::tempdir().expect("tempdir");
+    let (mut host, _, _) = host_with_platform(data.path());
+    let a = login(&mut host, &alpha, EMAIL_A, API_KEY_A);
+    let b = login(&mut host, &bravo, EMAIL_B, API_KEY_B);
+    push(&mut host, UiAction::SelectAccount(a.clone()));
+    host.poll_once();
+    assert_eq!(host.view.conversation.key, Some(topic("seen")));
+    host.set_seen_debounce(DEBOUNCE);
+    let unread =
+        |h: &AppHost, id: &AccountId| account(h, id).unread.topic_unread_count(CHANNEL, "seen");
+
+    let mut ui = Runtime::new(host, app::view, (1100.0, 760.0), Env::new(true, 1.0));
+    for _ in 0..12 {
+        ui.settle_all();
+        ui.frame(1.0 / 60.0);
+    }
+
+    // Blurring mid-debounce drops the queued marks.
+    ui.window_focus(true);
+    pump(&mut ui);
+    ui.window_focus(false);
+    pump_for(&mut ui, PAST_DEBOUNCE);
+    assert_eq!(unread(&ui.state, &a), 3, "marked read after a blur");
+
+    // Turning auto-mark-read off mid-debounce drops them too.
+    ui.window_focus(true);
+    pump(&mut ui);
+    ui.state
+        .view
+        .pending_actions
+        .push(UiAction::SetAutoMarkRead(false));
+    pump_for(&mut ui, PAST_DEBOUNCE);
+    assert_eq!(unread(&ui.state, &a), 3, "marked read after turning it off");
+
+    // Turn it back on in the background, so nothing is queued.
+    ui.window_focus(false);
+    ui.state
+        .view
+        .pending_actions
+        .push(UiAction::SetAutoMarkRead(true));
+    pump_for(&mut ui, PAST_DEBOUNCE);
+    assert!(account(&ui.state, &a).auto_mark_read);
+    assert_eq!(unread(&ui.state, &a), 3);
+
+    // Account A's marks are pending when the user switches to B. Neither B's message with the
+    // same ID nor, on switching back, A's messages are marked by the stale queue.
+    ui.window_focus(true);
+    pump(&mut ui);
+    ui.state
+        .view
+        .pending_actions
+        .push(UiAction::SelectAccount(b.clone()));
+    poll_only_for(&mut ui, PAST_DEBOUNCE);
+    assert_eq!(ui.state.app_state.active_account, Some(b.clone()));
+    assert_eq!(unread(&ui.state, &b), 5, "A's pending marks reached B");
+    ui.state
+        .view
+        .pending_actions
+        .push(UiAction::SelectAccount(a.clone()));
+    poll_only_for(&mut ui, PAST_DEBOUNCE);
+    assert_eq!(ui.state.app_state.active_account, Some(a.clone()));
+    assert_eq!(
+        unread(&ui.state, &a),
+        3,
+        "stale marks fired on returning to A"
+    );
+
+    // The same, with A's rows still in the view's queue when the switch happens, as when a
+    // frame queued them after the host's last poll.
+    pump(&mut ui);
+    ui.state
+        .view
+        .pending_seen_messages
+        .extend(alpha_seen.iter().copied().map(MessageId));
+    ui.state
+        .view
+        .pending_actions
+        .push(UiAction::SelectAccount(b.clone()));
+    poll_only_for(&mut ui, PAST_DEBOUNCE);
+    assert_eq!(unread(&ui.state, &b), 5, "A's queued rows were marked in B");
+    ui.state
+        .view
+        .pending_actions
+        .push(UiAction::SelectAccount(a.clone()));
+    poll_only_for(&mut ui, PAST_DEBOUNCE);
+    assert_eq!(
+        unread(&ui.state, &a),
+        3,
+        "stale marks fired on returning to A"
+    );
+
+    let alpha_unread = server_unread_ids(&rt, &alpha);
+    let bravo_unread = server_unread_ids(&rt, &bravo);
+    for id in &alpha_seen {
+        assert!(alpha_unread.contains(id), "{id} read on server A");
+        assert!(bravo_unread.contains(id), "{id} read on server B");
+    }
+
+    // Control: drawn normally, A's rows are marked read once the window is focused on A.
+    ui.window_focus(false);
+    ui.state
+        .view
+        .pending_actions
+        .push(UiAction::SelectAccount(b.clone()));
+    for _ in 0..3 {
+        pump(&mut ui);
+    }
+    ui.state
+        .view
+        .pending_actions
+        .push(UiAction::SelectAccount(a.clone()));
+    for _ in 0..3 {
+        pump(&mut ui);
+    }
+    ui.window_focus(true);
+    assert!(
+        pump_until(&mut ui, LIVE_TIMEOUT, |h| unread(h, &a) == 0),
+        "focused rows on A not marked read"
+    );
+    assert_eq!(unread(&ui.state, &b), 5);
+    drop(ui);
+    assert_logs_clean(logs, &[data.path()]);
 }
 
 fn widget(host: &AppHost, id: u64) -> Option<WidgetView> {

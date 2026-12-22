@@ -876,10 +876,13 @@ fn empty_state(p: &Palette, v: &PiluzViewState) -> El {
         )
 }
 
-/// Hands the visible rows to [`PiluzViewState::record_visible_rows`]. Returns false, as this
-/// is bookkeeping the view does not draw, so no frame or rebuild follows.
+/// Hands the visible rows to [`PiluzViewState::record_visible_rows`] and tells the host when
+/// that queued unread messages. Returns false, as this is bookkeeping the view does not draw,
+/// so no frame or rebuild follows.
 fn note_visible_rows<S: HasViewState>(s: &mut S, rows: VisibleRows) -> bool {
-    s.view_state_mut().record_visible_rows(rows);
+    if s.view_state_mut().record_visible_rows(rows) {
+        s.on_seen_messages_queued();
+    }
     false
 }
 

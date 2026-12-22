@@ -159,6 +159,41 @@ fn wait_server_starred(
     }
 }
 
+/// Polls fresh `/register` snapshots until the server reports every `(topic, policy)` pair in
+/// `channel_id` among the user's `user_topics`, keeping `host` polled meanwhile. Each
+/// snapshot's queue is deleted at once.
+fn wait_server_user_topics(
+    rt: &tokio::runtime::Runtime,
+    client: &ZulipClient,
+    host: &mut AppHost,
+    channel_id: ChannelId,
+    policies: &[(String, VisibilityPolicy)],
+) -> bool {
+    let deadline = Instant::now() + SYNC_TIMEOUT;
+    loop {
+        let reg = rt
+            .block_on(client.register(&RegisterRequest::default()))
+            .expect("register");
+        rt.block_on(client.delete_queue(&reg.queue_id))
+            .expect("delete queue");
+        let topics = reg.user_topics.unwrap_or_default();
+        let applied = policies.iter().all(|(topic, policy)| {
+            topics.iter().any(|t| {
+                t.stream_id == channel_id.0
+                    && t.topic_name == *topic
+                    && VisibilityPolicy::try_from(t.visibility_policy).ok() == Some(*policy)
+            })
+        });
+        if applied {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        poll_until(host, Duration::from_millis(100), |_| false);
+    }
+}
+
 fn sorted(ids: impl IntoIterator<Item = u64>) -> Vec<u64> {
     let set: BTreeSet<u64> = ids.into_iter().collect();
     set.into_iter().collect()
@@ -416,6 +451,12 @@ fn m4_unread_parity_search_and_widgets_against_docker_zulip() {
     });
     assert!(applied, "visibility policies did not apply");
     assert_eq!(active(&bob).write_error, None);
+    // The host applies the policies optimistically; Alice must not post until the server
+    // holds them, or it counts her messages under the old policies.
+    assert!(
+        wait_server_user_topics(&rt, &bob_client, &mut bob, channel_id, &policies),
+        "the server never reported the visibility policies"
+    );
 
     let to = |topic: &str| MessageDestination::Channel {
         channel_id: channel_id.0,

@@ -172,6 +172,14 @@ impl HasViewState for AppHost {
     fn view_state_mut(&mut self) -> &mut PiluzViewState {
         &mut self.view
     }
+
+    /// Visible rows queued unread messages during a frame, which runs after this round's
+    /// poll: take them now and arm the debounce timer, so an idle window still wakes to mark
+    /// them read.
+    fn on_seen_messages_queued(&mut self) {
+        self.ingest_seen();
+        self.schedule_seen_wakeup();
+    }
 }
 
 fn wake(waker: &Option<Waker>) {
@@ -533,103 +541,6 @@ fn notification_senders(fx: &[Effect]) -> BTreeMap<(AccountId, MessageId), Strin
         .collect()
 }
 
-/// Splits the model's FTS5 expression (quoted strings, each optionally preceded by `NOT`)
-/// into the words to match and the lowercased phrases to leave out. `zstore` quotes every
-/// word itself, so negations are applied to the results instead.
-fn split_fts_query(fts_query: &str) -> (Vec<String>, Vec<String>) {
-    let mut words = Vec::new();
-    let mut negated = Vec::new();
-    let mut rest = fts_query.trim_start();
-    while !rest.is_empty() {
-        let negate = match rest.strip_prefix("NOT ") {
-            Some(after) => {
-                rest = after.trim_start();
-                true
-            }
-            None => false,
-        };
-        let text = if let Some(body) = rest.strip_prefix('"') {
-            let mut text = String::new();
-            let mut end = body.len();
-            let mut chars = body.char_indices().peekable();
-            while let Some((i, c)) = chars.next() {
-                if c != '"' {
-                    text.push(c);
-                } else if chars.peek().is_some_and(|(_, next)| *next == '"') {
-                    chars.next();
-                    text.push('"');
-                } else {
-                    end = i + 1;
-                    break;
-                }
-            }
-            rest = body[end..].trim_start();
-            text
-        } else {
-            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            let word = rest[..end].to_owned();
-            rest = rest[end..].trim_start();
-            word
-        };
-        if text.trim().is_empty() {
-            continue;
-        }
-        if negate {
-            negated.push(text.to_lowercase());
-        } else {
-            words.push(text);
-        }
-    }
-    (words, negated)
-}
-
-/// The cached rows of `ids`, in the order given. `zstore` reads rows by Conversation, so each
-/// ID is looked up in the Conversations the Account knows: those of messages in memory and
-/// the open one first, then every Topic and Direct Message in the sidebar.
-fn load_cached_by_ids(
-    store: &AccountStore,
-    acct: &AccountState,
-    ids: &[MessageId],
-) -> Vec<StoredMessage> {
-    let mut seen = BTreeSet::new();
-    let candidates = acct
-        .active_conversation
-        .iter()
-        .cloned()
-        .chain(acct.messages.iter().map(|m| m.conversation.clone()))
-        .chain(acct.feed_messages.iter().map(|m| m.conversation.clone()))
-        .chain(acct.topics.iter().flat_map(|(channel, topics)| {
-            topics
-                .iter()
-                .map(|t| ConversationKey::channel_topic(*channel, t.name.clone()))
-        }))
-        .chain(acct.dm_conversations.iter().map(|d| d.key.clone()));
-    let mut convs = Vec::new();
-    for conv in candidates {
-        if seen.insert(conv.clone()) {
-            convs.push(conv);
-        }
-    }
-    let mut out = Vec::with_capacity(ids.len());
-    'ids: for id in ids {
-        for conv in &convs {
-            match store.load_messages_before(conv, MessageId(id.0.saturating_add(1)), 1) {
-                Ok(rows) => {
-                    if let Some(row) = rows.into_iter().find(|r| r.id == *id) {
-                        out.push(row);
-                        continue 'ids;
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(account = %acct.id, error = %err, "could not read search results");
-                    return out;
-                }
-            }
-        }
-    }
-    out
-}
-
 impl AppHost {
     fn empty(data_dir: Option<PathBuf>, secret_store: Arc<dyn SecretStore>) -> Self {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
@@ -680,15 +591,16 @@ impl AppHost {
 
     /// Records whether the main window is focused. Losing focus drops messages waiting to be
     /// marked read; gaining it queues the unread messages on screen again, since nothing
-    /// scrolled while the window was in the background.
+    /// scrolled while the window was in the background, and arms the debounce timer for them.
     pub fn set_window_focused(&mut self, focused: bool) {
         let was_focused = self.window_focused;
         self.window_focused = focused;
         if !focused {
-            self.pending_seen = None;
-            self.cancel_seen_wakeup();
+            self.clear_pending_seen();
         } else if !was_focused {
             self.view.recheck_visible_rows();
+            self.ingest_seen();
+            self.schedule_seen_wakeup();
         }
     }
 
@@ -809,6 +721,7 @@ impl AppHost {
         }
         self.view.login.open = false;
         if self.app_state.active_account.as_ref() != Some(&account) {
+            self.clear_pending_seen();
             self.reduce_and_run(ModelInput::Ui(UiAction::SelectAccount(account)));
         }
         self.open_conversation(conv);
@@ -944,7 +857,6 @@ impl AppHost {
     /// the keychain.
     pub fn reset_offline_scene(&mut self) {
         self.shutdown();
-        self.pending_seen = None;
         self.accounts.clear();
         self.index = None;
         self.app_state = AppState::default();
@@ -1185,7 +1097,8 @@ impl AppHost {
         full |= acted && !text_only;
         full |= self.drain_login();
         full |= self.drain_uploads();
-        full |= self.drain_seen();
+        self.ingest_seen();
+        full |= self.mark_due_seen();
         self.drain_open_urls();
         let mut changed = full || acted;
         if full {
@@ -1193,6 +1106,8 @@ impl AppHost {
         } else if acted {
             self.view.sync_composer_from_app_state(&self.app_state);
         }
+        // Turning auto-mark-read on re-queues the rows on screen during the projection.
+        self.ingest_seen();
         // Text edits never change which images the messages reference.
         if full || self.media_dirty {
             self.media_dirty = false;
@@ -1200,6 +1115,7 @@ impl AppHost {
         }
         changed |= self.poll_pending_images();
         self.schedule_typing_wakeup();
+        self.schedule_seen_wakeup();
         changed
     }
 
@@ -1209,8 +1125,7 @@ impl AppHost {
             HostEvent::ClientReady { account, client } => self.spawn_supervisor(&account, client),
             HostEvent::LoginSucceeded(success) => self.finish_login(*success),
             HostEvent::NotificationClicked(link) => {
-                self.handle_deep_link(&link);
-                if self.allow_external_open && !self.offline_scene {
+                if self.handle_deep_link(&link) && self.allow_external_open && !self.offline_scene {
                     zplatform::bring_to_front();
                 }
             }
@@ -1838,9 +1753,12 @@ impl AppHost {
                     self.with_store(&account, "save the auto-mark-read setting", |store| {
                         store.set_sync_value(AUTO_MARK_READ_KEY, value)
                     });
-                    if !enabled && self.pending_seen.as_ref().is_some_and(|p| p.0 == account) {
-                        self.pending_seen = None;
-                        self.cancel_seen_wakeup();
+                    // The view's queue belongs to the active Account, the host's to the one
+                    // it names.
+                    let owns_queue = self.app_state.active_account.as_ref() == Some(&account)
+                        || self.pending_seen.as_ref().is_some_and(|p| p.0 == account);
+                    if !enabled && owns_queue {
+                        self.clear_pending_seen();
                     }
                 }
                 Effect::SetTrayBadge { count } => {
@@ -1921,6 +1839,7 @@ impl AppHost {
     ) -> Option<NotificationRequest> {
         let acct = self.app_state.account(account)?;
         let looking = self.window_focused
+            && !self.view.login.open
             && self.app_state.active_account.as_ref() == Some(account)
             && acct.active_view == Some(ActiveView::Conversation(conversation.clone()));
         if looking {
@@ -1983,41 +1902,48 @@ impl AppHost {
         })
     }
 
-    /// Offline search: the cached messages matching the FTS5 expression `fts_query`, newest
-    /// first. A store error is logged without the query and yields no results.
+    /// Offline search: the newest cached messages matching the FTS5 expression `fts_query`,
+    /// from any Conversation. A store error yields no results and is logged without its text,
+    /// since SQLite's FTS5 errors can quote query tokens.
     fn search_local(&self, id: &AccountId, fts_query: &str) -> Vec<MessageView> {
         let (Some(res), Some(acct)) = (self.accounts.get(id), self.app_state.account(id)) else {
             return Vec::new();
         };
-        let (words, negated) = split_fts_query(fts_query);
-        let hits = match res
+        match res
             .store
-            .search_fts(&words.join(" "), HISTORY_PAGE as usize)
+            .search_messages_fts(fts_query, HISTORY_PAGE as usize)
         {
-            Ok(hits) => hits,
-            Err(err) => {
-                tracing::warn!(account = %id, error = %err, "local search failed");
-                return Vec::new();
+            Ok(rows) => rows
+                .iter()
+                .map(|m| stored_to_view(m, &acct.realm_url))
+                .collect(),
+            Err(_) => {
+                tracing::warn!(account = %id, "local search failed");
+                Vec::new()
             }
-        };
-        load_cached_by_ids(&res.store, acct, &hits)
-            .iter()
-            .filter(|m| {
-                let text = m.plain_text.to_lowercase();
-                !negated.iter().any(|n| text.contains(n.as_str()))
-            })
-            .map(|m| stored_to_view(m, &acct.realm_url))
-            .collect()
+        }
     }
 
-    /// Queues messages that scrolled into view to be marked read once the debounce passes,
-    /// and marks the queue read when it is due. Messages seen while the window is in the
-    /// background, or with auto-mark-read off, are dropped. Returns whether any were marked.
-    fn drain_seen(&mut self) -> bool {
+    /// Takes the messages the view queued as seen into the debounce queue. Messages seen
+    /// while the window is in the background, or with auto-mark-read off, are dropped.
+    fn ingest_seen(&mut self) {
         let seen = self.view.drain_seen_messages();
         if !seen.is_empty() && self.window_focused {
             self.queue_seen(seen);
         }
+    }
+
+    /// Drops every message waiting to be marked read, in the host and in the view, and its
+    /// timer. Run before the active Account changes, on blur, and on shutdown.
+    fn clear_pending_seen(&mut self) {
+        self.pending_seen = None;
+        self.cancel_seen_wakeup();
+        self.view.pending_seen_messages.clear();
+    }
+
+    /// Marks the debounce queue read once it is due, if the window is still focused on its
+    /// Account with auto-mark-read on. Returns whether any were marked.
+    fn mark_due_seen(&mut self) -> bool {
         let due = self
             .pending_seen
             .as_ref()
@@ -2035,12 +1961,11 @@ impl AppHost {
                 marked = true;
             }
         }
-        self.schedule_seen_wakeup();
         marked
     }
 
-    /// Adds `seen` to the pending queue of the active Account and restarts the debounce. A
-    /// queue left from another Account is dropped.
+    /// Adds `seen` to the pending queue of the active Account and restarts the debounce when
+    /// that added a message. A queue left from another Account is dropped.
     fn queue_seen(&mut self, seen: Vec<MessageId>) {
         let Some(account) = self.app_state.active_account.clone() else {
             return;
@@ -2053,19 +1978,22 @@ impl AppHost {
             return;
         }
         let deadline = Instant::now() + self.seen_debounce;
-        let (ids, due) = match &mut self.pending_seen {
-            Some((queued_for, ids, due)) if *queued_for == account => (ids, due),
+        let (ids, due, mut restart) = match &mut self.pending_seen {
+            Some((queued_for, ids, due)) if *queued_for == account => (ids, due, false),
             pending => {
                 let fresh = pending.insert((account, Vec::new(), deadline));
-                (&mut fresh.1, &mut fresh.2)
+                (&mut fresh.1, &mut fresh.2, true)
             }
         };
         for id in seen {
             if !ids.contains(&id) {
                 ids.push(id);
+                restart = true;
             }
         }
-        *due = deadline;
+        if restart {
+            *due = deadline;
+        }
     }
 
     /// Keeps one timer that wakes the UI thread just after the pending seen messages are due.
@@ -2116,7 +2044,16 @@ impl AppHost {
         let text_only = actions.iter().all(is_text_edit);
         for action in actions {
             match action {
-                UiAction::OpenConversation(conv) => self.open_conversation(conv),
+                UiAction::OpenConversation(conv)
+                | UiAction::OpenView(ActiveView::Conversation(conv)) => {
+                    self.open_conversation(conv);
+                }
+                UiAction::SelectAccount(id) => {
+                    if self.app_state.active_account.as_ref() != Some(&id) {
+                        self.clear_pending_seen();
+                    }
+                    self.reduce_and_run(ModelInput::Ui(UiAction::SelectAccount(id)));
+                }
                 UiAction::LoadOlderMessages {
                     conversation,
                     before_id,
@@ -2254,6 +2191,7 @@ impl AppHost {
                 last_queue_id: None,
             },
         );
+        self.clear_pending_seen();
         reduce(
             &mut self.app_state,
             ModelInput::Ui(UiAction::SelectAccount(id.clone())),
@@ -2362,7 +2300,7 @@ impl AppHost {
     /// runtime. Also run on drop.
     pub fn shutdown(&mut self) {
         self.cancel_typing_wakeup();
-        self.cancel_seen_wakeup();
+        self.clear_pending_seen();
         // A clean exit commits debounced Drafts now rather than leaving them to the writer
         // thread's timer.
         for (id, res) in &self.accounts {
@@ -2747,22 +2685,6 @@ mod tests {
         assert!(host.tick_now(10_001));
         assert!(!host.tick_now(5));
         assert_eq!(host.app_state.now_ms, 10_001);
-    }
-
-    #[test]
-    fn fts_queries_split_into_words_and_negations() {
-        assert_eq!(
-            split_fts_query(r#""deploy" "exact phrase" NOT "No""ise""#),
-            (
-                vec!["deploy".to_owned(), "exact phrase".to_owned()],
-                vec!["no\"ise".to_owned()]
-            )
-        );
-        assert_eq!(split_fts_query("  "), (Vec::new(), Vec::new()));
-        assert_eq!(
-            split_fts_query(r#"bare "" "x"#),
-            (vec!["bare".to_owned(), "x".to_owned()], Vec::new())
-        );
     }
 
     fn notify_host() -> (AppHost, MemoryNotifier, AccountId) {

@@ -20,6 +20,12 @@ pub const SIDEBAR_TOPIC_CAP: usize = 50;
 pub trait HasViewState: 'static {
     fn view_state(&self) -> &PiluzViewState;
     fn view_state_mut(&mut self) -> &mut PiluzViewState;
+
+    /// Called from the message list when visible rows queued new unread messages in
+    /// [`PiluzViewState::pending_seen_messages`]. This runs during a frame, after the host's
+    /// poll for that round, so a host that debounces marking them read should take them here
+    /// and arm its own timer; an idle window may not poll again until something wakes it.
+    fn on_seen_messages_queued(&mut self) {}
 }
 
 impl HasViewState for PiluzViewState {
@@ -647,13 +653,15 @@ impl PiluzViewState {
     }
 
     /// Records the message list's visible rows and, with auto-mark-read on, queues the unread
-    /// messages among them. Only a Conversation or a feed view records rows.
-    pub(crate) fn record_visible_rows(&mut self, rows: VisibleRows) {
+    /// messages among them. Only a Conversation or a feed view records rows. Returns whether
+    /// any message was newly queued.
+    pub(crate) fn record_visible_rows(&mut self, rows: VisibleRows) -> bool {
         if self.conversation.key.is_none() && !self.is_feed_view() {
-            return;
+            return false;
         }
-        self.queue_visible_rows(&rows);
+        let queued = self.queue_visible_rows(&rows);
         self.last_visible_rows = Some((self.messages_version, rows));
+        queued
     }
 
     /// Queues the unread messages on screen again, as after turning auto-mark-read on, when the
@@ -671,9 +679,9 @@ impl PiluzViewState {
 
     /// Queues every fully visible message, or a single message taller than the viewport. Row
     /// 0 is the "Load older" row, so it never counts.
-    fn queue_visible_rows(&mut self, rows: &VisibleRows) {
+    fn queue_visible_rows(&mut self, rows: &VisibleRows) -> bool {
         if !self.auto_mark_read {
-            return;
+            return false;
         }
         let full = rows.fully_visible.start.max(1)..rows.fully_visible.end.max(1);
         let overlap = rows.overlapping.start.max(1)..rows.overlapping.end.max(1);
@@ -685,15 +693,16 @@ impl PiluzViewState {
         let ids: Vec<_> = range
             .filter_map(|i| self.conversation.messages.get(i - 1).map(|m| m.id))
             .collect();
-        self.note_seen(ids);
+        self.note_seen(ids)
     }
 
     /// Queues unread messages among `ids` for [`PiluzViewState::drain_seen_messages`], each
-    /// once, when auto-mark-read is on.
-    pub(crate) fn note_seen(&mut self, ids: impl IntoIterator<Item = MessageId>) {
+    /// once, when auto-mark-read is on. Returns whether any was newly queued.
+    pub(crate) fn note_seen(&mut self, ids: impl IntoIterator<Item = MessageId>) -> bool {
         if !self.auto_mark_read {
-            return;
+            return false;
         }
+        let before = self.pending_seen_messages.len();
         for id in ids {
             let unread = self
                 .conversation
@@ -704,6 +713,7 @@ impl PiluzViewState {
                 self.pending_seen_messages.push(id);
             }
         }
+        self.pending_seen_messages.len() > before
     }
 
     fn project_sidebar(&self, acct: &AccountState) -> SidebarView {
