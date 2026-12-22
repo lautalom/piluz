@@ -34,7 +34,8 @@ pub trait UrlSchemeController: Send + Sync {
     /// one. Only called for an explicit opt-in.
     fn claim_zulip(&self) -> Result<String, PlatformError>;
     /// Gives `zulip://` back to the handler `token` names, or drops this app's registration
-    /// without one. Leaves a handler that has since taken the scheme over alone.
+    /// when there is no token or the system rejects it. Leaves a handler that has since taken
+    /// the scheme over alone.
     fn restore_zulip(&self, token: Option<&str>) -> Result<(), PlatformError>;
 }
 
@@ -82,11 +83,19 @@ impl UrlSchemeController for RuneUrlSchemeController {
     fn restore_zulip(&self, token: Option<&str>) -> Result<(), PlatformError> {
         // A token that no longer parses names no handler, so the registration is just dropped.
         let token = token.and_then(|t| t.parse::<UrlSchemeRestoreToken>().ok());
-        wait(
-            self.handle
-                .restore_url_scheme(ZULIP_SSO_URL_SCHEME, token.as_ref()),
-        )
-        .map(|_| ())
+        let restore = |token: Option<&UrlSchemeRestoreToken>| {
+            wait_raw(self.handle.restore_url_scheme(ZULIP_SSO_URL_SCHEME, token))
+        };
+        let mut result = restore(token.as_ref());
+        // The token can come from another platform or name a handler the system refuses. The
+        // user still gets to drop this app's registration.
+        if token.is_some()
+            && let Ok(Err(UrlSchemeError::Invalid | UrlSchemeError::Failed(_))) = result
+        {
+            tracing::info!("the zulip:// restore token was rejected; dropping the registration");
+            result = restore(None);
+        }
+        flatten(result).map(|_| ())
     }
 }
 
@@ -98,24 +107,123 @@ fn owner(status: &UrlSchemeStatus) -> SchemeOwner {
     }
 }
 
-/// Blocks on a Rune request. Rune's error text can quote local paths, so only the kind of
-/// failure is kept.
+/// Rune's answer to a request, or why there was none.
+type Answer<T> = Result<Result<T, UrlSchemeError>, PlatformError>;
+
+/// Blocks on a Rune request.
 fn wait<T>(request: impl Future<Output = Result<T, UrlSchemeError>>) -> Result<T, PlatformError> {
+    flatten(wait_raw(request))
+}
+
+/// Blocks on a Rune request and keeps Rune's own error. Do not log it: see [`flatten`].
+fn wait_raw<T>(request: impl Future<Output = Result<T, UrlSchemeError>>) -> Answer<T> {
     let runtime = tokio::runtime::Handle::try_current()
         .map_err(|_| PlatformError::Unavailable("URL scheme requests need the app runtime"))?;
-    match runtime.block_on(async { tokio::time::timeout(REQUEST_TIMEOUT, request).await }) {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(UrlSchemeError::Unsupported(_))) => Err(PlatformError::Unavailable(
-            "URL schemes cannot be registered here",
-        )),
-        Ok(Err(UrlSchemeError::Invalid)) => Err(PlatformError::Backend(
-            "the URL scheme request was invalid".to_owned(),
-        )),
-        Ok(Err(UrlSchemeError::Failed(_))) => Err(PlatformError::Backend(
-            "the system refused the URL scheme request".to_owned(),
-        )),
-        Err(_) => Err(PlatformError::Backend(
-            "the system did not answer the URL scheme request".to_owned(),
-        )),
+    runtime
+        .block_on(async { tokio::time::timeout(REQUEST_TIMEOUT, request).await })
+        .map_err(|_| {
+            PlatformError::Backend("the system did not answer the URL scheme request".to_owned())
+        })
+}
+
+/// Rune's error text can quote local paths, so only the kind of failure is kept.
+fn flatten<T>(answer: Answer<T>) -> Result<T, PlatformError> {
+    answer?.map_err(|err| match err {
+        UrlSchemeError::Unsupported(_) => {
+            PlatformError::Unavailable("URL schemes cannot be registered here")
+        }
+        UrlSchemeError::Invalid => {
+            PlatformError::Backend("the URL scheme request was invalid".to_owned())
+        }
+        UrlSchemeError::Failed(_) => {
+            PlatformError::Backend("the system refused the URL scheme request".to_owned())
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use rune::{App, AppSpec, Env, Runtime};
+    use zplatform::MemorySecretStore;
+
+    use super::*;
+
+    /// Runs `call` on a blocking thread, as [`AppHost`] does, while `ui` answers its requests
+    /// from Rune's in-memory handler table.
+    fn answered<T: Send + 'static>(
+        ui: &mut Runtime<AppHost>,
+        network: &tokio::runtime::Runtime,
+        call: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, Box<dyn std::error::Error>> {
+        let task = network.spawn_blocking(call);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !task.is_finished() {
+            if Instant::now() > deadline {
+                return Err("the request was never answered".into());
+            }
+            ui.frame(1.0 / 60.0);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(network.block_on(task)?)
+    }
+
+    #[test]
+    fn a_rejected_token_still_drops_the_registration() -> Result<(), Box<dyn std::error::Error>> {
+        let network = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let data = tempfile::tempdir()?;
+        let dir = data.path().to_path_buf();
+        let size = (400.0, 300.0);
+        let app = App::new(AppSpec::new(
+            "Piluz",
+            size,
+            AppHost::new_from_env,
+            crate::view,
+        ));
+        let controller = RuneUrlSchemeController::new(app.handle());
+        let mut ui = app
+            .init(move || AppHost::new_offline(dir, Arc::new(MemorySecretStore::new())))
+            .headless_runtime(size, Env::default());
+
+        // Tokens Rune parses but refuses here: two from other platforms than the headless
+        // one, and one for another scheme.
+        for (token, requests) in [
+            ("rune-url-scheme-restore:v1:macos:zulip:none", 2),
+            ("rune-url-scheme-restore:v1:windows:zulip:absent", 2),
+            ("rune-url-scheme-restore:v1:headless:other:none", 2),
+            // Does not parse, so the first request already goes without a token.
+            ("not-a-token", 1),
+        ] {
+            let c = controller.clone();
+            let good = answered(&mut ui, &network, move || c.claim_zulip())??;
+            let c = controller.clone();
+            let owner = answered(&mut ui, &network, move || c.zulip_status())??;
+            assert_eq!(owner, SchemeOwner::ThisApp, "{token}");
+            assert!(ui.take_url_scheme_restore_requests().is_empty());
+
+            let c = controller.clone();
+            answered(&mut ui, &network, move || c.restore_zulip(Some(token)))??;
+            assert_eq!(
+                ui.take_url_scheme_restore_requests().len(),
+                requests,
+                "{token}"
+            );
+            let c = controller.clone();
+            let owner = answered(&mut ui, &network, move || c.zulip_status())??;
+            assert_eq!(owner, SchemeOwner::Nobody, "{token}");
+
+            // A token the system accepts is used once, without the fallback.
+            let c = controller.clone();
+            answered(&mut ui, &network, move || c.claim_zulip())??;
+            let c = controller.clone();
+            answered(&mut ui, &network, move || c.restore_zulip(Some(&good)))??;
+            assert_eq!(ui.take_url_scheme_restore_requests().len(), 1);
+        }
+        Ok(())
     }
 }

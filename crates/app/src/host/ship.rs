@@ -4,6 +4,7 @@
 //! the log or an error message.
 
 use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 
 use url::Url;
@@ -116,6 +117,48 @@ fn check_error(err: &ApiError) -> String {
     }
 }
 
+/// Whether two server URLs name the same realm: equal origins and equal paths up to trailing
+/// slashes, as [`parse_sso_callback`] compares them.
+fn same_realm(a: &Url, b: &Url) -> bool {
+    a.origin() == b.origin() && a.path().trim_end_matches('/') == b.path().trim_end_matches('/')
+}
+
+/// The updater settings for a manifest URL and comma-separated public keys, or `None` when
+/// either is blank, as it is when a CI job passes an unset variable on.
+fn build_update_config(
+    manifest_url: &str,
+    public_keys: &str,
+    data_dir: &Path,
+) -> Option<UpdateConfig> {
+    let manifest_url = manifest_url.trim();
+    let public_keys: Vec<String> = public_keys
+        .split(',')
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if manifest_url.is_empty() || public_keys.is_empty() {
+        return None;
+    }
+    let version = env!("CARGO_PKG_VERSION");
+    // As the release job names channels.
+    let channel = if version.contains('-') {
+        "beta"
+    } else {
+        "stable"
+    };
+    Some(UpdateConfig {
+        manifest_url: manifest_url.to_owned(),
+        current_version: version.to_owned(),
+        channel: channel.to_owned(),
+        app_name: UPDATE_APP.to_owned(),
+        artifact_name: UPDATE_ARTIFACT.to_owned(),
+        public_keys,
+        state_path: data_dir.join(UPDATE_STATE_FILE),
+        allow_loopback_http: false,
+    })
+}
+
 fn start_schemes(
     controller: &dyn UrlSchemeController,
     store: Option<&UrlSchemeConsentStore>,
@@ -133,8 +176,9 @@ fn start_schemes(
     };
     let owner = controller.zulip_status().ok();
     SchemeUpdate {
-        // Another app may have taken zulip:// since the opt-in; callbacks would go there.
-        opted_in: consent.zulip_sso_opt_in && matches!(owner, None | Some(SchemeOwner::ThisApp)),
+        // Another app may have taken zulip:// since the opt-in, and callbacks would go there.
+        // An unknown handler counts as another app.
+        opted_in: consent.zulip_sso_opt_in && owner == Some(SchemeOwner::ThisApp),
         owner,
         message: None,
     }
@@ -192,14 +236,13 @@ fn give_back_zulip(
     controller: &dyn UrlSchemeController,
     store: Option<&UrlSchemeConsentStore>,
 ) -> SchemeUpdate {
-    let token = store
-        .and_then(|s| s.load().ok())
-        .and_then(|c| c.restore_token);
-    if let Err(err) = controller.restore_zulip(token.as_deref()) {
+    let consent = store.and_then(|s| s.load().ok()).unwrap_or_default();
+    if let Err(err) = controller.restore_zulip(consent.restore_token.as_deref()) {
         tracing::warn!(error = %err, "could not give zulip:// links back");
+        let owner = controller.zulip_status().ok();
         return SchemeUpdate {
-            opted_in: true,
-            owner: None,
+            opted_in: consent.zulip_sso_opt_in && owner == Some(SchemeOwner::ThisApp),
+            owner,
             message: Some(SCHEME_RESTORE_FAILED.to_owned()),
         };
     }
@@ -301,6 +344,9 @@ impl AppHost {
         };
         self.sso_check_generation = self.sso_check_generation.wrapping_add(1);
         self.checked_sso = None;
+        // A new check ends a browser sign-in that still waits for its callback.
+        self.pending_sso = None;
+        self.view.login.sso_in_progress = None;
         let realm = match (validate_realm_url(&check.realm_url), &self.runtime) {
             (Ok(realm), Some(_)) => realm,
             (Ok(_), None) => {
@@ -390,6 +436,11 @@ impl AppHost {
             return false;
         };
         self.pending_sso = None;
+        if self.view.login.submitting {
+            // A login already runs, and its result closes or updates the form.
+            self.view.login.sso_in_progress = None;
+            return true;
+        }
         if !self.view.login.zulip_scheme_opted_in {
             self.fail_sso(SSO_NOT_ALLOWED);
             return true;
@@ -408,7 +459,7 @@ impl AppHost {
         let method = self
             .checked_sso
             .as_ref()
-            .filter(|c| c.realm == realm)
+            .filter(|c| same_realm(&c.realm, &realm))
             .and_then(|c| {
                 c.methods
                     .iter()
@@ -547,8 +598,8 @@ impl AppHost {
     }
 
     /// Sets up signed update checks when this build names a release manifest and public keys
-    /// (`PILUZ_UPDATE_MANIFEST_URL` and `PILUZ_UPDATE_PUBLIC_KEYS` at compile time). Needs
-    /// [`Self::start_runtime`] first.
+    /// (`PILUZ_UPDATE_MANIFEST_URL` and `PILUZ_UPDATE_PUBLIC_KEYS` at compile time); a blank
+    /// value counts as unset. Needs [`Self::start_runtime`] first.
     pub fn configure_updater_from_build(&mut self) {
         let (Some(manifest_url), Some(keys)) = (UPDATE_MANIFEST_URL, UPDATE_PUBLIC_KEYS) else {
             return;
@@ -556,22 +607,8 @@ impl AppHost {
         let (Some(runtime), Some(data_dir)) = (&self.runtime, &self.data_dir) else {
             return;
         };
-        let version = env!("CARGO_PKG_VERSION");
-        let config = UpdateConfig {
-            manifest_url: manifest_url.to_owned(),
-            current_version: version.to_owned(),
-            // As the release job names channels.
-            channel: if version.contains('-') {
-                "beta"
-            } else {
-                "stable"
-            }
-            .to_owned(),
-            app_name: UPDATE_APP.to_owned(),
-            artifact_name: UPDATE_ARTIFACT.to_owned(),
-            public_keys: keys.split(',').map(|k| k.trim().to_owned()).collect(),
-            state_path: data_dir.join(UPDATE_STATE_FILE),
-            allow_loopback_http: false,
+        let Some(config) = build_update_config(manifest_url, keys, data_dir) else {
+            return;
         };
         let updater = ReqwestUpdateTransport::new(runtime.handle().clone(), false)
             .map_err(|e| PlatformError::Backend(e.to_string()))
@@ -643,6 +680,8 @@ impl AppHost {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
 
     #[test]
@@ -658,6 +697,115 @@ mod tests {
         for secret in ["sekret", "user", "abab", "171"] {
             assert!(!shown.contains(secret), "{secret} in {shown}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn blank_update_settings_mean_no_updater() {
+        let dir = Path::new("/data");
+        let url = "https://updates.piluz.test/latest.json";
+        let key = "66".repeat(32);
+        for (manifest_url, keys) in [
+            ("", ""),
+            ("", key.as_str()),
+            (" \t\n", key.as_str()),
+            (url, ""),
+            (url, "  \n"),
+            (url, ","),
+            (url, " , ,, "),
+        ] {
+            assert!(
+                build_update_config(manifest_url, keys, dir).is_none(),
+                "{manifest_url:?} {keys:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_keys_ignore_spare_commas_and_whitespace() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = Path::new("/data");
+        let url = "https://updates.piluz.test/latest.json";
+        // Any 32 bytes pass as a key here; the first is the Ed25519 base point.
+        let (a, b) = (format!("58{}", "66".repeat(31)), "66".repeat(32));
+        for (keys, expected) in [
+            (a.clone(), vec![a.clone()]),
+            (format!("{a},"), vec![a.clone()]),
+            (format!(",{a}"), vec![a.clone()]),
+            (format!(" {a} ,, {b}\n"), vec![a.clone(), b.clone()]),
+        ] {
+            let config = build_update_config(&format!(" {url}\n"), &keys, dir)
+                .ok_or("spare commas lost the keys")?;
+            assert_eq!(config.manifest_url, url);
+            assert_eq!(config.public_keys, expected, "{keys:?}");
+            assert_eq!(config.state_path, dir.join(UPDATE_STATE_FILE));
+            assert!(!config.allow_loopback_http);
+            // zplatform refuses an empty key, which is what a trailing comma used to produce.
+            let runtime = tokio::runtime::Runtime::new()?;
+            let transport = ReqwestUpdateTransport::new(runtime.handle().clone(), false)?;
+            RuneUpdater::new(config, Arc::new(transport))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_subpath_realm_matches_with_and_without_its_trailing_slash()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let data = tempfile::tempdir()?;
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let mut host = AppHost::new_offline(
+            data.path().to_path_buf(),
+            Arc::new(zplatform::MemorySecretStore::new()),
+        );
+        let sink = opened.clone();
+        host.set_url_opener(Arc::new(move |url: &Url| {
+            sink.lock().is_ok_and(|mut o| {
+                o.push(url.path().to_owned());
+                true
+            })
+        }));
+        host.start_runtime(None);
+        host.view.login.zulip_scheme_opted_in = true;
+        let login_url = "/zulip/accounts/login/social/github";
+        let bare = "https://chat.example.com/zulip";
+        let slash = "https://chat.example.com/zulip/";
+        for (checked, started, matches) in [
+            (bare, slash, true),
+            (slash, bare, true),
+            (bare, bare, true),
+            (bare, "https://chat.example.com/zulip2/", false),
+            (bare, "https://chat.example.com/", false),
+            (bare, "https://chat.example.com:8443/zulip/", false),
+            (bare, "https://evil.example.com/zulip/", false),
+        ] {
+            host.checked_sso = Some(CheckedSso {
+                realm: Url::parse(checked)?,
+                methods: vec![ExternalAuthMethod {
+                    name: "github".to_owned(),
+                    display_name: "GitHub".to_owned(),
+                    display_icon: None,
+                    login_url: login_url.to_owned(),
+                    signup_url: String::new(),
+                }],
+            });
+            host.view.pending_sso_start = Some(zui::PendingSsoStart {
+                realm_url: started.to_owned(),
+                method_name: "github".to_owned(),
+                login_url: login_url.to_owned(),
+            });
+            host.poll_once();
+            let case = format!("{checked} then {started}");
+            assert_eq!(host.sso_pending(), matches, "{case}");
+            let error = host.view.login.sso_error.take();
+            assert_eq!(
+                error.as_deref(),
+                (!matches).then_some(SSO_RECHECK),
+                "{case}"
+            );
+        }
+        assert_eq!(
+            opened.lock().map(|o| o.clone()).unwrap_or_default(),
+            vec![login_url; 3]
+        );
         Ok(())
     }
 }

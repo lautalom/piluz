@@ -112,9 +112,29 @@ pub fn resolve_external_url(raw: &str, realm_url: Option<&str>) -> Option<Url> {
     allowed.then_some(url)
 }
 
+/// Whether `raw` is `scheme://authority...` as written, before `Url::parse` repairs it: that
+/// drops tabs and newlines, reads `\` as `/`, and forgets an empty user name. Refuses ASCII
+/// control characters, whitespace, backslashes, and `@` in the authority.
+fn is_strict_url_text(raw: &str) -> bool {
+    if raw
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
+    {
+        return false;
+    }
+    let Some((_, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !authority.is_empty() && !authority.contains('@')
+}
+
 /// The release notes URL when it is safe to open: `https` with a host and without an embedded
-/// user name or password.
+/// user name or password, written without anything a browser could read differently.
 pub fn resolve_update_notes_url(raw: &str) -> Option<Url> {
+    if !is_strict_url_text(raw) {
+        return None;
+    }
     let url = Url::parse(raw).ok()?;
     let allowed = url.scheme() == "https"
         && url.host_str().is_some_and(|h| !h.is_empty())
@@ -122,6 +142,27 @@ pub fn resolve_update_notes_url(raw: &str) -> Option<Url> {
         && url.password().is_none();
     allowed.then_some(url)
 }
+
+/// URLs [`is_strict_url_text`] refuses. `Url::parse` accepts all but the empty ones.
+#[cfg(test)]
+const MALFORMED_URLS: [&str; 16] = [
+    "",
+    " ",
+    " https://host.test/notes",
+    "https://host.test/notes\n",
+    "https://host.test/no\rtes",
+    "https://host.test/no\ntes",
+    "https://host.test/no\ttes",
+    "https://host.test/no tes",
+    "https://host.test/no\u{7f}tes",
+    "https://host.test\\@evil.test/notes",
+    "https:\\\\host.test\\notes",
+    "https://@host/notes",
+    "https://:@host/notes",
+    "https://@host?notes",
+    "https:@host/notes",
+    "https:///@host/notes",
+];
 
 #[cfg(test)]
 mod tests {
@@ -147,6 +188,23 @@ mod tests {
         assert!(validate_realm_url("https://user:pw@chat.zune.test").is_err());
         let err = validate_realm_url("https://owner@chat.zune.test").err();
         assert!(err.is_some_and(|e| !e.contains("owner")));
+    }
+
+    #[test]
+    fn release_notes_urls_are_refused_when_the_parser_would_repair_them() {
+        for ok in [
+            "https://piluz.zune.test/notes",
+            "https://piluz.zune.test:8443/notes/@piluz?by=a@b#c@d",
+        ] {
+            assert_eq!(
+                resolve_update_notes_url(ok).map(String::from).as_deref(),
+                Some(ok)
+            );
+        }
+        for bad in MALFORMED_URLS {
+            assert_eq!(resolve_update_notes_url(bad), None, "{bad:?}");
+        }
+        assert_eq!(resolve_update_notes_url("http://piluz.zune.test/"), None);
     }
 
     #[test]

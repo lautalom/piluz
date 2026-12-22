@@ -26,7 +26,7 @@ use zplatform::{
     PlatformError, RuneUpdater, SecretStore, UpdateConfig, UpdateInfo, Updater, UrlSchemeConsent,
     UrlSchemeConsentStore, ZULIP_SSO_URL_SCHEME,
 };
-use zui::{PendingSsoCheck, PendingSsoStart, UrlSchemeAction};
+use zui::{LoginSubmission, PendingSsoCheck, PendingSsoStart, UrlSchemeAction};
 
 const EMAIL: &str = "m5.owner@zune.test";
 const API_KEY: &str = "M5shipKEYz1x2c3v4b5n6m7a8s9d0fGH";
@@ -96,6 +96,14 @@ struct FakeSchemes {
     /// The token of each restore.
     restored: Arc<Mutex<Vec<Option<String>>>>,
     can_claim: bool,
+    /// What the next calls fail at.
+    faults: Arc<Mutex<Faults>>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Faults {
+    status: bool,
+    restore: bool,
 }
 
 impl FakeSchemes {
@@ -105,6 +113,7 @@ impl FakeSchemes {
             owner: Arc::new(Mutex::new(SchemeOwner::OtherApp)),
             restored: Arc::default(),
             can_claim: true,
+            faults: Arc::default(),
         }
     }
 
@@ -122,6 +131,10 @@ impl FakeSchemes {
     fn set_owner(&self, owner: SchemeOwner) {
         *self.owner.lock().unwrap() = owner;
     }
+
+    fn set_faults(&self, status: bool, restore: bool) {
+        *self.faults.lock().unwrap() = Faults { status, restore };
+    }
 }
 
 impl UrlSchemeController for FakeSchemes {
@@ -130,6 +143,9 @@ impl UrlSchemeController for FakeSchemes {
     }
 
     fn zulip_status(&self) -> Result<SchemeOwner, PlatformError> {
+        if self.faults.lock().unwrap().status {
+            return Err(PlatformError::Backend("test: no status".to_owned()));
+        }
         Ok(*self.owner.lock().unwrap())
     }
 
@@ -144,6 +160,9 @@ impl UrlSchemeController for FakeSchemes {
 
     fn restore_zulip(&self, token: Option<&str>) -> Result<(), PlatformError> {
         self.restored.lock().unwrap().push(token.map(str::to_owned));
+        if self.faults.lock().unwrap().restore {
+            return Err(PlatformError::Backend("test: no restore".to_owned()));
+        }
         self.set_owner(SchemeOwner::OtherApp);
         Ok(())
     }
@@ -658,16 +677,9 @@ fn zulip_scheme_failures_and_restarts_never_fake_consent() {
 
     // After a restart the stored choice counts only while Piluz is still the handler.
     for owner in [SchemeOwner::ThisApp, SchemeOwner::OtherApp] {
-        let data = tempfile::tempdir().expect("tempdir");
-        UrlSchemeConsentStore::new(data.path())
-            .save(&UrlSchemeConsent {
-                zulip_sso_opt_in: true,
-                restore_token: Some(RESTORE_TOKEN.to_owned()),
-            })
-            .expect("consent saved");
         let schemes = FakeSchemes::new();
         schemes.set_owner(owner);
-        let mut bench = Bench::with(data, schemes);
+        let mut bench = Bench::with(opted_in_data(), schemes);
         if owner == SchemeOwner::ThisApp {
             bench.wait("restored opt-in", |b| {
                 b.host.view.login.zulip_scheme_opted_in
@@ -682,6 +694,126 @@ fn zulip_scheme_failures_and_restarts_never_fake_consent() {
             "startup claimed zulip://"
         );
     }
+}
+
+/// A data directory whose stored choice is the `zulip://` opt-in.
+fn opted_in_data() -> tempfile::TempDir {
+    let data = tempfile::tempdir().expect("tempdir");
+    UrlSchemeConsentStore::new(data.path())
+        .save(&UrlSchemeConsent {
+            zulip_sso_opt_in: true,
+            restore_token: Some(RESTORE_TOKEN.to_owned()),
+        })
+        .expect("consent saved");
+    data
+}
+
+#[test]
+fn an_unknown_zulip_handler_keeps_a_stored_opt_in_off() {
+    // Piluz may well be the handler, but the system does not say so.
+    let schemes = FakeSchemes::new();
+    schemes.set_owner(SchemeOwner::ThisApp);
+    schemes.set_faults(true, false);
+    let mut bench = Bench::with(opted_in_data(), schemes);
+    // A sentinel the startup result overwrites, so this waits for that result.
+    bench.host.view.login.zulip_scheme_status = Some("sentinel".to_owned());
+    bench.host.view.login.zulip_scheme_opted_in = true;
+    bench.host.start_url_schemes();
+    bench.wait("startup result", |b| {
+        b.host.view.login.zulip_scheme_status.is_none()
+    });
+    assert!(!bench.host.view.login.zulip_scheme_opted_in);
+    assert!(bench.consent().zulip_sso_opt_in, "the stored choice stays");
+
+    // Once the system answers, the stored choice counts again.
+    bench.schemes.set_faults(false, false);
+    bench.host.start_url_schemes();
+    bench.wait("restored opt-in", |b| {
+        b.host.view.login.zulip_scheme_opted_in
+    });
+}
+
+#[test]
+fn a_failed_restore_reports_who_really_handles_zulip() {
+    for (owner, status_fails, opted_in) in [
+        (SchemeOwner::ThisApp, false, true),
+        (SchemeOwner::OtherApp, false, false),
+        (SchemeOwner::Nobody, false, false),
+        (SchemeOwner::ThisApp, true, false),
+    ] {
+        let schemes = FakeSchemes::new();
+        schemes.set_owner(SchemeOwner::ThisApp);
+        let mut bench = Bench::with(opted_in_data(), schemes);
+        bench.wait("stored opt-in", |b| b.host.view.login.zulip_scheme_opted_in);
+
+        bench.schemes.set_owner(owner);
+        bench.schemes.set_faults(status_fails, true);
+        bench.host.view.pending_url_scheme_action = Some(UrlSchemeAction::RestoreZulipSso);
+        bench.wait("failed restore", |b| {
+            b.host.view.login.zulip_scheme_status.is_some()
+        });
+        let login = &bench.host.view.login;
+        let case = format!("{owner:?}, status fails: {status_fails}");
+        assert_eq!(login.zulip_scheme_opted_in, opted_in, "{case}");
+        assert_eq!(
+            login.zulip_scheme_owned_by_other,
+            owner == SchemeOwner::OtherApp,
+            "{case}"
+        );
+        assert_eq!(
+            bench.schemes.restored(),
+            vec![Some(RESTORE_TOKEN.to_owned())]
+        );
+    }
+}
+
+#[test]
+fn one_sign_in_runs_at_a_time() {
+    let rt = tokio_rt();
+    let server = spawn(&rt, FEATURE_LEVEL_13_5);
+    let realm = server.url().to_string();
+    let mut bench = Bench::new();
+    bench.check_server(&realm);
+    bench.scheme_action(UrlSchemeAction::OptInZulipSso);
+
+    // A new server check ends the waiting sign-in at once, and its callback signs nobody in.
+    let otp = bench.start_sso_for_otp(&realm);
+    bench.queue_check(&realm);
+    bench.host.poll_once();
+    assert!(!bench.host.sso_pending());
+    assert_eq!(bench.host.view.login.sso_in_progress, None);
+    let late = server.sso_callback_url(&otp);
+    assert!(!bench.host.handle_incoming_url(&late));
+    bench.wait("server check", |b| !b.host.view.login.sso_checking);
+    bench.assert_nothing_persisted(&server);
+
+    // So does the email form, even when its server URL is refused.
+    let otp = bench.start_sso_for_otp(&realm);
+    bench.host.view.pending_login = Some(LoginSubmission {
+        realm_url: "http://chat.zune.test".to_owned(),
+        email: EMAIL.to_owned(),
+        api_key: API_KEY.to_owned(),
+    });
+    bench.host.poll_once();
+    assert!(bench.host.view.login.error.is_some());
+    assert!(
+        !bench
+            .host
+            .handle_incoming_url(&server.sso_callback_url(&otp))
+    );
+    bench.assert_nothing_persisted(&server);
+
+    // While a login runs, a browser sign-in does not start.
+    let opened = bench.opened().len();
+    bench.host.view.login.submitting = true;
+    bench.host.view.login.sso_in_progress = Some("GitHub".to_owned());
+    bench.start_sso(&realm);
+    assert!(!bench.host.sso_pending());
+    assert_eq!(bench.host.view.login.sso_in_progress, None);
+    assert!(bench.host.view.login.submitting, "the login lost its state");
+    assert_eq!(bench.opened().len(), opened, "opened the browser");
+    bench.host.view.login.submitting = false;
+    bench.start_sso_for_otp(&realm);
 }
 
 /// Serves `respond(path)` as a raw HTTP response for every connection, on a loopback port.

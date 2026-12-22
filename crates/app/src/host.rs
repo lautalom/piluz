@@ -2176,6 +2176,9 @@ impl AppHost {
         let Some(sub) = self.view.pending_login.take() else {
             return false;
         };
+        // The email form replaces a browser sign-in, so a late callback finds nobody waiting.
+        self.pending_sso = None;
+        self.view.login.sso_in_progress = None;
         let realm_url = match validate_realm_url(&sub.realm_url) {
             Ok(url) => url,
             Err(reason) => {

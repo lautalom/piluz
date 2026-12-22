@@ -2,15 +2,15 @@
 
 use std::fmt;
 use std::io::{self, Read};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::time::Duration;
 
 use reqwest::redirect::Policy;
 use tokio::runtime::Handle;
+use tokio::sync::mpsc::{Receiver, Sender, channel};
 use url::Url;
 use zplatform::updater::{HttpRequest, HttpResponse, Transport, TransportError};
 
-use crate::is_loopback_host;
+use crate::{is_loopback_host, is_strict_url_text};
 
 const USER_AGENT: &str = concat!("Piluz/", env!("CARGO_PKG_VERSION"));
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -19,8 +19,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Body chunks held between the network task and the reader.
 const CHANNEL_CHUNKS: usize = 4;
-/// How long the network task sleeps when the reader is behind.
-const FULL_CHANNEL_PAUSE: Duration = Duration::from_millis(5);
 
 /// A body chunk, or why the body ended early. An empty chunk marks the end of the body, so a
 /// network task that vanishes is not taken for a complete download.
@@ -94,7 +92,7 @@ impl Transport for ReqwestUpdateTransport {
             .iter()
             .filter_map(|(name, value)| Some((name.to_string(), value.to_str().ok()?.to_owned())))
             .collect();
-        let (chunks, received) = sync_channel(CHANNEL_CHUNKS);
+        let (chunks, received) = channel(CHANNEL_CHUNKS);
         self.runtime.spawn(forward_body(response, chunks));
         Ok(HttpResponse {
             status,
@@ -112,6 +110,9 @@ impl Transport for ReqwestUpdateTransport {
 /// `https://` with a host and no credentials, or loopback `http://` when allowed.
 fn check_url(raw: &str, allow_loopback_http: bool) -> Result<Url, TransportError> {
     let refuse = |why: &str| TransportError::Policy(format!("update URL refused: {why}"));
+    if !is_strict_url_text(raw) {
+        return Err(refuse("not a plain URL without credentials"));
+    }
     let url = Url::parse(raw).map_err(|_| refuse("not a valid URL"))?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err(refuse("it contains credentials"));
@@ -143,22 +144,9 @@ fn send_error(err: reqwest::Error) -> TransportError {
     TransportError::Network(failure(&err).to_owned())
 }
 
-/// Sends `chunk` without blocking the runtime's worker thread. Returns false when the reader
-/// is gone.
-async fn send_chunk(chunks: &SyncSender<Chunk>, mut chunk: Chunk) -> bool {
-    loop {
-        match chunks.try_send(chunk) {
-            Ok(()) => return true,
-            Err(TrySendError::Disconnected(_)) => return false,
-            Err(TrySendError::Full(back)) => {
-                chunk = back;
-                tokio::time::sleep(FULL_CHANNEL_PAUSE).await;
-            }
-        }
-    }
-}
-
-async fn forward_body(mut response: reqwest::Response, chunks: SyncSender<Chunk>) {
+/// Sends the body to the reader, waiting while the channel is full, until the body ends or the
+/// reader is gone.
+async fn forward_body(mut response: reqwest::Response, chunks: Sender<Chunk>) {
     loop {
         let (chunk, last) = match response.chunk().await {
             Ok(Some(bytes)) if bytes.is_empty() => continue,
@@ -166,7 +154,7 @@ async fn forward_body(mut response: reqwest::Response, chunks: SyncSender<Chunk>
             Ok(None) => (Ok(Vec::new()), true),
             Err(err) => (Err(failure(&err).to_owned()), true),
         };
-        if !send_chunk(&chunks, chunk).await || last {
+        if chunks.send(chunk).await.is_err() || last {
             return;
         }
     }
@@ -188,14 +176,14 @@ impl Read for BodyReader {
             if self.finished {
                 return Ok(0);
             }
-            match self.chunks.recv() {
-                Ok(Ok(chunk)) => {
+            match self.chunks.blocking_recv() {
+                Some(Ok(chunk)) => {
                     self.finished = chunk.is_empty();
                     self.current = chunk;
                     self.position = 0;
                 }
-                Ok(Err(reason)) => return Err(io::Error::other(reason)),
-                Err(_) => {
+                Some(Err(reason)) => return Err(io::Error::other(reason)),
+                None => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "the update download was interrupted",
@@ -246,18 +234,24 @@ mod tests {
                 "{text}"
             );
         }
+        for bad in crate::MALFORMED_URLS {
+            assert!(
+                matches!(check_url(bad, true), Err(TransportError::Policy(_))),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]
     fn a_vanished_sender_is_not_the_end_of_the_body() {
-        let (chunks, received) = sync_channel::<Chunk>(CHANNEL_CHUNKS);
+        let (chunks, received) = channel::<Chunk>(CHANNEL_CHUNKS);
         let mut reader = BodyReader {
             chunks: received,
             current: Vec::new(),
             position: 0,
             finished: false,
         };
-        assert!(chunks.send(Ok(b"partial".to_vec())).is_ok());
+        assert!(chunks.try_send(Ok(b"partial".to_vec())).is_ok());
         drop(chunks);
         let mut body = Vec::new();
         let err = reader.read_to_end(&mut body).err();
