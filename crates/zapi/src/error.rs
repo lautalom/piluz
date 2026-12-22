@@ -1,7 +1,7 @@
 //! Errors returned by [`crate::ZulipClient`].
 //!
 //! Messages here never carry API keys, `Authorization` headers, email addresses, or message
-//! bodies. Server error text goes through [`scrub_server_message`] first, and transport errors
+//! bodies. Server error text goes through [`safe_server_message`] first, and transport errors
 //! drop the request URL, which could hold a legacy `?api_key=` parameter.
 
 /// Errors from the Zulip API layer.
@@ -38,14 +38,43 @@ impl From<reqwest::Error> for ApiError {
 
 /// Words in server error text that are replaced with `[REDACTED]` when they contain one of
 /// these, compared ignoring ASCII case.
-const SECRET_MARKERS: &[&str] = &["@", "%40", "api_key=", "password=", "otp=", "token="];
+const SECRET_MARKERS: &[&str] = &[
+    "@",
+    "%40",
+    "api_key=",
+    "password=",
+    "otp=",
+    "token=",
+    "sig=",
+    "signature=",
+    "secret=",
+    "http://",
+    "https://",
+    "zulip://",
+    "piluz://",
+    "%3a%2f%2f",
+    "/user_uploads/temporary/",
+    "%2fuser_uploads%2ftemporary%2f",
+];
+
+/// Words that introduce an echo of a request's narrow, compared ignoring ASCII case. A narrow
+/// holds search text and Topic names with spaces in them, so the rest of the message goes too.
+const NARROW_MARKERS: &[&str] = &["narrow", "operand"];
+
+/// Longest server error message, in bytes, kept in an [`ApiError`].
+pub(crate) const MAX_SERVER_MESSAGE_BYTES: usize = 512;
 
 /// Shortest run of ASCII letters and digits treated as a secret (Zulip API keys have 32).
 const MIN_TOKEN_RUN: usize = 32;
 
-fn looks_secret(word: &str) -> bool {
+/// True when `word` contains one of `markers`, which are lowercase.
+fn contains_marker(word: &str, markers: &[&str]) -> bool {
     let lower = word.to_ascii_lowercase();
-    if SECRET_MARKERS.iter().any(|m| lower.contains(m)) {
+    markers.iter().any(|m| lower.contains(m))
+}
+
+fn looks_secret(word: &str) -> bool {
+    if contains_marker(word, SECRET_MARKERS) {
         return true;
     }
     let mut run = 0;
@@ -63,23 +92,58 @@ fn looks_secret(word: &str) -> bool {
 }
 
 /// Replaces each whitespace-separated word that may hold personal data or a secret with
-/// `[REDACTED]`: words containing `@` or `%40` (email addresses), `api_key=`, `password=`,
-/// `otp=`, or `token=`, and words with a run of 32 or more ASCII letters and digits (API keys,
-/// one-time pads). Server error text such as "Invalid user: someone@example.com" therefore
-/// cannot carry these into logs. Words are rejoined with single spaces.
+/// `[REDACTED]`: words containing one of [`SECRET_MARKERS`] (email addresses, `key=value`
+/// secrets, URLs, temporary upload paths), and words with a run of 32 or more ASCII letters and
+/// digits (API keys, one-time pads). Everything from the first word containing one of
+/// [`NARROW_MARKERS`] on becomes a single `[REDACTED]`. Server error text such as "Invalid
+/// user: someone@example.com" therefore cannot carry these into logs. Words are rejoined with
+/// single spaces.
+fn scrub_server_message(message: &str) -> String {
+    let mut words = Vec::new();
+    for word in message.split_whitespace() {
+        if contains_marker(word, NARROW_MARKERS) {
+            words.push("[REDACTED]");
+            break;
+        }
+        words.push(if looks_secret(word) {
+            "[REDACTED]"
+        } else {
+            word
+        });
+    }
+    words.join(" ")
+}
+
+/// The longest prefix of `text` that fits in `max` bytes without splitting a character.
+fn utf8_prefix(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// `message` cut to [`MAX_SERVER_MESSAGE_BYTES`] and scrubbed by [`scrub_server_message`].
+///
+/// The cut comes first, so a huge message is never scanned or copied whole. A word split by the
+/// cut is left out: half of an email address or key would not look like one any more.
 #[cfg_attr(not(feature = "client"), allow(dead_code))]
-pub(crate) fn scrub_server_message(message: &str) -> String {
-    message
-        .split_whitespace()
-        .map(|word| {
-            if looks_secret(word) {
-                "[REDACTED]"
-            } else {
-                word
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+pub(crate) fn safe_server_message(message: &str) -> String {
+    let mut head = utf8_prefix(message, MAX_SERVER_MESSAGE_BYTES);
+    let cut_inside_word = message[head.len()..]
+        .chars()
+        .next()
+        .is_some_and(|c| !c.is_whitespace());
+    if cut_inside_word {
+        head = head
+            .rfind(char::is_whitespace)
+            .map_or("", |last_space| &head[..last_space]);
+    }
+    let mut scrubbed = scrub_server_message(head);
+    // `[REDACTED]` can be longer than the word it replaces.
+    let len = utf8_prefix(&scrubbed, MAX_SERVER_MESSAGE_BYTES).len();
+    scrubbed.truncate(len);
+    scrubbed
 }
 
 #[cfg(test)]
@@ -122,8 +186,75 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(scrub_server_message(input), expected, "{input}");
         }
+        for word in [
+            "http://chat.zune.test/x",
+            "(https://chat.zune.test/x)",
+            "ZULIP://login?x",
+            "piluz://conversation/1",
+            "next=https%3A%2F%2Fchat.zune.test",
+            "/user_uploads/temporary/T0k3n/a.png",
+            "next=%2Fuser_uploads%2Ftemporary%2FT0k3n",
+            "?sig=s1g",
+            "Signature=s1g",
+            "client_secret=s1g",
+        ] {
+            assert_eq!(
+                scrub_server_message(&format!("bad {word} given")),
+                "bad [REDACTED] given",
+                "{word}"
+            );
+        }
         // 31 characters is below the token threshold.
         let short = "a".repeat(31);
         assert_eq!(scrub_server_message(&short), short);
+    }
+
+    #[test]
+    fn scrubs_narrow_echoes_to_the_end() {
+        for (input, expected) in [
+            (
+                r#"Invalid narrow operator: [["search","my secret plan"]]"#,
+                "Invalid [REDACTED]",
+            ),
+            (
+                r#"Bad value {"operand": "my secret plan", "operator": "search"}"#,
+                "Bad value [REDACTED]",
+            ),
+        ] {
+            assert_eq!(scrub_server_message(input), expected);
+        }
+    }
+
+    #[test]
+    fn server_messages_are_cut_before_scrubbing_without_splitting_words() {
+        let short = "Stream 'general' does not exist";
+        assert_eq!(safe_server_message(short), short);
+        let exact = "ab ".repeat(170) + "cd";
+        assert_eq!(exact.len(), MAX_SERVER_MESSAGE_BYTES);
+        assert_eq!(safe_server_message(&exact), exact);
+
+        // Cut at every offset inside a secret: no part of it is kept.
+        let secrets = [
+            "someone@example.com",
+            "k3yk3yk3yk3yk3yk3yk3yk3yk3yk3yk3yk3y",
+        ];
+        for secret in secrets {
+            for pad in MAX_SERVER_MESSAGE_BYTES - 40..=MAX_SERVER_MESSAGE_BYTES {
+                let message = format!("{} {secret} tail", "x ".repeat(pad / 2));
+                let out = safe_server_message(&message);
+                assert!(!out.contains(&secret[..2]), "{pad}: {out}");
+                assert!(out.len() <= MAX_SERVER_MESSAGE_BYTES);
+            }
+        }
+        // Multi-byte characters across the cut, with and without spaces.
+        for message in [
+            "é".repeat(4_000),
+            "a é✔🎉 ".repeat(1_000),
+            "\u{3000}é".repeat(1_000),
+        ] {
+            assert!(safe_server_message(&message).len() <= MAX_SERVER_MESSAGE_BYTES);
+        }
+        // Replacements are longer than the words they replace.
+        assert!(safe_server_message(&"@ ".repeat(4_000)).len() <= MAX_SERVER_MESSAGE_BYTES);
     }
 }

@@ -112,6 +112,14 @@ jobs:
         if: runner.os == 'macOS'
         run: scripts/package-macos.sh --version "$VERSION"
 
+      # Also after a failed import or package step. The keychain holds the signing key and the
+      # notarization password, and no later step needs either.
+      - name: Delete the signing keychain
+        if: always() && runner.os == 'macOS' && env.HAS_MAC_CERT == 'true'
+        run: |
+          security delete-keychain "$RUNNER_TEMP/release.keychain-db" || true
+          security list-keychains -d user -s login.keychain-db
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: piluz-${{ matrix.platform }}

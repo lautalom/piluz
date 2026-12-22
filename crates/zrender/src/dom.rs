@@ -7,7 +7,11 @@
 //! flattened the same way, and each element keeps at most [`MAX_ATTRS`] attributes.
 //!
 //! Elements matched by [`is_dropped`] are never flattened: when one cannot be kept as structure,
-//! its whole subtree is discarded so its content cannot leak into the parent.
+//! its whole subtree is discarded so its content cannot leak into the parent. Start tags inside a
+//! dropped element cannot close it by implication, and no end tag inside an
+//! [`is_strict_barrier`] element reaches the elements around it.
+
+use std::collections::HashMap;
 
 use html5gum::{DefaultEmitter, Token, Tokenizer};
 
@@ -53,6 +57,13 @@ pub(crate) fn is_dropped(el: &Element) -> bool {
                 | "noframe"
                 | "plaintext"
         )
+}
+
+/// Dropped elements that only their own end tag closes. The tokenizer reads their content as
+/// markup, so without this an end tag inside one (`<p><template></p>`) would end it early and
+/// show the rest of its content.
+fn is_strict_barrier(name: &str) -> bool {
+    matches!(name, "template" | "noframes" | "svg" | "object" | "head")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,11 +234,88 @@ fn lossy(bytes: &[u8]) -> String {
     }
 }
 
+/// Names of the elements open inside a subtree that is being discarded: a dropped element that
+/// could not be kept as structure, and everything opened inside it. Every operation is O(1)
+/// amortized, so unmatched end tags cannot make a long list be scanned again and again.
+#[derive(Default)]
+struct Discarded {
+    names: Vec<String>,
+    /// Indices into `names` where each name occurs, ascending. Names without one are absent.
+    positions: HashMap<String, Vec<usize>>,
+    /// Indices into `names` of [strict barriers](is_strict_barrier), ascending.
+    barriers: Vec<usize>,
+}
+
+/// What an end tag did to a [`Discarded`] subtree.
+enum Closed {
+    /// It ended an element inside the subtree.
+    Inside,
+    /// It matches nothing inside, but a strict barrier keeps it from reaching further out.
+    Blocked,
+    /// It matches nothing inside, so it may end an element around the subtree.
+    Outside,
+}
+
+impl Discarded {
+    fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    fn open(&mut self, name: String) {
+        let index = self.names.len();
+        if is_strict_barrier(&name) {
+            self.barriers.push(index);
+        }
+        match self.positions.get_mut(&name) {
+            Some(at) => at.push(index),
+            None => {
+                self.positions.insert(name.clone(), vec![index]);
+            }
+        }
+        self.names.push(name);
+    }
+
+    /// Ends the innermost open `name` and everything inside it.
+    fn close(&mut self, name: &str) -> Closed {
+        let barrier = self.barriers.last().copied();
+        let found = self.positions.get(name).and_then(|at| at.last()).copied();
+        match found {
+            Some(index) if barrier.is_none_or(|b| index >= b) => {
+                self.truncate(index);
+                Closed::Inside
+            }
+            _ if barrier.is_some() => Closed::Blocked,
+            _ => Closed::Outside,
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        for name in self.names.drain(len..) {
+            if let Some(at) = self.positions.get_mut(&name) {
+                at.pop();
+                if at.is_empty() {
+                    self.positions.remove(&name);
+                }
+            }
+        }
+        while self.barriers.last().is_some_and(|&b| b >= len) {
+            self.barriers.pop();
+        }
+    }
+}
+
+/// An element that has not been closed yet.
+#[derive(Default)]
+struct Open {
+    el: Element,
+    /// [`is_dropped`] for `el`, computed once so a long `class` is not split again for every
+    /// tag inside the element.
+    dropped: bool,
+}
+
 struct Builder {
-    stack: Vec<Element>,
-    /// Names of elements open inside a subtree that is being discarded: a dropped element
-    /// that could not be kept as structure, and everything opened inside it.
-    discarding: Vec<String>,
+    stack: Vec<Open>,
+    discarded: Discarded,
     /// Nodes created so far, compared against [`MAX_NODES`].
     nodes: usize,
 }
@@ -235,14 +323,14 @@ struct Builder {
 impl Builder {
     fn top(&mut self) -> &mut Element {
         if self.stack.is_empty() {
-            self.stack.push(Element::default());
+            self.stack.push(Open::default());
         }
         let last = self.stack.len() - 1;
-        &mut self.stack[last]
+        &mut self.stack[last].el
     }
 
     fn push_text(&mut self, text: String) {
-        if text.is_empty() || !self.discarding.is_empty() {
+        if text.is_empty() || !self.discarded.is_empty() {
             return;
         }
         let top = self.top();
@@ -259,18 +347,22 @@ impl Builder {
         if self.stack.len() > 1
             && let Some(done) = self.stack.pop()
         {
-            self.top().children.push(Node::Element(done));
+            self.top().children.push(Node::Element(done.el));
         }
     }
 
     /// Index of the innermost open element named in `targets`, unless an element named in
-    /// `boundaries` is open inside it. The root (index 0) never matches.
+    /// `boundaries` or a dropped element is open inside it: a start tag inside a dropped element
+    /// must not end that element. A dropped element that is itself a target does match, so
+    /// `<li class="message_inline_ref">a<li>b` has two siblings. The root (index 0) never
+    /// matches.
     fn open_in_scope(&self, targets: &[&str], boundaries: &[&str]) -> Option<usize> {
-        for (i, el) in self.stack.iter().enumerate().skip(1).rev() {
-            if targets.contains(&el.name.as_str()) {
+        for (i, open) in self.stack.iter().enumerate().skip(1).rev() {
+            let name = open.el.name.as_str();
+            if targets.contains(&name) {
                 return Some(i);
             }
-            if boundaries.contains(&el.name.as_str()) {
+            if open.dropped || boundaries.contains(&name) {
                 return None;
             }
         }
@@ -286,9 +378,9 @@ impl Builder {
     /// Handles a start tag. A self-closing flag (`<x/>`) is ignored, as in HTML: only void
     /// elements are leaves, and `<script/>` or `<div/>` stay open until their end tag.
     fn start(&mut self, name: String, attrs: Vec<(String, String)>) {
-        if !self.discarding.is_empty() {
+        if !self.discarded.is_empty() {
             if !is_void(&name) {
-                self.discarding.push(name);
+                self.discarded.open(name);
             }
             return;
         }
@@ -304,7 +396,7 @@ impl Builder {
         }
         if closes_same(&name)
             && self.stack.len() > 1
-            && self.stack.last().is_some_and(|e| e.name == name)
+            && self.stack.last().is_some_and(|open| open.el.name == name)
         {
             self.pop();
         }
@@ -313,12 +405,15 @@ impl Builder {
             attrs,
             children: Vec::new(),
         };
+        let dropped = is_dropped(&el);
         let over_limit = self.stack.len() > MAX_DEPTH || self.nodes >= MAX_NODES;
         if over_limit {
             // Too deep or too many nodes: drop the wrapper and keep its content in the current
-            // parent, unless the content is never shown, in which case discard all of it.
-            if is_dropped(&el) && !is_void(&el.name) {
-                self.discarding.push(el.name);
+            // parent, unless the content is never shown, in which case discard all of it. That
+            // includes ordinary elements inside a dropped one: flattening them would leave
+            // their end tags to close an element of the same name around the dropped one.
+            if !is_void(&el.name) && (dropped || self.stack.iter().any(|open| open.dropped)) {
+                self.discarded.open(el.name);
             }
             return;
         }
@@ -326,26 +421,34 @@ impl Builder {
         if is_void(&el.name) {
             self.top().children.push(Node::Element(el));
         } else {
-            self.stack.push(el);
+            self.stack.push(Open { el, dropped });
         }
     }
 
-    fn end(&mut self, name: &str) {
-        if !self.discarding.is_empty() {
-            if let Some(pos) = self.discarding.iter().rposition(|n| n == name) {
-                self.discarding.truncate(pos);
-                return;
+    /// Index of the innermost open element called `name`, unless a strict barrier is open
+    /// inside it. The root (index 0) never matches.
+    fn open_for_end(&self, name: &str) -> Option<usize> {
+        for (i, open) in self.stack.iter().enumerate().skip(1).rev() {
+            if open.el.name == name {
+                return Some(i);
             }
-            // An end tag for an element outside the discarded subtree closes all of it.
-            if !self.stack.iter().skip(1).any(|e| e.name == name) {
-                return;
+            if is_strict_barrier(&open.el.name) {
+                return None;
             }
-            self.discarding.clear();
         }
-        if let Some(pos) = self.stack.iter().rposition(|e| e.name == name)
-            && pos > 0
+        None
+    }
+
+    fn end(&mut self, name: &str) {
+        if !self.discarded.is_empty()
+            && let Closed::Inside | Closed::Blocked = self.discarded.close(name)
         {
-            self.pop_to(pos);
+            return;
+        }
+        if let Some(index) = self.open_for_end(name) {
+            // An end tag for an element outside the discarded subtree closes all of it.
+            self.discarded.truncate(0);
+            self.pop_to(index);
         }
     }
 
@@ -355,7 +458,7 @@ impl Builder {
         }
         self.stack
             .pop()
-            .map(|root| root.children)
+            .map(|root| root.el.children)
             .unwrap_or_default()
     }
 }
@@ -384,8 +487,8 @@ where
 /// Parses `html` into top-level nodes. Never panics.
 pub(crate) fn parse(html: &str) -> Vec<Node> {
     let mut builder = Builder {
-        stack: vec![Element::default()],
-        discarding: Vec::new(),
+        stack: vec![Open::default()],
+        discarded: Discarded::default(),
         nodes: 0,
     };
     // Naive state switching keeps `<script>`, `<style>`, `<iframe>`, `<textarea>` and similar
@@ -524,6 +627,109 @@ mod tests {
         collect_text(&nodes, &mut text);
         assert_eq!(text, "after");
         assert_eq!(names(&nodes), ["blockquote"]);
+    }
+
+    /// All text a converter could show: everything outside dropped subtrees.
+    fn visible_text(html: &str) -> String {
+        let mut text = String::new();
+        collect_text(&parse(html), &mut text);
+        text
+    }
+
+    #[test]
+    fn end_tags_inside_a_strict_barrier_do_not_close_elements_around_it() {
+        for tag in ["template", "noframes", "svg", "object", "head"] {
+            for html in [
+                format!("<div><p>a<{tag}></p></div>LEAK</{tag}>b</p></div>c"),
+                format!("<div><p>a<{tag}><b></p>LEAK</b></{tag}>b</p></div>c"),
+                format!("<div><p>a<b><{tag}></b><p>LEAK</p></{tag}>b</b></p></div>c"),
+            ] {
+                assert_eq!(visible_text(&html), "abc", "{html}");
+                // The same markup where the barrier is too deep to be kept as structure.
+                let deep = "<span>".repeat(MAX_DEPTH);
+                let close = "</span>".repeat(MAX_DEPTH);
+                let html = format!("{deep}{html}{close}d");
+                assert_eq!(visible_text(&html), "abcd", "{html}");
+            }
+            // A barrier inside a discarded preview wrapper blocks the wrapper's end tag too.
+            let deep = "<span>".repeat(MAX_DEPTH + 1);
+            let html = format!(
+                "{deep}<div class=\"message_inline_ref\"><{tag}></div>LEAK</{tag}></div>ok"
+            );
+            assert_eq!(visible_text(&html), "ok", "{html}");
+        }
+    }
+
+    #[test]
+    fn start_tags_inside_a_dropped_element_do_not_close_it() {
+        for (open, close) in [
+            ("<template>", "</template>"),
+            ("<noframes>", "</noframes>"),
+            ("<div class=\"message_inline_ref\">", "</div>"),
+        ] {
+            for html in [
+                format!("<p>{open}<p>LEAK</p>{close}</p>"),
+                format!("<p>{open}<div>LEAK</div>{close}</p>"),
+                format!("<ul><li>{open}<li>LEAK</li>{close}</li></ul>"),
+                format!("<table><tr><td>{open}<td>LEAK</td>{close}</td></tr></table>"),
+                format!("<table><tr>{open}<tr><td>LEAK</td></tr>{close}</tr></table>"),
+            ] {
+                assert_eq!(visible_text(&html), "", "{html}");
+            }
+        }
+        // A dropped element is still closed by its own sibling.
+        assert_eq!(
+            visible_text("<ul><li class=\"message_inline_ref\">LEAK<li>b</ul>"),
+            "b"
+        );
+    }
+
+    #[test]
+    fn elements_flattened_inside_a_dropped_one_do_not_end_it() {
+        // Every depth around the limit, so the inner `<span>` is the first one not kept.
+        for depth in MAX_DEPTH - 3..=MAX_DEPTH + 1 {
+            let deep = "<span>".repeat(depth);
+            let html =
+                format!("{deep}<div class=\"message_inline_ref\"><span>LEAK</span>LEAK</div>ok");
+            assert_eq!(visible_text(&html), "ok", "depth {depth}");
+        }
+    }
+
+    #[test]
+    fn unmatched_end_tags_in_a_discarded_subtree_are_linear() {
+        use std::time::{Duration, Instant};
+
+        let wrappers = "<span>".repeat(MAX_DEPTH + 1);
+        // With a linear search per end tag, each of these needs 10^8 or more comparisons.
+        let starts = "<i>".repeat(20_000);
+        let ends = "</u>".repeat(20_000);
+        for (name, html) in [
+            (
+                "no such element",
+                format!("{wrappers}<svg>{starts}{ends}LEAK"),
+            ),
+            (
+                "no such element, preview wrapper",
+                format!("{wrappers}<b class=\"message_inline_ref\">{starts}{ends}LEAK"),
+            ),
+            (
+                "element outside a barrier",
+                format!("{wrappers}<b class=\"message_inline_ref\"><u><svg>{starts}{ends}LEAK"),
+            ),
+        ] {
+            assert!(html.len() > 100_000);
+            // The best of three, so a busy test machine does not fail the check.
+            let mut best = Duration::MAX;
+            for _ in 0..3 {
+                let started = Instant::now();
+                let nodes = parse(&html);
+                best = best.min(started.elapsed());
+                let mut text = String::new();
+                collect_text(&nodes, &mut text);
+                assert_eq!(text, "", "{name}");
+            }
+            assert!(best < Duration::from_millis(250), "{name}: {best:?}");
+        }
     }
 
     #[test]

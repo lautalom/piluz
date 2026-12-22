@@ -1157,6 +1157,29 @@ mod tests {
     }
 
     #[test]
+    fn dropped_wrappers_cannot_be_broken_out_of() {
+        for html in [
+            "<p><noframes><p>injected</p></noframes></p>",
+            "<p><noframes></p><p>injected</p></noframes></p>",
+            "<ul><li><template><li>injected</li></template></li></ul>",
+            "<table><tr><td><template><td>injected</td></template></td></tr></table>",
+            "<ul><li><div class=\"message_inline_ref\"><li>injected</li></div></li></ul>",
+            "<div><template></div><a href=\"https://evil.test\">injected</a></template></div>",
+            "<p><svg></p><p>injected</p></svg></p>",
+            "<p><object></p><a href=\"https://evil.test\">injected</a></object></p>",
+            "<p><head></p><p>injected</p></head></p>",
+        ] {
+            let doc = parse_zulip_html(html, REALM);
+            let shown = format!("{doc:?}");
+            assert!(!shown.contains("injected"), "{html}: {shown}");
+            assert!(!shown.contains("evil.test"), "{html}: {shown}");
+            // Content after the wrapper is still shown.
+            let doc = parse_zulip_html(&format!("{html}<p>after</p>"), REALM);
+            assert!(doc.plain_text().contains("after"), "{html}: {doc:?}");
+        }
+    }
+
+    #[test]
     fn malformed_html_does_not_panic() {
         for html in [
             "<p><strong>unclosed",

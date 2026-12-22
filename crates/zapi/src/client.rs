@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use url::Url;
 
-use crate::error::scrub_server_message;
+use crate::error::safe_server_message;
 use crate::sso::is_loopback_host;
 use crate::types::json_string;
 use crate::{
@@ -587,7 +587,7 @@ fn map_error(status: StatusCode, body: Option<ErrorBody>, retry_header: Option<u
             status: status.as_u16(),
             code,
             message: body
-                .map(|b| scrub_server_message(&b.msg))
+                .map(|b| safe_server_message(&b.msg))
                 .unwrap_or_default(),
         },
     }
@@ -863,6 +863,65 @@ mod tests {
             map_error(StatusCode::BAD_REQUEST, Some(body("STREAM_DOES-NOT_EXIST1", "")), None),
             ApiError::Http { code: Some(c), .. } if c == "STREAM_DOES-NOT_EXIST1"
         ));
+    }
+
+    #[tokio::test]
+    async fn huge_error_messages_are_capped_and_scrubbed() -> Result<(), Box<dyn Error>> {
+        let leaks = [
+            "https://files.zune.test/a?x=1",
+            "/user_uploads/temporary/T0k3n/a.png",
+            "sig=s1gn",
+            "signature=s1gn",
+            "secret=s3cr3t",
+            "owner@zune.test",
+        ];
+        let echo = r#"narrow: [{\"operator\":\"search\",\"operand\":\"my private plan\"}]"#;
+        let body = format!(
+            r#"{{"result":"error","code":"BAD_REQUEST","msg":"Refused {} {echo} {}"}}"#,
+            leaks.join(" "),
+            "é ".repeat(32 * 1024),
+        );
+        assert!(body.len() > 64 * 1024);
+        let mut response = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body.as_bytes());
+        let (addr, server) = serve_once(response)?;
+        let client = ZulipClient::anonymous(Url::parse(&format!("http://{addr}/"))?)?;
+        let result = client.server_settings().await;
+        server.join().map_err(|_| "server thread panicked")?;
+        let Err(err) = result else {
+            panic!("HTTP 400 was treated as success");
+        };
+        let ApiError::Http { code, message, .. } = &err else {
+            panic!("unexpected error {err:?}");
+        };
+        assert_eq!(code.as_deref(), Some("BAD_REQUEST"));
+        assert!(message.starts_with("Refused [REDACTED]"), "{message}");
+        assert!(message.len() <= 512, "{} bytes", message.len());
+        let shown = format!("{err} {err:?}");
+        for leak in leaks
+            .iter()
+            .chain(&["zune.test", "T0k3n", "s1gn", "s3cr3t", "private"])
+        {
+            assert!(!shown.contains(leak), "{leak} leaked in {shown}");
+        }
+
+        // Plain words, so only the cap shortens the message.
+        let body = ErrorBody {
+            code: None,
+            msg: "é ".repeat(32 * 1024),
+            queue_id: None,
+            retry_after: None,
+        };
+        let ApiError::Http { message, .. } = map_error(StatusCode::BAD_REQUEST, Some(body), None)
+        else {
+            panic!("HTTP 400 did not map to ApiError::Http");
+        };
+        assert!((400..=512).contains(&message.len()), "{}", message.len());
+        Ok(())
     }
 
     #[test]

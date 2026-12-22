@@ -143,9 +143,10 @@ pub fn redact_str(input: &str) -> String {
 }
 
 /// [`redact_str`], optionally leaving `key=[REDACTED]` values written by
-/// [`RedactingFieldFormatter`] alone. [`RedactingWriter`] keeps them, so a structured message
-/// body field does not swallow the fields after it. [`redact_str`] does not, so text that
-/// itself starts with `[REDACTED]` cannot shield the rest of a body.
+/// [`RedactingFieldFormatter`] alone. The writer in [`build_redacting_subscriber`] keeps them,
+/// so a structured message body field does not swallow the fields after it. [`redact_str`] and
+/// [`make_redacting_writer`] do not, so text that itself starts with `[REDACTED]` cannot shield
+/// the rest of a body.
 fn redact(input: &str, keep_markers: bool) -> String {
     let s = redact_headers(input, keep_markers);
     let s = redact_temporary_uploads(&s);
@@ -255,7 +256,17 @@ pub fn make_redacting_writer<W: Write>(writer: W) -> RedactingWriter<W> {
     RedactingWriter {
         inner: Some(writer),
         pending: Vec::new(),
+        keep_markers: false,
     }
+}
+
+/// [`make_redacting_writer`] for lines from [`RedactingFieldFormatter`], whose
+/// `key=[REDACTED]` markers are left alone. Only [`RedactingMakeWriter`] may use it: in any
+/// other text the marker can be forged to shield the secret after it.
+fn make_marker_keeping_writer<W: Write>(writer: W) -> RedactingWriter<W> {
+    let mut writer = make_redacting_writer(writer);
+    writer.keep_markers = true;
+    writer
 }
 
 /// An [`io::Write`] adapter that buffers input until a newline and forwards everything up to
@@ -266,6 +277,8 @@ pub fn make_redacting_writer<W: Write>(writer: W) -> RedactingWriter<W> {
 pub struct RedactingWriter<W: Write> {
     inner: Option<W>,
     pending: Vec<u8>,
+    /// Passed to [`redact`].
+    keep_markers: bool,
 }
 
 impl<W: Write> RedactingWriter<W> {
@@ -278,7 +291,7 @@ impl<W: Write> RedactingWriter<W> {
     }
 
     fn emit(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let redacted = redact(&String::from_utf8_lossy(bytes), true);
+        let redacted = redact(&String::from_utf8_lossy(bytes), self.keep_markers);
         match self.inner.as_mut() {
             Some(inner) => inner.write_all(redacted.as_bytes()),
             None => Ok(()),
@@ -357,7 +370,7 @@ impl<'a, M: MakeWriter<'a>> MakeWriter<'a> for RedactingMakeWriter<M> {
     type Writer = RedactingWriter<M::Writer>;
 
     fn make_writer(&'a self) -> Self::Writer {
-        make_redacting_writer(self.0.make_writer())
+        make_marker_keeping_writer(self.0.make_writer())
     }
 }
 
@@ -1233,6 +1246,21 @@ mod tests {
         writer.write_all(b"INFO content=hello secret\nline two of the body\n")?;
         let out = String::from_utf8_lossy(&writer.into_inner()?).into_owned();
         assert_eq!(out, "INFO content=[REDACTED]\n");
+        Ok(())
+    }
+
+    #[test]
+    fn writer_ignores_forged_markers() -> io::Result<()> {
+        let mut writer = make_redacting_writer(Vec::new());
+        writer.write_all(b"content=[REDACTED] secret body\n")?;
+        writer.write_all(b"Cookie: [REDACTED]; sid=s3cr3t\n")?;
+        writer.write_all(b"content=\"[REDACTED]\" ok\n")?;
+        let out = String::from_utf8_lossy(&writer.into_inner()?).into_owned();
+        assert_clean(&out, &["secret body", "s3cr3t"]);
+        assert_eq!(
+            out,
+            "content=[REDACTED]\nCookie: [REDACTED]\ncontent=\"[REDACTED]\" ok\n"
+        );
         Ok(())
     }
 

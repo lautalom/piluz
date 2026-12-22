@@ -4,6 +4,7 @@
 use std::fmt;
 
 use rune_shell::credentials::{CredentialError, Credentials};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{PlatformError, SecretStore};
 
@@ -95,8 +96,8 @@ pub fn default_secret_store() -> Box<dyn SecretStore> {
 /// Username and API key for one Account, stored as a single keychain secret.
 ///
 /// Wire format: `v1\n<username>\n<api_key>`. The fields cannot contain `\n`, `\r`, or `\0`.
-/// `zeroize` is not a dependency of `zplatform`, so [`Drop`] only clears the strings, which is a
-/// best-effort wipe: it does not touch copies made by reallocation or by the caller.
+/// Both fields are zeroed on drop. That does not reach copies made by the caller or by a string
+/// that was reallocated before it was stored here.
 pub struct StoredCredentials {
     pub username: String,
     pub api_key: String,
@@ -111,12 +112,20 @@ impl fmt::Debug for StoredCredentials {
     }
 }
 
-impl Drop for StoredCredentials {
-    fn drop(&mut self) {
-        self.username.clear();
-        self.api_key.clear();
+impl Zeroize for StoredCredentials {
+    fn zeroize(&mut self) {
+        self.username.zeroize();
+        self.api_key.zeroize();
     }
 }
+
+impl Drop for StoredCredentials {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for StoredCredentials {}
 
 const CREDENTIALS_VERSION: &str = "v1";
 
@@ -125,7 +134,8 @@ fn invalid_credentials(reason: &'static str) -> PlatformError {
 }
 
 impl StoredCredentials {
-    /// Serializes to the keychain wire format.
+    /// Serializes to the keychain wire format. The caller must zero the result after use, as
+    /// [`store_credentials`] does.
     pub fn encode(&self) -> Result<String, PlatformError> {
         for field in [&self.username, &self.api_key] {
             if field.is_empty() {
@@ -135,10 +145,19 @@ impl StoredCredentials {
                 return Err(invalid_credentials("forbidden control character"));
             }
         }
-        Ok(format!(
-            "{CREDENTIALS_VERSION}\n{}\n{}",
-            self.username, self.api_key
-        ))
+        // Sized up front: growing the string would leave unwiped copies of it on the heap.
+        let parts = [
+            CREDENTIALS_VERSION,
+            "\n",
+            &self.username,
+            "\n",
+            &self.api_key,
+        ];
+        let mut wire = String::with_capacity(parts.iter().map(|part| part.len()).sum());
+        for part in parts {
+            wire.push_str(part);
+        }
+        Ok(wire)
     }
 
     /// Parses the keychain wire format. Error messages never contain the input.
@@ -167,16 +186,26 @@ impl StoredCredentials {
     }
 }
 
+/// The wire format of `creds` in a buffer that is zeroed on drop.
+fn encode_wiped(creds: &StoredCredentials) -> Result<Zeroizing<String>, PlatformError> {
+    creds.encode().map(Zeroizing::new)
+}
+
+/// The raw secret stored under `account_id` in a buffer that is zeroed on drop.
+fn read_wiped(
+    store: &dyn SecretStore,
+    account_id: &str,
+) -> Result<Option<Zeroizing<String>>, PlatformError> {
+    Ok(store.get(account_id)?.map(Zeroizing::new))
+}
+
 /// Encodes `creds` and stores them under `account_id`.
 pub fn store_credentials(
     store: &dyn SecretStore,
     account_id: &str,
     creds: &StoredCredentials,
 ) -> Result<(), PlatformError> {
-    let mut encoded = creds.encode()?;
-    let result = store.set(account_id, &encoded);
-    encoded.clear();
-    result
+    store.set(account_id, &encode_wiped(creds)?)
 }
 
 /// Loads and decodes the credentials stored under `account_id`, if any.
@@ -184,12 +213,9 @@ pub fn load_credentials(
     store: &dyn SecretStore,
     account_id: &str,
 ) -> Result<Option<StoredCredentials>, PlatformError> {
-    let Some(mut raw) = store.get(account_id)? else {
-        return Ok(None);
-    };
-    let decoded = StoredCredentials::decode(&raw);
-    raw.clear();
-    decoded.map(Some)
+    read_wiped(store, account_id)?
+        .map(|raw| StoredCredentials::decode(&raw))
+        .transpose()
 }
 
 #[cfg(test)]
@@ -393,6 +419,31 @@ mod tests {
                 );
                 assert!(!shown.contains("SECRET"), "{shown}");
             }
+        }
+
+        /// Reading freed memory needs `unsafe`, which the workspace forbids, so the wipe on drop
+        /// is checked through the types: each buffer holding the key must be `ZeroizeOnDrop`.
+        #[test]
+        fn key_buffers_are_zeroized() -> Result<(), PlatformError> {
+            fn assert_wiped_on_drop<T: ZeroizeOnDrop>(_: &T) {}
+
+            let mut c = creds("alice@example.org", "k3y");
+            assert_wiped_on_drop(&c);
+            let encoded = encode_wiped(&c)?;
+            assert_wiped_on_drop(&encoded);
+            assert_eq!(encoded.as_str(), "v1\nalice@example.org\nk3y");
+            // Exactly sized, so encoding never reallocated and left a copy behind.
+            assert_eq!(encoded.capacity(), encoded.len());
+
+            let store = MemorySecretStore::new();
+            store_credentials(&store, "acct", &c)?;
+            let raw = read_wiped(&store, "acct")?.ok_or(PlatformError::Poisoned)?;
+            assert_wiped_on_drop(&raw);
+            assert_eq!(raw.as_str(), encoded.as_str());
+
+            c.zeroize();
+            assert!(c.username.is_empty() && c.api_key.is_empty());
+            Ok(())
         }
 
         #[test]

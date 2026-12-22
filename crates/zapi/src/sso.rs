@@ -13,6 +13,7 @@ use std::fmt;
 use url::{Host, Url};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::secret::debug_url;
 use crate::{ApiError, ExternalAuthMethod, SecretString};
 
 /// Length of the one-time pad in bytes. Zulip's `API_KEY_LENGTH` is 32, and the pad is sent as
@@ -81,18 +82,11 @@ pub struct SsoCallback {
 
 impl fmt::Debug for SsoCallback {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let realm = &self.realm_url;
-        let realm_shown =
-            if has_userinfo(realm) || realm.query().is_some() || realm.fragment().is_some() {
-                REDACTED
-            } else {
-                realm.as_str()
-            };
         f.debug_struct("SsoCallback")
             .field("email", &REDACTED)
             .field("api_key", &REDACTED)
             .field("user_id", &self.user_id)
-            .field("realm_url", &realm_shown)
+            .field("realm_url", &debug_url(&self.realm_url))
             .finish()
     }
 }

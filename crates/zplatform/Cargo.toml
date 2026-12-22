@@ -16,6 +16,7 @@ thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
 url.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 rune-update = { git = "https://github.com/anomalyco/rune", rev = "f89a243c4c26616d73d5c2773ac441ced71c4ae3", default-features = false, features = ["runtime", "ed25519", "tar-zst", "delta", "manifest-sign"] }

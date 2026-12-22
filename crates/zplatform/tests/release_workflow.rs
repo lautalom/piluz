@@ -1,0 +1,48 @@
+//! Checks on `.github/workflows/release.yml` that only show up on a real macOS release run.
+
+use std::path::Path;
+
+/// The steps of the `build` job as `(name or uses line, whole step text)`, in order.
+fn build_steps(workflow: &str) -> Vec<(String, String)> {
+    let build = workflow.split("\n  publish:\n").next().unwrap_or_default();
+    build
+        .split("\n      - ")
+        .skip(1)
+        .map(|step| {
+            let title = step.lines().next().unwrap_or_default().to_owned();
+            (title, step.to_owned())
+        })
+        .collect()
+}
+
+#[test]
+fn the_signing_keychain_is_deleted_right_after_packaging() -> Result<(), Box<dyn std::error::Error>>
+{
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/release.yml");
+    let workflow = std::fs::read_to_string(path)?;
+    let steps = build_steps(&workflow);
+    let position = |title: &str| steps.iter().position(|(t, _)| t == title);
+
+    let import = position("name: Import the Developer ID certificate").ok_or("no import step")?;
+    let package = position("name: Package (macOS)").ok_or("no macOS package step")?;
+    assert!(import < package);
+    let (title, cleanup) = steps.get(package + 1).ok_or("no step after packaging")?;
+    assert_eq!(title, "name: Delete the signing keychain");
+    // `always()` runs it after a failed import, notarization, or package step too.
+    assert!(
+        cleanup.contains("if: always() && runner.os == 'macOS' && env.HAS_MAC_CERT == 'true'"),
+        "{cleanup}"
+    );
+    let keychain = "\"$RUNNER_TEMP/release.keychain-db\"";
+    assert!(
+        cleanup.contains(&format!("security delete-keychain {keychain} || true")),
+        "{cleanup}"
+    );
+    assert!(
+        cleanup.contains("security list-keychains -d user -s login.keychain-db"),
+        "{cleanup}"
+    );
+    // The step deletes the file the import step created.
+    assert!(steps[import].1.contains(&format!("keychain={keychain}")));
+    Ok(())
+}
