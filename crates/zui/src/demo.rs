@@ -562,6 +562,7 @@ impl PiluzViewState {
                 login_url: "https://chat.example.org/accounts/login/social/saml/okta".to_owned(),
             },
         ];
+        view.login.sso_checked_url = Some("https://chat.example.org".to_owned());
         view.login.zulip_scheme_owned_by_other = true;
         view.available_update = Some(UpdateNotice {
             version: "0.2.0".to_owned(),

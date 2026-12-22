@@ -103,6 +103,10 @@
   "composer.send": "送信",
   "composer.reply_hint": "返信するには会話を開いてください",
 
+  "autocomplete.wildcard_channel": "チャンネルの全員に通知",
+  "autocomplete.wildcard_topic": "トピックの全員に通知",
+  "autocomplete.user": "ユーザー {id}",
+
   "inbox.mentions_you": "あなたへのメンション",
   "inbox.mentions_all": "全員へのメンション",
   "inbox.caught_up": "すべて既読です",
@@ -138,6 +142,8 @@
   "key.down": "下矢印",
   "key.up": "上矢印",
   "key.escape": "Esc",
+  "key.org_chord": "Ctrl+1 … Ctrl+9",
+  "key.shift_m": "Shift+M",
 
   "poll.default": "投票",
   "poll.label": "投票: {question}",

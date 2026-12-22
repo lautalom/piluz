@@ -103,6 +103,10 @@
   "composer.send": "भेजें",
   "composer.reply_hint": "जवाब देने के लिए कोई बातचीत खोलें",
 
+  "autocomplete.wildcard_channel": "चैनल में सभी को सूचित करें",
+  "autocomplete.wildcard_topic": "विषय में सभी को सूचित करें",
+  "autocomplete.user": "उपयोगकर्ता {id}",
+
   "inbox.mentions_you": "आपका उल्लेख है",
   "inbox.mentions_all": "सभी का उल्लेख है",
   "inbox.caught_up": "सब पढ़ लिया",
@@ -138,6 +142,8 @@
   "key.down": "नीचे तीर",
   "key.up": "ऊपर तीर",
   "key.escape": "Esc",
+  "key.org_chord": "Ctrl+1 … Ctrl+9",
+  "key.shift_m": "Shift+M",
 
   "poll.default": "पोल",
   "poll.label": "पोल: {question}",

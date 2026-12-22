@@ -220,20 +220,38 @@ impl StatusView {
     }
 }
 
-/// The server URL as `Debug` may print it. A URL with userinfo (`@`), a query (`?`), or a
-/// fragment (`#`) can carry a pasted credential, so it prints as `[REDACTED]`.
-fn debug_realm_url(url: &str) -> &str {
-    if url.contains(['@', '?', '#']) {
-        "[REDACTED]"
-    } else {
-        url
-    }
-}
-
 /// A URL as `Debug` may print it: the scheme and host, without userinfo, path, query, or
-/// fragment, followed by `/…` when anything was cut. Login and release-note URLs can carry
-/// one-time tokens in any of those parts.
-struct DebugUrl<'a>(&'a str);
+/// fragment, followed by `/…` when anything was cut. Server, login, and release-note URLs can
+/// carry pasted credentials or one-time tokens in any of those parts. Anything that does not
+/// parse as `scheme://host[:port]` prints as `[REDACTED]`.
+pub(crate) struct DebugUrl<'a>(pub(crate) &'a str);
+
+/// Whether `host` is a DNS name or IPv4 address with an optional `:port`, or a bracketed IPv6
+/// literal with an optional `:port`. A colon anywhere else (`user:secret`) fails.
+fn host_ok(host: &str) -> bool {
+    let port_ok =
+        |port: &str| (1..=5).contains(&port.len()) && port.bytes().all(|b| b.is_ascii_digit());
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let addr_ok = !addr.is_empty()
+            && addr
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'));
+        let after_ok = after.is_empty() || after.strip_prefix(':').is_some_and(port_ok);
+        return addr_ok && after_ok;
+    }
+    let (name, port) = match host.split_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (host, None),
+    };
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+        && port.is_none_or(port_ok)
+}
 
 impl fmt::Debug for DebugUrl<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -247,21 +265,25 @@ impl fmt::Debug for DebugUrl<'_> {
         };
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         let host = authority.rsplit('@').next().unwrap_or("");
-        let valid = |s: &str| {
-            !s.is_empty()
-                && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '+'))
-        };
-        let host_ok = !host.is_empty()
-            && host
+        let scheme_ok = !scheme.is_empty()
+            && scheme
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':' | '[' | ']'));
-        if !valid(scheme) || !host_ok {
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '+'));
+        if !scheme_ok || !host_ok(host) {
             return f.write_str("\"[REDACTED]\"");
         }
-        let cut = rest.len() > authority.len() || authority.len() > host.len();
-        write!(f, "\"{scheme}://{host}{}\"", if cut { "/…" } else { "" })
+        // A lone trailing slash hides nothing and prints as itself.
+        let tail = &rest[authority.len()..];
+        let cut = authority.len() > host.len() || !(tail.is_empty() || tail == "/");
+        let tail = if cut { "/…" } else { tail };
+        write!(f, "\"{scheme}://{host}{tail}\"")
     }
+}
+
+/// `url` trimmed, without trailing slashes, in ASCII lowercase: the form "Check server" results
+/// are matched against.
+pub(crate) fn normalize_server_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
 /// One browser sign-in method the server offers, as `app` found it. `Debug` prints the login
@@ -294,7 +316,7 @@ pub struct PendingSsoCheck {
 impl fmt::Debug for PendingSsoCheck {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PendingSsoCheck")
-            .field("realm_url", &debug_realm_url(&self.realm_url))
+            .field("realm_url", &DebugUrl(&self.realm_url))
             .finish()
     }
 }
@@ -310,7 +332,7 @@ pub struct PendingSsoStart {
 impl fmt::Debug for PendingSsoStart {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PendingSsoStart")
-            .field("realm_url", &debug_realm_url(&self.realm_url))
+            .field("realm_url", &DebugUrl(&self.realm_url))
             .field("method_name", &self.method_name)
             .field("login_url", &DebugUrl(&self.login_url))
             .finish()
@@ -344,8 +366,7 @@ impl fmt::Debug for UpdateNotice {
     }
 }
 
-/// What the login form hands to `app`. `Debug` prints only the server URL, and only when it
-/// cannot hold a credential. Dropping it clears the email and API key strings.
+/// What the login form hands to `app`. `Debug` prints only the server URL's scheme and host. Dropping it clears the email and API key strings.
 #[derive(Clone, PartialEq, Eq)]
 pub struct LoginSubmission {
     pub realm_url: String,
@@ -374,15 +395,15 @@ impl Drop for LoginSubmission {
 impl fmt::Debug for LoginSubmission {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LoginSubmission")
-            .field("realm_url", &debug_realm_url(&self.realm_url))
+            .field("realm_url", &DebugUrl(&self.realm_url))
             .field("email", &"[REDACTED]")
             .field("api_key", &"[REDACTED]")
             .finish()
     }
 }
 
-/// The add-Organization form. `Debug` omits the email and API key, redacts a server URL that
-/// could hold a credential, and prints only whether an error is shown.
+/// The add-Organization form. `Debug` omits the email and API key, prints only the server URL's
+/// scheme and host, and prints only whether an error is shown.
 #[derive(Clone, PartialEq)]
 pub struct LoginFormState {
     pub open: bool,
@@ -396,6 +417,9 @@ pub struct LoginFormState {
     pub sso_checking: bool,
     /// Browser sign-in methods the server offers, from the last check.
     pub sso_methods: Vec<SsoMethodItem>,
+    /// The server URL (normalized) the last "Check server" asked about, so `sso_methods` are
+    /// shown and usable only while the URL field still names that server.
+    pub sso_checked_url: Option<String>,
     /// The display name of the method waiting for its browser callback.
     pub sso_in_progress: Option<String>,
     pub sso_error: Option<String>,
@@ -418,6 +442,7 @@ impl Default for LoginFormState {
             error: None,
             sso_checking: false,
             sso_methods: Vec::new(),
+            sso_checked_url: None,
             sso_in_progress: None,
             sso_error: None,
             zulip_scheme_opted_in: false,
@@ -431,13 +456,17 @@ impl fmt::Debug for LoginFormState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LoginFormState")
             .field("open", &self.open)
-            .field("realm_url", &debug_realm_url(&self.realm_url.text))
+            .field("realm_url", &DebugUrl(&self.realm_url.text))
             .field("email", &"[REDACTED]")
             .field("api_key", &"[REDACTED]")
             .field("submitting", &self.submitting)
             .field("has_error", &self.error.is_some())
             .field("sso_checking", &self.sso_checking)
             .field("sso_methods", &self.sso_methods)
+            .field(
+                "sso_checked_url",
+                &self.sso_checked_url.as_deref().map(DebugUrl),
+            )
             .field("sso_in_progress", &self.sso_in_progress.is_some())
             .field("has_sso_error", &self.sso_error.is_some())
             .field("zulip_scheme_opted_in", &self.zulip_scheme_opted_in)
@@ -454,6 +483,12 @@ impl fmt::Debug for LoginFormState {
 }
 
 impl LoginFormState {
+    /// Whether `sso_methods` came from a check of the server the URL field names now.
+    pub fn sso_methods_current(&self) -> bool {
+        let url = normalize_server_url(&self.realm_url.text);
+        !url.is_empty() && self.sso_checked_url.as_deref() == Some(url.as_str())
+    }
+
     /// The trimmed form values, or `None` when a field is blank.
     pub fn submission(&self) -> Option<LoginSubmission> {
         let realm_url = self.realm_url.text.trim();
@@ -711,6 +746,18 @@ impl PiluzViewState {
         let mut view = Self::default();
         view.sync_from_app_state(app);
         view
+    }
+
+    /// Closes the login form. A browser sign-in still waiting for its callback is cancelled
+    /// (`pending_sso_cancel`), and the form's error messages are cleared.
+    pub fn close_login(&mut self) {
+        let login = &mut self.login;
+        login.open = false;
+        login.error = None;
+        login.sso_error = None;
+        if login.sso_in_progress.take().is_some() {
+            self.pending_sso_cancel = true;
+        }
     }
 
     /// Opens the login form when no Organization exists, for first start.

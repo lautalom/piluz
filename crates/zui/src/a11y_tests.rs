@@ -5,7 +5,7 @@
 //! viewport. [`audit_message_list`] scrolls from the newest message to the "Load older" row
 //! and audits each window on the way.
 
-use rune::{A11yAuditOptions, A11yIssue, Key, KeyEvent, Mods, Runtime, TextEdit};
+use rune::{A11yAuditOptions, A11yAuditRule, A11yIssue, Key, KeyEvent, Mods, Runtime, TextEdit};
 use zmodel::{
     ActiveView, AppState, ConnectionState, DraftText, EditMessageState, MessageId, MessageView,
     SendState, UploadState,
@@ -79,6 +79,27 @@ fn hidden_label_in_name(rt: &Runtime<PiluzViewState>) -> Vec<String> {
     issues
 }
 
+/// Controls nested inside other controls. Assistive technology reads a button's content as
+/// its name, so an inner button is not reachable on its own; Rune's audit does not flag this.
+fn nested_controls(rt: &Runtime<PiluzViewState>) -> Vec<String> {
+    let elements = rt.elements();
+    let controls: Vec<&str> = elements
+        .iter()
+        .filter(|e| !e.exiting && CONTROL_ROLES.contains(&e.role))
+        .map(|e| e.path.as_str())
+        .collect();
+    let mut issues = Vec::new();
+    for inner in &controls {
+        if let Some(outer) = controls
+            .iter()
+            .find(|outer| inner.starts_with(&format!("{outer}/")))
+        {
+            issues.push(format!("NestedControl {inner:?} inside {outer:?}"));
+        }
+    }
+    issues
+}
+
 fn audit(rt: &Runtime<PiluzViewState>) -> Vec<String> {
     let mut issues: Vec<String> = rt
         .a11y_audit_with(&A11yAuditOptions::all())
@@ -86,6 +107,7 @@ fn audit(rt: &Runtime<PiluzViewState>) -> Vec<String> {
         .map(describe)
         .collect();
     issues.extend(hidden_label_in_name(rt));
+    issues.extend(nested_controls(rt));
     issues
 }
 
@@ -171,9 +193,24 @@ fn login_form_states_pass_the_audit() {
     assert_clean("login SSO in progress", waiting);
 }
 
+/// The rich demo with its spoiler open and every referenced image decoded, so the audit sees
+/// the spoiler's content and the loaded images, not the placeholders.
+fn rich_decoded() -> PiluzViewState {
+    let mut v = PiluzViewState::demo_rich();
+    v.open_spoilers.insert((MessageId(103), 0));
+    for url in v.referenced_media_urls() {
+        v.media
+            .insert(url, rune::Pixels::from_rgba(4, 3, vec![200; 4 * 3 * 4]));
+    }
+    v
+}
+
 #[test]
 fn rich_and_live_demos_pass_the_audit() {
     assert_clean("demo_rich", PiluzViewState::demo_rich());
+    let decoded = rich_decoded();
+    assert!(!decoded.media.is_empty());
+    assert_clean("demo_rich open spoiler, images decoded", decoded);
     assert_clean("demo_live", PiluzViewState::demo_live());
 }
 
@@ -222,6 +259,61 @@ fn write_demo_states_pass_the_audit() {
     let mut banners = PiluzViewState::from_app_state(&app);
     banners.composer.attach_error = Some("The file picker did not open.".to_owned());
     assert_clean("demo_write banners", banners);
+}
+
+/// The write demo with the composer ending in `@Sam`, which matches two users named
+/// "Sam Smith".
+fn demo_write_at_sam() -> PiluzViewState {
+    let mut v = PiluzViewState::demo_write();
+    v.composer.body.replace_text("Ping @Sam");
+    let end = v.composer.body.text.len();
+    v.composer.body.set_caret(end);
+    v.refresh_autocomplete();
+    v
+}
+
+fn option_labels(rt: &Runtime<PiluzViewState>) -> Vec<String> {
+    rt.elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.role == "option")
+        .filter_map(|e| e.label)
+        .collect()
+}
+
+#[test]
+fn users_with_the_same_name_get_distinct_options() {
+    let v = demo_write_at_sam();
+    let rt = runtime(v.clone());
+    let labels = option_labels(&rt);
+    let sams: Vec<&String> = labels
+        .iter()
+        .filter(|l| l.starts_with("Sam Smith"))
+        .collect();
+    assert_eq!(sams.len(), 2, "{labels:?}");
+    assert_ne!(sams[0], sams[1], "{labels:?}");
+    let duplicates: Vec<A11yIssue> = rt
+        .a11y_audit_with(&A11yAuditOptions::all())
+        .into_iter()
+        .filter(|i| i.rule == A11yAuditRule::DuplicateSiblingName)
+        .collect();
+    assert!(
+        duplicates.is_empty(),
+        "{}",
+        duplicates
+            .iter()
+            .map(describe)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert_clean("demo_write @Sam", v.clone());
+
+    // The detail that tells them apart is translated.
+    let rt = runtime(in_locale(v, "es"));
+    let labels = option_labels(&rt);
+    assert!(
+        labels.iter().any(|l| l.starts_with("Sam Smith, Usuario ")),
+        "{labels:?}"
+    );
 }
 
 /// The daily-driver demo with `view` open, its feed filled with the open Topic's messages.
@@ -313,6 +405,18 @@ fn translated_states_pass_the_audit() {
         let states = [
             ("demo_live", PiluzViewState::demo_live()),
             ("login SSO", PiluzViewState::demo_login_sso()),
+            ("login SSO allowed", {
+                let mut v = PiluzViewState::demo_login_sso();
+                v.login.zulip_scheme_opted_in = true;
+                v
+            }),
+            ("login SSO waiting", {
+                let mut v = PiluzViewState::demo_login_sso();
+                v.login.zulip_scheme_opted_in = true;
+                v.login.sso_in_progress = Some("GitHub".to_owned());
+                v
+            }),
+            ("demo_rich open spoiler, images decoded", rich_decoded()),
             ("demo_write autocomplete", PiluzViewState::demo_write()),
             ("demo_write emoji picker", {
                 let mut v = PiluzViewState::demo_write();
@@ -499,7 +603,11 @@ fn keyboard_operates_the_rail_and_sidebar() {
         Some(zmodel::UiAction::OpenView(ActiveView::Inbox))
     );
 
-    assert!(tab_to(&mut rt, "channel-9/header"), "{}", focused(&rt));
+    assert!(
+        tab_to(&mut rt, "channel-9/header/toggle"),
+        "{}",
+        focused(&rt)
+    );
     press(&mut rt, Key::Enter);
     assert!(rt.state.collapsed_channels.contains(&zmodel::ChannelId(9)));
 }
@@ -552,4 +660,85 @@ fn keyboard_toggles_a_todo_task() {
         rt.state.pending_actions.pop(),
         Some(zmodel::UiAction::TodoToggleTask { .. })
     ));
+}
+
+#[test]
+fn keyboard_opens_a_message_image() {
+    // Message 103's second block is the screenshot image.
+    const IMAGE: &str = "m103/body/b1";
+    let mut rt = runtime(PiluzViewState::demo_rich());
+    // The message list is virtual: scroll until the image's row is mounted.
+    let Some((x, y)) = rt.find("messages") else {
+        panic!("message list mounted");
+    };
+    rt.pointer_move(x, y);
+    for _ in 0..60 {
+        if rt.find(IMAGE).is_some() {
+            break;
+        }
+        rt.wheel(x, y, 240.0);
+        frames(&mut rt, 3);
+    }
+    let image = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.path.ends_with(IMAGE))
+        .unwrap_or_else(|| panic!("the image row mounted"));
+    assert_eq!(image.role, "link");
+    assert!(image.focusable, "a pressable image is a Tab stop");
+    assert!(tab_to(&mut rt, IMAGE), "{}", focused(&rt));
+    assert!(rt.state.pending_open_urls.is_empty());
+    press(&mut rt, Key::Enter);
+    assert!(
+        rt.state
+            .pending_open_urls
+            .iter()
+            .any(|u| u.ends_with("/user_uploads/2/ab/screenshot.png")),
+        "{:?}",
+        rt.state.pending_open_urls
+    );
+}
+
+/// Message 103's first block, a spoiler whose header holds only spaces. Non-breaking ones,
+/// because `zrender` drops a paragraph of plain spaces.
+fn blank_spoiler_header() -> PiluzViewState {
+    let mut app = crate::demo_app_state();
+    let html = concat!(
+        "<div class=\"spoiler-block\"><div class=\"spoiler-header\">\n<p>&nbsp; &nbsp;</p>\n</div>",
+        "<div class=\"spoiler-content\" aria-hidden=\"true\">\n<p>Hidden.</p>\n</div></div>",
+    );
+    let Some(m) = app.accounts[0].messages.get_mut(MessageId(103)) else {
+        panic!("demo message 103");
+    };
+    m.body = zrender::parse_zulip_html(html, crate::DEMO_REALM);
+    PiluzViewState::from_app_state(&app)
+}
+
+fn spoiler_name(v: PiluzViewState) -> String {
+    const HEADER: &str = "m103/body/b0/header";
+    let mut rt = runtime(v);
+    let Some((x, y)) = rt.find("messages") else {
+        panic!("message list mounted");
+    };
+    rt.pointer_move(x, y);
+    for _ in 0..60 {
+        if rt.find(HEADER).is_some() {
+            break;
+        }
+        rt.wheel(x, y, 240.0);
+        frames(&mut rt, 3);
+    }
+    rt.elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.path.ends_with(HEADER))
+        .and_then(|e| e.label)
+        .unwrap_or_else(|| panic!("the spoiler header mounted"))
+}
+
+#[test]
+fn a_blank_spoiler_header_reads_spoiler() {
+    assert_eq!(spoiler_name(blank_spoiler_header()), "Spoiler");
+    assert_clean("blank spoiler header", blank_spoiler_header());
+    let ar = in_locale(blank_spoiler_header(), "ar");
+    assert_eq!(spoiler_name(ar), "محتوى مخفي");
 }

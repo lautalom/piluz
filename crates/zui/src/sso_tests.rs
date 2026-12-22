@@ -3,7 +3,7 @@
 
 use rune::{Runtime, TextEdit};
 
-use crate::tests::{runtime, tap};
+use crate::tests::{frames, runtime, tap};
 use crate::{
     LoginFormState, PendingSsoCheck, PendingSsoStart, PiluzViewState, SsoMethodItem, UpdateNotice,
     UrlSchemeAction,
@@ -222,4 +222,157 @@ fn debug_never_prints_sso_or_update_secrets() {
     }
     assert!(format!("{notice:?}").contains("has_notes_url: true"));
     assert!(format!("{view:?}").contains("OptInZulipSso"));
+}
+
+/// The SSO demo with `zulip://` allowed, so its methods are usable.
+fn opted_in() -> PiluzViewState {
+    let mut v = PiluzViewState::demo_login_sso();
+    v.login.zulip_scheme_opted_in = true;
+    v
+}
+
+#[test]
+fn methods_from_one_server_never_start_sign_in_on_another() {
+    // The URL field now names server B, but the methods came from server A.
+    let mut v = opted_in();
+    v.login.realm_url = TextEdit::new("https://other.example.net");
+    let mut rt = runtime(v.clone());
+    assert!(
+        rt.find("sso-method-0").is_none(),
+        "stale methods are hidden"
+    );
+    crate::login::start_sso(&mut v, 0);
+    assert!(v.pending_sso_start.is_none(), "{:?}", v.pending_sso_start);
+    assert!(v.login.sso_in_progress.is_none());
+
+    // A new check for server B drops server A's methods at once.
+    rt.click("check-server");
+    assert_eq!(
+        rt.state.pending_sso_check,
+        Some(PendingSsoCheck {
+            realm_url: "https://other.example.net".to_owned()
+        })
+    );
+    assert!(rt.state.login.sso_methods.is_empty());
+    crate::login::start_sso(&mut rt.state, 0);
+    assert!(rt.state.pending_sso_start.is_none());
+
+    // The same server spelled with a trailing slash or capitals still matches.
+    let mut v = opted_in();
+    v.login.realm_url = TextEdit::new(" https://Chat.Example.org/ ");
+    crate::login::start_sso(&mut v, 0);
+    assert!(v.pending_sso_start.is_some());
+}
+
+#[test]
+fn methods_wait_while_a_server_check_is_in_flight() {
+    let mut v = opted_in();
+    v.login.sso_checking = true;
+    let rt = runtime(v.clone());
+    assert!(disabled(&rt, "sso-method-0"));
+    crate::login::start_sso(&mut v, 0);
+    assert!(v.pending_sso_start.is_none());
+}
+
+#[test]
+fn api_key_sign_in_waits_for_browser_sign_in_and_server_checks() {
+    for busy in ["sso", "check"] {
+        let mut v = opted_in();
+        v.login.email = TextEdit::new(EMAIL);
+        v.login.api_key.replace_text(API_KEY);
+        match busy {
+            "sso" => v.login.sso_in_progress = Some("GitHub".to_owned()),
+            _ => v.login.sso_checking = true,
+        }
+        let mut rt = runtime(v.clone());
+        assert!(disabled(&rt, "sign-in"), "{busy}");
+        rt.click("sign-in");
+        assert!(rt.state.pending_login.is_none(), "{busy}");
+        crate::login::submit(&mut v);
+        assert!(v.pending_login.is_none(), "{busy}");
+        assert!(!v.login.submitting, "{busy}");
+    }
+}
+
+/// The rich demo (which has Organizations, so the form can close) with the login form open
+/// and a browser sign-in waiting for its callback.
+fn login_over_orgs() -> PiluzViewState {
+    let mut v = PiluzViewState::demo_rich();
+    v.login = opted_in().login;
+    v.login.sso_in_progress = Some("GitHub".to_owned());
+    v.login.error = Some("old error".to_owned());
+    v.login.sso_error = Some("old SSO error".to_owned());
+    v
+}
+
+fn assert_closed_and_cancelled(v: &PiluzViewState, how: &str) {
+    assert!(!v.login.open, "{how}");
+    assert!(
+        v.pending_sso_cancel,
+        "{how}: the browser sign-in is cancelled"
+    );
+    assert!(v.login.sso_in_progress.is_none(), "{how}");
+    assert!(
+        v.login.error.is_none() && v.login.sso_error.is_none(),
+        "{how}"
+    );
+}
+
+#[test]
+fn closing_the_login_form_cancels_browser_sign_in() {
+    let mut rt = runtime(login_over_orgs());
+    rt.click("cancel");
+    assert_closed_and_cancelled(&rt.state, "Cancel");
+
+    let mut rt = runtime(login_over_orgs());
+    let tile = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.path.contains("org-rail/org-") && e.role == "button")
+        .and_then(|e| e.key)
+        .unwrap_or_else(|| panic!("an Organization tile"));
+    rt.click(&tile);
+    assert_closed_and_cancelled(&rt.state, "Organization tile");
+
+    let mut rt = runtime(login_over_orgs());
+    tap(&mut rt, "server-url/input");
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Command('1'),
+        mods: rune::Mods {
+            ctrl: true,
+            ..rune::Mods::default()
+        },
+    });
+    frames(&mut rt, 1);
+    assert_closed_and_cancelled(&rt.state, "Ctrl+1");
+}
+
+#[test]
+fn return_in_the_server_url_checks_the_server_until_credentials_are_typed() {
+    let mut v = PiluzViewState::from_app_state(&zmodel::AppState::default());
+    v.open_login_if_empty();
+    v.login.realm_url = TextEdit::new("https://chat.example.org");
+    let mut rt = runtime(v.clone());
+    tap(&mut rt, "server-url/input");
+    rt.key(rune::KeyEvent::from(rune::Key::Enter));
+    frames(&mut rt, 1);
+    assert_eq!(
+        rt.state.pending_sso_check,
+        Some(PendingSsoCheck {
+            realm_url: "https://chat.example.org".to_owned()
+        })
+    );
+    assert!(rt.state.pending_login.is_none());
+
+    v.login.email = TextEdit::new(EMAIL);
+    v.login.api_key.replace_text(API_KEY);
+    let mut rt = runtime(v);
+    tap(&mut rt, "server-url/input");
+    rt.key(rune::KeyEvent::from(rune::Key::Enter));
+    frames(&mut rt, 1);
+    assert!(rt.state.pending_sso_check.is_none());
+    assert!(
+        rt.state.pending_login.is_some(),
+        "with credentials, Return signs in"
+    );
 }

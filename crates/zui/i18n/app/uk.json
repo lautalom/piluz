@@ -103,6 +103,10 @@
   "composer.send": "Надіслати",
   "composer.reply_hint": "Відкрийте розмову, щоб відповісти",
 
+  "autocomplete.wildcard_channel": "Сповістити всіх у каналі",
+  "autocomplete.wildcard_topic": "Сповістити всіх у темі",
+  "autocomplete.user": "Користувач {id}",
+
   "inbox.mentions_you": "Згадує вас",
   "inbox.mentions_all": "Згадує всіх",
   "inbox.caught_up": "Усе прочитано",
@@ -138,6 +142,8 @@
   "key.down": "Стрілка вниз",
   "key.up": "Стрілка вгору",
   "key.escape": "Esc",
+  "key.org_chord": "Ctrl+1 … Ctrl+9",
+  "key.shift_m": "Shift+M",
 
   "poll.default": "Опитування",
   "poll.label": "Опитування: {question}",

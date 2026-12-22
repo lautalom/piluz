@@ -682,17 +682,19 @@ impl DocCx<'_> {
         let key = (self.msg, index);
         let open = self.view.open_spoilers.contains(&key);
         let mut label = RichText::new(self.view, p);
-        if header.is_empty() {
-            label.run(t!(self.tr, "doc.spoiler"), RunStyle::default());
-        } else {
-            label.inlines(header, RunStyle::default());
-        }
+        label.inlines(header, RunStyle::default());
         // The button's name is the header text it shows; `expanded` says whether it is open.
-        let name: String = label
+        let mut name: String = label
             .text
             .chars()
             .filter(|c| !matches!(*c, LRI | PDI))
             .collect();
+        // No header, or one of only spaces: show and announce "Spoiler" instead.
+        if name.trim().is_empty() {
+            label = RichText::new(self.view, p);
+            label.run(t!(self.tr, "doc.spoiler"), RunStyle::default());
+            name = t!(self.tr, "doc.spoiler").to_owned();
+        }
         let chevron = match (open, self.view.is_rtl()) {
             (true, _) => "▾",
             (false, false) => "▸",
@@ -769,12 +771,16 @@ impl DocCx<'_> {
             Some(px) => {
                 let (w, h) = px.size();
                 let (w, h) = fit_within(w as f32, h as f32, IMAGE_MAX);
-                el().size(w, h)
-                    .radius(6.0)
-                    .pixels(px)
-                    .role("img")
+                // A link, not an `img`: pressing the image opens it, and `web_focus` makes
+                // only pressable controls Tab stops. The link is at least 24 pt square
+                // (WCAG 2.5.8) even when the image is smaller.
+                el().min_w(24.0)
+                    .min_h(24.0)
+                    .center()
+                    .role("link")
                     .label(label.to_owned())
                     .on_press(open_url::<S>(target))
+                    .child(el().key("pixels").size(w, h).radius(6.0).pixels(px))
             }
             None => {
                 let (w, h) = dimensions.map_or((320.0, 180.0), |(w, h)| {
@@ -785,13 +791,13 @@ impl DocCx<'_> {
                 } else {
                     alt
                 };
-                el().size(w, h)
+                el().size(w.max(24.0), h.max(24.0))
                     .radius(6.0)
                     .center()
                     .fill(p.raised)
                     .border(1.0, p.hairline)
-                    .role("img")
-                    .label(label.to_owned())
+                    .role("link")
+                    .label(caption.to_owned())
                     .on_press(open_url::<S>(target))
                     .child(
                         text(caption.to_owned())

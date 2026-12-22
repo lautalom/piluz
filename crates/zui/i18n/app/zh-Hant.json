@@ -103,6 +103,10 @@
   "composer.send": "傳送",
   "composer.reply_hint": "開啟對話即可回覆",
 
+  "autocomplete.wildcard_channel": "通知頻道中的所有人",
+  "autocomplete.wildcard_topic": "通知主題中的所有人",
+  "autocomplete.user": "使用者 {id}",
+
   "inbox.mentions_you": "提及了你",
   "inbox.mentions_all": "提及了所有人",
   "inbox.caught_up": "全部讀完了",
@@ -138,6 +142,8 @@
   "key.down": "下方向鍵",
   "key.up": "上方向鍵",
   "key.escape": "Esc",
+  "key.org_chord": "Ctrl+1 … Ctrl+9",
+  "key.shift_m": "Shift+M",
 
   "poll.default": "投票",
   "poll.label": "投票：{question}",

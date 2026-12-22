@@ -57,14 +57,17 @@ fn find_exact(id: &str) -> Option<usize> {
 /// (`en-XA`, `ar-XB`) never match. `rune_i18n::negotiate` drops them only from the supported
 /// list, so a preferred `en-XA` would still match `en`; they are skipped here first.
 fn negotiate_index<'a>(preferred: impl IntoIterator<Item = &'a str>) -> Option<usize> {
-    let tags: Vec<&str> = locales().iter().map(LocaleInfo::tag).collect();
-    rune_i18n::negotiate(preferred.into_iter().filter(|t| !is_pseudo_tag(t)), &tags)
+    static TAGS: OnceLock<Box<[&'static str]>> = OnceLock::new();
+    let tags = TAGS.get_or_init(|| locales().iter().map(LocaleInfo::tag).collect());
+    rune_i18n::negotiate(preferred.into_iter().filter(|t| !is_pseudo_tag(t)), tags)
 }
 
-/// Whether a BCP 47 tag carries a pseudo-locale region subtag (`XA` or `XB`).
+/// Whether a BCP 47 tag carries a pseudo-locale region subtag (`XA` or `XB`). Subtags after a
+/// singleton (`-x-`, `-u-`) are extensions, not regions, so `fr-x-xa` is plain French.
 fn is_pseudo_tag(tag: &str) -> bool {
     tag.split(['-', '_'])
         .skip(1)
+        .take_while(|sub| sub.len() != 1)
         .any(|sub| sub.eq_ignore_ascii_case("XA") || sub.eq_ignore_ascii_case("XB"))
 }
 

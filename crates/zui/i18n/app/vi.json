@@ -103,6 +103,10 @@
   "composer.send": "Gửi",
   "composer.reply_hint": "Mở một cuộc trò chuyện để trả lời",
 
+  "autocomplete.wildcard_channel": "Thông báo cho mọi người trong kênh",
+  "autocomplete.wildcard_topic": "Thông báo cho mọi người trong chủ đề",
+  "autocomplete.user": "Người dùng {id}",
+
   "inbox.mentions_you": "Nhắc đến bạn",
   "inbox.mentions_all": "Nhắc đến mọi người",
   "inbox.caught_up": "Đã đọc hết",
@@ -138,6 +142,8 @@
   "key.down": "Mũi tên xuống",
   "key.up": "Mũi tên lên",
   "key.escape": "Esc",
+  "key.org_chord": "Ctrl+1 … Ctrl+9",
+  "key.shift_m": "Shift+M",
 
   "poll.default": "Bình chọn",
   "poll.label": "Bình chọn: {question}",

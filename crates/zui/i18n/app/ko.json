@@ -103,6 +103,10 @@
   "composer.send": "보내기",
   "composer.reply_hint": "답장하려면 대화를 여세요",
 
+  "autocomplete.wildcard_channel": "채널의 모든 사람에게 알림",
+  "autocomplete.wildcard_topic": "토픽의 모든 사람에게 알림",
+  "autocomplete.user": "사용자 {id}",
+
   "inbox.mentions_you": "나를 멘션함",
   "inbox.mentions_all": "모두를 멘션함",
   "inbox.caught_up": "모두 읽었습니다",
@@ -138,6 +142,8 @@
   "key.down": "아래쪽 화살표",
   "key.up": "위쪽 화살표",
   "key.escape": "Esc",
+  "key.org_chord": "Ctrl+1 … Ctrl+9",
+  "key.shift_m": "Shift+M",
 
   "poll.default": "투표",
   "poll.label": "투표: {question}",

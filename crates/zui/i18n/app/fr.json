@@ -103,6 +103,10 @@
   "composer.send": "Envoyer",
   "composer.reply_hint": "Ouvrez une conversation pour répondre",
 
+  "autocomplete.wildcard_channel": "Notifier tout le monde dans le canal",
+  "autocomplete.wildcard_topic": "Notifier tout le monde dans le sujet",
+  "autocomplete.user": "Utilisateur {id}",
+
   "inbox.mentions_you": "Vous mentionne",
   "inbox.mentions_all": "Mentionne tout le monde",
   "inbox.caught_up": "Vous êtes à jour",
@@ -138,6 +142,8 @@
   "key.down": "Bas",
   "key.up": "Haut",
   "key.escape": "Échap",
+  "key.org_chord": "Ctrl+1 … Ctrl+9",
+  "key.shift_m": "Maj+M",
 
   "poll.default": "Sondage",
   "poll.label": "Sondage : {question}",

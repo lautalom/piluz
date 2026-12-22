@@ -103,6 +103,10 @@
   "composer.send": "Wyślij",
   "composer.reply_hint": "Otwórz rozmowę, aby odpowiedzieć",
 
+  "autocomplete.wildcard_channel": "Powiadom wszystkich na kanale",
+  "autocomplete.wildcard_topic": "Powiadom wszystkich w wątku",
+  "autocomplete.user": "Użytkownik {id}",
+
   "inbox.mentions_you": "Wspomina o tobie",
   "inbox.mentions_all": "Wspomina o wszystkich",
   "inbox.caught_up": "Wszystko przeczytane",
@@ -138,6 +142,8 @@
   "key.down": "Strzałka w dół",
   "key.up": "Strzałka w górę",
   "key.escape": "Esc",
+  "key.org_chord": "Ctrl+1 … Ctrl+9",
+  "key.shift_m": "Shift+M",
 
   "poll.default": "Ankieta",
   "poll.label": "Ankieta: {question}",

@@ -103,6 +103,10 @@
   "composer.send": "Gönder",
   "composer.reply_hint": "Yanıtlamak için bir sohbet açın",
 
+  "autocomplete.wildcard_channel": "Kanaldaki herkese bildir",
+  "autocomplete.wildcard_topic": "Konudaki herkese bildir",
+  "autocomplete.user": "Kullanıcı {id}",
+
   "inbox.mentions_you": "Sizi anıyor",
   "inbox.mentions_all": "Herkesi anıyor",
   "inbox.caught_up": "Hepsi okundu",
@@ -138,6 +142,8 @@
   "key.down": "Aşağı ok",
   "key.up": "Yukarı ok",
   "key.escape": "Esc",
+  "key.org_chord": "Ctrl+1 … Ctrl+9",
+  "key.shift_m": "Shift+M",
 
   "poll.default": "Anket",
   "poll.label": "Anket: {question}",

@@ -103,6 +103,10 @@
   "composer.send": "ส่ง",
   "composer.reply_hint": "เปิดการสนทนาเพื่อตอบกลับ",
 
+  "autocomplete.wildcard_channel": "แจ้งทุกคนในช่อง",
+  "autocomplete.wildcard_topic": "แจ้งทุกคนในหัวข้อ",
+  "autocomplete.user": "ผู้ใช้ {id}",
+
   "inbox.mentions_you": "กล่าวถึงคุณ",
   "inbox.mentions_all": "กล่าวถึงทุกคน",
   "inbox.caught_up": "อ่านครบแล้ว",
@@ -138,6 +142,8 @@
   "key.down": "ลูกศรลง",
   "key.up": "ลูกศรขึ้น",
   "key.escape": "Esc",
+  "key.org_chord": "Ctrl+1 … Ctrl+9",
+  "key.shift_m": "Shift+M",
 
   "poll.default": "โพล",
   "poll.label": "โพล: {question}",

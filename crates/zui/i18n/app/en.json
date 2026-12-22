@@ -103,6 +103,10 @@
   "composer.send": "Send",
   "composer.reply_hint": "Open a Conversation to reply",
 
+  "autocomplete.wildcard_channel": "Notify everyone in the Channel",
+  "autocomplete.wildcard_topic": "Notify everyone in the Topic",
+  "autocomplete.user": "User {id}",
+
   "inbox.mentions_you": "Mentions you",
   "inbox.mentions_all": "Mentions everyone",
   "inbox.caught_up": "All caught up",
@@ -138,6 +142,8 @@
   "key.down": "Down",
   "key.up": "Up",
   "key.escape": "Escape",
+  "key.org_chord": "Ctrl+1 … Ctrl+9",
+  "key.shift_m": "Shift+M",
 
   "poll.default": "Poll",
   "poll.label": "Poll: {question}",

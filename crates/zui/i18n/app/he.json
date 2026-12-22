@@ -103,6 +103,10 @@
   "composer.send": "שליחה",
   "composer.reply_hint": "פתחו שיחה כדי להשיב",
 
+  "autocomplete.wildcard_channel": "שליחת התראה לכל מי שבערוץ",
+  "autocomplete.wildcard_topic": "שליחת התראה לכל מי שבנושא",
+  "autocomplete.user": "משתמש {id}",
+
   "inbox.mentions_you": "מאזכר אותך",
   "inbox.mentions_all": "מאזכר את כולם",
   "inbox.caught_up": "קראת הכול",
@@ -138,6 +142,8 @@
   "key.down": "חץ למטה",
   "key.up": "חץ למעלה",
   "key.escape": "Esc",
+  "key.org_chord": "Ctrl+1 … Ctrl+9",
+  "key.shift_m": "Shift+M",
 
   "poll.default": "סקר",
   "poll.label": "סקר: {question}",

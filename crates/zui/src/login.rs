@@ -8,16 +8,23 @@ use rune::{Align, Autofill, Direction, El, TextEdit, col, el, row, text, text_in
 
 use crate::i18n::{Tr, t};
 use crate::state::{
-    HasViewState, LoginFormState, PendingSsoCheck, PendingSsoStart, PiluzViewState, UrlSchemeAction,
+    HasViewState, LoginFormState, PendingSsoCheck, PendingSsoStart, PiluzViewState,
+    UrlSchemeAction, normalize_server_url,
 };
 use crate::theme::{BODY, HEADING, Palette, SMALL, TITLE};
 
+/// Whether a sign-in, a browser sign-in, or a server check is in flight. Only one of them may
+/// run at a time.
+fn busy(login: &LoginFormState) -> bool {
+    login.submitting || login.sso_in_progress.is_some() || login.sso_checking
+}
+
 /// Validates the form and queues the login for `app`.
-fn submit<S: HasViewState>(s: &mut S) {
+pub(crate) fn submit<S: HasViewState>(s: &mut S) {
     let v = s.view_state_mut();
     let tr = v.tr();
     let login = &mut v.login;
-    if login.submitting {
+    if busy(login) {
         return;
     }
     match login.submission() {
@@ -34,7 +41,7 @@ fn submit<S: HasViewState>(s: &mut S) {
 
 /// Whether "Check server" can run now.
 fn can_check_server(login: &LoginFormState) -> bool {
-    !(login.sso_checking || login.submitting || login.sso_in_progress.is_some())
+    !busy(login)
 }
 
 /// Queues a sign-in method check for the trimmed server URL, or explains that it is blank.
@@ -51,16 +58,25 @@ fn check_server<S: HasViewState>(s: &mut S) {
         return;
     }
     login.sso_error = None;
+    login.sso_methods.clear();
+    login.sso_checked_url = Some(normalize_server_url(&realm_url));
     login.sso_checking = true;
     v.pending_sso_check = Some(PendingSsoCheck { realm_url });
 }
 
-/// Queues the browser sign-in for method `index`, when the `zulip://` handler is allowed and
-/// nothing else is in flight.
-fn start_sso<S: HasViewState>(s: &mut S, index: usize) {
+/// Whether the browser sign-in buttons are off: the `zulip://` handler is not allowed,
+/// something else is in flight, or the methods belong to a server other than the one the URL
+/// field names now.
+fn sso_methods_disabled(login: &LoginFormState) -> bool {
+    !login.zulip_scheme_opted_in || busy(login) || !login.sso_methods_current()
+}
+
+/// Queues the browser sign-in for method `index` of the server the URL field names, when
+/// [`sso_methods_disabled`] allows it.
+pub(crate) fn start_sso<S: HasViewState>(s: &mut S, index: usize) {
     let v = s.view_state_mut();
     let login = &mut v.login;
-    if !login.zulip_scheme_opted_in || login.sso_in_progress.is_some() || login.submitting {
+    if sso_methods_disabled(login) {
         return;
     }
     let Some(method) = login.sso_methods.get(index) else {
@@ -110,7 +126,16 @@ fn field<S: HasViewState>(
         .fill(p.window)
         .border(1.0, p.hairline)
         .on_edit(move |s: &mut S| bind(&mut s.view_state_mut().login))
-        .on_submit(|s: &mut S, _tx| submit(s));
+        .on_submit(move |s: &mut S, _tx| {
+            // Return in the server URL with no credentials typed checks the server first.
+            let login = &s.view_state_mut().login;
+            let blank = login.email.text.trim().is_empty() && login.api_key.text.trim().is_empty();
+            if key == "server-url" && blank {
+                check_server(s);
+            } else {
+                submit(s);
+            }
+        });
     // The API key's `TextEdit` is already secure; marking the field too keeps it masked even
     // if a caller swaps in a plain edit.
     let input = if edit.is_secure() || autofill == Autofill::CurrentPassword {
@@ -184,7 +209,7 @@ fn message_box(p: &Palette, key: &'static str, msg: &str, alert: bool) -> El {
 /// The browser sign-in section: the `zulip://` opt-in or restore control, one button per
 /// method, and the waiting message with its Cancel button.
 fn sso_section<S: HasViewState>(p: &Palette, tr: Tr, login: &LoginFormState) -> Option<El> {
-    if login.sso_methods.is_empty() {
+    if login.sso_methods.is_empty() || !login.sso_methods_current() {
         return None;
     }
     let scheme = if login.zulip_scheme_opted_in {
@@ -247,8 +272,7 @@ fn sso_section<S: HasViewState>(p: &Palette, tr: Tr, login: &LoginFormState) -> 
         .zulip_scheme_status
         .as_deref()
         .map(|msg| message_box(p, "zulip-scheme-status", msg, false).role("status"));
-    let methods_disabled =
-        !login.zulip_scheme_opted_in || login.sso_in_progress.is_some() || login.submitting;
+    let methods_disabled = sso_methods_disabled(login);
     let methods = login.sso_methods.iter().enumerate().map(|(i, m)| {
         let label = t!(tr, "login.sso_method", name = m.display_name);
         button(p, format!("sso-method-{i}"), &label, &label, false)
@@ -332,7 +356,7 @@ pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) ->
         t!(tr, "login.sign_in")
     };
     let sign_in = button(p, "sign-in", sign_in_label, sign_in_label, true)
-        .disabled(login.submitting)
+        .disabled(busy(login))
         .on_press(|s: &mut S| submit(s));
     let cancel = can_cancel.then(|| {
         button(
@@ -342,11 +366,7 @@ pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) ->
             t!(tr, "login.cancel"),
             false,
         )
-        .on_press(|s: &mut S| {
-            let login = &mut s.view_state_mut().login;
-            login.open = false;
-            login.error = None;
-        })
+        .on_press(|s: &mut S| s.view_state_mut().close_login())
     });
     let check_label = if login.sso_checking {
         t!(tr, "login.checking_server")

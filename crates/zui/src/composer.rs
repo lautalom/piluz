@@ -20,11 +20,11 @@ use zmodel::{
 };
 
 use crate::autocomplete::{
-    AutocompleteSources, Suggestion, Trigger, apply_suggestion, detect_trigger, replace_range,
-    suggestions,
+    AutocompleteSources, Suggestion, Trigger, WILDCARDS, apply_suggestion, detect_trigger,
+    replace_range, suggestions,
 };
 use crate::emoji::{EmojiEntry, search_emoji};
-use crate::i18n::t;
+use crate::i18n::{Tr, t};
 use crate::state::{HasViewState, PiluzViewState};
 use crate::theme::{BODY, HEADING, Palette, SMALL};
 
@@ -766,14 +766,45 @@ pub(crate) fn autocomplete_key(v: &mut PiluzViewState, ev: &KeyEvent) -> bool {
     true
 }
 
+/// A suggestion's detail line in the view's locale. [`crate::autocomplete`] stays free of the
+/// catalog and writes its details in English; the ones it generates are translated here.
+fn suggestion_detail(tr: Tr, detail: &str) -> String {
+    let wildcard = |name: &str| WILDCARDS.iter().find(|(n, _)| *n == name).map(|(_, d)| *d);
+    if Some(detail) == wildcard("topic") {
+        return t!(tr, "autocomplete.wildcard_topic").to_owned();
+    }
+    if Some(detail) == wildcard("channel") {
+        return t!(tr, "autocomplete.wildcard_channel").to_owned();
+    }
+    if let Some(id) = detail
+        .strip_prefix("User ")
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return t!(tr, "autocomplete.user", id = id);
+    }
+    detail.to_owned()
+}
+
 fn autocomplete_popup<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
     let ac = v.composer.autocomplete.as_ref()?;
+    let tr = v.tr();
     let rows = ac.items.iter().enumerate().map(|(i, item)| {
         let selected = i == ac.selected;
+        let detail = item
+            .detail
+            .as_deref()
+            .filter(|d| !d.trim().is_empty())
+            .map(|d| suggestion_detail(tr, d));
+        // Two users can share a name, so the detail joins the name to tell their options
+        // apart; the name stays first for label-in-name.
+        let label = match &detail {
+            Some(d) => format!("{}, {d}", item.label),
+            None => item.label.clone(),
+        };
         row()
             .key(format!("ac-{i}"))
             .role("option")
-            .label(item.label.clone())
+            .label(label)
             .a11y_selected(selected)
             .w_full()
             .h(28.0)
@@ -804,7 +835,7 @@ fn autocomplete_popup<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Optio
                     .truncate()
                     .a11y_hidden(),
             )
-            .children(item.detail.clone().map(|d| {
+            .children(detail.map(|d| {
                 text(d)
                     .key("detail")
                     .font(SMALL)
@@ -877,6 +908,8 @@ pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
         .label(t!(tr, "composer.search_emoji"))
         .placeholder(t!(tr, "composer.search_emoji"), p.text_faint)
         .color(p.text)
+        // Emoji names are ASCII shortcodes (`tada`, `thumbs_up`) in every locale.
+        .dir(Direction::Ltr)
         .w_full()
         .h(30.0)
         .px(8.0)

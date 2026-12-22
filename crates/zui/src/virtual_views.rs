@@ -422,6 +422,8 @@ fn help_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 fn shortcut_keys(tr: Tr, keys: ShortcutKeys) -> String {
     match keys {
         ShortcutKeys::Literal(s) => s.to_owned(),
+        ShortcutKeys::OrgChord => t!(tr, "key.org_chord").to_owned(),
+        ShortcutKeys::ShiftM => t!(tr, "key.shift_m").to_owned(),
         ShortcutKeys::LetterOr(letter, arrow) => {
             let arrow = match arrow {
                 ArrowKey::Down => t!(tr, "key.down"),

@@ -103,6 +103,10 @@
   "composer.send": "Αποστολή",
   "composer.reply_hint": "Ανοίξτε μια συζήτηση για να απαντήσετε",
 
+  "autocomplete.wildcard_channel": "Ειδοποίηση όλων στο κανάλι",
+  "autocomplete.wildcard_topic": "Ειδοποίηση όλων στο θέμα",
+  "autocomplete.user": "Χρήστης {id}",
+
   "inbox.mentions_you": "Σας αναφέρει",
   "inbox.mentions_all": "Αναφέρει όλους",
   "inbox.caught_up": "Όλα διαβάστηκαν",
@@ -138,6 +142,8 @@
   "key.down": "Κάτω βέλος",
   "key.up": "Πάνω βέλος",
   "key.escape": "Esc",
+  "key.org_chord": "Ctrl+1 … Ctrl+9",
+  "key.shift_m": "Shift+M",
 
   "poll.default": "Ψηφοφορία",
   "poll.label": "Ψηφοφορία: {question}",

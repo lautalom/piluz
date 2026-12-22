@@ -133,6 +133,9 @@ fn negotiation_matches_exact_regional_and_script_tags() {
     // Pseudo-locales never match, so the next preference wins.
     assert_eq!(negotiate_locale(&langs(&["en-XA", "es"])), "es");
     assert_eq!(negotiate_locale(&langs(&["ar-XB"])), "en");
+    // `xa` after the private-use singleton is not a region: still French.
+    assert_eq!(negotiate_locale(&langs(&["fr-x-xa"])), "fr");
+    assert_eq!(negotiate_locale(&langs(&["de-u-xa-xb"])), "de");
     assert_eq!(negotiate_locale(&langs(&["tlh"])), "en");
     assert_eq!(negotiate_locale(&[]), "en");
 }
@@ -313,4 +316,43 @@ fn code_blocks_stay_left_to_right_in_rtl() {
             "{locale}: sender {sender:?} in row {row:?}"
         );
     }
+}
+
+fn all_texts(rt: &Runtime<PiluzViewState>) -> Vec<String> {
+    rt.elements()
+        .into_iter()
+        .filter(|e| !e.exiting)
+        .filter_map(|e| e.text.or(e.label))
+        .collect()
+}
+
+#[test]
+fn shortcut_keys_and_autocomplete_details_are_translated() {
+    let mut v = PiluzViewState::demo_daily_driver();
+    v.set_locale("de");
+    v.show_shortcuts_help = true;
+    let texts = all_texts(&runtime(v));
+    for want in ["Strg+1 … Strg+9", "Umschalt+M"] {
+        assert!(texts.iter().any(|t| t == want), "{want:?} in {texts:?}");
+    }
+    assert!(!texts.iter().any(|t| t.contains("Ctrl+1")), "{texts:?}");
+
+    // `@a` offers the `all` wildcard; its detail line follows the locale.
+    let mut v = PiluzViewState::demo_write();
+    v.set_locale("fr");
+    v.composer.body.replace_text("@al");
+    let end = v.composer.body.text.len();
+    v.composer.body.set_caret(end);
+    v.refresh_autocomplete();
+    let texts = all_texts(&runtime(v));
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "Notifier tout le monde dans le canal"),
+        "{texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t.contains("Notify everyone")),
+        "{texts:?}"
+    );
 }

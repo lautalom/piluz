@@ -93,14 +93,14 @@ pub(crate) fn open_conversation<S: HasViewState>(
     }
 }
 
-/// `name`, followed by its unread count when there is one: the accessible name of a sidebar row
-/// whose badge is hidden from assistive technology.
 /// A control's accessible name: its visible text first (WCAG 2.5.3, label in name), then what it
 /// acts on. A leading `+` drawn as an icon is left out.
 pub(crate) fn name_for(visible: &str, target: &str) -> String {
     format!("{}, {target}", visible.trim_start_matches(['+', ' ']))
 }
 
+/// `name`, followed by its unread count when there is one: the accessible name of a sidebar row
+/// whose badge is hidden from assistive technology.
 pub(crate) fn with_unread(tr: Tr, name: &str, unread: usize) -> String {
     if unread == 0 {
         name.to_owned()
@@ -195,7 +195,7 @@ fn org_tile<S: HasViewState>(p: &Palette, tr: Tr, org: &OrgRailItem) -> El {
         .hover(p.hairline)
         .on_press(move |s: &mut S| {
             let v = s.view_state_mut();
-            v.login.open = false;
+            v.close_login();
             v.pending_actions.push(UiAction::SelectAccount(id.clone()));
         })
         .child(
@@ -386,40 +386,52 @@ fn channel_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, ch: &ChannelRow
         .on_press(push_action::<S>(UiAction::MarkChannelRead(channel_id)))
         .mr(8.0)
     });
+    // The expand toggle and "Mark read" sit side by side in a plain row: a button inside
+    // another button is not reachable on its own by assistive technology.
+    let toggle = row()
+        .key("toggle")
+        .role("button")
+        .label(with_unread(tr, &format!("#{}", ch.name), ch.unread))
+        .expanded(expanded)
+        .h_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .pl(16.0)
+        .pr(if mark_read.is_some() { 0.0 } else { 16.0 })
+        .gap(8.0)
+        .center_y()
+        .on_press(move |s: &mut S| {
+            let v = s.view_state_mut();
+            let expanded = v.collapsed_channels.remove(&channel_id);
+            if !expanded {
+                v.collapsed_channels.insert(channel_id);
+            }
+            for row in v.sidebar.channels.iter_mut().filter(|c| c.id == channel_id) {
+                row.expanded = expanded;
+            }
+        })
+        .children(dot)
+        .child(
+            text(format!("#{}", ch.name))
+                .key("name")
+                .font(BODY)
+                .color(name_color)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .children(unread_badge(p, ch.unread));
     col()
         .key(format!("channel-{}", ch.id.0))
         .child(
             row()
                 .key("header")
-                .role("button")
-                .label(with_unread(tr, &format!("#{}", ch.name), ch.unread))
-                .expanded(expanded)
+                .w_full()
                 .h(28.0)
-                .px(16.0)
                 .gap(8.0)
                 .center_y()
                 .hover(p.raised)
-                .on_press(move |s: &mut S| {
-                    let v = s.view_state_mut();
-                    let expanded = v.collapsed_channels.remove(&channel_id);
-                    if !expanded {
-                        v.collapsed_channels.insert(channel_id);
-                    }
-                    for row in v.sidebar.channels.iter_mut().filter(|c| c.id == channel_id) {
-                        row.expanded = expanded;
-                    }
-                })
-                .children(dot)
-                .child(
-                    text(format!("#{}", ch.name))
-                        .key("name")
-                        .font(BODY)
-                        .color(name_color)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .children(unread_badge(p, ch.unread))
+                .child(toggle)
                 .children(mark_read),
         )
         .children(topics)

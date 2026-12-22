@@ -103,6 +103,10 @@
   "composer.send": "Verzenden",
   "composer.reply_hint": "Open een gesprek om te antwoorden",
 
+  "autocomplete.wildcard_channel": "Iedereen in het kanaal melden",
+  "autocomplete.wildcard_topic": "Iedereen in het onderwerp melden",
+  "autocomplete.user": "Gebruiker {id}",
+
   "inbox.mentions_you": "Vermeldt jou",
   "inbox.mentions_all": "Vermeldt iedereen",
   "inbox.caught_up": "Alles gelezen",
@@ -138,6 +142,8 @@
   "key.down": "Pijl omlaag",
   "key.up": "Pijl omhoog",
   "key.escape": "Esc",
+  "key.org_chord": "Ctrl+1 … Ctrl+9",
+  "key.shift_m": "Shift+M",
 
   "poll.default": "Peiling",
   "poll.label": "Peiling: {question}",

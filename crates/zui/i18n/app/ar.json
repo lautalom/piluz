@@ -103,6 +103,10 @@
   "composer.send": "إرسال",
   "composer.reply_hint": "افتح محادثة للرد",
 
+  "autocomplete.wildcard_channel": "تنبيه كل من في القناة",
+  "autocomplete.wildcard_topic": "تنبيه كل من في الموضوع",
+  "autocomplete.user": "المستخدم {id}",
+
   "inbox.mentions_you": "يشير إليك",
   "inbox.mentions_all": "يشير إلى الجميع",
   "inbox.caught_up": "قرأت كل شيء",
@@ -138,6 +142,8 @@
   "key.down": "سهم لأسفل",
   "key.up": "سهم لأعلى",
   "key.escape": "Esc",
+  "key.org_chord": "Ctrl+1 … Ctrl+9",
+  "key.shift_m": "Shift+M",
 
   "poll.default": "استطلاع",
   "poll.label": "استطلاع: {question}",

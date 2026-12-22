@@ -28,6 +28,10 @@ pub(crate) const SEARCH_INPUT: &str = "search-input";
 #[derive(Clone, Copy)]
 pub(crate) enum ShortcutKeys {
     Literal(&'static str),
+    /// `Ctrl+1 … Ctrl+9`, with the localized name of Ctrl.
+    OrgChord,
+    /// `Shift+M`, with the localized name of Shift.
+    ShiftM,
     /// A letter, then the localized name of an arrow key.
     LetterOr(&'static str, ArrowKey),
     Escape,
@@ -59,10 +63,7 @@ pub(crate) enum ShortcutAction {
 
 /// Every shortcut with its description, for the help overlay.
 pub(crate) const SHORTCUTS: &[(ShortcutKeys, ShortcutAction)] = &[
-    (
-        ShortcutKeys::Literal("Ctrl+1 … Ctrl+9"),
-        ShortcutAction::SwitchOrg,
-    ),
+    (ShortcutKeys::OrgChord, ShortcutAction::SwitchOrg),
     (ShortcutKeys::Literal("i"), ShortcutAction::Inbox),
     (ShortcutKeys::Literal("a"), ShortcutAction::Feed),
     (ShortcutKeys::Literal("*"), ShortcutAction::Starred),
@@ -78,7 +79,7 @@ pub(crate) const SHORTCUTS: &[(ShortcutKeys, ShortcutAction)] = &[
     ),
     (ShortcutKeys::Literal("r"), ShortcutAction::Reply),
     (ShortcutKeys::Literal("c"), ShortcutAction::NewTopic),
-    (ShortcutKeys::Literal("Shift+M"), ShortcutAction::Mute),
+    (ShortcutKeys::ShiftM, ShortcutAction::Mute),
     (ShortcutKeys::Literal("?"), ShortcutAction::Help),
     (ShortcutKeys::Escape, ShortcutAction::Escape),
 ];
@@ -95,7 +96,7 @@ fn select_account(v: &mut PiluzViewState, index: usize) -> bool {
         return false;
     };
     let id = org.account_id.clone();
-    v.login.open = false;
+    v.close_login();
     v.pending_actions.push(UiAction::SelectAccount(id));
     true
 }

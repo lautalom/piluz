@@ -407,13 +407,13 @@ fn view_renders_demo_headlessly_and_routes_clicks() {
     );
 
     assert!(rt.find("channel-9/topic-0").is_some());
-    rt.click("channel-9/header");
+    rt.click("channel-9/header/toggle");
     assert!(rt.state.collapsed_channels.contains(&ChannelId(9)));
     assert!(
         rt.find("channel-9/topic-0").is_none(),
         "collapse hides Topics at once"
     );
-    rt.click("channel-9/header");
+    rt.click("channel-9/header/toggle");
     assert!(!rt.state.collapsed_channels.contains(&ChannelId(9)));
     assert!(
         rt.find("channel-9/topic-0").is_some(),
@@ -926,7 +926,7 @@ fn topic_badge(live: &Live, channel: usize, topic: usize) -> Option<String> {
 }
 
 fn channel_badge(live: &Live, channel: usize) -> Option<String> {
-    live.text(&format!("channel-{channel}/header/unread/count"))
+    live.text(&format!("channel-{channel}/header/toggle/unread/count"))
 }
 
 #[test]
@@ -989,13 +989,34 @@ fn live_topic_mutes_and_read_flags_update_sidebar_counts() {
 }
 
 #[test]
-fn login_debug_redacts_realm_urls_that_can_hold_credentials() {
-    let leaky = [
-        "https://owner%40zune.test:hunter2@chat.zune.test/",
-        "https://chat.zune.test/?api_key=abcdEFGH1234",
-        "https://chat.zune.test/#token=abcdEFGH1234",
+fn login_debug_prints_only_the_scheme_and_host_of_realm_urls() {
+    // (pasted server URL, what Debug may print for it)
+    let cases = [
+        (
+            "https://owner%40zune.test:hunter2@chat.zune.test/",
+            "\"https://chat.zune.test/…\"",
+        ),
+        (
+            "https://chat.zune.test/?api_key=abcdEFGH1234",
+            "\"https://chat.zune.test/…\"",
+        ),
+        (
+            "https://chat.zune.test/#token=abcdEFGH1234",
+            "\"https://chat.zune.test/…\"",
+        ),
+        // A path can carry a one-time token too.
+        (
+            "https://chat.zune.test/login/abcdEFGH1234",
+            "\"https://chat.zune.test/…\"",
+        ),
+        // Userinfo without `@`: the colon is not a port, so nothing prints.
+        ("https://owner:hunter2", "\"[REDACTED]\""),
+        ("https://owner:hunter2/", "\"[REDACTED]\""),
+        // A credential pasted into the URL field by mistake.
+        ("abcdEFGH1234ijklMNOP5678", "\"[REDACTED]\""),
+        ("hunter2 abcdEFGH1234", "\"[REDACTED]\""),
     ];
-    for url in leaky {
+    for (url, shown) in cases {
         let sub = LoginSubmission {
             realm_url: url.to_owned(),
             email: EMAIL.to_owned(),
@@ -1005,23 +1026,44 @@ fn login_debug_redacts_realm_urls_that_can_hold_credentials() {
             realm_url: TextEdit::new(url),
             ..LoginFormState::default()
         };
-        for dbg in [format!("{sub:?}"), format!("{form:?}")] {
+        let check = crate::PendingSsoCheck {
+            realm_url: url.to_owned(),
+        };
+        let start = crate::PendingSsoStart {
+            realm_url: url.to_owned(),
+            method_name: "github".to_owned(),
+            login_url: url.to_owned(),
+        };
+        for dbg in [
+            format!("{sub:?}"),
+            format!("{form:?}"),
+            format!("{check:?}"),
+            format!("{start:?}"),
+        ] {
             assert!(
                 !dbg.contains("hunter2") && !dbg.contains("abcdEFGH1234"),
-                "{dbg}"
+                "{url}: {dbg}"
             );
-            assert!(!dbg.contains("chat.zune.test"), "{dbg}");
-            assert!(dbg.contains("[REDACTED]"), "{dbg}");
+            assert!(dbg.contains(&format!("realm_url: {shown}")), "{url}: {dbg}");
         }
     }
-    let plain = LoginFormState {
-        realm_url: TextEdit::new(DEMO_REALM),
-        ..LoginFormState::default()
-    };
-    assert!(
-        format!("{plain:?}").contains(DEMO_REALM),
-        "a plain URL still prints"
-    );
+    for (url, shown) in [
+        (DEMO_REALM, format!("{DEMO_REALM:?}")),
+        (
+            "https://chat.zune.test:8443",
+            "\"https://chat.zune.test:8443\"".to_owned(),
+        ),
+        ("https://[::1]:9991", "\"https://[::1]:9991\"".to_owned()),
+    ] {
+        let plain = LoginFormState {
+            realm_url: TextEdit::new(url),
+            ..LoginFormState::default()
+        };
+        assert!(
+            format!("{plain:?}").contains(&format!("realm_url: {shown}")),
+            "a plain URL still prints: {plain:?}"
+        );
+    }
 }
 
 #[test]
