@@ -1,0 +1,1090 @@
+//! M5 end to end: browser sign-in through an opted-in `zulip://` handler against `zmock`,
+//! the update transport over loopback HTTP, the update notice, and locale wiring.
+//!
+//! Nothing here touches the OS: scheme registration goes to [`FakeSchemes`], and URLs meant
+//! for a browser land in a list. Every test writes through the redacting log subscriber.
+
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use app::{AppHost, ReqwestUpdateTransport, SchemeOwner, UrlSchemeController};
+use rune::{A11yAuditOptions, Env, Runtime};
+use tracing::level_filters::LevelFilter;
+use tracing_subscriber::fmt::MakeWriter;
+use url::Url;
+use zapi::ExternalAuthMethod;
+use zmock::{FEATURE_LEVEL_8_0, FEATURE_LEVEL_9_0, FEATURE_LEVEL_13_5, MockConfig, MockServer};
+use zmodel::{AccountId, ActiveView, ChannelId, ConnectionState, ConversationKey, UserId};
+use zplatform::updater::{HttpRequest, Transport, TransportError};
+use zplatform::{
+    DeepLinkHandler, MemoryDeepLinkHandler, MemorySecretStore, MemoryUpdater, PILUZ_URL_SCHEME,
+    PlatformError, RuneUpdater, SecretStore, UpdateConfig, UpdateInfo, Updater, UrlSchemeConsent,
+    UrlSchemeConsentStore, ZULIP_SSO_URL_SCHEME,
+};
+use zui::{PendingSsoCheck, PendingSsoStart, UrlSchemeAction};
+
+const EMAIL: &str = "m5.owner@zune.test";
+const API_KEY: &str = "M5shipKEYz1x2c3v4b5n6m7a8s9d0fGH";
+const RESTORE_TOKEN: &str = "fake-restore:previous=com.zulip.desktop";
+const NOTES_SECRET: &str = "notes-query-secret-55";
+const MANIFEST_SECRET: &str = "manifest-query-secret-66";
+/// zmock's canned `general` Channel and "Mock Friend".
+const CHANNEL: ChannelId = ChannelId(5);
+const FRIEND: u64 = 11;
+const LIVE_BODY: &str = "m5 live body: lantern gull";
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[derive(Clone, Default)]
+struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+impl SharedBuf {
+    fn contents(&self) -> String {
+        let bytes = self.0.lock().map(|g| g.clone()).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+impl io::Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_| io::Error::other("poisoned"))?
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for SharedBuf {
+    type Writer = SharedBuf;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Installs the redacting subscriber process-wide once, at TRACE, so logs from Tokio worker
+/// threads and from every test land in one buffer.
+fn log_capture() -> &'static SharedBuf {
+    static BUF: OnceLock<SharedBuf> = OnceLock::new();
+    BUF.get_or_init(|| {
+        let buf = SharedBuf::default();
+        let subscriber =
+            zplatform::logging::build_redacting_subscriber(buf.clone(), LevelFilter::TRACE);
+        tracing::subscriber::set_global_default(subscriber).expect("one global subscriber");
+        buf
+    })
+}
+
+/// An in-memory [`UrlSchemeController`]. Clones share state. `zulip://` belongs to another
+/// app at first.
+#[derive(Clone)]
+struct FakeSchemes {
+    /// Schemes registered or claimed, in order.
+    registered: MemoryDeepLinkHandler,
+    owner: Arc<Mutex<SchemeOwner>>,
+    /// The token of each restore.
+    restored: Arc<Mutex<Vec<Option<String>>>>,
+    can_claim: bool,
+}
+
+impl FakeSchemes {
+    fn new() -> Self {
+        Self {
+            registered: MemoryDeepLinkHandler::new(),
+            owner: Arc::new(Mutex::new(SchemeOwner::OtherApp)),
+            restored: Arc::default(),
+            can_claim: true,
+        }
+    }
+
+    fn unsupported() -> Self {
+        Self {
+            can_claim: false,
+            ..Self::new()
+        }
+    }
+
+    fn restored(&self) -> Vec<Option<String>> {
+        self.restored.lock().unwrap().clone()
+    }
+
+    fn set_owner(&self, owner: SchemeOwner) {
+        *self.owner.lock().unwrap() = owner;
+    }
+}
+
+impl UrlSchemeController for FakeSchemes {
+    fn register_piluz(&self) -> Result<(), PlatformError> {
+        self.registered.register_piluz_scheme()
+    }
+
+    fn zulip_status(&self) -> Result<SchemeOwner, PlatformError> {
+        Ok(*self.owner.lock().unwrap())
+    }
+
+    fn claim_zulip(&self) -> Result<String, PlatformError> {
+        if !self.can_claim {
+            return Err(PlatformError::Unavailable("test"));
+        }
+        self.registered.register_zulip_sso_scheme_opt_in()?;
+        self.set_owner(SchemeOwner::ThisApp);
+        Ok(RESTORE_TOKEN.to_owned())
+    }
+
+    fn restore_zulip(&self, token: Option<&str>) -> Result<(), PlatformError> {
+        self.restored.lock().unwrap().push(token.map(str::to_owned));
+        self.set_owner(SchemeOwner::OtherApp);
+        Ok(())
+    }
+}
+
+/// A host wired to fakes, as `main` wires the real one.
+struct Bench {
+    host: AppHost,
+    schemes: FakeSchemes,
+    secrets: Arc<MemorySecretStore>,
+    opened: Arc<Mutex<Vec<String>>>,
+    data: tempfile::TempDir,
+}
+
+impl Bench {
+    fn new() -> Self {
+        Self::with(tempfile::tempdir().expect("tempdir"), FakeSchemes::new())
+    }
+
+    fn with(data: tempfile::TempDir, schemes: FakeSchemes) -> Self {
+        log_capture();
+        let secrets = Arc::new(MemorySecretStore::new());
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let mut host = AppHost::new_offline(data.path().to_path_buf(), secrets.clone());
+        host.set_url_scheme_controller(Arc::new(schemes.clone()));
+        let sink = opened.clone();
+        host.set_url_opener(Arc::new(move |url: &Url| {
+            sink.lock().unwrap().push(url.to_string());
+            true
+        }));
+        host.start_runtime(Some(Arc::new(|| {})));
+        host.start_url_schemes();
+        let mut bench = Self {
+            host,
+            schemes,
+            secrets,
+            opened,
+            data,
+        };
+        bench.wait("startup registration", |b| {
+            b.schemes.registered.is_registered(PILUZ_URL_SCHEME)
+        });
+        // The registration finishes just before its result reaches the UI thread.
+        let owner = *bench.schemes.owner.lock().unwrap();
+        if owner == SchemeOwner::OtherApp {
+            bench.wait("startup status", |b| {
+                b.host.view.login.zulip_scheme_owned_by_other
+            });
+        }
+        bench
+    }
+
+    fn wait(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            self.host.poll_once();
+            if done(self) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out: {what}; {:?}",
+                self.host.view.login
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Clicks "Check server" for `url` and waits for the answer.
+    fn check_server(&mut self, url: &str) {
+        self.queue_check(url);
+        self.wait("server check", |b| !b.host.view.login.sso_checking);
+    }
+
+    fn queue_check(&mut self, url: &str) {
+        let login = &mut self.host.view.login;
+        login.realm_url.replace_text(url);
+        login.sso_error = None;
+        login.sso_checking = true;
+        self.host.view.pending_sso_check = Some(PendingSsoCheck {
+            realm_url: url.to_owned(),
+        });
+    }
+
+    fn scheme_action(&mut self, action: UrlSchemeAction) {
+        self.host.view.pending_url_scheme_action = Some(action);
+        let opted_in = action == UrlSchemeAction::OptInZulipSso;
+        self.wait("scheme change", |b| {
+            b.host.view.login.zulip_scheme_opted_in == opted_in
+        });
+    }
+
+    /// Clicks the first sign-in method and runs one poll.
+    fn start_sso(&mut self, realm: &str) {
+        let method = self.host.view.login.sso_methods.first().cloned();
+        let (method_name, login_url) = method.map_or_else(
+            || ("github".to_owned(), github().login_url),
+            |m| (m.name, m.login_url),
+        );
+        self.host.view.pending_sso_start = Some(PendingSsoStart {
+            realm_url: realm.to_owned(),
+            method_name,
+            login_url,
+        });
+        self.host.poll_once();
+    }
+
+    /// Starts a sign-in and returns the pad from the URL the browser got.
+    fn start_sso_for_otp(&mut self, realm: &str) -> String {
+        let before = self.opened().len();
+        self.start_sso(realm);
+        assert!(self.host.sso_pending(), "{:?}", self.host.view.login);
+        assert_eq!(self.opened().len(), before + 1);
+        otp_in(self.opened().last().expect("a URL"))
+    }
+
+    fn opened(&self) -> Vec<String> {
+        self.opened.lock().unwrap().clone()
+    }
+
+    fn consent(&self) -> UrlSchemeConsent {
+        self.consent_store().load().expect("consent file")
+    }
+
+    fn consent_store(&self) -> UrlSchemeConsentStore {
+        UrlSchemeConsentStore::new(self.data.path())
+    }
+
+    /// Runs long enough for a wrongly started login to have finished, then checks that no
+    /// Account or secret was stored.
+    fn assert_nothing_persisted(&mut self, server: &MockServer) {
+        let requests = server.request_count();
+        let until = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < until {
+            self.host.poll_once();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(server.request_count(), requests, "contacted the server");
+        assert!(self.host.app_state.accounts.is_empty());
+        assert_eq!(format!("{:?}", self.secrets), NO_SECRETS);
+        assert!(!self.data.path().join("accounts.json").exists());
+        assert!(!self.host.sso_pending());
+        assert_eq!(self.host.view.login.sso_in_progress, None);
+        assert!(!self.host.view.login.submitting);
+    }
+}
+
+/// `MemorySecretStore`'s `Debug` output when it is empty; it prints the entry count.
+const NO_SECRETS: &str = "MemorySecretStore { entries: 0 }";
+
+fn otp_in(login_url: &str) -> String {
+    let url = Url::parse(login_url).expect("login URL");
+    url.query_pairs()
+        .find(|(k, _)| k == "mobile_flow_otp")
+        .map(|(_, v)| v.into_owned())
+        .expect("mobile_flow_otp")
+}
+
+fn github() -> ExternalAuthMethod {
+    ExternalAuthMethod {
+        name: "github".to_owned(),
+        display_name: "GitHub".to_owned(),
+        display_icon: None,
+        login_url: "/accounts/login/social/github".to_owned(),
+        signup_url: "/accounts/register/social/github".to_owned(),
+    }
+}
+
+fn tokio_rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("test runtime")
+}
+
+fn spawn(rt: &tokio::runtime::Runtime, feature_level: u32) -> MockServer {
+    let mut config = MockConfig::new(feature_level);
+    config.username = EMAIL.to_owned();
+    config.api_key = API_KEY.to_owned();
+    config.poll_wait = Duration::from_millis(500);
+    config.external_authentication_methods = vec![github()];
+    rt.block_on(MockServer::spawn(config))
+        .expect("zmock starts")
+}
+
+/// The whole flow of `sso_round_trip...`: check, opt in, start, callback, connected. Returns
+/// the pad and the callback URL.
+fn sign_in_with_browser(bench: &mut Bench, server: &MockServer) -> (String, String) {
+    let realm = server.url().to_string();
+    bench.check_server(&realm);
+    bench.scheme_action(UrlSchemeAction::OptInZulipSso);
+    let otp = bench.start_sso_for_otp(&realm);
+    let callback = server.sso_callback_url(&otp);
+    assert!(bench.host.handle_incoming_url(&callback));
+    bench.wait("signed in and live", |b| {
+        b.host.app_state.active().is_some_and(|a| {
+            a.connection == ConnectionState::Connected
+                && b.host.last_queue_id(&a.id).is_some()
+                && a.active_view.is_some()
+                && !a.messages.is_awaiting_resync()
+        })
+    });
+    (otp, callback)
+}
+
+#[test]
+fn sso_round_trip_with_zmock_and_opt_in_isolation() {
+    let rt = tokio_rt();
+    let server = spawn(&rt, FEATURE_LEVEL_13_5);
+    let realm = server.url().to_string();
+    let mut bench = Bench::new();
+
+    // Startup takes piluz:// only and writes no consent.
+    assert_eq!(
+        bench.schemes.registered.registrations(),
+        vec![PILUZ_URL_SCHEME]
+    );
+    assert!(!bench.consent_store().path().exists());
+    assert!(!bench.host.view.login.zulip_scheme_opted_in);
+
+    // Zulip 8.0 is refused, Zulip 9.0 is the floor.
+    let old = spawn(&rt, FEATURE_LEVEL_8_0);
+    bench.check_server(old.url().as_str());
+    let error = bench.host.view.login.sso_error.clone().expect("too old");
+    assert!(error.contains("feature level 237"), "{error}");
+    assert!(!error.contains("127.0.0.1"), "{error}");
+    assert!(bench.host.view.login.sso_methods.is_empty());
+    let floor = spawn(&rt, FEATURE_LEVEL_9_0);
+    bench.check_server(floor.url().as_str());
+    assert_eq!(bench.host.view.login.sso_error, None);
+    assert_eq!(bench.host.view.login.sso_methods.len(), 1);
+
+    // Only the newest check counts, and only while the field still names its server.
+    bench.queue_check(floor.url().as_str());
+    bench.host.poll_once();
+    bench.check_server(&realm);
+    let login = &bench.host.view.login;
+    assert!(login.sso_methods_current(), "{login:?}");
+    assert_eq!(login.sso_methods[0].display_name, "GitHub");
+    bench.queue_check(floor.url().as_str());
+    bench.host.poll_once();
+    bench
+        .host
+        .view
+        .login
+        .realm_url
+        .replace_text("https://x.test");
+    bench.wait("abandoned check", |b| !b.host.view.login.sso_checking);
+    assert!(bench.host.view.login.sso_methods.is_empty());
+    assert_eq!(bench.host.view.login.sso_error, None);
+    bench.check_server("http://chat.zune.test");
+    let error = bench.host.view.login.sso_error.clone().expect("plain http");
+    assert!(error.contains("https://"), "{error}");
+    bench.check_server(&realm);
+
+    // No opt-in, no sign-in.
+    bench.start_sso(&realm);
+    assert!(!bench.host.sso_pending());
+    assert!(bench.opened().is_empty());
+    assert!(bench.host.view.login.sso_error.is_some());
+    assert!(!bench.schemes.registered.is_registered(ZULIP_SSO_URL_SCHEME));
+
+    bench.scheme_action(UrlSchemeAction::OptInZulipSso);
+    assert_eq!(
+        bench.schemes.registered.registrations(),
+        vec![PILUZ_URL_SCHEME, ZULIP_SSO_URL_SCHEME]
+    );
+    assert_eq!(
+        bench.consent(),
+        UrlSchemeConsent {
+            zulip_sso_opt_in: true,
+            restore_token: Some(RESTORE_TOKEN.to_owned()),
+        }
+    );
+    assert!(!bench.host.view.login.zulip_scheme_owned_by_other);
+    assert_eq!(bench.host.view.login.zulip_scheme_status, None);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(bench.consent_store().path()).expect("consent file");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    }
+
+    // The checked server and method are the only ones that can start.
+    bench.host.view.pending_sso_start = Some(PendingSsoStart {
+        realm_url: realm.clone(),
+        method_name: "github".to_owned(),
+        login_url: "https://evil.test/login".to_owned(),
+    });
+    bench.host.poll_once();
+    assert!(!bench.host.sso_pending() && bench.opened().is_empty());
+    bench.start_sso("https://other.zune.test");
+    assert!(!bench.host.sso_pending() && bench.opened().is_empty());
+
+    let otp = bench.start_sso_for_otp(&realm);
+    assert_eq!(otp.len(), 64);
+    let opened = bench.opened();
+    assert!(
+        opened[0].starts_with(&format!("{realm}accounts/login/social/github?")),
+        "wrong login URL"
+    );
+    assert_eq!(
+        bench.host.view.login.sso_in_progress.as_deref(),
+        Some("GitHub")
+    );
+    let callback = server.sso_callback_url(&otp);
+    assert!(bench.host.handle_incoming_url(&callback));
+    assert!(bench.host.view.login.submitting);
+    bench.wait("signed in", |b| {
+        b.host
+            .app_state
+            .active()
+            .is_some_and(|a| a.connection == ConnectionState::Connected && a.active_view.is_some())
+    });
+    let login = &bench.host.view.login;
+    assert!(!login.open && !login.submitting, "{login:?}");
+    assert!(login.zulip_scheme_opted_in, "the opt-in outlives the form");
+    assert!(!bench.host.sso_pending());
+
+    // The key is in the secret store and nowhere on disk.
+    let account = bench.host.app_state.accounts[0].id.clone();
+    let stored = bench.secrets.get(account.as_str()).expect("secret store");
+    assert!(stored.is_some_and(|s| s.contains(API_KEY)));
+    let index = std::fs::read_to_string(bench.data.path().join("accounts.json")).expect("index");
+    assert!(index.contains(account.as_str()));
+    for secret in [API_KEY, EMAIL, otp.as_str()] {
+        assert!(!index.contains(secret), "secret in accounts.json");
+    }
+
+    // The supervisor is live.
+    bench.wait("registered", |b| b.host.last_queue_id(&account).is_some());
+    let topic = ConversationKey::channel_topic(CHANNEL, "m5");
+    server.post_as(
+        FRIEND,
+        "Mock Friend",
+        CHANNEL.0,
+        "m5",
+        &format!("<p>{LIVE_BODY}</p>"),
+        &[],
+    );
+    bench.wait("live message", |b| {
+        b.host.app_state.active().is_some_and(|a| {
+            a.topics
+                .get(&CHANNEL)
+                .is_some_and(|t| t.iter().any(|t| t.name == "m5"))
+        })
+    });
+    bench
+        .host
+        .view
+        .pending_actions
+        .push(zui::UiAction::OpenConversation(topic));
+    bench.wait("live message shown", |b| {
+        !b.host.view.conversation.messages.is_empty()
+    });
+
+    // The same callback again finds nobody waiting.
+    assert!(!bench.host.handle_incoming_url(&callback));
+    assert_eq!(bench.host.app_state.accounts.len(), 1);
+
+    bench.scheme_action(UrlSchemeAction::RestoreZulipSso);
+    assert_eq!(
+        bench.schemes.restored(),
+        vec![Some(RESTORE_TOKEN.to_owned())]
+    );
+    assert_eq!(bench.consent(), UrlSchemeConsent::default());
+    assert!(bench.host.view.login.zulip_scheme_owned_by_other);
+}
+
+#[test]
+fn sso_rejects_wrong_otp_cross_realm_and_unsolicited_or_cancelled_callbacks() {
+    let rt = tokio_rt();
+    let server = spawn(&rt, FEATURE_LEVEL_13_5);
+    let other = spawn(&rt, FEATURE_LEVEL_13_5);
+    let realm = server.url().to_string();
+    let mut bench = Bench::new();
+
+    // Nobody asked for this one.
+    let unsolicited = server.sso_callback_url(&"ab".repeat(32));
+    assert!(!bench.host.handle_incoming_url(&unsolicited));
+    assert!(!bench.host.handle_incoming_url("zulip://login"));
+    bench.assert_nothing_persisted(&server);
+
+    bench.check_server(&realm);
+    bench.scheme_action(UrlSchemeAction::OptInZulipSso);
+
+    // The wrong pad fails and uses the attempt up, so the right callback fails after it.
+    let otp = bench.start_sso_for_otp(&realm);
+    assert!(
+        bench
+            .host
+            .handle_incoming_url(&server.sso_callback_url(&"ff".repeat(32)))
+    );
+    let error = bench.host.view.login.sso_error.clone().expect("an error");
+    assert!(!error.contains("zulip://login") && !error.contains(EMAIL));
+    bench.assert_nothing_persisted(&server);
+    assert!(
+        !bench
+            .host
+            .handle_incoming_url(&server.sso_callback_url(&otp))
+    );
+    bench.assert_nothing_persisted(&server);
+
+    // Another server answers with the right pad.
+    let otp = bench.start_sso_for_otp(&realm);
+    assert!(
+        bench
+            .host
+            .handle_incoming_url(&other.sso_callback_url(&otp))
+    );
+    assert!(bench.host.view.login.sso_error.is_some());
+    bench.assert_nothing_persisted(&server);
+
+    // Cancelled, then the callback arrives: after a poll, and before one.
+    for poll_first in [true, false] {
+        let otp = bench.start_sso_for_otp(&realm);
+        bench.host.view.pending_sso_cancel = true;
+        if poll_first {
+            bench.host.poll_once();
+            assert!(!bench.host.sso_pending());
+        }
+        assert!(
+            !bench
+                .host
+                .handle_incoming_url(&server.sso_callback_url(&otp))
+        );
+        bench.assert_nothing_persisted(&server);
+    }
+
+    // Start and Cancel in one round never reach the browser.
+    let opened = bench.opened().len();
+    bench.host.view.pending_sso_cancel = true;
+    bench.host.view.login.sso_in_progress = None;
+    bench.start_sso(&realm);
+    assert_eq!(bench.opened().len(), opened);
+    bench.assert_nothing_persisted(&server);
+
+    // piluz:// links switch Accounts and leave a waiting sign-in alone.
+    let otp = bench.start_sso_for_otp(&realm);
+    for id in ["acct-one", "acct-two"] {
+        bench
+            .host
+            .app_state
+            .accounts
+            .push(zmodel::AccountState::new(
+                AccountId(id.to_owned()),
+                "https://chat.zune.test/",
+            ));
+    }
+    bench.host.app_state.active_account = Some(AccountId("acct-one".to_owned()));
+    assert!(
+        bench
+            .host
+            .handle_incoming_url("piluz://conversation/acct-two/dm/10,11")
+    );
+    let active = bench.host.app_state.active().expect("active Account");
+    assert_eq!(active.id.as_str(), "acct-two");
+    assert_eq!(
+        active.active_view,
+        Some(ActiveView::Conversation(ConversationKey::direct_message([
+            UserId(10),
+            UserId(11)
+        ])))
+    );
+    assert!(bench.host.sso_pending(), "the link ended the sign-in");
+    for ignored in [
+        "piluz://conversation/acct-missing/dm/1",
+        "piluz://nonsense",
+        "https://chat.zune.test/",
+        "zulip://settings",
+        "",
+    ] {
+        assert!(!bench.host.handle_incoming_url(ignored), "{ignored}");
+        assert!(bench.host.sso_pending());
+    }
+    assert!(
+        bench
+            .host
+            .handle_incoming_url(&server.sso_callback_url(&otp))
+    );
+    bench.wait("signed in", |b| b.host.app_state.accounts.len() == 3);
+}
+
+#[test]
+fn zulip_scheme_failures_and_restarts_never_fake_consent() {
+    // A system that cannot hand the scheme over.
+    let mut bench = Bench::with(
+        tempfile::tempdir().expect("tempdir"),
+        FakeSchemes::unsupported(),
+    );
+    bench.host.view.pending_url_scheme_action = Some(UrlSchemeAction::OptInZulipSso);
+    bench.wait("refusal", |b| {
+        b.host.view.login.zulip_scheme_status.is_some()
+    });
+    assert!(!bench.host.view.login.zulip_scheme_opted_in);
+    assert!(!bench.consent_store().path().exists());
+
+    // A choice that cannot be saved is undone.
+    let mut bench = Bench::new();
+    std::fs::create_dir(bench.consent_store().path()).expect("blocker");
+    bench.host.view.pending_url_scheme_action = Some(UrlSchemeAction::OptInZulipSso);
+    bench.wait("save failure", |b| {
+        b.host.view.login.zulip_scheme_status.is_some()
+    });
+    assert!(!bench.host.view.login.zulip_scheme_opted_in);
+    assert!(bench.host.view.login.zulip_scheme_owned_by_other);
+    assert_eq!(
+        bench.schemes.restored(),
+        vec![Some(RESTORE_TOKEN.to_owned())]
+    );
+
+    // After a restart the stored choice counts only while Piluz is still the handler.
+    for owner in [SchemeOwner::ThisApp, SchemeOwner::OtherApp] {
+        let data = tempfile::tempdir().expect("tempdir");
+        UrlSchemeConsentStore::new(data.path())
+            .save(&UrlSchemeConsent {
+                zulip_sso_opt_in: true,
+                restore_token: Some(RESTORE_TOKEN.to_owned()),
+            })
+            .expect("consent saved");
+        let schemes = FakeSchemes::new();
+        schemes.set_owner(owner);
+        let mut bench = Bench::with(data, schemes);
+        if owner == SchemeOwner::ThisApp {
+            bench.wait("restored opt-in", |b| {
+                b.host.view.login.zulip_scheme_opted_in
+            });
+            assert!(!bench.host.view.login.zulip_scheme_owned_by_other);
+        } else {
+            assert!(!bench.host.view.login.zulip_scheme_opted_in);
+        }
+        assert_eq!(
+            bench.schemes.registered.registrations(),
+            vec![PILUZ_URL_SCHEME],
+            "startup claimed zulip://"
+        );
+    }
+}
+
+/// Serves `respond(path)` as a raw HTTP response for every connection, on a loopback port.
+fn serve(respond: impl Fn(&str) -> Vec<u8> + Send + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = answer(stream, &respond);
+        }
+    });
+    format!("http://{addr}")
+}
+
+fn answer(mut stream: TcpStream, respond: &impl Fn(&str) -> Vec<u8>) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut head = Vec::new();
+    let mut byte = [0u8];
+    while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte)? == 1 {
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let path = head.split(' ').nth(1).unwrap_or_default();
+    stream.write_all(&respond(path))
+}
+
+fn response(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+    let mut out = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+fn get(url: impl Into<String>) -> HttpRequest {
+    HttpRequest {
+        url: url.into(),
+        headers: Vec::new(),
+        timeout: Some(Duration::from_secs(20)),
+    }
+}
+
+/// A `schema: 1` manifest offering 9.9.9 on every desktop target, with `signature` on each.
+fn manifest(signature: Option<&str>) -> Vec<u8> {
+    let mut target = serde_json::json!({
+        "url": format!("https://updates.piluz.test/piluz.tar.zst?tok={MANIFEST_SECRET}"),
+        "size": 10,
+        "sha256": "ab".repeat(32),
+    });
+    if let Some(signature) = signature {
+        target["signature"] = signature.into();
+    }
+    let targets: serde_json::Map<String, serde_json::Value> = [
+        "linux-x86_64",
+        "linux-aarch64",
+        "darwin-x86_64",
+        "darwin-aarch64",
+        "windows-x86_64",
+        "windows-aarch64",
+    ]
+    .into_iter()
+    .map(|key| (key.to_owned(), target.clone()))
+    .collect();
+    serde_json::to_vec(&serde_json::json!({
+        "schema": 1,
+        "app": "piluz",
+        "artifact": "desktop",
+        "channel": "stable",
+        "sequence": 7,
+        "release": {"version": "9.9.9", "rollout_percent": 100, "targets": targets},
+    }))
+    .expect("manifest JSON")
+}
+
+fn loopback_updater(
+    transport: ReqwestUpdateTransport,
+    manifest_url: String,
+    data: &Path,
+) -> RuneUpdater {
+    let config = UpdateConfig {
+        manifest_url,
+        current_version: "1.0.0".to_owned(),
+        channel: "stable".to_owned(),
+        app_name: "piluz".to_owned(),
+        artifact_name: "desktop".to_owned(),
+        // The Ed25519 base point: a valid key nobody here signs with.
+        public_keys: vec![format!("58{}", "66".repeat(31))],
+        state_path: data.join("update_state.json"),
+        allow_loopback_http: true,
+    };
+    RuneUpdater::new(config, Arc::new(transport)).expect("updater")
+}
+
+#[test]
+fn updater_transport_and_notice_wiring() -> TestResult {
+    log_capture();
+    let rt = tokio_rt();
+    // Larger than the transport's channel and the socket buffers.
+    let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    let big_body = big.clone();
+    let base = serve(move |path| match path {
+        "/ok?q=1" => response("200 OK", "X-Piluz: yes\r\n", b"hello"),
+        "/big" => response("200 OK", "", &big_body),
+        "/missing" => response("404 Not Found", "", b"gone"),
+        "/moved" => response("302 Found", "Location: /ok?q=1\r\n", b""),
+        // Promises 100 bytes and hangs up after 5.
+        "/cut" => b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort".to_vec(),
+        "/bad-signature.json" => response(
+            "200 OK",
+            "",
+            &manifest(Some(&format!("ed25519:{}", "AA".repeat(43)))),
+        ),
+        _ => response("200 OK", "", &manifest(None)),
+    });
+
+    let transport = ReqwestUpdateTransport::new(rt.handle().clone(), true)?;
+    let mut ok = transport.get(&get(format!("{base}/ok?q=1")))?;
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.header("x-piluz"), Some("yes"));
+    let mut body = String::new();
+    ok.body.read_to_string(&mut body)?;
+    assert_eq!(body, "hello");
+
+    let mut large = transport.get(&get(format!("{base}/big")))?;
+    // Let the sender run into the full channel first.
+    std::thread::sleep(Duration::from_millis(50));
+    let mut body = Vec::new();
+    large.body.read_to_end(&mut body)?;
+    assert!(body == big, "the large body changed in transit");
+
+    assert_eq!(transport.get(&get(format!("{base}/missing")))?.status, 404);
+    assert!(matches!(
+        transport.get(&get(format!("{base}/moved"))),
+        Err(TransportError::RedirectRefused(_))
+    ));
+    let mut cut = transport.get(&get(format!("{base}/cut")))?;
+    assert!(cut.body.read_to_end(&mut Vec::new()).is_err());
+
+    let strict = ReqwestUpdateTransport::new(rt.handle().clone(), false)?;
+    let with_user = base.replace("http://", "http://user:hunter2@");
+    for (transport, url) in [
+        (&transport, "http://updates.piluz.test/ok".to_owned()),
+        (&transport, with_user),
+        (
+            &transport,
+            "https://user:hunter2@updates.piluz.test/".to_owned(),
+        ),
+        (&strict, format!("{base}/ok?q=1")),
+    ] {
+        match transport.get(&get(url.as_str())) {
+            Err(TransportError::Policy(why)) => assert!(!why.contains("hunter2"), "{why}"),
+            Err(other) => panic!("{url}: {other:?}"),
+            Ok(_) => panic!("{url} fetched"),
+        }
+    }
+    let refused = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    match transport.get(&get(format!("http://{refused}/x?tok={MANIFEST_SECRET}#f"))) {
+        Err(TransportError::Network(why)) => {
+            assert!(
+                !why.contains(MANIFEST_SECRET) && !why.contains("127.0.0.1"),
+                "{why}"
+            );
+        }
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("fetched from a closed port"),
+    }
+
+    // The whole updater over loopback HTTP: an unsigned and a badly signed release.
+    let data = tempfile::tempdir()?;
+    for (path, expected) in [
+        ("unsigned.json", "missing required Ed25519 signature"),
+        ("bad-signature.json", "signature"),
+    ] {
+        let updater = loopback_updater(transport.clone(), format!("{base}/{path}"), data.path());
+        let Err(err) = updater.check_for_updates() else {
+            panic!("{path} accepted");
+        };
+        let text = err.to_string();
+        assert!(text.contains(expected), "{path}: {text}");
+        assert!(!text.contains(MANIFEST_SECRET), "{path}: {text}");
+    }
+
+    // The notice in the host.
+    let mut bench = Bench::new();
+    bench.host.trigger_update_check();
+    bench.host.poll_once();
+    assert_eq!(bench.host.view.available_update, None, "no updater set");
+
+    let updater = MemoryUpdater::new();
+    bench.host.set_updater(Arc::new(updater.clone()));
+    let offer = |notes: Option<&str>| UpdateInfo {
+        version: "9.9.9".to_owned(),
+        notes_url: notes.map(str::to_owned),
+    };
+    let good = "https://piluz.zune.test/releases/9.9.9";
+    for (notes, opens) in [
+        (Some(good), true),
+        (None, false),
+        (Some("javascript:alert(1)"), false),
+        (Some("http://evil.test/notes"), false),
+        (Some("https://user:hunter2@evil.test/notes"), false),
+        (Some("https://user@evil.test/notes"), false),
+        (Some("file:///etc/passwd"), false),
+        (Some("not a url"), false),
+    ] {
+        updater.set_update(Some(offer(notes)))?;
+        bench.host.trigger_update_check();
+        bench.wait("update notice", |b| {
+            b.host
+                .view
+                .available_update
+                .as_ref()
+                .is_some_and(|u| u.version == "9.9.9" && u.notes_url.as_deref() == notes)
+        });
+        bench.opened.lock().unwrap().clear();
+        bench.host.view.pending_open_update = true;
+        bench.host.poll_once();
+        assert!(!bench.host.view.pending_open_update);
+        let expected: Vec<String> = notes
+            .filter(|_| opens)
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+        assert_eq!(bench.opened(), expected, "{notes:?}");
+    }
+    updater.set_update(None)?;
+    bench.host.trigger_update_check();
+    bench.wait("notice withdrawn", |b| {
+        b.host.view.available_update.is_none()
+    });
+
+    // An offline scene never asks.
+    let checks = updater.check_count();
+    bench.host.show_demo_login_sso();
+    bench.host.trigger_update_check();
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(updater.check_count(), checks);
+    Ok(())
+}
+
+#[test]
+fn locale_wiring_and_rtl_scenes() {
+    log_capture();
+    let data = tempfile::tempdir().expect("tempdir");
+    let new_host = || {
+        AppHost::new_offline(
+            data.path().to_path_buf(),
+            Arc::new(MemorySecretStore::new()),
+        )
+    };
+    let mut host = new_host();
+    assert_eq!(host.view.locale, "en", "test hosts ignore the OS language");
+    for (langs, locale, rtl) in [
+        (&["ar-EG"][..], "ar", true),
+        (&["he-IL"], "he", true),
+        (&["pt-BR"], "pt", false),
+        (&["xx-YY", "ar-EG", "en"], "ar", true),
+        (&["xx-YY"], "en", false),
+        (&[], "en", false),
+    ] {
+        let langs: Vec<String> = langs.iter().map(|&l| l.to_owned()).collect();
+        host.set_languages(&langs);
+        assert_eq!(host.view.effective_locale(), locale, "{langs:?}");
+        assert_eq!(host.view.is_rtl(), rtl, "{langs:?}");
+        // A poll re-projects the view and keeps the locale.
+        host.poll_once();
+        assert_eq!(host.view.effective_locale(), locale, "{langs:?}");
+    }
+
+    type Scene = fn(&mut AppHost);
+    let scenes: [(&str, Scene, &str); 3] = [
+        ("login-sso", AppHost::show_demo_login_sso, "en"),
+        ("m5-rtl", AppHost::show_demo_rtl, "ar"),
+        ("login", AppHost::show_login, "en"),
+    ];
+    for (name, scene, locale) in scenes {
+        let mut host = new_host();
+        host.set_languages(&["he-IL".to_owned()]);
+        scene(&mut host);
+        assert!(host.offline_scene, "{name}");
+        host.start_url_schemes();
+        host.start_runtime(None);
+        let mut ui = Runtime::new(host, app::view, (1100.0, 760.0), Env::new(true, 1.0));
+        for _ in 0..12 {
+            ui.update(|host, _tx| {
+                host.poll_once();
+            });
+            ui.settle_all();
+            ui.frame(1.0 / 60.0);
+        }
+        assert_eq!(ui.state.view.effective_locale(), locale, "{name}");
+        assert_eq!(ui.state.view.is_rtl(), locale == "ar", "{name}");
+        let issues: Vec<String> = ui
+            .a11y_audit_with(&A11yAuditOptions::all())
+            .iter()
+            .map(|i| format!("{:?} key={:?} role={} {}", i.rule, i.key, i.role, i.detail))
+            .collect();
+        assert!(issues.is_empty(), "{name}: {issues:#?}");
+        match name {
+            "login-sso" => assert!(ui.find("sso-method-0").is_some(), "no SSO button"),
+            "m5-rtl" => assert!(ui.find("messages").is_some(), "no message list"),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn m5_ship_logs_redact_sso_otp_callbacks_keys_and_restore_tokens() -> TestResult {
+    let logs = log_capture();
+    let rt = tokio_rt();
+    let server = spawn(&rt, FEATURE_LEVEL_13_5);
+    let realm = server.url().to_string();
+    let mut bench = Bench::new();
+
+    // A refused callback first, whose URL must not reach the log either.
+    bench.check_server(&realm);
+    bench.scheme_action(UrlSchemeAction::OptInZulipSso);
+    let refused_otp = bench.start_sso_for_otp(&realm);
+    let refused = server.sso_callback_url(&"cd".repeat(32));
+    assert!(bench.host.handle_incoming_url(&refused));
+    assert!(!bench.host.handle_incoming_url(&refused));
+
+    let (otp, callback) = sign_in_with_browser(&mut bench, &server);
+    bench.scheme_action(UrlSchemeAction::RestoreZulipSso);
+
+    // A signed-manifest check that fails, over a URL with a secret in its query.
+    let base = serve(|_| response("200 OK", "", &manifest(None)));
+    let transport = ReqwestUpdateTransport::new(rt.handle().clone(), true)?;
+    let updater = loopback_updater(
+        transport,
+        format!("{base}/latest.json?tok={MANIFEST_SECRET}"),
+        bench.data.path(),
+    );
+    bench.host.set_updater(Arc::new(updater));
+    bench.host.trigger_update_check();
+    let deadline = Instant::now() + TIMEOUT;
+    while !logs.contents().contains("update check failed") {
+        assert!(Instant::now() < deadline, "no failed check logged");
+        bench.host.poll_once();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // And one that offers notes with a secret, both opened and refused.
+    for notes in [
+        format!("https://piluz.zune.test/notes?tok={NOTES_SECRET}"),
+        format!("http://evil.test/notes?tok={NOTES_SECRET}"),
+    ] {
+        bench
+            .host
+            .set_updater(Arc::new(MemoryUpdater::with_update(UpdateInfo {
+                version: "9.9.9".to_owned(),
+                notes_url: Some(notes.clone()),
+            })));
+        bench.host.trigger_update_check();
+        bench.wait("update notice", |b| {
+            b.host
+                .view
+                .available_update
+                .as_ref()
+                .is_some_and(|u| u.notes_url.as_deref() == Some(notes.as_str()))
+        });
+        bench.host.view.pending_open_update = true;
+        bench.host.poll_once();
+    }
+    tracing::info!(host = ?bench.host, login = ?bench.host.view.login, "state");
+    drop(bench);
+
+    let ciphertext = |url: &str| {
+        Url::parse(url)
+            .expect("callback URL")
+            .query_pairs()
+            .find(|(k, _)| k == "otp_encrypted_api_key")
+            .map(|(_, v)| v.into_owned())
+            .expect("otp_encrypted_api_key")
+    };
+    let query = callback.split_once('?').map(|(_, q)| q).expect("query");
+    let out = logs.contents();
+    for expected in [
+        "browser sign-in started",
+        "organization added",
+        "sign-in callback refused",
+        "refused to open an unsafe release notes link",
+    ] {
+        assert!(out.contains(expected), "capture missed {expected:?}");
+    }
+    for (what, secret) in [
+        ("pad", otp.as_str()),
+        ("refused pad", refused_otp.as_str()),
+        ("ciphertext", ciphertext(&callback).as_str()),
+        ("refused ciphertext", ciphertext(&refused).as_str()),
+        ("API key", API_KEY),
+        ("email", EMAIL),
+        ("encoded email", "m5.owner%40zune.test"),
+        ("restore token", RESTORE_TOKEN),
+        ("callback query", query),
+        ("callback URL", "zulip://login?"),
+        ("pad parameter", "mobile_flow_otp="),
+        ("notes secret", NOTES_SECRET),
+        ("manifest secret", MANIFEST_SECRET),
+        ("auth header", "Authorization"),
+    ] {
+        assert!(!out.contains(secret), "{what} leaked into the log");
+    }
+    Ok(())
+}

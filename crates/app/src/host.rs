@@ -1,10 +1,14 @@
 //! [`AppHost`]: the Rune app state that owns the model, the view projection, the per-Account
 //! stores, and the sync supervisors.
 
+mod ship;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "windows"))]
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,15 +27,18 @@ use zmodel::{
 };
 use zplatform::{
     DeepLinkTarget, MemoryNotifier, MemoryTrayController, NotificationRequest, Notifier,
-    SecretStore, StoredCredentials, TrayController,
+    SecretStore, StoredCredentials, TrayController, UpdateInfo, Updater,
 };
 use zstore::{
     AccountIndex, AccountIndexEntry, AccountStore, CachedDmConversation, MediaCache,
     SidebarSnapshot, StoredMessage, StoredSubmessage, account_db_path,
 };
 use zsync::{AccountSupervisor, SignalSender, SyncCommand, SyncConfig, SyncSignal};
-use zui::{HasViewState, LoginFormState, LoginSubmission, PendingUpload, PiluzViewState};
+use zui::{HasViewState, LoginFormState, PendingUpload, PiluzViewState};
 
+pub use self::ship::UrlOpener;
+use self::ship::{ActiveSsoAttempt, CheckedSso, SchemeUpdate, SsoChecked};
+use crate::url_scheme::UrlSchemeController;
 use crate::{derive_account_id, resolve_data_dir, resolve_external_url, validate_realm_url};
 
 /// `sync_state` key holding the open Conversation as JSON.
@@ -94,6 +101,12 @@ enum HostEvent {
     },
     /// A clicked notification's `piluz://` link, from the notification click handler.
     NotificationClicked(String),
+    /// The sign-in methods of a checked server.
+    SsoChecked(SsoChecked),
+    /// The `zulip://` handler after a change or the startup look.
+    SchemeUpdated(SchemeUpdate),
+    /// The newer release, if any. The error text holds no URL query or credentials.
+    UpdateChecked(Result<Option<UpdateInfo>, String>),
 }
 
 /// The state Rune runs: model, view projection, stores, and background work.
@@ -141,6 +154,17 @@ pub struct AppHost {
     /// The debounce deadline the pending wakeup timer is set for, and the handle that
     /// cancels it.
     seen_wakeup: Option<(Instant, tokio::task::AbortHandle)>,
+    /// Replaces the OS opener for browser URLs.
+    url_opener: Option<UrlOpener>,
+    url_schemes: Option<Arc<dyn UrlSchemeController>>,
+    /// A registration job is running; the next one waits for it.
+    scheme_job_running: bool,
+    /// Counts server checks, so only the newest one's result is applied.
+    sso_check_generation: u64,
+    checked_sso: Option<CheckedSso>,
+    pending_sso: Option<ActiveSsoAttempt>,
+    updater: Option<Arc<dyn Updater>>,
+    update_check_running: bool,
     /// Commands that found no supervisor, kept so unit tests can see what the model asked
     /// for while offline.
     #[cfg(test)]
@@ -160,6 +184,8 @@ impl fmt::Debug for AppHost {
                 "pending_seen",
                 &self.pending_seen.as_ref().map_or(0, |p| p.1.len()),
             )
+            .field("pending_sso", &self.pending_sso.is_some())
+            .field("has_updater", &self.updater.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -431,15 +457,14 @@ fn login_error(err: &ApiError) -> String {
 
 /// Checks the server, registers once to learn the user and initial state, deletes that queue
 /// so the supervisor owns the live one, and stores the credentials.
+///
+/// The plain key lives only inside `creds`, which clears it on drop; the client gets its own
+/// copy as a `SecretString`.
 async fn login(
-    sub: LoginSubmission,
     realm_url: Url,
+    creds: StoredCredentials,
     store: Arc<dyn SecretStore>,
 ) -> Result<LoginSuccess, String> {
-    let (username, api_key) = sub.into_credentials();
-    // The plain key lives only inside `StoredCredentials`, which clears it on drop; the
-    // client gets its own copy as a `SecretString`.
-    let creds = StoredCredentials { username, api_key };
     let client = ZulipClient::new(Credentials {
         realm_url,
         username: creds.username.clone(),
@@ -488,18 +513,20 @@ async fn login(
     })
 }
 
-/// Hands `url` to the OS opener without waiting on it. Anything but `http` and `https` is
-/// refused. The URL is passed as a single argument, never through a shell.
-fn open_external(url: &Url) {
+/// Hands `url` to the OS opener without waiting on it, and returns whether the opener started.
+/// Anything but `http` and `https` is refused. The URL is passed as a single argument, never
+/// through a shell, and the opener's output is dropped because it can repeat the URL.
+fn open_external(url: &Url) -> bool {
     if !matches!(url.scheme(), "http" | "https") {
         tracing::info!("refused to open a link with an unsupported scheme");
-        return;
+        return false;
     }
     #[cfg(target_os = "windows")]
     {
         // `cmd /C start` re-parses its arguments, so it cannot carry an untrusted URL.
         // Windows support is deferred (docs/roadmap.md) until `ShellExecuteW` is wired.
         tracing::warn!("external links are not yet enabled on Windows");
+        false
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -507,14 +534,21 @@ fn open_external(url: &Url) {
         let mut cmd = std::process::Command::new("open");
         #[cfg(not(target_os = "macos"))]
         let mut cmd = std::process::Command::new("xdg-open");
-        cmd.arg(url.as_str());
+        cmd.arg(url.as_str())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         match cmd.spawn() {
             Ok(mut child) => {
                 std::thread::spawn(move || {
                     let _ = child.wait();
                 });
+                true
             }
-            Err(err) => tracing::warn!(error = %err.kind(), "could not start the URL opener"),
+            Err(err) => {
+                tracing::warn!(error = %err.kind(), "could not start the URL opener");
+                false
+            }
         }
     }
 }
@@ -572,6 +606,14 @@ impl AppHost {
             seen_debounce: DEFAULT_SEEN_DEBOUNCE,
             pending_seen: None,
             seen_wakeup: None,
+            url_opener: None,
+            url_schemes: None,
+            scheme_job_running: false,
+            sso_check_generation: 0,
+            checked_sso: None,
+            pending_sso: None,
+            updater: None,
+            update_check_running: false,
             #[cfg(test)]
             dropped_commands: Vec::new(),
         }
@@ -656,7 +698,8 @@ impl AppHost {
     }
 
     /// [`Self::new_offline`] on `PILUZ_DATA_DIR` (or the platform data directory) with the OS
-    /// keychain as the secret store. Used by the binary's `AppSpec::init`.
+    /// keychain as the secret store, drawn in the OS language. Used by the binary's
+    /// `AppSpec::init`.
     pub fn new_from_env() -> Self {
         let secret_store: Arc<dyn SecretStore> = Arc::from(zplatform::default_secret_store());
         let mut host = match resolve_data_dir() {
@@ -670,6 +713,7 @@ impl AppHost {
             }
         };
         host.allow_external_open = true;
+        host.set_languages(&rune_i18n::system_languages());
         // Scripted and offscreen runs stay away from the notification server and the
         // launcher badge.
         if !rune::is_headless() {
@@ -863,6 +907,7 @@ impl AppHost {
         self.view = PiluzViewState::from_app_state(&self.app_state);
         self.view.login.open = false;
         self.offline_scene = true;
+        self.checked_sso = None;
         self.pending_images.clear();
         self.media_inflight.clear();
         self.media_failed.clear();
@@ -902,6 +947,20 @@ impl AppHost {
     pub fn show_login(&mut self) {
         self.reset_offline_scene();
         self.view.login.open = true;
+    }
+
+    /// The `login-sso` scene: the login form after "Check server" found browser sign-in
+    /// methods, and an update notice.
+    pub fn show_demo_login_sso(&mut self) {
+        self.reset_offline_scene();
+        self.view = PiluzViewState::demo_login_sso();
+    }
+
+    /// The `m5-rtl` scene: a demo Organization drawn in Arabic, right to left.
+    pub fn show_demo_rtl(&mut self) {
+        self.reset_offline_scene();
+        self.app_state = zui::demo_rtl_app_state();
+        self.view = PiluzViewState::demo_rtl();
     }
 
     /// Starts background work: the Tokio runtime, image decoding (when `waker` is given),
@@ -1096,10 +1155,12 @@ impl AppHost {
         let (acted, text_only) = self.drain_actions();
         full |= acted && !text_only;
         full |= self.drain_login();
+        full |= self.drain_sso();
         full |= self.drain_uploads();
         self.ingest_seen();
         full |= self.mark_due_seen();
         self.drain_open_urls();
+        self.drain_open_update();
         let mut changed = full || acted;
         if full {
             self.view.sync_from_app_state(&self.app_state);
@@ -1129,6 +1190,9 @@ impl AppHost {
                     zplatform::bring_to_front();
                 }
             }
+            HostEvent::SsoChecked(checked) => self.on_sso_checked(checked),
+            HostEvent::SchemeUpdated(update) => self.on_scheme_updated(update),
+            HostEvent::UpdateChecked(result) => self.on_update_checked(result),
             HostEvent::LoginFailed(reason) => {
                 tracing::info!("sign-in failed");
                 self.fail_login(reason);
@@ -2119,22 +2183,28 @@ impl AppHost {
                 return true;
             }
         };
+        let (username, api_key) = sub.into_credentials();
+        self.spawn_login(realm_url, StoredCredentials { username, api_key });
+        true
+    }
+
+    /// Signs in with `creds` in the background, for the email form and for browser sign-in.
+    fn spawn_login(&mut self, realm_url: Url, creds: StoredCredentials) {
         let Some(runtime) = &self.runtime else {
             self.fail_login("Signing in is not available in this offline preview.".to_owned());
-            return true;
+            return;
         };
         let store = self.secret_store.clone();
         let events = self.events_tx.clone();
         let waker = self.waker.clone();
         runtime.spawn(async move {
-            let event = match login(sub, realm_url, store).await {
+            let event = match login(realm_url, creds, store).await {
                 Ok(success) => HostEvent::LoginSucceeded(Box::new(success)),
                 Err(reason) => HostEvent::LoginFailed(reason),
             };
             let _ = events.send(event);
             wake(&waker);
         });
-        true
     }
 
     fn finish_login(&mut self, success: LoginSuccess) {
@@ -2215,7 +2285,14 @@ impl AppHost {
             )
         });
         self.save_snapshot(&id);
-        self.view.login = LoginFormState::default();
+        self.pending_sso = None;
+        self.checked_sso = None;
+        // The form starts over, but who handles zulip:// did not change.
+        self.view.login = LoginFormState {
+            zulip_scheme_opted_in: self.view.login.zulip_scheme_opted_in,
+            zulip_scheme_owned_by_other: self.view.login.zulip_scheme_owned_by_other,
+            ..LoginFormState::default()
+        };
         self.spawn_supervisor(&id, client);
         self.run_effects(fx);
         tracing::info!(account = %id, "organization added");
@@ -2229,8 +2306,9 @@ impl AppHost {
         let realm = self.app_state.active().map(|a| a.realm_url.clone());
         for raw in urls {
             match resolve_external_url(&raw, realm.as_deref()) {
-                Some(url) if self.allow_external_open => open_external(&url),
-                Some(_) => tracing::debug!("external links are disabled"),
+                Some(url) => {
+                    self.open_in_browser(&url);
+                }
                 None => tracing::info!("refused to open a link with an unsupported scheme"),
             }
         }
@@ -2312,6 +2390,9 @@ impl AppHost {
     pub fn shutdown(&mut self) {
         self.cancel_typing_wakeup();
         self.clear_pending_seen();
+        self.pending_sso = None;
+        self.scheme_job_running = false;
+        self.update_check_running = false;
         // A clean exit commits debounced Drafts now rather than leaving them to the writer
         // thread's timer.
         for (id, res) in &self.accounts {

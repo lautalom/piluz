@@ -15,7 +15,9 @@ dependencies = [
 name = "app"
 version = "0.0.0"
 dependencies = [
+ "reqwest",
  "rune",
+ "rune-i18n",
  "serde_json",
  "tempfile",
  "tokio",

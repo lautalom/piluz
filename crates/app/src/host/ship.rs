@@ -1,0 +1,663 @@
+//! Browser sign-in, the `zulip://` opt-in, incoming links, and update checks on [`AppHost`].
+//!
+//! The one-time pad, login URLs, callback URLs, and restore tokens handled here never reach
+//! the log or an error message.
+
+use std::fmt;
+use std::sync::Arc;
+
+use url::Url;
+use zapi::{
+    ApiError, ExternalAuthMethod, SsoOtp, ZulipClient, build_sso_login_url, is_zulip_sso_callback,
+    parse_sso_callback,
+};
+use zplatform::updater::UpdateConfig;
+use zplatform::{
+    PlatformError, RuneUpdater, StoredCredentials, UpdateInfo, Updater, UrlSchemeConsent,
+    UrlSchemeConsentStore,
+};
+use zui::{SsoMethodItem, UpdateNotice, UrlSchemeAction};
+
+use super::{AppHost, HostEvent, login_error, open_external, wake};
+use crate::update_transport::ReqwestUpdateTransport;
+use crate::url_scheme::{SchemeOwner, UrlSchemeController};
+use crate::{resolve_update_notes_url, validate_realm_url};
+
+/// Hands an `http` or `https` URL to a browser and returns whether that worked. The URL can
+/// hold a one-time pad, so implementations must not log it.
+pub type UrlOpener = Arc<dyn Fn(&Url) -> bool + Send + Sync>;
+
+const OFFLINE_SSO: &str = "Browser sign-in is not available in this offline preview.";
+const NO_SSO_METHODS: &str =
+    "This server offers no browser sign-in. Use your email and API key instead.";
+const SSO_NOT_ALLOWED: &str = "Allow Piluz to open zulip:// links before signing in this way.";
+const SSO_RECHECK: &str = "Check the server again before signing in this way.";
+const SSO_BAD_LOGIN_URL: &str = "This server's sign-in link is not safe to open.";
+const SSO_NO_BROWSER: &str = "Could not open your browser.";
+const SSO_BAD_CALLBACK: &str =
+    "The browser's answer did not match this sign-in. Start the sign-in again.";
+const SCHEME_UNSUPPORTED: &str =
+    "Piluz cannot open zulip:// links on this system. Use your email and API key instead.";
+const SCHEME_CLAIM_FAILED: &str = "Could not make Piluz open zulip:// links.";
+const SCHEME_SAVE_FAILED: &str = "Could not save your choice, so nothing was changed.";
+const SCHEME_RESTORE_FAILED: &str = "Could not give zulip:// links back to the previous app.";
+const SCHEME_INTERRUPTED: &str = "Changing the zulip:// link handler was interrupted.";
+
+/// Signed release manifest, set when a release is built. Without it Piluz never checks for
+/// updates.
+const UPDATE_MANIFEST_URL: Option<&str> = option_env!("PILUZ_UPDATE_MANIFEST_URL");
+/// Trusted Ed25519 public keys, separated by commas.
+const UPDATE_PUBLIC_KEYS: Option<&str> = option_env!("PILUZ_UPDATE_PUBLIC_KEYS");
+/// App and artifact names `.github/workflows/release.yml` signs releases with.
+const UPDATE_APP: &str = "piluz";
+const UPDATE_ARTIFACT: &str = "desktop";
+const UPDATE_STATE_FILE: &str = "update_state.json";
+
+/// A browser sign-in waiting for its `zulip://login` callback. Taken by the first callback
+/// that arrives, whether or not it is valid. Dropping it zeroes the one-time pad.
+pub(super) struct ActiveSsoAttempt {
+    expected_realm: Url,
+    otp: SsoOtp,
+    method_name: String,
+}
+
+impl fmt::Debug for ActiveSsoAttempt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let realm = &self.expected_realm;
+        f.debug_struct("ActiveSsoAttempt")
+            .field(
+                "expected_realm",
+                &format_args!(
+                    "{}://{}{}",
+                    realm.scheme(),
+                    realm.host_str().unwrap_or_default(),
+                    realm.path()
+                ),
+            )
+            .field("otp", &"[REDACTED]")
+            .field("method_name", &self.method_name)
+            .finish()
+    }
+}
+
+/// The server and sign-in methods of the last successful "Check server".
+pub(super) struct CheckedSso {
+    realm: Url,
+    methods: Vec<ExternalAuthMethod>,
+}
+
+/// Result of a "Check server" request.
+pub(super) struct SsoChecked {
+    generation: u64,
+    /// The server URL field when the check started, as [`normalize_server_url`] has it.
+    requested: String,
+    realm: Url,
+    result: Result<Vec<ExternalAuthMethod>, String>,
+}
+
+/// Result of a change to, or the startup look at, the `zulip://` handler.
+pub(super) struct SchemeUpdate {
+    opted_in: bool,
+    /// Who handles `zulip://` now, when the system said.
+    owner: Option<SchemeOwner>,
+    message: Option<String>,
+}
+
+/// The form `zui` compares [`zui::LoginFormState::sso_checked_url`] in.
+fn normalize_server_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Text for a failed "Check server", without URLs or server-chosen secrets.
+fn check_error(err: &ApiError) -> String {
+    match err {
+        ApiError::UnsupportedFeatureLevel { .. } => login_error(err),
+        other => zplatform::logging::redact_str(&format!("Could not check this server: {other}")),
+    }
+}
+
+fn start_schemes(
+    controller: &dyn UrlSchemeController,
+    store: Option<&UrlSchemeConsentStore>,
+) -> SchemeUpdate {
+    if let Err(err) = controller.register_piluz() {
+        tracing::warn!(error = %err, "could not register piluz:// links");
+    }
+    let consent = match store.map(UrlSchemeConsentStore::load) {
+        Some(Ok(consent)) => consent,
+        Some(Err(err)) => {
+            tracing::warn!(error = %err, "could not read the URL scheme choice");
+            UrlSchemeConsent::default()
+        }
+        None => UrlSchemeConsent::default(),
+    };
+    let owner = controller.zulip_status().ok();
+    SchemeUpdate {
+        // Another app may have taken zulip:// since the opt-in; callbacks would go there.
+        opted_in: consent.zulip_sso_opt_in && matches!(owner, None | Some(SchemeOwner::ThisApp)),
+        owner,
+        message: None,
+    }
+}
+
+fn opt_in_zulip(
+    controller: &dyn UrlSchemeController,
+    store: Option<&UrlSchemeConsentStore>,
+) -> SchemeUpdate {
+    let failed = |message: &str| SchemeUpdate {
+        opted_in: false,
+        owner: controller.zulip_status().ok(),
+        message: Some(message.to_owned()),
+    };
+    let claimed = SchemeUpdate {
+        opted_in: true,
+        owner: Some(SchemeOwner::ThisApp),
+        message: None,
+    };
+    let Some(store) = store else {
+        return failed(SCHEME_SAVE_FAILED);
+    };
+    // Claiming again while Piluz is the handler would replace the token that names the app
+    // to restore.
+    if store.load().is_ok_and(|c| c.zulip_sso_opt_in)
+        && matches!(controller.zulip_status(), Ok(SchemeOwner::ThisApp))
+    {
+        return claimed;
+    }
+    let token = match controller.claim_zulip() {
+        Ok(token) => token,
+        Err(err) => {
+            tracing::info!(error = %err, "could not claim zulip:// links");
+            return failed(match err {
+                PlatformError::Unavailable(_) => SCHEME_UNSUPPORTED,
+                _ => SCHEME_CLAIM_FAILED,
+            });
+        }
+    };
+    let consent = UrlSchemeConsent {
+        zulip_sso_opt_in: true,
+        restore_token: Some(token),
+    };
+    if let Err(err) = store.save(&consent) {
+        tracing::warn!(error = %err, "could not save the URL scheme choice");
+        if let Err(err) = controller.restore_zulip(consent.restore_token.as_deref()) {
+            tracing::warn!(error = %err, "could not give zulip:// links back");
+        }
+        return failed(SCHEME_SAVE_FAILED);
+    }
+    claimed
+}
+
+fn give_back_zulip(
+    controller: &dyn UrlSchemeController,
+    store: Option<&UrlSchemeConsentStore>,
+) -> SchemeUpdate {
+    let token = store
+        .and_then(|s| s.load().ok())
+        .and_then(|c| c.restore_token);
+    if let Err(err) = controller.restore_zulip(token.as_deref()) {
+        tracing::warn!(error = %err, "could not give zulip:// links back");
+        return SchemeUpdate {
+            opted_in: true,
+            owner: None,
+            message: Some(SCHEME_RESTORE_FAILED.to_owned()),
+        };
+    }
+    // The next start corrects a choice that could not be saved: Piluz is not the handler.
+    if let Some(Err(err)) = store.map(|s| s.save(&UrlSchemeConsent::default())) {
+        tracing::warn!(error = %err, "could not save the URL scheme choice");
+    }
+    SchemeUpdate {
+        opted_in: false,
+        owner: controller.zulip_status().ok(),
+        message: None,
+    }
+}
+
+impl AppHost {
+    /// Sets the backend for `piluz://` and `zulip://` registration. Without one, the opt-in
+    /// reports that it is unsupported.
+    pub fn set_url_scheme_controller(&mut self, controller: Arc<dyn UrlSchemeController>) {
+        self.url_schemes = Some(controller);
+    }
+
+    /// Replaces the OS opener for every URL this host sends to a browser, whatever
+    /// [`Self::allow_external_open`] says.
+    pub fn set_url_opener(&mut self, opener: UrlOpener) {
+        self.url_opener = Some(opener);
+    }
+
+    /// Draws the views in the catalog locale that best matches `langs`, most wanted first.
+    pub fn set_languages(&mut self, langs: &[String]) {
+        self.view.set_locale_from_languages(langs);
+        // Names the projection builds follow the locale only when it runs again.
+        self.view.sync_from_app_state(&self.app_state);
+    }
+
+    pub(super) fn open_in_browser(&self, url: &Url) -> bool {
+        match &self.url_opener {
+            Some(open) => open(url),
+            None if self.allow_external_open => open_external(url),
+            None => {
+                tracing::debug!("external links are disabled");
+                false
+            }
+        }
+    }
+
+    /// Routes a link the OS opened with the app: a `zulip://login` callback to the browser
+    /// sign-in waiting for it, a `piluz://` link to its Conversation, and nothing else.
+    /// Returns whether the window has something to show for it.
+    pub fn handle_incoming_url(&mut self, raw_url: &str) -> bool {
+        if is_zulip_sso_callback(raw_url) {
+            return self.finish_sso(raw_url);
+        }
+        if zplatform::parse_deep_link(raw_url).is_some() {
+            return self.handle_deep_link(raw_url);
+        }
+        tracing::info!("ignored an unknown incoming link");
+        false
+    }
+
+    /// Whether a browser sign-in waits for its callback.
+    pub fn sso_pending(&self) -> bool {
+        self.pending_sso.is_some()
+    }
+
+    /// Runs the login form's queued browser sign-in and `zulip://` requests.
+    pub(super) fn drain_sso(&mut self) -> bool {
+        // Each runs every time.
+        let cancelled = self.drain_sso_cancel();
+        let scheme = self.drain_scheme_action();
+        let checked = self.drain_sso_check();
+        let started = self.drain_sso_start();
+        cancelled || scheme || checked || started
+    }
+
+    fn fail_sso(&mut self, reason: impl Into<String>) {
+        self.pending_sso = None;
+        self.view.login.sso_in_progress = None;
+        self.view.login.sso_error = Some(reason.into());
+    }
+
+    fn drain_sso_cancel(&mut self) -> bool {
+        if !std::mem::take(&mut self.view.pending_sso_cancel) {
+            return false;
+        }
+        self.pending_sso = None;
+        // The form sets `sso_in_progress` when it queues a start and clears it on Cancel. A
+        // start queued before the Cancel is dropped; one queued after it stands.
+        if self.view.login.sso_in_progress.is_none() {
+            self.view.pending_sso_start = None;
+        } else if self.view.pending_sso_start.is_none() {
+            self.view.login.sso_in_progress = None;
+        }
+        true
+    }
+
+    fn drain_sso_check(&mut self) -> bool {
+        let Some(check) = self.view.pending_sso_check.take() else {
+            return false;
+        };
+        self.sso_check_generation = self.sso_check_generation.wrapping_add(1);
+        self.checked_sso = None;
+        let realm = match (validate_realm_url(&check.realm_url), &self.runtime) {
+            (Ok(realm), Some(_)) => realm,
+            (Ok(_), None) => {
+                self.end_sso_check(Some(OFFLINE_SSO.to_owned()));
+                return true;
+            }
+            (Err(reason), _) => {
+                self.end_sso_check(Some(reason));
+                return true;
+            }
+        };
+        self.view.login.sso_checking = true;
+        let generation = self.sso_check_generation;
+        let requested = normalize_server_url(&check.realm_url);
+        let events = self.events_tx.clone();
+        let waker = self.waker.clone();
+        if let Some(runtime) = &self.runtime {
+            runtime.spawn(async move {
+                let result = ZulipClient::fetch_server_settings(&realm)
+                    .await
+                    .map(|settings| settings.external_authentication_methods)
+                    .map_err(|err| check_error(&err));
+                let _ = events.send(HostEvent::SsoChecked(SsoChecked {
+                    generation,
+                    requested,
+                    realm,
+                    result,
+                }));
+                wake(&waker);
+            });
+        }
+        true
+    }
+
+    /// Ends a check that found no usable methods.
+    fn end_sso_check(&mut self, error: Option<String>) {
+        let login = &mut self.view.login;
+        login.sso_checking = false;
+        login.sso_methods.clear();
+        login.sso_checked_url = None;
+        login.sso_error = error;
+    }
+
+    pub(super) fn on_sso_checked(&mut self, checked: SsoChecked) {
+        if checked.generation != self.sso_check_generation {
+            return;
+        }
+        // The user moved on to another server or closed the form meanwhile.
+        if !self.view.login.open
+            || normalize_server_url(&self.view.login.realm_url.text) != checked.requested
+        {
+            self.end_sso_check(None);
+            return;
+        }
+        let methods = match checked.result {
+            Ok(methods) if methods.is_empty() => {
+                self.end_sso_check(Some(NO_SSO_METHODS.to_owned()));
+                return;
+            }
+            Ok(methods) => methods,
+            Err(reason) => {
+                tracing::info!("server check failed");
+                self.end_sso_check(Some(reason));
+                return;
+            }
+        };
+        let login = &mut self.view.login;
+        login.sso_checking = false;
+        login.sso_error = None;
+        login.sso_checked_url = Some(checked.requested);
+        login.sso_methods = methods
+            .iter()
+            .map(|m| SsoMethodItem {
+                name: m.name.clone(),
+                display_name: m.display_name.clone(),
+                login_url: m.login_url.clone(),
+            })
+            .collect();
+        self.checked_sso = Some(CheckedSso {
+            realm: checked.realm,
+            methods,
+        });
+    }
+
+    fn drain_sso_start(&mut self) -> bool {
+        let Some(start) = self.view.pending_sso_start.take() else {
+            return false;
+        };
+        self.pending_sso = None;
+        if !self.view.login.zulip_scheme_opted_in {
+            self.fail_sso(SSO_NOT_ALLOWED);
+            return true;
+        }
+        if self.runtime.is_none() {
+            self.fail_sso(OFFLINE_SSO);
+            return true;
+        }
+        let realm = match validate_realm_url(&start.realm_url) {
+            Ok(realm) => realm,
+            Err(reason) => {
+                self.fail_sso(reason);
+                return true;
+            }
+        };
+        let method = self
+            .checked_sso
+            .as_ref()
+            .filter(|c| c.realm == realm)
+            .and_then(|c| {
+                c.methods
+                    .iter()
+                    .find(|m| m.name == start.method_name && m.login_url == start.login_url)
+            })
+            .cloned();
+        let Some(method) = method else {
+            self.fail_sso(SSO_RECHECK);
+            return true;
+        };
+        let prepared = SsoOtp::generate()
+            .and_then(|otp| build_sso_login_url(&realm, &method, &otp).map(|url| (otp, url)));
+        let (otp, login_url) = match prepared {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::info!(error = %err, "browser sign-in refused");
+                self.fail_sso(SSO_BAD_LOGIN_URL);
+                return true;
+            }
+        };
+        let attempt = ActiveSsoAttempt {
+            expected_realm: realm,
+            otp,
+            method_name: method.name,
+        };
+        tracing::info!("browser sign-in started");
+        self.pending_sso = Some(attempt);
+        self.view.login.sso_in_progress = Some(method.display_name);
+        self.view.login.sso_error = None;
+        if !self.open_in_browser(&login_url) {
+            self.fail_sso(SSO_NO_BROWSER);
+        }
+        true
+    }
+
+    fn finish_sso(&mut self, raw_url: &str) -> bool {
+        // A Cancel click the next poll has not seen yet still counts.
+        self.drain_sso_cancel();
+        // One callback per attempt, so the pad cannot be probed with repeated callbacks.
+        let Some(attempt) = self.pending_sso.take() else {
+            tracing::info!("ignored a sign-in callback nobody was waiting for");
+            return false;
+        };
+        self.view.login.open = true;
+        let callback = match parse_sso_callback(raw_url, &attempt.expected_realm, &attempt.otp) {
+            Ok(callback) => callback,
+            Err(err) => {
+                tracing::info!(error = %err, "sign-in callback refused");
+                self.fail_sso(SSO_BAD_CALLBACK);
+                return true;
+            }
+        };
+        let creds = StoredCredentials {
+            username: callback.email,
+            api_key: callback.api_key.expose_secret().to_owned(),
+        };
+        let login = &mut self.view.login;
+        login.sso_in_progress = None;
+        login.sso_error = None;
+        login.error = None;
+        login.submitting = true;
+        self.spawn_login(callback.realm_url, creds);
+        true
+    }
+
+    /// Registers `piluz://` and looks up who handles `zulip://`, in the background. Never
+    /// changes the `zulip://` handler. Does nothing in an offline scene or before
+    /// [`Self::start_runtime`].
+    pub fn start_url_schemes(&mut self) {
+        if !self.offline_scene {
+            self.run_scheme_job(start_schemes);
+        }
+    }
+
+    /// Runs `job` on a blocking thread, one at a time. Returns false when there is no
+    /// runtime or no backend.
+    fn run_scheme_job(
+        &mut self,
+        job: fn(&dyn UrlSchemeController, Option<&UrlSchemeConsentStore>) -> SchemeUpdate,
+    ) -> bool {
+        let (Some(runtime), Some(controller)) = (&self.runtime, self.url_schemes.clone()) else {
+            return false;
+        };
+        let store = self.data_dir.as_deref().map(UrlSchemeConsentStore::new);
+        let opted_in = self.view.login.zulip_scheme_opted_in;
+        let events = self.events_tx.clone();
+        let waker = self.waker.clone();
+        self.scheme_job_running = true;
+        runtime.spawn(async move {
+            let done =
+                tokio::task::spawn_blocking(move || job(controller.as_ref(), store.as_ref())).await;
+            let update = done.unwrap_or_else(|_| SchemeUpdate {
+                opted_in,
+                owner: None,
+                message: Some(SCHEME_INTERRUPTED.to_owned()),
+            });
+            let _ = events.send(HostEvent::SchemeUpdated(update));
+            wake(&waker);
+        });
+        true
+    }
+
+    fn drain_scheme_action(&mut self) -> bool {
+        // A request made while another runs waits for its result.
+        if self.scheme_job_running {
+            return false;
+        }
+        let Some(action) = self.view.pending_url_scheme_action.take() else {
+            return false;
+        };
+        let started = match action {
+            UrlSchemeAction::OptInZulipSso => self.run_scheme_job(opt_in_zulip),
+            UrlSchemeAction::RestoreZulipSso => self.run_scheme_job(give_back_zulip),
+        };
+        self.view.login.zulip_scheme_status = (!started).then(|| SCHEME_UNSUPPORTED.to_owned());
+        true
+    }
+
+    pub(super) fn on_scheme_updated(&mut self, update: SchemeUpdate) {
+        self.scheme_job_running = false;
+        let login = &mut self.view.login;
+        login.zulip_scheme_opted_in = update.opted_in;
+        if let Some(owner) = update.owner {
+            login.zulip_scheme_owned_by_other = owner == SchemeOwner::OtherApp;
+        }
+        login.zulip_scheme_status = update.message;
+        if !update.opted_in && self.pending_sso.take().is_some() {
+            // Its callback would go to another app.
+            self.view.login.sso_in_progress = None;
+        }
+    }
+
+    /// Sets the update source. There is none by default, so nothing is checked.
+    pub fn set_updater(&mut self, updater: Arc<dyn Updater>) {
+        self.updater = Some(updater);
+    }
+
+    /// Sets up signed update checks when this build names a release manifest and public keys
+    /// (`PILUZ_UPDATE_MANIFEST_URL` and `PILUZ_UPDATE_PUBLIC_KEYS` at compile time). Needs
+    /// [`Self::start_runtime`] first.
+    pub fn configure_updater_from_build(&mut self) {
+        let (Some(manifest_url), Some(keys)) = (UPDATE_MANIFEST_URL, UPDATE_PUBLIC_KEYS) else {
+            return;
+        };
+        let (Some(runtime), Some(data_dir)) = (&self.runtime, &self.data_dir) else {
+            return;
+        };
+        let version = env!("CARGO_PKG_VERSION");
+        let config = UpdateConfig {
+            manifest_url: manifest_url.to_owned(),
+            current_version: version.to_owned(),
+            // As the release job names channels.
+            channel: if version.contains('-') {
+                "beta"
+            } else {
+                "stable"
+            }
+            .to_owned(),
+            app_name: UPDATE_APP.to_owned(),
+            artifact_name: UPDATE_ARTIFACT.to_owned(),
+            public_keys: keys.split(',').map(|k| k.trim().to_owned()).collect(),
+            state_path: data_dir.join(UPDATE_STATE_FILE),
+            allow_loopback_http: false,
+        };
+        let updater = ReqwestUpdateTransport::new(runtime.handle().clone(), false)
+            .map_err(|e| PlatformError::Backend(e.to_string()))
+            .and_then(|transport| RuneUpdater::new(config, Arc::new(transport)));
+        match updater {
+            Ok(updater) => self.updater = Some(Arc::new(updater)),
+            Err(err) => tracing::warn!(error = %err, "update checks are off"),
+        }
+    }
+
+    /// Asks the updater for a newer release in the background. Does nothing without an
+    /// updater or a runtime, in an offline scene, or while a check runs.
+    pub fn trigger_update_check(&mut self) {
+        let (Some(runtime), Some(updater)) = (&self.runtime, self.updater.clone()) else {
+            return;
+        };
+        if self.offline_scene || self.update_check_running {
+            return;
+        }
+        self.update_check_running = true;
+        let events = self.events_tx.clone();
+        let waker = self.waker.clone();
+        runtime.spawn(async move {
+            let done = tokio::task::spawn_blocking(move || {
+                updater.check_for_updates().map_err(|e| e.to_string())
+            })
+            .await;
+            let result = done.unwrap_or_else(|_| Err("the check was interrupted".to_owned()));
+            let _ = events.send(HostEvent::UpdateChecked(result));
+            wake(&waker);
+        });
+    }
+
+    pub(super) fn on_update_checked(&mut self, result: Result<Option<UpdateInfo>, String>) {
+        self.update_check_running = false;
+        match result {
+            Ok(info) => {
+                tracing::info!(available = info.is_some(), "checked for updates");
+                self.view.available_update = info.map(|u| UpdateNotice {
+                    version: u.version,
+                    notes_url: u.notes_url,
+                });
+            }
+            Err(reason) => tracing::warn!(error = %reason, "update check failed"),
+        }
+    }
+
+    /// Opens the release notes after a click on the update notice.
+    pub(super) fn drain_open_update(&mut self) {
+        if !std::mem::take(&mut self.view.pending_open_update) {
+            return;
+        }
+        let notes = self
+            .view
+            .available_update
+            .as_ref()
+            .and_then(|u| u.notes_url.as_deref());
+        let Some(notes) = notes else {
+            return;
+        };
+        match resolve_update_notes_url(notes) {
+            Some(url) => {
+                self.open_in_browser(&url);
+            }
+            None => tracing::info!("refused to open an unsafe release notes link"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attempt_debug_hides_the_pad_and_url_secrets() -> Result<(), Box<dyn std::error::Error>> {
+        let attempt = ActiveSsoAttempt {
+            expected_realm: Url::parse("https://user:sekret@chat.zune.test/z?q=sekret#sekret")?,
+            otp: SsoOtp::from_bytes([0xab; 32]),
+            method_name: "github".to_owned(),
+        };
+        let shown = format!("{attempt:?} {attempt:#?}");
+        assert!(shown.contains("https://chat.zune.test/z"), "{shown}");
+        assert!(shown.contains("github"), "{shown}");
+        for secret in ["sekret", "user", "abab", "171"] {
+            assert!(!shown.contains(secret), "{secret} in {shown}");
+        }
+        Ok(())
+    }
+}

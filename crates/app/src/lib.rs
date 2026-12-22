@@ -1,18 +1,23 @@
 //! Piluz desktop client wiring: `network -> zsync -> zmodel -> zstore + zui`.
 //!
-//! This crate owns no SQL or HTTP of its own. [`AppHost`] holds the model, the view projection,
+//! This crate owns no SQL, and its only HTTP is the updater's transport
+//! ([`ReqwestUpdateTransport`]). [`AppHost`] holds the model, the view projection,
 //! the per-Account stores, and the sync supervisors, and the binary runs it as a Rune app.
 
 #![forbid(unsafe_code)]
 
 mod host;
+mod update_transport;
+mod url_scheme;
 
 use std::path::PathBuf;
 
 use url::Url;
 use zmodel::AccountId;
 
-pub use host::AppHost;
+pub use host::{AppHost, UrlOpener};
+pub use update_transport::ReqwestUpdateTransport;
+pub use url_scheme::{RuneUrlSchemeController, SchemeOwner, UrlSchemeController};
 
 /// The main window: [`zui::view`] with the window's focus changes reported to the host,
 /// which gates auto-mark-read and notification suppression on them.
@@ -102,6 +107,17 @@ pub fn resolve_external_url(raw: &str, realm_url: Option<&str>) -> Option<Url> {
         Err(_) => return None,
     };
     let allowed = matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none();
+    allowed.then_some(url)
+}
+
+/// The release notes URL when it is safe to open: `https` with a host and without an embedded
+/// user name or password.
+pub fn resolve_update_notes_url(raw: &str) -> Option<Url> {
+    let url = Url::parse(raw).ok()?;
+    let allowed = url.scheme() == "https"
+        && url.host_str().is_some_and(|h| !h.is_empty())
         && url.username().is_empty()
         && url.password().is_none();
     allowed.then_some(url)
