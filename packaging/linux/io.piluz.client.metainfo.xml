@@ -6,7 +6,7 @@
   <name>Piluz</name>
   <summary>Unofficial native desktop client for Zulip</summary>
   <description>
-    <p>Piluz, an unofficial native desktop client for Zulip.</p>
+    <p>Piluz, an unofficial native desktop client for Zulip, shows channels, topics and direct messages from one or more Zulip organizations. It is written in Rust with the Rune UI library, caches messages in a SQLite database for each account and posts desktop notifications.</p>
     <p>Piluz is not affiliated with, endorsed by, or sponsored by Kandra Labs, Inc. or the Zulip project. Zulip is a trademark of Kandra Labs, Inc.</p>
   </description>
   <launchable type="desktop-id">io.piluz.client.desktop</launchable>

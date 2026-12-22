@@ -2,6 +2,7 @@
 # Build, sign and archive Piluz.app. Runs on macOS with the system bash 3.2.
 #   PILUZ_CODESIGN_IDENTITY  Developer ID identity; unset signs ad hoc.
 #   PILUZ_NOTARY_PROFILE     notarytool keychain profile; needs the identity above.
+#   PILUZ_NOTARY_KEYCHAIN    keychain that holds the profile; unset uses the default.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -65,15 +66,23 @@ arch="$(lipo -archs "$bin")"
 
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
-app="${out:?}/Piluz.app"
+# Everything is built in $stage, on the same filesystem as $out, and moved at the end.
+# A failed run leaves earlier outputs as they were.
+stage="$(mktemp -d "$out/.staging.XXXXXX")"
+trap 'rm -rf "${stage:?}"' EXIT
 tmp="$(mktemp -d)"
-trap 'rm -rf "${tmp:?}"' EXIT
+trap 'rm -rf "${stage:?}" "${tmp:?}"' EXIT
+app="$stage/Piluz.app"
+notary_args=(--keychain-profile "$profile")
+if [[ -n "${PILUZ_NOTARY_KEYCHAIN:-}" ]]; then
+    notary_args+=(--keychain "$PILUZ_NOTARY_KEYCHAIN")
+fi
 
-rm -rf "${out:?}/Piluz.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m755 "$bin" "$app/Contents/MacOS/piluz"
-# CFBundleVersion accepts digits and dots only, so drop any prerelease suffix.
-sed "s/@VERSION@/${version%%-*}/g" "$root/packaging/macos/Info.plist.in" >"$app/Contents/Info.plist"
+# rune-update compares CFBundleShortVersionString with the manifest version, so it keeps the
+# prerelease suffix. CFBundleVersion accepts digits and dots only.
+sed -e "s/@VERSION@/$version/g" -e "s/@BUNDLE_VERSION@/${version%%-*}/g" "$root/packaging/macos/Info.plist.in" >"$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 install -m644 "$root/LICENSE" "$app/Contents/Resources/LICENSE"
 install -m644 "$root/THIRD_PARTY_NOTICES.md" "$app/Contents/Resources/THIRD_PARTY_NOTICES.md"
@@ -98,35 +107,40 @@ codesign --verify --deep --strict "$app"
 
 if [[ -n "$profile" ]]; then
     ditto -c -k --keepParent "$app" "$tmp/Piluz.zip"
-    xcrun notarytool submit "$tmp/Piluz.zip" --keychain-profile "$profile" --wait
+    xcrun notarytool submit "$tmp/Piluz.zip" "${notary_args[@]}" --wait
     xcrun stapler staple "$app"
 fi
 
 base="Piluz-$version-macos-$arch"
 artifacts=("$base.dmg" "$base.app.tar.gz")
-rm -f "${out:?}/${base:?}.dmg" "${out:?}/${base:?}.app.tar.gz" \
-    "${out:?}/${base:?}.app.tar.zst" "${out:?}/SHA256SUMS.txt"
-
 mkdir "$tmp/dmg"
 ditto "$app" "$tmp/dmg/Piluz.app"
 ln -s /Applications "$tmp/dmg/Applications"
-hdiutil create -quiet -volname Piluz -srcfolder "$tmp/dmg" -format UDZO "$out/$base.dmg"
+hdiutil create -quiet -volname Piluz -srcfolder "$tmp/dmg" -format UDZO "$stage/$base.dmg"
 if [[ -n "$identity" ]]; then
-    codesign --force --timestamp --sign "$identity" "$out/$base.dmg"
+    codesign --force --timestamp --sign "$identity" "$stage/$base.dmg"
 fi
 if [[ -n "$profile" ]]; then
-    xcrun notarytool submit "$out/$base.dmg" --keychain-profile "$profile" --wait
-    xcrun stapler staple "$out/$base.dmg"
+    xcrun notarytool submit "$stage/$base.dmg" "${notary_args[@]}" --wait
+    xcrun stapler staple "$stage/$base.dmg"
 fi
 
 # COPYFILE_DISABLE keeps AppleDouble "._" files out of the archives.
-COPYFILE_DISABLE=1 tar -C "$out" -czf "$out/$base.app.tar.gz" Piluz.app
+COPYFILE_DISABLE=1 tar -C "$stage" -czf "$stage/$base.app.tar.gz" Piluz.app
 # rune-update unpacks .tar.zst, so the update manifest needs this one.
 if command -v zstd >/dev/null 2>&1; then
-    COPYFILE_DISABLE=1 tar -C "$out" --format=ustar -cf - Piluz.app |
-        zstd -q -19 -o "$out/$base.app.tar.zst"
+    COPYFILE_DISABLE=1 tar -C "$stage" --format=ustar -cf - Piluz.app |
+        zstd -q -19 -o "$stage/$base.app.tar.zst"
     artifacts+=("$base.app.tar.zst")
 fi
 
-(cd "$out" && shasum -a 256 "${artifacts[@]}" >SHA256SUMS.txt)
+(cd "$stage" && shasum -a 256 "${artifacts[@]}" >SHA256SUMS.txt)
+# Every step succeeded. Replace the earlier outputs, checksums last.
+rm -f "${out:?}/SHA256SUMS.txt" "${out:?}/${base:?}.app.tar.zst"
+rm -rf "${out:?}/Piluz.app"
+mv "$app" "$out/Piluz.app"
+for artifact in "${artifacts[@]}"; do
+    mv -f "$stage/$artifact" "$out/$artifact"
+done
+mv "$stage/SHA256SUMS.txt" "$out/SHA256SUMS.txt"
 echo "package-macos: wrote ${artifacts[*]} and SHA256SUMS.txt to $out"

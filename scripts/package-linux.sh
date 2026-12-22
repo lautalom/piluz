@@ -55,8 +55,11 @@ check_path --out "$out"
 
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
-appdir="${out:?}/Piluz.AppDir"
-rm -rf "${out:?}/Piluz.AppDir"
+# Everything is built in $stage, on the same filesystem as $out, and moved at the end.
+# A failed run leaves earlier outputs as they were.
+stage="$(mktemp -d "$out/.staging.XXXXXX")"
+trap 'rm -rf "${stage:?}"' EXIT
+appdir="$stage/Piluz.AppDir"
 
 icons="$root/packaging/icons"
 linux="$root/packaging/linux"
@@ -86,22 +89,27 @@ chmod 755 "$appdir/AppRun"
 
 base="piluz-$version-linux-x86_64"
 artifacts=("$base.tar.gz")
-# Drop outputs of an earlier run so a skipped step cannot leave a stale file behind.
-rm -f "${out:?}/${base:?}.tar.gz" "${out:?}/${base:?}.tar.zst" \
-    "${out:?}/${base:?}.AppImage" "${out:?}/SHA256SUMS.txt"
-
 # Fixed order, owner and mtime so the same inputs give the same archive.
 tar_args=(--sort=name --owner=0 --group=0 --numeric-owner --format=gnu
-    "--mtime=@${SOURCE_DATE_EPOCH:-0}" -C "$out" -cf - Piluz.AppDir)
-tar "${tar_args[@]}" | gzip -n -9 >"$out/$base.tar.gz"
+    "--mtime=@${SOURCE_DATE_EPOCH:-0}" -C "$stage" -cf - Piluz.AppDir)
+tar "${tar_args[@]}" | gzip -n -9 >"$stage/$base.tar.gz"
 if command -v zstd >/dev/null 2>&1; then
-    tar "${tar_args[@]}" | zstd -q -19 -o "$out/$base.tar.zst"
+    tar "${tar_args[@]}" | zstd -q -19 -o "$stage/$base.tar.zst"
     artifacts+=("$base.tar.zst")
 fi
 if command -v appimagetool >/dev/null 2>&1; then
-    ARCH=x86_64 appimagetool "$appdir" "$out/$base.AppImage"
+    ARCH=x86_64 appimagetool "$appdir" "$stage/$base.AppImage"
     artifacts+=("$base.AppImage")
 fi
 
-(cd "$out" && sha256sum "${artifacts[@]}" >SHA256SUMS.txt)
+(cd "$stage" && sha256sum "${artifacts[@]}" >SHA256SUMS.txt)
+# Every step succeeded. Replace the earlier outputs, checksums last. Removing the optional
+# outputs first keeps a skipped step from leaving a stale file behind.
+rm -f "${out:?}/SHA256SUMS.txt" "${out:?}/${base:?}.tar.zst" "${out:?}/${base:?}.AppImage"
+rm -rf "${out:?}/Piluz.AppDir"
+mv "$appdir" "$out/Piluz.AppDir"
+for artifact in "${artifacts[@]}"; do
+    mv -f "$stage/$artifact" "$out/$artifact"
+done
+mv "$stage/SHA256SUMS.txt" "$out/SHA256SUMS.txt"
 echo "package-linux: wrote ${artifacts[*]} and SHA256SUMS.txt to $out"

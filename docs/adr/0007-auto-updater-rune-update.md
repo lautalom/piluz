@@ -17,5 +17,5 @@ The `net` transport built into `rune-update` would add a second HTTP and TLS sta
 ## Open items
 
 - `docs/ground-truth.md` found no production user of `rune-update`. Test an update from one signed build to the next on Linux and macOS before shipping updates to users.
-- The Linux `.tar.zst` from `scripts/package-linux.sh` holds `Piluz.AppDir/usr/bin/piluz`. `rune-update` installs unpacked Linux builds from a `<root>/bin/<package>` layout or replaces an AppImage, so the release has to produce one of those two before Linux updates can work.
+- The Linux `.tar.zst` from `scripts/package-linux.sh` holds `Piluz.AppDir/usr/bin/piluz`. `rune-update` installs unpacked Linux builds from a `<root>/bin/<package>` layout or replaces an AppImage, so the release has to produce one of those two before Linux updates can work. Switching to either one also requires `.github/workflows/release.yml` to use the matching suffixed `rune-update` target key, `linux-x86_64-zst` or `linux-x86_64-appimage`, in place of `linux-x86_64`.
 - The release job publishes no delta patches.

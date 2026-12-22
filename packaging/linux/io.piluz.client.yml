@@ -1,3 +1,4 @@
+# Piluz, an unofficial native desktop client for Zulip. Not affiliated with Kandra Labs, Inc.
 # Flatpak manifest skeleton. It installs the tree that scripts/package-linux.sh stages in
 # dist/linux/Piluz.AppDir, so run that script first:
 #   flatpak-builder --user --install --force-clean build-flatpak packaging/linux/io.piluz.client.yml
