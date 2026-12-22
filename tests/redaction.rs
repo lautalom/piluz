@@ -533,7 +533,8 @@ fn raw_log_messages_are_scrubbed() {
         ],
     );
     assert!(out.contains("size=2"), "{out}");
-    assert!(out.contains("user_id=1"), "{out}");
+    assert!(out.contains("user_id=[REDACTED]"), "{out}");
+    assert!(out.contains("realm=[REDACTED]"), "{out}");
     assert!(out.contains("[REDACTED_EMAIL]"), "{out}");
 }
 
