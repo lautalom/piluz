@@ -95,6 +95,13 @@ impl Server {
         lock(&self.stats).arrivals.get(path).map_or(0, Vec::len)
     }
 
+    /// Time between each request for `path` and the one before it.
+    fn gaps(&self, path: &str) -> Vec<Duration> {
+        let stats = lock(&self.stats);
+        let arrivals = stats.arrivals.get(path).map_or(&[][..], Vec::as_slice);
+        arrivals.windows(2).map(|w| w[1] - w[0]).collect()
+    }
+
     fn most_running(&self, path: &str) -> usize {
         let stats = lock(&self.stats);
         stats.most_running.get(path).copied().unwrap_or(0)
@@ -330,6 +337,52 @@ async fn queues_that_expire_at_once_are_re_registered_with_backoff() -> TestResu
 }
 
 #[tokio::test]
+async fn an_event_before_each_expiry_does_not_skip_the_backoff() -> TestResult {
+    let server = Server::spawn(|req| async move {
+        match (req.path.as_str(), req.nth % 2) {
+            (REGISTER, _) => (200, register_json(90)),
+            // Every queue delivers one made-up event, then expires on the next poll.
+            (EVENTS, 0) => (200, events_json(r#"{"id":0,"type":"made_up"}"#)),
+            (EVENTS, _) => (400, BAD_QUEUE.to_owned()),
+            _ => (200, OK.to_owned()),
+        }
+    })
+    .await?;
+    let mut s = Session::start(server, 200, 1_000)?;
+    s.collect_for(Duration::from_secs(2)).await?;
+    // After the first, pauses of at least 200, 400, 500, and 500 ms.
+    let registrations = s.server.count(REGISTER);
+    assert!((3..=6).contains(&registrations), "{registrations} queues");
+    assert!(s.count(|s| matches!(s, SyncSignal::Event(_))) >= 2);
+    let attempts = s.backoff_attempts();
+    assert!(!attempts.is_empty());
+    assert_eq!(attempts, (2..2 + attempts.len() as u32).collect::<Vec<_>>());
+    s.stop().await
+}
+
+#[tokio::test]
+async fn an_expiry_after_delivering_events_for_a_while_recovers_at_once() -> TestResult {
+    let server = Server::spawn(|req| async move {
+        match (req.path.as_str(), req.nth % 2) {
+            (REGISTER, _) => (200, register_json(90)),
+            (EVENTS, 0) => (200, events_json(&message_event(0))),
+            (EVENTS, _) => {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                (400, BAD_QUEUE.to_owned())
+            }
+            _ => (200, OK.to_owned()),
+        }
+    })
+    .await?;
+    // Longer than `min_backoff`, far shorter than `max_backoff`.
+    let mut s = Session::start(server, 100, 60_000)?;
+    s.wait_for(4, |s| matches!(s, SyncSignal::QueueExpired))
+        .await?;
+    assert_eq!(s.backoff_attempts(), [0u32; 0]);
+    s.stop().await
+}
+
+#[tokio::test]
 async fn an_expiry_after_a_long_enough_life_is_not_held_against_the_server() -> TestResult {
     let server = Server::spawn(|req| async move {
         match req.path.as_str() {
@@ -365,13 +418,12 @@ async fn no_news(case: &str, body: impl Fn(usize) -> String + Send + Sync + 'sta
     // Two polls at once, then pauses of at least 100, 200, 400, 500, and 500 ms.
     let polls = s.server.count(EVENTS);
     assert!((3..=7).contains(&polls), "{case}: {polls} polls");
-    let attempts = s.backoff_attempts();
-    assert!(!attempts.is_empty(), "{case}");
-    assert_eq!(
-        attempts,
-        (1..1 + attempts.len() as u32).collect::<Vec<_>>(),
-        "{case}"
-    );
+    for (gap, at_least) in s.server.gaps(EVENTS).iter().skip(1).zip([100, 200, 400]) {
+        assert!(*gap >= Duration::from_millis(at_least), "{case}: {gap:?}");
+    }
+    // The Account stays connected: `Backoff` would block sends and edits.
+    assert_eq!(s.backoff_attempts(), [0u32; 0], "{case}");
+    assert_eq!(s.count(is_connected), 1, "{case}");
     assert_eq!(s.count(|s| matches!(s, SyncSignal::Event(_))), 0, "{case}");
     assert_eq!(s.count(|s| matches!(s, SyncSignal::Error(_))), 0, "{case}");
     s.stop().await
@@ -391,7 +443,7 @@ async fn polls_that_return_at_once_without_news_back_off() -> TestResult {
 }
 
 #[tokio::test]
-async fn news_after_empty_polls_reports_connected_and_resets_the_backoff() -> TestResult {
+async fn news_after_empty_polls_resets_the_pacing() -> TestResult {
     let server = Server::spawn(|req| async move {
         match (req.path.as_str(), req.nth) {
             (REGISTER, _) => (200, register_json(90)),
@@ -403,18 +455,19 @@ async fn news_after_empty_polls_reports_connected_and_resets_the_backoff() -> Te
         }
     })
     .await?;
-    let mut s = Session::start(server, 300, 1_000)?;
-    s.wait_for(3, |s| {
-        matches!(
-            s,
-            SyncSignal::ConnectionState(ConnectionState::Backoff { .. })
-        )
-    })
-    .await?;
-    assert_eq!(s.backoff_attempts(), [1, 2, 1]);
-    // Connected again before the idle poll, which would otherwise look like an outage.
-    s.wait_for(4, is_connected).await?;
-    assert_eq!(s.seen.last().map(is_connected), Some(true));
+    let mut s = Session::start(server, 300, 5_000)?;
+    let deadline = Instant::now() + WAIT;
+    while s.server.count(EVENTS) < 7 {
+        assert!(Instant::now() < deadline, "polling stopped");
+        s.collect_for(Duration::from_millis(5)).await?;
+    }
+    let gaps = s.server.gaps(EVENTS);
+    let ms = Duration::from_millis;
+    assert!(gaps[1] >= ms(150) && gaps[2] >= ms(300), "{gaps:?}");
+    // The first pause again (150 to 300 ms). Without the reset it would be 600 ms or more.
+    assert!(gaps[5] >= ms(150) && gaps[5] < ms(600), "{gaps:?}");
+    assert_eq!(s.backoff_attempts(), [0u32; 0]);
+    assert_eq!(s.count(is_connected), 1);
     s.stop().await
 }
 
@@ -605,6 +658,24 @@ async fn server_error_text_never_reaches_an_error_signal() -> TestResult {
         if let SyncSignal::Error(text) = signal {
             assert_eq!(text, "HTTP 400 (BAD_REQUEST)");
         }
+    }
+    for (url, expected) in [
+        ("/user_uploads/1/a.png", "HTTP 400"),
+        ("https://evil.test/user_uploads/1/a.png", "invalid URL"),
+    ] {
+        s.sup.send(SyncCommand::FetchMedia {
+            url: url.to_owned(),
+        })?;
+        let failed = SyncSignal::MediaFetched {
+            url: url.to_owned(),
+            result: Err(expected.to_owned()),
+        };
+        s.wait_for(
+            1,
+            |s| matches!(s, SyncSignal::MediaFetched { url: u, .. } if u == url),
+        )
+        .await?;
+        assert_eq!(s.count(|s| *s == failed), 1, "{:?}", s.seen.last());
     }
     s.stop().await
 }

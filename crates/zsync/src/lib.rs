@@ -8,7 +8,7 @@
 //!
 //! The server is not trusted to pace the loop. The long-poll timeout it asks for is clamped,
 //! queues that keep expiring and polls that keep returning at once without news are retried
-//! with the same backoff as errors, and only a fixed number of fetches and writes run at a
+//! after the same delays as errors, and only a fixed number of fetches and writes run at a
 //! time.
 
 use std::collections::VecDeque;
@@ -312,8 +312,8 @@ pub enum SyncSignal {
         channel_id: ChannelId,
         topics: Vec<ChannelTopicDto>,
     },
-    /// The result of [`SyncCommand::FetchMedia`]. The error text never holds the URL or the
-    /// response body.
+    /// The result of [`SyncCommand::FetchMedia`]. The error text comes from
+    /// [`safe_write_error`], so it never holds the URL or the response body.
     MediaFetched {
         url: String,
         result: Result<Vec<u8>, String>,
@@ -725,7 +725,7 @@ async fn run_fetch(
             let result = client
                 .fetch_authorized_bytes(&url)
                 .await
-                .map_err(|err| err.to_string());
+                .map_err(|err| safe_write_error(&err));
             SyncSignal::MediaFetched { url, result }
         }
         _ => return,
@@ -1088,7 +1088,7 @@ impl Loop {
 
     async fn run(mut self) {
         let mut attempt: u32 = 0;
-        // Expiries since a queue last delivered an event or lived for `max_backoff`.
+        // Expiries in a row of queues that were not healthy (see the expiry arm below).
         let mut consecutive_queue_expiries: u32 = 0;
         'register: loop {
             if let Flow::Stop = self.emit(SyncSignal::ConnectionState(ConnectionState::Connecting))
@@ -1115,6 +1115,7 @@ impl Loop {
                 self.config.longpoll_padding,
             );
             let registered_at = Instant::now();
+            let mut queue_delivered = false;
             // Polls in a row that came back at once without a new event.
             let mut consecutive_no_progress: u32 = 0;
             tracing::info!(
@@ -1162,9 +1163,7 @@ impl Loop {
                                 return;
                             }
                         }
-                        if progressed {
-                            consecutive_queue_expiries = 0;
-                        }
+                        queue_delivered |= progressed;
                         // An empty answer after a real wait is how an idle long-poll ends.
                         if progressed || poll_started.elapsed() >= self.config.min_backoff {
                             consecutive_no_progress = 0;
@@ -1172,16 +1171,16 @@ impl Loop {
                         }
                         consecutive_no_progress = consecutive_no_progress.saturating_add(1);
                         if consecutive_no_progress >= 2 {
-                            if let Flow::Stop =
-                                self.backoff(consecutive_no_progress - 1, None).await
-                            {
+                            // The server is answering, so this is only a pause: reporting
+                            // `Backoff` would block sends and edits in the app.
+                            let delay = retry_delay(
+                                consecutive_no_progress - 1,
+                                None,
+                                &self.config,
+                                self.jitter.next_unit(),
+                            );
+                            if self.drive(tokio::time::sleep(delay)).await.is_none() {
                                 self.stop_with_queue(&client, &queue_id).await;
-                                return;
-                            }
-                            // The server is answering, so the Account is not offline.
-                            if let Flow::Stop =
-                                self.emit(SyncSignal::ConnectionState(ConnectionState::Connected))
-                            {
                                 return;
                             }
                         }
@@ -1196,7 +1195,13 @@ impl Loop {
                         if let Flow::Stop = self.emit(SyncSignal::QueueExpired) {
                             return;
                         }
-                        if registered_at.elapsed() >= self.config.max_backoff {
+                        // A healthy queue delivered an event and lived for `min_backoff`, or
+                        // lived for `max_backoff`. An event alone proves nothing: a server can
+                        // make one up for every queue it is about to expire.
+                        let lived = registered_at.elapsed();
+                        if lived >= self.config.max_backoff
+                            || (queue_delivered && lived >= self.config.min_backoff)
+                        {
                             consecutive_queue_expiries = 0;
                         }
                         consecutive_queue_expiries = consecutive_queue_expiries.saturating_add(1);

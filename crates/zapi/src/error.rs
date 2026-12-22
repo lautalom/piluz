@@ -57,8 +57,8 @@ const SECRET_MARKERS: &[&str] = &[
     "%2fuser_uploads%2ftemporary%2f",
 ];
 
-/// Words that introduce an echo of a request's narrow, compared ignoring ASCII case. A narrow
-/// holds search text and Topic names with spaces in them, so the rest of the message goes too.
+/// Whole words that introduce an echo of a request's narrow, compared ignoring ASCII case. A
+/// narrow holds search text and Topic names with spaces in them, so the rest of the message goes too.
 const NARROW_MARKERS: &[&str] = &["narrow", "operand"];
 
 /// Longest server error message, in bytes, kept in an [`ApiError`].
@@ -67,14 +67,18 @@ pub(crate) const MAX_SERVER_MESSAGE_BYTES: usize = 512;
 /// Shortest run of ASCII letters and digits treated as a secret (Zulip API keys have 32).
 const MIN_TOKEN_RUN: usize = 32;
 
-/// True when `word` contains one of `markers`, which are lowercase.
-fn contains_marker(word: &str, markers: &[&str]) -> bool {
-    let lower = word.to_ascii_lowercase();
-    markers.iter().any(|m| lower.contains(m))
+/// True when `token` has one of [`NARROW_MARKERS`] as a whole word. Punctuation separates
+/// words, so `'narrow':` and compact JSON such as `{"operand":"x"}` match and `narrowed` does
+/// not.
+fn starts_narrow_echo(token: &str) -> bool {
+    token
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| NARROW_MARKERS.iter().any(|m| word.eq_ignore_ascii_case(m)))
 }
 
 fn looks_secret(word: &str) -> bool {
-    if contains_marker(word, SECRET_MARKERS) {
+    let lower = word.to_ascii_lowercase();
+    if SECRET_MARKERS.iter().any(|m| lower.contains(m)) {
         return true;
     }
     let mut run = 0;
@@ -101,7 +105,7 @@ fn looks_secret(word: &str) -> bool {
 fn scrub_server_message(message: &str) -> String {
     let mut words = Vec::new();
     for word in message.split_whitespace() {
-        if contains_marker(word, NARROW_MARKERS) {
+        if starts_narrow_echo(word) {
             words.push("[REDACTED]");
             break;
         }
@@ -219,6 +223,18 @@ mod tests {
             (
                 r#"Bad value {"operand": "my secret plan", "operator": "search"}"#,
                 "Bad value [REDACTED]",
+            ),
+            (
+                r#"Bad value [{"negated":false,"operand":"my secret plan"}]"#,
+                "Bad value [REDACTED]",
+            ),
+            ("Invalid narrow: secret", "Invalid [REDACTED]"),
+            ("Invalid NARROW=[secret plan]", "Invalid [REDACTED]"),
+            ("'narrow' operand secret", "[REDACTED]"),
+            ("Bad Operand, secret plan", "Bad [REDACTED]"),
+            (
+                "Results were narrowed by narrower operands",
+                "Results were narrowed by narrower operands",
             ),
         ] {
             assert_eq!(scrub_server_message(input), expected);

@@ -34,8 +34,11 @@ fn the_signing_keychain_is_deleted_right_after_packaging() -> Result<(), Box<dyn
         "{cleanup}"
     );
     let keychain = "\"$RUNNER_TEMP/release.keychain-db\"";
+    // The file goes too when `security` cannot delete a half-created keychain.
     assert!(
-        cleanup.contains(&format!("security delete-keychain {keychain} || true")),
+        cleanup.contains(&format!(
+            "security delete-keychain {keychain} || true\n          rm -f {keychain}\n"
+        )),
         "{cleanup}"
     );
     assert!(
