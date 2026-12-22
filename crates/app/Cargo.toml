@@ -62,5 +62,13 @@ path = "../../tests/m3_write.rs"
 name = "m3_docker"
 path = "../../tests/m3_docker.rs"
 
+[[test]]
+name = "m4_daily"
+path = "../../tests/m4_daily.rs"
+
+[[test]]
+name = "m4_docker"
+path = "../../tests/m4_docker.rs"
+
 [lints]
 workspace = true

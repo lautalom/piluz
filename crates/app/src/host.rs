@@ -16,12 +16,15 @@ use zapi::{
     SecretString, SubmessageDto, ZulipClient, ZulipEvent,
 };
 use zmodel::{
-    AccountId, AccountState, AppState, CachedMessagesLoaded, ChannelId, ConnectionChanged,
-    ConnectionState, ConversationKey, DraftKey, DraftLoaded, Effect, HISTORY_PAGE, HistoryLoaded,
-    MessageId, MessageView, ModelInput, QueueReset, SendFinished, TopicSummary, TopicsLoaded,
-    UiAction, UserId, VisibilityPolicy, reduce,
+    AccountId, AccountState, ActiveView, AppState, CachedMessagesLoaded, ChannelId,
+    ConnectionChanged, ConnectionState, ConversationKey, DraftKey, DraftLoaded, Effect,
+    HISTORY_PAGE, HistoryLoaded, MessageId, MessageView, ModelInput, QueueReset, SendFinished,
+    TopicSummary, TopicsLoaded, UiAction, UserId, VisibilityPolicy, reduce,
 };
-use zplatform::{SecretStore, StoredCredentials};
+use zplatform::{
+    DeepLinkTarget, MemoryNotifier, MemoryTrayController, NotificationRequest, Notifier,
+    SecretStore, StoredCredentials, TrayController,
+};
 use zstore::{
     AccountIndex, AccountIndexEntry, AccountStore, CachedDmConversation, MediaCache,
     SidebarSnapshot, StoredMessage, StoredSubmessage, account_db_path,
@@ -33,6 +36,13 @@ use crate::{derive_account_id, resolve_data_dir, resolve_external_url, validate_
 
 /// `sync_state` key holding the open Conversation as JSON.
 const ACTIVE_CONVERSATION_KEY: &str = "active_conversation";
+/// `sync_state` key holding the auto-mark-read setting: `"1"` or `"0"`.
+const AUTO_MARK_READ_KEY: &str = "auto_mark_read";
+/// How long messages must stay seen, with no newer ones scrolling in, before they are marked
+/// read.
+const DEFAULT_SEEN_DEBOUNCE: Duration = Duration::from_millis(500);
+/// Shown in a notification title for Zulip's empty "general chat" Topic.
+const EMPTY_TOPIC_LABEL: &str = "general chat";
 /// Longest typing wakeup timer. A later expiry is re-armed by the poll after the wakeup.
 const MAX_TYPING_WAKEUP_MS: u64 = 3_600_000;
 /// Upper bound for stopping every supervisor (each deletes its queue with a 5 s limit).
@@ -82,6 +92,8 @@ enum HostEvent {
         filename: String,
         result: Result<Vec<u8>, String>,
     },
+    /// A clicked notification's `piluz://` link, from the notification click handler.
+    NotificationClicked(String),
 }
 
 /// The state Rune runs: model, view projection, stores, and background work.
@@ -115,6 +127,20 @@ pub struct AppHost {
     /// The typing deadline (model time) the pending wakeup timer is set for, and the handle
     /// that cancels it.
     typing_wakeup: Option<(u64, tokio::task::AbortHandle)>,
+    notifier: Arc<dyn Notifier>,
+    tray: Box<dyn TrayController>,
+    /// Display math renders for this window.
+    math: zui::MathClient,
+    /// Whether the main window is focused, as reported by the window system.
+    window_focused: bool,
+    /// How long seen messages wait before they are marked read.
+    seen_debounce: Duration,
+    /// Messages seen on screen and not yet marked read, with the Account they belong to and
+    /// when the debounce ends.
+    pending_seen: Option<(AccountId, Vec<MessageId>, Instant)>,
+    /// The debounce deadline the pending wakeup timer is set for, and the handle that
+    /// cancels it.
+    seen_wakeup: Option<(Instant, tokio::task::AbortHandle)>,
     /// Commands that found no supervisor, kept so unit tests can see what the model asked
     /// for while offline.
     #[cfg(test)]
@@ -129,6 +155,11 @@ impl fmt::Debug for AppHost {
             .field("offline_scene", &self.offline_scene)
             .field("runtime", &self.runtime.is_some())
             .field("pending_images", &self.pending_images.len())
+            .field("window_focused", &self.window_focused)
+            .field(
+                "pending_seen",
+                &self.pending_seen.as_ref().map_or(0, |p| p.1.len()),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -480,6 +511,125 @@ fn open_external(url: &Url) {
     }
 }
 
+/// Sender names of the messages persisted in one effect batch, for notifications about
+/// messages outside the open Conversation. Empty unless the batch notifies.
+fn notification_senders(fx: &[Effect]) -> BTreeMap<(AccountId, MessageId), String> {
+    if !fx.iter().any(|e| matches!(e, Effect::Notify { .. })) {
+        return BTreeMap::new();
+    }
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::PersistMessages { account, messages } => Some((account, messages)),
+            _ => None,
+        })
+        .flat_map(|(account, messages)| {
+            messages.iter().map(move |m| {
+                (
+                    (account.clone(), MessageId(m.id)),
+                    m.sender_full_name.clone(),
+                )
+            })
+        })
+        .collect()
+}
+
+/// Splits the model's FTS5 expression (quoted strings, each optionally preceded by `NOT`)
+/// into the words to match and the lowercased phrases to leave out. `zstore` quotes every
+/// word itself, so negations are applied to the results instead.
+fn split_fts_query(fts_query: &str) -> (Vec<String>, Vec<String>) {
+    let mut words = Vec::new();
+    let mut negated = Vec::new();
+    let mut rest = fts_query.trim_start();
+    while !rest.is_empty() {
+        let negate = match rest.strip_prefix("NOT ") {
+            Some(after) => {
+                rest = after.trim_start();
+                true
+            }
+            None => false,
+        };
+        let text = if let Some(body) = rest.strip_prefix('"') {
+            let mut text = String::new();
+            let mut end = body.len();
+            let mut chars = body.char_indices().peekable();
+            while let Some((i, c)) = chars.next() {
+                if c != '"' {
+                    text.push(c);
+                } else if chars.peek().is_some_and(|(_, next)| *next == '"') {
+                    chars.next();
+                    text.push('"');
+                } else {
+                    end = i + 1;
+                    break;
+                }
+            }
+            rest = body[end..].trim_start();
+            text
+        } else {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let word = rest[..end].to_owned();
+            rest = rest[end..].trim_start();
+            word
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        if negate {
+            negated.push(text.to_lowercase());
+        } else {
+            words.push(text);
+        }
+    }
+    (words, negated)
+}
+
+/// The cached rows of `ids`, in the order given. `zstore` reads rows by Conversation, so each
+/// ID is looked up in the Conversations the Account knows: those of messages in memory and
+/// the open one first, then every Topic and Direct Message in the sidebar.
+fn load_cached_by_ids(
+    store: &AccountStore,
+    acct: &AccountState,
+    ids: &[MessageId],
+) -> Vec<StoredMessage> {
+    let mut seen = BTreeSet::new();
+    let candidates = acct
+        .active_conversation
+        .iter()
+        .cloned()
+        .chain(acct.messages.iter().map(|m| m.conversation.clone()))
+        .chain(acct.feed_messages.iter().map(|m| m.conversation.clone()))
+        .chain(acct.topics.iter().flat_map(|(channel, topics)| {
+            topics
+                .iter()
+                .map(|t| ConversationKey::channel_topic(*channel, t.name.clone()))
+        }))
+        .chain(acct.dm_conversations.iter().map(|d| d.key.clone()));
+    let mut convs = Vec::new();
+    for conv in candidates {
+        if seen.insert(conv.clone()) {
+            convs.push(conv);
+        }
+    }
+    let mut out = Vec::with_capacity(ids.len());
+    'ids: for id in ids {
+        for conv in &convs {
+            match store.load_messages_before(conv, MessageId(id.0.saturating_add(1)), 1) {
+                Ok(rows) => {
+                    if let Some(row) = rows.into_iter().find(|r| r.id == *id) {
+                        out.push(row);
+                        continue 'ids;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(account = %acct.id, error = %err, "could not read search results");
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
 impl AppHost {
     fn empty(data_dir: Option<PathBuf>, secret_store: Arc<dyn SecretStore>) -> Self {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
@@ -504,9 +654,57 @@ impl AppHost {
             media_dirty: true,
             started_at: Instant::now(),
             typing_wakeup: None,
+            notifier: Arc::new(MemoryNotifier::new()),
+            tray: Box::new(MemoryTrayController::new()),
+            math: zui::MathClient::default(),
+            window_focused: false,
+            seen_debounce: DEFAULT_SEEN_DEBOUNCE,
+            pending_seen: None,
+            seen_wakeup: None,
             #[cfg(test)]
             dropped_commands: Vec::new(),
         }
+    }
+
+    /// Replaces the notification backend (an in-memory recorder by default).
+    pub fn with_notifier(mut self, notifier: Arc<dyn Notifier>) -> Self {
+        self.notifier = notifier;
+        self
+    }
+
+    /// Replaces the tray badge backend (an in-memory recorder by default).
+    pub fn with_tray(mut self, tray: Box<dyn TrayController>) -> Self {
+        self.tray = tray;
+        self
+    }
+
+    /// Records whether the main window is focused. Losing focus drops messages waiting to be
+    /// marked read; gaining it queues the unread messages on screen again, since nothing
+    /// scrolled while the window was in the background.
+    pub fn set_window_focused(&mut self, focused: bool) {
+        let was_focused = self.window_focused;
+        self.window_focused = focused;
+        if !focused {
+            self.pending_seen = None;
+            self.cancel_seen_wakeup();
+        } else if !was_focused {
+            self.view.recheck_visible_rows();
+        }
+    }
+
+    /// How long seen messages wait before they are marked read (500 ms by default).
+    pub fn set_seen_debounce(&mut self, debounce: Duration) {
+        self.seen_debounce = debounce;
+    }
+
+    /// Wakes the UI thread when a display math render finishes.
+    pub fn set_math_waker(&mut self, waker: Waker) {
+        self.math.set_waker(waker);
+    }
+
+    /// Whether display math finished rendering since the last call, so the view must redraw.
+    pub fn poll_math(&mut self) -> bool {
+        self.math.changed()
     }
 
     /// Builds the host from the local cache alone: no network and no keychain access.
@@ -560,7 +758,62 @@ impl AppHost {
             }
         };
         host.allow_external_open = true;
+        // Scripted and offscreen runs stay away from the notification server and the
+        // launcher badge.
+        if !rune::is_headless() {
+            host.notifier = Arc::from(zplatform::default_notifier());
+            host.tray = zplatform::default_tray_controller();
+        }
         host
+    }
+
+    /// Routes clicks on this app's notifications to the UI thread as deep links. Call it
+    /// after [`Self::start_runtime`] so the click can wake the event loop.
+    pub fn install_notification_click_handler(&self) {
+        let events = self.events_tx.clone();
+        let waker = self.waker.clone();
+        zplatform::install_click_handler(move |link| {
+            if events.send(HostEvent::NotificationClicked(link)).is_ok() {
+                wake(&waker);
+            }
+        });
+    }
+
+    /// Opens the Conversation a `piluz://` link names, switching to its Account first.
+    /// Returns false for a malformed link or an Account this host does not have.
+    pub fn handle_deep_link(&mut self, url: &str) -> bool {
+        let Some(target) = zplatform::parse_deep_link(url) else {
+            tracing::info!("ignored a malformed deep link");
+            return false;
+        };
+        let (account, conv) = match target {
+            DeepLinkTarget::ChannelTopic {
+                account_id,
+                channel_id,
+                topic,
+            } => (
+                AccountId(account_id),
+                ConversationKey::channel_topic(ChannelId(channel_id), topic),
+            ),
+            DeepLinkTarget::DirectMessage {
+                account_id,
+                user_ids,
+            } => (
+                AccountId(account_id),
+                ConversationKey::direct_message(user_ids.into_iter().map(UserId)),
+            ),
+        };
+        if self.app_state.account(&account).is_none() {
+            tracing::info!("ignored a deep link for an unknown account");
+            return false;
+        }
+        self.view.login.open = false;
+        if self.app_state.active_account.as_ref() != Some(&account) {
+            self.reduce_and_run(ModelInput::Ui(UiAction::SelectAccount(account)));
+        }
+        self.open_conversation(conv);
+        self.view.sync_from_app_state(&self.app_state);
+        true
     }
 
     /// Opens one cached Account and returns how many messages it loaded.
@@ -595,6 +848,21 @@ impl AppHost {
             .and_then(|json| serde_json::from_str::<ConversationKey>(&json).ok())
             .or_else(|| newest_cached_conversation(&acct));
         self.app_state.accounts.push(acct);
+        match store.sync_value(AUTO_MARK_READ_KEY) {
+            Ok(Some(value)) if value == "1" || value == "0" => {
+                reduce(
+                    &mut self.app_state,
+                    ModelInput::AutoMarkReadLoaded {
+                        account: id.clone(),
+                        enabled: value == "1",
+                    },
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(account = %id, error = %err, "could not read the auto-mark-read setting");
+            }
+        }
         // Saved Drafts show at once, before any network call.
         match store.load_drafts() {
             Ok(drafts) => {
@@ -626,7 +894,7 @@ impl AppHost {
             return 0;
         };
         if let Some(acct) = self.app_state.account_mut(&id) {
-            acct.active_conversation = Some(conv.clone());
+            acct.set_active_view(Some(ActiveView::Conversation(conv.clone())));
             acct.messages.reset(Some(conv.clone()));
         }
         self.load_cached_messages(&id, &conv, None)
@@ -676,6 +944,7 @@ impl AppHost {
     /// the keychain.
     pub fn reset_offline_scene(&mut self) {
         self.shutdown();
+        self.pending_seen = None;
         self.accounts.clear();
         self.index = None;
         self.app_state = AppState::default();
@@ -707,6 +976,14 @@ impl AppHost {
         self.reset_offline_scene();
         self.app_state = zui::demo_write_app_state();
         self.view = PiluzViewState::demo_write();
+    }
+
+    /// The `m4-daily` scene: two Organizations, virtual views, a starred message with display
+    /// math, and an unread mention.
+    pub fn show_demo_daily_driver(&mut self) {
+        self.reset_offline_scene();
+        self.app_state = zui::demo_daily_driver_app_state();
+        self.view = PiluzViewState::demo_daily_driver();
     }
 
     /// The `login` scene: no Organization, login form open.
@@ -908,6 +1185,7 @@ impl AppHost {
         full |= acted && !text_only;
         full |= self.drain_login();
         full |= self.drain_uploads();
+        full |= self.drain_seen();
         self.drain_open_urls();
         let mut changed = full || acted;
         if full {
@@ -930,6 +1208,12 @@ impl AppHost {
             HostEvent::Sync(account, signal) => self.on_signal(account, signal),
             HostEvent::ClientReady { account, client } => self.spawn_supervisor(&account, client),
             HostEvent::LoginSucceeded(success) => self.finish_login(*success),
+            HostEvent::NotificationClicked(link) => {
+                self.handle_deep_link(&link);
+                if self.allow_external_open && !self.offline_scene {
+                    zplatform::bring_to_front();
+                }
+            }
             HostEvent::LoginFailed(reason) => {
                 tracing::info!("sign-in failed");
                 self.fail_login(reason);
@@ -1182,12 +1466,27 @@ impl AppHost {
                     result,
                 });
             }
-            // Not routed to the model yet.
-            signal @ (SyncSignal::FeedLoaded { .. }
-            | SyncSignal::FlagsUpdated { .. }
-            | SyncSignal::UserTopicUpdated { .. }
-            | SyncSignal::SubmessagePosted { .. }) => {
-                tracing::debug!(?signal, "sync signal not handled yet");
+            SyncSignal::FeedLoaded { view, response } => {
+                self.reduce_and_run(ModelInput::FeedLoaded {
+                    account: id,
+                    view,
+                    messages: response.messages,
+                    found_oldest: response.found_oldest,
+                    found_newest: response.found_newest,
+                });
+            }
+            SyncSignal::FlagsUpdated { result } | SyncSignal::UserTopicUpdated { result } => {
+                self.reduce_and_run(ModelInput::FlagsUpdated {
+                    account: id,
+                    result,
+                });
+            }
+            SyncSignal::SubmessagePosted { message_id, result } => {
+                self.reduce_and_run(ModelInput::SubmessagePosted {
+                    account: id,
+                    message_id,
+                    result,
+                });
             }
         }
     }
@@ -1215,12 +1514,12 @@ impl AppHost {
         self.run_effects(fx);
         self.save_snapshot(id);
         // A fresh Account has nothing open yet: open its newest Topic so its last page of
-        // messages loads without a click.
+        // messages loads without a click. A virtual view opened meanwhile is left alone.
         let is_active = self.app_state.active_account.as_ref() == Some(id);
         let idle = self
             .app_state
             .account(id)
-            .is_some_and(|a| a.active_conversation.is_none());
+            .is_some_and(|a| a.active_view.is_none());
         if is_active
             && idle
             && let Some(conv) = newest
@@ -1229,11 +1528,12 @@ impl AppHost {
         }
     }
 
-    /// Carries out model effects: fetches and writes go to the supervisor, Drafts and
-    /// `*Local` effects to the Account's cache. A write that finds no supervisor fails at
-    /// once, so the model never waits on a result that cannot come. Flags, Topic visibility,
-    /// notifications, and the tray badge are not wired yet.
+    /// Carries out model effects: fetches and writes go to the supervisor, Drafts, settings,
+    /// and `*Local` effects to the Account's cache, notifications and the badge to the
+    /// platform backends. A write that finds no supervisor fails at once, so the model never
+    /// waits on a result that cannot come.
     fn run_effects(&mut self, fx: Vec<Effect>) {
+        let senders = notification_senders(&fx);
         for effect in fx {
             match effect {
                 Effect::PersistDraft { account, key, text } => {
@@ -1438,16 +1738,130 @@ impl AppHost {
                         store.append_submessage(&stored)
                     });
                 }
-                Effect::MarkFlags { .. }
-                | Effect::UpdateUserTopic { .. }
-                | Effect::Notify { .. }
-                | Effect::SetTrayBadge { .. } => {}
-                // M4 effects; the host wiring lands in a later wave.
-                Effect::FetchFeed { .. }
-                | Effect::SearchLocal { .. }
-                | Effect::MarkFlagsForNarrow { .. }
-                | Effect::PostSubmessage { .. }
-                | Effect::PersistAutoMarkRead { .. } => {}
+                Effect::FetchFeed {
+                    account,
+                    view,
+                    query,
+                } => {
+                    let command = SyncCommand::FetchFeed {
+                        view: view.clone(),
+                        query,
+                    };
+                    if !self.send_command(&account, command) {
+                        // Nothing will answer: an empty page ends the loading state.
+                        self.reduce_and_run(ModelInput::FeedLoaded {
+                            account,
+                            view,
+                            messages: Vec::new(),
+                            found_oldest: true,
+                            found_newest: true,
+                        });
+                    }
+                }
+                Effect::SearchLocal {
+                    account,
+                    query,
+                    fts_query,
+                } => {
+                    let messages = self.search_local(&account, &fts_query);
+                    self.reduce_and_run(ModelInput::LocalSearchLoaded {
+                        account,
+                        query,
+                        messages,
+                    });
+                }
+                Effect::MarkFlags {
+                    account,
+                    message_ids,
+                    op,
+                    flag,
+                } => {
+                    let command = SyncCommand::MarkFlags {
+                        message_ids,
+                        op,
+                        flag,
+                    };
+                    if !self.send_command(&account, command) {
+                        self.reduce_and_run(ModelInput::FlagsUpdated {
+                            account,
+                            result: Err(OFFLINE_WRITE.to_owned()),
+                        });
+                    }
+                }
+                Effect::MarkFlagsForNarrow { account, request } => {
+                    if !self.send_command(&account, SyncCommand::MarkFlagsForNarrow { request }) {
+                        self.reduce_and_run(ModelInput::FlagsUpdated {
+                            account,
+                            result: Err(OFFLINE_WRITE.to_owned()),
+                        });
+                    }
+                }
+                Effect::UpdateUserTopic {
+                    account,
+                    channel_id,
+                    topic,
+                    policy,
+                } => {
+                    let command = SyncCommand::UpdateUserTopic {
+                        channel_id,
+                        topic,
+                        policy,
+                    };
+                    if !self.send_command(&account, command) {
+                        self.reduce_and_run(ModelInput::FlagsUpdated {
+                            account,
+                            result: Err(OFFLINE_WRITE.to_owned()),
+                        });
+                    }
+                }
+                Effect::PostSubmessage {
+                    account,
+                    message_id,
+                    msg_type,
+                    content,
+                } => {
+                    let command = SyncCommand::PostSubmessage {
+                        message_id,
+                        msg_type,
+                        content,
+                    };
+                    if !self.send_command(&account, command) {
+                        self.reduce_and_run(ModelInput::SubmessagePosted {
+                            account,
+                            message_id,
+                            result: Err(OFFLINE_WRITE.to_owned()),
+                        });
+                    }
+                }
+                Effect::PersistAutoMarkRead { account, enabled } => {
+                    let value = if enabled { "1" } else { "0" };
+                    self.with_store(&account, "save the auto-mark-read setting", |store| {
+                        store.set_sync_value(AUTO_MARK_READ_KEY, value)
+                    });
+                    if !enabled && self.pending_seen.as_ref().is_some_and(|p| p.0 == account) {
+                        self.pending_seen = None;
+                        self.cancel_seen_wakeup();
+                    }
+                }
+                Effect::SetTrayBadge { count } => {
+                    if let Err(err) = self.tray.set_badge_count(count) {
+                        tracing::debug!(error = %err, "could not set the tray badge");
+                    }
+                }
+                Effect::Notify {
+                    account,
+                    conversation,
+                    message_id,
+                } => {
+                    let Some(req) =
+                        self.notification_request(&account, &conversation, message_id, &senders)
+                    else {
+                        continue;
+                    };
+                    if let Err(err) = self.notifier.notify(req) {
+                        tracing::debug!(account = %account, error = %err, "could not show a notification");
+                    }
+                }
             }
         }
     }
@@ -1494,6 +1908,193 @@ impl AppHost {
         };
         let rows = stored_rows(messages, &realm_url);
         self.with_store(id, "cache messages", |store| store.upsert_messages(&rows));
+    }
+
+    /// The notification for a new message, or `None` when the user is already looking at its
+    /// Conversation. Message text is never included: the body names only the sender.
+    fn notification_request(
+        &self,
+        account: &AccountId,
+        conversation: &ConversationKey,
+        message_id: MessageId,
+        senders: &BTreeMap<(AccountId, MessageId), String>,
+    ) -> Option<NotificationRequest> {
+        let acct = self.app_state.account(account)?;
+        let looking = self.window_focused
+            && self.app_state.active_account.as_ref() == Some(account)
+            && acct.active_view == Some(ActiveView::Conversation(conversation.clone()));
+        if looking {
+            return None;
+        }
+        let sender = acct
+            .messages
+            .get(message_id)
+            .map(|m| m.sender_name.clone())
+            .or_else(|| senders.get(&(account.clone(), message_id)).cloned())
+            .filter(|name| !name.trim().is_empty());
+        let (title, body, target) = match conversation {
+            ConversationKey::ChannelTopic { channel_id, topic } => {
+                let channel = acct
+                    .channels
+                    .get(channel_id)
+                    .map_or("channel", |c| c.name.as_str());
+                let label = if topic.is_empty() {
+                    EMPTY_TOPIC_LABEL
+                } else {
+                    topic.as_str()
+                };
+                let body = match &sender {
+                    Some(name) => format!("New message from {name}"),
+                    None => "New message".to_owned(),
+                };
+                let target = DeepLinkTarget::ChannelTopic {
+                    account_id: account.0.clone(),
+                    channel_id: channel_id.0,
+                    topic: topic.clone(),
+                };
+                (format!("#{channel} › {label}"), body, target)
+            }
+            ConversationKey::DirectMessage(users) => {
+                let title = sender
+                    .clone()
+                    .unwrap_or_else(|| "Direct message".to_owned());
+                let body = match &sender {
+                    Some(name) => format!("New direct message from {name}"),
+                    None => "New direct message".to_owned(),
+                };
+                let target = DeepLinkTarget::DirectMessage {
+                    account_id: account.0.clone(),
+                    user_ids: users.iter().map(|u| u.0).collect(),
+                };
+                (title, body, target)
+            }
+        };
+        let title = if self.app_state.accounts.len() > 1 && !acct.realm_name.is_empty() {
+            format!("{}: {title}", acct.realm_name)
+        } else {
+            title
+        };
+        let deep_link = Some(zplatform::format_deep_link(&target));
+        Some(NotificationRequest {
+            title,
+            body,
+            tag: deep_link.clone(),
+            deep_link,
+        })
+    }
+
+    /// Offline search: the cached messages matching the FTS5 expression `fts_query`, newest
+    /// first. A store error is logged without the query and yields no results.
+    fn search_local(&self, id: &AccountId, fts_query: &str) -> Vec<MessageView> {
+        let (Some(res), Some(acct)) = (self.accounts.get(id), self.app_state.account(id)) else {
+            return Vec::new();
+        };
+        let (words, negated) = split_fts_query(fts_query);
+        let hits = match res
+            .store
+            .search_fts(&words.join(" "), HISTORY_PAGE as usize)
+        {
+            Ok(hits) => hits,
+            Err(err) => {
+                tracing::warn!(account = %id, error = %err, "local search failed");
+                return Vec::new();
+            }
+        };
+        load_cached_by_ids(&res.store, acct, &hits)
+            .iter()
+            .filter(|m| {
+                let text = m.plain_text.to_lowercase();
+                !negated.iter().any(|n| text.contains(n.as_str()))
+            })
+            .map(|m| stored_to_view(m, &acct.realm_url))
+            .collect()
+    }
+
+    /// Queues messages that scrolled into view to be marked read once the debounce passes,
+    /// and marks the queue read when it is due. Messages seen while the window is in the
+    /// background, or with auto-mark-read off, are dropped. Returns whether any were marked.
+    fn drain_seen(&mut self) -> bool {
+        let seen = self.view.drain_seen_messages();
+        if !seen.is_empty() && self.window_focused {
+            self.queue_seen(seen);
+        }
+        let due = self
+            .pending_seen
+            .as_ref()
+            .is_some_and(|(_, _, deadline)| Instant::now() >= *deadline);
+        let mut marked = false;
+        if due && let Some((account, ids, _)) = self.pending_seen.take() {
+            let wanted = self.window_focused
+                && self.app_state.active_account.as_ref() == Some(&account)
+                && self
+                    .app_state
+                    .account(&account)
+                    .is_some_and(|a| a.auto_mark_read);
+            if wanted {
+                self.reduce_and_run(ModelInput::Ui(UiAction::MarkMessagesRead(ids)));
+                marked = true;
+            }
+        }
+        self.schedule_seen_wakeup();
+        marked
+    }
+
+    /// Adds `seen` to the pending queue of the active Account and restarts the debounce. A
+    /// queue left from another Account is dropped.
+    fn queue_seen(&mut self, seen: Vec<MessageId>) {
+        let Some(account) = self.app_state.active_account.clone() else {
+            return;
+        };
+        if !self
+            .app_state
+            .account(&account)
+            .is_some_and(|a| a.auto_mark_read)
+        {
+            return;
+        }
+        let deadline = Instant::now() + self.seen_debounce;
+        let (ids, due) = match &mut self.pending_seen {
+            Some((queued_for, ids, due)) if *queued_for == account => (ids, due),
+            pending => {
+                let fresh = pending.insert((account, Vec::new(), deadline));
+                (&mut fresh.1, &mut fresh.2)
+            }
+        };
+        for id in seen {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        *due = deadline;
+    }
+
+    /// Keeps one timer that wakes the UI thread just after the pending seen messages are due.
+    fn schedule_seen_wakeup(&mut self) {
+        let deadline = self.pending_seen.as_ref().map(|p| p.2);
+        if let (Some(deadline), Some((scheduled, handle))) = (deadline, &self.seen_wakeup)
+            && deadline == *scheduled
+            && !handle.is_finished()
+        {
+            return;
+        }
+        self.cancel_seen_wakeup();
+        let (Some(deadline), Some(runtime), Some(waker)) = (deadline, &self.runtime, &self.waker)
+        else {
+            return;
+        };
+        let at = tokio::time::Instant::from_std(deadline + Duration::from_millis(1));
+        let waker = Some(waker.clone());
+        let task = runtime.spawn(async move {
+            tokio::time::sleep_until(at).await;
+            wake(&waker);
+        });
+        self.seen_wakeup = Some((deadline, task.abort_handle()));
+    }
+
+    fn cancel_seen_wakeup(&mut self) {
+        if let Some((_, handle)) = self.seen_wakeup.take() {
+            handle.abort();
+        }
     }
 
     fn save_snapshot(&mut self, id: &AccountId) {
@@ -1761,6 +2362,7 @@ impl AppHost {
     /// runtime. Also run on drop.
     pub fn shutdown(&mut self) {
         self.cancel_typing_wakeup();
+        self.cancel_seen_wakeup();
         // A clean exit commits debounced Drafts now rather than leaving them to the writer
         // thread's timer.
         for (id, res) in &self.accounts {
@@ -2145,6 +2747,192 @@ mod tests {
         assert!(host.tick_now(10_001));
         assert!(!host.tick_now(5));
         assert_eq!(host.app_state.now_ms, 10_001);
+    }
+
+    #[test]
+    fn fts_queries_split_into_words_and_negations() {
+        assert_eq!(
+            split_fts_query(r#""deploy" "exact phrase" NOT "No""ise""#),
+            (
+                vec!["deploy".to_owned(), "exact phrase".to_owned()],
+                vec!["no\"ise".to_owned()]
+            )
+        );
+        assert_eq!(split_fts_query("  "), (Vec::new(), Vec::new()));
+        assert_eq!(
+            split_fts_query(r#"bare "" "x"#),
+            (vec!["bare".to_owned(), "x".to_owned()], Vec::new())
+        );
+    }
+
+    fn notify_host() -> (AppHost, MemoryNotifier, AccountId) {
+        let notifier = MemoryNotifier::new();
+        let mut host = AppHost::empty(None, Arc::new(MemorySecretStore::new()))
+            .with_notifier(Arc::new(notifier.clone()));
+        let id = AccountId("acct-notify".to_owned());
+        let mut acct = AccountState::new(id.clone(), "https://chat.zune.test/");
+        acct.realm_name = "Zune".to_owned();
+        acct.channels.insert(
+            ChannelId(5),
+            zmodel::ChannelSummary {
+                id: ChannelId(5),
+                name: "general".to_owned(),
+                subscribed: true,
+                muted: false,
+                pinned: false,
+                color: None,
+            },
+        );
+        host.app_state.accounts.push(acct);
+        host.app_state.active_account = Some(id.clone());
+        (host, notifier, id)
+    }
+
+    fn dto(id: u64, sender: &str) -> MessageDto {
+        let value = serde_json::json!({
+            "id": id,
+            "sender_id": 11,
+            "sender_full_name": sender,
+            "sender_email": "friend@zune.test",
+            "type": "stream",
+            "stream_id": 5,
+            "subject": "",
+            "display_recipient": "general",
+            "content": "<p>secret body</p>",
+            "timestamp": 1,
+            "flags": [],
+        });
+        match serde_json::from_value(value) {
+            Ok(dto) => dto,
+            Err(err) => panic!("message dto: {err}"),
+        }
+    }
+
+    #[test]
+    fn notifications_name_the_sender_and_never_the_body() {
+        let (mut host, notifier, id) = notify_host();
+        let general = ConversationKey::channel_topic(ChannelId(5), "");
+        host.run_effects(vec![
+            Effect::Notify {
+                account: id.clone(),
+                conversation: general.clone(),
+                message_id: MessageId(9),
+            },
+            Effect::PersistMessages {
+                account: id.clone(),
+                messages: vec![dto(9, "Mock Friend")],
+            },
+        ]);
+        let dm = ConversationKey::direct_message([UserId(10), UserId(11)]);
+        host.run_effects(vec![Effect::Notify {
+            account: id.clone(),
+            conversation: dm.clone(),
+            message_id: MessageId(10),
+        }]);
+        let sent = notifier.sent();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].title, "#general › general chat");
+        assert_eq!(sent[0].body, "New message from Mock Friend");
+        let link = format!("piluz://conversation/{}/channel/5/topic/", id.0);
+        assert_eq!(sent[0].deep_link.as_deref(), Some(link.as_str()));
+        assert_eq!(sent[0].tag, sent[0].deep_link);
+        assert_eq!(sent[1].title, "Direct message");
+        assert_eq!(sent[1].body, "New direct message");
+        for req in &sent {
+            assert!(!req.body.contains("secret") && !req.title.contains("secret"));
+        }
+
+        // Looking at the Conversation suppresses it; a second Organization prefixes titles.
+        host.app_state.accounts[0].set_active_view(Some(ActiveView::Conversation(dm.clone())));
+        host.set_window_focused(true);
+        let notify_dm = Effect::Notify {
+            account: id.clone(),
+            conversation: dm,
+            message_id: MessageId(11),
+        };
+        host.run_effects(vec![notify_dm.clone()]);
+        assert_eq!(notifier.len(), 2, "focused open Conversation notified");
+        host.set_window_focused(false);
+        host.app_state.accounts.push(AccountState::new(
+            AccountId("acct-other".to_owned()),
+            "https://other.zune.test/",
+        ));
+        host.run_effects(vec![notify_dm]);
+        assert_eq!(
+            notifier.sent().last().map(|r| r.title.clone()),
+            Some("Zune: Direct message".to_owned())
+        );
+    }
+
+    #[test]
+    fn deep_links_switch_accounts_and_open_the_conversation() {
+        let (mut host, _, id) = notify_host();
+        let other = AccountId("acct-other".to_owned());
+        host.app_state
+            .accounts
+            .push(AccountState::new(other.clone(), "https://other.zune.test/"));
+        host.app_state.active_account = Some(other);
+        host.view.login.open = true;
+        let link = format!("piluz://conversation/{}/dm/10,11", id.0);
+        assert!(host.handle_deep_link(&link));
+        assert_eq!(host.app_state.active_account, Some(id.clone()));
+        let dm = ConversationKey::direct_message([UserId(10), UserId(11)]);
+        assert_eq!(
+            host.app_state.accounts[0].active_view,
+            Some(ActiveView::Conversation(dm))
+        );
+        assert!(!host.view.login.open);
+        assert!(!host.handle_deep_link("piluz://conversation/acct-missing/dm/10"));
+        assert!(!host.handle_deep_link("https://chat.zune.test/"));
+    }
+
+    #[test]
+    fn m4_writes_and_feeds_without_a_supervisor_settle_at_once() {
+        let (mut host, _) = typing_host();
+        let id = host.app_state.accounts[0].id.clone();
+        host.app_state.active_account = Some(id.clone());
+        host.app_state.accounts[0].connection = ConnectionState::Connected;
+        host.view
+            .pending_actions
+            .push(UiAction::OpenView(ActiveView::Starred));
+        host.poll_once();
+        let acct = &host.app_state.accounts[0];
+        assert_eq!(acct.active_view, Some(ActiveView::Starred));
+        assert!(!acct.feed_loading, "offline feed stuck loading");
+
+        host.run_effects(vec![Effect::MarkFlags {
+            account: id.clone(),
+            message_ids: vec![MessageId(1)],
+            op: FlagOp::Add,
+            flag: "read".to_owned(),
+        }]);
+        assert_eq!(
+            host.app_state.accounts[0].write_error.as_deref(),
+            Some(OFFLINE_WRITE)
+        );
+        host.app_state.accounts[0].write_error = None;
+        host.run_effects(vec![Effect::PostSubmessage {
+            account: id,
+            message_id: MessageId(1),
+            msg_type: "widget".to_owned(),
+            content: "{}".to_owned(),
+        }]);
+        assert_eq!(
+            host.app_state.accounts[0].write_error.as_deref(),
+            Some(OFFLINE_WRITE)
+        );
+    }
+
+    #[test]
+    fn tray_badge_follows_the_model() {
+        let tray = MemoryTrayController::new();
+        let mut host = AppHost::empty(None, Arc::new(MemorySecretStore::new()))
+            .with_tray(Box::new(tray.clone()));
+        host.run_effects(vec![
+            Effect::SetTrayBadge { count: 3 },
+            Effect::SetTrayBadge { count: 0 },
+        ]);
+        assert_eq!(tray.changes(), vec![3, 0]);
     }
 
     #[test]

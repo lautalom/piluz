@@ -14,6 +14,14 @@ use zmodel::AccountId;
 
 pub use host::AppHost;
 
+/// The main window: [`zui::view`] with the window's focus changes reported to the host,
+/// which gates auto-mark-read and notification suppression on them.
+pub fn view(host: &AppHost, cx: &mut rune::Cx<AppHost>) -> rune::El {
+    zui::view(host, cx).on_window_focus(|host: &mut AppHost, focused: bool, _tx: &mut rune::Tx| {
+        host.set_window_focused(focused);
+    })
+}
+
 /// Environment variable that overrides the data directory.
 pub const DATA_DIR_ENV: &str = "PILUZ_DATA_DIR";
 
