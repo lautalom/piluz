@@ -40,7 +40,7 @@ Gaps in `anomalyco/rune` at pinned commit `f89a243c4c26616d73d5c2773ac441ced71c4
 - What we needed: cross-message text selection, find-in-conversation, and complete accessibility tree traversal across a 100k-message topic.
 - What is missing: rows outside `virtual_rows`'s mounted window (viewport plus up to two viewports per side) have no elements, so text selection, Tab order, element-tree find, and `rune-a11y` only see built rows.
 - Source: `crates/rune-el/src/el/virtual_rows/builders.rs` at `f89a243c` ([docs/ground-truth.md §1.5](ground-truth.md#15-lists)).
-- Workaround: run search through `zstore` FTS5 and Zulip narrow APIs instead of element-tree find. Accept mounted-window selection through M4 and revisit keyboard/screen-reader navigation in the M5 accessibility pass.
+- Workaround: run search through `zstore` FTS5 and Zulip narrow APIs instead of element-tree find. M5 accessibility tests (`a11y_tests::mounted_virtual_rows_cover_every_message` and `keyboard_opens_a_message_image`) confirmed Tab and `a11y_audit_with` reach only mounted rows, so tests scroll through the list to audit every message row.
 - Upstream status: not drafted yet.
 
 ## Gap 6: Math rendering limited to display fences and pulls in `wasmi`
@@ -48,7 +48,10 @@ Gaps in `anomalyco/rune` at pinned commit `f89a243c4c26616d73d5c2773ac441ced71c4
 - What we needed: render Zulip KaTeX inline and display math from server HTML.
 - What is missing: Rune has no KaTeX HTML renderer. `rune-kit-core`'s optional `math` feature runs sandboxed RaTeX inside `wasmi` with OFL-1.1 KaTeX fonts, and targets closed `latex`/`math` display fences only.
 - Source: `crates/rune-kit-core/Cargo.toml` at `f89a243c` ([docs/ground-truth.md §1.6](ground-truth.md#16-rich-content), [§1.9](ground-truth.md#19-early-gaps-for-docsrune-gapsmd)).
-- Workaround: extract `<annotation encoding="application/x-tex">` in `zrender` and render styled TeX text in M1. M4 enabled `rune-kit` (`default-features = false, features = ["markdown", "math"]`) for `Block::MathDisplay` via dynamic backtick-fenced `rune_kit::Markdown` (since `rune-kit-core`'s `poll_or_enqueue` and `poll_inline` are `pub(crate)`), driven by `MathClient::set_waker` and `MathClient::changed()` in `app`'s `setup`/`poll` (`--snap` needs `--at 3` so typesetting completes before capture). Enabling `rune-kit` math and `rune-notify` grew the stripped Linux x86_64 release binary from 42,997,240 bytes (M3) to 47,057,528 bytes (+4,060,288 bytes, +9.44%); the stripped macOS arm64 release binary grew from 38,194,160 bytes (M3) to 42,258,704 bytes (+4,064,544 bytes, +10.64%). Inline KaTeX typesetting is listed in [docs/roadmap.md](roadmap.md).
+- Workaround: extract `<annotation encoding="application/x-tex">` in `zrender` and render styled TeX text in M1. M4 enabled `rune-kit` (`default-features = false, features = ["markdown", "math"]`) for `Block::MathDisplay` via dynamic backtick-fenced `rune_kit::Markdown` (since `rune-kit-core`'s `poll_or_enqueue` and `poll_inline` are `pub(crate)`), driven by `MathClient::set_waker` and `MathClient::changed()` in `app`'s `setup`/`poll` (`--snap` needs `--at 3` so typesetting completes before capture). Enabling `rune-kit` math and `rune-notify` grew the stripped Linux x86_64 release binary from 42,997,240 bytes (M3) to 47,057,528 bytes (+4,060,288 bytes, +9.44%); the stripped macOS arm64 release binary grew from 38,194,160 bytes (M3) to 42,258,704 bytes (+4,064,544 bytes, +10.64%). M5 (adding `rune-update`, `rune-i18n` with 36 locales, SSO, and hardening) measured:
+  - Linux x86_64 stripped binary: 47,576,312 bytes (45.4 MiB; +518,784 bytes, +1.10% vs M4). Packaged: `piluz-0.0.0-linux-x86_64.tar.zst` 16,789,070 bytes (16.0 MiB), `.tar.gz` 21,403,934 bytes (20.4 MiB). Reference official Zulip Desktop `v5.14.3` (2026-11-25): `Zulip-5.14.3-x86_64.AppImage` 120,529,203 bytes (114.9 MiB), `Zulip-5.14.3-amd64.deb` 103,263,264 bytes (98.5 MiB).
+  - macOS arm64 stripped binary: 42,814,432 bytes (40.8 MiB; +555,728 bytes, +1.32% vs M4). Packaged: `Piluz-0.0.0-macos-arm64.dmg` 20,925,217 bytes (20.0 MiB), `.app.tar.zst` 15,271,557 bytes (14.6 MiB), `.app.tar.gz` 19,568,851 bytes (18.7 MiB). Reference official Zulip Desktop `v5.14.3` (2026-11-25): `Zulip-5.14.3-arm64.dmg` 123,486,500 bytes (117.8 MiB), `Zulip-5.14.3-arm64.zip` 118,781,014 bytes (113.3 MiB).
+  Inline KaTeX typesetting is listed in [docs/roadmap.md](roadmap.md).
 - Upstream status: not drafted yet.
 
 ## Gap 7: No bundled emoji or CJK fonts
@@ -64,7 +67,7 @@ Gaps in `anomalyco/rune` at pinned commit `f89a243c4c26616d73d5c2773ac441ced71c4
 - What we needed: signed auto-update in M5.
 - What is missing: `rune-update` is not re-exported by `rune`, and `opencode-rune` ships its own `features/updater` instead of using it.
 - Source: `crates/rune-update/src/lib.rs` at `f89a243c` ([docs/ground-truth.md §1.7](ground-truth.md#17-platform-glue)).
-- Workaround: wrap auto-update behind `zplatform::Updater` and evaluate `rune-update` end-to-end in M5 before locking in an updater backend.
+- Workaround: M5 evaluated `rune-update` (`runtime`, `ed25519`, `tar-zst`, `delta`) behind `zplatform::Updater` using an injected `ReqwestUpdateTransport` (`rustls`, `Policy::none()`, no `rune-http`). Signed `schema: 1` manifest verification, monotonic `sequence`, and streaming `VerifiedBodyReader` SHA-256 checks work without duplicate TLS roots. Caveats found: `release.notes` is not covered by the Ed25519 target signature (`RuneUpdater` filters it to `manifest_url`'s origin), `allow_loopback_http` is rejected in release builds, and Linux unpacked/AppImage installs need suffixed target keys (`linux-x86_64-zst` / `linux-x86_64-appimage`, tracked in [ADR 0007](adr/0007-auto-updater-rune-update.md)).
 - Upstream status: not drafted yet.
 
 ## Gap 9: Rapid `dev` churn, no tags, red CI shards, and stale docs
@@ -113,4 +116,25 @@ Gaps in `anomalyco/rune` at pinned commit `f89a243c4c26616d73d5c2773ac441ced71c4
 - What we needed: debounced auto-mark-as-read on scroll, on live unread arrival in a focused idle window, and when toggling `Auto-mark read` from off to on.
 - What is missing: `deliver_visible_rows` runs after `poll` in Rune's frame loop (`rune-runtime/src/runtime/frame/step.rs`), returning `false` from `on_visible_rows_detail` does not trigger another `poll`, and `virtual_list/window.rs:379` suppresses re-emission when `VisibleRows` matches the previously reported range.
 - Workaround: cache `last_visible_rows` tagged by `messages_version` (`PiluzViewState::recheck_visible_rows`) to replay rows when focus returns or `auto_mark_read` turns on, and notify the host via `HasViewState::on_seen_messages_queued` so `AppHost` ingests newly queued IDs and arms its debounce timer inside the callback.
+- Upstream status: not drafted yet.
+
+## Gap 16: `A11yAuditOptions` skips `a11y_hidden` button text and placeholder contrast
+
+- What we needed: verify WCAG 2.2 AA label-in-name and contrast across every control and text input with `Runtime::a11y_audit_with(&A11yAuditOptions::all())`.
+- What is missing: at `f89a243c`, `LabelInNameMismatch` and `LowTextContrast` skip controls whose drawn text carries `a11y_hidden()` (used on button labels so screen readers do not read them twice), and placeholder text contrast is not audited.
+- Workaround: `crates/zui/src/theme.rs` unit-tests every palette foreground/background pair directly (`palette_text_meets_wcag_aa`), and `crates/zui/src/a11y_tests.rs` adds custom first-word label-in-name and nested-control checks alongside `A11yAuditOptions::all()`.
+- Upstream status: not drafted yet.
+
+## Gap 17: `rune-i18n` and RTL layout caveats
+
+- What we needed: per-view locale isolation across 36 CLDR locales, pseudo-locale filtering on OS preferred languages, mirrored directional glyphs, and per-span bidi direction in rich text.
+- What is missing: `I18n::format_args` reads the global locale rather than an explicit locale argument; `rune_i18n::negotiate` filters `en-XA`/`ar-XB` pseudo-locales only from the supported list (not the preferred list); Rune does not mirror text glyphs automatically under `Direction::Rtl`; rich text spans have no per-span `dir` attribute.
+- Workaround: `crates/zui/src/i18n.rs` formats per-view ICU strings through cached `OnceLock<LocaleFormats>` and strips pseudo-locale tags before calling `negotiate` (stopping at BCP 47 singletons like `-x-`). `zui` picks chevrons by direction and wraps inline code, bare URLs, and inline math in Unicode LRI/PDI isolates in RTL locales.
+- Upstream status: not drafted yet.
+
+## Gap 18: Desktop URL opening and app-ID metadata
+
+- What we needed: open SSO login URLs and release-notes links from host code without a `Tx`, register `piluz://` and opt-in `zulip://` under Piluz's display name, and keep window identity consistent.
+- What is missing: there is no free `rune::open_url` function on desktop (only `Tx::open_url*`); `App::app_id` applies only to the window, while URL-scheme registration reads process-wide `rune::set_app_id`; the `.desktop` file Rune generates on Linux uses the app ID (`io.piluz.client`) as its `Name` instead of `Piluz`.
+- Workaround: `crates/app` opens external URLs through an injectable OS opener (`xdg-open`/`open`, stdio redirected to null) and calls `rune::set_app_id("io.piluz.client")` and `rune::url_schemes(["piluz", "zulip"])` before `rune::single_instance`. Packaged Linux builds ship `packaging/linux/io.piluz.client.desktop` with `Name=Piluz`. Note that passing the SSO login URL as an argument to `xdg-open`/`open` exposes `mobile_flow_otp` briefly in that process's argv.
 - Upstream status: not drafted yet.
