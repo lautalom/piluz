@@ -4,15 +4,24 @@
 //! Real backends wrap Rune's shell crates at the pinned revision. [`RuneSecretStore`] is the OS
 //! keychain backend, [`RuneNotifier`] posts system notifications, and [`RuneTrayController`]
 //! sets the app-wide unread badge. [`MemorySecretStore`], [`MemoryNotifier`], and
-//! [`MemoryTrayController`] serve headless runs and unit tests. URL scheme registration and
-//! updates arrive in later milestones.
+//! [`MemoryTrayController`] serve headless runs and unit tests. [`RuneUpdater`] checks and
+//! downloads signed releases through `rune-update`, with [`MemoryUpdater`] for tests.
+//! [`UrlSchemeConsentStore`] records whether the user opted into the `zulip://` SSO scheme, and
+//! [`MemoryDeepLinkHandler`] records scheme registrations in tests.
 
+pub mod deeplink;
+mod fsutil;
 pub mod logging;
 pub mod notify;
 pub mod paths;
 pub mod secrets;
 pub mod tray;
+pub mod updater;
 
+pub use deeplink::{
+    MemoryDeepLinkHandler, PILUZ_URL_SCHEME, URL_SCHEME_CONSENT_FILE, UrlSchemeConsent,
+    UrlSchemeConsentStore, ZULIP_SSO_URL_SCHEME,
+};
 pub use notify::{
     APP_IDENTITY_ID, DeepLinkTarget, MemoryNotifier, RuneNotifier, app_focused, bring_to_front,
     default_notifier, format_deep_link, install_click_handler, parse_deep_link,
@@ -23,6 +32,7 @@ pub use secrets::{
     load_credentials, store_credentials,
 };
 pub use tray::{MemoryTrayController, RuneTrayController, default_tray_controller};
+pub use updater::{MemoryUpdater, RuneUpdater, UpdateConfig, VerifiedUpdate};
 
 use std::collections::HashMap;
 use std::fmt;

@@ -133,7 +133,11 @@ const MAX_PENDING_BYTES: usize = 64 * 1024;
 /// query parameters, `password`, and message-body fields such as `content` and `body`), the
 /// token in `/user_uploads/temporary/<token>/` URLs, email addresses (including `%40` and
 /// punycode `xn--` domains), and bare tokens shaped like Zulip API keys (32 ASCII letters and
-/// digits) or SSO one-time pads (64 hex digits).
+/// digits) or SSO one-time pads (64 hex digits). Every query value and the fragment of a
+/// `zulip://` URL (the desktop SSO redirect carrying `otp_encrypted_api_key`, `email`,
+/// `user_id`, and `realm`) are redacted wherever the URL appears, and so is everything after a
+/// percent-encoded `zulip%3A%2F%2F`. Sensitive keys followed by a percent-encoded `=` (`%3D` or
+/// `%253D`), as in `next=%2F%3Fmobile_flow_otp%3D...`, are redacted too.
 pub fn redact_str(input: &str) -> String {
     redact(input, false)
 }
@@ -147,6 +151,8 @@ fn redact(input: &str, keep_markers: bool) -> String {
     let s = redact_temporary_uploads(&s);
     let s = redact_standalone_schemes(&s);
     let s = redact_sensitive_keys(&s, keep_markers);
+    let s = redact_zulip_urls(&s);
+    let s = redact_encoded_params(&s);
     let s = redact_emails(&s);
     redact_bare_tokens(&s)
 }
@@ -625,6 +631,150 @@ fn redact_sensitive_keys(input: &str, keep_markers: bool) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Bytes that end a URL embedded in free-form text: whitespace, quotes, angle brackets, a
+/// backtick, and the backslash of a `Debug`-escaped quote.
+fn ends_embedded_url(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'<' | b'>' | b'`' | b'\\')
+}
+
+/// Redacts the query values and fragment of every `zulip://` URL, matching the scheme
+/// case-insensitively. Parameter names made of ASCII letters, digits, `_`, `.`, and `-` are
+/// kept (`email=[REDACTED]`); any other parameter is replaced whole. For a percent-encoded
+/// `zulip%3A%2F%2F` everything after the marker is replaced, since its `&` and `=` are encoded
+/// too.
+fn redact_zulip_urls(input: &str) -> String {
+    const PLAIN: &str = "zulip://";
+    const ENCODED: &[&str] = &["zulip%3a%2f%2f", "zulip%253a%252f%252f"];
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_boundary = i == 0 || !is_word_byte(bytes[i - 1]);
+        let rest = &bytes[i..];
+        let marker_len = if !at_boundary {
+            None
+        } else if starts_with_ignore_case(rest, PLAIN) {
+            Some((PLAIN.len(), false))
+        } else {
+            ENCODED
+                .iter()
+                .find(|m| starts_with_ignore_case(rest, m))
+                .map(|m| (m.len(), true))
+        };
+        let Some((len, encoded)) = marker_len else {
+            i += 1;
+            continue;
+        };
+        let start = i + len;
+        let mut end = start;
+        while end < bytes.len() && !ends_embedded_url(bytes[end]) {
+            end += 1;
+        }
+        if encoded {
+            if end > start {
+                out.extend_from_slice(&bytes[copied..start]);
+                out.extend_from_slice(REDACTED.as_bytes());
+                copied = end;
+            }
+        } else if let Some(q) = bytes[start..end]
+            .iter()
+            .position(|&b| matches!(b, b'?' | b'#'))
+            .map(|p| start + p)
+        {
+            out.extend_from_slice(&bytes[copied..=q]);
+            out.extend_from_slice(redact_query(&bytes[q + 1..end]).as_bytes());
+            copied = end;
+        }
+        i = end.max(i + 1);
+    }
+    out.extend_from_slice(&bytes[copied..]);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `query` with every value replaced by `[REDACTED]`. Parameters are split on `&` and `;`.
+fn redact_query(query: &[u8]) -> String {
+    let is_name_byte = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-');
+    let mut out = String::with_capacity(query.len());
+    let mut start = 0;
+    for (idx, &b) in query.iter().chain(std::iter::once(&b'&')).enumerate() {
+        if !matches!(b, b'&' | b';') {
+            continue;
+        }
+        let param = &query[start..idx.min(query.len())];
+        match param.iter().position(|&c| c == b'=') {
+            Some(eq) if eq > 0 && param[..eq].iter().all(is_name_byte) => {
+                out.push_str(&String::from_utf8_lossy(&param[..=eq]));
+                out.push_str(REDACTED);
+            }
+            _ if param.is_empty() => {}
+            _ => out.push_str(REDACTED),
+        }
+        if idx < query.len() {
+            out.push(b as char);
+        }
+        start = idx + 1;
+    }
+    out
+}
+
+/// Redacts values of sensitive keys written with a percent-encoded `=`, as when a login URL is
+/// itself a query parameter: `next=%2F%3Fmobile_flow_otp%3D<otp>%26x%3D1`. The key may follow a
+/// percent-encoded `?` or `&` (single or double encoded). The value runs to the next `&`,
+/// encoded `&`, or end of the embedded URL.
+fn redact_encoded_params(input: &str) -> String {
+    const EQUALS: &[&str] = &["%3d", "%253d"];
+    const AMPERSANDS: &[&str] = &["%26", "%2526"];
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(sep) = EQUALS
+            .iter()
+            .find(|m| starts_with_ignore_case(&bytes[i..], m))
+        else {
+            i += 1;
+            continue;
+        };
+        let mut word_start = i;
+        while word_start > copied && is_word_byte(bytes[word_start - 1]) {
+            word_start -= 1;
+        }
+        // Skip the hex digits of an escape such as `%3F` or `%253F` glued to the key.
+        let mut name_start = word_start;
+        if word_start > 0 && bytes[word_start - 1] == b'%' {
+            if starts_with_ignore_case(&bytes[word_start..i], "25") {
+                name_start += 2;
+            }
+            name_start = (name_start + 2).min(i);
+        }
+        let start = i + sep.len();
+        if !is_sensitive_key(&bytes[name_start..i]) {
+            i = start;
+            continue;
+        }
+        let mut end = start;
+        while end < bytes.len()
+            && bytes[end] != b'&'
+            && !ends_embedded_url(bytes[end])
+            && !AMPERSANDS
+                .iter()
+                .any(|m| starts_with_ignore_case(&bytes[end..], m))
+        {
+            end += 1;
+        }
+        if end > start {
+            out.extend_from_slice(&bytes[copied..start]);
+            out.extend_from_slice(REDACTED.as_bytes());
+            copied = end;
+        }
+        i = end.max(start);
+    }
+    out.extend_from_slice(&bytes[copied..]);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn is_email_local_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-')
 }
@@ -879,8 +1029,111 @@ mod tests {
         );
         assert_eq!(
             out,
-            "zulip://login?otp_encrypted_api_key=[REDACTED]&email=[REDACTED]&user_id=1&realm=x"
+            "zulip://login?otp_encrypted_api_key=[REDACTED]&email=[REDACTED]&user_id=[REDACTED]&realm=[REDACTED]"
         );
+    }
+
+    #[test]
+    fn redacts_login_deep_link_in_free_form_text_in_any_order() {
+        let otp = "9f8E7d6C5b4A39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0";
+        for query in [
+            format!(
+                "realm=https%3A%2F%2Fchat.zune.test&user_id=42&email=owner%40zune.test&otp_encrypted_api_key={otp}"
+            ),
+            format!(
+                "user_id=42&otp_encrypted_api_key={otp}&realm=https%3A%2F%2Fchat.zune.test&email=owner%40zune.test"
+            ),
+            format!(
+                "email=owner@zune.test;realm=https://chat.zune.test/;user_id=42;otp_encrypted_api_key={otp}"
+            ),
+        ] {
+            for scheme in ["zulip", "ZULIP", "Zulip"] {
+                let input = format!("opening {scheme}://login?{query} from the browser (ok)");
+                let out = redact_str(&input);
+                assert_clean(&out, &[otp, "owner", "zune.test", "42"]);
+                assert!(
+                    out.starts_with(&format!("opening {scheme}://login?")),
+                    "{out}"
+                );
+                assert!(out.ends_with(" from the browser (ok)"), "{out}");
+                for name in ["otp_encrypted_api_key=", "user_id=", "realm="] {
+                    assert!(
+                        out.contains(&format!("{name}[REDACTED]")),
+                        "{name} in {out}"
+                    );
+                }
+            }
+        }
+        // Quoted, Debug-escaped, and fragment forms.
+        let out = redact_str(r#"link: "zulip://login?user_id=7&realm=r1""#);
+        assert_eq!(
+            out,
+            r#"link: "zulip://login?user_id=[REDACTED]&realm=[REDACTED]""#
+        );
+        let out = redact_str(r#"event: "{\"url\": \"zulip://login?user_id=7&realm=r1\"}""#);
+        assert_clean(&out, &["=7", "r1"]);
+        let out = redact_str("zulip://login#user_id=7&realm=r1");
+        assert_eq!(out, "zulip://login#user_id=[REDACTED]&realm=[REDACTED]");
+        // Odd parameters are replaced whole; the path and other URLs stay readable.
+        let out = redact_str("zulip://login?bare&%75ser_id=7&=x https://z.test/?user_id=7");
+        assert_eq!(
+            out,
+            "zulip://login?[REDACTED]&[REDACTED]&[REDACTED] https://z.test/?user_id=7"
+        );
+        assert_eq!(redact_str("zulip://login"), "zulip://login");
+        assert_eq!(
+            redact_str("notzulip://x?user_id=1"),
+            "notzulip://x?user_id=1"
+        );
+    }
+
+    #[test]
+    fn redacts_percent_encoded_login_urls() {
+        let out = redact_str("redirect=zulip%3A%2F%2Flogin%3Fuser_id%3D5%26realm%3Dr1 done");
+        assert_eq!(out, "redirect=zulip%3A%2F%2F[REDACTED] done");
+        let out = redact_str("next=zulip%253A%252F%252Flogin%253Femail%253Da%252540b.test");
+        assert_eq!(out, "next=zulip%253A%252F%252F[REDACTED]");
+    }
+
+    #[test]
+    fn redacts_mobile_flow_otp_everywhere() {
+        let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let upper = lower.to_ascii_uppercase();
+        let short = "a1B2c3";
+        for otp in [lower, upper.as_str(), short] {
+            for input in [
+                format!("GET /accounts/login/sso/?mobile_flow_otp={otp}&next=%2F"),
+                format!("GET /accounts/login/sso/?next=%2F&mobile_flow_otp={otp}"),
+                format!("GET /accounts/login/sso/?next=%2F&MOBILE_FLOW_OTP={otp}&x=1"),
+                format!("sso start mobile_flow_otp: {otp} for owner%40zune.test"),
+                format!("next=%2Faccounts%2Flogin%2F%3Fmobile_flow_otp%3D{otp}%26x%3D1"),
+                format!("next=%2F%3Fx%3D1%26Mobile_Flow_Otp%3d{otp}"),
+                format!("u=%252F%253Fmobile_flow_otp%253D{otp}%2526x%253D1"),
+                format!(r#"{{"mobile_flow_otp": "{otp}", "email": "owner%40zune.test"}}"#),
+            ] {
+                let out = redact_str(&input);
+                assert_clean(&out, &[otp, "owner"]);
+                assert!(out.contains(REDACTED), "{input} -> {out}");
+            }
+        }
+        // The rest of an encoded query survives.
+        let out = redact_str(&format!("next=%2F%3Fmobile_flow_otp%3D{short}%26x%3D1"));
+        assert_eq!(out, "next=%2F%3Fmobile_flow_otp%3D[REDACTED]%26x%3D1");
+        // Non-sensitive encoded keys are left alone.
+        let out = redact_str("next=%2F%3Fstream%3Dgeneral%26topic%3Dhi");
+        assert_eq!(out, "next=%2F%3Fstream%3Dgeneral%26topic%3Dhi");
+    }
+
+    #[test]
+    fn writer_redacts_login_deep_links() -> io::Result<()> {
+        let mut writer = make_redacting_writer(Vec::new());
+        writer.write_all(b"INFO sso: opened zulip://login?user_id=9&realm=r9 ok\n")?;
+        let out = String::from_utf8_lossy(&writer.into_inner()?).into_owned();
+        assert_eq!(
+            out,
+            "INFO sso: opened zulip://login?user_id=[REDACTED]&realm=[REDACTED] ok\n"
+        );
+        Ok(())
     }
 
     #[test]

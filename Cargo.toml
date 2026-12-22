@@ -34,6 +34,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "f89a243c4c26616d73d5c
 rune-shell = { git = "https://github.com/anomalyco/rune", rev = "f89a243c4c26616d73d5c2773ac441ced71c4ae3", default-features = false, features = ["dbus", "desktop-shell"] }
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "f89a243c4c26616d73d5c2773ac441ced71c4ae3" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "f89a243c4c26616d73d5c2773ac441ced71c4ae3", default-features = false, features = ["markdown", "math"] }
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "f89a243c4c26616d73d5c2773ac441ced71c4ae3", default-features = false, features = ["runtime", "ed25519", "tar-zst", "delta"] }
 
 html5gum = "0.9.2"
 reqwest = { version = "0.13.5", default-features = false }
