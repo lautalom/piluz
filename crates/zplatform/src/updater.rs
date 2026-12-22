@@ -49,7 +49,7 @@ const MAX_NAME_COMPONENT_LEN: usize = 64;
 #[derive(Clone, PartialEq, Eq)]
 pub struct UpdateConfig {
     /// The signed `schema: 1` manifest. Must be `https://` without credentials, or loopback
-    /// `http://` when `allow_loopback_http` is set.
+    /// `http://` in a debug build when `allow_loopback_http` is set.
     pub manifest_url: String,
     /// The running build's SemVer version, such as `env!("CARGO_PKG_VERSION")`.
     pub current_version: String,
@@ -65,8 +65,8 @@ pub struct UpdateConfig {
     /// File recording the highest release `sequence` this installation has downloaded.
     pub state_path: PathBuf,
     /// Accepts `http://127.0.0.1`, `http://localhost`, and `http://[::1]` manifest and asset
-    /// URLs, for local test servers. `rune-update` refuses loopback `http://` in release builds
-    /// even when this is set.
+    /// URLs, for local test servers. Release builds (without `debug_assertions`) refuse them
+    /// even when this is set, as `rune-update` does.
     pub allow_loopback_http: bool,
 }
 
@@ -294,10 +294,12 @@ impl RuneUpdater {
             "update asset URL",
         )?;
 
-        let notes_url = candidate
-            .offer
-            .notes
-            .filter(|n| validate_update_url(n, false, "release notes URL").is_ok());
+        // The signature does not cover `notes`, so whoever can edit the manifest can change it.
+        // Only the origin that serves the manifest may be linked.
+        let notes_url = candidate.offer.notes.filter(|notes| {
+            validate_update_url(notes, false, "release notes URL").is_ok()
+                && same_origin(notes, &self.config.manifest_url)
+        });
         Ok(Some(VerifiedUpdate {
             info: UpdateInfo {
                 version: candidate.offer.version.clone(),
@@ -500,13 +502,37 @@ fn current_platform() -> Option<TargetPlatform> {
     Some(TargetPlatform { os, arch, install })
 }
 
-/// Checks that `raw` is an `https://` URL with a host and no userinfo, or a loopback `http://`
-/// URL when `allow_loopback_http` is set. The error names `label`, never the URL.
+/// True when both URLs parse and have the same scheme, host, and port (explicit or default).
+fn same_origin(a: &str, b: &str) -> bool {
+    let (Ok(a), Ok(b)) = (url::Url::parse(a), url::Url::parse(b)) else {
+        return false;
+    };
+    a.scheme() == b.scheme()
+        && a.host().is_some()
+        && a.host() == b.host()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Checks that `raw` is an `https://` URL with a host and no userinfo, or, in debug builds, a
+/// loopback `http://` URL when `allow_loopback_http` is set. The error names `label`, never the
+/// URL.
 fn validate_update_url(
     raw: &str,
     allow_loopback_http: bool,
     label: &str,
 ) -> Result<(), PlatformError> {
+    validate_update_url_in_build(raw, allow_loopback_http, cfg!(debug_assertions), label)
+}
+
+/// [`validate_update_url`] with the build type as a parameter, so tests can check release
+/// behavior from a debug build.
+fn validate_update_url_in_build(
+    raw: &str,
+    allow_loopback_http: bool,
+    debug_build: bool,
+    label: &str,
+) -> Result<(), PlatformError> {
+    let allow_loopback_http = allow_loopback_http && debug_build;
     let refuse = || {
         PlatformError::Backend(format!(
             "{label} must be https:// without credentials{}",
@@ -829,7 +855,7 @@ mod tests {
 
     use super::*;
 
-    const MANIFEST_URL: &str = "https://updates.piluz.test/stable/latest.json";
+    const MANIFEST_URL: &str = "https://piluz.test/stable/latest.json";
     const ASSET_URL: &str = "https://updates.piluz.test/stable/piluz-1.2.0.tar.zst";
     const APP: &str = "piluz";
     const ARTIFACT: &str = "piluz-desktop";
@@ -1219,12 +1245,15 @@ mod tests {
                 assert!(!err.contains("piluz.test"), "{err}");
             }
         }
-        // Loopback http:// needs the opt-in.
+        // Loopback http:// needs the opt-in and a debug build.
         let loopback = "http://127.0.0.1:8080/latest.json";
         assert!(
             RuneUpdater::new(config(&key, loopback, &state, false), transport.clone()).is_err()
         );
-        assert!(RuneUpdater::new(config(&key, loopback, &state, true), transport.clone()).is_ok());
+        assert_eq!(
+            RuneUpdater::new(config(&key, loopback, &state, true), transport.clone()).is_ok(),
+            cfg!(debug_assertions)
+        );
 
         // A signed manifest pointing at a non-loopback http:// asset is rejected.
         let h = harness(&key)?;
@@ -1237,14 +1266,16 @@ mod tests {
         assert!(h.updater.check_verified().is_err());
 
         // A loopback asset without the opt-in is rejected even though rune-update allows it in
-        // debug builds.
+        // debug builds. In release builds rune-update rejects it first, with its own message.
         let loopback_asset = "http://127.0.0.1:8080/piluz-1.2.0.tar.zst";
         h.transport.serve(
             MANIFEST_URL,
             signed(&release(5, "1.2.0", loopback_asset, &body), &key)?,
         );
         let err = err_text(h.updater.check_verified());
-        assert!(err.contains("update asset URL must be https://"), "{err}");
+        if cfg!(debug_assertions) {
+            assert!(err.contains("update asset URL must be https://"), "{err}");
+        }
 
         // download_and_verify re-checks the URL of a hand-built update.
         let forged = VerifiedUpdate {
@@ -1265,7 +1296,67 @@ mod tests {
     }
 
     #[test]
+    fn release_builds_reject_loopback_http() {
+        for url in [
+            "http://127.0.0.1:8080/latest.json",
+            "http://localhost/latest.json",
+            "http://[::1]:8080/latest.json",
+        ] {
+            let check = |allow, debug_build| {
+                validate_update_url_in_build(url, allow, debug_build, "update asset URL")
+            };
+            assert!(check(true, true).is_ok(), "{url}");
+            assert!(check(false, true).is_err(), "{url}");
+            assert!(check(false, false).is_err(), "{url}");
+            let err = err_text(check(true, false));
+            assert!(
+                err.ends_with("update asset URL must be https:// without credentials"),
+                "{err}"
+            );
+        }
+        for debug_build in [false, true] {
+            assert!(validate_update_url_in_build(ASSET_URL, true, debug_build, "x").is_ok());
+        }
+    }
+
+    #[test]
+    fn notes_urls_from_other_origins_are_dropped() -> TestResult {
+        let key = generate_keypair()?;
+        let h = harness(&key)?;
+        let body = payload();
+        let signed_notes = "https://piluz.test/releases/1.2.0";
+        let manifest = signed(&release(5, "1.2.0", ASSET_URL, &body), &key)?;
+        assert!(manifest.contains(signed_notes));
+        for (notes, kept) in [
+            (signed_notes, true),
+            ("https://piluz.test:443/releases/1.2.0", true),
+            ("https://evil.test/phish", false),
+            ("https://piluz.test.evil.test/releases/1.2.0", false),
+            ("https://notes.piluz.test/releases/1.2.0", false),
+            ("https://piluz.test:8443/releases/1.2.0", false),
+            ("http://piluz.test/releases/1.2.0", false),
+            ("https://user@piluz.test/releases/1.2.0", false),
+            ("javascript:alert(1)", false),
+        ] {
+            // Edited after signing: the signature does not cover `notes`.
+            h.transport
+                .serve(MANIFEST_URL, manifest.replace(signed_notes, notes));
+            let update = h.updater.check_verified()?.ok_or("expected an update")?;
+            assert_eq!(update.info.version, "1.2.0");
+            assert_eq!(
+                update.info.notes_url.as_deref(),
+                kept.then_some(notes),
+                "{notes}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn loopback_http_works_when_allowed() -> TestResult {
+        if !cfg!(debug_assertions) {
+            return Ok(());
+        }
         let key = generate_keypair()?;
         let manifest = "http://127.0.0.1:8080/stable/latest.json";
         let asset = "http://127.0.0.1:8080/stable/piluz-1.2.0.tar.zst";
@@ -1274,13 +1365,9 @@ mod tests {
         h.transport
             .serve(manifest, signed(&release(5, "1.2.0", asset, &body), &key)?);
         h.transport.serve(asset, body.clone());
-        if cfg!(debug_assertions) {
-            let update = h.updater.check_verified()?.ok_or("expected an update")?;
-            let path = h.updater.download_and_verify(&update, &h.downloads)?;
-            assert_eq!(fs::read(path)?, body);
-        } else {
-            assert!(h.updater.check_verified().is_err());
-        }
+        let update = h.updater.check_verified()?.ok_or("expected an update")?;
+        let path = h.updater.download_and_verify(&update, &h.downloads)?;
+        assert_eq!(fs::read(path)?, body);
         Ok(())
     }
 

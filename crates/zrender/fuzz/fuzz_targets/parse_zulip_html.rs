@@ -15,8 +15,9 @@
 //!   contain no bidi control, and no text anywhere contains a bidi override.
 //! - Output size, counted in nodes plus characters with each URL as one unit, is at most
 //!   [`AMPLIFICATION`] times the input length plus [`SLACK`].
-//! - Canary text inside a `PRUNED_CLASSES` element or a `data-id` attribute, appended after
-//!   the input, never reaches the output.
+//! - Canary text and links inside a dropped element (`PRUNED_CLASSES`, `<template>`,
+//!   `<noframes>`, `<svg>`, `<object>`) or a `data-id` attribute, appended after the input,
+//!   never reach the output, even when the markup inside the element tries to close it early.
 //!
 //! Run with `cargo +nightly fuzz run parse_zulip_html` from `crates/zrender/fuzz`. Without
 //! nightly, a coverage-guided build (no AddressSanitizer) works on stable; `--target` keeps the
@@ -90,7 +91,10 @@ fn check(html: &str, realm: &str) {
 fn check_canaries(html: &str, realm: &str) {
     let plain = format!("{html}{RESET}");
     let before = format!("{:?}", parse_zulip_html(&plain, realm));
-    if before.contains(PRUNED_CANARY) || before.contains(DATA_ID_CANARY) {
+    if before.contains(PRUNED_CANARY)
+        || before.contains(&PRUNED_CANARY.to_ascii_lowercase())
+        || before.contains(DATA_ID_CANARY)
+    {
         // The input spells a canary itself.
         return;
     }
@@ -106,6 +110,15 @@ fn check_canaries(html: &str, realm: &str) {
             "<tr class=\"message_inline_image_title\"><td>{p}</td></tr>",
             "<tr><td class=\"message_inline_image_desc\">{p}</td><td>c</td></tr>",
             "<td class=\"message_inline_ref\">{p}</td></table>",
+            // Start and end tags inside a dropped element that would close an element around it.
+            "<p><noframes><p>{p}</p></noframes></p>",
+            "<p><noframes></p><p>{p}</p></noframes></p>",
+            "<ul><li><template><li>{p}</li></template></li></ul>",
+            "<table><tr><td><template><td>{p}</td></template></td></tr></table>",
+            "<ul><li><div class=\"message_inline_ref\"><li>{p}</li></div></li></ul>",
+            "<div><template></div><a href=\"https://{p}.test\">{p}</a></template></div>",
+            "<p><svg></p><a href=\"https://{p}.test\">{p}</a></svg></p>",
+            "<p><object></p><p>{p}</p></object></p>",
         ),
         d = DATA_ID_CANARY,
         p = PRUNED_CANARY,
@@ -113,7 +126,10 @@ fn check_canaries(html: &str, realm: &str) {
     let doc = parse_zulip_html(&format!("{plain}{canaries}"), realm);
     let after = format!("{doc:?}");
     assert!(
-        !after.contains(PRUNED_CANARY) && !after.contains(DATA_ID_CANARY),
+        !after.contains(PRUNED_CANARY)
+            // URL parsing lowercases the host of a canary link.
+            && !after.contains(&PRUNED_CANARY.to_ascii_lowercase())
+            && !after.contains(DATA_ID_CANARY),
         "canary leaked for realm {realm:?}: {after}"
     );
 }
