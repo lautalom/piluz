@@ -146,10 +146,9 @@ pub fn build_sso_login_url(
     if url.fragment().is_some() {
         return Err(invalid("SSO login URL must not have a fragment"));
     }
-    if url
-        .query_pairs()
-        .any(|(k, _)| k == OTP_PARAM || k == "desktop_flow_otp")
-    {
+    if url.query_pairs().any(|(k, _)| {
+        k.eq_ignore_ascii_case(OTP_PARAM) || k.eq_ignore_ascii_case("desktop_flow_otp")
+    }) {
         return Err(invalid("SSO login URL already carries a one-time pad"));
     }
     let hex = otp.to_hex();
@@ -177,19 +176,22 @@ pub fn encrypt_sso_api_key(api_key: &str, otp: &SsoOtp) -> Result<String, ApiErr
 /// Checks a `zulip://login` callback against the realm the login started on and decrypts the
 /// API key with `expected_otp`.
 ///
-/// Rejects URLs over 4,096 bytes or with control characters; any scheme other than `zulip`,
-/// host other than `login`, or path other than empty or `/`; userinfo, ports, and fragments;
-/// repeated `otp_encrypted_api_key`, `email`, `user_id`, or `realm`; a `realm` on another
-/// origin; and keys that do not decrypt to 32 printable ASCII characters.
+/// `expected_realm` must pass the same checks as in [`build_sso_login_url`]. Rejects URLs over
+/// 4,096 bytes or with control characters; any scheme other than `zulip`, host other than
+/// `login`, or path other than empty or `/`; userinfo, ports, and fragments; repeated
+/// `otp_encrypted_api_key`, `email`, `user_id`, or `realm`; a `realm` with control characters,
+/// on another origin, or with another path (ignoring trailing slashes); an email with control
+/// characters; and keys that do not decrypt to 32 printable ASCII characters.
 pub fn parse_sso_callback(
     raw_url: &str,
     expected_realm: &Url,
     expected_otp: &SsoOtp,
 ) -> Result<SsoCallback, ApiError> {
+    validate_sso_realm(expected_realm)?;
     if raw_url.len() > MAX_CALLBACK_LEN {
         return Err(invalid("SSO callback exceeds 4096 bytes"));
     }
-    if raw_url.bytes().any(|b| b.is_ascii_control()) {
+    if raw_url.chars().any(char::is_control) {
         return Err(invalid("SSO callback contains control characters"));
     }
     let url = Url::parse(raw_url).map_err(|_| invalid("SSO callback is not a valid URL"))?;
@@ -225,13 +227,20 @@ pub fn parse_sso_callback(
     }
 
     let realm = realm.ok_or_else(|| invalid("SSO callback has no realm"))?;
+    // Percent-decoding can produce control characters that the raw URL check never saw, and
+    // the URL parser would silently strip some of them.
+    if realm.chars().any(char::is_control) {
+        return Err(invalid("SSO callback realm contains control characters"));
+    }
     let realm = Url::parse(&realm).map_err(|_| invalid("SSO callback realm is not a valid URL"))?;
     if has_userinfo(&realm) || realm.query().is_some() || realm.fragment().is_some() {
         return Err(invalid(
             "SSO callback realm must not have userinfo, a query, or a fragment",
         ));
     }
-    if !same_origin(&realm, expected_realm) {
+    if !same_origin(&realm, expected_realm)
+        || realm.path().trim_end_matches('/') != expected_realm.path().trim_end_matches('/')
+    {
         return Err(invalid("SSO callback is for a different realm"));
     }
 
@@ -240,12 +249,13 @@ pub fn parse_sso_callback(
     let api_key = decrypt_api_key(encrypted.as_bytes(), expected_otp)?;
 
     let email = email.ok_or_else(|| invalid("SSO callback has no email"))?;
+    // Checked before trimming, which would remove leading and trailing control characters.
+    if email.chars().any(char::is_control) {
+        return Err(invalid("SSO callback email contains control characters"));
+    }
     let email = email.trim();
     if email.is_empty() || email.chars().count() > MAX_EMAIL_LEN {
         return Err(invalid("SSO callback email is empty or too long"));
-    }
-    if email.chars().any(char::is_control) {
-        return Err(invalid("SSO callback email contains control characters"));
     }
 
     let user_id = match user_id {
@@ -567,6 +577,8 @@ mod tests {
             "data:text/html,hi",
             "/accounts/login/social/google?mobile_flow_otp=abc",
             "/accounts/login/social/google?desktop_flow_otp=abc",
+            "/accounts/login/social/google?MOBILE_FLOW_OTP=abc",
+            "/accounts/login/social/google?Desktop_Flow_Otp=abc",
             "/accounts/login/social/google#frag",
             "/accounts/login\n/social/google",
             "/accounts/login\t/social/google",
@@ -663,6 +675,82 @@ mod tests {
         }
         let raw = format!("zulip://login?otp_encrypted_api_key={ENCRYPTED}&email=a%40b.test");
         assert_quiet_rejection(parse_sso_callback(&raw, &realm(), &otp()), "no realm");
+    }
+
+    #[test]
+    fn callback_with_unsafe_expected_realm_is_rejected() -> TestResult {
+        // The callback names the same origin each time, so only `expected_realm` is at fault.
+        for bad in [
+            "http://chat.zune.test/",
+            "https://u:p@chat.zune.test/",
+            "https://chat.zune.test/?x=1",
+            "https://chat.zune.test/#f",
+            "ftp://chat.zune.test/",
+        ] {
+            let expected = Url::parse(bad)?;
+            let realm_param = format!("{}://chat.zune.test", expected.scheme());
+            let raw = callback(ENCRYPTED, EMAIL, "9", &realm_param);
+            assert_quiet_rejection(parse_sso_callback(&raw, &expected, &otp()), bad);
+        }
+        // Loopback http is allowed.
+        let local = Url::parse("http://127.0.0.1:9991/")?;
+        let raw = callback(ENCRYPTED, EMAIL, "9", "http://127.0.0.1:9991");
+        assert!(parse_sso_callback(&raw, &local, &otp()).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn callback_realm_and_email_controls_and_paths_are_checked() -> TestResult {
+        let good = callback(ENCRYPTED, EMAIL, "9", "https://chat.zune.test");
+        let cases = [
+            (
+                "encoded newline in realm",
+                good.replace(
+                    "realm=https%3A%2F%2Fchat.zune.test",
+                    "realm=https%3A%2F%2Fchat%0A.zune.test",
+                ),
+            ),
+            (
+                "realm on another path",
+                good.replace(
+                    "realm=https%3A%2F%2Fchat.zune.test",
+                    "realm=https://chat.zune.test/other",
+                ),
+            ),
+            (
+                "encoded CR/LF around email",
+                good.replace("email=owner%40zune.test", "email=%0Aowner%40zune.test%0D"),
+            ),
+        ];
+        for (case, raw) in cases {
+            assert_ne!(raw, good, "{case}: replacement did not apply");
+            assert_quiet_rejection(parse_sso_callback(&raw, &realm(), &otp()), case);
+        }
+
+        // With and without a trailing slash, the realm root matches.
+        for realm_param in ["https://chat.zune.test", "https://chat.zune.test/"] {
+            let raw = callback(ENCRYPTED, EMAIL, "9", realm_param);
+            assert!(
+                parse_sso_callback(&raw, &realm(), &otp()).is_ok(),
+                "{realm_param}"
+            );
+        }
+        // A realm served under a path matches only that path.
+        let sub = Url::parse("https://chat.zune.test/zulip/")?;
+        for (realm_param, ok) in [
+            ("https://chat.zune.test/zulip", true),
+            ("https://chat.zune.test/zulip/", true),
+            ("https://chat.zune.test", false),
+            ("https://chat.zune.test/other", false),
+        ] {
+            let raw = callback(ENCRYPTED, EMAIL, "9", realm_param);
+            assert_eq!(
+                parse_sso_callback(&raw, &sub, &otp()).is_ok(),
+                ok,
+                "{realm_param}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

@@ -512,6 +512,10 @@ fn decode_otp_hex(hex: &str) -> Option<zapi::SsoOtp> {
     }
     let mut bytes = [0u8; zapi::SSO_OTP_BYTES];
     for (out, pair) in bytes.iter_mut().zip(hex.as_chunks::<2>().0) {
+        // `from_str_radix` alone would accept a leading `+`.
+        if !pair.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
         let pair = std::str::from_utf8(pair).ok()?;
         *out = u8::from_str_radix(pair, 16).ok()?;
     }
@@ -542,4 +546,37 @@ pub fn check(config: &MockConfig) -> Result<Vec<String>, MockError> {
         config.fixtures.events.clone()
     };
     fixtures::validate(&settings, &register, &messages, &events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OTP_HEX: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+    #[test]
+    fn decode_otp_hex_requires_strict_hex_digits() {
+        let decoded = decode_otp_hex(OTP_HEX).map(|otp| otp.to_hex());
+        assert_eq!(
+            decoded.as_ref().map(zapi::SecretString::expose_secret),
+            Some(OTP_HEX)
+        );
+        let upper = decode_otp_hex(&OTP_HEX.to_ascii_uppercase()).map(|otp| otp.to_hex());
+        assert_eq!(
+            upper.as_ref().map(zapi::SecretString::expose_secret),
+            Some(OTP_HEX)
+        );
+        let plus = format!("+a{}", &OTP_HEX[2..]);
+        let space = format!(" a{}", &OTP_HEX[2..]);
+        let letter = format!("0g{}", &OTP_HEX[2..]);
+        for bad in [
+            plus.as_str(),
+            space.as_str(),
+            letter.as_str(),
+            &OTP_HEX[..62],
+            "",
+        ] {
+            assert!(decode_otp_hex(bad).is_none(), "{bad:?}");
+        }
+    }
 }
