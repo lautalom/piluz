@@ -25,6 +25,9 @@ const WAIT: Duration = Duration::from_secs(20);
 const INFLIGHT_CAP: usize = 32;
 /// `MAX_WAITING_FETCHES` and `MAX_WAITING_WRITES`.
 const WAITING_CAP: usize = 1024;
+/// Serializes the three 64-connection tests against every other test in this binary so the
+/// suite stays under macOS's default `ulimit -n 256` soft limit.
+static SOCKET_GATE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 const EVENTS: &str = "/api/v1/events";
 const REGISTER: &str = "/api/v1/register";
@@ -69,6 +72,7 @@ struct Stats {
 struct Server {
     url: String,
     stats: Arc<Mutex<Stats>>,
+    shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
@@ -83,12 +87,40 @@ impl Server {
         let stats = Arc::new(Mutex::new(Stats::default()));
         let shared = stats.clone();
         let handler: Handler = Arc::new(move |req| Box::pin(handler(req)));
+        let (shutdown, stop_rx) = watch::channel(false);
         let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(serve(stream, shared.clone(), handler.clone()));
+            let mut accept_stop = stop_rx.clone();
+            loop {
+                tokio::select! {
+                    _ = accept_stop.wait_for(|done| *done) => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else {
+                            break;
+                        };
+                        let mut conn_stop = stop_rx.clone();
+                        let shared = shared.clone();
+                        let handler = handler.clone();
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                _ = conn_stop.wait_for(|done| *done) => {}
+                                _ = serve(stream, shared, handler) => {}
+                            }
+                        });
+                    }
+                }
             }
         });
-        Ok(Self { url, stats, task })
+        Ok(Self {
+            url,
+            stats,
+            shutdown,
+            task,
+        })
+    }
+
+    fn stop(&self) {
+        let _ = self.shutdown.send(true);
+        self.task.abort();
     }
 
     fn count(&self, path: &str) -> usize {
@@ -105,6 +137,12 @@ impl Server {
     fn most_running(&self, path: &str) -> usize {
         let stats = lock(&self.stats);
         stats.most_running.get(path).copied().unwrap_or(0)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -246,7 +284,7 @@ impl Session {
 
     async fn stop(self) -> TestResult {
         tokio::time::timeout(WAIT, self.sup.shutdown()).await?;
-        self.server.task.abort();
+        self.server.stop();
         Ok(())
     }
 }
@@ -285,6 +323,7 @@ fn mark_flags(id: u64) -> SyncCommand {
 
 #[tokio::test]
 async fn a_huge_longpoll_timeout_does_not_panic_the_loop() -> TestResult {
+    let _gate = SOCKET_GATE.read().await;
     let server = Server::spawn(|req| async move {
         match (req.path.as_str(), req.nth) {
             (REGISTER, _) => (200, register_json(u64::MAX)),
@@ -302,6 +341,7 @@ async fn a_huge_longpoll_timeout_does_not_panic_the_loop() -> TestResult {
 
 #[tokio::test]
 async fn queues_that_expire_at_once_are_re_registered_with_backoff() -> TestResult {
+    let _gate = SOCKET_GATE.read().await;
     let server = Server::spawn(|req| async move {
         match req.path.as_str() {
             REGISTER => (200, register_json(90)),
@@ -338,6 +378,7 @@ async fn queues_that_expire_at_once_are_re_registered_with_backoff() -> TestResu
 
 #[tokio::test]
 async fn an_event_before_each_expiry_does_not_skip_the_backoff() -> TestResult {
+    let _gate = SOCKET_GATE.read().await;
     let server = Server::spawn(|req| async move {
         match (req.path.as_str(), req.nth % 2) {
             (REGISTER, _) => (200, register_json(90)),
@@ -362,6 +403,7 @@ async fn an_event_before_each_expiry_does_not_skip_the_backoff() -> TestResult {
 
 #[tokio::test]
 async fn an_expiry_after_delivering_events_for_a_while_recovers_at_once() -> TestResult {
+    let _gate = SOCKET_GATE.read().await;
     let server = Server::spawn(|req| async move {
         match (req.path.as_str(), req.nth % 2) {
             (REGISTER, _) => (200, register_json(90)),
@@ -384,6 +426,7 @@ async fn an_expiry_after_delivering_events_for_a_while_recovers_at_once() -> Tes
 
 #[tokio::test]
 async fn an_expiry_after_a_long_enough_life_is_not_held_against_the_server() -> TestResult {
+    let _gate = SOCKET_GATE.read().await;
     let server = Server::spawn(|req| async move {
         match req.path.as_str() {
             REGISTER => (200, register_json(90)),
@@ -431,6 +474,7 @@ async fn no_news(case: &str, body: impl Fn(usize) -> String + Send + Sync + 'sta
 
 #[tokio::test]
 async fn polls_that_return_at_once_without_news_back_off() -> TestResult {
+    let _gate = SOCKET_GATE.read().await;
     let stale = events_json(&format!("{},{}", message_event(-1), message_event(-5)));
     tokio::try_join!(
         no_news("empty", |_| NO_EVENTS.to_owned()),
@@ -444,6 +488,7 @@ async fn polls_that_return_at_once_without_news_back_off() -> TestResult {
 
 #[tokio::test]
 async fn news_after_empty_polls_resets_the_pacing() -> TestResult {
+    let _gate = SOCKET_GATE.read().await;
     let server = Server::spawn(|req| async move {
         match (req.path.as_str(), req.nth) {
             (REGISTER, _) => (200, register_json(90)),
@@ -473,6 +518,7 @@ async fn news_after_empty_polls_resets_the_pacing() -> TestResult {
 
 #[tokio::test]
 async fn fetches_and_writes_run_at_most_32_at_a_time() -> TestResult {
+    let _gate = SOCKET_GATE.write().await;
     const EACH: usize = 100;
     let server = Server::spawn(|req| async move {
         match req.path.as_str() {
@@ -514,6 +560,7 @@ async fn fetches_and_writes_run_at_most_32_at_a_time() -> TestResult {
 
 #[tokio::test]
 async fn commands_past_the_waiting_limit_are_refused_with_a_result() -> TestResult {
+    let _gate = SOCKET_GATE.write().await;
     const EXTRA: usize = 10;
     let server = Server::spawn(|req| async move {
         match req.path.as_str() {
@@ -560,12 +607,15 @@ async fn commands_past_the_waiting_limit_are_refused_with_a_result() -> TestResu
     s.sup.send(SyncCommand::Shutdown)?;
     while tokio::time::timeout(WAIT, s.rx.recv()).await?.is_some() {}
     assert!(started.elapsed() < Duration::from_secs(8));
-    s.server.task.abort();
+    s.server.stop();
+    drop(s);
+    tokio::task::yield_now().await;
     Ok(())
 }
 
 #[tokio::test]
 async fn a_queue_expiry_drops_waiting_fetches_but_keeps_waiting_writes() -> TestResult {
+    let _gate = SOCKET_GATE.write().await;
     const EACH: usize = 50;
     // `false` holds the first poll and every fetch and write; `true` lets them answer.
     let (expire, expired) = watch::channel(false);
@@ -626,6 +676,7 @@ async fn a_queue_expiry_drops_waiting_fetches_but_keeps_waiting_writes() -> Test
 
 #[tokio::test]
 async fn server_error_text_never_reaches_an_error_signal() -> TestResult {
+    let _gate = SOCKET_GATE.read().await;
     let msg = format!(
         "Invalid narrow operand 'my private plan' at https://files.zune.test/a?sig=s1gn \
          /user_uploads/temporary/T0k3n/a.png secret=s3cr3t {}",
