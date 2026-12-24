@@ -1941,7 +1941,7 @@ fn update_subscription(
                 acct.unread.set_channel_muted(id, muted);
             }
         }
-        ("pin_to_top", Some(pinned), _) => ch.pinned = pinned,
+        ("pin_to_top", Some(pinned), _) if ch.subscribed => ch.pinned = pinned,
         ("color", _, Some(color)) => ch.color = Some(color),
         ("name", _, Some(name)) => ch.name = name,
         _ => {}
@@ -3598,15 +3598,32 @@ mod tests {
                 .active()
                 .is_some_and(|a| !a.topics.contains_key(&ChannelId(12)))
         );
+    }
 
-        // A late update of a Channel the user left does not reach the unread counts.
+    #[test]
+    fn late_updates_of_a_channel_the_user_left_do_not_mute_or_pin_it() {
+        let (mut state, id) = app();
+        subscribe_general(&mut state);
+        let update = |state: &mut AppState, property: &str| {
+            server(
+                state,
+                &id,
+                serde_json::json!({"id": 2, "type": "subscription", "op": "update",
+                    "stream_id": 9, "property": property, "value": true}),
+            );
+        };
+        update(&mut state, "pin_to_top");
+        assert_eq!(channel(&state, 9), Some(("general", true, false, true)));
         server(
             &mut state,
             &id,
-            serde_json::json!({"id": 4, "type": "subscription", "op": "update",
-                "stream_id": 12, "property": "is_muted", "value": true}),
+            serde_json::json!({"id": 3, "type": "subscription", "op": "remove",
+                "subscriptions": [{"stream_id": 9, "name": "general"}]}),
         );
-        assert!(!acct(&state).unread.is_channel_muted(ChannelId(12)));
+        update(&mut state, "pin_to_top");
+        assert_eq!(channel(&state, 9), Some(("general", false, false, false)));
+        update(&mut state, "is_muted");
+        assert!(!acct(&state).unread.is_channel_muted(ChannelId(9)));
     }
 
     #[test]

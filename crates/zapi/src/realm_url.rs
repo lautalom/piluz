@@ -35,13 +35,21 @@ pub(crate) fn normalize_realm_url(mut url: Url) -> Result<Url, ApiError> {
     Ok(url)
 }
 
+/// False for text that URL parsing would silently change or that no server should send: empty
+/// or padded with whitespace, or holding `\` or a control character.
+pub(crate) fn is_clean_url_text(url: &str) -> bool {
+    !url.trim().is_empty()
+        && url == url.trim()
+        && !url.contains(|c: char| c == '\\' || c.is_control())
+}
+
 /// Resolves `url`, as sent by the server, against the Organization URL `realm`.
 ///
-/// Returns `None` if `url` is empty or holds `\` or a control character, if either URL does not
-/// parse, or if the result carries a username or password. The result is `https`, or `http` on
-/// a loopback host.
+/// Returns `None` if `url` is empty, has whitespace around it, or holds `\` or a control
+/// character, if either URL does not parse, or if the result carries a username or password. The
+/// result is `https`, or `http` when both the realm and the result are `http` on loopback hosts.
 pub fn resolve_realm_url(realm: &str, url: &str) -> Option<String> {
-    if url.is_empty() || url.contains(|c: char| c == '\\' || c.is_control()) {
+    if !is_clean_url_text(url) {
         return None;
     }
     let realm = normalize_realm_url(Url::parse(realm).ok()?).ok()?;
@@ -51,7 +59,10 @@ pub fn resolve_realm_url(realm: &str, url: &str) -> Option<String> {
     }
     match target.scheme() {
         "https" => {}
-        "http" if is_loopback_host(&target) => {}
+        "http"
+            if realm.scheme() == "http"
+                && is_loopback_host(&realm)
+                && is_loopback_host(&target) => {}
         _ => return None,
     }
     Some(target.into())
@@ -84,6 +95,11 @@ mod tests {
                 "/1.png",
                 "http://127.0.0.1:9991/1.png",
             ),
+            (
+                "http://127.0.0.1:9991/",
+                "http://localhost/1.png",
+                "http://localhost/1.png",
+            ),
         ] {
             assert_eq!(resolve_realm_url(realm, url).as_deref(), Some(want));
         }
@@ -93,6 +109,11 @@ mod tests {
     fn refuses_unsafe_urls() {
         for bad in [
             "",
+            "   ",
+            " https://cdn.zune.test/1.png ",
+            "/1.png ",
+            "http://127.0.0.1:9991/1.png",
+            "http://localhost/1.png",
             "\\\\evil.test\\1.png",
             "/1\n.png",
             "/1\u{7f}.png",

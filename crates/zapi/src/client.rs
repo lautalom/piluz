@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 use url::Url;
 
 use crate::error::safe_server_message;
-use crate::realm_url::normalize_realm_url;
+use crate::realm_url::{is_clean_url_text, normalize_realm_url};
 use crate::sso::is_loopback_host;
 use crate::types::json_string;
 use crate::{
@@ -412,14 +412,15 @@ impl ZulipClient {
     /// True if [`ZulipClient::fetch_public_media_bytes`] may request `url` for an Account of
     /// `realm`.
     ///
-    /// `url` must be absolute and carry no username, password, `\`, or control character.
+    /// `url` must be absolute, with no whitespace around it, and carry no username, password,
+    /// `\`, or control character.
     /// `https` is accepted on any host, since custom emoji may live on a CDN. `http` is
     /// accepted only for a loopback host when the realm itself is `http` on loopback.
     pub fn is_public_media_url(realm: &Url, url: &str) -> bool {
         let Ok(realm) = normalize_realm_url(realm.clone()) else {
             return false;
         };
-        if url.contains(|c: char| c == '\\' || c.is_control()) {
+        if !is_clean_url_text(url) {
             return false;
         }
         let Ok(target) = Url::parse(url) else {
@@ -860,6 +861,9 @@ mod tests {
         }
         for bad in [
             "",
+            "   ",
+            " https://cdn.zune.test/1.png ",
+            "https://cdn.zune.test/1.png ",
             "/user_avatars/2/emoji/images/1.png",
             "//cdn.zune.test/1.png",
             "http://cdn.zune.test/1.png",
