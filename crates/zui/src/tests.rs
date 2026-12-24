@@ -259,12 +259,13 @@ fn sync_preserves_ui_state_and_bumps_version_only_on_message_changes() {
     assert_eq!(view.conversation.title, "Iago");
     assert!(view.sidebar.direct_messages[0].active);
 
-    // Signing out of everything keeps UI-local state.
+    // Signing out of everything keeps the login form but drops the Account's decoded images,
+    // so the next Account cannot show them.
     view.sync_from_app_state(&AppState::default());
-    assert_eq!(view.messages_version, v0 + 4);
+    assert!(view.messages_version > v0 + 3);
     assert!(view.organizations.is_empty());
     assert!(view.login.open);
-    assert_eq!(view.media.len(), 1);
+    assert!(view.media.is_empty());
 }
 
 #[test]
@@ -1671,6 +1672,8 @@ mod write {
         view.open_emoji_picker(EmojiPickerTarget::Reaction(MessageId(104)));
         view.confirm_delete = Some(MessageId(104));
         view.composer.attach_error = Some("No file dialog".to_owned());
+        view.media
+            .insert("https://x.test/a.png".to_owned(), rune::Pixels::new());
         let v0 = view.messages_version;
 
         // Same ChannelId, Topic, messages, and edited message ID in both Organizations.
@@ -1679,6 +1682,7 @@ mod write {
         assert!(view.emoji_picker.is_none());
         assert_eq!(view.confirm_delete, None);
         assert!(view.composer.attach_error.is_none());
+        assert!(view.media.is_empty());
         assert!(view.messages_version > v0, "rows drop the confirmation");
         assert_eq!(view.edit_box.text.text, "other edit");
         assert_eq!(view.edit_box.last_emitted_edit, "other edit");

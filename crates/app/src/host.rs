@@ -26,8 +26,8 @@ use zmodel::{
     TopicSummary, TopicsLoaded, UiAction, UserId, VisibilityPolicy, reduce,
 };
 use zplatform::{
-    DeepLinkTarget, MemoryNotifier, MemoryTrayController, NotificationRequest, Notifier,
-    SecretStore, StoredCredentials, TrayController, UpdateInfo, Updater,
+    DeepLinkTarget, MemoryNotifier, MemorySecretStore, MemoryTrayController, NotificationRequest,
+    Notifier, SecretStore, StoredCredentials, TrayController, UpdateInfo, Updater,
 };
 use zstore::{
     AccountIndex, AccountIndexEntry, AccountStore, CachedDmConversation, MediaCache,
@@ -74,6 +74,10 @@ struct AccountRes {
     supervisor: Option<AccountSupervisor>,
     /// The queue of the newest `Registered` signal.
     last_queue_id: Option<String>,
+    /// Image URLs handed to `supervisor` that have not come back yet.
+    media_inflight: BTreeSet<String>,
+    /// Image URLs that could not be fetched or decoded, and are not tried again.
+    media_failed: BTreeSet<String>,
 }
 
 /// A login that passed every server check, with the API key already in the secret store.
@@ -131,9 +135,8 @@ pub struct AppHost {
     events_tx: mpsc::UnboundedSender<HostEvent>,
     events_rx: mpsc::UnboundedReceiver<HostEvent>,
     signals_tx: Option<SignalSender>,
-    pending_images: Vec<(String, Image)>,
-    media_inflight: BTreeSet<String>,
-    media_failed: BTreeSet<String>,
+    /// Images being decoded, with the Account they were loaded for and their URL.
+    pending_images: Vec<(AccountId, String, Image)>,
     media_dirty: bool,
     /// Origin of the model clock passed in [`ModelInput::Tick`].
     started_at: Instant,
@@ -608,8 +611,6 @@ impl AppHost {
             events_rx,
             signals_tx: None,
             pending_images: Vec::new(),
-            media_inflight: BTreeSet::new(),
-            media_failed: BTreeSet::new(),
             media_dirty: true,
             started_at: Instant::now(),
             typing_wakeup: None,
@@ -779,6 +780,7 @@ impl AppHost {
             return false;
         }
         self.view.login.open = false;
+        self.view.dm_picker = None;
         if self.app_state.active_account.as_ref() != Some(&account) {
             self.clear_pending_seen();
             self.reduce_and_run(ModelInput::Ui(UiAction::SelectAccount(account)));
@@ -860,6 +862,8 @@ impl AppHost {
                 user_topics,
                 supervisor: None,
                 last_queue_id: None,
+                media_inflight: BTreeSet::new(),
+                media_failed: BTreeSet::new(),
             },
         );
         let Some(conv) = active else {
@@ -912,6 +916,15 @@ impl AppHost {
         count
     }
 
+    /// An empty host for a `--scene` run. It has no data directory and stays an offline scene,
+    /// so it never opens the user's Accounts, even in a release build, where Rune ignores
+    /// `--scene` and no scene function runs.
+    pub fn new_scene() -> Self {
+        let mut host = Self::empty(None, Arc::new(MemorySecretStore::new()));
+        host.reset_offline_scene();
+        host
+    }
+
     /// Empties the host for a deterministic preview scene that never reaches the network or
     /// the keychain.
     pub fn reset_offline_scene(&mut self) {
@@ -924,8 +937,6 @@ impl AppHost {
         self.offline_scene = true;
         self.checked_sso = None;
         self.pending_images.clear();
-        self.media_inflight.clear();
-        self.media_failed.clear();
     }
 
     /// The `m1-rich` scene: the rich-content demo Organization.
@@ -1081,6 +1092,8 @@ impl AppHost {
         if let Some(old) = res.supervisor.replace(supervisor) {
             let _ = old.send(SyncCommand::Shutdown);
         }
+        // The old supervisor reports nothing for the fetches it drops.
+        res.media_inflight.clear();
     }
 
     /// The event queue ID of the newest registration for `id`, once the supervisor has
@@ -1414,24 +1427,29 @@ impl AppHost {
                 );
             }
             SyncSignal::MediaFetched { url, result } => {
-                self.media_inflight.remove(&url);
+                let Some(res) = self.accounts.get_mut(&id) else {
+                    return;
+                };
+                res.media_inflight.remove(&url);
                 match result {
                     Ok(bytes) => {
-                        if let Some(res) = self.accounts.get(&id)
-                            && let Err(err) = res.media.put(&url, &bytes)
-                        {
+                        if let Err(err) = res.media.put(&url, &bytes) {
                             tracing::warn!(error = %err, "media cache write failed");
                         }
-                        self.decode_media(url, bytes);
+                        self.decode_media(&id, url, bytes);
                     }
                     Err(_) => {
                         tracing::debug!(account = %id, "media fetch failed; not retrying");
-                        self.media_failed.insert(url);
+                        res.media_failed.insert(url);
                     }
                 }
             }
             SyncSignal::QueueExpired => {
                 tracing::info!(account = %id, "event queue expired; re-registering");
+                // The supervisor dropped its fetches without reporting them.
+                if let Some(res) = self.accounts.get_mut(&id) {
+                    res.media_inflight.clear();
+                }
             }
             SyncSignal::Error(summary) => {
                 tracing::warn!(account = %id, error = %summary, "sync error");
@@ -2301,6 +2319,8 @@ impl AppHost {
                 user_topics: user_topics_of(&register),
                 supervisor: None,
                 last_queue_id: None,
+                media_inflight: BTreeSet::new(),
+                media_failed: BTreeSet::new(),
             },
         );
         self.clear_pending_seen();
@@ -2356,10 +2376,15 @@ impl AppHost {
         }
     }
 
-    fn decode_media(&mut self, url: String, bytes: Vec<u8>) {
+    /// Starts decoding an image loaded for Account `id`. Another Account's image is dropped:
+    /// it is in the disk cache for when that Account opens.
+    fn decode_media(&mut self, id: &AccountId, url: String, bytes: Vec<u8>) {
+        if self.app_state.active_account.as_ref() != Some(id) {
+            return;
+        }
         if let Some(cache) = &self.image_cache {
             let image = cache.load(bytes);
-            self.pending_images.push((url, image));
+            self.pending_images.push((id.clone(), url, image));
         }
     }
 
@@ -2382,9 +2407,12 @@ impl AppHost {
         let mut allowed_emoji = None;
         for url in self.view.referenced_media_urls() {
             if self.view.media.contains_key(&url)
-                || self.media_inflight.contains(&url)
-                || self.media_failed.contains(&url)
-                || self.pending_images.iter().any(|(u, _)| *u == url)
+                || res.media_inflight.contains(&url)
+                || res.media_failed.contains(&url)
+                || self
+                    .pending_images
+                    .iter()
+                    .any(|(account, u, _)| *account == id && *u == url)
             {
                 continue;
             }
@@ -2400,7 +2428,7 @@ impl AppHost {
                 continue;
             };
             if ZulipClient::is_authorized_media_url(realm, &url) {
-                fetches.push(SyncCommand::FetchMedia { url });
+                fetches.push((url.clone(), SyncCommand::FetchMedia { url }));
                 continue;
             }
             let allowed_emoji = allowed_emoji.get_or_insert_with(|| {
@@ -2410,33 +2438,40 @@ impl AppHost {
                     .unwrap_or_default()
             });
             if allowed_emoji.contains(&url) && ZulipClient::is_public_media_url(realm, &url) {
-                fetches.push(SyncCommand::FetchPublicMedia { url });
+                fetches.push((url.clone(), SyncCommand::FetchPublicMedia { url }));
             }
         }
         for (url, bytes) in hits {
-            self.decode_media(url, bytes);
+            self.decode_media(&id, url, bytes);
         }
-        for command in fetches {
-            if let SyncCommand::FetchMedia { url } | SyncCommand::FetchPublicMedia { url } =
-                &command
+        for (url, command) in fetches {
+            // A command that was not sent never reports back, so it must not count as in flight.
+            if self.send_command(&id, command)
+                && let Some(res) = self.accounts.get_mut(&id)
             {
-                self.media_inflight.insert(url.clone());
+                res.media_inflight.insert(url);
             }
-            self.send_command(&id, command);
         }
     }
 
+    /// Moves decoded images into the view, dropping those loaded for an Account that is no
+    /// longer active. Returns whether the view changed.
     fn poll_pending_images(&mut self) -> bool {
         let mut changed = false;
-        for (url, image) in std::mem::take(&mut self.pending_images) {
+        for (id, url, image) in std::mem::take(&mut self.pending_images) {
+            if self.app_state.active_account.as_ref() != Some(&id) {
+                continue;
+            }
             if image.error().is_some() {
                 tracing::debug!("media decode failed");
-                self.media_failed.insert(url);
+                if let Some(res) = self.accounts.get_mut(&id) {
+                    res.media_failed.insert(url);
+                }
             } else if image.is_ready() {
                 self.view.insert_media(url, image.pixels().clone());
                 changed = true;
             } else {
-                self.pending_images.push((url, image));
+                self.pending_images.push((id, url, image));
             }
         }
         changed
@@ -2510,7 +2545,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use zmodel::TypingEntry;
-    use zplatform::MemorySecretStore;
 
     use super::*;
 
@@ -2968,6 +3002,11 @@ mod tests {
             Some(ActiveView::Conversation(dm))
         );
         assert!(!host.view.login.open);
+
+        // The Account is active already, so no switch closes the picker.
+        host.view.dm_picker = Some(zui::DmPickerState::new());
+        assert!(host.handle_deep_link(&link));
+        assert!(host.view.dm_picker.is_none());
         assert!(!host.handle_deep_link("piluz://conversation/acct-missing/dm/10"));
         assert!(!host.handle_deep_link("https://chat.zune.test/"));
     }
@@ -3048,6 +3087,260 @@ mod tests {
         assert_eq!(restored.channels, acct.channels);
         assert_eq!(restored.users, acct.users);
         assert_eq!(restored.unread.muted_channels(), [ChannelId(5)]);
+    }
+
+    #[test]
+    fn a_scene_host_has_no_data_directory_and_never_starts() {
+        let mut host = AppHost::new_scene();
+        assert!(host.data_dir.is_none() && host.index.is_none());
+        assert!(host.offline_scene && host.accounts.is_empty());
+        assert!(host.app_state.accounts.is_empty());
+        host.start_runtime(Some(Arc::new(|| {})));
+        assert!(host.runtime.is_none());
+    }
+
+    /// A 1x1 PNG.
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    /// Two Accounts on one Organization, each with a store and an open Topic whose message
+    /// shows an upload (`upload`) and an image on another host (`foreign`).
+    struct MediaHost {
+        host: AppHost,
+        a: AccountId,
+        b: AccountId,
+        realm: Url,
+        upload: String,
+        foreign: String,
+        /// Accepts connections and never answers, so a supervisor stays busy registering and
+        /// a fetch stays in flight.
+        _server: std::net::TcpListener,
+        _data: tempfile::TempDir,
+    }
+
+    fn media_host() -> Result<MediaHost, Box<dyn std::error::Error>> {
+        let server = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let realm = Url::parse(&format!("http://{}/", server.local_addr()?))?;
+        let upload = format!("{realm}user_uploads/2/shared.png");
+        let foreign = "https://images.zune.test/foreign.png".to_owned();
+        let data = tempfile::tempdir()?;
+        let mut host = AppHost::empty(
+            Some(data.path().to_path_buf()),
+            Arc::new(MemorySecretStore::new()),
+        );
+        host.start_runtime(Some(Arc::new(|| {})));
+        let conv = ConversationKey::channel_topic(ChannelId(5), "images");
+        let html = format!("<p><img src=\"{upload}\"><img src=\"{foreign}\"></p>");
+        let (a, b) = (
+            AccountId("acct-a".to_owned()),
+            AccountId("acct-b".to_owned()),
+        );
+        for id in [&a, &b] {
+            let mut acct = AccountState::new(id.clone(), realm.as_str());
+            acct.set_active_view(Some(ActiveView::Conversation(conv.clone())));
+            acct.messages.reset(Some(conv.clone()));
+            acct.messages.upsert(MessageView {
+                id: MessageId(1),
+                sender_id: UserId(11),
+                sender_name: "Mock Friend".to_owned(),
+                timestamp: 1_797_758_100,
+                conversation: conv.clone(),
+                body: zrender::parse_zulip_html(&html, realm.as_str()),
+                flags: vec!["read".to_owned()],
+                widget: None,
+                last_edit_timestamp: None,
+                reactions: Vec::new(),
+                submessages: Vec::new(),
+            });
+            host.app_state.accounts.push(acct);
+            host.accounts.insert(
+                id.clone(),
+                AccountRes {
+                    store: AccountStore::open(account_db_path(data.path(), id)?)?,
+                    media: MediaCache::open(data.path(), id)?,
+                    realm: Some(realm.clone()),
+                    user_topics: Vec::new(),
+                    supervisor: None,
+                    last_queue_id: None,
+                    media_inflight: BTreeSet::new(),
+                    media_failed: BTreeSet::new(),
+                },
+            );
+        }
+        host.app_state.active_account = Some(a.clone());
+        host.view.sync_from_app_state(&host.app_state);
+        assert_eq!(
+            host.view.referenced_media_urls(),
+            [upload.clone(), foreign.clone()]
+        );
+        Ok(MediaHost {
+            host,
+            a,
+            b,
+            realm,
+            upload,
+            foreign,
+            _server: server,
+            _data: data,
+        })
+    }
+
+    impl MediaHost {
+        fn res(&mut self, id: &AccountId) -> &mut AccountRes {
+            match self.host.accounts.get_mut(id) {
+                Some(res) => res,
+                None => panic!("no Account {id}"),
+            }
+        }
+
+        /// Switches Organization as a click on the rail does, in one poll.
+        fn select(&mut self, id: &AccountId) {
+            self.host
+                .view
+                .pending_actions
+                .push(UiAction::SelectAccount(id.clone()));
+            self.host.poll_once();
+            assert_eq!(self.host.app_state.active_account.as_ref(), Some(id));
+        }
+
+        fn supervise(&mut self, id: &AccountId) -> Result<(), Box<dyn std::error::Error>> {
+            let client = ZulipClient::new(Credentials {
+                realm_url: self.realm.clone(),
+                username: "media@zune.test".to_owned(),
+                api_key: SecretString::new("M5mediaKEYq1w2e3r4t5y6u7i8o9p0ZX".to_owned()),
+            })?;
+            self.host.spawn_supervisor(id, client);
+            Ok(())
+        }
+
+        fn fail_fetch(&mut self, id: &AccountId) {
+            let url = self.upload.clone();
+            self.host.on_signal(
+                id.clone(),
+                SyncSignal::MediaFetched {
+                    url,
+                    result: Err("HTTP 404".to_owned()),
+                },
+            );
+        }
+
+        /// Polls until `url` is decoded, or fails after five seconds.
+        fn shows(&mut self, url: &str) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                self.host.poll_once();
+                if self.host.view.media.contains_key(url) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            false
+        }
+    }
+
+    #[test]
+    fn a_failed_fetch_in_one_account_does_not_block_another()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Account B has the image on disk.
+        let mut m = media_host()?;
+        let (a, b, upload) = (m.a.clone(), m.b.clone(), m.upload.clone());
+        m.fail_fetch(&a);
+        assert!(m.res(&a).media_failed.contains(&upload));
+        m.res(&b).media.put(&upload, PNG)?;
+        m.select(&b);
+        assert!(m.shows(&upload), "Account B reads its own cache");
+
+        // Account B has to fetch it, and Account A may be fetching it too.
+        for fail in [true, false] {
+            let mut m = media_host()?;
+            let (a, b, upload) = (m.a.clone(), m.b.clone(), m.upload.clone());
+            if fail {
+                m.fail_fetch(&a);
+            } else {
+                m.res(&a).media_inflight.insert(upload.clone());
+            }
+            m.supervise(&b)?;
+            m.select(&b);
+            assert!(m.res(&b).media_inflight.contains(&upload));
+            assert!(m.res(&b).media_failed.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decoded_images_never_cross_an_account_switch() -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let (a, b) = (m.a.clone(), m.b.clone());
+        let (upload, foreign) = (m.upload.clone(), m.foreign.clone());
+        // Account A may show the foreign image; to Account B it is only a URL in a message.
+        m.res(&a).media.put(&foreign, PNG)?;
+        m.host.media_dirty = true;
+        assert!(m.shows(&foreign));
+        // Still decoding when the switch happens.
+        m.host.decode_media(&a, upload.clone(), PNG.to_vec());
+        assert_eq!(m.host.pending_images.len(), 1);
+
+        m.select(&b);
+        assert!(m.host.view.media.is_empty());
+        assert!(m.host.pending_images.is_empty(), "the decode is dropped");
+        // A download Account A started finishes after the switch.
+        let signal = SyncSignal::MediaFetched {
+            url: upload.clone(),
+            result: Ok(PNG.to_vec()),
+        };
+        m.host.on_signal(a.clone(), signal);
+        for _ in 0..50 {
+            m.host.poll_once();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(m.host.view.referenced_media_urls().contains(&foreign));
+        assert!(m.host.view.media.is_empty());
+
+        // Account A gets both back from its disk cache.
+        m.select(&a);
+        assert!(m.shows(&foreign) && m.shows(&upload));
+        Ok(())
+    }
+
+    #[test]
+    fn dropped_fetches_do_not_stay_in_flight() -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let (a, upload) = (m.a.clone(), m.upload.clone());
+        m.supervise(&a)?;
+        // A stopped supervisor refuses the command.
+        let stopped = |m: &mut MediaHost| {
+            m.res(&a)
+                .supervisor
+                .as_ref()
+                .is_some_and(|s| s.send(SyncCommand::Shutdown).is_err())
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !stopped(&mut m) {
+            assert!(Instant::now() < deadline, "the supervisor did not stop");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        m.host.media_dirty = true;
+        m.host.poll_once();
+        assert!(m.res(&a).media_inflight.is_empty());
+
+        // The next supervisor gets the request.
+        m.supervise(&a)?;
+        m.host.media_dirty = true;
+        m.host.poll_once();
+        assert!(m.res(&a).media_inflight.contains(&upload));
+
+        // Replacing a supervisor, or losing its event queue, drops its fetches silently.
+        m.supervise(&a)?;
+        assert!(m.res(&a).media_inflight.is_empty());
+        m.res(&a).media_inflight.insert(upload);
+        m.host.on_signal(a.clone(), SyncSignal::QueueExpired);
+        assert!(m.res(&a).media_inflight.is_empty());
+        Ok(())
     }
 
     #[test]

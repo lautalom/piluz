@@ -549,12 +549,15 @@ impl PiluzViewState {
     }
 
     /// Drops UI state that belongs to the Organization being left: the emoji picker, a pending
-    /// Delete confirmation, a file picker error, and the virtual-view state listed on
-    /// `clear_virtual_view_ui`.
+    /// Delete confirmation, a file picker error, decoded images, and the virtual-view state
+    /// listed on `clear_virtual_view_ui`. Images go because each Organization decides which
+    /// URLs may load, so one must never show what another one downloaded.
     fn clear_account_ui(&mut self) {
         self.emoji_picker = None;
         self.composer.attach_error = None;
-        if self.confirm_delete.take().is_some() {
+        let had_media = !self.media.is_empty();
+        self.media.clear();
+        if self.confirm_delete.take().is_some() || had_media {
             self.messages_version = self.messages_version.wrapping_add(1);
         }
         self.clear_virtual_view_ui();

@@ -34,7 +34,7 @@ echo "== headless --snap"
 tmp_dir="$(mktemp -d)"
 tmp_png="$tmp_dir/piluz-snap.png"
 trap 'rm -rf "$tmp_dir"' EXIT
-cargo run -p app -- --snap "$tmp_png" --scene skeleton
+PILUZ_DATA_DIR="$tmp_dir/data" cargo run -p app -- --snap "$tmp_png" --scene skeleton
 if [[ ! -s "$tmp_png" ]]; then
     echo "--snap produced no PNG" >&2
     exit 1

@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::ffi::OsString;
 use std::sync::Arc;
 
 use app::{AppHost, RuneUrlSchemeController};
@@ -31,16 +32,32 @@ fn on_open_url(host: &mut AppHost, url: &str, _tx: &mut Tx) {
     }
 }
 
+/// Whether `args` holds the flag `name`, alone or as `name=value`.
+fn has_flag(args: impl IntoIterator<Item = OsString>, name: &str) -> bool {
+    args.into_iter().any(|arg| {
+        arg.to_str()
+            .is_some_and(|arg| arg.split('=').next() == Some(name))
+    })
+}
+
+fn launched_with(name: &str) -> bool {
+    has_flag(std::env::args_os().skip(1), name)
+}
+
 /// Whether this launch renders or shows a scripted scene. Such a run must neither hand itself
 /// to a running Piluz nor take its links.
 fn is_scripted_run() -> bool {
-    let flagged = std::env::args_os().skip(1).any(|arg| {
-        arg.to_str().is_some_and(|arg| {
-            let name = arg.split('=').next().unwrap_or(arg);
-            matches!(name, "--snap" | "--scene")
-        })
-    });
-    flagged || rune::is_headless()
+    launched_with("--snap") || launched_with("--scene") || rune::is_headless()
+}
+
+/// The state a launch starts from: an empty offline host for a `--scene` run, which replaces
+/// it anyway, else the user's cached Accounts.
+fn initial_host() -> AppHost {
+    if launched_with("--scene") {
+        AppHost::new_scene()
+    } else {
+        AppHost::new_from_env()
+    }
 }
 
 fn poll(host: &mut AppHost, _now: f64, _tx: &mut Tx) -> bool {
@@ -80,17 +97,32 @@ fn main() {
         ],
         setup: Some(setup),
         poll: Some(poll),
-        ..AppSpec::new("Piluz", (1024.0, 680.0), AppHost::new_from_env, app::view)
+        ..AppSpec::new("Piluz", (1024.0, 680.0), initial_host, app::view)
     };
     let app = App::new(spec)
         .app_id(zplatform::APP_IDENTITY_ID)
         .on_open_url(on_open_url);
     let handle = app.handle();
-    // Cached state from SQLite, painted before any network call.
+    // Outside a `--scene` run, cached state from SQLite, painted before any network call.
     app.init(move || {
-        let mut host = AppHost::new_from_env();
+        let mut host = initial_host();
         host.set_url_scheme_controller(Arc::new(RuneUrlSchemeController::new(handle)));
         host
     })
     .run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_match_alone_or_with_an_inline_value() {
+        let has = |args: &[&str]| has_flag(args.iter().map(OsString::from), "--scene");
+        assert!(has(&["--snap", "out.png", "--scene", "skeleton"]));
+        assert!(has(&["--scene=skeleton"]));
+        assert!(!has(&["--snap", "out.png"]));
+        assert!(!has(&["--scenery", "scene", "piluz://x?--scene"]));
+        assert!(!has(&[]));
+    }
 }

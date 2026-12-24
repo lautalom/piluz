@@ -140,7 +140,7 @@ fn formats(index: usize) -> &'static LocaleFormats {
         Some(cell) => cell.get_or_init(|| LocaleFormats::new(tag)),
         None => {
             static ROOT: OnceLock<LocaleFormats> = OnceLock::new();
-            ROOT.get_or_init(|| LocaleFormats::new(DEFAULT_LOCALE))
+            ROOT.get_or_init(|| LocaleFormats::new("en-US"))
         }
     }
 }

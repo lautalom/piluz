@@ -63,10 +63,10 @@ jobs:
       - name: Headless snapshot
         if: runner.os == 'Linux'
         run: |
-          tmp_png="$(mktemp --suffix=.png)"
-          cargo run -p app -- --snap "$tmp_png" --scene skeleton
-          test -s "$tmp_png"
-          rm -f "$tmp_png"
+          tmp_dir="$(mktemp -d)"
+          PILUZ_DATA_DIR="$tmp_dir/data" cargo run -p app -- --snap "$tmp_dir/piluz-snap.png" --scene skeleton
+          test -s "$tmp_dir/piluz-snap.png"
+          rm -rf "$tmp_dir"
 
       - name: Release build and binary size
         shell: bash

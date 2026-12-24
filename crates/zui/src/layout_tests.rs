@@ -133,6 +133,10 @@ fn a_short_window_scrolls_the_login_card_to_the_sign_in_button() {
     tap(&mut rt, "api-key");
     type_text(&mut rt, "abcdEFGH1234ijklMNOP5678qrstUVWX");
     frames(&mut rt, 1);
+    assert_eq!(
+        rt.state.login.api_key.text,
+        "abcdEFGH1234ijklMNOP5678qrstUVWX"
+    );
     tap(&mut rt, "sign-in");
     assert!(rt.state.pending_login.is_some(), "Sign in submits the form");
 }
