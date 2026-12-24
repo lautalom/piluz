@@ -76,5 +76,9 @@ path = "../../tests/m4_docker.rs"
 name = "m5_ship"
 path = "../../tests/m5_ship.rs"
 
+[[test]]
+name = "m5_names"
+path = "../../tests/m5_names.rs"
+
 [lints]
 workspace = true
