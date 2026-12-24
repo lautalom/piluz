@@ -3,17 +3,18 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use serde::Deserialize as _;
 use zapi::{
     Anchor, FlagMessageDetail, FlagOp, FlagsForNarrowRequest, GetMessagesQuery, MessageDestination,
-    MessageDto, NarrowTerm, ReactionRequest, RegisterResponse, SendMessageRequest, SubmessageDto,
-    SubscriptionDto, TypingOp, TypingRequest, TypingUserDto, UpdateMessageRequest, ZulipEvent,
-    ZulipEventEnvelope,
+    MessageDto, NarrowTerm, RawEvent, ReactionRequest, RealmEmojiDto, RegisterResponse,
+    SendMessageRequest, SubmessageDto, SubscriptionDto, TypingOp, TypingRequest, TypingUserDto,
+    UpdateMessageRequest, ZulipEvent, ZulipEventEnvelope,
 };
 
 use crate::state::{conversation_of, normalize_flags};
 use crate::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ChannelSummary, ConnectionState,
-    ConversationKey, DraftKey, DraftText, EditMessageState, MessageId, MessageView,
+    ConversationKey, CustomEmoji, DraftKey, DraftText, EditMessageState, MessageId, MessageView,
     OutgoingTypingState, SendState, TopicSummary, TypingEntry, UploadState, UserId,
     VisibilityPolicy, WidgetView, parse_search_query,
 };
@@ -1155,6 +1156,9 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
                 .account_mut(&account)
                 .filter(|a| a.feed_loading && a.active_view.as_ref() == Some(&view))
             {
+                for dto in &messages {
+                    acct.learn_names_from_message(dto);
+                }
                 let views: Vec<MessageView> = messages
                     .iter()
                     .filter_map(|dto| MessageView::from_dto(dto, &acct.realm_url))
@@ -1219,6 +1223,9 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
     } else {
         h.messages
     };
+    for dto in &messages {
+        acct.learn_names_from_message(dto);
+    }
     let views: Vec<MessageView> = messages
         .iter()
         .filter_map(|dto| MessageView::from_dto(dto, &acct.realm_url))
@@ -1508,7 +1515,11 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
                     ids.extend(stream_id.map(ChannelId));
                 }
                 for id in ids {
-                    acct.channels.remove(&id);
+                    // Kept, so messages already loaded still show the Channel's name.
+                    if let Some(ch) = acct.channels.get_mut(&id) {
+                        ch.subscribed = false;
+                        ch.pinned = false;
+                    }
                     acct.topics.remove(&id);
                     acct.unread.remove_channel(id);
                 }
@@ -1565,9 +1576,54 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
                 _ => {}
             }
         }
+        ZulipEvent::RealmEmoji(raw) => realm_emoji_event(acct, &raw),
         ZulipEvent::Restart(_) => acct.connection = ConnectionState::Connecting,
         _ => {}
     }
+}
+
+/// Applies a `realm_emoji` event: `add` and `update_one` carry one emoji, and the older `update`
+/// carries the whole set. An emoji that does not parse keeps its previous entry, if any.
+fn realm_emoji_event(acct: &mut AccountState, raw: &RawEvent) {
+    let mut emoji = acct.custom_emoji.clone();
+    match raw.op.as_deref() {
+        Some("update") => {
+            let Some(all) = raw.fields.get("realm_emoji").and_then(|v| v.as_object()) else {
+                return;
+            };
+            emoji = all
+                .iter()
+                .filter_map(|(id, value)| match RealmEmojiDto::deserialize(value) {
+                    Ok(dto) => Some(CustomEmoji::from(dto)),
+                    Err(_) => acct.custom_emoji.iter().find(|e| &e.id == id).cloned(),
+                })
+                .collect();
+        }
+        Some("add") => {
+            let Some(Ok(dto)) = raw.fields.get("emoji").map(RealmEmojiDto::deserialize) else {
+                return;
+            };
+            emoji.retain(|e| e.id != dto.id);
+            emoji.push(dto.into());
+        }
+        // The server only ever changes `deactivated` this way.
+        Some("update_one") => {
+            let id = raw.fields.get("emoji_id").and_then(|v| v.as_str());
+            let deactivated = raw
+                .fields
+                .get("data")
+                .and_then(|d| d.get("deactivated"))
+                .and_then(|v| v.as_bool());
+            let (Some(id), Some(deactivated)) = (id, deactivated) else {
+                return;
+            };
+            for e in emoji.iter_mut().filter(|e| e.id == id) {
+                e.deactivated = deactivated;
+            }
+        }
+        _ => return,
+    }
+    acct.set_custom_emoji(emoji);
 }
 
 fn message_event(
@@ -1577,6 +1633,7 @@ fn message_event(
     fx: &mut Vec<Effect>,
 ) {
     message.flags = normalize_flags(flags);
+    acct.learn_names_from_message(&message);
     let Some(conv) = conversation_of(&message) else {
         return;
     };
@@ -1880,7 +1937,9 @@ fn update_subscription(
                 !muted
             };
             ch.muted = muted;
-            acct.unread.set_channel_muted(id, muted);
+            if ch.subscribed {
+                acct.unread.set_channel_muted(id, muted);
+            }
         }
         ("pin_to_top", Some(pinned), _) => ch.pinned = pinned,
         ("color", _, Some(color)) => ch.color = Some(color),
@@ -3525,12 +3584,29 @@ mod tests {
             serde_json::json!({"id": 3, "type": "subscription", "op": "remove",
                 "subscriptions": [{"stream_id": 12, "name": "design-team"}]}),
         );
-        assert_eq!(channel(&state), None);
+        let left = ChannelSummary {
+            id: ChannelId(12),
+            name: "design-team".to_owned(),
+            subscribed: false,
+            muted: false,
+            pinned: false,
+            color: Some("#000".to_owned()),
+        };
+        assert_eq!(channel(&state), Some(left), "the name is kept");
         assert!(
             state
                 .active()
                 .is_some_and(|a| !a.topics.contains_key(&ChannelId(12)))
         );
+
+        // A late update of a Channel the user left does not reach the unread counts.
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 4, "type": "subscription", "op": "update",
+                "stream_id": 12, "property": "is_muted", "value": true}),
+        );
+        assert!(!acct(&state).unread.is_channel_muted(ChannelId(12)));
     }
 
     #[test]
@@ -4562,7 +4638,17 @@ mod tests {
             .iter()
             .map(|e| (e.name.as_str(), e.id.as_str()))
             .collect();
-        assert_eq!(emoji, [("apple", "10"), ("apple", "2"), ("zebra", "3")]);
+        assert_eq!(
+            emoji,
+            [
+                ("apple", "1"),
+                ("apple", "10"),
+                ("apple", "2"),
+                ("zebra", "3")
+            ]
+        );
+        let active: Vec<&str> = a.active_custom_emoji().map(|e| e.id.as_str()).collect();
+        assert_eq!(active, ["10", "2", "3"]);
 
         // Zero values keep the previous settings; an absent emoji map keeps the list.
         let register = fixture_register(|raw| {
@@ -4584,7 +4670,317 @@ mod tests {
         assert_eq!(a.max_file_upload_size_mib, 100);
         assert_eq!(a.typing_started_wait_ms, 30_000);
         assert_eq!(a.typing_stopped_wait_ms, 12_000);
-        assert_eq!(a.custom_emoji.len(), 3);
+        assert_eq!(a.custom_emoji.len(), 4);
+        Ok(())
+    }
+
+    fn queue_reset(
+        state: &mut AppState,
+        id: &AccountId,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) -> Result<(), serde_json::Error> {
+        let register = fixture_register(edit)?;
+        reduce(
+            state,
+            ModelInput::QueueReset(QueueReset {
+                account: id.clone(),
+                register,
+            }),
+        );
+        Ok(())
+    }
+
+    /// `(name, is_bot, is_active)` of user `id`.
+    fn user(state: &AppState, id: u64) -> Option<(&str, bool, bool)> {
+        let user = acct(state).users.get(&UserId(id))?;
+        Some((user.full_name.as_str(), user.is_bot, user.is_active))
+    }
+
+    /// `(name, subscribed, muted, pinned)` of Channel `id`.
+    fn channel(state: &AppState, id: u64) -> Option<(&str, bool, bool, bool)> {
+        let c = acct(state).channels.get(&ChannelId(id))?;
+        Some((c.name.as_str(), c.subscribed, c.muted, c.pinned))
+    }
+
+    #[test]
+    fn register_merges_inactive_users_and_bots() -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        queue_reset(&mut state, &id, |raw| {
+            raw["realm_non_active_users"] = serde_json::json!([
+                {"user_id": 1, "full_name": "Old name"},
+                {"user_id": 2, "full_name": "Gone"},
+                {"user_id": 3, "full_name": "Gone bot", "is_bot": true}
+            ]);
+            raw["cross_realm_bots"] = serde_json::json!([
+                {"user_id": 1, "full_name": "Wrong bot"},
+                {"user_id": 4, "full_name": "Notification Bot"}
+            ]);
+            raw["realm_users"] = serde_json::json!([{"user_id": 1, "full_name": "Me"}]);
+        })?;
+        assert_eq!(user(&state, 1), Some(("Me", false, true)));
+        assert_eq!(user(&state, 2), Some(("Gone", false, false)));
+        assert_eq!(user(&state, 3), Some(("Gone bot", true, false)));
+        assert_eq!(user(&state, 4), Some(("Notification Bot", true, false)));
+
+        // Without `realm_users` the lists only add to what is known.
+        queue_reset(&mut state, &id, |raw| {
+            raw["realm_users"] = serde_json::Value::Null;
+            raw["cross_realm_bots"] = serde_json::Value::Null;
+            raw["realm_non_active_users"] = serde_json::json!([
+                {"user_id": 1, "full_name": "Stale"},
+                {"user_id": 2, "full_name": "Gone, renamed"},
+                {"user_id": 5, "full_name": "Also gone"}
+            ]);
+        })?;
+        assert_eq!(user(&state, 1), Some(("Me", false, true)));
+        assert_eq!(user(&state, 2), Some(("Gone, renamed", false, false)));
+        assert_eq!(user(&state, 4), Some(("Notification Bot", true, false)));
+        assert_eq!(user(&state, 5), Some(("Also gone", false, false)));
+
+        // With it, users the server no longer lists are dropped.
+        queue_reset(&mut state, &id, |raw| {
+            raw["realm_non_active_users"] = serde_json::json!([]);
+            raw["cross_realm_bots"] = serde_json::Value::Null;
+            raw["realm_users"] = serde_json::json!([{"user_id": 1, "full_name": "Me"}]);
+        })?;
+        assert_eq!(acct(&state).users.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn register_merges_channels_the_user_is_not_in() -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        for (channel, topic) in [(1, "kept"), (2, "left"), (3, "never")] {
+            acct_mut(&mut state).note_topic(ChannelId(channel), topic, MessageId(5));
+        }
+        queue_reset(&mut state, &id, |raw| {
+            raw["never_subscribed"] = serde_json::json!([
+                {"stream_id": 1, "name": "stale"},
+                {"stream_id": 2, "name": "stale"},
+                {"stream_id": 3, "name": "never", "is_muted": true, "pin_to_top": true}
+            ]);
+            raw["unsubscribed"] = serde_json::json!([
+                {"stream_id": 1, "name": "stale"},
+                {"stream_id": 2, "name": "left", "is_muted": true, "pin_to_top": true}
+            ]);
+            raw["subscriptions"] = serde_json::json!([
+                {"stream_id": 1, "name": "joined", "is_muted": true, "pin_to_top": true}
+            ]);
+        })?;
+        assert_eq!(channel(&state, 1), Some(("joined", true, true, true)));
+        assert_eq!(channel(&state, 2), Some(("left", false, true, false)));
+        assert_eq!(channel(&state, 3), Some(("never", false, false, false)));
+        let topics: Vec<u64> = acct(&state).topics.keys().map(|c| c.0).collect();
+        assert_eq!(topics, [1]);
+        assert_eq!(acct(&state).unread.muted_channels(), [ChannelId(1)]);
+
+        // Without `subscriptions` the lists only add to what is known.
+        queue_reset(&mut state, &id, |raw| {
+            raw["subscriptions"] = serde_json::Value::Null;
+            raw["never_subscribed"] = serde_json::Value::Null;
+            raw["unsubscribed"] = serde_json::json!([
+                {"stream_id": 1, "name": "stale"},
+                {"stream_id": 4, "name": "also left", "is_muted": true}
+            ]);
+        })?;
+        assert_eq!(channel(&state, 1), Some(("joined", true, true, true)));
+        assert_eq!(channel(&state, 3), Some(("never", false, false, false)));
+        assert_eq!(channel(&state, 4), Some(("also left", false, true, false)));
+        assert_eq!(acct(&state).unread.muted_channels(), [ChannelId(1)]);
+        assert!(acct(&state).topics.contains_key(&ChannelId(1)));
+        Ok(())
+    }
+
+    #[test]
+    fn deactivated_emoji_resolve_but_are_not_offered() -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        queue_reset(&mut state, &id, |raw| {
+            raw["realm_emoji"] = serde_json::json!({
+                "1": {"id": "1", "name": "party", "source_url": "/e/1.png", "deactivated": true},
+                "2": {"id": "2", "name": "party", "source_url": "/e/2.png"},
+                "3": {"id": "3", "name": "gone", "source_url": "https://cdn.zune.test/3.png",
+                      "deactivated": true},
+                "4": {"id": "4", "name": "bad", "source_url": "http://cdn.zune.test/4.png"}
+            });
+        })?;
+        let a = acct(&state);
+        let active: Vec<&str> = a.active_custom_emoji().map(|e| e.id.as_str()).collect();
+        assert_eq!(active, ["4", "2"]);
+        let url = |code: &str, name: &str| a.resolve_custom_emoji_url("realm_emoji", code, name);
+        let first = "https://chat.zune.test/e/1.png";
+        let second = "https://chat.zune.test/e/2.png";
+        let third = "https://cdn.zune.test/3.png";
+        assert_eq!(url("1", "party").as_deref(), Some(first));
+        assert_eq!(url("2", "gone").as_deref(), Some(second), "the ID wins");
+        assert_eq!(url("99", "party").as_deref(), Some(second));
+        assert_eq!(url("99", "gone").as_deref(), Some(third));
+        assert_eq!(url("4", "bad"), None, "plain http is refused");
+        assert_eq!(url("99", "nope"), None);
+        assert_eq!(
+            a.resolve_custom_emoji_url("unicode_emoji", "1", "party"),
+            None
+        );
+        let allowed: Vec<String> = a.allowed_custom_emoji_urls().into_iter().collect();
+        assert_eq!(allowed, [third, first, second]);
+        Ok(())
+    }
+
+    #[test]
+    fn realm_emoji_events_update_the_list() {
+        let (mut state, id) = app();
+        let list = |state: &AppState| -> Vec<(String, String, bool)> {
+            acct(state)
+                .custom_emoji
+                .iter()
+                .map(|e| (e.name.clone(), e.id.clone(), e.deactivated))
+                .collect()
+        };
+        let entry = |name: &str, id: &str, off: bool| (name.to_owned(), id.to_owned(), off);
+        let emoji = |id: &str, name: &str| {
+            serde_json::json!({"id": id, "name": name, "source_url": format!("/e/{id}.png"),
+                               "deactivated": false, "author_id": 5, "still_url": null})
+        };
+        for (event_id, eid, name) in [(1, "7", "zebra"), (2, "8", "apple"), (3, "8", "apple")] {
+            server(
+                &mut state,
+                &id,
+                serde_json::json!({"id": event_id, "type": "realm_emoji", "op": "add",
+                                   "emoji": emoji(eid, name)}),
+            );
+        }
+        let added = [entry("apple", "8", false), entry("zebra", "7", false)];
+        assert_eq!(list(&state), added);
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 4, "type": "realm_emoji", "op": "update_one",
+                               "emoji_id": "8", "data": {"deactivated": true}}),
+        );
+        let before = [entry("apple", "8", true), entry("zebra", "7", false)];
+        assert_eq!(list(&state), before);
+
+        for bad in [
+            serde_json::json!({"op": "add"}),
+            serde_json::json!({"op": "add", "emoji": {"id": 9}}),
+            serde_json::json!({"op": "add", "emoji": "x"}),
+            serde_json::json!({"op": "update"}),
+            serde_json::json!({"op": "update", "realm_emoji": [1, 2]}),
+            serde_json::json!({"op": "update_one", "emoji_id": "8"}),
+            serde_json::json!({"op": "update_one", "emoji_id": 8, "data": {"deactivated": false}}),
+            serde_json::json!({"op": "update_one", "emoji_id": "8", "data": {"deactivated": 0}}),
+            serde_json::json!({"op": "update_one", "emoji_id": "99",
+                               "data": {"deactivated": true}}),
+            serde_json::json!({"op": "future"}),
+            serde_json::json!({}),
+        ] {
+            let mut event = bad;
+            event["id"] = 5.into();
+            event["type"] = "realm_emoji".into();
+            let fx = server(&mut state, &id, event.clone());
+            assert!(fx.is_empty(), "{event}");
+            assert_eq!(list(&state), before, "{event}");
+        }
+
+        // The whole-set form replaces the list; an unreadable emoji keeps its old entry.
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 6, "type": "realm_emoji", "op": "update", "realm_emoji": {
+                "8": {"id": "8"}, "10": emoji("10", "middle"), "11": 3}}),
+        );
+        assert_eq!(
+            list(&state),
+            [entry("apple", "8", true), entry("middle", "10", false)]
+        );
+    }
+
+    #[test]
+    fn learning_names_never_overwrites_known_entries() -> Result<(), serde_json::Error> {
+        let (mut state, _) = app();
+        subscribe_general(&mut state);
+        let a = acct_mut(&mut state);
+        let me = crate::UserSummary {
+            id: UserId(1),
+            full_name: "Me".to_owned(),
+            is_bot: false,
+            is_active: true,
+        };
+        a.users.insert(UserId(1), me);
+        let mut raw = channel_msg(1, "t");
+        raw["display_recipient"] = "renamed".into();
+        let known: MessageDto = serde_json::from_value(raw.clone())?;
+        assert!(a.learn_names_from_message(&known), "the sender is new");
+        assert!(!a.learn_names_from_message(&known));
+        raw["stream_id"] = 40.into();
+        assert!(a.learn_names_from_message(&serde_json::from_value(raw.clone())?));
+        for (stream_id, name) in [(serde_json::json!(41), ""), (serde_json::Value::Null, "x")] {
+            raw["stream_id"] = stream_id;
+            raw["display_recipient"] = name.into();
+            assert!(!a.learn_names_from_message(&serde_json::from_value(raw.clone())?));
+        }
+        let dm: MessageDto = serde_json::from_value(serde_json::json!({
+            "id": 2, "sender_id": 6, "sender_full_name": "", "type": "private",
+            "display_recipient": [
+                {"id": 1, "full_name": "Not me"},
+                {"id": 5, "full_name": "Five"},
+                {"id": 6, "full_name": ""}
+            ],
+            "content": "", "timestamp": 1
+        }))?;
+        assert!(a.learn_names_from_message(&dm));
+        assert!(!a.learn_names_from_message(&dm));
+
+        assert_eq!(channel(&state, 9), Some(("general", true, false, false)));
+        assert_eq!(channel(&state, 40), Some(("renamed", false, false, false)));
+        assert_eq!(acct(&state).channels.len(), 2);
+        assert_eq!(user(&state, 1), Some(("Me", false, true)));
+        assert_eq!(user(&state, 2), Some(("Two", false, false)));
+        assert_eq!(user(&state, 5), Some(("Five", false, false)));
+        assert_eq!(user(&state, 6), None);
+        Ok(())
+    }
+
+    #[test]
+    fn events_history_and_feeds_teach_names() -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        let msg = |mid: u64, channel: u64, name: &str, sender: u64| {
+            let mut raw = channel_msg(mid, "t");
+            raw["stream_id"] = channel.into();
+            raw["display_recipient"] = name.into();
+            raw["sender_id"] = sender.into();
+            raw["sender_full_name"] = format!("User {sender}").into();
+            raw
+        };
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({"id": 1, "type": "message", "flags": ["read"],
+                               "message": msg(1, 50, "live", 60)}),
+        );
+        let conv = ConversationKey::channel_topic(ChannelId(51), "t");
+        reduce(
+            &mut state,
+            history(&id, &conv, vec![msg(2, 51, "old", 61)])?,
+        );
+        ui(&mut state, UiAction::OpenView(ActiveView::CombinedFeed));
+        reduce(
+            &mut state,
+            ModelInput::FeedLoaded {
+                account: id,
+                view: ActiveView::CombinedFeed,
+                messages: dtos(vec![msg(3, 52, "feed", 62)])?,
+                found_oldest: true,
+                found_newest: true,
+            },
+        );
+        for (c, name, u, full_name) in [
+            (50, "live", 60, "User 60"),
+            (51, "old", 61, "User 61"),
+            (52, "feed", 62, "User 62"),
+        ] {
+            assert_eq!(channel(&state, c), Some((name, false, false, false)));
+            assert_eq!(user(&state, u), Some((full_name, false, false)));
+        }
         Ok(())
     }
 

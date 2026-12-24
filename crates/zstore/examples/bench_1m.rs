@@ -54,6 +54,7 @@ fn snapshot(account: u64) -> SidebarSnapshot {
             id: UserId(id),
             full_name: format!("User {id}"),
             is_bot: id % 40 == 0,
+            is_active: true,
         })
         .collect();
     let channels = (1..=CHANNELS)
@@ -96,6 +97,7 @@ fn snapshot(account: u64) -> SidebarSnapshot {
         topics,
         user_topics,
         dm_conversations,
+        custom_emoji: Vec::new(),
     }
 }
 

@@ -383,6 +383,7 @@ fn snapshot_of(acct: &AccountState, user_topics: &UserTopics) -> SidebarSnapshot
                 ConversationKey::ChannelTopic { .. } => None,
             })
             .collect(),
+        custom_emoji: acct.custom_emoji.clone(),
     }
 }
 
@@ -394,7 +395,7 @@ fn apply_snapshot(acct: &mut AccountState, snap: SidebarSnapshot) -> UserTopics 
     }
     acct.feature_level = snap.feature_level;
     acct.users = snap.users.into_iter().map(|u| (u.id, u)).collect();
-    for ch in &snap.channels {
+    for ch in snap.channels.iter().filter(|c| c.subscribed) {
         acct.unread.set_channel_muted(ch.id, ch.muted);
     }
     acct.channels = snap.channels.into_iter().map(|c| (c.id, c)).collect();
@@ -410,6 +411,7 @@ fn apply_snapshot(acct: &mut AccountState, snap: SidebarSnapshot) -> UserTopics 
             dm.max_message_id,
         );
     }
+    acct.set_custom_emoji(snap.custom_emoji);
     snap.user_topics
 }
 
@@ -1334,11 +1336,13 @@ impl AppHost {
                 self.run_effects(fx);
             }
             SyncSignal::Event(envelope) => {
-                // Events that change Topic lists, unread counts, or visibility policies.
+                // Events that change Topic lists, unread counts, visibility policies, or custom
+                // emoji.
                 let sidebar = match &envelope.event {
                     ZulipEvent::Message { .. }
                     | ZulipEvent::Subscription { .. }
                     | ZulipEvent::UserTopic(_)
+                    | ZulipEvent::RealmEmoji(_)
                     | ZulipEvent::DeleteMessage { .. } => true,
                     ZulipEvent::UpdateMessage {
                         subject,
@@ -2938,6 +2942,47 @@ mod tests {
             host.app_state.accounts[0].write_error.as_deref(),
             Some(OFFLINE_WRITE)
         );
+    }
+
+    #[test]
+    fn sidebar_snapshot_restores_custom_emoji_and_unsubscribed_channels() {
+        let mut acct = AccountState::new(AccountId("a".to_owned()), "https://chat.zune.test/");
+        let emoji = |id: &str, deactivated: bool| zmodel::CustomEmoji {
+            id: id.to_owned(),
+            name: format!("emoji-{id}"),
+            source_url: format!("/e/{id}.png"),
+            deactivated,
+        };
+        acct.set_custom_emoji(vec![emoji("2", true), emoji("1", false)]);
+        for (id, subscribed) in [(5, true), (6, false)] {
+            acct.channels.insert(
+                ChannelId(id),
+                zmodel::ChannelSummary {
+                    id: ChannelId(id),
+                    name: format!("channel-{id}"),
+                    subscribed,
+                    muted: true,
+                    pinned: false,
+                    color: None,
+                },
+            );
+        }
+        acct.users.insert(
+            UserId(7),
+            zmodel::UserSummary {
+                id: UserId(7),
+                full_name: "Gone".to_owned(),
+                is_bot: false,
+                is_active: false,
+            },
+        );
+        let snap = snapshot_of(&acct, &Vec::new());
+        let mut restored = AccountState::new(acct.id.clone(), "https://chat.zune.test/");
+        apply_snapshot(&mut restored, snap);
+        assert_eq!(restored.custom_emoji, [emoji("1", false), emoji("2", true)]);
+        assert_eq!(restored.channels, acct.channels);
+        assert_eq!(restored.users, acct.users);
+        assert_eq!(restored.unread.muted_channels(), [ChannelId(5)]);
     }
 
     #[test]

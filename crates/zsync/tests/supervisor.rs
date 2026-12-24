@@ -316,6 +316,62 @@ async fn media_fetch_returns_bytes_and_redacts_failures() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn public_media_fetch_sends_no_credentials() -> TestResult {
+    let (s, sup, mut rx) = start(MockConfig::new(FEATURE_LEVEL_13_5)).await?;
+    let image = b"\x89PNG\r\n\x1a\nemoji-pixels".to_vec();
+    s.add_public_emoji("party.png", image.clone());
+    s.add_public_emoji_redirect(
+        "moved.png",
+        s.url().join("public_emoji/party.png")?.as_str(),
+    );
+    s.add_public_emoji(
+        "huge.png",
+        vec![0; zapi::MAX_PUBLIC_MEDIA_RESPONSE_BYTES + 1],
+    );
+    registered(&mut rx).await?;
+
+    for (name, want) in [
+        ("party.png", Ok(image)),
+        ("moved.png", Err("invalid URL")),
+        ("huge.png", Err("network error")),
+    ] {
+        let sent = s.url().join(&format!("public_emoji/{name}"))?.to_string();
+        sup.send(SyncCommand::FetchPublicMedia { url: sent.clone() })?;
+        let signal = next_media(&mut rx).await?;
+        let shown = format!("{signal:?}");
+        assert!(
+            !shown.contains(name) && !shown.contains("127.0.0.1"),
+            "{shown}"
+        );
+        let SyncSignal::MediaFetched { url, result } = signal else {
+            return Err("not a media signal".into());
+        };
+        assert_eq!(url, sent);
+        match (result, want) {
+            (Ok(got), Ok(want)) => assert_eq!(got, want),
+            (Err(got), Err(want)) => assert_eq!(got, want, "{name}"),
+            (got, _) => return Err(format!("{name}: {:?}", got.map(|b| b.len())).into()),
+        }
+    }
+    let seen = s.public_emoji_requests();
+    let paths: Vec<&str> = seen.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/public_emoji/party.png",
+            "/public_emoji/moved.png",
+            "/public_emoji/huge.png"
+        ],
+        "the redirect target was not requested"
+    );
+    assert!(seen.iter().all(|r| !r.had_authorization), "{seen:?}");
+
+    tokio::time::timeout(WAIT, sup.shutdown()).await?;
+    s.shutdown().await;
+    Ok(())
+}
+
 #[test]
 fn media_signal_debug_hides_bytes_and_url() {
     let signal = SyncSignal::MediaFetched {
@@ -331,6 +387,10 @@ fn media_signal_debug_hides_bytes_and_url() {
         url: "/user_uploads/9/zz/private-scan.png".to_owned(),
     };
     assert!(!format!("{command:?}").contains("private-scan"));
+    let command = SyncCommand::FetchPublicMedia {
+        url: "https://cdn.zune.test/private-scan.png".to_owned(),
+    };
+    assert_eq!(format!("{command:?}"), "FetchPublicMedia { .. }");
 }
 
 #[tokio::test]

@@ -20,6 +20,44 @@ pub struct Fixtures {
     pub events: Vec<Value>,
     /// `(path under /user_uploads/, bytes)`.
     pub uploads: Vec<(String, Vec<u8>)>,
+    /// Fields that replace the ones in the canned or recorded `POST /register` body.
+    pub register_overrides: RegisterOverrides,
+}
+
+/// `POST /register` fields set by a test. `None` leaves the field as it is.
+#[derive(Debug, Clone, Default)]
+pub struct RegisterOverrides {
+    /// Deactivated users.
+    pub realm_non_active_users: Option<Vec<Value>>,
+    /// System bots.
+    pub cross_realm_bots: Option<Vec<Value>>,
+    /// Channels the user left.
+    pub unsubscribed: Option<Vec<Value>>,
+    /// Channels the user can see but never joined.
+    pub never_subscribed: Option<Vec<Value>>,
+    /// Custom emoji objects, active or deactivated, each with an `id`.
+    pub realm_emoji: Option<Vec<Value>>,
+}
+
+impl RegisterOverrides {
+    pub(crate) fn apply(&self, register: &mut Value) {
+        for (key, list) in [
+            ("realm_non_active_users", &self.realm_non_active_users),
+            ("cross_realm_bots", &self.cross_realm_bots),
+            ("unsubscribed", &self.unsubscribed),
+            ("never_subscribed", &self.never_subscribed),
+        ] {
+            if let Some(list) = list {
+                register[key] = json!(list);
+            }
+        }
+        if let Some(emoji) = &self.realm_emoji {
+            register["realm_emoji"] = emoji
+                .iter()
+                .filter_map(|e| Some((e.get("id")?.as_str()?.to_owned(), e.clone())))
+                .collect();
+        }
+    }
 }
 
 impl Fixtures {
@@ -150,12 +188,16 @@ pub(crate) fn canned_register(feature_level: u32, version: &str) -> Value {
             "2": {"id": "2", "name": "retired", "source_url": "/user_avatars/2/emoji/images/2.png", "deactivated": true}
         },
         "subscriptions": [{"stream_id": CANNED_CHANNEL_ID, "name": "general", "is_muted": false, "pin_to_top": false, "color": "#76ce90"}],
+        "unsubscribed": [],
+        "never_subscribed": [],
         "user_topics": [],
         "starred_messages": [],
         "realm_users": [
             {"user_id": SELF_USER_ID, "full_name": "Mock User", "is_bot": false},
             {"user_id": 11, "full_name": "Mock Friend", "is_bot": false}
         ],
+        "realm_non_active_users": [],
+        "cross_realm_bots": [],
         "unread_msgs": {
             "count": 1,
             "pms": [],

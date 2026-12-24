@@ -246,6 +246,7 @@ mod tests {
             id: id.to_owned(),
             name: name.to_owned(),
             source_url: format!("/user_avatars/2/emoji/images/{id}.png"),
+            deactivated: false,
         }
     }
 

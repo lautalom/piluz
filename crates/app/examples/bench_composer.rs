@@ -121,6 +121,7 @@ fn seed(data_dir: &Path) {
                     id: UserId(*id),
                     full_name: (*name).to_owned(),
                     is_bot: false,
+                    is_active: true,
                 })
                 .collect(),
             channels: CHANNELS
@@ -149,6 +150,7 @@ fn seed(data_dir: &Path) {
             )],
             user_topics: Vec::new(),
             dm_conversations: Vec::new(),
+            custom_emoji: Vec::new(),
         })
         .expect("sidebar snapshot");
 

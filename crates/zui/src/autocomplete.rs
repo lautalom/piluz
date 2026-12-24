@@ -449,6 +449,7 @@ mod tests {
                 id: "2".to_owned(),
                 name: "shipit".to_owned(),
                 source_url: "/user_avatars/2/emoji/images/2.png".to_owned(),
+                deactivated: false,
             }],
         }
     }

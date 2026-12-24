@@ -231,10 +231,10 @@ impl fmt::Debug for EditBoxState {
 
 fn sources_signature(acct: &AccountState) -> (usize, usize, usize, usize) {
     (
-        acct.users.len(),
+        acct.users.values().filter(|u| u.is_active).count(),
         acct.channels.values().filter(|c| c.subscribed).count(),
         acct.topics.values().map(Vec::len).sum(),
-        acct.custom_emoji.len(),
+        acct.active_custom_emoji().count(),
     )
 }
 
@@ -243,6 +243,7 @@ fn build_sources(acct: &AccountState) -> AutocompleteSources {
         users: acct
             .users
             .values()
+            .filter(|u| u.is_active)
             .map(|u| (u.id, u.full_name.clone()))
             .collect(),
         channels: acct
@@ -256,7 +257,7 @@ fn build_sources(acct: &AccountState) -> AutocompleteSources {
             .iter()
             .map(|(id, topics)| (*id, topics.iter().map(|t| t.name.clone()).collect()))
             .collect(),
-        custom_emoji: acct.custom_emoji.clone(),
+        custom_emoji: acct.active_custom_emoji().cloned().collect(),
     }
 }
 

@@ -796,6 +796,7 @@ fn seed_offline_account(data_dir: &Path) -> AccountId {
             )],
             user_topics: Vec::new(),
             dm_conversations: Vec::new(),
+            custom_emoji: Vec::new(),
         })
         .expect("snapshot");
     account

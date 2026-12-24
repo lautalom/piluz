@@ -26,9 +26,10 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use url::Url;
 
-pub use fixtures::{Fixtures, channel_message, direct_message};
+pub use fixtures::{Fixtures, RegisterOverrides, channel_message, direct_message};
+pub use server::PublicEmojiRequest;
 
-use server::{Outcome, Post, Reaction, Shared, State};
+use server::{Outcome, Post, PublicEmoji, Reaction, Shared, State};
 
 /// `zulip_feature_level` of Zulip 13.5.
 pub const FEATURE_LEVEL_13_5: u32 = 517;
@@ -271,6 +272,28 @@ impl MockServer {
             .lock()
             .uploads
             .insert(format!("/user_uploads/{path}"), bytes);
+    }
+
+    /// Serves `bytes` at `/public_emoji/<path>` without asking for credentials, as a CDN would.
+    pub fn add_public_emoji(&self, path: &str, bytes: Vec<u8>) {
+        self.put_public_emoji(path, PublicEmoji::Bytes(bytes));
+    }
+
+    /// Answers `/public_emoji/<path>` with an HTTP 302 redirect to `location`.
+    pub fn add_public_emoji_redirect(&self, path: &str, location: &str) {
+        self.put_public_emoji(path, PublicEmoji::Redirect(location.to_owned()));
+    }
+
+    fn put_public_emoji(&self, path: &str, emoji: PublicEmoji) {
+        self.shared
+            .lock()
+            .public_emoji
+            .insert(format!("/public_emoji/{path}"), emoji);
+    }
+
+    /// Every request received under `/public_emoji/`, oldest first.
+    pub fn public_emoji_requests(&self) -> Vec<PublicEmojiRequest> {
+        self.shared.lock().public_emoji_requests.clone()
     }
 
     /// One-shot fault rules not yet consumed by a request.
@@ -530,11 +553,12 @@ pub fn check(config: &MockConfig) -> Result<Vec<String>, MockError> {
         fixtures::canned_server_settings(config.feature_level, &config.version, &realm)
     });
     server::apply_auth_methods(&mut settings, &config.external_authentication_methods);
-    let register = config
+    let mut register = config
         .fixtures
         .register
         .clone()
         .unwrap_or_else(|| fixtures::canned_register(config.feature_level, &config.version));
+    config.fixtures.register_overrides.apply(&mut register);
     let messages = config
         .fixtures
         .messages

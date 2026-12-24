@@ -65,9 +65,12 @@ pub struct SidebarSnapshot {
     pub topics: Vec<(ChannelId, Vec<TopicSummary>)>,
     pub user_topics: Vec<(ChannelId, String, VisibilityPolicy)>,
     pub dm_conversations: Vec<CachedDmConversation>,
+    /// Active and deactivated custom emoji.
+    pub custom_emoji: Vec<zmodel::CustomEmoji>,
 }
 
-/// `Debug` prints counts only, never the realm, user, channel, or topic names.
+/// `Debug` prints counts only, never the realm, user, channel, topic, or emoji names
+/// or emoji URLs.
 impl fmt::Debug for SidebarSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SidebarSnapshot")
@@ -78,6 +81,7 @@ impl fmt::Debug for SidebarSnapshot {
             .field("topic_channels", &self.topics.len())
             .field("user_topics", &self.user_topics.len())
             .field("dm_conversations", &self.dm_conversations.len())
+            .field("custom_emoji", &self.custom_emoji.len())
             .finish_non_exhaustive()
     }
 }

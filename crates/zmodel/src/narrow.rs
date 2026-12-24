@@ -128,7 +128,8 @@ fn tokenize(input: &str) -> Vec<Token> {
     tokens
 }
 
-/// The user with this numeric ID or this full name (case-insensitive, only if unique).
+/// The user with this numeric ID or this full name (case-insensitive, only if unique). A name
+/// shared with an inactive user means the active one.
 fn resolve_user(acct: &AccountState, value: &str) -> Option<UserId> {
     let value = value.trim();
     if let Ok(id) = value.parse::<u64>() {
@@ -138,12 +139,17 @@ fn resolve_user(acct: &AccountState, value: &str) -> Option<UserId> {
         return acct.user_id;
     }
     let wanted = value.to_lowercase();
-    let mut matches = acct
+    let matches: Vec<_> = acct
         .users
         .values()
-        .filter(|u| u.full_name.to_lowercase() == wanted);
-    let first = matches.next()?;
-    matches.next().is_none().then_some(first.id)
+        .filter(|u| u.full_name.to_lowercase() == wanted)
+        .collect();
+    let mut active = matches.iter().filter(|u| u.is_active);
+    match (active.next(), active.next(), matches.as_slice()) {
+        (Some(user), None, _) => Some(user.id),
+        (None, _, [user]) => Some(user.id),
+        _ => None,
+    }
 }
 
 /// The narrow term for one `operator:value` token, or `None` when the operator or operand
@@ -295,17 +301,34 @@ mod tests {
                 },
             );
         }
-        for (id, name) in [(1, "Me Myself"), (5, "Alice Smith"), (6, "Bob"), (7, "Bob")] {
+        for (id, name, is_active) in [
+            (1, "Me Myself", true),
+            (5, "Alice Smith", true),
+            (6, "Bob", true),
+            (7, "Bob", true),
+            (8, "Alice Smith", false),
+            (12, "Gone User", false),
+        ] {
             acct.users.insert(
                 UserId(id),
                 UserSummary {
                     id: UserId(id),
                     full_name: name.to_owned(),
                     is_bot: false,
+                    is_active,
                 },
             );
         }
         acct
+    }
+
+    #[test]
+    fn inactive_users_resolve_unless_an_active_user_has_the_name() {
+        let acct = acct();
+        assert_eq!(resolve_user(&acct, "alice smith"), Some(UserId(5)));
+        assert_eq!(resolve_user(&acct, "Gone User"), Some(UserId(12)));
+        assert_eq!(resolve_user(&acct, "Bob"), None);
+        assert_eq!(resolve_user(&acct, "Nobody"), None);
     }
 
     fn parse(input: &str) -> ParsedSearch {

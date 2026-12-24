@@ -4,7 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use zapi::{DisplayRecipient, MessageDto, ReactionDto, RegisterResponse, SubmessageDto};
+use zapi::{
+    DisplayRecipient, MessageDto, ReactionDto, RealmEmojiDto, RegisterResponse, SubmessageDto,
+    SubscriptionDto, UserDto,
+};
 use zrender::RenderDoc;
 
 use crate::{
@@ -51,6 +54,25 @@ pub struct UserSummary {
     pub id: UserId,
     pub full_name: String,
     pub is_bot: bool,
+    /// Listed in `realm_users`. False for deactivated users, system bots, and users known only
+    /// from a message.
+    #[serde(default = "default_true")]
+    pub is_active: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl UserSummary {
+    fn from_dto(dto: &UserDto, is_active: bool) -> Self {
+        Self {
+            id: UserId(dto.user_id),
+            full_name: dto.full_name.clone(),
+            is_bot: dto.is_bot,
+            is_active,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +83,29 @@ pub struct ChannelSummary {
     pub muted: bool,
     pub pinned: bool,
     pub color: Option<String>,
+}
+
+impl ChannelSummary {
+    fn subscribed(dto: &SubscriptionDto) -> Self {
+        Self {
+            id: ChannelId(dto.stream_id),
+            name: dto.name.clone(),
+            subscribed: true,
+            muted: dto.is_muted,
+            pinned: dto.pin_to_top,
+            color: dto.color.clone(),
+        }
+    }
+
+    /// A Channel the user left or never joined. It is never pinned.
+    fn not_subscribed(dto: &SubscriptionDto, muted: bool) -> Self {
+        Self {
+            subscribed: false,
+            muted,
+            pinned: false,
+            ..Self::subscribed(dto)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,12 +139,26 @@ pub struct TypingEntry {
     pub expires_at_ms: u64,
 }
 
-/// An active custom emoji of the Organization.
+/// A custom emoji of the Organization. Deactivated ones are kept because old messages and
+/// reactions still show them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomEmoji {
     pub id: String,
     pub name: String,
     pub source_url: String,
+    #[serde(default)]
+    pub deactivated: bool,
+}
+
+impl From<RealmEmojiDto> for CustomEmoji {
+    fn from(dto: RealmEmojiDto) -> Self {
+        Self {
+            id: dto.id,
+            name: dto.name,
+            source_url: dto.source_url,
+            deactivated: dto.deactivated,
+        }
+    }
 }
 
 /// The message being edited. `Debug` omits the content and the error text.
@@ -554,7 +613,8 @@ pub struct AccountState {
     /// Users typing per Conversation, each list sorted by `user_id`. Pruned on
     /// [`crate::ModelInput::Tick`] and cleared on queue re-registration.
     pub typing: BTreeMap<ConversationKey, Vec<TypingEntry>>,
-    /// Active custom emoji, sorted by `(name, id)`.
+    /// Custom emoji, active and deactivated, sorted by `(name, id)`. Change it through
+    /// [`AccountState::set_custom_emoji`].
     pub custom_emoji: Vec<CustomEmoji>,
     pub max_file_upload_size_mib: u64,
     /// From `server_typing_started_wait_period_milliseconds`, else
@@ -760,60 +820,13 @@ impl AccountState {
             self.max_file_upload_size_mib = mib;
         }
         if let Some(emoji) = &reg.realm_emoji {
-            let mut active: Vec<CustomEmoji> = emoji
-                .values()
-                .filter(|e| !e.deactivated)
-                .map(|e| CustomEmoji {
-                    id: e.id.clone(),
-                    name: e.name.clone(),
-                    source_url: e.source_url.clone(),
-                })
-                .collect();
-            active.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
-            self.custom_emoji = active;
+            self.set_custom_emoji(emoji.values().cloned().map(CustomEmoji::from).collect());
         }
-        if let Some(users) = &reg.realm_users {
-            self.users = users
-                .iter()
-                .map(|u| {
-                    let id = UserId(u.user_id);
-                    (
-                        id,
-                        UserSummary {
-                            id,
-                            full_name: u.full_name.clone(),
-                            is_bot: u.is_bot,
-                        },
-                    )
-                })
-                .collect();
-        }
+        self.load_users(reg);
+        self.load_channels(reg);
         let mut unread = UnreadTracker::new();
-        if let Some(subs) = &reg.subscriptions {
-            self.channels = subs
-                .iter()
-                .map(|s| {
-                    let id = ChannelId(s.stream_id);
-                    unread.set_channel_muted(id, s.is_muted);
-                    (
-                        id,
-                        ChannelSummary {
-                            id,
-                            name: s.name.clone(),
-                            subscribed: true,
-                            muted: s.is_muted,
-                            pinned: s.pin_to_top,
-                            color: s.color.clone(),
-                        },
-                    )
-                })
-                .collect();
-            let channels = &self.channels;
-            self.topics.retain(|id, _| channels.contains_key(id));
-        } else {
-            for ch in self.channels.values() {
-                unread.set_channel_muted(ch.id, ch.muted);
-            }
+        for ch in self.channels.values().filter(|c| c.subscribed) {
+            unread.set_channel_muted(ch.id, ch.muted);
         }
         for t in reg.user_topics.iter().flatten() {
             if let Ok(policy) = crate::VisibilityPolicy::try_from(t.visibility_policy) {
@@ -829,6 +842,142 @@ impl AccountState {
         }
         self.load_dm_conversations(reg);
         self.connection = ConnectionState::Connected;
+    }
+
+    /// Rebuilds `users` when `realm_users` was sent. Otherwise adds the inactive users and
+    /// system bots, leaving active users as they are.
+    fn load_users(&mut self, reg: &RegisterResponse) {
+        if reg.realm_users.is_some() {
+            self.users.clear();
+        }
+        let inactive = reg.realm_non_active_users.iter().flatten();
+        let bots = reg.cross_realm_bots.iter().flatten();
+        let others = inactive
+            .map(|u| UserSummary::from_dto(u, false))
+            .chain(bots.map(|u| UserSummary {
+                is_bot: true,
+                ..UserSummary::from_dto(u, false)
+            }));
+        for user in others {
+            if !self.users.get(&user.id).is_some_and(|u| u.is_active) {
+                self.users.insert(user.id, user);
+            }
+        }
+        for u in reg.realm_users.iter().flatten() {
+            self.users
+                .insert(UserId(u.user_id), UserSummary::from_dto(u, true));
+        }
+    }
+
+    /// Rebuilds `channels` when `subscriptions` was sent, dropping the Topics of Channels the
+    /// user is not subscribed to. Otherwise adds the other Channels, leaving subscribed ones
+    /// as they are.
+    fn load_channels(&mut self, reg: &RegisterResponse) {
+        if reg.subscriptions.is_some() {
+            self.channels.clear();
+        }
+        let never = reg.never_subscribed.iter().flatten();
+        let left = reg.unsubscribed.iter().flatten();
+        let others = never
+            .map(|s| ChannelSummary::not_subscribed(s, false))
+            .chain(left.map(|s| ChannelSummary::not_subscribed(s, s.is_muted)));
+        for channel in others {
+            if !self.channels.get(&channel.id).is_some_and(|c| c.subscribed) {
+                self.channels.insert(channel.id, channel);
+            }
+        }
+        if let Some(subs) = &reg.subscriptions {
+            for s in subs {
+                self.channels
+                    .insert(ChannelId(s.stream_id), ChannelSummary::subscribed(s));
+            }
+            let channels = &self.channels;
+            self.topics
+                .retain(|id, _| channels.get(id).is_some_and(|c| c.subscribed));
+        }
+    }
+
+    /// Replaces the custom emoji, sorting them by `(name, id)`.
+    pub fn set_custom_emoji(&mut self, mut emoji: Vec<CustomEmoji>) {
+        emoji.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+        self.custom_emoji = emoji;
+    }
+
+    /// The custom emoji that can still be used, sorted by `(name, id)`.
+    pub fn active_custom_emoji(&self) -> impl Iterator<Item = &CustomEmoji> {
+        self.custom_emoji.iter().filter(|e| !e.deactivated)
+    }
+
+    /// The absolute image URL of a `realm_emoji` reaction, whether or not the emoji is still
+    /// active. `emoji_code` is the emoji's ID; the name is tried when no ID matches. `None` for
+    /// other reaction types, unknown emoji, and URLs [`zapi::resolve_realm_url`] refuses.
+    pub fn resolve_custom_emoji_url(
+        &self,
+        reaction_type: &str,
+        emoji_code: &str,
+        emoji_name: &str,
+    ) -> Option<String> {
+        if reaction_type != "realm_emoji" {
+            return None;
+        }
+        // An active emoji may reuse the name of a deactivated one, so it is tried first.
+        let emoji = self
+            .custom_emoji
+            .iter()
+            .find(|e| e.id == emoji_code)
+            .or_else(|| self.active_custom_emoji().find(|e| e.name == emoji_name))
+            .or_else(|| self.custom_emoji.iter().find(|e| e.name == emoji_name))?;
+        zapi::resolve_realm_url(&self.realm_url, &emoji.source_url)
+    }
+
+    /// The absolute image URLs of every custom emoji, including deactivated ones.
+    pub fn allowed_custom_emoji_urls(&self) -> BTreeSet<String> {
+        self.custom_emoji
+            .iter()
+            .filter_map(|e| zapi::resolve_realm_url(&self.realm_url, &e.source_url))
+            .collect()
+    }
+
+    /// Adds the Channel, participants, and sender named by a message when they are not known
+    /// yet, for example a private Channel the user left. Known entries are never changed.
+    /// Returns whether anything was added.
+    pub fn learn_names_from_message(&mut self, dto: &MessageDto) -> bool {
+        let known = self.channels.len() + self.users.len();
+        match &dto.display_recipient {
+            DisplayRecipient::Channel(name) => {
+                if let Some(id) = dto.stream_id.map(ChannelId)
+                    && dto.is_channel_message()
+                    && !name.is_empty()
+                {
+                    self.channels.entry(id).or_insert_with(|| ChannelSummary {
+                        id,
+                        name: name.clone(),
+                        subscribed: false,
+                        muted: false,
+                        pinned: false,
+                        color: None,
+                    });
+                }
+            }
+            DisplayRecipient::Users(users) => {
+                for u in users {
+                    self.learn_user(UserId(u.id), &u.full_name);
+                }
+            }
+        }
+        self.learn_user(UserId(dto.sender_id), &dto.sender_full_name);
+        self.channels.len() + self.users.len() > known
+    }
+
+    fn learn_user(&mut self, id: UserId, full_name: &str) {
+        if !full_name.is_empty() {
+            self.users.entry(id).or_insert_with(|| UserSummary {
+                id,
+                full_name: full_name.to_owned(),
+                is_bot: false,
+                is_active: false,
+            });
+        }
     }
 
     /// Rebuilds the Direct Message list from `recent_private_conversations`, then adds any

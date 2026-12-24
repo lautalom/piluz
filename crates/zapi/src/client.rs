@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 use url::Url;
 
 use crate::error::safe_server_message;
+use crate::realm_url::normalize_realm_url;
 use crate::sso::is_loopback_host;
 use crate::types::json_string;
 use crate::{
@@ -28,6 +29,8 @@ const SERVER_SETTINGS_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_API_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 /// Largest upload or avatar body read by [`ZulipClient::fetch_authorized_bytes`].
 const MAX_MEDIA_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// Largest body read by [`ZulipClient::fetch_public_media_bytes`], which serves emoji images.
+pub const MAX_PUBLIC_MEDIA_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 /// Longest error `code` or `queue_id` copied from a server error body.
 const MAX_ERROR_FIELD_LEN: usize = 64;
 
@@ -40,7 +43,8 @@ const MAX_ERROR_FIELD_LEN: usize = 64;
 #[derive(Clone)]
 pub struct ZulipClient {
     http: reqwest::Client,
-    /// Used by [`ZulipClient::fetch_authorized_bytes`].
+    /// Used by [`ZulipClient::fetch_authorized_bytes`] and
+    /// [`ZulipClient::fetch_public_media_bytes`].
     media_http: reqwest::Client,
     realm_url: Url,
     credentials: Option<Credentials>,
@@ -405,6 +409,60 @@ impl ZulipClient {
         read_body_limited(resp, MAX_MEDIA_RESPONSE_BYTES).await
     }
 
+    /// True if [`ZulipClient::fetch_public_media_bytes`] may request `url` for an Account of
+    /// `realm`.
+    ///
+    /// `url` must be absolute and carry no username, password, `\`, or control character.
+    /// `https` is accepted on any host, since custom emoji may live on a CDN. `http` is
+    /// accepted only for a loopback host when the realm itself is `http` on loopback.
+    pub fn is_public_media_url(realm: &Url, url: &str) -> bool {
+        let Ok(realm) = normalize_realm_url(realm.clone()) else {
+            return false;
+        };
+        if url.contains(|c: char| c == '\\' || c.is_control()) {
+            return false;
+        }
+        let Ok(target) = Url::parse(url) else {
+            return false;
+        };
+        if !target.username().is_empty()
+            || target.password().is_some()
+            || target.host_str().is_none_or(str::is_empty)
+        {
+            return false;
+        }
+        match target.scheme() {
+            "https" => true,
+            "http" => {
+                realm.scheme() == "http" && is_loopback_host(&realm) && is_loopback_host(&target)
+            }
+            _ => false,
+        }
+    }
+
+    /// Downloads an absolute media URL, such as a custom emoji on a CDN, without the Account's
+    /// credentials: the request has no `Authorization` header.
+    ///
+    /// Only targets accepted by [`ZulipClient::is_public_media_url`] are requested. Redirects
+    /// are not followed, and bodies over [`MAX_PUBLIC_MEDIA_RESPONSE_BYTES`] are refused.
+    pub async fn fetch_public_media_bytes(&self, url: &str) -> Result<Vec<u8>, ApiError> {
+        if !Self::is_public_media_url(&self.realm_url, url) {
+            return Err(ApiError::InvalidUrl(
+                "refusing to fetch this public media URL".to_owned(),
+            ));
+        }
+        let target = Url::parse(url).map_err(|e| ApiError::InvalidUrl(e.to_string()))?;
+        let resp = self.media_http.get(target).send().await?;
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(redirect_error(status));
+        }
+        if !status.is_success() {
+            return Err(map_error(status, None, None));
+        }
+        read_body_limited(resp, MAX_PUBLIC_MEDIA_RESPONSE_BYTES).await
+    }
+
     /// `POST /typing`.
     pub async fn set_typing(&self, req: &TypingRequest) -> Result<(), ApiError> {
         let _: Ignored = self
@@ -526,34 +584,6 @@ async fn read_body_limited(mut resp: Response, limit: usize) -> Result<Vec<u8>, 
         body.extend_from_slice(&chunk);
     }
     Ok(body)
-}
-
-/// Requires `https`, or `http` for a loopback host (a local development server), drops query
-/// and fragment, and ensures a trailing slash so `join` keeps any path prefix the Organization
-/// is served under.
-fn normalize_realm_url(mut url: Url) -> Result<Url, ApiError> {
-    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
-        return Err(ApiError::InvalidUrl(
-            "realm URL must be http(s) with a host".to_owned(),
-        ));
-    }
-    if url.scheme() == "http" && !is_loopback_host(&url) {
-        return Err(ApiError::InvalidUrl(
-            "realm URL must use https unless the host is loopback".to_owned(),
-        ));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(ApiError::InvalidUrl(
-            "realm URL must not embed credentials".to_owned(),
-        ));
-    }
-    url.set_query(None);
-    url.set_fragment(None);
-    if !url.path().ends_with('/') {
-        let path = format!("{}/", url.path());
-        url.set_path(&path);
-    }
-    Ok(url)
 }
 
 /// Keeps a server-supplied identifier only if it is short and made of ASCII letters, digits,
@@ -810,6 +840,46 @@ mod tests {
                 "{bad}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn public_media_urls() -> Result<(), Box<dyn Error>> {
+        let https = Url::parse("https://chat.zune.test")?;
+        let loopback = Url::parse("http://127.0.0.1:9991")?;
+        for ok in [
+            "https://cdn.zune.test/emoji/1.png?v=2",
+            "https://chat.zune.test/user_avatars/2/emoji/images/1.png",
+        ] {
+            assert!(ZulipClient::is_public_media_url(&https, ok), "{ok}");
+            assert!(ZulipClient::is_public_media_url(&loopback, ok), "{ok}");
+        }
+        for ok in ["http://localhost:9000/1.png", "http://[::1]/1.png"] {
+            assert!(ZulipClient::is_public_media_url(&loopback, ok), "{ok}");
+            assert!(!ZulipClient::is_public_media_url(&https, ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "/user_avatars/2/emoji/images/1.png",
+            "//cdn.zune.test/1.png",
+            "http://cdn.zune.test/1.png",
+            "https://user@cdn.zune.test/1.png",
+            "https://user:pass@cdn.zune.test/1.png",
+            "https://:pass@cdn.zune.test/1.png",
+            "https://cdn.zune.test\\1.png",
+            "https://cdn.zune.test/1\n.png",
+            "https://",
+            "file:///etc/passwd",
+            "data:image/png;base64,AAAA",
+        ] {
+            assert!(!ZulipClient::is_public_media_url(&https, bad), "{bad:?}");
+            assert!(!ZulipClient::is_public_media_url(&loopback, bad), "{bad:?}");
+        }
+        let remote_http = Url::parse("http://chat.zune.test")?;
+        assert!(!ZulipClient::is_public_media_url(
+            &remote_http,
+            "https://cdn.zune.test/1.png"
+        ));
         Ok(())
     }
 

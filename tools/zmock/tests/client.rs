@@ -10,7 +10,7 @@ use zapi::{
 };
 use zmock::{
     FEATURE_LEVEL_8_0, FEATURE_LEVEL_9_0, FEATURE_LEVEL_13_5, Fault, MockConfig, MockServer,
-    channel_message, direct_message,
+    RegisterOverrides, channel_message, direct_message,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -2908,5 +2908,157 @@ async fn sso_callbacks_from_the_mock_fail_closed() -> TestResult {
     }
     s.shutdown().await;
     other.shutdown().await;
+    Ok(())
+}
+
+fn https_client(server: &MockServer) -> Result<ZulipClient, Box<dyn Error>> {
+    let mut credentials = server.credentials();
+    credentials.realm_url = "https://chat.zune.test/".parse()?;
+    Ok(ZulipClient::new(credentials)?)
+}
+
+#[tokio::test]
+async fn public_media_is_fetched_without_authorization() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    s.add_public_emoji("party.png", b"pixels".to_vec());
+    // The realm and the target are both http on loopback, so plain http is accepted.
+    let url = s.url().join("public_emoji/party.png")?;
+    assert_eq!(c.fetch_public_media_bytes(url.as_str()).await?, b"pixels");
+    let missing = s.url().join("public_emoji/none.png")?;
+    let err = c.fetch_public_media_bytes(missing.as_str()).await.err();
+    assert!(
+        matches!(err, Some(ApiError::Http { status: 404, .. })),
+        "{err:?}"
+    );
+    let seen = s.public_emoji_requests();
+    assert_eq!(seen.len(), 2);
+    assert!(seen.iter().all(|r| !r.had_authorization), "{seen:?}");
+
+    // The recorder does see the header when a client sends one.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(s.addr()).await?;
+    stream
+        .write_all(
+            b"GET /public_emoji/party.png HTTP/1.1\r\nHost: x\r\nAuthorization: Basic eDp5\r\n\
+              Connection: close\r\n\r\n",
+        )
+        .await?;
+    stream.read_to_end(&mut Vec::new()).await?;
+    assert!(
+        s.public_emoji_requests()
+            .last()
+            .is_some_and(|r| r.had_authorization)
+    );
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn public_media_redirects_are_not_followed() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    s.add_public_emoji("target.png", b"pixels".to_vec());
+    let target = s.url().join("public_emoji/target.png?sig=LOCATIONSECRET")?;
+    s.add_public_emoji_redirect("moved.png", target.as_str());
+    let url = s.url().join("public_emoji/moved.png")?;
+    let result = client(&s)?.fetch_public_media_bytes(url.as_str()).await;
+    let Err(err) = result else {
+        panic!("redirect was treated as success");
+    };
+    assert!(matches!(err, ApiError::InvalidUrl(_)), "{err:?}");
+    assert!(!format!("{err} {err:?}").contains("LOCATIONSECRET"));
+    let seen = s.public_emoji_requests();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].path, "/public_emoji/moved.png");
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn public_media_over_two_mib_is_refused() -> TestResult {
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    s.add_public_emoji("limit.png", vec![7; LIMIT]);
+    s.add_public_emoji("over.png", vec![7; LIMIT + 1]);
+    let limit = s.url().join("public_emoji/limit.png")?;
+    assert_eq!(
+        c.fetch_public_media_bytes(limit.as_str()).await?.len(),
+        LIMIT
+    );
+    let over = s.url().join("public_emoji/over.png")?;
+    let err = c.fetch_public_media_bytes(over.as_str()).await.err();
+    assert!(matches!(err, Some(ApiError::Transport(_))), "{err:?}");
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn public_media_refuses_cleartext_and_userinfo() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    s.add_public_emoji("party.png", b"pixels".to_vec());
+    let plain = s.url().join("public_emoji/party.png")?;
+    let mut userinfo = plain.clone();
+    userinfo
+        .set_username("user")
+        .and_then(|()| userinfo.set_password(Some("pass")))
+        .map_err(|()| "URL cannot carry userinfo")?;
+    for (c, url) in [
+        (https_client(&s)?, plain.as_str()),
+        (client(&s)?, userinfo.as_str()),
+        (client(&s)?, "http://cdn.zune.test/party.png"),
+        (client(&s)?, "https://user:pass@cdn.zune.test/party.png"),
+        (client(&s)?, "/public_emoji/party.png"),
+    ] {
+        let err = c.fetch_public_media_bytes(url).await.err();
+        assert!(
+            matches!(err, Some(ApiError::InvalidUrl(_))),
+            "{url}: {err:?}"
+        );
+    }
+    assert_eq!(s.request_count(), 0, "a refused URL was requested");
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn register_reports_inactive_users_and_other_channels() -> TestResult {
+    let mut config = MockConfig::new(FEATURE_LEVEL_13_5);
+    config.fixtures.register_overrides = RegisterOverrides {
+        realm_non_active_users: Some(vec![json!({"user_id": 20, "full_name": "Gone"})]),
+        cross_realm_bots: Some(vec![
+            json!({"user_id": 21, "full_name": "Notification Bot", "is_bot": true}),
+        ]),
+        unsubscribed: Some(vec![
+            json!({"stream_id": 30, "name": "left", "is_muted": true, "color": "#ffffff"}),
+        ]),
+        never_subscribed: Some(vec![json!({"stream_id": 31, "name": "never"})]),
+        realm_emoji: Some(vec![
+            json!({"id": "7", "name": "old", "source_url": "/e/7.png", "deactivated": true}),
+        ]),
+    };
+    zmock::check(&config)?;
+    let s = MockServer::spawn(config).await?;
+    let reg = client(&s)?.register(&RegisterRequest::default()).await?;
+    let gone = reg.realm_non_active_users.unwrap_or_default();
+    assert_eq!((gone[0].user_id, gone[0].full_name.as_str()), (20, "Gone"));
+    let bots = reg.cross_realm_bots.unwrap_or_default();
+    assert!(bots[0].user_id == 21 && bots[0].is_bot);
+    let left = reg.unsubscribed.unwrap_or_default();
+    assert_eq!((left[0].stream_id, left[0].name.as_str()), (30, "left"));
+    assert!(left[0].is_muted && !left[0].pin_to_top);
+    let never = reg.never_subscribed.unwrap_or_default();
+    assert_eq!((never[0].stream_id, never[0].name.as_str()), (31, "never"));
+    assert_eq!(never[0].color, None);
+    let emoji = reg.realm_emoji.unwrap_or_default();
+    assert_eq!(emoji.len(), 1);
+    assert!(emoji.get("7").is_some_and(|e| e.deactivated));
+    s.shutdown().await;
+
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let reg = client(&s)?.register(&RegisterRequest::default()).await?;
+    assert_eq!(reg.realm_non_active_users, Some(Vec::new()));
+    assert_eq!(reg.never_subscribed, Some(Vec::new()));
+    s.shutdown().await;
     Ok(())
 }

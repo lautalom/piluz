@@ -9,13 +9,15 @@
 #[cfg(feature = "client")]
 mod client;
 mod error;
+mod realm_url;
 mod secret;
 mod sso;
 mod types;
 
 #[cfg(feature = "client")]
-pub use client::ZulipClient;
+pub use client::{MAX_PUBLIC_MEDIA_RESPONSE_BYTES, ZulipClient};
 pub use error::ApiError;
+pub use realm_url::resolve_realm_url;
 pub use secret::{Credentials, SecretString};
 pub use sso::{
     SSO_OTP_BYTES, SsoCallback, SsoOtp, build_sso_login_url, encrypt_sso_api_key,

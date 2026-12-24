@@ -897,6 +897,7 @@ fn typing_label_names_two_and_counts_the_rest() {
                 id: UserId(id),
                 full_name: name.to_owned(),
                 is_bot: false,
+                is_active: true,
             },
         );
     }

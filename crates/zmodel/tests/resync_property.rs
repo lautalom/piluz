@@ -327,6 +327,14 @@ impl ReferenceServer {
                     .map(|(id, c)| self.subscription_dto(*id, c))
                     .collect(),
             ),
+            unsubscribed: Some(
+                self.channels
+                    .iter()
+                    .filter(|(_, c)| !c.subscribed)
+                    .map(|(id, c)| self.subscription_dto(*id, c))
+                    .collect(),
+            ),
+            never_subscribed: Some(Vec::new()),
             user_topics: Some(
                 self.user_topics
                     .iter()
@@ -349,6 +357,8 @@ impl ReferenceServer {
                     })
                     .collect(),
             ),
+            realm_non_active_users: Some(Vec::new()),
+            cross_realm_bots: Some(Vec::new()),
             realm_name: Some("Piluz test".to_owned()),
             user_id: Some(ME),
             max_file_upload_size_mib: None,

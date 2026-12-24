@@ -9,14 +9,14 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use zmodel::{
-    ChannelId, ChannelSummary, ConversationKey, DraftKey, DraftText, MessageId, MessageView,
-    ReactionView, TopicSummary, UserId, UserSummary, VisibilityPolicy,
+    ChannelId, ChannelSummary, ConversationKey, CustomEmoji, DraftKey, DraftText, MessageId,
+    MessageView, ReactionView, TopicSummary, UserId, UserSummary, VisibilityPolicy,
 };
 
 use crate::{CachedDmConversation, SidebarSnapshot, StoreError, StoreStats};
 
 /// Current schema version, stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 /// Page cache bound per database, in KiB (`PRAGMA cache_size = -8192`).
 pub const CACHE_SIZE_KIB: i64 = 8 * 1024;
 /// Drafts are written at most this often per key.
@@ -104,6 +104,15 @@ CREATE TABLE dm_conversations (
 ALTER TABLE messages ADD COLUMN last_edit_timestamp INTEGER;
 ALTER TABLE messages ADD COLUMN reactions TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE messages ADD COLUMN submessages TEXT NOT NULL DEFAULT '[]';
+"#,
+    r#"
+ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1;
+CREATE TABLE custom_emoji (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    source_url  TEXT NOT NULL,
+    deactivated INTEGER NOT NULL DEFAULT 0
+);
 "#,
 ];
 
@@ -783,15 +792,16 @@ impl AccountStore {
             "topics",
             "user_topics",
             "dm_conversations",
+            "custom_emoji",
         ] {
             tx.execute(&format!("DELETE FROM {table}"), [])?;
         }
         {
             let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO users (id, full_name, is_bot) VALUES (?1, ?2, ?3)",
+                "INSERT OR REPLACE INTO users (id, full_name, is_bot, is_active) VALUES (?1, ?2, ?3, ?4)",
             )?;
             for u in &snapshot.users {
-                stmt.execute(params![u.id.0 as i64, u.full_name, u.is_bot])?;
+                stmt.execute(params![u.id.0 as i64, u.full_name, u.is_bot, u.is_active])?;
             }
             let mut stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO channels (id, name, subscribed, muted, pinned, color)
@@ -833,14 +843,21 @@ impl AccountStore {
                     dm.max_message_id.0 as i64
                 ])?;
             }
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO custom_emoji (id, name, source_url, deactivated)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for e in &snapshot.custom_emoji {
+                stmt.execute(params![e.id, e.name, e.source_url, e.deactivated])?;
+            }
         }
         tx.commit()?;
         Ok(())
     }
 
     /// Reads the cached sidebar state. Users and channels are ordered by ID, topics by
-    /// descending `max_message_id` within each channel, and DM conversations by descending
-    /// `max_message_id`.
+    /// descending `max_message_id` within each channel, DM conversations by descending
+    /// `max_message_id`, and custom emoji by name, then ID.
     pub fn load_sidebar_snapshot(&self) -> Result<SidebarSnapshot, StoreError> {
         let meta = |key: &str| -> Result<Option<String>, StoreError> {
             Ok(self
@@ -862,12 +879,13 @@ impl AccountStore {
 
         let users = self
             .conn
-            .prepare_cached("SELECT id, full_name, is_bot FROM users ORDER BY id")?
+            .prepare_cached("SELECT id, full_name, is_bot, is_active FROM users ORDER BY id")?
             .query_map([], |r| {
                 Ok(UserSummary {
                     id: UserId(r.get::<_, i64>(0)? as u64),
                     full_name: r.get(1)?,
                     is_bot: r.get(2)?,
+                    is_active: r.get(3)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -954,6 +972,21 @@ impl AccountStore {
             }
         }
 
+        let custom_emoji = self
+            .conn
+            .prepare_cached(
+                "SELECT id, name, source_url, deactivated FROM custom_emoji ORDER BY name, id",
+            )?
+            .query_map([], |r| {
+                Ok(CustomEmoji {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    source_url: r.get(2)?,
+                    deactivated: r.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
         Ok(SidebarSnapshot {
             realm_name,
             user_id,
@@ -963,6 +996,7 @@ impl AccountStore {
             topics,
             user_topics,
             dm_conversations,
+            custom_emoji,
         })
     }
 
@@ -1332,7 +1366,7 @@ mod tests {
             )?;
         }
         let store = AccountStore::open(&path)?;
-        assert_eq!(store.schema_version()?, 3);
+        assert_eq!(store.schema_version()?, SCHEMA_VERSION);
         for table in [
             "account_meta",
             "users",
@@ -1340,6 +1374,7 @@ mod tests {
             "topics",
             "user_topics",
             "dm_conversations",
+            "custom_emoji",
         ] {
             let n: i64 = store.conn.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -1361,6 +1396,70 @@ mod tests {
     }
 
     #[test]
+    fn v3_database_migrates_to_v4() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("v3.sqlite3");
+        let conv = ConversationKey::channel_topic(ChannelId(3), "old");
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+            for (version, sql) in (1..).zip(&MIGRATIONS[..3]) {
+                conn.execute_batch(sql)?;
+                conn.pragma_update(None, "user_version", version)?;
+            }
+            conn.execute_batch(
+                "INSERT INTO users (id, full_name, is_bot) VALUES (1, 'Me', 0), (2, 'Robot', 1);
+                 INSERT INTO channels (id, name, subscribed, muted, pinned, color)
+                 VALUES (3, 'general', 1, 0, 1, '#ffffff');",
+            )?;
+            conn.execute(
+                "INSERT INTO messages (id, conversation, sender_id, sender_name, timestamp,
+                                       content_html, plain_text, flags, last_edit_timestamp)
+                 VALUES (7, ?1, 1, 'Me', 7, '<p>x</p>', 'legacy zebra', '[\"read\"]', 9)",
+                params![encode_key(&conv)?],
+            )?;
+        }
+
+        let mut store = AccountStore::open(&path)?;
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(version, 4);
+        let mut snap = store.load_sidebar_snapshot()?;
+        let user = |id: u64, name: &str, is_bot: bool| UserSummary {
+            id: UserId(id),
+            full_name: name.to_owned(),
+            is_bot,
+            is_active: true,
+        };
+        assert_eq!(snap.users, [user(1, "Me", false), user(2, "Robot", true)]);
+        assert_eq!(snap.channels.len(), 1);
+        assert_eq!(snap.channels[0].name, "general");
+        assert!(snap.channels[0].subscribed && snap.channels[0].pinned);
+        assert!(snap.custom_emoji.is_empty());
+
+        snap.users[1].is_active = false;
+        snap.custom_emoji = vec![CustomEmoji {
+            id: "1".to_owned(),
+            name: "party".to_owned(),
+            source_url: "/user_avatars/2/emoji/images/1.png".to_owned(),
+            deactivated: true,
+        }];
+        store.save_sidebar_snapshot(&snap)?;
+        drop(store);
+        let store = AccountStore::open(&path)?;
+        assert_eq!(store.load_sidebar_snapshot()?, snap);
+
+        let recent = store.load_recent_messages(&conv, 10)?;
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].content_html, "<p>x</p>");
+        assert_eq!(recent[0].flags, ["read"]);
+        assert_eq!(recent[0].last_edit_timestamp, Some(9));
+        assert_eq!(store.search_fts("zebra", 10)?, vec![MessageId(7)]);
+        Ok(())
+    }
+
+    #[test]
     fn sidebar_snapshot_round_trip_and_replace() -> Result<(), StoreError> {
         let (_dir, mut store) = open_temp()?;
         let channel = |id: u64, name: &str| ChannelSummary {
@@ -1375,6 +1474,12 @@ mod tests {
             name: name.to_owned(),
             max_message_id: MessageId(max),
         };
+        let emoji = |id: &str, name: &str, deactivated: bool| CustomEmoji {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            source_url: format!("https://cdn.zune.test/{id}.png"),
+            deactivated,
+        };
         let snap = SidebarSnapshot {
             realm_name: "Secret Realm".to_owned(),
             user_id: Some(UserId(5)),
@@ -1384,11 +1489,13 @@ mod tests {
                     id: UserId(5),
                     full_name: "Alice Hidden".to_owned(),
                     is_bot: false,
+                    is_active: true,
                 },
                 UserSummary {
                     id: UserId(9),
                     full_name: "Robo Hidden".to_owned(),
                     is_bot: true,
+                    is_active: false,
                 },
             ],
             channels: vec![channel(1, "general-hidden"), channel(2, "random-hidden")],
@@ -1417,6 +1524,11 @@ mod tests {
                     max_message_id: MessageId(30),
                 },
             ],
+            custom_emoji: vec![
+                emoji("9", "zebra-hidden", false),
+                emoji("2", "apple-hidden", true),
+                emoji("10", "apple-hidden", false),
+            ],
         };
         store.save_sidebar_snapshot(&snap)?;
         let loaded = store.load_sidebar_snapshot()?;
@@ -1443,10 +1555,22 @@ mod tests {
             ]
         );
 
+        assert_eq!(
+            loaded.custom_emoji,
+            vec![
+                emoji("10", "apple-hidden", false),
+                emoji("2", "apple-hidden", true),
+                emoji("9", "zebra-hidden", false),
+            ]
+        );
+
         let debug = format!("{snap:?}");
-        for secret in ["Secret", "Alice", "Robo", "hidden", "Hidden", "solo", "mid"] {
+        for secret in [
+            "Secret", "Alice", "Robo", "hidden", "Hidden", "solo", "mid", "cdn", "png",
+        ] {
             assert!(!debug.contains(secret), "Debug leaked {secret}: {debug}");
         }
+        assert!(debug.contains("custom_emoji: 3"), "{debug}");
 
         let small = SidebarSnapshot {
             realm_name: "Other".to_owned(),
@@ -1457,6 +1581,7 @@ mod tests {
             topics: vec![(ChannelId(2), vec![topic("solo", 6)])],
             user_topics: Vec::new(),
             dm_conversations: Vec::new(),
+            custom_emoji: vec![emoji("9", "renamed", false)],
         };
         store.save_sidebar_snapshot(&small)?;
         let loaded = store.load_sidebar_snapshot()?;
@@ -1528,7 +1653,7 @@ mod tests {
             )?;
         }
         let store = AccountStore::open(&path)?;
-        assert_eq!(store.schema_version()?, 3);
+        assert_eq!(store.schema_version()?, SCHEMA_VERSION);
         let rows = store.load_recent_messages(&conv, 10)?;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].plain_text, "legacy zebra");

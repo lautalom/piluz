@@ -188,8 +188,21 @@ pub struct RegisterResponse {
     pub subscriptions: Option<Vec<SubscriptionDto>>,
     #[serde(default)]
     pub user_topics: Option<Vec<UserTopicDto>>,
+    /// Channels the user left. Sent with the `subscription` event type.
+    #[serde(default)]
+    pub unsubscribed: Option<Vec<SubscriptionDto>>,
+    /// Channels the user can see but never subscribed to.
+    #[serde(default)]
+    pub never_subscribed: Option<Vec<SubscriptionDto>>,
+    /// Active users of the Organization.
     #[serde(default)]
     pub realm_users: Option<Vec<UserDto>>,
+    /// Deactivated users.
+    #[serde(default)]
+    pub realm_non_active_users: Option<Vec<UserDto>>,
+    /// System bots such as Notification Bot, which belong to no Organization.
+    #[serde(default)]
+    pub cross_realm_bots: Option<Vec<UserDto>>,
     #[serde(default)]
     pub realm_name: Option<String>,
     #[serde(default)]
@@ -296,7 +309,7 @@ pub struct UserTopicDto {
     pub visibility_policy: u8,
 }
 
-/// A user from `realm_users`. Email fields are not modelled.
+/// A user from `realm_users`, `realm_non_active_users`, or `cross_realm_bots`. Email fields are not modelled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserDto {
     pub user_id: u64,
@@ -1814,6 +1827,54 @@ mod tests {
         let without: RegisterResponse = serde_json::from_value(raw)?;
         assert_eq!(without.realm_emoji, None);
         assert_eq!(without.realm_allow_message_editing, None);
+        Ok(())
+    }
+
+    #[test]
+    fn register_reads_inactive_users_and_unsubscribed_channels() -> Result<(), serde_json::Error> {
+        let mut raw: Value = serde_json::from_str(REGISTER)?;
+        raw["realm_non_active_users"] = serde_json::json!([
+            {"user_id": 90, "full_name": "Gone User", "is_bot": false, "is_active": false}
+        ]);
+        raw["unsubscribed"] = serde_json::json!([
+            {"stream_id": 91, "name": "left", "is_muted": true, "color": "#fff"}
+        ]);
+        raw["never_subscribed"] = serde_json::json!([{"stream_id": 92, "name": "other"}]);
+        let reg: RegisterResponse = serde_json::from_value(raw)?;
+        let gone = reg.realm_non_active_users.unwrap_or_default();
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].full_name, "Gone User");
+        let bots = reg.cross_realm_bots.unwrap_or_default();
+        assert_eq!(bots.len(), 3, "from the recorded fixture");
+        assert!(bots.iter().all(|b| b.is_bot && !b.full_name.is_empty()));
+        assert!(reg.unsubscribed.is_some_and(|c| c[0].is_muted));
+        assert_eq!(
+            reg.never_subscribed,
+            Some(vec![SubscriptionDto {
+                stream_id: 92,
+                name: "other".to_owned(),
+                is_muted: false,
+                pin_to_top: false,
+                color: None,
+            }])
+        );
+
+        let mut raw: Value = serde_json::from_str(REGISTER)?;
+        if let Some(obj) = raw.as_object_mut() {
+            for key in [
+                "realm_non_active_users",
+                "cross_realm_bots",
+                "unsubscribed",
+                "never_subscribed",
+            ] {
+                obj.remove(key);
+            }
+        }
+        let without: RegisterResponse = serde_json::from_value(raw)?;
+        assert_eq!(without.realm_non_active_users, None);
+        assert_eq!(without.cross_realm_bots, None);
+        assert_eq!(without.unsubscribed, None);
+        assert_eq!(without.never_subscribed, None);
         Ok(())
     }
 }

@@ -57,6 +57,9 @@ pub(crate) struct State {
     pub queues: BTreeMap<String, Queue>,
     next_queue: u64,
     pub uploads: HashMap<String, Vec<u8>>,
+    /// Files under `/public_emoji/`, keyed by full path.
+    pub public_emoji: HashMap<String, PublicEmoji>,
+    pub public_emoji_requests: Vec<PublicEmojiRequest>,
     next_upload_id: u64,
     /// The Markdown submitted for each message sent or edited through the API.
     raw_contents: HashMap<u64, String>,
@@ -68,6 +71,21 @@ pub(crate) struct State {
     /// in Zulip; policy 0 is not stored.
     user_topics: BTreeMap<(u64, String), UserTopic>,
     next_submessage_id: u64,
+}
+
+/// What a `/public_emoji/` path answers with.
+pub(crate) enum PublicEmoji {
+    Bytes(Vec<u8>),
+    /// HTTP 302 with this `Location`.
+    Redirect(String),
+}
+
+/// A request received under `/public_emoji/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicEmojiRequest {
+    pub path: String,
+    /// Whether the request carried an `Authorization` header. Its value is not kept.
+    pub had_authorization: bool,
 }
 
 struct UserTopic {
@@ -99,6 +117,7 @@ impl State {
         config.fixtures = crate::Fixtures {
             server_settings: fixtures.server_settings,
             register: fixtures.register,
+            register_overrides: fixtures.register_overrides,
             ..crate::Fixtures::default()
         };
         Self {
@@ -114,6 +133,8 @@ impl State {
             queues: BTreeMap::new(),
             next_queue: 1,
             uploads,
+            public_emoji: HashMap::new(),
+            public_emoji_requests: Vec::new(),
             next_upload_id: 1,
             raw_contents: HashMap::new(),
             rules: Vec::new(),
@@ -780,6 +801,7 @@ impl Shared {
                     error_json(405, "BAD_REQUEST", "Method not allowed")
                 }
             }
+            ("GET", p) if p.starts_with("/public_emoji/") => self.public_emoji(req),
             _ if path.starts_with(API) => {
                 if !self.is_authorized(req) {
                     return Outcome::Respond(unauthorized());
@@ -885,6 +907,7 @@ impl Shared {
                 body
             }
         };
+        st.config.fixtures.register_overrides.apply(&mut body);
         let queue_id = format!("mock-queue-{}", st.next_queue);
         st.next_queue += 1;
         let last_event_id = body
@@ -1476,6 +1499,25 @@ impl Shared {
         match result {
             Some(_) => ok_json(json!({})),
             None => error_json(404, "BAD_REQUEST", "Invalid message(s)"),
+        }
+    }
+
+    /// Serves a file to anyone, as a CDN would, and records whether credentials were sent.
+    fn public_emoji(&self, req: &Request) -> Response {
+        let mut st = self.lock();
+        st.public_emoji_requests.push(PublicEmojiRequest {
+            path: req.path.clone(),
+            had_authorization: req.header("authorization").is_some(),
+        });
+        match st.public_emoji.get(&req.path) {
+            Some(PublicEmoji::Bytes(bytes)) => Response::bytes(bytes.clone()),
+            Some(PublicEmoji::Redirect(location)) => {
+                let mut resp = Response::bytes(Vec::new());
+                resp.status = 302;
+                resp.headers.push(("Location", location.clone()));
+                resp
+            }
+            None => error_json(404, "BAD_REQUEST", "File not found"),
         }
     }
 

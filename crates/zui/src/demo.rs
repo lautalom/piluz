@@ -103,6 +103,7 @@ fn user(id: UserId, name: &str) -> (UserId, UserSummary) {
             id,
             full_name: name.to_owned(),
             is_bot: false,
+            is_active: true,
         },
     )
 }
@@ -336,11 +337,13 @@ pub fn demo_write_app_state() -> AppState {
             id: "2".to_owned(),
             name: "shipit".to_owned(),
             source_url: "/user_avatars/2/emoji/images/2.png".to_owned(),
+            deactivated: false,
         },
         CustomEmoji {
             id: "3".to_owned(),
             name: "zune".to_owned(),
             source_url: "/user_avatars/2/emoji/images/zune.png".to_owned(),
+            deactivated: false,
         },
     ];
     acct.users.extend([

@@ -675,3 +675,24 @@ fn escaped_quote_in_debug_json_does_not_end_the_value() {
     assert_clean(&out, &["abc", "TAIL"]);
     assert!(out.contains(r#"\"note\": \"ok\""#), "{out}");
 }
+
+#[test]
+fn public_media_urls_never_reach_the_log() {
+    let command = zsync::SyncCommand::FetchPublicMedia {
+        url: "https://cdn.zune.test/emoji/swordfish.png?sig=SIGVALUE1".to_owned(),
+    };
+    let signal = zsync::SyncSignal::MediaFetched {
+        url: "https://cdn.zune.test/emoji/swordfish.png?sig=SIGVALUE1".to_owned(),
+        result: Ok(b"swordfish pixels".to_vec()),
+    };
+    // Checked before the log pipeline too, so its scrubbing cannot hide a leak.
+    assert_eq!(format!("{command:?}"), "FetchPublicMedia { .. }");
+    let forbidden = ["cdn.zune.test", "swordfish", "SIGVALUE1", "https://"];
+    assert_clean(&format!("{command:?} {signal:?}"), &forbidden);
+    let out = capture(|| {
+        tracing::info!("command {command:?}");
+        tracing::info!("signal {signal:?}");
+    });
+    assert_clean(&out, &forbidden);
+    assert!(out.contains("FetchPublicMedia"), "{out}");
+}

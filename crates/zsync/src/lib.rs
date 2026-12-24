@@ -77,8 +77,8 @@ impl Default for SyncConfig {
 ///
 /// Fetches and writes run as separate tasks next to the event long-poll, so a slow request
 /// never delays events and a command never restarts the long-poll. Fetches are
-/// `FetchHistory`, `FetchFeed`, `FetchChannelTopics`, and `FetchMedia`; every other command
-/// except `Shutdown` is a write. A queue expiry aborts fetches but lets writes finish and
+/// `FetchHistory`, `FetchFeed`, `FetchChannelTopics`, `FetchMedia`, and `FetchPublicMedia`;
+/// every other command except `Shutdown` is a write. A queue expiry aborts fetches but lets writes finish and
 /// report. At most 32 fetches and 32 writes run at once; up to 1024 more of each wait, and
 /// commands past that report an error right away.
 ///
@@ -106,6 +106,9 @@ pub enum SyncCommand {
     },
     /// Downloads `/user_uploads/...` or `/user_avatars/...` with the Account's credentials.
     FetchMedia { url: String },
+    /// Downloads an absolute media URL, such as a custom emoji on a CDN, without the Account's
+    /// credentials. Reports [`SyncSignal::MediaFetched`].
+    FetchPublicMedia { url: String },
     /// `POST /messages`. Reports [`SyncSignal::SendFinished`] with the same `key`.
     Send {
         key: DraftKey,
@@ -196,6 +199,9 @@ impl fmt::Debug for SyncCommand {
                 .debug_struct("FetchMedia")
                 .field("url_len", &url.len())
                 .finish_non_exhaustive(),
+            Self::FetchPublicMedia { .. } => {
+                f.debug_struct("FetchPublicMedia").finish_non_exhaustive()
+            }
             Self::Send { key, request } => f
                 .debug_struct("Send")
                 .field("key", key)
@@ -312,8 +318,8 @@ pub enum SyncSignal {
         channel_id: ChannelId,
         topics: Vec<ChannelTopicDto>,
     },
-    /// The result of [`SyncCommand::FetchMedia`]. The error text comes from
-    /// [`safe_write_error`], so it never holds the URL or the response body.
+    /// The result of [`SyncCommand::FetchMedia`] or [`SyncCommand::FetchPublicMedia`]. The
+    /// error text comes from [`safe_write_error`], so it never holds the URL or the response body.
     MediaFetched {
         url: String,
         result: Result<Vec<u8>, String>,
@@ -643,10 +649,12 @@ fn refused(command: SyncCommand) -> Option<SyncSignal> {
         SyncCommand::FetchHistory { .. }
         | SyncCommand::FetchFeed { .. }
         | SyncCommand::FetchChannelTopics { .. } => SyncSignal::Error(err()),
-        SyncCommand::FetchMedia { url } => SyncSignal::MediaFetched {
-            url,
-            result: Err(err()),
-        },
+        SyncCommand::FetchMedia { url } | SyncCommand::FetchPublicMedia { url } => {
+            SyncSignal::MediaFetched {
+                url,
+                result: Err(err()),
+            }
+        }
         SyncCommand::Send { key, .. } => SyncSignal::SendFinished {
             key,
             result: Err(err()),
@@ -724,6 +732,13 @@ async fn run_fetch(
         SyncCommand::FetchMedia { url } => {
             let result = client
                 .fetch_authorized_bytes(&url)
+                .await
+                .map_err(|err| safe_write_error(&err));
+            SyncSignal::MediaFetched { url, result }
+        }
+        SyncCommand::FetchPublicMedia { url } => {
+            let result = client
+                .fetch_public_media_bytes(&url)
                 .await
                 .map_err(|err| safe_write_error(&err));
             SyncSignal::MediaFetched { url, result }
@@ -991,7 +1006,8 @@ impl Loop {
                 command @ (SyncCommand::FetchHistory { .. }
                 | SyncCommand::FetchFeed { .. }
                 | SyncCommand::FetchChannelTopics { .. }
-                | SyncCommand::FetchMedia { .. }),
+                | SyncCommand::FetchMedia { .. }
+                | SyncCommand::FetchPublicMedia { .. }),
             ) => {
                 if self.waiting_fetches.len() >= MAX_WAITING_FETCHES {
                     return self.refuse(command);
