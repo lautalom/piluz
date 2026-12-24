@@ -354,7 +354,9 @@ pub(crate) fn search_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El
         .key("search")
         .role("search")
         .label(t!(tr, "search.label"))
-        .w(320.0)
+        .grow(0.55)
+        .min_w(140.0)
+        .max_w(260.0)
         .gap(4.0)
         .center_y()
         .child(
@@ -379,7 +381,8 @@ pub(crate) fn search_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El
         .children(clear)
 }
 
-/// A toggle button in the pane header, filled while on.
+/// A toggle button in the pane header, filled while on. In a header too narrow for every
+/// control it is the one that gives way: its text truncates, its accessible name does not.
 pub(crate) fn toggle_button(p: &Palette, key: &'static str, label: &str, on: bool) -> El {
     let (fill, ink) = if on {
         (p.accent.alpha(0.2), p.text)
@@ -390,6 +393,8 @@ pub(crate) fn toggle_button(p: &Palette, key: &'static str, label: &str, on: boo
         .role("button")
         .label(label.to_owned())
         .checked(on)
+        .shrink()
+        .min_w(48.0)
         .h(24.0)
         .px(8.0)
         .radius(6.0)
@@ -402,6 +407,9 @@ pub(crate) fn toggle_button(p: &Palette, key: &'static str, label: &str, on: boo
                 .key("text")
                 .font(SMALL)
                 .color(ink)
+                .min_w(0.0)
+                .max_w_full()
+                .truncate()
                 .a11y_hidden(),
         )
 }

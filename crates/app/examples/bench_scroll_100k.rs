@@ -82,6 +82,7 @@ fn reactions(n: u64) -> Vec<ReactionPill> {
         emoji_name: "tada".to_owned(),
         emoji_code: "1f389".to_owned(),
         reaction_type: "unicode_emoji".to_owned(),
+        image_url: None,
         count: 2,
         reacted_by_me: true,
     }];
@@ -90,6 +91,7 @@ fn reactions(n: u64) -> Vec<ReactionPill> {
             emoji_name: "thumbs_up".to_owned(),
             emoji_code: "1f44d".to_owned(),
             reaction_type: "unicode_emoji".to_owned(),
+            image_url: None,
             count: 5,
             reacted_by_me: false,
         });

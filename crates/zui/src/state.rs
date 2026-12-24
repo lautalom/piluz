@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use rune::{Pixels, TextEdit, VisibleRows};
+use rune_i18n::TimeZone;
 use zmodel::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionState, ConversationKey,
     MessageId, MessageView, UiAction, UserId, WidgetView,
@@ -11,6 +12,7 @@ use zmodel::{
 use zrender::{Block, Inline, RenderDoc};
 
 use crate::composer::{ComposerMode, ComposerState, EditBoxState, EmojiPickerState, PendingUpload};
+use crate::dm_picker::{DmPickerState, DmPickerUser};
 use crate::i18n::{self, DEFAULT_LOCALE, Tr, t};
 
 /// Topics listed per Channel in the sidebar, most recent first.
@@ -122,14 +124,29 @@ impl fmt::Debug for InboxRow {
 }
 
 /// One emoji under a message: how many users reacted with it and whether the current user
-/// is one of them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// is one of them. `Debug` prints only whether there is an image, never its URL.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ReactionPill {
     pub emoji_name: String,
     pub emoji_code: String,
     pub reaction_type: String,
+    /// The absolute image URL of a custom emoji, whether or not the emoji is still active.
+    pub image_url: Option<String>,
     pub count: usize,
     pub reacted_by_me: bool,
+}
+
+impl fmt::Debug for ReactionPill {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReactionPill")
+            .field("emoji_name", &self.emoji_name)
+            .field("emoji_code", &self.emoji_code)
+            .field("reaction_type", &self.reaction_type)
+            .field("has_image", &self.image_url.is_some())
+            .field("count", &self.count)
+            .field("reacted_by_me", &self.reacted_by_me)
+            .finish()
+    }
 }
 
 /// One message in the Conversation pane. `Debug` omits the sender name, body, widget text,
@@ -508,8 +525,8 @@ impl LoginFormState {
 /// Everything the views draw, derived from [`AppState`], plus UI-local state that survives
 /// re-projection.
 ///
-/// `Debug` omits message bodies, decoded media, login secrets, Draft and edit text, emoji
-/// searches, local file paths, and sign-in or release-note URLs.
+/// `Debug` omits message bodies, decoded media, login secrets, Draft and edit text, emoji and
+/// person searches, user names, local file paths, and sign-in or release-note URLs.
 #[derive(Clone)]
 pub struct PiluzViewState {
     pub organizations: Vec<OrgRailItem>,
@@ -583,6 +600,14 @@ pub struct PiluzViewState {
     /// The user clicked the update notice. `app` opens the notice's release notes after
     /// checking the URL, so an unchecked URL never reaches `pending_open_urls`.
     pub pending_open_update: bool,
+    /// The people the Direct Message picker lists, by name: active users and the current user.
+    pub active_users: Vec<DmPickerUser>,
+    /// The open "New direct message" picker.
+    pub dm_picker: Option<DmPickerState>,
+    /// The time zone message times are shown in.
+    pub timestamp_tz: TimeZone,
+    /// What message times take as the current time, in Unix seconds. `None` reads the clock.
+    pub timestamp_now_secs: Option<i64>,
 }
 
 impl Default for PiluzViewState {
@@ -625,6 +650,10 @@ impl Default for PiluzViewState {
             pending_url_scheme_action: None,
             available_update: None,
             pending_open_update: false,
+            active_users: Vec::new(),
+            dm_picker: None,
+            timestamp_tz: TimeZone::Local,
+            timestamp_now_secs: None,
         }
     }
 }
@@ -699,6 +728,10 @@ impl fmt::Debug for PiluzViewState {
             .field("pending_url_scheme_action", &self.pending_url_scheme_action)
             .field("available_update", &self.available_update)
             .field("pending_open_update", &self.pending_open_update)
+            .field("active_users", &self.active_users.len())
+            .field("dm_picker", &self.dm_picker)
+            .field("timestamp_tz", &self.timestamp_tz)
+            .field("timestamp_now_secs", &self.timestamp_now_secs)
             .finish()
     }
 }
@@ -740,6 +773,23 @@ fn dm_label(acct: &AccountState, tr: Tr, users: &[UserId]) -> String {
     }
 }
 
+/// Everyone a new Direct Message can go to: active users, plus the current user even if marked
+/// inactive, sorted by name.
+fn project_active_users(acct: &AccountState) -> Vec<DmPickerUser> {
+    let mut users: Vec<DmPickerUser> = acct
+        .users
+        .values()
+        .filter(|u| u.is_active || acct.user_id == Some(u.id))
+        .map(|u| DmPickerUser {
+            id: u.id,
+            full_name: u.full_name.clone(),
+            is_bot: u.is_bot,
+        })
+        .collect();
+    users.sort_by_cached_key(|u| (u.full_name.to_lowercase(), u.id));
+    users
+}
+
 impl PiluzViewState {
     /// A fresh projection with the login form closed.
     pub fn from_app_state(app: &AppState) -> Self {
@@ -760,10 +810,16 @@ impl PiluzViewState {
         }
     }
 
+    /// Opens the login form, closing the Direct Message picker.
+    pub fn open_login(&mut self) {
+        self.login.open = true;
+        self.dm_picker = None;
+    }
+
     /// Opens the login form when no Organization exists, for first start.
     pub fn open_login_if_empty(&mut self) {
         if self.organizations.is_empty() {
-            self.login.open = true;
+            self.open_login();
         }
     }
 
@@ -805,7 +861,8 @@ impl PiluzViewState {
     /// changes only when the view, the Conversation, or its messages do, or the edit box, a
     /// Delete confirmation, or the selected message changes how a row draws. Composer text
     /// follows the rules of [`PiluzViewState::sync_composer_from_app_state`]. The search field
-    /// takes the model's query only when that query changes.
+    /// takes the model's query only when that query changes, and empties when the user leaves
+    /// the search results.
     pub fn sync_from_app_state(&mut self, app: &AppState) {
         self.organizations = app
             .accounts
@@ -849,6 +906,14 @@ impl PiluzViewState {
         let auto_mark_was_on = self.auto_mark_read;
         self.auto_mark_read = acct.is_some_and(|a| a.auto_mark_read);
         self.current_user = acct.and_then(|a| a.user_id);
+        self.active_users = acct.map(project_active_users).unwrap_or_default();
+        if let Some(picker) = &mut self.dm_picker {
+            // Someone deactivated while selected can no longer be messaged.
+            let users = &self.active_users;
+            picker
+                .selected
+                .retain(|id| users.iter().any(|u| u.id == *id));
+        }
         let view_changed =
             conversation.key != self.conversation.key || active_view != self.active_view;
         if view_changed || conversation.messages != self.conversation.messages {
@@ -876,7 +941,8 @@ impl PiluzViewState {
     }
 
     /// Copies the model's search query into the search field when it differs from the query
-    /// copied last time, so typing in the field is never overwritten by the same query.
+    /// copied last time, so typing in the field is never overwritten by the same query. Leaving
+    /// the search results empties the field; text typed but never searched for stays.
     fn sync_search_from_view(&mut self) {
         let query = match &self.active_view {
             Some(ActiveView::Search { query }) => Some(query),
@@ -885,18 +951,19 @@ impl PiluzViewState {
         if query == self.search_synced.as_ref() {
             return;
         }
-        if let Some(query) = query
-            && self.search.text != *query
-        {
-            self.search.replace_text(query.clone());
-            self.search.set_caret(query.len());
+        // `None` here means the view was `Search` at the last sync and is not any more.
+        let text = query.map_or("", String::as_str);
+        if self.search.text != text {
+            self.search.replace_text(text);
+            self.search.set_caret(text.len());
         }
         self.search_synced = query.cloned();
     }
 
-    /// Drops UI state tied to the Organization being left: search text, widget drafts, the
-    /// selected message, and messages seen but not yet drained.
+    /// Drops UI state tied to the Organization being left: the Direct Message picker, search
+    /// text, widget drafts, the selected message, and messages seen but not yet drained.
     pub(crate) fn clear_virtual_view_ui(&mut self) {
+        self.dm_picker = None;
         if !self.search.text.is_empty() {
             self.search.replace_text(String::new());
         }
@@ -1088,7 +1155,8 @@ impl PiluzViewState {
     }
 
     /// Every image URL the open Conversation's messages reference, each once, in message
-    /// order: block images, link preview thumbnails, custom emoji, and inline images.
+    /// order: block images, link preview thumbnails, custom emoji, inline images, and custom
+    /// emoji reactions.
     pub fn referenced_media_urls(&self) -> Vec<String> {
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
@@ -1099,6 +1167,9 @@ impl PiluzViewState {
         };
         for m in &self.conversation.messages {
             collect_block_media(&m.body.blocks, &mut add);
+            for url in m.reactions.iter().filter_map(|r| r.image_url.as_deref()) {
+                add(url);
+            }
         }
         out
     }
@@ -1135,6 +1206,11 @@ fn project_message(acct: &AccountState, tr: Tr, m: &MessageView) -> MessageRow {
                 emoji_name: r.emoji_name.clone(),
                 emoji_code: r.emoji_code.clone(),
                 reaction_type: r.reaction_type.clone(),
+                image_url: acct.resolve_custom_emoji_url(
+                    &r.reaction_type,
+                    &r.emoji_code,
+                    &r.emoji_name,
+                ),
                 count: r.user_ids.len(),
                 reacted_by_me: acct.user_id.is_some_and(|me| r.user_ids.contains(&me)),
             })

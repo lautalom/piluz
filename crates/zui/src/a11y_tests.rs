@@ -136,7 +136,7 @@ fn audit_message_list(rt: &mut Runtime<PiluzViewState>) -> Vec<String> {
     all
 }
 
-fn assert_clean(name: &str, state: PiluzViewState) {
+pub(crate) fn assert_clean(name: &str, state: PiluzViewState) {
     let mut rt = runtime(state);
     let issues = audit_message_list(&mut rt);
     assert!(
@@ -394,7 +394,7 @@ const TRANSLATED: [&str; 20] = [
     "nl", "tr", "hi", "el", "th", "vi",
 ];
 
-fn in_locale(mut v: PiluzViewState, locale: &str) -> PiluzViewState {
+pub(crate) fn in_locale(mut v: PiluzViewState, locale: &str) -> PiluzViewState {
     v.set_locale(locale);
     v
 }

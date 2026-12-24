@@ -1,0 +1,431 @@
+//! The "New direct message" picker.
+
+use rune::{ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
+use zmodel::{AccountId, AppState, ConversationKey, UiAction, UserId, UserSummary};
+
+use crate::a11y_tests::{assert_clean, in_locale};
+use crate::tests::{Live, frames, runtime};
+use crate::{
+    ComposerMode, DM_PICKER_LIMIT, DmPickerState, PiluzViewState, demo_daily_driver_app_state,
+};
+
+const ME: UserId = UserId(10);
+const IAGO: UserId = UserId(8);
+const CORDELIA: UserId = UserId(9);
+/// "Baco Conti": "co" is inside the first name, and the name sorts before "Cordelia Lear".
+const BACO: UserId = UserId(30);
+const SAM_A: UserId = UserId(31);
+const SAM_B: UserId = UserId(32);
+const DEACTIVATED: UserId = UserId(33);
+const SYSTEM_BOT: UserId = UserId(34);
+
+fn app() -> AppState {
+    let mut app = demo_daily_driver_app_state();
+    for (id, name, is_bot, is_active) in [
+        (BACO, "Baco Conti", false, true),
+        (SAM_A, "Sam Smith", false, true),
+        (SAM_B, "Sam Smith", false, true),
+        (DEACTIVATED, "Coral Gone", false, false),
+        (SYSTEM_BOT, "Notification Bot", true, false),
+    ] {
+        app.accounts[0].users.insert(
+            id,
+            UserSummary {
+                id,
+                full_name: name.to_owned(),
+                is_bot,
+                is_active,
+            },
+        );
+    }
+    app
+}
+
+fn press(rt: &mut Runtime<PiluzViewState>, key: Key) {
+    rt.key(KeyEvent::from(key));
+    frames(rt, 1);
+}
+
+fn type_text(rt: &mut Runtime<PiluzViewState>, s: &str) {
+    for c in s.chars() {
+        press(rt, Key::Text(c.to_string()));
+    }
+}
+
+/// The demo with the picker opened from the sidebar.
+fn opened() -> Runtime<PiluzViewState> {
+    let mut rt = runtime(PiluzViewState::from_app_state(&app()));
+    rt.click("new-dm");
+    frames(&mut rt, 3);
+    assert!(rt.find("dm-picker").is_some());
+    rt
+}
+
+fn rows(rt: &Runtime<PiluzViewState>) -> Vec<ElementInfo> {
+    rt.elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.path.contains("dm-picker-list/") && e.role == "checkbox")
+        .collect()
+}
+
+fn names(rt: &Runtime<PiluzViewState>) -> Vec<String> {
+    rows(rt).into_iter().filter_map(|e| e.label).collect()
+}
+
+fn opened_conversation(rt: &mut Runtime<PiluzViewState>) -> Vec<Vec<UserId>> {
+    std::mem::take(&mut rt.state.pending_actions)
+        .into_iter()
+        .filter_map(|a| match a {
+            UiAction::OpenConversation(ConversationKey::DirectMessage(users)) => Some(users),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn opens_from_the_sidebar_with_the_search_focused() {
+    let mut rt = runtime(PiluzViewState::from_app_state(&app()));
+    rt.click("composer/controls/emoji");
+    assert!(rt.state.emoji_picker.is_some());
+    rt.click("new-dm");
+    frames(&mut rt, 3);
+    assert!(rt.state.emoji_picker.is_none());
+    type_text(&mut rt, "iago");
+    let typed = rt.state.dm_picker.as_ref().map(|p| p.search.text.clone());
+    assert_eq!(typed.as_deref(), Some("iago"));
+
+    let mut empty = runtime(PiluzViewState::from_app_state(&AppState::default()));
+    assert!(empty.find("new-dm").is_none(), "no Organization");
+    frames(&mut empty, 1);
+}
+
+#[test]
+fn lists_active_people_and_the_current_user_with_prefix_matches_first() {
+    let mut rt = opened();
+    let all = names(&rt);
+    assert!(all.contains(&"Ada Lovelace (you)".to_owned()), "{all:?}");
+    assert!(all.contains(&"Baco Conti".to_owned()));
+    for hidden in ["Coral Gone", "Notification Bot"] {
+        assert!(!all.iter().any(|n| n.contains(hidden)), "{all:?}");
+    }
+
+    type_text(&mut rt, "CO");
+    let found = names(&rt);
+    let at = |name: &str| found.iter().position(|n| n == name);
+    assert!(at("Cordelia Lear").is_some(), "{found:?}");
+    assert!(at("Cordelia Lear") < at("Baco Conti"), "{found:?}");
+    assert_eq!(found.last().map(String::as_str), Some("Baco Conti"));
+
+    type_text(&mut rt, "zzz");
+    assert!(rows(&rt).is_empty());
+    assert!(rt.find("dm-picker-empty").is_some());
+    press(&mut rt, Key::Enter);
+    assert!(opened_conversation(&mut rt).is_empty());
+    assert!(rt.state.dm_picker.is_some(), "nobody to message");
+}
+
+#[test]
+fn the_current_user_is_listed_even_when_marked_inactive() {
+    let mut app = app();
+    if let Some(me) = app.accounts[0].users.get_mut(&ME) {
+        me.is_active = false;
+    }
+    let v = PiluzViewState::from_app_state(&app);
+    assert!(v.active_users.iter().any(|u| u.id == ME));
+    assert!(!v.active_users.iter().any(|u| u.id == DEACTIVATED));
+    assert!(!v.active_users.iter().any(|u| u.id == SYSTEM_BOT));
+}
+
+#[test]
+fn long_lists_are_capped() {
+    let mut app = app();
+    for n in 100..160 {
+        app.accounts[0].users.insert(
+            UserId(n),
+            UserSummary {
+                id: UserId(n),
+                full_name: format!("Person {n}"),
+                is_bot: false,
+                is_active: true,
+            },
+        );
+    }
+    let mut rt = runtime(PiluzViewState::from_app_state(&app));
+    rt.click("new-dm");
+    frames(&mut rt, 3);
+    assert_eq!(rows(&rt).len(), DM_PICKER_LIMIT);
+}
+
+#[test]
+fn return_without_a_selection_opens_the_top_match() {
+    let mut rt = opened();
+    type_text(&mut rt, "co");
+    press(&mut rt, Key::Enter);
+    assert_eq!(opened_conversation(&mut rt), [vec![CORDELIA, ME]]);
+    assert!(rt.state.dm_picker.is_none());
+}
+
+#[test]
+fn one_person_or_oneself_opens_from_the_button() {
+    let mut rt = opened();
+    let start = |rt: &Runtime<PiluzViewState>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("dm-picker-start"))
+            .is_some_and(|e| !e.disabled)
+    };
+    assert!(!start(&rt), "disabled with nobody selected");
+    rt.click("dm-picker-start");
+    assert!(rt.state.pending_actions.is_empty());
+    rt.click("dm-user-8");
+    assert!(start(&rt));
+    rt.click("dm-picker-start");
+    assert_eq!(opened_conversation(&mut rt), [vec![IAGO, ME]]);
+
+    let mut rt = opened();
+    rt.click("dm-user-10");
+    rt.click("dm-picker-start");
+    assert_eq!(opened_conversation(&mut rt), [vec![ME]], "a self-DM");
+}
+
+#[test]
+fn a_group_is_built_with_chips_and_people_can_be_taken_out() {
+    let mut rt = opened();
+    for key in ["dm-user-8", "dm-user-9", "dm-user-30"] {
+        rt.click(key);
+    }
+    assert_eq!(
+        rows(&rt).iter().filter(|r| r.role == "checkbox").count(),
+        rows(&rt).len()
+    );
+    assert_eq!(rt.find_all_by_role("button", "Baco Conti, remove").len(), 1);
+    rt.click("dm-chip-30");
+    assert!(
+        rt.state
+            .dm_picker
+            .as_ref()
+            .is_some_and(|p| p.selected == [IAGO, CORDELIA])
+    );
+    // Pressing the row again also takes the person out.
+    rt.click("dm-user-30");
+    rt.click("dm-user-30");
+    rt.click("dm-picker-search");
+    press(&mut rt, Key::Enter);
+    assert_eq!(opened_conversation(&mut rt), [vec![IAGO, CORDELIA, ME]]);
+}
+
+#[test]
+fn starting_a_conversation_leaves_a_new_topic_and_focuses_the_composer() {
+    let mut live = Live::new(app());
+    live.rt.click("channel-3/new-topic");
+    assert!(matches!(
+        live.rt.state.composer.mode,
+        Some(ComposerMode::NewTopic { .. })
+    ));
+    live.rt.click("new-dm");
+    frames(&mut live.rt, 3);
+    type_text(&mut live.rt, "iago");
+    press(&mut live.rt, Key::Enter);
+    assert!(!matches!(
+        live.rt.state.composer.mode,
+        Some(ComposerMode::NewTopic { .. })
+    ));
+    let actions = std::mem::take(&mut live.rt.state.pending_actions);
+    for a in actions {
+        zmodel::reduce(&mut live.app, zmodel::ModelInput::Ui(a));
+    }
+    live.sync();
+    assert_eq!(
+        live.rt.state.conversation.key,
+        Some(ConversationKey::direct_message([IAGO, ME]))
+    );
+    type_text(&mut live.rt, "hi");
+    assert_eq!(live.rt.state.composer.body.text, "hi");
+}
+
+#[test]
+fn escape_closes_the_picker_and_nothing_else() {
+    let mut rt = opened();
+    rt.state.search.replace_text("kept");
+    rt.state.show_shortcuts_help = false;
+    let messages = rt.state.conversation.messages.len();
+    let draft = rt.state.composer.body.text.clone();
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.dm_picker.is_none(), "with the search focused");
+    assert_eq!(rt.state.search.text, "kept");
+    assert_eq!(rt.state.conversation.messages.len(), messages);
+    assert_eq!(rt.state.composer.body.text, draft);
+    assert!(rt.state.pending_actions.is_empty());
+
+    // Also with a row focused, and by the close button.
+    rt.click("new-dm");
+    frames(&mut rt, 3);
+    rt.click("dm-user-8");
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.dm_picker.is_none(), "with a row focused");
+    rt.click("new-dm");
+    frames(&mut rt, 3);
+    rt.click("dm-picker-close");
+    assert!(rt.state.dm_picker.is_none());
+    assert_eq!(rt.state.search.text, "kept");
+}
+
+#[test]
+fn single_key_shortcuts_stay_off_while_the_picker_is_open() {
+    let mut rt = opened();
+    rt.click("dm-user-8");
+    for key in ["i", "a", "s", "m", "j", "r", "/", "?", "M"] {
+        press(&mut rt, Key::Text(key.to_owned()));
+    }
+    assert!(rt.state.pending_actions.is_empty());
+    assert!(!rt.state.show_shortcuts_help);
+    assert!(rt.state.dm_picker.is_some());
+}
+
+#[test]
+fn switching_organizations_and_signing_in_close_the_picker() {
+    let mut rt = opened();
+    rt.key(KeyEvent {
+        key: Key::Command('2'),
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    });
+    frames(&mut rt, 1);
+    assert!(rt.state.dm_picker.is_none());
+    assert!(matches!(
+        rt.state.pending_actions.as_slice(),
+        [UiAction::SelectAccount(AccountId(id))] if id == "labs"
+    ));
+
+    // A switch that starts elsewhere, such as a clicked notification.
+    let mut live = Live::new(app());
+    live.rt.state.dm_picker = Some(DmPickerState::new());
+    live.app.active_account = Some(AccountId("labs".to_owned()));
+    live.sync();
+    assert!(live.rt.state.dm_picker.is_none());
+    assert!(
+        live.rt
+            .state
+            .active_users
+            .iter()
+            .any(|u| u.id == UserId(20))
+    );
+
+    let mut v = PiluzViewState::from_app_state(&app());
+    v.dm_picker = Some(DmPickerState::new());
+    v.open_login();
+    assert!(v.login.open && v.dm_picker.is_none());
+}
+
+#[test]
+fn someone_deactivated_while_selected_leaves_the_selection() {
+    let mut live = Live::new(app());
+    live.rt.state.dm_picker = Some(DmPickerState {
+        selected: vec![IAGO, BACO],
+        ..DmPickerState::new()
+    });
+    live.change(|acct| {
+        if let Some(u) = acct.users.get_mut(&BACO) {
+            u.is_active = false;
+        }
+    });
+    assert!(
+        live.rt
+            .state
+            .dm_picker
+            .as_ref()
+            .is_some_and(|p| p.selected == [IAGO])
+    );
+}
+
+#[test]
+fn people_with_the_same_name_are_told_apart() {
+    let mut rt = opened();
+    type_text(&mut rt, "sam");
+    assert_eq!(names(&rt), ["Sam Smith (#31)", "Sam Smith (#32)"]);
+    rt.click("dm-user-32");
+    press(&mut rt, Key::Escape);
+    let mut rt = opened();
+    rt.click("dm-user-32");
+    assert_eq!(
+        rt.find_all_by_role("button", "Sam Smith (#32), remove")
+            .len(),
+        1
+    );
+    rt.click("dm-picker-start");
+    assert_eq!(opened_conversation(&mut rt), [vec![ME, SAM_B]]);
+}
+
+#[test]
+fn everything_is_reachable_in_a_short_window() {
+    let mut v = PiluzViewState::from_app_state(&app());
+    v.dm_picker = Some(DmPickerState {
+        selected: vec![IAGO, CORDELIA, BACO, SAM_A, SAM_B, ME],
+        ..DmPickerState::new()
+    });
+    let mut rt = Runtime::new(v, crate::view, (941.0, 508.0), Env::new(true, 1.0));
+    for _ in 0..6 {
+        rt.settle_all();
+        frames(&mut rt, 1);
+    }
+    let rect = |key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .map(|e| e.rect)
+            .unwrap_or_else(|| panic!("no element {key:?}"))
+    };
+    let [x, y, w, h] = rect("dm-picker");
+    assert!(y >= 0.0 && y + h <= 508.0, "{y} {h}");
+    assert!((x + w / 2.0 - 941.0 / 2.0).abs() < 1.0, "centered: {x} {w}");
+    let mut bottom = y;
+    for key in [
+        "dm-picker-close",
+        "dm-picker-selected",
+        "dm-picker-search",
+        "dm-picker-list",
+        "dm-picker-start",
+    ] {
+        let [_, ky, _, kh] = rect(key);
+        assert!(ky >= bottom, "{key} overlaps the control above it");
+        assert!(ky + kh <= y + h, "{key} is cut off");
+        bottom = ky + kh;
+    }
+    assert!(rect("dm-picker-list")[3] >= 56.0, "two rows show");
+    rt.click("dm-picker-start");
+    assert_eq!(opened_conversation(&mut rt).len(), 1);
+}
+
+#[test]
+fn debug_prints_neither_the_search_nor_the_people() {
+    let mut v = PiluzViewState::from_app_state(&app());
+    let mut picker = DmPickerState::new();
+    picker.search.replace_text("secret search");
+    picker.selected = vec![UserId(987_654)];
+    v.dm_picker = Some(picker);
+    let shown = format!("{v:?}");
+    for secret in ["secret search", "987654", "Baco Conti"] {
+        assert!(!shown.contains(secret), "{secret}");
+    }
+    assert!(shown.contains("selected_count: 1"));
+}
+
+#[test]
+fn the_open_picker_passes_the_audit() {
+    for locale in ["en", "es", "ar", "he"] {
+        let mut v = in_locale(PiluzViewState::from_app_state(&app()), locale);
+        v.dm_picker = Some(DmPickerState::new());
+        assert_clean(&format!("picker {locale}"), v.clone());
+        v.dm_picker = Some(DmPickerState {
+            selected: vec![IAGO, SAM_A, SAM_B, ME],
+            ..DmPickerState::new()
+        });
+        assert_clean(&format!("picker with chips {locale}"), v.clone());
+        let mut empty = DmPickerState::new();
+        empty.search.replace_text("zzz");
+        v.dm_picker = Some(empty);
+        assert_clean(&format!("picker without matches {locale}"), v);
+    }
+}

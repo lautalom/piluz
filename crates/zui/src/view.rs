@@ -1,14 +1,17 @@
 //! The window layout: Organization rail, sidebar, Conversation pane, and status bar.
 
 use std::borrow::Cow;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::{
-    Align, Color, Cx, Direction, El, GrowthSpec, ScrollSpec, TextEdit, Tx, VisibleRows, col, el,
-    row, text, text_input,
+    Align, Color, Cx, Direction, El, GrowthSpec, LocalTime, ScrollSpec, SurfaceFit, TextEdit, Tx,
+    VisibleRows, col, el, row, text, text_input,
 };
+use rune_i18n::{DateSkeleton, TimeZone};
 use zmodel::{ActiveView, ConversationKey, UiAction};
 
 use crate::composer::{self, ComposerMode, EmojiPickerTarget, action_button};
+use crate::dm_picker;
 use crate::i18n::{Tr, t};
 
 use crate::login::login_view;
@@ -54,6 +57,7 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
             .child(conversation::<S>(&p, v))
     };
     let help = v.show_shortcuts_help.then(|| shortcuts_help::<S>(&p, v));
+    let picker = dm_picker::dm_picker::<S>(&p, v);
     col()
         .key("window")
         .role("window")
@@ -71,6 +75,7 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
         .key_layer(shortcuts::layer_key::<S>)
         .child(panes)
         .child(status_bar::<S>(&p, v))
+        .children(picker)
         .children(help)
 }
 
@@ -83,14 +88,15 @@ pub(crate) fn push_action<S: HasViewState>(action: UiAction) -> impl Fn(&mut S) 
 pub(crate) fn open_conversation<S: HasViewState>(
     key: ConversationKey,
 ) -> impl Fn(&mut S) + 'static {
-    move |s: &mut S| {
-        let v = s.view_state_mut();
-        if matches!(v.composer.mode, Some(ComposerMode::NewTopic { .. })) {
-            v.leave_new_topic();
-        }
-        v.pending_actions
-            .push(UiAction::OpenConversation(key.clone()));
+    move |s: &mut S| go_to_conversation(s.view_state_mut(), key.clone())
+}
+
+/// Queues opening `key`, leaving a new Topic in progress.
+pub(crate) fn go_to_conversation(v: &mut PiluzViewState, key: ConversationKey) {
+    if matches!(v.composer.mode, Some(ComposerMode::NewTopic { .. })) {
+        v.leave_new_topic();
     }
+    v.pending_actions.push(UiAction::OpenConversation(key));
 }
 
 /// A control's accessible name: its visible text first (WCAG 2.5.3, label in name), then what it
@@ -118,10 +124,44 @@ pub(crate) fn parse_hex_color(value: &str) -> Option<Color> {
     u32::from_str_radix(hex, 16).ok().map(Color::srgb)
 }
 
-/// `HH:MM` in UTC for Unix seconds.
-pub(crate) fn format_hh_mm(timestamp: i64) -> String {
-    let secs = timestamp.rem_euclid(86_400);
-    format!("{:02}:{:02}", secs / 3_600, (secs % 3_600) / 60)
+/// The current time in Unix seconds.
+pub(crate) fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0)
+}
+
+/// `epoch_ms` on the clock and calendar of `tz`.
+fn civil_time(epoch_ms: i64, tz: TimeZone) -> LocalTime {
+    match tz {
+        TimeZone::Local => LocalTime::at(epoch_ms),
+        TimeZone::Utc => LocalTime::at_offset(epoch_ms, 0),
+        TimeZone::FixedOffset(secs) => LocalTime::at_offset(epoch_ms, secs),
+    }
+}
+
+/// When a message was sent, for a reader at `now_secs` in `tz`: the time alone for a message
+/// from today, with the weekday, month, and day for another day of this year, and with the year
+/// for any other year.
+pub(crate) fn format_message_time(
+    tr: Tr,
+    timestamp_secs: i64,
+    now_secs: i64,
+    tz: TimeZone,
+) -> String {
+    let sent_ms = timestamp_secs.saturating_mul(1000);
+    let sent = civil_time(sent_ms, tz);
+    let now = civil_time(now_secs.saturating_mul(1000), tz);
+    let skeleton = if sent.year != now.year {
+        DateSkeleton::YMMMdJm
+    } else if (sent.month, sent.day) != (now.month, now.day) {
+        DateSkeleton::MMMEdJm
+    } else {
+        DateSkeleton::Jm
+    };
+    tr.date_time(sent_ms, skeleton, tz)
 }
 
 fn org_rail<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
@@ -153,9 +193,9 @@ fn org_rail<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .border(1.0, p.hairline)
         .hover(p.raised)
         .on_press(|s: &mut S| {
-            let login = &mut s.view_state_mut().login;
-            login.open = true;
-            login.error = None;
+            let v = s.view_state_mut();
+            v.open_login();
+            v.login.error = None;
         })
         .child(
             text("+")
@@ -196,6 +236,7 @@ fn org_tile<S: HasViewState>(p: &Palette, tr: Tr, org: &OrgRailItem) -> El {
         .on_press(move |s: &mut S| {
             let v = s.view_state_mut();
             v.close_login();
+            v.dm_picker = None;
             v.pending_actions.push(UiAction::SelectAccount(id.clone()));
         })
         .child(
@@ -550,6 +591,11 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 ))
                 .children(channels)
                 .child(section_label(p, "dms-label", t!(tr, "sidebar.dms")))
+                .children(
+                    v.status
+                        .has_accounts
+                        .then(|| dm_picker::new_dm_button::<S>(p, tr)),
+                )
                 .children(dms),
         )
 }
@@ -751,7 +797,12 @@ fn edit_area<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         )
 }
 
-fn message_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, m: &MessageRow) -> El {
+fn message_row<S: HasViewState>(
+    p: &Palette,
+    v: &PiluzViewState,
+    m: &MessageRow,
+    now_secs: i64,
+) -> El {
     let tr = v.tr();
     let header = row()
         .key("meta")
@@ -766,11 +817,16 @@ fn message_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, m: &MessageRow)
                 .dir(Direction::Auto),
         )
         .child(
-            text(format_hh_mm(m.timestamp))
-                .key("time")
-                .dir(Direction::Ltr)
-                .font(SMALL)
-                .color(p.text_faint),
+            text(format_message_time(
+                tr,
+                m.timestamp,
+                now_secs,
+                v.timestamp_tz,
+            ))
+            .key("time")
+            .dir(Direction::Auto)
+            .font(SMALL)
+            .color(p.text_faint),
         )
         .children(m.last_edit_timestamp.is_some().then(|| {
             text(t!(tr, "message.edited"))
@@ -785,7 +841,7 @@ fn message_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, m: &MessageRow)
             m.reactions
                 .iter()
                 .enumerate()
-                .map(|(i, r)| reaction_pill::<S>(p, tr, m.id, i, r)),
+                .map(|(i, r)| reaction_pill::<S>(p, v, m.id, i, r)),
         )
     });
     let editing = v.edit_box.message_id == Some(m.id);
@@ -829,13 +885,31 @@ fn reaction_emoji(r: &ReactionPill) -> String {
     }
 }
 
+/// What a reaction pill draws for its emoji: the custom emoji's image once it is decoded, else
+/// [`reaction_emoji`].
+fn reaction_glyph(p: &Palette, v: &PiluzViewState, r: &ReactionPill) -> El {
+    match r.image_url.as_deref().and_then(|url| v.media.get(url)) {
+        Some(px) => el()
+            .key("emoji-img")
+            .size(16.0, 16.0)
+            .pixels_fit(px, SurfaceFit::Fit)
+            .a11y_hidden(),
+        None => text(reaction_emoji(r))
+            .key("emoji")
+            .font(SMALL)
+            .color(p.text)
+            .a11y_hidden(),
+    }
+}
+
 fn reaction_pill<S: HasViewState>(
     p: &Palette,
-    tr: Tr,
+    v: &PiluzViewState,
     message_id: zmodel::MessageId,
     i: usize,
     r: &ReactionPill,
 ) -> El {
+    let tr = v.tr();
     let (border, fill) = if r.reacted_by_me {
         (p.accent, p.raised)
     } else {
@@ -877,13 +951,7 @@ fn reaction_pill<S: HasViewState>(
         .center_y()
         .border(1.0, border)
         .fill(fill)
-        .child(
-            text(reaction_emoji(r))
-                .key("emoji")
-                .font(SMALL)
-                .color(p.text)
-                .a11y_hidden(),
-        )
+        .child(reaction_glyph(p, v, r))
         .child(
             text(r.count.to_string())
                 .key("count")
@@ -946,7 +1014,7 @@ fn message_list_key<S: HasViewState>(s: &S, i: usize) -> Cow<'_, str> {
     }
 }
 
-fn message_list_row<S: HasViewState>(s: &S, i: usize) -> El {
+fn message_list_row<S: HasViewState>(s: &S, i: usize, now_secs: i64) -> El {
     let v = s.view_state();
     let p = theme::dark();
     if i == 0 {
@@ -956,7 +1024,7 @@ fn message_list_row<S: HasViewState>(s: &S, i: usize) -> El {
         return load_older_row::<S>(&p, v.tr());
     }
     match v.conversation.messages.get(i - 1) {
-        Some(m) => message_row::<S>(&p, v, m),
+        Some(m) => message_row::<S>(&p, v, m, now_secs),
         None => el().h(0.0),
     }
 }
@@ -1002,6 +1070,8 @@ fn note_visible_rows<S: HasViewState>(s: &mut S, rows: VisibleRows) -> bool {
 }
 
 fn message_list<S: HasViewState>(v: &PiluzViewState) -> El {
+    // One clock reading for the whole list, so its rows agree on what "today" is.
+    let now_secs = v.timestamp_now_secs.unwrap_or_else(current_unix_secs);
     col()
         .key("messages")
         .role("log")
@@ -1020,7 +1090,7 @@ fn message_list<S: HasViewState>(v: &PiluzViewState) -> El {
                     v.conversation.messages.len() + 1,
                     ESTIMATED_ROW,
                     message_list_key::<S>,
-                    message_list_row::<S>,
+                    move |s: &S, i| message_list_row::<S>(s, i, now_secs),
                 )
                 .virtual_rows_version(v.messages_version)
                 .on_visible_rows_detail::<S>(note_visible_rows::<S>),
@@ -1082,7 +1152,7 @@ fn conversation_header<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 .role("heading")
                 .label(title.clone())
                 .grow(1.0)
-                .min_w(0.0)
+                .min_w(160.0)
                 .gap(2.0)
                 .child(
                     text(title)
@@ -1264,11 +1334,81 @@ fn status_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
 mod tests {
     use super::*;
 
+    const UTC_MINUS_3: TimeZone = TimeZone::FixedOffset(-3 * 3600);
+    /// 2026-12-24 22:12:23 UTC, 19:12 at UTC-3.
+    const SENT: i64 = 1_798_150_343;
+
+    /// CLDR separates the time from AM/PM with a narrow no-break space.
+    fn shown(locale: &str, sent: i64, now: i64, tz: TimeZone) -> String {
+        format_message_time(Tr::new(locale), sent, now, tz).replace(['\u{202f}', '\u{a0}'], " ")
+    }
+
     #[test]
-    fn formats_utc_hours_and_minutes() {
-        assert_eq!(format_hh_mm(0), "00:00");
-        assert_eq!(format_hh_mm(1_797_758_100), "09:15");
-        assert_eq!(format_hh_mm(-60), "23:59");
+    fn a_message_from_today_shows_the_local_time_alone() {
+        assert_eq!(shown("es", SENT, SENT + 60, UTC_MINUS_3), "19:12");
+        assert_eq!(shown("en", SENT, SENT + 60, UTC_MINUS_3), "7:12 PM");
+        assert_eq!(shown("es", SENT, SENT + 60, TimeZone::Utc), "22:12");
+    }
+
+    #[test]
+    fn a_message_from_another_day_or_year_shows_its_date() {
+        // 2026-12-20 09:15 UTC, read on 2026-12-24.
+        assert_eq!(
+            shown("en", 1_797_758_100, SENT, UTC_MINUS_3),
+            "Sun, Dec 20, 6:15 AM"
+        );
+        // One year before SENT.
+        assert_eq!(
+            shown("en", SENT - 365 * 86_400, SENT, UTC_MINUS_3),
+            "Dec 24, 2025, 7:12 PM"
+        );
+        // The same day and month of another year is not today.
+        assert!(shown("es", SENT - 365 * 86_400, SENT, UTC_MINUS_3).contains("2025"));
+    }
+
+    #[test]
+    fn days_change_at_local_midnight() {
+        // Sent 2026-12-24 22:00 at UTC-3, which is 2026-12-25 01:00 UTC.
+        let sent = 1_798_160_400;
+        assert_eq!(shown("en", sent, sent + 3_600, UTC_MINUS_3), "10:00 PM");
+        assert_eq!(shown("en", sent, sent + 3_600, TimeZone::Utc), "1:00 AM");
+        // Three hours later it is the 25th at UTC-3 too, so the message is from yesterday there
+        // and still from today in UTC.
+        let later = sent + 3 * 3_600;
+        assert_eq!(
+            shown("en", sent, later, UTC_MINUS_3),
+            "Thu, Dec 24, 10:00 PM"
+        );
+        assert_eq!(shown("en", sent, later, TimeZone::Utc), "1:00 AM");
+        // SENT is 2026-12-24 in both zones. At 01:00 UTC on the 25th only UTC has a new day.
+        assert_eq!(shown("en", SENT, sent, UTC_MINUS_3), "7:12 PM");
+        assert_eq!(
+            shown("en", SENT, sent, TimeZone::Utc),
+            "Thu, Dec 24, 10:12 PM"
+        );
+    }
+
+    #[test]
+    fn local_times_match_the_system_zone_in_winter_and_summer() {
+        // 2024-01-15 12:34 UTC and 2024-07-15 12:34 UTC. German shows two-digit 24-hour times.
+        for sent in [1_705_322_040, 1_721_046_840] {
+            let local = LocalTime::at(sent * 1000);
+            assert_eq!(
+                shown("de", sent, sent, TimeZone::Local),
+                format!("{:02}:{:02}", local.hour, local.minute)
+            );
+        }
+    }
+
+    #[test]
+    fn extreme_timestamps_do_not_overflow() {
+        for tz in [TimeZone::Local, TimeZone::Utc, UTC_MINUS_3] {
+            for sent in [i64::MIN, -1, 0, i64::MAX] {
+                for now in [i64::MIN, 0, i64::MAX] {
+                    assert!(!shown("en", sent, now, tz).is_empty());
+                }
+            }
+        }
     }
 
     #[test]

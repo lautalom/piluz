@@ -3,6 +3,7 @@
 //! variant with a multi-line Draft and the write controls, and an M4 variant with two
 //! Organizations, starred messages, mentions, and display math.
 
+use rune_i18n::TimeZone;
 use zmodel::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ChannelSummary, ConnectionState,
     ConversationKey, CustomEmoji, DEFAULT_TYPING_EXPIRY_MS, DraftKey, DraftText, MessageId,
@@ -511,22 +512,33 @@ pub fn demo_rtl_app_state() -> AppState {
     }
 }
 
+/// What the demos take as the current time, 2026-12-20 11:00 UTC: later the same day than every
+/// demo message, so their times show without a date.
+const DEMO_NOW_SECS: i64 = 1_797_764_400;
+
 impl PiluzViewState {
+    /// Pins the clock and time zone, so a demo draws the same on every machine and day.
+    fn with_demo_clock(mut self) -> Self {
+        self.timestamp_tz = TimeZone::Utc;
+        self.timestamp_now_secs = Some(DEMO_NOW_SECS);
+        self
+    }
+
     /// A populated window for screenshots and manual checks: [`demo_app_state`] projected with
     /// the login form closed.
     pub fn demo_rich() -> Self {
-        Self::from_app_state(&demo_app_state())
+        Self::from_app_state(&demo_app_state()).with_demo_clock()
     }
 
     /// [`demo_live_app_state`] projected with the login form closed.
     pub fn demo_live() -> Self {
-        Self::from_app_state(&demo_live_app_state())
+        Self::from_app_state(&demo_live_app_state()).with_demo_clock()
     }
 
     /// [`demo_write_app_state`] projected with the Draft loaded and the caret at its end, so
     /// the `@Cor` mention popup is open.
     pub fn demo_write() -> Self {
-        let mut view = Self::from_app_state(&demo_write_app_state());
+        let mut view = Self::from_app_state(&demo_write_app_state()).with_demo_clock();
         let end = view.composer.body.text.len();
         view.composer.body.set_caret(end);
         view.refresh_autocomplete();
@@ -535,7 +547,7 @@ impl PiluzViewState {
 
     /// [`demo_daily_driver_app_state`] projected for the `m4-daily` scene.
     pub fn demo_daily_driver() -> Self {
-        Self::from_app_state(&demo_daily_driver_app_state())
+        Self::from_app_state(&demo_daily_driver_app_state()).with_demo_clock()
     }
 
     /// [`demo_rtl_app_state`] drawn in Arabic, right to left.
@@ -543,7 +555,7 @@ impl PiluzViewState {
         let mut view = Self::default();
         view.set_locale("ar");
         view.sync_from_app_state(&demo_rtl_app_state());
-        view
+        view.with_demo_clock()
     }
 
     /// The login form for `https://chat.example.org` after "Check server" found two browser

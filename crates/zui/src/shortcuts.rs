@@ -7,12 +7,14 @@
 //!   focused element before text editing, so it sees keys typed into any text field. It
 //!   handles the chords that must work while typing (`Cmd/Ctrl+1` to `Cmd/Ctrl+9` and
 //!   `Escape`) and the autocomplete popup's keys while the composer body has focus.
-//! - [`layer_key`] is the window's `key_layer`, the only `key_layer` outside the shortcuts
-//!   help dialog. Rune runs one layer at a time, so a second layer elsewhere would switch this
-//!   one off while it is mounted. With nothing focused it runs first; with focus inside the
-//!   window it runs at the window boundary, after the focused element passed the key on. It
-//!   handles the chords above plus the single-key shortcuts, and checks [`Tx::text_focused`]
-//!   and the edit box so typing `i` or `j` into a text field never fires them.
+//! - [`layer_key`] is the window's `key_layer`. Rune runs one layer at a time, so a second
+//!   layer elsewhere switches this one off while it is mounted. Only two modals have their
+//!   own: the shortcuts help, and the Direct Message picker, which carries [`layer_key`] too
+//!   because neither of the window's handlers runs behind a modal.
+//!   With nothing focused it runs first; with focus inside the window it runs at the window
+//!   boundary, after the focused element passed the key on. It handles the chords above plus
+//!   the single-key shortcuts, and checks [`Tx::text_focused`] and the edit box so typing `i`
+//!   or `j` into a text field never fires them.
 
 use rune::{Key, KeyEvent, Tx};
 use zmodel::{ActiveView, ConversationKey, UiAction, VisibilityPolicy};
@@ -97,16 +99,21 @@ fn select_account(v: &mut PiluzViewState, index: usize) -> bool {
     };
     let id = org.account_id.clone();
     v.close_login();
+    v.dm_picker = None;
     v.pending_actions.push(UiAction::SelectAccount(id));
     true
 }
 
-/// Escape closes the innermost open thing: the shortcuts help, the emoji picker, the
-/// autocomplete popup, then the search (cleared, or unfocused when already empty). Returns
-/// false when none of those is open, so Escape keeps its default meaning.
+/// Escape closes the innermost open thing: the shortcuts help, the Direct Message picker, the
+/// emoji picker, the autocomplete popup, then the search (cleared, or unfocused when already
+/// empty). Returns false when none of those is open, so Escape keeps its default meaning.
 fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
     if v.show_shortcuts_help {
         v.show_shortcuts_help = false;
+        return true;
+    }
+    if v.dm_picker.is_some() {
+        v.dm_picker = None;
         return true;
     }
     if v.emoji_picker.is_some() {
@@ -171,7 +178,11 @@ pub(crate) fn layer_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) 
     }
     // `Tx::text_focused` is false for a read-only field, and the edit box turns read-only
     // while a save is in flight, so check it by name too.
-    if tx.text_focused() || v.login.open || v.edit_box.text.focused || tx.focus_within("edit-input")
+    if tx.text_focused()
+        || v.login.open
+        || v.dm_picker.is_some()
+        || v.edit_box.text.focused
+        || tx.focus_within("edit-input")
     {
         return false;
     }

@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rune::{Image, ImageCache, Waker};
+use rune::{Image, ImageCache, LocalTime, Waker};
 use tokio::sync::mpsc;
 use url::Url;
 use zapi::{
@@ -165,6 +165,9 @@ pub struct AppHost {
     pending_sso: Option<ActiveSsoAttempt>,
     updater: Option<Arc<dyn Updater>>,
     update_check_running: bool,
+    /// The local calendar day (year, month, day) of the last poll. Message times leave out
+    /// the date for today's messages, so the message list redraws when this changes.
+    last_local_day: Option<(i32, u32, u32)>,
     /// Commands that found no supervisor, kept so unit tests can see what the model asked
     /// for while offline.
     #[cfg(test)]
@@ -212,6 +215,15 @@ fn wake(waker: &Option<Waker>) {
     if let Some(w) = waker {
         w();
     }
+}
+
+/// The current time in milliseconds since the Unix epoch.
+fn current_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
 }
 
 fn elapsed_ms(since: Instant) -> u64 {
@@ -616,6 +628,7 @@ impl AppHost {
             pending_sso: None,
             updater: None,
             update_check_running: false,
+            last_local_day: None,
             #[cfg(test)]
             dropped_commands: Vec::new(),
         }
@@ -1139,6 +1152,16 @@ impl AppHost {
         }
     }
 
+    /// Records the local calendar day. Returns whether it changed since the last poll, in which
+    /// case the message rows are marked for a redraw with their new dates.
+    fn note_local_day(&mut self, day: (i32, u32, u32)) -> bool {
+        let new_day = self.last_local_day.replace(day).is_some_and(|d| d != day);
+        if new_day {
+            self.view.messages_version = self.view.messages_version.wrapping_add(1);
+        }
+        new_day
+    }
+
     /// Runs one round of UI-thread work and returns whether the view changed: advances the
     /// model clock, applies background results, drains the view's queued intents and
     /// attachments, re-projects the view, requests media for the open Conversation, and
@@ -1147,6 +1170,8 @@ impl AppHost {
     /// A round that only carried composer or edit-box text edits re-projects just the
     /// composer, so typing never rebuilds the sidebar or clones message rows.
     pub fn poll_once(&mut self) -> bool {
+        let now = LocalTime::at(current_epoch_ms());
+        let new_day = self.note_local_day((now.year, now.month, now.day));
         // An idle tick changes nothing visible, so only expired typing counts as a change.
         let mut full = self.tick(elapsed_ms(self.started_at));
         while let Ok(event) = self.events_rx.try_recv() {
@@ -1163,7 +1188,7 @@ impl AppHost {
         full |= self.mark_due_seen();
         self.drain_open_urls();
         self.drain_open_update();
-        let mut changed = full || acted;
+        let mut changed = new_day || full || acted;
         if full {
             self.view.sync_from_app_state(&self.app_state);
         } else if acted {
@@ -1240,6 +1265,18 @@ impl AppHost {
 
     fn reduce_and_run(&mut self, input: ModelInput) {
         let fx = reduce(&mut self.app_state, input);
+        self.run_effects(fx);
+    }
+
+    /// Applies a page of messages of Account `id`, and saves the sidebar snapshot when the page
+    /// named users or Channels not known before, so their names survive an offline restart.
+    fn reduce_and_save_names(&mut self, id: &AccountId, input: ModelInput) {
+        let known = |app: &AppState| app.account(id).map(|a| (a.users.len(), a.channels.len()));
+        let before = known(&self.app_state);
+        let fx = reduce(&mut self.app_state, input);
+        if known(&self.app_state) > before {
+            self.save_snapshot(id);
+        }
         self.run_effects(fx);
     }
 
@@ -1323,17 +1360,14 @@ impl AppHost {
                 conversation,
                 response,
             } => {
-                let fx = reduce(
-                    &mut self.app_state,
-                    ModelInput::HistoryLoaded(HistoryLoaded {
-                        account: id,
-                        conversation,
-                        messages: response.messages,
-                        found_oldest: response.found_oldest,
-                        found_newest: response.found_newest,
-                    }),
-                );
-                self.run_effects(fx);
+                let input = ModelInput::HistoryLoaded(HistoryLoaded {
+                    account: id.clone(),
+                    conversation,
+                    messages: response.messages,
+                    found_oldest: response.found_oldest,
+                    found_newest: response.found_newest,
+                });
+                self.reduce_and_save_names(&id, input);
             }
             SyncSignal::Event(envelope) => {
                 // Events that change Topic lists, unread counts, visibility policies, or custom
@@ -1450,13 +1484,14 @@ impl AppHost {
                 });
             }
             SyncSignal::FeedLoaded { view, response } => {
-                self.reduce_and_run(ModelInput::FeedLoaded {
-                    account: id,
+                let input = ModelInput::FeedLoaded {
+                    account: id.clone(),
                     view,
                     messages: response.messages,
                     found_oldest: response.found_oldest,
                     found_newest: response.found_newest,
-                });
+                };
+                self.reduce_and_save_names(&id, input);
             }
             SyncSignal::FlagsUpdated { result } | SyncSignal::UserTopicUpdated { result } => {
                 self.reduce_and_run(ModelInput::FlagsUpdated {
@@ -2329,7 +2364,9 @@ impl AppHost {
     }
 
     /// Requests every image the open Conversation shows that is not decoded yet: from the
-    /// disk cache when present, otherwise from the server for same-origin uploads and avatars.
+    /// disk cache when present, from the server for same-origin uploads and avatars, or without
+    /// credentials for the Organization's custom emoji. Any other URL, such as an external
+    /// image in a message body, is never requested.
     fn request_media(&mut self) {
         if self.image_cache.is_none() {
             return;
@@ -2342,6 +2379,7 @@ impl AppHost {
         };
         let mut hits = Vec::new();
         let mut fetches = Vec::new();
+        let mut allowed_emoji = None;
         for url in self.view.referenced_media_urls() {
             if self.view.media.contains_key(&url)
                 || self.media_inflight.contains(&url)
@@ -2358,21 +2396,33 @@ impl AppHost {
                 Ok(None) => {}
                 Err(err) => tracing::warn!(error = %err, "media cache read failed"),
             }
-            if res.supervisor.is_some()
-                && res
-                    .realm
-                    .as_ref()
-                    .is_some_and(|r| ZulipClient::is_authorized_media_url(r, &url))
-            {
-                fetches.push(url);
+            let Some(realm) = res.realm.as_ref().filter(|_| res.supervisor.is_some()) else {
+                continue;
+            };
+            if ZulipClient::is_authorized_media_url(realm, &url) {
+                fetches.push(SyncCommand::FetchMedia { url });
+                continue;
+            }
+            let allowed_emoji = allowed_emoji.get_or_insert_with(|| {
+                self.app_state
+                    .account(&id)
+                    .map(AccountState::allowed_custom_emoji_urls)
+                    .unwrap_or_default()
+            });
+            if allowed_emoji.contains(&url) && ZulipClient::is_public_media_url(realm, &url) {
+                fetches.push(SyncCommand::FetchPublicMedia { url });
             }
         }
         for (url, bytes) in hits {
             self.decode_media(url, bytes);
         }
-        for url in fetches {
-            self.media_inflight.insert(url.clone());
-            self.send_command(&id, SyncCommand::FetchMedia { url });
+        for command in fetches {
+            if let SyncCommand::FetchMedia { url } | SyncCommand::FetchPublicMedia { url } =
+                &command
+            {
+                self.media_inflight.insert(url.clone());
+            }
+            self.send_command(&id, command);
         }
     }
 
@@ -2511,6 +2561,21 @@ mod tests {
         assert!(!host.poll_once());
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(wakes.load(Ordering::SeqCst), 1, "woke after typing ended");
+    }
+
+    #[test]
+    fn a_new_local_day_redraws_the_message_rows_once() {
+        let mut host = AppHost::empty(None, Arc::new(MemorySecretStore::new()));
+        let version = host.view.messages_version;
+        assert!(!host.poll_once(), "the first poll only records the day");
+        assert_eq!(host.view.messages_version, version);
+
+        host.last_local_day = Some((1999, 12, 31));
+        assert!(host.poll_once(), "a new day is a change");
+        assert_ne!(host.view.messages_version, version);
+        let version = host.view.messages_version;
+        assert!(!host.poll_once());
+        assert_eq!(host.view.messages_version, version);
     }
 
     #[test]

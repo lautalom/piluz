@@ -10,7 +10,7 @@
 
 use std::sync::OnceLock;
 
-use rune_i18n::{Arg, I18n, Key, LocaleFormats, LocaleInfo};
+use rune_i18n::{Arg, DateSkeleton, I18n, Key, LocaleFormats, LocaleInfo, TimeZone};
 
 #[allow(dead_code, clippy::all)]
 mod generated {
@@ -119,13 +119,23 @@ impl Tr {
     pub(crate) fn format(self, key: Key, args: &[(&str, Arg<'_>)]) -> String {
         formats(self.0).format_icu(self.text(key), args)
     }
+
+    /// `epoch_ms` as a date and time in `tz`, in this locale's field order and hour cycle.
+    pub(crate) fn date_time(self, epoch_ms: i64, skeleton: DateSkeleton, tz: TimeZone) -> String {
+        formats(self.0).date_time(epoch_ms, skeleton, tz)
+    }
 }
 
+/// The formatters of the catalog locale at `index`. English uses the `en-US` data: Rune picks
+/// the 12-hour clock by region and gives a tag without one, such as `en`, the 24-hour clock.
 fn formats(index: usize) -> &'static LocaleFormats {
     static ALL: OnceLock<Box<[OnceLock<LocaleFormats>]>> = OnceLock::new();
     let all = ALL.get_or_init(|| locales().iter().map(|_| OnceLock::new()).collect());
     let index = index.min(all.len().saturating_sub(1));
-    let tag = locales().get(index).map_or(DEFAULT_LOCALE, LocaleInfo::tag);
+    let tag = match locales().get(index).map_or(DEFAULT_LOCALE, LocaleInfo::tag) {
+        "en" => "en-US",
+        tag => tag,
+    };
     match all.get(index) {
         Some(cell) => cell.get_or_init(|| LocaleFormats::new(tag)),
         None => {

@@ -1,0 +1,402 @@
+//! The "New direct message" picker: search active users, select one or more, open the
+//! Conversation with them.
+//!
+//! The picker is a modal over the window. It carries the window's key layer, so Escape closes
+//! it, `Cmd/Ctrl+1` to `Cmd/Ctrl+9` switch Organization, and single-key shortcuts do nothing.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use rune::{Align, Color, Direction, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
+use zmodel::{ConversationKey, UserId};
+
+use crate::composer::action_button;
+use crate::i18n::{Tr, t};
+use crate::shortcuts::layer_key;
+use crate::state::{HasViewState, PiluzViewState};
+use crate::theme::{BODY, HEADING, MONO, Palette, SMALL};
+use crate::view::go_to_conversation;
+
+/// How many people the picker lists at once.
+pub const DM_PICKER_LIMIT: usize = 24;
+
+const SEARCH: &str = "dm-picker-search";
+
+/// A person the picker can start a Direct Message with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmPickerUser {
+    pub id: UserId,
+    pub full_name: String,
+    pub is_bot: bool,
+}
+
+/// The open picker. `Debug` prints lengths only, never the search text or who is selected.
+#[derive(Clone, Default)]
+pub struct DmPickerState {
+    pub search: TextEdit,
+    /// The selected people, in the order they were selected.
+    pub selected: Vec<UserId>,
+}
+
+impl fmt::Debug for DmPickerState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DmPickerState")
+            .field("search_len", &self.search.text.len())
+            .field("selected_count", &self.selected.len())
+            .finish()
+    }
+}
+
+impl DmPickerState {
+    /// A picker with an empty search and nobody selected.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// The people whose name contains `query`, ignoring case, at most [`DM_PICKER_LIMIT`]. Names
+/// that start with it come first; within each group the order of `users` stays.
+fn matching<'a>(users: &'a [DmPickerUser], query: &str) -> Vec<&'a DmPickerUser> {
+    let query = query.trim().to_lowercase();
+    let mut prefix = Vec::new();
+    let mut rest = Vec::new();
+    for user in users {
+        let name = user.full_name.to_lowercase();
+        if name.starts_with(&query) {
+            prefix.push(user);
+        } else if name.contains(&query) {
+            rest.push(user);
+        }
+    }
+    prefix.extend(rest);
+    prefix.truncate(DM_PICKER_LIMIT);
+    prefix
+}
+
+/// What each of `users` is called in the picker: "(you)" after the current user's name, and
+/// the user id after names that more than one person has.
+fn labels(tr: Tr, users: &[DmPickerUser], me: Option<UserId>) -> BTreeMap<UserId, String> {
+    let name = |u: &DmPickerUser| {
+        if Some(u.id) == me {
+            t!(tr, "people.you_suffix", name = u.full_name)
+        } else {
+            u.full_name.clone()
+        }
+    };
+    let mut seen = BTreeSet::new();
+    let mut shared = BTreeSet::new();
+    for user in users {
+        let name = name(user);
+        if !seen.insert(name.clone()) {
+            shared.insert(name);
+        }
+    }
+    users
+        .iter()
+        .map(|u| {
+            let name = name(u);
+            let label = if shared.contains(&name) {
+                format!("{name} (#{})", u.id.0)
+            } else {
+                name
+            };
+            (u.id, label)
+        })
+        .collect()
+}
+
+fn toggle(v: &mut PiluzViewState, id: UserId) {
+    let Some(picker) = v.dm_picker.as_mut() else {
+        return;
+    };
+    match picker.selected.iter().position(|&u| u == id) {
+        Some(i) => {
+            picker.selected.remove(i);
+        }
+        None => picker.selected.push(id),
+    }
+}
+
+/// Opens the Conversation with `targets` and the current user, closes the picker, and moves
+/// focus to the composer.
+fn open_with(v: &mut PiluzViewState, targets: Vec<UserId>, tx: &mut Tx) {
+    if targets.is_empty() {
+        return;
+    }
+    let key = ConversationKey::direct_message(targets.into_iter().chain(v.current_user));
+    v.dm_picker = None;
+    go_to_conversation(v, key);
+    tx.focus_when_shown_in("composer", "body", false);
+}
+
+fn start<S: HasViewState>(s: &mut S, tx: &mut Tx) {
+    let v = s.view_state_mut();
+    let targets = v.dm_picker.as_ref().map(|picker| picker.selected.clone());
+    open_with(v, targets.unwrap_or_default(), tx);
+}
+
+/// Return in the search field: opens with the selected people, or with the first match while
+/// nobody is selected.
+fn submit<S: HasViewState>(s: &mut S, tx: &mut Tx) {
+    let v = s.view_state_mut();
+    let Some(picker) = v.dm_picker.as_ref() else {
+        return;
+    };
+    let targets = if picker.selected.is_empty() {
+        matching(&v.active_users, &picker.search.text)
+            .first()
+            .map(|u| vec![u.id])
+            .unwrap_or_default()
+    } else {
+        picker.selected.clone()
+    };
+    open_with(v, targets, tx);
+}
+
+/// The sidebar button that opens the picker.
+pub(crate) fn new_dm_button<S: HasViewState>(p: &Palette, tr: Tr) -> El {
+    row()
+        .key("new-dm")
+        .role("button")
+        .label(t!(tr, "sidebar.new_dm"))
+        .w_full()
+        .h(28.0)
+        .px(12.0)
+        .center_y()
+        .hover(p.raised)
+        .on_press(|s: &mut S, tx: &mut Tx| {
+            let v = s.view_state_mut();
+            v.emoji_picker = None;
+            v.dm_picker = Some(DmPickerState::new());
+            tx.focus_when_shown(SEARCH, false);
+        })
+        .child(
+            text(t!(tr, "sidebar.new_dm"))
+                .key("text")
+                .font(SMALL)
+                .color(p.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .a11y_hidden(),
+        )
+}
+
+/// A selected person. Pressing the chip takes them out of the selection.
+fn chip<S: HasViewState>(p: &Palette, tr: Tr, id: UserId, label: &str) -> El {
+    row()
+        .key(format!("dm-chip-{}", id.0))
+        .role("button")
+        .label(t!(tr, "dm_picker.remove", name = label))
+        .h(26.0)
+        .max_w(200.0)
+        .px(8.0)
+        .gap(6.0)
+        .center_y()
+        .radius(13.0)
+        .fill(p.accent.alpha(0.2))
+        .border(1.0, p.accent)
+        .hover(p.raised)
+        .on_press(move |s: &mut S| toggle(s.view_state_mut(), id))
+        .child(
+            text(label.to_owned())
+                .key("name")
+                .font(SMALL)
+                .color(p.text)
+                .dir(Direction::Auto)
+                .min_w(0.0)
+                .truncate()
+                .a11y_hidden(),
+        )
+        .child(
+            text("×")
+                .key("remove")
+                .font(SMALL)
+                .color(p.text)
+                .a11y_hidden(),
+        )
+}
+
+fn person<S: HasViewState>(p: &Palette, id: UserId, label: &str, selected: bool) -> El {
+    row()
+        .key(format!("dm-user-{}", id.0))
+        .role("checkbox")
+        .label(label.to_owned())
+        .checked(selected)
+        .w_full()
+        .h(28.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(6.0)
+        .fill(if selected {
+            p.accent.alpha(0.2)
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(p.raised)
+        .on_press(move |s: &mut S| toggle(s.view_state_mut(), id))
+        .child(
+            text(if selected { "[x]" } else { "[ ]" })
+                .key("box")
+                .font(MONO)
+                .color(p.text)
+                .dir(Direction::Ltr)
+                .a11y_hidden(),
+        )
+        .child(
+            text(label.to_owned())
+                .key("name")
+                .font(BODY)
+                .color(p.text)
+                .dir(Direction::Auto)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .a11y_hidden(),
+        )
+}
+
+/// The open picker over the window, or nothing.
+pub(crate) fn dm_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
+    let picker = v.dm_picker.as_ref()?;
+    let tr = v.tr();
+    let labels = labels(tr, &v.active_users, v.current_user);
+    let label = |id: UserId| labels.get(&id).map_or("", String::as_str);
+    let close = |s: &mut S| s.view_state_mut().dm_picker = None;
+    let chips = (!picker.selected.is_empty()).then(|| {
+        row()
+            .key("dm-picker-selected")
+            .role("group")
+            .label(t!(tr, "dm_picker.selected"))
+            .w_full()
+            .max_h(90.0)
+            .scroll(ScrollSpec::default())
+            .flex_wrap()
+            .gap(6.0)
+            .children(
+                picker
+                    .selected
+                    .iter()
+                    .map(|&id| chip::<S>(p, tr, id, label(id))),
+            )
+    });
+    let people = matching(&v.active_users, &picker.search.text);
+    let list = if people.is_empty() {
+        text(t!(tr, "dm_picker.empty"))
+            .key("dm-picker-empty")
+            .role("status")
+            .font(BODY)
+            .color(p.text_muted)
+            .w_full()
+            .wrap()
+    } else {
+        col()
+            .key("dm-picker-list")
+            .role("group")
+            .label(t!(tr, "dm_picker.list"))
+            .w_full()
+            .shrink()
+            .min_h(0.0)
+            .max_h(280.0)
+            .scroll(ScrollSpec::default())
+            .children(
+                people
+                    .iter()
+                    .map(|u| person::<S>(p, u.id, label(u.id), picker.selected.contains(&u.id))),
+            )
+    };
+    let search = text_input(&picker.search, BODY)
+        .key(SEARCH)
+        .single_line()
+        .label(t!(tr, "dm_picker.search"))
+        .placeholder(t!(tr, "dm_picker.search"), p.text_faint)
+        .dir(Direction::Auto)
+        .color(p.text)
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .align_y(Align::Center)
+        .radius(6.0)
+        .fill(p.window)
+        .border(1.0, p.hairline)
+        .on_edit_opt(|s: &mut S| {
+            s.view_state_mut()
+                .dm_picker
+                .as_mut()
+                .map(|picker| &mut picker.search)
+        })
+        .on_submit(submit::<S>);
+    let none_selected = picker.selected.is_empty();
+    let (fill, ink) = if none_selected {
+        (p.raised, p.text_faint)
+    } else {
+        (p.accent, p.accent_text)
+    };
+    let start_button = el()
+        .key("dm-picker-start")
+        .role("button")
+        .label(t!(tr, "dm_picker.start"))
+        .h(32.0)
+        .px(14.0)
+        .radius(6.0)
+        .center()
+        .fill(fill)
+        .disabled(none_selected)
+        .on_press(start::<S>)
+        .child(
+            text(t!(tr, "dm_picker.start"))
+                .key("text")
+                .font(BODY)
+                .color(ink)
+                .a11y_hidden(),
+        );
+    Some(
+        el().key("dm-picker-backdrop")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .center()
+            .fill(Color::BLACK.alpha(0.4))
+            .child(
+                col()
+                    .key("dm-picker")
+                    .role("dialog")
+                    .label(t!(tr, "dm_picker.title"))
+                    .modal(true, close)
+                    // The window's handlers do not run behind a modal.
+                    .key_layer(layer_key::<S>)
+                    .w(440.0)
+                    .max_h_frac(0.92)
+                    .padding(20.0)
+                    .gap(10.0)
+                    .radius(10.0)
+                    .fill(p.sidebar)
+                    .border(1.0, p.hairline)
+                    .child(
+                        row()
+                            .key("header")
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .justify_between()
+                            .child(
+                                text(t!(tr, "dm_picker.title"))
+                                    .key("title")
+                                    .font(HEADING)
+                                    .color(p.text)
+                                    .min_w(0.0)
+                                    .truncate(),
+                            )
+                            .child(
+                                action_button(p, "dm-picker-close", "×", t!(tr, "dm_picker.close"))
+                                    .on_press(close),
+                            ),
+                    )
+                    .children(chips)
+                    .child(search)
+                    .child(list)
+                    .child(start_button),
+            ),
+    )
+}

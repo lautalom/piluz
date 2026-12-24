@@ -503,7 +503,7 @@ impl AppHost {
             tracing::info!("ignored a sign-in callback nobody was waiting for");
             return false;
         };
-        self.view.login.open = true;
+        self.view.open_login();
         let callback = match parse_sso_callback(raw_url, &attempt.expected_realm, &attempt.otp) {
             Ok(callback) => callback,
             Err(err) => {

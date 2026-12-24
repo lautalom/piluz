@@ -548,13 +548,13 @@ const GENERAL: ChannelId = ChannelId(3);
 const DESIGN: ChannelId = ChannelId(9);
 
 /// A runtime on a model the test changes, re-projected after every change.
-struct Live {
-    app: AppState,
-    rt: Runtime<PiluzViewState>,
+pub(crate) struct Live {
+    pub(crate) app: AppState,
+    pub(crate) rt: Runtime<PiluzViewState>,
 }
 
 impl Live {
-    fn new(app: AppState) -> Self {
+    pub(crate) fn new(app: AppState) -> Self {
         let rt = runtime(PiluzViewState::from_app_state(&app));
         Self { app, rt }
     }
@@ -564,13 +564,13 @@ impl Live {
     }
 
     /// Re-projects the model, as `app` does after each reduced input, and renders.
-    fn sync(&mut self) {
+    pub(crate) fn sync(&mut self) {
         let app = self.app.clone();
         self.rt.update(move |s, _tx| s.sync_from_app_state(&app));
         settle(&mut self.rt);
     }
 
-    fn change(&mut self, f: impl FnOnce(&mut AccountState)) {
+    pub(crate) fn change(&mut self, f: impl FnOnce(&mut AccountState)) {
         f(self.acct());
         self.sync();
     }
@@ -585,7 +585,7 @@ impl Live {
     }
 
     /// The text of the live element whose path ends with `suffix`.
-    fn text(&self, suffix: &str) -> Option<String> {
+    pub(crate) fn text(&self, suffix: &str) -> Option<String> {
         self.rt
             .elements()
             .into_iter()
@@ -594,7 +594,7 @@ impl Live {
     }
 
     /// Every text drawn under the live element `prefix`, joined.
-    fn texts_under(&self, prefix: &str) -> String {
+    pub(crate) fn texts_under(&self, prefix: &str) -> String {
         let needle = format!("{prefix}/");
         self.rt
             .elements()
@@ -2390,6 +2390,41 @@ mod daily_driver {
             }));
         });
         assert_eq!(live.rt.state.search.text, "lisbon");
+    }
+
+    #[test]
+    fn leaving_the_search_results_empties_the_search_field() {
+        for view in [
+            ActiveView::Inbox,
+            ActiveView::Mentions,
+            ActiveView::Starred,
+            ActiveView::Conversation(ConversationKey::channel_topic(DESIGN, "mockups")),
+        ] {
+            let mut live = Live::new(demo_daily_driver_app_state());
+            live.rt.click("search/search-input");
+            type_text(&mut live.rt, "dm:me");
+            press(&mut live.rt, Key::Enter);
+            apply(&mut live);
+            assert!(matches!(
+                live.rt.state.active_view,
+                Some(ActiveView::Search { .. })
+            ));
+            assert_eq!(live.rt.state.search.text, "dm:me");
+            live.change(|acct| acct.set_active_view(Some(view.clone())));
+            assert_eq!(live.rt.state.search.text, "", "{view:?}");
+            assert!(live.rt.find("search-clear").is_none(), "{view:?}");
+        }
+    }
+
+    #[test]
+    fn a_search_never_submitted_survives_navigation() {
+        let mut live = Live::new(demo_daily_driver_app_state());
+        live.rt.click("search/search-input");
+        type_text(&mut live.rt, "road");
+        for view in [ActiveView::Inbox, ActiveView::Mentions] {
+            live.change(|acct| acct.set_active_view(Some(view)));
+            assert_eq!(live.rt.state.search.text, "road");
+        }
     }
 
     #[test]
