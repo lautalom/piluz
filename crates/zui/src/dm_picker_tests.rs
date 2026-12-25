@@ -1,6 +1,6 @@
 //! The "New direct message" picker.
 
-use rune::{ElementInfo, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
+use rune::{A11yAuditOptions, ElementInfo, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
 use zmodel::{AccountId, AppState, ConversationKey, UiAction, UserId, UserSummary};
 
 use crate::a11y_tests::{assert_clean, in_locale};
@@ -495,6 +495,86 @@ fn everything_is_reachable_in_a_short_window() {
     assert!(rect("dm-picker-list")[3] >= 56.0, "two rows show");
     rt.click("dm-picker-start");
     assert_eq!(opened_conversation(&mut rt).len(), 1);
+}
+
+/// A full list may not squeeze the controls above and below it, with or without chips.
+#[test]
+fn a_full_list_leaves_the_search_field_its_height() {
+    let mut app = app();
+    for n in 0..DM_PICKER_LIMIT as u64 + 6 {
+        let id = UserId(500 + n);
+        app.accounts[0].users.insert(
+            id,
+            UserSummary {
+                id,
+                full_name: format!("Person With A Longer Name {n:02}"),
+                is_bot: false,
+                is_active: true,
+            },
+        );
+    }
+    for (width, height) in [(941.0, 508.0), (461.0, 508.0)] {
+        for count in 0..=3 {
+            let case = format!("{width}x{height} with {count} selected");
+            let mut v = PiluzViewState::from_app_state(&app);
+            v.dm_picker = Some(DmPickerState {
+                selected: (0..count).map(|n| UserId(500 + n)).collect(),
+                ..DmPickerState::new()
+            });
+            let mut rt = Runtime::new(v, crate::view, (width, height), Env::new(true, 1.0));
+            for _ in 0..6 {
+                rt.settle_all();
+                frames(&mut rt, 1);
+            }
+            let rect = |rt: &Runtime<PiluzViewState>, key: &str| {
+                rt.elements()
+                    .into_iter()
+                    .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                    .map(|e| e.rect)
+                    .unwrap_or_else(|| panic!("{case}: no element {key:?}"))
+            };
+            assert_eq!(rows(&rt).len(), DM_PICKER_LIMIT, "{case}");
+
+            let [x, y, w, h] = rect(&rt, "dm-picker");
+            assert!(x >= 8.0 && x + w <= width - 8.0, "{case}: {x} {w}");
+            assert!(y >= 0.0 && y + h <= height, "{case}: {y} {h}");
+            assert!((x + w / 2.0 - width / 2.0).abs() < 1.0, "{case}: {x} {w}");
+
+            let search = rect(&rt, "dm-picker-search");
+            println!(
+                "{case}: dm-picker-search {search:?}, dm-picker {:?}",
+                [x, y, w, h]
+            );
+            assert!(search[3] >= 29.5, "{case}: search field {search:?}");
+            assert!(rect(&rt, "dm-picker-start")[3] >= 31.5, "{case}");
+            if count > 0 {
+                assert!(rect(&rt, "dm-picker-selected")[3] >= 25.5, "{case}");
+            }
+
+            // The list takes what is left and scrolls to its last person.
+            let list = rect(&rt, "dm-picker-list");
+            assert!(list[3] >= 56.0, "{case}: list {list:?}");
+            let last = |rt: &Runtime<PiluzViewState>| {
+                let bottom = rows(rt).last().map(|row| row.rect[1] + row.rect[3]);
+                bottom.unwrap_or_else(|| panic!("{case}: no rows"))
+            };
+            assert!(last(&rt) > list[1] + list[3], "{case}: nothing to scroll");
+            let (cx, cy) = (list[0] + list[2] / 2.0, list[1] + list[3] / 2.0);
+            rt.pointer_move(cx, cy);
+            for _ in 0..20 {
+                rt.wheel(cx, cy, -120.0);
+                frames(&mut rt, 2);
+            }
+            assert!(
+                last(&rt) <= list[1] + list[3] + 1.0,
+                "{case}: {}",
+                last(&rt)
+            );
+
+            let audit = rt.a11y_audit_with(&A11yAuditOptions::all());
+            assert!(audit.is_empty(), "{case}: {audit:#?}");
+        }
+    }
 }
 
 #[test]
