@@ -20,6 +20,9 @@ pub const REDACTED: &str = "[REDACTED]";
 /// Replacement for redacted email addresses.
 pub const REDACTED_EMAIL: &str = "[REDACTED_EMAIL]";
 
+/// Written by [`RedactingWriter`] in place of the rest of a line that passed 64 KiB.
+pub const TRUNCATED: &str = "[TRUNCATED]";
+
 /// Environment variable read by [`init_redacting_tracing`] to pick the log level
 /// (`error`, `warn`, `info`, `debug`, `trace`, or `off`). Defaults to `info`.
 pub const LOG_LEVEL_ENV: &str = "PILUZ_LOG";
@@ -122,7 +125,7 @@ const SENSITIVE_FIELDS: &[&str] = &[
 ];
 
 /// Most bytes [`RedactingWriter`] buffers while waiting for a newline. A longer partial line
-/// is redacted and forwarded as it is.
+/// is cut off.
 const MAX_PENDING_BYTES: usize = 64 * 1024;
 
 /// Removes secrets and personal data from `input`.
@@ -132,8 +135,8 @@ const MAX_PENDING_BYTES: usize = 64 * 1024;
 /// [`SENSITIVE_SUFFIXES`] (`api_key`, `otp_encrypted_api_key`, `?api_key=` and `?signature=`
 /// query parameters, `password`, and message-body fields such as `content` and `body`), the
 /// token in `/user_uploads/temporary/<token>/` URLs, email addresses (including `%40` and
-/// punycode `xn--` domains), and bare tokens shaped like Zulip API keys (32 ASCII letters and
-/// digits) or SSO one-time pads (64 hex digits). Every query value and the fragment of a
+/// punycode `xn--` domains), and every run of 32 or more ASCII letters and digits, which covers
+/// bare Zulip API keys and SSO one-time pads. Every query value and the fragment of a
 /// `zulip://` URL (the desktop SSO redirect carrying `otp_encrypted_api_key`, `email`,
 /// `user_id`, and `realm`) are redacted wherever the URL appears, and so is everything after a
 /// percent-encoded `zulip%3A%2F%2F`. Sensitive keys followed by a percent-encoded `=` (`%3D` or
@@ -256,6 +259,7 @@ pub fn make_redacting_writer<W: Write>(writer: W) -> RedactingWriter<W> {
     RedactingWriter {
         inner: Some(writer),
         pending: Vec::new(),
+        discarding: false,
         keep_markers: false,
     }
 }
@@ -273,10 +277,16 @@ fn make_marker_keeping_writer<W: Write>(writer: W) -> RedactingWriter<W> {
 /// the last newline through [`redact_str`] in one piece, so a multi-line event is redacted as a
 /// whole and a message body cannot continue unredacted on its next line. A trailing partial
 /// line is redacted and forwarded on [`flush`](Write::flush),
-/// [`into_inner`](RedactingWriter::into_inner), drop, or once it exceeds 64 KiB.
+/// [`into_inner`](RedactingWriter::into_inner), or drop.
+///
+/// Once a partial line exceeds 64 KiB, its complete words up to there are redacted and forwarded,
+/// followed by [`TRUNCATED`], and the rest is dropped up to the next newline. Text after the cut
+/// could otherwise continue a body or a key whose start is no longer there to identify it.
 pub struct RedactingWriter<W: Write> {
     inner: Option<W>,
     pending: Vec<u8>,
+    /// Whether the current line was cut off and the rest of it is still to be dropped.
+    discarding: bool,
     /// Passed to [`redact`].
     keep_markers: bool,
 }
@@ -292,10 +302,7 @@ impl<W: Write> RedactingWriter<W> {
 
     fn emit(&mut self, bytes: &[u8]) -> io::Result<()> {
         let redacted = redact(&String::from_utf8_lossy(bytes), self.keep_markers);
-        match self.inner.as_mut() {
-            Some(inner) => inner.write_all(redacted.as_bytes()),
-            None => Ok(()),
-        }
+        self.emit_raw(redacted.as_bytes())
     }
 
     fn emit_complete_lines(&mut self) -> io::Result<()> {
@@ -304,14 +311,26 @@ impl<W: Write> RedactingWriter<W> {
             self.emit(&lines)?;
         }
         if self.pending.len() > MAX_PENDING_BYTES {
-            // Keep a multi-byte character split by the write boundary for the next write, so
-            // it is not decoded as U+FFFD.
-            let keep = incomplete_utf8_tail(&self.pending);
-            let split = self.pending.len() - keep;
-            let rest: Vec<u8> = self.pending.drain(..split).collect();
-            self.emit(&rest)?;
+            self.discarding = true;
+            let line = std::mem::take(&mut self.pending);
+            let head = &line[..MAX_PENDING_BYTES];
+            // Half of a key or an email address would not look like one, so the word at the cut
+            // goes too. This also leaves no split UTF-8 character.
+            let end = head
+                .iter()
+                .rposition(u8::is_ascii_whitespace)
+                .map_or(0, |i| i + 1);
+            self.emit(&head[..end])?;
+            self.emit_raw(TRUNCATED.as_bytes())?;
         }
         Ok(())
+    }
+
+    fn emit_raw(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match self.inner.as_mut() {
+            Some(inner) => inner.write_all(bytes),
+            None => Ok(()),
+        }
     }
 
     fn emit_pending(&mut self) -> io::Result<()> {
@@ -326,7 +345,16 @@ impl<W: Write> RedactingWriter<W> {
 
 impl<W: Write> Write for RedactingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.pending.extend_from_slice(buf);
+        let mut rest = buf;
+        if self.discarding {
+            let Some(newline) = buf.iter().position(|&b| b == b'\n') else {
+                return Ok(buf.len());
+            };
+            self.discarding = false;
+            // The newline still ends the truncated line.
+            rest = &buf[newline..];
+        }
+        self.pending.extend_from_slice(rest);
         self.emit_complete_lines()?;
         Ok(buf.len())
     }
@@ -344,24 +372,6 @@ impl<W: Write> Drop for RedactingWriter<W> {
     fn drop(&mut self) {
         let _ = self.flush();
     }
-}
-
-/// Number of trailing bytes (at most 3) that start a UTF-8 sequence without completing it.
-fn incomplete_utf8_tail(bytes: &[u8]) -> usize {
-    for k in 1..=bytes.len().min(3) {
-        let b = bytes[bytes.len() - k];
-        if b & 0b1100_0000 == 0b1000_0000 {
-            continue;
-        }
-        let needed = match b {
-            0b1100_0000..=0b1101_1111 => 2,
-            0b1110_0000..=0b1110_1111 => 3,
-            0b1111_0000..=0b1111_0111 => 4,
-            _ => 1,
-        };
-        return if needed > k { k } else { 0 };
-    }
-    0
 }
 
 struct RedactingMakeWriter<M>(M);
@@ -912,6 +922,11 @@ fn redact_standalone_schemes(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Shortest run of ASCII letters and digits redacted as a token: the length of a Zulip API key.
+/// `zapi::error` uses the same rule. A run may have no digit, as 1 in 278 random keys do, and may
+/// be longer than a key when one sits next to other letters or digits.
+const MIN_TOKEN_RUN: usize = 32;
+
 fn redact_bare_tokens(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -927,12 +942,7 @@ fn redact_bare_tokens(input: &str) -> String {
             i += 1;
         }
         // Runs are split at `_` too, so `prefix_<key>` is caught.
-        let run = &bytes[start..i];
-        let api_key_shaped = run.len() == 32
-            && run.iter().any(|b| b.is_ascii_alphabetic())
-            && run.iter().any(|b| b.is_ascii_digit());
-        let otp_shaped = run.len() == 64 && run.iter().all(|b| b.is_ascii_hexdigit());
-        if api_key_shaped || otp_shaped {
+        if i - start >= MIN_TOKEN_RUN {
             out.extend_from_slice(&bytes[copied..start]);
             out.extend_from_slice(REDACTED.as_bytes());
             copied = i;
@@ -1004,6 +1014,21 @@ mod tests {
     fn redacts_bare_api_key_shapes() {
         let out = redact_str(&format!("key {KEY} end"));
         assert_eq!(out, format!("key {REDACTED} end"));
+
+        let letters = "abcdefghijklmnopqrstuvwxyzABCDEF";
+        assert_eq!(letters.len(), MIN_TOKEN_RUN);
+        for token in [
+            letters.to_owned(),
+            "0123456789".repeat(4),
+            format!("id7{KEY}"),
+            format!("{KEY}x"),
+            format!("{KEY}{KEY}"),
+        ] {
+            let out = redact_str(&format!("key {token}, end"));
+            assert_eq!(out, format!("key {REDACTED}, end"), "{token}");
+        }
+        let short = &letters[1..];
+        assert_eq!(redact_str(short), short);
     }
 
     #[test]
@@ -1276,22 +1301,17 @@ mod tests {
     }
 
     #[test]
-    fn writer_keeps_split_characters_whole_at_the_cap() -> io::Result<()> {
+    fn writer_never_splits_a_character_at_the_cap() -> io::Result<()> {
         let mut writer = make_redacting_writer(Vec::new());
-        // Pad so the buffer crosses the cap in the middle of a 4-byte character.
-        let pad = "a".repeat(MAX_PENDING_BYTES - 1);
-        let emoji = "🎉".as_bytes();
+        // The cap falls in the middle of a 4-byte character.
+        let pad = "a ".repeat(MAX_PENDING_BYTES / 2 - 1);
         writer.write_all(pad.as_bytes())?;
+        let emoji = "\u{1f389}".as_bytes();
         writer.write_all(&emoji[..3])?;
         writer.write_all(&emoji[3..])?;
+        writer.write_all(b"\nnext \xf0\x9f\x8e\x89\n")?;
         let out = String::from_utf8_lossy(&writer.into_inner()?).into_owned();
-        assert!(out.ends_with('🎉'), "{:?}", &out[out.len() - 8..]);
-        assert!(!out.contains('\u{fffd}'));
-        assert_eq!(incomplete_utf8_tail(b"ab"), 0);
-        assert_eq!(incomplete_utf8_tail(&emoji[..1]), 1);
-        assert_eq!(incomplete_utf8_tail(&emoji[..3]), 3);
-        assert_eq!(incomplete_utf8_tail(emoji), 0);
-        assert_eq!(incomplete_utf8_tail("é".as_bytes()), 0);
+        assert_eq!(out, format!("{pad}{TRUNCATED}\nnext \u{1f389}\n"));
         Ok(())
     }
 
@@ -1303,8 +1323,53 @@ mod tests {
             writer.write_all(chunk.as_bytes())?;
             assert!(writer.pending.len() <= MAX_PENDING_BYTES);
         }
+        writer.flush()?;
+        writer.write_all(b"still the same line\nnext line")?;
         let out = String::from_utf8_lossy(&writer.into_inner()?).into_owned();
-        assert_clean(&out, &[KEY]);
+        assert_clean(&out, &[&KEY[..8], "same line"]);
+        assert_eq!(out.matches(TRUNCATED).count(), 1);
+        assert!(out.ends_with(&format!("{TRUNCATED}\nnext line")), "{out}");
+        Ok(())
+    }
+
+    #[test]
+    fn writer_drops_what_follows_the_cap() -> io::Result<()> {
+        // Each secret starts before the cap and ends after it.
+        for (label, secret) in [
+            ("content=", "hello secret plan of the owner"),
+            ("content=\"", "hello secret plan of the owner\""),
+            ("api_key=", KEY),
+            ("bare ", KEY),
+            ("mail ", "some.one@example.co.uk"),
+        ] {
+            for before_cap in [0, 7, 12] {
+                let pad = ". ".repeat(MAX_PENDING_BYTES);
+                let pad = &pad[..MAX_PENDING_BYTES - label.len() - before_cap];
+                let line = format!("{pad}{label}{secret} tail");
+                for chunk_len in [1000, line.len()] {
+                    let mut writer = make_redacting_writer(Vec::new());
+                    for chunk in line.as_bytes().chunks(chunk_len) {
+                        writer.write_all(chunk)?;
+                    }
+                    writer.write_all(b"\nnext\n")?;
+                    let out = String::from_utf8_lossy(&writer.into_inner()?).into_owned();
+                    let end = &out[out.len() - 60..];
+                    let leaks = ["hello", "secret", "plan", "owner", "abcd", "some", "tail"];
+                    assert_clean(end, &leaks);
+                    assert!(end.ends_with(&format!("{TRUNCATED}\nnext\n")), "{end}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn writer_keeps_a_long_line_written_at_once() -> io::Result<()> {
+        let mut writer = make_redacting_writer(Vec::new());
+        let words = "word ".repeat(MAX_PENDING_BYTES / 4);
+        writer.write_all(format!("{words}{KEY} end\n").as_bytes())?;
+        let out = String::from_utf8_lossy(&writer.into_inner()?).into_owned();
+        assert_eq!(out, format!("{words}{REDACTED} end\n"));
         Ok(())
     }
 

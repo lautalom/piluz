@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use zmodel::{AccountId, UserId};
 
-use crate::{StoreError, validate_account_id};
+use crate::{StoreError, private, validate_account_id};
 
 /// One Account as recorded on disk. Holds no API key, password, or email address.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,9 +35,12 @@ pub struct AccountIndex {
 impl AccountIndex {
     pub const FILE_NAME: &'static str = "accounts.json";
 
-    /// Loads the index from `data_dir`; a missing file is an empty index.
+    /// Loads the index from `data_dir`; a missing file is an empty index. On Unix, makes an
+    /// existing directory and index file owner-only.
     pub fn load(data_dir: &Path) -> Result<Self, StoreError> {
         let path = data_dir.join(Self::FILE_NAME);
+        private::restrict(data_dir);
+        private::restrict(&path);
         let entries = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice::<IndexFile>(&bytes)?.accounts,
             Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
@@ -48,6 +51,32 @@ impl AccountIndex {
 
     pub fn entries(&self) -> &[AccountIndexEntry] {
         &self.entries
+    }
+
+    /// The entry for `user_id` at the Organization with this canonical URL. The stored
+    /// `account_id` names the Account's files, so use it instead of deriving a new one.
+    pub fn find_by_realm_user(
+        &self,
+        realm_url: &str,
+        user_id: UserId,
+    ) -> Option<&AccountIndexEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.user_id == user_id && e.realm_url == realm_url)
+    }
+
+    /// [`upsert`](Self::upsert), but fails with [`StoreError::AccountIdCollision`] and changes
+    /// nothing when the `account_id` is taken by another `realm_url` or `user_id`. A server
+    /// picks its users' IDs, so it can try to produce the ID of someone else's Account.
+    pub fn upsert_checked(&mut self, entry: AccountIndexEntry) -> Result<(), StoreError> {
+        let taken = self.entries.iter().any(|e| {
+            e.account_id == entry.account_id
+                && (e.realm_url != entry.realm_url || e.user_id != entry.user_id)
+        });
+        if taken {
+            return Err(StoreError::AccountIdCollision);
+        }
+        self.upsert(entry)
     }
 
     /// Adds or replaces the entry with the same `account_id`.
@@ -69,18 +98,17 @@ impl AccountIndex {
         Some(self.entries.remove(pos))
     }
 
-    /// Writes the index atomically (temporary file, then rename).
+    /// Writes the index atomically (temporary file, sync, then rename), owner-only on Unix.
     pub fn save(&self) -> Result<(), StoreError> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
+        if let Some(data_dir) = self.path.parent() {
+            private::create_dir_all(data_dir)?;
+            private::restrict(data_dir);
         }
         let file = IndexFile {
             version: 1,
             accounts: self.entries.clone(),
         };
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(&file)?)?;
-        fs::rename(&tmp, &self.path)?;
+        private::write_atomic(&self.path, &serde_json::to_vec_pretty(&file)?)?;
         Ok(())
     }
 }
@@ -113,6 +141,91 @@ mod tests {
                 })
                 .is_err()
         );
+        Ok(())
+    }
+
+    fn entry(id: &str, realm_url: &str, user_id: u64, display_name: &str) -> AccountIndexEntry {
+        AccountIndexEntry {
+            account_id: AccountId(id.to_owned()),
+            realm_url: realm_url.to_owned(),
+            display_name: display_name.to_owned(),
+            user_id: UserId(user_id),
+        }
+    }
+
+    #[test]
+    fn upsert_checked_refuses_an_id_owned_by_another_account() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let mut index = AccountIndex::load(dir.path())?;
+        // Both derive this ID with 64-bit FNV-1a.
+        let id = "acct-fba510c160b81e4b";
+        let first = entry(id, "https://chat.example.com/", 7, "Owner");
+        index.upsert_checked(first.clone())?;
+        for other in [
+            entry(id, "https://z0.evil.test/", 1_974_008_762_615_337_117, "E"),
+            entry(id, "https://z0.evil.test/", 7, "E"),
+            entry(id, "https://chat.example.com/", 8, "E"),
+        ] {
+            assert!(matches!(
+                index.upsert_checked(other),
+                Err(StoreError::AccountIdCollision)
+            ));
+            assert_eq!(index.entries(), std::slice::from_ref(&first));
+        }
+        assert!(matches!(
+            index.upsert_checked(entry("../x", "https://a.test/", 1, "X")),
+            Err(StoreError::InvalidAccountId)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn upsert_checked_updates_the_same_account() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let mut index = AccountIndex::load(dir.path())?;
+        index.upsert_checked(entry("a1", "https://a.test/", 7, "Old name"))?;
+        index.upsert_checked(entry("a2", "https://a.test/", 8, "Other user"))?;
+        index.upsert_checked(entry("a1", "https://a.test/", 7, "New name"))?;
+        assert_eq!(index.entries().len(), 2);
+
+        let found = |realm: &str, user: u64| {
+            index
+                .find_by_realm_user(realm, UserId(user))
+                .map(|e| (e.account_id.as_str(), e.display_name.as_str()))
+        };
+        assert_eq!(found("https://a.test/", 7), Some(("a1", "New name")));
+        assert_eq!(found("https://a.test/", 8), Some(("a2", "Other user")));
+        assert_eq!(found("https://a.test/", 9), None);
+        assert_eq!(found("https://b.test/", 7), None);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn index_and_data_dir_are_owner_only() -> Result<(), StoreError> {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| -> std::io::Result<u32> {
+            Ok(fs::metadata(path)?.permissions().mode() & 0o777)
+        };
+        let dir = tempfile::tempdir()?;
+        let data_dir = dir.path().join("piluz");
+        let file = data_dir.join(AccountIndex::FILE_NAME);
+        AccountIndex::load(&data_dir)?.save()?;
+        assert_eq!((mode(&data_dir)?, mode(&file)?), (0o700, 0o600));
+
+        // Files from an older version are tightened by a load, and by a save.
+        for save in [false, true] {
+            let index = AccountIndex::load(&data_dir)?;
+            fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o755))?;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
+            if save {
+                index.save()?;
+            } else {
+                AccountIndex::load(&data_dir)?;
+            }
+            assert_eq!((mode(&data_dir)?, mode(&file)?), (0o700, 0o600));
+        }
+        assert_eq!(fs::read_dir(&data_dir)?.count(), 1);
         Ok(())
     }
 }

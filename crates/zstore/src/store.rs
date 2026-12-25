@@ -1,19 +1,21 @@
 //! One Account's SQLite database.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::thread::{self, JoinHandle};
+use std::sync::mpsc;
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use zmodel::{
     ChannelId, ChannelSummary, ConversationKey, CustomEmoji, DraftKey, DraftText, MessageId,
     MessageView, ReactionView, TopicSummary, UserId, UserSummary, VisibilityPolicy,
 };
 
-use crate::{CachedDmConversation, SidebarSnapshot, StoreError, StoreStats};
+use crate::sidebar::{SidebarWrite, write_snapshot};
+use crate::writer::{WriteOp, Writer};
+use crate::{CachedDmConversation, SidebarSnapshot, StoreError, StoreStats, private};
 
 /// Current schema version, stored in `PRAGMA user_version`.
 pub const SCHEMA_VERSION: u32 = 4;
@@ -21,6 +23,8 @@ pub const SCHEMA_VERSION: u32 = 4;
 pub const CACHE_SIZE_KIB: i64 = 8 * 1024;
 /// Drafts are written at most this often per key.
 pub const DRAFT_DEBOUNCE: Duration = Duration::from_millis(50);
+/// Queued sidebar writes are committed together at most this long after the first one.
+pub const SNAPSHOT_DEBOUNCE: Duration = Duration::from_millis(250);
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Schema migrations, applied in order. Entry `i` upgrades version `i` to `i + 1`.
@@ -294,8 +298,23 @@ fn encode_key<T: serde::Serialize>(key: &T) -> Result<String, StoreError> {
     Ok(serde_json::to_string(key)?)
 }
 
-fn configure(conn: &Connection) -> Result<(), StoreError> {
+/// Fails if a newer version of Piluz wrote the database.
+fn check_schema(conn: &Connection) -> Result<u32, StoreError> {
+    let found = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if found > SCHEMA_VERSION {
+        return Err(StoreError::UnsupportedSchema {
+            found,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    Ok(found)
+}
+
+pub(crate) fn configure(conn: &mut Connection) -> Result<(), StoreError> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
+    // Take the write lock at the start. A deferred transaction that reads first fails with
+    // SQLITE_BUSY_SNAPSHOT, without waiting, when the other connection commits before it writes.
+    conn.set_transaction_behavior(TransactionBehavior::Immediate);
     let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
     if !mode.eq_ignore_ascii_case("wal") {
         return Err(StoreError::WalUnavailable(mode));
@@ -306,110 +325,61 @@ fn configure(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-enum DraftOp {
-    Save(String, String),
-    Clear(String),
-    Flush(mpsc::Sender<()>),
-}
-
-struct DraftWriter {
-    tx: Option<mpsc::Sender<DraftOp>>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl DraftWriter {
-    fn spawn(path: &Path) -> Result<Self, StoreError> {
-        let conn = Connection::open(path)?;
-        configure(&conn)?;
-        let (tx, rx) = mpsc::channel::<DraftOp>();
-        let handle = thread::Builder::new()
-            .name("zstore-drafts".to_owned())
-            .spawn(move || draft_loop(&conn, &rx))?;
-        Ok(Self {
-            tx: Some(tx),
-            handle: Some(handle),
-        })
-    }
-
-    fn send(&self, op: DraftOp) -> Result<(), StoreError> {
-        self.tx
-            .as_ref()
-            .ok_or(StoreError::WriterGone)?
-            .send(op)
-            .map_err(|_| StoreError::WriterGone)
-    }
-}
-
-impl Drop for DraftWriter {
-    fn drop(&mut self) {
-        self.tx.take();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-/// Coalesces draft writes per key and commits them once no new edit arrived for
-/// [`DRAFT_DEBOUNCE`]. Pending writes are committed before a flush acknowledgement and on
-/// shutdown.
-fn draft_loop(conn: &Connection, rx: &mpsc::Receiver<DraftOp>) {
-    let mut pending: BTreeMap<String, Option<String>> = BTreeMap::new();
-    loop {
-        let next = if pending.is_empty() {
-            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
-        } else {
-            rx.recv_timeout(DRAFT_DEBOUNCE)
+fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
+    let current = check_schema(conn)?;
+    for (index, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
+        let version = index as u32 + 1;
+        let step = |conn: &mut Connection| -> rusqlite::Result<()> {
+            let tx = conn.transaction()?;
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", version)?;
+            tx.commit()
         };
-        match next {
-            Ok(DraftOp::Save(key, text)) => {
-                pending.insert(key, Some(text));
-            }
-            Ok(DraftOp::Clear(key)) => {
-                pending.insert(key, None);
-            }
-            Ok(DraftOp::Flush(ack)) => {
-                write_drafts(conn, &mut pending);
-                let _ = ack.send(());
-            }
-            Err(RecvTimeoutError::Timeout) => write_drafts(conn, &mut pending),
-            Err(RecvTimeoutError::Disconnected) => {
-                write_drafts(conn, &mut pending);
-                return;
-            }
-        }
+        step(conn).map_err(|source| StoreError::Migration {
+            version,
+            source: source.into(),
+        })?;
+        tracing::info!(version, "store schema migrated");
     }
+    Ok(())
 }
 
-fn write_drafts(conn: &Connection, pending: &mut BTreeMap<String, Option<String>>) {
-    if pending.is_empty() {
-        return;
+/// Deletes rows of the Conversation `key` with `low <= id <= high`, except those in `keep`.
+/// Returns how many.
+fn delete_missing(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
+    (low, high): (i64, i64),
+    keep: &BTreeSet<i64>,
+) -> Result<usize, StoreError> {
+    let stored: Vec<i64> = tx
+        .prepare_cached("SELECT id FROM messages WHERE conversation = ?1 AND id BETWEEN ?2 AND ?3")?
+        .query_map(params![key, low, high], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut delete = tx.prepare_cached("DELETE FROM messages WHERE id = ?1")?;
+    let mut deleted = 0;
+    for id in stored.into_iter().filter(|id| !keep.contains(id)) {
+        deleted += delete.execute(params![id])?;
     }
-    let result = (|| -> rusqlite::Result<()> {
-        let tx = conn.unchecked_transaction()?;
-        for (key, text) in pending.iter() {
-            match text {
-                Some(text) => tx.execute(
-                    "INSERT INTO drafts (key, text) VALUES (?1, ?2)
-                     ON CONFLICT (key) DO UPDATE SET text = excluded.text, updated_at = unixepoch()",
-                    params![key, text],
-                )?,
-                None => tx.execute("DELETE FROM drafts WHERE key = ?1", params![key])?,
-            };
-        }
-        tx.commit()
-    })();
-    match result {
-        Ok(()) => pending.clear(),
-        // Keep the batch for the next attempt; the error text holds no draft content.
-        Err(e) => tracing::warn!(error = %e, drafts = pending.len(), "draft write failed"),
-    }
+    Ok(deleted)
+}
+
+/// The inclusive row ID range for `[min_id, before_id)`, where `None` is unbounded.
+fn row_range(min_id: Option<MessageId>, before_id: Option<MessageId>) -> (i64, i64) {
+    let row_id = |id: MessageId| i64::try_from(id.0).unwrap_or(i64::MAX);
+    (
+        min_id.map_or(i64::MIN, row_id),
+        before_id.map_or(i64::MAX, |id| row_id(id) - 1),
+    )
 }
 
 /// One Account's database, opened in WAL mode with a bounded page cache.
 pub struct AccountStore {
     conn: Connection,
     path: PathBuf,
-    drafts: DraftWriter,
+    writer: Writer,
+    /// Whether the writer thread may still hold a sidebar write.
+    sidebar_queued: Cell<bool>,
 }
 
 impl fmt::Debug for AccountStore {
@@ -420,25 +390,35 @@ impl fmt::Debug for AccountStore {
 
 impl AccountStore {
     /// Opens or creates the database at `path`, enables WAL, `synchronous = NORMAL`, and a
-    /// bounded `cache_size`, runs pending migrations, and starts the draft writer thread.
+    /// bounded `cache_size`, runs pending migrations, and starts the writer thread. A database
+    /// with a newer schema is refused before anything is written to it.
+    ///
+    /// On Unix the database files are owner-only, and so are the directories this creates. When
+    /// `path` comes from [`account_db_path`](crate::account_db_path), existing `accounts/` and
+    /// data directories are tightened too.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            private::create_dir_all(parent)?;
+            // Any other parent may be a directory that Piluz does not own.
+            if parent.file_name().is_some_and(|name| name == "accounts") {
+                private::restrict(parent);
+                if let Some(data_dir) = parent.parent() {
+                    private::restrict(data_dir);
+                }
+            }
         }
-        let conn = Connection::open(&path)?;
-        configure(&conn)?;
-        let mut store = Self {
-            drafts: DraftWriter {
-                tx: None,
-                handle: None,
-            },
+        private::prepare_database(&path)?;
+        let mut conn = Connection::open(&path)?;
+        check_schema(&conn)?;
+        configure(&mut conn)?;
+        migrate(&mut conn)?;
+        Ok(Self {
+            writer: Writer::spawn(&path)?,
             conn,
             path,
-        };
-        store.apply_migrations()?;
-        store.drafts = DraftWriter::spawn(&store.path)?;
-        Ok(store)
+            sidebar_queued: Cell::new(false),
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -453,19 +433,7 @@ impl AccountStore {
 
     /// Applies every migration above the stored `user_version`, each in its own transaction.
     pub fn apply_migrations(&mut self) -> Result<(), StoreError> {
-        let current = self.schema_version()?;
-        for (index, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
-            let version = index as u32 + 1;
-            let migrate = |conn: &mut Connection| -> rusqlite::Result<()> {
-                let tx = conn.transaction()?;
-                tx.execute_batch(sql)?;
-                tx.pragma_update(None, "user_version", version)?;
-                tx.commit()
-            };
-            migrate(&mut self.conn).map_err(|source| StoreError::Migration { version, source })?;
-            tracing::info!(version, "store schema migrated");
-        }
-        Ok(())
+        migrate(&mut self.conn)
     }
 
     /// Inserts or replaces messages in one transaction.
@@ -743,122 +711,154 @@ impl AccountStore {
             .chain(keep_live_ids.iter().copied())
             .map(|id| id.0 as i64)
             .collect();
-        let min_id = messages.iter().map(|m| m.id.0 as i64).min();
-        let max_id = messages.iter().map(|m| m.id.0 as i64).max();
+        let min_id = messages.iter().map(|m| m.id).min();
+        let past_max = messages
+            .iter()
+            .map(|m| MessageId(m.id.0.saturating_add(1)))
+            .max();
         let range = if found_oldest && found_newest {
-            Some((i64::MIN, i64::MAX))
+            Some(row_range(None, None))
         } else if found_newest {
-            min_id.map(|lo| (lo, i64::MAX))
+            min_id.map(|min| row_range(Some(min), None))
         } else {
-            min_id.zip(max_id)
+            min_id.map(|min| row_range(Some(min), past_max))
         };
         let tx = self.conn.transaction()?;
-        if let Some((lo, hi)) = range {
-            let doomed: Vec<i64> = {
-                let mut stmt = tx.prepare_cached(
-                    "SELECT id FROM messages WHERE conversation = ?1 AND id BETWEEN ?2 AND ?3",
-                )?;
-                stmt.query_map(params![key, lo, hi], |r| r.get::<_, i64>(0))?
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-            let mut delete = tx.prepare_cached("DELETE FROM messages WHERE id = ?1")?;
-            for id in doomed.into_iter().filter(|id| !keep.contains(id)) {
-                delete.execute(params![id])?;
-            }
+        if let Some(range) = range {
+            delete_missing(&tx, &key, range, &keep)?;
         }
         upsert_in(&tx, messages)?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Replaces the cached sidebar state in one transaction, so removed items do not linger.
-    pub fn save_sidebar_snapshot(&mut self, snapshot: &SidebarSnapshot) -> Result<(), StoreError> {
-        let tx = self.conn.transaction()?;
-        {
-            let mut meta = tx.prepare_cached(
-                "INSERT INTO account_meta (key, value) VALUES (?1, ?2)
-                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            )?;
-            meta.execute(params!["realm_name", snapshot.realm_name])?;
-            meta.execute(params!["feature_level", snapshot.feature_level.to_string()])?;
-            match snapshot.user_id {
-                Some(id) => meta.execute(params!["user_id", id.0.to_string()])?,
-                None => tx.execute("DELETE FROM account_meta WHERE key = 'user_id'", [])?,
-            };
-        }
-        for table in [
-            "users",
-            "channels",
-            "topics",
-            "user_topics",
-            "dm_conversations",
-            "custom_emoji",
-        ] {
-            tx.execute(&format!("DELETE FROM {table}"), [])?;
-        }
-        {
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO users (id, full_name, is_bot, is_active) VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for u in &snapshot.users {
-                stmt.execute(params![u.id.0 as i64, u.full_name, u.is_bot, u.is_active])?;
-            }
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO channels (id, name, subscribed, muted, pinned, color)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            for c in &snapshot.channels {
-                stmt.execute(params![
-                    c.id.0 as i64,
-                    c.name,
-                    c.subscribed,
-                    c.muted,
-                    c.pinned,
-                    c.color
-                ])?;
-            }
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO topics (channel_id, name, max_message_id) VALUES (?1, ?2, ?3)",
-            )?;
-            for (channel, topics) in &snapshot.topics {
-                for t in topics {
-                    stmt.execute(params![channel.0 as i64, t.name, t.max_message_id.0 as i64])?;
-                }
-            }
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO user_topics (channel_id, topic_name, visibility_policy)
-                 VALUES (?1, ?2, ?3)",
-            )?;
-            for (channel, topic, policy) in &snapshot.user_topics {
-                stmt.execute(params![channel.0 as i64, topic, policy.as_api()])?;
-            }
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO dm_conversations (user_ids, max_message_id) VALUES (?1, ?2)",
-            )?;
-            for dm in &snapshot.dm_conversations {
-                let mut ids = dm.user_ids.clone();
-                ids.sort();
-                stmt.execute(params![
-                    serde_json::to_string(&ids)?,
-                    dm.max_message_id.0 as i64
-                ])?;
-            }
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO custom_emoji (id, name, source_url, deactivated)
-                 VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for e in &snapshot.custom_emoji {
-                stmt.execute(params![e.id, e.name, e.source_url, e.deactivated])?;
-            }
-        }
+    /// Deletes the cached messages of `conversation` with an ID in `[min_id, before_id)` that
+    /// are in neither `kept_ids` nor `live_ids`, and returns how many. `None` leaves that end
+    /// of the range open. Newer rows and other Conversations are untouched.
+    ///
+    /// For a page of older history fetched before the message `before_id`: `kept_ids` are the
+    /// IDs on the page, `min_id` is the smallest of them, or `None` when the page reached the
+    /// oldest message, and `live_ids` are messages that arrived by event during the fetch. A
+    /// page with no messages that did not reach the oldest one covers no range, so do not call
+    /// this for it.
+    pub fn reconcile_conversation_range(
+        &self,
+        conversation: &ConversationKey,
+        kept_ids: &[MessageId],
+        min_id: Option<MessageId>,
+        before_id: Option<MessageId>,
+        live_ids: &[MessageId],
+    ) -> Result<usize, StoreError> {
+        let key = encode_key(conversation)?;
+        let keep = kept_ids
+            .iter()
+            .chain(live_ids)
+            .map(|id| id.0 as i64)
+            .collect();
+        let tx = self.conn.unchecked_transaction()?;
+        let deleted = delete_missing(&tx, &key, row_range(min_id, before_id), &keep)?;
         tx.commit()?;
+        Ok(deleted)
+    }
+
+    /// Replaces the cached sidebar state in one transaction, so removed items do not linger.
+    ///
+    /// Runs on the calling thread and rewrites every row. On the UI thread use
+    /// [`save_snapshot_async`](Self::save_snapshot_async) or one of the single-row methods. This
+    /// one stays for `app`'s `AppHost`, which still calls it for each event.
+    pub fn save_sidebar_snapshot(&mut self, snapshot: &SidebarSnapshot) -> Result<(), StoreError> {
+        if self.sidebar_queued.get() {
+            // `snapshot` is newer than all of them, so none may be written after it.
+            let (ack_tx, ack_rx) = mpsc::channel();
+            self.writer.send(WriteOp::DiscardSidebar(ack_tx))?;
+            ack_rx.recv().map_err(|_| StoreError::WriterGone)?;
+            self.sidebar_queued.set(false);
+        }
+        let tx = self.conn.transaction()?;
+        write_snapshot(&tx, snapshot)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Queues `snapshot` for the writer thread, which replaces the cached sidebar state with it
+    /// at most [`SNAPSHOT_DEBOUNCE`] later. Only the latest queued snapshot is written.
+    ///
+    /// This and the single-row methods below are applied in the order they were called. An `Ok`
+    /// means queued: a write that fails is logged and tried again.
+    /// [`flush_drafts`](Self::flush_drafts) and dropping the store both commit what is queued. A
+    /// crash can lose it, and the next registration brings it back.
+    pub fn save_snapshot_async(&self, snapshot: SidebarSnapshot) -> Result<(), StoreError> {
+        self.queue_sidebar(SidebarWrite::Snapshot(Box::new(snapshot)))
+    }
+
+    /// Queues one user's row, as [`save_snapshot_async`](Self::save_snapshot_async) does.
+    pub fn upsert_user(&self, user: &UserSummary) -> Result<(), StoreError> {
+        self.queue_sidebar(SidebarWrite::UpsertUser(user.clone()))
+    }
+
+    /// Queues the removal of one user's row.
+    pub fn remove_user(&self, id: UserId) -> Result<(), StoreError> {
+        self.queue_sidebar(SidebarWrite::RemoveUser(id))
+    }
+
+    /// Queues one Channel's row. Its Topics are left alone.
+    pub fn upsert_channel(&self, channel: &ChannelSummary) -> Result<(), StoreError> {
+        self.queue_sidebar(SidebarWrite::UpsertChannel(channel.clone()))
+    }
+
+    /// Queues the removal of a Channel and its Topic list. Its messages and visibility policies
+    /// stay.
+    pub fn remove_channel(&self, id: ChannelId) -> Result<(), StoreError> {
+        self.queue_sidebar(SidebarWrite::RemoveChannel(id))
+    }
+
+    /// Queues one Topic's row, replacing the stored `max_message_id` even with a lower one.
+    pub fn upsert_topic_meta(
+        &self,
+        channel: ChannelId,
+        topic: &TopicSummary,
+    ) -> Result<(), StoreError> {
+        self.queue_sidebar(SidebarWrite::UpsertTopic(channel, topic.clone()))
+    }
+
+    /// Queues one Direct Message Conversation's row. The order of `user_ids` does not matter.
+    pub fn upsert_dm_meta(&self, dm: &CachedDmConversation) -> Result<(), StoreError> {
+        self.queue_sidebar(SidebarWrite::UpsertDm(dm.clone()))
+    }
+
+    /// Queues a Topic's visibility policy. [`VisibilityPolicy::None`] removes the stored one.
+    pub fn upsert_user_topic_policy(
+        &self,
+        channel: ChannelId,
+        topic: &str,
+        policy: VisibilityPolicy,
+    ) -> Result<(), StoreError> {
+        self.queue_sidebar(SidebarWrite::SetTopicPolicy(
+            channel,
+            topic.to_owned(),
+            policy,
+        ))
+    }
+
+    /// Queues one custom emoji's row.
+    pub fn upsert_custom_emoji(&self, emoji: &CustomEmoji) -> Result<(), StoreError> {
+        self.queue_sidebar(SidebarWrite::UpsertCustomEmoji(emoji.clone()))
+    }
+
+    fn queue_sidebar(&self, write: SidebarWrite) -> Result<(), StoreError> {
+        self.writer.send(WriteOp::Sidebar(write))?;
+        self.sidebar_queued.set(true);
         Ok(())
     }
 
     /// Reads the cached sidebar state. Users and channels are ordered by ID, topics by
     /// descending `max_message_id` within each channel, DM conversations by descending
-    /// `max_message_id`, and custom emoji by name, then ID.
+    /// `max_message_id`, and custom emoji by name, then ID. Queued sidebar writes are committed
+    /// first.
     pub fn load_sidebar_snapshot(&self) -> Result<SidebarSnapshot, StoreError> {
+        if self.sidebar_queued.get() {
+            self.flush_drafts()?;
+        }
         let meta = |key: &str| -> Result<Option<String>, StoreError> {
             Ok(self
                 .conn
@@ -1003,20 +1003,22 @@ impl AccountStore {
     /// Queues a draft write; edits to the same key within [`DRAFT_DEBOUNCE`] coalesce into
     /// one write on the background writer thread.
     pub fn save_draft_debounced(&self, key: &DraftKey, text: &DraftText) -> Result<(), StoreError> {
-        self.drafts
-            .send(DraftOp::Save(encode_key(key)?, text.0.clone()))
+        self.writer
+            .send(WriteOp::SaveDraft(encode_key(key)?, text.0.clone()))
     }
 
     /// Queues removal of a draft, ordered after any pending save of the same key.
     pub fn clear_draft(&self, key: &DraftKey) -> Result<(), StoreError> {
-        self.drafts.send(DraftOp::Clear(encode_key(key)?))
+        self.writer.send(WriteOp::ClearDraft(encode_key(key)?))
     }
 
-    /// Blocks until queued draft writes are committed.
+    /// Blocks until queued Draft and sidebar writes are committed.
     pub fn flush_drafts(&self) -> Result<(), StoreError> {
         let (ack_tx, ack_rx) = mpsc::channel();
-        self.drafts.send(DraftOp::Flush(ack_tx))?;
-        ack_rx.recv().map_err(|_| StoreError::WriterGone)
+        self.writer.send(WriteOp::Flush(ack_tx))?;
+        let sidebar_written = ack_rx.recv().map_err(|_| StoreError::WriterGone)?;
+        self.sidebar_queued.set(!sidebar_written);
+        Ok(())
     }
 
     /// Every saved draft, after committing queued writes.
@@ -1971,6 +1973,306 @@ mod tests {
         // An empty fetch without found flags deletes nothing.
         store.reconcile_conversation_messages(&a, &[], false, false, &[])?;
         assert_eq!(ids(&store, &a)?, vec![1, 3, 5, 9]);
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_range_deletes_only_inside_the_page() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let a = ConversationKey::channel_topic(ChannelId(1), "a");
+        let b = ConversationKey::channel_topic(ChannelId(1), "b");
+        let rows: Vec<StoredMessage> = (1..=9)
+            .map(|id| stored(&a, id))
+            .chain([stored(&b, 40)])
+            .collect();
+        store.upsert_messages(&rows)?;
+        let m = |ids: &[u64]| ids.iter().map(|id| MessageId(*id)).collect::<Vec<_>>();
+
+        // A page before message 7 holds 3 and 5, and 6 arrived during the fetch. 4 is gone, 1 and
+        // 2 are older than the page, and the anchor and everything newer stay.
+        let deleted = store.reconcile_conversation_range(
+            &a,
+            &m(&[3, 5]),
+            Some(MessageId(3)),
+            Some(MessageId(7)),
+            &m(&[6]),
+        )?;
+        assert_eq!(deleted, 1);
+        assert_eq!(ids(&store, &a)?, [1, 2, 3, 5, 6, 7, 8, 9]);
+
+        // The page before 5 reached the oldest message, so the range has no lower end.
+        let deleted =
+            store.reconcile_conversation_range(&a, &m(&[2]), None, Some(MessageId(5)), &[])?;
+        assert_eq!(deleted, 2);
+        assert_eq!(ids(&store, &a)?, [2, 5, 6, 7, 8, 9]);
+
+        // Without `before_id` the range runs to the newest message.
+        let deleted =
+            store.reconcile_conversation_range(&a, &m(&[8]), Some(MessageId(8)), None, &[])?;
+        assert_eq!(deleted, 1);
+        assert_eq!(ids(&store, &a)?, [2, 5, 6, 7, 8]);
+
+        // Empty ranges.
+        for (min, before) in [(6, 6), (7, 3), (0, 0), (u64::MAX, u64::MAX)] {
+            let (min, before) = (Some(MessageId(min)), Some(MessageId(before)));
+            assert_eq!(
+                store.reconcile_conversation_range(&a, &[], min, before, &[])?,
+                0
+            );
+        }
+        assert_eq!(ids(&store, &a)?, [2, 5, 6, 7, 8]);
+        assert_eq!(ids(&store, &b)?, [40]);
+        // Deleted rows leave the search index too.
+        assert_eq!(store.search_fts("needle", 50)?.len(), 6);
+        Ok(())
+    }
+
+    fn sidebar(realm_name: &str, users: &[u64]) -> SidebarSnapshot {
+        SidebarSnapshot {
+            realm_name: realm_name.to_owned(),
+            user_id: Some(UserId(1)),
+            feature_level: 400,
+            users: users.iter().map(|id| user(*id, "User", true)).collect(),
+            channels: vec![channel(1, "general")],
+            topics: vec![(ChannelId(1), vec![topic("one", 10)])],
+            user_topics: vec![(ChannelId(1), "one".to_owned(), VisibilityPolicy::Muted)],
+            dm_conversations: vec![dm(&[1, 2], 5)],
+            custom_emoji: vec![emoji("1", "party", false)],
+        }
+    }
+
+    fn user(id: u64, full_name: &str, is_active: bool) -> UserSummary {
+        UserSummary {
+            id: UserId(id),
+            full_name: full_name.to_owned(),
+            is_bot: false,
+            is_active,
+        }
+    }
+
+    fn channel(id: u64, name: &str) -> ChannelSummary {
+        ChannelSummary {
+            id: ChannelId(id),
+            name: name.to_owned(),
+            subscribed: true,
+            muted: false,
+            pinned: false,
+            color: None,
+        }
+    }
+
+    fn topic(name: &str, max: u64) -> TopicSummary {
+        TopicSummary {
+            name: name.to_owned(),
+            max_message_id: MessageId(max),
+        }
+    }
+
+    fn dm(user_ids: &[u64], max: u64) -> CachedDmConversation {
+        CachedDmConversation {
+            user_ids: user_ids.iter().map(|id| UserId(*id)).collect(),
+            max_message_id: MessageId(max),
+        }
+    }
+
+    fn emoji(id: &str, name: &str, deactivated: bool) -> CustomEmoji {
+        CustomEmoji {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            source_url: format!("/emoji/{id}.png"),
+            deactivated,
+        }
+    }
+
+    #[test]
+    fn single_row_writes_change_only_their_row() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        store.save_sidebar_snapshot(&sidebar("Realm", &[1, 2]))?;
+
+        store.upsert_user(&user(2, "Renamed", false))?;
+        store.upsert_user(&user(3, "New", true))?;
+        store.remove_user(UserId(1))?;
+        store.upsert_channel(&channel(1, "renamed"))?;
+        store.upsert_channel(&channel(2, "gone"))?;
+        store.upsert_topic_meta(ChannelId(1), &topic("one", 12))?;
+        store.upsert_topic_meta(ChannelId(1), &topic("two", 11))?;
+        store.upsert_topic_meta(ChannelId(2), &topic("gone", 9))?;
+        store.remove_channel(ChannelId(2))?;
+        // The same Conversation in another order, and a new one.
+        store.upsert_dm_meta(&dm(&[2, 1], 20))?;
+        store.upsert_dm_meta(&dm(&[3], 6))?;
+        store.upsert_user_topic_policy(ChannelId(1), "one", VisibilityPolicy::None)?;
+        store.upsert_user_topic_policy(ChannelId(1), "two", VisibilityPolicy::Followed)?;
+        store.upsert_custom_emoji(&emoji("1", "party", true))?;
+        store.upsert_custom_emoji(&emoji("2", "wave", false))?;
+
+        let expected = SidebarSnapshot {
+            users: vec![user(2, "Renamed", false), user(3, "New", true)],
+            channels: vec![channel(1, "renamed")],
+            topics: vec![(ChannelId(1), vec![topic("one", 12), topic("two", 11)])],
+            user_topics: vec![(ChannelId(1), "two".to_owned(), VisibilityPolicy::Followed)],
+            dm_conversations: vec![dm(&[1, 2], 20), dm(&[3], 6)],
+            custom_emoji: vec![emoji("1", "party", true), emoji("2", "wave", false)],
+            ..sidebar("Realm", &[])
+        };
+        assert_eq!(store.load_sidebar_snapshot()?, expected);
+        Ok(())
+    }
+
+    /// The cached sidebar as another connection sees it, without flushing `store`.
+    fn committed_users(store: &AccountStore) -> Result<Vec<i64>, StoreError> {
+        Ok(store
+            .conn
+            .prepare("SELECT id FROM users ORDER BY id")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?)
+    }
+
+    #[test]
+    fn async_snapshots_coalesce_and_flush() -> Result<(), StoreError> {
+        let (_dir, store) = open_temp()?;
+        for id in 1..=50 {
+            store.save_snapshot_async(sidebar("Realm", &[id]))?;
+        }
+        store.flush_drafts()?;
+        assert_eq!(committed_users(&store)?, [50]);
+        assert!(!store.sidebar_queued.get());
+
+        // Written without a flush once the debounce time has passed.
+        store.save_snapshot_async(sidebar("Realm", &[7]))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while committed_users(&store)? != [7] {
+            assert!(std::time::Instant::now() < deadline, "never written");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sidebar_writes_apply_in_call_order() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        // A row changed after a queued snapshot survives it.
+        store.save_snapshot_async(sidebar("Realm", &[1]))?;
+        store.upsert_user(&user(2, "Later", true))?;
+        assert_eq!(store.load_sidebar_snapshot()?.users.len(), 2);
+        // A queued snapshot does not overwrite a direct save that came after it.
+        store.save_snapshot_async(sidebar("Old", &[3]))?;
+        store.save_sidebar_snapshot(&sidebar("New", &[4]))?;
+        store.flush_drafts()?;
+        assert_eq!(store.load_sidebar_snapshot()?, sidebar("New", &[4]));
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_queued_snapshot_never_replaces_a_newer_direct_save() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        // The queued write fails while the table is missing, and stays queued after a flush.
+        store
+            .conn
+            .execute_batch("ALTER TABLE users RENAME TO hidden;")?;
+        store.save_snapshot_async(sidebar("Old", &[1]))?;
+        store.flush_drafts()?;
+        assert!(store.sidebar_queued.get());
+        store
+            .conn
+            .execute_batch("ALTER TABLE hidden RENAME TO users;")?;
+
+        store.save_sidebar_snapshot(&sidebar("New", &[2]))?;
+        store.flush_drafts()?;
+        assert!(!store.sidebar_queued.get());
+        assert_eq!(store.load_sidebar_snapshot()?, sidebar("New", &[2]));
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_the_store_commits_queued_writes() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("a1.sqlite3");
+        let key = DraftKey::Conversation(ConversationKey::channel_topic(ChannelId(1), "t"));
+        let store = AccountStore::open(&path)?;
+        store.save_draft_debounced(&key, &DraftText("unsent".to_owned()))?;
+        store.save_snapshot_async(sidebar("Realm", &[1]))?;
+        store.upsert_user(&user(2, "Later", true))?;
+        drop(store);
+
+        let store = AccountStore::open(&path)?;
+        assert_eq!(committed_users(&store)?, [1, 2]);
+        assert_eq!(store.load_drafts()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_newer_schema_is_refused_and_left_alone() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("future.sqlite3");
+        let conn = Connection::open(&path)?;
+        conn.execute_batch("CREATE TABLE from_the_future (id INTEGER);")?;
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)?;
+        drop(conn);
+        let before = std::fs::read(&path)?;
+
+        assert!(matches!(
+            AccountStore::open(&path),
+            Err(StoreError::UnsupportedSchema { found, supported })
+                if found == SCHEMA_VERSION + 1 && supported == SCHEMA_VERSION
+        ));
+        assert!(std::fs::read(&path)? == before, "the file changed");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_files_and_directories_are_owner_only() -> Result<(), StoreError> {
+        use std::fs::{Permissions, metadata, set_permissions};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let data_dir = dir.path().join("piluz");
+        let accounts = data_dir.join("accounts");
+        let db = accounts.join("a1.sqlite3");
+        let side = |suffix: &str| accounts.join(format!("a1.sqlite3{suffix}"));
+        let expect_private = || -> std::io::Result<()> {
+            for (path, private) in [
+                (&data_dir, 0o700),
+                (&accounts, 0o700),
+                (&db, 0o600),
+                (&side("-wal"), 0o600),
+                (&side("-shm"), 0o600),
+            ] {
+                let mode = metadata(path)?.permissions().mode() & 0o777;
+                assert_eq!(mode, private, "{path:?} is {mode:o}");
+            }
+            Ok(())
+        };
+
+        let store = AccountStore::open(&db)?;
+        store.set_sync_value("k", "v")?;
+        expect_private()?;
+
+        // Loosen everything as an older version left it. The first store is still open, so the
+        // `-wal` and `-shm` files are there to be tightened.
+        for path in [&data_dir, &accounts] {
+            set_permissions(path, Permissions::from_mode(0o755))?;
+        }
+        for path in [&db, &side("-wal"), &side("-shm")] {
+            set_permissions(path, Permissions::from_mode(0o644))?;
+        }
+        let second = AccountStore::open(&db)?;
+        expect_private()?;
+        assert_eq!(second.sync_value("k")?.as_deref(), Some("v"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_outside_the_layout_keeps_its_mode() -> Result<(), StoreError> {
+        use std::fs::{Permissions, metadata, set_permissions};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        set_permissions(dir.path(), Permissions::from_mode(0o755))?;
+        AccountStore::open(dir.path().join("a1.sqlite3"))?;
+        let mode = metadata(dir.path())?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
         Ok(())
     }
 }

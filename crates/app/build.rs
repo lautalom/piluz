@@ -1,5 +1,6 @@
 //! Embeds the Piluz icon in `piluz.exe`, where Explorer and the taskbar look for it. Builds for
-//! other targets do nothing here.
+//! other targets do nothing here. Without `rc.exe` a Windows build only warns, unless
+//! `PILUZ_REQUIRE_WIN_ICON=1`, which the release workflow sets, makes that an error.
 
 #![forbid(unsafe_code)]
 
@@ -11,11 +12,18 @@ use std::process::{Command, ExitCode};
 fn main() -> ExitCode {
     println!("cargo:rerun-if-changed=../../packaging/icons/io.piluz.client.ico");
     println!("cargo:rerun-if-env-changed=WindowsSdkDir");
-    let target_is = |name: &str, value: &str| env::var(name).is_ok_and(|v| v == value);
-    if !target_is("CARGO_CFG_TARGET_OS", "windows") || !target_is("CARGO_CFG_TARGET_ENV", "msvc") {
+    println!("cargo:rerun-if-env-changed=PILUZ_REQUIRE_WIN_ICON");
+    let env_is = |name: &str, value: &str| env::var(name).is_ok_and(|v| v == value);
+    if !env_is("CARGO_CFG_TARGET_OS", "windows") || !env_is("CARGO_CFG_TARGET_ENV", "msvc") {
         return ExitCode::SUCCESS;
     }
     let Some(rc) = find_rc() else {
+        if env_is("PILUZ_REQUIRE_WIN_ICON", "1") {
+            eprintln!(
+                "rc.exe not found, and PILUZ_REQUIRE_WIN_ICON=1 requires the Windows executable icon"
+            );
+            return ExitCode::FAILURE;
+        }
         println!(
             "cargo:warning=rc.exe not found; piluz.exe will not embed the Windows executable icon"
         );

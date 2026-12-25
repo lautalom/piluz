@@ -8,13 +8,16 @@ use std::time::SystemTime;
 
 use zmodel::AccountId;
 
-use crate::{StoreError, validate_account_id};
+use crate::{StoreError, private, sha256_hex, validate_account_id};
 
 /// Default per-Account cache budget: 256 MiB.
 pub const DEFAULT_MEDIA_CAPACITY_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Files under `<data_dir>/media/<account_id>/`, named by a hash of their source URL and
+/// Files under `<data_dir>/media/<account_id>/`, named by the SHA-256 of their source URL and
 /// evicted least-recently-used first. `Debug` and errors never include URLs.
+///
+/// Files that older versions named by a 64-bit hash are never read again. They count towards the
+/// budget until they are evicted.
 pub struct MediaCache {
     root: PathBuf,
     capacity_bytes: u64,
@@ -28,16 +31,6 @@ impl fmt::Debug for MediaCache {
     }
 }
 
-/// FNV-1a, 64-bit: stable across Rust versions, unlike `DefaultHasher`.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in bytes {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
 impl MediaCache {
     pub fn open(data_dir: &Path, account: &AccountId) -> Result<Self, StoreError> {
         Self::with_capacity(data_dir, account, DEFAULT_MEDIA_CAPACITY_BYTES)
@@ -48,8 +41,12 @@ impl MediaCache {
         account: &AccountId,
         capacity_bytes: u64,
     ) -> Result<Self, StoreError> {
-        let root = data_dir.join("media").join(validate_account_id(account)?);
-        fs::create_dir_all(&root)?;
+        let media_dir = data_dir.join("media");
+        let root = media_dir.join(validate_account_id(account)?);
+        private::create_dir_all(&root)?;
+        for dir in [data_dir, &media_dir, &root] {
+            private::restrict(dir);
+        }
         Ok(Self {
             root,
             capacity_bytes,
@@ -62,7 +59,7 @@ impl MediaCache {
 
     fn path_for(&self, url: &str) -> PathBuf {
         self.root
-            .join(format!("{:016x}.bin", fnv1a(url.as_bytes())))
+            .join(format!("{}.bin", sha256_hex(url.as_bytes())))
     }
 
     /// Cached bytes for `url`, marking the entry as recently used.
@@ -82,10 +79,7 @@ impl MediaCache {
 
     /// Stores `bytes` for `url`, then evicts old entries past the budget.
     pub fn put(&self, url: &str, bytes: &[u8]) -> Result<(), StoreError> {
-        let path = self.path_for(url);
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, bytes)?;
-        fs::rename(&tmp, &path)?;
+        private::write_atomic(&self.path_for(url), bytes)?;
         self.evict()
     }
 
@@ -156,6 +150,46 @@ mod tests {
         assert!(cache.size_bytes()? <= 10);
         assert!(!format!("{cache:?}").contains("user_uploads"));
         cache.remove_all()?;
+        Ok(())
+    }
+
+    #[test]
+    fn files_are_named_by_the_sha256_of_the_url() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let cache = MediaCache::open(dir.path(), &AccountId("a1".to_owned()))?;
+        cache.put("abc", b"x")?;
+        let name = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.bin";
+        assert!(dir.path().join("media").join("a1").join(name).is_file());
+        assert_eq!(cache.entries()?.len(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_directories_and_files_are_owner_only() -> Result<(), StoreError> {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| -> std::io::Result<u32> {
+            Ok(fs::metadata(path)?.permissions().mode() & 0o777)
+        };
+        let dir = tempfile::tempdir()?;
+        let data_dir = dir.path().join("piluz");
+        let account = AccountId("a1".to_owned());
+        let media = data_dir.join("media");
+        let dirs = [data_dir.clone(), media.clone(), media.join("a1")];
+
+        let cache = MediaCache::open(&data_dir, &account)?;
+        cache.put("/a", b"one")?;
+        assert_eq!(mode(&cache.path_for("/a"))?, 0o600);
+        for dir in &dirs {
+            assert_eq!(mode(dir)?, 0o700);
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
+        }
+
+        // Opening again tightens what an older version left readable.
+        MediaCache::open(&data_dir, &account)?;
+        for dir in &dirs {
+            assert_eq!(mode(dir)?, 0o700);
+        }
         Ok(())
     }
 

@@ -3,7 +3,7 @@
 
 #![allow(clippy::expect_used)]
 
-use std::io;
+use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
 use tracing::level_filters::LevelFilter;
@@ -19,7 +19,7 @@ use zmodel::{
     EditMessageState, Effect, LocalMessageUpdate, MessageId, MessageView, ModelInput, UiAction,
     parse_search_query, reduce,
 };
-use zplatform::logging::build_redacting_subscriber;
+use zplatform::logging::{TRUNCATED, build_redacting_subscriber, make_redacting_writer};
 use zstore::StoredMessage;
 
 const API_KEY: &str = "abcdEFGH1234ijklMNOP5678qrstUVWX";
@@ -595,6 +595,34 @@ fn raw_log_messages_are_scrubbed() {
     assert!(out.contains("user_id=[REDACTED]"), "{out}");
     assert!(out.contains("realm=[REDACTED]"), "{out}");
     assert!(out.contains("[REDACTED_EMAIL]"), "{out}");
+}
+
+#[test]
+fn bare_keys_without_digits_or_next_to_other_text_are_redacted() {
+    let letters = "abcdefghijklmnopqrstuvwxyzABCDEF";
+    let out = capture(|| {
+        tracing::info!("bare key {letters} here");
+        tracing::info!(note = letters, "field");
+        tracing::info!("joined id7{API_KEY} here");
+    });
+    assert_clean(&out, &[letters, API_KEY]);
+    assert_eq!(out.matches("[REDACTED]").count(), 3, "{out}");
+}
+
+#[test]
+fn a_body_split_at_the_64_kib_cap_never_reaches_the_log() -> io::Result<()> {
+    const CAP: usize = 64 * 1024;
+    let mut writer = make_redacting_writer(Vec::new());
+    writer.write_all(&b"pad ".repeat(CAP / 4 - 4))?;
+    // The cap falls after "content=hello se".
+    writer.write_all(b"content=hello secret plan")?;
+    writer.write_all(b" and more of the plan ")?;
+    writer.write_all(format!("{API_KEY} {OWNER}\nnext line\n").as_bytes())?;
+    let out = String::from_utf8_lossy(&writer.into_inner()?).into_owned();
+    assert_clean(&out, &["hello", "secret", "plan", API_KEY, OWNER]);
+    let tail = out.trim_start_matches("pad ");
+    assert_eq!(tail, format!("content=[REDACTED]{TRUNCATED}\nnext line\n"));
+    Ok(())
 }
 
 #[test]

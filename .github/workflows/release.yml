@@ -21,13 +21,18 @@ jobs:
           # An older hosted Ubuntu image keeps the required glibc low.
           - os: ubuntu-22.04
             platform: linux
-          - os: macos-14
+          - os: macos-15
             platform: macos
           - os: windows-2022
             platform: windows
     env:
       HAS_MAC_CERT: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}
       HAS_NOTARY: ${{ secrets.APPLE_ID != '' }}
+      # Only the macOS build reads this. Keep it equal to LSMinimumSystemVersion in
+      # packaging/macos/Info.plist.in.
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      # Only the Windows build reads this: crates/app/build.rs fails when it cannot embed the icon.
+      PILUZ_REQUIRE_WIN_ICON: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -275,8 +280,16 @@ jobs:
           spctl --assess --type execute --verbose=2 /Applications/Piluz.app
           ```
           NOTES
-          flags=(--draft --verify-tag)
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
-          gh release create "$GITHUB_REF_NAME" dist/* "${flags[@]}" \
-            --title "Piluz ${GITHUB_REF_NAME#v}" \
-            --notes-file "$RUNNER_TEMP/notes.md"
+          tag="$GITHUB_REF_NAME"
+          title="Piluz ${tag#v}"
+          prerelease=false
+          if [[ "$tag" == *-* ]]; then prerelease=true; fi
+          # A second run of this job updates the release that the first one made.
+          if gh release view "$tag" >/dev/null; then
+            gh release upload "$tag" dist/* --clobber
+            gh release edit "$tag" --title "$title" --notes-file "$RUNNER_TEMP/notes.md" \
+              --prerelease="$prerelease"
+          else
+            gh release create "$tag" dist/* --draft --verify-tag --title "$title" \
+              --notes-file "$RUNNER_TEMP/notes.md" --prerelease="$prerelease"
+          fi
