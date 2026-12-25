@@ -4,8 +4,10 @@
 //! under `<data_dir>/media/<account_id>/`. A small non-secret `<data_dir>/accounts.json` lists
 //! the Accounts. API keys and passwords are never written here; they live in the OS keychain.
 //!
-//! On Unix the data directory, `accounts/`, and `media/` are 0700 and every file in them is
-//! 0600. Opening or saving also tightens the ones an older version left readable.
+//! On Unix `accounts/` and `media/` are 0700 and every file Piluz writes is 0600. Opening or
+//! saving also tightens the ones an older version left readable. A data directory that Piluz
+//! creates is 0700 too. One that was already there keeps its mode until Piluz opens it with
+//! `accounts.json`, `accounts/`, or `media/` in it.
 
 mod index;
 mod media;
@@ -184,7 +186,9 @@ pub(crate) fn validate_account_id(id: &AccountId) -> Result<&str, StoreError> {
 /// `<data_dir>/accounts/<account_id>.sqlite3`.
 pub fn account_db_path(data_dir: &Path, id: &AccountId) -> Result<PathBuf, StoreError> {
     let name = validate_account_id(id)?;
-    Ok(data_dir.join("accounts").join(format!("{name}.sqlite3")))
+    Ok(data_dir
+        .join(private::ACCOUNTS_DIR)
+        .join(format!("{name}.sqlite3")))
 }
 
 #[cfg(test)]

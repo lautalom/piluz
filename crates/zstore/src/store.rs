@@ -394,22 +394,26 @@ impl AccountStore {
     /// with a newer schema is refused before anything is written to it.
     ///
     /// On Unix the database files are owner-only, and so are the directories this creates. When
-    /// `path` comes from [`account_db_path`](crate::account_db_path), existing `accounts/` and
-    /// data directories are tightened too.
+    /// `path` comes from [`account_db_path`](crate::account_db_path), an existing `accounts/` is
+    /// tightened too, and so is a data directory that already holds Piluz files.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
-            private::create_dir_all(parent)?;
             // Any other parent may be a directory that Piluz does not own.
-            if parent.file_name().is_some_and(|name| name == "accounts") {
+            let is_accounts = parent
+                .file_name()
+                .is_some_and(|name| name == private::ACCOUNTS_DIR);
+            if is_accounts && let Some(data_dir) = parent.parent() {
+                private::restrict_data_dir(data_dir);
+            }
+            private::create_dir_all(parent)?;
+            if is_accounts {
                 private::restrict(parent);
-                if let Some(data_dir) = parent.parent() {
-                    private::restrict(data_dir);
-                }
             }
         }
         private::prepare_database(&path)?;
         let mut conn = Connection::open(&path)?;
+        private::restrict(&path);
         check_schema(&conn)?;
         configure(&mut conn)?;
         migrate(&mut conn)?;
@@ -738,17 +742,21 @@ impl AccountStore {
     ///
     /// For a page of older history fetched before the message `before_id`: `kept_ids` are the
     /// IDs on the page, `min_id` is the smallest of them, or `None` when the page reached the
-    /// oldest message, and `live_ids` are messages that arrived by event during the fetch. A
-    /// page with no messages that did not reach the oldest one covers no range, so do not call
-    /// this for it.
+    /// oldest message, `found_oldest` is whether the server said it did, and `live_ids` are
+    /// messages that arrived by event during the fetch. A page with no messages that did not
+    /// reach the oldest one covers no range, so nothing is deleted for it.
     pub fn reconcile_conversation_range(
         &self,
         conversation: &ConversationKey,
         kept_ids: &[MessageId],
         min_id: Option<MessageId>,
         before_id: Option<MessageId>,
+        found_oldest: bool,
         live_ids: &[MessageId],
     ) -> Result<usize, StoreError> {
+        if kept_ids.is_empty() && min_id.is_none() && !found_oldest {
+            return Ok(0);
+        }
         let key = encode_key(conversation)?;
         let keep = kept_ids
             .iter()
@@ -784,9 +792,9 @@ impl AccountStore {
     /// at most [`SNAPSHOT_DEBOUNCE`] later. Only the latest queued snapshot is written.
     ///
     /// This and the single-row methods below are applied in the order they were called. An `Ok`
-    /// means queued: a write that fails is logged and tried again.
-    /// [`flush_drafts`](Self::flush_drafts) and dropping the store both commit what is queued. A
-    /// crash can lose it, and the next registration brings it back.
+    /// means queued: a write that fails is logged and tried again, after a wait that grows to a
+    /// minute. [`flush_drafts`](Self::flush_drafts) and dropping the store both write what is
+    /// queued without waiting. A crash can lose it, and the next registration brings it back.
     pub fn save_snapshot_async(&self, snapshot: SidebarSnapshot) -> Result<(), StoreError> {
         self.queue_sidebar(SidebarWrite::Snapshot(Box::new(snapshot)))
     }
@@ -854,7 +862,7 @@ impl AccountStore {
     /// Reads the cached sidebar state. Users and channels are ordered by ID, topics by
     /// descending `max_message_id` within each channel, DM conversations by descending
     /// `max_message_id`, and custom emoji by name, then ID. Queued sidebar writes are committed
-    /// first.
+    /// first. Fails when [`flush_drafts`](Self::flush_drafts) does.
     pub fn load_sidebar_snapshot(&self) -> Result<SidebarSnapshot, StoreError> {
         if self.sidebar_queued.get() {
             self.flush_drafts()?;
@@ -1012,16 +1020,18 @@ impl AccountStore {
         self.writer.send(WriteOp::ClearDraft(encode_key(key)?))
     }
 
-    /// Blocks until queued Draft and sidebar writes are committed.
+    /// Blocks until queued Draft and sidebar writes are committed. Tries both, and returns an
+    /// error if either fails. What was not written stays queued and is tried again later.
     pub fn flush_drafts(&self) -> Result<(), StoreError> {
         let (ack_tx, ack_rx) = mpsc::channel();
         self.writer.send(WriteOp::Flush(ack_tx))?;
-        let sidebar_written = ack_rx.recv().map_err(|_| StoreError::WriterGone)?;
-        self.sidebar_queued.set(!sidebar_written);
-        Ok(())
+        let flushed = ack_rx.recv().map_err(|_| StoreError::WriterGone)?;
+        self.sidebar_queued.set(flushed.sidebar.is_err());
+        flushed.drafts.and(flushed.sidebar)
     }
 
-    /// Every saved draft, after committing queued writes.
+    /// Every saved draft, after committing queued writes. Fails when
+    /// [`flush_drafts`](Self::flush_drafts) does.
     pub fn load_drafts(&self) -> Result<Vec<(DraftKey, DraftText)>, StoreError> {
         self.flush_drafts()?;
         let mut stmt = self
@@ -1995,20 +2005,33 @@ mod tests {
             &m(&[3, 5]),
             Some(MessageId(3)),
             Some(MessageId(7)),
+            false,
             &m(&[6]),
         )?;
         assert_eq!(deleted, 1);
         assert_eq!(ids(&store, &a)?, [1, 2, 3, 5, 6, 7, 8, 9]);
 
         // The page before 5 reached the oldest message, so the range has no lower end.
-        let deleted =
-            store.reconcile_conversation_range(&a, &m(&[2]), None, Some(MessageId(5)), &[])?;
+        let deleted = store.reconcile_conversation_range(
+            &a,
+            &m(&[2]),
+            None,
+            Some(MessageId(5)),
+            true,
+            &[],
+        )?;
         assert_eq!(deleted, 2);
         assert_eq!(ids(&store, &a)?, [2, 5, 6, 7, 8, 9]);
 
         // Without `before_id` the range runs to the newest message.
-        let deleted =
-            store.reconcile_conversation_range(&a, &m(&[8]), Some(MessageId(8)), None, &[])?;
+        let deleted = store.reconcile_conversation_range(
+            &a,
+            &m(&[8]),
+            Some(MessageId(8)),
+            None,
+            false,
+            &[],
+        )?;
         assert_eq!(deleted, 1);
         assert_eq!(ids(&store, &a)?, [2, 5, 6, 7, 8]);
 
@@ -2016,7 +2039,7 @@ mod tests {
         for (min, before) in [(6, 6), (7, 3), (0, 0), (u64::MAX, u64::MAX)] {
             let (min, before) = (Some(MessageId(min)), Some(MessageId(before)));
             assert_eq!(
-                store.reconcile_conversation_range(&a, &[], min, before, &[])?,
+                store.reconcile_conversation_range(&a, &[], min, before, false, &[])?,
                 0
             );
         }
@@ -2024,6 +2047,33 @@ mod tests {
         assert_eq!(ids(&store, &b)?, [40]);
         // Deleted rows leave the search index too.
         assert_eq!(store.search_fts("needle", 50)?.len(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_page_deletes_only_when_it_reached_the_oldest_message() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let a = ConversationKey::channel_topic(ChannelId(1), "a");
+        let b = ConversationKey::channel_topic(ChannelId(1), "b");
+        let mut rows: Vec<StoredMessage> = (1..=6).map(|id| stored(&a, id)).collect();
+        rows.push(stored(&b, 40));
+        store.upsert_messages(&rows)?;
+        let before = Some(MessageId(5));
+        let live = [MessageId(3)];
+
+        // Nothing is known about the older messages.
+        for before in [before, None] {
+            let deleted =
+                store.reconcile_conversation_range(&a, &[], None, before, false, &live)?;
+            assert_eq!(deleted, 0);
+        }
+        assert_eq!(ids(&store, &a)?, [1, 2, 3, 4, 5, 6]);
+
+        // The server has no message before 5.
+        let deleted = store.reconcile_conversation_range(&a, &[], None, before, true, &live)?;
+        assert_eq!(deleted, 3);
+        assert_eq!(ids(&store, &a)?, [3, 5, 6]);
+        assert_eq!(ids(&store, &b)?, [40]);
         Ok(())
     }
 
@@ -2171,7 +2221,7 @@ mod tests {
             .conn
             .execute_batch("ALTER TABLE users RENAME TO hidden;")?;
         store.save_snapshot_async(sidebar("Old", &[1]))?;
-        store.flush_drafts()?;
+        assert!(matches!(store.flush_drafts(), Err(StoreError::Sqlite(_))));
         assert!(store.sidebar_queued.get());
         store
             .conn
@@ -2182,6 +2232,47 @@ mod tests {
         assert!(!store.sidebar_queued.get());
         assert_eq!(store.load_sidebar_snapshot()?, sidebar("New", &[2]));
         Ok(())
+    }
+
+    #[test]
+    fn a_flush_reports_a_failure_in_either_queue() -> Result<(), StoreError> {
+        let (_dir, store) = open_temp()?;
+        let key = DraftKey::Conversation(ConversationKey::channel_topic(ChannelId(1), "t"));
+        let failed = |result: Result<(), StoreError>| matches!(result, Err(StoreError::Sqlite(_)));
+
+        // Drafts cannot be written. The sidebar still is.
+        store
+            .conn
+            .execute_batch("ALTER TABLE drafts RENAME TO hidden;")?;
+        store.save_draft_debounced(&key, &DraftText("unsent".to_owned()))?;
+        store.upsert_user(&user(1, "User", true))?;
+        assert!(failed(store.flush_drafts()));
+        assert!(!store.sidebar_queued.get());
+        assert_eq!(committed_users(&store)?, [1]);
+        assert!(failed(store.load_drafts().map(drop)));
+        store
+            .conn
+            .execute_batch("ALTER TABLE hidden RENAME TO drafts;")?;
+        assert_eq!(store.load_drafts()?.len(), 1);
+
+        // The other way round. The read fails too, so it cannot pass off old rows as current.
+        store
+            .conn
+            .execute_batch("ALTER TABLE custom_emoji RENAME TO hidden;")?;
+        store.upsert_custom_emoji(&emoji("1", "party", false))?;
+        store.save_draft_debounced(&key, &DraftText("newer".to_owned()))?;
+        assert!(failed(store.flush_drafts()));
+        assert!(store.sidebar_queued.get());
+        assert!(failed(store.load_sidebar_snapshot().map(drop)));
+        let text: String = store
+            .conn
+            .query_row("SELECT text FROM drafts", [], |r| r.get(0))?;
+        assert_eq!(text, "newer");
+        store
+            .conn
+            .execute_batch("ALTER TABLE hidden RENAME TO custom_emoji;")?;
+        assert_eq!(store.load_sidebar_snapshot()?.custom_emoji.len(), 1);
+        store.flush_drafts()
     }
 
     #[test]
@@ -2260,6 +2351,43 @@ mod tests {
         let second = AccountStore::open(&db)?;
         expect_private()?;
         assert_eq!(second.sync_value("k")?.as_deref(), Some("v"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_database_behind_a_dangling_link_is_owner_only() -> Result<(), StoreError> {
+        use std::fs::metadata;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("target.sqlite3");
+        let link = dir.path().join("a1.sqlite3");
+        symlink(&target, &link)?;
+        let store = AccountStore::open(&link)?;
+        store.set_sync_value("k", "v")?;
+        for name in ["target.sqlite3", "target.sqlite3-wal", "target.sqlite3-shm"] {
+            let mode = metadata(dir.path().join(name))?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{name} is {mode:o}");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_data_directory_is_tightened_only_with_piluz_files() -> Result<(), StoreError> {
+        use std::fs::{Permissions, metadata, set_permissions};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let accounts = dir.path().join("accounts");
+        let mode = |path: &Path| -> std::io::Result<u32> {
+            Ok(metadata(path)?.permissions().mode() & 0o777)
+        };
+        set_permissions(dir.path(), Permissions::from_mode(0o770))?;
+        AccountStore::open(accounts.join("a1.sqlite3"))?;
+        assert_eq!((mode(dir.path())?, mode(&accounts)?), (0o770, 0o700));
+        // Now it holds `accounts/`.
+        AccountStore::open(accounts.join("a1.sqlite3"))?;
+        assert_eq!(mode(dir.path())?, 0o700);
         Ok(())
     }
 

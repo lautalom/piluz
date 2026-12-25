@@ -41,12 +41,13 @@ impl MediaCache {
         account: &AccountId,
         capacity_bytes: u64,
     ) -> Result<Self, StoreError> {
-        let media_dir = data_dir.join("media");
+        let media_dir = data_dir.join(private::MEDIA_DIR);
         let root = media_dir.join(validate_account_id(account)?);
+        private::restrict_data_dir(data_dir);
         private::create_dir_all(&root)?;
-        for dir in [data_dir, &media_dir, &root] {
-            private::restrict(dir);
-        }
+        private::restrict(&media_dir);
+        private::restrict(&root);
+        private::restrict_files_in(&root);
         Ok(Self {
             root,
             capacity_bytes,
@@ -184,12 +185,25 @@ mod tests {
             assert_eq!(mode(dir)?, 0o700);
             fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
         }
+        fs::set_permissions(cache.path_for("/a"), fs::Permissions::from_mode(0o644))?;
 
         // Opening again tightens what an older version left readable.
         MediaCache::open(&data_dir, &account)?;
         for dir in &dirs {
             assert_eq!(mode(dir)?, 0o700);
         }
+        assert_eq!(mode(&cache.path_for("/a"))?, 0o600);
+
+        // A directory that was there before Piluz keeps its mode. What Piluz adds is private.
+        let shared = dir.path().join("shared");
+        fs::create_dir(&shared)?;
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o770))?;
+        MediaCache::open(&shared, &account)?;
+        let media = shared.join("media");
+        assert_eq!(
+            (mode(&shared)?, mode(&media)?, mode(&media.join("a1"))?),
+            (0o770, 0o700, 0o700)
+        );
         Ok(())
     }
 

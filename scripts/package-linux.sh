@@ -54,10 +54,12 @@ version_re='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 check_path --bin "$bin"
 check_path --out "$out"
 [[ -f "$bin" && -x "$bin" ]] || die "not an executable file: $bin"
-# Every artifact is named x86_64. Bytes 0-3 of an ELF header are the magic number, and bytes
-# 18-19 are e_machine: 3e 00 is EM_X86_64 in little-endian order.
+# Every artifact is named x86_64. Bytes 0-3 of an ELF header are the magic number, byte 4 is the
+# class (02 is 64-bit; x32 binaries have 01), byte 5 is the byte order (01 is little-endian), and
+# bytes 18-19 are e_machine: 3e 00 is EM_X86_64 in little-endian order.
 header="$(od -An -v -tx1 -N20 -- "$bin" | tr -d '[:space:]')"
 [[ "${header:0:8}" == 7f454c46 ]] || die "not an ELF binary: $bin"
+[[ "${header:8:4}" == 0201 ]] || die "not a 64-bit little-endian binary (class and byte order '${header:8:4}', expected '0201'): $bin"
 [[ "${header:36:4}" == 3e00 ]] || die "not an x86_64 binary (e_machine bytes '${header:36:4}', expected '3e00'): $bin"
 
 mkdir -p "$out"

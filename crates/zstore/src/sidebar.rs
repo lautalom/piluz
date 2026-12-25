@@ -8,12 +8,16 @@ use zmodel::{
 use crate::{CachedDmConversation, SidebarSnapshot, StoreError};
 
 /// One queued change to the cached sidebar state. Has no `Debug`, since it holds names.
+#[cfg_attr(test, derive(Clone))]
 pub(crate) enum SidebarWrite {
     Snapshot(Box<SidebarSnapshot>),
     UpsertUser(UserSummary),
     RemoveUser(UserId),
     UpsertChannel(ChannelSummary),
+    /// The writer's queue adds a [`RemoveTopics`](Self::RemoveTopics) for the same Channel.
     RemoveChannel(ChannelId),
+    /// Removes a Channel's Topic list.
+    RemoveTopics(ChannelId),
     UpsertTopic(ChannelId, TopicSummary),
     UpsertDm(CachedDmConversation),
     SetTopicPolicy(ChannelId, String, VisibilityPolicy),
@@ -34,6 +38,9 @@ impl SidebarWrite {
             Self::RemoveChannel(id) => {
                 conn.prepare_cached("DELETE FROM channels WHERE id = ?1")?
                     .execute(params![id.0 as i64])?;
+                Ok(())
+            }
+            Self::RemoveTopics(id) => {
                 conn.prepare_cached("DELETE FROM topics WHERE channel_id = ?1")?
                     .execute(params![id.0 as i64])?;
                 Ok(())

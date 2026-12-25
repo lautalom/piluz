@@ -7,13 +7,16 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, params};
+use zmodel::{ChannelId, UserId};
 
-use crate::StoreError;
-use crate::sidebar::SidebarWrite;
+use crate::sidebar::{SidebarWrite, write_snapshot};
 use crate::store::{DRAFT_DEBOUNCE, SNAPSHOT_DEBOUNCE, configure};
+use crate::{SidebarSnapshot, StoreError};
 
-/// How long a failed write waits before the next attempt.
-const RETRY_DELAY: Duration = Duration::from_secs(1);
+/// How long the first failed write waits before the next attempt. The wait doubles with each
+/// failure in a row, up to [`MAX_RETRY_DELAY`].
+const MIN_RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 pub(crate) enum WriteOp {
     SaveDraft(String, String),
@@ -21,11 +24,18 @@ pub(crate) enum WriteOp {
     Sidebar(SidebarWrite),
     /// Forget the queued sidebar writes, because newer state is about to be saved directly.
     DiscardSidebar(mpsc::Sender<()>),
-    /// Write everything now. Answers whether no sidebar write is left in the queue.
-    Flush(mpsc::Sender<bool>),
+    /// Write everything now.
+    Flush(mpsc::Sender<Flushed>),
 }
 
-/// Handle to the writer thread. Dropping it commits what is queued and joins the thread.
+/// The outcome of a [`WriteOp::Flush`] for each queue. After an error that queue still holds its
+/// writes.
+pub(crate) struct Flushed {
+    pub(crate) drafts: Result<(), StoreError>,
+    pub(crate) sidebar: Result<(), StoreError>,
+}
+
+/// Handle to the writer thread. Dropping it writes what is queued and joins the thread.
 pub(crate) struct Writer {
     tx: Option<mpsc::Sender<WriteOp>>,
     handle: Option<JoinHandle<()>>,
@@ -63,56 +73,191 @@ impl Drop for Writer {
     }
 }
 
-/// Queued writes and when each kind is due. A kind with nothing queued has no due time.
+/// When a queue is written next.
+#[derive(Default)]
+struct Schedule {
+    /// `None` when nothing is queued.
+    due: Option<Instant>,
+    /// Failed attempts since the last one that worked.
+    failures: u32,
+    /// Set after a failure. Newly queued writes do not bring the next attempt forward of this.
+    retry_at: Option<Instant>,
+}
+
+impl Schedule {
+    /// Moves the write to `at`, even if it was due earlier.
+    fn postpone_to(&mut self, at: Instant) {
+        self.due = Some(self.retry_at.map_or(at, |retry| retry.max(at)));
+    }
+
+    /// Sets the write to `at` unless it already has a time.
+    fn start_at(&mut self, at: Instant) {
+        self.due.get_or_insert(at);
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        self.due.is_some_and(|due| due <= now)
+    }
+
+    /// Plans the next attempt after one that failed at `now`, and returns the wait.
+    fn failed(&mut self, now: Instant) -> Duration {
+        self.failures = self.failures.saturating_add(1);
+        let delay = retry_delay(self.failures);
+        self.retry_at = Some(now + delay);
+        self.due = self.retry_at;
+        delay
+    }
+}
+
+/// The wait after `failures` failed attempts in a row: 1, 2, 4, up to 32 s, then 60 s.
+fn retry_delay(failures: u32) -> Duration {
+    MIN_RETRY_DELAY
+        .saturating_mul(2_u32.saturating_pow(failures.saturating_sub(1)))
+        .min(MAX_RETRY_DELAY)
+}
+
+/// The table and primary key that a single-row write changes. Rows are written in the order of
+/// this enum, so `ChannelTopics` has to come before `Topic`.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum RowKey {
+    User(UserId),
+    Channel(ChannelId),
+    /// Every Topic of a Channel, for the removal of its list.
+    ChannelTopics(ChannelId),
+    Topic(ChannelId, String),
+    TopicPolicy(ChannelId, String),
+    /// Sorted, as in the table.
+    Dm(Vec<UserId>),
+    CustomEmoji(String),
+}
+
+/// Queued sidebar writes, at most one per row, so repeated changes to the same rows do not grow
+/// the queue while writes keep failing.
+#[derive(Default)]
+struct SidebarQueue {
+    /// Written before `rows`, which are all newer.
+    snapshot: Option<Box<SidebarSnapshot>>,
+    rows: BTreeMap<RowKey, SidebarWrite>,
+}
+
+impl SidebarQueue {
+    /// Adds `write` and drops the queued ones it makes obsolete.
+    fn push(&mut self, write: SidebarWrite) {
+        let key = match &write {
+            SidebarWrite::Snapshot(_) => {
+                self.clear();
+                if let SidebarWrite::Snapshot(snapshot) = write {
+                    self.snapshot = Some(snapshot);
+                }
+                return;
+            }
+            SidebarWrite::RemoveChannel(id) => {
+                // The Topic removal has its own entry, so that adding the Channel again replaces
+                // only the Channel's row. Topics queued from now on are written after it.
+                let id = *id;
+                self.rows
+                    .retain(|key, _| !matches!(key, RowKey::Topic(channel, _) if *channel == id));
+                self.rows
+                    .insert(RowKey::ChannelTopics(id), SidebarWrite::RemoveTopics(id));
+                RowKey::Channel(id)
+            }
+            SidebarWrite::RemoveTopics(id) => RowKey::ChannelTopics(*id),
+            SidebarWrite::UpsertUser(user) => RowKey::User(user.id),
+            SidebarWrite::RemoveUser(id) => RowKey::User(*id),
+            SidebarWrite::UpsertChannel(channel) => RowKey::Channel(channel.id),
+            SidebarWrite::UpsertTopic(channel, topic) => {
+                RowKey::Topic(*channel, topic.name.clone())
+            }
+            SidebarWrite::SetTopicPolicy(channel, topic, _) => {
+                RowKey::TopicPolicy(*channel, topic.clone())
+            }
+            SidebarWrite::UpsertDm(dm) => {
+                let mut ids = dm.user_ids.clone();
+                ids.sort();
+                RowKey::Dm(ids)
+            }
+            SidebarWrite::UpsertCustomEmoji(emoji) => RowKey::CustomEmoji(emoji.id.clone()),
+        };
+        self.rows.insert(key, write);
+    }
+
+    fn clear(&mut self) {
+        self.snapshot = None;
+        self.rows.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.snapshot.is_none() && self.rows.is_empty()
+    }
+
+    fn apply(&self, conn: &Connection) -> Result<(), StoreError> {
+        if let Some(snapshot) = &self.snapshot {
+            write_snapshot(conn, snapshot)?;
+        }
+        self.rows.values().try_for_each(|write| write.apply(conn))
+    }
+}
+
+/// Queued writes and when each kind is due.
 #[derive(Default)]
 struct Pending {
     /// Draft text per key, `None` to delete the row.
     drafts: BTreeMap<String, Option<String>>,
-    drafts_due: Option<Instant>,
-    /// In the order they were queued. Only the first can be a snapshot.
-    sidebar: Vec<SidebarWrite>,
-    sidebar_due: Option<Instant>,
+    drafts_schedule: Schedule,
+    sidebar: SidebarQueue,
+    sidebar_schedule: Schedule,
 }
 
 impl Pending {
     /// Every edit pushes the Draft write back, so it happens once typing pauses.
     fn queue_draft(&mut self, key: String, text: Option<String>, now: Instant) {
         self.drafts.insert(key, text);
-        self.drafts_due = Some(now + DRAFT_DEBOUNCE);
+        self.drafts_schedule.postpone_to(now + DRAFT_DEBOUNCE);
     }
 
     /// The first change sets the due time and later ones do not move it, so a steady stream of
-    /// events cannot hold the write back. A snapshot replaces everything queued before it.
+    /// events cannot hold the write back.
     fn queue_sidebar(&mut self, write: SidebarWrite, now: Instant) {
-        if matches!(write, SidebarWrite::Snapshot(_)) {
-            self.sidebar.clear();
-        }
         self.sidebar.push(write);
-        self.sidebar_due.get_or_insert(now + SNAPSHOT_DEBOUNCE);
+        self.sidebar_schedule.start_at(now + SNAPSHOT_DEBOUNCE);
+    }
+
+    fn discard_sidebar(&mut self) {
+        self.sidebar.clear();
+        self.sidebar_schedule = Schedule::default();
     }
 
     fn next_due(&self) -> Option<Instant> {
-        self.drafts_due.into_iter().chain(self.sidebar_due).min()
+        self.drafts_schedule
+            .due
+            .into_iter()
+            .chain(self.sidebar_schedule.due)
+            .min()
     }
 
+    /// Failures are logged and tried again later.
     fn write_due(&mut self, conn: &Connection, now: Instant) {
-        if self.drafts_due.is_some_and(|due| due <= now) {
-            self.write_drafts(conn);
+        if self.drafts_schedule.is_due(now) {
+            let _ = self.write_drafts(conn);
         }
-        if self.sidebar_due.is_some_and(|due| due <= now) {
-            self.write_sidebar(conn);
+        if self.sidebar_schedule.is_due(now) {
+            let _ = self.write_sidebar(conn);
         }
     }
 
-    fn write_all(&mut self, conn: &Connection) {
-        self.write_drafts(conn);
-        self.write_sidebar(conn);
+    /// Writes both queues without waiting for their due times. One failing does not stop the
+    /// other.
+    fn write_all(&mut self, conn: &Connection) -> Flushed {
+        Flushed {
+            drafts: self.write_drafts(conn),
+            sidebar: self.write_sidebar(conn),
+        }
     }
 
     /// On failure the batch stays queued. The error text holds no Draft content.
-    fn write_drafts(&mut self, conn: &Connection) {
+    fn write_drafts(&mut self, conn: &Connection) -> Result<(), StoreError> {
         if self.drafts.is_empty() {
-            return;
+            return Ok(());
         }
         let result = in_transaction(conn, |tx| {
             for (key, text) in &self.drafts {
@@ -127,36 +272,42 @@ impl Pending {
             }
             Ok(())
         });
-        self.drafts_due = match result {
+        match &result {
             Ok(()) => {
                 self.drafts.clear();
-                None
+                self.drafts_schedule = Schedule::default();
             }
             Err(e) => {
-                tracing::warn!(error = %e, drafts = self.drafts.len(), "draft write failed");
-                Some(Instant::now() + RETRY_DELAY)
+                let retry = self.drafts_schedule.failed(Instant::now());
+                tracing::warn!(
+                    error = %e,
+                    drafts = self.drafts.len(),
+                    retry_secs = retry.as_secs(),
+                    "draft write failed"
+                );
             }
-        };
+        }
+        result
     }
 
     /// On failure the batch stays queued.
-    fn write_sidebar(&mut self, conn: &Connection) {
+    fn write_sidebar(&mut self, conn: &Connection) -> Result<(), StoreError> {
         if self.sidebar.is_empty() {
-            return;
+            return Ok(());
         }
-        let result = in_transaction(conn, |tx| {
-            self.sidebar.iter().try_for_each(|write| write.apply(tx))
-        });
-        self.sidebar_due = match result {
-            Ok(()) => {
-                self.sidebar.clear();
-                None
-            }
+        let result = in_transaction(conn, |tx| self.sidebar.apply(tx));
+        match &result {
+            Ok(()) => self.discard_sidebar(),
             Err(e) => {
-                tracing::warn!(error = %e, "sidebar cache write failed");
-                Some(Instant::now() + RETRY_DELAY)
+                let retry = self.sidebar_schedule.failed(Instant::now());
+                tracing::warn!(
+                    error = %e,
+                    retry_secs = retry.as_secs(),
+                    "sidebar cache write failed"
+                );
             }
-        };
+        }
+        result
     }
 }
 
@@ -170,8 +321,8 @@ fn in_transaction(
     Ok(())
 }
 
-/// Runs until every [`Writer`] sender is gone. Queued writes are committed before a flush is
-/// acknowledged and before the thread ends.
+/// Runs until every [`Writer`] sender is gone. Queued writes are tried before a flush is
+/// answered, and once more before the thread ends.
 fn writer_loop(conn: &Connection, rx: &mpsc::Receiver<WriteOp>) {
     let mut pending = Pending::default();
     loop {
@@ -185,12 +336,10 @@ fn writer_loop(conn: &Connection, rx: &mpsc::Receiver<WriteOp>) {
             Ok(WriteOp::ClearDraft(key)) => pending.queue_draft(key, None, now),
             Ok(WriteOp::Sidebar(write)) => pending.queue_sidebar(write, now),
             Ok(WriteOp::Flush(ack)) => {
-                pending.write_all(conn);
-                let _ = ack.send(pending.sidebar.is_empty());
+                let _ = ack.send(pending.write_all(conn));
             }
             Ok(WriteOp::DiscardSidebar(ack)) => {
-                pending.sidebar.clear();
-                pending.sidebar_due = None;
+                pending.discard_sidebar();
                 let _ = ack.send(());
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -205,10 +354,12 @@ fn writer_loop(conn: &Connection, rx: &mpsc::Receiver<WriteOp>) {
 
 #[cfg(test)]
 mod tests {
-    use zmodel::{UserId, UserSummary};
+    use zmodel::{
+        ChannelSummary, CustomEmoji, MessageId, TopicSummary, UserSummary, VisibilityPolicy,
+    };
 
     use super::*;
-    use crate::SidebarSnapshot;
+    use crate::CachedDmConversation;
 
     fn snapshot(realm_name: &str) -> SidebarWrite {
         SidebarWrite::Snapshot(Box::new(SidebarSnapshot {
@@ -225,26 +376,166 @@ mod tests {
     }
 
     fn user(id: u64) -> SidebarWrite {
+        named_user(id, "U")
+    }
+
+    fn named_user(id: u64, full_name: &str) -> SidebarWrite {
         SidebarWrite::UpsertUser(UserSummary {
             id: UserId(id),
-            full_name: "U".to_owned(),
+            full_name: full_name.to_owned(),
             is_bot: false,
             is_active: true,
         })
     }
 
+    fn channel(id: u64, name: &str) -> SidebarWrite {
+        SidebarWrite::UpsertChannel(ChannelSummary {
+            id: ChannelId(id),
+            name: name.to_owned(),
+            subscribed: true,
+            muted: false,
+            pinned: false,
+            color: None,
+        })
+    }
+
+    fn topic(channel: u64, name: &str, max: u64) -> SidebarWrite {
+        SidebarWrite::UpsertTopic(
+            ChannelId(channel),
+            TopicSummary {
+                name: name.to_owned(),
+                max_message_id: MessageId(max),
+            },
+        )
+    }
+
+    fn dm(user_ids: &[u64], max: u64) -> SidebarWrite {
+        SidebarWrite::UpsertDm(CachedDmConversation {
+            user_ids: user_ids.iter().map(|id| UserId(*id)).collect(),
+            max_message_id: MessageId(max),
+        })
+    }
+
+    /// The tables that the tests below write to.
+    const TABLES: &str = "
+        CREATE TABLE users (id INTEGER PRIMARY KEY, full_name, is_bot, is_active);
+        CREATE TABLE channels (id INTEGER PRIMARY KEY, name, subscribed, muted, pinned, color);
+        CREATE TABLE topics (channel_id, name, max_message_id, PRIMARY KEY (channel_id, name));
+        CREATE TABLE drafts (key TEXT PRIMARY KEY, text, updated_at);";
+
     #[test]
     fn a_snapshot_replaces_queued_sidebar_writes_but_not_later_ones() {
-        let mut pending = Pending::default();
-        let start = Instant::now();
+        let mut queue = SidebarQueue::default();
         for write in [snapshot("one"), user(1), snapshot("two"), user(2)] {
-            pending.queue_sidebar(write, start);
+            queue.push(write);
         }
+        assert!(queue.snapshot.is_some_and(|s| s.realm_name == "two"));
+        assert!(queue.rows.into_keys().eq([RowKey::User(UserId(2))]));
+    }
+
+    #[test]
+    fn repeated_changes_to_a_row_stay_one_write() {
+        let mut queue = SidebarQueue::default();
+        for n in 0..1_000 {
+            queue.push(named_user(1, &format!("User {n}")));
+            queue.push(channel(1, "general"));
+            queue.push(topic(1, "one", n));
+            queue.push(dm(if n % 2 == 0 { &[1, 2] } else { &[2, 1] }, n));
+            queue.push(SidebarWrite::SetTopicPolicy(
+                ChannelId(1),
+                "one".to_owned(),
+                VisibilityPolicy::Muted,
+            ));
+            queue.push(SidebarWrite::UpsertCustomEmoji(CustomEmoji {
+                id: "1".to_owned(),
+                name: "party".to_owned(),
+                source_url: String::new(),
+                deactivated: false,
+            }));
+        }
+        assert_eq!(queue.rows.len(), 6);
         assert!(matches!(
-            pending.sidebar.as_slice(),
-            [SidebarWrite::Snapshot(s), SidebarWrite::UpsertUser(u)]
-                if s.realm_name == "two" && u.id == UserId(2)
+            queue.rows.get(&RowKey::User(UserId(1))),
+            Some(SidebarWrite::UpsertUser(u)) if u.full_name == "User 999"
         ));
+        // Another row of the same table is a separate write, and a removal replaces an update.
+        queue.push(topic(1, "two", 1));
+        queue.push(SidebarWrite::RemoveUser(UserId(1)));
+        assert_eq!(queue.rows.len(), 7);
+        assert!(matches!(
+            queue.rows.get(&RowKey::User(UserId(1))),
+            Some(SidebarWrite::RemoveUser(_))
+        ));
+    }
+
+    #[test]
+    fn coalesced_removals_and_updates_apply_as_if_in_order() -> Result<(), StoreError> {
+        let remove = |id| SidebarWrite::RemoveChannel(ChannelId(id));
+        let remove_user = |id| SidebarWrite::RemoveUser(UserId(id));
+        let sequences: [Vec<SidebarWrite>; 5] = [
+            // Removed and added again: the old Topics go, those queued after the removal stay.
+            vec![
+                topic(1, "queued", 2),
+                remove(1),
+                channel(1, "again"),
+                topic(1, "new", 3),
+            ],
+            vec![channel(1, "renamed"), topic(1, "new", 3), remove(1)],
+            vec![
+                remove(1),
+                topic(1, "new", 3),
+                remove(1),
+                topic(1, "last", 4),
+            ],
+            vec![remove_user(1), user(1), user(2), remove_user(2)],
+            vec![remove(1), channel(1, "again"), remove(2)],
+        ];
+        for (index, writes) in sequences.into_iter().enumerate() {
+            let mut rows = Vec::new();
+            let mut queue = SidebarQueue::default();
+            let in_order = Connection::open_in_memory()?;
+            let coalesced = Connection::open_in_memory()?;
+            for conn in [&in_order, &coalesced] {
+                conn.execute_batch(TABLES)?;
+                for write in [
+                    user(1),
+                    channel(1, "old"),
+                    channel(2, "other"),
+                    topic(1, "old", 1),
+                    topic(2, "other", 1),
+                ] {
+                    write.apply(conn)?;
+                }
+            }
+            for write in writes {
+                // One queue per write is the plain order, without anything to coalesce with.
+                let mut single = SidebarQueue::default();
+                single.push(write.clone());
+                single.apply(&in_order)?;
+                queue.push(write);
+            }
+            queue.apply(&coalesced)?;
+            for conn in [&in_order, &coalesced] {
+                rows.push(
+                    conn.prepare(
+                        "SELECT 'user', id, full_name FROM users
+                         UNION ALL SELECT 'channel', id, name FROM channels
+                         UNION ALL SELECT name, channel_id, max_message_id FROM topics
+                         ORDER BY 1, 2",
+                    )?
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, rusqlite::types::Value>(2)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?,
+                );
+            }
+            assert_eq!(rows[0], rows[1], "sequence {index}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -261,24 +552,62 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_write_stays_queued() -> Result<(), StoreError> {
+    fn a_failed_write_stays_queued_and_is_reported() -> Result<(), StoreError> {
         // No tables, so every write fails.
         let conn = Connection::open_in_memory()?;
         let mut pending = Pending::default();
         let start = Instant::now();
         pending.queue_sidebar(user(1), start);
         pending.queue_draft("k".to_owned(), Some("text".to_owned()), start);
-        pending.write_all(&conn);
-        assert_eq!((pending.sidebar.len(), pending.drafts.len()), (1, 1));
-        assert!(pending.next_due() >= Some(start + RETRY_DELAY));
+        let flushed = pending.write_all(&conn);
+        assert!(flushed.drafts.is_err() && flushed.sidebar.is_err());
+        assert_eq!((pending.sidebar.rows.len(), pending.drafts.len()), (1, 1));
+        assert!(pending.next_due() >= Some(start + MIN_RETRY_DELAY));
 
-        conn.execute_batch(
-            "CREATE TABLE users (id INTEGER PRIMARY KEY, full_name, is_bot, is_active);
-             CREATE TABLE drafts (key TEXT PRIMARY KEY, text, updated_at);",
-        )?;
-        pending.write_all(&conn);
+        conn.execute_batch(TABLES)?;
+        let flushed = pending.write_all(&conn);
+        assert!(flushed.drafts.is_ok() && flushed.sidebar.is_ok());
         assert!(pending.sidebar.is_empty() && pending.drafts.is_empty());
         assert_eq!(pending.next_due(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn retries_back_off_to_a_minute() {
+        let start = Instant::now();
+        let mut schedule = Schedule::default();
+        let waits: Vec<u64> = (0..9).map(|_| schedule.failed(start).as_secs()).collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+        assert_eq!(schedule.due, Some(start + MAX_RETRY_DELAY));
+        assert_eq!(retry_delay(u32::MAX), MAX_RETRY_DELAY);
+    }
+
+    #[test]
+    fn new_writes_do_not_shorten_the_backoff_and_a_success_resets_it() -> Result<(), StoreError> {
+        let conn = Connection::open_in_memory()?;
+        let mut pending = Pending::default();
+        let start = Instant::now();
+        for _ in 0..4 {
+            pending.queue_sidebar(user(1), start);
+            pending.queue_draft("k".to_owned(), None, start);
+            let _ = pending.write_all(&conn);
+        }
+        // The fourth failure waits 8 s, also for edits made in the meantime.
+        pending.queue_sidebar(user(2), start);
+        pending.queue_draft("k".to_owned(), None, start);
+        assert!(pending.next_due() >= Some(start + Duration::from_secs(8)));
+
+        conn.execute_batch(TABLES)?;
+        let _ = pending.write_all(&conn);
+        assert_eq!(pending.next_due(), None);
+        pending.queue_draft("k".to_owned(), None, start);
+        assert_eq!(pending.next_due(), Some(start + DRAFT_DEBOUNCE));
+        pending.queue_sidebar(user(1), start);
+        assert_eq!(
+            pending.sidebar_schedule.due,
+            Some(start + SNAPSHOT_DEBOUNCE)
+        );
+        assert_eq!(pending.sidebar_schedule.failures, 0);
         Ok(())
     }
 }

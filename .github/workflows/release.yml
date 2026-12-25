@@ -231,12 +231,16 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: |
+          # The list must not have a line for an earlier copy of itself.
+          rm -f SHA256SUMS.txt
           sha256sum -- * >"$RUNNER_TEMP/SHA256SUMS.txt"
           mv "$RUNNER_TEMP/SHA256SUMS.txt" .
 
+      # The name must not match the piluz-* pattern above. A re-run of this job would download the
+      # files of the earlier attempt along with the packages.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: piluz-release
+          name: release-files
           if-no-files-found: error
           path: dist/*
 
@@ -284,12 +288,23 @@ jobs:
           title="Piluz ${tag#v}"
           prerelease=false
           if [[ "$tag" == *-* ]]; then prerelease=true; fi
-          # A second run of this job updates the release that the first one made.
-          if gh release view "$tag" >/dev/null; then
+          # A second run of this job updates the draft that the first one made, and never a
+          # published release. This prints one line per release for the tag: true for a draft,
+          # false for a published one. If the call fails, bash -e ends the step here.
+          drafts="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.tag_name == env.GITHUB_REF_NAME) | .draft')"
+          case "$drafts" in
+          "")
+            gh release create "$tag" dist/* --draft --verify-tag --title "$title" \
+              --notes-file "$RUNNER_TEMP/notes.md" --prerelease="$prerelease"
+            ;;
+          true)
             gh release upload "$tag" dist/* --clobber
             gh release edit "$tag" --title "$title" --notes-file "$RUNNER_TEMP/notes.md" \
               --prerelease="$prerelease"
-          else
-            gh release create "$tag" dist/* --draft --verify-tag --title "$title" \
-              --notes-file "$RUNNER_TEMP/notes.md" --prerelease="$prerelease"
-          fi
+            ;;
+          *)
+            echo "$tag is already published or has several releases; nothing was changed" >&2
+            exit 1
+            ;;
+          esac

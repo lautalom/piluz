@@ -33,13 +33,13 @@ pub struct AccountIndex {
 }
 
 impl AccountIndex {
-    pub const FILE_NAME: &'static str = "accounts.json";
+    pub const FILE_NAME: &'static str = private::ACCOUNTS_FILE;
 
     /// Loads the index from `data_dir`; a missing file is an empty index. On Unix, makes an
-    /// existing directory and index file owner-only.
+    /// existing index file owner-only, and `data_dir` too if Piluz has stored data there.
     pub fn load(data_dir: &Path) -> Result<Self, StoreError> {
         let path = data_dir.join(Self::FILE_NAME);
-        private::restrict(data_dir);
+        private::restrict_data_dir(data_dir);
         private::restrict(&path);
         let entries = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice::<IndexFile>(&bytes)?.accounts,
@@ -102,7 +102,7 @@ impl AccountIndex {
     pub fn save(&self) -> Result<(), StoreError> {
         if let Some(data_dir) = self.path.parent() {
             private::create_dir_all(data_dir)?;
-            private::restrict(data_dir);
+            private::restrict_data_dir(data_dir);
         }
         let file = IndexFile {
             version: 1,
@@ -226,6 +226,27 @@ mod tests {
             assert_eq!((mode(&data_dir)?, mode(&file)?), (0o700, 0o600));
         }
         assert_eq!(fs::read_dir(&data_dir)?.count(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unrelated_directory_keeps_its_mode() -> Result<(), StoreError> {
+        use std::os::unix::fs::PermissionsExt;
+        for mode in [0o755, 0o770] {
+            let dir = tempfile::tempdir()?;
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode))?;
+            let index = AccountIndex::load(dir.path())?;
+            let current = || -> std::io::Result<u32> {
+                Ok(fs::metadata(dir.path())?.permissions().mode() & 0o777)
+            };
+            assert_eq!(current()?, mode);
+            // The file itself is private even while the directory is not.
+            index.save()?;
+            assert_eq!(current()?, mode);
+            let file = fs::metadata(dir.path().join(AccountIndex::FILE_NAME))?;
+            assert_eq!(file.permissions().mode() & 0o777, 0o600);
+        }
         Ok(())
     }
 }
