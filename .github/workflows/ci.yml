@@ -36,6 +36,8 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Rune pins
         run: python3 scripts/check_rune_pins.py
