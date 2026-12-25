@@ -240,6 +240,7 @@ fn write_demo_states_pass_the_audit() {
     app.accounts[0].editing = Some(EditMessageState {
         message_id: MessageId(107),
         loading: false,
+        loaded: true,
         saving: false,
         content: DraftText("Composer next: mentions and emoji.".to_owned()),
         error: Some("The server refused the edit.".to_owned()),

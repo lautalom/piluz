@@ -328,6 +328,12 @@ fn m3_writes_reach_another_user_against_docker_zulip() {
     let note = format!("m3 docker upload {nonce}");
     type_draft(&mut pair.alice, &note);
     pair.alice.view.pending_uploads.push(PendingUpload {
+        account: pair
+            .alice
+            .app_state
+            .active_account
+            .clone()
+            .expect("active account"),
         key: topic_key.clone(),
         path: png,
     });

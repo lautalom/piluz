@@ -1616,6 +1616,7 @@ mod write {
             acct.editing = Some(EditMessageState {
                 message_id: MessageId(105),
                 loading: false,
+                loaded: true,
                 saving: false,
                 content: DraftText("lunch at noon".to_owned()),
                 error: None,
@@ -1682,6 +1683,105 @@ mod write {
         press(&mut live.rt, Key::Escape);
         assert!(live.rt.state.pending_actions.is_empty());
         live.rt.click("m105/edit/edit-input");
+        press(&mut live.rt, Key::Escape);
+        assert_eq!(live.apply_actions(), [UiAction::CancelEditMessage]);
+    }
+
+    #[test]
+    fn a_message_that_does_not_load_cannot_be_edited_or_saved() {
+        let mut live = Live::new(demo_app_state());
+        live.rt.click("m105/meta/actions/edit");
+        live.apply_actions();
+        live.input(ModelInput::RawMessageLoaded {
+            account: account(),
+            message_id: MessageId(105),
+            result: Err("Invalid message(s)".to_owned()),
+        });
+        assert_eq!(
+            live.text("m105/edit/edit-error").as_deref(),
+            Some("Invalid message(s)")
+        );
+        assert!(live.rt.find("edit-input").is_none(), "no empty field");
+        assert!(live.rt.find("edit-actions/save").is_none());
+        assert!(!live.rt.state.take_focus_edit_input());
+
+        type_text(&mut live.rt, "typo");
+        press(&mut live.rt, Key::Enter);
+        // Return presses the Edit button again, which still has focus.
+        assert_eq!(
+            take_actions(&mut live.rt),
+            [UiAction::BeginEditMessage(MessageId(105))]
+        );
+        // Even a save that reaches the model does nothing.
+        live.rt.state.pending_actions.extend([
+            UiAction::UpdateEditContent(DraftText("typo".to_owned())),
+            UiAction::SaveEditMessage,
+        ]);
+        let editing = |live: &Live| match &live.app.accounts[0].editing {
+            Some(e) => (e.saving, e.content.0.clone()),
+            None => panic!("the edit is open"),
+        };
+        for action in take_actions(&mut live.rt) {
+            let fx = reduce(&mut live.app, ModelInput::Ui(action));
+            assert!(
+                !fx.iter()
+                    .any(|e| matches!(e, zmodel::Effect::EditMessage { .. })),
+                "{fx:?}"
+            );
+        }
+        assert_eq!(editing(&live), (false, String::new()));
+        live.sync();
+
+        live.rt.click("m105/edit/edit-actions/cancel");
+        assert_eq!(live.apply_actions(), [UiAction::CancelEditMessage]);
+
+        // Edit again, and this time the text arrives.
+        live.rt.click("m105/meta/actions/edit");
+        live.apply_actions();
+        load_edit(&mut live, "the original");
+        focus_edit_input(&mut live);
+        type_text(&mut live.rt, "!");
+        assert_eq!(live.rt.state.edit_box.text.text, "the original!");
+    }
+
+    #[test]
+    fn an_edit_that_failed_before_it_was_shown_asks_for_no_focus() {
+        // Offline the load fails in the same turn, and switching back to an Organization shows
+        // an edit that failed earlier.
+        let mut app = demo_app_state();
+        let mut edit = EditMessageState {
+            message_id: MessageId(105),
+            loading: false,
+            loaded: false,
+            saving: false,
+            content: DraftText::default(),
+            error: Some("Offline.".to_owned()),
+        };
+        app.accounts[0].editing = Some(edit.clone());
+        assert!(!PiluzViewState::from_app_state(&app).take_focus_edit_input());
+        // A refused save keeps the text, and coming back to it takes no focus either.
+        edit.loaded = true;
+        edit.content = DraftText("draft".to_owned());
+        app.accounts[0].editing = Some(edit.clone());
+        assert!(!PiluzViewState::from_app_state(&app).take_focus_edit_input());
+        edit.error = None;
+        app.accounts[0].editing = Some(edit);
+        assert!(PiluzViewState::from_app_state(&app).take_focus_edit_input());
+    }
+
+    #[test]
+    fn escape_takes_back_a_delete_question_before_it_cancels_an_edit() {
+        let mut live = Live::new(demo_app_state());
+        live.rt.click("m105/meta/actions/edit");
+        live.apply_actions();
+        load_edit(&mut live, "draft");
+        live.rt.click("m105/meta/actions/delete");
+        assert!(live.rt.find("m105/confirm").is_some());
+        press(&mut live.rt, Key::Escape);
+        assert_eq!(live.rt.state.confirm_delete, None);
+        frames(&mut live.rt, 30);
+        assert!(live.rt.find("m105/confirm").is_none());
+        assert!(live.rt.state.pending_actions.is_empty(), "the edit is open");
         press(&mut live.rt, Key::Escape);
         assert_eq!(live.apply_actions(), [UiAction::CancelEditMessage]);
     }
@@ -1775,6 +1875,7 @@ mod write {
         let editing = |content: &str| zmodel::EditMessageState {
             message_id: MessageId(105),
             loading: false,
+            loaded: true,
             saving: false,
             content: DraftText(content.to_owned()),
             error: None,
@@ -1977,6 +2078,7 @@ mod write {
         assert_eq!(
             rt.state.drain_uploads(),
             [PendingUpload {
+                account: account(),
                 key: open_key(),
                 path: picked,
             }]
@@ -2002,7 +2104,108 @@ mod write {
             uploads.iter().map(|u| u.path.clone()).collect::<Vec<_>>(),
             dropped
         );
-        assert!(uploads.iter().all(|u| u.key == open_key()));
+        assert!(
+            uploads
+                .iter()
+                .all(|u| u.key == open_key() && u.account == account())
+        );
+    }
+
+    /// The demo Organization, active, and "labs" with a Conversation of its own open.
+    fn two_organizations() -> Live {
+        let mut app = crate::demo_daily_driver_app_state();
+        let papers = ConversationKey::channel_topic(ChannelId(4), "papers");
+        app.accounts[1].set_active_view(Some(zmodel::ActiveView::Conversation(papers)));
+        Live::new(app)
+    }
+
+    fn labs() -> AccountId {
+        AccountId("labs".to_owned())
+    }
+
+    fn switch_to_labs(live: &mut Live) {
+        live.rt.click(&format!("org-{}", labs()));
+        assert_eq!(live.apply_actions(), [UiAction::SelectAccount(labs())]);
+        assert_ne!(live.rt.state.active_draft_key(), Some(open_key()));
+    }
+
+    #[test]
+    fn a_file_picked_after_switching_organization_stays_with_the_first_one() {
+        let mut live = two_organizations();
+        live.rt.click("composer/controls/attach");
+        switch_to_labs(&mut live);
+        let picked = PathBuf::from("/tmp/zune-test/report.pdf");
+        assert!(live.rt.resolve_file_dialog(Some(picked.clone())).is_ok());
+        frames(&mut live.rt, 2);
+        assert_eq!(
+            live.rt.state.drain_uploads(),
+            [PendingUpload {
+                account: account(),
+                key: open_key(),
+                path: picked.clone(),
+            }]
+        );
+
+        // A dropped file belongs to the Organization on screen.
+        live.rt.drop_files(vec![picked], live.rt.find("composer"));
+        frames(&mut live.rt, 2);
+        let uploads = live.rt.state.drain_uploads();
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0].account, labs());
+        assert_eq!(
+            Some(&uploads[0].key),
+            live.rt.state.active_draft_key().as_ref()
+        );
+    }
+
+    #[test]
+    fn a_file_picker_answer_leaves_another_organizations_error_alone() {
+        // The failure belongs to the Organization the picker was opened in.
+        let mut live = two_organizations();
+        live.rt.click("composer/controls/attach");
+        switch_to_labs(&mut live);
+        live.rt.refuse_file_dialog("no portal");
+        frames(&mut live.rt, 2);
+        assert_eq!(live.rt.state.composer.attach_error, None);
+
+        // Nor does cancelling clear what this one shows.
+        let mut live = two_organizations();
+        live.rt.click("composer/controls/attach");
+        switch_to_labs(&mut live);
+        live.rt.state.composer.attach_error = Some("labs".to_owned());
+        assert!(live.rt.resolve_file_dialog(None).is_ok());
+        frames(&mut live.rt, 2);
+        assert_eq!(live.rt.state.composer.attach_error.as_deref(), Some("labs"));
+    }
+
+    #[test]
+    fn a_second_attach_press_waits_for_the_open_file_picker() {
+        let mut live = Live::new(demo_app_state());
+        live.rt.click("composer/controls/attach");
+        live.rt.click("composer/controls/attach");
+        frames(&mut live.rt, 2);
+        assert!(live.rt.file_dialog().is_some());
+        assert_eq!(live.rt.state.composer.attach_error, None);
+
+        // Not even after signing out and in again with the picker still open.
+        live.app.active_account = None;
+        live.sync();
+        live.app.active_account = Some(account());
+        live.sync();
+        live.rt.click("composer/controls/attach");
+        frames(&mut live.rt, 2);
+        assert_eq!(live.rt.state.composer.attach_error, None);
+
+        assert!(
+            live.rt
+                .resolve_file_dialog(Some(PathBuf::from("/tmp/a.png")))
+                .is_ok()
+        );
+        frames(&mut live.rt, 2);
+        assert_eq!(live.rt.state.drain_uploads().len(), 1);
+        // The answer lets the button work again.
+        live.rt.click("composer/controls/attach");
+        assert!(live.rt.file_dialog().is_some());
     }
 
     #[test]
@@ -2022,13 +2225,14 @@ mod write {
             v.set_locale(locale);
             let mut rt = runtime(v);
             rt.click("composer/controls/attach");
-            // Rune answers a second dialog with an error while the first is open.
-            rt.click("composer/controls/attach");
+            // What Rune does on a desktop where no dialog can open.
+            rt.refuse_file_dialog("no portal");
             frames(&mut rt, 2);
             assert_eq!(rt.state.composer.attach_error.as_deref(), Some(expected));
             assert!(rt.find("attach-error").is_some());
 
-            // The first dialog did open, so its answer clears the message.
+            // A dialog that does open clears the message, even when it is cancelled.
+            rt.click("composer/controls/attach");
             assert!(rt.resolve_file_dialog(None).is_ok());
             frames(&mut rt, 2);
             assert_eq!(rt.state.composer.attach_error, None);
@@ -2182,6 +2386,7 @@ mod write {
             p.search.replace_text(SECRET_SEARCH);
         }
         view.pending_uploads.push(PendingUpload {
+            account: account(),
             key: DraftKey::Conversation(ConversationKey::channel_topic(
                 ChannelId(3),
                 "secret topic in a key",
@@ -2982,7 +3187,8 @@ mod daily_driver {
         live.change(|acct| acct.apply_feed_page(page, false));
         assert!(live.rt.find("composer/hint").is_some());
         assert!(
-            live.rt.find("composer-overlays").is_none(),
+            live.rt.find("emoji-overlay").is_none()
+                && live.rt.find("write-error-overlay").is_none(),
             "no empty wrapper"
         );
 
@@ -3095,6 +3301,7 @@ mod daily_driver {
             acct.editing = Some(EditMessageState {
                 message_id: MessageId(105),
                 loading: false,
+                loaded: true,
                 saving: false,
                 content: DraftText("/todo M1 launch checklist".to_owned()),
                 error: None,

@@ -280,6 +280,40 @@ fn search_ignores_accents() {
 }
 
 #[test]
+fn return_opens_the_name_spelled_as_typed() {
+    const IVAN_PLAIN: UserId = UserId(50);
+    const IVAN_ACCENTED: UserId = UserId(51);
+    let mut app = app();
+    for (id, name) in [(IVAN_PLAIN, "Ivan Petrov"), (IVAN_ACCENTED, "Iván García")] {
+        app.accounts[0].users.insert(
+            id,
+            UserSummary {
+                id,
+                full_name: name.to_owned(),
+                is_bot: false,
+                is_active: true,
+            },
+        );
+    }
+    for (query, expected, order) in [
+        ("iván", IVAN_ACCENTED, ["Iván García", "Ivan Petrov"]),
+        ("ivan", IVAN_PLAIN, ["Ivan Petrov", "Iván García"]),
+    ] {
+        let mut rt = runtime(PiluzViewState::from_app_state(&app));
+        rt.click("new-dm");
+        frames(&mut rt, 3);
+        type_text(&mut rt, query);
+        assert_eq!(names(&rt), order, "{query}");
+        press(&mut rt, Key::Enter);
+        let opened = opened_conversation(&mut rt);
+        assert!(
+            matches!(opened.as_slice(), [users] if users.contains(&expected)),
+            "{query}: {opened:?}"
+        );
+    }
+}
+
+#[test]
 fn starting_a_conversation_leaves_a_new_topic_and_focuses_the_composer() {
     let mut live = Live::new(app());
     live.rt.click("channel-3/new-topic");

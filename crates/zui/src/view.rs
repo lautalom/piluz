@@ -51,7 +51,7 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(org_rail::<S>(&p, v, sidebar_shown));
+        .child(org_rail::<S>(&p, v, sidebar_shown, narrow));
     let panes = if v.login.open {
         panes.child(login_view::<S>(&p, v))
     } else if narrow && sidebar_shown {
@@ -77,6 +77,11 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
         .w_full()
         .h_full()
         .fill(p.window)
+        // The view reads the width itself, so noting it here redraws nothing.
+        .on_layout_tx(|s: &mut S, [_, _, width, _], tx| {
+            s.view_state_mut().narrow_window = width < NARROW_WINDOW;
+            tx.live_only();
+        })
         .on_key_preview(shortcuts::preview_key::<S>)
         .key_layer(shortcuts::layer_key::<S>)
         .child(panes)
@@ -171,7 +176,12 @@ pub(crate) fn format_message_time(
     tr.date_time(sent_ms, skeleton, tz)
 }
 
-fn org_rail<S: HasViewState>(p: &Palette, v: &PiluzViewState, sidebar_shown: bool) -> El {
+fn org_rail<S: HasViewState>(
+    p: &Palette,
+    v: &PiluzViewState,
+    sidebar_shown: bool,
+    narrow: bool,
+) -> El {
     let tr = v.tr();
     let monogram = el()
         .key("monogram")
@@ -224,7 +234,12 @@ fn org_rail<S: HasViewState>(p: &Palette, v: &PiluzViewState, sidebar_shown: boo
             .gap(3.0)
             .center()
             .hover(p.raised)
-            .on_press(move |s: &mut S| s.view_state_mut().sidebar_open = Some(!sidebar_shown))
+            .on_press(move |s: &mut S| {
+                let show = !sidebar_shown;
+                // Going back to what this width shows anyway is no choice to keep, or it would
+                // stick at the other width.
+                s.view_state_mut().sidebar_open = (show == narrow).then_some(show);
+            })
             .child(bar("top"))
             .child(bar("middle"))
             .child(bar("bottom"))
@@ -241,10 +256,11 @@ fn org_rail<S: HasViewState>(p: &Palette, v: &PiluzViewState, sidebar_shown: boo
         .fill(p.rail)
         .border_sides([0.0, 1.0, 0.0, 0.0], p.hairline)
         .child(monogram)
+        // Above the tiles, which can run past the bottom of a short window.
+        .children(toggle_sidebar)
         .child(el().key("rail-divider").w(24.0).h(1.0).fill(p.hairline))
         .children(tiles)
         .child(add)
-        .children(toggle_sidebar)
 }
 
 fn org_tile<S: HasViewState>(p: &Palette, tr: Tr, org: &OrgRailItem) -> El {
@@ -691,15 +707,13 @@ fn message_actions<S: HasViewState>(p: &Palette, tr: Tr, m: &MessageRow) -> El {
 }
 
 fn confirm_delete_row<S: HasViewState>(p: &Palette, tr: Tr, id: zmodel::MessageId) -> El {
-    let clear = |s: &mut S| {
-        let v = s.view_state_mut();
-        v.confirm_delete = None;
-        v.messages_version = v.messages_version.wrapping_add(1);
-    };
+    let clear = |s: &mut S| s.view_state_mut().cancel_delete();
     row()
         .key("confirm")
         .role("alertdialog")
         .label(t!(tr, "message.confirm_delete"))
+        .w_full()
+        .flex_wrap()
         .gap(8.0)
         .px(10.0)
         .py(6.0)
@@ -712,6 +726,8 @@ fn confirm_delete_row<S: HasViewState>(p: &Palette, tr: Tr, id: zmodel::MessageI
                 .key("text")
                 .font(SMALL)
                 .color(p.text)
+                .max_w_full()
+                .wrap()
                 .a11y_hidden(),
         )
         .child(
@@ -770,6 +786,23 @@ fn edit_area<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
             .w_full()
             .wrap()
     });
+    let cancel = action_button(
+        p,
+        "cancel",
+        t!(tr, "message.cancel"),
+        t!(tr, "message.cancel_edit"),
+    )
+    .on_press(push_action::<S>(UiAction::CancelEditMessage));
+    // The message's text never arrived. A field here would start empty, and saving it would
+    // replace the message.
+    if !eb.loaded {
+        return col()
+            .key("edit")
+            .w_full()
+            .gap(6.0)
+            .children(error)
+            .child(row().key("edit-actions").gap(6.0).child(cancel));
+    }
     col()
         .key("edit")
         .w_full()
@@ -819,15 +852,7 @@ fn edit_area<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                     .disabled(eb.saving)
                     .on_press(save),
                 )
-                .child(
-                    action_button(
-                        p,
-                        "cancel",
-                        t!(tr, "message.cancel"),
-                        t!(tr, "message.cancel_edit"),
-                    )
-                    .on_press(push_action::<S>(UiAction::CancelEditMessage)),
-                ),
+                .child(cancel),
         )
 }
 
@@ -1256,20 +1281,17 @@ fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact: bool)
         composer::composer::<S>(p, v)
     };
     // The emoji picker (reactions work in every view) and the write-error banner, outside the
-    // composer so the read-only views show them. The wrapper exists only while one is open.
-    let overlays: Vec<El> = composer::emoji_picker::<S>(p, v)
-        .into_iter()
-        .chain(composer::write_error_banner::<S>(p, v))
-        .collect();
-    let overlays = (!overlays.is_empty()).then(|| {
-        col()
-            .key("composer-overlays")
-            .w_full()
-            .px(20.0)
-            .pb(6.0)
-            .gap(6.0)
-            .children(overlays)
+    // composer so the read-only views show them. Each wrapper exists only while its content is
+    // open, and only the picker's gives up height to a long Draft.
+    let overlay = |key: &'static str| col().key(key).w_full().px(20.0).pb(6.0);
+    let picker = composer::emoji_picker::<S>(p, v).map(|picker| {
+        overlay("emoji-overlay")
+            .shrink()
+            .min_h(composer::EMOJI_PICKER_MIN_HEIGHT + 6.0)
+            .child(picker)
     });
+    let write_error = composer::write_error_banner::<S>(p, v)
+        .map(|banner| overlay("write-error-overlay").child(banner));
     col()
         .key("conversation")
         .role("main")
@@ -1283,7 +1305,8 @@ fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact: bool)
         .children(local_badge)
         .child(body)
         .children(typing)
-        .children(overlays)
+        .children(picker)
+        .children(write_error)
         .child(composer)
 }
 

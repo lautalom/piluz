@@ -299,6 +299,7 @@ fn m3_edits_and_uploads_never_reach_the_log() {
     let editing = EditMessageState {
         message_id: MessageId(42),
         loading: false,
+        loaded: true,
         saving: true,
         content: DraftText(BODY.to_owned()),
         error: Some("swordfish error detail".to_owned()),

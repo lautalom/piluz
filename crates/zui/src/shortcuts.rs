@@ -106,10 +106,10 @@ fn select_account(v: &mut PiluzViewState, index: usize) -> bool {
     true
 }
 
-/// Escape closes the innermost open thing: the shortcuts help, the Direct Message picker, the
-/// emoji picker, the autocomplete popup, the message edit box, then the search (cleared, or
-/// unfocused when already empty). Returns false when none of those is open, so Escape keeps its
-/// default meaning.
+/// Escape closes the innermost open thing: the shortcuts help, the Direct Message picker, a
+/// sidebar that covers the Conversation, the emoji picker, the autocomplete popup, a Delete
+/// confirmation, the message edit box, then the search (cleared, or unfocused when already
+/// empty). Returns false when none of those is open, so Escape keeps its default meaning.
 fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
     if v.show_shortcuts_help {
         v.show_shortcuts_help = false;
@@ -117,6 +117,11 @@ fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
     }
     if v.dm_picker.is_some() {
         v.dm_picker = None;
+        return true;
+    }
+    // Everything below is in the Conversation, out of sight.
+    if v.sidebar_covers_conversation() {
+        v.leave_sidebar();
         return true;
     }
     if v.emoji_picker.is_some() {
@@ -129,6 +134,10 @@ fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
     }
     if v.login.open {
         return false;
+    }
+    if v.confirm_delete.is_some() {
+        v.cancel_delete();
+        return true;
     }
     if v.edit_box_shown() && (tx.focus_within(EDIT_INPUT) || !tx.text_focused()) {
         v.pending_actions.push(UiAction::CancelEditMessage);
@@ -203,6 +212,7 @@ fn single_key(v: &mut PiluzViewState, key: &str, tx: &mut Tx) -> bool {
         "a" => open_view(v, ActiveView::CombinedFeed),
         "*" => open_view(v, ActiveView::Starred),
         "@" => open_view(v, ActiveView::Mentions),
+        "/" if uncover_conversation(v) => tx.focus_when_shown(SEARCH_INPUT, true),
         "/" => tx.focus(SEARCH_INPUT, true),
         "j" => v.move_message_selection(1),
         "k" => v.move_message_selection(-1),
@@ -224,9 +234,20 @@ pub(crate) fn open_view(v: &mut PiluzViewState, view: ActiveView) {
     v.pending_actions.push(UiAction::OpenView(view));
 }
 
+/// Closes a sidebar that covers the Conversation. Returns whether there was one: the
+/// Conversation's fields are then not on screen yet, and focus has to wait for them.
+fn uncover_conversation(v: &mut PiluzViewState) -> bool {
+    let covered = v.sidebar_covers_conversation();
+    if covered {
+        v.leave_sidebar();
+    }
+    covered
+}
+
 /// In a feed with a selected message, opens that message's Conversation; otherwise focuses
 /// the composer.
 fn reply(v: &mut PiluzViewState, tx: &mut Tx) {
+    let covered = uncover_conversation(v);
     if v.is_feed_view()
         && let Some(m) = v
             .selected_message_index
@@ -236,7 +257,11 @@ fn reply(v: &mut PiluzViewState, tx: &mut Tx) {
         v.pending_actions.push(UiAction::OpenConversation(key));
         return;
     }
-    tx.focus_in("composer", "body", true);
+    if covered {
+        tx.focus_when_shown_in("composer", "body", true);
+    } else {
+        tx.focus_in("composer", "body", true);
+    }
 }
 
 /// Starts a new Topic in the open Conversation's Channel.

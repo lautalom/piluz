@@ -32,11 +32,15 @@ use crate::theme::{BODY, HEADING, Palette, SMALL};
 pub const AUTOCOMPLETE_LIMIT: usize = 8;
 /// Emoji the picker shows for one search.
 pub const EMOJI_PICKER_LIMIT: usize = 48;
+/// The height the emoji picker shrinks to when a long Draft needs the room: its title, its search
+/// field, and one row of emoji.
+pub(crate) const EMOJI_PICKER_MIN_HEIGHT: f32 = 120.0;
 
-/// A file the user attached to a Draft, waiting for `app` to upload it. `Debug` prints the
-/// path's length, never the path.
+/// A file the user attached to a Draft of `account`, waiting for `app` to upload it there, even
+/// when another Organization is active by then. `Debug` prints the path's length, never the path.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PendingUpload {
+    pub account: AccountId,
     pub key: DraftKey,
     pub path: PathBuf,
 }
@@ -44,6 +48,7 @@ pub struct PendingUpload {
 impl fmt::Debug for PendingUpload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PendingUpload")
+            .field("account", &self.account)
             .field("key", &DebugDraftKey(&self.key))
             .field("path_len", &self.path.as_os_str().len())
             .finish()
@@ -162,6 +167,8 @@ pub struct ComposerState {
     pub write_error: Option<String>,
     /// The file picker could not open.
     pub attach_error: Option<String>,
+    /// The file picker is on screen, or about to be. Only one opens at a time.
+    pub(crate) file_dialog_open: bool,
     pub autocomplete: Option<AutocompleteState>,
     pub sources: AutocompleteSources,
     account: Option<AccountId>,
@@ -197,6 +204,7 @@ impl fmt::Debug for ComposerState {
                 &matches!(self.upload_state, UploadState::Failed { .. }),
             )
             .field("has_write_error", &self.write_error.is_some())
+            .field("file_dialog_open", &self.file_dialog_open)
             .field("autocomplete", &self.autocomplete)
             .field("sources", &self.sources)
             .field("drafts", &self.drafts.len())
@@ -210,6 +218,8 @@ impl fmt::Debug for ComposerState {
 pub struct EditBoxState {
     pub message_id: Option<MessageId>,
     pub loading: bool,
+    /// `text` came from the message. When loading failed there is nothing to edit.
+    pub loaded: bool,
     pub saving: bool,
     pub error: Option<String>,
     pub text: TextEdit,
@@ -224,6 +234,7 @@ impl fmt::Debug for EditBoxState {
         f.debug_struct("EditBoxState")
             .field("message_id", &self.message_id)
             .field("loading", &self.loading)
+            .field("loaded", &self.loaded)
             .field("saving", &self.saving)
             .field("has_error", &self.error.is_some())
             .field("text_len", &self.text.text.len())
@@ -276,6 +287,11 @@ impl PiluzViewState {
         self.composer.mode.as_ref().map(ComposerMode::draft_key)
     }
 
+    /// The Account and Draft a file attached now belongs to.
+    fn upload_target(&self) -> Option<(AccountId, DraftKey)> {
+        Some((self.composer.account.clone()?, self.active_draft_key()?))
+    }
+
     /// Files attached since the last call, for `app` to upload.
     pub fn drain_uploads(&mut self) -> Vec<PendingUpload> {
         std::mem::take(&mut self.pending_uploads)
@@ -287,12 +303,14 @@ impl PiluzViewState {
         std::mem::take(&mut self.edit_box.pending_focus)
     }
 
-    /// Whether the message being edited is in the open list, with its text loaded or not. The
-    /// model keeps an edit open when the user moves to another view.
+    /// Whether the message being edited is in the open list, with its text loaded or not, and no
+    /// sidebar covers the list. The model keeps an edit open when the user moves to another view.
     pub(crate) fn edit_box_shown(&self) -> bool {
-        self.edit_box
-            .message_id
-            .is_some_and(|id| self.conversation.messages.iter().any(|m| m.id == id))
+        !self.sidebar_covers_conversation()
+            && self
+                .edit_box
+                .message_id
+                .is_some_and(|id| self.conversation.messages.iter().any(|m| m.id == id))
     }
 
     /// Queues `EditDraft`, `SetNewTopicName`, and `UpdateEditContent` for text that changed
@@ -332,7 +350,7 @@ impl PiluzViewState {
         // The model ignores `UpdateEditContent` while a save is in flight, so nothing is sent
         // then; the edit box is read-only meanwhile.
         if eb.message_id.is_some()
-            && !eb.loading
+            && eb.loaded
             && !eb.saving
             && eb.text.text != eb.last_emitted_edit
         {
@@ -532,7 +550,10 @@ impl PiluzViewState {
         self.status.has_accounts = !app.accounts.is_empty();
         let Some(acct) = app.active() else {
             let signed_out_now = self.composer.account.is_some();
-            self.composer = ComposerState::default();
+            self.composer = ComposerState {
+                file_dialog_open: self.composer.file_dialog_open,
+                ..ComposerState::default()
+            };
             self.clear_account_ui();
             self.load_composer_text();
             self.sync_edit_box(None, signed_out_now);
@@ -605,10 +626,12 @@ impl PiluzViewState {
         let eb = &mut self.edit_box;
         let message_id = editing.map(|e| e.message_id);
         let loading = editing.is_some_and(|e| e.loading);
+        let loaded = editing.is_some_and(|e| e.loaded);
         let saving = editing.is_some_and(|e| e.saving);
         let error = editing.and_then(|e| e.error.clone());
         let changed = eb.message_id != message_id
             || eb.loading != loading
+            || eb.loaded != loaded
             || eb.saving != saving
             || eb.error != error;
         // Forcing matters only when an edit box is open: the same message ID in another
@@ -616,23 +639,21 @@ impl PiluzViewState {
         if !changed && !(force && message_id.is_some()) {
             return;
         }
-        let reload = force || eb.message_id != message_id || (eb.loading && !loading);
+        let reload = force || eb.message_id != message_id || eb.loaded != loaded;
         if reload {
             let content = editing.map(|e| e.content.0.clone()).unwrap_or_default();
             if eb.text.text != content {
                 eb.text.replace_text(content.clone());
             }
-            if message_id.is_some() && !loading {
+            if loaded {
                 eb.text.set_caret(content.len());
-                eb.pending_focus = true;
             }
+            eb.pending_focus = loaded && error.is_none();
             eb.last_emitted_edit = content;
-        }
-        if message_id.is_none() {
-            eb.pending_focus = false;
         }
         eb.message_id = message_id;
         eb.loading = loading;
+        eb.loaded = loaded;
         eb.saving = saving;
         eb.error = error;
         if message_id.is_some() {
@@ -935,7 +956,10 @@ pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
             )
             .key("glyph")
             .font(HEADING)
-            .color(p.text),
+            .color(p.text)
+            .min_w(0.0)
+            .max_w_full()
+            .truncate(),
         };
         let label = entry.name().to_owned();
         el().key(format!("emoji-{i}"))
@@ -943,6 +967,7 @@ pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
             .label(label.clone())
             .help(format!(":{label}:"))
             .min_w(32.0)
+            .max_w_full()
             .h(32.0)
             .px(4.0)
             .radius(6.0)
@@ -984,6 +1009,8 @@ pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
             .role("dialog")
             .label(title)
             .w_full()
+            .shrink()
+            .min_h(EMOJI_PICKER_MIN_HEIGHT)
             .max_h(260.0)
             .padding(8.0)
             .gap(6.0)
@@ -1040,25 +1067,30 @@ fn composer_topic<S: HasViewState>(s: &mut S) -> &mut TextEdit {
     &mut s.view_state_mut().composer.new_topic
 }
 
+/// Opens the file picker for the active Draft. The user can switch Organization while it is open,
+/// so the answer goes to the Account the picker was opened in.
 fn attach<S: HasViewState>(s: &mut S, tx: &mut Tx) {
-    let Some(key) = s.view_state().active_draft_key() else {
+    let v = s.view_state_mut();
+    if v.composer.file_dialog_open {
+        return;
+    }
+    let Some((account, key)) = v.upload_target() else {
         return;
     };
+    v.composer.file_dialog_open = true;
     tx.open_file(
         FileDialogOptions::default(),
         move |s: &mut S, result, _tx: &mut Tx| {
             let v = s.view_state_mut();
-            match result {
-                Ok(Some(path)) => {
-                    v.composer.attach_error = None;
-                    v.pending_uploads.push(PendingUpload { key, path });
-                }
-                Ok(None) => v.composer.attach_error = None,
+            v.composer.file_dialog_open = false;
+            if v.composer.account.as_ref() == Some(&account) {
                 // Rune's error text is for developers.
-                Err(_) => {
-                    v.composer.attach_error =
-                        Some(t!(v.tr(), "composer.attach_unavailable").to_owned());
-                }
+                v.composer.attach_error = result
+                    .is_err()
+                    .then(|| t!(v.tr(), "composer.attach_unavailable").to_owned());
+            }
+            if let Ok(Some(path)) = result {
+                v.pending_uploads.push(PendingUpload { account, key, path });
             }
         },
     );
@@ -1067,11 +1099,12 @@ fn attach<S: HasViewState>(s: &mut S, tx: &mut Tx) {
 /// Queues every dropped file for the active Draft.
 pub(crate) fn drop_files<S: HasViewState>(s: &mut S, paths: &[PathBuf], _tx: &mut Tx) {
     let v = s.view_state_mut();
-    let Some(key) = v.active_draft_key() else {
+    let Some((account, key)) = v.upload_target() else {
         return;
     };
     v.pending_uploads
         .extend(paths.iter().map(|path| PendingUpload {
+            account: account.clone(),
             key: key.clone(),
             path: path.clone(),
         }));
@@ -1118,13 +1151,17 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
             row()
                 .key("new-topic-row")
                 .w_full()
+                .flex_wrap()
                 .gap(8.0)
                 .center_y()
                 .child(
                     text(t!(tr, "sidebar.new_topic_in", channel = channel_name))
                         .key("title")
                         .font(SMALL)
-                        .color(p.text_muted),
+                        .color(p.text_muted)
+                        .min_w(0.0)
+                        .max_w_full()
+                        .truncate(),
                 )
                 .child(
                     text_input(&c.new_topic, BODY)
@@ -1135,7 +1172,7 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                         .dir(Direction::Auto)
                         .color(p.text)
                         .grow(1.0)
-                        .min_w(0.0)
+                        .min_w(160.0)
                         .h(30.0)
                         .px(8.0)
                         .align_y(Align::Center)

@@ -2,8 +2,11 @@
 //! the full emoji picker at 941x508, and the whole window at 461x508, a tiled third of a screen.
 
 use rune::{A11yAuditOptions, ElementInfo, Env, Key, KeyEvent, Runtime, TextEdit, row, text};
-use zmodel::{ActiveView, CustomEmoji, UiAction};
+use zmodel::{
+    ActiveView, ChannelId, CustomEmoji, DraftText, EditMessageState, MessageId, UiAction,
+};
 
+use crate::composer::EMOJI_PICKER_MIN_HEIGHT;
 use crate::tests::{frames, tap};
 use crate::{
     EMOJI_PICKER_LIMIT, EmojiPickerTarget, PiluzViewState, SsoMethodItem,
@@ -381,4 +384,315 @@ fn the_sidebar_takes_turns_with_the_conversation_in_a_tiled_window() {
     assert!(rt.find("panes/sidebar").is_none());
     rt.click("toggle-sidebar");
     assert!(rt.find("panes/sidebar").is_some() && rt.find("panes/conversation").is_some());
+}
+
+#[test]
+fn a_delete_question_fits_in_a_tiled_window_in_every_locale() {
+    let window = [0.0, 0.0, TILED.0, TILED.1];
+    for locale in supported_locales() {
+        let mut v = PiluzViewState::demo_write();
+        v.set_locale(locale);
+        v.composer.autocomplete = None;
+        v.confirm_delete = Some(MessageId(107));
+        let mut rt = sized(v, TILED);
+        assert_apart(
+            &rt,
+            locale,
+            window,
+            &["confirm/text", "confirm-delete", "cancel-delete"],
+        );
+        assert_audit_clean(&rt, locale);
+        if *locale == "el" {
+            println!("delete, el: {:?}", element(&rt, "m107/confirm").rect);
+            rt.click("cancel-delete");
+            assert_eq!(rt.state.confirm_delete, None);
+        } else {
+            press(&mut rt, Key::Escape);
+            assert_eq!(rt.state.confirm_delete, None, "{locale}");
+        }
+        assert!(rt.state.pending_actions.is_empty());
+    }
+}
+
+#[test]
+fn the_login_card_fits_in_a_tiled_window_in_every_locale() {
+    for locale in supported_locales() {
+        for (what, mut v) in [
+            ("sso", three_methods()),
+            ("api key", PiluzViewState::default()),
+        ] {
+            v.login.open = true;
+            v.set_locale(locale);
+            let rt = sized(v, TILED);
+            let pane = element(&rt, "panes/login").rect;
+            let card = element(&rt, "login-card").rect;
+            assert!(
+                card[0] >= pane[0] + 15.5 && card[0] + card[2] <= pane[0] + pane[2] - 15.5,
+                "{locale} {what}: {card:?} in {pane:?}"
+            );
+            for e in rt.elements() {
+                let [x, _, w, _] = e.rect;
+                if !e.exiting && e.path.contains("login-card/") {
+                    assert!(
+                        x >= card[0] - 0.5 && x + w <= card[0] + card[2] + 0.5,
+                        "{locale} {what}: {} {:?} leaves {card:?}",
+                        e.path,
+                        e.rect
+                    );
+                }
+            }
+            assert_audit_clean(&rt, locale);
+            if *locale == "en" {
+                println!("login card, {what}: {card:?}");
+            }
+        }
+    }
+    // A wide window keeps the widths it had.
+    let rt = sized(three_methods(), SHORT);
+    assert_eq!(element(&rt, "login-card").rect[2], 480.0);
+}
+
+#[test]
+fn a_new_topic_fits_in_a_tiled_window_in_every_locale() {
+    let window = [0.0, 0.0, TILED.0, TILED.1];
+    for channel in [
+        "general",
+        "a-channel-name-26-chars-xx",
+        &"long-name-".repeat(6),
+    ] {
+        for locale in supported_locales() {
+            let mut v = PiluzViewState::demo_daily_driver();
+            v.set_locale(locale);
+            v.enter_new_topic(ChannelId(3), channel.to_owned());
+            let rt = sized(v, TILED);
+            assert_apart(
+                &rt,
+                locale,
+                window,
+                &[
+                    "new-topic-row/title",
+                    "topic-name",
+                    "leave-new-topic",
+                    "composer/body",
+                    "controls/send",
+                    "status-bar",
+                ],
+            );
+            let field = element(&rt, "topic-name").rect;
+            assert!(field[2] >= 159.5, "{locale}: {field:?}");
+            // The field and Cancel move to a second line before the Channel's name is cut short.
+            let title = element(&rt, "new-topic-row/title").rect;
+            assert!(
+                channel == "general" || title[2] >= 180.0,
+                "{locale}: {title:?}"
+            );
+            assert_audit_clean(&rt, locale);
+            if *locale == "de" {
+                println!("{channel}, de: topic field {field:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_long_draft_shrinks_the_emoji_picker_before_it_hides_send() {
+    let window = [0.0, 0.0, TILED.0, TILED.1];
+    for lines in [1, 5, 8, 14] {
+        let mut v = PiluzViewState::demo_daily_driver();
+        v.composer.body = TextEdit::new(vec!["a line of text"; lines].join("\n"));
+        v.open_emoji_picker(EmojiPickerTarget::Composer);
+        let mut rt = sized(v, TILED);
+        let picker = element(&rt, "emoji-picker").rect;
+        println!(
+            "{lines} lines: picker {picker:?}, send {:?}",
+            element(&rt, "controls/send").rect
+        );
+        assert!(picker[3] >= EMOJI_PICKER_MIN_HEIGHT - 0.5, "{picker:?}");
+        assert_apart(
+            &rt,
+            "window",
+            window,
+            &[
+                "conversation-header",
+                "emoji-picker",
+                "composer/body",
+                "controls/attach",
+                "controls/emoji",
+                "controls/send",
+                "status-bar",
+            ],
+        );
+        assert_apart(
+            &rt,
+            "picker",
+            picker,
+            &["emoji-header", "emoji-search", "emoji-scroll"],
+        );
+        assert!(element(&rt, "emoji-search").rect[3] >= 29.5);
+        assert!(element(&rt, "emoji-scroll").rect[3] >= 24.0);
+        rt.click("emoji-grid/emoji-0");
+        assert!(rt.state.emoji_picker.is_none());
+    }
+}
+
+#[test]
+fn many_organizations_leave_the_sidebar_button_in_reach() {
+    let mut v = busy_header("en");
+    let tile = v.organizations[1].clone();
+    for i in 0..14 {
+        let mut org = tile.clone();
+        org.account_id = zmodel::AccountId(format!("extra-{i}"));
+        v.organizations.push(org);
+    }
+    let mut rt = sized(v, TILED);
+    assert_apart(
+        &rt,
+        "rail",
+        [0.0, 0.0, TILED.0, TILED.1],
+        &["toggle-sidebar", "org-demo", "status-bar"],
+    );
+    let [_, _, w, h] = element(&rt, "toggle-sidebar").rect;
+    assert_eq!((w, h), (40.0, 40.0));
+    rt.click("toggle-sidebar");
+    assert!(rt.find("panes/sidebar").is_some());
+}
+
+#[test]
+fn a_long_custom_emoji_name_stays_inside_the_picker() {
+    let mut app = demo_daily_driver_app_state();
+    app.accounts[0].set_custom_emoji(vec![CustomEmoji {
+        id: "1".to_owned(),
+        name: "x".repeat(64),
+        source_url: "/user_avatars/2/emoji/images/1.png".to_owned(),
+        deactivated: false,
+    }]);
+    for size in [TILED, SHORT] {
+        let mut v = PiluzViewState::from_app_state(&app);
+        v.open_emoji_picker(EmojiPickerTarget::Composer);
+        if let Some(picker) = &mut v.emoji_picker {
+            picker.search.replace_text("xxx");
+        }
+        let rt = sized(v, size);
+        let grid = element(&rt, "emoji-grid").rect;
+        for key in ["emoji-grid/emoji-0", "emoji-0/glyph"] {
+            let rect = element(&rt, key).rect;
+            assert!(within(rect, grid), "{size:?}: {key} {rect:?} in {grid:?}");
+        }
+    }
+}
+
+fn press(rt: &mut Runtime<PiluzViewState>, key: Key) {
+    rt.key(KeyEvent::from(key));
+    frames(rt, 2);
+}
+
+fn resize(rt: &mut Runtime<PiluzViewState>, size: (f32, f32)) {
+    rt.set_viewport(size, 1.0);
+    settle(rt);
+}
+
+/// Which of the sidebar and the Conversation are on screen.
+fn panes(rt: &Runtime<PiluzViewState>) -> (bool, bool) {
+    (
+        rt.find("panes/sidebar").is_some(),
+        rt.find("panes/conversation").is_some(),
+    )
+}
+
+#[test]
+fn a_sidebar_choice_does_not_stick_at_another_width() {
+    // Opened and closed while narrow, shown when wide, hidden when narrow again.
+    let mut rt = sized(busy_header("en"), TILED);
+    rt.click("toggle-sidebar");
+    assert_eq!(panes(&rt), (true, false));
+    rt.click("toggle-sidebar");
+    assert_eq!(panes(&rt), (false, true));
+    resize(&mut rt, SHORT);
+    assert_eq!(panes(&rt), (true, true), "wide after narrow");
+    resize(&mut rt, TILED);
+    assert_eq!(panes(&rt), (false, true), "narrow again");
+
+    // Hidden and shown while wide, the Conversation alone when narrow, both when wide again.
+    let mut rt = sized(busy_header("en"), SHORT);
+    rt.click("toggle-sidebar");
+    assert_eq!(panes(&rt), (false, true));
+    rt.click("toggle-sidebar");
+    assert_eq!(panes(&rt), (true, true));
+    resize(&mut rt, TILED);
+    assert_eq!(panes(&rt), (false, true), "narrow after wide");
+    resize(&mut rt, SHORT);
+    assert_eq!(panes(&rt), (true, true), "wide again");
+}
+
+/// A tiled window with the user's message 107 in its edit box, and the sidebar opened over it.
+fn edit_under_the_sidebar() -> Runtime<PiluzViewState> {
+    let mut app = demo_daily_driver_app_state();
+    app.accounts[0].editing = Some(EditMessageState {
+        message_id: MessageId(107),
+        loading: false,
+        loaded: true,
+        saving: false,
+        content: DraftText("a rewrite".to_owned()),
+        error: None,
+    });
+    let mut rt = sized(PiluzViewState::from_app_state(&app), TILED);
+    assert!(rt.find("m107/edit/edit-input").is_some());
+    rt.click("toggle-sidebar");
+    assert_eq!(panes(&rt), (true, false));
+    rt
+}
+
+#[test]
+fn escape_closes_a_covering_sidebar_and_keeps_the_edit_behind_it() {
+    let mut rt = edit_under_the_sidebar();
+    press(&mut rt, Key::Escape);
+    settle(&mut rt);
+    assert_eq!(panes(&rt), (false, true));
+    assert!(rt.state.pending_actions.is_empty(), "the edit is kept");
+    assert_eq!(rt.state.edit_box.text.text, "a rewrite");
+    // On screen again, it is what Escape cancels.
+    press(&mut rt, Key::Escape);
+    assert_eq!(rt.state.pending_actions, [UiAction::CancelEditMessage]);
+
+    // Beside the Conversation the sidebar covers nothing, however it got there.
+    let mut rt = edit_under_the_sidebar();
+    resize(&mut rt, SHORT);
+    assert_eq!(panes(&rt), (true, true));
+    press(&mut rt, Key::Escape);
+    assert_eq!(rt.state.pending_actions, [UiAction::CancelEditMessage]);
+}
+
+#[test]
+fn search_and_reply_keys_leave_a_covering_sidebar() {
+    let mut rt = edit_under_the_sidebar();
+    type_text(&mut rt, "/");
+    settle(&mut rt);
+    assert_eq!(panes(&rt), (false, true));
+    type_text(&mut rt, "ana");
+    assert_eq!(rt.state.search.text, "ana");
+
+    let mut rt = edit_under_the_sidebar();
+    let draft = rt.state.composer.body.text.clone();
+    type_text(&mut rt, "r");
+    settle(&mut rt);
+    assert_eq!(panes(&rt), (false, true));
+    type_text(&mut rt, "ok");
+    assert_eq!(rt.state.composer.body.text.len(), draft.len() + 2);
+    assert_eq!(rt.state.edit_box.text.text, "a rewrite");
+
+    // `r` on a message selected in a feed opens its Conversation, not the sidebar over it.
+    let mut rt = sized(busy_header("en"), TILED);
+    rt.update(|s, _tx| {
+        s.active_view = Some(ActiveView::CombinedFeed);
+        s.selected_message_index = Some(0);
+    });
+    settle(&mut rt);
+    rt.click("toggle-sidebar");
+    type_text(&mut rt, "r");
+    settle(&mut rt);
+    assert_eq!(panes(&rt), (false, true));
+    assert!(matches!(
+        rt.state.pending_actions.last(),
+        Some(UiAction::OpenConversation(_))
+    ));
 }

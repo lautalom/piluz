@@ -167,6 +167,22 @@ mod tests {
         turn(ui);
     }
 
+    fn window(data: &std::path::Path) -> Window {
+        let secrets = Arc::new(zplatform::MemorySecretStore::new());
+        let mut host = AppHost::new_offline(data.to_path_buf(), secrets);
+        host.start_runtime(Some(Arc::new(|| {})));
+        Runtime::new(host, app::view, (1100.0, 760.0), Env::new(true, 1.0))
+    }
+
+    fn submit_login(ui: &mut Window, realm_url: &str, email: String, api_key: String) {
+        let view = &mut ui.state.view;
+        let login = &mut view.login;
+        login.realm_url.replace_text(realm_url);
+        login.email.replace_text(email);
+        login.api_key.replace_text(api_key);
+        view.pending_login = login.submission();
+    }
+
     /// Signs in to a mock server and opens the edit box of the user's own newest message, whose
     /// text is still on its way.
     fn editing_window(
@@ -190,15 +206,8 @@ mod tests {
             &["read"],
         ));
 
-        let secrets = Arc::new(zplatform::MemorySecretStore::new());
-        let mut host = AppHost::new_offline(data.to_path_buf(), secrets);
-        host.start_runtime(Some(Arc::new(|| {})));
-        let login = &mut host.view.login;
-        login.realm_url.replace_text(server.url().as_str());
-        login.email.replace_text(email);
-        login.api_key.replace_text(api_key);
-        host.view.pending_login = login.submission();
-        let mut ui = Runtime::new(host, app::view, (1100.0, 760.0), Env::new(true, 1.0));
+        let mut ui = window(data);
+        submit_login(&mut ui, server.url().as_str(), email, api_key);
 
         let edit = format!("m{}/meta/actions/edit", own.0);
         wait_for(&mut ui, "sign-in", |ui| {
@@ -262,6 +271,79 @@ mod tests {
         type_text(&mut ui, "i");
         assert_eq!(ui.state.view.composer.body.text, "hi");
         assert_eq!(ui.state.view.edit_box.text.text, "lunch at noon");
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_picked_after_switching_organization_uploads_to_the_first_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rt = tokio::runtime::Runtime::new()?;
+        let data = tempfile::tempdir()?;
+        let mut ui = window(data.path());
+        let mut servers = Vec::new();
+        for n in 1..=2 {
+            let mut config = MockConfig::new(FEATURE_LEVEL_13_5);
+            config.poll_wait = Duration::from_millis(500);
+            let (email, api_key) = (config.username.clone(), config.api_key.clone());
+            let server = rt.block_on(MockServer::spawn(config))?;
+            submit_login(&mut ui, server.url().as_str(), email, api_key);
+            wait_for(&mut ui, "sign-in", |ui| {
+                let accounts = &ui.state.app_state.accounts;
+                accounts.len() == n
+                    && accounts
+                        .iter()
+                        .all(|a| a.connection == ConnectionState::Connected)
+                    && ui.state.view.active_draft_key().is_some()
+            });
+            servers.push(server);
+        }
+        // The same fixtures on both servers, so both have this Conversation open.
+        let ids: Vec<_> = ui
+            .state
+            .app_state
+            .accounts
+            .iter()
+            .map(|a| a.id.clone())
+            .collect();
+        let select = |ui: &mut Window, i: usize| {
+            let action = zmodel::UiAction::SelectAccount(ids[i].clone());
+            ui.state.view.pending_actions.push(action);
+            turn(ui);
+            assert_eq!(ui.state.app_state.active_account.as_ref(), Some(&ids[i]));
+        };
+        select(&mut ui, 0);
+        let key = ui.state.view.active_draft_key();
+        ui.settle_all();
+        ui.click("composer/controls/attach");
+        assert!(ui.file_dialog().is_some());
+        select(&mut ui, 1);
+        assert_eq!(ui.state.view.active_draft_key(), key);
+
+        let file = data.path().join("report.txt");
+        std::fs::write(&file, "for the first Organization")?;
+        ui.resolve_file_dialog(Some(file))?;
+        let link = |ui: &Window, i: usize| -> Option<String> {
+            let drafts = &ui.state.app_state.accounts[i].drafts;
+            let (_, rest) = drafts.get(key.as_ref()?)?.0.split_once("](")?;
+            Some(rest.split(')').next()?.to_owned())
+        };
+        wait_for(&mut ui, "upload", |ui| {
+            link(ui, 0).is_some() || link(ui, 1).is_some()
+        });
+        assert_eq!(link(&ui, 1), None, "the second Organization's Draft");
+        assert_eq!(ui.state.view.composer.body.text, "");
+        let Some(url) = link(&ui, 0) else {
+            panic!("no link in the first Organization's Draft");
+        };
+        let fetch = |server: &MockServer| -> Option<Vec<u8>> {
+            let client = zapi::ZulipClient::new(server.credentials()).ok()?;
+            rt.block_on(client.fetch_authorized_bytes(&url)).ok()
+        };
+        assert_eq!(
+            fetch(&servers[0]).as_deref(),
+            Some(&b"for the first Organization"[..])
+        );
+        assert_eq!(fetch(&servers[1]), None);
         Ok(())
     }
 

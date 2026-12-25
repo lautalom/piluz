@@ -580,6 +580,8 @@ pub struct PiluzViewState {
     /// Whether the user opened or closed the sidebar. `None` shows it when the window is wide
     /// enough.
     pub sidebar_open: Option<bool>,
+    /// The window was narrow at its last layout. Handlers read this; views read the width itself.
+    pub(crate) narrow_window: bool,
     /// Unread messages that were on screen while auto-mark-read was on, waiting for `app` to
     /// drain them with [`PiluzViewState::drain_seen_messages`].
     pub pending_seen_messages: Vec<MessageId>,
@@ -645,6 +647,7 @@ impl Default for PiluzViewState {
             selected_message_index: None,
             show_shortcuts_help: false,
             sidebar_open: None,
+            narrow_window: false,
             pending_seen_messages: Vec::new(),
             widget_drafts: BTreeMap::new(),
             last_visible_rows: None,
@@ -725,6 +728,7 @@ impl fmt::Debug for PiluzViewState {
             .field("selected_message_index", &self.selected_message_index)
             .field("show_shortcuts_help", &self.show_shortcuts_help)
             .field("sidebar_open", &self.sidebar_open)
+            .field("narrow_window", &self.narrow_window)
             .field("pending_seen_messages", &self.pending_seen_messages.len())
             .field("widget_drafts", &self.widget_drafts.len())
             .field("locale", &self.locale)
@@ -982,10 +986,21 @@ impl PiluzViewState {
 
     /// Closes a sidebar the user opened, which in a narrow window covers the Conversation. A
     /// wide window shows it either way.
-    pub(crate) fn leave_sidebar(&mut self) {
+    pub fn leave_sidebar(&mut self) {
         if self.sidebar_open == Some(true) {
             self.sidebar_open = None;
         }
+    }
+
+    /// Whether the sidebar is drawn in place of the Conversation.
+    pub(crate) fn sidebar_covers_conversation(&self) -> bool {
+        self.narrow_window && self.sidebar_open == Some(true) && !self.login.open
+    }
+
+    /// Takes back a Delete button's question.
+    pub(crate) fn cancel_delete(&mut self) {
+        self.confirm_delete = None;
+        self.messages_version = self.messages_version.wrapping_add(1);
     }
 
     /// Messages that scrolled into view while auto-mark-read was on, for `app` to mark read.

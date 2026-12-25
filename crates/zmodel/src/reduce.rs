@@ -1055,6 +1055,7 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
                 edit.loading = false;
                 match result {
                     Ok(raw) => {
+                        edit.loaded = true;
                         edit.content = DraftText(raw);
                         edit.error = None;
                     }
@@ -2458,6 +2459,7 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
                 acct.editing = Some(EditMessageState {
                     message_id,
                     loading: true,
+                    loaded: false,
                     saving: false,
                     content: DraftText::default(),
                     error: None,
@@ -2469,7 +2471,7 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
             }
         }
         UiAction::UpdateEditContent(text) => {
-            if let Some(edit) = acct.editing.as_mut().filter(|e| !e.saving) {
+            if let Some(edit) = acct.editing.as_mut().filter(|e| e.loaded && !e.saving) {
                 edit.content = text;
             }
         }
@@ -2478,7 +2480,7 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
             let Some(edit) = acct
                 .editing
                 .as_mut()
-                .filter(|e| !e.loading && !e.saving && !e.content.0.trim().is_empty())
+                .filter(|e| e.loaded && !e.saving && !e.content.0.trim().is_empty())
             else {
                 return;
             };
@@ -4333,9 +4335,39 @@ mod tests {
             },
         );
         assert!(edit_state(&state).is_some_and(|e| !e.loading
+            && !e.loaded
             && e.error.as_deref() == Some("Invalid message(s)")
             && e.content.0.is_empty()));
         assert!(ui(&mut state, UiAction::SaveEditMessage).is_empty());
+        // Text typed into an edit whose source never arrived must not replace the message.
+        ui(
+            &mut state,
+            UiAction::UpdateEditContent(DraftText("typo fixed".to_owned())),
+        );
+        assert!(edit_state(&state).is_some_and(|e| e.content.0.is_empty()));
+        if let Some(edit) = acct_mut(&mut state).editing.as_mut() {
+            edit.content = DraftText("typo fixed".to_owned());
+        }
+        assert!(ui(&mut state, UiAction::SaveEditMessage).is_empty());
+        assert!(edit_state(&state).is_some_and(|e| !e.saving));
+
+        // Pressing Edit again fetches the source again.
+        assert_eq!(
+            ui(&mut state, UiAction::BeginEditMessage(MessageId(5))).len(),
+            1
+        );
+        reduce(
+            &mut state,
+            ModelInput::RawMessageLoaded {
+                account: id.clone(),
+                message_id: MessageId(5),
+                result: Ok("the original".to_owned()),
+            },
+        );
+        assert!(
+            edit_state(&state)
+                .is_some_and(|e| e.loaded && e.error.is_none() && e.content.0 == "the original")
+        );
 
         ui(&mut state, UiAction::CancelEditMessage);
         assert_eq!(edit_state(&state), None);
@@ -5049,6 +5081,7 @@ mod tests {
             EditMessageState {
                 message_id: MessageId(5),
                 loading: false,
+                loaded: true,
                 saving: true,
                 content: DraftText("secret edit".to_owned()),
                 error: Some("secret error".to_owned()),

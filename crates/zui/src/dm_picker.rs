@@ -11,7 +11,7 @@ use rune::{Align, Color, Direction, El, ScrollSpec, TextEdit, Tx, col, el, row, 
 use zmodel::{ConversationKey, UserId};
 
 use crate::composer::action_button;
-use crate::fold::fold_for_search;
+use crate::fold::SearchQuery;
 use crate::i18n::{Tr, t};
 use crate::shortcuts::layer_key;
 use crate::state::{HasViewState, PiluzViewState};
@@ -56,23 +56,18 @@ impl DmPickerState {
 }
 
 /// The people whose name contains `query`, ignoring case and accents, at most
-/// [`DM_PICKER_LIMIT`]. Names that start with it come first; within each group the order of
-/// `users` stays.
+/// [`DM_PICKER_LIMIT`]. Names that start with it come first, and of those, names with the accents
+/// of `query` before the rest; within each group the order of `users` stays.
 fn matching<'a>(users: &'a [DmPickerUser], query: &str) -> Vec<&'a DmPickerUser> {
-    let query = fold_for_search(query.trim());
-    let mut prefix = Vec::new();
-    let mut rest = Vec::new();
-    for user in users {
-        let name = fold_for_search(&user.full_name);
-        if name.starts_with(&query) {
-            prefix.push(user);
-        } else if name.contains(&query) {
-            rest.push(user);
-        }
-    }
-    prefix.extend(rest);
-    prefix.truncate(DM_PICKER_LIMIT);
-    prefix
+    let query = SearchQuery::new(query.trim());
+    let later = |name: &str, query: &str| name.contains(query).then(|| !name.starts_with(query));
+    let mut found: Vec<_> = users
+        .iter()
+        .filter_map(|user| Some((query.rank(&user.full_name, later)?, user)))
+        .collect();
+    found.sort_by_key(|(rank, _)| *rank);
+    found.truncate(DM_PICKER_LIMIT);
+    found.into_iter().map(|(_, user)| user).collect()
 }
 
 /// What each of `users` is called in the picker: "(you)" after the current user's name, and

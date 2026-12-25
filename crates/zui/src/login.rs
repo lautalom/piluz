@@ -392,7 +392,8 @@ pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) ->
         .key("login-card")
         .role("dialog")
         .label(t!(tr, "login.title"))
-        .w(if has_sso { 480.0 } else { 400.0 })
+        .w_full()
+        .max_w(if has_sso { 480.0 } else { 400.0 })
         .gap(if has_sso { 8.0 } else { 14.0 })
         .padding(if has_sso { 16.0 } else { 24.0 })
         .radius(12.0)
@@ -474,6 +475,7 @@ pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) ->
                 .w_full()
                 .max_h_full()
                 .items_center()
+                .px(16.0)
                 .py(if has_sso { 10.0 } else { 16.0 })
                 .child(card),
         )

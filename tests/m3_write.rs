@@ -610,6 +610,11 @@ fn uploads_round_trip_and_refuse_oversize_and_non_regular_files() {
     type_draft(&mut host, UPLOAD_NOTE);
     let started = Instant::now();
     host.view.pending_uploads.push(PendingUpload {
+        account: host
+            .app_state
+            .active_account
+            .clone()
+            .expect("active account"),
         key: topic_key(),
         path: png.clone(),
     });
@@ -647,6 +652,11 @@ fn uploads_round_trip_and_refuse_oversize_and_non_regular_files() {
     let big = private.join(OVERSIZE_NAME);
     std::fs::write(&big, vec![7u8; 1024 * 1024 + 1]).expect("write big file");
     host.view.pending_uploads.push(PendingUpload {
+        account: host
+            .app_state
+            .active_account
+            .clone()
+            .expect("active account"),
         key: topic_key(),
         path: big.clone(),
     });
@@ -664,6 +674,11 @@ fn uploads_round_trip_and_refuse_oversize_and_non_regular_files() {
 
     // A directory is not a regular file.
     host.view.pending_uploads.push(PendingUpload {
+        account: host
+            .app_state
+            .active_account
+            .clone()
+            .expect("active account"),
         key: topic_key(),
         path: private.clone(),
     });

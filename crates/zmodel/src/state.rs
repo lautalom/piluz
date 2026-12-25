@@ -167,6 +167,9 @@ pub struct EditMessageState {
     pub message_id: MessageId,
     /// Waiting for the Markdown source from the server.
     pub loading: bool,
+    /// The Markdown source arrived. Until then `content` is not the message's text, so edits and
+    /// saves are refused.
+    pub loaded: bool,
     /// Waiting for the server to accept the edit.
     pub saving: bool,
     pub content: DraftText,
@@ -178,6 +181,7 @@ impl fmt::Debug for EditMessageState {
         f.debug_struct("EditMessageState")
             .field("message_id", &self.message_id)
             .field("loading", &self.loading)
+            .field("loaded", &self.loaded)
             .field("saving", &self.saving)
             .field("content", &"[REDACTED]")
             .field("has_error", &self.error.is_some())

@@ -784,6 +784,7 @@ impl AppHost {
         }
         self.view.login.open = false;
         self.view.dm_picker = None;
+        self.view.leave_sidebar();
         if self.app_state.active_account.as_ref() != Some(&account) {
             self.clear_pending_seen();
             self.reduce_and_run(ModelInput::Ui(UiAction::SelectAccount(account)));
@@ -1302,7 +1303,8 @@ impl AppHost {
         self.run_effects(fx);
     }
 
-    /// Starts uploading the files attached since the last round, for the active Account.
+    /// Starts uploading the files attached since the last round, each to the Account it was
+    /// attached in, active or not. A file whose Account is gone is dropped.
     /// Each file is read on a blocking thread of the network runtime and comes back as
     /// [`HostEvent::FileRead`]. Only the file name, never the directory, is kept or sent.
     /// Returns whether any attachment was handled.
@@ -1311,13 +1313,16 @@ impl AppHost {
         if uploads.is_empty() {
             return false;
         }
-        let Some(id) = self.app_state.active_account.clone() else {
-            return true;
-        };
-        for PendingUpload { key, path } in uploads {
+        for upload in uploads {
+            let PendingUpload {
+                account: id,
+                key,
+                path,
+            } = upload;
             let filename = upload_filename(&path);
             let Some(acct) = self.app_state.account(&id) else {
-                break;
+                tracing::info!(account = %id, "dropped an attachment of a removed account");
+                continue;
             };
             let limit_mib = acct.max_file_upload_size_mib;
             let max_bytes = limit_mib.saturating_mul(1024 * 1024);
@@ -2823,9 +2828,10 @@ mod tests {
     fn attachments_offline_fail_without_naming_the_file() {
         let (mut host, _) = typing_host();
         let id = host.app_state.accounts[0].id.clone();
-        host.app_state.active_account = Some(id);
+        host.app_state.active_account = Some(id.clone());
         let key = DraftKey::Conversation(ConversationKey::channel_topic(ChannelId(1), "t"));
         host.view.pending_uploads.push(PendingUpload {
+            account: id,
             key,
             path: PathBuf::from("/home/someone/private/plans.pdf"),
         });
@@ -2836,6 +2842,42 @@ mod tests {
             }
             other => panic!("upload not refused: {other:?}"),
         }
+    }
+
+    #[test]
+    fn attachments_never_reach_an_account_they_were_not_attached_in() {
+        let (mut host, _) = typing_host();
+        let first = host.app_state.accounts[0].id.clone();
+        let second = AccountId("acct-second".to_owned());
+        host.app_state.accounts.push(AccountState::new(
+            second.clone(),
+            "https://second.zune.test/",
+        ));
+        host.app_state.active_account = Some(second);
+        let upload = |account: AccountId| PendingUpload {
+            account,
+            key: DraftKey::Conversation(ConversationKey::channel_topic(ChannelId(1), "t")),
+            path: PathBuf::from("/home/someone/private/plans.pdf"),
+        };
+        let states = |host: &AppHost| -> Vec<bool> {
+            host.app_state
+                .accounts
+                .iter()
+                .map(|a| a.upload_state == zmodel::UploadState::Idle)
+                .collect()
+        };
+        // Its Account is gone, so nothing is uploaded, and nobody sees an error about it.
+        host.view
+            .pending_uploads
+            .push(upload(AccountId("acct-removed".to_owned())));
+        host.poll_once();
+        assert!(host.view.pending_uploads.is_empty());
+        assert_eq!(states(&host), [true, true]);
+
+        // Offline, the failure shows in the Account it was attached in, which is not active.
+        host.view.pending_uploads.push(upload(first));
+        host.poll_once();
+        assert_eq!(states(&host), [false, true]);
     }
 
     #[test]
@@ -3016,6 +3058,10 @@ mod tests {
         host.view.dm_picker = Some(zui::DmPickerState::new());
         assert!(host.handle_deep_link(&link));
         assert!(host.view.dm_picker.is_none());
+        // In a narrow window an open sidebar would cover the Conversation.
+        host.view.sidebar_open = Some(true);
+        assert!(host.handle_deep_link(&link));
+        assert_eq!(host.view.sidebar_open, None);
         assert!(!host.handle_deep_link("piluz://conversation/acct-missing/dm/10"));
         assert!(!host.handle_deep_link("https://chat.zune.test/"));
     }

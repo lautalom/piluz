@@ -10,7 +10,7 @@ use std::fmt;
 use zmodel::{ChannelId, UserId};
 
 use crate::emoji::{CustomEmojiEntry, search_emoji};
-use crate::fold::fold_for_search;
+use crate::fold::{SearchQuery, fold_for_search};
 
 /// Wildcard mentions offered after the matching users.
 pub const WILDCARDS: &[(&str, &str)] = &[
@@ -216,13 +216,20 @@ pub fn detect_trigger(text: &str, caret: usize) -> Option<Trigger> {
     None
 }
 
-/// How well `name` matches the folded `query`, ignoring case and accents: 0 exact, 1 prefix, 2 prefix of a later
-/// word, 3 any other substring, `None` for no match. An empty query matches everything at 0.
-fn rank(name: &str, query: &str) -> Option<u8> {
+/// How well `name` matches `query`, ignoring case and accents: see [`tier`]. The flag puts names
+/// that match only without their accents after the others of the same tier.
+type Rank = (u8, bool);
+
+fn rank(name: &str, query: &SearchQuery) -> Option<Rank> {
+    query.rank(name, tier)
+}
+
+/// 0 exact, 1 prefix, 2 prefix of a later word, 3 any other substring, `None` for no match. An
+/// empty query matches everything at 0.
+fn tier(name: &str, query: &str) -> Option<u8> {
     if query.is_empty() {
         return Some(0);
     }
-    let name = fold_for_search(name);
     if name == query {
         Some(0)
     } else if name.starts_with(query) {
@@ -242,7 +249,7 @@ fn rank(name: &str, query: &str) -> Option<u8> {
 
 fn mention_suggestions(
     silent: bool,
-    query: &str,
+    query: &SearchQuery,
     sources: &AutocompleteSources,
     limit: usize,
 ) -> Vec<Suggestion> {
@@ -252,7 +259,7 @@ fn mention_suggestions(
         *name_counts.entry(name.to_lowercase()).or_default() += 1;
     }
     // (rank, group, sort name, suggestion): users are group 0, wildcards group 1.
-    let mut ranked: Vec<(u8, u8, String, Suggestion)> = Vec::new();
+    let mut ranked: Vec<(Rank, u8, String, Suggestion)> = Vec::new();
     for (id, name) in &sources.users {
         let Some(r) = rank(name, query) else {
             continue;
@@ -277,7 +284,7 @@ fn mention_suggestions(
         ));
     }
     for (i, (name, detail)) in WILDCARDS.iter().enumerate() {
-        let Some(r) = rank(name, query).filter(|r| *r <= 1) else {
+        let Some(r) = rank(name, query).filter(|(tier, _)| *tier <= 1) else {
             continue;
         };
         ranked.push((
@@ -297,11 +304,11 @@ fn mention_suggestions(
 }
 
 fn channel_suggestions(
-    query: &str,
+    query: &SearchQuery,
     sources: &AutocompleteSources,
     limit: usize,
 ) -> Vec<Suggestion> {
-    let mut ranked: Vec<(u8, String, Suggestion)> = sources
+    let mut ranked: Vec<(Rank, String, Suggestion)> = sources
         .channels
         .iter()
         .filter_map(|(_, name)| {
@@ -324,7 +331,7 @@ fn channel_suggestions(
 
 fn topic_suggestions(
     channel: &str,
-    query: &str,
+    query: &SearchQuery,
     sources: &AutocompleteSources,
     limit: usize,
 ) -> Vec<Suggestion> {
@@ -344,7 +351,7 @@ fn topic_suggestions(
     else {
         return Vec::new();
     };
-    let mut ranked: Vec<(u8, usize, Suggestion)> = sources
+    let mut ranked: Vec<(Rank, usize, Suggestion)> = sources
         .topics
         .get(id)
         .into_iter()
@@ -386,7 +393,7 @@ pub fn suggestions(
     sources: &AutocompleteSources,
     limit: usize,
 ) -> Vec<Suggestion> {
-    let query = fold_for_search(&trigger.query);
+    let query = SearchQuery::new(&trigger.query);
     match &trigger.kind {
         TriggerKind::Mention { silent } => mention_suggestions(*silent, &query, sources, limit),
         TriggerKind::Channel => channel_suggestions(&query, sources, limit),
@@ -695,6 +702,48 @@ mod tests {
         // Two Channels that differ by an accent stay apart.
         assert_eq!(labels("#diseño>"), ["Reunión"]);
         assert_eq!(labels("#diseno>"), ["plain"]);
+    }
+
+    #[test]
+    fn names_spelled_as_typed_come_first() {
+        let mut sources = sources();
+        sources.users = [
+            (60, "Ivan Petrov"),
+            (61, "Iván García"),
+            (62, "Boris Ivan"),
+            (63, "Boris Iván"),
+        ]
+        .into_iter()
+        .map(|(id, n)| (UserId(id), n.to_owned()))
+        .collect();
+        sources.channels = ["diseno", "diseño", "rediseno", "rediseño"]
+            .into_iter()
+            .zip(20..)
+            .map(|(name, id)| (ChannelId(id), name.to_owned()))
+            .collect();
+        let labels = |text: &str| -> Vec<String> {
+            suggestions(&trig(text, text.len()), &sources, 10)
+                .into_iter()
+                .map(|s| s.label)
+                .collect()
+        };
+        // A prefix that needs folding still comes before a later word that does not.
+        assert_eq!(
+            labels("@iván"),
+            ["Iván García", "Ivan Petrov", "Boris Iván", "Boris Ivan"]
+        );
+        assert_eq!(
+            labels("@ivan"),
+            ["Ivan Petrov", "Iván García", "Boris Ivan", "Boris Iván"]
+        );
+        assert_eq!(
+            labels("#diseño"),
+            ["diseño", "diseno", "rediseño", "rediseno"]
+        );
+        assert_eq!(
+            labels("#diseno"),
+            ["diseno", "diseño", "rediseno", "rediseño"]
+        );
     }
 
     #[test]
