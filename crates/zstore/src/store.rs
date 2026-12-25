@@ -200,6 +200,16 @@ type MessageRow = (
 const JOINED_MESSAGE_COLUMNS: &str = "m.id, m.sender_id, m.sender_name, m.timestamp, \
      m.content_html, m.plain_text, m.flags, m.last_edit_timestamp, m.reactions, m.submessages";
 
+/// The query of [`AccountStore::search_messages_fts`]. It sorts by `f.rowid`, which FTS5 walks
+/// newest first, so it stops at the limit. Sorting by the equal `m.id` reads and sorts every match.
+fn search_messages_sql() -> String {
+    format!(
+        "SELECT m.conversation, {JOINED_MESSAGE_COLUMNS}
+         FROM messages_fts f JOIN messages m ON m.id = f.rowid
+         WHERE messages_fts MATCH ?1 ORDER BY f.rowid DESC LIMIT ?2"
+    )
+}
+
 fn read_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
     read_message_row_at(r, 0)
 }
@@ -1139,11 +1149,7 @@ impl AccountStore {
         if fts_expr.trim().is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT m.conversation, {JOINED_MESSAGE_COLUMNS}
-             FROM messages_fts f JOIN messages m ON m.id = f.rowid
-             WHERE messages_fts MATCH ?1 ORDER BY m.id DESC LIMIT ?2"
-        ))?;
+        let mut stmt = self.conn.prepare_cached(&search_messages_sql())?;
         let rows = stmt.query_map(params![fts_expr, limit as i64], |r| {
             Ok((r.get::<_, String>(0)?, read_message_row_at(r, 1)?))
         })?;
@@ -1313,6 +1319,34 @@ mod tests {
         );
         assert!(store.search_messages_fts("  ", 10)?.is_empty());
         assert!(store.search_messages_fts("\"fox\"", 0)?.is_empty());
+        Ok(())
+    }
+
+    /// Sorting every match before the limit takes hundreds of milliseconds for a common word in a
+    /// full cache, on the UI thread.
+    #[test]
+    fn fts_search_stops_at_the_limit_without_sorting_every_match() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let conv = ConversationKey::channel_topic(ChannelId(9), "animals");
+        // Written out of order, so insertion order cannot pass for ID order.
+        let rows: Vec<_> = (1..=40)
+            .map(|i| text_row((i * 7) % 41, &conv, "a common word"))
+            .collect();
+        store.upsert_messages(&rows)?;
+        let plan: Vec<String> = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", search_messages_sql()))?
+            .query_map(params!["\"common\"", 3_i64], |r| r.get("detail"))?
+            .collect::<Result<_, _>>()?;
+        assert!(!plan.is_empty());
+        assert!(
+            !plan
+                .iter()
+                .any(|step| step.contains("USE TEMP B-TREE FOR ORDER BY")),
+            "{plan:?}"
+        );
+        let hits = store.search_messages_fts("\"common\"", 3)?;
+        assert_eq!(hit_ids(&hits), vec![38, 39, 40]);
         Ok(())
     }
 

@@ -633,8 +633,6 @@ impl fmt::Debug for ActiveView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrossOrgHit {
     pub account_id: AccountId,
-    /// [`AccountState::organization_name`] when the search ran.
-    pub organization_name: String,
     pub message: MessageView,
 }
 
@@ -683,6 +681,11 @@ pub struct AccountState {
     /// Results of [`ActiveView::AllOrganizationsSearch`], newest first. They are kept apart from
     /// `feed_messages`, which holds this Account's messages only.
     pub all_org_hits: Vec<CrossOrgHit>,
+    /// A message in `all_org_hits` changed while another Account was on screen. The search runs
+    /// again when this Account becomes the active one.
+    pub all_org_search_stale: bool,
+    /// Accounts whose cache the last all-Organizations search could not read.
+    pub all_org_skipped: Vec<AccountId>,
     /// Waiting for the first page of the active feed view.
     pub feed_loading: bool,
     /// Counts feed fetches. A page answers the current one only if it carries this number.
@@ -770,6 +773,8 @@ impl AccountState {
             older_asked: BTreeSet::new(),
             feed_messages: Vec::new(),
             all_org_hits: Vec::new(),
+            all_org_search_stale: false,
+            all_org_skipped: Vec::new(),
             feed_loading: false,
             feed_generation: 0,
             feed_error: None,
@@ -822,6 +827,7 @@ impl AccountState {
     pub fn clear_feed(&mut self, loading: bool) {
         self.feed_messages.clear();
         self.all_org_hits.clear();
+        self.all_org_skipped.clear();
         self.feed_dropped.clear();
         self.feed_loading = loading;
         self.feed_error = None;

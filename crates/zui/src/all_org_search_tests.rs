@@ -6,6 +6,7 @@ use zmodel::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ConversationKey, CrossOrgHit,
     CustomEmoji, MessageId, MessageView, ModelInput, UiAction, UserId, reduce,
 };
+use zrender::{Block, Inline, RenderDoc};
 
 use crate::a11y_tests::{TRANSLATED, assert_clean, in_locale};
 use crate::tests::{Live, frames, tap};
@@ -33,7 +34,6 @@ fn all_orgs() -> ActiveView {
 fn hit(acct: &AccountState, message: MessageView) -> CrossOrgHit {
     CrossOrgHit {
         account_id: acct.id.clone(),
-        organization_name: acct.organization_name().to_owned(),
         message,
     }
 }
@@ -487,6 +487,343 @@ fn inline_images_and_emoji_of_another_organization_show_as_text() {
     assert_eq!(texts, expected.into());
 }
 
+/// One message of each Organization with `blocks` as its body, the other Organization's last.
+fn with_body(blocks: &[Block]) -> AppState {
+    let mut app = searched();
+    let hits = &mut app.accounts[0].all_org_hits;
+    hits.retain(|h| h.message.id == MessageId(105));
+    for hit in hits {
+        hit.message.widget = None;
+        hit.message.body = RenderDoc {
+            blocks: blocks.to_vec(),
+        };
+    }
+    app
+}
+
+fn image(src: &str, alt: &str, placeholder: bool) -> Block {
+    Block::Image {
+        src: src.to_owned(),
+        href: None,
+        alt: alt.to_owned(),
+        dimensions: None,
+        placeholder,
+    }
+}
+
+/// Nothing loads the images of another Organization, so none of them is "loading", not even one
+/// whose thumbnail the server had not made yet.
+#[test]
+fn an_image_of_another_organization_says_it_opens_in_the_browser() {
+    const FOREIGN: &str = "Image (open in browser)";
+    const LOADING: &str = "Loading image...";
+    let src = "https://labs.zune.test/user_uploads/2/a.png";
+    let live = Live::new(with_body(&[
+        image(src, "", true),
+        image(src, "", false),
+        image(src, "photo.jpg", true),
+    ]));
+    for (row, plain) in [("m105@labs", FOREIGN), ("m105", LOADING)] {
+        for block in ["b0", "b1"] {
+            let caption = live.text(&format!("{row}/body/{block}/caption"));
+            assert_eq!(caption.as_deref(), Some(plain), "{row} {block}");
+        }
+    }
+    let text = |path: &str| live.text(&format!("m105@labs/body/b2/text/{path}"));
+    assert_eq!(text("caption").as_deref(), Some("photo.jpg"));
+    assert_eq!(text("reason").as_deref(), Some(FOREIGN));
+    assert_clean("foreign images", live.rt.state.clone());
+}
+
+/// `app` resolves a relative URL against the active Organization, which is not where it came from.
+#[test]
+fn a_link_of_another_organization_opens_only_with_its_own_host() {
+    let blocks = |url: &str| {
+        let url = url.to_owned();
+        [
+            image(&url, "", false),
+            Block::Video {
+                src: url.clone(),
+                href: None,
+            },
+            Block::Audio {
+                src: url.clone(),
+                original_url: None,
+            },
+            Block::LinkEmbed {
+                href: url.clone(),
+                title: "Preview".to_owned(),
+                description: String::new(),
+                image_url: None,
+            },
+            Block::Paragraph(vec![Inline::Link {
+                href: url,
+                content: vec![Inline::Text("a link as wide as its line".repeat(4))],
+                title: None,
+            }]),
+        ]
+    };
+    for (url, foreign_opens) in [
+        ("/user_uploads/2/a.png", false),
+        ("user_uploads/2/a.png", false),
+        ("//labs.zune.test/a.png", false),
+        ("https:a.png", false),
+        ("javascript:alert(1)", false),
+        ("é", false),
+        ("https://labs.zune.test/a.png", true),
+        ("HTTP://labs.zune.test/a.png", true),
+    ] {
+        for (i, block) in blocks(url).into_iter().enumerate() {
+            for (account, opens) in [("labs", foreign_opens), ("demo", true)] {
+                let mut app = with_body(std::slice::from_ref(&block));
+                let hits = &mut app.accounts[0].all_org_hits;
+                hits.retain(|h| h.account_id.as_str() == account);
+                let mut live = Live::new(app);
+                tap(&mut live.rt, "body/b0");
+                let expected: &[&str] = if opens { &[url] } else { &[] };
+                let queued = &live.rt.state.pending_open_urls;
+                assert_eq!(queued, expected, "{account} block {i} {url:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_badge_of_a_read_only_row_says_where_to_reply() {
+    let live = Live::new(searched());
+    let help = |row: &str| {
+        let suffix = format!("{row}/conversation-badge/open");
+        let all = live.rt.elements();
+        let badge = all.iter().find(|e| e.path.ends_with(&suffix));
+        badge.unwrap_or_else(|| panic!("no {suffix}")).help.clone()
+    };
+    assert_eq!(
+        help("m107@labs").as_deref(),
+        Some("Open in Zune Labs to reply or react")
+    );
+    assert_eq!(help("m107"), None, "this one has its buttons");
+}
+
+/// The first part of a label, up to the Conversation, for the rows of message `id`.
+fn organizations(live: &Live, id: u64) -> Vec<&str> {
+    let rows = live.rt.state.conversation.messages.iter();
+    rows.filter(|m| m.id == MessageId(id))
+        .filter_map(|m| m.conversation_label.split(" · ").next())
+        .collect()
+}
+
+#[test]
+fn two_accounts_on_one_server_are_told_apart_by_their_user() {
+    let mut app = searched();
+    let (url, name) = (app.accounts[0].realm_url.clone(), "Piluz Demo".to_owned());
+    app.accounts[1].realm_url = url;
+    app.accounts[1].realm_name = name;
+    let me = UserId(10);
+    for (acct, name) in app.accounts.iter_mut().zip(["Ada Lovelace", "Ada at work"]) {
+        if let Some(user) = acct.users.get_mut(&me) {
+            user.full_name = name.to_owned();
+        }
+    }
+    let mut live = Live::new(app);
+    assert_eq!(
+        organizations(&live, 107),
+        ["Piluz Demo (Ada Lovelace)", "Piluz Demo (Ada at work)"]
+    );
+    assert_clean("two users of one server", live.rt.state.clone());
+    // The label can hold a person's name, which the log leaves out.
+    assert!(!format!("{:?}", live.rt.state.conversation).contains("Ada at work"));
+
+    // One of the two is enough: before the server sent a name, only the URLs are equal.
+    live.app.accounts[1].realm_name = "Other".to_owned();
+    live.sync();
+    assert_eq!(
+        organizations(&live, 107),
+        ["Piluz Demo (Ada Lovelace)", "Other (Ada at work)"]
+    );
+    live.app.accounts[1].realm_name = "Piluz Demo".to_owned();
+    live.app.accounts[1].realm_url = "https://labs.zune.test/".to_owned();
+    // A user that is not known yet has no name to show.
+    live.app.accounts[1].users.clear();
+    live.sync();
+    assert_eq!(
+        organizations(&live, 107),
+        ["Piluz Demo (Ada Lovelace)", "Piluz Demo"]
+    );
+}
+
+#[test]
+fn renaming_an_organization_renames_its_rows() {
+    let mut live = Live::new(searched());
+    assert_eq!(organizations(&live, 107), ["Piluz Demo", "Zune Labs"]);
+    let version = live.rt.state.messages_version;
+    live.app.accounts[1].realm_name = "Zune Research".to_owned();
+    live.sync();
+    assert_eq!(organizations(&live, 107), ["Piluz Demo", "Zune Research"]);
+    assert_ne!(live.rt.state.messages_version, version);
+    assert_eq!(
+        live.text("m107@labs/conversation-badge/open/text")
+            .as_deref(),
+        Some("Zune Research · #research › papers")
+    );
+}
+
+/// The Account and ID of the selected row.
+fn selected(live: &Live) -> Option<(&str, u64)> {
+    let state = &live.rt.state;
+    let row = state
+        .conversation
+        .messages
+        .get(state.selected_message_index?)?;
+    let origin = row.origin.as_ref()?;
+    Some((origin.account.as_str(), row.id.0))
+}
+
+#[test]
+fn the_selection_stays_on_its_message_when_the_results_change() {
+    let mut live = Live::new(searched());
+    for _ in 0..3 {
+        press(&mut live, Key::Text("k".to_owned()));
+    }
+    assert_eq!(selected(&live), Some(("labs", 106)));
+    let index = live.rt.state.selected_message_index;
+
+    // An older row goes away, and a newer one arrives. Results are newest first in the model.
+    let hits = &mut live.app.accounts[0].all_org_hits;
+    hits.pop();
+    let mut newer = hits[0].clone();
+    newer.message.id = MessageId(108);
+    newer.message.timestamp += 5;
+    hits.insert(0, newer);
+    live.sync();
+    assert_eq!(selected(&live), Some(("labs", 106)));
+    assert_eq!(live.rt.state.selected_message_index, index.map(|i| i - 1));
+
+    // The active Organization's message 106 is another message.
+    live.app.accounts[0]
+        .all_org_hits
+        .retain(|h| (h.account_id.as_str(), h.message.id) != ("labs", MessageId(106)));
+    live.sync();
+    assert_eq!(live.rt.state.selected_message_index, None);
+    press(&mut live, Key::Text("r".to_owned()));
+    assert_eq!(take(&mut live), [], "`r` opens nothing");
+}
+
+#[test]
+fn the_selection_in_other_views_follows_its_message_and_stays_near_a_removed_one() {
+    let mut app = demo_daily_driver_app_state();
+    let acct = &mut app.accounts[0];
+    acct.set_active_view(Some(ActiveView::CombinedFeed));
+    acct.feed_messages = acct.messages.iter().cloned().collect();
+    let len = acct.feed_messages.len();
+    let mut live = Live::new(app);
+    press(&mut live, Key::Text("k".to_owned()));
+    assert_eq!(live.rt.state.selected_message_index, Some(len - 1));
+    live.change(|a| {
+        a.feed_messages.remove(0);
+    });
+    assert_eq!(live.rt.state.selected_message_index, Some(len - 2));
+    live.change(|a| {
+        a.feed_messages.pop();
+    });
+    assert_eq!(live.rt.state.selected_message_index, Some(len - 3));
+}
+
+/// [`searched`] for `query`, with no results when `empty`.
+pub(crate) fn searched_for(query: &str, empty: bool) -> AppState {
+    let mut app = searched();
+    let acct = &mut app.accounts[0];
+    acct.set_active_view(Some(ActiveView::AllOrganizationsSearch {
+        query: query.to_owned(),
+    }));
+    if empty {
+        acct.all_org_hits.clear();
+    }
+    app
+}
+
+const IGNORED: &str = "Filters like channel: are ignored here.";
+const NO_WORDS: &str =
+    "Filters like channel: are ignored in local search. Enter words to search saved messages.";
+const NO_MATCH: &str = "No messages match this search.";
+
+/// The line about filters, and the text of the empty pane.
+fn notes(app: AppState) -> (Option<String>, Option<String>) {
+    let live = Live::new(app);
+    (
+        live.text("search-filters-ignored/text"),
+        live.text("feed-empty/body"),
+    )
+}
+
+#[test]
+fn a_local_search_says_that_it_ignores_filters() {
+    let some = |s: &str| Some(s.to_owned());
+    for (query, empty, expected) in [
+        ("offsite", false, (None, None)),
+        ("channel:plans offsite", false, (some(IGNORED), None)),
+        ("offsite", true, (None, some(NO_MATCH))),
+        ("channel:plans zebra", true, (some(IGNORED), some(NO_MATCH))),
+        ("is:starred", true, (None, some(NO_WORDS))),
+        ("channel:plans", true, (None, some(NO_WORDS))),
+        ("is:bogus", true, (None, some(NO_MATCH))),
+    ] {
+        assert_eq!(notes(searched_for(query, empty)), expected, "{query:?}");
+        // The same query in one Organization.
+        for local in [true, false] {
+            let mut app = searched_for(query, true);
+            let acct = &mut app.accounts[0];
+            acct.set_active_view(Some(ActiveView::Search {
+                query: query.to_owned(),
+            }));
+            acct.search_is_local = local;
+            if !empty {
+                acct.feed_messages = acct.messages.iter().cloned().collect();
+            }
+            let on_server = (None, empty.then(|| NO_MATCH.to_owned()));
+            let expected = if local { expected.clone() } else { on_server };
+            assert_eq!(notes(app), expected, "{query:?}, local: {local}");
+        }
+    }
+
+    // Another view has nothing to do with the last search.
+    let mut live = Live::new(searched_for("channel:plans", true));
+    assert!(live.rt.state.search_ignored_operators && live.rt.state.search_has_no_words);
+    live.change(|a| a.set_active_view(Some(ActiveView::Starred)));
+    assert!(!live.rt.state.search_ignored_operators && !live.rt.state.search_has_no_words);
+}
+
+#[test]
+fn organizations_that_could_not_be_searched_are_named() {
+    let mut live = Live::new(searched());
+    assert!(live.rt.find("search-skipped").is_none());
+    live.change(|a| a.all_org_skipped = vec![AccountId("gone".to_owned()), labs()]);
+    assert_eq!(
+        live.text("search-skipped/text").as_deref(),
+        Some("Could not search: Zune Labs")
+    );
+    assert!(!format!("{:?}", live.rt.state).contains("all_org_skipped: [\""));
+
+    // Named as its rows would be.
+    let url = live.app.accounts[0].realm_url.clone();
+    live.app.accounts[1].realm_url = url;
+    live.sync();
+    assert_eq!(
+        live.text("search-skipped/text").as_deref(),
+        Some("Could not search: Zune Labs (Ada Lovelace)")
+    );
+    live.change(|a| a.set_active_view(Some(ActiveView::Starred)));
+    assert!(live.rt.find("search-skipped").is_none());
+}
+
+/// A search with both notes over its results, and one with filters alone.
+pub(crate) fn noted_views() -> [PiluzViewState; 2] {
+    [("channel:plans offsite", false), ("is:starred", true)].map(|(query, empty)| {
+        let mut app = searched_for(query, empty);
+        app.accounts[0].all_org_skipped = vec![labs()];
+        PiluzViewState::from_app_state(&app)
+    })
+}
+
 #[test]
 fn a_row_belongs_to_the_active_account_by_id() {
     // Rows of the Account that signed in are its own even when another uses the same user ID.
@@ -504,6 +841,17 @@ fn results_pass_the_audit_in_every_translated_locale() {
     for locale in TRANSLATED {
         let view = in_locale(searched_view(), locale);
         assert_clean(&format!("all-Organizations search {locale}"), view);
+    }
+}
+
+#[test]
+fn notes_and_foreign_images_pass_the_audit_in_every_translated_locale() {
+    let images = with_body(&[image(THUMBNAIL, "", true), image(THUMBNAIL, "photo", false)]);
+    let [noted, no_words] = noted_views();
+    for view in [noted, no_words, PiluzViewState::from_app_state(&images)] {
+        for locale in ["en"].iter().chain(&TRANSLATED) {
+            assert_clean(&format!("notes {locale}"), in_locale(view.clone(), locale));
+        }
     }
 }
 

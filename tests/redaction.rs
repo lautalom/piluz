@@ -450,10 +450,10 @@ fn m4_searches_and_widget_writes_never_reach_the_log() {
             query: query.clone(),
             hits: vec![CrossOrgHit {
                 account_id: account.clone(),
-                organization_name: "Zune".to_owned(),
                 message: MessageView::from_dto(&message_dto(), "https://zune.test")
                     .expect("conversation resolves"),
             }],
+            skipped_accounts: vec![account.clone()],
         },
     ];
     let effects = [

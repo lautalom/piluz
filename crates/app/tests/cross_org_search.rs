@@ -263,6 +263,33 @@ fn removing_an_organization_removes_its_results() {
 }
 
 #[test]
+fn an_organization_whose_cache_is_damaged_is_named() {
+    let hit = |i: u64| vec![row(i, i as i64, "home", QUERY)];
+    let Orgs { data, host } = orgs(&[("alpha", hit(1)), ("bravo", hit(2)), ("charlie", hit(3))]);
+    drop(host);
+    let path = account_db_path(data.path(), &id("bravo")).expect("path");
+    for suffix in ["-wal", "-shm"] {
+        let mut side = path.clone().into_os_string();
+        side.push(suffix);
+        let _ = std::fs::remove_file(side);
+    }
+    std::fs::write(&path, "not a database ".repeat(500)).expect("damaged");
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let mut host = AppHost::new_offline(data.path().to_path_buf(), secrets);
+    search(&mut host);
+    assert_eq!(hits(&host), owned(&[("charlie", 3), ("alpha", 1)]));
+    let acct = host.app_state.active().expect("alpha");
+    assert_eq!(acct.all_org_skipped, [id("bravo")]);
+    assert_eq!(host.view.all_org_skipped, ["Org bravo"]);
+
+    // It is named until it is gone, or the search is.
+    act(&mut host, UiAction::RemoveAccount(id("bravo")));
+    assert_eq!(host.view.all_org_skipped, [""; 0]);
+    assert_eq!(hits(&host), owned(&[("charlie", 3), ("alpha", 1)]));
+}
+
+#[test]
 fn a_result_of_an_organization_removed_in_the_same_turn_opens_nothing() {
     let mut o = two_orgs();
     search(&mut o.host);

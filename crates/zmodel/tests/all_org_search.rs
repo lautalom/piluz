@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use zapi::{MessageDto, ZulipEventEnvelope};
 use zmodel::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionState, ConversationKey,
-    CrossOrgHit, Effect, MessageId, MessageView, ModelInput, UiAction, UserId, reduce,
+    CrossOrgHit, Effect, HistoryLoaded, MessageId, MessageView, ModelInput, UiAction, UserId,
+    UserSummary, reduce,
 };
 
 const QUERY: &str = "release";
@@ -40,20 +41,22 @@ fn topic() -> ConversationKey {
     ConversationKey::channel_topic(ChannelId(9), "ship it")
 }
 
-fn message(message_id: u64, text: &str) -> MessageView {
-    let dto: MessageDto = serde_json::from_value(json!({
+fn dto(message_id: u64, text: &str) -> MessageDto {
+    serde_json::from_value(json!({
         "id": message_id, "sender_id": 2, "sender_full_name": "Two", "type": "stream",
         "stream_id": 9, "subject": "ship it", "display_recipient": "general",
         "content": format!("<p>{text}</p>"), "timestamp": message_id
     }))
-    .expect("message");
-    MessageView::from_dto(&dto, "https://zune.test/").expect("view")
+    .expect("message")
+}
+
+fn message(message_id: u64, text: &str) -> MessageView {
+    MessageView::from_dto(&dto(message_id, text), "https://zune.test/").expect("view")
 }
 
 fn hit(account: &str, message_id: u64) -> CrossOrgHit {
     CrossOrgHit {
         account_id: id(account),
-        organization_name: format!("Org {account}"),
         message: message(message_id, &format!("release of {account}")),
     }
 }
@@ -73,6 +76,7 @@ fn loaded(state: &mut AppState, account: &str, query: &str, hits: Vec<CrossOrgHi
             account: id(account),
             query: query.to_owned(),
             hits,
+            skipped_accounts: Vec::new(),
         },
     );
     assert!(fx.is_empty(), "{fx:?}");
@@ -281,6 +285,300 @@ fn a_change_to_a_shown_message_runs_the_search_again() {
     assert!(!event(&mut state, "b", delete(7)).contains(&runs("a")));
 }
 
+fn reaction(message_id: u64) -> Value {
+    json!({"id": 3, "type": "reaction", "op": "add", "message_id": message_id, "user_id": 2,
+    "emoji_name": "tada", "emoji_code": "1f389", "reaction_type": "unicode_emoji"})
+}
+
+fn select(state: &mut AppState, name: &str) -> Vec<Effect> {
+    ui(state, UiAction::SelectAccount(id(name)))
+}
+
+/// "a", "b", and "c", each with a search on screen that shows message 7 of all three. "a" is
+/// active.
+fn all_searching() -> AppState {
+    let names = ["a", "b", "c"];
+    let mut state = accounts(&names);
+    for name in ["b", "c", "a"] {
+        select(&mut state, name);
+        search(&mut state, QUERY);
+        let hits = names.iter().map(|n| hit(n, 7)).collect();
+        loaded(&mut state, name, QUERY, hits);
+    }
+    state
+}
+
+fn stale(state: &AppState) -> Vec<&str> {
+    let accounts = state.accounts.iter();
+    accounts
+        .filter(|a| a.all_org_search_stale)
+        .map(|a| a.id.as_str())
+        .collect()
+}
+
+#[test]
+fn a_search_off_the_screen_runs_again_only_when_its_account_is_selected() {
+    let mut state = all_searching();
+    for _ in 0..3 {
+        let fx = event(&mut state, "c", reaction(7));
+        let searches = fx
+            .iter()
+            .filter(|e| matches!(e, Effect::SearchAllOrganizations { .. }));
+        assert_eq!(searches.collect::<Vec<_>>(), [&runs("a")]);
+    }
+    assert_eq!(stale(&state), ["b", "c"]);
+
+    assert_eq!(select(&mut state, "b"), [runs("b")]);
+    assert_eq!(stale(&state), ["c"]);
+    // Once is enough, and an untouched search does not run at all.
+    assert_eq!(select(&mut state, "a"), []);
+    assert_eq!(select(&mut state, "b"), []);
+    // A change to a message it does not show leaves it alone.
+    event(&mut state, "a", reaction(8));
+    assert_eq!(select(&mut state, "a"), []);
+}
+
+#[test]
+fn leaving_or_repeating_a_search_settles_it() {
+    let react = |state: &mut AppState| {
+        event(state, "c", reaction(7));
+        assert_eq!(stale(state), ["b", "c"]);
+    };
+    // Results that arrive after the change are new.
+    let mut state = all_searching();
+    react(&mut state);
+    loaded(&mut state, "b", QUERY, vec![hit("a", 7)]);
+    assert_eq!(stale(&state), ["c"]);
+    // Opening a Conversation there leaves the search.
+    let open = UiAction::OpenCrossOrgConversation {
+        account: id("c"),
+        conversation: topic(),
+    };
+    let fx = ui(&mut state, open);
+    assert!(
+        !fx.iter()
+            .any(|e| matches!(e, Effect::SearchAllOrganizations { .. })),
+        "{fx:?}"
+    );
+    assert_eq!(stale(&state), [""; 0]);
+
+    // A new queue starts the feed of its Account anew.
+    let mut state = all_searching();
+    react(&mut state);
+    let register = serde_json::from_value(json!({
+        "queue_id": "q", "last_event_id": 1, "zulip_feature_level": 300
+    }))
+    .expect("register");
+    let reset = ModelInput::QueueReset(zmodel::QueueReset {
+        account: id("b"),
+        register: Box::new(register),
+        planned_replacement: false,
+    });
+    let fx = reduce(&mut state, reset);
+    assert!(fx.contains(&runs("b")), "{fx:?}");
+    assert_eq!(stale(&state), ["c"]);
+}
+
+#[test]
+fn removing_the_active_account_runs_the_search_that_takes_its_place() {
+    let remove = |state: &mut AppState, name: &str| {
+        let fx = ui(state, UiAction::RemoveAccount(id(name)));
+        fx.into_iter()
+            .filter(|e| matches!(e, Effect::SearchAllOrganizations { .. }))
+            .collect::<Vec<_>>()
+    };
+    // Its own results are among those on the next Account's screen.
+    let mut state = all_searching();
+    assert_eq!(remove(&mut state, "a"), [runs("b")]);
+    assert_eq!(state.active_account, Some(id("b")));
+    assert_eq!(hits_of(&state, "b"), ["b", "c"]);
+    assert_eq!(stale(&state), ["c"]);
+
+    // So is a change from before.
+    let mut state = all_searching();
+    for name in ["b", "c"] {
+        loaded(&mut state, name, QUERY, vec![hit("b", 7), hit("c", 7)]);
+    }
+    event(&mut state, "c", reaction(7));
+    assert_eq!(remove(&mut state, "a"), [runs("b")]);
+
+    // Neither changed: nothing to run.
+    let mut state = all_searching();
+    for name in ["b", "c"] {
+        loaded(&mut state, name, QUERY, vec![hit("b", 7), hit("c", 7)]);
+    }
+    assert_eq!(remove(&mut state, "a"), []);
+
+    // Removing an Account that is off the screen leaves the other searches for later.
+    let mut state = all_searching();
+    assert_eq!(remove(&mut state, "c"), []);
+    assert_eq!(stale(&state), ["b"]);
+    assert_eq!(select(&mut state, "b"), [runs("b")]);
+}
+
+fn page(account: &str, before: Option<u64>, ids: &[u64], found_oldest: bool) -> ModelInput {
+    ModelInput::HistoryLoaded(HistoryLoaded {
+        account: id(account),
+        conversation: topic(),
+        messages: ids.iter().map(|i| dto(*i, "from the server")).collect(),
+        before_id: before.map(MessageId),
+        found_oldest,
+        found_newest: before.is_none(),
+    })
+}
+
+/// `names` searching with "a" active, and "b" with the Topic of its result open.
+fn searched_with_b_open(names: &[&str]) -> AppState {
+    let mut state = searched(names);
+    let open = UiAction::OpenCrossOrgConversation {
+        account: id("b"),
+        conversation: topic(),
+    };
+    ui(&mut state, open);
+    select(&mut state, "a");
+    state
+}
+
+#[test]
+fn a_page_that_corrects_the_cache_runs_the_search_again() {
+    // Deleted while "b" was disconnected, message 7 is not on the newest page.
+    let mut state = searched_with_b_open(&["a", "b"]);
+    let fx = reduce(&mut state, page("b", None, &[8], true));
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, Effect::ReconcileCachedMessages { .. }))
+    );
+    assert_eq!(fx.last(), Some(&runs("a")), "{fx:?}");
+
+    // The same page of an Account whose result is not on screen.
+    let mut state = searched_with_b_open(&["a", "b"]);
+    loaded(&mut state, "a", QUERY, vec![hit("a", 7)]);
+    let fx = reduce(&mut state, page("b", None, &[8], true));
+    assert!(!fx.contains(&runs("a")), "{fx:?}");
+
+    // Another Conversation's page says nothing about the result.
+    let mut state = searched_with_b_open(&["a", "b"]);
+    for hit in &mut state.accounts[0].all_org_hits {
+        hit.message.conversation = ConversationKey::channel_topic(ChannelId(9), "other");
+    }
+    let fx = reduce(&mut state, page("b", None, &[8], true));
+    assert!(!fx.contains(&runs("a")), "{fx:?}");
+}
+
+#[test]
+fn an_older_page_runs_the_search_again_for_results_in_its_range() {
+    // Message 7 is on screen. A page covers its own messages up to its anchor.
+    for (before, ids, found_oldest, covered) in [
+        (10, &[5, 9][..], false, true),
+        (10, &[7, 9], false, true),
+        (10, &[8, 9], false, false),
+        (10, &[8, 9], true, true),
+        (7, &[5, 6], false, false),
+        (8, &[], true, true),
+    ] {
+        let what = format!("before {before}, {ids:?}, oldest {found_oldest}");
+        let mut state = searched_with_b_open(&["a", "b"]);
+        let fx = reduce(&mut state, page("b", Some(before), ids, found_oldest));
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, Effect::ReconcileConversationRange { .. })),
+            "{what}: {fx:?}"
+        );
+        assert_eq!(fx.last() == Some(&runs("a")), covered, "{what}: {fx:?}");
+
+        // Off the screen the search waits.
+        let mut state = searched_with_b_open(&["a", "b"]);
+        select(&mut state, "b");
+        let fx = reduce(&mut state, page("b", Some(before), ids, found_oldest));
+        assert!(!fx.contains(&runs("a")), "{what}: {fx:?}");
+        assert_eq!(!stale(&state).is_empty(), covered, "{what}");
+    }
+}
+
+#[test]
+fn a_new_name_reaches_the_results_of_that_account_only() {
+    let mut state = searched(&["a", "b", "c"]);
+    for acct in &mut state.accounts {
+        let user = UserSummary {
+            id: UserId(2),
+            full_name: "Two".to_owned(),
+            is_bot: false,
+            is_active: true,
+        };
+        acct.users.insert(UserId(2), user);
+    }
+    select(&mut state, "c");
+    let rename = json!({"id": 4, "type": "realm_user", "op": "update",
+        "person": {"user_id": 2, "full_name": "Second"}});
+    event(&mut state, "b", rename);
+    let names = |state: &AppState| -> Vec<String> {
+        let hits = &acct(state, "a").all_org_hits;
+        hits.iter().map(|h| h.message.sender_name.clone()).collect()
+    };
+    assert_eq!(names(&state), ["Two", "Second", "Two"]);
+    // Another user, and a change that is not a name.
+    for person in [
+        json!({"user_id": 3, "full_name": "Third"}),
+        json!({"user_id": 2, "is_active": false}),
+    ] {
+        let update = json!({"id": 5, "type": "realm_user", "op": "update", "person": person});
+        event(&mut state, "b", update);
+        assert_eq!(names(&state), ["Two", "Second", "Two"]);
+    }
+}
+
+#[test]
+fn accounts_that_were_skipped_are_kept_with_the_results() {
+    let skip = |state: &mut AppState, query: &str| {
+        let input = ModelInput::AllOrganizationsSearchLoaded {
+            account: id("a"),
+            query: query.to_owned(),
+            hits: vec![hit("a", 7)],
+            skipped_accounts: vec![id("b"), id("gone"), id("c")],
+        };
+        assert!(reduce(state, input).is_empty());
+    };
+    let skipped = |state: &AppState| -> Vec<String> {
+        let ids = &acct(state, "a").all_org_skipped;
+        ids.iter().map(|id| id.as_str().to_owned()).collect()
+    };
+    let mut state = searched(&["a", "b", "c"]);
+    skip(&mut state, "another query");
+    assert_eq!(skipped(&state), [""; 0]);
+    skip(&mut state, QUERY);
+    assert_eq!(skipped(&state), ["b", "c"]);
+    ui(&mut state, UiAction::RemoveAccount(id("b")));
+    assert_eq!(skipped(&state), ["c"]);
+
+    for leave in [
+        UiAction::Search(QUERY.to_owned()),
+        UiAction::SearchAllOrganizations("next".to_owned()),
+        UiAction::OpenConversation(topic()),
+        UiAction::ClearSearch,
+    ] {
+        let mut state = state.clone();
+        ui(&mut state, leave.clone());
+        assert_eq!(skipped(&state), [""; 0], "{leave:?}");
+    }
+}
+
+/// Offline, a query with filters alone has nothing to look for in the cache. It still counts as a
+/// local search, so the view can say why it is empty and the server gets it once connected.
+#[test]
+fn an_offline_search_with_filters_alone_is_local() {
+    let mut state = accounts(&["a", "b"]);
+    state.accounts[0].connection = ConnectionState::Offline;
+    assert!(ui(&mut state, UiAction::Search("is:starred".to_owned())).is_empty());
+    assert!(acct(&state, "a").search_is_local && !acct(&state, "a").feed_loading);
+    let connected = ModelInput::ConnectionChanged(zmodel::ConnectionChanged {
+        account: id("a"),
+        state: ConnectionState::Connected,
+    });
+    let fx = reduce(&mut state, connected);
+    assert!(matches!(&fx[..], [Effect::FetchFeed { .. }]), "{fx:?}");
+    assert!(!acct(&state, "a").search_is_local);
+}
+
 #[test]
 fn a_message_id_never_finds_another_accounts_result() {
     let mut state = searched(&["a", "b"]);
@@ -329,7 +627,8 @@ fn debug_output_has_no_query_or_message_text() {
             ModelInput::AllOrganizationsSearchLoaded {
                 account: id("a"),
                 query,
-                hits
+                hits,
+                skipped_accounts: vec![id("b")],
             }
         ),
         format!("{state:?}"),

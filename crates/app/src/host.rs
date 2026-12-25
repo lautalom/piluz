@@ -390,12 +390,20 @@ pub struct AppHost {
     pending_sso: Option<ActiveSsoAttempt>,
     updater: Option<Arc<dyn Updater>>,
     update_check_running: bool,
+    /// [`Self::poll_once`] is applying events and actions. All-Organizations searches wait until
+    /// it is done with them.
+    in_poll: bool,
+    /// The searches that wait: Account, query, and FTS5 expression, the newest one per Account.
+    pending_all_org_searches: Vec<(AccountId, String, String)>,
     /// The local calendar day (year, month, day) of the last poll. Message times leave out
     /// the date for today's messages, so the message list redraws when this changes.
     last_local_day: Option<(i32, u32, u32)>,
     /// How many of the next attempts to save the Account list fail, for unit tests.
     #[cfg(test)]
     failing_index_saves: u32,
+    /// How often the caches of all Accounts were searched, for unit tests.
+    #[cfg(test)]
+    all_org_searches: usize,
     /// Commands that found no supervisor, kept so unit tests can see what the model asked
     /// for while offline.
     #[cfg(test)]
@@ -894,9 +902,13 @@ impl AppHost {
             pending_sso: None,
             updater: None,
             update_check_running: false,
+            in_poll: false,
+            pending_all_org_searches: Vec::new(),
             last_local_day: None,
             #[cfg(test)]
             failing_index_saves: 0,
+            #[cfg(test)]
+            all_org_searches: 0,
             #[cfg(test)]
             dropped_commands: Vec::new(),
             #[cfg(test)]
@@ -1505,6 +1517,7 @@ impl AppHost {
     pub fn poll_once(&mut self) -> bool {
         let now = LocalTime::at(current_epoch_ms());
         let new_day = self.note_local_day((now.year, now.month, now.day));
+        self.in_poll = true;
         // An idle tick changes nothing visible, so only expired typing counts as a change.
         let mut full = self.tick(elapsed_ms(self.started_at));
         // Typed text goes first: a finished upload or send changes the Draft, and an edit handed
@@ -1521,6 +1534,8 @@ impl AppHost {
         full |= self.drain_uploads();
         self.ingest_seen();
         full |= self.mark_due_seen();
+        self.in_poll = false;
+        full |= self.run_pending_all_org_searches();
         self.drain_open_urls();
         self.drain_open_update();
         let mut changed = new_day || full || acted;
@@ -2429,12 +2444,15 @@ impl AppHost {
                     query,
                     fts_query,
                 } => {
-                    let hits = self.search_all_orgs(&fts_query);
-                    self.reduce_and_run(ModelInput::AllOrganizationsSearchLoaded {
-                        account,
-                        query,
-                        hits,
-                    });
+                    if self.in_poll {
+                        // A burst of events can ask for the same search many times.
+                        self.pending_all_org_searches
+                            .retain(|(waiting, ..)| *waiting != account);
+                        self.pending_all_org_searches
+                            .push((account, query, fts_query));
+                    } else {
+                        self.run_all_org_search(account, query, &fts_query);
+                    }
                 }
                 Effect::MarkFlags {
                     account,
@@ -2723,43 +2741,95 @@ impl AppHost {
             return Vec::new();
         };
         self.search_store(id, fts_query, HISTORY_PAGE as usize)
+            .unwrap_or_default()
             .iter()
             .map(|m| stored_to_view(m, &acct.realm_url))
             .collect()
     }
 
-    /// The newest `limit` rows of the Account's cache matching `fts_query`.
-    fn search_store(&self, id: &AccountId, fts_query: &str, limit: usize) -> Vec<StoredMessage> {
-        let Some(res) = self.accounts.get(id) else {
-            return Vec::new();
-        };
-        res.store
-            .search_messages_fts(fts_query, limit)
-            .unwrap_or_else(|_| {
-                tracing::warn!(account = %id, "local search failed");
-                Vec::new()
-            })
+    /// The newest `limit` rows of the Account's cache matching `fts_query`, or `None` when the
+    /// cache did not open or cannot be searched.
+    fn search_store(
+        &self,
+        id: &AccountId,
+        fts_query: &str,
+        limit: usize,
+    ) -> Option<Vec<StoredMessage>> {
+        let found = self
+            .accounts
+            .get(id)?
+            .store
+            .search_messages_fts(fts_query, limit);
+        if found.is_err() {
+            tracing::warn!(account = %id, "local search failed");
+        }
+        found.ok()
+    }
+
+    /// Runs the searches that [`Self::poll_once`] put off, each once. Returns whether there were
+    /// any.
+    fn run_pending_all_org_searches(&mut self) -> bool {
+        let pending = std::mem::take(&mut self.pending_all_org_searches);
+        let any = !pending.is_empty();
+        for (account, query, fts_query) in pending {
+            // The user may have left the search since, or removed the Account.
+            let shown = self.app_state.account(&account).is_some_and(|a| {
+                matches!(&a.active_view,
+                    Some(ActiveView::AllOrganizationsSearch { query: q }) if *q == query)
+            });
+            if shown {
+                self.run_all_org_search(account, query, &fts_query);
+            }
+        }
+        any
+    }
+
+    fn run_all_org_search(&mut self, account: AccountId, query: String, fts_query: &str) {
+        #[cfg(test)]
+        {
+            self.all_org_searches += 1;
+        }
+        let (hits, skipped_accounts) = self.search_all_orgs(fts_query);
+        self.reduce_and_run(ModelInput::AllOrganizationsSearchLoaded {
+            account,
+            query,
+            hits,
+            skipped_accounts,
+        });
     }
 
     /// Searches every Account's cache for `fts_query` and returns the newest
-    /// [`ALL_ORGS_SEARCH_LIMIT`] matches of them all, newest first. An Account whose cache fails
-    /// contributes nothing.
-    fn search_all_orgs(&self, fts_query: &str) -> Vec<CrossOrgHit> {
+    /// [`ALL_ORGS_SEARCH_LIMIT`] matches of them all, newest first, and the Accounts whose cache
+    /// did not open or cannot be searched.
+    fn search_all_orgs(&self, fts_query: &str) -> (Vec<CrossOrgHit>, Vec<AccountId>) {
         let mut rows: Vec<(&AccountState, StoredMessage)> = Vec::new();
+        let mut skipped = Vec::new();
         for acct in &self.app_state.accounts {
-            let found = self.search_store(&acct.id, fts_query, ALL_ORGS_SEARCH_LIMIT);
-            rows.extend(found.into_iter().map(|m| (acct, m)));
+            match self.search_store(&acct.id, fts_query, ALL_ORGS_SEARCH_LIMIT) {
+                Some(found) => rows.extend(found.into_iter().map(|m| (acct, m))),
+                None => skipped.push(acct.id.clone()),
+            }
         }
         rows.sort_by(|(a, m), (b, n)| (n.timestamp, n.id, &b.id).cmp(&(m.timestamp, m.id, &a.id)));
         // Only the rows that are kept have their HTML parsed.
         rows.truncate(ALL_ORGS_SEARCH_LIMIT);
-        rows.iter()
-            .map(|(acct, m)| CrossOrgHit {
-                account_id: acct.id.clone(),
-                organization_name: acct.organization_name().to_owned(),
-                message: stored_to_view(m, &acct.realm_url),
+        let hits = rows
+            .iter()
+            .map(|(acct, m)| {
+                let mut message = stored_to_view(m, &acct.realm_url);
+                // A cached row keeps the name its sender had when it was stored.
+                if let Some(user) = acct.users.get(&m.sender_id)
+                    && !user.full_name.is_empty()
+                {
+                    message.sender_name.clone_from(&user.full_name);
+                }
+                CrossOrgHit {
+                    account_id: acct.id.clone(),
+                    message,
+                }
             })
-            .collect()
+            .collect();
+        (hits, skipped)
     }
 
     /// Takes the messages the view queued as seen into the debounce queue. Messages seen
@@ -5592,6 +5662,154 @@ mod tests {
                 }
             }
             assert!(sends || host.view.confirm_delete.is_none());
+        }
+        Ok(())
+    }
+
+    /// A message of the Topic "plans" that a search for "walrusword" finds.
+    fn walrus(id: u64) -> StoredMessage {
+        StoredMessage {
+            id: MessageId(id),
+            conversation: ConversationKey::channel_topic(ChannelId(5), "plans"),
+            sender_id: UserId(2),
+            sender_name: "Old Name".to_owned(),
+            timestamp: 1_797_758_100,
+            content_html: "<p>walrusword</p>".to_owned(),
+            plain_text: "walrusword".to_owned(),
+            flags: vec!["read".to_owned()],
+            last_edit_timestamp: None,
+            reactions: Vec::new(),
+            submessages: Vec::new(),
+        }
+    }
+
+    /// Both Accounts of [`media_host`] with [`walrus`] 7 in the cache, showing a search of both.
+    fn walrus_host() -> Result<MediaHost, Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let (a, b) = (m.a.clone(), m.b.clone());
+        for id in [&b, &a] {
+            m.res(id).store.upsert_messages(&[walrus(7)])?;
+        }
+        for id in [&b, &a] {
+            let search = UiAction::SearchAllOrganizations("walrusword".to_owned());
+            m.host.view.pending_actions = vec![UiAction::SelectAccount(id.clone()), search];
+            m.host.poll_once();
+        }
+        Ok(m)
+    }
+
+    #[test]
+    fn a_burst_of_events_searches_the_caches_once() -> Result<(), Box<dyn std::error::Error>> {
+        const EVENTS: u64 = 50;
+        let mut m = walrus_host()?;
+        assert_eq!(m.host.view.conversation.messages.len(), 2);
+        let before = m.host.all_org_searches;
+        let event = |body: serde_json::Value| -> Result<HostEvent, serde_json::Error> {
+            let envelope = serde_json::from_value(body)?;
+            Ok(HostEvent::Sync(m.b.clone(), SyncSignal::Event(envelope)))
+        };
+        for i in 0..EVENTS {
+            m.host.events_tx.send(event(serde_json::json!({
+                "id": i, "type": "reaction", "op": "add", "message_id": 7, "user_id": 100 + i,
+                "emoji_name": "tada", "emoji_code": "1f389", "reaction_type": "unicode_emoji"
+            }))?)?;
+        }
+        m.host.events_tx.send(event(serde_json::json!({
+            "id": EVENTS, "type": "update_message", "message_id": 7, "message_ids": [7],
+            "rendering_only": false, "stream_id": 5, "edit_timestamp": 1_797_758_200,
+            "rendered_content": "<p>walrusword again</p>"
+        }))?)?;
+        assert!(m.host.poll_once());
+        assert_eq!(m.host.all_org_searches, before + 1);
+
+        // The one search saw every event, and the same poll projected it.
+        let rows = &m.host.view.conversation.messages;
+        let row = |foreign: bool| rows.iter().find(|r| r.is_foreign() == foreign);
+        let (Some(theirs), Some(ours)) = (row(true), row(false)) else {
+            panic!("{} rows", rows.len());
+        };
+        assert_eq!(theirs.reactions[0].count, EVENTS as usize);
+        assert_eq!(theirs.body.plain_text().trim(), "walrusword again");
+        assert!(ours.reactions.is_empty());
+        assert!(m.host.pending_all_org_searches.is_empty() && !m.host.in_poll);
+
+        // The search in the other Account waits until it is on screen.
+        m.select(&m.b.clone());
+        assert_eq!(m.host.all_org_searches, before + 2);
+        assert_eq!(m.host.view.conversation.messages.len(), 2);
+        m.host.poll_once();
+        assert_eq!(m.host.all_org_searches, before + 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_search_left_in_the_same_poll_does_not_run() -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = walrus_host()?;
+        let before = m.host.all_org_searches;
+        let search = |q: &str| UiAction::SearchAllOrganizations(q.to_owned());
+        m.host.view.pending_actions = vec![search("first"), search("walrusword")];
+        m.host.poll_once();
+        assert_eq!(m.host.all_org_searches, before + 1, "only the newest query");
+        assert_eq!(m.host.view.conversation.messages.len(), 2);
+
+        m.host.view.pending_actions = vec![search("first"), UiAction::OpenView(ActiveView::Inbox)];
+        m.host.poll_once();
+        assert_eq!(m.host.all_org_searches, before + 1);
+
+        // Outside a poll nothing waits.
+        m.host.reduce_and_run(ModelInput::Ui(search("walrusword")));
+        assert_eq!(m.host.all_org_searches, before + 2);
+        let hits = m.host.app_state.active().map(|a| a.all_org_hits.len());
+        assert_eq!(hits, Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn a_cache_that_fails_a_search_is_reported() -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = walrus_host()?;
+        let (hits, skipped) = m.host.search_all_orgs("\"walrusword\"");
+        assert_eq!((hits.len(), skipped), (2, Vec::new()));
+        // Not an FTS5 expression, so both stores return an error.
+        let (hits, skipped) = m.host.search_all_orgs("\"unclosed");
+        assert_eq!((hits.len(), skipped), (0, vec![m.a.clone(), m.b.clone()]));
+        // One that did not open.
+        m.host.accounts.remove(&m.b);
+        let (hits, skipped) = m.host.search_all_orgs("\"walrusword\"");
+        assert_eq!((hits.len(), skipped), (1, vec![m.b.clone()]));
+        Ok(())
+    }
+
+    /// The cache keeps the name a sender had. A search that runs again must not bring it back.
+    #[test]
+    fn a_result_has_the_senders_current_name() -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = walrus_host()?;
+        let names = |m: &MediaHost| -> Vec<String> {
+            let rows = &m.host.view.conversation.messages;
+            rows.iter().map(|r| r.sender.clone()).collect()
+        };
+        assert_eq!(names(&m), ["Old Name", "Old Name"]);
+        let b = m.b.clone();
+        let user = |name: &str| zmodel::UserSummary {
+            id: UserId(2),
+            full_name: name.to_owned(),
+            is_bot: false,
+            is_active: true,
+        };
+        if let Some(acct) = m.host.app_state.account_mut(&b) {
+            acct.users.insert(UserId(2), user("Old Name"));
+        }
+        for body in [
+            serde_json::json!({"id": 1, "type": "realm_user", "op": "update",
+                "person": {"user_id": 2, "full_name": "New Name"}}),
+            serde_json::json!({"id": 2, "type": "reaction", "op": "add", "message_id": 7,
+                "user_id": 3, "emoji_name": "tada", "emoji_code": "1f389",
+                "reaction_type": "unicode_emoji"}),
+        ] {
+            let event = SyncSignal::Event(serde_json::from_value(body)?);
+            m.host.events_tx.send(HostEvent::Sync(b.clone(), event))?;
+            m.host.poll_once();
+            // The rows run by Account ID when their times and IDs are equal.
+            assert_eq!(names(&m), ["Old Name", "New Name"]);
         }
         Ok(())
     }

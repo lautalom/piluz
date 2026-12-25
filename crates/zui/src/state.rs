@@ -7,7 +7,7 @@ use rune::{Pixels, TextEdit, VisibleRows};
 use rune_i18n::TimeZone;
 use zmodel::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionState, ConversationKey,
-    MessageId, MessageView, UiAction, UserId, WidgetView,
+    MessageId, MessageView, UiAction, UserId, WidgetView, parse_search_query,
 };
 use zrender::{Block, Inline, RenderDoc};
 
@@ -171,15 +171,28 @@ impl fmt::Debug for ReactionPill {
     }
 }
 
-/// Where a row of an all-Organizations search comes from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Where a row of an all-Organizations search comes from. `Debug` omits the Organization's label,
+/// which can hold the user's name.
+#[derive(Clone, PartialEq, Eq)]
 pub struct HitOrigin {
     pub account: AccountId,
+    /// The Organization as the row names it.
+    pub organization: String,
     /// The signed-in user of that Account.
     pub user: Option<UserId>,
     /// The Account is not the active one. Such a row is read-only and loads no images: actions,
     /// message IDs, and image URLs without an Account mean the active one's.
     pub foreign: bool,
+}
+
+impl fmt::Debug for HitOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HitOrigin")
+            .field("account", &self.account)
+            .field("user", &self.user)
+            .field("foreign", &self.foreign)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One message in the Conversation pane. `Debug` omits the sender name, body, widget text,
@@ -218,6 +231,12 @@ impl MessageRow {
     /// Whether this row shows the active Account's message `id`.
     pub(crate) fn is_own(&self, id: MessageId) -> bool {
         self.id == id && !self.is_foreign()
+    }
+
+    /// What stays the same about a row when the list around it changes: its message ID and, in an
+    /// all-Organizations search, its Account.
+    fn identity(&self) -> (MessageId, Option<&AccountId>) {
+        (self.id, self.origin.as_ref().map(|o| &o.account))
     }
 
     /// The action that opens the row's Conversation, in its own Organization.
@@ -661,6 +680,14 @@ pub struct PiluzViewState {
     pub feed_loading: bool,
     /// The feed holds offline search results from the local cache.
     pub search_is_local: bool,
+    /// The search on screen reads local caches, and its query has filters such as `channel:plans`
+    /// that they do not apply.
+    pub search_ignored_operators: bool,
+    /// The search on screen reads local caches, and its query has no words to look for.
+    pub search_has_no_words: bool,
+    /// Organizations the all-Organizations search on screen could not read, as its rows would
+    /// name them.
+    pub all_org_skipped: Vec<String>,
     /// Mark messages read as they scroll into view.
     pub auto_mark_read: bool,
     /// The signed-in user of the active Organization, for poll votes.
@@ -747,6 +774,9 @@ impl Default for PiluzViewState {
             inbox: Vec::new(),
             feed_loading: false,
             search_is_local: false,
+            search_ignored_operators: false,
+            search_has_no_words: false,
+            all_org_skipped: Vec::new(),
             auto_mark_read: false,
             current_user: None,
             search: TextEdit::default(),
@@ -839,6 +869,9 @@ impl fmt::Debug for PiluzViewState {
             .field("inbox", &self.inbox)
             .field("feed_loading", &self.feed_loading)
             .field("search_is_local", &self.search_is_local)
+            .field("search_ignored_operators", &self.search_ignored_operators)
+            .field("search_has_no_words", &self.search_has_no_words)
+            .field("all_org_skipped", &self.all_org_skipped.len())
             .field("auto_mark_read", &self.auto_mark_read)
             .field("search_len", &self.search.text.len())
             .field("selected_message_index", &self.selected_message_index)
@@ -1052,6 +1085,23 @@ impl PiluzViewState {
             .unwrap_or_default();
         self.feed_loading = acct.is_some_and(|a| a.feed_loading);
         self.search_is_local = acct.is_some_and(|a| a.search_is_local);
+        let parsed = acct.and_then(|a| match &a.active_view {
+            Some(ActiveView::AllOrganizationsSearch { query }) => {
+                Some(parse_search_query(query, a))
+            }
+            Some(ActiveView::Search { query }) if a.search_is_local => {
+                Some(parse_search_query(query, a))
+            }
+            _ => None,
+        });
+        self.search_ignored_operators = parsed.as_ref().is_some_and(|p| p.has_operators);
+        self.search_has_no_words = parsed.is_some_and(|p| p.fts_query.is_none());
+        self.all_org_skipped = acct
+            .into_iter()
+            .flat_map(|a| &a.all_org_skipped)
+            .filter_map(|id| app.account(id))
+            .map(|a| disambiguated_org_name(app, a))
+            .collect();
         let auto_mark_was_on = self.auto_mark_read;
         self.auto_mark_read = acct.is_some_and(|a| a.auto_mark_read);
         self.current_user = acct.and_then(|a| a.user_id);
@@ -1078,11 +1128,21 @@ impl PiluzViewState {
             self.selected_message_index = None;
             self.last_visible_rows = None;
         } else if let Some(i) = self.selected_message_index {
-            self.selected_message_index = conversation
+            // The selection follows its message.
+            let selected = self.conversation.messages.get(i).map(MessageRow::identity);
+            let moved_to = conversation
                 .messages
-                .len()
-                .checked_sub(1)
-                .map(|last| i.min(last));
+                .iter()
+                .position(|m| Some(m.identity()) == selected);
+            let last = conversation.messages.len().checked_sub(1);
+            self.selected_message_index = match moved_to {
+                Some(at) => Some(at),
+                // The row now in its place can be another Organization's, and `r` would go there.
+                None if matches!(active_view, Some(ActiveView::AllOrganizationsSearch { .. })) => {
+                    None
+                }
+                None => last.map(|last| i.min(last)),
+            };
         }
         self.active_view = active_view;
         self.conversation = conversation;
@@ -1718,23 +1778,47 @@ fn project_message(acct: &AccountState, tr: Tr, m: &MessageView) -> MessageRow {
     }
 }
 
+/// The Organization's name, followed by the Account's own user when another Account has the same
+/// Organization name or server: `Acme (Ana)`.
+fn disambiguated_org_name(app: &AppState, acct: &AccountState) -> String {
+    let org = acct.organization_name();
+    let shared = app.accounts.iter().any(|other| {
+        other.id != acct.id
+            && (other.organization_name() == org || other.realm_url == acct.realm_url)
+    });
+    let user = acct
+        .user_id
+        .filter(|_| shared)
+        .and_then(|id| acct.users.get(&id))
+        .map(|u| u.full_name.trim())
+        .filter(|name| !name.is_empty());
+    match user {
+        Some(user) => format!("{org} ({user})"),
+        None => org.to_owned(),
+    }
+}
+
 /// The rows of an all-Organizations search in the view of `active`, newest last like every other
 /// message list. Names, stars, and unread marks are those of each hit's own Account.
 fn project_hits(app: &AppState, active: &AccountState, tr: Tr) -> Vec<MessageRow> {
+    let names: BTreeMap<&AccountId, String> = app
+        .accounts
+        .iter()
+        .map(|a| (&a.id, disambiguated_org_name(app, a)))
+        .collect();
     active
         .all_org_hits
         .iter()
         .rev()
         .filter_map(|hit| {
             let acct = app.account(&hit.account_id)?;
+            let organization = names.get(&hit.account_id)?.clone();
             let row = project_message(acct, tr, &hit.message);
             Some(MessageRow {
-                conversation_label: format!(
-                    "{} · {}",
-                    hit.organization_name, row.conversation_label
-                ),
+                conversation_label: format!("{organization} · {}", row.conversation_label),
                 origin: Some(HitOrigin {
                     account: acct.id.clone(),
+                    organization,
                     user: acct.user_id,
                     foreign: acct.id != active.id,
                 }),

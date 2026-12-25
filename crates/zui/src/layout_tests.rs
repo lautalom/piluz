@@ -7,7 +7,7 @@ use zmodel::{
     UiAction,
 };
 
-use crate::all_org_search_tests::searched_view;
+use crate::all_org_search_tests::{noted_views, searched_view};
 use crate::composer::EMOJI_PICKER_MIN_HEIGHT;
 use crate::tests::{frames, tap};
 use crate::{
@@ -1033,6 +1033,61 @@ fn an_all_organizations_search_fits_in_every_locale() {
                     e.rect
                 );
             }
+            assert_audit_clean(&rt, &what);
+        }
+    }
+}
+
+/// The lines under the badge of a local search: that filters were ignored, and which Organizations
+/// could not be searched. Then the empty pane of a search for filters alone.
+#[test]
+fn the_notes_of_a_local_search_fit_in_every_locale() {
+    for size in [TILED, SHORT] {
+        for locale in supported_locales() {
+            let what = format!("{size:?} {locale}");
+            let window = [0.0, 0.0, size.0, size.1];
+            let [mut noted, mut no_words] = noted_views();
+            noted.set_locale(locale);
+            no_words.set_locale(locale);
+
+            let rt = sized(noted, size);
+            assert_apart(
+                &rt,
+                &what,
+                window,
+                &[
+                    "org-rail",
+                    "conversation-header",
+                    "search-all-orgs",
+                    "search-local",
+                    "search-filters-ignored",
+                    "search-skipped",
+                    "messages",
+                    "composer/hint",
+                    "status-bar",
+                ],
+            );
+            let pane = element(&rt, "panes/conversation").rect;
+            let inner = [pane[0] + 20.0, pane[1], pane[2] - 40.0, pane[3]];
+            for note in ["search-filters-ignored", "search-skipped"] {
+                let text = element(&rt, &format!("{note}/text"));
+                assert!(!text.text_cut, "{what}: {note} is cut");
+                assert!(
+                    within(text.rect, inner) && within(text.rect, element(&rt, note).rect),
+                    "{what}: {note} {:?}",
+                    text.rect
+                );
+            }
+            let list = element(&rt, "messages").rect;
+            assert!(list[3] >= 120.0, "{what}: {list:?}");
+            assert_audit_clean(&rt, &what);
+
+            let rt = sized(no_words, size);
+            let shown = ["search-skipped", "feed-empty/title", "feed-empty/body"];
+            assert_apart(&rt, &what, window, &shown);
+            let body = element(&rt, "feed-empty/body");
+            assert!(!body.text_cut, "{what}");
+            assert!(within(body.rect, pane), "{what}: {:?}", body.rect);
             assert_audit_clean(&rt, &what);
         }
     }

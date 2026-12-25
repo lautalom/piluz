@@ -26,8 +26,8 @@ use crate::theme::{
     RAIL_WIDTH, SECTION, SIDEBAR_WIDTH, SMALL, STATUS_HEIGHT, TITLE,
 };
 use crate::virtual_views::{
-    composer_hint, conversation_badge, feed_empty, inbox_view, local_search_badge, search_bar,
-    search_scope, shortcuts_help, toggle_button, views_section,
+    composer_hint, conversation_badge, feed_empty, inbox_view, local_search_badge,
+    local_search_notes, search_bar, search_scope, shortcuts_help, toggle_button, views_section,
 };
 use crate::widget::widget_card;
 
@@ -1064,7 +1064,7 @@ fn message_row<S: HasViewState>(
         .confirm_delete
         .filter(|id| m.is_own(*id))
         .map(|id| confirm_delete_row::<S>(p, tr, id));
-    let badge = v.is_feed_view().then(|| conversation_badge::<S>(p, m));
+    let badge = v.is_feed_view().then(|| conversation_badge::<S>(p, tr, m));
     let selected = v
         .selected_message_index
         .and_then(|i| v.conversation.messages.get(i))
@@ -1445,6 +1445,11 @@ fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact: bool)
         _ => message_list::<S>(v),
     };
     let local_badge = v.is_feed_view().then(|| local_search_badge(p, v)).flatten();
+    let notes = if local_badge.is_some() {
+        local_search_notes(p, v)
+    } else {
+        Vec::new()
+    };
     let scope = search_scope::<S>(p, v);
 
     let tr = v.tr();
@@ -1500,6 +1505,7 @@ fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact: bool)
         .child(conversation_header::<S>(p, v, compact))
         .children(scope)
         .children(local_badge)
+        .children(notes)
         .child(body)
         .children(jump)
         .children(typing)

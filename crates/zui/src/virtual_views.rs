@@ -277,6 +277,9 @@ pub(crate) fn feed_empty(p: &Palette, v: &PiluzViewState) -> El {
     let body = match &v.active_view {
         Some(ActiveView::Starred) => t!(tr, "feed.starred_empty"),
         Some(ActiveView::Mentions) => t!(tr, "feed.mentions_empty"),
+        _ if v.search_ignored_operators && v.search_has_no_words => {
+            t!(tr, "feed.search_filters_only_empty")
+        }
         Some(ActiveView::Search { .. } | ActiveView::AllOrganizationsSearch { .. }) => {
             t!(tr, "feed.search_empty")
         }
@@ -321,6 +324,49 @@ pub(crate) fn local_search_badge(p: &Palette, v: &PiluzViewState) -> Option<El> 
     )
 }
 
+/// What the badge over local search results leaves out, on lines of their own: that filters such as
+/// `channel:` were ignored, and the Organizations whose cache could not be read.
+pub(crate) fn local_search_notes(p: &Palette, v: &PiluzViewState) -> Vec<El> {
+    let tr = v.tr();
+    let note = |key: &'static str, s: String, color: Color| {
+        row()
+            .key(key)
+            .role("status")
+            .label(s.clone())
+            .w_full()
+            .px(20.0)
+            .pt(6.0)
+            .child(
+                text(s)
+                    .key("text")
+                    .font(SMALL)
+                    .color(color)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap()
+                    .a11y_hidden(),
+            )
+    };
+    // Without words there is nothing to find, and the empty pane says why.
+    let filtered = !v.search_has_no_words || !v.conversation.messages.is_empty();
+    let ignored = (v.search_ignored_operators && filtered).then(|| {
+        note(
+            "search-filters-ignored",
+            t!(tr, "feed.search_filters_ignored").to_owned(),
+            p.text_muted,
+        )
+    });
+    let skipped = (!v.all_org_skipped.is_empty()).then(|| {
+        let names = v.all_org_skipped.join(", ");
+        note(
+            "search-skipped",
+            t!(tr, "feed.all_orgs_skipped", names = names),
+            p.text,
+        )
+    });
+    ignored.into_iter().chain(skipped).collect()
+}
+
 /// The "All organizations" toggle above search results, when there is more than one Organization.
 pub(crate) fn search_scope<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
     let tr = v.tr();
@@ -339,11 +385,16 @@ pub(crate) fn search_scope<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
 }
 
 /// The clickable [`MessageRow::conversation_label`] above a feed message. It opens the
-/// Conversation in the Organization the message belongs to.
-pub(crate) fn conversation_badge<S: HasViewState>(p: &Palette, m: &MessageRow) -> El {
+/// Conversation in the Organization the message belongs to. On another Organization's row, which is
+/// read-only, its tooltip says so.
+pub(crate) fn conversation_badge<S: HasViewState>(p: &Palette, tr: Tr, m: &MessageRow) -> El {
     let open = m.open_action();
+    let foreign = m.origin.as_ref().filter(|o| o.foreign);
+    let help = foreign.map(|o| t!(tr, "feed.open_in_org", org = o.organization));
     row().key("conversation-badge").child(
+        // An empty help text draws no tooltip.
         el().key("open")
+            .help(help.unwrap_or_default())
             .role("link")
             .label(m.conversation_label.clone())
             .h(24.0)

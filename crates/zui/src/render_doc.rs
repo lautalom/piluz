@@ -111,8 +111,8 @@ struct RichText<'a> {
     view: &'a PiluzViewState,
     p: &'a Palette,
     tr: Tr,
-    /// Whether decoded images may show, see [`DocCx::foreign`].
-    images_allowed: bool,
+    /// The text of another Organization's row, see [`DocCx::foreign`].
+    foreign: bool,
     /// The window lays out right to left, so inline code and bare URLs are isolated as
     /// left-to-right runs, keeping `-p zui` or a trailing `/` where they belong.
     isolate_ltr: bool,
@@ -129,7 +129,7 @@ impl<'a> RichText<'a> {
             view,
             p,
             tr: view.tr(),
-            images_allowed: true,
+            foreign: false,
             isolate_ltr: view.is_rtl(),
             text: String::new(),
             spans: Vec::new(),
@@ -195,7 +195,7 @@ impl<'a> RichText<'a> {
     }
 
     fn media(&self, src: &str) -> Option<&'a Pixels> {
-        self.view.media.get(src).filter(|_| self.images_allowed)
+        self.view.media.get(src).filter(|_| !self.foreign)
     }
 
     fn inlines(&mut self, inlines: &[Inline], style: RunStyle) {
@@ -371,6 +371,7 @@ impl<'a> RichText<'a> {
             strikes,
             links,
             images,
+            foreign,
             ..
         } = self;
         let mut e = rich(content, spans)
@@ -393,7 +394,7 @@ impl<'a> RichText<'a> {
             }
             e = e.on_link(move |s: &mut S, id: &str, _tx: &mut Tx| {
                 if let Some(href) = id.parse::<usize>().ok().and_then(|i| hrefs.get(i)) {
-                    s.view_state_mut().pending_open_urls.push(href.clone());
+                    queue_url(s, href, foreign);
                 }
             });
         }
@@ -415,8 +416,23 @@ fn count_spoilers(blocks: &[Block]) -> usize {
         .sum()
 }
 
-fn open_url<S: HasViewState>(url: String) -> impl Fn(&mut S) + 'static {
-    move |s: &mut S| s.view_state_mut().pending_open_urls.push(url.clone())
+fn is_web_url(url: &str) -> bool {
+    ["http://", "https://"].iter().any(|scheme| {
+        url.get(..scheme.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+    })
+}
+
+/// Queues a pressed link for `app` to open. `app` resolves a relative URL against the active
+/// Organization, so one from another Organization's row (`foreign`) is refused.
+fn queue_url<S: HasViewState>(s: &mut S, url: &str, foreign: bool) {
+    if !foreign || is_web_url(url) {
+        s.view_state_mut().pending_open_urls.push(url.to_owned());
+    }
+}
+
+fn open_url<S: HasViewState>(url: String, foreign: bool) -> impl Fn(&mut S) + 'static {
+    move |s: &mut S| queue_url(s, &url, foreign)
 }
 
 /// Per-message rendering context.
@@ -435,7 +451,7 @@ struct DocCx<'a> {
 impl<'a> DocCx<'a> {
     fn rich_text(&self) -> RichText<'a> {
         RichText {
-            images_allowed: self.foreign.is_none(),
+            foreign: self.foreign.is_some(),
             ..RichText::new(self.view, self.p)
         }
     }
@@ -493,6 +509,7 @@ impl<'a> DocCx<'a> {
                 t!(self.tr, "doc.video"),
                 src,
                 href.clone().unwrap_or_else(|| src.clone()),
+                self.foreign.is_some(),
             ),
             Block::Audio { src, original_url } => media_card::<S>(
                 p,
@@ -500,6 +517,7 @@ impl<'a> DocCx<'a> {
                 t!(self.tr, "doc.audio"),
                 src,
                 original_url.clone().unwrap_or_else(|| src.clone()),
+                self.foreign.is_some(),
             ),
             Block::LinkEmbed {
                 href,
@@ -807,7 +825,7 @@ impl<'a> DocCx<'a> {
                     .center()
                     .role("link")
                     .label(label.to_owned())
-                    .on_press(open_url::<S>(target))
+                    .on_press(open_url::<S>(target, self.foreign.is_some()))
                     .child(el().key("pixels").size(w, h).radius(6.0).pixels(px))
             }
             None => {
@@ -816,11 +834,8 @@ impl<'a> DocCx<'a> {
                 });
                 // Nothing loads another Organization's images here, whatever the active one says
                 // about the same URL. Pressing the box opens them in the browser.
-                let state = match self.foreign {
-                    Some(_) => Some(&MediaPlaceholder::External),
-                    None => self.view.media_placeholders.get(src),
-                };
-                let reason = match state {
+                let reason = match self.view.media_placeholders.get(src) {
+                    _ if self.foreign.is_some() => Some(t!(self.tr, "doc.foreign_image")),
                     _ if placeholder => None,
                     Some(MediaPlaceholder::External) => Some(t!(self.tr, "doc.external_image")),
                     Some(MediaPlaceholder::Unavailable) => {
@@ -834,7 +849,7 @@ impl<'a> DocCx<'a> {
                     .fill(p.raised)
                     .border(1.0, p.hairline)
                     .role("link")
-                    .on_press(open_url::<S>(target));
+                    .on_press(open_url::<S>(target, self.foreign.is_some()));
                 let line = |key: &'static str, s: &str, color: Color| {
                     text(s.to_owned())
                         .key(key)
@@ -924,7 +939,7 @@ impl<'a> DocCx<'a> {
             .border_sides([0.0, 0.0, 0.0, 3.0], p.accent)
             .role("link")
             .label(label)
-            .on_press(open_url::<S>(href.to_owned()))
+            .on_press(open_url::<S>(href.to_owned(), self.foreign.is_some()))
             .children(thumb)
             .child(
                 col()
@@ -953,6 +968,7 @@ fn media_card<S: HasViewState>(
     kind: &'static str,
     src: &str,
     target: String,
+    foreign: bool,
 ) -> El {
     let file = file_name(src);
     row()
@@ -966,7 +982,7 @@ fn media_card<S: HasViewState>(
         .border(1.0, p.hairline)
         .role("link")
         .label(format!("{kind} {file}"))
-        .on_press(open_url::<S>(target))
+        .on_press(open_url::<S>(target, foreign))
         .child(
             el().key("icon")
                 .size(28.0, 28.0)

@@ -26,13 +26,15 @@ const HAS_OPERANDS: &[&str] = &["link", "image", "attachment", "reaction"];
 ///
 /// `terms` holds the narrow for `GET /messages`, ending with a `search` term when the query
 /// has free text. `fts_query` is that free text as an FTS5 `MATCH` expression for searching
-/// the local cache, or `None` when there is no free text.
+/// the local cache, or `None` when there is no free text. `has_operators` says that the query
+/// has terms, such as `channel:plans`, that `fts_query` leaves out.
 ///
 /// `Debug` prints counts and lengths only.
 #[derive(Clone, Default, PartialEq)]
 pub struct ParsedSearch {
     pub terms: Vec<NarrowTerm>,
     pub fts_query: Option<String>,
+    pub has_operators: bool,
 }
 
 impl fmt::Debug for ParsedSearch {
@@ -40,6 +42,7 @@ impl fmt::Debug for ParsedSearch {
         f.debug_struct("ParsedSearch")
             .field("terms_len", &self.terms.len())
             .field("fts_query_len", &self.fts_query.as_ref().map(String::len))
+            .field("has_operators", &self.has_operators)
             .finish()
     }
 }
@@ -238,12 +241,14 @@ pub fn parse_search_query(input: &str, acct: &AccountState) -> ParsedSearch {
     let mut fts_words: Vec<String> = Vec::new();
     let mut negated_terms: Vec<NarrowTerm> = Vec::new();
     let mut fts_negated: Vec<String> = Vec::new();
+    let mut has_operators = false;
     for token in tokenize(input) {
         if let Some(operator) = &token.operator {
             if token.value.trim().is_empty() {
                 continue;
             }
             if let Some(term) = operator_term(acct, operator, &token.value) {
+                has_operators = true;
                 terms.push(if token.negated { term.negated() } else { term });
                 continue;
             }
@@ -273,7 +278,11 @@ pub fn parse_search_query(input: &str, acct: &AccountState) -> ParsedSearch {
         terms.push(NarrowTerm::search(server_words.join(" ")));
     }
     terms.extend(negated_terms);
-    ParsedSearch { terms, fts_query }
+    ParsedSearch {
+        terms,
+        fts_query,
+        has_operators,
+    }
 }
 
 #[cfg(test)]
@@ -532,7 +541,29 @@ mod tests {
         let out = format!("{parsed:?}");
         assert_eq!(
             out,
-            "ParsedSearch { terms_len: 2, fts_query_len: Some(11) }"
+            "ParsedSearch { terms_len: 2, fts_query_len: Some(11), has_operators: true }"
         );
+    }
+
+    #[test]
+    fn operators_are_reported_apart_from_words() {
+        for (query, has_operators, has_words) in [
+            ("walrus", false, true),
+            ("channel:plans walrus", true, true),
+            ("walrus -sender:nobody", true, true),
+            ("is:starred", true, false),
+            ("channel:plans", true, false),
+            ("-topic:\"release notes\"", true, false),
+            // Searched as text, so nothing is left out.
+            ("is:bogus foo:bar", false, true),
+            // An operator without a value is dropped from both searches.
+            ("channel: walrus", false, true),
+            ("-walrus", false, false),
+            ("", false, false),
+        ] {
+            let parsed = parse(query);
+            assert_eq!(parsed.has_operators, has_operators, "{query:?}");
+            assert_eq!(parsed.fts_query.is_some(), has_words, "{query:?}");
+        }
     }
 }
