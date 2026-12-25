@@ -170,7 +170,7 @@ fn open(app: &mut AppState, conv: &ConversationKey, last: u64, found_oldest: boo
     let views = messages(conv, 1..=last);
     let acct = &mut app.accounts[0];
     acct.feed_messages.clear();
-    acct.set_active_view(Some(ActiveView::Conversation(conv.clone())));
+    acct.set_active_view(Some(ActiveView::for_conversation(conv.clone())));
     acct.messages.reset(Some(conv.clone()));
     acct.messages.finish_resync(views, found_oldest);
 }

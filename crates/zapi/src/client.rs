@@ -17,7 +17,7 @@ use crate::{
     FlagsForNarrowRequest, FlagsForNarrowResponse, GetMessagesQuery, GetMessagesResponse,
     RawMessageResponse, ReactionRequest, RegisterRequest, RegisterResponse, SecretString,
     SendMessageRequest, SendMessageResponse, ServerSettings, TypingRequest, UpdateMessageRequest,
-    UploadResponse, check_feature_level,
+    UpdatePresenceRequest, UpdatePresenceResponse, UploadResponse, check_feature_level,
 };
 
 const USER_AGENT: &str = concat!("Piluz/", env!("CARGO_PKG_VERSION"));
@@ -502,6 +502,18 @@ impl ZulipClient {
             .send(self.authed(Method::POST, "typing")?.form(&req.to_form()))
             .await?;
         Ok(())
+    }
+
+    /// `POST /users/me/presence`. Only for human users: the server answers bots with an error.
+    pub async fn update_presence(
+        &self,
+        req: &UpdatePresenceRequest,
+    ) -> Result<UpdatePresenceResponse, ApiError> {
+        self.send(
+            self.authed(Method::POST, "users/me/presence")?
+                .form(&req.to_form()),
+        )
+        .await
     }
 
     /// `POST /messages/flags`.

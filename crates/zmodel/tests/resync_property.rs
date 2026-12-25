@@ -334,6 +334,12 @@ impl ReferenceServer {
             event_queue_longpoll_timeout_secs: 90,
             idle_queue_timeout_secs: None,
             unread_msgs: Some(unread),
+            server_presence_offline_threshold_seconds: None,
+            server_presence_ping_interval_seconds: None,
+            realm_presence_disabled: None,
+            presences: None,
+            presence_last_update_id: None,
+            server_timestamp: None,
             subscriptions: Some(
                 self.channels
                     .iter()

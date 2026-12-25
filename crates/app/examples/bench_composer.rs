@@ -122,6 +122,7 @@ fn seed(data_dir: &Path) {
                     full_name: (*name).to_owned(),
                     is_bot: false,
                     is_active: true,
+                    avatar_url: None,
                 })
                 .collect(),
             channels: CHANNELS

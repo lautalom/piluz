@@ -619,7 +619,7 @@ fn the_sidebar_takes_turns_with_the_conversation_in_a_tiled_window() {
     rt.click("view-inbox");
     assert_eq!(
         rt.state.pending_actions.last(),
-        Some(&UiAction::OpenView(ActiveView::Inbox))
+        Some(&UiAction::OpenView(ActiveView::Unread))
     );
     assert!(rt.find("panes/sidebar").is_none());
 

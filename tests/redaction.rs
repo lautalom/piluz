@@ -16,8 +16,9 @@ use zapi::{
 };
 use zmodel::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionState, ConversationKey,
-    CrossOrgHit, DraftKey, DraftText, EditMessageState, Effect, LocalMessageUpdate, MessageId,
-    MessageView, ModelInput, SendState, UiAction, parse_search_query, reduce,
+    CrossOrgHit, DmPreview, DraftKey, DraftText, EditMessageState, Effect, LocalMessageUpdate,
+    MessageId, MessageView, ModelInput, SendState, UiAction, UserId, UserPresence, UserSummary,
+    parse_search_query, reduce,
 };
 use zplatform::logging::{TRUNCATED, build_redacting_subscriber, make_redacting_writer};
 use zstore::StoredMessage;
@@ -803,4 +804,139 @@ fn public_media_urls_never_reach_the_log() {
     });
     assert_clean(&out, &forbidden);
     assert!(out.contains("FetchPublicMedia"), "{out}");
+}
+
+/// Checks `Debug` before the log pipeline too, so its scrubbing cannot hide a leak.
+fn assert_debug_and_log_clean(value: &dyn std::fmt::Debug, forbidden: &[&str], shown: &str) {
+    let direct = format!("{value:?}");
+    let out = capture(|| tracing::info!("value {value:?}"));
+    for text in [&direct, &out] {
+        assert_clean(text, forbidden);
+        assert!(text.contains(shown), "{shown:?} missing: {text}");
+    }
+}
+
+#[test]
+fn dm_previews_and_recent_dms_never_reach_the_log() -> Result<(), serde_json::Error> {
+    let account = AccountId("acct-1".to_owned());
+    let mut raw = serde_json::json!({
+        "id": 42, "sender_id": 7, "sender_full_name": "Alice Smith",
+        "sender_email": "alice.smith@company.co.uk", "type": "private",
+        "display_recipient": [{"id": 7, "full_name": "Alice Smith"}], "subject": "",
+        "content": "<p>launch codes: swordfish</p>", "timestamp": 1_700_000_000, "flags": []
+    });
+    raw["avatar_url"] = serde_json::json!("/user_avatars/2/a1b2c3.png");
+    let dto: MessageDto = serde_json::from_value(raw)?;
+    let view = MessageView::from_dto(&dto, "https://zune.test").expect("conversation resolves");
+    let preview = DmPreview::from(&view);
+    assert_eq!(preview.preview_text, "launch codes: swordfish");
+    let forbidden = ["swordfish", "launch", "Alice", "company", "user_avatars"];
+    assert_debug_and_log_clean(&preview, &forbidden, "MessageId(42)");
+
+    let mut acct = AccountState::new(account.clone(), "https://zune.test");
+    acct.apply_dm_preview(&view.conversation, preview);
+    assert!(acct.dm_conversations[0].preview.is_some());
+    assert_debug_and_log_clean(&acct.dm_conversations, &forbidden, "MessageId(42)");
+
+    let loaded = ModelInput::RecentDmsLoaded {
+        account: account.clone(),
+        messages: vec![dto.clone()],
+    };
+    assert_debug_and_log_clean(&loaded, &forbidden, "messages_len: 1");
+    let mut response: zapi::GetMessagesResponse =
+        serde_json::from_value(serde_json::json!({"messages": []}))?;
+    response.messages.push(dto);
+    let signal = zsync::SyncSignal::RecentDmsLoaded { response };
+    assert_debug_and_log_clean(&signal, &forbidden, "RecentDmsLoaded");
+
+    let query = GetMessagesQuery::newest(
+        vec![NarrowTerm::is("dm"), NarrowTerm::search("swordfish")],
+        100,
+    );
+    let command = zsync::SyncCommand::FetchRecentDms {
+        query: query.clone(),
+    };
+    assert_debug_and_log_clean(&command, &forbidden, "FetchRecentDms");
+    let effect = Effect::FetchRecentDms { account, query };
+    assert_debug_and_log_clean(&effect, &forbidden, "narrow_len: 2");
+    Ok(())
+}
+
+#[test]
+fn avatar_urls_never_reach_the_log() -> Result<(), serde_json::Error> {
+    const AVATAR: &str = "https://avatars.zune.test/user_avatars/2/a1b2c3.png?sig=SIGVALUE1";
+    let forbidden = ["avatars.zune.test", "a1b2c3", "SIGVALUE1", "https://"];
+    let user = UserSummary {
+        id: UserId(7),
+        full_name: "Alice Smith".to_owned(),
+        is_bot: false,
+        is_active: true,
+        avatar_url: Some(AVATAR.to_owned()),
+    };
+    assert_debug_and_log_clean(&user, &forbidden, "has_avatar: true");
+    let dto: zapi::UserDto = serde_json::from_value(serde_json::json!({
+        "user_id": 7, "full_name": "Alice Smith", "avatar_url": AVATAR
+    }))?;
+    assert_debug_and_log_clean(&dto, &forbidden, "has_avatar: true");
+    let update: ZulipEvent = serde_json::from_value(serde_json::json!({
+        "type": "realm_user", "op": "update", "person": {"user_id": 7, "avatar_url": AVATAR}
+    }))?;
+    assert_debug_and_log_clean(&update, &forbidden, "RealmUser");
+    let ZulipEvent::RealmUser(raw) = update else {
+        panic!("not a user event");
+    };
+    let parsed = raw.parse_realm_user().expect("the update parses");
+    assert_debug_and_log_clean(&parsed, &forbidden, "has_avatar: Some(true)");
+    let fetch = Effect::FetchMedia {
+        account: AccountId("acct-1".to_owned()),
+        url: AVATAR.to_owned(),
+    };
+    assert_debug_and_log_clean(&fetch, &forbidden, "url_len");
+    Ok(())
+}
+
+/// Some servers name users by email in presence data. Whole sets of users are printed as a count.
+#[test]
+fn presence_names_nobody_in_the_log() -> Result<(), serde_json::Error> {
+    let emails = ["alice.smith", "company"];
+    let forbidden = ["alice.smith", "company", "1700000123"];
+    let presences = serde_json::json!({
+        "7": {"active_timestamp": 1_700_000_123, "idle_timestamp": 1_700_000_123},
+        "alice.smith@company.co.uk": {"active_timestamp": 1_700_000_123}
+    });
+    for event in [
+        serde_json::json!({"type": "presence", "presences": presences}),
+        serde_json::json!({
+            "type": "presence", "user_id": 7, "email": "alice.smith@company.co.uk",
+            "presence": {"website": {"status": "active", "timestamp": 1_700_000_123}}
+        }),
+    ] {
+        let event: ZulipEvent = serde_json::from_value(event)?;
+        assert_debug_and_log_clean(&event, &emails, "Presence");
+        let ZulipEvent::Presence(raw) = event else {
+            panic!("not a presence event");
+        };
+        let parsed = raw.parse_presence().expect("both forms parse");
+        assert_eq!(parsed.entries.len(), 1);
+        assert_debug_and_log_clean(&parsed, &emails, "PresenceEvent");
+    }
+
+    let response: zapi::UpdatePresenceResponse = serde_json::from_value(serde_json::json!({
+        "result": "success", "msg": "", "presences": presences,
+        "presence_last_update_id": 5, "server_timestamp": 1_700_000_200.5
+    }))?;
+    assert_debug_and_log_clean(&response, &forbidden, "presences_len: 2");
+    let signal = zsync::SyncSignal::PresenceUpdated { response };
+    assert_debug_and_log_clean(&signal, &forbidden, "PresenceUpdated");
+    let seen = UserPresence {
+        active_timestamp: Some(1_700_000_123),
+        idle_timestamp: None,
+    };
+    let input = ModelInput::PresenceUpdated {
+        account: AccountId("acct-1".to_owned()),
+        presences: [(UserId(7), seen)].into(),
+        server_timestamp: Some(1_700_000_200),
+    };
+    assert_debug_and_log_clean(&input, &forbidden, "presences_len: 1");
+    Ok(())
 }

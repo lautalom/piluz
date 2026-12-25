@@ -476,9 +476,9 @@ fn virtual_views_search_star_and_mark_channel_read() {
     assert!(unread_at_start > usize::try_from(BULK_UNREAD).unwrap_or(0));
 
     // Inbox: unread Conversations, the mention flagged.
-    push(&mut host, UiAction::OpenView(ActiveView::Inbox));
+    push(&mut host, UiAction::OpenView(ActiveView::Unread));
     host.poll_once();
-    assert_eq!(active(&host).active_view, Some(ActiveView::Inbox));
+    assert_eq!(active(&host).active_view, Some(ActiveView::Unread));
     assert!(
         host.view
             .inbox
@@ -1277,7 +1277,7 @@ fn notifications_respect_focus_and_deep_links_route_across_accounts() {
     assert!(host.handle_deep_link(&dm_link));
     assert_eq!(
         account(&host, &a).active_view,
-        Some(ActiveView::Conversation(dm()))
+        Some(ActiveView::for_conversation(dm()))
     );
     assert!(account(&host, &b).active_view.is_some());
 

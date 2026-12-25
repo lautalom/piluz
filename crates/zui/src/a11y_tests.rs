@@ -337,7 +337,7 @@ fn daily_view(view: ActiveView) -> PiluzViewState {
     let acct = &mut app.accounts[0];
     let messages: Vec<MessageView> = acct.messages.iter().cloned().collect();
     let search = matches!(view, ActiveView::Search { .. });
-    let inbox = matches!(view, ActiveView::Inbox);
+    let inbox = matches!(view, ActiveView::Unread);
     acct.set_active_view(Some(view));
     if !inbox {
         acct.feed_messages = messages;
@@ -350,7 +350,7 @@ fn daily_view(view: ActiveView) -> PiluzViewState {
 fn daily_driver_views_pass_the_audit() {
     assert_clean("demo_daily_driver", PiluzViewState::demo_daily_driver());
     for view in [
-        ActiveView::Inbox,
+        ActiveView::Unread,
         ActiveView::Mentions,
         ActiveView::Starred,
         ActiveView::CombinedFeed,
@@ -531,7 +531,7 @@ fn translated_states_pass_the_audit() {
                 v.enter_new_topic(zmodel::ChannelId(3), "general".to_owned());
                 v
             }),
-            ("demo_daily_driver Inbox", daily_view(ActiveView::Inbox)),
+            ("demo_daily_driver Inbox", daily_view(ActiveView::Unread)),
             (
                 "demo_daily_driver Search",
                 daily_view(ActiveView::Search {
@@ -699,7 +699,7 @@ fn keyboard_operates_the_rail_and_sidebar() {
     press(&mut rt, Key::Text(" ".to_owned()));
     assert_eq!(
         rt.state.pending_actions.pop(),
-        Some(zmodel::UiAction::OpenView(ActiveView::Inbox))
+        Some(zmodel::UiAction::OpenView(ActiveView::Unread))
     );
 
     assert!(

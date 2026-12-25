@@ -55,6 +55,7 @@ fn snapshot(account: u64) -> SidebarSnapshot {
             full_name: format!("User {id}"),
             is_bot: id % 40 == 0,
             is_active: true,
+            avatar_url: None,
         })
         .collect();
     let channels = (1..=CHANNELS)

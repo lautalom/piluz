@@ -82,7 +82,7 @@ pub(crate) fn views_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
             "view-inbox",
             inbox,
             with_unread(tr, inbox, s.inbox_unread),
-            ActiveView::Inbox,
+            ActiveView::Unread,
             s.inbox_unread,
         ),
         view_row::<S>(

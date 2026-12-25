@@ -880,6 +880,10 @@ impl fmt::Debug for DebugActiveView<'_> {
                 .debug_struct("DirectMessage")
                 .field("users", &users.len())
                 .finish(),
+            ActiveView::Inbox { selected } => f
+                .debug_struct("Inbox")
+                .field("selected", &selected.is_some())
+                .finish(),
             ActiveView::Search { query } => f
                 .debug_struct("Search")
                 .field("query_len", &query.len())
@@ -889,7 +893,7 @@ impl fmt::Debug for DebugActiveView<'_> {
                 .field("query_len", &query.len())
                 .finish(),
             ActiveView::CombinedFeed => f.write_str("CombinedFeed"),
-            ActiveView::Inbox => f.write_str("Inbox"),
+            ActiveView::Unread => f.write_str("Unread"),
             ActiveView::Starred => f.write_str("Starred"),
             ActiveView::Mentions => f.write_str("Mentions"),
         }
@@ -1360,8 +1364,9 @@ impl PiluzViewState {
         )
     }
 
-    /// Whether the main pane has no reply composer: the Inbox and the read-only feeds, unless
-    /// the user started a new Topic from the sidebar.
+    /// Whether the main pane has no reply composer: the Unread view, the Inbox with no Direct
+    /// Message open, and the read-only feeds, unless the user started a new Topic from the
+    /// sidebar.
     pub fn hides_composer(&self) -> bool {
         if matches!(self.composer.mode, Some(ComposerMode::NewTopic { .. })) {
             return false;
@@ -1369,7 +1374,8 @@ impl PiluzViewState {
         matches!(
             self.active_view,
             Some(
-                ActiveView::Inbox
+                ActiveView::Unread
+                    | ActiveView::Inbox { selected: None }
                     | ActiveView::Starred
                     | ActiveView::Mentions
                     | ActiveView::Search { .. }
@@ -2046,7 +2052,8 @@ fn project_hits(app: &AppState, active: &AccountState, tr: Tr) -> Vec<MessageRow
 /// The title of a virtual view's pane header.
 pub(crate) fn view_title(tr: Tr, view: &ActiveView) -> &'static str {
     match view {
-        ActiveView::Inbox => t!(tr, "view.inbox"),
+        // The Direct Message list has no pane yet, so both keep the label the unread list had.
+        ActiveView::Unread | ActiveView::Inbox { .. } => t!(tr, "view.inbox"),
         ActiveView::CombinedFeed => t!(tr, "view.feed"),
         ActiveView::Starred => t!(tr, "view.starred_title"),
         ActiveView::Mentions => t!(tr, "view.mentions"),
@@ -2059,7 +2066,7 @@ pub(crate) fn view_title(tr: Tr, view: &ActiveView) -> &'static str {
 
 fn project_conversation(app: &AppState, acct: &AccountState, tr: Tr) -> ConversationView {
     match &acct.active_view {
-        Some(view @ ActiveView::Inbox) => {
+        Some(view @ (ActiveView::Unread | ActiveView::Inbox { selected: None })) => {
             return ConversationView {
                 title: view_title(tr, view).to_owned(),
                 ..ConversationView::default()
@@ -2089,7 +2096,7 @@ fn project_conversation(app: &AppState, acct: &AccountState, tr: Tr) -> Conversa
                 ..ConversationView::default()
             };
         }
-        Some(ActiveView::Conversation(_)) | None => {}
+        Some(ActiveView::Conversation(_) | ActiveView::Inbox { selected: Some(_) }) | None => {}
     }
     let title = acct
         .active_conversation

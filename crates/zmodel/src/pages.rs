@@ -1,4 +1,4 @@
-//! History and feed pages being fetched, and the events that overtake them.
+//! Message pages being fetched, and the events that overtake them.
 //!
 //! The server builds a page at some moment and the client receives it later. Events for the
 //! time in between are already applied when the page arrives, so storing the page as it is would
@@ -35,6 +35,8 @@ enum Target {
     History(ConversationKey, HistoryPage),
     /// A feed page, by its `feed_generation`.
     Feed(u64),
+    /// The newest Direct Messages of every Conversation.
+    RecentDms,
 }
 
 /// A change to messages, taken from an event. `Debug` prints IDs only.
@@ -113,6 +115,10 @@ impl PageFetches {
         self.begin(Target::Feed(generation));
     }
 
+    pub fn begin_recent_dms(&mut self) {
+        self.begin(Target::RecentDms);
+    }
+
     fn begin(&mut self, target: Target) {
         let next = self.first + self.changes.len() as u64;
         self.in_flight.push((target, next));
@@ -143,6 +149,10 @@ impl PageFetches {
 
     pub fn finish_feed(&mut self, generation: u64) -> Vec<LiveChange> {
         self.finish(&Target::Feed(generation))
+    }
+
+    pub fn finish_recent_dms(&mut self) -> Vec<LiveChange> {
+        self.finish(&Target::RecentDms)
     }
 
     /// Ends the failed fetch of `page`. Other pages of the Conversation stay in flight.

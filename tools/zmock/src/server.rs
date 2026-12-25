@@ -16,6 +16,9 @@ use crate::{Fault, MockConfig};
 
 const API: &str = "/api/v1";
 
+/// The first feature level with `simplified_presence_events`.
+const SIMPLIFIED_PRESENCE_EVENTS: u32 = 419;
+
 /// Shown for the empty Topic to clients that do not send `allow_empty_topic_name=true`
 /// (Zulip's default `realm_empty_topic_display_name`).
 const EMPTY_TOPIC_DISPLAY_NAME: &str = "general chat";
@@ -73,6 +76,21 @@ pub(crate) struct State {
     /// in Zulip; policy 0 is not stored.
     user_topics: BTreeMap<(u64, String), UserTopic>,
     next_submessage_id: u64,
+    /// When each user was last seen, with the `presence_last_update_id` of that report.
+    presence: BTreeMap<u64, (zapi::UserPresenceDto, i64)>,
+    /// The newest update ID in `presence`; 0 before the first report.
+    presence_last_update_id: i64,
+    pub presence_requests: Vec<PresenceRequest>,
+}
+
+/// The parameters of a `POST /users/me/presence` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresenceRequest {
+    /// `"active"` or `"idle"`.
+    pub status: String,
+    pub ping_only: bool,
+    pub new_user_input: bool,
+    pub last_update_id: Option<i64>,
 }
 
 /// What a `/public_emoji/` path answers with.
@@ -145,6 +163,9 @@ impl State {
             long_poll_fault: None,
             user_topics: BTreeMap::new(),
             next_submessage_id,
+            presence: BTreeMap::new(),
+            presence_last_update_id: 0,
+            presence_requests: Vec::new(),
         }
     }
 
@@ -171,6 +192,92 @@ impl State {
     pub fn broadcast(&mut self, event: &Value) {
         for queue in self.queues.values_mut().filter(|q| !q.expired) {
             queue.push(event.clone());
+        }
+    }
+
+    pub fn set_presence(&mut self, user_id: u64, presence: zapi::UserPresenceDto) -> i64 {
+        self.presence_last_update_id += 1;
+        self.presence
+            .insert(user_id, (presence, self.presence_last_update_id));
+        self.presence_last_update_id
+    }
+
+    pub fn broadcast_presence(&mut self, user_id: u64, presence: zapi::UserPresenceDto) {
+        let mut event = json!({"type": "presence"});
+        if self.config.feature_level >= SIMPLIFIED_PRESENCE_EVENTS {
+            event["presences"] = json!({ user_id.to_string(): presence });
+        } else {
+            let mut clients = serde_json::Map::new();
+            for (client, status, timestamp) in [
+                ("website", "active", presence.active_timestamp),
+                ("ZulipMobile", "idle", presence.idle_timestamp),
+            ] {
+                if let Some(timestamp) = timestamp {
+                    let report = json!({
+                        "client": client,
+                        "status": status,
+                        "timestamp": timestamp,
+                        "pushable": false,
+                    });
+                    clients.insert(client.to_owned(), report);
+                }
+            }
+            event["user_id"] = json!(user_id);
+            event["server_timestamp"] = json!(unix_now_f64());
+            event["presence"] = Value::Object(clients);
+        }
+        self.broadcast(&event);
+    }
+
+    /// `presences` reported after `last_update_id`, keyed by user ID.
+    fn presences_since(&self, last_update_id: i64) -> Value {
+        self.presence
+            .iter()
+            .filter(|(_, (_, update_id))| *update_id > last_update_id)
+            .map(|(user_id, (presence, _))| (user_id.to_string(), json!(presence)))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
+
+    /// Adds the presence settings to a `POST /register` body, and what was reported so far, if
+    /// anything.
+    fn add_presence(&self, register: &mut serde_json::Map<String, Value>) {
+        let config = &self.config;
+        for (key, set, default) in [
+            (
+                "server_presence_offline_threshold_seconds",
+                config.server_presence_offline_threshold_seconds,
+                200,
+            ),
+            (
+                "server_presence_ping_interval_seconds",
+                config.server_presence_ping_interval_seconds,
+                60,
+            ),
+        ] {
+            match set {
+                Some(seconds) => {
+                    register.insert(key.to_owned(), json!(seconds));
+                }
+                None => {
+                    register.entry(key).or_insert(json!(default));
+                }
+            }
+        }
+        if config.realm_presence_disabled {
+            register.insert("realm_presence_disabled".to_owned(), json!(true));
+        } else {
+            register
+                .entry("realm_presence_disabled")
+                .or_insert(json!(false));
+        }
+        if !self.presence.is_empty() {
+            register.insert("presences".to_owned(), self.presences_since(-1));
+            register.insert(
+                "presence_last_update_id".to_owned(),
+                json!(self.presence_last_update_id),
+            );
+            register.insert("server_timestamp".to_owned(), json!(unix_now_f64()));
         }
     }
 
@@ -747,6 +854,13 @@ fn unix_now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
+/// The form of `server_timestamp` in presence data.
+fn unix_now_f64() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
 fn error_json(status: u16, code: &str, msg: &str) -> Response {
     Response::json(
         status,
@@ -859,6 +973,7 @@ impl Shared {
                     ("POST", "/api/v1/messages/flags") => self.update_flags(req),
                     ("POST", "/api/v1/messages/flags/narrow") => self.update_flags_for_narrow(req),
                     ("POST", "/api/v1/typing") => self.typing(req),
+                    ("POST", "/api/v1/users/me/presence") => self.update_presence(req),
                     ("POST", "/api/v1/user_topics") => self.user_topic(req),
                     ("POST", "/api/v1/submessage") => self.submessage(req),
                     ("GET", p) if topics_stream_id(p).is_some() => {
@@ -957,6 +1072,9 @@ impl Shared {
         let feature_level = st.config.feature_level;
         let version = st.config.version.clone();
         let user_id = st.config.user_id;
+        if let Some(obj) = body.as_object_mut() {
+            st.add_presence(obj);
+        }
         drop(st);
         if let Some(obj) = body.as_object_mut() {
             obj.insert("queue_id".to_owned(), json!(queue_id));
@@ -968,6 +1086,47 @@ impl Shared {
                 .or_insert(json!(90));
         }
         ok_json(body)
+    }
+
+    /// `POST /users/me/presence`: records the mock user's status and returns the presences
+    /// reported after `last_update_id`, their own included. Queues no event.
+    fn update_presence(&self, req: &Request) -> Response {
+        let flag = |name: &str| req.param(name).as_deref() == Some("true");
+        let status = req.param("status").unwrap_or_default();
+        let active = match status.as_str() {
+            "active" => true,
+            "idle" => false,
+            _ => return error_json(400, "BAD_REQUEST", "Invalid status"),
+        };
+        let last_update_id = match req.param("last_update_id").map(|v| v.parse::<i64>()) {
+            None => None,
+            Some(Ok(id)) if id >= -1 => Some(id),
+            Some(_) => return error_json(400, "BAD_REQUEST", "Invalid last_update_id"),
+        };
+        let ping_only = flag("ping_only");
+        let mut st = self.lock();
+        st.presence_requests.push(PresenceRequest {
+            status,
+            ping_only,
+            new_user_input: flag("new_user_input"),
+            last_update_id,
+        });
+        let me = st.config.user_id;
+        let now = Some(unix_now());
+        let mut presence = st.presence.get(&me).map(|(p, _)| *p).unwrap_or_default();
+        presence.idle_timestamp = now;
+        if active {
+            presence.active_timestamp = now;
+        }
+        st.set_presence(me, presence);
+        if ping_only {
+            return ok_json(json!({}));
+        }
+        ok_json(json!({
+            "presences": st.presences_since(last_update_id.unwrap_or(-1)),
+            "presence_last_update_id": st.presence_last_update_id,
+            "server_timestamp": unix_now_f64(),
+        }))
     }
 
     async fn get_events(&self, req: &Request) -> Outcome {

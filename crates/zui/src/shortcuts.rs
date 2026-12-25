@@ -218,7 +218,7 @@ pub(crate) fn layer_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) 
 
 fn single_key(v: &mut PiluzViewState, key: &str, shift: bool, tx: &mut Tx) -> bool {
     match key {
-        "i" => open_view(v, ActiveView::Inbox),
+        "i" => open_view(v, ActiveView::Unread),
         "a" => open_view(v, ActiveView::CombinedFeed),
         "*" => open_view(v, ActiveView::Starred),
         "@" => open_view(v, ActiveView::Mentions),

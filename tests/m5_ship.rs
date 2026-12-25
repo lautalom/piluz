@@ -623,10 +623,9 @@ fn sso_rejects_wrong_otp_cross_realm_and_unsolicited_or_cancelled_callbacks() {
     assert_eq!(active.id.as_str(), "acct-two");
     assert_eq!(
         active.active_view,
-        Some(ActiveView::Conversation(ConversationKey::direct_message([
-            UserId(10),
-            UserId(11)
-        ])))
+        Some(ActiveView::for_conversation(
+            ConversationKey::direct_message([UserId(10), UserId(11)])
+        ))
     );
     assert!(bench.host.sso_pending(), "the link ended the sign-in");
     for ignored in [

@@ -27,7 +27,7 @@ use tokio::task::JoinSet;
 use url::Url;
 
 pub use fixtures::{Fixtures, RegisterOverrides, channel_message, direct_message};
-pub use server::PublicEmojiRequest;
+pub use server::{PresenceRequest, PublicEmojiRequest};
 
 use server::{Outcome, Post, PublicEmoji, Reaction, Shared, State};
 
@@ -90,6 +90,13 @@ pub struct MockConfig {
     /// Browser SSO options reported by `GET /server_settings`. Empty by default; when set,
     /// they replace whatever the server settings fixture lists.
     pub external_authentication_methods: Vec<zapi::ExternalAuthMethod>,
+    /// Makes `POST /register` report that presence is disabled. False keeps the fixture's value,
+    /// or false. The presence endpoint answers either way.
+    pub realm_presence_disabled: bool,
+    /// Replaces the value in the `POST /register` body. `None` keeps the fixture's, or 200.
+    pub server_presence_offline_threshold_seconds: Option<u64>,
+    /// Replaces the value in the `POST /register` body. `None` keeps the fixture's, or 60.
+    pub server_presence_ping_interval_seconds: Option<u64>,
     pub fixtures: Fixtures,
 }
 
@@ -106,6 +113,9 @@ impl MockConfig {
             user_id: fixtures::SELF_USER_ID,
             poll_wait: Duration::from_secs(2),
             external_authentication_methods: Vec::new(),
+            realm_presence_disabled: false,
+            server_presence_offline_threshold_seconds: None,
+            server_presence_ping_interval_seconds: None,
             fixtures: Fixtures::default(),
         }
     }
@@ -561,6 +571,35 @@ impl MockServer {
     /// 3 followed) and queues `user_topic`. Later registrations list it in `user_topics`.
     pub fn set_user_topic_server(&self, channel_id: u64, topic: &str, visibility_policy: u8) {
         self.mutate(|st| st.set_user_topic(channel_id, topic, visibility_policy));
+    }
+
+    /// Stores when `user_id` was last seen, without an event, as in an Organization too large for
+    /// Zulip to send them. `POST /register` and `POST /users/me/presence` report it from now on.
+    /// Returns the new `presence_last_update_id`.
+    pub fn set_presence(&self, user_id: u64, presence: zapi::UserPresenceDto) -> i64 {
+        self.shared.lock().set_presence(user_id, presence)
+    }
+
+    /// [`MockServer::set_presence`], and queues a `presence` event in the form servers at the
+    /// configured feature level use: `presences` from FL 419 on, else `user_id` with a report per
+    /// client.
+    pub fn send_presence_as(&self, user_id: u64, presence: zapi::UserPresenceDto) -> i64 {
+        self.mutate(|st| {
+            let update_id = st.set_presence(user_id, presence);
+            st.broadcast_presence(user_id, presence);
+            update_id
+        })
+    }
+
+    /// Every `POST /users/me/presence` that was answered, oldest first. Faulted ones are not
+    /// among them.
+    pub fn presence_requests(&self) -> Vec<PresenceRequest> {
+        self.shared.lock().presence_requests.clone()
+    }
+
+    /// Changes `realm_presence_disabled` for later registrations.
+    pub fn set_realm_presence_disabled(&self, disabled: bool) {
+        self.shared.lock().config.realm_presence_disabled = disabled;
     }
 
     /// Adds or removes a flag on messages as another of the user's clients would, and

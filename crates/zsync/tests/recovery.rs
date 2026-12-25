@@ -222,9 +222,17 @@ fn fetch_topics(channel_id: u64) -> SyncCommand {
     }
 }
 
+/// Not the prefix `/api/v1/users/me/`, which presence reports share.
+fn topics_path(channel_id: u64) -> String {
+    format!("/api/v1/users/me/{channel_id}/topics")
+}
+
 #[tokio::test]
 async fn a_quiet_account_reconnects_without_waiting_for_the_next_event() -> TestResult {
     let mut s = Session::connected(fast()).await?;
+    // A presence report cut off by the blackout would be sent again below.
+    s.wait_for(1, |s| matches!(s, SyncSignal::PresenceUpdated { .. }))
+        .await?;
     // The blackout ends the waiting long-poll, as a dropped network does.
     s.server.set_blackout(Some(Fault::DropConnection));
     s.wait_for(1, is_backoff).await?;
@@ -640,7 +648,7 @@ async fn a_zulip_401_reports_every_unfinished_command_before_stopping() -> TestR
         "/api/v1/messages/flags",
         "/api/v1/user_uploads",
         "/api/v1/user_topics",
-        "/api/v1/users/me/",
+        &topics_path(CHANNEL),
         "/user_uploads/",
     ] {
         s.server.push_fault_for(path, HANG);
@@ -815,7 +823,7 @@ async fn failed_fetches_name_what_failed() -> TestResult {
     s.wait_for(1, |s| matches!(s, SyncSignal::FeedFailed { .. }))
         .await?;
     s.server
-        .push_fault_for("/api/v1/users/me/", Fault::Status(503));
+        .push_fault_for(&topics_path(CHANNEL), Fault::Status(503));
     s.sup.send(fetch_topics(CHANNEL))?;
     s.wait_for(1, |s| matches!(s, SyncSignal::TopicsFailed { .. }))
         .await?;
@@ -955,9 +963,9 @@ async fn opening_a_conversation_does_not_wait_for_topic_lists() -> TestResult {
     const CHANNELS: u64 = 3_000;
     let mut s = Session::connected(fast()).await?;
     // The first four Topic lists hang, which is as many as run at once.
-    for _ in 0..4 {
+    for channel in 0..4 {
         s.server
-            .push_fault_for("/api/v1/users/me/", Fault::Delay(Duration::from_secs(30)));
+            .push_fault_for(&topics_path(channel), Fault::Delay(Duration::from_secs(30)));
     }
     for channel in 0..CHANNELS {
         s.sup.send(fetch_topics(channel))?;
@@ -979,7 +987,7 @@ async fn a_rate_limited_fetch_holds_back_the_others_until_retry_after() -> TestR
     // `max_backoff` is far below the server's two seconds and must not shorten them.
     let mut s = Session::connected(fast()).await?;
     s.server.push_fault_for(
-        "/api/v1/users/me/",
+        &topics_path(CHANNEL),
         Fault::RateLimit {
             retry_after_secs: 2,
         },

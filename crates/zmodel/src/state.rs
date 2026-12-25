@@ -6,7 +6,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use zapi::{
     DisplayRecipient, MessageDto, ReactionDto, RealmEmojiDto, RegisterResponse, SubmessageDto,
-    SubscriptionDto, UserDto,
+    SubscriptionDto, UserDto, UserPresenceDto,
 };
 use zrender::RenderDoc;
 
@@ -36,6 +36,19 @@ pub const DEFAULT_TYPING_STARTED_WAIT_MS: u64 = 10_000;
 /// seconds.
 pub const DEFAULT_TYPING_STOPPED_WAIT_MS: u64 = 5_000;
 
+/// How old a presence timestamp may be before the user counts as offline, when `/register` does
+/// not send `server_presence_offline_threshold_seconds`. Zulip's default is 200 seconds.
+pub const DEFAULT_PRESENCE_OFFLINE_THRESHOLD_SECS: u64 = 200;
+
+/// Bounds for the server's `server_presence_offline_threshold_seconds`.
+const PRESENCE_OFFLINE_THRESHOLD_SECS: std::ops::RangeInclusive<u64> = 30..=3600;
+
+/// The last second of the year 9999. No sane server clock is past it.
+const MAX_SERVER_TIME_SECS: f64 = 253_402_300_799.0;
+
+/// Longest [`DmPreview::preview_text`] in Unicode scalar values, without the ellipsis.
+const DM_PREVIEW_CHARS: usize = 160;
+
 /// Connection status of one Account's event queue, shown in the status bar.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConnectionState {
@@ -51,7 +64,53 @@ pub enum ConnectionState {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Whether a user is around, from [`AccountState::presence_status`]. The order is the one lists
+/// sort by: online first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum PresenceStatus {
+    Online,
+    Idle,
+    #[default]
+    Offline,
+}
+
+/// When a user was last seen, in seconds since the epoch by the server's clock.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserPresence {
+    /// The last time one of the user's clients reported activity.
+    pub active_timestamp: Option<i64>,
+    /// The last time one of the user's clients was connected, idle or not.
+    pub idle_timestamp: Option<i64>,
+}
+
+impl UserPresence {
+    /// Keeps the later of each timestamp, so that reports may arrive in any order.
+    pub fn merge(&mut self, other: UserPresence) {
+        self.active_timestamp = self.active_timestamp.max(other.active_timestamp);
+        self.idle_timestamp = self.idle_timestamp.max(other.idle_timestamp);
+    }
+}
+
+impl From<UserPresenceDto> for UserPresence {
+    fn from(dto: UserPresenceDto) -> Self {
+        Self {
+            active_timestamp: dto.active_timestamp,
+            idle_timestamp: dto.idle_timestamp,
+        }
+    }
+}
+
+/// A `server_timestamp` in whole seconds. `None` when it is not finite, negative, or absurdly
+/// late.
+pub(crate) fn server_time_secs(timestamp: f64) -> Option<i64> {
+    // The range excludes NaN and makes the cast exact but for the fraction.
+    (0.0..=MAX_SERVER_TIME_SECS)
+        .contains(&timestamp)
+        .then_some(timestamp as i64)
+}
+
+/// `Debug` says whether there is an avatar, never its URL.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserSummary {
     pub id: UserId,
     pub full_name: String,
@@ -60,6 +119,23 @@ pub struct UserSummary {
     /// from a message.
     #[serde(default = "default_true")]
     pub is_active: bool,
+    /// As sent by the server, so usually relative to the Organization URL; see
+    /// [`AccountState::resolve_user_avatar_url`]. `None` when the server sent none, which it does
+    /// for Gravatar users, and for users read from the cache or known only from a message.
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+}
+
+impl fmt::Debug for UserSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserSummary")
+            .field("id", &self.id)
+            .field("full_name", &self.full_name)
+            .field("is_bot", &self.is_bot)
+            .field("is_active", &self.is_active)
+            .field("has_avatar", &self.avatar_url.is_some())
+            .finish()
+    }
 }
 
 fn default_true() -> bool {
@@ -73,6 +149,7 @@ impl UserSummary {
             full_name: dto.full_name.clone(),
             is_bot: dto.is_bot,
             is_active,
+            avatar_url: dto.avatar_url.clone(),
         }
     }
 }
@@ -100,6 +177,56 @@ pub struct TopicSummary {
 pub struct DmSummary {
     pub key: ConversationKey,
     pub max_message_id: MessageId,
+    /// The newest message known, for the Direct Message list. `None` until one is loaded, and
+    /// after it was deleted.
+    #[serde(default)]
+    pub preview: Option<DmPreview>,
+}
+
+/// The newest known message of a Direct Message Conversation, shortened for a list row. `Debug`
+/// omits the sender's name and the text.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DmPreview {
+    pub message_id: MessageId,
+    pub sender_id: UserId,
+    pub sender_name: String,
+    /// From [`dm_preview_snippet`]. Empty for a message without text, such as a lone image.
+    pub preview_text: String,
+    /// Seconds since the epoch.
+    pub timestamp: i64,
+}
+
+impl fmt::Debug for DmPreview {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DmPreview")
+            .field("message_id", &self.message_id)
+            .field("sender_id", &self.sender_id)
+            .field("timestamp", &self.timestamp)
+            .field("preview_len", &self.preview_text.len())
+            .finish()
+    }
+}
+
+impl From<&MessageView> for DmPreview {
+    fn from(view: &MessageView) -> Self {
+        Self {
+            message_id: view.id,
+            sender_id: view.sender_id,
+            sender_name: view.sender_name.clone(),
+            preview_text: dm_preview_snippet(&view.body.plain_text()),
+            timestamp: view.timestamp,
+        }
+    }
+}
+
+/// `plain_text` on one line, with every run of whitespace made a single space. Longer text ends
+/// after 160 Unicode scalar values with `…`.
+pub fn dm_preview_snippet(plain_text: &str) -> String {
+    let text = plain_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match text.char_indices().nth(DM_PREVIEW_CHARS) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
+    }
 }
 
 /// One emoji on a message with everyone who reacted with it. Reactions group by
@@ -557,7 +684,7 @@ impl MessageWindow {
         self.messages.get_mut(i)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &MessageView> {
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &MessageView> {
         self.messages.iter()
     }
 
@@ -579,11 +706,16 @@ impl MessageWindow {
 /// `Debug` prints the length of a search query, never its text.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ActiveView {
+    /// A Channel Topic. [`ActiveView::for_conversation`] picks the view of any Conversation.
     Conversation(ConversationKey),
+    /// The Direct Message list next to the `selected` Direct Message, if any.
+    Inbox {
+        selected: Option<ConversationKey>,
+    },
     /// Every message, newest last.
     CombinedFeed,
     /// Unread Conversations from [`UnreadTracker::inbox_entries`].
-    Inbox,
+    Unread,
     Starred,
     Mentions,
     /// Messages of this Account that match `query`.
@@ -597,6 +729,25 @@ pub enum ActiveView {
 }
 
 impl ActiveView {
+    /// The view that shows `conv`: the Inbox for a Direct Message, else the Conversation alone.
+    pub fn for_conversation(conv: ConversationKey) -> Self {
+        match conv {
+            ConversationKey::DirectMessage(_) => ActiveView::Inbox {
+                selected: Some(conv),
+            },
+            ConversationKey::ChannelTopic { .. } => ActiveView::Conversation(conv),
+        }
+    }
+
+    /// The Conversation this view shows messages of.
+    pub fn conversation(&self) -> Option<&ConversationKey> {
+        match self {
+            ActiveView::Conversation(conv) => Some(conv),
+            ActiveView::Inbox { selected } => selected.as_ref(),
+            _ => None,
+        }
+    }
+
     /// The query of a search, in one Organization or in all of them.
     pub fn search_query(&self) -> Option<&str> {
         match self {
@@ -613,7 +764,10 @@ impl fmt::Debug for ActiveView {
         match self {
             ActiveView::Conversation(conv) => f.debug_tuple("Conversation").field(conv).finish(),
             ActiveView::CombinedFeed => f.write_str("CombinedFeed"),
-            ActiveView::Inbox => f.write_str("Inbox"),
+            ActiveView::Inbox { selected } => {
+                f.debug_struct("Inbox").field("selected", selected).finish()
+            }
+            ActiveView::Unread => f.write_str("Unread"),
             ActiveView::Starred => f.write_str("Starred"),
             ActiveView::Mentions => f.write_str("Mentions"),
             ActiveView::Search { query } => f
@@ -657,8 +811,8 @@ pub struct AccountState {
     /// Direct Message Conversations, most recent first.
     pub dm_conversations: Vec<DmSummary>,
     pub unread: UnreadTracker,
-    /// `Some(k)` exactly when `active_view` is `Some(ActiveView::Conversation(k))`. Change
-    /// both through [`AccountState::set_active_view`].
+    /// The [`ActiveView::conversation`] of `active_view`. Change both through
+    /// [`AccountState::set_active_view`].
     pub active_conversation: Option<ConversationKey>,
     pub active_view: Option<ActiveView>,
     pub messages: MessageWindow,
@@ -746,6 +900,16 @@ pub struct AccountState {
     pub write_error: Option<String>,
     /// Set while this client has told the server the user is typing.
     pub outgoing_typing: Option<OutgoingTypingState>,
+    /// When each user was last seen. [`AccountState::presence_status`] interprets it.
+    pub presence: BTreeMap<UserId, UserPresence>,
+    /// From `server_presence_offline_threshold_seconds` within 30 to 3600, else
+    /// [`DEFAULT_PRESENCE_OFFLINE_THRESHOLD_SECS`].
+    pub presence_offline_threshold_secs: u64,
+    /// The Organization turned presence off.
+    pub presence_disabled: bool,
+    /// The server's clock minus the local one, in seconds, as of the last presence data that
+    /// named the server's time.
+    pub server_clock_offset_secs: i64,
 }
 
 impl AccountState {
@@ -801,6 +965,10 @@ impl AccountState {
             upload_state: UploadState::Idle,
             write_error: None,
             outgoing_typing: None,
+            presence: BTreeMap::new(),
+            presence_offline_threshold_secs: DEFAULT_PRESENCE_OFFLINE_THRESHOLD_SECS,
+            presence_disabled: false,
+            server_clock_offset_secs: 0,
         }
     }
 
@@ -816,10 +984,7 @@ impl AccountState {
 
     /// Switches the main pane, keeping `active_conversation` in step.
     pub fn set_active_view(&mut self, view: Option<ActiveView>) {
-        self.active_conversation = match &view {
-            Some(ActiveView::Conversation(conv)) => Some(conv.clone()),
-            _ => None,
-        };
+        self.active_conversation = view.as_ref().and_then(ActiveView::conversation).cloned();
         self.active_view = view;
     }
 
@@ -942,9 +1107,77 @@ impl AccountState {
             .unwrap_or_default()
     }
 
+    /// Whether `user_id` is around at `now_secs`, seconds since the epoch by the local clock.
+    ///
+    /// Everyone is offline while presence is disabled or the Account is not connected. The current
+    /// user is online until the server has said when they were last seen. A timestamp counts while
+    /// it is within `presence_offline_threshold_secs` of the server's time, on either side: one
+    /// from further in the future is as wrong as an old one.
+    pub fn presence_status(&self, user_id: UserId, now_secs: i64) -> PresenceStatus {
+        if self.presence_disabled || self.connection != ConnectionState::Connected {
+            return PresenceStatus::Offline;
+        }
+        let Some(presence) = self.presence.get(&user_id) else {
+            return if self.user_id == Some(user_id) {
+                PresenceStatus::Online
+            } else {
+                PresenceStatus::Offline
+            };
+        };
+        let server_now = now_secs.saturating_add(self.server_clock_offset_secs);
+        let is_fresh = |timestamp: Option<i64>| {
+            timestamp
+                .is_some_and(|t| server_now.abs_diff(t) <= self.presence_offline_threshold_secs)
+        };
+        if is_fresh(presence.active_timestamp) {
+            PresenceStatus::Online
+        } else if is_fresh(presence.idle_timestamp) {
+            PresenceStatus::Idle
+        } else {
+            PresenceStatus::Offline
+        }
+    }
+
+    /// Adds presence reports to what is known.
+    pub(crate) fn merge_presence(
+        &mut self,
+        reports: impl IntoIterator<Item = (UserId, UserPresence)>,
+    ) {
+        for (user, report) in reports {
+            self.presence.entry(user).or_default().merge(report);
+        }
+    }
+
+    /// Learns how far the server's clock is from the local one, unless either time is unknown.
+    /// `now_ms` is [`AppState::now_ms`], which is 0 before the first tick.
+    pub(crate) fn note_server_time(&mut self, server_secs: Option<i64>, now_ms: u64) {
+        if let Some(server_secs) = server_secs
+            && now_ms > 0
+        {
+            let now_secs = i64::try_from(now_ms / 1000).unwrap_or(i64::MAX);
+            self.server_clock_offset_secs = server_secs.saturating_sub(now_secs);
+        }
+    }
+
+    /// The absolute URL of a user's avatar. `None` for unknown users, users without one, and URLs
+    /// [`zapi::resolve_realm_url`] refuses.
+    pub fn resolve_user_avatar_url(&self, user_id: UserId) -> Option<String> {
+        let url = self.users.get(&user_id)?.avatar_url.as_deref()?;
+        zapi::resolve_realm_url(&self.realm_url, url)
+    }
+
+    /// The absolute avatar URLs of every known user.
+    pub fn allowed_avatar_urls(&self) -> BTreeSet<String> {
+        self.users
+            .values()
+            .filter_map(|u| zapi::resolve_realm_url(&self.realm_url, u.avatar_url.as_deref()?))
+            .collect()
+    }
+
     /// Replaces queue-derived state with a fresh `/register` snapshot. Writes in flight lose
     /// their local effect and their undo: the snapshot says what the server has, and an event
-    /// follows for each one it accepts.
+    /// follows for each one it accepts. Presence is added to what is known, so clear it first
+    /// when events were missed.
     pub fn apply_register(&mut self, reg: &RegisterResponse) {
         self.feature_level = reg.zulip_feature_level;
         self.last_event_id = Some(reg.last_event_id);
@@ -978,6 +1211,20 @@ impl AccountState {
         if let Some(emoji) = &reg.realm_emoji {
             self.set_custom_emoji(emoji.values().cloned().map(CustomEmoji::from).collect());
         }
+        if let Some(secs) = reg.server_presence_offline_threshold_seconds {
+            self.presence_offline_threshold_secs = secs.clamp(
+                *PRESENCE_OFFLINE_THRESHOLD_SECS.start(),
+                *PRESENCE_OFFLINE_THRESHOLD_SECS.end(),
+            );
+        }
+        self.presence_disabled = reg.realm_presence_disabled.unwrap_or(false);
+        // Keys that are not user IDs come from servers that ignore `slim_presence`.
+        self.merge_presence(
+            reg.presences
+                .iter()
+                .flatten()
+                .filter_map(|(id, dto)| Some((UserId(id.parse().ok()?), (*dto).into()))),
+        );
         self.load_users(reg);
         self.load_channels(reg);
         let mut unread = UnreadTracker::new();
@@ -1187,22 +1434,34 @@ impl AccountState {
                 full_name: full_name.to_owned(),
                 is_bot: false,
                 is_active: false,
+                avatar_url: None,
             });
         }
     }
 
     /// Rebuilds the Direct Message list from `recent_private_conversations`, then adds any
-    /// Conversation with unread messages that the list lacks.
+    /// Conversation with unread messages that the list lacks. Previews of Conversations that stay
+    /// are kept, unless their message is newer than the server's newest: that one was deleted.
     fn load_dm_conversations(&mut self, reg: &RegisterResponse) {
         let me = self.user_id;
+        let mut previews = BTreeMap::new();
         if let Some(recent) = &reg.recent_private_conversations {
-            self.dm_conversations.clear();
+            for dm in self.dm_conversations.drain(..) {
+                if let Some(preview) = dm.preview {
+                    previews.insert(dm.key, preview);
+                }
+            }
             for dm in recent {
                 let users = dm.user_ids.iter().copied().map(UserId).chain(me);
                 self.note_dm(
                     ConversationKey::direct_message(users),
                     MessageId(dm.max_message_id),
                 );
+            }
+            for dm in &mut self.dm_conversations {
+                dm.preview = previews
+                    .remove(&dm.key)
+                    .filter(|p| p.message_id <= dm.max_message_id);
             }
         }
         let Some(snapshot) = &reg.unread_msgs else {
@@ -1229,8 +1488,33 @@ impl AccountState {
         }
         for (key, id) in unread {
             if !self.dm_conversations.iter().any(|d| d.key == key) {
-                self.note_dm(key, id);
+                let preview = previews.remove(&key);
+                self.note_dm(key.clone(), id);
+                if let Some(preview) = preview {
+                    self.apply_dm_preview(&key, preview);
+                }
             }
+        }
+    }
+
+    /// Shows `preview` for the Direct Message Conversation `key`, adding the Conversation when the
+    /// list lacks it, unless a newer message is shown already. Ignored for a Channel Topic.
+    pub fn apply_dm_preview(&mut self, key: &ConversationKey, preview: DmPreview) {
+        self.note_dm(key.clone(), preview.message_id);
+        if let Some(dm) = self.dm_conversations.iter_mut().find(|d| &d.key == key)
+            && dm
+                .preview
+                .as_ref()
+                .is_none_or(|shown| preview.message_id >= shown.message_id)
+        {
+            dm.preview = Some(preview);
+        }
+    }
+
+    /// Applies previews read from the local cache, as [`AccountState::apply_dm_preview`] does.
+    pub fn apply_cached_dm_previews(&mut self, previews: Vec<(ConversationKey, DmPreview)>) {
+        for (key, preview) in previews {
+            self.apply_dm_preview(&key, preview);
         }
     }
 
@@ -1245,6 +1529,7 @@ impl AccountState {
             None => self.dm_conversations.push(DmSummary {
                 key,
                 max_message_id,
+                preview: None,
             }),
         }
         self.dm_conversations

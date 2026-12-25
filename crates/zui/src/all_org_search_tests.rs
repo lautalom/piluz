@@ -220,7 +220,7 @@ fn the_scope_toggle_runs_the_search_again_and_return_keeps_the_scope() {
     apply(&mut live);
     press(&mut live, Key::Escape);
     assert_eq!(apply(&mut live), [UiAction::ClearSearch]);
-    assert_eq!(live.rt.state.active_view, Some(ActiveView::Inbox));
+    assert_eq!(live.rt.state.active_view, Some(ActiveView::Unread));
     assert!(live.rt.state.search.text.is_empty());
     assert_eq!(checked(&live), None, "no search, no scope");
 }

@@ -6,6 +6,10 @@
 //! at most once, even when the server reorders or repeats them. It also runs the fetches and
 //! writes requested with [`SyncCommand`]s. It holds no UI or SQL handles.
 //!
+//! While connected it reports the user's presence and asks for everyone else's at the interval the
+//! server names. Zulip stops sending `presence` events in large Organizations, so the answers are
+//! the only source there. A failed report is only logged.
+//!
 //! The server is not trusted to pace the loop. The long-poll timeout it asks for is clamped,
 //! queues that keep expiring and polls that keep returning at once without news are retried
 //! after the same delays as errors, and only a fixed number of fetches and writes run at a
@@ -26,9 +30,9 @@ use tokio::task::{self, JoinError, JoinHandle, JoinSet};
 use tokio::time::Instant;
 use zapi::{
     Anchor, ApiError, ChannelTopicDto, FlagOp, FlagsForNarrowRequest, GetMessagesQuery,
-    GetMessagesResponse, RawEvent, ReactionRequest, RegisterRequest, RegisterResponse,
-    SendMessageRequest, TypingRequest, UpdateMessageRequest, ZulipClient, ZulipEvent,
-    ZulipEventEnvelope,
+    GetMessagesResponse, PresenceStatusParam, RawEvent, ReactionRequest, RegisterRequest,
+    RegisterResponse, SendMessageRequest, TypingRequest, UpdateMessageRequest,
+    UpdatePresenceRequest, UpdatePresenceResponse, ZulipClient, ZulipEvent, ZulipEventEnvelope,
 };
 use zmodel::{
     AccountId, ActiveView, ChannelId, ConversationKey, DraftKey, MessageId, VisibilityPolicy,
@@ -79,7 +83,19 @@ const LAST_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// `dont_block` polls that succeed in between do not break the row.
 const MAX_UNCONFIRMED_401S: u32 = 3;
 
-/// Reconnect and long-poll timing.
+/// Bounds for the server's `server_presence_ping_interval_seconds`, and the interval when it sends
+/// none. Zulip sends 60.
+const MIN_PRESENCE_INTERVAL_SECS: u64 = 15;
+const MAX_PRESENCE_INTERVAL_SECS: u64 = 600;
+const DEFAULT_PRESENCE_INTERVAL_SECS: u64 = 60;
+
+/// How long after their last activity the user is still reported as active.
+const ACTIVE_AFTER_INPUT: Duration = Duration::from_secs(180);
+
+/// The `last_update_id` that asks for every user's presence.
+const ALL_PRESENCES: i64 = -1;
+
+/// Reconnect, long-poll, and presence timing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SyncConfig {
     pub min_backoff: Duration,
@@ -91,6 +107,9 @@ pub struct SyncConfig {
     /// re-registration that picks up the server's new capabilities. Zulip asks clients to spread
     /// it over five minutes or more, so they do not all register at once.
     pub restart_reregister_delay: Duration,
+    /// Time between presence reports. `None` uses the server's
+    /// `server_presence_ping_interval_seconds`, kept within 15 to 600 s, or 60 s without one.
+    pub presence_poll_interval: Option<Duration>,
 }
 
 impl Default for SyncConfig {
@@ -100,6 +119,7 @@ impl Default for SyncConfig {
             max_backoff: Duration::from_secs(60),
             longpoll_padding: Duration::from_secs(10),
             restart_reregister_delay: Duration::from_secs(300),
+            presence_poll_interval: None,
         }
     }
 }
@@ -108,20 +128,21 @@ impl Default for SyncConfig {
 ///
 /// Fetches and writes run as separate tasks next to the event long-poll, so a slow request
 /// never delays events and a command never restarts the long-poll. Fetches are
-/// `FetchHistory`, `FetchFeed`, `FetchChannelTopics`, `FetchMedia`, and `FetchPublicMedia`;
-/// every other command except `Shutdown` is a write. A queue expiry aborts fetches but lets
-/// writes finish and report.
+/// `FetchHistory`, `FetchFeed`, `FetchRecentDms`, `FetchChannelTopics`, `FetchMedia`, and
+/// `FetchPublicMedia`; every other command except `ReportActivity` and `Shutdown` is a write. A
+/// queue expiry aborts fetches but lets writes finish and report.
 ///
-/// At most 32 history and feed pages, 32 media downloads, 4 Topic lists, and 32 writes run at
-/// once. Each kind has its own queue of up to 1024 more (4096 for Topic lists), and commands past
-/// that report an error right away. When a fetch gets HTTP 429, no new fetch starts until the
-/// server's `Retry-After` has passed; the ones already sent report their own result. A 429 for
-/// `FetchPublicMedia` pauses nothing, because it can come from another server.
+/// At most 32 message pages (history, feeds, and recent Direct Messages), 32 media downloads, 4
+/// Topic lists, and 32 writes run at once. Each kind has its own queue of up to 1024 more (4096 for
+/// Topic lists), and commands past that report an error right away. When a fetch gets HTTP 429, no
+/// new fetch starts until the server's `Retry-After` has passed; the ones already sent report their
+/// own result. A 429 for `FetchPublicMedia` pauses nothing, because it can come from another
+/// server.
 ///
-/// `Debug` never prints message bodies, filenames, file bytes, media URLs (they can carry
-/// signed tokens), search queries, emails in narrows, or submessage content. `FetchFeed`,
-/// `MarkFlagsForNarrow`, and `UpdateUserTopic` also leave out narrow operands and Topic
-/// names, printing lengths instead. Other commands print their `ConversationKey` or
+/// `Debug` never prints message bodies, filenames, file bytes, media URLs (they can carry signed
+/// tokens), search queries, emails in narrows, or submessage content. `FetchFeed`,
+/// `FetchRecentDms`, `MarkFlagsForNarrow`, and `UpdateUserTopic` also leave out narrow operands and
+/// Topic names, printing lengths instead. Other commands print their `ConversationKey` or
 /// `DraftKey`, which name the Topic, and `FetchHistory` prints its query.
 #[derive(Clone, PartialEq)]
 pub enum SyncCommand {
@@ -140,6 +161,9 @@ pub enum SyncCommand {
         generation: u64,
         query: GetMessagesQuery,
     },
+    /// `GET /messages` for the newest Direct Messages of every Conversation. Reports
+    /// [`SyncSignal::RecentDmsLoaded`] or [`SyncSignal::RecentDmsFailed`].
+    FetchRecentDms { query: GetMessagesQuery },
     /// `GET /users/me/{channel_id}/topics`. Reports [`SyncSignal::TopicsLoaded`] or
     /// [`SyncSignal::TopicsFailed`]. Set `allow_empty_topic_name` only for servers at FL 334 or
     /// later.
@@ -208,6 +232,9 @@ pub enum SyncCommand {
         msg_type: String,
         content: String,
     },
+    /// The user interacted with the app just now, so the next presence reports say `active`. Sends
+    /// no request of its own and reports nothing.
+    ReportActivity,
     /// Deletes the queue and stops the supervisor. In-flight fetches and writes are
     /// aborted.
     Shutdown,
@@ -232,6 +259,13 @@ impl fmt::Debug for SyncCommand {
                 .debug_struct("FetchFeed")
                 .field("view", view)
                 .field("generation", generation)
+                .field("anchor", &query.anchor)
+                .field("num_before", &query.num_before)
+                .field("num_after", &query.num_after)
+                .field("narrow_len", &query.narrow.len())
+                .finish_non_exhaustive(),
+            Self::FetchRecentDms { query } => f
+                .debug_struct("FetchRecentDms")
                 .field("anchor", &query.anchor)
                 .field("num_before", &query.num_before)
                 .field("num_after", &query.num_after)
@@ -338,6 +372,7 @@ impl fmt::Debug for SyncCommand {
                 .field("msg_type", msg_type)
                 .field("content_len", &content.len())
                 .finish(),
+            Self::ReportActivity => f.write_str("ReportActivity"),
             Self::Shutdown => f.write_str("Shutdown"),
         }
     }
@@ -417,9 +452,9 @@ impl fmt::Debug for ConversationIds<'_> {
 
 /// Reports from a supervisor, tagged with the Account on the shared channel.
 ///
-/// `Debug` prints sizes and IDs only: no media or upload URLs, no bytes, no filenames, no
-/// message content, and no search queries. `HistoryLoaded`, the failed-fetch signals, and
-/// `UserTopicUpdated` also leave out the Topic name. Every error text comes from
+/// `Debug` prints sizes and IDs only: no media or upload URLs, no bytes, no filenames, no message
+/// content, no search queries, and no keys of a presence answer. `HistoryLoaded`, the failed-fetch
+/// signals, and `UserTopicUpdated` also leave out the Topic name. Every error text comes from
 /// [`safe_write_error`] or is fixed.
 #[derive(Clone, PartialEq)]
 // `Event` (about 360 bytes) is the largest variant and also the most frequent one, so
@@ -464,6 +499,19 @@ pub enum SyncSignal {
         view: ActiveView,
         generation: u64,
         error: String,
+    },
+    /// The result of [`SyncCommand::FetchRecentDms`].
+    RecentDmsLoaded {
+        response: GetMessagesResponse,
+    },
+    /// A [`SyncCommand::FetchRecentDms`] failed.
+    RecentDmsFailed {
+        error: String,
+    },
+    /// The answer to a periodic presence report: who was seen since the previous one, or everyone
+    /// the server knows of after a registration without `presences`.
+    PresenceUpdated {
+        response: UpdatePresenceResponse,
     },
     TopicsLoaded {
         channel_id: ChannelId,
@@ -612,6 +660,22 @@ impl fmt::Debug for SyncSignal {
                 .field("found_oldest", &response.found_oldest)
                 .field("found_newest", &response.found_newest)
                 .finish(),
+            Self::RecentDmsLoaded { response } => f
+                .debug_struct("RecentDmsLoaded")
+                .field("messages", &response.messages.len())
+                .field("found_oldest", &response.found_oldest)
+                .field("found_newest", &response.found_newest)
+                .finish(),
+            Self::RecentDmsFailed { error } => f
+                .debug_struct("RecentDmsFailed")
+                .field("error", error)
+                .finish(),
+            Self::PresenceUpdated { response } => f
+                .debug_struct("PresenceUpdated")
+                .field("presences", &response.presences.len())
+                .field("presence_last_update_id", &response.presence_last_update_id)
+                .field("server_timestamp", &response.server_timestamp)
+                .finish(),
             Self::TopicsLoaded { channel_id, topics } => f
                 .debug_struct("TopicsLoaded")
                 .field("channel_id", channel_id)
@@ -754,6 +818,14 @@ fn longpoll_timeout(server_secs: u64, padding: Duration) -> Duration {
     Duration::from_secs(secs).saturating_add(padding)
 }
 
+/// The time between presence reports: `configured`, else what the server asks for, clamped.
+fn presence_interval(server_secs: Option<u64>, configured: Option<Duration>) -> Duration {
+    configured.unwrap_or_else(|| {
+        let secs = server_secs.unwrap_or(DEFAULT_PRESENCE_INTERVAL_SECS);
+        Duration::from_secs(secs.clamp(MIN_PRESENCE_INTERVAL_SECS, MAX_PRESENCE_INTERVAL_SECS))
+    })
+}
+
 /// xorshift64* for backoff jitter; not for anything security-related.
 struct Jitter(u64);
 
@@ -809,6 +881,7 @@ impl AccountSupervisor {
                 media: Lane::new(MAX_INFLIGHT_MEDIA, MAX_WAITING),
                 topics: Lane::new(MAX_INFLIGHT_TOPICS, MAX_WAITING_TOPICS),
                 writes: Lane::new(MAX_INFLIGHT_WRITES, MAX_WAITING),
+                presence: Presence::default(),
                 fetches_paused_until: None,
                 unconfirmed_401s: 0,
             }
@@ -966,6 +1039,150 @@ impl Lane {
     }
 }
 
+/// Periodic `POST /users/me/presence` for the current queue.
+#[derive(Default)]
+struct Presence {
+    /// The Organization turned presence off, or the server refused this Account's reports.
+    disabled: bool,
+    /// The connection is down. Reports that come due meanwhile go out once it is back.
+    paused: bool,
+    interval: Duration,
+    /// What the server has told this client already; see [`UpdatePresenceRequest::last_update_id`].
+    last_update_id: i64,
+    /// When the next report is due. `None` without a queue, while a report is in flight, and when
+    /// disabled.
+    due: Option<Instant>,
+    /// Holds at most one request. Dropping the set aborts it.
+    in_flight: JoinSet<Result<UpdatePresenceResponse, ApiError>>,
+    sent_at: Option<Instant>,
+    last_activity: Option<Instant>,
+    activity_since_ping: bool,
+}
+
+impl Presence {
+    /// Starts reporting for a newly registered queue. A planned replacement goes on where the old
+    /// queue was. Any other queue starts with a report at once, saying that the user is active.
+    fn begin(&mut self, reg: &RegisterResponse, planned_replacement: bool, config: &SyncConfig) {
+        self.disabled = reg.realm_presence_disabled.unwrap_or(false);
+        self.interval = presence_interval(
+            reg.server_presence_ping_interval_seconds,
+            config.presence_poll_interval,
+        );
+        self.paused = false;
+        let registered_at = reg.presence_last_update_id.unwrap_or(ALL_PRESENCES);
+        if self.disabled {
+            self.stop();
+            return;
+        }
+        let now = Instant::now();
+        if planned_replacement {
+            // A lower ID than the one already reached means that the server started over.
+            if self.last_update_id < 0 || (0..self.last_update_id).contains(&registered_at) {
+                self.last_update_id = registered_at;
+            }
+            if self.in_flight.is_empty() {
+                self.due = Some(self.due.unwrap_or(now).min(now + self.interval));
+            }
+        } else {
+            self.last_update_id = registered_at;
+            self.activity_since_ping = true;
+            self.due = Some(now);
+        }
+    }
+
+    /// Aborts the request in flight, if any, and makes the next one due at once in its place.
+    fn interrupt(&mut self) {
+        if !self.in_flight.is_empty() {
+            self.in_flight = JoinSet::new();
+            self.due = Some(Instant::now());
+        }
+    }
+
+    /// Stops reporting until the next [`begin`](Self::begin).
+    fn stop(&mut self) {
+        self.in_flight = JoinSet::new();
+        self.due = None;
+        self.last_update_id = ALL_PRESENCES;
+    }
+
+    fn note_activity(&mut self) {
+        self.last_activity = Some(Instant::now());
+        self.activity_since_ping = true;
+    }
+
+    /// When to call [`send`](Self::send) next.
+    fn next_due(&self) -> Option<Instant> {
+        self.due.filter(|_| !self.paused)
+    }
+
+    /// Whether the report sent at `now` says `active`: there was activity since the previous
+    /// report, or within [`ACTIVE_AFTER_INPUT`].
+    fn take_active(&mut self, now: Instant) -> bool {
+        std::mem::take(&mut self.activity_since_ping)
+            || self
+                .last_activity
+                .is_some_and(|at| now.duration_since(at) < ACTIVE_AFTER_INPUT)
+    }
+
+    fn send(&mut self, client: ZulipClient) {
+        let now = Instant::now();
+        let active = self.take_active(now);
+        let request = UpdatePresenceRequest {
+            status: if active {
+                PresenceStatusParam::Active
+            } else {
+                PresenceStatusParam::Idle
+            },
+            ping_only: false,
+            new_user_input: active,
+            last_update_id: Some(self.last_update_id),
+            history_limit_days: None,
+        };
+        self.due = None;
+        self.sent_at = Some(now);
+        self.in_flight
+            .spawn(async move { client.update_presence(&request).await });
+    }
+
+    /// Takes the end of a request and schedules the next one. Returns the answer to report.
+    /// Failures are only logged: the event long-poll tells whether the server is reachable.
+    fn finish(
+        &mut self,
+        joined: Result<Result<UpdatePresenceResponse, ApiError>, JoinError>,
+        config: &SyncConfig,
+    ) -> Option<UpdatePresenceResponse> {
+        let now = Instant::now();
+        let next = self.sent_at.map_or(now, |at| at + self.interval).max(now);
+        self.due = Some(next);
+        match joined {
+            Ok(Ok(response)) => {
+                if let Some(id) = response.presence_last_update_id {
+                    self.last_update_id = id;
+                }
+                return Some(response);
+            }
+            Ok(Err(err)) => {
+                tracing::debug!(error = %safe_write_error(&err), "presence report failed");
+                match err {
+                    // Bots get these, since only human users have presence.
+                    ApiError::Http {
+                        status: 400 | 403, ..
+                    } => {
+                        self.disabled = true;
+                        self.due = None;
+                    }
+                    ApiError::RateLimited { retry_after_secs } => {
+                        self.due = Some(next.max(now + fetch_pause(retry_after_secs, config)));
+                    }
+                    _ => {}
+                }
+            }
+            Err(_) => tracing::warn!("presence report panicked"),
+        }
+        None
+    }
+}
+
 struct Loop {
     account: AccountId,
     client: ZulipClient,
@@ -974,8 +1191,8 @@ struct Loop {
     commands: mpsc::UnboundedReceiver<SyncCommand>,
     signals: SignalSender,
     jitter: Jitter,
-    /// `FetchHistory` and `FetchFeed`. A queue expiry aborts this lane and the two below, since
-    /// their results would land after the new snapshot.
+    /// `FetchHistory`, `FetchFeed`, and `FetchRecentDms`. A queue expiry aborts this lane and the
+    /// two below, since their results would land after the new snapshot.
     pages: Lane,
     /// `FetchMedia` and `FetchPublicMedia`.
     media: Lane,
@@ -984,6 +1201,7 @@ struct Loop {
     /// Every other command. A queue expiry leaves this lane alone so each write still reports
     /// its result; shutdown aborts it.
     writes: Lane,
+    presence: Presence,
     /// Set after a fetch from the realm got a 429. No fetch starts before this time.
     fetches_paused_until: Option<Instant>,
     /// HTTP 401 answers in a row that did not come from Zulip.
@@ -1019,6 +1237,7 @@ fn failure(command: &SyncCommand, error: &str) -> Option<SyncSignal> {
             generation: *generation,
             error: err(),
         },
+        SyncCommand::FetchRecentDms { .. } => SyncSignal::RecentDmsFailed { error: err() },
         SyncCommand::FetchChannelTopics { channel_id, .. } => SyncSignal::TopicsFailed {
             channel_id: *channel_id,
             error: err(),
@@ -1085,7 +1304,9 @@ fn failure(command: &SyncCommand, error: &str) -> Option<SyncSignal> {
             message_id: *message_id,
             result: Err(err()),
         },
-        SyncCommand::SetTyping { .. } | SyncCommand::Shutdown => return None,
+        SyncCommand::SetTyping { .. } | SyncCommand::ReportActivity | SyncCommand::Shutdown => {
+            return None;
+        }
     })
 }
 
@@ -1137,6 +1358,15 @@ async fn run_fetch(
                 SyncSignal::FeedFailed {
                     view,
                     generation,
+                    error: safe_write_error(&err),
+                },
+                Some(err),
+            ),
+        },
+        SyncCommand::FetchRecentDms { query } => match client.get_messages(&query).await {
+            Ok(response) => (SyncSignal::RecentDmsLoaded { response }, None),
+            Err(err) => (
+                SyncSignal::RecentDmsFailed {
                     error: safe_write_error(&err),
                 },
                 Some(err),
@@ -1420,16 +1650,18 @@ impl Loop {
         self.topics.abort();
     }
 
-    /// Aborts every fetch and write task and forgets the waiting ones.
+    /// Aborts every fetch and write task and forgets the waiting ones. Presence reports end too.
     fn abort_tasks(&mut self) {
         self.abort_fetches();
         self.writes.abort();
+        self.presence.stop();
     }
 
     /// Reports a failure for every command that has not finished, before the loop stops on its
     /// own. Commands sent from now on are refused by [`AccountSupervisor::send`].
     async fn fail_unfinished(&mut self) {
         self.commands.close();
+        self.presence.stop();
         let mut signals = Vec::new();
         for lane in [
             &mut self.writes,
@@ -1505,7 +1737,13 @@ impl Loop {
                 self.abort_tasks();
                 return Flow::Stop;
             }
-            SyncCommand::FetchHistory { .. } | SyncCommand::FetchFeed { .. } => &mut self.pages,
+            SyncCommand::ReportActivity => {
+                self.presence.note_activity();
+                return Flow::Continue;
+            }
+            SyncCommand::FetchHistory { .. }
+            | SyncCommand::FetchFeed { .. }
+            | SyncCommand::FetchRecentDms { .. } => &mut self.pages,
             SyncCommand::FetchMedia { .. } | SyncCommand::FetchPublicMedia { .. } => {
                 &mut self.media
             }
@@ -1540,6 +1778,7 @@ impl Loop {
         tokio::pin!(fut);
         loop {
             let paused_until = self.fetches_paused_until;
+            let presence_due = self.presence.next_due();
             let ended = tokio::select! {
                 out = &mut fut => return Some(out),
                 cmd = self.commands.recv() => {
@@ -1553,6 +1792,18 @@ impl Loop {
                 {
                     self.fetches_paused_until = None;
                     self.start_waiting();
+                    continue;
+                }
+                () = tokio::time::sleep_until(presence_due.unwrap_or_else(Instant::now)),
+                    if presence_due.is_some() =>
+                {
+                    self.presence.send(self.client.clone());
+                    continue;
+                }
+                Some(joined) = self.presence.in_flight.join_next() => {
+                    if let Some(response) = self.presence.finish(joined, &self.config) {
+                        let _ = self.emit(SyncSignal::PresenceUpdated { response });
+                    }
                     continue;
                 }
                 Some(ended) = self.pages.next_ended() => ended,
@@ -1570,6 +1821,7 @@ impl Loop {
             attempt,
             retry_in_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
         };
+        self.presence.paused = true;
         if let Flow::Stop = self.emit(SyncSignal::ConnectionState(state)) {
             return Flow::Stop;
         }
@@ -1720,6 +1972,7 @@ impl Loop {
             let mut ask_now = false;
             // Set by a `restart` event with a new feature level: when to replace this queue.
             let mut reregister_at: Option<Instant> = None;
+            self.presence.begin(&reg, planned_replacement, &self.config);
             tracing::info!(feature_level, "event queue registered");
             let registered = SyncSignal::Registered {
                 response: Box::new(reg),
@@ -1765,6 +2018,7 @@ impl Loop {
                         }
                         if ask_now {
                             ask_now = false;
+                            self.presence.paused = false;
                             if let Flow::Stop =
                                 self.emit(SyncSignal::ConnectionState(ConnectionState::Connected))
                             {
@@ -1806,6 +2060,7 @@ impl Loop {
                                     // As after an expiry, results of these fetches would land
                                     // after the new snapshot.
                                     self.abort_fetches();
+                                    self.presence.interrupt();
                                     if let Flow::Stop = self.emit(SyncSignal::QueueExpired) {
                                         return;
                                     }
@@ -1860,6 +2115,7 @@ impl Loop {
                         // land after the new snapshot, so drop them. Writes keep running:
                         // aborting one would leave its caller waiting for a result.
                         self.abort_fetches();
+                        self.presence.stop();
                         attempt = 0;
                         self.unconfirmed_401s = 0;
                         if let Flow::Stop = self.emit(SyncSignal::QueueExpired) {
@@ -1989,6 +2245,37 @@ fn new_message_id(envelope: &ZulipEventEnvelope) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_presence_interval_follows_the_server_within_bounds() {
+        let secs = Duration::from_secs;
+        for (server, configured, interval) in [
+            (None, None, secs(60)),
+            (Some(90), None, secs(90)),
+            (Some(0), None, secs(15)),
+            (Some(u64::MAX), None, secs(600)),
+            (
+                Some(90),
+                Some(Duration::from_millis(5)),
+                Duration::from_millis(5),
+            ),
+        ] {
+            assert_eq!(presence_interval(server, configured), interval);
+        }
+    }
+
+    #[test]
+    fn a_user_is_active_for_three_minutes_after_the_last_input() {
+        let mut presence = Presence::default();
+        let now = Instant::now();
+        assert!(!presence.take_active(now));
+        presence.note_activity();
+        let input = presence.last_activity.unwrap_or(now);
+        assert!(presence.take_active(input + Duration::from_secs(600)));
+        // That report used the activity up, so from here on its age decides.
+        assert!(presence.take_active(input + Duration::from_secs(179)));
+        assert!(!presence.take_active(input + Duration::from_secs(180)));
+    }
 
     #[test]
     fn backoff_grows_and_caps() {

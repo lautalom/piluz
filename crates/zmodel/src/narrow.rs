@@ -325,6 +325,7 @@ mod tests {
                     full_name: name.to_owned(),
                     is_bot: false,
                     is_active,
+                    avatar_url: None,
                 },
             );
         }

@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use zapi::{
     Anchor, ApiError, Credentials, FlagOp, GetMessagesQuery, MessageDestination, NarrowTerm,
-    RegisterRequest, SecretString, SendMessageRequest, ZulipClient, ZulipEvent,
+    PresenceStatusParam, RegisterRequest, SecretString, SendMessageRequest, UpdatePresenceRequest,
+    UpdatePresenceResponse, UserPresenceDto, ZulipClient, ZulipEvent,
 };
 use zmock::{
     FEATURE_LEVEL_8_0, FEATURE_LEVEL_9_0, FEATURE_LEVEL_13_5, Fault, MockConfig, MockServer,
@@ -3201,5 +3202,149 @@ async fn restart_and_directory_helpers_queue_events_that_zapi_parses() -> TestRe
         "{channels:?}"
     );
     s.shutdown().await;
+    Ok(())
+}
+
+fn seen(active: Option<i64>, idle: Option<i64>) -> UserPresenceDto {
+    UserPresenceDto {
+        active_timestamp: active,
+        idle_timestamp: idle,
+    }
+}
+
+fn presence_request(last_update_id: Option<i64>) -> UpdatePresenceRequest {
+    UpdatePresenceRequest {
+        status: PresenceStatusParam::Active,
+        ping_only: false,
+        new_user_input: true,
+        last_update_id,
+        history_limit_days: None,
+    }
+}
+
+fn presence_ids(resp: &UpdatePresenceResponse) -> Vec<&str> {
+    resp.presences.keys().map(String::as_str).collect()
+}
+
+#[tokio::test]
+async fn presence_answers_everything_first_and_then_what_changed() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    s.set_presence(11, seen(Some(100), Some(150)));
+    s.set_presence(12, seen(None, Some(90)));
+
+    let all = c.update_presence(&presence_request(Some(-1))).await?;
+    assert_eq!(presence_ids(&all), ["10", "11", "12"], "the user included");
+    assert_eq!(all.presences["11"], seen(Some(100), Some(150)));
+    assert_eq!(all.presence_last_update_id, Some(3));
+    let server_now = all.server_timestamp.ok_or("no server_timestamp")?;
+    let me = all.presences["10"];
+    assert!(me.active_timestamp.is_some() && me.active_timestamp == me.idle_timestamp);
+    assert!((server_now - me.active_timestamp.unwrap_or(0) as f64).abs() < 5.0);
+    let omitted = c.update_presence(&presence_request(None)).await?;
+    assert_eq!(presence_ids(&omitted), ["10", "11", "12"]);
+
+    let seen_until = s.set_presence(11, seen(Some(200), Some(200)));
+    assert_eq!(seen_until, 5, "after two seeds and two requests");
+    let changed = c
+        .update_presence(&presence_request(all.presence_last_update_id))
+        .await?;
+    assert_eq!(presence_ids(&changed), ["10", "11"]);
+    assert_eq!(changed.presences["11"], seen(Some(200), Some(200)));
+    let idle = c
+        .update_presence(&UpdatePresenceRequest {
+            status: PresenceStatusParam::Idle,
+            new_user_input: false,
+            ..presence_request(changed.presence_last_update_id)
+        })
+        .await?;
+    assert_eq!(presence_ids(&idle), ["10"], "nobody else changed");
+
+    let asked: Vec<_> = s
+        .presence_requests()
+        .into_iter()
+        .map(|r| (r.status, r.new_user_input, r.last_update_id))
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            ("active".to_owned(), true, Some(-1)),
+            ("active".to_owned(), true, None),
+            ("active".to_owned(), true, Some(3)),
+            ("idle".to_owned(), false, Some(6)),
+        ]
+    );
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_presence_ping_returns_nothing_but_counts_as_activity() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    s.set_presence(11, seen(Some(100), Some(150)));
+    let ping = UpdatePresenceRequest {
+        ping_only: true,
+        ..presence_request(Some(-1))
+    };
+    assert_eq!(
+        c.update_presence(&ping).await?,
+        UpdatePresenceResponse::default()
+    );
+    let after = c.update_presence(&presence_request(Some(1))).await?;
+    assert_eq!(presence_ids(&after), ["10"]);
+    let err = wrong_key_client(&s)?.update_presence(&ping).await.err();
+    assert!(matches!(err, Some(ApiError::Unauthorized)), "{err:?}");
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn register_reports_presence_settings_and_what_was_seeded() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let reg = c.register(&RegisterRequest::default()).await?;
+    assert_eq!(reg.server_presence_offline_threshold_seconds, Some(200));
+    assert_eq!(reg.server_presence_ping_interval_seconds, Some(60));
+    assert_eq!(reg.realm_presence_disabled, Some(false));
+    assert_eq!((reg.presences, reg.presence_last_update_id), (None, None));
+    s.set_presence(11, seen(Some(100), None));
+    s.set_realm_presence_disabled(true);
+    let reg = c.register(&RegisterRequest::default()).await?;
+    assert_eq!(reg.realm_presence_disabled, Some(true));
+    assert_eq!(reg.presence_last_update_id, Some(1));
+    assert!(reg.server_timestamp.is_some());
+    let presences = reg.presences.ok_or("no presences")?;
+    assert_eq!(presences["11"], seen(Some(100), None));
+    s.shutdown().await;
+
+    let mut config = MockConfig::new(FEATURE_LEVEL_13_5);
+    config.server_presence_offline_threshold_seconds = Some(140);
+    config.server_presence_ping_interval_seconds = Some(50);
+    let s = MockServer::spawn(config).await?;
+    let reg = client(&s)?.register(&RegisterRequest::default()).await?;
+    assert_eq!(reg.server_presence_offline_threshold_seconds, Some(140));
+    assert_eq!(reg.server_presence_ping_interval_seconds, Some(50));
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn presence_events_take_the_form_of_the_feature_level() -> TestResult {
+    for (level, has_server_time) in [(FEATURE_LEVEL_13_5, false), (FEATURE_LEVEL_9_0, true)] {
+        let s = server(level).await?;
+        let c = client(&s)?;
+        let (queue, last) = register_queue(&c).await?;
+        s.send_presence_as(11, seen(Some(100), Some(150)));
+        let events = c.get_events(&queue, last, POLL).await?.events;
+        let [ZulipEvent::Presence(raw)] = &events.iter().map(|e| &e.event).collect::<Vec<_>>()[..]
+        else {
+            return Err(format!("{events:?}").into());
+        };
+        let event = raw.parse_presence().ok_or("did not parse")?;
+        assert_eq!(event.entries, [(11, seen(Some(100), Some(150)))], "{level}");
+        assert_eq!(event.server_timestamp.is_some(), has_server_time, "{level}");
+        s.shutdown().await;
+    }
     Ok(())
 }

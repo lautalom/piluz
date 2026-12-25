@@ -13,17 +13,21 @@ use zapi::{
 };
 
 use crate::pages::{HistoryPage, LiveChange, arrivals, replay};
-use crate::state::{conversation_of, normalize_flags};
+use crate::state::{conversation_of, normalize_flags, server_time_secs};
 use crate::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ChannelSummary, ConnectionState,
-    ConversationKey, CrossOrgHit, CustomEmoji, DraftKey, DraftText, EditMessageState, MessageId,
-    MessageView, OutgoingTypingState, SendState, TopicSummary, TypingEntry, UploadState, UserId,
-    UserSummary, VisibilityPolicy, WidgetView, parse_search_query,
+    ConversationKey, CrossOrgHit, CustomEmoji, DmPreview, DraftKey, DraftText, EditMessageState,
+    MessageId, MessageView, OutgoingTypingState, SendState, TopicSummary, TypingEntry, UploadState,
+    UserId, UserPresence, UserSummary, VisibilityPolicy, WidgetView, dm_preview_snippet,
+    parse_search_query,
 };
 
 /// Messages requested per history page: when a Conversation opens, when scrolling back, and
 /// from the cache on cold start.
 pub const HISTORY_PAGE: u32 = 50;
+
+/// Messages requested to fill the previews of the Direct Message list.
+const RECENT_DMS_PAGE: u32 = 100;
 
 /// The most results an all-Organizations search shows, over all Accounts.
 pub const ALL_ORGS_SEARCH_LIMIT: usize = 200;
@@ -94,7 +98,7 @@ pub enum UiAction {
     /// Search the cached messages of every Account for `query`. With one Account this is the same
     /// as [`UiAction::Search`].
     SearchAllOrganizations(String),
-    /// Leave a search for the Inbox.
+    /// Leave a search for the unread Conversations.
     ClearSearch,
     /// Star the message, or unstar it if starred.
     ToggleStar(MessageId),
@@ -396,6 +400,19 @@ pub enum ModelInput {
         channel_id: ChannelId,
         error: String,
     },
+    /// The result of an [`Effect::FetchRecentDms`]. Without messages it only ends the wait for the
+    /// page, which is what to send when the fetch failed.
+    RecentDmsLoaded {
+        account: AccountId,
+        messages: Vec<MessageDto>,
+    },
+    /// Who was seen when, from a presence report. It is added to what is known. `server_timestamp`
+    /// is the server's clock in seconds since the epoch.
+    PresenceUpdated {
+        account: AccountId,
+        presences: BTreeMap<UserId, UserPresence>,
+        server_timestamp: Option<i64>,
+    },
     /// Offline search results from the local cache. Ignored unless a search for `query` is
     /// still the active view.
     LocalSearchLoaded {
@@ -605,6 +622,21 @@ impl fmt::Debug for ModelInput {
                 .field("found_oldest", found_oldest)
                 .field("found_newest", found_newest)
                 .finish(),
+            ModelInput::RecentDmsLoaded { account, messages } => f
+                .debug_struct("RecentDmsLoaded")
+                .field("account", account)
+                .field("messages_len", &messages.len())
+                .finish(),
+            ModelInput::PresenceUpdated {
+                account,
+                presences,
+                server_timestamp,
+            } => f
+                .debug_struct("PresenceUpdated")
+                .field("account", account)
+                .field("presences_len", &presences.len())
+                .field("server_timestamp", server_timestamp)
+                .finish(),
             ModelInput::LocalSearchLoaded {
                 account,
                 query,
@@ -727,8 +759,8 @@ impl fmt::Debug for SidebarChange {
 /// Variants ending in `Local` mirror a server event into the local cache; they never call
 /// the server.
 ///
-/// `Debug` prints lengths and counts instead of search narrows, FTS queries, and submessage
-/// content.
+/// `Debug` prints lengths and counts instead of search narrows, FTS queries, media URLs, and
+/// submessage content.
 #[derive(Clone, PartialEq)]
 pub enum Effect {
     FetchHistory {
@@ -899,6 +931,12 @@ pub enum Effect {
         generation: u64,
         query: GetMessagesQuery,
     },
+    /// Fetch the newest Direct Messages of every Conversation, for the previews of the Direct
+    /// Message list; the result comes back as [`ModelInput::RecentDmsLoaded`].
+    FetchRecentDms {
+        account: AccountId,
+        query: GetMessagesQuery,
+    },
     /// Search the local cache with the FTS5 expression `fts_query`; the result comes back as
     /// [`ModelInput::LocalSearchLoaded`] with the same `query`.
     SearchLocal {
@@ -1017,7 +1055,7 @@ impl fmt::Debug for Effect {
             Effect::FetchMedia { account, url } => f
                 .debug_struct("FetchMedia")
                 .field("account", account)
-                .field("url", url)
+                .field("url_len", &url.len())
                 .finish(),
             Effect::Notify {
                 account,
@@ -1198,6 +1236,14 @@ impl fmt::Debug for Effect {
                 .field("num_after", &query.num_after)
                 .field("narrow_len", &query.narrow.len())
                 .finish_non_exhaustive(),
+            Effect::FetchRecentDms { account, query } => f
+                .debug_struct("FetchRecentDms")
+                .field("account", account)
+                .field("anchor", &query.anchor)
+                .field("num_before", &query.num_before)
+                .field("num_after", &query.num_after)
+                .field("narrow_len", &query.narrow.len())
+                .finish_non_exhaustive(),
             Effect::SearchLocal {
                 account,
                 query,
@@ -1285,8 +1331,9 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
             refresh_all_org_searches(state, &showing, &mut fx);
         }
         ModelInput::QueueReset(q) => {
+            let now_ms = state.now_ms;
             if let Some(acct) = state.account_mut(&q.account) {
-                queue_reset(acct, &q, &mut fx);
+                queue_reset(acct, now_ms, &q, &mut fx);
             }
         }
         ModelInput::TopicsLoaded(t) => {
@@ -1513,6 +1560,22 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
                 acct.topics_errors.insert(channel_id, error);
             }
         }
+        ModelInput::RecentDmsLoaded { account, messages } => {
+            if let Some(acct) = state.account_mut(&account) {
+                recent_dms_loaded(acct, messages, &mut fx);
+            }
+        }
+        ModelInput::PresenceUpdated {
+            account,
+            presences,
+            server_timestamp,
+        } => {
+            let now_ms = state.now_ms;
+            if let Some(acct) = state.account_mut(&account) {
+                acct.merge_presence(presences);
+                acct.note_server_time(server_timestamp, now_ms);
+            }
+        }
         ModelInput::LocalSearchLoaded {
             account,
             query,
@@ -1608,11 +1671,18 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
 /// Applies a fresh `/register` snapshot and fetches what the snapshot does not hold. What the
 /// user is looking at comes first: a server with the default rate limit answers about 200
 /// requests a minute, and there is one Topic list per Channel.
-fn queue_reset(acct: &mut AccountState, q: &QueueReset, fx: &mut Vec<Effect>) {
+fn queue_reset(acct: &mut AccountState, now_ms: u64, q: &QueueReset, fx: &mut Vec<Effect>) {
     acct.typing.clear();
     // The old queue is gone, and the server forgot its typing state with it.
     acct.outgoing_typing = None;
+    if !q.planned_replacement {
+        acct.presence.clear();
+    }
     acct.apply_register(&q.register);
+    acct.note_server_time(
+        q.register.server_timestamp.and_then(server_time_secs),
+        now_ms,
+    );
     // The supervisor drops its fetches before it registers again.
     let mut stale_topics = std::mem::take(&mut acct.topics_pending);
     stale_topics.extend(std::mem::take(&mut acct.topics_errors).into_keys());
@@ -1636,6 +1706,14 @@ fn queue_reset(acct: &mut AccountState, q: &QueueReset, fx: &mut Vec<Effect>) {
     {
         start_feed(acct, view, fx);
     }
+    let previews_are_current = acct.dm_conversations.iter().all(|dm| {
+        dm.preview
+            .as_ref()
+            .is_some_and(|p| p.message_id >= dm.max_message_id)
+    });
+    if !(q.planned_replacement && previews_are_current) {
+        fx.push(fetch_recent_dms(acct));
+    }
     let channels: Vec<ChannelId> = acct
         .channels
         .values()
@@ -1647,6 +1725,83 @@ fn queue_reset(acct: &mut AccountState, q: &QueueReset, fx: &mut Vec<Effect>) {
         })
         .collect();
     fx.extend(channels.into_iter().filter_map(|c| fetch_topics(acct, c)));
+}
+
+/// Requests the newest Direct Messages. Events are kept from now on, to be replayed over them.
+fn fetch_recent_dms(acct: &mut AccountState) -> Effect {
+    let mut query = GetMessagesQuery::newest(vec![NarrowTerm::is("dm")], RECENT_DMS_PAGE);
+    query.allow_empty_topic_name = acct.feature_level >= 334;
+    acct.page_fetches.begin_recent_dms();
+    Effect::FetchRecentDms {
+        account: acct.id.clone(),
+        query,
+    }
+}
+
+/// Fills the previews of the Direct Message list and caches the messages.
+fn recent_dms_loaded(acct: &mut AccountState, mut messages: Vec<MessageDto>, fx: &mut Vec<Effect>) {
+    let changes = acct.page_fetches.finish_recent_dms();
+    replay_over(acct, &changes, &mut messages);
+    messages.retain(|dto| {
+        matches!(conversation_of(dto), Some(ConversationKey::DirectMessage(users)) if !users.is_empty())
+    });
+    for dto in &messages {
+        acct.learn_names_from_message(dto);
+        if let Some(view) = MessageView::from_dto(dto, &acct.realm_url) {
+            acct.apply_dm_preview(&view.conversation, DmPreview::from(&view));
+        }
+    }
+    if !messages.is_empty() {
+        fx.push(Effect::PersistMessages {
+            account: acct.id.clone(),
+            messages,
+        });
+    }
+}
+
+/// Updates the preview of a Direct Message Conversation from a history page. `complete` says that
+/// the page holds the newest messages. A shown message that is newer than all of them, and did not
+/// arrive while the page was in flight (`live`), was then deleted while this client was away.
+fn preview_from_page(
+    acct: &mut AccountState,
+    conversation: &ConversationKey,
+    views: &[MessageView],
+    complete: bool,
+    live: &BTreeSet<MessageId>,
+) {
+    let of_conv = views.iter().filter(|v| &v.conversation == conversation);
+    let newest = of_conv.max_by_key(|v| v.id);
+    if complete
+        && let Some(dm) = acct
+            .dm_conversations
+            .iter_mut()
+            .find(|d| &d.key == conversation)
+    {
+        dm.preview.take_if(|shown| {
+            newest.is_none_or(|v| v.id < shown.message_id) && !live.contains(&shown.message_id)
+        });
+    }
+    if let Some(view) = newest {
+        acct.apply_dm_preview(conversation, DmPreview::from(view));
+    }
+}
+
+/// Replaces the previews that show a deleted message: with the newest message left if the
+/// Conversation is open at its newest messages, else with nothing.
+fn drop_deleted_previews(acct: &mut AccountState, deleted: &[MessageId]) {
+    let window = (!acct.detached_from_live).then_some(&acct.messages);
+    for dm in &mut acct.dm_conversations {
+        if dm
+            .preview
+            .as_ref()
+            .is_some_and(|p| deleted.contains(&p.message_id))
+        {
+            dm.preview = window
+                .filter(|w| w.conversation.as_ref() == Some(&dm.key))
+                .and_then(|w| w.iter().next_back())
+                .map(DmPreview::from);
+        }
+    }
 }
 
 /// Fetches again what failed, and runs a search on the server whose results came from the local
@@ -1745,6 +1900,10 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
     let kept_ids = sorted_ids(messages.iter().map(|m| m.id));
     let live = arrivals(&changes, &h.conversation);
     let newest = page == HistoryPage::Newest;
+    if matches!(h.conversation, ConversationKey::DirectMessage(_)) {
+        let complete = newest && h.found_newest;
+        preview_from_page(acct, &h.conversation, &views, complete, &live);
+    }
     // Not `page_min`, which can have been deleted or moved away while the page was in flight. When
     // nothing is left before the anchor, the anchor is the first message.
     let of_conv = views.iter().filter(|v| v.conversation == h.conversation);
@@ -2104,6 +2263,7 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
                 acct.drop_from_feed(*id);
                 acct.starred_ids.remove(id);
             }
+            drop_deleted_previews(acct, &ids);
             attach_if_empty(acct, fx);
             fx.push(Effect::DeleteMessagesLocal {
                 account: acct.id.clone(),
@@ -2295,6 +2455,13 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
         ZulipEvent::RealmEmoji(raw) => realm_emoji_event(acct, &raw),
         ZulipEvent::RealmUser(raw) => realm_user_event(acct, &raw, fx),
         ZulipEvent::Stream(raw) => stream_event(acct, &raw, fx),
+        ZulipEvent::Presence(raw) => {
+            if let Some(event) = raw.parse_presence() {
+                let entries = event.entries.into_iter();
+                acct.merge_presence(entries.map(|(id, dto)| (UserId(id), dto.into())));
+                acct.note_server_time(event.server_timestamp.and_then(server_time_secs), now_ms);
+            }
+        }
         // `Restart` included: the supervisor owns the connection state, and it replaces the
         // queue by itself when the server was upgraded.
         _ => {}
@@ -2321,7 +2488,11 @@ fn realm_user_event(acct: &mut AccountState, raw: &RawEvent, fx: &mut Vec<Effect
             if let Some(name) = update.full_name {
                 user.full_name = name;
             }
-            if *user == before {
+            if let Some(avatar_url) = update.avatar_url {
+                user.avatar_url = avatar_url;
+            }
+            // The cache has no avatars, so a change of nothing else is not worth a write.
+            if (&user.full_name, user.is_active) == (&before.full_name, before.is_active) {
                 return;
             }
             let user = user.clone();
@@ -2330,11 +2501,18 @@ fn realm_user_event(acct: &mut AccountState, raw: &RawEvent, fx: &mut Vec<Effect
                 for view in open.filter(|v| v.sender_id == id) {
                     view.sender_name.clone_from(&user.full_name);
                 }
+                let previews = acct.dm_conversations.iter_mut();
+                for preview in previews.filter_map(|dm| dm.preview.as_mut()) {
+                    if preview.sender_id == id {
+                        preview.sender_name.clone_from(&user.full_name);
+                    }
+                }
             }
             SidebarChange::UpsertUser(user)
         }
         Some(RealmUserEvent::Remove { user_id }) => {
             let id = UserId(user_id);
+            acct.presence.remove(&id);
             if acct.users.remove(&id).is_none() {
                 return;
             }
@@ -2506,6 +2684,9 @@ fn message_event(
         acct.starred_ids.insert(id);
     }
     if let Some(view) = MessageView::from_dto(&message, &acct.realm_url) {
+        if matches!(conv, ConversationKey::DirectMessage(_)) {
+            acct.apply_dm_preview(&conv, DmPreview::from(&view));
+        }
         if feed_accepts(acct, &message.flags) {
             acct.feed_upsert(view.clone());
         }
@@ -2564,6 +2745,12 @@ fn content_edit(
         view.body = body.clone();
         view.last_edit_timestamp = last_edit_timestamp;
     });
+    let previews = acct.dm_conversations.iter_mut();
+    for preview in previews.filter_map(|dm| dm.preview.as_mut()) {
+        if preview.message_id == id {
+            preview.preview_text = dm_preview_snippet(&plain_text);
+        }
+    }
     fx.push(Effect::UpdateMessageLocal {
         account: acct.id.clone(),
         update: LocalMessageUpdate {
@@ -3114,7 +3301,7 @@ fn leave_view(acct: &mut AccountState, next: Option<&ConversationKey>, fx: &mut 
 
 fn open_conversation(acct: &mut AccountState, conv: ConversationKey, fx: &mut Vec<Effect>) {
     leave_view(acct, Some(&conv), fx);
-    acct.set_active_view(Some(ActiveView::Conversation(conv.clone())));
+    acct.set_active_view(Some(ActiveView::for_conversation(conv.clone())));
     acct.clear_feed(false);
     acct.messages.reset(Some(conv.clone()));
     fx.push(fetch_history(acct, conv, HistoryPage::Newest));
@@ -3250,7 +3437,10 @@ fn search_all_organizations(acct: &AccountState, query: &str) -> Option<Effect> 
 /// Handles [`UiAction::OpenView`].
 fn open_view(acct: &mut AccountState, view: ActiveView, fx: &mut Vec<Effect>) {
     let view = match view {
-        ActiveView::Conversation(conv) => return open_conversation(acct, conv, fx),
+        ActiveView::Conversation(conv)
+        | ActiveView::Inbox {
+            selected: Some(conv),
+        } => return open_conversation(acct, conv, fx),
         view if view.search_query().is_some_and(|q| q.trim().is_empty()) => {
             ActiveView::CombinedFeed
         }
@@ -3279,12 +3469,12 @@ fn fetch_feed(acct: &mut AccountState, view: ActiveView, narrow: Vec<NarrowTerm>
 
 /// Empties the feed and requests the first page of `view`. Searches go to the server when
 /// connected and to the local cache otherwise; all-Organizations searches always read the local
-/// caches. Does nothing for Conversations.
+/// caches. Does nothing for Conversations, the selected one of the Inbox included.
 fn start_feed(acct: &mut AccountState, view: ActiveView, fx: &mut Vec<Effect>) {
     acct.all_org_search_stale = false;
     let narrow = match &view {
-        ActiveView::Conversation(_) => return,
-        ActiveView::Inbox => {
+        ActiveView::Conversation(_) | ActiveView::Inbox { selected: Some(_) } => return,
+        ActiveView::Inbox { selected: None } | ActiveView::Unread => {
             acct.clear_feed(false);
             return;
         }
@@ -3778,7 +3968,7 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
             if let Some(view) = &acct.active_view
                 && view.search_query().is_some()
             {
-                open_view(acct, ActiveView::Inbox, fx);
+                open_view(acct, ActiveView::Unread, fx);
             }
         }
         UiAction::ToggleStar(id) => {
@@ -4313,6 +4503,7 @@ mod tests {
         assert_eq!(
             acct.map(|a| a.dm_conversations.clone()),
             Some(vec![crate::DmSummary {
+                preview: None,
                 key: dm,
                 max_message_id: MessageId(71)
             }])
@@ -6306,6 +6497,7 @@ mod tests {
             full_name: "Me".to_owned(),
             is_bot: false,
             is_active: true,
+            avatar_url: None,
         };
         a.users.insert(UserId(1), me);
         let mut raw = channel_msg(1, "t");
@@ -6464,12 +6656,8 @@ mod tests {
 
     fn assert_view_synced(state: &AppState) {
         let a = acct(state);
-        match &a.active_view {
-            Some(ActiveView::Conversation(k)) => {
-                assert_eq!(a.active_conversation.as_ref(), Some(k))
-            }
-            _ => assert_eq!(a.active_conversation, None),
-        }
+        let shown = a.active_view.as_ref().and_then(ActiveView::conversation);
+        assert_eq!(a.active_conversation.as_ref(), shown);
     }
 
     #[test]
@@ -6490,14 +6678,17 @@ mod tests {
 
         let dm = ConversationKey::direct_message([UserId(1), UserId(5)]);
         ui(&mut state, UiAction::OpenConversation(dm.clone()));
-        assert_eq!(acct(&state).active_view, Some(ActiveView::Conversation(dm)));
+        assert_eq!(
+            acct(&state).active_view,
+            Some(ActiveView::Inbox { selected: Some(dm) })
+        );
         assert_view_synced(&state);
 
         acct_mut(&mut state).feed_loading = true;
-        let fx = ui(&mut state, UiAction::OpenView(ActiveView::Inbox));
+        let fx = ui(&mut state, UiAction::OpenView(ActiveView::Unread));
         assert!(fx.is_empty(), "{fx:?}");
         let a = acct(&state);
-        assert_eq!(a.active_view, Some(ActiveView::Inbox));
+        assert_eq!(a.active_view, Some(ActiveView::Unread));
         assert!(!a.feed_loading);
         assert_eq!(a.messages.conversation, None);
         assert_view_synced(&state);
@@ -6576,7 +6767,7 @@ mod tests {
         assert_eq!(acct(&state).active_view, Some(ActiveView::CombinedFeed));
         ui(&mut state, UiAction::Search("x".to_owned()));
         assert!(ui(&mut state, UiAction::ClearSearch).is_empty());
-        assert_eq!(acct(&state).active_view, Some(ActiveView::Inbox));
+        assert_eq!(acct(&state).active_view, Some(ActiveView::Unread));
         assert_view_synced(&state);
     }
 

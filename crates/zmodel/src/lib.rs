@@ -25,10 +25,11 @@ pub use reduce::{
 };
 pub use state::{
     AccountState, ActiveView, AppState, ChannelSummary, ConnectionState, CrossOrgHit, CustomEmoji,
-    DEFAULT_MAX_FILE_UPLOAD_SIZE_MIB, DEFAULT_TYPING_EXPIRY_MS, DEFAULT_TYPING_STARTED_WAIT_MS,
-    DEFAULT_TYPING_STOPPED_WAIT_MS, DmSummary, EditMessageState, MESSAGE_WINDOW_CAPACITY,
-    MessageView, MessageWindow, OutgoingTypingState, ReactionView, TopicSummary, TypingEntry,
-    UploadState, UserSummary, conversation_of,
+    DEFAULT_MAX_FILE_UPLOAD_SIZE_MIB, DEFAULT_PRESENCE_OFFLINE_THRESHOLD_SECS,
+    DEFAULT_TYPING_EXPIRY_MS, DEFAULT_TYPING_STARTED_WAIT_MS, DEFAULT_TYPING_STOPPED_WAIT_MS,
+    DmPreview, DmSummary, EditMessageState, MESSAGE_WINDOW_CAPACITY, MessageView, MessageWindow,
+    OutgoingTypingState, PresenceStatus, ReactionView, TopicSummary, TypingEntry, UploadState,
+    UserPresence, UserSummary, conversation_of, dm_preview_snippet,
 };
 pub use unread::{InboxEntry, UnreadTracker};
 pub use widget::{

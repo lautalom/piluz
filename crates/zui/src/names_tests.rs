@@ -203,6 +203,7 @@ fn with_inactive_names() -> AppState {
                 full_name: name.to_owned(),
                 is_bot,
                 is_active: false,
+                avatar_url: None,
             },
         );
         acct.note_dm(
@@ -245,7 +246,7 @@ fn unsubscribed_channels_are_named_but_not_listed() {
             acct.unread
                 .add_channel_message(MessageId(400 + channel.0), channel, "status");
             acct.unread.add_mention(MessageId(400 + channel.0));
-            acct.set_active_view(Some(ActiveView::Inbox));
+            acct.set_active_view(Some(ActiveView::Unread));
         });
         assert!(live.rt.find(&format!("channel-{}", channel.0)).is_none());
         let inbox: Vec<&str> = live
@@ -308,7 +309,7 @@ fn inactive_people_are_named_but_not_offered() {
         );
         assert!(!live.rt.state.active_users.iter().any(|u| u.id == id));
         let dm = ConversationKey::direct_message([id, ME]);
-        live.change(|acct| acct.set_active_view(Some(ActiveView::Conversation(dm))));
+        live.change(|acct| acct.set_active_view(Some(ActiveView::for_conversation(dm))));
         assert_eq!(live.text("heading/title").as_deref(), Some(name));
     }
     assert!(live.rt.state.active_users.iter().any(|u| u.id == ME));
@@ -327,7 +328,7 @@ fn unnamed_topic(locale: &str) -> (AppState, ConversationKey) {
         acct.unread.add_channel_message(view.id, GENERAL, "");
     }
     acct.note_topic(GENERAL, "", MessageId(500));
-    acct.set_active_view(Some(ActiveView::Conversation(conv.clone())));
+    acct.set_active_view(Some(ActiveView::for_conversation(conv.clone())));
     acct.messages.reset(Some(conv.clone()));
     acct.messages.finish_resync(views, true);
     assert!(crate::supported_locales().contains(&locale));
@@ -392,7 +393,7 @@ fn the_unnamed_topic_reads_general_chat_everywhere() {
         let acct = &mut app.accounts[0];
         let feed: Vec<_> = acct.messages.iter().cloned().collect();
         acct.messages.reset(None);
-        acct.set_active_view(Some(ActiveView::Inbox));
+        acct.set_active_view(Some(ActiveView::Unread));
         let live = live_in(&app, locale);
         let row = live.rt.state.inbox.iter().find(|r| r.conversation == conv);
         assert_eq!(row.map(|r| r.label.as_str()), Some(full.as_str()));

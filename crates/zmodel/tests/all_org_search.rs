@@ -204,7 +204,7 @@ fn with_one_account_it_is_an_ordinary_search() {
 fn clearing_the_search_leaves_it() {
     let mut state = searched(&["a", "b"]);
     ui(&mut state, UiAction::ClearSearch);
-    assert_eq!(acct(&state, "a").active_view, Some(ActiveView::Inbox));
+    assert_eq!(acct(&state, "a").active_view, Some(ActiveView::Unread));
     assert!(hits_of(&state, "a").is_empty());
 }
 
@@ -504,6 +504,7 @@ fn a_new_name_reaches_the_results_of_that_account_only() {
             full_name: "Two".to_owned(),
             is_bot: false,
             is_active: true,
+            avatar_url: None,
         };
         acct.users.insert(UserId(2), user);
     }

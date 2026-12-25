@@ -105,6 +105,7 @@ fn user(id: UserId, name: &str) -> (UserId, UserSummary) {
             full_name: name.to_owned(),
             is_bot: false,
             is_active: true,
+            avatar_url: None,
         },
     )
 }

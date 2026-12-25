@@ -433,6 +433,13 @@ impl UnreadTracker {
         set.map(|s| s.iter().copied().collect()).unwrap_or_default()
     }
 
+    /// Unread messages in every one-to-one, group, and self Direct Message together. No mute or
+    /// archive setting affects them.
+    pub fn dm_total_unread_count(&self) -> usize {
+        // `add_dm_message` keeps an ID in one Conversation only, so none is counted twice.
+        self.dm_unreads.values().map(BTreeSet::len).sum()
+    }
+
     /// Unread messages in one Topic, counted whether or not the Topic is muted. Zero in an
     /// archived Channel.
     pub fn topic_unread_count(&self, channel: ChannelId, topic: &str) -> usize {

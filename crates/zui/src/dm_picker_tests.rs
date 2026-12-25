@@ -35,6 +35,7 @@ fn app() -> AppState {
                 full_name: name.to_owned(),
                 is_bot,
                 is_active,
+                avatar_url: None,
             },
         );
     }
@@ -147,6 +148,7 @@ fn long_lists_are_capped() {
                 full_name: format!("Person {n}"),
                 is_bot: false,
                 is_active: true,
+                avatar_url: None,
             },
         );
     }
@@ -255,6 +257,7 @@ fn search_ignores_accents() {
                 full_name: name.to_owned(),
                 is_bot: false,
                 is_active: true,
+                avatar_url: None,
             },
         );
     }
@@ -292,6 +295,7 @@ fn return_opens_the_name_spelled_as_typed() {
                 full_name: name.to_owned(),
                 is_bot: false,
                 is_active: true,
+                avatar_url: None,
             },
         );
     }
@@ -510,6 +514,7 @@ fn a_full_list_leaves_the_search_field_its_height() {
                 full_name: format!("Person With A Longer Name {n:02}"),
                 is_bot: false,
                 is_active: true,
+                avatar_url: None,
             },
         );
     }

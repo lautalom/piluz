@@ -1189,7 +1189,7 @@ impl AppHost {
             return 0;
         };
         if let Some(acct) = self.app_state.account_mut(&id) {
-            acct.set_active_view(Some(ActiveView::Conversation(conv.clone())));
+            acct.set_active_view(Some(ActiveView::for_conversation(conv.clone())));
             acct.messages.reset(Some(conv.clone()));
         }
         self.load_cached_messages(&id, &conv, None)
@@ -2011,6 +2011,10 @@ impl AppHost {
                     result,
                 });
             }
+            // Nothing asks for the newest Direct Messages or shows presence yet.
+            SyncSignal::RecentDmsLoaded { .. }
+            | SyncSignal::RecentDmsFailed { .. }
+            | SyncSignal::PresenceUpdated { .. } => {}
             SyncSignal::SubmessagePosted { message_id, result } => {
                 self.reduce_and_run(ModelInput::SubmessagePosted {
                     account: id,
@@ -2361,6 +2365,14 @@ impl AppHost {
                             error: OFFLINE_FETCH.to_owned(),
                         });
                     }
+                }
+                // Not sent to the supervisor yet. Without messages the answer only ends the wait,
+                // so the model stops keeping events to replay over a page that never comes.
+                Effect::FetchRecentDms { account, query: _ } => {
+                    self.reduce_and_run(ModelInput::RecentDmsLoaded {
+                        account,
+                        messages: Vec::new(),
+                    });
                 }
                 Effect::FetchMedia { account, url } => {
                     self.send_command(&account, SyncCommand::FetchMedia { url });
@@ -2750,7 +2762,7 @@ impl AppHost {
         let looking = self.window_focused
             && !self.view.login.open
             && self.app_state.active_account.as_ref() == Some(account)
-            && acct.active_view == Some(ActiveView::Conversation(conversation.clone()));
+            && acct.active_conversation.as_ref() == Some(conversation);
         if looking {
             return None;
         }
@@ -3053,7 +3065,12 @@ impl AppHost {
                 }
                 _ if gone => {}
                 UiAction::OpenConversation(conv)
-                | UiAction::OpenView(ActiveView::Conversation(conv)) => {
+                | UiAction::OpenView(
+                    ActiveView::Conversation(conv)
+                    | ActiveView::Inbox {
+                        selected: Some(conv),
+                    },
+                ) => {
                     self.open_conversation(conv);
                 }
                 UiAction::LoadOlderMessages {
@@ -3476,6 +3493,7 @@ impl AppHost {
                 Effect::FetchChannelTopics { .. }
                     | Effect::FetchHistory { .. }
                     | Effect::FetchFeed { .. }
+                    | Effect::FetchRecentDms { .. }
             )
         });
         self.dirty_snapshots.insert(id.clone());
@@ -4285,7 +4303,7 @@ mod tests {
         }
 
         // Looking at the Conversation suppresses it; a second Organization prefixes titles.
-        host.app_state.accounts[0].set_active_view(Some(ActiveView::Conversation(dm.clone())));
+        host.app_state.accounts[0].set_active_view(Some(ActiveView::for_conversation(dm.clone())));
         host.set_window_focused(true);
         let notify_dm = Effect::Notify {
             account: id.clone(),
@@ -4321,7 +4339,7 @@ mod tests {
         let dm = ConversationKey::direct_message([UserId(10), UserId(11)]);
         assert_eq!(
             host.app_state.accounts[0].active_view,
-            Some(ActiveView::Conversation(dm))
+            Some(ActiveView::for_conversation(dm))
         );
         assert!(!host.view.login.open);
 
@@ -4848,6 +4866,7 @@ mod tests {
                 full_name: "Gone".to_owned(),
                 is_bot: false,
                 is_active: false,
+                avatar_url: None,
             },
         );
         let snap = snapshot_of(&acct, &Vec::new());
@@ -4912,7 +4931,7 @@ mod tests {
         );
         for id in [&a, &b] {
             let mut acct = AccountState::new(id.clone(), realm.as_str());
-            acct.set_active_view(Some(ActiveView::Conversation(conv.clone())));
+            acct.set_active_view(Some(ActiveView::for_conversation(conv.clone())));
             acct.messages.reset(Some(conv.clone()));
             acct.messages.upsert(MessageView {
                 id: MessageId(1),
@@ -6012,7 +6031,7 @@ mod tests {
         assert_eq!(m.host.all_org_searches, before + 1, "only the newest query");
         assert_eq!(m.host.view.conversation.messages.len(), 2);
 
-        m.host.view.pending_actions = vec![search("first"), UiAction::OpenView(ActiveView::Inbox)];
+        m.host.view.pending_actions = vec![search("first"), UiAction::OpenView(ActiveView::Unread)];
         m.host.poll_once();
         assert_eq!(m.host.all_org_searches, before + 1);
 
@@ -6054,6 +6073,7 @@ mod tests {
             full_name: name.to_owned(),
             is_bot: false,
             is_active: true,
+            avatar_url: None,
         };
         if let Some(acct) = m.host.app_state.account_mut(&b) {
             acct.users.insert(UserId(2), user("Old Name"));

@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use zmodel::{
-    ChannelId, ChannelSummary, ConversationKey, CustomEmoji, DraftKey, DraftText, MessageId,
-    MessageView, ReactionView, TopicSummary, UserId, UserSummary, VisibilityPolicy,
+    ChannelId, ChannelSummary, ConversationKey, CustomEmoji, DmPreview, DraftKey, DraftText,
+    MessageId, MessageView, ReactionView, TopicSummary, UserId, UserSummary, VisibilityPolicy,
+    dm_preview_snippet,
 };
 
 use crate::sidebar::{SidebarWrite, write_snapshot};
@@ -29,6 +30,11 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many messages of one Account `app` keeps cached, for
 /// [`AccountStore::queue_prune_old_messages`].
 pub const DEFAULT_MAX_CACHED_MESSAGES: usize = 100_000;
+
+/// The newest cached message of one Conversation. `messages_by_conversation` finds it without a
+/// sort, whatever the number of messages.
+const NEWEST_MESSAGE_SQL: &str = "SELECT id, sender_id, sender_name, timestamp, plain_text
+     FROM messages WHERE conversation = ?1 ORDER BY id DESC LIMIT 1";
 
 /// Schema migrations, applied in order. Entry `i` upgrades version `i` to `i + 1`.
 const MIGRATIONS: &[&str] = &[
@@ -1012,6 +1018,7 @@ impl AccountStore {
                     full_name: r.get(1)?,
                     is_bot: r.get(2)?,
                     is_active: r.get(3)?,
+                    avatar_url: None,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1124,6 +1131,41 @@ impl AccountStore {
             dm_conversations,
             custom_emoji,
         })
+    }
+
+    /// The newest cached message of every cached Direct Message Conversation, in the order of
+    /// [`load_sidebar_snapshot`](Self::load_sidebar_snapshot). Conversations without a cached
+    /// message are left out. Queued sidebar writes are committed first. Fails when
+    /// [`flush_drafts`](Self::flush_drafts) does.
+    pub fn load_dm_previews(&self) -> Result<Vec<(ConversationKey, DmPreview)>, StoreError> {
+        if self.sidebar_queued.get() {
+            self.flush_drafts()?;
+        }
+        let mut conversations = self.conn.prepare_cached(
+            "SELECT user_ids FROM dm_conversations ORDER BY max_message_id DESC, user_ids",
+        )?;
+        let mut newest = self.conn.prepare_cached(NEWEST_MESSAGE_SQL)?;
+        let mut out = Vec::new();
+        for ids in conversations.query_map([], |r| r.get::<_, String>(0))? {
+            let Ok(user_ids) = serde_json::from_str::<Vec<UserId>>(&ids?) else {
+                tracing::warn!("skipping DM conversation with unreadable key");
+                continue;
+            };
+            let key = ConversationKey::direct_message(user_ids);
+            let preview = newest
+                .query_row(params![encode_key(&key)?], |r| {
+                    Ok(DmPreview {
+                        message_id: MessageId(r.get::<_, i64>(0)? as u64),
+                        sender_id: UserId(r.get::<_, i64>(1)? as u64),
+                        sender_name: r.get(2)?,
+                        timestamp: r.get(3)?,
+                        preview_text: dm_preview_snippet(&r.get::<_, String>(4)?),
+                    })
+                })
+                .optional()?;
+            out.extend(preview.map(|preview| (key, preview)));
+        }
+        Ok(out)
     }
 
     /// Queues a draft write; edits to the same key within [`DRAFT_DEBOUNCE`] coalesce into
@@ -1432,6 +1474,100 @@ mod tests {
         Ok(())
     }
 
+    fn save_dms(
+        store: &mut AccountStore,
+        dms: Vec<CachedDmConversation>,
+    ) -> Result<(), StoreError> {
+        store.save_sidebar_snapshot(&SidebarSnapshot {
+            dm_conversations: dms,
+            ..sidebar("Realm", &[1, 2])
+        })
+    }
+
+    #[test]
+    fn dm_previews_hold_the_newest_message_of_each_dm() -> Result<(), StoreError> {
+        assert_eq!(SCHEMA_VERSION, 4, "previews need no migration");
+        let (_dir, mut store) = open_temp()?;
+        let pair = ConversationKey::direct_message([UserId(1), UserId(2)]);
+        let group = ConversationKey::direct_message([UserId(1), UserId(2), UserId(3)]);
+        let own = ConversationKey::direct_message([UserId(1)]);
+        let topic = ConversationKey::channel_topic(ChannelId(9), "planning");
+        let long = "word ".repeat(100);
+        store.upsert_messages(&[
+            text_row(12, &pair, "  newest\n\n of\tthe pair "),
+            text_row(10, &pair, "older"),
+            text_row(20, &group, &long),
+            text_row(5, &own, "note to self"),
+            text_row(99, &topic, "not a Direct Message"),
+        ])?;
+        // Nothing of `[1, 4]` is cached.
+        save_dms(
+            &mut store,
+            vec![
+                dm(&[1], 5),
+                dm(&[1, 2], 12),
+                dm(&[1, 2, 3], 20),
+                dm(&[1, 4], 30),
+            ],
+        )?;
+        let previews = store.load_dm_previews()?;
+        let keys: Vec<_> = previews.iter().map(|(key, _)| key).collect();
+        assert_eq!(keys, [&group, &pair, &own]);
+        assert_eq!(
+            previews[1].1,
+            DmPreview {
+                message_id: MessageId(12),
+                sender_id: UserId(2),
+                sender_name: "Two".to_owned(),
+                preview_text: "newest of the pair".to_owned(),
+                timestamp: 12,
+            }
+        );
+        assert_eq!(previews[0].1.preview_text, dm_preview_snippet(&long));
+        assert_eq!(previews[0].1.preview_text.chars().count(), 161);
+        assert!(previews[0].1.preview_text.ends_with('…'));
+        Ok(())
+    }
+
+    #[test]
+    fn dm_previews_include_queued_dms_and_skip_unreadable_keys() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        assert!(store.load_dm_previews()?.is_empty());
+        let conv = ConversationKey::direct_message([UserId(1), UserId(2)]);
+        store.upsert_messages(&[text_row(3, &conv, "hi")])?;
+        store.conn.execute(
+            "INSERT INTO dm_conversations (user_ids, max_message_id) VALUES ('1,2', 50)",
+            [],
+        )?;
+        store.upsert_dm_meta(&dm(&[1, 2], 3))?;
+        let previews = store.load_dm_previews()?;
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].0, conv);
+        assert_eq!(previews[0].1.message_id, MessageId(3));
+        Ok(())
+    }
+
+    /// The query runs once per Direct Message at startup, so it must neither scan nor sort.
+    #[test]
+    fn dm_previews_read_one_message_through_the_index() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let conv = ConversationKey::direct_message([UserId(1), UserId(2)]);
+        let rows: Vec<_> = (1..=40).map(|id| text_row(id, &conv, "hi")).collect();
+        store.upsert_messages(&rows)?;
+        let plan: Vec<String> = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {NEWEST_MESSAGE_SQL}"))?
+            .query_map(params![encode_key(&conv)?], |r| r.get("detail"))?
+            .collect::<Result<_, _>>()?;
+        println!("{plan:?}");
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert!(
+            plan[0].starts_with("SEARCH") && plan[0].contains("messages_by_conversation"),
+            "{plan:?}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn fts_search_applies_negation_before_the_limit() -> Result<(), StoreError> {
         let (_dir, mut store) = open_temp()?;
@@ -1619,6 +1755,7 @@ mod tests {
             full_name: name.to_owned(),
             is_bot,
             is_active: true,
+            avatar_url: None,
         };
         assert_eq!(snap.users, [user(1, "Me", false), user(2, "Robot", true)]);
         assert_eq!(snap.channels.len(), 1);
@@ -1678,12 +1815,14 @@ mod tests {
                     full_name: "Alice Hidden".to_owned(),
                     is_bot: false,
                     is_active: true,
+                    avatar_url: None,
                 },
                 UserSummary {
                     id: UserId(9),
                     full_name: "Robo Hidden".to_owned(),
                     is_bot: true,
                     is_active: false,
+                    avatar_url: None,
                 },
             ],
             channels: vec![channel(1, "general-hidden"), channel(2, "random-hidden")],
@@ -2583,6 +2722,7 @@ mod tests {
             full_name: full_name.to_owned(),
             is_bot: false,
             is_active,
+            avatar_url: None,
         }
     }
 

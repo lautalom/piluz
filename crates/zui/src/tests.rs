@@ -1100,6 +1100,7 @@ fn typing_label_names_two_and_counts_the_rest() {
                 full_name: name.to_owned(),
                 is_bot: false,
                 is_active: true,
+                avatar_url: None,
             },
         );
     }
@@ -2978,7 +2979,7 @@ mod daily_driver {
     fn views_switch_by_click_and_show_inbox_and_feeds() {
         let mut live = Live::new(demo_daily_driver_app_state());
         live.rt.click("view-inbox");
-        assert_eq!(apply(&mut live), [UiAction::OpenView(ActiveView::Inbox)]);
+        assert_eq!(apply(&mut live), [UiAction::OpenView(ActiveView::Unread)]);
         assert!(live.rt.find("inbox-0/open").is_some());
         assert!(live.rt.find("composer/hint").is_some(), "no reply composer");
         assert!(live.rt.find("composer/body").is_none());
@@ -3051,7 +3052,7 @@ mod daily_driver {
     fn single_key_shortcuts_switch_views_when_no_text_field_has_focus() {
         let mut live = Live::new(demo_daily_driver_app_state());
         for (key, view) in [
-            ("i", ActiveView::Inbox),
+            ("i", ActiveView::Unread),
             ("a", ActiveView::CombinedFeed),
             ("*", ActiveView::Starred),
             ("@", ActiveView::Mentions),
@@ -3095,7 +3096,7 @@ mod daily_driver {
         press(&mut live.rt, Key::Escape);
         assert_eq!(apply(&mut live), [UiAction::ClearSearch]);
         assert_eq!(live.rt.state.search.text, "");
-        assert_eq!(live.rt.state.active_view, Some(ActiveView::Inbox));
+        assert_eq!(live.rt.state.active_view, Some(ActiveView::Unread));
         // A second Escape unfocuses the empty search field.
         press(&mut live.rt, Key::Escape);
         assert!(!live.rt.state.search.focused);
@@ -3269,7 +3270,7 @@ mod daily_driver {
     #[test]
     fn leaving_the_search_results_empties_the_search_field() {
         for view in [
-            ActiveView::Inbox,
+            ActiveView::Unread,
             ActiveView::Mentions,
             ActiveView::Starred,
             ActiveView::Conversation(ConversationKey::channel_topic(DESIGN, "mockups")),
@@ -3295,7 +3296,7 @@ mod daily_driver {
         let mut live = Live::new(demo_daily_driver_app_state());
         live.rt.click("search/search-input");
         type_text(&mut live.rt, "road");
-        for view in [ActiveView::Inbox, ActiveView::Mentions] {
+        for view in [ActiveView::Unread, ActiveView::Mentions] {
             live.change(|acct| acct.set_active_view(Some(view)));
             assert_eq!(live.rt.state.search.text, "road");
         }
@@ -3679,6 +3680,13 @@ mod daily_driver {
                 "DirectMessage { users: 2 }",
             ),
             (
+                ActiveView::for_conversation(ConversationKey::direct_message([
+                    UserId(8),
+                    UserId(10),
+                ])),
+                "Inbox { selected: true }",
+            ),
+            (
                 ActiveView::Search {
                     query: "secretquery".to_owned(),
                 },
@@ -3757,7 +3765,7 @@ mod daily_driver {
         ctrl(&mut live.rt, '2');
         assert_eq!(take(&mut live.rt), [UiAction::SelectAccount(labs())]);
         type_text(&mut live.rt, "i");
-        assert_eq!(take(&mut live.rt), [UiAction::OpenView(ActiveView::Inbox)]);
+        assert_eq!(take(&mut live.rt), [UiAction::OpenView(ActiveView::Unread)]);
         assert_eq!(live.rt.state.composer.body.text, "@Co");
     }
 

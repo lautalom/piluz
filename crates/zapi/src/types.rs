@@ -167,8 +167,10 @@ fn default_longpoll_timeout() -> u64 {
     90
 }
 
-/// `POST /api/v1/register` response, limited to the fields Piluz reads.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// `POST /api/v1/register` response, limited to the fields Piluz reads. `Debug` prints how many
+/// `presences` there are, without their keys: a server that ignores `slim_presence` keys them by
+/// email.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct RegisterResponse {
     #[serde(default)]
     pub queue_id: String,
@@ -231,6 +233,123 @@ pub struct RegisterResponse {
     /// IDs of every message the user starred. Sent with the `starred_messages` event type.
     #[serde(default)]
     pub starred_messages: Option<Vec<u64>>,
+    /// How old a presence timestamp may be before the user counts as offline (FL 164).
+    #[serde(default)]
+    pub server_presence_offline_threshold_seconds: Option<u64>,
+    /// How often clients should call `POST /users/me/presence` (FL 164).
+    #[serde(default)]
+    pub server_presence_ping_interval_seconds: Option<u64>,
+    #[serde(default)]
+    pub realm_presence_disabled: Option<bool>,
+    /// Keyed by user ID as a decimal string. Sent with the `presence` event type.
+    #[serde(default)]
+    pub presences: Option<BTreeMap<String, UserPresenceDto>>,
+    /// Where to continue with [`UpdatePresenceRequest::last_update_id`] (FL 263).
+    #[serde(default)]
+    pub presence_last_update_id: Option<i64>,
+    /// The server's clock when it read `presences`, in seconds since the epoch.
+    #[serde(default)]
+    pub server_timestamp: Option<f64>,
+}
+
+impl fmt::Debug for RegisterResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Destructured so that a new field cannot be forgotten here.
+        let Self {
+            queue_id,
+            last_event_id,
+            zulip_feature_level,
+            zulip_version,
+            event_queue_longpoll_timeout_secs,
+            idle_queue_timeout_secs,
+            unread_msgs,
+            subscriptions,
+            user_topics,
+            unsubscribed,
+            never_subscribed,
+            realm_users,
+            realm_non_active_users,
+            cross_realm_bots,
+            realm_name,
+            user_id,
+            max_file_upload_size_mib,
+            recent_private_conversations,
+            server_typing_started_expiry_period_milliseconds,
+            server_typing_stopped_wait_period_milliseconds,
+            server_typing_started_wait_period_milliseconds,
+            realm_emoji,
+            realm_allow_message_editing,
+            starred_messages,
+            server_presence_offline_threshold_seconds,
+            server_presence_ping_interval_seconds,
+            realm_presence_disabled,
+            presences,
+            presence_last_update_id,
+            server_timestamp,
+        } = self;
+        f.debug_struct("RegisterResponse")
+            .field("queue_id", queue_id)
+            .field("last_event_id", last_event_id)
+            .field("zulip_feature_level", zulip_feature_level)
+            .field("zulip_version", zulip_version)
+            .field(
+                "event_queue_longpoll_timeout_secs",
+                event_queue_longpoll_timeout_secs,
+            )
+            .field("idle_queue_timeout_secs", idle_queue_timeout_secs)
+            .field("unread_msgs", unread_msgs)
+            .field("subscriptions", subscriptions)
+            .field("user_topics", user_topics)
+            .field("unsubscribed", unsubscribed)
+            .field("never_subscribed", never_subscribed)
+            .field("realm_users", realm_users)
+            .field("realm_non_active_users", realm_non_active_users)
+            .field("cross_realm_bots", cross_realm_bots)
+            .field("realm_name", realm_name)
+            .field("user_id", user_id)
+            .field("max_file_upload_size_mib", max_file_upload_size_mib)
+            .field("recent_private_conversations", recent_private_conversations)
+            .field(
+                "server_typing_started_expiry_period_milliseconds",
+                server_typing_started_expiry_period_milliseconds,
+            )
+            .field(
+                "server_typing_stopped_wait_period_milliseconds",
+                server_typing_stopped_wait_period_milliseconds,
+            )
+            .field(
+                "server_typing_started_wait_period_milliseconds",
+                server_typing_started_wait_period_milliseconds,
+            )
+            .field("realm_emoji", realm_emoji)
+            .field("realm_allow_message_editing", realm_allow_message_editing)
+            .field("starred_messages", starred_messages)
+            .field(
+                "server_presence_offline_threshold_seconds",
+                server_presence_offline_threshold_seconds,
+            )
+            .field(
+                "server_presence_ping_interval_seconds",
+                server_presence_ping_interval_seconds,
+            )
+            .field("realm_presence_disabled", realm_presence_disabled)
+            .field("presences_len", &presences.as_ref().map(BTreeMap::len))
+            .field("presence_last_update_id", presence_last_update_id)
+            .field("server_timestamp", server_timestamp)
+            .finish()
+    }
+}
+
+/// When a user was last seen, in seconds since the epoch, from `presences` in `/register`,
+/// `POST /users/me/presence`, and `presence` events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserPresenceDto {
+    /// The last time one of the user's clients reported activity.
+    #[serde(default)]
+    pub active_timestamp: Option<i64>,
+    /// The last time one of the user's clients was connected, idle or not.
+    #[serde(default)]
+    pub idle_timestamp: Option<i64>,
 }
 
 /// One custom emoji from `realm_emoji` in `/register`.
@@ -315,8 +434,9 @@ pub struct UserTopicDto {
     pub visibility_policy: u8,
 }
 
-/// A user from `realm_users`, `realm_non_active_users`, or `cross_realm_bots`. Email fields are not modelled.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A user from `realm_users`, `realm_non_active_users`, or `cross_realm_bots`. Email fields are
+/// not modelled, and `Debug` leaves out the avatar URL.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserDto {
     pub user_id: u64,
     pub full_name: String,
@@ -324,6 +444,17 @@ pub struct UserDto {
     pub is_bot: bool,
     #[serde(default)]
     pub avatar_url: Option<String>,
+}
+
+impl fmt::Debug for UserDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserDto")
+            .field("user_id", &self.user_id)
+            .field("full_name", &self.full_name)
+            .field("is_bot", &self.is_bot)
+            .field("has_avatar", &self.avatar_url.is_some())
+            .finish()
+    }
 }
 
 /// One narrow term, serialized in the `{operator, operand, negated}` form.
@@ -901,6 +1032,82 @@ impl TypingRequest {
     }
 }
 
+/// What a client reports about its own user with `POST /api/v1/users/me/presence`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresenceStatusParam {
+    Active,
+    Idle,
+}
+
+impl PresenceStatusParam {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PresenceStatusParam::Active => "active",
+            PresenceStatusParam::Idle => "idle",
+        }
+    }
+}
+
+/// `POST /api/v1/users/me/presence`: reports the user's own status and asks for everyone else's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpdatePresenceRequest {
+    pub status: PresenceStatusParam,
+    /// Report only, and get no `presences` back.
+    pub ping_only: bool,
+    /// Whether the user interacted with this client since the last report.
+    pub new_user_input: bool,
+    /// The `presence_last_update_id` of the previous answer, which limits this one to what changed
+    /// since. `-1` asks for everything (FL 263).
+    pub last_update_id: Option<i64>,
+    /// Leaves out users not seen for this many days (FL 288).
+    pub history_limit_days: Option<u32>,
+}
+
+impl UpdatePresenceRequest {
+    /// Form fields. `slim_presence` is always set, so the answer is keyed by user ID and not by
+    /// email.
+    pub fn to_form(&self) -> Vec<(&'static str, String)> {
+        let mut form = vec![
+            ("status", self.status.as_str().to_owned()),
+            ("ping_only", self.ping_only.to_string()),
+            ("new_user_input", self.new_user_input.to_string()),
+            ("slim_presence", "true".to_owned()),
+        ];
+        if let Some(id) = self.last_update_id {
+            form.push(("last_update_id", id.to_string()));
+        }
+        if let Some(days) = self.history_limit_days {
+            form.push(("history_limit_days", days.to_string()));
+        }
+        form
+    }
+}
+
+/// `POST /api/v1/users/me/presence` response. `Debug` prints how many `presences` there are,
+/// without their keys, which could be emails.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UpdatePresenceResponse {
+    /// Keyed by user ID as a decimal string. Empty after a `ping_only` request.
+    #[serde(default)]
+    pub presences: BTreeMap<String, UserPresenceDto>,
+    #[serde(default)]
+    pub presence_last_update_id: Option<i64>,
+    /// The server's clock, in seconds since the epoch.
+    #[serde(default)]
+    pub server_timestamp: Option<f64>,
+}
+
+impl fmt::Debug for UpdatePresenceResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdatePresenceResponse")
+            .field("presences_len", &self.presences.len())
+            .field("presence_last_update_id", &self.presence_last_update_id)
+            .field("server_timestamp", &self.server_timestamp)
+            .finish()
+    }
+}
+
 /// A user named in a `typing` event. The server also sends `email`, which serde drops during
 /// deserialization so it never reaches memory or `Debug` output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -986,8 +1193,9 @@ fn loggable_event_type(event_type: Option<&str>) -> String {
 
 /// Generic body for event types Piluz does not model field by field yet.
 ///
-/// [`RawEvent::parse_realm_user`] and [`RawEvent::parse_stream`] read the bodies of
-/// [`ZulipEvent::RealmUser`] and [`ZulipEvent::Stream`].
+/// [`RawEvent::parse_realm_user`], [`RawEvent::parse_stream`], and [`RawEvent::parse_presence`]
+/// read the bodies of [`ZulipEvent::RealmUser`], [`ZulipEvent::Stream`], and
+/// [`ZulipEvent::Presence`].
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RawEvent {
     #[serde(default)]
@@ -1019,8 +1227,9 @@ pub enum RealmUserEvent {
     },
 }
 
-/// Changed fields of one user. `None` means the event does not mention the field.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// Changed fields of one user. `None` means the event does not mention the field. `Debug` leaves
+/// out the avatar URL.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct RealmUserUpdate {
     pub user_id: u64,
     #[serde(default)]
@@ -1031,6 +1240,17 @@ pub struct RealmUserUpdate {
     /// False for a deactivated user, true for a reactivated one.
     #[serde(default)]
     pub is_active: Option<bool>,
+}
+
+impl fmt::Debug for RealmUserUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RealmUserUpdate")
+            .field("user_id", &self.user_id)
+            .field("full_name", &self.full_name)
+            .field("has_avatar", &self.avatar_url.as_ref().map(Option::is_some))
+            .field("is_active", &self.is_active)
+            .finish()
+    }
 }
 
 /// Wraps a field that is present, even when `null`, in `Some`.
@@ -1066,7 +1286,81 @@ pub enum StreamChange {
     Other,
 }
 
+/// The body of a `presence` event, from [`RawEvent::parse_presence`].
+#[derive(Clone, PartialEq)]
+pub struct PresenceEvent {
+    /// The server's clock, in seconds since the epoch. Not every server sends it.
+    pub server_timestamp: Option<f64>,
+    /// Users by ID with when they were last seen.
+    pub entries: Vec<(u64, UserPresenceDto)>,
+}
+
+impl fmt::Debug for PresenceEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let entries: Vec<(u64, Option<i64>, Option<i64>)> = self
+            .entries
+            .iter()
+            .map(|(id, p)| (*id, p.active_timestamp, p.idle_timestamp))
+            .collect();
+        f.debug_struct("PresenceEvent")
+            .field("server_timestamp", &self.server_timestamp)
+            .field("entries", &entries)
+            .finish()
+    }
+}
+
+/// One client's report in a `presence` event from a server below FL 419.
+#[derive(Deserialize)]
+struct ClientPresence {
+    status: String,
+    timestamp: i64,
+}
+
 impl RawEvent {
+    /// Reads this as the body of a `presence` event, in either form Zulip sends:
+    ///
+    /// - `presences`, keyed by user ID, from FL 419 on to clients with the
+    ///   `simplified_presence_events` capability. Keys that are not user IDs, such as emails, are
+    ///   skipped.
+    /// - `user_id` with a `presence` object keyed by client name, from older servers to clients
+    ///   that set `slim_presence`. The newest `active` report gives `active_timestamp`, and the
+    ///   newest `active` or `idle` one gives `idle_timestamp`.
+    ///
+    /// Entries that do not match are skipped. `None` when the event has neither form.
+    pub fn parse_presence(&self) -> Option<PresenceEvent> {
+        let object = |key: &str| self.fields.get(key).and_then(Value::as_object);
+        let entries = if let Some(presences) = object("presences") {
+            presences
+                .iter()
+                .filter_map(|(id, p)| {
+                    Some((id.parse().ok()?, UserPresenceDto::deserialize(p).ok()?))
+                })
+                .collect()
+        } else {
+            let user_id = self.fields.get("user_id")?.as_u64()?;
+            let mut seen = UserPresenceDto::default();
+            for client in object("presence")?.values() {
+                let Ok(client) = ClientPresence::deserialize(client) else {
+                    continue;
+                };
+                let timestamp = Some(client.timestamp);
+                match client.status.as_str() {
+                    "active" => {
+                        seen.active_timestamp = seen.active_timestamp.max(timestamp);
+                        seen.idle_timestamp = seen.idle_timestamp.max(timestamp);
+                    }
+                    "idle" => seen.idle_timestamp = seen.idle_timestamp.max(timestamp),
+                    _ => {}
+                }
+            }
+            vec![(user_id, seen)]
+        };
+        Some(PresenceEvent {
+            server_timestamp: self.fields.get("server_timestamp").and_then(Value::as_f64),
+            entries,
+        })
+    }
+
     /// Reads this as the body of a `realm_user` event. `None` for an unknown `op` or a `person`
     /// that does not match.
     pub fn parse_realm_user(&self) -> Option<RealmUserEvent> {
@@ -2225,5 +2519,226 @@ mod tests {
             assert_eq!(raw_stream(bare)?.parse_stream(), None, "{op}");
         }
         Ok(())
+    }
+
+    fn raw_presence(event: Value) -> Result<RawEvent, Box<dyn std::error::Error>> {
+        match serde_json::from_value::<ZulipEventEnvelope>(event)?.event {
+            ZulipEvent::Presence(raw) => Ok(raw),
+            other => Err(format!("not a presence event: {other:?}").into()),
+        }
+    }
+
+    fn seen(active: Option<i64>, idle: Option<i64>) -> UserPresenceDto {
+        UserPresenceDto {
+            active_timestamp: active,
+            idle_timestamp: idle,
+        }
+    }
+
+    #[test]
+    fn simplified_presence_events_parse_and_skip_keys_that_are_not_user_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let raw = raw_presence(serde_json::json!({
+            "id": 1, "type": "presence", "presences": {
+                "12": {"active_timestamp": 1_700_000_000, "idle_timestamp": 1_700_000_050},
+                "13": {"idle_timestamp": 1_700_000_060},
+                "14": {"active_timestamp": null, "idle_timestamp": null},
+                "alice@zune.test": {"active_timestamp": 1, "idle_timestamp": 2},
+                "-5": {"active_timestamp": 1},
+                "15": {"active_timestamp": "soon"},
+            }
+        }))?;
+        let event = raw.parse_presence().ok_or("did not parse")?;
+        assert_eq!(event.server_timestamp, None);
+        assert_eq!(
+            event.entries,
+            [
+                (12, seen(Some(1_700_000_000), Some(1_700_000_050))),
+                (13, seen(None, Some(1_700_000_060))),
+                (14, seen(None, None)),
+            ]
+        );
+
+        let raw = raw_presence(serde_json::json!({
+            "id": 2, "type": "presence", "server_timestamp": 1_700_000_100.25, "presences": {}
+        }))?;
+        let event = raw.parse_presence().ok_or("did not parse")?;
+        assert_eq!(event.server_timestamp, Some(1_700_000_100.25));
+        assert!(event.entries.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn slim_presence_events_keep_the_newest_report_of_any_client()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let slim = |clients: Value| {
+            raw_presence(serde_json::json!({
+                "id": 1, "type": "presence", "user_id": 12, "server_timestamp": 1_700_000_100.5,
+                "email": "alice@zune.test", "presence": clients
+            }))
+        };
+        let cases = [
+            (
+                serde_json::json!({
+                    "website": {"client": "website", "status": "active", "timestamp": 100},
+                    "ZulipMobile": {"client": "ZulipMobile", "status": "active", "timestamp": 90},
+                    "ZulipElectron": {"status": "idle", "timestamp": 120},
+                    "future": {"status": "asleep", "timestamp": 999},
+                    "broken": {"status": "active"},
+                }),
+                seen(Some(100), Some(120)),
+            ),
+            (
+                serde_json::json!({"website": {"status": "active", "timestamp": 100}}),
+                seen(Some(100), Some(100)),
+            ),
+            (
+                serde_json::json!({"website": {"status": "idle", "timestamp": 100}}),
+                seen(None, Some(100)),
+            ),
+        ];
+        for (clients, want) in cases {
+            let event = slim(clients)?.parse_presence().ok_or("did not parse")?;
+            assert_eq!(event.server_timestamp, Some(1_700_000_100.5));
+            assert_eq!(event.entries, [(12, want)]);
+        }
+        for body in [
+            serde_json::json!({"id": 1, "type": "presence"}),
+            serde_json::json!({"id": 1, "type": "presence", "user_id": 12}),
+            serde_json::json!({"id": 1, "type": "presence", "presence": {}}),
+            serde_json::json!({"id": 1, "type": "presence", "user_id": "x", "presence": {}}),
+        ] {
+            assert_eq!(raw_presence(body)?.parse_presence(), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn presence_debug_holds_ids_and_times_only() -> Result<(), Box<dyn std::error::Error>> {
+        let raw = raw_presence(serde_json::json!({
+            "id": 1, "type": "presence", "presences": {
+                "12": {"active_timestamp": 100, "idle_timestamp": 200},
+                "alice@zune.test": {"active_timestamp": 1},
+            }
+        }))?;
+        let event = raw.parse_presence().ok_or("did not parse")?;
+        assert_eq!(
+            format!("{event:?}"),
+            "PresenceEvent { server_timestamp: None, entries: [(12, Some(100), Some(200))] }"
+        );
+        assert!(!format!("{raw:?}").contains("alice"));
+
+        let response: UpdatePresenceResponse = serde_json::from_value(serde_json::json!({
+            "result": "success", "msg": "", "presence_last_update_id": 7,
+            "server_timestamp": 1_700_000_100.5,
+            "presences": {"alice@zune.test": {"active_timestamp": 1}, "12": {}}
+        }))?;
+        assert_eq!(
+            format!("{response:?}"),
+            "UpdatePresenceResponse { presences_len: 2, presence_last_update_id: Some(7), \
+             server_timestamp: Some(1700000100.5) }"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn presence_requests_ask_for_slim_answers() {
+        let mut req = UpdatePresenceRequest {
+            status: PresenceStatusParam::Active,
+            ping_only: false,
+            new_user_input: true,
+            last_update_id: None,
+            history_limit_days: None,
+        };
+        let text = |form: Vec<(&'static str, String)>| {
+            let pairs: Vec<String> = form.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            pairs.join("&")
+        };
+        assert_eq!(
+            text(req.to_form()),
+            "status=active&ping_only=false&new_user_input=true&slim_presence=true"
+        );
+        req.status = PresenceStatusParam::Idle;
+        req.ping_only = true;
+        req.new_user_input = false;
+        req.last_update_id = Some(-1);
+        req.history_limit_days = Some(14);
+        assert_eq!(
+            text(req.to_form()),
+            "status=idle&ping_only=true&new_user_input=false&slim_presence=true\
+             &last_update_id=-1&history_limit_days=14"
+        );
+    }
+
+    #[test]
+    fn presence_responses_parse_with_and_without_presences() -> Result<(), serde_json::Error> {
+        let full: UpdatePresenceResponse = serde_json::from_value(serde_json::json!({
+            "result": "success", "msg": "", "server_timestamp": 1_700_000_100.5,
+            "presence_last_update_id": 1000,
+            "presences": {"10": {"active_timestamp": 5, "idle_timestamp": 6}}
+        }))?;
+        assert_eq!(full.presence_last_update_id, Some(1000));
+        assert_eq!(full.server_timestamp, Some(1_700_000_100.5));
+        assert_eq!(full.presences.get("10"), Some(&seen(Some(5), Some(6))));
+        let ping: UpdatePresenceResponse =
+            serde_json::from_value(serde_json::json!({"result": "success", "msg": ""}))?;
+        assert_eq!(ping, UpdatePresenceResponse::default());
+        Ok(())
+    }
+
+    #[test]
+    fn register_presence_fields_parse_and_stay_out_of_debug() -> Result<(), serde_json::Error> {
+        let bare: RegisterResponse =
+            serde_json::from_value(serde_json::json!({"last_event_id": -1}))?;
+        assert_eq!(bare.presences, None);
+        assert_eq!(bare.server_presence_offline_threshold_seconds, None);
+        assert_eq!(bare.server_presence_ping_interval_seconds, None);
+        assert_eq!(bare.realm_presence_disabled, None);
+        assert_eq!(bare.presence_last_update_id, None);
+        assert_eq!(bare.server_timestamp, None);
+
+        let reg: RegisterResponse = serde_json::from_value(serde_json::json!({
+            "last_event_id": -1,
+            "server_presence_offline_threshold_seconds": 140,
+            "server_presence_ping_interval_seconds": 50,
+            "realm_presence_disabled": false,
+            "presence_last_update_id": 3,
+            "server_timestamp": 1_700_000_100.5,
+            "presences": {
+                "12": {"active_timestamp": 5, "idle_timestamp": 6},
+                // The form for clients that do not set `slim_presence`.
+                "alice@zune.test": {"aggregated": {"status": "active", "timestamp": 5}},
+            },
+            "realm_users": [{
+                "user_id": 12, "full_name": "Alice", "avatar_url": "/user_avatars/2/secret.png"
+            }],
+        }))?;
+        assert_eq!(reg.server_presence_offline_threshold_seconds, Some(140));
+        assert_eq!(reg.server_presence_ping_interval_seconds, Some(50));
+        assert_eq!(reg.realm_presence_disabled, Some(false));
+        assert_eq!(reg.presence_last_update_id, Some(3));
+        assert_eq!(reg.server_timestamp, Some(1_700_000_100.5));
+        let presences = reg.presences.clone().unwrap_or_default();
+        assert_eq!(presences.get("12"), Some(&seen(Some(5), Some(6))));
+        let debug = format!("{reg:?}");
+        assert!(debug.contains("presences_len: Some(2)"), "{debug}");
+        assert!(debug.contains("has_avatar: true"), "{debug}");
+        for secret in ["alice@", "user_avatars", "secret.png"] {
+            assert!(!debug.contains(secret), "{secret} in {debug}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn avatar_urls_stay_out_of_realm_user_debug() {
+        let update = RealmUserUpdate {
+            user_id: 12,
+            full_name: None,
+            avatar_url: Some(Some("/user_avatars/2/secret.png".to_owned())),
+            is_active: None,
+        };
+        let debug = format!("{:?}", RealmUserEvent::Update(update));
+        assert!(debug.contains("has_avatar: Some(true)"), "{debug}");
+        assert!(!debug.contains("secret"), "{debug}");
     }
 }

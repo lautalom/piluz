@@ -696,6 +696,7 @@ fn sidebar_changes_are_saved_one_row_at_a_time() {
         full_name: "Sentinel".to_owned(),
         is_bot: false,
         is_active: true,
+        avatar_url: None,
     };
     store.upsert_user(&sentinel).expect("queued");
     store.flush_drafts().expect("written");
@@ -1776,7 +1777,7 @@ fn a_short_conversation_from_the_cache_never_offers_older_messages() {
     );
 
     // Back from another Conversation, in the poll that opens it.
-    act(&mut host, UiAction::OpenView(ActiveView::Inbox));
+    act(&mut host, UiAction::OpenView(ActiveView::Unread));
     act(&mut host, UiAction::OpenConversation(topic()));
     assert_eq!(shown(&host), ids);
     assert!(

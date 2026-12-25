@@ -1352,7 +1352,7 @@ fn conversation_header<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact
     let in_view = v.active_view.is_some() && conv.key.is_none();
     let (title, subtitle) = if conv.key.is_some() || in_view {
         let subtitle = match (&v.active_view, conv.messages.len()) {
-            (Some(ActiveView::Inbox), _) => t!(tr, "header.inbox_count", count = v.inbox.len()),
+            (Some(ActiveView::Unread), _) => t!(tr, "header.inbox_count", count = v.inbox.len()),
             (_, n) => t!(tr, "header.loaded", count = n),
         };
         // A virtual view's title follows the locale at once; a Conversation's comes from the
@@ -1437,7 +1437,7 @@ fn conversation_header<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact
 fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact: bool) -> El {
     let conv = &v.conversation;
     let body = match &v.active_view {
-        Some(ActiveView::Inbox) => inbox_view::<S>(p, v),
+        Some(ActiveView::Unread) => inbox_view::<S>(p, v),
         _ if v.is_feed_view() && conv.messages.is_empty() => feed_empty(p, v),
         _ if conv.messages.is_empty() => empty_state(p, v),
         _ => message_list::<S>(v),
