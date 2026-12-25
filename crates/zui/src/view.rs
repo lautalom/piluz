@@ -1226,10 +1226,7 @@ fn load_older_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
 fn message_list_key<S: HasViewState>(s: &S, i: usize) -> Cow<'_, str> {
     let messages = &s.view_state().conversation.messages;
     match i.checked_sub(1).and_then(|j| messages.get(j)) {
-        Some(m) => match m.origin.as_ref().filter(|o| o.foreign) {
-            Some(o) => Cow::Owned(format!("m{}@{}", m.id.0, o.account.0)),
-            None => Cow::Owned(format!("m{}", m.id.0)),
-        },
+        Some(m) => Cow::Owned(m.list_key()),
         None if i == 0 => Cow::Borrowed("older"),
         None => Cow::Owned(format!("gone-{i}")),
     }

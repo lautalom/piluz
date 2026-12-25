@@ -2418,9 +2418,9 @@ impl AppHost {
                 Effect::SetConversationFoundOldest {
                     account,
                     conversation,
-                    found_oldest,
+                    oldest_message_id,
                 } => self.with_store(&account, "save the history state", |store| {
-                    store.set_conversation_found_oldest(&conversation, found_oldest)
+                    store.set_conversation_found_oldest(&conversation, oldest_message_id)
                 }),
                 Effect::PersistSidebarChange { account, change } => {
                     self.persist_sidebar_change(&account, change);
@@ -5127,6 +5127,14 @@ mod tests {
         for fetched in [true, false] {
             let mut m = media_host()?;
             let (a, b, upload) = (m.a.clone(), m.b.clone(), m.upload.clone());
+            // An image on its own has a placeholder. One in a line of text is only a label.
+            m.host.view.conversation.messages[0].body.blocks = vec![zrender::Block::Image {
+                src: upload.clone(),
+                href: None,
+                alt: String::new(),
+                dimensions: None,
+                placeholder: false,
+            }];
             let version = m.host.view.messages_version;
             let loaded = |m: &mut MediaHost, id: &AccountId| {
                 let signal = SyncSignal::MediaFetched {

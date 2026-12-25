@@ -88,6 +88,12 @@ fn poll(host: &mut AppHost, _now: f64, tx: &mut Tx) -> bool {
     // Both run every time: `poll_math` also flushes renders a full queue held back.
     let host_changed = host.poll_once();
     let math_changed = host.poll_math();
+    // An image in the row across the top edge of the list changed size. The row below it is held
+    // where it is, and at once: held while the image grows, it would move with the next scroll.
+    if let Some(row) = host.view.take_scroll_anchor() {
+        tx.keep_on_screen(row);
+        tx.instant();
+    }
     // Someone who went on to type in another field keeps it.
     if host.view.take_focus_edit_input() && !tx.text_focused() {
         tx.focus_when_shown("edit-input", false);
@@ -243,6 +249,85 @@ mod tests {
         let mut host = AppHost::new_offline(data.to_path_buf(), secrets);
         host.start_runtime(Some(Arc::new(|| {})));
         Runtime::new(host, app::view, (1100.0, 760.0), Env::new(true, 1.0))
+    }
+
+    /// An image in the row across the top edge of the message list grows by 140 pt when it is
+    /// decoded. The poll that puts it in holds the rows below it.
+    #[test]
+    fn a_decoded_image_across_the_top_edge_moves_nothing_below_it() {
+        const IMAGE: &str = "https://chat.zune.test/user_uploads/1/a.png";
+        let mut host = AppHost::new_scene();
+        host.app_state = zui::demo_app_state();
+        let window = &mut host.app_state.accounts[0].messages;
+        let conv = window.conversation.clone();
+        let Some(template) = window.iter().next().cloned() else {
+            panic!("the demo has messages");
+        };
+        let html = |id: u64| match id {
+            30 => format!(
+                r#"<div class="message_inline_image"><a href="{IMAGE}"><img src="{IMAGE}"></a></div>"#
+            ),
+            _ => format!("<p>message {id}</p>"),
+        };
+        let views = (1..=60).map(|id| zmodel::MessageView {
+            id: MessageId(id),
+            body: zrender::parse_zulip_html(&html(id), "https://chat.zune.test"),
+            widget: None,
+            reactions: Vec::new(),
+            ..template.clone()
+        });
+        let views = views.collect();
+        window.reset(conv);
+        window.finish_resync(views, true);
+        host.view = zui::PiluzViewState::from_app_state(&host.app_state);
+        assert_eq!(host.view.referenced_media_urls(), [IMAGE]);
+
+        let mut ui = Runtime::new(host, app::view, (1100.0, 760.0), Env::new(true, 1.0));
+        let top = |ui: &Window, key: &str| {
+            let elements = ui.elements();
+            let suffix = format!("/{key}");
+            let found = elements.iter().find(|e| e.path.ends_with(&suffix));
+            found.map(|e| e.rect[1])
+        };
+        let above = |ui: &Window| top(ui, "messages").zip(top(ui, "m30")).map(|(l, m)| l - m);
+        for _ in 0..12 {
+            ui.settle_all();
+            turn(&mut ui);
+        }
+        let Some((x, y)) = ui.find("messages") else {
+            panic!("no message list");
+        };
+        ui.pointer_move(x, y);
+        for _ in 0..400 {
+            if above(&ui).is_some_and(|by| by <= 100.0) {
+                break;
+            }
+            ui.wheel(x, y, 10.0);
+            turn(&mut ui);
+        }
+        for _ in 0..60 {
+            turn(&mut ui);
+        }
+        assert!(above(&ui).is_some_and(|by| (50.0..=100.0).contains(&by)));
+
+        let (before, row) = (top(&ui, "m32"), top(&ui, "m30"));
+        let pixels = rune::Pixels::from_rgba(300, 320, vec![200; 300 * 320 * 4]);
+        ui.state.view.insert_media(IMAGE.to_owned(), pixels, 0);
+        turn(&mut ui);
+        assert_eq!(top(&ui, "m32"), before);
+        let up = row.zip(top(&ui, "m30")).map(|(was, now)| was - now);
+        assert_eq!(up, Some(140.0), "the row grew upward");
+
+        // The row has its new height already, so a scroll now goes as far as asked.
+        ui.wheel(x, y, 30.0);
+        for _ in 0..60 {
+            turn(&mut ui);
+        }
+        let moved = before.zip(top(&ui, "m32")).map(|(was, now)| now - was);
+        assert!(
+            moved.is_some_and(|by| (by - 30.0).abs() <= 1.0),
+            "{moved:?}"
+        );
     }
 
     /// Everything logged on this thread, for the tests below.

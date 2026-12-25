@@ -1796,7 +1796,7 @@ fn a_short_conversation_from_the_cache_never_offers_older_messages() {
     // Without the flag, the button is there.
     let store = bench.store(&id);
     store
-        .set_conversation_found_oldest(&topic(), false)
+        .set_conversation_found_oldest(&topic(), None)
         .expect("write");
     let ui = first_frame(&bench);
     assert!(ui.state.view.conversation.has_older);

@@ -856,13 +856,13 @@ pub enum Effect {
         found_oldest: bool,
         live_ids: Vec<MessageId>,
     },
-    /// Remember whether the cache has the first message of `conversation`, for
-    /// [`CachedMessagesLoaded::found_oldest`]. Comes after the effects that store the page that
-    /// said so.
+    /// Remember which message is the first of `conversation`, or with `None` that it is not known,
+    /// for [`CachedMessagesLoaded::found_oldest`]. Comes after the effects that store the page
+    /// that said so.
     SetConversationFoundOldest {
         account: AccountId,
         conversation: ConversationKey,
-        found_oldest: bool,
+        oldest_message_id: Option<MessageId>,
     },
     /// Fetch the Markdown source of a message for editing; the result comes back as
     /// [`ModelInput::RawMessageLoaded`].
@@ -1133,12 +1133,12 @@ impl fmt::Debug for Effect {
             Effect::SetConversationFoundOldest {
                 account,
                 conversation,
-                found_oldest,
+                oldest_message_id,
             } => f
                 .debug_struct("SetConversationFoundOldest")
                 .field("account", account)
                 .field("conversation", &ConversationIds(conversation))
-                .field("found_oldest", found_oldest)
+                .field("oldest_message_id", oldest_message_id)
                 .finish(),
             Effect::FetchRawMessage {
                 account,
@@ -1745,11 +1745,15 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
     let kept_ids = sorted_ids(messages.iter().map(|m| m.id));
     let live = arrivals(&changes, &h.conversation);
     let newest = page == HistoryPage::Newest;
-    let save_found_oldest = cache_found_oldest(h.found_oldest, newest, page_min, &kept_ids, &live)
+    // Not `page_min`, which can have been deleted or moved away while the page was in flight. When
+    // nothing is left before the anchor, the anchor is the first message.
+    let of_conv = views.iter().filter(|v| v.conversation == h.conversation);
+    let first = of_conv.map(|v| v.id).min().or(h.before_id);
+    let save_found_oldest = cache_found_oldest(h.found_oldest, newest, first, &kept_ids, &live)
         .map(|found_oldest| Effect::SetConversationFoundOldest {
             account: h.account.clone(),
             conversation: h.conversation.clone(),
-            found_oldest,
+            oldest_message_id: first.filter(|_| found_oldest),
         });
     if resync && h.found_newest && page == HistoryPage::Newest {
         // The window knows only what arrived since it was opened. When the page was requested on
@@ -1884,12 +1888,13 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
 
 /// Whether the cache has the first message of a Conversation once a page is in it, or `None` when
 /// the page does not say. `found_oldest` is what the server said, `newest` that this is the newest
-/// page, `page_min` its smallest ID, and `kept_ids` all of them. `live` are the messages that came
-/// into the Conversation while the page was in flight.
+/// page, `first` the smallest ID in it, or the message that an empty older page ends before, and
+/// `kept_ids` all IDs in it. `live` are the messages that came into the Conversation while the page
+/// was in flight.
 fn cache_found_oldest(
     found_oldest: bool,
     newest: bool,
-    page_min: Option<MessageId>,
+    first: Option<MessageId>,
     kept_ids: &[MessageId],
     live: &BTreeSet<MessageId>,
 ) -> Option<bool> {
@@ -1897,10 +1902,11 @@ fn cache_found_oldest(
         // An older page that stops short of the first message changes nothing.
         return newest.then_some(false);
     }
-    // One moved in after the server built the page may be older than the whole page.
+    // One moved in after the server built the page may be older than the whole page. A new message
+    // is not, even if the page is empty.
     let missed = live
         .iter()
-        .any(|id| kept_ids.binary_search(id).is_err() && page_min.is_none_or(|min| *id < min));
+        .any(|id| kept_ids.binary_search(id).is_err() && first.is_none_or(|first| *id < first));
     Some(!missed)
 }
 

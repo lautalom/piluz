@@ -1,10 +1,13 @@
 //! Where the message list scrolls to when its rows or its view change under it.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use rune::Runtime;
 use zmodel::{ActiveView, AppState, ConversationKey, MessageId, MessageView};
 
 use rune::Pixels;
-use zrender::{Block, RenderDoc};
+use zrender::{Block, Inline, RenderDoc};
 
 use crate::tests::{frames, runtime};
 use crate::{PiluzViewState, demo_app_state};
@@ -245,12 +248,9 @@ const IMAGE: &str = "https://chat.zune.test/user_uploads/thumbnail/2/ab/meme.png
 /// The size of [`IMAGE`]: 320 pt high on screen, where a placeholder of unknown size takes 180.
 const IMAGE_SIZE: (u32, u32) = (300, 320);
 
-/// A Conversation of 60 messages whose message 30 is [`IMAGE`], without a size from the server.
-fn with_an_image() -> Runtime<PiluzViewState> {
-    let mut app = demo_app_state();
-    let conv = open_conversation(&app);
-    let mut views = messages(&conv, 1..=60);
-    views[29].body = RenderDoc {
+/// [`IMAGE`] alone, without a size from the server.
+fn image_body() -> RenderDoc {
+    RenderDoc {
         blocks: vec![Block::Image {
             src: IMAGE.to_owned(),
             href: None,
@@ -258,11 +258,25 @@ fn with_an_image() -> Runtime<PiluzViewState> {
             dimensions: None,
             placeholder: false,
         }],
-    };
+    }
+}
+
+/// A Conversation of 60 messages whose message 30 is [`IMAGE`], without a size from the server.
+fn with_an_image() -> Runtime<PiluzViewState> {
+    with_bodies(|views| views[29].body = image_body()).1
+}
+
+/// A Conversation of 60 messages as `edit` leaves them.
+fn with_bodies(edit: impl FnOnce(&mut [MessageView])) -> (AppState, Runtime<PiluzViewState>) {
+    let mut app = demo_app_state();
+    let conv = open_conversation(&app);
+    let mut views = messages(&conv, 1..=60);
+    edit(&mut views);
     let window = &mut app.accounts[0].messages;
     window.reset(Some(conv));
     window.finish_resync(views, true);
-    runtime(PiluzViewState::from_app_state(&app))
+    let rt = runtime(PiluzViewState::from_app_state(&app));
+    (app, rt)
 }
 
 /// Scrolls up until message 30 starts `top` or less above the top of the message list.
@@ -286,10 +300,14 @@ fn scroll_to_the_image(rt: &mut Runtime<PiluzViewState>, top: f32) {
     );
 }
 
-fn decode_the_image(rt: &mut Runtime<PiluzViewState>) {
+fn decoded(s: &mut PiluzViewState) {
     let (w, h) = IMAGE_SIZE;
     let pixels = Pixels::from_rgba(w, h, vec![200; (w * h * 4) as usize]);
-    rt.update(move |s, _tx| s.insert_media(IMAGE.to_owned(), pixels, 0));
+    s.insert_media(IMAGE.to_owned(), pixels, 0);
+}
+
+fn decode_the_image(rt: &mut Runtime<PiluzViewState>) {
+    rt.update(|s, _tx| decoded(s));
 }
 
 /// The height of message 30's row, with the space below it.
@@ -322,18 +340,244 @@ fn an_image_that_grows_above_the_view_moves_nothing_in_it() {
     assert_eq!(grown, Some(140.0));
 }
 
-/// Rune holds the top of the first row in view, so what is below an image in that row moves when
-/// the image grows (`docs/rune-gaps.md`, Gap 24). A failure here after a new Rune revision may
-/// mean that the gap is closed.
+/// What `poll` in `crates/app/src/main.rs` does once the host has run. Returns the row it held.
+fn poll(
+    rt: &mut Runtime<PiluzViewState>,
+    host: impl FnOnce(&mut PiluzViewState) + 'static,
+) -> Option<String> {
+    let held = Rc::new(RefCell::new(None));
+    let out = held.clone();
+    rt.update(move |s, tx| {
+        host(s);
+        if let Some(row) = s.take_scroll_anchor() {
+            tx.keep_on_screen(&row);
+            tx.instant();
+            out.replace(Some(row));
+        }
+    });
+    held.take()
+}
+
+/// Rune holds the top of the first row in view, so what is below an image in that row would move
+/// when the image grows (`docs/rune-gaps.md`, Gap 24).
 #[test]
-fn an_image_of_unknown_size_across_the_top_edge_pushes_the_rest_down() {
+fn an_image_of_unknown_size_across_the_top_edge_moves_nothing_below_it() {
+    let sized = |s: &mut PiluzViewState| s.note_media_dimensions(IMAGE, IMAGE_SIZE);
+    for above in [30.0, 100.0, 190.0, 215.0] {
+        for size_first in [false, true] {
+            let what = format!("{above} above, size first: {size_first}");
+            let mut rt = with_an_image();
+            scroll_to_the_image(&mut rt, above);
+            let row = image_row(&rt);
+            let before = top_of(&rt, "m32");
+            if size_first {
+                assert_eq!(poll(&mut rt, sized).as_deref(), Some("m31"), "{what}");
+                assert_still(&mut rt, before, &what);
+                assert_eq!(poll(&mut rt, decoded), None, "{what}: the size is the same");
+            } else {
+                assert_eq!(poll(&mut rt, decoded).as_deref(), Some("m31"), "{what}");
+            }
+            assert_still(&mut rt, before, &what);
+            let grown = image_row(&rt).zip(row).map(|(now, was)| now - was);
+            assert_eq!(grown, Some(140.0), "{what}");
+            assert_eq!(rt.state.take_scroll_anchor(), None, "asked for once");
+
+            // Nothing is left of the hold to take part in the next scroll.
+            wheel(&mut rt, 30.0, 1);
+            let moved = top_of(&rt, "m32").zip(before).map(|(now, was)| now - was);
+            assert!(
+                moved.is_some_and(|by| (by - 30.0).abs() <= 1.0),
+                "{what}: scrolled by {moved:?}"
+            );
+        }
+    }
+}
+
+/// The hold ends with the frame that draws the image, so a scroll in the next one is not mixed
+/// with the growth of the row.
+#[test]
+fn a_scroll_right_after_an_image_grew_goes_as_far_as_asked() {
     let mut rt = with_an_image();
     scroll_to_the_image(&mut rt, 100.0);
     let before = top_of(&rt, "m32");
-    decode_the_image(&mut rt);
+    assert!(poll(&mut rt, decoded).is_some());
     frames(&mut rt, 1);
+    wheel(&mut rt, 30.0, 1);
     let moved = top_of(&rt, "m32").zip(before).map(|(now, was)| now - was);
-    assert_eq!(moved, Some(140.0));
+    assert!(
+        moved.is_some_and(|by| (by - 30.0).abs() <= 1.0),
+        "{moved:?}"
+    );
+}
+
+#[test]
+fn only_an_image_across_the_top_edge_asks_for_a_hold() {
+    // Entirely above the view, where Rune holds the rows in it.
+    let mut rt = with_an_image();
+    scroll_to_the_image(&mut rt, 250.0);
+    let before = top_of(&rt, "m32");
+    assert_eq!(poll(&mut rt, decoded), None);
+    assert_still(&mut rt, before, "above the view");
+
+    // In view with its whole row, and in a row below the one across the edge.
+    for top in [0.0, -100.0] {
+        let mut rt = with_an_image();
+        scroll_to_the_image(&mut rt, top);
+        assert_eq!(poll(&mut rt, decoded), None, "{top}");
+    }
+
+    // Not on screen at all, and an image that this view does not have.
+    let mut rt = with_an_image();
+    assert_eq!(poll(&mut rt, decoded), None, "at the newest message");
+    let mut rt = with_an_image();
+    scroll_to_the_image(&mut rt, 100.0);
+    let elsewhere = |s: &mut PiluzViewState| s.note_media_dimensions("elsewhere", IMAGE_SIZE);
+    assert_eq!(poll(&mut rt, elsewhere), None);
+}
+
+#[test]
+fn a_message_taller_than_the_view_is_held_too() {
+    let (_, mut rt) = with_bodies(|views| {
+        views[29].body = image_body();
+        let long = "<p>more</p>".repeat(60);
+        views[30].body = zrender::parse_zulip_html(&long, crate::DEMO_REALM);
+    });
+    scroll_to_the_image(&mut rt, 100.0);
+    let before = top_of(&rt, "m31");
+    assert!(before.is_some_and(|y| y > 0.0));
+    assert_eq!(poll(&mut rt, decoded).as_deref(), Some("m31"));
+    for frame in 0..60 {
+        frames(&mut rt, 1);
+        assert_eq!(top_of(&rt, "m31"), before, "frame {frame}");
+    }
+}
+
+/// The thumbnail of a link card and an image in a line of text take no room until they are decoded.
+#[test]
+fn other_images_across_the_top_edge_are_covered_too() {
+    let card = Block::LinkEmbed {
+        href: "https://chat.zune.test/page".to_owned(),
+        title: "Title".to_owned(),
+        description: String::new(),
+        image_url: Some(IMAGE.to_owned()),
+    };
+    let line = Block::Paragraph(vec![Inline::InlineImage {
+        src: IMAGE.to_owned(),
+        alt: String::new(),
+    }]);
+    for (what, block) in [("card", card), ("line", line)] {
+        let (_, mut rt) = with_bodies(|views| {
+            views[29].body = RenderDoc {
+                blocks: vec![block],
+            };
+        });
+        scroll_to_the_image(&mut rt, 30.0);
+        let row = image_row(&rt);
+        let before = top_of(&rt, "m32");
+        // The size alone changes nothing here.
+        let version = rt.state.messages_version;
+        let sized = |s: &mut PiluzViewState| s.note_media_dimensions(IMAGE, IMAGE_SIZE);
+        assert_eq!(poll(&mut rt, sized), None, "{what}");
+        assert_eq!(rt.state.messages_version, version, "{what}");
+        assert_eq!(poll(&mut rt, decoded).as_deref(), Some("m31"), "{what}");
+        assert_still(&mut rt, before, what);
+        assert!(image_row(&rt) > row, "{what}: the row grew");
+    }
+}
+
+/// At the newest message, the list still follows the next one after a hold.
+#[test]
+fn a_hold_at_the_bottom_keeps_the_list_there() {
+    let found = (30..60).find_map(|id: usize| {
+        let (app, rt) = with_bodies(|views| views[id - 1].body = image_body());
+        let across = |y: f32| (-200.0..-20.0).contains(&y);
+        let top = top_of(&rt, &format!("m{id}"));
+        top.is_some_and(across).then_some((app, rt))
+    });
+    let Some((mut app, mut rt)) = found else {
+        panic!("no image is across the top edge");
+    };
+    let before = top_of(&rt, "m60");
+    assert!(poll(&mut rt, decoded).is_some());
+    for frame in 0..60 {
+        frames(&mut rt, 1);
+        assert_eq!(top_of(&rt, "m60"), before, "frame {frame}");
+    }
+    let conv = open_conversation(&app);
+    for view in messages(&conv, 61..=61) {
+        app.accounts[0].messages.upsert(view);
+    }
+    sync(&mut rt, &app);
+    frames(&mut rt, 90);
+    // Message 60 made room for the new one.
+    let up = before.zip(top_of(&rt, "m60")).map(|(was, now)| was - now);
+    assert!(up.is_some_and(|by| by > 20.0), "{up:?}");
+    assert!(top_of(&rt, "m61").is_some());
+}
+
+/// The rows were measured before older messages went above them, so their numbers say nothing
+/// until the list is drawn again.
+#[test]
+fn a_hold_is_not_taken_from_rows_measured_before_older_messages_came_in() {
+    let mut app = demo_app_state();
+    let conv = open_conversation(&app);
+    let window = &mut app.accounts[0].messages;
+    window.reset(Some(conv.clone()));
+    window.finish_resync(messages(&conv, 101..=160), false);
+    let mut rt = runtime(PiluzViewState::from_app_state(&app));
+    // Any row across the top edge will do.
+    let first_in_view = |rt: &Runtime<PiluzViewState>| {
+        (101..=160).find(|id| top_of(rt, &format!("m{id}")).is_some_and(|y| y > 1.0))
+    };
+    wheel(&mut rt, 100.0, 2);
+    let Some(below) = first_in_view(&rt) else {
+        panic!("no message in view");
+    };
+    // The older page has one message with an image, in the row that the message across the edge
+    // had before.
+    let across = below - 1 - 101;
+    let mut older = messages(&conv, 1..=100);
+    older[across as usize].body = image_body();
+    app.accounts[0].messages.insert_older(older);
+    let app = app.clone();
+    let held = poll(&mut rt, move |s| {
+        s.sync_from_app_state(&app);
+        s.note_media_dimensions(IMAGE, IMAGE_SIZE);
+    });
+    assert_eq!(held, None);
+}
+
+#[test]
+fn a_hold_does_not_outlive_its_view() {
+    let anchored = || {
+        let mut rt = with_an_image();
+        scroll_to_the_image(&mut rt, 100.0);
+        decoded(&mut rt.state);
+        rt
+    };
+    assert_eq!(
+        anchored().state.take_scroll_anchor().as_deref(),
+        Some("m31")
+    );
+
+    let mut app = demo_app_state();
+    let conv = open_conversation(&app);
+    app.accounts[0].set_active_view(Some(ActiveView::CombinedFeed));
+    app.accounts[0].messages.reset(None);
+    let mut rt = anchored();
+    rt.state.sync_from_app_state(&app);
+    assert_eq!(rt.state.take_scroll_anchor(), None, "another view");
+
+    // Another Organization with the same Conversation open.
+    let mut app = demo_app_state();
+    let mut other = app.accounts[0].clone();
+    other.id = zmodel::AccountId("other".to_owned());
+    app.active_account = Some(other.id.clone());
+    app.accounts.push(other);
+    assert_eq!(open_conversation(&app), conv);
+    let mut rt = anchored();
+    rt.state.sync_from_app_state(&app);
+    assert_eq!(rt.state.take_scroll_anchor(), None, "another Account");
 }
 
 #[test]

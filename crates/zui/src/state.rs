@@ -15,7 +15,7 @@ use crate::composer::{ComposerMode, ComposerState, EditBoxState, EmojiPickerStat
 use crate::dm_picker::{DmPickerState, DmPickerUser};
 use crate::emoji::EmojiEntry;
 use crate::i18n::{self, DEFAULT_LOCALE, Tr, t};
-use crate::render_doc::fit_within;
+use crate::render_doc::{INLINE_IMAGE_MAX, LINK_THUMB, UNKNOWN_IMAGE, fit_within};
 use crate::theme::IMAGE_MAX;
 
 /// Topics listed per Channel in the sidebar, most recent first.
@@ -242,6 +242,14 @@ impl MessageRow {
     /// all-Organizations search, its Account.
     fn identity(&self) -> (MessageId, Option<&AccountId>) {
         (self.id, self.origin.as_ref().map(|o| &o.account))
+    }
+
+    /// The key of the row in the message list.
+    pub(crate) fn list_key(&self) -> String {
+        match self.origin.as_ref().filter(|o| o.foreign) {
+            Some(origin) => format!("m{}@{}", self.id.0, origin.account.0),
+            None => format!("m{}", self.id.0),
+        }
     }
 
     /// The action that opens the row's Conversation, in its own Organization.
@@ -749,6 +757,12 @@ pub struct PiluzViewState {
     /// The message list's last visible rows and the `messages_version` they were measured at,
     /// replayed when auto-mark-read turns on without a scroll.
     last_visible_rows: Option<(u64, VisibleRows)>,
+    /// The messages in `last_visible_rows` are in other rows since the last sync, and the list has
+    /// not been drawn with them yet.
+    visible_rows_moved: bool,
+    /// The element key of the message row to hold in place, for
+    /// [`PiluzViewState::take_scroll_anchor`].
+    pending_scroll_anchor: Option<String>,
     /// The catalog locale the views draw in, `"en"` by default. Set it with
     /// [`PiluzViewState::set_locale`]; an unknown value draws in English.
     pub locale: String,
@@ -831,6 +845,8 @@ impl Default for PiluzViewState {
             pending_seen_messages: Vec::new(),
             widget_drafts: BTreeMap::new(),
             last_visible_rows: None,
+            visible_rows_moved: false,
+            pending_scroll_anchor: None,
             locale: DEFAULT_LOCALE.to_owned(),
             pending_sso_check: None,
             pending_sso_start: None,
@@ -1174,7 +1190,7 @@ impl PiluzViewState {
             self.emoji_picker = None;
             self.confirm_delete = None;
             self.selected_message_index = None;
-            self.last_visible_rows = None;
+            self.forget_visible_rows();
         } else if let Some(i) = self.selected_message_index {
             // The selection follows its message.
             let selected = self.conversation.messages.get(i).map(MessageRow::identity);
@@ -1191,6 +1207,14 @@ impl PiluzViewState {
                 }
                 None => last.map(|last| i.min(last)),
             };
+        }
+        if let Some((_, rows)) = &self.last_visible_rows {
+            let first = rows.overlapping.start.saturating_sub(1);
+            let shown = |c: &ConversationView| {
+                let row = c.messages.get(first).map(MessageRow::identity);
+                row.map(|(id, account)| (id, account.cloned()))
+            };
+            self.visible_rows_moved |= shown(&self.conversation) != shown(&conversation);
         }
         self.active_view = active_view;
         self.conversation = conversation;
@@ -1281,7 +1305,14 @@ impl PiluzViewState {
         self.widget_drafts.clear();
         self.pending_seen_messages.clear();
         self.selected_message_index = None;
+        self.forget_visible_rows();
+    }
+
+    /// Forgets where the message list was scrolled to, for a list that shows something else.
+    fn forget_visible_rows(&mut self) {
         self.last_visible_rows = None;
+        self.visible_rows_moved = false;
+        self.pending_scroll_anchor = None;
     }
 
     /// Closes a sidebar the user opened, which in a narrow window covers the Conversation. A
@@ -1374,6 +1405,7 @@ impl PiluzViewState {
         let seen_queued = self.queue_visible_rows(&rows);
         let media_needed = self.note_media_on_screen(&rows);
         self.last_visible_rows = Some((self.messages_version, rows));
+        self.visible_rows_moved = false;
         RowsNoted {
             seen_queued,
             media_needed,
@@ -1533,11 +1565,15 @@ impl PiluzViewState {
     /// Over [`MEDIA_BYTE_CAP`], the images least recently inserted or on screen go first, then
     /// those on screen now, and those the open emoji picker lists go last. An image larger than
     /// the cap is not kept, and its message keeps the placeholder.
+    ///
+    /// An image that takes another size than its placeholder can set the row that
+    /// [`PiluzViewState::take_scroll_anchor`] returns.
     pub fn insert_media(&mut self, url: String, pixels: Pixels, decoded_bytes: usize) {
         let bytes = match decoded_bytes {
             0 => pixel_bytes(&pixels),
             bytes => bytes,
         };
+        let across = self.image_sizes_across_the_top(&url);
         self.media_clock += 1;
         self.media_over_cap.remove(&url);
         self.media_wanted.remove(&url);
@@ -1545,28 +1581,106 @@ impl PiluzViewState {
         self.media_used.insert(url.clone(), self.media_clock);
         self.media_sizes.insert(url.clone(), bytes);
         self.store_media_dimensions(&url, pixels.size());
-        self.media.insert(url, pixels);
+        self.media.insert(url.clone(), pixels);
         self.enforce_media_cap(MEDIA_BYTE_CAP);
+        self.hold_if_resized(&url, &across);
         self.messages_version = self.messages_version.wrapping_add(1);
     }
 
     /// Records the size of the image at `url` as its file states it, before it is decoded. Bumps
     /// `messages_version` when a message on this view shows the image and its placeholder changes
-    /// size. A size that draws the same as the known one, such as that of an image decoded
-    /// smaller than its file, changes nothing.
+    /// size, which it does not if the server gave its size. A size that draws the same as the known
+    /// one, such as that of an image decoded smaller than its file, changes nothing.
+    ///
+    /// Can set the row that [`PiluzViewState::take_scroll_anchor`] returns, as
+    /// [`PiluzViewState::insert_media`] does.
     pub fn note_media_dimensions(&mut self, url: &str, dimensions: (u32, u32)) {
         let drawn = |(w, h): (u32, u32)| fit_within(w as f32, h as f32, IMAGE_MAX);
         let same = self.media_dimensions.get(url).is_some_and(|known| {
             let (known, new) = (drawn(*known), drawn(dimensions));
             (known.0 - new.0).abs() < 1.0 && (known.1 - new.1).abs() < 1.0
         });
-        if same || !self.store_media_dimensions(url, dimensions) {
+        if same {
             return;
         }
-        let mut messages = self.conversation.messages.iter().flat_map(message_media);
-        if messages.any(|shown| shown == url) {
+        let across = self.image_sizes_across_the_top(url);
+        let shown = self.image_sizes(&self.conversation.messages, url);
+        if !self.store_media_dimensions(url, dimensions) {
+            return;
+        }
+        if resized(&shown, &self.image_sizes(&self.conversation.messages, url)) {
+            self.hold_if_resized(url, &across);
             self.messages_version = self.messages_version.wrapping_add(1);
         }
+    }
+
+    /// The sizes that `messages` draw the image at `url` with, in order. One in a link card or a
+    /// line of text has no size until it is decoded, and an emoji never changes that of its line.
+    fn image_sizes(&self, messages: &[MessageRow], url: &str) -> Vec<(f32, f32)> {
+        let pixels = self.media.get(url).map(Pixels::size);
+        let known = self.media_dimensions.get(url).copied();
+        let fit = |(w, h): (u32, u32), max| fit_within(w as f32, h as f32, max);
+        let mut sizes = Vec::new();
+        for m in messages.iter().filter(|m| !m.is_foreign()) {
+            for_each_image(&m.body.blocks, &mut |src, image| {
+                if src != url {
+                    return;
+                }
+                sizes.push(match image {
+                    ImageUse::Block { dimensions, .. } => pixels
+                        .or(dimensions)
+                        .or(known)
+                        .map_or(UNKNOWN_IMAGE, |size| fit(size, IMAGE_MAX)),
+                    ImageUse::LinkThumb => pixels.map_or((0.0, 0.0), |_| LINK_THUMB),
+                    ImageUse::Inline => {
+                        pixels.map_or((0.0, 0.0), |size| fit(size, INLINE_IMAGE_MAX))
+                    }
+                    ImageUse::Emoji => return,
+                });
+            });
+        }
+        sizes
+    }
+
+    /// The first message in view and the one below it, when the first starts above the view.
+    fn rows_across_the_top(&self) -> Option<&[MessageRow]> {
+        let (_, rows) = self.last_visible_rows.as_ref()?;
+        // Row 0 is the "Load older" row.
+        let first = rows.overlapping.start;
+        // A row that has another below it in view ends in view, so it starts above the view
+        // unless it is fully visible.
+        let across =
+            rows.overlapping.contains(&(first + 1)) && !rows.fully_visible.contains(&first);
+        if !across || self.visible_rows_moved {
+            return None;
+        }
+        let at = first.checked_sub(1)?;
+        self.conversation.messages.get(at..at + 2)
+    }
+
+    /// The sizes that the row across the top edge draws the image at `url` with.
+    fn image_sizes_across_the_top(&self, url: &str) -> Vec<(f32, f32)> {
+        let rows = self.rows_across_the_top().unwrap_or_default();
+        self.image_sizes(rows.get(..1).unwrap_or_default(), url)
+    }
+
+    /// Asks for the row below the one across the top edge to be held in place, if that one draws
+    /// the image at `url` with other sizes than `before`.
+    fn hold_if_resized(&mut self, url: &str, before: &[(f32, f32)]) {
+        if resized(before, &self.image_sizes_across_the_top(url))
+            && let Some([_, below]) = self.rows_across_the_top()
+        {
+            self.pending_scroll_anchor = Some(below.list_key());
+        }
+    }
+
+    /// The element key of the message row to hold in place while the next frame is laid out. Set
+    /// when an image in the row across the top edge of the list takes another size: Rune holds the
+    /// top of that row, so everything below the image would move (`docs/rune-gaps.md`, Gap 24).
+    /// Rows entirely above the view need no help. Call it once in every poll, before the frame.
+    pub fn take_scroll_anchor(&mut self) -> Option<String> {
+        self.visible_rows_moved = false;
+        self.pending_scroll_anchor.take()
     }
 
     /// Returns false for an image without pixels, whose size is not kept.
@@ -1803,7 +1917,18 @@ fn message_media(m: &MessageRow) -> Vec<String> {
             out.push(url.to_owned());
         }
     };
-    collect_block_media(&m.body.blocks, &mut add);
+    for_each_image(&m.body.blocks, &mut |url, image| {
+        // The spinner is not worth fetching.
+        if !matches!(
+            image,
+            ImageUse::Block {
+                placeholder: true,
+                ..
+            }
+        ) {
+            add(url);
+        }
+    });
     for url in m.reactions.iter().filter_map(|r| r.image_url.as_deref()) {
         add(url);
     }
@@ -2030,36 +2155,68 @@ fn typing_label(acct: &AccountState, tr: Tr, conv: &ConversationKey) -> Option<S
     }
 }
 
-fn collect_block_media(blocks: &[Block], add: &mut impl FnMut(&str)) {
+/// Whether two lists of drawn sizes differ by a point or more somewhere.
+fn resized(before: &[(f32, f32)], after: &[(f32, f32)]) -> bool {
+    let differ =
+        |a: &(f32, f32), b: &(f32, f32)| (a.0 - b.0).abs() >= 1.0 || (a.1 - b.1).abs() >= 1.0;
+    before.len() != after.len() || before.iter().zip(after).any(|(a, b)| differ(a, b))
+}
+
+/// How a message draws an image.
+#[derive(Clone, Copy)]
+enum ImageUse {
+    /// On its own, with the size that the server gave. `placeholder` says that it is the spinner
+    /// Zulip sends in place of a pending thumbnail.
+    Block {
+        dimensions: Option<(u32, u32)>,
+        placeholder: bool,
+    },
+    /// In a link card, once it is decoded.
+    LinkThumb,
+    /// In a line of text, once it is decoded.
+    Inline,
+    /// As a custom emoji, which is as high as the text it stands for.
+    Emoji,
+}
+
+/// Calls `f` with the URL of every image in `blocks`, in order.
+fn for_each_image(blocks: &[Block], f: &mut impl FnMut(&str, ImageUse)) {
     for block in blocks {
         match block {
             Block::Paragraph(inlines) | Block::Heading { inlines, .. } => {
-                collect_inline_media(inlines, add);
+                for_each_inline_image(inlines, f);
             }
-            Block::Quote(inner) => collect_block_media(inner, add),
+            Block::Quote(inner) => for_each_image(inner, f),
             Block::List { items, .. } => {
                 for item in items {
-                    collect_block_media(item, add);
+                    for_each_image(item, f);
                 }
             }
             Block::Table { headers, rows } => {
                 for cell in headers.iter().chain(rows.iter().flatten()) {
-                    collect_inline_media(cell, add);
+                    for_each_inline_image(cell, f);
                 }
             }
             Block::Spoiler { header, content } => {
-                collect_inline_media(header, add);
-                collect_block_media(content, add);
+                for_each_inline_image(header, f);
+                for_each_image(content, f);
             }
-            // The spinner Zulip sends in place of a pending thumbnail is not worth fetching.
             Block::Image {
-                placeholder: true, ..
-            } => {}
-            Block::Image { src, .. } => add(src),
+                src,
+                dimensions,
+                placeholder,
+                ..
+            } => f(
+                src,
+                ImageUse::Block {
+                    dimensions: *dimensions,
+                    placeholder: *placeholder,
+                },
+            ),
             Block::LinkEmbed {
                 image_url: Some(url),
                 ..
-            } => add(url),
+            } => f(url, ImageUse::LinkThumb),
             Block::CodeBlock { .. }
             | Block::Video { .. }
             | Block::Audio { .. }
@@ -2070,14 +2227,15 @@ fn collect_block_media(blocks: &[Block], add: &mut impl FnMut(&str)) {
     }
 }
 
-fn collect_inline_media(inlines: &[Inline], add: &mut impl FnMut(&str)) {
+fn for_each_inline_image(inlines: &[Inline], f: &mut impl FnMut(&str, ImageUse)) {
     for inline in inlines {
         match inline {
             Inline::Bold(c) | Inline::Italic(c) | Inline::Strike(c) => {
-                collect_inline_media(c, add);
+                for_each_inline_image(c, f);
             }
-            Inline::Link { content, .. } => collect_inline_media(content, add),
-            Inline::CustomEmoji { src, .. } | Inline::InlineImage { src, .. } => add(src),
+            Inline::Link { content, .. } => for_each_inline_image(content, f),
+            Inline::CustomEmoji { src, .. } => f(src, ImageUse::Emoji),
+            Inline::InlineImage { src, .. } => f(src, ImageUse::Inline),
             _ => {}
         }
     }
@@ -2420,6 +2578,33 @@ mod tests {
         assert_eq!(view.messages_version, version + 1);
         view.note_media_dimensions("u1", (4000, 6000));
         assert_eq!(view.messages_version, version + 2);
+    }
+
+    #[test]
+    fn a_size_from_a_file_redraws_nothing_where_the_server_gave_one() {
+        let mut view = view_with_images(2);
+        for row in &mut view.conversation.messages {
+            if let Block::Image {
+                src, dimensions, ..
+            } = &mut row.body.blocks[0]
+            {
+                *src = "u".to_owned();
+                *dimensions = Some((600, 400));
+            }
+        }
+        let version = view.messages_version;
+        view.note_media_dimensions("u", (6000, 4000));
+        assert_eq!(view.messages_version, version);
+        assert_eq!(view.media_dimensions.get("u"), Some(&(6000, 4000)));
+
+        // One image without a size is enough, also inside other blocks.
+        let row = &mut view.conversation.messages[1];
+        if let Block::Image { dimensions, .. } = &mut row.body.blocks[0] {
+            *dimensions = None;
+        }
+        row.body.blocks = vec![Block::Quote(std::mem::take(&mut row.body.blocks))];
+        view.note_media_dimensions("u", (4000, 6000));
+        assert_eq!(view.messages_version, version + 1);
     }
 
     #[test]

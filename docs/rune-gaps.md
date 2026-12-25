@@ -176,12 +176,16 @@ Gaps in `anomalyco/rune` at pinned commit `f89a243c4c26616d73d5c2773ac441ced71c4
 - Workaround: `trim_png_trailing_bytes` in `crates/app/src/host/png.rs` walks the chunks and cuts the file off after a zero-length `IEND`, in place, before `AppHost` hands it to `ImageCache::load_scaled_with_limits`. A file that is not a PNG, ends with `IEND`, or is malformed is passed on as it is. The image cache on disk keeps the original bytes.
 - Upstream status: not drafted yet.
 
-## Gap 24: A row across the top edge of a virtual list pushes the rest down when it grows
+## Gap 24: A virtual list holds its first visible row, not its first fully visible one
 
 - What we needed: an image that is decoded while the reader is below it must not move what is being read.
-- What works: at `f89a243c`, a virtual list holds the top of its first visible row. A row that is entirely above the view can grow without moving anything in it.
-- What is missing: when the row that grows is itself the first visible one, its top is held and everything under the image moves down. An image of unknown size goes from a 320x180 placeholder to 320 pt, which is 140 pt.
-- What we tried: `.scroll_anchor()` on the viewport also looks for an anchor inside a row that starts above the view, but the default `GrowthSpec` then animates the row's height against the correction, and the text jumps up 138 pt and glides back. With `.instant_changes()` on the list as well, text under the image stays in place, a row whose image is still partly in view does not, and new messages lose their growth animation. Neither is used.
-- Source: `crates/rune-runtime/src/runtime/scroll/anchor.rs` and `crates/rune-runtime/src/runtime/commit/apply/growth.rs` at `f89a243c`.
-- Workaround: give the placeholder its final size before the image is decoded. `PiluzViewState::media_dimensions` keeps sizes by URL, taken from the file header as soon as the bytes are read and from the decoded image. What remains is one move per image that the server gave no size for, when its file arrives for the first time while its row is across the top edge. `crates/zui/src/scroll_tests.rs` covers both cases.
+- What works: at `f89a243c`, `virtual_list` holds the top of its first visible row when rows change size. A row that is entirely above the view can grow without moving anything in it.
+- What is missing: the first visible row can start above the view. Its top is held all the same, so when an image in it grows, everything under the image moves down. Holding the first fully visible row would prevent that. An image of unknown size goes from a 320x180 placeholder to at most 320 pt high, which is 140 pt.
+- What we tried: `.scroll_anchor()` on the viewport does not help. The text under the image starts 2 pt from its place, glides down by 140 pt within half a second, and stays there.
+- Source: `crates/rune-runtime/src/runtime/scroll/anchor.rs` and `crates/rune-runtime/src/runtime/commit/apply/growth.rs`, and `Tx::keep_on_screen` in `crates/rune-el/src/el/tx/scroll.rs`, at `f89a243c`.
+- Workaround, in two parts:
+  - The placeholder gets its final size before the image is decoded. `PiluzViewState::media_dimensions` keeps sizes by URL, taken from the file header as soon as the bytes are read and from the decoded image.
+  - When that size, or the decoded image, changes the size of an image in the row across the top edge, `PiluzViewState::take_scroll_anchor` returns the key of the row below. `poll` in `crates/app/src/main.rs` passes it to `Tx::keep_on_screen` and calls `Tx::instant`. The text then moves 0 pt. Without `Tx::instant` the row grows over several frames, and a scroll of 30 pt in that time moves the text by 138 to 168 pt.
+- Limits: a wheel event that arrives between the poll and the next frame is lost. `Tx::instant` covers the whole commit, so a message that arrives in the same poll appears without its growth animation. When no other row is in view below the image, nothing is held.
+- `crates/zui/src/scroll_tests.rs` covers both parts, and a test in `crates/app/src/main.rs` covers `poll`.
 - Upstream status: not drafted yet.

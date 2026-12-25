@@ -476,7 +476,7 @@ fn m4_searches_and_widget_writes_never_reach_the_log() {
         Effect::SetConversationFoundOldest {
             account: account.clone(),
             conversation: ConversationKey::channel_topic(ChannelId(9), "swordfish"),
-            found_oldest: true,
+            oldest_message_id: Some(MessageId(42)),
         },
         Effect::MarkFlagsForNarrow {
             account: account.clone(),

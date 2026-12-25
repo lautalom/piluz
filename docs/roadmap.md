@@ -76,8 +76,8 @@ Each milestone ends with a runnable demo, full local test results, binary size r
   - Bump workspace version from `0.0.0` to the release version (e.g. `0.1.0`).
   - Configure repository signing/notarization secrets plus `PILUZ_UPDATE_MANIFEST_URL` and `PILUZ_UPDATE_PUBLIC_KEYS` repository variables (`release.yml` passes them to the build), and close the open items in ADR 0007 before shipping updates.
   - Check `UNUserNotificationCenter` notifications with a Developer ID signed `/Applications/Piluz.app`. The interactive Keychain round trip (`live_os_keychain_round_trip`) passed on `macm6` in an Aqua session on 2026-12-25.
-  - Run a manual real-browser SSO sign-in and OS `zulip://` claim/restore check on Linux and macOS.
-  - Send a courtesy email to `support@zulip.com` regarding use of the compatibility phrase "Piluz, an unofficial native desktop client for Zulip" before any public release (no published trademark policy existed as of 2026-12-19).
+  - Run a manual real-browser SSO sign-in and OS `zulip://` claim/restore check on macOS. Linux passed on 2026-12-25, in an isolated Sway session.
+  - Done on 2026-12-25: the courtesy notice to `support@zulip.com` about the compatibility phrase "Piluz, an unofficial native desktop client for Zulip" (no published trademark policy existed as of 2026-12-19). Emily replied the same day. The reply points to Zulip's Apache-2.0 license and welcomes unofficial apps in the Zulip Development Community.
 
 ### After M5
 

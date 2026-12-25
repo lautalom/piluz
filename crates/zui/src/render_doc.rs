@@ -46,6 +46,15 @@ pub(crate) fn math_fence(tex: &str) -> String {
     format!("{fence}math\n{tex}\n{fence}\n")
 }
 
+/// The size of an image that is not decoded and whose size is not known.
+pub(crate) const UNKNOWN_IMAGE: (f32, f32) = (320.0, 180.0);
+
+/// The largest size of an image in a line of text.
+pub(crate) const INLINE_IMAGE_MAX: (f32, f32) = (200.0, 150.0);
+
+/// The size of the thumbnail in a link card.
+pub(crate) const LINK_THUMB: (f32, f32) = (64.0, 64.0);
+
 /// Scales `(w, h)` down to fit `max`, keeping the aspect ratio. Never scales up.
 pub(crate) fn fit_within(w: f32, h: f32, max: (f32, f32)) -> (f32, f32) {
     if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
@@ -324,7 +333,7 @@ impl<'a> RichText<'a> {
                 match self.media(src) {
                     Some(px) => {
                         let (w, h) = px.size();
-                        let (w, h) = fit_within(w as f32, h as f32, (200.0, 150.0));
+                        let (w, h) = fit_within(w as f32, h as f32, INLINE_IMAGE_MAX);
                         let range = self.run(label, style);
                         let image = InlineImage::new(px.clone(), w, h, 0.0).label(label);
                         self.images.push((range, image));
@@ -832,7 +841,7 @@ impl<'a> DocCx<'a> {
                 // The sizes are those of the active Organization's images, like the pixels.
                 let known = || self.view.media_dimensions.get(src).copied();
                 let dimensions = dimensions.or_else(|| known().filter(|_| self.foreign.is_none()));
-                let (w, h) = dimensions.map_or((320.0, 180.0), |(w, h)| {
+                let (w, h) = dimensions.map_or(UNKNOWN_IMAGE, |(w, h)| {
                     fit_within(w as f32, h as f32, IMAGE_MAX)
                 });
                 // Nothing loads another Organization's images here, whatever the active one says
@@ -912,7 +921,7 @@ impl<'a> DocCx<'a> {
         let title = if title.is_empty() { href } else { title };
         let thumb = image_url.and_then(|u| self.media(u)).map(|px| {
             el().key("thumb")
-                .size(64.0, 64.0)
+                .size(LINK_THUMB.0, LINK_THUMB.1)
                 .radius(6.0)
                 .pixels_fit(px, SurfaceFit::Fill)
                 .a11y_hidden()

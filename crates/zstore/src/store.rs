@@ -311,7 +311,7 @@ fn encode_key<T: serde::Serialize>(key: &T) -> Result<String, StoreError> {
     Ok(serde_json::to_string(key)?)
 }
 
-/// The `sync_state` key that says the cache has the first message of a Conversation, given the
+/// The `sync_state` key that holds the ID of the first message of a Conversation, given the
 /// Conversation as `messages.conversation` holds it.
 fn oldest_key(conversation: &str) -> String {
     format!("oldest:{conversation}")
@@ -1238,22 +1238,33 @@ impl AccountStore {
     }
 
     /// Whether the cache has the first message of the Conversation `key`, so that the server has
-    /// nothing older. Pruning takes this back for each Conversation it deletes from.
+    /// nothing older. The message that
+    /// [`set_conversation_found_oldest`](Self::set_conversation_found_oldest) saved has to be
+    /// cached in that Conversation still: storing it can have failed, and an earlier release
+    /// deletes messages without touching this.
     pub fn conversation_found_oldest(&self, key: &ConversationKey) -> Result<bool, StoreError> {
-        let value = self.sync_value(&oldest_key(&encode_key(key)?))?;
-        Ok(value.as_deref() == Some("1"))
+        let conversation = encode_key(key)?;
+        let value = self.sync_value(&oldest_key(&conversation))?;
+        let Some(id) = value.and_then(|v| v.parse::<u64>().ok()) else {
+            return Ok(false);
+        };
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE conversation = ?1 AND id = ?2)",
+        )?;
+        Ok(stmt.query_row(params![conversation, id as i64], |r| r.get(0))?)
     }
 
+    /// Saves which message is the first of the Conversation `key`, or with `None` that it is not
+    /// known or there is none.
     pub fn set_conversation_found_oldest(
         &self,
         key: &ConversationKey,
-        found: bool,
+        oldest_message_id: Option<MessageId>,
     ) -> Result<(), StoreError> {
         let key = oldest_key(&encode_key(key)?);
-        if found {
-            self.set_sync_value(&key, "1")
-        } else {
-            delete_sync_value(&self.conn, &key)
+        match oldest_message_id {
+            Some(id) => self.set_sync_value(&key, &id.0.to_string()),
+            None => delete_sync_value(&self.conn, &key),
         }
     }
 
@@ -1960,13 +1971,14 @@ mod tests {
 
     #[test]
     fn found_oldest_is_saved_and_taken_back() -> Result<(), StoreError> {
-        let (_dir, store) = open_temp()?;
+        let (_dir, mut store) = open_temp()?;
         let conv = ConversationKey::channel_topic(ChannelId(1), "a \"quoted\" topic");
         let other = ConversationKey::direct_message([UserId(1), UserId(2)]);
+        store.upsert_messages(&[stored(&conv, 1), stored(&conv, 2), stored(&other, 3)])?;
         assert!(!store.conversation_found_oldest(&conv)?);
-        store.set_conversation_found_oldest(&conv, false)?;
-        store.set_conversation_found_oldest(&conv, true)?;
-        store.set_conversation_found_oldest(&conv, true)?;
+        store.set_conversation_found_oldest(&conv, None)?;
+        store.set_conversation_found_oldest(&conv, Some(MessageId(2)))?;
+        store.set_conversation_found_oldest(&conv, Some(MessageId(1)))?;
         assert!(store.conversation_found_oldest(&conv)?);
         assert!(!store.conversation_found_oldest(&other)?);
 
@@ -1979,7 +1991,9 @@ mod tests {
             Ok(store.conn.query_row(count, [], |r| r.get(0))?)
         };
         assert_eq!(rows(&store)?, 1);
-        store.set_conversation_found_oldest(&conv, false)?;
+        let value = store.sync_value(&oldest_key(&encode_key(&conv)?))?;
+        assert_eq!(value.as_deref(), Some("1"), "the message ID in decimal");
+        store.set_conversation_found_oldest(&conv, None)?;
         assert!(!store.conversation_found_oldest(&conv)?);
         assert_eq!(rows(&store)?, 0, "the row is deleted");
         assert_eq!(SCHEMA_VERSION, 4, "version 4 has the table already");
@@ -1997,8 +2011,8 @@ mod tests {
             .map(|id| stored(&convs[(id as usize - 1) / 10], id))
             .collect();
         store.upsert_messages(&rows)?;
-        for conv in &convs {
-            store.set_conversation_found_oldest(conv, true)?;
+        for (conv, first) in convs.iter().zip([1, 11, 21]) {
+            store.set_conversation_found_oldest(conv, Some(MessageId(first)))?;
         }
         store.set_sync_value("active_conversation", "kept")?;
         Ok((dir, store, convs))
@@ -2014,6 +2028,15 @@ mod tests {
             .collect()
     }
 
+    /// The first messages saved in `sync_state`, in order.
+    fn saved_first_messages(store: &AccountStore) -> Result<Vec<String>, StoreError> {
+        let mut stmt = store.conn.prepare(
+            "SELECT value FROM sync_state WHERE key LIKE 'oldest:%' ORDER BY CAST(value AS INTEGER)",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     #[test]
     fn pruning_takes_back_found_oldest_where_it_deletes() -> Result<(), StoreError> {
         let (_dir, mut store, convs) = with_found_oldest()?;
@@ -2022,8 +2045,10 @@ mod tests {
         // `old` is over the limit and kept, and `split` loses half of its messages.
         assert_eq!(store.prune_old_messages(15, Some(&convs[0]))?, 5);
         assert_eq!(found_oldest(&store, &convs)?, [true, false, true]);
+        assert_eq!(saved_first_messages(&store)?, ["1", "21"]);
         assert_eq!(store.prune_old_messages(15, None)?, 10);
         assert_eq!(found_oldest(&store, &convs)?, [false, false, true]);
+        assert_eq!(saved_first_messages(&store)?, ["21"]);
         assert_eq!(
             store.sync_value("active_conversation")?.as_deref(),
             Some("kept")
@@ -2038,9 +2063,11 @@ mod tests {
         wait_for_count(&store, 25)?;
         // The rows and the flag go in one transaction, so there is nothing more to wait for.
         assert_eq!(found_oldest(&store, &convs)?, [true, false, true]);
+        assert_eq!(saved_first_messages(&store)?, ["1", "21"]);
         store.queue_prune_old_messages(15, None)?;
         wait_for_count(&store, 15)?;
         assert_eq!(found_oldest(&store, &convs)?, [false, false, true]);
+        assert_eq!(saved_first_messages(&store)?, ["21"]);
         assert_eq!(
             store.sync_value("active_conversation")?.as_deref(),
             Some("kept")
@@ -2051,10 +2078,52 @@ mod tests {
     #[test]
     fn moving_in_a_message_that_is_not_cached_takes_back_found_oldest() -> Result<(), StoreError> {
         let (_dir, mut store, convs) = with_found_oldest()?;
-        store.move_messages(&[MessageId(1), MessageId(2)], &convs[1])?;
+        store.move_messages(&[MessageId(2), MessageId(3)], &convs[1])?;
         assert_eq!(found_oldest(&store, &convs)?, [true, true, true]);
-        store.move_messages(&[MessageId(3), MessageId(99)], &convs[1])?;
+        store.move_messages(&[MessageId(4), MessageId(99)], &convs[1])?;
         assert_eq!(found_oldest(&store, &convs)?, [true, false, true]);
+        Ok(())
+    }
+
+    #[test]
+    fn found_oldest_needs_the_first_message_in_the_cache() -> Result<(), StoreError> {
+        let conv = ConversationKey::channel_topic(ChannelId(1), "t");
+        let other = ConversationKey::channel_topic(ChannelId(1), "other");
+        let first = Some(MessageId(1));
+        let page: Vec<_> = (1..=10).map(|id| stored(&conv, id)).collect();
+
+        // A prune between storing the page and saving what it said.
+        let (_dir, mut store) = open_temp()?;
+        store.upsert_messages(&page)?;
+        assert_eq!(store.prune_old_messages(5, None)?, 5);
+        store.set_conversation_found_oldest(&conv, first)?;
+        assert_eq!(ids(&store, &conv)?, [6, 7, 8, 9, 10]);
+        assert!(!store.conversation_found_oldest(&conv)?);
+
+        // A release that deletes messages and leaves the row.
+        let (_dir, mut store) = open_temp()?;
+        store.upsert_messages(&page)?;
+        store.set_conversation_found_oldest(&conv, first)?;
+        assert!(store.conversation_found_oldest(&conv)?);
+        store
+            .conn
+            .execute("DELETE FROM messages WHERE id <= 5", [])?;
+        let value = store.sync_value(&oldest_key(&encode_key(&conv)?))?;
+        assert_eq!(value.as_deref(), Some("1"));
+        assert!(!store.conversation_found_oldest(&conv)?);
+
+        // The page was not stored. The same ID in another Conversation does not count.
+        let (_dir, mut store) = open_temp()?;
+        store.set_conversation_found_oldest(&conv, first)?;
+        assert!(!store.conversation_found_oldest(&conv)?);
+        store.upsert_messages(&[stored(&other, 1), stored(&conv, 2)])?;
+        assert!(!store.conversation_found_oldest(&conv)?);
+        store.move_messages(&[MessageId(1)], &conv)?;
+        assert!(store.conversation_found_oldest(&conv)?);
+
+        // Not an ID.
+        store.set_sync_value(&oldest_key(&encode_key(&conv)?), "yes")?;
+        assert!(!store.conversation_found_oldest(&conv)?);
         Ok(())
     }
 
