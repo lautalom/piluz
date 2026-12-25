@@ -28,7 +28,7 @@ spctl --assess --type execute --verbose=2 /Applications/Piluz.app
 Extract the `.tar.zst` archive into `~/.local`, replacing `<version>` with the version you downloaded:
 
 ```sh
-tar --zstd --no-overwrite-dir -xf piluz-<version>-linux-x86_64.tar.zst -C ~/.local
+mkdir -p ~/.local && tar --zstd --no-overwrite-dir -xf piluz-<version>-linux-x86_64.tar.zst -C ~/.local
 ```
 
 This installs `~/.local/bin/piluz` with its desktop entry and icons, and puts `LICENSE` and `THIRD_PARTY_NOTICES.md` in `~/.local`. `--no-overwrite-dir` keeps the permissions of directories you already have. To upgrade, extract the newer archive the same way.
