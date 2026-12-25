@@ -15,15 +15,18 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use zapi::{FlagOp, GetMessagesQuery, NarrowTerm, RegisterRequest, ZulipClient};
 use zmodel::{AccountId, ChannelId, ConversationKey, MessageId};
-use zsync::{AccountSupervisor, ConnectionState, SyncCommand, SyncConfig, SyncSignal};
+use zsync::{
+    AccountSupervisor, ConnectionState, MediaFetchError, MediaFetchErrorKind, SyncCommand,
+    SyncConfig, SyncSignal,
+};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
 /// Upper bound for any single wait.
 const WAIT: Duration = Duration::from_secs(20);
-/// `MAX_INFLIGHT_FETCHES` and `MAX_INFLIGHT_WRITES`.
+/// `MAX_INFLIGHT_PAGES`, `MAX_INFLIGHT_MEDIA`, and `MAX_INFLIGHT_WRITES`.
 const INFLIGHT_CAP: usize = 32;
-/// `MAX_WAITING_FETCHES` and `MAX_WAITING_WRITES`.
+/// `MAX_WAITING`.
 const WAITING_CAP: usize = 1024;
 /// Serializes the three 64-connection tests against every other test in this binary so the
 /// suite stays under macOS's default `ulimit -n 256` soft limit.
@@ -577,7 +580,6 @@ async fn commands_past_the_waiting_limit_are_refused_with_a_result() -> TestResu
         })?;
         s.sup.send(mark_flags(n as u64))?;
     }
-    let refused = Err("too many pending requests".to_owned());
     s.wait_for(EXTRA, |s| matches!(s, SyncSignal::MediaFetched { .. }))
         .await?;
     s.wait_for(EXTRA, |s| matches!(s, SyncSignal::FlagsUpdated { .. }))
@@ -589,7 +591,9 @@ async fn commands_past_the_waiting_limit_are_refused_with_a_result() -> TestResu
         .iter()
         .filter_map(|s| match s {
             SyncSignal::MediaFetched { url, result } => {
-                assert_eq!(result.as_ref().err(), refused.as_ref().err());
+                let err = result.as_ref().err()?;
+                assert_eq!(err.message, "too many pending requests");
+                assert_eq!(err.kind, MediaFetchErrorKind::Transient);
                 Some(url.as_str())
             }
             _ => None,
@@ -600,7 +604,9 @@ async fn commands_past_the_waiting_limit_are_refused_with_a_result() -> TestResu
         .map(|n| format!("/user_uploads/1/{n}.png"))
         .collect();
     assert_eq!(media, expected);
-    let flags = SyncSignal::FlagsUpdated { result: refused };
+    let flags = SyncSignal::FlagsUpdated {
+        result: Err("too many pending requests".to_owned()),
+    };
     assert_eq!(s.count(|s| *s == flags), EXTRA);
     // Shutdown drops everything that is running or waiting.
     let started = Instant::now();
@@ -704,12 +710,19 @@ async fn server_error_text_never_reaches_an_error_signal() -> TestResult {
         channel_id: ChannelId(5),
         allow_empty_topic_name: true,
     })?;
-    s.wait_for(4, |s| matches!(s, SyncSignal::Error(_))).await?;
+    s.wait_for(1, |s| matches!(s, SyncSignal::HistoryFailed { .. }))
+        .await?;
+    s.wait_for(1, |s| matches!(s, SyncSignal::TopicsFailed { .. }))
+        .await?;
     for signal in &s.seen {
-        if let SyncSignal::Error(text) = signal {
+        if let SyncSignal::Error(text)
+        | SyncSignal::HistoryFailed { error: text, .. }
+        | SyncSignal::TopicsFailed { error: text, .. } = signal
+        {
             assert_eq!(text, "HTTP 400 (BAD_REQUEST)");
         }
     }
+    assert_eq!(s.count(|s| matches!(s, SyncSignal::Error(_))), 2);
     for (url, expected) in [
         ("/user_uploads/1/a.png", "HTTP 400"),
         ("https://evil.test/user_uploads/1/a.png", "invalid URL"),
@@ -719,7 +732,10 @@ async fn server_error_text_never_reaches_an_error_signal() -> TestResult {
         })?;
         let failed = SyncSignal::MediaFetched {
             url: url.to_owned(),
-            result: Err(expected.to_owned()),
+            result: Err(MediaFetchError {
+                kind: MediaFetchErrorKind::Permanent,
+                message: expected.to_owned(),
+            }),
         };
         s.wait_for(
             1,

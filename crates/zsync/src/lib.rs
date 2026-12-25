@@ -10,18 +10,25 @@
 //! queues that keep expiring and polls that keep returning at once without news are retried
 //! after the same delays as errors, and only a fixed number of fetches and writes run at a
 //! time.
+//!
+//! A supervisor stops for good only when retrying does not help: Zulip itself refused the
+//! credentials, a proxy keeps answering 401, the server is too old, or the realm URL is
+//! unusable. It then reports a failure for every command it has not finished, so no caller waits
+//! for a result that never comes.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::{self, JoinError, JoinHandle, JoinSet};
+use tokio::time::Instant;
 use zapi::{
     Anchor, ApiError, ChannelTopicDto, FlagOp, FlagsForNarrowRequest, GetMessagesQuery,
-    GetMessagesResponse, ReactionRequest, RegisterRequest, RegisterResponse, SendMessageRequest,
-    TypingRequest, UpdateMessageRequest, ZulipClient, ZulipEvent, ZulipEventEnvelope,
+    GetMessagesResponse, RawEvent, ReactionRequest, RegisterRequest, RegisterResponse,
+    SendMessageRequest, TypingRequest, UpdateMessageRequest, ZulipClient, ZulipEvent,
+    ZulipEventEnvelope,
 };
 use zmodel::{
     AccountId, ActiveView, ChannelId, ConversationKey, DraftKey, MessageId, VisibilityPolicy,
@@ -40,18 +47,37 @@ const MAX_FLAG_NARROW_PAGES: usize = 20;
 const MIN_LONGPOLL_TIMEOUT_SECS: u64 = 10;
 const MAX_LONGPOLL_TIMEOUT_SECS: u64 = 300;
 
-/// Most fetch tasks and most write tasks running at once. Later commands wait their turn in
-/// the order they were sent.
-const MAX_INFLIGHT_FETCHES: usize = 32;
+/// Most history and feed pages, media downloads, Topic lists, and writes running at once. Later
+/// commands of the same kind wait their turn in the order they were sent. The kinds do not wait
+/// for each other, so opening a Conversation is not held up by the Topic lists of every Channel
+/// or by slow downloads.
+const MAX_INFLIGHT_PAGES: usize = 32;
+const MAX_INFLIGHT_MEDIA: usize = 32;
+const MAX_INFLIGHT_TOPICS: usize = 4;
 const MAX_INFLIGHT_WRITES: usize = 32;
 
 /// Most commands waiting behind each limit. A command that does not fit fails at once with
-/// [`QUEUE_FULL`] instead of growing memory.
-const MAX_WAITING_FETCHES: usize = 1024;
-const MAX_WAITING_WRITES: usize = 1024;
+/// [`QUEUE_FULL`] instead of growing memory. Topic lists get more room because registering asks
+/// for one per Channel.
+const MAX_WAITING: usize = 1024;
+const MAX_WAITING_TOPICS: usize = 4096;
 
 /// The error text of a command refused because too many are already waiting.
 const QUEUE_FULL: &str = "too many pending requests";
+
+/// The error text of a command the supervisor did not finish because it stopped.
+const CUT_OFF: &str = "stopped before finishing";
+
+/// Longest pause of fetches after a 429, whatever `Retry-After` says.
+const MAX_FETCH_PAUSE: Duration = Duration::from_secs(600);
+
+/// How long each request that reads a replaced queue one last time may take. The replacement is
+/// already registered, so its events wait for this.
+const LAST_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How many HTTP 401 answers in a row that did not come from Zulip stop the supervisor.
+/// `dont_block` polls that succeed in between do not break the row.
+const MAX_UNCONFIRMED_401S: u32 = 3;
 
 /// Reconnect and long-poll timing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +87,10 @@ pub struct SyncConfig {
     /// Added to the server's `event_queue_longpoll_timeout_seconds`, kept within 10 to 300 s,
     /// for the HTTP timeout.
     pub longpoll_padding: Duration,
+    /// Upper bound of the random delay between a `restart` event with a new feature level and the
+    /// re-registration that picks up the server's new capabilities. Zulip asks clients to spread
+    /// it over five minutes or more, so they do not all register at once.
+    pub restart_reregister_delay: Duration,
 }
 
 impl Default for SyncConfig {
@@ -69,6 +99,7 @@ impl Default for SyncConfig {
             min_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(60),
             longpoll_padding: Duration::from_secs(10),
+            restart_reregister_delay: Duration::from_secs(300),
         }
     }
 }
@@ -78,9 +109,14 @@ impl Default for SyncConfig {
 /// Fetches and writes run as separate tasks next to the event long-poll, so a slow request
 /// never delays events and a command never restarts the long-poll. Fetches are
 /// `FetchHistory`, `FetchFeed`, `FetchChannelTopics`, `FetchMedia`, and `FetchPublicMedia`;
-/// every other command except `Shutdown` is a write. A queue expiry aborts fetches but lets writes finish and
-/// report. At most 32 fetches and 32 writes run at once; up to 1024 more of each wait, and
-/// commands past that report an error right away.
+/// every other command except `Shutdown` is a write. A queue expiry aborts fetches but lets
+/// writes finish and report.
+///
+/// At most 32 history and feed pages, 32 media downloads, 4 Topic lists, and 32 writes run at
+/// once. Each kind has its own queue of up to 1024 more (4096 for Topic lists), and commands past
+/// that report an error right away. When a fetch gets HTTP 429, no new fetch starts until the
+/// server's `Retry-After` has passed; the ones already sent report their own result. A 429 for
+/// `FetchPublicMedia` pauses nothing, because it can come from another server.
 ///
 /// `Debug` never prints message bodies, filenames, file bytes, media URLs (they can carry
 /// signed tokens), search queries, emails in narrows, or submessage content. `FetchFeed`,
@@ -89,17 +125,22 @@ impl Default for SyncConfig {
 /// `DraftKey`, which name the Topic, and `FetchHistory` prints its query.
 #[derive(Clone, PartialEq)]
 pub enum SyncCommand {
+    /// `GET /messages` for a Conversation. Reports [`SyncSignal::HistoryLoaded`] or
+    /// [`SyncSignal::HistoryFailed`].
     FetchHistory {
         conversation: ConversationKey,
         query: GetMessagesQuery,
     },
     /// `GET /messages` for a feed view such as the Combined Feed, Starred, Mentions, or a
-    /// search. Reports [`SyncSignal::FeedLoaded`] with the same `view`.
+    /// search. Reports [`SyncSignal::FeedLoaded`] or [`SyncSignal::FeedFailed`] with the same
+    /// `view`.
     FetchFeed {
         view: ActiveView,
         query: GetMessagesQuery,
     },
-    /// Set `allow_empty_topic_name` only for servers at FL 334 or later.
+    /// `GET /users/me/{channel_id}/topics`. Reports [`SyncSignal::TopicsLoaded`] or
+    /// [`SyncSignal::TopicsFailed`]. Set `allow_empty_topic_name` only for servers at FL 334 or
+    /// later.
     FetchChannelTopics {
         channel_id: ChannelId,
         allow_empty_topic_name: bool,
@@ -291,11 +332,83 @@ impl fmt::Debug for SyncCommand {
     }
 }
 
+/// Whether fetching the same media again can succeed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaFetchErrorKind {
+    /// The server refused this URL or has nothing there, or the body is too large.
+    Permanent,
+    /// The network, a proxy, a rate limit, a server error, or a full queue got in the way.
+    Transient,
+}
+
+impl MediaFetchErrorKind {
+    fn of(err: &ApiError) -> Self {
+        match err {
+            ApiError::Transport(_)
+            | ApiError::RateLimited { .. }
+            | ApiError::ProxyUnauthorized
+            | ApiError::Http {
+                status: 408 | 500..,
+                ..
+            } => Self::Transient,
+            // 301 and 308 say the file has moved for good; the others are how a proxy shows a
+            // maintenance or sign-in page.
+            ApiError::Redirect { status } if !matches!(status, 301 | 308) => Self::Transient,
+            _ => Self::Permanent,
+        }
+    }
+}
+
+/// Why a media download failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct MediaFetchError {
+    pub kind: MediaFetchErrorKind,
+    /// Text from [`safe_write_error`], so it never holds the URL or the response body.
+    pub message: String,
+}
+
+impl MediaFetchError {
+    fn transient(message: &str) -> Self {
+        Self {
+            kind: MediaFetchErrorKind::Transient,
+            message: message.to_owned(),
+        }
+    }
+}
+
+impl From<&ApiError> for MediaFetchError {
+    fn from(err: &ApiError) -> Self {
+        Self {
+            kind: MediaFetchErrorKind::of(err),
+            message: safe_write_error(err),
+        }
+    }
+}
+
+/// Prints a Conversation's IDs and the length of its Topic name.
+struct ConversationIds<'a>(&'a ConversationKey);
+
+impl fmt::Debug for ConversationIds<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            ConversationKey::ChannelTopic { channel_id, topic } => f
+                .debug_struct("ChannelTopic")
+                .field("channel_id", channel_id)
+                .field("topic_len", &topic.len())
+                .finish(),
+            ConversationKey::DirectMessage(users) => {
+                f.debug_tuple("DirectMessage").field(users).finish()
+            }
+        }
+    }
+}
+
 /// Reports from a supervisor, tagged with the Account on the shared channel.
 ///
 /// `Debug` prints sizes and IDs only: no media or upload URLs, no bytes, no filenames, no
-/// message content, and no search queries. The `Err` text of write results comes from
-/// [`safe_write_error`].
+/// message content, and no search queries. The failed-fetch signals also leave out the Topic
+/// name. Every error text comes from [`safe_write_error`] or is fixed.
 #[derive(Clone, PartialEq)]
 // `Event` (about 360 bytes) is the largest variant and also the most frequent one, so
 // boxing it would cost an allocation per event to shrink the rare signals.
@@ -309,20 +422,34 @@ pub enum SyncSignal {
         conversation: ConversationKey,
         response: GetMessagesResponse,
     },
+    /// A [`SyncCommand::FetchHistory`] for `conversation` failed.
+    HistoryFailed {
+        conversation: ConversationKey,
+        error: String,
+    },
     /// The result of [`SyncCommand::FetchFeed`] for `view`.
     FeedLoaded {
         view: ActiveView,
         response: GetMessagesResponse,
     },
+    /// A [`SyncCommand::FetchFeed`] for `view` failed.
+    FeedFailed {
+        view: ActiveView,
+        error: String,
+    },
     TopicsLoaded {
         channel_id: ChannelId,
         topics: Vec<ChannelTopicDto>,
     },
-    /// The result of [`SyncCommand::FetchMedia`] or [`SyncCommand::FetchPublicMedia`]. The
-    /// error text comes from [`safe_write_error`], so it never holds the URL or the response body.
+    /// A [`SyncCommand::FetchChannelTopics`] for `channel_id` failed.
+    TopicsFailed {
+        channel_id: ChannelId,
+        error: String,
+    },
+    /// The result of [`SyncCommand::FetchMedia`] or [`SyncCommand::FetchPublicMedia`].
     MediaFetched {
         url: String,
-        result: Result<Vec<u8>, String>,
+        result: Result<Vec<u8>, MediaFetchError>,
     },
     /// The result of [`SyncCommand::Send`]: the new message's ID.
     SendFinished {
@@ -366,12 +493,14 @@ pub enum SyncSignal {
         message_id: MessageId,
         result: Result<(), String>,
     },
-    /// The queue was garbage-collected; a new `Registered` follows once re-registration
-    /// succeeds, and state derived from the old queue must be replaced. Fetches still in
-    /// flight or waiting to start are dropped and report nothing, so callers re-issue the ones
-    /// they need. Writes keep running and still report their result.
+    /// The queue was garbage-collected, or is being replaced after a server restart. A new
+    /// `Registered` follows once re-registration succeeds, and state derived from the old queue
+    /// must be replaced. Fetches still in flight or waiting to start are dropped and report
+    /// nothing, so callers re-issue the ones they need. Writes keep running and still report
+    /// their result.
     QueueExpired,
-    /// A failure description from [`safe_write_error`], without any server text.
+    /// Registering or polling for events failed. The text comes from [`safe_write_error`],
+    /// without any server text. Failed commands have their own signals.
     Error(String),
     ConnectionState(ConnectionState),
 }
@@ -395,6 +524,28 @@ impl fmt::Debug for SyncSignal {
                 .field("found_oldest", &response.found_oldest)
                 .field("found_newest", &response.found_newest)
                 .finish(),
+            Self::HistoryFailed {
+                conversation,
+                error,
+            } => f
+                .debug_struct("HistoryFailed")
+                .field("conversation", &ConversationIds(conversation))
+                .field("error", error)
+                .finish(),
+            Self::FeedFailed { view, error } => {
+                let mut out = f.debug_struct("FeedFailed");
+                match view {
+                    ActiveView::Conversation(conv) => out.field("view", &ConversationIds(conv)),
+                    // `ActiveView` prints only the length of a search query.
+                    other => out.field("view", other),
+                };
+                out.field("error", error).finish()
+            }
+            Self::TopicsFailed { channel_id, error } => f
+                .debug_struct("TopicsFailed")
+                .field("channel_id", channel_id)
+                .field("error", error)
+                .finish(),
             Self::FeedLoaded { view, response } => f
                 .debug_struct("FeedLoaded")
                 .field("view", view)
@@ -408,10 +559,7 @@ impl fmt::Debug for SyncSignal {
                 .field("topics", &topics.len())
                 .finish(),
             Self::MediaFetched { url, result } => {
-                let result: Result<usize, &str> = match result {
-                    Ok(bytes) => Ok(bytes.len()),
-                    Err(err) => Err(err.as_str()),
-                };
+                let result = result.as_ref().map(Vec::len);
                 f.debug_struct("MediaFetched")
                     .field("url_len", &url.len())
                     .field("result_bytes", &result)
@@ -515,6 +663,14 @@ fn retry_delay(attempt: u32, retry_after: Option<u64>, config: &SyncConfig, unit
     }
 }
 
+/// How long to hold back fetches after a 429: until `Retry-After` has passed, within
+/// `[min_backoff, 10 min]`, so neither 0 nor a huge value from the server gets its way.
+fn fetch_pause(retry_after: Option<u64>, config: &SyncConfig) -> Duration {
+    Duration::from_secs(retry_after.unwrap_or(0))
+        .min(MAX_FETCH_PAUSE)
+        .max(config.min_backoff)
+}
+
 /// The HTTP timeout for `GET /events`: the server's long-poll timeout, clamped so a hostile
 /// value can neither overflow nor hang the loop, plus `padding`.
 fn longpoll_timeout(server_secs: u64, padding: Duration) -> Duration {
@@ -573,10 +729,12 @@ impl AccountSupervisor {
                 config,
                 commands: rx,
                 signals,
-                fetches: JoinSet::new(),
-                waiting_fetches: VecDeque::new(),
-                writes: JoinSet::new(),
-                waiting_writes: VecDeque::new(),
+                pages: Lane::new(MAX_INFLIGHT_PAGES, MAX_WAITING),
+                media: Lane::new(MAX_INFLIGHT_MEDIA, MAX_WAITING),
+                topics: Lane::new(MAX_INFLIGHT_TOPICS, MAX_WAITING_TOPICS),
+                writes: Lane::new(MAX_INFLIGHT_WRITES, MAX_WAITING),
+                fetches_paused_until: None,
+                unconfirmed_401s: 0,
             }
             .run(),
         );
@@ -607,7 +765,8 @@ impl AccountSupervisor {
     }
 }
 
-/// Errors that retrying cannot fix.
+/// Errors that retrying cannot fix. [`ApiError::ProxyUnauthorized`] is not one until it repeats;
+/// see [`MAX_UNCONFIRMED_401S`].
 fn is_fatal(err: &ApiError) -> bool {
     matches!(
         err,
@@ -620,6 +779,111 @@ enum Flow {
     Stop,
 }
 
+/// What [`Loop::deliver`] found in a batch of events.
+#[derive(Default)]
+struct Delivered {
+    /// At least one event that is new and not a heartbeat.
+    any: bool,
+    /// A `restart` event that does not name the feature level the queue was registered at.
+    upgraded: bool,
+}
+
+/// An HTTP 429 a fetch ran into, with its `Retry-After` in seconds.
+struct RateLimit(Option<u64>);
+
+/// What is left to do after a task has ended.
+struct Ended {
+    /// The failure to report for a task that was aborted or panicked before reporting.
+    unreported: Option<SyncSignal>,
+    rate_limit: Option<RateLimit>,
+}
+
+/// Commands of one kind: the tasks running them, up to a limit, and the ones waiting for room.
+struct Lane {
+    max_running: usize,
+    max_waiting: usize,
+    /// Each task sends its own signal as its last step. Dropping the set aborts them.
+    running: JoinSet<Option<RateLimit>>,
+    /// The failure to report for each running task if it never gets to report itself.
+    if_cut_off: HashMap<task::Id, SyncSignal>,
+    /// Commands to start once there is room, oldest first.
+    waiting: VecDeque<SyncCommand>,
+}
+
+impl Lane {
+    fn new(max_running: usize, max_waiting: usize) -> Self {
+        Self {
+            max_running,
+            max_waiting,
+            running: JoinSet::new(),
+            if_cut_off: HashMap::new(),
+            waiting: VecDeque::new(),
+        }
+    }
+
+    /// Whether too many commands are waiting to accept another.
+    fn is_full(&self) -> bool {
+        self.waiting.len() >= self.max_waiting
+    }
+
+    /// Starts waiting commands with `run` while there is room.
+    fn start<F>(&mut self, run: impl Fn(SyncCommand) -> F)
+    where
+        F: Future<Output = Option<RateLimit>> + Send + 'static,
+    {
+        while self.running.len() < self.max_running
+            && let Some(command) = self.waiting.pop_front()
+        {
+            let if_cut_off = failure(&command, CUT_OFF);
+            let id = self.running.spawn(run(command)).id();
+            if let Some(signal) = if_cut_off {
+                self.if_cut_off.insert(id, signal);
+            }
+        }
+    }
+
+    /// Waits for a task to end, freeing its room. `None` when no task is running.
+    async fn next_ended(&mut self) -> Option<Ended> {
+        let joined = self.running.join_next_with_id().await?;
+        Some(self.ended(joined))
+    }
+
+    fn ended(&mut self, joined: Result<(task::Id, Option<RateLimit>), JoinError>) -> Ended {
+        match joined {
+            Ok((id, rate_limit)) => {
+                self.if_cut_off.remove(&id);
+                Ended {
+                    unreported: None,
+                    rate_limit,
+                }
+            }
+            Err(err) => Ended {
+                unreported: self.if_cut_off.remove(&err.id()),
+                rate_limit: None,
+            },
+        }
+    }
+
+    /// Aborts every task and forgets the waiting commands, without reporting any of them.
+    fn abort(&mut self) {
+        self.running.abort_all();
+        self.if_cut_off.clear();
+        self.waiting.clear();
+    }
+
+    /// Aborts every task and returns the failures of all commands that have not reported.
+    async fn cut_off(&mut self) -> Vec<SyncSignal> {
+        self.running.abort_all();
+        let mut signals = Vec::new();
+        // A task that finished before the abort has reported its real result already.
+        while let Some(ended) = self.next_ended().await {
+            signals.extend(ended.unreported);
+        }
+        signals.extend(self.waiting.drain(..).filter_map(|c| failure(&c, CUT_OFF)));
+        signals
+    }
+}
+
 struct Loop {
     account: AccountId,
     client: ZulipClient,
@@ -628,56 +892,68 @@ struct Loop {
     commands: mpsc::UnboundedReceiver<SyncCommand>,
     signals: SignalSender,
     jitter: Jitter,
-    /// Fetch tasks started by commands. A queue expiry aborts them, since their results
-    /// would land after the new snapshot. Dropping the set (when the loop returns) aborts
-    /// them too. Holds at most [`MAX_INFLIGHT_FETCHES`].
-    fetches: JoinSet<()>,
-    /// Fetches to start once `fetches` has room, oldest first. A queue expiry clears it.
-    waiting_fetches: VecDeque<SyncCommand>,
-    /// Write tasks started by commands. A queue expiry leaves them running so each still
-    /// reports its result; shutdown aborts them. Holds at most [`MAX_INFLIGHT_WRITES`].
-    writes: JoinSet<()>,
-    /// Writes to start once `writes` has room, oldest first. Kept across a queue expiry.
-    waiting_writes: VecDeque<SyncCommand>,
+    /// `FetchHistory` and `FetchFeed`. A queue expiry aborts this lane and the two below, since
+    /// their results would land after the new snapshot.
+    pages: Lane,
+    /// `FetchMedia` and `FetchPublicMedia`.
+    media: Lane,
+    /// `FetchChannelTopics`.
+    topics: Lane,
+    /// Every other command. A queue expiry leaves this lane alone so each write still reports
+    /// its result; shutdown aborts it.
+    writes: Lane,
+    /// Set after a fetch from the realm got a 429. No fetch starts before this time.
+    fetches_paused_until: Option<Instant>,
+    /// HTTP 401 answers in a row that did not come from Zulip.
+    unconfirmed_401s: u32,
 }
 
-/// The failure to report for a command refused because too many are already waiting, or
-/// `None` for the ones that report nothing.
-fn refused(command: SyncCommand) -> Option<SyncSignal> {
-    let err = || QUEUE_FULL.to_owned();
+/// The signal that reports `command` as failed with `error`, or `None` for the commands that
+/// report nothing.
+fn failure(command: &SyncCommand, error: &str) -> Option<SyncSignal> {
+    let err = || error.to_owned();
     Some(match command {
-        SyncCommand::FetchHistory { .. }
-        | SyncCommand::FetchFeed { .. }
-        | SyncCommand::FetchChannelTopics { .. } => SyncSignal::Error(err()),
+        SyncCommand::FetchHistory { conversation, .. } => SyncSignal::HistoryFailed {
+            conversation: conversation.clone(),
+            error: err(),
+        },
+        SyncCommand::FetchFeed { view, .. } => SyncSignal::FeedFailed {
+            view: view.clone(),
+            error: err(),
+        },
+        SyncCommand::FetchChannelTopics { channel_id, .. } => SyncSignal::TopicsFailed {
+            channel_id: *channel_id,
+            error: err(),
+        },
         SyncCommand::FetchMedia { url } | SyncCommand::FetchPublicMedia { url } => {
             SyncSignal::MediaFetched {
-                url,
-                result: Err(err()),
+                url: url.clone(),
+                result: Err(MediaFetchError::transient(error)),
             }
         }
         SyncCommand::Send { key, .. } => SyncSignal::SendFinished {
-            key,
+            key: key.clone(),
             result: Err(err()),
         },
         SyncCommand::FetchRawMessage { message_id } => SyncSignal::RawMessageLoaded {
-            message_id,
+            message_id: *message_id,
             result: Err(err()),
         },
         SyncCommand::EditMessage { message_id, .. } => SyncSignal::EditMessageFinished {
-            message_id,
+            message_id: *message_id,
             result: Err(err()),
         },
         SyncCommand::DeleteMessage { message_id } => SyncSignal::DeleteMessageFinished {
-            message_id,
+            message_id: *message_id,
             result: Err(err()),
         },
         SyncCommand::ToggleReaction { message_id, .. } => SyncSignal::ReactionFinished {
-            message_id,
+            message_id: *message_id,
             result: Err(err()),
         },
         SyncCommand::UploadFile { key, filename, .. } => SyncSignal::FileUploaded {
-            key,
-            filename,
+            key: key.clone(),
+            filename: filename.clone(),
             result: Err(err()),
         },
         SyncCommand::MarkFlags { .. } | SyncCommand::MarkFlagsForNarrow { .. } => {
@@ -685,36 +961,51 @@ fn refused(command: SyncCommand) -> Option<SyncSignal> {
         }
         SyncCommand::UpdateUserTopic { .. } => SyncSignal::UserTopicUpdated { result: Err(err()) },
         SyncCommand::PostSubmessage { message_id, .. } => SyncSignal::SubmessagePosted {
-            message_id,
+            message_id: *message_id,
             result: Err(err()),
         },
         SyncCommand::SetTyping { .. } | SyncCommand::Shutdown => return None,
     })
 }
 
-/// Runs one fetch and reports it. The server's error text can quote a search query or a Topic
-/// name, so failures go through [`safe_write_error`]. A closed signal channel just drops the
-/// result.
+/// Runs one fetch and reports it, returning the realm's rate limit if it ran into it. The
+/// server's error text can quote a search query or a Topic name, so failures go through
+/// [`safe_write_error`]. A closed signal channel just drops the result.
 async fn run_fetch(
     client: ZulipClient,
     account: AccountId,
     signals: SignalSender,
     command: SyncCommand,
-) {
-    let signal = match command {
+) -> Option<RateLimit> {
+    let (signal, err) = match command {
         SyncCommand::FetchHistory {
             conversation,
             query,
         } => match client.get_messages(&query).await {
-            Ok(response) => SyncSignal::HistoryLoaded {
-                conversation,
-                response,
-            },
-            Err(err) => SyncSignal::Error(safe_write_error(&err)),
+            Ok(response) => (
+                SyncSignal::HistoryLoaded {
+                    conversation,
+                    response,
+                },
+                None,
+            ),
+            Err(err) => (
+                SyncSignal::HistoryFailed {
+                    conversation,
+                    error: safe_write_error(&err),
+                },
+                Some(err),
+            ),
         },
         SyncCommand::FetchFeed { view, query } => match client.get_messages(&query).await {
-            Ok(response) => SyncSignal::FeedLoaded { view, response },
-            Err(err) => SyncSignal::Error(safe_write_error(&err)),
+            Ok(response) => (SyncSignal::FeedLoaded { view, response }, None),
+            Err(err) => (
+                SyncSignal::FeedFailed {
+                    view,
+                    error: safe_write_error(&err),
+                },
+                Some(err),
+            ),
         },
         SyncCommand::FetchChannelTopics {
             channel_id,
@@ -723,29 +1014,47 @@ async fn run_fetch(
             .get_channel_topics(channel_id.0, allow_empty_topic_name)
             .await
         {
-            Ok(resp) => SyncSignal::TopicsLoaded {
-                channel_id,
-                topics: resp.topics,
-            },
-            Err(err) => SyncSignal::Error(safe_write_error(&err)),
+            Ok(resp) => (
+                SyncSignal::TopicsLoaded {
+                    channel_id,
+                    topics: resp.topics,
+                },
+                None,
+            ),
+            Err(err) => (
+                SyncSignal::TopicsFailed {
+                    channel_id,
+                    error: safe_write_error(&err),
+                },
+                Some(err),
+            ),
         },
         SyncCommand::FetchMedia { url } => {
-            let result = client
-                .fetch_authorized_bytes(&url)
-                .await
-                .map_err(|err| safe_write_error(&err));
-            SyncSignal::MediaFetched { url, result }
+            let result = client.fetch_authorized_bytes(&url).await;
+            media_fetched(url, result)
         }
         SyncCommand::FetchPublicMedia { url } => {
-            let result = client
-                .fetch_public_media_bytes(&url)
-                .await
-                .map_err(|err| safe_write_error(&err));
-            SyncSignal::MediaFetched { url, result }
+            let result = client.fetch_public_media_bytes(&url).await;
+            // The URL can name any host, such as an emoji CDN, whose rate limit says nothing
+            // about the realm's.
+            (media_fetched(url, result).0, None)
         }
-        _ => return,
+        _ => return None,
     };
     let _ = signals.send((account, signal));
+    match err {
+        Some(ApiError::RateLimited { retry_after_secs }) => Some(RateLimit(retry_after_secs)),
+        _ => None,
+    }
+}
+
+/// The report for a media download, and its error.
+fn media_fetched(url: String, result: Result<Vec<u8>, ApiError>) -> (SyncSignal, Option<ApiError>) {
+    let (result, err) = match result {
+        Ok(bytes) => (Ok(bytes), None),
+        Err(err) => (Err(MediaFetchError::from(&err)), Some(err)),
+    };
+    (SyncSignal::MediaFetched { url, result }, err)
 }
 
 /// A description of a failed request (a write, a fetch, or the event loop's own) that is safe
@@ -768,6 +1077,9 @@ pub fn safe_write_error(err: &ApiError) -> String {
             retry_after_secs: None,
         } => "rate limited".to_owned(),
         ApiError::Unauthorized => "unauthorized".to_owned(),
+        ApiError::ProxyUnauthorized => "HTTP 401 from a proxy".to_owned(),
+        ApiError::Redirect { status } => format!("HTTP {status} redirect refused"),
+        ApiError::BodyTooLarge { .. } => "response too large".to_owned(),
         ApiError::Http {
             status,
             code: Some(code),
@@ -782,14 +1094,14 @@ pub fn safe_write_error(err: &ApiError) -> String {
 }
 
 /// Runs one write and reports it. Every error text goes through [`safe_write_error`].
-/// `SetTyping` reports nothing and only logs a failure. A
-/// closed signal channel just drops the result.
+/// `SetTyping` reports nothing and only logs a failure. A closed signal channel just drops the
+/// result. The return value is always `None`: rate limits hold back fetches, never writes.
 async fn run_write(
     client: ZulipClient,
     account: AccountId,
     signals: SignalSender,
     command: SyncCommand,
-) {
+) -> Option<RateLimit> {
     let signal = match command {
         SyncCommand::Send { key, request } => {
             let result = client
@@ -857,7 +1169,7 @@ async fn run_write(
             if let Err(err) = client.set_typing(&request).await {
                 tracing::debug!(error = %safe_write_error(&err), "typing notification failed");
             }
-            return;
+            return None;
         }
         SyncCommand::MarkFlags {
             message_ids,
@@ -899,9 +1211,10 @@ async fn run_write(
                 .map_err(|err| safe_write_error(&err));
             SyncSignal::SubmessagePosted { message_id, result }
         }
-        _ => return,
+        _ => return None,
     };
     let _ = signals.send((account, signal));
+    None
 }
 
 /// Sends `request`, then keeps paging forward while the server reports matching messages
@@ -949,94 +1262,123 @@ impl Loop {
 
     /// Aborts every fetch task and forgets the waiting ones.
     fn abort_fetches(&mut self) {
-        self.fetches.abort_all();
-        self.waiting_fetches.clear();
+        self.pages.abort();
+        self.media.abort();
+        self.topics.abort();
     }
 
     /// Aborts every fetch and write task and forgets the waiting ones.
     fn abort_tasks(&mut self) {
         self.abort_fetches();
-        self.writes.abort_all();
-        self.waiting_writes.clear();
+        self.writes.abort();
     }
 
-    /// Starts waiting fetches and writes while there is room for them.
+    /// Reports a failure for every command that has not finished, before the loop stops on its
+    /// own. Commands sent from now on are refused by [`AccountSupervisor::send`].
+    async fn fail_unfinished(&mut self) {
+        self.commands.close();
+        let mut signals = Vec::new();
+        for lane in [
+            &mut self.writes,
+            &mut self.pages,
+            &mut self.topics,
+            &mut self.media,
+        ] {
+            signals.extend(lane.cut_off().await);
+        }
+        // Accepted by the channel but not looked at yet.
+        while let Some(command) = self.commands.recv().await {
+            signals.extend(failure(&command, CUT_OFF));
+        }
+        for signal in signals {
+            let _ = self.emit(signal);
+        }
+    }
+
+    /// Starts waiting commands while there is room for them. Fetches also wait for the end of a
+    /// rate limit.
     fn start_waiting(&mut self) {
-        while self.fetches.len() < MAX_INFLIGHT_FETCHES
-            && let Some(command) = self.waiting_fetches.pop_front()
-        {
-            self.fetches.spawn(run_fetch(
+        let context = || {
+            (
                 self.client.clone(),
                 self.account.clone(),
                 self.signals.clone(),
-                command,
-            ));
+            )
+        };
+        let write = |command| {
+            let (client, account, signals) = context();
+            run_write(client, account, signals, command)
+        };
+        self.writes.start(write);
+        if self.fetches_paused_until.is_some() {
+            return;
         }
-        while self.writes.len() < MAX_INFLIGHT_WRITES
-            && let Some(command) = self.waiting_writes.pop_front()
-        {
-            self.writes.spawn(run_write(
-                self.client.clone(),
-                self.account.clone(),
-                self.signals.clone(),
-                command,
-            ));
-        }
+        let fetch = |command| {
+            let (client, account, signals) = context();
+            run_fetch(client, account, signals, command)
+        };
+        self.pages.start(fetch);
+        self.media.start(fetch);
+        self.topics.start(fetch);
     }
 
-    /// Reports a command that found its wait queue full.
-    fn refuse(&self, command: SyncCommand) -> Flow {
-        tracing::warn!("too many pending requests; refusing a command");
-        match refused(command) {
-            Some(signal) => self.emit(signal),
-            None => Flow::Continue,
+    /// Deals with a task that ended and starts the commands it left room for.
+    fn on_ended(&mut self, ended: Ended) {
+        if let Some(signal) = ended.unreported {
+            let _ = self.emit(signal);
         }
+        if let Some(RateLimit(retry_after)) = ended.rate_limit {
+            let pause = fetch_pause(retry_after, &self.config);
+            let until = Instant::now() + pause;
+            tracing::debug!(
+                pause_ms = pause.as_millis(),
+                "rate limited; pausing fetches"
+            );
+            self.fetches_paused_until = self.fetches_paused_until.max(Some(until));
+        }
+        self.start_waiting();
     }
 
     /// Handles a command received while a request or backoff is pending. Fetches and
     /// writes run as their own tasks, at once or when an earlier one finishes. Returns `Stop`
     /// on shutdown or when every handle is gone.
     fn on_command(&mut self, command: Option<SyncCommand>) -> Flow {
-        match command {
-            None | Some(SyncCommand::Shutdown) => {
+        let Some(command) = command else {
+            self.abort_tasks();
+            return Flow::Stop;
+        };
+        let lane = match &command {
+            SyncCommand::Shutdown => {
                 self.abort_tasks();
-                Flow::Stop
+                return Flow::Stop;
             }
-            Some(
-                command @ (SyncCommand::FetchHistory { .. }
-                | SyncCommand::FetchFeed { .. }
-                | SyncCommand::FetchChannelTopics { .. }
-                | SyncCommand::FetchMedia { .. }
-                | SyncCommand::FetchPublicMedia { .. }),
-            ) => {
-                if self.waiting_fetches.len() >= MAX_WAITING_FETCHES {
-                    return self.refuse(command);
-                }
-                self.waiting_fetches.push_back(command);
-                self.start_waiting();
-                Flow::Continue
+            SyncCommand::FetchHistory { .. } | SyncCommand::FetchFeed { .. } => &mut self.pages,
+            SyncCommand::FetchMedia { .. } | SyncCommand::FetchPublicMedia { .. } => {
+                &mut self.media
             }
-            Some(
-                command @ (SyncCommand::Send { .. }
-                | SyncCommand::FetchRawMessage { .. }
-                | SyncCommand::EditMessage { .. }
-                | SyncCommand::DeleteMessage { .. }
-                | SyncCommand::ToggleReaction { .. }
-                | SyncCommand::UploadFile { .. }
-                | SyncCommand::SetTyping { .. }
-                | SyncCommand::MarkFlags { .. }
-                | SyncCommand::MarkFlagsForNarrow { .. }
-                | SyncCommand::UpdateUserTopic { .. }
-                | SyncCommand::PostSubmessage { .. }),
-            ) => {
-                if self.waiting_writes.len() >= MAX_WAITING_WRITES {
-                    return self.refuse(command);
-                }
-                self.waiting_writes.push_back(command);
-                self.start_waiting();
-                Flow::Continue
-            }
+            SyncCommand::FetchChannelTopics { .. } => &mut self.topics,
+            SyncCommand::Send { .. }
+            | SyncCommand::FetchRawMessage { .. }
+            | SyncCommand::EditMessage { .. }
+            | SyncCommand::DeleteMessage { .. }
+            | SyncCommand::ToggleReaction { .. }
+            | SyncCommand::UploadFile { .. }
+            | SyncCommand::SetTyping { .. }
+            | SyncCommand::MarkFlags { .. }
+            | SyncCommand::MarkFlagsForNarrow { .. }
+            | SyncCommand::UpdateUserTopic { .. }
+            | SyncCommand::PostSubmessage { .. } => &mut self.writes,
+        };
+        if lane.is_full() {
+            tracing::warn!("too many pending requests; refusing a command");
+            return match failure(&command, QUEUE_FULL) {
+                Some(signal) => self.emit(signal),
+                None => Flow::Continue,
+            };
         }
+        lane.waiting.push_back(command);
+        self.start_waiting();
+        Flow::Continue
     }
 
     /// Polls `fut` to completion while serving commands, without restarting it. Returns
@@ -1044,27 +1386,33 @@ impl Loop {
     async fn drive<F: Future>(&mut self, fut: F) -> Option<F::Output> {
         tokio::pin!(fut);
         loop {
-            tokio::select! {
+            let paused_until = self.fetches_paused_until;
+            let ended = tokio::select! {
                 out = &mut fut => return Some(out),
                 cmd = self.commands.recv() => {
                     if let Flow::Stop = self.on_command(cmd) {
                         return None;
                     }
+                    continue;
                 }
-                // A finished or aborted task leaves room for a waiting one.
-                Some(_) = self.fetches.join_next(), if !self.fetches.is_empty() => {
+                () = tokio::time::sleep_until(paused_until.unwrap_or_else(Instant::now)),
+                    if paused_until.is_some() =>
+                {
+                    self.fetches_paused_until = None;
                     self.start_waiting();
+                    continue;
                 }
-                Some(_) = self.writes.join_next(), if !self.writes.is_empty() => {
-                    self.start_waiting();
-                }
-            }
+                Some(ended) = self.pages.next_ended() => ended,
+                Some(ended) = self.media.next_ended() => ended,
+                Some(ended) = self.topics.next_ended() => ended,
+                Some(ended) = self.writes.next_ended() => ended,
+            };
+            self.on_ended(ended);
         }
     }
 
-    /// Sleeps for the next backoff delay. Returns `Stop` if shutdown arrives meanwhile.
-    async fn backoff(&mut self, attempt: u32, retry_after: Option<u64>) -> Flow {
-        let delay = retry_delay(attempt, retry_after, &self.config, self.jitter.next_unit());
+    /// Reports `Backoff` and sleeps for `delay`. Returns `Stop` if shutdown arrives meanwhile.
+    async fn backoff(&mut self, attempt: u32, delay: Duration) -> Flow {
         let state = ConnectionState::Backoff {
             attempt,
             retry_in_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
@@ -1078,66 +1426,143 @@ impl Loop {
         }
     }
 
-    /// Reports a failed request and decides whether to retry.
+    /// Reports a failed request and decides whether to retry. Before stopping for good, every
+    /// unfinished command gets a failure signal.
     async fn fail(&mut self, err: ApiError, attempt: &mut u32) -> Flow {
         if let Flow::Stop = self.emit(SyncSignal::Error(safe_write_error(&err))) {
             return Flow::Stop;
         }
-        if is_fatal(&err) {
+        self.unconfirmed_401s = match err {
+            ApiError::ProxyUnauthorized => self.unconfirmed_401s.saturating_add(1),
+            _ => 0,
+        };
+        if is_fatal(&err) || self.unconfirmed_401s >= MAX_UNCONFIRMED_401S {
+            self.fail_unfinished().await;
             let _ = self.emit(SyncSignal::ConnectionState(ConnectionState::Offline));
             return Flow::Stop;
         }
         *attempt = attempt.saturating_add(1);
-        let retry_after = match err {
-            ApiError::RateLimited { retry_after_secs } => retry_after_secs,
-            _ => None,
+        let unit = self.jitter.next_unit();
+        let delay = match err {
+            // Something in front of Zulip answered, such as a maintenance or sign-in page. That
+            // lasts minutes, so start at the longest delay.
+            ApiError::Redirect { .. } | ApiError::ProxyUnauthorized => {
+                backoff_delay(u32::MAX, &self.config, unit)
+            }
+            ApiError::RateLimited { retry_after_secs } => {
+                retry_delay(*attempt, retry_after_secs, &self.config, unit)
+            }
+            _ => backoff_delay(*attempt, &self.config, unit),
         };
-        self.backoff(*attempt, retry_after).await
+        self.backoff(*attempt, delay).await
+    }
+
+    /// Reports `events` in id order and never twice, whatever order or repetition the server
+    /// sent, and moves `last_event_id` past them. `feature_level` is the one the queue was
+    /// registered at. Returns `None` when nobody receives signals any more.
+    fn deliver(
+        &self,
+        mut events: Vec<ZulipEventEnvelope>,
+        last_event_id: &mut i64,
+        feature_level: u32,
+    ) -> Option<Delivered> {
+        events.sort_by_key(|e| e.id);
+        let mut delivered = Delivered::default();
+        for envelope in events {
+            if envelope.id <= *last_event_id {
+                continue;
+            }
+            *last_event_id = envelope.id;
+            let restarted = match &envelope.event {
+                ZulipEvent::Heartbeat => continue,
+                ZulipEvent::Restart(restart) => {
+                    delivered.upgraded |= !names_feature_level(restart, feature_level);
+                    true
+                }
+                _ => false,
+            };
+            delivered.any = true;
+            if let Flow::Stop = self.emit(SyncSignal::Event(envelope)) {
+                return None;
+            }
+            // The queue survived the restart, so nothing is offline. Say so again: `zmodel`
+            // leaves `Connected` when it sees this event.
+            if restarted
+                && let Flow::Stop =
+                    self.emit(SyncSignal::ConnectionState(ConnectionState::Connected))
+            {
+                return None;
+            }
+        }
+        Some(delivered)
+    }
+
+    /// When to re-register after a `restart` event: a random time within
+    /// `restart_reregister_delay`.
+    fn restart_reregister_at(&mut self) -> Instant {
+        let delay = self.config.restart_reregister_delay;
+        Instant::now() + delay.mul_f64(self.jitter.next_unit())
     }
 
     /// Aborts fetches and writes and deletes the queue, giving the server a bounded time to
     /// answer.
     async fn stop_with_queue(&mut self, client: &ZulipClient, queue_id: &str) {
         self.abort_tasks();
-        let _ = tokio::time::timeout(DELETE_QUEUE_TIMEOUT, client.delete_queue(queue_id)).await;
+        delete_queue(client, queue_id).await;
     }
 
     async fn run(mut self) {
+        let client = self.client.clone();
+        let request = self.register.clone();
+        // Failures since the last registration or long-poll that worked. A `dont_block` poll or a
+        // planned replacement that works does not end the count: it says nothing about whether
+        // the next long-poll will.
         let mut attempt: u32 = 0;
         // Expiries in a row of queues that were not healthy (see the expiry arm below).
         let mut consecutive_queue_expiries: u32 = 0;
+        // A queue registered to replace one that still works, after a server upgrade.
+        let mut replacement: Option<RegisterResponse> = None;
         'register: loop {
-            if let Flow::Stop = self.emit(SyncSignal::ConnectionState(ConnectionState::Connecting))
-            {
-                return;
-            }
-            let client = self.client.clone();
-            let request = self.register.clone();
-            let Some(result) = self.drive(client.register(&request)).await else {
-                return;
+            let reg = match replacement.take() {
+                Some(reg) => reg,
+                None => {
+                    if let Flow::Stop =
+                        self.emit(SyncSignal::ConnectionState(ConnectionState::Connecting))
+                    {
+                        return;
+                    }
+                    let Some(result) = self.drive(client.register(&request)).await else {
+                        return;
+                    };
+                    match result {
+                        Ok(reg) => {
+                            attempt = 0;
+                            self.unconfirmed_401s = 0;
+                            reg
+                        }
+                        Err(err) => match self.fail(err, &mut attempt).await {
+                            Flow::Continue => continue 'register,
+                            Flow::Stop => return,
+                        },
+                    }
+                }
             };
-            let reg = match result {
-                Ok(reg) => reg,
-                Err(err) => match self.fail(err, &mut attempt).await {
-                    Flow::Continue => continue 'register,
-                    Flow::Stop => return,
-                },
-            };
-            attempt = 0;
             let queue_id = reg.queue_id.clone();
             let mut last_event_id = reg.last_event_id;
             let timeout = longpoll_timeout(
                 reg.event_queue_longpoll_timeout_secs,
                 self.config.longpoll_padding,
             );
+            let feature_level = reg.zulip_feature_level;
             let registered_at = Instant::now();
             let mut queue_delivered = false;
             // Polls in a row that came back at once without a new event.
             let mut consecutive_no_progress: u32 = 0;
-            tracing::info!(
-                feature_level = reg.zulip_feature_level,
-                "event queue registered"
-            );
+            // Set by a failed poll, which leaves the Account in `Backoff`, until one succeeds.
+            let mut ask_now = false;
+            // Set by a `restart` event with a new feature level: when to replace this queue.
+            let mut reregister_at: Option<Instant> = None;
+            tracing::info!(feature_level, "event queue registered");
             if let Flow::Stop = self.emit(SyncSignal::Registered(Box::new(reg))) {
                 return;
             }
@@ -1146,42 +1571,109 @@ impl Loop {
             }
             loop {
                 let poll_started = Instant::now();
-                let poll = client.get_events(&queue_id, last_event_id, timeout);
-                let Some(result) = self.drive(poll).await else {
+                let reregister = reregister_at.is_some_and(|at| at <= poll_started);
+                // After a failure, a poll that waits for the next event or heartbeat would keep
+                // the Account in `Backoff` for up to a minute after the network is back. Before
+                // replacing the queue, it only collects what is already there.
+                let dont_block = ask_now || reregister;
+                let poll = async {
+                    if dont_block {
+                        return Some(client.get_events_now(&queue_id, last_event_id).await);
+                    }
+                    let poll = client.get_events(&queue_id, last_event_id, timeout);
+                    match reregister_at {
+                        // Events of an abandoned poll stay queued until a later one acknowledges
+                        // them.
+                        Some(at) => tokio::time::timeout_at(at, poll).await.ok(),
+                        None => Some(poll.await),
+                    }
+                };
+                let Some(polled) = self.drive(poll).await else {
                     self.stop_with_queue(&client, &queue_id).await;
                     return;
                 };
+                let Some(result) = polled else {
+                    continue;
+                };
                 match result {
                     Ok(batch) => {
-                        if attempt > 0 {
+                        if !dont_block {
                             attempt = 0;
+                            self.unconfirmed_401s = 0;
+                        }
+                        if ask_now {
+                            ask_now = false;
                             if let Flow::Stop =
                                 self.emit(SyncSignal::ConnectionState(ConnectionState::Connected))
                             {
                                 return;
                             }
                         }
-                        // Deliver in id order and never twice, whatever order or
-                        // repetition the server sent.
-                        let mut events = batch.events;
-                        events.sort_by_key(|e| e.id);
-                        let mut progressed = false;
-                        for envelope in events {
-                            if envelope.id <= last_event_id {
-                                continue;
-                            }
-                            last_event_id = envelope.id;
-                            if envelope.event == ZulipEvent::Heartbeat {
-                                continue;
-                            }
-                            progressed = true;
-                            if let Flow::Stop = self.emit(SyncSignal::Event(envelope)) {
+                        let Some(delivered) =
+                            self.deliver(batch.events, &mut last_event_id, feature_level)
+                        else {
+                            return;
+                        };
+                        if delivered.upgraded && reregister_at.is_none() {
+                            reregister_at = Some(self.restart_reregister_at());
+                        }
+                        queue_delivered |= delivered.any;
+                        if reregister {
+                            let Some(result) = self.drive(client.register(&request)).await else {
+                                self.stop_with_queue(&client, &queue_id).await;
                                 return;
+                            };
+                            match result {
+                                Ok(reg) => {
+                                    tracing::info!("replacing the event queue after an upgrade");
+                                    let leftover =
+                                        leftover_events(&client, &queue_id, last_event_id, &reg);
+                                    let Some(events) = self.drive(leftover).await else {
+                                        tokio::join!(
+                                            self.stop_with_queue(&client, &queue_id),
+                                            delete_queue(&client, &reg.queue_id),
+                                        );
+                                        return;
+                                    };
+                                    if self
+                                        .deliver(events, &mut last_event_id, feature_level)
+                                        .is_none()
+                                    {
+                                        return;
+                                    }
+                                    // As after an expiry, results of these fetches would land
+                                    // after the new snapshot.
+                                    self.abort_fetches();
+                                    if let Flow::Stop = self.emit(SyncSignal::QueueExpired) {
+                                        return;
+                                    }
+                                    delete_queue_in_background(client.clone(), queue_id);
+                                    replacement = Some(reg);
+                                    continue 'register;
+                                }
+                                Err(err) if is_fatal(&err) => {
+                                    let _ = self.fail(err, &mut attempt).await;
+                                    self.stop_with_queue(&client, &queue_id).await;
+                                    return;
+                                }
+                                Err(err) => {
+                                    // The old queue still works, so keep it and try again later.
+                                    tracing::debug!(
+                                        error = %safe_write_error(&err),
+                                        "could not replace the event queue after an upgrade"
+                                    );
+                                    let retry_at = self.restart_reregister_at();
+                                    reregister_at = Some(retry_at + self.config.max_backoff);
+                                    continue;
+                                }
                             }
                         }
-                        queue_delivered |= progressed;
-                        // An empty answer after a real wait is how an idle long-poll ends.
-                        if progressed || poll_started.elapsed() >= self.config.min_backoff {
+                        // An empty answer after a real wait is how an idle long-poll ends, and
+                        // one that was asked not to wait says nothing about pacing.
+                        if delivered.any
+                            || dont_block
+                            || poll_started.elapsed() >= self.config.min_backoff
+                        {
                             consecutive_no_progress = 0;
                             continue;
                         }
@@ -1189,9 +1681,8 @@ impl Loop {
                         if consecutive_no_progress >= 2 {
                             // The server is answering, so this is only a pause: reporting
                             // `Backoff` would block sends and edits in the app.
-                            let delay = retry_delay(
+                            let delay = backoff_delay(
                                 consecutive_no_progress - 1,
-                                None,
                                 &self.config,
                                 self.jitter.next_unit(),
                             );
@@ -1208,6 +1699,7 @@ impl Loop {
                         // aborting one would leave its caller waiting for a result.
                         self.abort_fetches();
                         attempt = 0;
+                        self.unconfirmed_401s = 0;
                         if let Flow::Stop = self.emit(SyncSignal::QueueExpired) {
                             return;
                         }
@@ -1223,14 +1715,22 @@ impl Loop {
                         consecutive_queue_expiries = consecutive_queue_expiries.saturating_add(1);
                         // The first expiry recovers at once. A server that keeps expiring
                         // fresh queues must not make the loop re-register without a pause.
-                        if consecutive_queue_expiries >= 2
-                            && let Flow::Stop = self.backoff(consecutive_queue_expiries, None).await
-                        {
-                            return;
+                        if consecutive_queue_expiries >= 2 {
+                            let delay = backoff_delay(
+                                consecutive_queue_expiries,
+                                &self.config,
+                                self.jitter.next_unit(),
+                            );
+                            if let Flow::Stop =
+                                self.backoff(consecutive_queue_expiries, delay).await
+                            {
+                                return;
+                            }
                         }
                         continue 'register;
                     }
                     Err(err) => {
+                        ask_now = true;
                         if let Flow::Stop = self.fail(err, &mut attempt).await {
                             self.stop_with_queue(&client, &queue_id).await;
                             return;
@@ -1239,6 +1739,70 @@ impl Loop {
                 }
             }
         }
+    }
+}
+
+/// Deletes a queue that has been replaced, without holding up the loop. A failure is harmless:
+/// the server drops idle queues by itself.
+fn delete_queue_in_background(client: ZulipClient, queue_id: String) {
+    tokio::spawn(async move {
+        delete_queue(&client, &queue_id).await;
+    });
+}
+
+async fn delete_queue(client: &ZulipClient, queue_id: &str) {
+    let _ = tokio::time::timeout(DELETE_QUEUE_TIMEOUT, client.delete_queue(queue_id)).await;
+}
+
+/// Whether a `restart` event says that the server runs at `level`. False when the event names no
+/// level or one that is not a number.
+fn names_feature_level(restart: &RawEvent, level: u32) -> bool {
+    let named = restart.fields.get("zulip_feature_level");
+    named.and_then(|v| v.as_u64()) == Some(u64::from(level))
+}
+
+/// Events after `last_event_id` still held by the queue that `new` is about to replace. A message
+/// that arrived while `new` was being registered may be nowhere else: `new` can start after it.
+///
+/// Messages that `new` holds as well are left out, since `new` will deliver them. They have to
+/// come from there, because its snapshot does not count them and replaces what an earlier event
+/// said. Errors end the reading and are not reported: the old queue is no longer needed.
+async fn leftover_events(
+    client: &ZulipClient,
+    queue_id: &str,
+    last_event_id: i64,
+    new: &RegisterResponse,
+) -> Vec<ZulipEventEnvelope> {
+    let read = async |queue_id: &str, last_event_id: i64| {
+        let poll = client.get_events_now(queue_id, last_event_id);
+        match tokio::time::timeout(LAST_READ_TIMEOUT, poll).await {
+            Ok(Ok(batch)) => batch.events,
+            Ok(Err(err)) => {
+                tracing::debug!(error = %safe_write_error(&err), "could not read a queue again");
+                Vec::new()
+            }
+            Err(_) => Vec::new(),
+        }
+    };
+    let mut events = read(queue_id, last_event_id).await;
+    if events.iter().any(|e| new_message_id(e).is_some()) {
+        // Asked second: an event is added to both queues at once, so whatever the old queue
+        // returned is here too if `new` holds it.
+        let held: HashSet<u64> = read(&new.queue_id, new.last_event_id)
+            .await
+            .iter()
+            .filter_map(new_message_id)
+            .collect();
+        events.retain(|e| new_message_id(e).is_none_or(|id| !held.contains(&id)));
+    }
+    events
+}
+
+/// The ID of the message a `message` event brings.
+fn new_message_id(envelope: &ZulipEventEnvelope) -> Option<u64> {
+    match &envelope.event {
+        ZulipEvent::Message { message, .. } => Some(message.id),
+        _ => None,
     }
 }
 
@@ -1252,6 +1816,7 @@ mod tests {
             min_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(30),
             longpoll_padding: Duration::from_secs(10),
+            ..SyncConfig::default()
         };
         assert_eq!(backoff_delay(1, &cfg, 1.0), Duration::from_secs(1));
         assert_eq!(backoff_delay(3, &cfg, 1.0), Duration::from_secs(4));
@@ -1266,6 +1831,7 @@ mod tests {
             min_backoff: Duration::from_millis(250),
             max_backoff: Duration::from_secs(30),
             longpoll_padding: Duration::from_secs(10),
+            ..SyncConfig::default()
         };
         assert_eq!(
             retry_delay(1, Some(0), &cfg, 0.0),
@@ -1285,6 +1851,58 @@ mod tests {
             Duration::from_secs(30)
         );
         assert_eq!(retry_delay(3, None, &cfg, 1.0), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn fetch_pause_honors_retry_after_within_bounds() {
+        let cfg = SyncConfig {
+            min_backoff: Duration::from_millis(250),
+            max_backoff: Duration::from_secs(1),
+            ..SyncConfig::default()
+        };
+        for (retry_after, expected) in [
+            (None, Duration::from_millis(250)),
+            (Some(0), Duration::from_millis(250)),
+            // `max_backoff` does not cut it short.
+            (Some(45), Duration::from_secs(45)),
+            (Some(u64::MAX), MAX_FETCH_PAUSE),
+        ] {
+            assert_eq!(fetch_pause(retry_after, &cfg), expected, "{retry_after:?}");
+        }
+    }
+
+    #[test]
+    fn media_errors_are_permanent_only_when_the_answer_will_not_change() {
+        use MediaFetchErrorKind::{Permanent, Transient};
+        let http = |status| ApiError::Http {
+            status,
+            code: None,
+            message: String::new(),
+        };
+        for (err, kind) in [
+            (http(400), Permanent),
+            (http(403), Permanent),
+            (http(404), Permanent),
+            (http(408), Transient),
+            (http(500), Transient),
+            (http(504), Transient),
+            (ApiError::InvalidUrl(String::new()), Permanent),
+            (ApiError::BodyTooLarge { limit: 1 }, Permanent),
+            (ApiError::Unauthorized, Permanent),
+            (ApiError::ProxyUnauthorized, Transient),
+            (ApiError::Transport(String::new()), Transient),
+            (
+                ApiError::RateLimited {
+                    retry_after_secs: None,
+                },
+                Transient,
+            ),
+            (ApiError::Redirect { status: 301 }, Permanent),
+            (ApiError::Redirect { status: 302 }, Transient),
+            (ApiError::Redirect { status: 308 }, Permanent),
+        ] {
+            assert_eq!(MediaFetchErrorKind::of(&err), kind, "{err:?}");
+        }
     }
 
     #[test]
@@ -1326,6 +1944,12 @@ mod tests {
         assert_eq!(safe_write_error(&transport), "network error");
         let url = ApiError::InvalidUrl("https://user:pw@chat.example.test/x".to_owned());
         assert_eq!(safe_write_error(&url), "invalid URL");
+        let redirect = ApiError::Redirect { status: 302 };
+        assert_eq!(safe_write_error(&redirect), "HTTP 302 redirect refused");
+        let proxy = ApiError::ProxyUnauthorized;
+        assert_eq!(safe_write_error(&proxy), "HTTP 401 from a proxy");
+        let large = ApiError::BodyTooLarge { limit: 1024 };
+        assert_eq!(safe_write_error(&large), "response too large");
         let queue = ApiError::BadEventQueueId {
             queue_id: "1517975029:0".to_owned(),
         };

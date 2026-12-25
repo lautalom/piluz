@@ -13,7 +13,10 @@ use zmock::{
     FEATURE_LEVEL_8_0, FEATURE_LEVEL_9_0, FEATURE_LEVEL_13_5, Fault, MockConfig, MockServer,
 };
 use zmodel::{AccountId, ChannelId, ConversationKey};
-use zsync::{AccountSupervisor, ConnectionState, SyncCommand, SyncConfig, SyncSignal};
+use zsync::{
+    AccountSupervisor, ConnectionState, MediaFetchError, MediaFetchErrorKind, SyncCommand,
+    SyncConfig, SyncSignal,
+};
 
 type TestResult = Result<(), Box<dyn Error>>;
 type Signals = mpsc::UnboundedReceiver<(AccountId, SyncSignal)>;
@@ -293,10 +296,11 @@ async fn media_fetch_returns_bytes_and_redacts_failures() -> TestResult {
     let SyncSignal::MediaFetched { result, .. } = signal else {
         return Err("not a media signal".into());
     };
-    let err = result.err().unwrap_or_default();
-    assert!(err.contains("404"), "{err}");
+    let err = result.err().ok_or("a missing file was served")?;
+    assert_eq!(err.kind, MediaFetchErrorKind::Permanent);
+    assert!(err.message.contains("404"), "{err:?}");
     for leak in ["secret-dog", "abc123", "user_uploads", "127.0.0.1"] {
-        assert!(!err.contains(leak), "{err}");
+        assert!(!err.message.contains(leak), "{err:?}");
         assert!(!shown.contains(leak), "{shown}");
     }
 
@@ -308,8 +312,11 @@ async fn media_fetch_returns_bytes_and_redacts_failures() -> TestResult {
     let SyncSignal::MediaFetched { result, .. } = signal else {
         return Err("not a media signal".into());
     };
-    let err = result.err().unwrap_or_default();
-    assert!(!err.is_empty() && !err.contains("evil.test"), "{err}");
+    let refused = MediaFetchError {
+        kind: MediaFetchErrorKind::Permanent,
+        message: "invalid URL".to_owned(),
+    };
+    assert_eq!(result, Err(refused));
 
     tokio::time::timeout(WAIT, sup.shutdown()).await?;
     s.shutdown().await;
@@ -333,8 +340,14 @@ async fn public_media_fetch_sends_no_credentials() -> TestResult {
 
     for (name, want) in [
         ("party.png", Ok(image)),
-        ("moved.png", Err("invalid URL")),
-        ("huge.png", Err("network error")),
+        (
+            "moved.png",
+            Err(("HTTP 302 redirect refused", MediaFetchErrorKind::Transient)),
+        ),
+        (
+            "huge.png",
+            Err(("response too large", MediaFetchErrorKind::Permanent)),
+        ),
     ] {
         let sent = s.url().join(&format!("public_emoji/{name}"))?.to_string();
         sup.send(SyncCommand::FetchPublicMedia { url: sent.clone() })?;
@@ -350,7 +363,9 @@ async fn public_media_fetch_sends_no_credentials() -> TestResult {
         assert_eq!(url, sent);
         match (result, want) {
             (Ok(got), Ok(want)) => assert_eq!(got, want),
-            (Err(got), Err(want)) => assert_eq!(got, want, "{name}"),
+            (Err(got), Err(want)) => {
+                assert_eq!((got.message.as_str(), got.kind), want, "{name}");
+            }
             (got, _) => return Err(format!("{name}: {:?}", got.map(|b| b.len())).into()),
         }
     }

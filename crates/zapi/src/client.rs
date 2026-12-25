@@ -22,7 +22,15 @@ use crate::{
 
 const USER_AGENT: &str = concat!("Piluz/", env!("CARGO_PKG_VERSION"));
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Whole-request timeout for API calls other than long-polls and uploads.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Longest wait for the next bytes of a media download, including its response head.
+const MEDIA_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Whole-request timeout for a media download. [`MAX_MEDIA_RESPONSE_BYTES`] at 1 Mbit/s takes
+/// about 540 s.
+const MEDIA_TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
+/// Slowest upload rate, in bytes per second, that [`upload_timeout`] leaves time for.
+const MIN_UPLOAD_RATE: u64 = 48 * 1024;
 /// Timeout for the pre-login [`ZulipClient::fetch_server_settings`] probe.
 const SERVER_SETTINGS_TIMEOUT: Duration = Duration::from_secs(30);
 /// Largest API response body read into memory.
@@ -31,6 +39,8 @@ const MAX_API_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MEDIA_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 /// Largest body read by [`ZulipClient::fetch_public_media_bytes`], which serves emoji images.
 pub const MAX_PUBLIC_MEDIA_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Largest error body read for a failed media download.
+const MAX_MEDIA_ERROR_BYTES: usize = 64 * 1024;
 /// Longest error `code` or `queue_id` copied from a server error body.
 const MAX_ERROR_FIELD_LEN: usize = 64;
 
@@ -40,6 +50,9 @@ const MAX_ERROR_FIELD_LEN: usize = 64;
 ///
 /// Neither HTTP client follows redirects, so a password, API key, or Basic auth header is
 /// never replayed to a `Location` on another host or path.
+///
+/// When the Organization is on a loopback host, neither HTTP client uses a proxy, so
+/// `http_proxy` cannot receive the credentials that such a realm gets over plain HTTP.
 #[derive(Clone)]
 pub struct ZulipClient {
     http: reqwest::Client,
@@ -61,6 +74,9 @@ impl fmt::Debug for ZulipClient {
 
 #[derive(Deserialize)]
 struct ErrorBody {
+    /// `"error"` in every Zulip error body.
+    #[serde(default)]
+    result: Option<String>,
     #[serde(default)]
     code: Option<String>,
     #[serde(default)]
@@ -87,8 +103,8 @@ impl ZulipClient {
         }
         let realm_url = normalize_realm_url(credentials.realm_url.clone())?;
         Ok(Self {
-            http: build_http()?,
-            media_http: build_media_http()?,
+            http: build_http(&realm_url)?,
+            media_http: build_media_http(&realm_url, MEDIA_READ_TIMEOUT, MEDIA_TRANSFER_TIMEOUT)?,
             realm_url,
             credentials: Some(credentials),
         })
@@ -96,10 +112,11 @@ impl ZulipClient {
 
     /// An unauthenticated client, for `server_settings` and `fetch_api_key` during login.
     pub fn anonymous(realm_url: Url) -> Result<Self, ApiError> {
+        let realm_url = normalize_realm_url(realm_url)?;
         Ok(Self {
-            http: build_http()?,
-            media_http: build_media_http()?,
-            realm_url: normalize_realm_url(realm_url)?,
+            http: build_http(&realm_url)?,
+            media_http: build_media_http(&realm_url, MEDIA_READ_TIMEOUT, MEDIA_TRANSFER_TIMEOUT)?,
+            realm_url,
             credentials: None,
         })
     }
@@ -131,11 +148,7 @@ impl ZulipClient {
         if status.is_redirection() {
             return Err(redirect_error(status));
         }
-        let retry_header = resp
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok());
+        let retry_header = retry_after_header(&resp);
         let bytes = read_body_limited(resp, MAX_API_RESPONSE_BYTES).await?;
         if status.is_success() {
             return serde_json::from_slice(&bytes).map_err(|e| {
@@ -204,7 +217,8 @@ impl ZulipClient {
     }
 
     /// `GET /events`, long-polling for up to `timeout` (use the register response's
-    /// `event_queue_longpoll_timeout_secs` plus padding).
+    /// `event_queue_longpoll_timeout_secs` plus padding). See
+    /// [`ZulipClient::get_events_now`] for a request that does not wait.
     pub async fn get_events(
         &self,
         queue_id: &str,
@@ -221,6 +235,23 @@ impl ZulipClient {
                 .timeout(timeout),
         )
         .await
+    }
+
+    /// `GET /events` with `dont_block=true`: the server answers at once, with an empty list when
+    /// no event is waiting. Used to learn whether a queue still works without waiting for the
+    /// next event or heartbeat.
+    pub async fn get_events_now(
+        &self,
+        queue_id: &str,
+        last_event_id: i64,
+    ) -> Result<EventsResponse, ApiError> {
+        let query = [
+            ("queue_id", queue_id.to_owned()),
+            ("last_event_id", last_event_id.to_string()),
+            ("dont_block", "true".to_owned()),
+        ];
+        self.send(self.authed(Method::GET, "events")?.query(&query))
+            .await
     }
 
     /// `DELETE /events`.
@@ -325,16 +356,24 @@ impl ZulipClient {
         Ok(())
     }
 
-    /// `POST /user_uploads` as multipart.
+    /// `POST /user_uploads` as multipart. The timeout grows with the size of `bytes`, so large
+    /// files get through on slow connections.
     pub async fn upload_file(
         &self,
         filename: &str,
         bytes: Vec<u8>,
     ) -> Result<UploadResponse, ApiError> {
+        self.send(self.upload_request(filename, bytes)?).await
+    }
+
+    fn upload_request(&self, filename: &str, bytes: Vec<u8>) -> Result<RequestBuilder, ApiError> {
+        let timeout = upload_timeout(bytes.len());
         let part = reqwest::multipart::Part::bytes(bytes).file_name(filename.to_owned());
         let form = reqwest::multipart::Form::new().part("file", part);
-        self.send(self.authed(Method::POST, "user_uploads")?.multipart(form))
-            .await
+        Ok(self
+            .authed(Method::POST, "user_uploads")?
+            .multipart(form)
+            .timeout(timeout))
     }
 
     /// True if the Account's credentials may be sent with a request for `url`, which may be
@@ -381,7 +420,8 @@ impl ZulipClient {
     /// `url` may be relative to the realm. Credentials are only sent to targets accepted by
     /// [`ZulipClient::is_authorized_media_url`]. Redirects are not followed: a 3xx answer is
     /// an error, and its `Location` (which may carry a signed token) is not reported. Bodies
-    /// over 64 MiB are refused.
+    /// over 64 MiB are refused. A download may take ten minutes in total, but fails after 60 s
+    /// without new bytes.
     pub async fn fetch_authorized_bytes(&self, url: &str) -> Result<Vec<u8>, ApiError> {
         if !Self::is_authorized_media_url(&self.realm_url, url) {
             return Err(ApiError::InvalidUrl(
@@ -399,12 +439,8 @@ impl ZulipClient {
             .basic_auth(&creds.username, Some(creds.api_key.expose_secret()))
             .send()
             .await?;
-        let status = resp.status();
-        if status.is_redirection() {
-            return Err(redirect_error(status));
-        }
-        if !status.is_success() {
-            return Err(map_error(status, None, None));
+        if !resp.status().is_success() {
+            return Err(media_error(resp).await);
         }
         read_body_limited(resp, MAX_MEDIA_RESPONSE_BYTES).await
     }
@@ -454,12 +490,8 @@ impl ZulipClient {
         }
         let target = Url::parse(url).map_err(|e| ApiError::InvalidUrl(e.to_string()))?;
         let resp = self.media_http.get(target).send().await?;
-        let status = resp.status();
-        if status.is_redirection() {
-            return Err(redirect_error(status));
-        }
-        if !status.is_success() {
-            return Err(map_error(status, None, None));
+        if !resp.status().is_success() {
+            return Err(media_error(resp).await);
         }
         read_body_limited(resp, MAX_PUBLIC_MEDIA_RESPONSE_BYTES).await
     }
@@ -539,41 +571,82 @@ impl ZulipClient {
     }
 }
 
-fn build_http() -> Result<reqwest::Client, ApiError> {
-    reqwest::Client::builder()
+/// The settings both HTTP clients share. No redirects, and no proxy for a loopback `realm`:
+/// reqwest would otherwise send `http://localhost` requests through `http_proxy`.
+fn http_builder(realm: &Url) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
         .https_only(false)
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    if is_loopback_host(realm) {
+        builder.no_proxy()
+    } else {
+        builder
+    }
+}
+
+fn build_http(realm: &Url) -> Result<reqwest::Client, ApiError> {
+    http_builder(realm)
+        .timeout(REQUEST_TIMEOUT)
         .build()
         .map_err(ApiError::from)
 }
 
-fn build_media_http() -> Result<reqwest::Client, ApiError> {
-    reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
-        .https_only(false)
-        .redirect(reqwest::redirect::Policy::none())
+/// `read` limits the wait for each piece of a response, and `transfer` the whole request.
+fn build_media_http(
+    realm: &Url,
+    read: Duration,
+    transfer: Duration,
+) -> Result<reqwest::Client, ApiError> {
+    http_builder(realm)
+        .read_timeout(read)
+        .timeout(transfer)
         .build()
         .map_err(ApiError::from)
 }
 
-/// The error for a 3xx answer. The `Location` header is left out: it may name a host the
-/// server wants credentials sent to, or carry a signed token.
+/// The timeout for uploading `len` bytes: [`REQUEST_TIMEOUT`] plus the time they take at
+/// [`MIN_UPLOAD_RATE`]. reqwest's read timeout cannot serve here, since it also runs while the
+/// request body is being sent.
+fn upload_timeout(len: usize) -> Duration {
+    REQUEST_TIMEOUT.saturating_add(Duration::from_secs(len as u64 / MIN_UPLOAD_RATE))
+}
+
 fn redirect_error(status: StatusCode) -> ApiError {
-    ApiError::InvalidUrl(format!(
-        "refusing to follow HTTP {} redirect",
-        status.as_u16()
-    ))
+    ApiError::Redirect {
+        status: status.as_u16(),
+    }
+}
+
+/// `Retry-After` in seconds. The HTTP-date form is ignored.
+fn retry_after_header(resp: &Response) -> Option<u64> {
+    let value = resp.headers().get(reqwest::header::RETRY_AFTER)?;
+    value.to_str().ok()?.trim().parse().ok()
+}
+
+/// The error for a media answer that is not a success. The body is read only where it changes
+/// the error: to tell Zulip's own 401 from a proxy's, and for the `retry-after` of a 429.
+async fn media_error(resp: Response) -> ApiError {
+    let status = resp.status();
+    if status.is_redirection() {
+        return redirect_error(status);
+    }
+    let retry_header = retry_after_header(&resp);
+    let body = match status {
+        StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS => {
+            let bytes = read_body_limited(resp, MAX_MEDIA_ERROR_BYTES).await;
+            bytes.ok().and_then(|b| serde_json::from_slice(&b).ok())
+        }
+        _ => None,
+    };
+    map_error(status, body, retry_header)
 }
 
 /// Reads a response body of at most `limit` bytes. A larger `Content-Length` is refused before
 /// reading, and a body without one stops at the first chunk that crosses the limit.
 async fn read_body_limited(mut resp: Response, limit: usize) -> Result<Vec<u8>, ApiError> {
-    let too_large = || ApiError::Transport(format!("response body exceeds {limit} bytes"));
+    let too_large = || ApiError::BodyTooLarge { limit };
     if resp.content_length().is_some_and(|len| len > limit as u64) {
         return Err(too_large());
     }
@@ -607,7 +680,13 @@ fn map_error(status: StatusCode, body: Option<ErrorBody>, retry_header: Option<u
         };
     }
     match status {
-        StatusCode::UNAUTHORIZED => ApiError::Unauthorized,
+        StatusCode::UNAUTHORIZED => {
+            if body.is_some_and(|b| b.result.as_deref() == Some("error")) {
+                ApiError::Unauthorized
+            } else {
+                ApiError::ProxyUnauthorized
+            }
+        }
         StatusCode::TOO_MANY_REQUESTS => ApiError::RateLimited {
             retry_after_secs: body
                 .and_then(|b| b.retry_after)
@@ -714,7 +793,10 @@ mod tests {
             let Err(err) = result else {
                 panic!("{status}: redirect was treated as success");
             };
-            assert!(matches!(err, ApiError::InvalidUrl(_)), "{status}: {err:?}");
+            assert!(
+                matches!(err, ApiError::Redirect { status: s } if status.starts_with(&s.to_string())),
+                "{status}: {err:?}"
+            );
             let text = format!("{err} {err:?}");
             assert!(!text.contains("LOCATIONSECRET"), "{text}");
             assert!(!text.contains(&target_addr.to_string()), "{text}");
@@ -754,7 +836,7 @@ mod tests {
             match result {
                 Ok(bytes) => assert!(ok && bytes.len() == 2000, "{name}: {} bytes", bytes.len()),
                 Err(err) => assert!(
-                    !ok && matches!(err, ApiError::Transport(_)),
+                    !ok && matches!(err, ApiError::BodyTooLarge { limit: 1000 }),
                     "{name}: {err:?}"
                 ),
             }
@@ -770,8 +852,8 @@ mod tests {
             "http://[::1]:8080",
             "http://localhost:8080",
             "http://LOCALHOST/",
-            "http://zune-dev.localhost:19980",
             "https://chat.example.com",
+            "https://zune-dev.localhost/",
             "https://203.0.113.9/",
         ] {
             assert!(normalize_realm_url(Url::parse(ok)?).is_ok(), "{ok}");
@@ -779,6 +861,9 @@ mod tests {
         for bad in [
             "http://chat.example.com",
             "http://localhost.example.com/",
+            "http://foo.localhost/",
+            "http://zune-dev.localhost:19980",
+            "http://localhost./",
             "http://notlocalhost/",
             "http://10.0.0.1/",
             "http://[::2]/",
@@ -909,6 +994,7 @@ mod tests {
             msg: String::new(),
             queue_id: Some(queue_id.to_owned()),
             retry_after: None,
+            result: None,
         };
         assert!(matches!(
             map_error(StatusCode::BAD_REQUEST, Some(body("BAD_EVENT_QUEUE_ID", "1517975029:0")), None),
@@ -989,6 +1075,7 @@ mod tests {
             msg: "é ".repeat(32 * 1024),
             queue_id: None,
             retry_after: None,
+            result: None,
         };
         let ApiError::Http { message, .. } = map_error(StatusCode::BAD_REQUEST, Some(body), None)
         else {
@@ -1019,6 +1106,7 @@ mod tests {
             msg: "Bad event queue ID: q1".to_owned(),
             queue_id: Some("q1".to_owned()),
             retry_after: None,
+            result: None,
         };
         assert!(matches!(
             map_error(StatusCode::BAD_REQUEST, Some(body), None),
@@ -1029,6 +1117,7 @@ mod tests {
             msg: String::new(),
             queue_id: None,
             retry_after: Some(2.5),
+            result: None,
         };
         assert!(matches!(
             map_error(StatusCode::TOO_MANY_REQUESTS, Some(body), None),
@@ -1051,6 +1140,253 @@ mod tests {
         assert!(matches!(err, Err(ApiError::InvalidUrl(_))));
         let err = client.fetch_authorized_bytes("/api/v1/users/me").await;
         assert!(matches!(err, Err(ApiError::InvalidUrl(_))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_a_zulip_error_body_confirms_a_401() -> Result<(), Box<dyn Error>> {
+        const ZULIP: &str =
+            r#"{"result":"error","msg":"Invalid API key","code":"INVALID_API_KEY"}"#;
+        for (body, confirmed) in [
+            (ZULIP, true),
+            (
+                "<html><body>401 Authorization Required</body></html>",
+                false,
+            ),
+            (r#"{"error":"login required"}"#, false),
+            ("", false),
+        ] {
+            for media in [false, true] {
+                let response = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let (addr, server) = serve_once(response.into_bytes())?;
+                let client = loopback_client(addr)?;
+                let err = if media {
+                    client
+                        .fetch_authorized_bytes("/user_uploads/1/a.png")
+                        .await
+                        .err()
+                } else {
+                    client.get_events_now("q", -1).await.err()
+                };
+                server.join().map_err(|_| "server thread panicked")?;
+                let matched = match err {
+                    Some(ApiError::Unauthorized) => confirmed,
+                    Some(ApiError::ProxyUnauthorized) => !confirmed,
+                    _ => false,
+                };
+                assert!(matched, "{body:?} media={media}: {err:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn media_rate_limits_carry_retry_after() -> Result<(), Box<dyn Error>> {
+        for (header, body) in [
+            ("Retry-After: 7\r\n", ""),
+            ("", r#"{"result":"error","retry-after":6.2}"#),
+        ] {
+            let response = format!(
+                "HTTP/1.1 429 Too Many Requests\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (addr, server) = serve_once(response.into_bytes())?;
+            let err = loopback_client(addr)?
+                .fetch_authorized_bytes("/user_uploads/1/a.png")
+                .await
+                .err();
+            server.join().map_err(|_| "server thread panicked")?;
+            assert!(
+                matches!(
+                    err,
+                    Some(ApiError::RateLimited {
+                        retry_after_secs: Some(7)
+                    })
+                ),
+                "{err:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_events_now_asks_the_server_not_to_block() -> Result<(), Box<dyn Error>> {
+        let body = r#"{"result":"success","msg":"","events":[]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (addr, server) = serve_once(response.into_bytes())?;
+        let events = loopback_client(addr)?.get_events_now("q:1", 7).await?;
+        assert!(events.events.is_empty());
+        let request = server.join().map_err(|_| "server thread panicked")?;
+        let request = String::from_utf8_lossy(&request);
+        let line = request.lines().next().unwrap_or_default();
+        assert!(
+            line.starts_with("GET /api/v1/events?")
+                && line.contains("last_event_id=7")
+                && line.contains("dont_block=true"),
+            "{line}"
+        );
+        Ok(())
+    }
+
+    /// A client with credentials for a server on `addr`.
+    fn loopback_client(addr: SocketAddr) -> Result<ZulipClient, Box<dyn Error>> {
+        Ok(ZulipClient::new(Credentials {
+            realm_url: Url::parse(&format!("http://{addr}/"))?,
+            username: "tester@zune.test".to_owned(),
+            api_key: SecretString::new("k"),
+        })?)
+    }
+
+    #[test]
+    fn transfer_timeouts_leave_room_for_slow_links() -> Result<(), Box<dyn Error>> {
+        const MEGABIT_PER_SEC: u64 = 1_000_000 / 8;
+        let at_one_megabit = |bytes: usize| Duration::from_secs(bytes as u64 / MEGABIT_PER_SEC);
+        assert!(MEDIA_TRANSFER_TIMEOUT > at_one_megabit(MAX_MEDIA_RESPONSE_BYTES));
+
+        let client = loopback_client(SocketAddr::from(([127, 0, 0, 1], 9)))?;
+        for (len, at_least, at_most) in [
+            (0, REQUEST_TIMEOUT, REQUEST_TIMEOUT),
+            (
+                25 << 20,
+                at_one_megabit(25 << 20) * 2,
+                Duration::from_secs(600),
+            ),
+        ] {
+            let request = client.upload_request("a.bin", vec![0; len])?.build()?;
+            let timeout = request
+                .timeout()
+                .copied()
+                .ok_or("upload without a timeout")?;
+            assert!(
+                (at_least..=at_most).contains(&timeout),
+                "{len}: {timeout:?}"
+            );
+        }
+
+        // Ordinary calls keep the client's own 60 s, and an upload does not run into a read
+        // timeout, which reqwest also counts while the request body is still going out.
+        let request = client.authed(Method::GET, "messages")?.build()?;
+        assert_eq!(request.timeout(), None);
+        let api = format!("{:?}", client.http);
+        assert!(
+            api.contains("TotalTimeout: 60s") && !api.contains("read_timeout"),
+            "{api}"
+        );
+        let media = format!("{:?}", client.media_http);
+        assert!(
+            media.contains("TotalTimeout: 600s") && media.contains("read_timeout: 60s"),
+            "{media}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn media_downloads_end_when_bytes_stop_not_when_they_are_slow()
+    -> Result<(), Box<dyn Error>> {
+        let read = Duration::from_millis(600);
+        for stall in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let addr = listener.local_addr()?;
+            let server = thread::spawn(move || -> io::Result<()> {
+                let mut stream = accept_within_deadline(&listener)?;
+                read_request(&mut stream);
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n")?;
+                // Eight bytes over 1.2 s, twice the read timeout.
+                for sent in 0..8 {
+                    if stall && sent == 4 {
+                        thread::sleep(Duration::from_millis(1500));
+                    }
+                    stream.write_all(b"x")?;
+                    thread::sleep(Duration::from_millis(150));
+                }
+                Ok(())
+            });
+            let mut client = loopback_client(addr)?;
+            client.media_http = build_media_http(&client.realm_url, read, Duration::from_secs(20))?;
+            let result = client.fetch_authorized_bytes("/user_uploads/1/a.png").await;
+            // A client that gave up closes the socket, so the server may fail to write.
+            let _ = server.join().map_err(|_| "server thread panicked")?;
+            if stall {
+                assert!(matches!(result, Err(ApiError::Transport(_))), "{result:?}");
+            } else {
+                assert_eq!(result?, b"xxxxxxxx");
+            }
+        }
+        Ok(())
+    }
+
+    const PROXY_TEST_REALM: &str = "ZAPI_PROXY_TEST_REALM";
+
+    /// The child half of `a_loopback_realm_ignores_http_proxy`. It does nothing without the
+    /// realm URL in the environment, as in a normal test run.
+    #[tokio::test]
+    async fn proxy_child_fetches_from_the_realm() -> Result<(), Box<dyn Error>> {
+        let Ok(realm) = std::env::var(PROXY_TEST_REALM) else {
+            return Ok(());
+        };
+        let client = ZulipClient::new(Credentials {
+            realm_url: Url::parse(&realm)?,
+            username: "tester@zune.test".to_owned(),
+            api_key: SecretString::new("k"),
+        })?;
+        client.get_events_now("q", -1).await?;
+        assert_eq!(
+            client.fetch_authorized_bytes("/user_uploads/1/a").await?,
+            b"ok"
+        );
+        Ok(())
+    }
+
+    /// Runs the test above in a child process, because `http_proxy` is read from the
+    /// environment and changing this process's environment would affect the other tests.
+    #[test]
+    fn a_loopback_realm_ignores_http_proxy() -> Result<(), Box<dyn Error>> {
+        let origin = TcpListener::bind("127.0.0.1:0")?;
+        let proxy = TcpListener::bind("127.0.0.1:0")?;
+        proxy.set_nonblocking(true)?;
+        let realm = format!("http://{}/", origin.local_addr()?);
+        let proxy_url = format!("http://{}/", proxy.local_addr()?);
+        let server = thread::spawn(move || -> io::Result<()> {
+            for body in [r#"{"result":"success","msg":"","events":[]}"#, "ok"] {
+                let mut stream = accept_within_deadline(&origin)?;
+                read_request(&mut stream);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes())?;
+            }
+            Ok(())
+        });
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "client::tests::proxy_child_fetches_from_the_realm",
+            ])
+            .env(PROXY_TEST_REALM, &realm)
+            .env("http_proxy", &proxy_url)
+            .env("HTTP_PROXY", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(
+            stdout.contains("1 passed"),
+            "the child ran no test: {stdout}"
+        );
+        server.join().map_err(|_| "server thread panicked")??;
+        match proxy.accept() {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            other => panic!("the proxy was contacted: {other:?}"),
+        }
         Ok(())
     }
 }

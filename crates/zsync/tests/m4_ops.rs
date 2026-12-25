@@ -124,13 +124,6 @@ impl Harness {
 
     /// Stops the supervisor, drains every signal, and asserts that none was an error.
     async fn finish(self) -> TestResult {
-        let errors = self.finish_with_errors().await?;
-        assert!(errors.is_empty(), "unexpected sync errors: {errors:?}");
-        Ok(())
-    }
-
-    /// Stops the supervisor, drains every signal, and returns the `SyncSignal::Error` texts.
-    async fn finish_with_errors(self) -> Result<Vec<String>, Box<dyn Error>> {
         let Self {
             server,
             client: _,
@@ -146,8 +139,9 @@ impl Harness {
                 _ => None,
             })
             .collect();
+        assert!(errors.is_empty(), "unexpected sync errors: {errors:?}");
         server.shutdown().await;
-        Ok(errors)
+        Ok(())
     }
 
     /// Waits for the first signal `pick` accepts.
@@ -362,8 +356,12 @@ async fn fetch_feed_reports_a_server_error_without_the_query() -> TestResult {
         query: GetMessagesQuery::newest(vec![NarrowTerm::search("SECRETQUERY")], 50),
     })?;
     let err = h
-        .wait_for("Error", |s| match s {
-            SyncSignal::Error(e) => Some(e.clone()),
+        .wait_for("FeedFailed", |s| match s {
+            SyncSignal::FeedFailed { view, error } => {
+                assert!(matches!(view, ActiveView::Search { query } if query == "SECRETQUERY"));
+                assert!(!format!("{s:?}").contains("SECRETQUERY"), "{s:?}");
+                Some(error.clone())
+            }
             _ => None,
         })
         .await?;
@@ -376,9 +374,8 @@ async fn fetch_feed_reports_a_server_error_without_the_query() -> TestResult {
             .any(|s| matches!(s, SyncSignal::FeedLoaded { .. })),
         "a failed fetch reported a feed: {signals:?}"
     );
-    let errors = h.finish_with_errors().await?;
-    assert_eq!(errors, vec![err]);
-    Ok(())
+    // A failed fetch has its own signal and is not reported a second time.
+    h.finish().await
 }
 
 #[tokio::test]

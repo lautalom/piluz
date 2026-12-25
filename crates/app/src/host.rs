@@ -1469,6 +1469,11 @@ impl AppHost {
             SyncSignal::Error(summary) => {
                 tracing::warn!(account = %id, error = %summary, "sync error");
             }
+            SyncSignal::HistoryFailed { error, .. }
+            | SyncSignal::FeedFailed { error, .. }
+            | SyncSignal::TopicsFailed { error, .. } => {
+                tracing::debug!(account = %id, error = %error, "fetch failed");
+            }
             SyncSignal::SendFinished { key, result } => {
                 self.reduce_and_run(ModelInput::SendFinished(SendFinished {
                     account: id,
@@ -3280,7 +3285,10 @@ mod tests {
                 id.clone(),
                 SyncSignal::MediaFetched {
                     url,
-                    result: Err("HTTP 404".to_owned()),
+                    result: Err(zsync::MediaFetchError {
+                        kind: zsync::MediaFetchErrorKind::Permanent,
+                        message: "HTTP 404".to_owned(),
+                    }),
                 },
             );
         }

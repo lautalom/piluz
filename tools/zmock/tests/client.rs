@@ -866,7 +866,10 @@ async fn authorized_downloads_do_not_follow_redirects() -> TestResult {
         .fetch_authorized_bytes("/user_uploads/1/ab/cat.png")
         .await
         .err();
-    assert!(matches!(err, Some(ApiError::InvalidUrl(_))), "got {err:?}");
+    assert!(
+        matches!(err, Some(ApiError::Redirect { status: 302 })),
+        "got {err:?}"
+    );
     let text = err.map(|e| e.to_string()).unwrap_or_default();
     assert!(!text.contains("signed-secret"), "{text}");
     assert!(!text.contains(&thief_addr.port().to_string()), "{text}");
@@ -1772,6 +1775,50 @@ async fn submessage_ids_continue_after_fixture_submessages() -> TestResult {
                                    "msg_type": "widget", "content": "{}"}]);
     s.add_message(extra);
     assert_eq!(s.append_submessage_as(900, 11, "widget", "{}"), Some(51));
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn long_poll_fault_spares_every_other_request() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let (queue, last) = register_queue(&c).await?;
+    let waiter = tokio::spawn({
+        let c = c.clone();
+        let queue = queue.clone();
+        async move { c.get_events(&queue, last, Duration::from_secs(30)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = Instant::now();
+    s.set_long_poll_fault(Some(Fault::Status(504)));
+    let is_504 = |err| matches!(err, Some(ApiError::Http { status: 504, .. }));
+    assert!(is_504(waiter.await?.err()));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(is_504(c.get_events(&queue, last, POLL).await.err()));
+    assert!(c.get_events_now(&queue, last).await?.events.is_empty());
+    register_queue(&c).await?;
+
+    s.set_long_poll_fault(None);
+    s.post_as(11, "Mock Friend", 5, "t", "<p>x</p>", &[]);
+    assert_eq!(c.get_events(&queue, last, POLL).await?.events.len(), 1);
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrade_names_the_new_feature_level_in_the_event_and_later_responses() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let (queue, last) = register_queue(&c).await?;
+    s.inject_upgrade(518);
+    let events = c.get_events(&queue, last, POLL).await?.events;
+    assert!(
+        matches!(&events[..], [e] if matches!(&e.event, ZulipEvent::Restart(raw)
+            if raw.fields["zulip_feature_level"] == 518))
+    );
+    let reg = c.register(&RegisterRequest::default()).await?;
+    assert_eq!(reg.zulip_feature_level, 518);
     s.shutdown().await;
     Ok(())
 }
@@ -2965,7 +3012,7 @@ async fn public_media_redirects_are_not_followed() -> TestResult {
     let Err(err) = result else {
         panic!("redirect was treated as success");
     };
-    assert!(matches!(err, ApiError::InvalidUrl(_)), "{err:?}");
+    assert!(matches!(err, ApiError::Redirect { status: 302 }), "{err:?}");
     assert!(!format!("{err} {err:?}").contains("LOCATIONSECRET"));
     let seen = s.public_emoji_requests();
     assert_eq!(seen.len(), 1, "{seen:?}");
@@ -2988,7 +3035,10 @@ async fn public_media_over_two_mib_is_refused() -> TestResult {
     );
     let over = s.url().join("public_emoji/over.png")?;
     let err = c.fetch_public_media_bytes(over.as_str()).await.err();
-    assert!(matches!(err, Some(ApiError::Transport(_))), "{err:?}");
+    assert!(
+        matches!(err, Some(ApiError::BodyTooLarge { limit: LIMIT })),
+        "{err:?}"
+    );
     s.shutdown().await;
     Ok(())
 }
@@ -3059,6 +3109,97 @@ async fn register_reports_inactive_users_and_other_channels() -> TestResult {
     let reg = client(&s)?.register(&RegisterRequest::default()).await?;
     assert_eq!(reg.realm_non_active_users, Some(Vec::new()));
     assert_eq!(reg.never_subscribed, Some(Vec::new()));
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_faults_look_like_a_proxy() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let (queue, last) = register_queue(&c).await?;
+    s.push_fault(Fault::GatewayStatus(401));
+    let err = c.get_events_now(&queue, last).await.err();
+    assert!(
+        matches!(err, Some(ApiError::ProxyUnauthorized)),
+        "got {err:?}"
+    );
+    s.push_fault(Fault::Status(401));
+    let err = c.get_events_now(&queue, last).await.err();
+    assert!(matches!(err, Some(ApiError::Unauthorized)), "got {err:?}");
+    s.push_fault(Fault::Redirect {
+        location: "https://login.zune.test/?next=SECRETNEXT".to_owned(),
+    });
+    let err = c.get_events_now(&queue, last).await.err();
+    assert!(
+        matches!(err, Some(ApiError::Redirect { status: 302 })),
+        "got {err:?}"
+    );
+    assert!(!format!("{err:?}").contains("SECRETNEXT"));
+    // The queue is still there, and an empty one answers without waiting.
+    let started = Instant::now();
+    assert!(c.get_events_now(&queue, last).await?.events.is_empty());
+    assert!(started.elapsed() < Duration::from_secs(1));
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_and_directory_helpers_queue_events_that_zapi_parses() -> TestResult {
+    use zapi::{RealmUserEvent, StreamChange, StreamEvent};
+
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let (queue, last) = register_queue(&c).await?;
+    s.inject_restart();
+    s.add_realm_user(40, "New Person", false);
+    s.rename_realm_user(40, "Renamed Person");
+    s.set_realm_user_active(40, false);
+    s.remove_realm_user(40, "Renamed Person");
+    s.create_channel(50, "design");
+    s.update_channel(50, "design", "name", json!("Design"));
+    s.update_channel(50, "Design", "is_archived", json!(true));
+    s.delete_channel(50);
+    let events = c.get_events(&queue, last, POLL).await?.events;
+    assert_eq!(events.len(), 9);
+    assert!(
+        matches!(&events[0].event, ZulipEvent::Restart(raw) if raw.fields["zulip_feature_level"] == 517)
+    );
+    let users: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            ZulipEvent::RealmUser(raw) => raw.parse_realm_user(),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(&users[..], [
+            RealmUserEvent::Add(added),
+            RealmUserEvent::Update(renamed),
+            RealmUserEvent::Update(deactivated),
+            RealmUserEvent::Remove { user_id: 40 },
+        ] if added.full_name == "New Person"
+            && renamed.full_name.as_deref() == Some("Renamed Person")
+            && renamed.is_active.is_none()
+            && deactivated.is_active == Some(false)),
+        "{users:?}"
+    );
+    let channels: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            ZulipEvent::Stream(raw) => raw.parse_stream(),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(&channels[..], [
+            StreamEvent::Create(created),
+            StreamEvent::Update { stream_id: 50, change: StreamChange::Name(name) },
+            StreamEvent::Update { stream_id: 50, change: StreamChange::Archived(true) },
+            StreamEvent::Delete(deleted),
+        ] if created[0].name == "design" && name == "Design" && deleted == &[50]),
+        "{channels:?}"
+    );
     s.shutdown().await;
     Ok(())
 }

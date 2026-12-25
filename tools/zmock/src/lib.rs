@@ -20,7 +20,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -61,6 +61,10 @@ pub enum Fault {
     DropConnection,
     /// Answer with this status and a Zulip-style JSON error body.
     Status(u16),
+    /// Answer with this status and an HTML body, as a reverse proxy in front of Zulip would.
+    GatewayStatus(u16),
+    /// Answer 302 with this `Location`, as a proxy does to show a maintenance or sign-in page.
+    Redirect { location: String },
     /// Answer 429 with a `Retry-After` header and a `retry-after` body field.
     RateLimit { retry_after_secs: u64 },
     /// Wait, then handle the request normally.
@@ -308,7 +312,8 @@ impl MockServer {
     /// are woken and end with the same fault, so a long-poll does not outlive the start of
     /// an outage. Per fault:
     ///
-    /// - `DropConnection`, `Status`, and `RateLimit` answer every request that way.
+    /// - `DropConnection`, `Status`, `GatewayStatus`, `Redirect`, and `RateLimit` answer every
+    ///   request that way.
     /// - `BadEventQueueId` answers every request, `POST /register` included, with HTTP 400
     ///   `BAD_EVENT_QUEUE_ID`.
     /// - `Delay` delays every new request and then serves it normally; waiting long-polls
@@ -322,11 +327,116 @@ impl MockServer {
         self.shared.notify();
     }
 
+    /// Starts or ends a fault for every `GET /events` that waits for events, as from a gateway
+    /// that refuses long requests. Polls with `dont_block=true` and all other requests are served
+    /// normally. Long-polls already waiting end with the same fault, except for `Delay`. A
+    /// blackout takes precedence.
+    pub fn set_long_poll_fault(&self, fault: Option<Fault>) {
+        self.mutate(|st| st.long_poll_fault = fault);
+    }
+
     /// Marks every queue expired and wakes waiting long-polls, which then get
     /// `BAD_EVENT_QUEUE_ID`.
     pub fn expire_all_queues(&self) {
         self.shared.lock().expire_all();
         self.shared.notify();
+    }
+
+    /// Queues `event` on every live queue. Any `id` in it is replaced.
+    pub fn broadcast_event(&self, event: Value) {
+        self.mutate(|st| st.broadcast(&event));
+    }
+
+    /// Queues the `restart` event Zulip sends to every queue after its Tornado process
+    /// restarts. The queues themselves survive, as they do on a real server.
+    pub fn inject_restart(&self) {
+        self.mutate(State::restart);
+    }
+
+    /// [`MockServer::inject_restart`] after an upgrade: the event and every later response name
+    /// `feature_level`. The version string stays the same.
+    pub fn inject_upgrade(&self, feature_level: u32) {
+        self.mutate(|st| {
+            st.config.feature_level = feature_level;
+            st.restart();
+        });
+    }
+
+    /// Queues `realm_user` with `op: "add"`, as when someone joins the Organization. This and
+    /// the other `realm_user` and `stream` helpers only send events: later registrations do
+    /// not reflect them.
+    pub fn add_realm_user(&self, user_id: u64, full_name: &str, is_bot: bool) {
+        self.realm_user_event(
+            "add",
+            json!({
+                "user_id": user_id,
+                "full_name": full_name,
+                "email": format!("user{user_id}@zune.test"),
+                "is_bot": is_bot,
+                "is_active": true,
+                "avatar_url": null,
+            }),
+        );
+    }
+
+    /// Queues `realm_user` with `op: "update"` for a new name.
+    pub fn rename_realm_user(&self, user_id: u64, full_name: &str) {
+        self.realm_user_event(
+            "update",
+            json!({"user_id": user_id, "full_name": full_name}),
+        );
+    }
+
+    /// Queues `realm_user` with `op: "update"` for a deactivation or reactivation.
+    pub fn set_realm_user_active(&self, user_id: u64, is_active: bool) {
+        self.realm_user_event(
+            "update",
+            json!({"user_id": user_id, "is_active": is_active}),
+        );
+    }
+
+    /// Queues `realm_user` with `op: "remove"`.
+    pub fn remove_realm_user(&self, user_id: u64, full_name: &str) {
+        self.realm_user_event(
+            "remove",
+            json!({"user_id": user_id, "full_name": full_name}),
+        );
+    }
+
+    fn realm_user_event(&self, op: &str, person: Value) {
+        self.broadcast_event(json!({"type": "realm_user", "op": op, "person": person}));
+    }
+
+    /// Queues `stream` with `op: "create"` for one Channel.
+    pub fn create_channel(&self, channel_id: u64, name: &str) {
+        self.broadcast_event(json!({
+            "type": "stream",
+            "op": "create",
+            "streams": [{"stream_id": channel_id, "name": name, "invite_only": false}],
+        }));
+    }
+
+    /// Queues `stream` with `op: "update"`. `name` is the Channel's name before the change;
+    /// use `property` `"name"` for a rename and `"is_archived"` to archive.
+    pub fn update_channel(&self, channel_id: u64, name: &str, property: &str, value: Value) {
+        self.broadcast_event(json!({
+            "type": "stream",
+            "op": "update",
+            "stream_id": channel_id,
+            "name": name,
+            "property": property,
+            "value": value,
+        }));
+    }
+
+    /// Queues `stream` with `op: "delete"` for one Channel.
+    pub fn delete_channel(&self, channel_id: u64) {
+        self.broadcast_event(json!({
+            "type": "stream",
+            "op": "delete",
+            "streams": [{"stream_id": channel_id}],
+            "stream_ids": [channel_id],
+        }));
     }
 
     /// Runs `f` on the state, then wakes long-polls so queued events go out.
