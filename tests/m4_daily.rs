@@ -536,6 +536,18 @@ fn virtual_views_search_star_and_mark_channel_read() {
     assert!(poll_until(&mut host, LIVE_TIMEOUT, |h| {
         active(h).starred_ids.contains(&MessageId(plain))
     }));
+    // The star shows before `POST /messages/flags` lands, and the Starred feed comes from the
+    // server.
+    let deadline = Instant::now() + LIVE_TIMEOUT;
+    let mut server_starred = false;
+    while !server_starred && Instant::now() < deadline {
+        poll_for(&mut host, Duration::from_millis(20));
+        server_starred = fresh_register(&rt, &server)
+            .starred_messages
+            .unwrap_or_default()
+            .contains(&plain);
+    }
+    assert!(server_starred, "server never starred {plain}");
     load_feed(&mut host, UiAction::OpenView(ActiveView::Starred));
     assert_eq!(feed_ids(&host), vec![MessageId(plain), MessageId(starred)]);
     assert_eq!(
