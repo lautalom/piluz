@@ -1,5 +1,7 @@
 //! Reads the size of an image from its header, without decoding it.
 
+use rune::ImageLimits;
+
 /// Sources above this many pixels are decoded one at a time.
 const LARGE_SOURCE_PIXELS: u64 = 2_000_000;
 
@@ -11,6 +13,18 @@ pub(super) fn is_large_image_source(bytes: &[u8]) -> bool {
             u64::from(width) * u64::from(height) > LARGE_SOURCE_PIXELS
         }
         _ => true,
+    }
+}
+
+/// Width and height of the picture in `bytes` as it will be drawn, read from its header under
+/// `limits`. A photo that its EXIF data turns by 90 degrees has them swapped. `None` when they
+/// cannot be read, there are no pixels, or Rune refuses the header.
+pub(super) fn upright_dimensions(bytes: &[u8], limits: ImageLimits) -> Option<(u32, u32)> {
+    let (width, height) = dimensions(bytes).filter(|(w, h)| *w > 0 && *h > 0)?;
+    // `None` for a format whose orientation Rune only learns by decoding it.
+    match rune::probe_raster(bytes, limits).ok()?.upright_size {
+        Some([w, h]) if (w, h) == (height, width) => Some((height, width)),
+        _ => Some((width, height)),
     }
 }
 
@@ -261,6 +275,45 @@ mod tests {
         assert!(unknown.len() > 200, "{}", unknown.len());
         for bytes in unknown {
             assert!(is_large_image_source(&bytes), "{bytes:?}");
+        }
+    }
+
+    /// `jpeg` with an EXIF segment that states `orientation`.
+    fn turned(jpeg: &[u8], orientation: u8) -> Vec<u8> {
+        let mut out = vec![0xff, 0xd8, 0xff, 0xe1, 0, 34];
+        out.extend(b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0");
+        out.extend([orientation, 0, 0, 0, 0, 0, 0]);
+        out.extend(&jpeg[2..]);
+        out
+    }
+
+    #[test]
+    fn a_picture_is_measured_as_it_is_drawn() {
+        let limits = ImageLimits::new();
+        let photo = jpeg(0xc0, 400, 300);
+        assert_eq!(upright_dimensions(&photo, limits), Some((400, 300)));
+        assert_eq!(upright_dimensions(&png(400, 300), limits), Some((400, 300)));
+        for (orientation, size) in [
+            (1, (400, 300)),
+            (3, (400, 300)),
+            (6, (300, 400)),
+            (8, (300, 400)),
+        ] {
+            let photo = turned(&photo, orientation);
+            assert_eq!(dimensions(&photo), Some((400, 300)));
+            assert_eq!(
+                upright_dimensions(&photo, limits),
+                Some(size),
+                "{orientation}"
+            );
+        }
+        for bytes in [
+            Vec::new(),
+            b"not an image".to_vec(),
+            png(0, 100),
+            png(100, 0),
+        ] {
+            assert_eq!(upright_dimensions(&bytes, limits), None, "{bytes:?}");
         }
     }
 }

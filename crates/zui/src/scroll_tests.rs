@@ -3,6 +3,9 @@
 use rune::Runtime;
 use zmodel::{ActiveView, AppState, ConversationKey, MessageId, MessageView};
 
+use rune::Pixels;
+use zrender::{Block, RenderDoc};
+
 use crate::tests::{frames, runtime};
 use crate::{PiluzViewState, demo_app_state};
 
@@ -236,4 +239,125 @@ fn a_tall_conversation_opens_at_its_newest_message() {
     frames(&mut rt, 60);
     assert!(first.is_some_and(|y| y > 300.0), "{first:?}");
     assert_eq!(top_of(&rt, "m30"), first, "it moved after the first frame");
+}
+
+const IMAGE: &str = "https://chat.zune.test/user_uploads/thumbnail/2/ab/meme.png/840x560.webp";
+/// The size of [`IMAGE`]: 320 pt high on screen, where a placeholder of unknown size takes 180.
+const IMAGE_SIZE: (u32, u32) = (300, 320);
+
+/// A Conversation of 60 messages whose message 30 is [`IMAGE`], without a size from the server.
+fn with_an_image() -> Runtime<PiluzViewState> {
+    let mut app = demo_app_state();
+    let conv = open_conversation(&app);
+    let mut views = messages(&conv, 1..=60);
+    views[29].body = RenderDoc {
+        blocks: vec![Block::Image {
+            src: IMAGE.to_owned(),
+            href: None,
+            alt: String::new(),
+            dimensions: None,
+            placeholder: false,
+        }],
+    };
+    let window = &mut app.accounts[0].messages;
+    window.reset(Some(conv));
+    window.finish_resync(views, true);
+    runtime(PiluzViewState::from_app_state(&app))
+}
+
+/// Scrolls up until message 30 starts `top` or less above the top of the message list.
+fn scroll_to_the_image(rt: &mut Runtime<PiluzViewState>, top: f32) {
+    let Some((x, y)) = rt.find("messages") else {
+        panic!("no message list");
+    };
+    rt.pointer_move(x, y);
+    for _ in 0..400 {
+        if top_of(rt, "m30").is_some_and(|y| y >= -top) {
+            break;
+        }
+        rt.wheel(x, y, 10.0);
+        frames(rt, 1);
+    }
+    frames(rt, 60);
+    let at = top_of(rt, "m30");
+    assert!(
+        at.is_some_and(|y| (-top..-top + 15.0).contains(&y)),
+        "{at:?}"
+    );
+}
+
+fn decode_the_image(rt: &mut Runtime<PiluzViewState>) {
+    let (w, h) = IMAGE_SIZE;
+    let pixels = Pixels::from_rgba(w, h, vec![200; (w * h * 4) as usize]);
+    rt.update(move |s, _tx| s.insert_media(IMAGE.to_owned(), pixels, 0));
+}
+
+/// The height of message 30's row, with the space below it.
+fn image_row(rt: &Runtime<PiluzViewState>) -> Option<f32> {
+    Some(top_of(rt, "m31")? - top_of(rt, "m30")?)
+}
+
+/// Checks that message 32, which is in view, does not move for a second.
+fn assert_still(rt: &mut Runtime<PiluzViewState>, before: Option<f32>, what: &str) {
+    for frame in 0..60 {
+        frames(rt, 1);
+        let now = top_of(rt, "m32");
+        assert!(
+            before.zip(now).is_some_and(|(b, n)| (b - n).abs() <= 1.0),
+            "{what}, frame {frame}: from {before:?} to {now:?}"
+        );
+    }
+}
+
+#[test]
+fn an_image_that_grows_above_the_view_moves_nothing_in_it() {
+    let mut rt = with_an_image();
+    // The row is 220 pt high, all of it above the view.
+    scroll_to_the_image(&mut rt, 250.0);
+    let row = image_row(&rt);
+    let before = top_of(&rt, "m32");
+    decode_the_image(&mut rt);
+    assert_still(&mut rt, before, "decoded");
+    let grown = image_row(&rt).zip(row).map(|(now, was)| now - was);
+    assert_eq!(grown, Some(140.0));
+}
+
+/// Rune holds the top of the first row in view, so what is below an image in that row moves when
+/// the image grows (`docs/rune-gaps.md`, Gap 24). A failure here after a new Rune revision may
+/// mean that the gap is closed.
+#[test]
+fn an_image_of_unknown_size_across_the_top_edge_pushes_the_rest_down() {
+    let mut rt = with_an_image();
+    scroll_to_the_image(&mut rt, 100.0);
+    let before = top_of(&rt, "m32");
+    decode_the_image(&mut rt);
+    frames(&mut rt, 1);
+    let moved = top_of(&rt, "m32").zip(before).map(|(now, was)| now - was);
+    assert_eq!(moved, Some(140.0));
+}
+
+#[test]
+fn an_image_whose_size_is_known_moves_nothing_when_it_is_decoded_or_dropped() {
+    let mut rt = with_an_image();
+    rt.update(|s, _tx| s.note_media_dimensions(IMAGE, IMAGE_SIZE));
+    frames(&mut rt, 2);
+    scroll_to_the_image(&mut rt, 100.0);
+    let row = image_row(&rt);
+    let before = top_of(&rt, "m32");
+    assert_still(&mut rt, before, "loading");
+    decode_the_image(&mut rt);
+    assert_still(&mut rt, before, "decoded");
+
+    // Larger than the memory cap, it is dropped again.
+    rt.update(|s, _tx| {
+        s.insert_media(
+            IMAGE.to_owned(),
+            Pixels::from_rgba(1, 1, vec![0; 4]),
+            crate::MEDIA_BYTE_CAP + 1,
+        );
+        s.media_dimensions.insert(IMAGE.to_owned(), IMAGE_SIZE);
+    });
+    assert!(rt.state.media.is_empty());
+    assert_still(&mut rt, before, "dropped");
+    assert_eq!(image_row(&rt), row);
 }

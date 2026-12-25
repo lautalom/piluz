@@ -1272,17 +1272,21 @@ impl AccountState {
     /// the window are newer (live events or a server fetch) and are kept as they are. A page
     /// older than the whole window can detach it from the live edge, as in
     /// [`MessageWindow::insert_older`].
+    ///
+    /// `found_oldest` says that `messages` starts at the first message of the Conversation. The
+    /// window then does too, unless it starts elsewhere or had no room for that message. Without
+    /// any messages it says nothing.
     pub fn apply_cached_messages(
         &mut self,
         conversation: &ConversationKey,
         messages: Vec<MessageView>,
+        found_oldest: bool,
     ) {
-        let Some(max_id) = messages
+        let ids = messages
             .iter()
             .filter(|m| &m.conversation == conversation)
-            .map(|m| m.id)
-            .max()
-        else {
+            .map(|m| m.id);
+        let Some((min_id, max_id)) = ids.clone().min().zip(ids.max()) else {
             return;
         };
         if self.messages.conversation.as_ref() == Some(conversation) {
@@ -1300,6 +1304,10 @@ impl AccountState {
                 for view in new {
                     self.messages.upsert(view);
                 }
+            }
+            let front = self.messages.id_range().map(|(oldest, _)| oldest);
+            if found_oldest && front == Some(min_id) {
+                self.messages.set_found_oldest(true);
             }
         }
         self.note_conversation(conversation, max_id);

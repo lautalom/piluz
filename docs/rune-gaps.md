@@ -168,3 +168,20 @@ Gaps in `anomalyco/rune` at pinned commit `f89a243c4c26616d73d5c2773ac441ced71c4
 - Source: `crates/rune-update/src/linux/mod.rs:468`, `crates/rune-update/src/macos/mod.rs:395` and `crates/rune-core/src/handoff.rs` at `f89a243c`.
 - Workaround: none. A `piluz://` link from the first start can open its Conversation a second time ([ADR 0007](adr/0007-auto-updater-rune-update.md)).
 - Upstream status: not drafted yet.
+
+## Gap 23: The PNG decoder refuses bytes after the image
+
+- What we needed: show a PNG that has something after its `IEND` chunk. One upload on a real server, `44igtc13qn6c1.png`, has 55,250 bytes there. Browsers ignore them.
+- What is missing: at `f89a243c`, `rune-codecs` returns `CodecError::TrailingData` ("unexpected trailing bytes after compressed data") when anything follows `IEND` (`crates/rune-codecs/src/png/chunks.rs`), so the whole image fails to decode.
+- Workaround: `trim_png_trailing_bytes` in `crates/app/src/host/png.rs` walks the chunks and cuts the file off after a zero-length `IEND`, in place, before `AppHost` hands it to `ImageCache::load_scaled_with_limits`. A file that is not a PNG, ends with `IEND`, or is malformed is passed on as it is. The image cache on disk keeps the original bytes.
+- Upstream status: not drafted yet.
+
+## Gap 24: A row across the top edge of a virtual list pushes the rest down when it grows
+
+- What we needed: an image that is decoded while the reader is below it must not move what is being read.
+- What works: at `f89a243c`, a virtual list holds the top of its first visible row. A row that is entirely above the view can grow without moving anything in it.
+- What is missing: when the row that grows is itself the first visible one, its top is held and everything under the image moves down. An image of unknown size goes from a 320x180 placeholder to 320 pt, which is 140 pt.
+- What we tried: `.scroll_anchor()` on the viewport also looks for an anchor inside a row that starts above the view, but the default `GrowthSpec` then animates the row's height against the correction, and the text jumps up 138 pt and glides back. With `.instant_changes()` on the list as well, text under the image stays in place, a row whose image is still partly in view does not, and new messages lose their growth animation. Neither is used.
+- Source: `crates/rune-runtime/src/runtime/scroll/anchor.rs` and `crates/rune-runtime/src/runtime/commit/apply/growth.rs` at `f89a243c`.
+- Workaround: give the placeholder its final size before the image is decoded. `PiluzViewState::media_dimensions` keeps sizes by URL, taken from the file header as soon as the bytes are read and from the decoded image. What remains is one move per image that the server gave no size for, when its file arrives for the first time while its row is across the top edge. `crates/zui/src/scroll_tests.rs` covers both cases.
+- Upstream status: not drafted yet.

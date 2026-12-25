@@ -1,6 +1,6 @@
 //! The UI projection of the model.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use rune::{Pixels, TextEdit, VisibleRows};
@@ -15,6 +15,8 @@ use crate::composer::{ComposerMode, ComposerState, EditBoxState, EmojiPickerStat
 use crate::dm_picker::{DmPickerState, DmPickerUser};
 use crate::emoji::EmojiEntry;
 use crate::i18n::{self, DEFAULT_LOCALE, Tr, t};
+use crate::render_doc::fit_within;
+use crate::theme::IMAGE_MAX;
 
 /// Topics listed per Channel in the sidebar, most recent first.
 pub const SIDEBAR_TOPIC_CAP: usize = 50;
@@ -22,6 +24,9 @@ pub const SIDEBAR_TOPIC_CAP: usize = 50;
 /// How many bytes of decoded pixels [`PiluzViewState::media`] keeps, counting each image as
 /// [`PiluzViewState::insert_media`] was told.
 pub const MEDIA_BYTE_CAP: usize = 64 * 1024 * 1024;
+
+/// How many image sizes [`PiluzViewState::media_dimensions`] keeps.
+pub const MEDIA_DIMENSIONS_CAP: usize = 2048;
 
 /// Why an image in a message has no pixels and will not get any. An image without an entry in
 /// [`PiluzViewState::media_placeholders`] is still loading.
@@ -660,6 +665,14 @@ pub struct PiluzViewState {
     media_over_cap: BTreeMap<String, usize>,
     /// The images of `media_over_cap` the last visible rows asked for again.
     media_wanted: BTreeSet<String>,
+    /// Width and height of images by URL, from their files. The placeholder of an image whose
+    /// message does not say its size takes it from here, so the messages under it stay in place
+    /// when the image is decoded, dropped for [`MEDIA_BYTE_CAP`], or decoded again. `app` fills it
+    /// through [`PiluzViewState::note_media_dimensions`] and [`PiluzViewState::insert_media`],
+    /// which keep at most [`MEDIA_DIMENSIONS_CAP`], the last ones learned.
+    pub media_dimensions: BTreeMap<String, (u32, u32)>,
+    /// The URLs in `media_dimensions`, first learned first.
+    media_dimensions_order: VecDeque<String>,
     /// Images that will not load, by URL, with the reason their placeholder shows. `app` sets them
     /// through [`PiluzViewState::set_media_placeholder`].
     pub media_placeholders: BTreeMap<String, MediaPlaceholder>,
@@ -781,6 +794,8 @@ impl Default for PiluzViewState {
             media_on_screen: BTreeSet::new(),
             media_over_cap: BTreeMap::new(),
             media_wanted: BTreeSet::new(),
+            media_dimensions: BTreeMap::new(),
+            media_dimensions_order: VecDeque::new(),
             media_placeholders: BTreeMap::new(),
             sign_in_required: BTreeMap::new(),
             open_spoilers: BTreeSet::new(),
@@ -876,6 +891,7 @@ impl fmt::Debug for PiluzViewState {
             .field("status", &self.status)
             .field("media", &self.media.len())
             .field("media_over_cap", &self.media_over_cap.len())
+            .field("media_dimensions", &self.media_dimensions.len())
             .field("media_placeholders", &self.media_placeholders.len())
             .field("sign_in_required", &self.sign_in_required.len())
             .field("open_spoilers", &self.open_spoilers.len())
@@ -1528,9 +1544,46 @@ impl PiluzViewState {
         self.media_placeholders.remove(&url);
         self.media_used.insert(url.clone(), self.media_clock);
         self.media_sizes.insert(url.clone(), bytes);
+        self.store_media_dimensions(&url, pixels.size());
         self.media.insert(url, pixels);
         self.enforce_media_cap(MEDIA_BYTE_CAP);
         self.messages_version = self.messages_version.wrapping_add(1);
+    }
+
+    /// Records the size of the image at `url` as its file states it, before it is decoded. Bumps
+    /// `messages_version` when a message on this view shows the image and its placeholder changes
+    /// size. A size that draws the same as the known one, such as that of an image decoded
+    /// smaller than its file, changes nothing.
+    pub fn note_media_dimensions(&mut self, url: &str, dimensions: (u32, u32)) {
+        let drawn = |(w, h): (u32, u32)| fit_within(w as f32, h as f32, IMAGE_MAX);
+        let same = self.media_dimensions.get(url).is_some_and(|known| {
+            let (known, new) = (drawn(*known), drawn(dimensions));
+            (known.0 - new.0).abs() < 1.0 && (known.1 - new.1).abs() < 1.0
+        });
+        if same || !self.store_media_dimensions(url, dimensions) {
+            return;
+        }
+        let mut messages = self.conversation.messages.iter().flat_map(message_media);
+        if messages.any(|shown| shown == url) {
+            self.messages_version = self.messages_version.wrapping_add(1);
+        }
+    }
+
+    /// Returns false for an image without pixels, whose size is not kept.
+    fn store_media_dimensions(&mut self, url: &str, dimensions: (u32, u32)) -> bool {
+        if dimensions.0 == 0 || dimensions.1 == 0 {
+            return false;
+        }
+        let known = self.media_dimensions.insert(url.to_owned(), dimensions);
+        if known.is_none() {
+            self.media_dimensions_order.push_back(url.to_owned());
+            if self.media_dimensions_order.len() > MEDIA_DIMENSIONS_CAP
+                && let Some(oldest) = self.media_dimensions_order.pop_front()
+            {
+                self.media_dimensions.remove(&oldest);
+            }
+        }
+        true
     }
 
     /// Has the placeholder of the image at `url` say why it does not load. Bumps
@@ -1603,7 +1656,8 @@ impl PiluzViewState {
     }
 
     /// Drops the images no message on this view references any more, and why others among them do
-    /// not load. The disk cache in `app` has the images if the user comes back.
+    /// not load. The disk cache in `app` has the images if the user comes back, and
+    /// `media_dimensions` still has their sizes.
     fn prune_media(&mut self) {
         if self.media.is_empty()
             && self.media_over_cap.is_empty()
@@ -1622,11 +1676,15 @@ impl PiluzViewState {
             .retain(|url, _| referenced.contains(url));
     }
 
-    /// Forgets every decoded image and why others do not load. Returns whether any of it was
-    /// drawn.
+    /// Forgets every decoded image, the sizes of images, and why others do not load. Returns
+    /// whether any of it was drawn.
     pub(crate) fn clear_media(&mut self) -> bool {
-        let had_media = !self.media.is_empty() || !self.media_placeholders.is_empty();
+        let had_media = !self.media.is_empty()
+            || !self.media_placeholders.is_empty()
+            || !self.media_dimensions.is_empty();
         self.media_placeholders.clear();
+        self.media_dimensions.clear();
+        self.media_dimensions_order.clear();
         self.media.clear();
         self.media_used.clear();
         self.media_sizes.clear();
@@ -2301,5 +2359,97 @@ mod tests {
                 api_key: "k3y".to_owned(),
             })
         );
+    }
+
+    /// The size that the placeholder of the only image on `view` is drawn with.
+    fn placeholder_size(view: &PiluzViewState) -> (f32, f32) {
+        let mut rt = crate::tests::runtime(view.clone());
+        crate::tests::frames(&mut rt, 2);
+        let elements = rt.elements();
+        let image = elements
+            .iter()
+            .find(|e| e.role == "link" && e.path.ends_with("/body/b0"));
+        match image {
+            Some(e) => (e.rect[2], e.rect[3]),
+            None => panic!("no image"),
+        }
+    }
+
+    #[test]
+    fn an_image_keeps_its_size_after_its_pixels_are_dropped() {
+        let mut view = view_with_images(1);
+        assert_eq!(placeholder_size(&view), (320.0, 180.0));
+        let pixels = || Pixels::from_rgba(300, 320, vec![0; 300 * 320 * 4]);
+        view.insert_media("u1".to_owned(), pixels(), 0);
+
+        // For the cap.
+        view.enforce_media_cap(0);
+        assert!(view.media.is_empty());
+        assert_eq!(placeholder_size(&view), (300.0, 320.0));
+
+        // Because its message was not shown for a while.
+        view.insert_media("u1".to_owned(), pixels(), 0);
+        let shown = std::mem::take(&mut view.conversation.messages);
+        view.prune_media();
+        assert!(view.media.is_empty() && view.media_over_cap.is_empty());
+        view.conversation.messages = shown;
+        assert_eq!(placeholder_size(&view), (300.0, 320.0));
+
+        // What the server says about the size comes first.
+        if let Block::Image { dimensions, .. } = &mut view.conversation.messages[0].body.blocks[0] {
+            *dimensions = Some((200, 100));
+        }
+        assert_eq!(placeholder_size(&view), (200.0, 100.0));
+    }
+
+    #[test]
+    fn a_size_read_from_a_file_redraws_the_messages_that_show_it() {
+        let mut view = view_with_images(1);
+        let version = view.messages_version;
+        view.note_media_dimensions("elsewhere", (100, 50));
+        view.note_media_dimensions("u1", (0, 50));
+        assert_eq!(view.messages_version, version);
+        assert_eq!(view.media_dimensions.get("u1"), None);
+
+        view.note_media_dimensions("u1", (6000, 4000));
+        assert_eq!(view.messages_version, version + 1);
+        assert_eq!(placeholder_size(&view), (480.0, 320.0));
+        // The same again, and what it was decoded to.
+        view.note_media_dimensions("u1", (6000, 4000));
+        view.note_media_dimensions("u1", (1280, 853));
+        assert_eq!(view.messages_version, version + 1);
+        view.note_media_dimensions("u1", (4000, 6000));
+        assert_eq!(view.messages_version, version + 2);
+    }
+
+    #[test]
+    fn image_sizes_are_bounded_and_belong_to_one_account() {
+        let mut app = crate::demo_app_state();
+        let mut view = PiluzViewState::from_app_state(&app);
+        for i in 0..MEDIA_DIMENSIONS_CAP + 10 {
+            view.note_media_dimensions(&format!("u{i}"), (1, 1));
+            // Learned again, it stays as old as it was.
+            view.note_media_dimensions("u0", (400, 1));
+        }
+        assert_eq!(view.media_dimensions.len(), MEDIA_DIMENSIONS_CAP);
+        assert_eq!(view.media_dimensions_order.len(), MEDIA_DIMENSIONS_CAP);
+        let last = format!("u{}", MEDIA_DIMENSIONS_CAP + 9);
+        assert!(view.media_dimensions.contains_key(&last));
+        assert!(!view.media_dimensions.contains_key("u1"));
+
+        view.sync_from_app_state(&app);
+        assert!(!view.media_dimensions.is_empty(), "the same Account");
+        let mut other = app.accounts[0].clone();
+        other.id = AccountId("other".to_owned());
+        app.active_account = Some(other.id.clone());
+        app.accounts.push(other);
+        view.sync_from_app_state(&app);
+        assert!(view.media_dimensions.is_empty(), "another Account");
+        assert!(view.media_dimensions_order.is_empty());
+
+        view.note_media_dimensions("u1", (1, 1));
+        view.sync_from_app_state(&AppState::default());
+        assert!(view.media_dimensions.is_empty(), "signed out");
+        assert!(view.media_dimensions_order.is_empty());
     }
 }

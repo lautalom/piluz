@@ -1,6 +1,6 @@
 //! Inputs, effects, and the reducer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::Deserialize as _;
@@ -285,6 +285,8 @@ pub struct CachedMessagesLoaded {
     pub account: AccountId,
     pub conversation: ConversationKey,
     pub messages: Vec<MessageView>,
+    /// `messages` starts at the first message of the Conversation, so the server has nothing older.
+    pub found_oldest: bool,
 }
 
 /// The event-queue supervisor's connection state changed.
@@ -854,6 +856,14 @@ pub enum Effect {
         found_oldest: bool,
         live_ids: Vec<MessageId>,
     },
+    /// Remember whether the cache has the first message of `conversation`, for
+    /// [`CachedMessagesLoaded::found_oldest`]. Comes after the effects that store the page that
+    /// said so.
+    SetConversationFoundOldest {
+        account: AccountId,
+        conversation: ConversationKey,
+        found_oldest: bool,
+    },
     /// Fetch the Markdown source of a message for editing; the result comes back as
     /// [`ModelInput::RawMessageLoaded`].
     FetchRawMessage {
@@ -1120,6 +1130,16 @@ impl fmt::Debug for Effect {
                 .field("found_oldest", found_oldest)
                 .field("live_ids", live_ids)
                 .finish(),
+            Effect::SetConversationFoundOldest {
+                account,
+                conversation,
+                found_oldest,
+            } => f
+                .debug_struct("SetConversationFoundOldest")
+                .field("account", account)
+                .field("conversation", &ConversationIds(conversation))
+                .field("found_oldest", found_oldest)
+                .finish(),
             Effect::FetchRawMessage {
                 account,
                 message_id,
@@ -1278,7 +1298,7 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
         }
         ModelInput::CachedMessagesLoaded(c) => {
             if let Some(acct) = state.account_mut(&c.account) {
-                acct.apply_cached_messages(&c.conversation, c.messages);
+                acct.apply_cached_messages(&c.conversation, c.messages, c.found_oldest);
             }
         }
         ModelInput::ConnectionChanged(c) => {
@@ -1724,6 +1744,13 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
     }
     let kept_ids = sorted_ids(messages.iter().map(|m| m.id));
     let live = arrivals(&changes, &h.conversation);
+    let newest = page == HistoryPage::Newest;
+    let save_found_oldest = cache_found_oldest(h.found_oldest, newest, page_min, &kept_ids, &live)
+        .map(|found_oldest| Effect::SetConversationFoundOldest {
+            account: h.account.clone(),
+            conversation: h.conversation.clone(),
+            found_oldest,
+        });
     if resync && h.found_newest && page == HistoryPage::Newest {
         // The window knows only what arrived since it was opened. When the page was requested on
         // an earlier visit, `live` has the rest.
@@ -1740,6 +1767,7 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
             found_newest: h.found_newest,
             keep_live_ids,
         });
+        fx.extend(save_found_oldest);
         return;
     }
     // An empty page that did not reach the oldest message says nothing about any range.
@@ -1851,6 +1879,29 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
             messages,
         });
     }
+    fx.extend(save_found_oldest);
+}
+
+/// Whether the cache has the first message of a Conversation once a page is in it, or `None` when
+/// the page does not say. `found_oldest` is what the server said, `newest` that this is the newest
+/// page, `page_min` its smallest ID, and `kept_ids` all of them. `live` are the messages that came
+/// into the Conversation while the page was in flight.
+fn cache_found_oldest(
+    found_oldest: bool,
+    newest: bool,
+    page_min: Option<MessageId>,
+    kept_ids: &[MessageId],
+    live: &BTreeSet<MessageId>,
+) -> Option<bool> {
+    if !found_oldest {
+        // An older page that stops short of the first message changes nothing.
+        return newest.then_some(false);
+    }
+    // One moved in after the server built the page may be older than the whole page.
+    let missed = live
+        .iter()
+        .any(|id| kept_ids.binary_search(id).is_err() && page_min.is_none_or(|min| *id < min));
+    Some(!missed)
 }
 
 fn narrow_for(acct: &AccountState, conv: &ConversationKey) -> Vec<NarrowTerm> {
@@ -4218,6 +4269,7 @@ mod tests {
                     view(95, &conv, "<p>older</p>"),
                     view(500, &other, "<p>elsewhere</p>"),
                 ],
+                found_oldest: false,
             }),
         );
         let acct = state.active();
@@ -4247,6 +4299,7 @@ mod tests {
                 account: id,
                 conversation: dm.clone(),
                 messages: vec![view(70, &dm, "<p>a</p>"), view(71, &dm, "<p>b</p>")],
+                found_oldest: false,
             }),
         );
         let acct = state.active();

@@ -829,6 +829,9 @@ impl<'a> DocCx<'a> {
                     .child(el().key("pixels").size(w, h).radius(6.0).pixels(px))
             }
             None => {
+                // The sizes are those of the active Organization's images, like the pixels.
+                let known = || self.view.media_dimensions.get(src).copied();
+                let dimensions = dimensions.or_else(|| known().filter(|_| self.foreign.is_none()));
                 let (w, h) = dimensions.map_or((320.0, 180.0), |(w, h)| {
                     fit_within(w as f32, h as f32, IMAGE_MAX)
                 });

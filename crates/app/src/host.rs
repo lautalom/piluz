@@ -3,6 +3,7 @@
 
 mod image_size;
 mod jpeg;
+mod png;
 mod ship;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -44,8 +45,9 @@ use zsync::{
 };
 use zui::{HasViewState, LoginFormState, MediaPlaceholder, PendingUpload, PiluzViewState};
 
-use self::image_size::is_large_image_source;
+use self::image_size::{is_large_image_source, upright_dimensions};
 use self::jpeg::sanitize_jpeg_empty_dht;
+use self::png::trim_png_trailing_bytes;
 pub use self::ship::UrlOpener;
 use self::ship::{ActiveSsoAttempt, CheckedSso, OfferedUpdate, SchemeUpdate, SsoChecked};
 use crate::url_scheme::UrlSchemeController;
@@ -538,6 +540,24 @@ fn stored_rows(messages: &[MessageDto], realm_url: &str) -> Vec<StoredMessage> {
                 .map(|view| StoredMessage::from_view(&view, dto.content.clone()))
         })
         .collect()
+}
+
+/// Whether `rows`, a page of at most `limit` cached messages that ends where it should, starts at
+/// the first message of `conv`. The cache may know that it has that message while the page stops
+/// short of it.
+fn starts_at_the_first_message(
+    store: &AccountStore,
+    conv: &ConversationKey,
+    rows: &[StoredMessage],
+    limit: usize,
+) -> Result<bool, StoreError> {
+    let Some(first) = rows.iter().map(|m| m.id).min() else {
+        return Ok(false);
+    };
+    if !store.conversation_found_oldest(conv)? {
+        return Ok(false);
+    }
+    Ok(rows.len() < limit || store.load_messages_before(conv, first, 1)?.is_empty())
 }
 
 /// Total typing entries across Accounts. A tick only removes entries, so a change in this
@@ -1252,6 +1272,13 @@ impl AppHost {
             .map(|m| stored_to_view(m, &acct.realm_url))
             .collect();
         let count = messages.len();
+        let found_oldest = match starts_at_the_first_message(&res.store, conv, &rows, limit) {
+            Ok(found) => found,
+            Err(err) => {
+                tracing::warn!(account = %id, error = %err, "could not read the history state");
+                false
+            }
+        };
         if count > 0 {
             reduce(
                 &mut self.app_state,
@@ -1259,6 +1286,7 @@ impl AppHost {
                     account: id.clone(),
                     conversation: conv.clone(),
                     messages,
+                    found_oldest,
                 }),
             );
         }
@@ -2387,6 +2415,13 @@ impl AppHost {
                         )
                         .map(|_| ())
                 }),
+                Effect::SetConversationFoundOldest {
+                    account,
+                    conversation,
+                    found_oldest,
+                } => self.with_store(&account, "save the history state", |store| {
+                    store.set_conversation_found_oldest(&conversation, found_oldest)
+                }),
                 Effect::PersistSidebarChange { account, change } => {
                     self.persist_sidebar_change(&account, change);
                 }
@@ -3487,6 +3522,11 @@ impl AppHost {
         if self.app_state.active_account.as_ref() != Some(id) {
             return;
         }
+        // The placeholder takes the size of the image now. A decode can take a while, and the
+        // image would push the messages under it down when it is done.
+        if let Some(dimensions) = upright_dimensions(&bytes, scaled_image_limits()) {
+            self.view.note_media_dimensions(&url, dimensions);
+        }
         let large = is_large_image_source(&bytes);
         if !large || !self.is_decoding_large_image() {
             self.start_decode(id.clone(), url, bytes, large);
@@ -3528,7 +3568,7 @@ impl AppHost {
 
     fn start_decode(&mut self, account: AccountId, url: String, bytes: Vec<u8>, large: bool) {
         if let Some(cache) = &self.image_cache {
-            let bytes = sanitize_jpeg_empty_dht(bytes);
+            let bytes = trim_png_trailing_bytes(sanitize_jpeg_empty_dht(bytes));
             let image = cache.load_scaled_with_limits(
                 bytes,
                 MEDIA_SIDE_PT,
@@ -4830,7 +4870,7 @@ mod tests {
     }
 
     /// A 1x1 PNG.
-    const PNG: &[u8] = &[
+    pub(super) const PNG: &[u8] = &[
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
         0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
         0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
@@ -5067,6 +5107,56 @@ mod tests {
             m.host.poll_once();
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// Uploads can have bytes after the image, which Rune's decoder refuses.
+    #[test]
+    fn a_png_with_trailing_bytes_is_shown() -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let (a, upload) = (m.a.clone(), m.upload.clone());
+        let bytes = [PNG, &[0; 55_250]].concat();
+        m.host.decode_media(&a, upload.clone(), bytes, false);
+        assert!(m.shows(&upload), "{:?}", m.res(&a).media_failed);
+        assert_eq!(m.host.view.media[&upload].size(), (1, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn an_image_has_its_size_before_it_is_decoded() -> Result<(), Box<dyn std::error::Error>> {
+        use super::jpeg::samples::BASELINE;
+        for fetched in [true, false] {
+            let mut m = media_host()?;
+            let (a, b, upload) = (m.a.clone(), m.b.clone(), m.upload.clone());
+            let version = m.host.view.messages_version;
+            let loaded = |m: &mut MediaHost, id: &AccountId| {
+                let signal = SyncSignal::MediaFetched {
+                    url: upload.clone(),
+                    result: Ok(BASELINE.to_vec()),
+                };
+                m.host.on_signal(id.clone(), signal);
+            };
+            // Another Account's image says nothing about this one's.
+            loaded(&mut m, &b);
+            assert!(m.host.view.media_dimensions.is_empty());
+            assert_eq!(m.host.view.messages_version, version);
+
+            if fetched {
+                loaded(&mut m, &a);
+            } else {
+                m.res(&a).media.put(&upload, BASELINE)?;
+                m.host.request_media();
+            }
+            // Only a poll takes the decoded image.
+            assert!(m.host.view.media.is_empty());
+            let known = m.host.view.media_dimensions.get(&upload);
+            assert_eq!(known, Some(&(16, 16)), "fetched {fetched}");
+            assert!(m.host.view.messages_version > version);
+
+            let version = m.host.view.messages_version;
+            loaded(&mut m, &a);
+            assert_eq!(m.host.view.messages_version, version, "known already");
+        }
+        Ok(())
     }
 
     /// Zulip's thumbnails can hold `FF C4 00 02`, which Rune's decoder refuses.

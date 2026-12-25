@@ -4,9 +4,9 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
 
 ## Before the first public release
 
-- [ ] Send the courtesy notice to `support@zulip.com` (ADR 0006) and record the date and any reply.
-- [ ] Ask Kandra Labs about the compatibility phrase (`docs/roadmap.md`, M5).
-- [ ] Confirm that the repository and artifacts contain no Zulip logo or wordmark.
+- [x] Send the courtesy notice to `support@zulip.com` (ADR 0006) and record the date and any reply. (2026-12-25: Emily replied pointing to Zulip's Apache-2.0 license, noting they cannot offer legal advice and welcoming unofficial apps in the Zulip Development Community.)
+- [x] Ask Kandra Labs about the compatibility phrase (`docs/roadmap.md`, M5). (2026-12-25: Emily's reply says they cannot offer legal advice and points to the Apache-2.0 license. Piluz keeps the non-affiliation phrase from ADR 0006.)
+- [x] Confirm that the repository and artifacts contain no Zulip logo or wordmark (2026-12-25). `packaging/`, `crates/` and `README.md` have no such file. The only images in `packaging/` are Piluz's own icons, a letter P. Repeat if an image is added.
 
 ## Version and checks
 
@@ -30,7 +30,7 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
 - [ ] To rotate: generate a seed with `rune-update-sign keygen --out <file>`, ship one release that trusts both public keys, replace the secret, then remove the old public key in a later release. If the old seed leaked, remove its public key in the next build and tell users to reinstall by hand.
 - [ ] `latest.json` has a higher `sequence` than the previous release.
 - [x] The Linux `.tar.zst` has the `bin/piluz` layout `rune-update` unpacks, and the release job signs it under `linux-x86_64`, `linux-x86_64-zst` and `linux-x64-zst`.
-- [ ] `latest.json` lists the Windows `.tar.zst` under `windows-x86_64` and `windows-x64-zst`.
+- [x] `latest.json` lists the Windows `.tar.zst` under `windows-x86_64` and `windows-x64-zst` (2026-12-25: the signing step in `release.yml` passes both targets).
 - [ ] An installed previous version updates to this one on Linux and macOS (ADR 0007 lists the open items).
 
 ## macOS, on a real machine
@@ -45,6 +45,7 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
 - [ ] AppImage: package on a machine with `appimagetool` installed (the hosted runner does not have it), then start the image on Wayland and on X11.
 - [ ] Flatpak: build `packaging/linux/io.piluz.client.yml`, then check login, the Secret Service and notifications inside the sandbox.
 - [x] `desktop-file-validate packaging/linux/io.piluz.client.desktop` passes, and `appstreamcli validate --no-net packaging/linux/io.piluz.client.metainfo.xml` reports nothing except `url-homepage-missing` (2026-12-24). That warning makes `appstreamcli` exit with status 3 until the next item is done.
+- [x] Opt in to `zulip://`, sign in through the browser, and restore the previous handler (2026-12-25, in an isolated Sway session with `gnome-keyring-daemon`). Piluz claimed the scheme with the OS, the browser SSO round trip ended signed in, the callback reached the running instance, and the earlier handler came back.
 - [ ] The metainfo has no homepage URL yet, so `appstreamcli` warns `url-homepage-missing`. Once the public repository URL is published, add it as `<url type="homepage">`, before running `appimagetool`.
 
 ## Windows, on a real machine
@@ -59,7 +60,15 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
 
 ## Size and publishing
 
-- [ ] Record the Piluz binary and installed sizes on Linux and macOS next to the installed size of the current Zulip desktop (Electron) release, with its version number.
+- [x] Record the Piluz binary and installed sizes on Linux and macOS next to the installed size of the current Zulip desktop (Electron) release, with its version number (2026-12-25). In bytes, with Zulip desktop `v5.14.3` (2026-11-25) as downloaded:
+
+  | Platform | Piluz binary | Piluz archives | Zulip desktop `v5.14.3` |
+  |---|---|---|---|
+  | Linux x86_64 (`80fcdeb`) | 48,359,416 | `.tar.gz` 21,705,242, `.tar.zst` 17,019,233 | AppImage 120,529,203, `.deb` 103,263,264 |
+  | macOS arm64 (`5c5ceb0`) | 43,596,464 | `.dmg` 21,244,870, `.app.tar.gz` 19,861,653, `.app.tar.zst` 15,491,088 | `.dmg` 123,486,500, `.zip` 118,781,014 |
+  | Windows x86_64 (`80fcdeb`, unsigned) | 47,499,264 | `.zip` 21,066,702, `.tar.zst` 16,296,481 | not recorded |
+
+  The Linux files were built locally with Rust 1.100.1. CI built the same commit with 1.99.1: 48,379,136 for the Linux binary and 43,579,952 for the macOS one. The Windows files are from CI. The Piluz binary is nearly all of what gets installed; the installed size of Zulip desktop was not measured.
 - [ ] Download the artifacts and run `sha256sum -c SHA256SUMS.txt`.
 - [ ] Add the repository URL to `README.md`.
 - [ ] Publish the draft release.

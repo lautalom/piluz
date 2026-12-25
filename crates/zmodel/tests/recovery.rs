@@ -165,12 +165,22 @@ impl Client {
     }
 
     fn cached(&mut self, conversation: &ConversationKey, ids: impl Iterator<Item = u64>) {
+        self.cached_page(conversation, ids, false);
+    }
+
+    fn cached_page(
+        &mut self,
+        conversation: &ConversationKey,
+        ids: impl Iterator<Item = u64>,
+        found_oldest: bool,
+    ) {
         let view = |id| zmodel::MessageView::from_dto(&message(id), "https://chat.zune.test");
         self.run(ModelInput::CachedMessagesLoaded(
             zmodel::CachedMessagesLoaded {
                 account: id(),
                 conversation: conversation.clone(),
                 messages: ids.map(|id| view(id).unwrap()).collect(),
+                found_oldest,
             },
         ));
     }
@@ -1709,18 +1719,30 @@ fn a_late_page_from_an_earlier_visit_keeps_newer_cached_messages() {
     let fx = client.newest(&conv, (90..101).map(message).collect());
     assert!(matches!(
         &fx[..],
-        [Effect::ReconcileCachedMessages { keep_live_ids, .. }] if *keep_live_ids == ids(&[101, 103])
+        [
+            Effect::ReconcileCachedMessages { keep_live_ids, .. },
+            Effect::SetConversationFoundOldest { .. }
+        ] if *keep_live_ids == ids(&[101, 103])
     ));
 
     // Messages that the page has are not listed twice.
     let fx = client.newest(&conv, (90..104).map(message).collect());
-    assert!(matches!(&fx[..], [Effect::PersistMessages { .. }]));
+    assert!(matches!(
+        &fx[..],
+        [
+            Effect::PersistMessages { .. },
+            Effect::SetConversationFoundOldest { .. }
+        ]
+    ));
     client.register(false, |_| {});
     client.event(message_event(104, &["read"]));
     let fx = client.newest(&conv, (90..105).map(message).collect());
     assert!(matches!(
         &fx[..],
-        [Effect::ReconcileCachedMessages { keep_live_ids, .. }] if keep_live_ids.is_empty()
+        [
+            Effect::ReconcileCachedMessages { keep_live_ids, .. },
+            Effect::SetConversationFoundOldest { .. }
+        ] if keep_live_ids.is_empty()
     ));
 }
 
@@ -2316,4 +2338,124 @@ fn messages_moved_in_below_the_window_can_be_loaded() {
         history_fetches(&client.load_older(&conv, 100)),
         [Anchor::Message(100)]
     );
+}
+
+#[test]
+fn a_cached_page_can_start_at_the_first_message() {
+    let conv = topic("release");
+    let mut client = Client::new();
+    client.open(&conv);
+    client.cached_page(&conv, 100..103, true);
+    assert!(client.found_oldest(), "before the server answers");
+    assert!(client.load_older(&conv, 100).is_empty());
+
+    // Without rows it says nothing, and neither does a page of another Conversation.
+    let mut client = Client::new();
+    client.open(&conv);
+    client.cached_page(&conv, 0..0, true);
+    assert!(!client.found_oldest());
+    client.cached_page(&topic("greetings"), 50..53, true);
+    assert!(!client.found_oldest());
+
+    // The page before the window can say so too, and one that does not know takes nothing back.
+    client.cached(&conv, 100..103);
+    client.cached_page(&conv, 90..100, true);
+    assert!(client.found_oldest());
+    client.cached(&conv, 90..103);
+    assert!(client.found_oldest());
+
+    // The window starts earlier than the page.
+    let mut client = Client::with_open(&conv, 100..110);
+    client.cached_page(&conv, 105..112, true);
+    assert!(!client.found_oldest());
+
+    // The first message does not fit in the window.
+    let mut client = Client::new();
+    client.open(&conv);
+    client.cached_page(&conv, 1..MESSAGE_WINDOW_CAPACITY as u64 + 2, true);
+    assert_eq!(client.window().first(), Some(&2));
+    assert!(!client.found_oldest());
+}
+
+/// The Conversation and the value of each [`Effect::SetConversationFoundOldest`], which has to
+/// come after the page is stored.
+fn saved_found_oldest(fx: &[Effect]) -> Vec<(ConversationKey, bool)> {
+    let stores = |e: &Effect| {
+        matches!(
+            e,
+            Effect::PersistMessages { .. }
+                | Effect::ReconcileCachedMessages { .. }
+                | Effect::ReconcileConversationRange { .. }
+        )
+    };
+    let saves = |e: &Effect| matches!(e, Effect::SetConversationFoundOldest { .. });
+    if let Some(at) = fx.iter().position(saves) {
+        assert!(!fx[at..].iter().any(stores), "{fx:?}");
+    }
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::SetConversationFoundOldest {
+                account,
+                conversation,
+                found_oldest,
+            } => {
+                assert_eq!(account, &id());
+                Some((conversation.clone(), *found_oldest))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn what_a_page_says_about_the_first_message_is_saved() {
+    let conv = topic("release");
+    let page = |ids: std::ops::Range<u64>| ids.map(message).collect::<Vec<_>>();
+    let whole = |client: &mut Client, conv: &ConversationKey, ids| {
+        client.run(ModelInput::HistoryLoaded(HistoryLoaded {
+            account: id(),
+            conversation: conv.clone(),
+            messages: page(ids),
+            before_id: None,
+            found_oldest: true,
+            found_newest: true,
+        }))
+    };
+    let mut client = Client::new();
+    client.open(&conv);
+    // The page the window waits for.
+    let fx = client.newest(&conv, page(100..110));
+    assert_eq!(saved_found_oldest(&fx), [(conv.clone(), false)]);
+    // Another newest page, after the window has one.
+    let fx = client.newest(&conv, page(100..110));
+    assert_eq!(saved_found_oldest(&fx), [(conv.clone(), false)]);
+    // Older pages. One that stops short of the first message changes nothing.
+    let fx = client.older(&conv, 100, page(90..100), false);
+    assert_eq!(saved_found_oldest(&fx), []);
+    let fx = client.older(&conv, 90, page(80..90), true);
+    assert_eq!(saved_found_oldest(&fx), [(conv.clone(), true)]);
+    let fx = client.older(&conv, 80, Vec::new(), true);
+    assert_eq!(saved_found_oldest(&fx), [(conv.clone(), true)]);
+
+    // The whole Conversation in one page, again after a new event queue, and off screen.
+    client.register(false, |_| {});
+    let fx = whole(&mut client, &conv, 100..103);
+    assert_eq!(saved_found_oldest(&fx), [(conv.clone(), true)]);
+    client.register(false, |_| {});
+    let fx = client.newest(&conv, page(100..110));
+    assert_eq!(saved_found_oldest(&fx), [(conv.clone(), false)]);
+    client.open(&topic("greetings"));
+    let fx = whole(&mut client, &conv, 100..103);
+    assert_eq!(saved_found_oldest(&fx), [(conv, true)]);
+}
+
+#[test]
+fn a_page_built_before_an_older_message_moved_in_is_not_saved_as_the_first() {
+    let conv = topic("release");
+    let mut client = Client::with_open(&conv, 200..250);
+    client.load_older(&conv, 200);
+    client.event(moved(&[50], "greetings", "release"));
+    let page = (150..200).map(message).collect();
+    let fx = client.older(&conv, 200, page, true);
+    assert_eq!(saved_found_oldest(&fx), [(conv, false)]);
 }

@@ -1753,3 +1753,82 @@ fn the_cache_is_pruned_on_start_and_on_a_new_queue_but_not_in_the_open_conversat
     let kept = first + extra + 7;
     assert_eq!(oldest(&store, kept), Some(kept));
 }
+
+/// Opens the cache without a server and draws the first frame.
+fn first_frame(bench: &Bench) -> Runtime<AppHost> {
+    let data = bench.data.path().to_path_buf();
+    let host = AppHost::new_offline(data, bench.secrets.clone());
+    let mut ui = Runtime::new(host, app::view, (1000.0, 700.0), Env::new(true, 1.0));
+    ui.frame(1.0 / 60.0);
+    ui
+}
+
+#[test]
+fn a_short_conversation_from_the_cache_never_offers_older_messages() {
+    let (bench, ids) = Bench::new(3);
+    let (mut host, id) = bench.connect();
+    assert!(!host.view.conversation.has_older);
+    assert!(
+        bench
+            .store(&id)
+            .conversation_found_oldest(&topic())
+            .expect("read")
+    );
+
+    // Back from another Conversation, in the poll that opens it.
+    act(&mut host, UiAction::OpenView(ActiveView::Inbox));
+    act(&mut host, UiAction::OpenConversation(topic()));
+    assert_eq!(shown(&host), ids);
+    assert!(
+        active(&host).messages.is_awaiting_resync(),
+        "from the cache"
+    );
+    assert!(!host.view.conversation.has_older);
+    drop(host);
+
+    let ui = first_frame(&bench);
+    assert_eq!(shown(&ui.state), ids);
+    assert!(!ui.state.view.conversation.has_older);
+    assert!(ui.find("messages").is_some());
+    assert!(ui.find("older/button").is_none());
+    drop(ui);
+
+    // Without the flag, the button is there.
+    let store = bench.store(&id);
+    store
+        .set_conversation_found_oldest(&topic(), false)
+        .expect("write");
+    let ui = first_frame(&bench);
+    assert!(ui.state.view.conversation.has_older);
+    assert!(ui.find("older/button").is_some());
+}
+
+/// The cache has every message, and the first page of it only the newest 50.
+#[test]
+fn a_long_conversation_from_the_cache_still_offers_older_messages() {
+    for n in [50, 70] {
+        let (bench, ids) = Bench::new(n);
+        let (mut host, id) = bench.connect();
+        if n > 50 {
+            act(&mut host, load_older(ids[n - 50]));
+            wait(&mut host, "the older page", |h| shown(h) == ids);
+        }
+        assert!(
+            bench
+                .store(&id)
+                .conversation_found_oldest(&topic())
+                .expect("read")
+        );
+        drop(host);
+
+        let data = bench.data.path().to_path_buf();
+        let mut host = AppHost::new_offline(data, bench.secrets.clone());
+        assert_eq!(shown(&host), &ids[n - 50..]);
+        assert_eq!(host.view.conversation.has_older, n > 50, "{n} messages");
+        if n > 50 {
+            act(&mut host, load_older(ids[n - 50]));
+            assert_eq!(shown(&host), ids);
+            assert!(!host.view.conversation.has_older);
+        }
+    }
+}

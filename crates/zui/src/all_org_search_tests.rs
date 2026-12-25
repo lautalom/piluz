@@ -511,6 +511,34 @@ fn image(src: &str, alt: &str, placeholder: bool) -> Block {
     }
 }
 
+/// The size of an image comes from a file that only the active Organization loaded, so it says
+/// nothing about the same URL in another's row.
+#[test]
+fn image_sizes_do_not_reach_the_rows_of_another_organization() {
+    let mut live = Live::new(with_body(&[image(THUMBNAIL, "", false)]));
+    let height = |live: &Live, row: &str| {
+        let path = format!("/{row}/body/b0");
+        let elements = live.rt.elements();
+        let found = elements.iter().find(|e| e.path.ends_with(&path));
+        found.map(|e| e.rect[3])
+    };
+    live.rt
+        .update(|s, _tx| s.note_media_dimensions(THUMBNAIL, (300, 320)));
+    frames(&mut live.rt, 60);
+    assert_eq!(height(&live, "m105"), Some(320.0));
+    assert_eq!(height(&live, "m105@labs"), Some(180.0));
+
+    // With only the other Organization's row on screen there is nothing to draw again.
+    let mut app = with_body(&[image(THUMBNAIL, "", false)]);
+    app.accounts[0]
+        .all_org_hits
+        .retain(|h| h.account_id == labs());
+    let mut view = PiluzViewState::from_app_state(&app);
+    let version = view.messages_version;
+    view.note_media_dimensions(THUMBNAIL, (300, 320));
+    assert_eq!(view.messages_version, version);
+}
+
 /// Nothing loads the images of another Organization, so none of them is "loading", not even one
 /// whose thumbnail the server had not made yet.
 #[test]

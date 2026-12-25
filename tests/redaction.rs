@@ -473,6 +473,11 @@ fn m4_searches_and_widget_writes_never_reach_the_log() {
             query: query.clone(),
             fts_query: parsed.fts_query.clone().unwrap_or_default(),
         },
+        Effect::SetConversationFoundOldest {
+            account: account.clone(),
+            conversation: ConversationKey::channel_topic(ChannelId(9), "swordfish"),
+            found_oldest: true,
+        },
         Effect::MarkFlagsForNarrow {
             account: account.clone(),
             message_ids: Vec::new(),

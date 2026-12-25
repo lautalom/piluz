@@ -311,6 +311,57 @@ fn encode_key<T: serde::Serialize>(key: &T) -> Result<String, StoreError> {
     Ok(serde_json::to_string(key)?)
 }
 
+/// The `sync_state` key that says the cache has the first message of a Conversation, given the
+/// Conversation as `messages.conversation` holds it.
+fn oldest_key(conversation: &str) -> String {
+    format!("oldest:{conversation}")
+}
+
+fn delete_sync_value(conn: &Connection, key: &str) -> Result<(), StoreError> {
+    conn.prepare_cached("DELETE FROM sync_state WHERE key = ?1")?
+        .execute(params![key])?;
+    Ok(())
+}
+
+/// Deletes the oldest messages past the newest `max_messages`, at most `limit` of them and none of
+/// the Conversation `keep`, and returns how many. Each Conversation that loses one also loses its
+/// [`oldest_key`], so `conn` must be in a transaction.
+pub(crate) fn delete_oldest(
+    conn: &Connection,
+    max_messages: i64,
+    keep: Option<&str>,
+    limit: Option<usize>,
+) -> Result<usize, StoreError> {
+    let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
+    let mut deleted = 0;
+    let mut conversations = BTreeSet::new();
+    {
+        // The innermost subquery finds the newest message past the limit. It is NULL, and nothing
+        // is deleted, if another connection brought the count under the limit meanwhile. A
+        // negative LIMIT is none.
+        let mut stmt = conn.prepare_cached(
+            "DELETE FROM messages
+             WHERE id IN (
+                 SELECT id FROM messages
+                 WHERE id <= (SELECT id FROM messages ORDER BY id DESC LIMIT 1 OFFSET ?1)
+                   AND (?2 IS NULL OR conversation <> ?2)
+                 ORDER BY id ASC
+                 LIMIT ?3
+             )
+             RETURNING conversation",
+        )?;
+        let mut rows = stmt.query(params![max_messages, keep, limit])?;
+        while let Some(row) = rows.next()? {
+            deleted += 1;
+            conversations.insert(row.get::<_, String>(0)?);
+        }
+    }
+    for conversation in &conversations {
+        delete_sync_value(conn, &oldest_key(conversation))?;
+    }
+    Ok(deleted)
+}
+
 /// Fails if a newer version of Piluz wrote the database.
 fn check_schema(conn: &Connection) -> Result<u32, StoreError> {
     let found = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -525,7 +576,8 @@ impl AccountStore {
     ///
     /// Every message of `keep_conversation` stays, however old, so the cache can hold that
     /// Conversation's older messages on top of `max_messages`. Message IDs grow with time, so
-    /// the oldest messages are the ones with the lowest IDs.
+    /// the oldest messages are the ones with the lowest IDs. A Conversation that loses a message
+    /// also loses its [`conversation_found_oldest`](Self::conversation_found_oldest).
     ///
     /// Nothing else calls this: `open` and `upsert_messages` never prune.
     pub fn prune_old_messages(
@@ -543,14 +595,7 @@ impl AccountStore {
         }
         let keep = keep_conversation.map(encode_key).transpose()?;
         let tx = self.conn.transaction()?;
-        // The subquery finds the newest message past the limit. It is NULL, and nothing is
-        // deleted, if another connection brought the count under the limit meanwhile.
-        let deleted = tx.execute(
-            "DELETE FROM messages
-             WHERE id <= (SELECT id FROM messages ORDER BY id DESC LIMIT 1 OFFSET ?1)
-               AND (?2 IS NULL OR conversation <> ?2)",
-            params![max, keep],
-        )?;
+        let deleted = delete_oldest(&tx, max, keep.as_deref(), None)?;
         tx.commit()?;
         Ok(deleted)
     }
@@ -603,7 +648,9 @@ impl AccountStore {
         Ok(())
     }
 
-    /// Moves messages to another Conversation in one transaction.
+    /// Moves messages to another Conversation in one transaction. One that is not cached may be
+    /// older than the messages of `conversation` that are, so that Conversation then loses its
+    /// [`conversation_found_oldest`](Self::conversation_found_oldest).
     pub fn move_messages(
         &mut self,
         ids: &[MessageId],
@@ -614,8 +661,12 @@ impl AccountStore {
         {
             let mut stmt =
                 tx.prepare_cached("UPDATE messages SET conversation = ?2 WHERE id = ?1")?;
+            let mut all_cached = true;
             for id in ids {
-                stmt.execute(params![id.0 as i64, key])?;
+                all_cached &= stmt.execute(params![id.0 as i64, key])? > 0;
+            }
+            if !all_cached {
+                delete_sync_value(&tx, &oldest_key(&key))?;
             }
         }
         tx.commit()?;
@@ -1184,6 +1235,26 @@ impl AccountStore {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    /// Whether the cache has the first message of the Conversation `key`, so that the server has
+    /// nothing older. Pruning takes this back for each Conversation it deletes from.
+    pub fn conversation_found_oldest(&self, key: &ConversationKey) -> Result<bool, StoreError> {
+        let value = self.sync_value(&oldest_key(&encode_key(key)?))?;
+        Ok(value.as_deref() == Some("1"))
+    }
+
+    pub fn set_conversation_found_oldest(
+        &self,
+        key: &ConversationKey,
+        found: bool,
+    ) -> Result<(), StoreError> {
+        let key = oldest_key(&encode_key(key)?);
+        if found {
+            self.set_sync_value(&key, "1")
+        } else {
+            delete_sync_value(&self.conn, &key)
+        }
     }
 
     pub fn stats(&self) -> Result<StoreStats, StoreError> {
@@ -1884,6 +1955,106 @@ mod tests {
         let mut store = AccountStore::open(path)?;
         store.upsert_messages(&[stored(&conv, 5)])?;
         assert_eq!(store.stats()?.message_count, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn found_oldest_is_saved_and_taken_back() -> Result<(), StoreError> {
+        let (_dir, store) = open_temp()?;
+        let conv = ConversationKey::channel_topic(ChannelId(1), "a \"quoted\" topic");
+        let other = ConversationKey::direct_message([UserId(1), UserId(2)]);
+        assert!(!store.conversation_found_oldest(&conv)?);
+        store.set_conversation_found_oldest(&conv, false)?;
+        store.set_conversation_found_oldest(&conv, true)?;
+        store.set_conversation_found_oldest(&conv, true)?;
+        assert!(store.conversation_found_oldest(&conv)?);
+        assert!(!store.conversation_found_oldest(&other)?);
+
+        let path = store.path().to_path_buf();
+        drop(store);
+        let store = AccountStore::open(path)?;
+        assert!(store.conversation_found_oldest(&conv)?);
+        let rows = |store: &AccountStore| -> Result<i64, StoreError> {
+            let count = "SELECT COUNT(*) FROM sync_state WHERE key LIKE 'oldest:%'";
+            Ok(store.conn.query_row(count, [], |r| r.get(0))?)
+        };
+        assert_eq!(rows(&store)?, 1);
+        store.set_conversation_found_oldest(&conv, false)?;
+        assert!(!store.conversation_found_oldest(&conv)?);
+        assert_eq!(rows(&store)?, 0, "the row is deleted");
+        assert_eq!(SCHEMA_VERSION, 4, "version 4 has the table already");
+        Ok(())
+    }
+
+    /// Three Conversations with [`AccountStore::conversation_found_oldest`] set: `old` has the
+    /// messages 1 to 10, `split` 11 to 20, and `new` 21 to 30.
+    fn with_found_oldest()
+    -> Result<(tempfile::TempDir, AccountStore, [ConversationKey; 3]), StoreError> {
+        let (dir, mut store) = open_temp()?;
+        let convs =
+            ["old", "split", "new"].map(|t| ConversationKey::channel_topic(ChannelId(1), t));
+        let rows: Vec<_> = (1..=30)
+            .map(|id| stored(&convs[(id as usize - 1) / 10], id))
+            .collect();
+        store.upsert_messages(&rows)?;
+        for conv in &convs {
+            store.set_conversation_found_oldest(conv, true)?;
+        }
+        store.set_sync_value("active_conversation", "kept")?;
+        Ok((dir, store, convs))
+    }
+
+    fn found_oldest(
+        store: &AccountStore,
+        convs: &[ConversationKey],
+    ) -> Result<Vec<bool>, StoreError> {
+        convs
+            .iter()
+            .map(|c| store.conversation_found_oldest(c))
+            .collect()
+    }
+
+    #[test]
+    fn pruning_takes_back_found_oldest_where_it_deletes() -> Result<(), StoreError> {
+        let (_dir, mut store, convs) = with_found_oldest()?;
+        assert_eq!(store.prune_old_messages(30, None)?, 0);
+        assert_eq!(found_oldest(&store, &convs)?, [true, true, true]);
+        // `old` is over the limit and kept, and `split` loses half of its messages.
+        assert_eq!(store.prune_old_messages(15, Some(&convs[0]))?, 5);
+        assert_eq!(found_oldest(&store, &convs)?, [true, false, true]);
+        assert_eq!(store.prune_old_messages(15, None)?, 10);
+        assert_eq!(found_oldest(&store, &convs)?, [false, false, true]);
+        assert_eq!(
+            store.sync_value("active_conversation")?.as_deref(),
+            Some("kept")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_queued_prune_takes_back_found_oldest_where_it_deletes() -> Result<(), StoreError> {
+        let (_dir, store, convs) = with_found_oldest()?;
+        store.queue_prune_old_messages(15, Some(&convs[0]))?;
+        wait_for_count(&store, 25)?;
+        // The rows and the flag go in one transaction, so there is nothing more to wait for.
+        assert_eq!(found_oldest(&store, &convs)?, [true, false, true]);
+        store.queue_prune_old_messages(15, None)?;
+        wait_for_count(&store, 15)?;
+        assert_eq!(found_oldest(&store, &convs)?, [false, false, true]);
+        assert_eq!(
+            store.sync_value("active_conversation")?.as_deref(),
+            Some("kept")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn moving_in_a_message_that_is_not_cached_takes_back_found_oldest() -> Result<(), StoreError> {
+        let (_dir, mut store, convs) = with_found_oldest()?;
+        store.move_messages(&[MessageId(1), MessageId(2)], &convs[1])?;
+        assert_eq!(found_oldest(&store, &convs)?, [true, true, true]);
+        store.move_messages(&[MessageId(3), MessageId(99)], &convs[1])?;
+        assert_eq!(found_oldest(&store, &convs)?, [true, false, true]);
         Ok(())
     }
 

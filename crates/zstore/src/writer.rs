@@ -10,7 +10,7 @@ use rusqlite::{Connection, params};
 use zmodel::{ChannelId, UserId};
 
 use crate::sidebar::{SidebarWrite, write_snapshot};
-use crate::store::{DRAFT_DEBOUNCE, SNAPSHOT_DEBOUNCE, configure};
+use crate::store::{DRAFT_DEBOUNCE, SNAPSHOT_DEBOUNCE, configure, delete_oldest};
 use crate::{SidebarSnapshot, StoreError};
 
 /// How long the first failed write waits before the next attempt. The wait doubles with each
@@ -229,24 +229,9 @@ impl PruneJob {
         if count <= self.max_messages {
             return Ok(0);
         }
+        let keep = self.keep_conversation.as_deref();
         in_transaction(conn, |tx| {
-            // The inner subquery finds the newest message past the limit. It is NULL, and nothing
-            // is deleted, if the other connection brought the count under the limit meanwhile.
-            Ok(tx.execute(
-                "DELETE FROM messages
-                 WHERE id IN (
-                     SELECT id FROM messages
-                     WHERE id <= (SELECT id FROM messages ORDER BY id DESC LIMIT 1 OFFSET ?1)
-                       AND (?2 IS NULL OR conversation <> ?2)
-                     ORDER BY id ASC
-                     LIMIT ?3
-                 )",
-                params![
-                    self.max_messages,
-                    self.keep_conversation,
-                    PRUNE_BATCH_SIZE as i64
-                ],
-            )?)
+            delete_oldest(tx, self.max_messages, keep, Some(PRUNE_BATCH_SIZE))
         })
     }
 }
