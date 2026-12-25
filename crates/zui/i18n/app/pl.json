@@ -206,7 +206,7 @@
   "doc.code_in": "Kod {language}",
 
   "login.title": "Dodaj organizację",
-  "login.hint": "Zaloguj się adresem e-mail z Zulipa i kluczem API (Ustawienia › Konto i prywatność › Klucz API).",
+  "login.hint": "Wpisz adres serwera i wybierz „Sprawdź serwer”, aby zalogować się przez Google, GitHub lub SSO, albo użyj adresu e-mail i klucza API.",
   "login.server_url": "Adres serwera",
   "login.email": "E-mail",
   "login.api_key": "Klucz API",

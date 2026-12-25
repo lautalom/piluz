@@ -206,7 +206,7 @@
   "doc.code_in": "Codice {language}",
 
   "login.title": "Aggiungi un’organizzazione",
-  "login.hint": "Accedi con l’email di Zulip e la chiave API (Impostazioni › Account e privacy › Chiave API).",
+  "login.hint": "Inserisci l’URL del server e scegli “Verifica server” per accedere con Google, GitHub o SSO, oppure usa la tua email e la chiave API.",
   "login.server_url": "URL del server",
   "login.email": "Email",
   "login.api_key": "Chiave API",

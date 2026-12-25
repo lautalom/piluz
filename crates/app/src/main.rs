@@ -53,6 +53,54 @@ fn wants_version(args: impl IntoIterator<Item = OsString>) -> bool {
         .any(|arg| arg == "--version" || arg == "-V")
 }
 
+/// Whether `args` asks for the usage text, under the same rule as [`wants_version`].
+fn wants_help(args: impl IntoIterator<Item = OsString>) -> bool {
+    args.into_iter().any(|arg| arg == "--help" || arg == "-h")
+}
+
+/// What `--help` prints. It lists only what this build handles: `--install-linux` and
+/// `--uninstall-linux` on Linux, `--snap` and `--scene` in debug builds.
+fn usage() -> String {
+    let mut text = String::from(
+        "\
+Usage: piluz [OPTIONS] [URL]
+
+Piluz is an unofficial native desktop client for Zulip.
+URL is a piluz:// link, or the zulip:// link that ends a browser sign-in.
+
+Options:
+  -h, --help         Print this help and exit
+  -V, --version      Print the version and release channel and exit
+",
+    );
+    if cfg!(target_os = "linux") {
+        text.push_str(
+            "  --install-linux [--prefix <DIR>] [--no-xdg]
+                     Install a copy that can update itself and exit. Must come
+                     first. <DIR> defaults to ~/.local/lib/piluz, and --no-xdg
+                     adds no menu entry
+  --uninstall-linux [--prefix <DIR>]
+                     Remove that copy, keep your data and exit. Must come first
+",
+        );
+    }
+    if cfg!(debug_assertions) {
+        text.push_str(
+            "  --snap <FILE>      Render one frame to a PNG without a window (debug builds)
+  --scene <NAME>     Show a demo screen, such as skeleton (debug builds)
+",
+        );
+    }
+    text.push_str(
+        "
+Environment:
+  PILUZ_DATA_DIR     Directory for accounts and cached messages
+  PILUZ_LOG          Log level: error, warn, info (default), debug, trace or off
+",
+    );
+    text
+}
+
 /// What `--version` prints: `piluz <version> (<channel>)`. An installed Piluz accepts an update
 /// only when the new binary answers with exactly this line for the version it downloaded.
 fn version_banner() -> String {
@@ -132,11 +180,16 @@ fn window_chrome() -> Chrome {
 }
 
 fn main() {
-    // Exits when this process was started as the update helper. Before `--version`, because the
-    // helper's own arguments contain `--version <new version>`, and before the single-instance
-    // lock, which the version being replaced still holds.
+    // Exits when this process was started as the update helper. Before `--help` and `--version`,
+    // because the helper's own arguments contain `--version <new version>` and those of the
+    // Piluz it restarts, and before the single-instance lock, which the version being replaced still holds.
     zplatform::updater::run_apply_helper_if_asked(env!("CARGO_PKG_VERSION"), UPDATE_CHANNEL);
-    // Before logging, the single-instance lock, and the data directory, so it has no side effects.
+    // Both before logging, the single-instance lock, and the data directory, so they have no side
+    // effects.
+    if wants_help(std::env::args_os().skip(1)) {
+        print!("{}", usage());
+        return;
+    }
     if wants_version(std::env::args_os().skip(1)) {
         println!("{}", version_banner());
         return;
@@ -680,5 +733,68 @@ mod tests {
         assert!(!wants(&["--versions"]));
         assert!(!wants(&["piluz://x?--version", "piluz://x/-V"]));
         assert!(!wants(&["--snap=--version"]));
+    }
+
+    #[test]
+    fn help_flags_match_exactly() {
+        let wants = |args: &[&str]| wants_help(args.iter().map(OsString::from));
+        assert!(wants(&["--help"]));
+        assert!(wants(&["-h"]));
+        assert!(wants(&["--scene", "skeleton", "--help"]));
+        assert!(!wants(&[]));
+        assert!(!wants(&["-H"]));
+        assert!(!wants(&["-help"]));
+        assert!(!wants(&["-hV"]));
+        assert!(!wants(&["--help=1"]));
+        assert!(!wants(&["--helpful"]));
+        assert!(!wants(&["piluz://x?--help", "piluz://x/-h", "zulip://-h"]));
+        assert!(!wants(&["--snap=--help", "--prefix=-h"]));
+    }
+
+    #[test]
+    fn the_usage_text_lists_what_this_build_handles() {
+        let usage = usage();
+        assert!(usage.starts_with("Usage: piluz [OPTIONS] [URL]\n"));
+        let common = ["-h, --help", "-V, --version", app::DATA_DIR_ENV];
+        for name in common
+            .into_iter()
+            .chain([zplatform::logging::LOG_LEVEL_ENV])
+        {
+            assert!(usage.contains(name), "{name}: {usage}");
+        }
+        for (names, listed) in [
+            (
+                ["--install-linux", "--uninstall-linux"],
+                cfg!(target_os = "linux"),
+            ),
+            (["--snap", "--scene"], cfg!(debug_assertions)),
+        ] {
+            for name in names {
+                assert_eq!(usage.contains(name), listed, "{name}: {usage}");
+            }
+        }
+        assert!(usage.lines().all(|line| line.len() <= 80), "{usage}");
+        assert!(usage.ends_with('\n') && !usage.ends_with("\n\n"));
+    }
+
+    /// `tests/m5_ship.rs` runs the binary for this on Linux. The order holds on every platform.
+    #[test]
+    fn help_is_answered_after_the_update_helper_and_before_any_side_effect() {
+        let source = include_str!("main.rs");
+        let main = source.split("\nfn main() {").nth(1).unwrap_or_default();
+        let at = |call: &str| {
+            main.find(call)
+                .unwrap_or_else(|| panic!("main() does not call {call}"))
+        };
+        let help = at("wants_help(");
+        assert!(at("run_apply_helper_if_asked(") < help);
+        for later in [
+            "wants_version(",
+            "init_redacting_tracing(",
+            "rune::single_instance(",
+            "initial_host",
+        ] {
+            assert!(help < at(later), "{later}");
+        }
     }
 }

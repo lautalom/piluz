@@ -1275,6 +1275,89 @@ fn the_piluz_binary_applies_an_update_beside_a_running_piluz() -> TestResult {
     Ok(())
 }
 
+/// Runs the real binary with `--help` while something listens on Piluz's single-instance socket,
+/// which a running Piluz does.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_piluz_binary_prints_help_without_touching_a_running_piluz() -> TestResult {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::process::{Command, Output, Stdio};
+
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join("home");
+    let runtime = dir.path().join("run");
+    let data = dir.path().join("data");
+    for private in [&home, &runtime] {
+        fs::create_dir(private)?;
+        fs::set_permissions(private, fs::Permissions::from_mode(0o700))?;
+    }
+    let running = UnixListener::bind(
+        runtime.join(format!("rune-instance-{}.sock", zplatform::APP_IDENTITY_ID)),
+    )?;
+    running.set_nonblocking(true)?;
+
+    let run = |args: &[&str]| -> Result<Output, Box<dyn std::error::Error>> {
+        let mut piluz = Command::new(env!("CARGO_BIN_EXE_piluz"))
+            .args(args)
+            .env_clear()
+            .env("HOME", &home)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("PILUZ_DATA_DIR", &data)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let deadline = Instant::now() + TIMEOUT;
+        while piluz.try_wait()?.is_none() {
+            if Instant::now() > deadline {
+                piluz.kill()?;
+                piluz.wait()?;
+                return Err(format!("{args:?} did not exit").into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(piluz.wait_with_output()?)
+    };
+
+    for flag in ["--help", "-h"] {
+        let output = run(&[flag])?;
+        let stdout = String::from_utf8(output.stdout)?;
+        assert_eq!(output.status.code(), Some(0), "{flag}");
+        assert!(
+            stdout.starts_with("Usage: piluz [OPTIONS] [URL]\n"),
+            "{flag}: {stdout}"
+        );
+        for name in [
+            "\n  -h, --help ",
+            "\n  -V, --version ",
+            "\n  --install-linux ",
+            "\n  --uninstall-linux ",
+            "\n  PILUZ_DATA_DIR ",
+            "\n  PILUZ_LOG ",
+        ] {
+            assert!(stdout.contains(name), "{flag}: no {name:?} in {stdout}");
+        }
+        // Logging had not started.
+        assert_eq!(String::from_utf8(output.stderr)?, "", "{flag}");
+    }
+    // The update helper keeps its own arguments, and refuses these.
+    let helper = run(&["--apply-update", "--help"])?;
+    assert!(!helper.status.success(), "{}", helper.status);
+    assert_eq!(String::from_utf8(helper.stdout)?, "");
+
+    // No launch was handed to the running Piluz, and nothing was written.
+    let accepted = running.accept().map(|_| ());
+    assert_eq!(
+        accepted.map_err(|e| e.kind()),
+        Err(io::ErrorKind::WouldBlock)
+    );
+    assert!(!data.exists());
+    assert_eq!(fs::read_dir(&home)?.count(), 0);
+    Ok(())
+}
+
 /// The request heads one server received, lowercased.
 type Heads = Arc<Mutex<Vec<String>>>;
 

@@ -206,7 +206,7 @@
   "doc.code_in": "{language} kodu",
 
   "login.title": "Kuruluş ekle",
-  "login.hint": "Zulip e-posta adresiniz ve API anahtarınızla giriş yapın (Ayarlar › Hesap ve gizlilik › API anahtarı).",
+  "login.hint": "Google, GitHub veya SSO ile giriş yapmak için sunucu URL’sini girip “Sunucuyu denetle” seçeneğini kullanın ya da e-posta adresiniz ve API anahtarınızla giriş yapın.",
   "login.server_url": "Sunucu URL’si",
   "login.email": "E-posta",
   "login.api_key": "API anahtarı",

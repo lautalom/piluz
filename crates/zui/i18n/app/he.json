@@ -206,7 +206,7 @@
   "doc.code_in": "קוד {language}",
 
   "login.title": "הוספת ארגון",
-  "login.hint": "התחברו עם כתובת הדוא״ל שלכם ב־Zulip ומפתח API (הגדרות › חשבון ופרטיות › מפתח API).",
+  "login.hint": "הזינו את כתובת השרת ובחרו באפשרות ״בדיקת השרת״ כדי להתחבר עם Google, GitHub או SSO, או השתמשו בדוא״ל ובמפתח API.",
   "login.server_url": "כתובת השרת",
   "login.email": "דוא״ל",
   "login.api_key": "מפתח API",

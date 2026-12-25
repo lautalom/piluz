@@ -206,7 +206,7 @@
   "doc.code_in": "{language}-code",
 
   "login.title": "Een organisatie toevoegen",
-  "login.hint": "Meld je aan met je Zulip-e-mailadres en API-sleutel (Instellingen › Account en privacy › API-sleutel).",
+  "login.hint": "Voer de server-URL in en kies ‘Server controleren’ om je aan te melden met Google, GitHub of SSO, of gebruik je e-mailadres en API-sleutel.",
   "login.server_url": "Server-URL",
   "login.email": "E-mail",
   "login.api_key": "API-sleutel",

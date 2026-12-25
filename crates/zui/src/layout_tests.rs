@@ -728,41 +728,74 @@ fn the_question_about_removing_an_organization_fits_in_every_locale() {
 }
 
 #[test]
-fn the_login_card_fits_in_a_tiled_window_in_every_locale() {
-    for locale in supported_locales() {
-        for (what, mut v) in [
-            ("sso", three_methods()),
-            ("api key", PiluzViewState::default()),
-        ] {
-            v.login.open = true;
-            v.set_locale(locale);
-            let rt = sized(v, TILED);
-            let pane = element(&rt, "panes/login").rect;
-            let card = element(&rt, "login-card").rect;
-            assert!(
-                card[0] >= pane[0] + 15.5 && card[0] + card[2] <= pane[0] + pane[2] - 15.5,
-                "{locale} {what}: {card:?} in {pane:?}"
-            );
-            for e in rt.elements() {
-                let [x, _, w, _] = e.rect;
-                if !e.exiting && e.path.contains("login-card/") {
-                    assert!(
-                        x >= card[0] - 0.5 && x + w <= card[0] + card[2] + 0.5,
-                        "{locale} {what}: {} {:?} leaves {card:?}",
-                        e.path,
-                        e.rect
-                    );
+fn the_login_card_fits_in_small_windows_in_every_locale() {
+    let parts = [
+        "intro/title",
+        "intro/hint",
+        "login-card/server-url",
+        "check-server",
+        "login-card/email",
+        "login-card/api-key",
+        "sign-in",
+    ];
+    for size in [SHORT, TILED] {
+        for locale in supported_locales() {
+            for (what, mut v) in [
+                ("sso", three_methods()),
+                ("api key", PiluzViewState::default()),
+            ] {
+                v.login.open = true;
+                v.set_locale(locale);
+                let what = format!("{size:?} {locale} {what}");
+                let rt = sized(v, size);
+                let pane = element(&rt, "panes/login").rect;
+                let card = element(&rt, "login-card").rect;
+                assert!(
+                    card[0] >= pane[0] + 15.5 && card[0] + card[2] <= pane[0] + pane[2] - 15.5,
+                    "{what}: {card:?} in {pane:?}"
+                );
+                for e in rt.elements() {
+                    let [x, _, w, _] = e.rect;
+                    if !e.exiting && e.path.contains("login-card/") {
+                        assert!(
+                            x >= card[0] - 0.5 && x + w <= card[0] + card[2] + 0.5,
+                            "{what}: {} {:?} leaves {card:?}",
+                            e.path,
+                            e.rect
+                        );
+                    }
                 }
-            }
-            assert_audit_clean(&rt, locale);
-            if *locale == "en" {
-                println!("login card, {what}: {card:?}");
+                assert_apart(&rt, &what, card, &parts);
+                for key in ["check-server", "sign-in"] {
+                    let button = element(&rt, key).rect;
+                    let text = element(&rt, &format!("{key}/text")).rect;
+                    assert!(within(text, button), "{what}: {text:?} in {button:?}");
+                }
+                assert_audit_clean(&rt, &what);
+                if *locale == "en" {
+                    println!("login card, {what}: {card:?}");
+                }
             }
         }
     }
     // A wide window keeps the widths it had.
     let rt = sized(three_methods(), SHORT);
     assert_eq!(element(&rt, "login-card").rect[2], 480.0);
+}
+
+/// Browser sign-in only shows after "Check server", so the hint has to name that button as it is
+/// labeled.
+#[test]
+fn the_login_hint_names_the_check_server_button_in_every_locale() {
+    for locale in supported_locales() {
+        let mut v = PiluzViewState::default();
+        v.set_locale(locale);
+        let hint = crate::i18n::t!(v.tr(), "login.hint");
+        let button = crate::i18n::t!(v.tr(), "login.check_server");
+        for part in [button, "Google", "GitHub", "SSO", "API"] {
+            assert!(hint.contains(part), "{locale}: no {part:?} in {hint:?}");
+        }
+    }
 }
 
 #[test]

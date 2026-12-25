@@ -22,11 +22,11 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
 
 ## Ed25519 update key
 
-- [ ] The seed was generated with `rune-update-sign keygen --out <file>` and stored in the `PILUZ_UPDATE_ED25519_KEY` secret.
-- [ ] The repository variables `PILUZ_UPDATE_MANIFEST_URL` and `PILUZ_UPDATE_PUBLIC_KEYS` are set. Without both, the build never checks for updates.
+- [x] The seed was generated with `rune-update-sign keygen --out <file>` and stored in the `PILUZ_UPDATE_ED25519_KEY` secret (2026-12-25).
+- [x] The repository variables `PILUZ_UPDATE_MANIFEST_URL` and `PILUZ_UPDATE_PUBLIC_KEYS` are set (2026-12-25, on `lautalom/piluz`). Without both, the build never checks for updates.
 - [ ] `piluz --version` from the downloaded build prints `piluz <version> (<channel>)` with the channel in `latest.json`. An installed Piluz refuses the update otherwise.
-- [ ] The seed has an offline backup outside GitHub.
-- [ ] The public key embedded in the app matches the seed in `PILUZ_UPDATE_ED25519_KEY`.
+- [x] The seed has an offline backup outside GitHub (2026-12-25). The local seed file was deleted with `shred -u`.
+- [x] The public key in `PILUZ_UPDATE_PUBLIC_KEYS`, which the release build embeds, matches the seed in `PILUZ_UPDATE_ED25519_KEY` (2026-12-25, checked by signing a test `schema: 1` manifest with the seed).
 - [ ] To rotate: generate a seed with `rune-update-sign keygen --out <file>`, ship one release that trusts both public keys, replace the secret, then remove the old public key in a later release. If the old seed leaked, remove its public key in the next build and tell users to reinstall by hand.
 - [ ] `latest.json` has a higher `sequence` than the previous release.
 - [x] The Linux `.tar.zst` has the `bin/piluz` layout `rune-update` unpacks, and the release job signs it under `linux-x86_64`, `linux-x86_64-zst` and `linux-x64-zst`.
@@ -68,7 +68,16 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
   | macOS arm64 (`5c5ceb0`) | 43,596,464 | `.dmg` 21,244,870, `.app.tar.gz` 19,861,653, `.app.tar.zst` 15,491,088 | `.dmg` 123,486,500, `.zip` 118,781,014 |
   | Windows x86_64 (`80fcdeb`, unsigned) | 47,499,264 | `.zip` 21,066,702, `.tar.zst` 16,296,481 | not recorded |
 
-  The Linux files were built locally with Rust 1.100.1. CI built `80fcdeb` with 1.99.1: 48,379,136 for the Linux binary and 43,579,952 for the macOS one. The Windows files are from CI. The Piluz binary is nearly all of what gets installed; the installed size of Zulip desktop is not measured yet.
+  The Linux files were built locally with Rust 1.100.1. CI built `80fcdeb` with 1.99.1: 48,379,136 for the Linux binary and 43,579,952 for the macOS one. The Windows files are from CI.
+- [x] Record the installed size and connected memory next to Zulip desktop on Linux x86_64 (2026-12-25). Piluz is `fc72292`; Zulip desktop is the AUR package `zulip-desktop 5.14.3-1` with the `electron45-bin 45.8.2-1` it runs on:
+
+  | | Piluz `fc72292` | Zulip desktop `v5.14.3` |
+  |---|---|---|
+  | Installed | 46.66 MiB unpacked, of which the binary is 46.58 MiB | 306.26 MiB: `zulip-desktop` 12.12 MiB and `electron45-bin` 294.14 MiB (284.89 MiB in total without `chromedriver`) |
+  | Archive | `.tar.zst` 16.38 MiB | see the table above |
+  | Connected memory (PSS, all processes) | 82.12 MiB | 384.96 MiB |
+
+  Both apps were signed in to the same Docker Zulip `13.5-0` server, in headless Sway with GPU rendering. Piluz showed a Conversation with 2 messages and Zulip desktop its Inbox. On macOS only the download sizes of Zulip desktop are recorded, in the first table; its installed size is not measured.
 - [ ] Download the artifacts and run `sha256sum -c SHA256SUMS.txt`.
 - [ ] Add the repository URL to `README.md`.
 - [ ] Publish the draft release.

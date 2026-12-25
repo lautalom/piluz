@@ -206,7 +206,7 @@
   "doc.code_in": "Mã {language}",
 
   "login.title": "Thêm tổ chức",
-  "login.hint": "Đăng nhập bằng email Zulip và khóa API của bạn (Cài đặt › Tài khoản và quyền riêng tư › Khóa API).",
+  "login.hint": "Nhập URL máy chủ rồi chọn “Kiểm tra máy chủ” để đăng nhập bằng Google, GitHub hoặc SSO, hoặc dùng email và khóa API của bạn.",
   "login.server_url": "URL máy chủ",
   "login.email": "Email",
   "login.api_key": "Khóa API",

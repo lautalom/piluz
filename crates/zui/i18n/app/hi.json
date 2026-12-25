@@ -206,7 +206,7 @@
   "doc.code_in": "{language} कोड",
 
   "login.title": "संगठन जोड़ें",
-  "login.hint": "अपने Zulip ईमेल और API कुंजी से साइन इन करें (सेटिंग्स › खाता और निजता › API कुंजी)।",
+  "login.hint": "सर्वर URL डालें और Google, GitHub या SSO से साइन इन करने के लिए “सर्वर जाँचें” चुनें, या अपने ईमेल और API कुंजी का इस्तेमाल करें।",
   "login.server_url": "सर्वर URL",
   "login.email": "ईमेल",
   "login.api_key": "API कुंजी",

@@ -176,6 +176,8 @@ jobs:
     permissions:
       contents: write
     env:
+      # The build job signs with the Developer ID certificate under the same condition.
+      HAS_MAC_CERT: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}
       HAS_UPDATE_KEY: ${{ secrets.PILUZ_UPDATE_ED25519_KEY != '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -284,12 +286,24 @@ jobs:
 
           The Windows executable has no Authenticode signature, so SmartScreen can warn when you first open it.
 
+          NOTES
+          if [[ "$HAS_MAC_CERT" == true ]]; then
+            cat >>"$RUNNER_TEMP/notes.md" <<'NOTES'
           On macOS, after copying Piluz to Applications, check that Gatekeeper accepts its signature:
 
           ```sh
           spctl --assess --type execute --verbose=2 /Applications/Piluz.app
           ```
           NOTES
+          else
+            cat >>"$RUNNER_TEMP/notes.md" <<'NOTES'
+          On macOS, `Piluz.app` is ad-hoc signed and not notarized with an Apple Developer ID, so Gatekeeper blocks the first launch. Check the download against `SHA256SUMS.txt`, copy Piluz to Applications and try to open it once. Then open System Settings -> Privacy & Security and click Open Anyway, or run:
+
+          ```sh
+          xattr -dr com.apple.quarantine /Applications/Piluz.app
+          ```
+          NOTES
+          fi
           tag="$GITHUB_REF_NAME"
           title="Piluz ${tag#v}"
           prerelease=false

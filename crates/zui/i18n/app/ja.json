@@ -206,7 +206,7 @@
   "doc.code_in": "{language} のコード",
 
   "login.title": "組織を追加",
-  "login.hint": "Zulip のメールアドレスと API キーでサインインします（設定 › アカウントとプライバシー › API キー）。",
+  "login.hint": "サーバー URL を入力して「サーバーを確認」を選ぶと、Google、GitHub、SSO でサインインできます。メールアドレスと API キーも使えます。",
   "login.server_url": "サーバー URL",
   "login.email": "メールアドレス",
   "login.api_key": "API キー",

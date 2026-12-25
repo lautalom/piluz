@@ -206,7 +206,7 @@
   "doc.code_in": "{language} 代码",
 
   "login.title": "添加组织",
-  "login.hint": "使用你的 Zulip 邮箱和 API 密钥登录（设置 › 账户与隐私 › API 密钥）。",
+  "login.hint": "输入服务器网址并选择“检查服务器”，即可通过 Google、GitHub 或 SSO 登录；也可以使用邮箱和 API 密钥。",
   "login.server_url": "服务器网址",
   "login.email": "邮箱",
   "login.api_key": "API 密钥",

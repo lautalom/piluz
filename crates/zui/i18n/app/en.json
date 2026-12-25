@@ -206,7 +206,7 @@
   "doc.code_in": "{language} code",
 
   "login.title": "Add an Organization",
-  "login.hint": "Sign in with your Zulip email and API key (Settings › Account & privacy › API key).",
+  "login.hint": "Enter your server URL and select Check server for Google, GitHub, or SSO sign-in, or use your email and API key.",
   "login.server_url": "Server URL",
   "login.email": "Email",
   "login.api_key": "API key",

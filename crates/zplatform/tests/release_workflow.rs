@@ -108,3 +108,109 @@ fn the_signed_manifest_links_the_release_notes() -> Result<(), Box<dyn std::erro
     assert_eq!(origin(notes)?, origin(base)?);
     Ok(())
 }
+
+/// The `Draft the GitHub release` step of the `publish` job, and the text of the job before its
+/// steps.
+fn draft_step(workflow: &str) -> Option<(&str, &str)> {
+    let (_, publish) = workflow.split_once("\n  publish:\n")?;
+    let (head, _) = publish.split_once("\n    steps:\n")?;
+    let (_, draft) = publish.split_once("\n      - name: Draft the GitHub release\n")?;
+    let draft = draft.split("\n      - ").next()?;
+    Some((head, draft))
+}
+
+/// An ad-hoc signed app fails `spctl --assess`, so the notes only suggest it for a build that the
+/// `build` job signed with the certificate.
+#[test]
+fn the_release_notes_match_how_the_macos_app_was_signed() -> Result<(), Box<dyn std::error::Error>>
+{
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/release.yml");
+    let workflow = std::fs::read_to_string(path)?;
+    let (head, draft) = draft_step(&workflow).ok_or("no draft step")?;
+    let has_cert = "      HAS_MAC_CERT: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}\n";
+    assert_eq!(workflow.matches(has_cert).count(), 2, "one rule for both");
+    let (_, job_env) = head.split_once("\n    env:\n").ok_or("no job env")?;
+    assert!(format!("{job_env}\n").contains(has_cert), "{head}");
+
+    let (common, rest) = draft
+        .split_once("\n          if [[ \"$HAS_MAC_CERT\" == true ]]; then\n")
+        .ok_or("the notes do not depend on HAS_MAC_CERT")?;
+    let (signed, rest) = rest
+        .split_once("\n          else\n")
+        .ok_or("no else branch")?;
+    let (ad_hoc, rest) = rest.split_once("\n          fi\n").ok_or("no fi")?;
+    let assess = "spctl --assess --type execute --verbose=2 /Applications/Piluz.app\n";
+    let unblock = "xattr -dr com.apple.quarantine /Applications/Piluz.app\n";
+    assert!(
+        signed.contains(assess) && !signed.contains("xattr"),
+        "{signed}"
+    );
+    assert!(
+        ad_hoc.contains(unblock) && !ad_hoc.contains("spctl"),
+        "{ad_hoc}"
+    );
+    for both in [common, rest] {
+        assert!(!both.contains("spctl") && !both.contains("xattr"), "{both}");
+    }
+    Ok(())
+}
+
+/// Runs the part of the draft step that writes the notes, with and without the certificate.
+#[cfg(unix)]
+#[test]
+fn the_release_notes_are_written_for_both_kinds_of_build() -> Result<(), Box<dyn std::error::Error>>
+{
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/release.yml");
+    let workflow = std::fs::read_to_string(path)?;
+    let (_, draft) = draft_step(&workflow).ok_or("no draft step")?;
+    let (_, script) = draft.split_once("        run: |\n").ok_or("no script")?;
+    // What follows calls `gh`.
+    let (script, _) = script
+        .split_once("          tag=\"$GITHUB_REF_NAME\"\n")
+        .ok_or("the notes are not written before the tag is read")?;
+    assert!(!script.contains("gh "), "{script}");
+    let script: String = script
+        .lines()
+        .map(|line| format!("{}\n", line.strip_prefix("          ").unwrap_or(line)))
+        .collect();
+
+    let notes = |has_cert: &str| -> Result<String, Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        // GitHub runs a step that names no shell with `bash -e`. `-u` catches a misspelled name.
+        let status = std::process::Command::new("bash")
+            .args(["-euc", &script])
+            .env("RUNNER_TEMP", temp.path())
+            .env("HAS_MAC_CERT", has_cert)
+            .status()?;
+        assert!(status.success(), "{status}");
+        Ok(std::fs::read_to_string(temp.path().join("notes.md"))?)
+    };
+    let (signed, ad_hoc) = (notes("true")?, notes("false")?);
+    for notes in [&signed, &ad_hoc] {
+        for part in [
+            "\nsha256sum -c SHA256SUMS.txt\n",
+            "\nshasum -a 256 -c SHA256SUMS.txt\n",
+            "\nGet-FileHash -Algorithm SHA256 piluz-*.zip\n",
+            "\nThe Windows executable has no Authenticode signature",
+        ] {
+            assert!(notes.contains(part), "no {part:?} in {notes}");
+        }
+        assert_eq!(notes.matches("```").count() % 2, 0, "{notes}");
+        assert!(!notes.contains("NOTES"), "{notes}");
+    }
+    let assess =
+        "\n```sh\nspctl --assess --type execute --verbose=2 /Applications/Piluz.app\n```\n";
+    let unblock = "\n```sh\nxattr -dr com.apple.quarantine /Applications/Piluz.app\n```\n";
+    assert!(signed.ends_with(assess), "{signed}");
+    assert!(!signed.contains("xattr") && !signed.contains("ad-hoc"));
+    assert!(ad_hoc.ends_with(unblock), "{ad_hoc}");
+    assert!(!ad_hoc.contains("spctl"), "{ad_hoc}");
+    for part in [
+        "ad-hoc signed and not notarized with an Apple Developer ID",
+        "System Settings -> Privacy & Security",
+        "Open Anyway",
+    ] {
+        assert!(ad_hoc.contains(part), "no {part:?} in {ad_hoc}");
+    }
+    Ok(())
+}

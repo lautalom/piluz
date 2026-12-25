@@ -2,11 +2,19 @@
 
 Piluz is a native desktop client for [Zulip](https://zulip.com), written in Rust with Anomaly's Rune UI framework. It does not use Electron. It runs on Linux (x86_64) and macOS (Apple silicon) and connects to servers with `zulip_feature_level >= 277` (Zulip 9.0 and later).
 
-The CI and release workflows also build a portable ZIP for Windows x86_64. On 2026-12-25 that build ran in a Windows 11 virtual machine without the Visual C++ redistributable: the window opened and rendered, a second launch handed over to the first, `piluz://` links opened Piluz, and `--version` worked. Signing in to a live server, Credential Manager, attaching files, opening external links and notifications have not been tested on Windows yet. `piluz.exe` is not signed.
+The CI and release workflows also build a portable ZIP for Windows x86_64. On 2026-12-25 that build ran in a Windows 11 virtual machine without the Visual C++ redistributable. Signing in to a live server, reopening with the API key from Credential Manager, opening an external link in the default browser, and posting a toast notification all worked, and so did single instance, `piluz://` links and `--version`. Attaching and uploading a file and clicking a live toast are untested on Windows. `piluz.exe` is not signed.
 
 Each account has its own SQLite cache, so cached messages open without a network connection. API keys are stored in the operating system's keychain: the Secret Service on Linux, Keychain on macOS, and Credential Manager on Windows.
 
 Piluz is an unofficial native desktop client for Zulip and is not affiliated with, endorsed by, or sponsored by Kandra Labs, Inc. Zulip is a trademark of Kandra Labs, Inc.
+
+## Sign in
+
+Enter your server URL. To sign in through your browser, select "Check server". Piluz asks the server which external sign-in methods it has configured and shows a button for each. A Zulip server can offer Google, GitHub, Microsoft (Azure AD), GitLab, Apple, SAML and OpenID Connect.
+
+The browser returns to Piluz through a `zulip://` link. Piluz handles those links only after you select "Allow zulip:// links", and "Restore previous handler" gives them back to the app that had them, such as Zulip Desktop.
+
+To sign in without the browser, enter your email address and your API key. The key is in Zulip's settings, under Account & privacy.
 
 ## Verify a release
 
@@ -25,7 +33,13 @@ On Windows, print the hash in PowerShell and compare it with the line for the ZI
 Get-FileHash -Algorithm SHA256 piluz-*.zip
 ```
 
-On macOS, copy Piluz to Applications and check that Gatekeeper accepts its signature:
+On macOS, the release notes say how `Piluz.app` was signed. An ad-hoc signed build is not notarized with an Apple Developer ID, so Gatekeeper blocks the first launch. Check the download against `SHA256SUMS.txt`, copy Piluz to Applications and try to open it once. Then open System Settings -> Privacy & Security and click Open Anyway, or run:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Piluz.app
+```
+
+A build signed with a Developer ID needs neither. Check that Gatekeeper accepts its signature. This command rejects an ad-hoc signed build:
 
 ```sh
 spctl --assess --type execute --verbose=2 /Applications/Piluz.app
@@ -60,7 +74,7 @@ sudo apt-get install libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vu
 
 Extract `piluz-<version>-windows-x86_64.zip` to a directory you can write to and start `piluz.exe`. There is no installer. Windows SmartScreen can warn about it, because it is not signed. Piluz keeps its data in `%LOCALAPPDATA%\Piluz`.
 
-`piluz.exe` prints nothing to the PowerShell prompt it was started from. To read its version, pipe the output: `.\piluz.exe --version | Out-String`.
+`piluz.exe` prints nothing to the PowerShell prompt it was started from. To read the output of `--version` or `--help`, pipe it: `.\piluz.exe --version | Out-String`.
 
 Piluz writes its log and any panic message to stderr. To keep them, redirect stderr to a file in PowerShell 7. `PILUZ_LOG` sets the level (`error`, `warn`, `info`, `debug`, `trace` or `off`) and defaults to `info`:
 
@@ -76,6 +90,20 @@ $env:PILUZ_LOG = 'debug'
 Start-Process .\piluz.exe -RedirectStandardError piluz.log
 ```
 
+## Footprint
+
+Measured on 2026-12-25 on Linux x86_64 (Ryzen AI 9 HX 370, Radeon 890M): Piluz `fc72292` next to Zulip Desktop 5.14.3 from the AUR, which runs on the `electron45-bin` 45.8.2 package.
+
+| | Piluz | Zulip Desktop 5.14.3 |
+|---|---:|---:|
+| Installed size | 46.66 MiB | 306.26 MiB (284.89 MiB without `chromedriver`) |
+| Download | 16.38 MiB (`.tar.zst`) | 114.95 MiB (official AppImage) |
+| Memory when connected (PSS) | 82.12 MiB | 384.96 MiB |
+| Launch to window | 36.8 ms | 316.6 ms |
+| Processes | 1 | 10 |
+
+Memory, launch time and processes are from one run of each app, signed in to the same Docker Zulip `13.5-0` server with 210 messages, 194 of them unread. Both ran in a headless Sway session with GPU rendering. Piluz opened on a Conversation with 2 messages and Zulip Desktop on its Inbox, so they did not have the same content on screen. The launch times are to the login window for Piluz, which had a new profile, and to the signed-in window for Zulip Desktop.
+
 ## Build from source
 
 Building needs Rust 1.99.1, which `rust-toolchain.toml` selects under rustup, and a C compiler. On macOS, install the Xcode command line tools. On Linux, install the libraries listed above. On Windows, install the Visual Studio C++ build tools (the "Desktop development with C++" workload).
@@ -85,7 +113,7 @@ cargo run --release -p app
 cargo run --release -p app -- --version
 ```
 
-`--version` prints the version and the release channel, such as `piluz 0.1.0 (stable)`. `PILUZ_UPDATE_CHANNEL` sets the channel at build time: `stable` (the default), `beta`, `dev` or `local`.
+`--help` (`-h`) lists the command-line options and environment variables. `--version` (`-V`) prints the version and the release channel, such as `piluz 0.1.0 (stable)`. `PILUZ_UPDATE_CHANNEL` sets the channel at build time: `stable` (the default), `beta`, `dev` or `local`.
 
 `--snap` renders one frame to a PNG without opening a window, and `--scene` picks a built-in demo screen. Both are only available in debug builds, so run them without `--release`; a release build prints an error and exits with code 2. Set `PILUZ_DATA_DIR` to a temporary directory so the run does not read your accounts:
 

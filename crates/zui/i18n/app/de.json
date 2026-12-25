@@ -206,7 +206,7 @@
   "doc.code_in": "{language}-Code",
 
   "login.title": "Organisation hinzufügen",
-  "login.hint": "Melde dich mit deiner Zulip-E-Mail-Adresse und deinem API-Schlüssel an (Einstellungen › Konto & Datenschutz › API-Schlüssel).",
+  "login.hint": "Gib die Server-URL ein und wähle „Server prüfen“, um dich mit Google, GitHub oder SSO anzumelden, oder nutze deine E-Mail-Adresse und deinen API-Schlüssel.",
   "login.server_url": "Server-URL",
   "login.email": "E-Mail",
   "login.api_key": "API-Schlüssel",

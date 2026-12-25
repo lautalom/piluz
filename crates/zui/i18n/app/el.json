@@ -206,7 +206,7 @@
   "doc.code_in": "Κώδικας {language}",
 
   "login.title": "Προσθήκη οργανισμού",
-  "login.hint": "Συνδεθείτε με το email σας στο Zulip και το κλειδί API (Ρυθμίσεις › Λογαριασμός και απόρρητο › Κλειδί API).",
+  "login.hint": "Εισαγάγετε το URL του διακομιστή και επιλέξτε «Έλεγχος διακομιστή» για σύνδεση με Google, GitHub ή SSO, ή χρησιμοποιήστε το email και το κλειδί API σας.",
   "login.server_url": "URL διακομιστή",
   "login.email": "Email",
   "login.api_key": "Κλειδί API",
