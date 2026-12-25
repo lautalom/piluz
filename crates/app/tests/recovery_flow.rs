@@ -1382,6 +1382,71 @@ fn removing_an_organization_leaves_nothing_of_it() {
 }
 
 #[test]
+fn a_search_of_two_connected_organizations_follows_what_changes_in_either() {
+    let (bench, _) = Bench::new(1);
+    let (other, _) = Bench::new(1);
+    let ours = bench.post("walrusword ours");
+    let theirs = other.post("walrusword theirs");
+    let (mut host, first) = bench.connect();
+    other.sign_in(&mut host);
+    wait(&mut host, "the second Organization", |h| {
+        active(h).id != first && settled(h) && shown(h).contains(&theirs)
+    });
+    let second = active(&host).id.clone();
+    act(&mut host, UiAction::SelectAccount(first.clone()));
+    wait(&mut host, "the first Organization", |h| {
+        settled(h) && shown(h).contains(&ours)
+    });
+
+    act(
+        &mut host,
+        UiAction::SearchAllOrganizations("walrusword".to_owned()),
+    );
+    // Connected, and still answered from the caches in the same poll.
+    let from = |h: &AppHost| -> Vec<_> {
+        let hits = &active(h).all_org_hits;
+        let of = |id: &AccountId| hits.iter().filter(|h| &h.account_id == id).count();
+        vec![of(&first), of(&second)]
+    };
+    assert_eq!(from(&host), [1, 1]);
+    let name = &active(&host).realm_name;
+    assert!(!name.is_empty());
+    let rows = &host.view.conversation.messages;
+    assert!(
+        rows.iter()
+            .all(|m| m.conversation_label.starts_with(&format!("{name} · ")))
+    );
+
+    // An edit that takes the word away, and a deletion, both in the Organization not on screen.
+    let again = other.post("walrusword again");
+    act(
+        &mut host,
+        UiAction::SearchAllOrganizations("walrusword".to_owned()),
+    );
+    wait(&mut host, "the new message in the cache", |h| {
+        let acct = h.app_state.account(&second);
+        acct.is_some_and(|a| a.open_message(MessageId(again)).is_some())
+    });
+    act(
+        &mut host,
+        UiAction::SearchAllOrganizations("walrusword".to_owned()),
+    );
+    assert_eq!(from(&host), [1, 2]);
+    assert!(
+        other
+            .server
+            .edit_message(again, "<p>nothing here</p>", 1_797_765_000)
+    );
+    wait(&mut host, "the edited message to go", |h| from(h) == [1, 1]);
+    assert!(other.server.delete_message_server(theirs));
+    wait(&mut host, "the deleted message to go", |h| {
+        from(h) == [1, 0]
+    });
+    assert_eq!(active(&host).id, first);
+    assert_eq!(host.view.conversation.messages.len(), 1);
+}
+
+#[test]
 fn an_organization_removed_while_offline_loses_its_key_too() {
     let (bench, _) = Bench::new(2);
     let (host, id) = bench.connect();

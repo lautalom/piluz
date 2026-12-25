@@ -1,4 +1,4 @@
-//! Draws a [`RenderDoc`] with native Rune elements.
+//! Draws a [`RenderDoc`](zrender::RenderDoc) with native Rune elements.
 
 use std::ops::Range;
 
@@ -6,11 +6,11 @@ use rune::{
     Align, Color, Direction, El, InlineImage, Link, Pixels, Span, SurfaceFit, TextStyle, Tx, col,
     el, rich, row, text,
 };
-use zmodel::MessageId;
-use zrender::{Block, CodeSpan, Inline, RenderDoc};
+use zmodel::{AccountId, MessageId};
+use zrender::{Block, CodeSpan, Inline};
 
 use crate::i18n::{Tr, t};
-use crate::state::{HasViewState, MediaPlaceholder, PiluzViewState};
+use crate::state::{HasViewState, MediaPlaceholder, MessageRow, PiluzViewState};
 use crate::theme::{BODY, HEADING, IMAGE_MAX, MONO, MONO_SMALL, Palette, SMALL};
 
 /// Decodes a dash-separated hex codepoint sequence (`1f937-200d-2640`) into the emoji it
@@ -111,6 +111,8 @@ struct RichText<'a> {
     view: &'a PiluzViewState,
     p: &'a Palette,
     tr: Tr,
+    /// Whether decoded images may show, see [`DocCx::foreign`].
+    images_allowed: bool,
     /// The window lays out right to left, so inline code and bare URLs are isolated as
     /// left-to-right runs, keeping `-p zui` or a trailing `/` where they belong.
     isolate_ltr: bool,
@@ -127,6 +129,7 @@ impl<'a> RichText<'a> {
             view,
             p,
             tr: view.tr(),
+            images_allowed: true,
             isolate_ltr: view.is_rtl(),
             text: String::new(),
             spans: Vec::new(),
@@ -192,7 +195,7 @@ impl<'a> RichText<'a> {
     }
 
     fn media(&self, src: &str) -> Option<&'a Pixels> {
-        self.view.media.get(src)
+        self.view.media.get(src).filter(|_| self.images_allowed)
     }
 
     fn inlines(&mut self, inlines: &[Inline], style: RunStyle) {
@@ -422,13 +425,27 @@ struct DocCx<'a> {
     p: &'a Palette,
     tr: Tr,
     msg: MessageId,
+    /// The Account of a row that is not the active Account's. Images in `view` are the active
+    /// Organization's and never show in it.
+    foreign: Option<&'a AccountId>,
     /// Index of the next spoiler, in document order.
     spoiler: usize,
 }
 
-impl DocCx<'_> {
+impl<'a> DocCx<'a> {
+    fn rich_text(&self) -> RichText<'a> {
+        RichText {
+            images_allowed: self.foreign.is_none(),
+            ..RichText::new(self.view, self.p)
+        }
+    }
+
+    fn media(&self, src: &str) -> Option<&'a Pixels> {
+        self.view.media.get(src).filter(|_| self.foreign.is_none())
+    }
+
     fn rich<S: HasViewState>(&self, inlines: &[Inline], font: TextStyle, color: Color) -> El {
-        let mut r = RichText::new(self.view, self.p);
+        let mut r = self.rich_text();
         r.inlines(inlines, RunStyle::default());
         r.finish::<S>(font, color, true)
     }
@@ -680,8 +697,12 @@ impl DocCx<'_> {
         let index = self.spoiler;
         self.spoiler += 1;
         let key = (self.msg, index);
-        let open = self.view.open_spoilers.contains(&key);
-        let mut label = RichText::new(self.view, p);
+        let foreign = self.foreign.map(|a| (a.clone(), self.msg, index));
+        let open = match &foreign {
+            Some(key) => self.view.open_foreign_spoilers.contains(key),
+            None => self.view.open_spoilers.contains(&key),
+        };
+        let mut label = self.rich_text();
         label.inlines(header, RunStyle::default());
         // The button's name is the header text it shows; `expanded` says whether it is open.
         let mut name: String = label
@@ -691,7 +712,7 @@ impl DocCx<'_> {
             .collect();
         // No header, or one of only spaces: show and announce "Spoiler" instead.
         if name.trim().is_empty() {
-            label = RichText::new(self.view, p);
+            label = self.rich_text();
             label.run(t!(self.tr, "doc.spoiler"), RunStyle::default());
             name = t!(self.tr, "doc.spoiler").to_owned();
         }
@@ -712,9 +733,13 @@ impl DocCx<'_> {
             .expanded(open)
             .hover(p.raised)
             .on_press(move |s: &mut S| {
-                let set = &mut s.view_state_mut().open_spoilers;
-                if !set.remove(&key) {
-                    set.insert(key);
+                let v = s.view_state_mut();
+                if let Some(key) = &foreign {
+                    if !v.open_foreign_spoilers.remove(key) {
+                        v.open_foreign_spoilers.insert(key.clone());
+                    }
+                } else if !v.open_spoilers.remove(&key) {
+                    v.open_spoilers.insert(key);
                 }
             })
             .child(
@@ -770,7 +795,7 @@ impl DocCx<'_> {
         } else {
             alt
         };
-        match self.view.media.get(src) {
+        match self.media(src) {
             Some(px) => {
                 let (w, h) = px.size();
                 let (w, h) = fit_within(w as f32, h as f32, IMAGE_MAX);
@@ -789,7 +814,13 @@ impl DocCx<'_> {
                 let (w, h) = dimensions.map_or((320.0, 180.0), |(w, h)| {
                     fit_within(w as f32, h as f32, IMAGE_MAX)
                 });
-                let reason = match self.view.media_placeholders.get(src) {
+                // Nothing loads another Organization's images here, whatever the active one says
+                // about the same URL. Pressing the box opens them in the browser.
+                let state = match self.foreign {
+                    Some(_) => Some(&MediaPlaceholder::External),
+                    None => self.view.media_placeholders.get(src),
+                };
+                let reason = match state {
                     _ if placeholder => None,
                     Some(MediaPlaceholder::External) => Some(t!(self.tr, "doc.external_image")),
                     Some(MediaPlaceholder::Unavailable) => {
@@ -861,7 +892,7 @@ impl DocCx<'_> {
     ) -> El {
         let p = self.p;
         let title = if title.is_empty() { href } else { title };
-        let thumb = image_url.and_then(|u| self.view.media.get(u)).map(|px| {
+        let thumb = image_url.and_then(|u| self.media(u)).map(|px| {
             el().key("thumb")
                 .size(64.0, 64.0)
                 .radius(6.0)
@@ -973,14 +1004,14 @@ fn media_card<S: HasViewState>(
 pub(crate) fn render_doc<S: HasViewState>(
     view: &PiluzViewState,
     p: &Palette,
-    msg: MessageId,
-    doc: &RenderDoc,
+    m: &MessageRow,
 ) -> El {
     let mut cx = DocCx {
         view,
         p,
         tr: view.tr(),
-        msg,
+        msg: m.id,
+        foreign: m.origin.as_ref().filter(|o| o.foreign).map(|o| &o.account),
         spoiler: 0,
     };
     col()
@@ -988,7 +1019,7 @@ pub(crate) fn render_doc<S: HasViewState>(
         .w_full()
         .dir(Direction::Auto)
         .gap(6.0)
-        .children(cx.blocks::<S>(&doc.blocks, 0))
+        .children(cx.blocks::<S>(&m.body.blocks, 0))
 }
 
 #[cfg(test)]

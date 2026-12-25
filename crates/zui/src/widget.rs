@@ -9,20 +9,37 @@ use zmodel::{MessageId, PollView, TodoView, UiAction, UserId, WidgetView};
 
 use crate::composer::action_button;
 use crate::i18n::{Tr, t};
-use crate::state::{HasViewState, PiluzViewState};
+use crate::state::{HasViewState, MessageRow, PiluzViewState};
 use crate::theme::{BODY, HEADING, MONO, Palette, SMALL};
 
+/// What a card needs to know about its message.
+struct CardCx<'a> {
+    message_id: MessageId,
+    /// The signed-in user of the message's Account.
+    me: Option<UserId>,
+    draft: Option<&'a TextEdit>,
+    /// The message is another Account's, so its card only shows the state.
+    read_only: bool,
+}
+
+/// The poll or todo card of `m`.
 pub(crate) fn widget_card<S: HasViewState>(
     p: &Palette,
     v: &PiluzViewState,
-    message_id: MessageId,
+    m: &MessageRow,
     widget: &WidgetView,
 ) -> El {
-    let draft = v.widget_drafts.get(&message_id);
+    let read_only = m.is_foreign();
+    let cx = CardCx {
+        message_id: m.id,
+        me: m.origin.as_ref().map_or(v.current_user, |o| o.user),
+        draft: v.widget_drafts.get(&m.id).filter(|_| !read_only),
+        read_only,
+    };
     let tr = v.tr();
     match widget {
-        WidgetView::Poll(poll) => poll_card::<S>(p, tr, message_id, v.current_user, draft, poll),
-        WidgetView::Todo(todo) => todo_card::<S>(p, tr, message_id, draft, todo),
+        WidgetView::Poll(poll) => poll_card::<S>(p, tr, &cx, poll),
+        WidgetView::Todo(todo) => todo_card::<S>(p, tr, &cx, todo),
     }
 }
 
@@ -58,15 +75,10 @@ fn submit_widget_draft(v: &mut PiluzViewState, message_id: MessageId, kind: AddK
 }
 
 /// The inline "Add option" or "Add task" field with its Add button.
-fn add_row<S: HasViewState>(
-    p: &Palette,
-    tr: Tr,
-    message_id: MessageId,
-    draft: Option<&TextEdit>,
-    kind: AddKind,
-) -> El {
+fn add_row<S: HasViewState>(p: &Palette, tr: Tr, cx: &CardCx, kind: AddKind) -> El {
+    let message_id = cx.message_id;
     let empty = TextEdit::default();
-    let edit = draft.unwrap_or(&empty);
+    let edit = cx.draft.unwrap_or(&empty);
     let (key, placeholder, button_label) = match kind {
         AddKind::PollOption => (
             "add-option",
@@ -119,14 +131,8 @@ fn card(p: &Palette) -> El {
         .border(1.0, p.hairline)
 }
 
-fn poll_card<S: HasViewState>(
-    p: &Palette,
-    tr: Tr,
-    message_id: MessageId,
-    me: Option<UserId>,
-    draft: Option<&TextEdit>,
-    poll: &PollView,
-) -> El {
+fn poll_card<S: HasViewState>(p: &Palette, tr: Tr, cx: &CardCx, poll: &PollView) -> El {
+    let message_id = cx.message_id;
     let total: usize = poll.options.iter().map(|o| o.voter_ids.len()).sum();
     let question = if poll.question.is_empty() {
         t!(tr, "poll.default")
@@ -135,7 +141,7 @@ fn poll_card<S: HasViewState>(
     };
     let options = poll.options.iter().enumerate().map(|(i, o)| {
         let votes = o.voter_ids.len();
-        let voted_by_me = me.is_some_and(|me| o.voter_ids.contains(&me));
+        let voted_by_me = cx.me.is_some_and(|me| o.voter_ids.contains(&me));
         let vote = UiAction::PollVote {
             message_id,
             option_key: o.key.clone(),
@@ -165,18 +171,24 @@ fn poll_card<S: HasViewState>(
         } else {
             t!(tr, "poll.option", option = o.text, count = votes)
         };
-        col()
+        let option = col()
             .key(format!("option-{i}"))
             .w_full()
             .gap(4.0)
             .padding(6.0)
             .radius(6.0)
-            .role("button")
             .label(label)
-            .checked(voted_by_me)
-            .border(1.0, if voted_by_me { p.accent } else { p.raised })
-            .hover(p.hairline)
-            .on_press(move |s: &mut S| s.view_state_mut().pending_actions.push(vote.clone()))
+            .border(1.0, if voted_by_me { p.accent } else { p.raised });
+        let option = if cx.read_only {
+            option.role("group")
+        } else {
+            option
+                .role("button")
+                .checked(voted_by_me)
+                .hover(p.hairline)
+                .on_press(move |s: &mut S| s.view_state_mut().pending_actions.push(vote.clone()))
+        };
+        option
             .child(
                 row()
                     .key("line")
@@ -226,7 +238,7 @@ fn poll_card<S: HasViewState>(
                 .wrap(),
         )
         .children(options)
-        .child(add_row::<S>(p, tr, message_id, draft, AddKind::PollOption))
+        .children((!cx.read_only).then(|| add_row::<S>(p, tr, cx, AddKind::PollOption)))
         .child(
             text(t!(tr, "poll.total", count = total))
                 .key("total")
@@ -235,13 +247,8 @@ fn poll_card<S: HasViewState>(
         )
 }
 
-fn todo_card<S: HasViewState>(
-    p: &Palette,
-    tr: Tr,
-    message_id: MessageId,
-    draft: Option<&TextEdit>,
-    todo: &TodoView,
-) -> El {
+fn todo_card<S: HasViewState>(p: &Palette, tr: Tr, cx: &CardCx, todo: &TodoView) -> El {
+    let message_id = cx.message_id;
     let title = if todo.title.is_empty() {
         t!(tr, "todo.default")
     } else {
@@ -281,7 +288,7 @@ fn todo_card<S: HasViewState>(
             message_id,
             task_key: t.key.clone(),
         };
-        row()
+        let task = row()
             .key(format!("task-{i}"))
             .w_full()
             .gap(8.0)
@@ -291,26 +298,31 @@ fn todo_card<S: HasViewState>(
             .role("checkbox")
             .label(label)
             .checked(t.completed)
-            .read_only(false)
-            .focusable(true)
-            .hover(p.hairline)
-            .on_press(move |s: &mut S| s.view_state_mut().pending_actions.push(toggle.clone()))
-            .child(
-                text(if t.completed { "[x]" } else { "[ ]" })
-                    .key("box")
-                    .font(MONO)
-                    .color(if t.completed { p.online } else { p.text_muted })
-                    .a11y_hidden(),
-            )
-            .child(
-                col()
-                    .key("text")
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(2.0)
-                    .child(task_text)
-                    .children(desc),
-            )
+            .read_only(cx.read_only)
+            // Also when read-only, so a screen reader can reach it and say whether it is done.
+            .focusable(true);
+        let task = if cx.read_only {
+            task
+        } else {
+            task.hover(p.hairline)
+                .on_press(move |s: &mut S| s.view_state_mut().pending_actions.push(toggle.clone()))
+        };
+        task.child(
+            text(if t.completed { "[x]" } else { "[ ]" })
+                .key("box")
+                .font(MONO)
+                .color(if t.completed { p.online } else { p.text_muted })
+                .a11y_hidden(),
+        )
+        .child(
+            col()
+                .key("text")
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(task_text)
+                .children(desc),
+        )
     });
     card(p)
         .role("group")
@@ -325,5 +337,5 @@ fn todo_card<S: HasViewState>(
                 .wrap(),
         )
         .children(tasks)
-        .child(add_row::<S>(p, tr, message_id, draft, AddKind::TodoTask))
+        .children((!cx.read_only).then(|| add_row::<S>(p, tr, cx, AddKind::TodoTask)))
 }

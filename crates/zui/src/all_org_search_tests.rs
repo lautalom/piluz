@@ -1,0 +1,517 @@
+//! Results of a search of all Organizations: where they say they come from, what opens them, and
+//! what the rows of another Organization leave out. Both Organizations use the same message IDs.
+
+use rune::{Key, KeyEvent, Pixels, Runtime, VisibleRows};
+use zmodel::{
+    AccountId, AccountState, ActiveView, AppState, ChannelId, ConversationKey, CrossOrgHit,
+    CustomEmoji, MessageId, MessageView, ModelInput, UiAction, UserId, reduce,
+};
+
+use crate::a11y_tests::{TRANSLATED, assert_clean, in_locale};
+use crate::tests::{Live, frames, tap};
+use crate::{PiluzViewState, demo_daily_driver_app_state};
+
+const QUERY: &str = "offsite";
+/// The demo's images: the preview of an upload, and an inline one.
+const THUMBNAIL: &str =
+    "https://chat.zune.test/user_uploads/thumbnail/2/ab/screenshot.png/840x560.webp";
+
+fn labs() -> AccountId {
+    AccountId("labs".to_owned())
+}
+
+fn papers() -> ConversationKey {
+    ConversationKey::channel_topic(ChannelId(4), "papers")
+}
+
+fn all_orgs() -> ActiveView {
+    ActiveView::AllOrganizationsSearch {
+        query: QUERY.to_owned(),
+    }
+}
+
+fn hit(acct: &AccountState, message: MessageView) -> CrossOrgHit {
+    CrossOrgHit {
+        account_id: acct.id.clone(),
+        organization_name: acct.organization_name().to_owned(),
+        message,
+    }
+}
+
+/// The daily driver showing a search of both Organizations. "labs" has a copy of every message in
+/// the demo's Topic, with the same ID and sender, sent a second later.
+pub(crate) fn searched() -> AppState {
+    let mut app = demo_daily_driver_app_state();
+    let mut hits = Vec::new();
+    for m in app.accounts[0].messages.iter() {
+        let mut copy = m.clone();
+        copy.conversation = papers();
+        copy.timestamp += 1;
+        hits.push(hit(&app.accounts[0], m.clone()));
+        hits.push(hit(&app.accounts[1], copy));
+    }
+    hits.reverse();
+    app.accounts[0].set_active_view(Some(all_orgs()));
+    app.accounts[0].all_org_hits = hits;
+    app
+}
+
+pub(crate) fn searched_view() -> PiluzViewState {
+    PiluzViewState::from_app_state(&searched())
+}
+
+/// [`searched`] with the results of one Organization only.
+fn only(account: &str) -> AppState {
+    let mut app = searched();
+    app.accounts[0]
+        .all_org_hits
+        .retain(|h| h.account_id.as_str() == account);
+    app
+}
+
+fn take(live: &mut Live) -> Vec<UiAction> {
+    std::mem::take(&mut live.rt.state.pending_actions)
+}
+
+fn press(live: &mut Live, key: Key) {
+    live.rt.key(KeyEvent::from(key));
+    frames(&mut live.rt, 2);
+}
+
+/// Queues the intents' effect on the model, as `app` does, and draws the result.
+fn apply(live: &mut Live) -> Vec<UiAction> {
+    let actions = take(live);
+    for action in &actions {
+        reduce(&mut live.app, ModelInput::Ui(action.clone()));
+    }
+    live.sync();
+    actions
+}
+
+/// Runs `look` on every window of the message list, from the newest message to the first row.
+fn scroll_through(live: &mut Live, mut look: impl FnMut(&Runtime<PiluzViewState>)) {
+    look(&live.rt);
+    let Some((x, y)) = live.rt.find("messages") else {
+        panic!("no message list");
+    };
+    live.rt.pointer_move(x, y);
+    for _ in 0..80 {
+        live.rt.wheel(x, y, 240.0);
+        frames(&mut live.rt, 3);
+        look(&live.rt);
+    }
+}
+
+/// Paths and roles seen under the rows whose key matches `of`, over the whole list.
+fn row_elements(live: &mut Live, of: impl Fn(&str) -> bool) -> Vec<(String, String)> {
+    let mut seen = Vec::new();
+    scroll_through(live, |rt| {
+        for e in rt.elements() {
+            let Some((_, rest)) = e.path.split_once("message-rows/") else {
+                continue;
+            };
+            let item = (rest.to_owned(), e.role.to_owned());
+            if !e.exiting && of(rest) && !seen.contains(&item) {
+                seen.push(item);
+            }
+        }
+    });
+    seen
+}
+
+#[test]
+fn rows_say_their_organization_and_run_from_oldest_to_newest() {
+    let live = Live::new(searched());
+    let rows = &live.rt.state.conversation.messages;
+    assert!(rows.is_sorted_by_key(|m| m.timestamp));
+    let labels: Vec<_> = rows
+        .iter()
+        .rev()
+        .take(2)
+        .map(|m| (m.conversation_label.as_str(), m.is_foreign()))
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            ("Zune Labs · #research › papers", true),
+            ("Piluz Demo · #general › M1 demo", false)
+        ]
+    );
+    assert_eq!(
+        live.text("m107@labs/conversation-badge/open/text")
+            .as_deref(),
+        Some("Zune Labs · #research › papers")
+    );
+    assert_eq!(
+        live.text("search-local/text").as_deref(),
+        Some("All organizations (local cache)")
+    );
+}
+
+#[test]
+fn a_badge_opens_the_conversation_in_its_own_organization() {
+    let mut live = Live::new(searched());
+    tap(&mut live.rt, "m107@labs/conversation-badge/open");
+    let open = UiAction::OpenCrossOrgConversation {
+        account: labs(),
+        conversation: papers(),
+    };
+    assert_eq!(apply(&mut live), [open]);
+    assert_eq!(live.app.active_account, Some(labs()));
+    assert_eq!(live.rt.state.conversation.key, Some(papers()));
+    assert_eq!(live.rt.state.sidebar.organization_name, "Zune Labs");
+    assert!(live.rt.state.search.text.is_empty());
+    assert!(live.rt.find("search-all-orgs").is_none());
+}
+
+#[test]
+fn the_reply_key_opens_the_selected_result_in_its_own_organization() {
+    let mut live = Live::new(searched());
+    press(&mut live, Key::Text("k".to_owned()));
+    let rows = &live.rt.state.conversation.messages;
+    assert_eq!(live.rt.state.selected_message_index, Some(rows.len() - 1));
+    press(&mut live, Key::Text("r".to_owned()));
+    let open = UiAction::OpenCrossOrgConversation {
+        account: labs(),
+        conversation: papers(),
+    };
+    assert_eq!(take(&mut live), [open]);
+}
+
+#[test]
+fn the_scope_toggle_runs_the_search_again_and_return_keeps_the_scope() {
+    let mut app = demo_daily_driver_app_state();
+    app.accounts[0].set_active_view(Some(ActiveView::Search {
+        query: QUERY.to_owned(),
+    }));
+    let mut live = Live::new(app);
+    // Rune's element list has no pressed state; the border says the same to the eye.
+    let checked = |live: &Live| {
+        let all = live.rt.elements();
+        let toggle = all.iter().find(|e| e.path.ends_with("search-all-orgs"));
+        toggle.map(|e| e.border_color == Some(crate::theme::dark().accent))
+    };
+    assert_eq!(checked(&live), Some(false));
+    live.rt.click("search-all-orgs");
+    assert_eq!(
+        apply(&mut live),
+        [UiAction::SearchAllOrganizations(QUERY.to_owned())]
+    );
+    assert_eq!(live.rt.state.active_view, Some(all_orgs()));
+    assert_eq!(checked(&live), Some(true));
+    assert_eq!(live.rt.state.search.text, QUERY);
+
+    // New text in the field is searched for in the same scope.
+    live.rt.click("search-input");
+    live.rt.state.search.replace_text("budget");
+    press(&mut live, Key::Enter);
+    assert_eq!(
+        apply(&mut live),
+        [UiAction::SearchAllOrganizations("budget".to_owned())]
+    );
+    // The toggle takes text that was typed but not searched for yet.
+    live.rt.state.search.replace_text("travel");
+    live.rt.click("search-all-orgs");
+    assert_eq!(apply(&mut live), [UiAction::Search("travel".to_owned())]);
+    assert_eq!(checked(&live), Some(false));
+
+    // Escape leaves either search.
+    live.rt.click("search-all-orgs");
+    apply(&mut live);
+    press(&mut live, Key::Escape);
+    assert_eq!(apply(&mut live), [UiAction::ClearSearch]);
+    assert_eq!(live.rt.state.active_view, Some(ActiveView::Inbox));
+    assert!(live.rt.state.search.text.is_empty());
+    assert_eq!(checked(&live), None, "no search, no scope");
+}
+
+#[test]
+fn one_organization_has_no_scope_toggle() {
+    let mut app = demo_daily_driver_app_state();
+    app.accounts[0].set_active_view(Some(ActiveView::Search {
+        query: QUERY.to_owned(),
+    }));
+    assert!(Live::new(app.clone()).rt.find("search-all-orgs").is_some());
+    app.accounts.truncate(1);
+    let mut live = Live::new(app);
+    assert!(live.rt.find("search-all-orgs").is_none());
+    assert!(live.rt.find("search-scope").is_none());
+    live.rt.click("search-input");
+    press(&mut live, Key::Enter);
+    assert_eq!(take(&mut live), [UiAction::Search(QUERY.to_owned())]);
+}
+
+#[test]
+fn removing_an_organization_takes_its_rows_off_the_screen() {
+    let mut live = Live::new(searched());
+    // Even if a result were left in the model, a row needs its Account.
+    live.app.accounts.retain(|a| a.id != labs());
+    live.sync();
+    let rows = &live.rt.state.conversation.messages;
+    assert!(!rows.is_empty() && rows.iter().all(|m| !m.is_foreign()));
+}
+
+/// The only things to press in another Organization's row open something: its Conversation, a link,
+/// a file, or a spoiler.
+#[test]
+fn rows_of_another_organization_have_no_control_that_changes_a_message() {
+    let mut live = Live::new(searched());
+    let all = row_elements(&mut live, |_| true);
+    let (foreign, own): (Vec<_>, Vec<_>) = all.into_iter().partition(|(p, _)| {
+        p.split('/')
+            .next()
+            .is_some_and(|row| row.ends_with("@labs"))
+    });
+    for control in ["star", "react", "edit", "delete", "add-option", "add-task"] {
+        let has = |rows: &[(String, String)]| {
+            rows.iter()
+                .any(|(p, _)| p.split('/').any(|key| key == control))
+        };
+        assert!(has(&own), "{control} on a row of the active Organization");
+        assert!(!has(&foreign), "{control}");
+    }
+    // What stays only shows its state.
+    for (part, own_role, foreign_role) in [("m106", "button", "img"), ("m104", "button", "group")] {
+        let suffix = if part == "m106" { "/rx-0" } else { "/option-0" };
+        let role = |rows: &[(String, String)], row: &str| {
+            rows.iter()
+                .find(|(p, _)| p.starts_with(&format!("{row}/")) && p.ends_with(suffix))
+                .map(|(_, role)| role.clone())
+        };
+        assert_eq!(role(&own, part).as_deref(), Some(own_role), "{part}");
+        let row = format!("{part}@labs");
+        assert_eq!(role(&foreign, &row).as_deref(), Some(foreign_role), "{row}");
+    }
+    let task = |rows: &[(String, String)]| rows.iter().any(|(p, _)| p.ends_with("/task-0"));
+    assert!(task(&own) && task(&foreign));
+    let fields = foreign.iter().filter(|(_, role)| role == "textbox");
+    assert_eq!(fields.count(), 0);
+}
+
+#[test]
+fn pressing_another_organizations_poll_task_or_reaction_does_nothing() {
+    for (id, key) in [(106, "reactions/rx-0"), (105, "task-1"), (104, "option-1")] {
+        let mut app = only("labs");
+        app.accounts[0]
+            .all_org_hits
+            .retain(|h| h.message.id == MessageId(id));
+        let mut live = Live::new(app);
+        assert!(live.rt.find(key).is_some(), "{key}");
+        tap(&mut live.rt, key);
+        assert_eq!(take(&mut live), [], "{key}");
+
+        // The same press on the active Organization's message does act.
+        let mut app = only("demo");
+        app.accounts[0]
+            .all_org_hits
+            .retain(|h| h.message.id == MessageId(id));
+        let mut live = Live::new(app);
+        tap(&mut live.rt, key);
+        assert_eq!(take(&mut live).len(), 1, "{key}");
+    }
+}
+
+#[test]
+fn a_delete_question_and_an_edit_box_belong_to_the_active_organizations_message() {
+    let id = MessageId(105);
+    let mut live = Live::new(searched());
+    live.rt.state.confirm_delete = Some(id);
+    live.sync();
+    assert_eq!(live.rt.state.confirm_delete, Some(id));
+    let confirms = row_elements(&mut live, |p| p.ends_with("/confirm"));
+    assert!(!confirms.is_empty() && confirms.iter().all(|(p, _)| p.starts_with("m105/")));
+
+    // With only the other Organization's message 105 left, there is nothing to ask about.
+    live.app = only("labs");
+    live.sync();
+    assert_eq!(live.rt.state.confirm_delete, None);
+
+    let mut live = Live::new(searched());
+    live.app.accounts[0].editing = Some(zmodel::EditMessageState {
+        message_id: id,
+        loading: true,
+        loaded: false,
+        saving: false,
+        content: zmodel::DraftText(String::new()),
+        error: None,
+    });
+    live.sync();
+    let boxes = row_elements(&mut live, |p| p.ends_with("/edit-loading"));
+    assert!(!boxes.is_empty() && boxes.iter().all(|(p, _)| p.starts_with("m105/")));
+}
+
+/// Message 104 of both Organizations is unread and in the list, the active one's first. Seeing only
+/// the other one must not mark the active Organization's message read.
+#[test]
+fn seeing_another_organizations_message_marks_nothing_read() {
+    let mut app = searched();
+    for acct in &mut app.accounts {
+        acct.unread
+            .add_channel_message(MessageId(104), ChannelId(4), "papers");
+    }
+    app.accounts[0]
+        .all_org_hits
+        .retain(|h| h.message.id == MessageId(104));
+    let mut view = PiluzViewState::from_app_state(&app);
+    let rows = &view.conversation.messages;
+    assert!(view.auto_mark_read && rows.iter().all(|m| m.unread));
+    assert!(!rows[0].is_foreign() && rows[1].is_foreign());
+    // Row 0 of the list is "Load older".
+    for (row, seen) in [(2, vec![]), (1, vec![MessageId(104)])] {
+        view.record_visible_rows(VisibleRows {
+            overlapping: row..row + 1,
+            fully_visible: row..row + 1,
+        });
+        assert_eq!(view.drain_seen_messages(), seen, "row {row}");
+    }
+}
+
+#[test]
+fn a_spoiler_opens_in_one_organizations_message_only() {
+    let mut app = searched();
+    app.accounts[0]
+        .all_org_hits
+        .retain(|h| h.message.id == MessageId(103));
+    let mut live = Live::new(app);
+    let key = (MessageId(103), 0);
+    let mut spoilers = Vec::new();
+    scroll_through(&mut live, |rt| {
+        for e in rt.elements() {
+            let row = e.path.split("message-rows/").nth(1);
+            let owner = row.and_then(|p| p.split('/').next());
+            if let Some(owner) = owner
+                && e.expanded == Some(false)
+                && !spoilers.contains(&(owner.to_owned(), e.path.clone()))
+            {
+                spoilers.push((owner.to_owned(), e.path.clone()));
+            }
+        }
+    });
+    let path = |owner: &str| {
+        let found = spoilers.iter().find(|(o, _)| o == owner);
+        found.map(|(_, p)| p.clone()).unwrap_or_default()
+    };
+    let (own, foreign) = (path("m103"), path("m103@labs"));
+    assert!(!own.is_empty() && !foreign.is_empty(), "{spoilers:?}");
+    // The list is scrolled to the top, where the active Organization's older message is.
+    tap(&mut live.rt, &own);
+    assert!(live.rt.state.open_spoilers.contains(&key));
+    assert!(live.rt.state.open_foreign_spoilers.is_empty());
+
+    let mut app = only("labs");
+    app.accounts[0]
+        .all_org_hits
+        .retain(|h| h.message.id == MessageId(103));
+    let mut live = Live::new(app);
+    scroll_through(&mut live, |_| {});
+    tap(&mut live.rt, &foreign);
+    assert!(live.rt.state.open_spoilers.is_empty());
+    assert_eq!(live.rt.state.open_foreign_spoilers.len(), 1);
+}
+
+/// Every Organization decides which URLs may load, so a row never asks for an image on another's
+/// behalf, nor shows one that the active Organization has loaded from the same URL.
+#[test]
+fn images_of_another_organization_neither_load_nor_show() {
+    let wanted = |account: &str| {
+        let live = Live::new(only(account));
+        live.rt.state.referenced_media_urls()
+    };
+    assert!(wanted("demo").iter().any(|u| u == THUMBNAIL));
+    assert_eq!(wanted("labs"), [] as [String; 0]);
+
+    // Both rows name the same URL, and the active Organization's keeps the image in memory.
+    let mut app = searched();
+    app.accounts[0]
+        .all_org_hits
+        .retain(|h| h.message.id == MessageId(103));
+    let mut live = Live::new(app);
+    let pixels = Pixels::from_rgba(1, 1, vec![0; 4]);
+    live.rt.state.insert_media(THUMBNAIL.to_owned(), pixels, 4);
+    live.sync();
+    let drawn = row_elements(&mut live, |p| p.ends_with("/pixels"));
+    assert!(!drawn.is_empty());
+    assert!(
+        drawn.iter().all(|(p, _)| p.starts_with("m103/")),
+        "{drawn:?}"
+    );
+}
+
+/// The same for images inside a line of text and custom emoji in reactions, when both Accounts are
+/// on one server and so name the same URLs.
+#[test]
+fn inline_images_and_emoji_of_another_organization_show_as_text() {
+    let mut app = searched();
+    app.accounts[0]
+        .all_org_hits
+        .retain(|h| [MessageId(103), MessageId(106)].contains(&h.message.id));
+    let realm = app.accounts[0].realm_url.clone();
+    app.accounts[1].realm_url = realm;
+    for acct in &mut app.accounts {
+        acct.custom_emoji = vec![CustomEmoji {
+            id: "2".to_owned(),
+            name: "shipit".to_owned(),
+            source_url: "/user_avatars/2/emoji/images/2.png".to_owned(),
+            deactivated: false,
+        }];
+    }
+    let mut live = Live::new(app);
+    let urls = live.rt.state.referenced_media_urls();
+    assert!(urls.iter().any(|u| u.ends_with("/2.png")), "{urls:?}");
+    for url in urls {
+        let pixels = Pixels::from_rgba(1, 1, vec![0; 4]);
+        live.rt.state.insert_media(url, pixels, 4);
+    }
+    live.sync();
+    let drawn = row_elements(&mut live, |p| p.ends_with("/emoji-img"));
+    assert!(!drawn.is_empty());
+    assert!(
+        drawn.iter().all(|(p, _)| p.starts_with("m106/")),
+        "{drawn:?}"
+    );
+
+    // Brackets stand around the name of an image that is not drawn.
+    let mut texts = std::collections::BTreeMap::new();
+    scroll_through(&mut live, |rt| {
+        for e in rt.elements() {
+            let row = e.path.split("message-rows/").nth(1);
+            let row = row.and_then(|p| p.split('/').next());
+            if let (Some(row), Some(text)) = (row, &e.text)
+                && text.contains("diagram")
+            {
+                texts.insert(row.to_owned(), text.contains("[diagram]"));
+            }
+        }
+    });
+    let expected = [("m103".to_owned(), false), ("m103@labs".to_owned(), true)];
+    assert_eq!(texts, expected.into());
+}
+
+#[test]
+fn a_row_belongs_to_the_active_account_by_id() {
+    // Rows of the Account that signed in are its own even when another uses the same user ID.
+    let view = searched_view();
+    assert!(view.conversation.messages.iter().all(|m| {
+        m.origin
+            .as_ref()
+            .is_some_and(|o| o.user == Some(UserId(10)) && o.foreign == (o.account == labs()))
+    }));
+}
+
+#[test]
+fn results_pass_the_audit_in_every_translated_locale() {
+    assert_clean("all-Organizations search en", searched_view());
+    for locale in TRANSLATED {
+        let view = in_locale(searched_view(), locale);
+        assert_clean(&format!("all-Organizations search {locale}"), view);
+    }
+}
+
+#[test]
+fn an_empty_and_a_running_search_pass_the_audit() {
+    let mut app = searched();
+    app.accounts[0].all_org_hits.clear();
+    assert_clean("no results", PiluzViewState::from_app_state(&app));
+    app.accounts[0].feed_loading = true;
+    assert_clean("searching", PiluzViewState::from_app_state(&app));
+}

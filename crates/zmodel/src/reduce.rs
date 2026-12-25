@@ -16,14 +16,17 @@ use crate::pages::{HistoryPage, LiveChange, arrivals, replay};
 use crate::state::{conversation_of, normalize_flags};
 use crate::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ChannelSummary, ConnectionState,
-    ConversationKey, CustomEmoji, DraftKey, DraftText, EditMessageState, MessageId, MessageView,
-    OutgoingTypingState, SendState, TopicSummary, TypingEntry, UploadState, UserId, UserSummary,
-    VisibilityPolicy, WidgetView, parse_search_query,
+    ConversationKey, CrossOrgHit, CustomEmoji, DraftKey, DraftText, EditMessageState, MessageId,
+    MessageView, OutgoingTypingState, SendState, TopicSummary, TypingEntry, UploadState, UserId,
+    UserSummary, VisibilityPolicy, WidgetView, parse_search_query,
 };
 
 /// Messages requested per history page: when a Conversation opens, when scrolling back, and
 /// from the cache on cold start.
 pub const HISTORY_PAGE: u32 = 50;
+
+/// The most results an all-Organizations search shows, over all Accounts.
+pub const ALL_ORGS_SEARCH_LIMIT: usize = 200;
 
 /// User intents raised by the UI. `zui` re-exports this type.
 ///
@@ -34,6 +37,11 @@ pub enum UiAction {
     /// Forget an Account. The model drops its state; `app` deletes what is stored for it.
     RemoveAccount(AccountId),
     OpenConversation(ConversationKey),
+    /// Switch to `account` and open one of its Conversations. An unknown Account changes nothing.
+    OpenCrossOrgConversation {
+        account: AccountId,
+        conversation: ConversationKey,
+    },
     EditDraft {
         key: DraftKey,
         text: DraftText,
@@ -83,6 +91,9 @@ pub enum UiAction {
     OpenView(ActiveView),
     /// Search for `query`; an empty query opens the Combined Feed.
     Search(String),
+    /// Search the cached messages of every Account for `query`. With one Account this is the same
+    /// as [`UiAction::Search`].
+    SearchAllOrganizations(String),
     /// Leave a search for the Inbox.
     ClearSearch,
     /// Star the message, or unstar it if starred.
@@ -121,6 +132,14 @@ impl fmt::Debug for UiAction {
             UiAction::OpenConversation(conv) => {
                 f.debug_tuple("OpenConversation").field(conv).finish()
             }
+            UiAction::OpenCrossOrgConversation {
+                account,
+                conversation,
+            } => f
+                .debug_struct("OpenCrossOrgConversation")
+                .field("account", account)
+                .field("conversation", conversation)
+                .finish(),
             UiAction::EditDraft { key, text } => f
                 .debug_struct("EditDraft")
                 .field("key", key)
@@ -179,6 +198,10 @@ impl fmt::Debug for UiAction {
             UiAction::OpenView(view) => f.debug_tuple("OpenView").field(view).finish(),
             UiAction::Search(query) => f
                 .debug_struct("Search")
+                .field("query_len", &query.len())
+                .finish(),
+            UiAction::SearchAllOrganizations(query) => f
+                .debug_struct("SearchAllOrganizations")
                 .field("query_len", &query.len())
                 .finish(),
             UiAction::ClearSearch => f.write_str("ClearSearch"),
@@ -377,6 +400,13 @@ pub enum ModelInput {
         account: AccountId,
         query: String,
         messages: Vec<MessageView>,
+    },
+    /// The results of an [`Effect::SearchAllOrganizations`], newest first. Ignored unless an
+    /// all-Organizations search for `query` is still the active view of `account`.
+    AllOrganizationsSearchLoaded {
+        account: AccountId,
+        query: String,
+        hits: Vec<CrossOrgHit>,
     },
     /// The persisted auto-mark-read setting.
     AutoMarkReadLoaded {
@@ -580,6 +610,16 @@ impl fmt::Debug for ModelInput {
                 .field("account", account)
                 .field("query_len", &query.len())
                 .field("messages_len", &messages.len())
+                .finish(),
+            ModelInput::AllOrganizationsSearchLoaded {
+                account,
+                query,
+                hits,
+            } => f
+                .debug_struct("AllOrganizationsSearchLoaded")
+                .field("account", account)
+                .field("query_len", &query.len())
+                .field("hits_len", &hits.len())
                 .finish(),
             ModelInput::AutoMarkReadLoaded { account, enabled } => f
                 .debug_struct("AutoMarkReadLoaded")
@@ -848,6 +888,14 @@ pub enum Effect {
     /// Search the local cache with the FTS5 expression `fts_query`; the result comes back as
     /// [`ModelInput::LocalSearchLoaded`] with the same `query`.
     SearchLocal {
+        account: AccountId,
+        query: String,
+        fts_query: String,
+    },
+    /// Search the local cache of every Account with the FTS5 expression `fts_query`, for the view
+    /// of `account`; the newest [`ALL_ORGS_SEARCH_LIMIT`] matches come back as
+    /// [`ModelInput::AllOrganizationsSearchLoaded`] with the same `query`.
+    SearchAllOrganizations {
         account: AccountId,
         query: String,
         fts_query: String,
@@ -1136,6 +1184,16 @@ impl fmt::Debug for Effect {
                 .field("query_len", &query.len())
                 .field("fts_query_len", &fts_query.len())
                 .finish(),
+            Effect::SearchAllOrganizations {
+                account,
+                query,
+                fts_query,
+            } => f
+                .debug_struct("SearchAllOrganizations")
+                .field("account", account)
+                .field("query_len", &query.len())
+                .field("fts_query_len", &fts_query.len())
+                .finish(),
             Effect::MarkFlagsForNarrow {
                 account,
                 message_ids,
@@ -1180,10 +1238,12 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
     match input {
         ModelInput::Server(account, envelope) => {
             let now_ms = state.now_ms;
+            let changed = changed_messages(&envelope.event);
             if let Some(acct) = state.account_mut(&account) {
                 acct.last_event_id = Some(envelope.id);
                 apply_event(acct, now_ms, envelope.event, &mut fx);
             }
+            refresh_all_org_searches(state, &account, &changed, &mut fx);
         }
         ModelInput::HistoryLoaded(h) => {
             if let Some(acct) = state.account_mut(&h.account) {
@@ -1431,6 +1491,21 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
             {
                 acct.apply_feed_page(messages, false);
                 acct.search_is_local = true;
+            }
+        }
+        ModelInput::AllOrganizationsSearchLoaded {
+            account,
+            query,
+            mut hits,
+        } => {
+            hits.retain(|h| state.account(&h.account_id).is_some());
+            let view = ActiveView::AllOrganizationsSearch { query };
+            if let Some(acct) = state
+                .account_mut(&account)
+                .filter(|a| a.active_view.as_ref() == Some(&view))
+            {
+                acct.all_org_hits = hits;
+                acct.feed_loading = false;
             }
         }
         ModelInput::AutoMarkReadLoaded { account, enabled } => {
@@ -2968,11 +3043,65 @@ fn open_conversation(acct: &mut AccountState, conv: ConversationKey, fx: &mut Ve
     fx.push(fetch_history(acct, conv, HistoryPage::Newest));
 }
 
+/// The messages an event edits, moves, deletes, or adds a reaction or submessage to.
+fn changed_messages(event: &ZulipEvent) -> Vec<MessageId> {
+    match event {
+        ZulipEvent::UpdateMessage {
+            message_id,
+            message_ids,
+            ..
+        }
+        | ZulipEvent::DeleteMessage {
+            message_id,
+            message_ids,
+            ..
+        } => sorted_ids(message_ids.iter().copied().chain(*message_id)),
+        ZulipEvent::Reaction { message_id, .. } | ZulipEvent::Submessage { message_id, .. } => {
+            vec![MessageId(*message_id)]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Runs the all-Organizations searches again that show one of the `changed` messages of `account`.
+/// Call it after the effects that change the cache, which the search reads.
+fn refresh_all_org_searches(
+    state: &AppState,
+    account: &AccountId,
+    changed: &[MessageId],
+    fx: &mut Vec<Effect>,
+) {
+    if changed.is_empty() {
+        return;
+    }
+    for acct in &state.accounts {
+        let shown = acct
+            .all_org_hits
+            .iter()
+            .any(|h| &h.account_id == account && changed.contains(&h.message.id));
+        if shown && let Some(ActiveView::AllOrganizationsSearch { query }) = &acct.active_view {
+            fx.extend(search_all_organizations(acct, query));
+        }
+    }
+}
+
+/// The search of every Account's cache for `query`, or `None` when it has no text to look for.
+fn search_all_organizations(acct: &AccountState, query: &str) -> Option<Effect> {
+    let fts_query = parse_search_query(query, acct).fts_query?;
+    Some(Effect::SearchAllOrganizations {
+        account: acct.id.clone(),
+        query: query.to_owned(),
+        fts_query,
+    })
+}
+
 /// Handles [`UiAction::OpenView`].
 fn open_view(acct: &mut AccountState, view: ActiveView, fx: &mut Vec<Effect>) {
     let view = match view {
         ActiveView::Conversation(conv) => return open_conversation(acct, conv, fx),
-        ActiveView::Search { query } if query.trim().is_empty() => ActiveView::CombinedFeed,
+        view if view.search_query().is_some_and(|q| q.trim().is_empty()) => {
+            ActiveView::CombinedFeed
+        }
         other => other,
     };
     leave_view(acct, None, fx);
@@ -2997,7 +3126,8 @@ fn fetch_feed(acct: &mut AccountState, view: ActiveView, narrow: Vec<NarrowTerm>
 }
 
 /// Empties the feed and requests the first page of `view`. Searches go to the server when
-/// connected and to the local cache otherwise. Does nothing for Conversations.
+/// connected and to the local cache otherwise; all-Organizations searches always read the local
+/// caches. Does nothing for Conversations.
 fn start_feed(acct: &mut AccountState, view: ActiveView, fx: &mut Vec<Effect>) {
     let narrow = match &view {
         ActiveView::Conversation(_) => return,
@@ -3008,6 +3138,12 @@ fn start_feed(acct: &mut AccountState, view: ActiveView, fx: &mut Vec<Effect>) {
         ActiveView::CombinedFeed => Vec::new(),
         ActiveView::Starred => vec![NarrowTerm::is("starred")],
         ActiveView::Mentions => vec![NarrowTerm::is("mentioned")],
+        ActiveView::AllOrganizationsSearch { query } => {
+            let search = search_all_organizations(acct, query);
+            acct.clear_feed(search.is_some());
+            fx.extend(search);
+            return;
+        }
         ActiveView::Search { query } => {
             let parsed = parse_search_query(query, acct);
             if acct.connection == ConnectionState::Connected {
@@ -3223,9 +3359,10 @@ fn widget_action(acct: &mut AccountState, action: UiAction, fx: &mut Vec<Effect>
     post_widget(acct, content.0, content.1, fx);
 }
 
-/// Drops the Account `id`. When it was the active one, the Account after it takes its place, or
-/// the one before it if it was the last in the list.
-fn remove_account(state: &mut AppState, id: &AccountId) {
+/// Drops the Account `id` and its messages from every all-Organizations search. When it was the
+/// active one, the Account after it takes its place, or the one before it if it was the last in the
+/// list. With one Account left, its all-Organizations search becomes an ordinary one.
+fn remove_account(state: &mut AppState, id: &AccountId, fx: &mut Vec<Effect>) {
     let Some(index) = state.accounts.iter().position(|a| &a.id == id) else {
         return;
     };
@@ -3237,6 +3374,14 @@ fn remove_account(state: &mut AppState, id: &AccountId) {
             .or(state.accounts.last())
             .map(|a| a.id.clone());
     }
+    for acct in &mut state.accounts {
+        acct.all_org_hits.retain(|h| &h.account_id != id);
+    }
+    if let [acct] = &mut state.accounts[..]
+        && let Some(ActiveView::AllOrganizationsSearch { query }) = acct.active_view.clone()
+    {
+        open_view(acct, ActiveView::Search { query }, fx);
+    }
 }
 
 fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
@@ -3247,16 +3392,26 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
             }
             return;
         }
-        UiAction::RemoveAccount(id) => return remove_account(state, id),
+        UiAction::RemoveAccount(id) => return remove_account(state, id, fx),
+        UiAction::OpenCrossOrgConversation { account, .. } => {
+            if state.account(account).is_none() {
+                return;
+            }
+            state.active_account = Some(account.clone());
+        }
         _ => {}
     }
     let now_ms = state.now_ms;
+    let one_account = state.accounts.len() == 1;
     let Some(acct) = active_account_mut(state) else {
         return;
     };
     match action {
         UiAction::SelectAccount(_) | UiAction::RemoveAccount(_) => {}
-        UiAction::OpenConversation(conv) => open_conversation(acct, conv, fx),
+        UiAction::OpenConversation(conv)
+        | UiAction::OpenCrossOrgConversation {
+            conversation: conv, ..
+        } => open_conversation(acct, conv, fx),
         UiAction::EditDraft { key, text } => {
             if let DraftKey::Conversation(conv) = &key {
                 note_draft_typing(acct, conv.clone(), text.0.trim().is_empty(), now_ms, fx);
@@ -3435,10 +3590,21 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
             });
         }
         UiAction::DismissWriteError => acct.write_error = None,
+        UiAction::SearchAllOrganizations(query)
+        | UiAction::OpenView(ActiveView::AllOrganizationsSearch { query }) => {
+            let view = if one_account {
+                ActiveView::Search { query }
+            } else {
+                ActiveView::AllOrganizationsSearch { query }
+            };
+            open_view(acct, view, fx);
+        }
         UiAction::OpenView(view) => open_view(acct, view, fx),
         UiAction::Search(query) => open_view(acct, ActiveView::Search { query }, fx),
         UiAction::ClearSearch => {
-            if matches!(acct.active_view, Some(ActiveView::Search { .. })) {
+            if let Some(view) = &acct.active_view
+                && view.search_query().is_some()
+            {
                 open_view(acct, ActiveView::Inbox, fx);
             }
         }

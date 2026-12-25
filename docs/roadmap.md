@@ -79,6 +79,10 @@ Each milestone ends with a runnable demo, full local test results, binary size r
   - Run a manual real-browser SSO sign-in and OS `zulip://` claim/restore check on Linux and macOS.
   - Send a courtesy email to `support@zulip.com` regarding use of the compatibility phrase "Piluz, an unofficial native desktop client for Zulip" before any public release (no published trademark policy existed as of 2026-12-19).
 
+### After M5
+
+- Cross-Organization search (done): the "All organizations" toggle on search results searches the SQLite FTS5 cache of every Account, merges the matches by time, and shows the newest 200. It finds cached messages only. Opening a result switches to its Organization. Asking every server, and applying operators such as `channel:` and `is:` to the caches, are still open.
+
 ## Performance budgets
 
 - Cold start to first painted message from cache: under 300 ms on a mid-range laptop.
@@ -96,6 +100,5 @@ Features intentionally left out of the initial milestones, tracked here for late
 - **Optimistic local echo and persistent offline send queue**: add a local outbox table in `zstore` behind `zmodel::SendState` ([ADR 0003](adr/0003-online-only-sends-for-m3.md)). Use `Idempotency-Key` (v4 UUID) on servers at `zulip_feature_level >= 529` (Zulip 14.0+) for server-side retry deduplication, and `queue_id` + `local_id` / `local_message_id` reconciliation on older servers.
 - **Native Linux notification inline reply**: implement a `zplatform` D-Bus / XDG portal backend bypassing `rune-notify` for inline reply text boxes on Linux desktops that support them.
 - **Simultaneous multi-window support**: allow opening different Organizations in separate OS windows instead of only switching via the left rail.
-- **Cross-Organization unified search**: fan out search queries in Rust across each Account's SQLite database file and merge ranked results.
 - **Inline KaTeX math typesetting**: render inline `<span class="katex">` formulas graphically in addition to display math blocks.
 - **Windows runtime validation, signing, and TSF IME**: the portable ZIP and `.tar.zst` are packaged in CI, and the Windows 11 checks listed under [Platform order](#platform-order) passed, including login, Credential Manager, external links and notifications. Still open are file upload to a live server, IMM32 input and an Authenticode certificate (the last two are in [docs/release-checklist.md](release-checklist.md)), and TSF input, since Rune has IMM32 only.

@@ -470,7 +470,7 @@ fn rtl_demos_pass_the_audit() {
 }
 
 /// The 20 locales with real translations, so their text, not the English fallback, is audited.
-const TRANSLATED: [&str; 20] = [
+pub(crate) const TRANSLATED: [&str; 20] = [
     "ar", "he", "es", "fr", "de", "pt", "ja", "zh-Hans", "zh-Hant", "ko", "ru", "uk", "pl", "it",
     "nl", "tr", "hi", "el", "th", "vi",
 ];

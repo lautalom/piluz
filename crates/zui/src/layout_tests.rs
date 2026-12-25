@@ -7,6 +7,7 @@ use zmodel::{
     UiAction,
 };
 
+use crate::all_org_search_tests::searched_view;
 use crate::composer::EMOJI_PICKER_MIN_HEIGHT;
 use crate::tests::{frames, tap};
 use crate::{
@@ -973,4 +974,66 @@ fn search_and_reply_keys_leave_a_covering_sidebar() {
         rt.state.pending_actions.last(),
         Some(UiAction::OpenConversation(_))
     ));
+}
+
+/// An all-Organizations search with its toggle, its badge, and rows from Organizations with long
+/// names, in a tiled and in a short window.
+#[test]
+fn an_all_organizations_search_fits_in_every_locale() {
+    for size in [TILED, SHORT] {
+        for locale in supported_locales() {
+            let what = format!("{size:?} {locale}");
+            let mut v = searched_view();
+            v.set_locale(locale);
+            for m in &mut v.conversation.messages {
+                m.conversation_label =
+                    format!("{} · {}", "Long Name ".repeat(9), "topic ".repeat(9));
+            }
+            let rt = sized(v, size);
+            let window = [0.0, 0.0, size.0, size.1];
+            assert_apart(
+                &rt,
+                &what,
+                window,
+                &[
+                    "org-rail",
+                    "conversation-header",
+                    "search-all-orgs",
+                    "search-local",
+                    "messages",
+                    "composer/hint",
+                    "status-bar",
+                ],
+            );
+            let toggle = element(&rt, "search-all-orgs");
+            assert!(toggle.rect[3] >= 24.0, "{what}: {:?}", toggle.rect);
+            assert!(
+                within(element(&rt, "search-all-orgs/text").rect, toggle.rect),
+                "{what}"
+            );
+            for label in ["search-all-orgs/text", "search-local/text"] {
+                assert!(!element(&rt, label).text_cut, "{what}: {label} is cut");
+            }
+            let list = element(&rt, "messages").rect;
+            assert!(list[3] >= 120.0, "{what}: {list:?}");
+            let pane = element(&rt, "panes/conversation").rect;
+            let badges: Vec<_> = rt
+                .elements()
+                .into_iter()
+                .filter(|e| !e.exiting && e.path.ends_with("/conversation-badge/open"))
+                .collect();
+            assert!(!badges.is_empty(), "{what}");
+            for e in badges {
+                let [x, _, w, _] = e.rect;
+                let (left, right) = (pane[0] + 19.5, pane[0] + pane[2] - 19.5);
+                assert!(
+                    x >= left && x + w <= right,
+                    "{what}: {} {:?}",
+                    e.path,
+                    e.rect
+                );
+            }
+            assert_audit_clean(&rt, &what);
+        }
+    }
 }

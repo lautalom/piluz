@@ -314,7 +314,7 @@ impl PiluzViewState {
             && self
                 .edit_box
                 .message_id
-                .is_some_and(|id| self.conversation.messages.iter().any(|m| m.id == id))
+                .is_some_and(|id| self.conversation.messages.iter().any(|m| m.is_own(id)))
     }
 
     /// Queues `EditDraft`, `SetNewTopicName`, and `UpdateEditContent` for text that changed
@@ -621,7 +621,10 @@ impl PiluzViewState {
         self.emoji_picker = None;
         self.composer.attach_error = None;
         let had_media = self.clear_media();
-        let had_spoilers = !std::mem::take(&mut self.open_spoilers).is_empty();
+        let had_spoilers =
+            !(self.open_spoilers.is_empty() && self.open_foreign_spoilers.is_empty());
+        self.open_spoilers.clear();
+        self.open_foreign_spoilers.clear();
         if self.confirm_delete.take().is_some() || had_media || had_spoilers {
             self.messages_version = self.messages_version.wrapping_add(1);
         }

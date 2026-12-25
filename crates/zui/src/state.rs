@@ -171,6 +171,17 @@ impl fmt::Debug for ReactionPill {
     }
 }
 
+/// Where a row of an all-Organizations search comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HitOrigin {
+    pub account: AccountId,
+    /// The signed-in user of that Account.
+    pub user: Option<UserId>,
+    /// The Account is not the active one. Such a row is read-only and loads no images: actions,
+    /// message IDs, and image URLs without an Account mean the active one's.
+    pub foreign: bool,
+}
+
 /// One message in the Conversation pane. `Debug` omits the sender name, body, widget text,
 /// and reaction emoji.
 #[derive(Clone, PartialEq, Eq)]
@@ -191,8 +202,35 @@ pub struct MessageRow {
     pub unread: bool,
     /// The Conversation the message belongs to; feed views show it above the message.
     pub conversation: ConversationKey,
-    /// `#channel › topic` or the Direct Message label.
+    /// `#channel › topic` or the Direct Message label, after the Organization's name and ` · ` in
+    /// an all-Organizations search.
     pub conversation_label: String,
+    /// Set in an all-Organizations search only.
+    pub origin: Option<HitOrigin>,
+}
+
+impl MessageRow {
+    /// Whether the message belongs to another Account than the active one.
+    pub fn is_foreign(&self) -> bool {
+        self.origin.as_ref().is_some_and(|o| o.foreign)
+    }
+
+    /// Whether this row shows the active Account's message `id`.
+    pub(crate) fn is_own(&self, id: MessageId) -> bool {
+        self.id == id && !self.is_foreign()
+    }
+
+    /// The action that opens the row's Conversation, in its own Organization.
+    pub(crate) fn open_action(&self) -> UiAction {
+        let conversation = self.conversation.clone();
+        match &self.origin {
+            Some(origin) => UiAction::OpenCrossOrgConversation {
+                account: origin.account.clone(),
+                conversation,
+            },
+            None => UiAction::OpenConversation(conversation),
+        }
+    }
 }
 
 impl fmt::Debug for MessageRow {
@@ -207,6 +245,7 @@ impl fmt::Debug for MessageRow {
             .field("reactions", &self.reactions.len())
             .field("starred", &self.starred)
             .field("unread", &self.unread)
+            .field("origin", &self.origin)
             .finish_non_exhaustive()
     }
 }
@@ -587,6 +626,9 @@ pub struct PiluzViewState {
     pub sign_in_required: BTreeMap<AccountId, String>,
     /// Spoilers the user opened, by message and spoiler position in that message.
     pub open_spoilers: BTreeSet<(MessageId, usize)>,
+    /// The same for rows of other Accounts in an all-Organizations search, whose message IDs can
+    /// be the active Account's too.
+    pub(crate) open_foreign_spoilers: BTreeSet<(AccountId, MessageId, usize)>,
     /// Channels whose Topic list is collapsed in the sidebar, by Account: two servers can give
     /// different Channels the same ID.
     pub collapsed_channels: BTreeMap<AccountId, BTreeSet<ChannelId>>,
@@ -625,7 +667,7 @@ pub struct PiluzViewState {
     pub current_user: Option<UserId>,
     /// The search field in the Conversation pane header.
     pub search: TextEdit,
-    /// The query of the last `ActiveView::Search` copied into `search`.
+    /// The query of the last search copied into `search`.
     search_synced: Option<String>,
     /// The message `j`, `k`, and the arrow keys moved to, by index into
     /// `conversation.messages`.
@@ -687,6 +729,7 @@ impl Default for PiluzViewState {
             media_placeholders: BTreeMap::new(),
             sign_in_required: BTreeMap::new(),
             open_spoilers: BTreeSet::new(),
+            open_foreign_spoilers: BTreeSet::new(),
             collapsed_channels: BTreeMap::new(),
             login: LoginFormState::default(),
             pending_actions: Vec::new(),
@@ -750,6 +793,10 @@ impl fmt::Debug for DebugActiveView<'_> {
                 .debug_struct("Search")
                 .field("query_len", &query.len())
                 .finish(),
+            ActiveView::AllOrganizationsSearch { query } => f
+                .debug_struct("AllOrganizationsSearch")
+                .field("query_len", &query.len())
+                .finish(),
             ActiveView::CombinedFeed => f.write_str("CombinedFeed"),
             ActiveView::Inbox => f.write_str("Inbox"),
             ActiveView::Starred => f.write_str("Starred"),
@@ -772,6 +819,7 @@ impl fmt::Debug for PiluzViewState {
             .field("media_placeholders", &self.media_placeholders.len())
             .field("sign_in_required", &self.sign_in_required.len())
             .field("open_spoilers", &self.open_spoilers.len())
+            .field("open_foreign_spoilers", &self.open_foreign_spoilers.len())
             .field("collapsed_channels", &self.collapsed_channels)
             .field("login", &self.login)
             .field("pending_actions", &self.pending_actions.len())
@@ -993,7 +1041,7 @@ impl PiluzViewState {
         let (sidebar, conversation) = match acct {
             Some(acct) => (
                 self.project_sidebar(acct),
-                project_conversation(acct, self.tr()),
+                project_conversation(app, acct, self.tr()),
             ),
             None => (SidebarView::default(), ConversationView::default()),
         };
@@ -1041,7 +1089,7 @@ impl PiluzViewState {
         // Deleted elsewhere, a message takes its Delete question along. Left set, the question
         // would swallow the next Escape.
         if let Some(id) = self.confirm_delete
-            && !self.conversation.messages.iter().any(|m| m.id == id)
+            && !self.conversation.messages.iter().any(|m| m.is_own(id))
         {
             self.confirm_delete = None;
         }
@@ -1057,20 +1105,61 @@ impl PiluzViewState {
     /// copied last time, so typing in the field is never overwritten by the same query. Leaving
     /// the search results empties the field; text typed but never searched for stays.
     fn sync_search_from_view(&mut self) {
-        let query = match &self.active_view {
-            Some(ActiveView::Search { query }) => Some(query),
-            _ => None,
-        };
-        if query == self.search_synced.as_ref() {
+        let query = self.active_view.as_ref().and_then(ActiveView::search_query);
+        if query == self.search_synced.as_deref() {
             return;
         }
-        // `None` here means the view was `Search` at the last sync and is not any more.
-        let text = query.map_or("", String::as_str);
+        // `None` here means the view was a search at the last sync and is not any more.
+        let text = query.unwrap_or_default().to_owned();
+        self.search_synced = query.map(str::to_owned);
         if self.search.text != text {
+            let end = text.len();
             self.search.replace_text(text);
-            self.search.set_caret(text.len());
+            self.search.set_caret(end);
         }
-        self.search_synced = query.cloned();
+    }
+
+    /// Whether the search on screen covers all Organizations.
+    pub(crate) fn shows_all_orgs_search(&self) -> bool {
+        matches!(
+            self.active_view,
+            Some(ActiveView::AllOrganizationsSearch { .. })
+        )
+    }
+
+    /// Whether the scope of the search on screen can be changed: there is more than one
+    /// Organization to search.
+    pub(crate) fn offers_search_scope(&self) -> bool {
+        self.organizations.len() > 1
+            && self
+                .active_view
+                .as_ref()
+                .is_some_and(|v| v.search_query().is_some())
+    }
+
+    /// The action that searches for `query`: in all Organizations while the search on screen covers
+    /// them, else in the active one.
+    pub(crate) fn search_action(&self, query: String) -> UiAction {
+        if self.shows_all_orgs_search() {
+            UiAction::SearchAllOrganizations(query)
+        } else {
+            UiAction::Search(query)
+        }
+    }
+
+    /// Runs the search on screen again in the other scope, with the text in the search field if
+    /// there is any.
+    pub(crate) fn toggle_search_scope(&mut self) {
+        let Some(shown) = self.active_view.as_ref().and_then(ActiveView::search_query) else {
+            return;
+        };
+        let typed = self.search.text.trim();
+        let query = if typed.is_empty() { shown } else { typed }.to_owned();
+        self.pending_actions.push(if self.shows_all_orgs_search() {
+            UiAction::Search(query)
+        } else {
+            UiAction::SearchAllOrganizations(query)
+        });
     }
 
     /// Drops UI state tied to the Organization being left: the Direct Message picker, search
@@ -1127,6 +1216,7 @@ impl PiluzViewState {
                     | ActiveView::Starred
                     | ActiveView::Mentions
                     | ActiveView::Search { .. }
+                    | ActiveView::AllOrganizationsSearch { .. }
             )
         )
     }
@@ -1144,6 +1234,7 @@ impl PiluzViewState {
                     | ActiveView::Starred
                     | ActiveView::Mentions
                     | ActiveView::Search { .. }
+                    | ActiveView::AllOrganizationsSearch { .. }
             )
         )
     }
@@ -1195,7 +1286,8 @@ impl PiluzViewState {
     }
 
     /// Queues every fully visible message, or a single message taller than the viewport. Row
-    /// 0 is the "Load older" row, so it never counts.
+    /// 0 is the "Load older" row, so it never counts. Neither do other Accounts' messages, whose
+    /// IDs would be taken for the active Account's.
     fn queue_visible_rows(&mut self, rows: &VisibleRows) -> bool {
         if !self.auto_mark_read {
             return false;
@@ -1208,7 +1300,9 @@ impl PiluzViewState {
             full
         };
         let ids: Vec<_> = range
-            .filter_map(|i| self.conversation.messages.get(i - 1).map(|m| m.id))
+            .filter_map(|i| self.conversation.messages.get(i - 1))
+            .filter(|m| !m.is_foreign())
+            .map(|m| m.id)
             .collect();
         self.note_seen(ids)
     }
@@ -1225,7 +1319,7 @@ impl PiluzViewState {
                 .conversation
                 .messages
                 .iter()
-                .any(|m| m.id == id && m.unread);
+                .any(|m| m.is_own(id) && m.unread);
             if unread && !self.pending_seen_messages.contains(&id) {
                 self.pending_seen_messages.push(id);
             }
@@ -1547,9 +1641,13 @@ impl PiluzViewState {
     }
 }
 
-/// The image URLs in one message: its body's, then its reactions'.
+/// The image URLs in one message: its body's, then its reactions'. None for another Account's
+/// message: each Organization decides which URLs may load.
 fn message_media(m: &MessageRow) -> Vec<String> {
     let mut out = Vec::new();
+    if m.is_foreign() {
+        return out;
+    }
     let mut add = |url: &str| {
         if !url.is_empty() {
             out.push(url.to_owned());
@@ -1616,7 +1714,34 @@ fn project_message(acct: &AccountState, tr: Tr, m: &MessageView) -> MessageRow {
         unread: acct.unread.is_unread(m.id),
         conversation: m.conversation.clone(),
         conversation_label: conversation_label(acct, tr, &m.conversation),
+        origin: None,
     }
+}
+
+/// The rows of an all-Organizations search in the view of `active`, newest last like every other
+/// message list. Names, stars, and unread marks are those of each hit's own Account.
+fn project_hits(app: &AppState, active: &AccountState, tr: Tr) -> Vec<MessageRow> {
+    active
+        .all_org_hits
+        .iter()
+        .rev()
+        .filter_map(|hit| {
+            let acct = app.account(&hit.account_id)?;
+            let row = project_message(acct, tr, &hit.message);
+            Some(MessageRow {
+                conversation_label: format!(
+                    "{} · {}",
+                    hit.organization_name, row.conversation_label
+                ),
+                origin: Some(HitOrigin {
+                    account: acct.id.clone(),
+                    user: acct.user_id,
+                    foreign: acct.id != active.id,
+                }),
+                ..row
+            })
+        })
+        .collect()
 }
 
 /// The title of a virtual view's pane header.
@@ -1626,12 +1751,14 @@ pub(crate) fn view_title(tr: Tr, view: &ActiveView) -> &'static str {
         ActiveView::CombinedFeed => t!(tr, "view.feed"),
         ActiveView::Starred => t!(tr, "view.starred_title"),
         ActiveView::Mentions => t!(tr, "view.mentions"),
-        ActiveView::Search { .. } => t!(tr, "view.search_title"),
+        ActiveView::Search { .. } | ActiveView::AllOrganizationsSearch { .. } => {
+            t!(tr, "view.search_title")
+        }
         ActiveView::Conversation(_) => "",
     }
 }
 
-fn project_conversation(acct: &AccountState, tr: Tr) -> ConversationView {
+fn project_conversation(app: &AppState, acct: &AccountState, tr: Tr) -> ConversationView {
     match &acct.active_view {
         Some(view @ ActiveView::Inbox) => {
             return ConversationView {
@@ -1653,6 +1780,13 @@ fn project_conversation(acct: &AccountState, tr: Tr) -> ConversationView {
                     .map(|m| project_message(acct, tr, m))
                     .collect(),
                 load_failed: acct.feed_error.is_some(),
+                ..ConversationView::default()
+            };
+        }
+        Some(view @ ActiveView::AllOrganizationsSearch { .. }) => {
+            return ConversationView {
+                title: view_title(tr, view).to_owned(),
+                messages: project_hits(app, acct, tr),
                 ..ConversationView::default()
             };
         }

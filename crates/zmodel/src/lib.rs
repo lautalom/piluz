@@ -19,12 +19,12 @@ pub use ids::{
 pub use narrow::{ParsedSearch, parse_search_query};
 pub use pages::HistoryPage;
 pub use reduce::{
-    CachedMessagesLoaded, ConnectionChanged, DraftLoaded, Effect, HISTORY_PAGE, HistoryLoaded,
-    LocalMessageUpdate, ModelInput, QueueReset, SendFinished, SidebarChange, TopicsLoaded,
-    UiAction, reduce,
+    ALL_ORGS_SEARCH_LIMIT, CachedMessagesLoaded, ConnectionChanged, DraftLoaded, Effect,
+    HISTORY_PAGE, HistoryLoaded, LocalMessageUpdate, ModelInput, QueueReset, SendFinished,
+    SidebarChange, TopicsLoaded, UiAction, reduce,
 };
 pub use state::{
-    AccountState, ActiveView, AppState, ChannelSummary, ConnectionState, CustomEmoji,
+    AccountState, ActiveView, AppState, ChannelSummary, ConnectionState, CrossOrgHit, CustomEmoji,
     DEFAULT_MAX_FILE_UPLOAD_SIZE_MIB, DEFAULT_TYPING_EXPIRY_MS, DEFAULT_TYPING_STARTED_WAIT_MS,
     DEFAULT_TYPING_STOPPED_WAIT_MS, DmSummary, EditMessageState, MESSAGE_WINDOW_CAPACITY,
     MessageView, MessageWindow, OutgoingTypingState, ReactionView, TopicSummary, TypingEntry,

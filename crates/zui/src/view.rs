@@ -27,7 +27,7 @@ use crate::theme::{
 };
 use crate::virtual_views::{
     composer_hint, conversation_badge, feed_empty, inbox_view, local_search_badge, search_bar,
-    shortcuts_help, toggle_button, views_section,
+    search_scope, shortcuts_help, toggle_button, views_section,
 };
 use crate::widget::widget_card;
 
@@ -104,11 +104,16 @@ pub(crate) fn open_conversation<S: HasViewState>(
 
 /// Queues opening `key`, leaving a new Topic in progress.
 pub(crate) fn go_to_conversation(v: &mut PiluzViewState, key: ConversationKey) {
+    leave_for(v, UiAction::OpenConversation(key));
+}
+
+/// Queues `open`, which shows a Conversation, leaving a new Topic in progress.
+pub(crate) fn leave_for(v: &mut PiluzViewState, open: UiAction) {
     if matches!(v.composer.mode, Some(ComposerMode::NewTopic { .. })) {
         v.leave_new_topic();
     }
     v.leave_sidebar();
-    v.pending_actions.push(UiAction::OpenConversation(key));
+    v.pending_actions.push(open);
 }
 
 /// A control's accessible name: its visible text first (WCAG 2.5.3, label in name), then what it
@@ -1039,27 +1044,31 @@ fn message_row<S: HasViewState>(
                 .color(p.text_faint)
         }))
         .child(el().key("spacer").grow(1.0))
-        .child(message_actions::<S>(p, tr, m));
+        // Star, react, edit, and delete name a message of the active Account.
+        .children((!m.is_foreign()).then(|| message_actions::<S>(p, tr, m)));
     let reactions = (!m.reactions.is_empty()).then(|| {
         row().key("reactions").flex_wrap().gap(6.0).children(
             m.reactions
                 .iter()
                 .enumerate()
-                .map(|(i, r)| reaction_pill::<S>(p, v, m.id, i, r)),
+                .map(|(i, r)| reaction_pill::<S>(p, v, m, i, r)),
         )
     });
-    let editing = v.edit_box.message_id == Some(m.id);
+    let editing = v.edit_box.message_id.is_some_and(|id| m.is_own(id));
     let body = if editing {
         edit_area::<S>(p, v)
     } else {
-        render_doc::<S>(v, p, m.id, &m.body)
+        render_doc::<S>(v, p, m)
     };
-    let confirm = (v.confirm_delete == Some(m.id)).then(|| confirm_delete_row::<S>(p, tr, m.id));
+    let confirm = v
+        .confirm_delete
+        .filter(|id| m.is_own(*id))
+        .map(|id| confirm_delete_row::<S>(p, tr, id));
     let badge = v.is_feed_view().then(|| conversation_badge::<S>(p, m));
     let selected = v
         .selected_message_index
         .and_then(|i| v.conversation.messages.get(i))
-        .is_some_and(|s| s.id == m.id);
+        .is_some_and(|s| s.id == m.id && s.origin == m.origin);
     col()
         .key(format!("msg-{}", m.id.0))
         .role("article")
@@ -1074,7 +1083,7 @@ fn message_row<S: HasViewState>(
         .child(header)
         .children(confirm)
         .child(body)
-        .children(m.widget.as_ref().map(|w| widget_card::<S>(p, v, m.id, w)))
+        .children(m.widget.as_ref().map(|w| widget_card::<S>(p, v, m, w)))
         .children(reactions)
 }
 
@@ -1091,8 +1100,9 @@ fn reaction_emoji(r: &ReactionPill) -> String {
 
 /// What a reaction pill draws for its emoji: the custom emoji's image once it is decoded, else
 /// [`reaction_emoji`].
-fn reaction_glyph(p: &Palette, v: &PiluzViewState, r: &ReactionPill) -> El {
-    match r.image_url.as_deref().and_then(|url| v.media.get(url)) {
+fn reaction_glyph(p: &Palette, v: &PiluzViewState, m: &MessageRow, r: &ReactionPill) -> El {
+    let url = r.image_url.as_deref().filter(|_| !m.is_foreign());
+    match url.and_then(|url| v.media.get(url)) {
         Some(px) => el()
             .key("emoji-img")
             .size(16.0, 16.0)
@@ -1106,10 +1116,11 @@ fn reaction_glyph(p: &Palette, v: &PiluzViewState, r: &ReactionPill) -> El {
     }
 }
 
+/// A reaction with its count. Pressing it reacts, except on another Account's message.
 fn reaction_pill<S: HasViewState>(
     p: &Palette,
     v: &PiluzViewState,
-    message_id: zmodel::MessageId,
+    m: &MessageRow,
     i: usize,
     r: &ReactionPill,
 ) -> El {
@@ -1134,20 +1145,21 @@ fn reaction_pill<S: HasViewState>(
             count = r.count
         )
     };
-    let action = UiAction::ToggleReaction {
-        message_id,
-        emoji_name: r.emoji_name.clone(),
-        emoji_code: r.emoji_code.clone(),
-        reaction_type: r.reaction_type.clone(),
+    let pill = row().key(format!("rx-{i}")).label(label);
+    let pill = if m.is_foreign() {
+        pill.role("img")
+    } else {
+        pill.role("button")
+            .checked(r.reacted_by_me)
+            .hover(p.hairline)
+            .on_press(push_action::<S>(UiAction::ToggleReaction {
+                message_id: m.id,
+                emoji_name: r.emoji_name.clone(),
+                emoji_code: r.emoji_code.clone(),
+                reaction_type: r.reaction_type.clone(),
+            }))
     };
-    row()
-        .key(format!("rx-{i}"))
-        .role("button")
-        .label(label)
-        .checked(r.reacted_by_me)
-        .hover(p.hairline)
-        .on_press(push_action::<S>(action))
-        .h(24.0)
+    pill.h(24.0)
         .min_w(24.0)
         .px(8.0)
         .gap(4.0)
@@ -1155,7 +1167,7 @@ fn reaction_pill<S: HasViewState>(
         .center_y()
         .border(1.0, border)
         .fill(fill)
-        .child(reaction_glyph(p, v, r))
+        .child(reaction_glyph(p, v, m, r))
         .child(
             text(r.count.to_string())
                 .key("count")
@@ -1208,11 +1220,15 @@ fn load_older_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
         )
 }
 
-/// Row keys of the virtual message list: the "Load older" row, then one per message.
+/// Row keys of the virtual message list: the "Load older" row, then one per message. Two
+/// Organizations can use the same message ID, so another Account's rows carry its ID as well.
 fn message_list_key<S: HasViewState>(s: &S, i: usize) -> Cow<'_, str> {
     let messages = &s.view_state().conversation.messages;
     match i.checked_sub(1).and_then(|j| messages.get(j)) {
-        Some(m) => Cow::Owned(format!("m{}", m.id.0)),
+        Some(m) => match m.origin.as_ref().filter(|o| o.foreign) {
+            Some(o) => Cow::Owned(format!("m{}@{}", m.id.0, o.account.0)),
+            None => Cow::Owned(format!("m{}", m.id.0)),
+        },
         None if i == 0 => Cow::Borrowed("older"),
         None => Cow::Owned(format!("gone-{i}")),
     }
@@ -1429,6 +1445,7 @@ fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact: bool)
         _ => message_list::<S>(v),
     };
     let local_badge = v.is_feed_view().then(|| local_search_badge(p, v)).flatten();
+    let scope = search_scope::<S>(p, v);
 
     let tr = v.tr();
     let typing = conv.typing_label.as_ref().map(|label| {
@@ -1481,6 +1498,7 @@ fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact: bool)
         .fill(p.content)
         .on_drop_files(composer::drop_files::<S>)
         .child(conversation_header::<S>(p, v, compact))
+        .children(scope)
         .children(local_badge)
         .child(body)
         .children(jump)

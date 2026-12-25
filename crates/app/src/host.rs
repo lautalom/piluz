@@ -24,11 +24,11 @@ use zapi::{
     SubmessageDto, ZulipClient, ZulipEvent, ZulipEventEnvelope,
 };
 use zmodel::{
-    AccountId, AccountState, ActiveView, AppState, CachedMessagesLoaded, ChannelId,
-    ConnectionChanged, ConnectionState, ConversationKey, CustomEmoji, DraftKey, DraftLoaded,
-    Effect, HISTORY_PAGE, HistoryLoaded, MessageId, MessageView, ModelInput, QueueReset,
-    SendFinished, SidebarChange, TopicSummary, TopicsLoaded, UiAction, UserId, VisibilityPolicy,
-    conversation_of, reduce,
+    ALL_ORGS_SEARCH_LIMIT, AccountId, AccountState, ActiveView, AppState, CachedMessagesLoaded,
+    ChannelId, ConnectionChanged, ConnectionState, ConversationKey, CrossOrgHit, CustomEmoji,
+    DraftKey, DraftLoaded, Effect, HISTORY_PAGE, HistoryLoaded, MessageId, MessageView, ModelInput,
+    QueueReset, SendFinished, SidebarChange, TopicSummary, TopicsLoaded, UiAction, UserId,
+    VisibilityPolicy, conversation_of, reduce,
 };
 use zplatform::{
     DeepLinkTarget, MemoryNotifier, MemorySecretStore, MemoryTrayController, NotificationRequest,
@@ -2424,6 +2424,18 @@ impl AppHost {
                         messages,
                     });
                 }
+                Effect::SearchAllOrganizations {
+                    account,
+                    query,
+                    fts_query,
+                } => {
+                    let hits = self.search_all_orgs(&fts_query);
+                    self.reduce_and_run(ModelInput::AllOrganizationsSearchLoaded {
+                        account,
+                        query,
+                        hits,
+                    });
+                }
                 Effect::MarkFlags {
                     account,
                     message_ids,
@@ -2707,22 +2719,47 @@ impl AppHost {
     /// from any Conversation. A store error yields no results and is logged without its text,
     /// since SQLite's FTS5 errors can quote query tokens.
     fn search_local(&self, id: &AccountId, fts_query: &str) -> Vec<MessageView> {
-        let (Some(res), Some(acct)) = (self.accounts.get(id), self.app_state.account(id)) else {
+        let Some(acct) = self.app_state.account(id) else {
             return Vec::new();
         };
-        match res
-            .store
-            .search_messages_fts(fts_query, HISTORY_PAGE as usize)
-        {
-            Ok(rows) => rows
-                .iter()
-                .map(|m| stored_to_view(m, &acct.realm_url))
-                .collect(),
-            Err(_) => {
+        self.search_store(id, fts_query, HISTORY_PAGE as usize)
+            .iter()
+            .map(|m| stored_to_view(m, &acct.realm_url))
+            .collect()
+    }
+
+    /// The newest `limit` rows of the Account's cache matching `fts_query`.
+    fn search_store(&self, id: &AccountId, fts_query: &str, limit: usize) -> Vec<StoredMessage> {
+        let Some(res) = self.accounts.get(id) else {
+            return Vec::new();
+        };
+        res.store
+            .search_messages_fts(fts_query, limit)
+            .unwrap_or_else(|_| {
                 tracing::warn!(account = %id, "local search failed");
                 Vec::new()
-            }
+            })
+    }
+
+    /// Searches every Account's cache for `fts_query` and returns the newest
+    /// [`ALL_ORGS_SEARCH_LIMIT`] matches of them all, newest first. An Account whose cache fails
+    /// contributes nothing.
+    fn search_all_orgs(&self, fts_query: &str) -> Vec<CrossOrgHit> {
+        let mut rows: Vec<(&AccountState, StoredMessage)> = Vec::new();
+        for acct in &self.app_state.accounts {
+            let found = self.search_store(&acct.id, fts_query, ALL_ORGS_SEARCH_LIMIT);
+            rows.extend(found.into_iter().map(|m| (acct, m)));
         }
+        rows.sort_by(|(a, m), (b, n)| (n.timestamp, n.id, &b.id).cmp(&(m.timestamp, m.id, &a.id)));
+        // Only the rows that are kept have their HTML parsed.
+        rows.truncate(ALL_ORGS_SEARCH_LIMIT);
+        rows.iter()
+            .map(|(acct, m)| CrossOrgHit {
+                account_id: acct.id.clone(),
+                organization_name: acct.organization_name().to_owned(),
+                message: stored_to_view(m, &acct.realm_url),
+            })
+            .collect()
     }
 
     /// Takes the messages the view queued as seen into the debounce queue. Messages seen
@@ -2855,10 +2892,16 @@ impl AppHost {
                 UiAction::RemoveAccount(id) => gone |= self.remove_account(id),
                 UiAction::SelectAccount(id) if self.app_state.account(&id).is_some() => {
                     gone = false;
-                    if self.app_state.active_account.as_ref() != Some(&id) {
-                        self.clear_pending_seen();
-                    }
-                    self.reduce_and_run(ModelInput::Ui(UiAction::SelectAccount(id)));
+                    self.select_account(id);
+                }
+                // It names its Account, so it is meant for that one whatever else was removed.
+                UiAction::OpenCrossOrgConversation {
+                    account,
+                    conversation,
+                } if self.app_state.account(&account).is_some() => {
+                    gone = false;
+                    self.select_account(account);
+                    self.open_conversation(conversation);
                 }
                 _ if gone => {}
                 UiAction::OpenConversation(conv)
@@ -2896,6 +2939,14 @@ impl AppHost {
             }
         }
         (acted, text_only)
+    }
+
+    /// Makes `id` the active Account. Messages seen in another one are not marked read any more.
+    fn select_account(&mut self, id: AccountId) {
+        if self.app_state.active_account.as_ref() != Some(&id) {
+            self.clear_pending_seen();
+        }
+        self.reduce_and_run(ModelInput::Ui(UiAction::SelectAccount(id)));
     }
 
     /// Forgets the Account `id`: its place in the account list, its cache, its images, and, in
@@ -5443,5 +5494,105 @@ mod tests {
             panic!("no poll replayed");
         };
         assert_eq!(poll.options[1].voter_ids, vec![UserId(3)]);
+    }
+
+    /// Presses everything in a result row but the badge, with both Accounts connected and message
+    /// 7 in both. Commands go to the active Account, so one raised by the other's row would change
+    /// a message nobody pressed.
+    #[test]
+    fn pressing_a_result_of_another_organization_sends_no_command()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let init =
+            r#"{"widget_type":"todo","extra_data":{"title":"T","tasks":[{"task":"A","desc":""}]}}"#;
+        for (account, sends) in [("acct-b", false), ("acct-a", true)] {
+            let mut m = media_host()?;
+            let message = StoredMessage {
+                id: MessageId(7),
+                conversation: ConversationKey::channel_topic(ChannelId(5), "plans"),
+                sender_id: UserId(1),
+                sender_name: "Me".to_owned(),
+                timestamp: 1_797_758_100,
+                content_html: "<p>walrusword</p>".to_owned(),
+                plain_text: "walrusword".to_owned(),
+                flags: Vec::new(),
+                last_edit_timestamp: None,
+                reactions: vec![zmodel::ReactionView {
+                    emoji_name: "tada".to_owned(),
+                    emoji_code: "1f389".to_owned(),
+                    reaction_type: "unicode_emoji".to_owned(),
+                    user_ids: vec![UserId(3)],
+                }],
+                submessages: vec![StoredSubmessage {
+                    id: 1,
+                    message_id: 7,
+                    sender_id: 1,
+                    msg_type: "widget".to_owned(),
+                    content: init.to_owned(),
+                }],
+            };
+            for acct in &mut m.host.app_state.accounts {
+                acct.connection = ConnectionState::Connected;
+                acct.user_id = Some(UserId(1));
+                acct.auto_mark_read = true;
+                acct.unread
+                    .add_channel_message(MessageId(7), ChannelId(5), "plans");
+            }
+            let id = AccountId(account.to_owned());
+            m.res(&id).store.upsert_messages(&[message])?;
+            m.host.set_seen_debounce(Duration::ZERO);
+            let search = UiAction::SearchAllOrganizations("walrusword".to_owned());
+            m.host.view.pending_actions.push(search);
+            m.host.poll_once();
+            assert_eq!(m.host.view.conversation.messages.len(), 1);
+            let mut ui = rune::Runtime::new(
+                m.host,
+                crate::view,
+                (1100.0, 760.0),
+                rune::Env::new(true, 1.0),
+            );
+            let settle = |ui: &mut rune::Runtime<AppHost>| {
+                for _ in 0..6 {
+                    ui.update(|host, _tx| {
+                        host.set_window_focused(true);
+                        host.poll_once();
+                    });
+                    ui.settle_all();
+                    ui.frame(1.0 / 60.0);
+                }
+            };
+            settle(&mut ui);
+            let spots: Vec<(f32, f32)> = ui
+                .elements()
+                .into_iter()
+                .filter(|e| !e.exiting && e.path.contains("message-rows/m7"))
+                .filter(|e| !e.path.contains("conversation-badge"))
+                .map(|e| (e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0))
+                .collect();
+            assert!(spots.len() > 10, "{account}: {}", spots.len());
+            for (x, y) in spots {
+                ui.pointer_move(x, y);
+                ui.pointer_down(x, y);
+                ui.pointer_up(x, y);
+                settle(&mut ui);
+            }
+            let host = &ui.state;
+            assert_eq!(host.app_state.active_account.as_ref(), Some(&m.a));
+            let commands = &host.dropped_commands;
+            if sends {
+                // The presses and the window's focus do reach the active Account's own message.
+                let read = |c: &SyncCommand| matches!(c, SyncCommand::MarkFlags { flag, .. } if flag == "read");
+                let star = |c: &SyncCommand| matches!(c, SyncCommand::MarkFlags { flag, .. } if flag == "starred");
+                assert!(commands.iter().any(read) && commands.iter().any(star));
+            } else {
+                assert!(commands.is_empty(), "{} commands", commands.len());
+                for acct in &host.app_state.accounts {
+                    assert!(acct.unread.is_unread(MessageId(7)), "{}", acct.id);
+                    assert_eq!(acct.write_error, None, "{}", acct.id);
+                    assert!(acct.starred_ids.is_empty() && acct.editing.is_none());
+                }
+            }
+            assert!(sends || host.view.confirm_delete.is_none());
+        }
+        Ok(())
     }
 }

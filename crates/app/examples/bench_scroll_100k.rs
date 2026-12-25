@@ -127,6 +127,7 @@ fn state() -> PiluzViewState {
                 unread: false,
                 conversation: conv.clone(),
                 conversation_label: label.clone(),
+                origin: None,
             }
         })
         .collect();

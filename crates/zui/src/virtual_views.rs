@@ -12,7 +12,9 @@ use crate::i18n::{Tr, t};
 use crate::shortcuts::{self, ArrowKey, SEARCH_INPUT, SHORTCUTS, ShortcutAction, ShortcutKeys};
 use crate::state::{HasViewState, InboxRow, MessageRow, PiluzViewState};
 use crate::theme::{BODY, HEADING, MONO, Palette, SMALL, TITLE};
-use crate::view::{open_conversation, push_action, section_label, unread_badge, with_unread};
+use crate::view::{
+    leave_for, open_conversation, push_action, section_label, unread_badge, with_unread,
+};
 
 /// One row of the VIEWS section. `a11y` is its accessible name: `label`, then what `badge`
 /// counts.
@@ -275,20 +277,30 @@ pub(crate) fn feed_empty(p: &Palette, v: &PiluzViewState) -> El {
     let body = match &v.active_view {
         Some(ActiveView::Starred) => t!(tr, "feed.starred_empty"),
         Some(ActiveView::Mentions) => t!(tr, "feed.mentions_empty"),
-        Some(ActiveView::Search { .. }) => t!(tr, "feed.search_empty"),
+        Some(ActiveView::Search { .. } | ActiveView::AllOrganizationsSearch { .. }) => {
+            t!(tr, "feed.search_empty")
+        }
         _ => t!(tr, "feed.empty"),
     };
     pane_message(p, "feed-empty", t!(tr, "feed.no_messages"), body)
 }
 
-/// The "Offline search (local cache)" badge over offline search results.
+/// The badge over search results that come from the local cache: an offline search, or a search of
+/// all Organizations, which never asks a server.
 pub(crate) fn local_search_badge(p: &Palette, v: &PiluzViewState) -> Option<El> {
     let tr = v.tr();
-    v.search_is_local.then(|| {
+    let label = if v.shows_all_orgs_search() {
+        t!(tr, "feed.all_orgs_search")
+    } else if v.search_is_local {
+        t!(tr, "feed.local_search")
+    } else {
+        return None;
+    };
+    Some(
         row()
             .key("search-local")
             .role("status")
-            .label(t!(tr, "feed.local_search"))
+            .label(label)
             .h(24.0)
             .mx(20.0)
             .mt(8.0)
@@ -298,17 +310,38 @@ pub(crate) fn local_search_badge(p: &Palette, v: &PiluzViewState) -> Option<El> 
             .fill(p.warning.alpha(0.15))
             .border(1.0, p.warning)
             .child(
-                text(t!(tr, "feed.local_search"))
+                text(label)
                     .key("text")
                     .font(SMALL)
                     .color(p.text)
+                    .min_w(0.0)
+                    .truncate()
                     .a11y_hidden(),
+            ),
+    )
+}
+
+/// The "All organizations" toggle above search results, when there is more than one Organization.
+pub(crate) fn search_scope<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
+    let tr = v.tr();
+    v.offers_search_scope().then(|| {
+        row().key("search-scope").px(20.0).pt(8.0).child(
+            toggle_button(
+                p,
+                "search-all-orgs",
+                t!(tr, "search.all_orgs"),
+                v.shows_all_orgs_search(),
             )
+            .help(t!(tr, "search.all_orgs_help"))
+            .on_press(|s: &mut S| s.view_state_mut().toggle_search_scope()),
+        )
     })
 }
 
-/// The clickable `#channel › topic` or Direct Message label above a feed message.
+/// The clickable [`MessageRow::conversation_label`] above a feed message. It opens the
+/// Conversation in the Organization the message belongs to.
 pub(crate) fn conversation_badge<S: HasViewState>(p: &Palette, m: &MessageRow) -> El {
+    let open = m.open_action();
     row().key("conversation-badge").child(
         el().key("open")
             .role("link")
@@ -322,7 +355,7 @@ pub(crate) fn conversation_badge<S: HasViewState>(p: &Palette, m: &MessageRow) -
             .center()
             .fill(p.raised)
             .hover(p.hairline)
-            .on_press(open_conversation::<S>(m.conversation.clone()))
+            .on_press(move |s: &mut S| leave_for(s.view_state_mut(), open.clone()))
             .child(
                 text(m.conversation_label.clone())
                     .key("text")
@@ -357,15 +390,16 @@ fn search_text<S: HasViewState>(s: &mut S) -> &mut TextEdit {
     &mut s.view_state_mut().search
 }
 
-/// Return searches, a blank query leaves search.
+/// Return searches in the scope of the search on screen, a blank query leaves search.
 fn submit_search<S: HasViewState>(s: &mut S, _tx: &mut Tx) {
     let v = s.view_state_mut();
     let query = v.search.text.trim().to_owned();
-    v.pending_actions.push(if query.is_empty() {
+    let action = if query.is_empty() {
         UiAction::ClearSearch
     } else {
-        UiAction::Search(query)
-    });
+        v.search_action(query)
+    };
+    v.pending_actions.push(action);
 }
 
 /// The search field with its clear button. The header sets its width.

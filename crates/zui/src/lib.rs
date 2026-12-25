@@ -27,6 +27,8 @@ mod widget;
 #[cfg(test)]
 mod a11y_tests;
 #[cfg(test)]
+mod all_org_search_tests;
+#[cfg(test)]
 mod dm_picker_tests;
 #[cfg(test)]
 mod i18n_tests;
@@ -63,10 +65,10 @@ pub use i18n::{
 pub use rune_i18n::TimeZone;
 pub use rune_kit::math::Client as MathClient;
 pub use state::{
-    ChannelRow, ConversationView, DmRow, HasViewState, InboxRow, LoginFormState, LoginSubmission,
-    MEDIA_BYTE_CAP, MediaPlaceholder, MessageRow, OrgRailItem, PendingSsoCheck, PendingSsoStart,
-    PiluzViewState, ReactionPill, SIDEBAR_TOPIC_CAP, SidebarView, SsoMethodItem, StatusView,
-    TopicRow, UpdateNotice, UrlSchemeAction,
+    ChannelRow, ConversationView, DmRow, HasViewState, HitOrigin, InboxRow, LoginFormState,
+    LoginSubmission, MEDIA_BYTE_CAP, MediaPlaceholder, MessageRow, OrgRailItem, PendingSsoCheck,
+    PendingSsoStart, PiluzViewState, ReactionPill, SIDEBAR_TOPIC_CAP, SidebarView, SsoMethodItem,
+    StatusView, TopicRow, UpdateNotice, UrlSchemeAction,
 };
 pub use view::view;
 pub use zmodel::UiAction;

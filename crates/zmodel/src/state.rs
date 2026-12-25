@@ -586,9 +586,26 @@ pub enum ActiveView {
     Inbox,
     Starred,
     Mentions,
+    /// Messages of this Account that match `query`.
     Search {
         query: String,
     },
+    /// Cached messages of every Account that match `query`, in [`AccountState::all_org_hits`].
+    AllOrganizationsSearch {
+        query: String,
+    },
+}
+
+impl ActiveView {
+    /// The query of a search, in one Organization or in all of them.
+    pub fn search_query(&self) -> Option<&str> {
+        match self {
+            ActiveView::Search { query } | ActiveView::AllOrganizationsSearch { query } => {
+                Some(query)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Debug for ActiveView {
@@ -603,8 +620,22 @@ impl fmt::Debug for ActiveView {
                 .debug_struct("Search")
                 .field("query_len", &query.len())
                 .finish(),
+            ActiveView::AllOrganizationsSearch { query } => f
+                .debug_struct("AllOrganizationsSearch")
+                .field("query_len", &query.len())
+                .finish(),
         }
     }
+}
+
+/// One result of an all-Organizations search. Two servers can use the same message, user, and
+/// Channel IDs, so the IDs in `message` mean something only together with `account_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrossOrgHit {
+    pub account_id: AccountId,
+    /// [`AccountState::organization_name`] when the search ran.
+    pub organization_name: String,
+    pub message: MessageView,
 }
 
 /// Everything the client knows about one Account.
@@ -649,6 +680,9 @@ pub struct AccountState {
     /// Messages of the feed views (Combined Feed, Starred, Mentions, Search), ascending by
     /// ID and capped at [`MESSAGE_WINDOW_CAPACITY`], newest kept.
     pub feed_messages: Vec<MessageView>,
+    /// Results of [`ActiveView::AllOrganizationsSearch`], newest first. They are kept apart from
+    /// `feed_messages`, which holds this Account's messages only.
+    pub all_org_hits: Vec<CrossOrgHit>,
     /// Waiting for the first page of the active feed view.
     pub feed_loading: bool,
     /// Counts feed fetches. A page answers the current one only if it carries this number.
@@ -735,6 +769,7 @@ impl AccountState {
             history_retry: Vec::new(),
             older_asked: BTreeSet::new(),
             feed_messages: Vec::new(),
+            all_org_hits: Vec::new(),
             feed_loading: false,
             feed_generation: 0,
             feed_error: None,
@@ -764,6 +799,16 @@ impl AccountState {
         }
     }
 
+    /// The Organization's name, or the host of its URL until the server has sent a name.
+    pub fn organization_name(&self) -> &str {
+        if !self.realm_name.is_empty() {
+            return &self.realm_name;
+        }
+        let url = self.realm_url.as_str();
+        let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+        rest.split(['/', '?', '#']).next().unwrap_or(rest)
+    }
+
     /// Switches the main pane, keeping `active_conversation` in step.
     pub fn set_active_view(&mut self, view: Option<ActiveView>) {
         self.active_conversation = match &view {
@@ -776,6 +821,7 @@ impl AccountState {
     /// Empties the feed for a new view or fetch.
     pub fn clear_feed(&mut self, loading: bool) {
         self.feed_messages.clear();
+        self.all_org_hits.clear();
         self.feed_dropped.clear();
         self.feed_loading = loading;
         self.feed_error = None;
@@ -852,19 +898,33 @@ impl AccountState {
         }
     }
 
-    /// A message from the open Conversation or the feed.
+    /// A message of this Account from the open Conversation, the feed, or the results of an
+    /// all-Organizations search. Results from other Accounts are never returned.
     pub fn open_message(&self, id: MessageId) -> Option<&MessageView> {
-        self.messages.get(id).or_else(|| self.feed_get(id))
+        self.messages
+            .get(id)
+            .or_else(|| self.feed_get(id))
+            .or_else(|| {
+                self.all_org_hits
+                    .iter()
+                    .find(|h| h.account_id == self.id && h.message.id == id)
+                    .map(|h| &h.message)
+            })
     }
 
-    /// Runs `f` on every in-memory copy of message `id`: the Conversation window's and the
-    /// feed's.
+    /// Runs `f` on every copy of this Account's message `id` that
+    /// [`AccountState::open_message`] looks at.
     pub fn update_open_message(&mut self, id: MessageId, mut f: impl FnMut(&mut MessageView)) {
         if let Some(view) = self.messages.get_mut(id) {
             f(view);
         }
         if let Some(view) = self.feed_get_mut(id) {
             f(view);
+        }
+        for hit in &mut self.all_org_hits {
+            if hit.account_id == self.id && hit.message.id == id {
+                f(&mut hit.message);
+            }
         }
     }
 

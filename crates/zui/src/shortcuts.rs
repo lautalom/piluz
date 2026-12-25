@@ -155,7 +155,10 @@ fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
     if tx.text_focused() && !search_focused {
         return false;
     }
-    let in_search = matches!(v.active_view, Some(ActiveView::Search { .. }));
+    let in_search = v
+        .active_view
+        .as_ref()
+        .is_some_and(|view| view.search_query().is_some());
     if !v.search.text.is_empty() || in_search {
         v.search.replace_text(String::new());
         if in_search {
@@ -261,8 +264,8 @@ fn reply(v: &mut PiluzViewState, tx: &mut Tx) {
             .selected_message_index
             .and_then(|i| v.conversation.messages.get(i))
     {
-        let key = m.conversation.clone();
-        v.pending_actions.push(UiAction::OpenConversation(key));
+        let open = m.open_action();
+        v.pending_actions.push(open);
         return;
     }
     if covered {

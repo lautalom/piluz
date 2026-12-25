@@ -16,8 +16,8 @@ use zapi::{
 };
 use zmodel::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionState, ConversationKey,
-    DraftKey, DraftText, EditMessageState, Effect, LocalMessageUpdate, MessageId, MessageView,
-    ModelInput, SendState, UiAction, parse_search_query, reduce,
+    CrossOrgHit, DraftKey, DraftText, EditMessageState, Effect, LocalMessageUpdate, MessageId,
+    MessageView, ModelInput, SendState, UiAction, parse_search_query, reduce,
 };
 use zplatform::logging::{TRUNCATED, build_redacting_subscriber, make_redacting_writer};
 use zstore::StoredMessage;
@@ -411,6 +411,10 @@ fn m4_searches_and_widget_writes_never_reach_the_log() {
     let inputs = [
         ModelInput::Ui(UiAction::Search(query.clone())),
         ModelInput::Ui(UiAction::OpenView(view.clone())),
+        ModelInput::Ui(UiAction::SearchAllOrganizations(query.clone())),
+        ModelInput::Ui(UiAction::OpenView(ActiveView::AllOrganizationsSearch {
+            query: query.clone(),
+        })),
         ModelInput::Ui(UiAction::PollVote {
             message_id: MessageId(42),
             option_key: "swordfish-key".to_owned(),
@@ -441,6 +445,16 @@ fn m4_searches_and_widget_writes_never_reach_the_log() {
             query: query.clone(),
             messages: Vec::new(),
         },
+        ModelInput::AllOrganizationsSearchLoaded {
+            account: account.clone(),
+            query: query.clone(),
+            hits: vec![CrossOrgHit {
+                account_id: account.clone(),
+                organization_name: "Zune".to_owned(),
+                message: MessageView::from_dto(&message_dto(), "https://zune.test")
+                    .expect("conversation resolves"),
+            }],
+        },
     ];
     let effects = [
         Effect::FetchFeed {
@@ -450,6 +464,11 @@ fn m4_searches_and_widget_writes_never_reach_the_log() {
             query: GetMessagesQuery::newest(parsed.terms.clone(), 50),
         },
         Effect::SearchLocal {
+            account: account.clone(),
+            query: query.clone(),
+            fts_query: parsed.fts_query.clone().unwrap_or_default(),
+        },
+        Effect::SearchAllOrganizations {
             account: account.clone(),
             query: query.clone(),
             fts_query: parsed.fts_query.clone().unwrap_or_default(),
