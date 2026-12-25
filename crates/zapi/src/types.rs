@@ -15,6 +15,9 @@ use crate::SecretString;
 
 const REDACTED: &str = "[REDACTED]";
 
+/// Longest event type written to the log.
+const MAX_LOGGED_EVENT_TYPE_LEN: usize = 64;
+
 /// `GET /api/v1/server_settings`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerSettings {
@@ -957,11 +960,7 @@ impl<'de> Deserialize<'de> for ZulipEventEnvelope {
             .remove("id")
             .and_then(|v| v.as_i64())
             .ok_or_else(|| D::Error::missing_field("id"))?;
-        let event_type = map
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
+        let event_type = loggable_event_type(map.get("type").and_then(Value::as_str));
         let event = ZulipEvent::deserialize(Value::Object(map)).unwrap_or_else(|_| {
             // The serde error can quote field values, so only the type name is logged.
             tracing::warn!(event_id = id, event_type = %event_type, "event did not match its schema");
@@ -971,7 +970,21 @@ impl<'de> Deserialize<'de> for ZulipEventEnvelope {
     }
 }
 
+/// A server-sent event type reduced to what a log line may hold: ASCII letters, digits, `_`, and
+/// `-`, at most 64 of them. Real event types are all snake case, so only a forged one changes.
+fn loggable_event_type(event_type: Option<&str>) -> String {
+    event_type
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(MAX_LOGGED_EVENT_TYPE_LEN)
+        .collect()
+}
+
 /// Generic body for event types Piluz does not model field by field yet.
+///
+/// [`RawEvent::parse_realm_user`] and [`RawEvent::parse_stream`] read the bodies of
+/// [`ZulipEvent::RealmUser`] and [`ZulipEvent::Stream`].
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RawEvent {
     #[serde(default)]
@@ -987,6 +1000,124 @@ impl fmt::Debug for RawEvent {
             .field("op", &self.op)
             .field("field_count", &self.fields.len())
             .finish()
+    }
+}
+
+/// The body of a `realm_user` event, from [`RawEvent::parse_realm_user`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RealmUserEvent {
+    /// A new user, or one the current user has just gained access to.
+    Add(UserDto),
+    Update(RealmUserUpdate),
+    /// The user is gone from the current user's view. Servers send this when a guest loses
+    /// access to someone. A deactivation is an `Update` with `is_active: Some(false)`.
+    Remove {
+        user_id: u64,
+    },
+}
+
+/// Changed fields of one user. `None` means the event does not mention the field.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RealmUserUpdate {
+    pub user_id: u64,
+    #[serde(default)]
+    pub full_name: Option<String>,
+    /// `Some(None)` when the server sent `null`, which means the client computes a Gravatar URL.
+    #[serde(default, deserialize_with = "present")]
+    pub avatar_url: Option<Option<String>>,
+    /// False for a deactivated user, true for a reactivated one.
+    #[serde(default)]
+    pub is_active: Option<bool>,
+}
+
+/// Wraps a field that is present, even when `null`, in `Some`.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// The body of a `stream` event, from [`RawEvent::parse_stream`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamEvent {
+    /// Channels that are new or that the current user can now see. This does not subscribe the
+    /// user; a `subscription` event does.
+    Create(Vec<SubscriptionDto>),
+    Update {
+        stream_id: u64,
+        change: StreamChange,
+    },
+    /// IDs of Channels that were deleted or that the current user can no longer see.
+    Delete(Vec<u64>),
+}
+
+/// The property changed by a `stream` event with `op: "update"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamChange {
+    /// The new name.
+    Name(String),
+    Archived(bool),
+    /// A property Piluz does not show, such as the description.
+    Other,
+}
+
+impl RawEvent {
+    /// Reads this as the body of a `realm_user` event. `None` for an unknown `op` or a `person`
+    /// that does not match.
+    pub fn parse_realm_user(&self) -> Option<RealmUserEvent> {
+        let person = self.fields.get("person")?;
+        match self.op.as_deref()? {
+            "add" => UserDto::deserialize(person).ok().map(RealmUserEvent::Add),
+            "update" => RealmUserUpdate::deserialize(person)
+                .ok()
+                .map(RealmUserEvent::Update),
+            "remove" => Some(RealmUserEvent::Remove {
+                user_id: person.get("user_id")?.as_u64()?,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Reads this as the body of a `stream` event. `None` for an unknown `op` or missing fields.
+    /// A malformed entry in a `create` or `delete` list is skipped and the others are kept.
+    pub fn parse_stream(&self) -> Option<StreamEvent> {
+        let list = |key: &str| self.fields.get(key).and_then(Value::as_array);
+        match self.op.as_deref()? {
+            "create" => {
+                let streams = list("streams")?.iter();
+                Some(StreamEvent::Create(
+                    streams
+                        .filter_map(|s| SubscriptionDto::deserialize(s).ok())
+                        .collect(),
+                ))
+            }
+            "update" => {
+                let value = self.fields.get("value");
+                let change = match self.fields.get("property")?.as_str()? {
+                    "name" => StreamChange::Name(value?.as_str()?.to_owned()),
+                    "is_archived" => StreamChange::Archived(value?.as_bool()?),
+                    _ => StreamChange::Other,
+                };
+                Some(StreamEvent::Update {
+                    stream_id: self.fields.get("stream_id")?.as_u64()?,
+                    change,
+                })
+            }
+            // Newer servers send `stream_ids`; older ones send only the `streams` objects.
+            "delete" => {
+                let ids = match list("stream_ids") {
+                    Some(ids) => ids.iter().filter_map(Value::as_u64).collect(),
+                    None => list("streams")?
+                        .iter()
+                        .filter_map(|s| s.get("stream_id")?.as_u64())
+                        .collect(),
+                };
+                Some(StreamEvent::Delete(ids))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -1875,6 +2006,195 @@ mod tests {
         assert_eq!(without.cross_realm_bots, None);
         assert_eq!(without.unsubscribed, None);
         assert_eq!(without.never_subscribed, None);
+        Ok(())
+    }
+
+    #[test]
+    fn logged_event_types_cannot_forge_log_lines() {
+        for (event_type, want) in [
+            (Some("update_message_flags"), "update_message_flags"),
+            (Some("web-public"), "web-public"),
+            (
+                Some("x\n2026-12-25 ERROR login\r\u{1b}[31m\u{2028}y"),
+                "x2026-12-25ERRORlogin31my",
+            ),
+            (Some("ünï\0code\u{202e}"), "ncode"),
+            (Some(""), ""),
+            (None, ""),
+        ] {
+            assert_eq!(loggable_event_type(event_type), want, "{event_type:?}");
+        }
+        assert_eq!(loggable_event_type(Some(&"a".repeat(10_000))).len(), 64);
+        assert_eq!(loggable_event_type(Some(&"\n".repeat(10_000))), "");
+    }
+
+    fn raw_realm_user(json: Value) -> Result<RawEvent, Box<dyn std::error::Error>> {
+        match parse_event(json)? {
+            ZulipEvent::RealmUser(raw) => Ok(raw),
+            other => Err(format!("not realm_user: {other:?}").into()),
+        }
+    }
+
+    fn raw_stream(json: Value) -> Result<RawEvent, Box<dyn std::error::Error>> {
+        match parse_event(json)? {
+            ZulipEvent::Stream(raw) => Ok(raw),
+            other => Err(format!("not stream: {other:?}").into()),
+        }
+    }
+
+    #[test]
+    fn realm_user_events_parse_by_op() -> Result<(), Box<dyn std::error::Error>> {
+        let event = |op: &str, person: Value| {
+            raw_realm_user(
+                serde_json::json!({"id": 1, "type": "realm_user", "op": op, "person": person}),
+            )
+        };
+        let add = event(
+            "add",
+            serde_json::json!({
+                "user_id": 12, "full_name": "New Person", "is_bot": false, "email": EMAIL,
+                "avatar_url": null, "role": 400, "is_active": true
+            }),
+        )?;
+        assert!(!format!("{add:?}").contains(EMAIL));
+        assert_eq!(
+            add.parse_realm_user(),
+            Some(RealmUserEvent::Add(UserDto {
+                user_id: 12,
+                full_name: "New Person".to_owned(),
+                is_bot: false,
+                avatar_url: None,
+            }))
+        );
+
+        let nothing = RealmUserUpdate {
+            user_id: 12,
+            full_name: None,
+            avatar_url: None,
+            is_active: None,
+        };
+        for (person, want) in [
+            (
+                serde_json::json!({"user_id": 12, "full_name": "Renamed"}),
+                RealmUserUpdate {
+                    full_name: Some("Renamed".to_owned()),
+                    ..nothing.clone()
+                },
+            ),
+            (
+                serde_json::json!({"user_id": 12, "is_active": false}),
+                RealmUserUpdate {
+                    is_active: Some(false),
+                    ..nothing.clone()
+                },
+            ),
+            (
+                serde_json::json!({"user_id": 12, "avatar_url": null, "avatar_source": "G"}),
+                RealmUserUpdate {
+                    avatar_url: Some(None),
+                    ..nothing.clone()
+                },
+            ),
+            (
+                serde_json::json!({"user_id": 12, "avatar_url": "/user_avatars/2/a.png"}),
+                RealmUserUpdate {
+                    avatar_url: Some(Some("/user_avatars/2/a.png".to_owned())),
+                    ..nothing.clone()
+                },
+            ),
+            (serde_json::json!({"user_id": 12, "role": 300}), nothing),
+        ] {
+            assert_eq!(
+                event("update", person)?.parse_realm_user(),
+                Some(RealmUserEvent::Update(want))
+            );
+        }
+
+        let remove = event(
+            "remove",
+            serde_json::json!({"user_id": 12, "full_name": "X"}),
+        )?;
+        assert_eq!(
+            remove.parse_realm_user(),
+            Some(RealmUserEvent::Remove { user_id: 12 })
+        );
+        for (op, person) in [
+            ("add", serde_json::json!({"full_name": "no id"})),
+            ("update", serde_json::json!({"user_id": "12"})),
+            ("remove", serde_json::json!({})),
+            ("made_up", serde_json::json!({"user_id": 12})),
+        ] {
+            assert_eq!(event(op, person)?.parse_realm_user(), None, "{op}");
+        }
+        assert_eq!(RawEvent::default().parse_realm_user(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn stream_events_parse_by_op() -> Result<(), Box<dyn std::error::Error>> {
+        let create = raw_stream(serde_json::json!({
+            "id": 1, "type": "stream", "op": "create", "streams": [
+                {"stream_id": 21, "name": "design", "invite_only": false},
+                {"name": "no id"},
+                {"stream_id": 22, "name": "ops"}
+            ]
+        }))?;
+        let Some(StreamEvent::Create(streams)) = create.parse_stream() else {
+            return Err("create did not parse".into());
+        };
+        let names: Vec<_> = streams
+            .iter()
+            .map(|s| (s.stream_id, s.name.as_str()))
+            .collect();
+        assert_eq!(names, [(21, "design"), (22, "ops")]);
+
+        for (property, value, change) in [
+            (
+                "name",
+                Value::from("Design"),
+                Some(StreamChange::Name("Design".to_owned())),
+            ),
+            (
+                "is_archived",
+                true.into(),
+                Some(StreamChange::Archived(true)),
+            ),
+            ("description", "text".into(), Some(StreamChange::Other)),
+            (
+                "message_retention_days",
+                Value::Null,
+                Some(StreamChange::Other),
+            ),
+            ("name", 5.into(), None),
+        ] {
+            let update = raw_stream(serde_json::json!({
+                "id": 2, "type": "stream", "op": "update", "stream_id": 21, "name": "design",
+                "property": property, "value": value
+            }))?;
+            let want = change.map(|change| StreamEvent::Update {
+                stream_id: 21,
+                change,
+            });
+            assert_eq!(update.parse_stream(), want, "{property}");
+        }
+
+        for body in [
+            serde_json::json!({"stream_ids": [21, 22], "streams": [{"stream_id": 21}]}),
+            serde_json::json!({"streams": [{"stream_id": 21, "name": "a"}, {"stream_id": 22}]}),
+        ] {
+            let mut event = serde_json::json!({"id": 3, "type": "stream", "op": "delete"});
+            if let (Some(event), Value::Object(body)) = (event.as_object_mut(), body) {
+                event.extend(body);
+            }
+            assert_eq!(
+                raw_stream(event)?.parse_stream(),
+                Some(StreamEvent::Delete(vec![21, 22]))
+            );
+        }
+        for op in ["create", "update", "delete", "occupy"] {
+            let bare = serde_json::json!({"id": 4, "type": "stream", "op": op});
+            assert_eq!(raw_stream(bare)?.parse_stream(), None, "{op}");
+        }
         Ok(())
     }
 }

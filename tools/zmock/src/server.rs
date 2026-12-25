@@ -171,6 +171,18 @@ impl State {
         }
     }
 
+    /// Queues `restart` on every live queue, naming the server's current version.
+    pub fn restart(&mut self) {
+        let event = json!({
+            "type": "restart",
+            "zulip_version": self.config.version,
+            "zulip_merge_base": self.config.version,
+            "zulip_feature_level": self.config.feature_level,
+            "server_generation": unix_now(),
+        });
+        self.broadcast(&event);
+    }
+
     /// Removes and returns the first rule that applies to this request. `OutOfOrderEvents` is
     /// left for the events handler, which knows when a response actually carries events.
     fn take_fault(&mut self, method: &str, path: &str) -> Option<Fault> {
@@ -661,6 +673,12 @@ fn fault_outcome(fault: &Fault, req: &Request) -> Outcome {
         Fault::DropConnection => Outcome::Drop,
         Fault::Status(status) => {
             Outcome::Respond(error_json(*status, "MOCK_FAULT", "injected fault"))
+        }
+        Fault::GatewayStatus(status) => Outcome::Respond(Response::html(*status)),
+        Fault::Redirect { location } => {
+            let mut resp = Response::html(302);
+            resp.headers.push(("Location", location.clone()));
+            Outcome::Respond(resp)
         }
         Fault::RateLimit { retry_after_secs } => {
             let mut resp = Response::json(

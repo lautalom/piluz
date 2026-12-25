@@ -15,8 +15,21 @@ pub enum ApiError {
     BadEventQueueId { queue_id: String },
     #[error("rate limited (retry after {retry_after_secs:?} s)")]
     RateLimited { retry_after_secs: Option<u64> },
+    /// The server refused the credentials with Zulip's JSON error body, or the client has no
+    /// credentials at all.
     #[error("unauthorized")]
     Unauthorized,
+    /// HTTP 401 whose body is not a Zulip error, as a reverse proxy or gateway sends. It says
+    /// nothing about the Account's API key.
+    #[error("HTTP 401 from something other than Zulip")]
+    ProxyUnauthorized,
+    /// A 3xx answer, which is never followed. The `Location` header is left out: it may name a
+    /// host the server wants credentials sent to, or carry a signed token.
+    #[error("refusing to follow HTTP {status} redirect")]
+    Redirect { status: u16 },
+    /// A response body over the size limit for its kind of request.
+    #[error("response body exceeds {limit} bytes")]
+    BodyTooLarge { limit: usize },
     #[error("HTTP {status} ({code:?}): {message}")]
     Http {
         status: u16,

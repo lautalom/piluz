@@ -332,15 +332,15 @@ fn has_userinfo(url: &Url) -> bool {
     !url.username().is_empty() || url.password().is_some()
 }
 
-/// True for loopback hosts: `127.0.0.0/8`, `::1`, `localhost`, and `*.localhost`.
+/// True for `localhost` and the literal loopback addresses in `127.0.0.0/8` and `::1`.
+///
+/// Names under `.localhost` are refused: a resolver that does not special-case them asks DNS,
+/// and the answer can be a remote address, which would then get Basic auth in clear text.
 pub(crate) fn is_loopback_host(url: &Url) -> bool {
     match url.host() {
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
         Some(Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(Host::Domain(domain)) => {
-            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-            domain == "localhost" || domain.ends_with(".localhost")
-        }
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
         None => false,
     }
 }

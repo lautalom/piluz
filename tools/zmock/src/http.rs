@@ -85,6 +85,16 @@ impl Response {
         }
     }
 
+    /// A page such as a reverse proxy serves for `status`.
+    pub fn html(status: u16) -> Self {
+        Self {
+            status,
+            content_type: "text/html",
+            headers: Vec::new(),
+            body: format!("<html><body>{status} {}</body></html>", reason(status)).into_bytes(),
+        }
+    }
+
     pub fn bytes(body: Vec<u8>) -> Self {
         Self {
             status: 200,
