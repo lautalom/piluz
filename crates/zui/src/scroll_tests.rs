@@ -201,6 +201,31 @@ fn a_short_conversation_opens_at_the_top() {
 }
 
 #[test]
+fn a_short_conversation_stays_in_place_through_a_reconnect() {
+    let (mut app, conv, mut rt) = tall_feed();
+    open(&mut app, &conv, 3, true);
+    sync(&mut rt, &app);
+    frames(&mut rt, 60);
+    let still = |rt: &mut Runtime<PiluzViewState>, step: &str| {
+        for frame in 0..60 {
+            rt.frame(1.0 / 60.0);
+            assert_eq!(top_of(rt, "m1"), Some(0.0), "{step}, frame {frame}");
+            assert!(rt.find("older/button").is_none(), "{step}, frame {frame}");
+        }
+    };
+    still(&mut rt, "before");
+
+    // What the reducer does to the window for `QueueReset`, then for the newest page.
+    app.accounts[0].messages.begin_resync();
+    sync(&mut rt, &app);
+    still(&mut rt, "waiting for the newest page");
+    let page = messages(&conv, 1..=3);
+    app.accounts[0].messages.finish_resync(page, true);
+    sync(&mut rt, &app);
+    still(&mut rt, "after the newest page");
+}
+
+#[test]
 fn a_tall_conversation_opens_at_its_newest_message() {
     let (mut app, conv, mut rt) = tall_feed();
     wheel(&mut rt, 200.0, 5);

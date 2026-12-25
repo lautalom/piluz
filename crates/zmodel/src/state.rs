@@ -406,10 +406,10 @@ impl MessageWindow {
     }
 
     /// Starts waiting for fresh history after a queue re-registration. The current messages
-    /// stay on screen until [`Self::finish_resync`] replaces them.
+    /// stay on screen until [`Self::finish_resync`] replaces them, and so does what
+    /// [`Self::found_oldest`] says about them.
     pub fn begin_resync(&mut self) {
         self.awaiting_resync = self.conversation.is_some();
-        self.found_oldest = false;
         self.live_since_resync.clear();
         self.deleted_since_resync.clear();
     }

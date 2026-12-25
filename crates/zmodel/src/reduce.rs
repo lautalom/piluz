@@ -1730,6 +1730,9 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
                     // message, so a hole above it would never be filled.
                     if let Some(min) = page_min.filter(|_| !h.found_oldest) {
                         acct.messages.retain_range(None, min, |_| false);
+                        // The window starts where the page does, which is not at the first
+                        // message.
+                        acct.messages.set_found_oldest(false);
                     }
                     acct.detached_from_live |= acct.messages.insert_older(views);
                     if h.found_oldest {
@@ -1737,6 +1740,15 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
                     }
                 }
             }
+        }
+        // A message moved in after the server built the page is missing from it, and the window
+        // may start later than that message.
+        let front = acct.messages.id_range().map(|(oldest, _)| oldest);
+        if live
+            .iter()
+            .any(|id| !acct.messages.contains(*id) && front.is_none_or(|front| *id < front))
+        {
+            acct.messages.set_found_oldest(false);
         }
         attach_if_empty(acct, fx);
     }

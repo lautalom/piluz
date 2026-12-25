@@ -1508,7 +1508,8 @@ impl PiluzViewState {
 
     /// Every image URL the open Conversation's messages reference, each once, in message
     /// order: block images, link preview thumbnails, custom emoji, inline images, and custom
-    /// emoji reactions. While the emoji picker is open, the custom emoji it lists follow.
+    /// emoji reactions. While the emoji picker is open, the custom emoji it lists follow. The
+    /// spinner Zulip sends until a thumbnail is ready is left out.
     ///
     /// Images dropped for [`MEDIA_BYTE_CAP`] are left out until their message is on screen or
     /// the picker lists them, or `app` would decode them again on every event. Even then, one
@@ -1742,6 +1743,10 @@ fn collect_block_media(blocks: &[Block], add: &mut impl FnMut(&str)) {
                 collect_inline_media(header, add);
                 collect_block_media(content, add);
             }
+            // The spinner Zulip sends in place of a pending thumbnail is not worth fetching.
+            Block::Image {
+                placeholder: true, ..
+            } => {}
             Block::Image { src, .. } => add(src),
             Block::LinkEmbed {
                 image_url: Some(url),

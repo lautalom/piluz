@@ -4870,6 +4870,44 @@ mod tests {
         Ok(())
     }
 
+    /// Zulip sends its own spinner, which is no upload, until it has made the thumbnail.
+    #[test]
+    fn a_pending_thumbnail_is_not_an_external_image() -> Result<(), Box<dyn std::error::Error>> {
+        const SPINNER: &str = "static/images/loading/loader-black.svg";
+        let html = format!(
+            "<div class=\"message_inline_image\"><a href=\"/user_uploads/2/ab/photo.jpg\">\
+             <img class=\"image-loading-placeholder\" src=\"/{SPINNER}\"></a></div>"
+        );
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        let body = zrender::parse_zulip_html(&html, m.realm.as_str());
+        for acct in &mut m.host.app_state.accounts {
+            if let Some(message) = acct.messages.get_mut(MessageId(1)) {
+                message.body = body.clone();
+            }
+        }
+        m.host.view.sync_from_app_state(&m.host.app_state);
+        m.connect(&a)?;
+        m.host.media_dirty = true;
+        m.host.poll_once();
+        assert!(m.res(&a).media_inflight.is_empty());
+
+        let shown = |view: &PiluzViewState| {
+            let env = rune::Env::new(true, 1.0);
+            let mut rt = rune::Runtime::new(view.clone(), zui::view, (1100.0, 760.0), env);
+            for _ in 0..12 {
+                rt.settle_all();
+                rt.frame(1.0 / 60.0);
+            }
+            let caption =
+                |e: rune::ElementInfo| e.path.ends_with("m1/body/b0/caption").then_some(e.text);
+            rt.elements().into_iter().find_map(caption).flatten()
+        };
+        assert_eq!(shown(&m.host.view).as_deref(), Some("Loading image..."));
+        assert!(m.host.view.media_placeholders.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn decode_errors_never_quote_the_file() {
         let error = |text: &str| ImageError(text.to_owned());

@@ -3,8 +3,8 @@
 use std::ops::Range;
 
 use rune::{
-    Color, Direction, El, InlineImage, Link, Pixels, Span, SurfaceFit, TextStyle, Tx, col, el,
-    rich, row, text,
+    Align, Color, Direction, El, InlineImage, Link, Pixels, Span, SurfaceFit, TextStyle, Tx, col,
+    el, rich, row, text,
 };
 use zmodel::MessageId;
 use zrender::{Block, CodeSpan, Inline, RenderDoc};
@@ -468,8 +468,8 @@ impl DocCx<'_> {
                 href,
                 alt,
                 dimensions,
-                ..
-            } => self.image::<S>(src, href.as_deref(), alt, *dimensions),
+                placeholder,
+            } => self.image::<S>(src, href.as_deref(), alt, *dimensions, *placeholder),
             Block::Video { src, href } => media_card::<S>(
                 p,
                 "▶",
@@ -753,12 +753,15 @@ impl DocCx<'_> {
             .children(body)
     }
 
+    /// An image that opens its link. `placeholder` says that `src` is the spinner Zulip sends
+    /// until its thumbnail is ready, so the image is loading whatever happens to `src`.
     fn image<S: HasViewState>(
         &self,
         src: &str,
         href: Option<&str>,
         alt: &str,
         dimensions: Option<(u32, u32)>,
+        placeholder: bool,
     ) -> El {
         let p = self.p;
         let target = href.unwrap_or(src).to_owned();
@@ -786,32 +789,65 @@ impl DocCx<'_> {
                 let (w, h) = dimensions.map_or((320.0, 180.0), |(w, h)| {
                     fit_within(w as f32, h as f32, IMAGE_MAX)
                 });
-                let caption = if alt.is_empty() {
-                    match self.view.media_placeholders.get(src) {
-                        Some(MediaPlaceholder::External) => t!(self.tr, "doc.external_image"),
-                        Some(MediaPlaceholder::Unavailable) => {
-                            t!(self.tr, "doc.image_unavailable")
-                        }
-                        None => t!(self.tr, "doc.loading_image"),
+                let reason = match self.view.media_placeholders.get(src) {
+                    _ if placeholder => None,
+                    Some(MediaPlaceholder::External) => Some(t!(self.tr, "doc.external_image")),
+                    Some(MediaPlaceholder::Unavailable) => {
+                        Some(t!(self.tr, "doc.image_unavailable"))
                     }
-                } else {
-                    alt
+                    None => None,
                 };
-                el().size(w.max(24.0), h.max(24.0))
+                let frame = el()
                     .radius(6.0)
                     .center()
                     .fill(p.raised)
                     .border(1.0, p.hairline)
                     .role("link")
+                    .on_press(open_url::<S>(target));
+                let line = |key: &'static str, s: &str, color: Color| {
+                    text(s.to_owned())
+                        .key(key)
+                        .font(SMALL)
+                        .color(color)
+                        .a11y_hidden()
+                };
+                if let Some(reason) = reason.filter(|_| !alt.is_empty()) {
+                    // A box too small for both lines grows: no image is coming to fill it.
+                    return frame
+                        .w(w.max(120.0))
+                        .min_h(h)
+                        .label(format!("{alt}, {reason}"))
+                        .child(
+                            col()
+                                .key("text")
+                                .w_full()
+                                .px(8.0)
+                                .py(4.0)
+                                .gap(2.0)
+                                .child(
+                                    line("caption", alt, p.text_muted)
+                                        .dir(Direction::Auto)
+                                        .w_full()
+                                        .align(Align::Center)
+                                        .truncate(),
+                                )
+                                .child(
+                                    line("reason", reason, p.text_faint)
+                                        .w_full()
+                                        .align(Align::Center)
+                                        .wrap(),
+                                ),
+                        );
+                }
+                let caption = if alt.is_empty() {
+                    reason.unwrap_or_else(|| t!(self.tr, "doc.loading_image"))
+                } else {
+                    alt
+                };
+                frame
+                    .size(w.max(24.0), h.max(24.0))
                     .label(caption.to_owned())
-                    .on_press(open_url::<S>(target))
-                    .child(
-                        text(caption.to_owned())
-                            .key("caption")
-                            .font(SMALL)
-                            .color(p.text_muted)
-                            .a11y_hidden(),
-                    )
+                    .child(line("caption", caption, p.text_muted))
             }
         }
     }

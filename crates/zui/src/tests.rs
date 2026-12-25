@@ -525,7 +525,6 @@ fn insert_media_replaces_a_mounted_image_placeholder() {
 
 /// Message 105 with a YouTube link's thumbnail and an upload.
 fn external_and_uploaded() -> (AppState, [String; 2]) {
-    let mut app = demo_app_state();
     let html = concat!(
         "<div class=\"youtube-video message_inline_image\"><a data-id=\"dQw4w9WgXcQ\" ",
         "href=\"https://www.youtube.com/watch?v=dQw4w9WgXcQ\">",
@@ -533,16 +532,11 @@ fn external_and_uploaded() -> (AppState, [String; 2]) {
         "<div class=\"message_inline_image\"><a href=\"/user_uploads/2/ab/photo.jpg\">",
         "<img src=\"/user_uploads/2/ab/photo.jpg\"></a></div>",
     );
-    let Some(m) = app.accounts[0].messages.get_mut(MessageId(105)) else {
-        panic!("demo message 105");
-    };
-    m.body = zrender::parse_zulip_html(html, DEMO_REALM);
-    m.widget = None;
     let urls = [
         "https://i.ytimg.com/vi/dQw4w9WgXcQ/default.jpg".to_owned(),
         format!("{DEMO_REALM}user_uploads/2/ab/photo.jpg"),
     ];
-    (app, urls)
+    (with_body(html), urls)
 }
 
 #[test]
@@ -610,6 +604,120 @@ fn an_image_that_will_not_load_says_why() {
     live.sync();
     assert!(live.rt.state.media_placeholders.is_empty());
     assert_eq!(captions(&live), texts(LOADING, LOADING));
+}
+
+/// The demo with `html` as message 105.
+fn with_body(html: &str) -> AppState {
+    let mut app = demo_app_state();
+    let Some(m) = app.accounts[0].messages.get_mut(MessageId(105)) else {
+        panic!("demo message 105");
+    };
+    m.body = zrender::parse_zulip_html(html, DEMO_REALM);
+    m.widget = None;
+    app
+}
+
+#[test]
+fn a_pending_thumbnail_reads_as_loading() {
+    const SPINNER: &str = "/static/images/loading/loader-black.svg";
+    let preview = |title: &str| {
+        format!(
+            "<div class=\"message_inline_image\"><a href=\"/user_uploads/2/ab/photo.jpg\"{title}>\
+             <img class=\"image-loading-placeholder\" src=\"{SPINNER}\"></a></div>"
+        )
+    };
+    let html = preview("") + &preview(" title=\"photo.jpg\"");
+    let mut live = Live::new(with_body(&html));
+    let url = format!("{}{SPINNER}", DEMO_REALM.trim_end_matches('/'));
+    let urls = live.rt.state.referenced_media_urls();
+    assert!(!urls.contains(&url), "the spinner is not fetched");
+
+    for kind in [MediaPlaceholder::External, MediaPlaceholder::Unavailable] {
+        // Even if something marks the spinner itself.
+        let url = url.clone();
+        live.rt
+            .update(move |s, _| s.set_media_placeholder(url, kind));
+        frames(&mut live.rt, 1);
+        assert_eq!(live.texts_under("m105/body/b0"), "Loading image...");
+        assert_eq!(live.texts_under("m105/body/b1"), "photo.jpg");
+        for (block, name) in [("b0", "Loading image..."), ("b1", "photo.jpg")] {
+            let path = format!("m105/body/{block}");
+            let elements = live.rt.elements();
+            let link = elements.iter().find(|e| e.path.ends_with(&path));
+            assert_eq!(link.and_then(|e| e.label.as_deref()), Some(name));
+        }
+    }
+    crate::a11y_tests::assert_clean("pending thumbnail", live.rt.state.clone());
+}
+
+#[test]
+fn a_named_image_that_will_not_load_shows_its_name_and_why() {
+    // As wide as it gets, and with sizes from the server that leave little room for text.
+    for size in ["", "2400x80", "16x16", "60x900"] {
+        let dimensions = match size {
+            "" => String::new(),
+            size => format!(" data-original-dimensions=\"{size}\""),
+        };
+        let html = format!(
+            "<div class=\"message_inline_image\">\
+             <a href=\"/user_uploads/2/ab/photo.jpg\" title=\"photo.jpg\">\
+             <img src=\"/user_uploads/2/ab/photo.jpg\"{dimensions}></a></div>"
+        );
+        let app = with_body(&html);
+        let url = format!("{DEMO_REALM}user_uploads/2/ab/photo.jpg");
+        let mut live = Live::new(app);
+        assert_eq!(live.texts_under("m105/body/b0"), "photo.jpg", "loading");
+
+        for (kind, reason) in [
+            (MediaPlaceholder::Unavailable, "Image unavailable"),
+            (
+                MediaPlaceholder::External,
+                "External image (open in browser)",
+            ),
+        ] {
+            let context = format!("{size:?} {kind:?}");
+            let marked = url.clone();
+            live.rt
+                .update(move |s, _| s.set_media_placeholder(marked, kind));
+            settle(&mut live.rt);
+            let element = |suffix: &str| {
+                let path = format!("m105/body/b0{suffix}");
+                let mut elements = live.rt.elements().into_iter();
+                elements
+                    .find(|e| !e.exiting && e.path.ends_with(&path))
+                    .unwrap_or_else(|| panic!("{context}: no {path}"))
+            };
+            let (frame, name, why) = (
+                element(""),
+                element("/text/caption"),
+                element("/text/reason"),
+            );
+            assert_eq!(name.text.as_deref(), Some("photo.jpg"), "{context}");
+            assert_eq!(why.text.as_deref(), Some(reason), "{context}");
+            assert_eq!(frame.role, "link");
+            assert_eq!(
+                frame.label,
+                Some(format!("photo.jpg, {reason}")),
+                "{context}"
+            );
+            // Both lines are inside the box, the reason under the name.
+            let [x, y, w, h] = frame.rect;
+            for [tx, ty, tw, th] in [name.rect, why.rect] {
+                assert!(
+                    tx >= x + 8.0 && tx + tw <= x + w - 8.0 && ty >= y && ty + th <= y + h,
+                    "{context}: {:?} is outside {:?}",
+                    [tx, ty, tw, th],
+                    frame.rect
+                );
+            }
+            assert!(why.rect[1] >= name.rect[1] + name.rect[3], "{context}");
+            // Rune's full audit, and the drawn name must start the accessible one.
+            crate::a11y_tests::assert_clean(&context, live.rt.state.clone());
+        }
+
+        tap(&mut live.rt, "m105/body/b0");
+        assert_eq!(live.rt.state.pending_open_urls, std::slice::from_ref(&url));
+    }
 }
 
 #[test]

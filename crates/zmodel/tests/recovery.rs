@@ -2177,18 +2177,29 @@ fn the_first_message_ends_paging_back() {
     client.older(&conv, 100, Vec::new(), true);
     assert!(client.found_oldest());
 
-    // Leaving, and a new event queue, start over.
+    // Leaving starts over.
     client.open(&topic("greetings"));
     assert!(!client.found_oldest());
     client.open(&conv);
     client.whole(&conv, 100..103);
     assert!(client.found_oldest());
     assert!(client.load_older(&conv, 100).is_empty());
+
+    // A new event queue leaves the window as it is until the newest page replaces it.
     client.register(false, |_| {});
     assert!(client.acct().messages.is_awaiting_resync());
-    assert!(!client.found_oldest());
+    assert!(client.found_oldest());
+    client.whole(&conv, 100..104);
+    assert!(!client.acct().messages.is_awaiting_resync());
+    assert!(client.found_oldest());
+    client.register(false, |_| {});
+    assert!(client.found_oldest());
     client.newest(&conv, vec![message(102)]);
     assert!(!client.found_oldest());
+    assert_eq!(
+        history_fetches(&client.load_older(&conv, 102)),
+        [Anchor::Message(102)]
+    );
 }
 
 #[test]
@@ -2233,6 +2244,61 @@ fn another_newest_page_says_whether_it_starts_at_the_first_message() {
     // Pushed out by the page it came with.
     let mut client = Client::with_open(&conv, 100..110);
     client.whole(&conv, 100..101 + MESSAGE_WINDOW_CAPACITY as u64);
+    assert!(!client.found_oldest());
+}
+
+#[test]
+fn a_message_moved_in_while_the_first_page_loads_can_be_loaded() {
+    let conv = topic("release");
+    let mut client = Client::with_open(&conv, 200..250);
+    client.load_older(&conv, 200);
+    let fx = client.event(moved(&[50], "greetings", "release"));
+    assert_eq!(history_fetches(&fx), [Anchor::Newest]);
+    // The server built this page before the move, and the next one after it.
+    client.older(&conv, 200, (150..200).map(message).collect(), true);
+    assert!(!client.found_oldest());
+    client.newest(&conv, (200..250).map(message).collect());
+    assert_eq!(client.window(), (150..250).collect::<Vec<_>>());
+    assert!(!client.found_oldest());
+    assert_eq!(
+        history_fetches(&client.load_older(&conv, 150)),
+        [Anchor::Message(150)]
+    );
+}
+
+#[test]
+fn a_late_duplicate_page_that_drops_the_first_message_can_load_it_again() {
+    let conv = topic("release");
+    let mut client = Client::with_open(&conv, 200..250);
+    let page = || (150..200).map(message).collect::<Vec<_>>();
+    // A double click. The second answer comes after the page before it.
+    client.load_older(&conv, 200);
+    client.load_older(&conv, 200);
+    client.older(&conv, 200, page(), false);
+    client.load_older(&conv, 150);
+    client.older(&conv, 150, (100..150).map(message).collect(), true);
+    assert!(client.found_oldest());
+    client.older(&conv, 200, page(), false);
+    assert_eq!(client.window(), (150..250).collect::<Vec<_>>());
+    assert!(!client.found_oldest());
+    assert_eq!(
+        history_fetches(&client.load_older(&conv, 150)),
+        [Anchor::Message(150)]
+    );
+}
+
+#[test]
+fn a_message_moved_in_during_a_resync_can_be_loaded() {
+    let conv = topic("release");
+    let mut client = Client::new();
+    client.open(&conv);
+    client.event(moved(&[50], "greetings", "release"));
+    // Built before the move: the whole Conversation, 50 messages at that time.
+    client.whole(&conv, 100..150);
+    client.event(message_event(150, &["read"]));
+    // Built after it: the newest 50 messages of 52.
+    client.newest(&conv, (101..151).map(message).collect());
+    assert_eq!(client.window(), (100..151).collect::<Vec<_>>());
     assert!(!client.found_oldest());
 }
 
