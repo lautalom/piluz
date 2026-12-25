@@ -53,9 +53,16 @@ Extract `piluz-<version>-windows-x86_64.zip` to a directory you can write to and
 
 `piluz.exe` prints nothing to the PowerShell prompt it was started from. To read its version, pipe the output: `.\piluz.exe --version | Out-String`.
 
+Piluz writes its log and any panic message to stderr. To keep them, redirect stderr to a file. `PILUZ_LOG` sets the level (`error`, `warn`, `info`, `debug`, `trace` or `off`) and defaults to `info`:
+
+```powershell
+$env:PILUZ_LOG = 'debug'
+.\piluz.exe 2> piluz.log
+```
+
 ## Build from source
 
-Building needs Rust 1.99.1, which `rust-toolchain.toml` selects under rustup, and a C compiler. On macOS, install the Xcode command line tools. On Linux, install the libraries listed above.
+Building needs Rust 1.99.1, which `rust-toolchain.toml` selects under rustup, and a C compiler. On macOS, install the Xcode command line tools. On Linux, install the libraries listed above. On Windows, install the Visual Studio C++ build tools (the "Desktop development with C++" workload).
 
 ```sh
 cargo run --release -p app

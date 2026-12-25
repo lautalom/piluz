@@ -9,10 +9,11 @@ use crate::PlatformError;
 
 /// Opens an `http` or `https` link in the default browser.
 ///
-/// Anything else is refused: other schemes, an empty string, whitespace, control characters, and
-/// links without a host. On Windows the link goes to `ShellExecuteW` as one argument, so no shell
-/// parses it. Other systems return [`PlatformError::Unavailable`] for a link that passes the
-/// checks. No error contains any part of `url`.
+/// Anything else is refused: other schemes, an empty string, whitespace, control characters, links
+/// without a host, and links with userinfo (`user@` or `user:password@`). On Windows the link goes
+/// to `ShellExecuteW` as one argument, so no shell parses it. Other systems return
+/// [`PlatformError::Unavailable`] for a link that passes the checks. No error contains any part of
+/// `url`.
 pub fn open_external_url(url: &str) -> Result<(), PlatformError> {
     open(&check(url)?)
 }
@@ -32,6 +33,9 @@ fn check(url: &str) -> Result<Url, PlatformError> {
     }
     if parsed.host_str().is_none_or(str::is_empty) {
         return Err(refused("it has no host"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(refused("it has userinfo"));
     }
     Ok(parsed)
 }
@@ -77,6 +81,15 @@ mod tests {
             ("https://sekret.test/\u{a0}x", &["sekret"]),
             ("java\tscript:alert(1)", &["script", "alert"]),
             ("https://sekret.test:99999/", &["sekret", "99999"]),
+            // Not a bare "user", which the refusal itself contains.
+            (
+                "https://user:sekret@zulip.test/",
+                &["sekret", "user:", "user@", "zulip"],
+            ),
+            (
+                "https://user@zulip.test/",
+                &["sekret", "user:", "user@", "zulip"],
+            ),
         ] {
             let Err(err) = open_external_url(url) else {
                 panic!("{url:?} was not refused");

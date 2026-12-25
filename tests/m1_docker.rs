@@ -18,7 +18,11 @@ use zstore::{AccountStore, account_db_path};
 const DEFAULT_URL: &str = "http://127.0.0.1:19981";
 const CHANNEL: &str = "zune-fixtures";
 const TOPIC: &str = "rich-content";
+/// Debug builds get a wider limit for Rune's unoptimized first frame, as in `m1_flow.rs`.
+#[cfg(not(debug_assertions))]
 const COLD_START_BUDGET_MS: u128 = 300;
+#[cfg(debug_assertions)]
+const COLD_START_BUDGET_MS: u128 = 3_000;
 
 fn env_or(name: &str, default: Option<&str>) -> String {
     match std::env::var(name) {

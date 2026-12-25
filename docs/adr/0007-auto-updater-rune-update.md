@@ -16,7 +16,7 @@ The client embeds the public keys. To rotate, ship a release that trusts both th
 
 `.github/workflows/release.yml` passes the repository variables `PILUZ_UPDATE_MANIFEST_URL` and `PILUZ_UPDATE_PUBLIC_KEYS` to the release build. When either is unset, the build never checks for updates.
 
-The job signs that one Linux archive under three target keys. `zplatform::RuneUpdater` looks up `linux-x86_64`, and `rune-update`'s Linux installer looks up `linux-x64-zst`, then `linux-x86_64-zst`. The macOS archive uses `darwin-aarch64`.
+The job signs that one Linux archive under three target keys. `zplatform::RuneUpdater` looks up `linux-x86_64`, and `rune-update`'s Linux installer looks up `linux-x64-zst`, then `linux-x86_64-zst`. The macOS archive uses `darwin-aarch64`. The Windows archive is signed under two: `RuneUpdater` looks up `windows-x86_64`, and `rune-update`'s Windows installer looks up `windows-x64-zst`.
 
 ## Not chosen
 

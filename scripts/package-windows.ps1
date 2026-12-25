@@ -65,8 +65,8 @@ if (-not (Test-Path -LiteralPath $Bin -PathType Leaf)) {
 
 $null = New-Item -ItemType Directory -Force -Path $Out
 $Out = (Resolve-Path -LiteralPath $Out).ProviderPath
-# Everything is built in $stage, on the same volume as $Out, and moved at the end. A failed run
-# leaves earlier outputs as they were.
+# Everything is built in $stage, on the same volume as $Out, and moved at the end. A run that fails
+# before the moves leaves earlier outputs as they were.
 $stage = Join-Path $Out ".staging.$([guid]::NewGuid().ToString('N'))"
 $payload = Join-Path $stage 'payload'
 $files = 'piluz.exe', 'LICENSE', 'THIRD_PARTY_NOTICES.md'
@@ -134,14 +134,16 @@ try {
         }
     }
 
-    # Every step succeeded. Replace the earlier outputs, checksums last. Removing them first keeps a
-    # skipped .tar.zst from leaving a stale file behind.
-    foreach ($name in 'SHA256SUMS.txt', "$base.zip", "$base.tar.zst") {
-        $old = Join-Path $Out $name
-        if (Test-Path -LiteralPath $old) { Remove-Item -Force -LiteralPath $old }
-    }
+    # Every step succeeded. Each move replaces the earlier file, checksums last. When one cannot be
+    # replaced, such as a ZIP another program has open, the script stops there and the earlier
+    # SHA256SUMS.txt stays.
     foreach ($name in $artifacts + 'SHA256SUMS.txt') {
-        Move-Item -LiteralPath (Join-Path $stage $name) -Destination (Join-Path $Out $name)
+        [System.IO.File]::Move((Join-Path $stage $name), (Join-Path $Out $name), $true)
+    }
+    # A .tar.zst from an earlier run is not in the new list, so it goes when this run made none.
+    $stale = Join-Path $Out "$base.tar.zst"
+    if ("$base.tar.zst" -notin $artifacts -and (Test-Path -LiteralPath $stale)) {
+        Remove-Item -Force -LiteralPath $stale
     }
 }
 finally {

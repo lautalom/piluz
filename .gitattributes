@@ -1,3 +1,16 @@
 # Tests compare files byte for byte, and bash cannot run a script with CRLF line endings, so every
 # text file is checked out with LF, on Windows too.
 * text=auto eol=lf
+
+# Fuzz inputs keep their exact bytes, CRLF included.
+crates/zrender/fuzz/corpus/** -text
+
+*.png binary
+*.ico binary
+*.jpg binary
+*.webp binary
+*.wasm binary
+*.sqlite3 binary
+*.gz binary
+*.zst binary
+*.dmg binary

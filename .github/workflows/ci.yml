@@ -48,7 +48,7 @@ jobs:
 
       - name: Test
         run: |
-          cargo test --workspace
+          cargo test --workspace --no-fail-fast
           cargo test -p app --test redaction
 
       - name: Dependency DAG

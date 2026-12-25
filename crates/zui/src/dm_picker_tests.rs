@@ -537,14 +537,10 @@ fn a_full_list_leaves_the_search_field_its_height() {
 
             let [x, y, w, h] = rect(&rt, "dm-picker");
             assert!(x >= 8.0 && x + w <= width - 8.0, "{case}: {x} {w}");
-            assert!(y >= 0.0 && y + h <= height, "{case}: {y} {h}");
+            assert!(y >= 8.0 && y + h <= height - 8.0, "{case}: {y} {h}");
             assert!((x + w / 2.0 - width / 2.0).abs() < 1.0, "{case}: {x} {w}");
 
             let search = rect(&rt, "dm-picker-search");
-            println!(
-                "{case}: dm-picker-search {search:?}, dm-picker {:?}",
-                [x, y, w, h]
-            );
             assert!(search[3] >= 29.5, "{case}: search field {search:?}");
             assert!(rect(&rt, "dm-picker-start")[3] >= 31.5, "{case}");
             if count > 0 {

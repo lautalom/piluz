@@ -6,7 +6,7 @@ Project Piluz builds a native Rust and Rune desktop client for Zulip (`zulip_fea
 
 1. Linux (x86_64) first, verified locally on `mfm`.
 2. macOS verified locally on a Mac laptop starting in M0 (window smoke check) and bundled as `.app` for M4 notifications and M5 signing.
-3. Windows deferred until after Linux and macOS reach M5 (IMM32 IME and packaging validation happen then).
+3. Windows (x86_64) last. CI is set up to build, test and package it, with `scripts/package-windows.ps1` producing the archives. Running Piluz on a Windows machine, IMM32 IME included, is still to do.
 
 ## Workflow, review, and Red Team policy
 
@@ -27,7 +27,7 @@ Each milestone ends with a runnable demo, full local test results, binary size r
 - Workspace matching [docs/contracts.md](contracts.md) builds on Rust `1.99.1` with Rune pinned at `f89a243c4c26616d73d5c2773ac441ced71c4ae3` and zero `[patch.crates-io]` entries.
 - `piluz` opens a Rune window on Linux and passes a `--snap` headless frame smoke check. Mac laptop runs verify a live macOS window early before committing further UI work ([ADR 0004](adr/0004-pin-rune-dev-post-rewrite.md)).
 - `zplatform::logging` redacting `tracing` subscriber and `tests/redaction.rs` exist and pass.
-- `scripts/check_rune_pins.py`, `scripts/ci-local.sh`, and a local `.github/workflows/ci.yml` (Linux + macOS matrix; no remote push) are committed.
+- `scripts/check_rune_pins.py`, `scripts/ci-local.sh`, and `.github/workflows/ci.yml` (Linux, macOS and Windows matrix; Windows joined after M5) are committed.
 - Release binary size recorded.
 
 ### M1: Read-only (done)
@@ -98,4 +98,4 @@ Features intentionally left out of the initial milestones, tracked here for late
 - **Simultaneous multi-window support**: allow opening different Organizations in separate OS windows instead of only switching via the left rail.
 - **Cross-Organization unified search**: fan out search queries in Rust across each Account's SQLite database file and merge ranked results.
 - **Inline KaTeX math typesetting**: render inline `<span class="katex">` formulas graphically in addition to display math blocks.
-- **Windows packaging, signing, and TSF IME validation**: bring Windows up to parity after Linux and macOS finish M5.
+- **Windows runtime validation, signing, and TSF IME**: the portable ZIP and `.tar.zst` are packaged in CI. Still open are the checks on a real Windows machine in [docs/release-checklist.md](release-checklist.md), an Authenticode certificate, and TSF input, since Rune has IMM32 only.

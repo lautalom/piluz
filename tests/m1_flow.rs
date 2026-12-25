@@ -25,7 +25,15 @@ const API_KEY: &str = "M1flowKEYa1b2c3d4e5f6g7h8i9j0XYZ";
 const THUMB_PATH: &str = "thumbnail/2/a2/DH1DwE0bWg1mPdGJNISq6B6X/tiny.png/840x560.webp";
 const CHANNEL: ChannelId = ChannelId(4);
 const TOPIC: &str = "rich-content";
+/// Opening the SQLite cache, in every build.
+const CACHE_LOAD_BUDGET_MS: u128 = 300;
+/// Cache load plus the first frame. An unoptimized build spends about 700 ms in Rune's first
+/// headless frame on hosted Windows runners, where DirectWrite scans the fonts, so debug builds
+/// get a wider limit. Release builds keep the 300 ms budget.
+#[cfg(not(debug_assertions))]
 const COLD_START_BUDGET_MS: u128 = 300;
+#[cfg(debug_assertions)]
+const COLD_START_BUDGET_MS: u128 = 3_000;
 /// Distinctive text from fixture message bodies that must never reach the log.
 const BODY_SNIPPETS: &[&str] = &[
     "Where should we eat",
@@ -367,6 +375,11 @@ fn m1_login_sync_media_and_offline_cold_start() {
         elapsed.as_millis(),
         loaded.as_millis(),
         (elapsed - loaded).as_millis()
+    );
+    assert!(
+        loaded.as_millis() < CACHE_LOAD_BUDGET_MS,
+        "cache load took {} ms",
+        loaded.as_millis()
     );
     assert!(
         elapsed.as_millis() < COLD_START_BUDGET_MS,
