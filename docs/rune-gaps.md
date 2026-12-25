@@ -138,3 +138,17 @@ Gaps in `anomalyco/rune` at pinned commit `f89a243c4c26616d73d5c2773ac441ced71c4
 - What is missing: there is no free `rune::open_url` function on desktop (only `Tx::open_url*`); `App::app_id` applies only to the window, while URL-scheme registration reads process-wide `rune::set_app_id`; the `.desktop` file Rune generates on Linux uses the app ID (`io.piluz.client`) as its `Name` instead of `Piluz`.
 - Workaround: `crates/app` opens external URLs through an injectable OS opener (`xdg-open`/`open`, stdio redirected to null) and calls `rune::set_app_id("io.piluz.client")` and `rune::url_schemes(["piluz", "zulip"])` before `rune::single_instance`. Packaged Linux builds ship `packaging/linux/io.piluz.client.desktop` with `Name=Piluz`. Note that passing the SSO login URL as an argument to `xdg-open`/`open` exposes `mobile_flow_otp` briefly in that process's argv.
 - Upstream status: not drafted yet.
+
+## Gap 19: `rune-jpeg` refuses an empty Huffman table segment
+
+- What we needed: show the thumbnails and uploads a Zulip server returns, including JPEGs with a DHT segment that holds no table: `FF C4 00 02`, a marker and a length that counts only itself. libjpeg-turbo, the decoder in Chrome and Firefox, skips such a segment.
+- What is missing: at `f89a243c`, `parse_dht` returns `JpegError::InvalidHuffmanTable` for an empty segment before it reads any table (`crates/rune-jpeg/src/markers.rs:400`), so the whole image fails to decode. One empty segment is enough, in a baseline file or between the scans of a progressive one.
+- Workaround: `sanitize_jpeg_empty_dht` in `crates/app/src/host/jpeg.rs` removes these segments, with any fill bytes in front of them, before `AppHost` hands the file to `ImageCache::load_scaled_with_limits`. It walks the markers up to the end of the image, so scan data, restart markers, and what follows the image stay as they are. A file that is not a JPEG, has no empty segment, or is malformed is passed on without a copy. The image cache on disk keeps the original bytes.
+- Upstream status: not drafted yet.
+
+## Gap 20: Scroll state belongs to an element path
+
+- What we needed: two behaviours of the message list. "Load older messages" must leave the message being read where it is, and a short Conversation opened from a long feed must start at the top.
+- What is missing: at `f89a243c`, a virtual list keeps the first visible row in place when rows are put above it, even at offset 0. When that row is the "Load older" button, the button stays and the message under it moves down by the height of the new page. The list also keeps its offset and the height it grew to under its element path. A view that shows other content under the same key starts from there and glides to its own position: with 40 messages replaced by 3, the first one started 381 pt down and took 39 frames to arrive.
+- Workaround: row 0 of the list has `.no_scroll_anchor()`, so the first visible message is held. `message_list` puts the list in a container keyed `list-<n>`, where `n` changes with every other view or Account. The keys inside, `"messages"` and `"message-rows"`, stay the same.
+- Upstream status: not drafted yet.

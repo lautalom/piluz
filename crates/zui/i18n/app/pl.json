@@ -16,6 +16,7 @@
   "sidebar.new_dm": "+ Nowa wiadomość prywatna",
   "sidebar.new_topic": "+ Nowy wątek",
   "sidebar.new_topic_in": "Nowy wątek w #{channel}",
+  "topic.empty": "czat ogólny",
   "sidebar.mark_read": "Oznacz jako przeczytane",
 
   "view.inbox": "Skrzynka odbiorcza",
@@ -183,6 +184,8 @@
   "doc.image": "Obraz",
   "doc.image_inline": "obraz",
   "doc.loading_image": "Wczytywanie obrazu…",
+  "doc.external_image": "Obraz zewnętrzny (otwórz w przeglądarce)",
+  "doc.image_unavailable": "Obraz niedostępny",
   "doc.spoiler": "Spoiler",
   "doc.code": "Blok kodu",
   "doc.code_in": "Kod {language}",

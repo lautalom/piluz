@@ -16,6 +16,7 @@
   "sidebar.new_dm": "+ Νέο άμεσο μήνυμα",
   "sidebar.new_topic": "+ Νέο θέμα",
   "sidebar.new_topic_in": "Νέο θέμα στο #{channel}",
+  "topic.empty": "γενική συνομιλία",
   "sidebar.mark_read": "Σήμανση ως αναγνωσμένο",
 
   "view.inbox": "Εισερχόμενα",
@@ -183,6 +184,8 @@
   "doc.image": "Εικόνα",
   "doc.image_inline": "εικόνα",
   "doc.loading_image": "Φόρτωση εικόνας…",
+  "doc.external_image": "Εξωτερική εικόνα (άνοιγμα στον περιηγητή)",
+  "doc.image_unavailable": "Η εικόνα δεν είναι διαθέσιμη",
   "doc.spoiler": "Spoiler",
   "doc.code": "Μπλοκ κώδικα",
   "doc.code_in": "Κώδικας {language}",

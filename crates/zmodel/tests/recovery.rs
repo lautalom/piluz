@@ -96,6 +96,22 @@ impl Client {
         }))
     }
 
+    /// The newest page when it holds the whole Conversation.
+    fn whole(&mut self, conversation: &ConversationKey, ids: impl Iterator<Item = u64>) {
+        self.run(ModelInput::HistoryLoaded(HistoryLoaded {
+            account: id(),
+            conversation: conversation.clone(),
+            messages: ids.map(message).collect(),
+            before_id: None,
+            found_oldest: true,
+            found_newest: true,
+        }));
+    }
+
+    fn found_oldest(&self) -> bool {
+        self.acct().messages.found_oldest()
+    }
+
     fn older(
         &mut self,
         conversation: &ConversationKey,
@@ -2133,4 +2149,105 @@ fn an_edit_that_drops_the_mention_clears_it_and_missing_flags_change_nothing() {
     assert_eq!(client.acct().unread.mention_count(), before);
     assert!(!mentioned(&client));
     assert!(client.acct().unread.is_unread(MessageId(101)));
+}
+
+#[test]
+fn the_first_message_ends_paging_back() {
+    let conv = topic("release");
+    let mut client = Client::new();
+    client.open(&conv);
+    client.cached(&conv, 100..110);
+    assert!(!client.found_oldest(), "the cache may lack older messages");
+    client.newest(&conv, (100..110).map(message).collect());
+    assert!(!client.found_oldest());
+    assert_eq!(
+        history_fetches(&client.load_older(&conv, 100)),
+        [Anchor::Message(100)]
+    );
+    client.older(&conv, 100, (50..100).map(message).collect(), false);
+    assert!(!client.found_oldest());
+    client.load_older(&conv, 50);
+    client.older(&conv, 50, (40..50).map(message).collect(), true);
+    assert!(client.found_oldest());
+    assert!(client.load_older(&conv, 40).is_empty(), "nothing to load");
+
+    // A page with nothing in it can say so too.
+    let mut client = Client::with_open(&conv, 100..110);
+    client.load_older(&conv, 100);
+    client.older(&conv, 100, Vec::new(), true);
+    assert!(client.found_oldest());
+
+    // Leaving, and a new event queue, start over.
+    client.open(&topic("greetings"));
+    assert!(!client.found_oldest());
+    client.open(&conv);
+    client.whole(&conv, 100..103);
+    assert!(client.found_oldest());
+    assert!(client.load_older(&conv, 100).is_empty());
+    client.register(false, |_| {});
+    assert!(client.acct().messages.is_awaiting_resync());
+    assert!(!client.found_oldest());
+    client.newest(&conv, vec![message(102)]);
+    assert!(!client.found_oldest());
+}
+
+#[test]
+fn a_window_that_drops_its_first_message_can_load_it_again() {
+    let conv = topic("release");
+    let full = MESSAGE_WINDOW_CAPACITY as u64;
+    let mut client = Client::new();
+    client.open(&conv);
+    client.whole(&conv, 1..full + 1);
+    assert!(client.found_oldest());
+    client.event(message_event(full + 1, &["read"]));
+    assert_eq!(client.window().first(), Some(&2));
+    assert!(!client.found_oldest());
+    assert_eq!(
+        history_fetches(&client.load_older(&conv, 2)),
+        [Anchor::Message(2)]
+    );
+
+    // The page itself does not fit.
+    let mut client = Client::new();
+    client.open(&conv);
+    client.whole(&conv, 1..full + 2);
+    assert_eq!(client.window().first(), Some(&2));
+    assert!(!client.found_oldest());
+}
+
+#[test]
+fn another_newest_page_says_whether_it_starts_at_the_first_message() {
+    let conv = topic("release");
+    let mut client = Client::with_open(&conv, 100..110);
+    client.whole(&conv, 90..110);
+    assert!(client.found_oldest());
+
+    // This one starts later than the window, which still has the first message.
+    client.newest(&conv, (105..112).map(message).collect());
+    assert!(client.found_oldest());
+
+    // This one starts at the same message and there is one before it now.
+    client.newest(&conv, (90..112).map(message).collect());
+    assert!(!client.found_oldest());
+
+    // Pushed out by the page it came with.
+    let mut client = Client::with_open(&conv, 100..110);
+    client.whole(&conv, 100..101 + MESSAGE_WINDOW_CAPACITY as u64);
+    assert!(!client.found_oldest());
+}
+
+#[test]
+fn messages_moved_in_below_the_window_can_be_loaded() {
+    let conv = topic("release");
+    let mut client = Client::new();
+    client.open(&conv);
+    client.whole(&conv, 100..110);
+    client.event(moved(&[120], "greetings", "release"));
+    assert!(client.found_oldest(), "newer than the first message");
+    client.event(moved(&[50], "greetings", "release"));
+    assert!(!client.found_oldest());
+    assert_eq!(
+        history_fetches(&client.load_older(&conv, 100)),
+        [Anchor::Message(100)]
+    );
 }

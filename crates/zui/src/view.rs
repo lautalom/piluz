@@ -19,7 +19,7 @@ use crate::render_doc::{decode_unicode_emoji, render_doc};
 use crate::shortcuts;
 use crate::state::{
     ChannelRow, DmRow, HasViewState, MessageRow, OrgRailItem, PiluzViewState, ReactionPill,
-    view_title,
+    display_topic, view_title,
 };
 use crate::theme::{
     self, BODY, COMPACT_HEADER, HEADER_HEIGHT, HEADING, MONOGRAM, NARROW_WINDOW, Palette,
@@ -411,10 +411,11 @@ fn channel_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, ch: &ChannelRow
             ch.topics.iter().enumerate().map(move |(i, t)| {
                 let key = ConversationKey::channel_topic(channel_id, t.name.clone());
                 let unread = if t.muted { 0 } else { t.unread };
+                let name = display_topic(tr, &t.name);
                 row()
                     .key(format!("topic-{i}"))
                     .role("button")
-                    .label(with_unread(tr, &t.name, unread))
+                    .label(with_unread(tr, name, unread))
                     .checked(t.active)
                     .h(24.0)
                     .pl(36.0)
@@ -425,7 +426,7 @@ fn channel_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, ch: &ChannelRow
                     .hover(p.raised)
                     .on_press(open_conversation::<S>(key))
                     .child(
-                        text(t.name.clone())
+                        text(name.to_owned())
                             .key("name")
                             .font(SMALL)
                             .color(if t.active {
@@ -1221,10 +1222,13 @@ fn message_list_row<S: HasViewState>(s: &S, i: usize, now_secs: i64) -> El {
     let v = s.view_state();
     let p = theme::dark();
     if i == 0 {
-        if v.conversation.key.is_none() {
-            return el().key("older").h(0.0);
-        }
-        return load_older_row::<S>(&p, v.tr());
+        // The list holds on to the first row in view when others are put above it. That must be a
+        // message: held on to, this row would leave the reader at the oldest one just loaded.
+        return if v.conversation.key.is_none() || !v.conversation.has_older {
+            el().key("older").h(0.0).no_scroll_anchor()
+        } else {
+            load_older_row::<S>(&p, v.tr()).no_scroll_anchor()
+        };
     }
     match v.conversation.messages.get(i - 1) {
         Some(m) => message_row::<S>(&p, v, m, now_secs),
@@ -1293,7 +1297,7 @@ fn note_visible_rows<S: HasViewState>(s: &mut S, rows: VisibleRows) -> bool {
 fn message_list<S: HasViewState>(v: &PiluzViewState) -> El {
     // One clock reading for the whole list, so its rows agree on what "today" is.
     let now_secs = v.timestamp_now_secs.unwrap_or_else(current_unix_secs);
-    col()
+    let list = col()
         .key("messages")
         .role("log")
         .label(t!(v.tr(), "message.list"))
@@ -1315,7 +1319,16 @@ fn message_list<S: HasViewState>(v: &PiluzViewState) -> El {
                 )
                 .virtual_rows_version(v.messages_version)
                 .on_visible_rows_detail::<S>(note_visible_rows::<S>),
-        )
+        );
+    // Rune keeps the scroll offset and the height the rows grow from under the list's path. Each
+    // view gets its own, or a short Conversation would start where the end of the feed before it
+    // was and glide up from there.
+    col()
+        .key(format!("list-{}", v.list_epoch))
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .child(list)
 }
 
 /// The pane's title and controls. In a `compact` pane the search field has a line of its own.

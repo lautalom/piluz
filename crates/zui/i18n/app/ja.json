@@ -16,6 +16,7 @@
   "sidebar.new_dm": "+ 新しいダイレクトメッセージ",
   "sidebar.new_topic": "+ 新しいトピック",
   "sidebar.new_topic_in": "#{channel} に新しいトピック",
+  "topic.empty": "全般チャット",
   "sidebar.mark_read": "既読にする",
 
   "view.inbox": "受信トレイ",
@@ -183,6 +184,8 @@
   "doc.image": "画像",
   "doc.image_inline": "画像",
   "doc.loading_image": "画像を読み込み中…",
+  "doc.external_image": "外部の画像（ブラウザーで開く）",
+  "doc.image_unavailable": "画像を表示できません",
   "doc.spoiler": "ネタバレ",
   "doc.code": "コードブロック",
   "doc.code_in": "{language} のコード",

@@ -16,6 +16,7 @@
   "sidebar.new_dm": "+ Nouveau message direct",
   "sidebar.new_topic": "+ Nouveau sujet",
   "sidebar.new_topic_in": "Nouveau sujet dans #{channel}",
+  "topic.empty": "discussion générale",
   "sidebar.mark_read": "Marquer comme lu",
 
   "view.inbox": "Boîte de réception",
@@ -183,6 +184,8 @@
   "doc.image": "Image",
   "doc.image_inline": "image",
   "doc.loading_image": "Chargement de l’image…",
+  "doc.external_image": "Image externe (ouvrir dans le navigateur)",
+  "doc.image_unavailable": "Image indisponible",
   "doc.spoiler": "Divulgâcheur",
   "doc.code": "Bloc de code",
   "doc.code_in": "Code {language}",

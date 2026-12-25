@@ -16,6 +16,7 @@
   "sidebar.new_dm": "+ Yeni doğrudan mesaj",
   "sidebar.new_topic": "+ Yeni konu",
   "sidebar.new_topic_in": "#{channel} içinde yeni konu",
+  "topic.empty": "genel sohbet",
   "sidebar.mark_read": "Okundu olarak işaretle",
 
   "view.inbox": "Gelen kutusu",
@@ -183,6 +184,8 @@
   "doc.image": "Görsel",
   "doc.image_inline": "görsel",
   "doc.loading_image": "Görsel yükleniyor…",
+  "doc.external_image": "Harici görsel (tarayıcıda aç)",
+  "doc.image_unavailable": "Görsel kullanılamıyor",
   "doc.spoiler": "Spoiler",
   "doc.code": "Kod bloğu",
   "doc.code_in": "{language} kodu",

@@ -2,6 +2,7 @@
 //! stores, and the sync supervisors.
 
 mod image_size;
+mod jpeg;
 mod ship;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -14,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rune::{Image, ImageCache, ImageLimits, LocalTime, Waker};
+use rune::{Image, ImageCache, ImageError, ImageLimits, LocalTime, Waker};
 use tokio::sync::mpsc;
 use url::Url;
 use zapi::{
@@ -41,9 +42,10 @@ use zstore::{
 use zsync::{
     AccountSupervisor, MediaFetchErrorKind, SignalSender, SyncCommand, SyncConfig, SyncSignal,
 };
-use zui::{HasViewState, LoginFormState, PendingUpload, PiluzViewState};
+use zui::{HasViewState, LoginFormState, MediaPlaceholder, PendingUpload, PiluzViewState};
 
 use self::image_size::is_large_image_source;
+use self::jpeg::sanitize_jpeg_empty_dht;
 pub use self::ship::UrlOpener;
 use self::ship::{ActiveSsoAttempt, CheckedSso, SchemeUpdate, SsoChecked};
 use crate::url_scheme::UrlSchemeController;
@@ -214,6 +216,17 @@ fn scaled_image_limits() -> ImageLimits {
         .with_max_source_side(8192)
         .with_max_source_pixels(50_000_000)
         .with_max_source_alloc(256 * 1024 * 1024)
+}
+
+/// What a failed decode may log. Rune's messages for an image given as bytes name a format, a size,
+/// or a limit, except that a panic adds its own text, which can quote the file.
+fn decode_error(err: &ImageError) -> &str {
+    const PANIC: &str = "image decoder panicked";
+    if err.0.starts_with(PANIC) {
+        PANIC
+    } else {
+        &err.0
+    }
 }
 
 /// A login that passed every server check, with the API key already in the secret store.
@@ -960,6 +973,8 @@ impl AppHost {
         host.app_state.active_account = host.app_state.accounts.first().map(|a| a.id.clone());
         host.view = PiluzViewState::from_app_state(&host.app_state);
         host.view.open_login_if_empty();
+        // The first frame already says which images are external.
+        host.request_media();
         tracing::info!(
             cold_load_ms = elapsed_ms(started),
             accounts = host.app_state.accounts.len(),
@@ -1528,7 +1543,10 @@ impl AppHost {
         // Text edits never change which images the messages reference.
         if full || self.media_dirty {
             self.media_dirty = false;
+            let version = self.view.messages_version;
             self.request_media();
+            // A caption may have changed.
+            changed |= self.view.messages_version != version;
         }
         changed |= self.poll_pending_images();
         self.save_dirty_snapshots();
@@ -1779,9 +1797,17 @@ impl AppHost {
                     Err(err) => {
                         tracing::debug!(account = %id, error = %err.message, "media fetch failed");
                         match err.kind {
-                            MediaFetchErrorKind::Permanent => res.media_failed.insert(url),
-                            MediaFetchErrorKind::Transient => res.media_retry.insert(url),
-                        };
+                            MediaFetchErrorKind::Permanent => {
+                                res.media_failed.insert(url.clone());
+                                if self.app_state.active_account.as_ref() == Some(&id) {
+                                    self.view
+                                        .set_media_placeholder(url, MediaPlaceholder::Unavailable);
+                                }
+                            }
+                            MediaFetchErrorKind::Transient => {
+                                res.media_retry.insert(url);
+                            }
+                        }
                     }
                 }
             }
@@ -3338,6 +3364,7 @@ impl AppHost {
 
     fn start_decode(&mut self, account: AccountId, url: String, bytes: Vec<u8>, large: bool) {
         if let Some(cache) = &self.image_cache {
+            let bytes = sanitize_jpeg_empty_dht(bytes);
             let image = cache.load_scaled_with_limits(
                 bytes,
                 MEDIA_SIDE_PT,
@@ -3385,10 +3412,9 @@ impl AppHost {
     /// yet: from the disk cache when present, from the server for same-origin uploads and
     /// avatars, or without credentials for the Organization's custom emoji. Any other URL, such
     /// as an external image in a message body, is never requested.
+    ///
+    /// Also tells the view which images will not load, offline and before the runtime starts too.
     fn request_media(&mut self) {
-        if self.image_cache.is_none() {
-            return;
-        }
         let Some(id) = self.app_state.active_account.clone() else {
             return;
         };
@@ -3398,9 +3424,15 @@ impl AppHost {
             let Some(res) = self.accounts.get(&id) else {
                 return;
             };
-            if self.view.media.contains_key(&url)
-                || res.media_inflight.contains(&url)
-                || res.media_failed.contains(&url)
+            if self.view.media.contains_key(&url) {
+                continue;
+            }
+            if res.media_failed.contains(&url) {
+                self.view
+                    .set_media_placeholder(url, MediaPlaceholder::Unavailable);
+                continue;
+            }
+            if res.media_inflight.contains(&url)
                 || res.media_retry.contains(&url)
                 || self.is_deferred(&id, &url)
                 || self
@@ -3410,29 +3442,40 @@ impl AppHost {
             {
                 continue;
             }
+            let command = res.realm.as_ref().and_then(|realm| {
+                if ZulipClient::is_authorized_media_url(realm, &url) {
+                    return Some(SyncCommand::FetchMedia { url: url.clone() });
+                }
+                let allowed_emoji = allowed_emoji.get_or_insert_with(|| {
+                    self.app_state
+                        .account(&id)
+                        .map(AccountState::allowed_custom_emoji_urls)
+                        .unwrap_or_default()
+                });
+                (allowed_emoji.contains(&url) && ZulipClient::is_public_media_url(realm, &url))
+                    .then(|| SyncCommand::FetchPublicMedia { url: url.clone() })
+            });
+            if command.is_some() && self.image_cache.is_none() {
+                continue;
+            }
             match res.media.get(&url) {
                 Ok(Some(bytes)) => {
+                    self.view.clear_media_placeholder(&url);
                     self.decode_media(&id, url, bytes, true);
                     continue;
                 }
                 Ok(None) => {}
                 Err(err) => tracing::warn!(error = %err, "media cache read failed"),
             }
-            let Some(realm) = res.realm.as_ref().filter(|_| res.supervisor.is_some()) else {
+            let Some(command) = command else {
+                self.view
+                    .set_media_placeholder(url, MediaPlaceholder::External);
                 continue;
             };
-            if ZulipClient::is_authorized_media_url(realm, &url) {
-                fetches.push((url.clone(), SyncCommand::FetchMedia { url }));
-                continue;
-            }
-            let allowed_emoji = allowed_emoji.get_or_insert_with(|| {
-                self.app_state
-                    .account(&id)
-                    .map(AccountState::allowed_custom_emoji_urls)
-                    .unwrap_or_default()
-            });
-            if allowed_emoji.contains(&url) && ZulipClient::is_public_media_url(realm, &url) {
-                fetches.push((url.clone(), SyncCommand::FetchPublicMedia { url }));
+            // It may have had another caption, before its emoji was added or a new sign-in.
+            self.view.clear_media_placeholder(&url);
+            if res.supervisor.is_some() {
+                fetches.push((url, command));
             }
         }
         for (url, command) in fetches {
@@ -3450,7 +3493,8 @@ impl AppHost {
     fn poll_pending_images(&mut self) -> bool {
         let mut changed = false;
         for pending in std::mem::take(&mut self.pending_images) {
-            let failed = pending.image.error().is_some();
+            let error = pending.image.error();
+            let failed = error.is_some();
             let ready = pending.image.is_ready();
             if self.app_state.active_account.as_ref() != Some(&pending.account) {
                 // Rune may not stop a decode it has started, so a large one counts until it is
@@ -3458,11 +3502,14 @@ impl AppHost {
                 if pending.large && !failed && !ready {
                     self.pending_images.push(pending);
                 }
-            } else if failed {
-                tracing::debug!("media decode failed");
+            } else if let Some(err) = error {
+                tracing::warn!(error = %decode_error(err), "media decode failed");
                 if let Some(res) = self.accounts.get_mut(&pending.account) {
-                    res.media_failed.insert(pending.url);
+                    res.media_failed.insert(pending.url.clone());
                 }
+                self.view
+                    .set_media_placeholder(pending.url, MediaPlaceholder::Unavailable);
+                changed = true;
             } else if ready {
                 let image = pending.image;
                 self.view
@@ -4722,15 +4769,118 @@ mod tests {
         let (a, upload) = (m.a.clone(), m.upload.clone());
         m.host
             .decode_media(&a, upload.clone(), b"not an image".to_vec(), false);
+        wait_for_failed_decode(&mut m, &a);
+        m.host.on_signal(a.clone(), connected);
+        assert!(m.res(&a).media_failed.contains(&upload));
+        Ok(())
+    }
+
+    /// Waits until the image at `upload` failed to decode.
+    fn wait_for_failed_decode(m: &mut MediaHost, id: &AccountId) {
+        let upload = m.upload.clone();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !m.res(&a).media_failed.contains(&upload) {
+        while !m.res(id).media_failed.contains(&upload) {
             assert!(Instant::now() < deadline, "the decode did not fail");
             m.host.poll_once();
             std::thread::sleep(Duration::from_millis(2));
         }
-        m.host.on_signal(a.clone(), connected);
-        assert!(m.res(&a).media_failed.contains(&upload));
+    }
+
+    /// Zulip's thumbnails can hold `FF C4 00 02`, which Rune's decoder refuses.
+    #[test]
+    fn jpegs_with_empty_huffman_tables_are_shown() -> Result<(), Box<dyn std::error::Error>> {
+        use super::jpeg::samples::{BASELINE, EMPTY_DHT, PROGRESSIVE, before_every_scan};
+        for jpeg in [BASELINE, PROGRESSIVE] {
+            let mut shown = Vec::new();
+            for bytes in [jpeg.to_vec(), before_every_scan(jpeg, EMPTY_DHT)] {
+                let mut m = media_host()?;
+                let (a, upload) = (m.a.clone(), m.upload.clone());
+                m.host.decode_media(&a, upload.clone(), bytes, false);
+                assert!(m.shows(&upload), "{:?}", m.res(&a).media_failed);
+                let image = &m.host.view.media[&upload];
+                assert_eq!(image.size(), (16, 16));
+                shown.push(image.clone());
+            }
+            assert_eq!(shown[0].rgba(), shown[1].rgba(), "the same picture");
+        }
         Ok(())
+    }
+
+    #[test]
+    fn images_that_will_not_load_say_so() -> Result<(), Box<dyn std::error::Error>> {
+        const EXTERNAL: Option<&MediaPlaceholder> = Some(&MediaPlaceholder::External);
+        const UNAVAILABLE: Option<&MediaPlaceholder> = Some(&MediaPlaceholder::Unavailable);
+        // Offline, and without a runtime to decode with.
+        for runtime in [true, false] {
+            let mut m = media_host()?;
+            let (a, upload, foreign) = (m.a.clone(), m.upload.clone(), m.foreign.clone());
+            if !runtime {
+                m.host.image_cache = None;
+            }
+            m.host.media_dirty = true;
+            assert!(m.host.poll_once(), "the captions are redrawn");
+            assert_eq!(m.host.view.media_placeholders.get(&foreign), EXTERNAL);
+            assert_eq!(m.host.view.media_placeholders.get(&upload), None);
+            assert!(m.res(&a).media_inflight.is_empty());
+        }
+
+        // Online, only the upload is fetched.
+        let mut m = media_host()?;
+        let (a, b) = (m.a.clone(), m.b.clone());
+        let (upload, foreign) = (m.upload.clone(), m.foreign.clone());
+        m.connect(&a)?;
+        m.host.media_dirty = true;
+        m.host.poll_once();
+        assert_eq!(
+            m.res(&a).media_inflight.iter().collect::<Vec<_>>(),
+            [&upload]
+        );
+        assert_eq!(m.host.view.media_placeholders.get(&foreign), EXTERNAL);
+        assert_eq!(m.host.view.media_placeholders.get(&upload), None);
+
+        // A failure that may pass keeps the image loading, one that will not does not.
+        m.fail_fetch(&a, MediaFetchErrorKind::Transient);
+        assert_eq!(m.host.view.media_placeholders.get(&upload), None);
+        m.fail_fetch(&a, MediaFetchErrorKind::Permanent);
+        assert_eq!(m.host.view.media_placeholders.get(&upload), UNAVAILABLE);
+        m.host
+            .view
+            .pending_actions
+            .push(UiAction::RetryFailedFetches);
+        m.host.poll_once();
+        assert_eq!(m.host.view.media_placeholders.get(&upload), UNAVAILABLE);
+
+        // The other Organization has not failed, and this one still has on return.
+        m.select(&b);
+        assert_eq!(m.host.view.media_placeholders.get(&upload), None);
+        assert_eq!(m.host.view.media_placeholders.get(&foreign), EXTERNAL);
+        // A failure that arrives for the Organization in the background is not shown.
+        m.fail_fetch(&a, MediaFetchErrorKind::Permanent);
+        assert_eq!(m.host.view.media_placeholders.get(&upload), None);
+        m.select(&a);
+        assert_eq!(m.host.view.media_placeholders.get(&upload), UNAVAILABLE);
+
+        // Bytes that are no image.
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        m.host
+            .decode_media(&a, m.upload.clone(), b"not an image".to_vec(), false);
+        wait_for_failed_decode(&mut m, &a);
+        assert_eq!(m.host.view.media_placeholders.get(&m.upload), UNAVAILABLE);
+        Ok(())
+    }
+
+    #[test]
+    fn decode_errors_never_quote_the_file() {
+        let error = |text: &str| ImageError(text.to_owned());
+        assert_eq!(
+            decode_error(&error("image decoder panicked: index 5 of [83, 69]")),
+            "image decoder panicked"
+        );
+        assert_eq!(
+            decode_error(&error("invalid Huffman table")),
+            "invalid Huffman table"
+        );
     }
 
     /// What the user types and what finishes uploading while a message is on its way belongs to

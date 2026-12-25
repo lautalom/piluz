@@ -1634,7 +1634,7 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
     if resync && h.found_newest && page == HistoryPage::Newest {
         // The window knows only what arrived since it was opened. When the page was requested on
         // an earlier visit, `live` has the rest.
-        let mut keep_live_ids = acct.messages.finish_resync(views);
+        let mut keep_live_ids = acct.messages.finish_resync(views, h.found_oldest);
         keep_live_ids.extend(live.iter().filter(|id| kept_ids.binary_search(id).is_err()));
         keep_live_ids.sort_unstable();
         keep_live_ids.dedup();
@@ -1690,6 +1690,13 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
                         kept_ids.binary_search(id).is_err() && !acct.messages.contains(*id)
                     });
                 acct.detached_from_live = missed;
+                // Before the page goes in: trimming the window for it takes this back. A page that
+                // stops short of the first message says nothing about a window that starts
+                // earlier.
+                let front = acct.messages.id_range().map(|(oldest, _)| oldest);
+                if h.found_oldest || page_min.is_some_and(|min| front.is_none_or(|f| min <= f)) {
+                    acct.messages.set_found_oldest(h.found_oldest);
+                }
                 for view in views {
                     acct.messages.upsert(view);
                 }
@@ -1725,6 +1732,9 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
                         acct.messages.retain_range(None, min, |_| false);
                     }
                     acct.detached_from_live |= acct.messages.insert_older(views);
+                    if h.found_oldest {
+                        acct.messages.set_found_oldest(true);
+                    }
                 }
             }
         }
@@ -2435,6 +2445,11 @@ fn move_messages(
         // They may have been recorded as gone by an earlier move during the same resync.
         for id in &ids {
             acct.messages.note_live_insert(*id);
+        }
+        // The newest page may not reach down to them, so older messages can be loaded again.
+        let front = acct.messages.id_range().map(|(oldest, _)| oldest);
+        if front.is_none_or(|front| ids.first().is_some_and(|id| *id < front)) {
+            acct.messages.set_found_oldest(false);
         }
         fx.push(fetch_history(acct, target.clone(), HistoryPage::Newest));
     } else {
@@ -3278,6 +3293,11 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
             conversation,
             before_id,
         } => {
+            if acct.messages.conversation.as_ref() == Some(&conversation)
+                && acct.messages.found_oldest()
+            {
+                return;
+            }
             if acct.active_conversation.as_ref() == Some(&conversation) {
                 acct.older_asked.insert(before_id);
             }

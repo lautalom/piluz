@@ -16,6 +16,7 @@
   "sidebar.new_dm": "+ Nieuw direct bericht",
   "sidebar.new_topic": "+ Nieuw onderwerp",
   "sidebar.new_topic_in": "Nieuw onderwerp in #{channel}",
+  "topic.empty": "algemene chat",
   "sidebar.mark_read": "Markeren als gelezen",
 
   "view.inbox": "Inbox",
@@ -183,6 +184,8 @@
   "doc.image": "Afbeelding",
   "doc.image_inline": "afbeelding",
   "doc.loading_image": "Afbeelding laden…",
+  "doc.external_image": "Externe afbeelding (openen in browser)",
+  "doc.image_unavailable": "Afbeelding niet beschikbaar",
   "doc.spoiler": "Spoiler",
   "doc.code": "Codeblok",
   "doc.code_in": "{language}-code",

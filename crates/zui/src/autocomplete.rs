@@ -103,6 +103,8 @@ pub struct AutocompleteSources {
     pub channels: Vec<(ChannelId, String)>,
     /// Known Topic names per Channel, most recent first.
     pub topics: BTreeMap<ChannelId, Vec<String>>,
+    /// What the unnamed Topic, whose name in `topics` is empty, is listed and found as.
+    pub empty_topic: String,
     pub custom_emoji: Vec<CustomEmojiEntry>,
 }
 
@@ -358,12 +360,17 @@ fn topic_suggestions(
         .flatten()
         .enumerate()
         .filter_map(|(order, topic)| {
-            let r = rank(topic, query)?;
+            let shown = if topic.is_empty() {
+                &sources.empty_topic
+            } else {
+                topic
+            };
+            let r = rank(shown, query)?;
             Some((
                 r,
                 order,
                 Suggestion {
-                    label: topic.clone(),
+                    label: shown.clone(),
                     detail: Some(format!("#{name}")),
                     glyph: None,
                     insert: format!("#**{name}>{topic}** "),
@@ -461,6 +468,7 @@ mod tests {
                 (ChannelId(11), "dev-ops".to_owned()),
             ],
             topics,
+            empty_topic: "general chat".to_owned(),
             custom_emoji: vec![CustomEmojiEntry {
                 id: "2".to_owned(),
                 name: "shipit".to_owned(),

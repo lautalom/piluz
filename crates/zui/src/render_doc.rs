@@ -10,7 +10,7 @@ use zmodel::MessageId;
 use zrender::{Block, CodeSpan, Inline, RenderDoc};
 
 use crate::i18n::{Tr, t};
-use crate::state::{HasViewState, PiluzViewState};
+use crate::state::{HasViewState, MediaPlaceholder, PiluzViewState};
 use crate::theme::{BODY, HEADING, IMAGE_MAX, MONO, MONO_SMALL, Palette, SMALL};
 
 /// Decodes a dash-separated hex codepoint sequence (`1f937-200d-2640`) into the emoji it
@@ -787,7 +787,13 @@ impl DocCx<'_> {
                     fit_within(w as f32, h as f32, IMAGE_MAX)
                 });
                 let caption = if alt.is_empty() {
-                    t!(self.tr, "doc.loading_image")
+                    match self.view.media_placeholders.get(src) {
+                        Some(MediaPlaceholder::External) => t!(self.tr, "doc.external_image"),
+                        Some(MediaPlaceholder::Unavailable) => {
+                            t!(self.tr, "doc.image_unavailable")
+                        }
+                        None => t!(self.tr, "doc.loading_image"),
+                    }
                 } else {
                     alt
                 };

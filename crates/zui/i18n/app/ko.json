@@ -16,6 +16,7 @@
   "sidebar.new_dm": "+ 새 다이렉트 메시지",
   "sidebar.new_topic": "+ 새 토픽",
   "sidebar.new_topic_in": "#{channel}에 새 토픽",
+  "topic.empty": "일반 채팅",
   "sidebar.mark_read": "읽음으로 표시",
 
   "view.inbox": "받은편지함",
@@ -183,6 +184,8 @@
   "doc.image": "이미지",
   "doc.image_inline": "이미지",
   "doc.loading_image": "이미지 불러오는 중…",
+  "doc.external_image": "외부 이미지(브라우저에서 열기)",
+  "doc.image_unavailable": "이미지를 표시할 수 없음",
   "doc.spoiler": "스포일러",
   "doc.code": "코드 블록",
   "doc.code_in": "{language} 코드",

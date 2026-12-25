@@ -16,6 +16,7 @@
   "sidebar.new_dm": "+ Tin nhắn trực tiếp mới",
   "sidebar.new_topic": "+ Chủ đề mới",
   "sidebar.new_topic_in": "Chủ đề mới trong #{channel}",
+  "topic.empty": "trò chuyện chung",
   "sidebar.mark_read": "Đánh dấu đã đọc",
 
   "view.inbox": "Hộp thư đến",
@@ -183,6 +184,8 @@
   "doc.image": "Hình ảnh",
   "doc.image_inline": "hình ảnh",
   "doc.loading_image": "Đang tải hình ảnh…",
+  "doc.external_image": "Hình ảnh bên ngoài (mở trong trình duyệt)",
+  "doc.image_unavailable": "Hình ảnh không khả dụng",
   "doc.spoiler": "Tiết lộ nội dung",
   "doc.code": "Khối mã",
   "doc.code_in": "Mã {language}",

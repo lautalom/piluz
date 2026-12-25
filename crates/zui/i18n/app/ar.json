@@ -16,6 +16,7 @@
   "sidebar.new_dm": "+ رسالة مباشرة جديدة",
   "sidebar.new_topic": "+ موضوع جديد",
   "sidebar.new_topic_in": "موضوع جديد في #{channel}",
+  "topic.empty": "دردشة عامة",
   "sidebar.mark_read": "تعليم كمقروء",
 
   "view.inbox": "صندوق الوارد",
@@ -183,6 +184,8 @@
   "doc.image": "صورة",
   "doc.image_inline": "صورة",
   "doc.loading_image": "جارٍ تحميل الصورة…",
+  "doc.external_image": "صورة خارجية (فتح في المتصفح)",
+  "doc.image_unavailable": "الصورة غير متاحة",
   "doc.spoiler": "محتوى مخفي",
   "doc.code": "كتلة شيفرة",
   "doc.code_in": "شيفرة {language}",

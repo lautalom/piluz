@@ -1,12 +1,14 @@
 //! Custom emoji in reactions, and names of people and Channels that are no longer active:
-//! shown wherever a message or Conversation names them, never offered as a choice.
+//! shown wherever a message or Conversation names them, never offered as a choice. Also Zulip's
+//! unnamed Topic, which reads "general chat".
 
 use rune::Pixels;
 use zmodel::{
     ActiveView, AppState, ChannelId, ChannelSummary, ConversationKey, CustomEmoji, MessageId,
-    UserId, UserSummary,
+    UiAction, UserId, UserSummary,
 };
 
+use crate::i18n::t;
 use crate::tests::Live;
 use crate::{DEMO_REALM, EmojiPickerTarget, demo_daily_driver_app_state};
 
@@ -310,4 +312,126 @@ fn inactive_people_are_named_but_not_offered() {
         assert_eq!(live.text("heading/title").as_deref(), Some(name));
     }
     assert!(live.rt.state.active_users.iter().any(|u| u.id == ME));
+}
+
+const GENERAL: ChannelId = ChannelId(3);
+
+/// The demo with the unnamed Topic of #general open and unread, listed first in the sidebar.
+fn unnamed_topic(locale: &str) -> (AppState, ConversationKey) {
+    let mut app = demo_daily_driver_app_state();
+    let conv = ConversationKey::channel_topic(GENERAL, "");
+    let acct = &mut app.accounts[0];
+    let mut views: Vec<_> = acct.messages.iter().cloned().collect();
+    for view in &mut views {
+        view.conversation = conv.clone();
+        acct.unread.add_channel_message(view.id, GENERAL, "");
+    }
+    acct.note_topic(GENERAL, "", MessageId(500));
+    acct.set_active_view(Some(ActiveView::Conversation(conv.clone())));
+    acct.messages.reset(Some(conv.clone()));
+    acct.messages.finish_resync(views, true);
+    assert!(crate::supported_locales().contains(&locale));
+    (app, conv)
+}
+
+fn live_in(app: &AppState, locale: &str) -> Live {
+    let mut view = crate::PiluzViewState::default();
+    view.set_locale(locale);
+    view.sync_from_app_state(app);
+    Live {
+        app: app.clone(),
+        rt: crate::tests::runtime(view),
+    }
+}
+
+/// The accessible name of the live element whose path ends with `suffix`.
+fn label(live: &Live, suffix: &str) -> String {
+    live.rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.path.ends_with(suffix))
+        .and_then(|e| e.label)
+        .unwrap_or_else(|| panic!("no name on {suffix:?}"))
+}
+
+#[test]
+fn the_unnamed_topic_reads_general_chat_everywhere() {
+    for (locale, name) in [("en", "general chat"), ("es", "chat general")] {
+        let (mut app, conv) = unnamed_topic(locale);
+        let full = format!("#general › {name}");
+
+        let mut live = live_in(&app, locale);
+        assert_eq!(
+            live.text("channel-3/topic-0/name").as_deref(),
+            Some(name),
+            "{locale}: sidebar"
+        );
+        assert!(label(&live, "channel-3/topic-0").starts_with(name));
+        assert_eq!(
+            live.text("heading/title").as_deref(),
+            Some(full.as_str()),
+            "{locale}: header"
+        );
+        assert_eq!(label(&live, "conversation-header/heading"), full);
+        assert!(label(&live, "conversation-header/mark-read").ends_with(&full));
+        let hint = t!(live.rt.state.tr(), "composer.message_to", title = full);
+        let paint = live.rt.frame_snapshot(1.0 / 60.0).snapshot.commands;
+        assert!(
+            format!("{paint:?}").contains(&hint),
+            "{locale}: composer hint"
+        );
+        live.rt.click("channel-3/topic-0");
+        assert_eq!(
+            live.rt.state.pending_actions.pop(),
+            Some(UiAction::OpenConversation(conv.clone())),
+            "the empty name goes to the server"
+        );
+        crate::a11y_tests::assert_clean("unnamed topic", live.rt.state.clone());
+
+        // The Inbox.
+        let acct = &mut app.accounts[0];
+        let feed: Vec<_> = acct.messages.iter().cloned().collect();
+        acct.messages.reset(None);
+        acct.set_active_view(Some(ActiveView::Inbox));
+        let live = live_in(&app, locale);
+        let row = live.rt.state.inbox.iter().find(|r| r.conversation == conv);
+        assert_eq!(row.map(|r| r.label.as_str()), Some(full.as_str()));
+        assert!(live.texts_under("inbox").contains(&full), "{locale}: Inbox");
+        crate::a11y_tests::assert_clean("unnamed topic, Inbox", live.rt.state.clone());
+
+        // The Combined Feed.
+        let acct = &mut app.accounts[0];
+        acct.set_active_view(Some(ActiveView::CombinedFeed));
+        acct.feed_messages = feed;
+        let live = live_in(&app, locale);
+        assert_eq!(
+            live.text("conversation-badge/open/text").as_deref(),
+            Some(full.as_str()),
+            "{locale}: feed badge"
+        );
+        assert_eq!(label(&live, "conversation-badge/open"), full);
+        crate::a11y_tests::assert_clean("unnamed topic, feed", live.rt.state.clone());
+    }
+}
+
+#[test]
+fn autocomplete_lists_the_unnamed_topic_and_links_to_it() {
+    for (locale, name, typed) in [
+        ("en", "general chat", "#general>general ch"),
+        ("es", "chat general", "#general>chat"),
+        ("es", "chat general", "#general>"),
+    ] {
+        let (app, _) = unnamed_topic(locale);
+        let mut live = live_in(&app, locale);
+        live.rt.click("composer/body");
+        for c in typed.chars() {
+            live.rt
+                .key(rune::KeyEvent::from(rune::Key::Text(c.to_string())));
+            crate::tests::frames(&mut live.rt, 1);
+        }
+        assert_eq!(live.text("ac-0/label").as_deref(), Some(name), "{typed}");
+        assert!(label(&live, "ac-0").starts_with(name));
+        live.rt.state.accept_autocomplete();
+        assert_eq!(live.rt.state.composer.body.text, "#**general>** ");
+    }
 }

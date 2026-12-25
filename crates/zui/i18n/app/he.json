@@ -16,6 +16,7 @@
   "sidebar.new_dm": "+ הודעה ישירה חדשה",
   "sidebar.new_topic": "+ נושא חדש",
   "sidebar.new_topic_in": "נושא חדש ב־#{channel}",
+  "topic.empty": "צ׳אט כללי",
   "sidebar.mark_read": "סימון כנקרא",
 
   "view.inbox": "תיבת הדואר הנכנס",
@@ -183,6 +184,8 @@
   "doc.image": "תמונה",
   "doc.image_inline": "תמונה",
   "doc.loading_image": "טוען תמונה…",
+  "doc.external_image": "תמונה חיצונית (פתיחה בדפדפן)",
+  "doc.image_unavailable": "התמונה אינה זמינה",
   "doc.spoiler": "ספוילר",
   "doc.code": "קטע קוד",
   "doc.code_in": "קוד {language}",

@@ -16,6 +16,7 @@
   "sidebar.new_dm": "+ 新私人訊息",
   "sidebar.new_topic": "+ 新主題",
   "sidebar.new_topic_in": "在 #{channel} 中建立新主題",
+  "topic.empty": "綜合聊天",
   "sidebar.mark_read": "標示為已讀",
 
   "view.inbox": "收件匣",
@@ -183,6 +184,8 @@
   "doc.image": "圖片",
   "doc.image_inline": "圖片",
   "doc.loading_image": "正在載入圖片…",
+  "doc.external_image": "外部圖片（在瀏覽器中開啟）",
+  "doc.image_unavailable": "圖片無法使用",
   "doc.spoiler": "暴雷內容",
   "doc.code": "程式碼區塊",
   "doc.code_in": "{language} 程式碼",

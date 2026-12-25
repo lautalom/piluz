@@ -16,6 +16,7 @@
   "sidebar.new_dm": "+ Нове особисте повідомлення",
   "sidebar.new_topic": "+ Нова тема",
   "sidebar.new_topic_in": "Нова тема в #{channel}",
+  "topic.empty": "загальний чат",
   "sidebar.mark_read": "Позначити прочитаним",
 
   "view.inbox": "Вхідні",
@@ -183,6 +184,8 @@
   "doc.image": "Зображення",
   "doc.image_inline": "зображення",
   "doc.loading_image": "Завантаження зображення…",
+  "doc.external_image": "Зовнішнє зображення (відкрити в браузері)",
+  "doc.image_unavailable": "Зображення недоступне",
   "doc.spoiler": "Спойлер",
   "doc.code": "Блок коду",
   "doc.code_in": "Код {language}",

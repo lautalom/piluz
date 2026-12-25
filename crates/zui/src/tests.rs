@@ -10,7 +10,8 @@ use zmodel::{
 use zrender::{Block, Inline};
 
 use crate::{
-    DEMO_REALM, LoginFormState, LoginSubmission, PiluzViewState, ReactionPill, demo_app_state,
+    DEMO_REALM, LoginFormState, LoginSubmission, MediaPlaceholder, PiluzViewState, ReactionPill,
+    demo_app_state,
 };
 
 const EMAIL: &str = "owner@zune.test";
@@ -520,6 +521,95 @@ fn insert_media_replaces_a_mounted_image_placeholder() {
         rt.find("m103/body/b1").is_some(),
         "image element still mounted"
     );
+}
+
+/// Message 105 with a YouTube link's thumbnail and an upload.
+fn external_and_uploaded() -> (AppState, [String; 2]) {
+    let mut app = demo_app_state();
+    let html = concat!(
+        "<div class=\"youtube-video message_inline_image\"><a data-id=\"dQw4w9WgXcQ\" ",
+        "href=\"https://www.youtube.com/watch?v=dQw4w9WgXcQ\">",
+        "<img src=\"https://i.ytimg.com/vi/dQw4w9WgXcQ/default.jpg\"></a></div>",
+        "<div class=\"message_inline_image\"><a href=\"/user_uploads/2/ab/photo.jpg\">",
+        "<img src=\"/user_uploads/2/ab/photo.jpg\"></a></div>",
+    );
+    let Some(m) = app.accounts[0].messages.get_mut(MessageId(105)) else {
+        panic!("demo message 105");
+    };
+    m.body = zrender::parse_zulip_html(html, DEMO_REALM);
+    m.widget = None;
+    let urls = [
+        "https://i.ytimg.com/vi/dQw4w9WgXcQ/default.jpg".to_owned(),
+        format!("{DEMO_REALM}user_uploads/2/ab/photo.jpg"),
+    ];
+    (app, urls)
+}
+
+#[test]
+fn an_image_that_will_not_load_says_why() {
+    let (app, [external, upload]) = external_and_uploaded();
+    let mut live = Live::new(app);
+    let captions = |live: &Live| ["b0", "b1"].map(|b| live.text(&format!("m105/body/{b}/caption")));
+    let texts = |a: &str, b: &str| [Some(a.to_owned()), Some(b.to_owned())];
+    const LOADING: &str = "Loading image...";
+    const EXTERNAL: &str = "External image (open in browser)";
+    assert_eq!(captions(&live), texts(LOADING, LOADING));
+
+    let version = live.rt.state.messages_version;
+    let set = |live: &mut Live, url: &str, kind| {
+        let url = url.to_owned();
+        live.rt
+            .update(move |s, _| s.set_media_placeholder(url, kind));
+        frames(&mut live.rt, 1);
+    };
+    set(&mut live, &external, MediaPlaceholder::External);
+    assert_eq!(live.rt.state.messages_version, version + 1);
+    assert_eq!(captions(&live), texts(EXTERNAL, LOADING));
+    set(&mut live, &external, MediaPlaceholder::External);
+    assert_eq!(live.rt.state.messages_version, version + 1, "no change");
+    set(&mut live, &upload, MediaPlaceholder::Unavailable);
+    assert_eq!(captions(&live), texts(EXTERNAL, "Image unavailable"));
+    crate::a11y_tests::assert_clean("image placeholders", live.rt.state.clone());
+
+    // Both still open in the browser, and a new projection keeps them.
+    live.sync();
+    assert_eq!(captions(&live), texts(EXTERNAL, "Image unavailable"));
+    tap(&mut live.rt, "m105/body/b0");
+    tap(&mut live.rt, "m105/body/b1");
+    assert_eq!(
+        live.rt.state.pending_open_urls,
+        [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_owned(),
+            upload.clone()
+        ]
+    );
+
+    let mut es = live.rt.state.clone();
+    es.set_locale("es");
+    let es = Live {
+        app: live.app.clone(),
+        rt: runtime(es),
+    };
+    assert_eq!(
+        captions(&es),
+        texts(
+            "Imagen externa (abrir en el navegador)",
+            "Imagen no disponible"
+        )
+    );
+
+    // Pixels replace the reason, which does not come back with the next Organization.
+    let url = upload.clone();
+    let pixels = Pixels::from_rgba(4, 3, vec![200; 48]);
+    live.rt.update(move |s, _| s.insert_media(url, pixels, 0));
+    assert_eq!(live.rt.state.media_placeholders.len(), 1);
+    let mut other = live.app.accounts[0].clone();
+    other.id = AccountId("other".to_owned());
+    live.app.accounts.push(other);
+    live.app.active_account = Some(AccountId("other".to_owned()));
+    live.sync();
+    assert!(live.rt.state.media_placeholders.is_empty());
+    assert_eq!(captions(&live), texts(LOADING, LOADING));
 }
 
 #[test]

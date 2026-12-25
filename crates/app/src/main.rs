@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::sync::Arc;
 
 use app::{AppHost, RuneUrlSchemeController};
-use rune::{App, AppSpec, ColorScheme, Tx, Waker};
+use rune::{App, AppSpec, Chrome, ColorScheme, Tx, Waker};
 
 /// Wires display math to the window, then starts sync, image decoding, notification clicks,
 /// `piluz://` registration, and the update check, except in scripted scenes and headless runs
@@ -89,6 +89,16 @@ fn poll(host: &mut AppHost, _now: f64, tx: &mut Tx) -> bool {
     host_changed || math_changed
 }
 
+/// A standard titled window. By default Rune draws the app under a transparent macOS titlebar,
+/// where the close, minimize, and zoom buttons would cover the first button of the rail. Linux
+/// and Windows keep their native frame either way.
+fn window_chrome() -> Chrome {
+    Chrome {
+        full_size_content: false,
+        ..Chrome::DEFAULT
+    }
+}
+
 fn main() {
     // Before logging, the single-instance lock, and the data directory, so it has no side effects.
     if wants_version(std::env::args_os().skip(1)) {
@@ -134,6 +144,7 @@ fn main() {
     };
     let app = App::new(spec)
         .app_id(zplatform::APP_IDENTITY_ID)
+        .chrome(window_chrome())
         .color_scheme(ColorScheme::Dark)
         .centered()
         .on_open_url(on_open_url);
@@ -167,6 +178,13 @@ mod tests {
     use super::*;
 
     type Window = Runtime<AppHost>;
+
+    #[test]
+    fn the_macos_window_buttons_stay_off_the_content() {
+        assert!(!window_chrome().full_size_content);
+        assert_eq!(window_chrome().titlebar_inset(), 0.0);
+        assert!(Chrome::DEFAULT.titlebar_inset() > 0.0);
+    }
 
     /// One turn of the window's loop: the poll hook, then a frame.
     fn turn(ui: &mut Window) {

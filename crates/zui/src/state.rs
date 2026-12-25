@@ -23,6 +23,16 @@ pub const SIDEBAR_TOPIC_CAP: usize = 50;
 /// [`PiluzViewState::insert_media`] was told.
 pub const MEDIA_BYTE_CAP: usize = 64 * 1024 * 1024;
 
+/// Why an image in a message has no pixels and will not get any. An image without an entry in
+/// [`PiluzViewState::media_placeholders`] is still loading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaPlaceholder {
+    /// It is on another host, which Piluz does not contact.
+    External,
+    /// The server refused it, or it does not decode.
+    Unavailable,
+}
+
 /// Gives the views access to the [`PiluzViewState`] inside whatever state type the window runs
 /// on, so [`crate::view`] works with `AppSpec<PiluzViewState>` and with a larger app host alike.
 pub trait HasViewState: 'static {
@@ -214,6 +224,8 @@ pub struct ConversationView {
     pub topic_muted: bool,
     /// The open Channel Topic's Channel is muted.
     pub channel_muted: bool,
+    /// The open Conversation may have messages older than the first one in the list.
+    pub has_older: bool,
     /// Paging back dropped the newest messages from the list, so new ones do not show.
     pub detached: bool,
     /// Messages of the open Conversation or feed could not be loaded.
@@ -567,6 +579,9 @@ pub struct PiluzViewState {
     media_over_cap: BTreeMap<String, usize>,
     /// The images of `media_over_cap` the last visible rows asked for again.
     media_wanted: BTreeSet<String>,
+    /// Images that will not load, by URL, with the reason their placeholder shows. `app` sets them
+    /// through [`PiluzViewState::set_media_placeholder`].
+    pub media_placeholders: BTreeMap<String, MediaPlaceholder>,
     /// Accounts whose sign-in the server no longer accepts, with their Organization's URL. `app`
     /// keeps the list; the Conversation pane offers to sign in again.
     pub sign_in_required: BTreeMap<AccountId, String>,
@@ -584,6 +599,8 @@ pub struct PiluzViewState {
     pub pending_open_urls: Vec<String>,
     /// Changes whenever the Conversation or its messages change; keys the virtual list.
     pub messages_version: u64,
+    /// Changes whenever the message list shows another view or another Organization's.
+    pub(crate) list_epoch: u64,
     pub composer: ComposerState,
     /// The inline edit box for the message being edited.
     pub edit_box: EditBoxState,
@@ -667,6 +684,7 @@ impl Default for PiluzViewState {
             media_on_screen: BTreeSet::new(),
             media_over_cap: BTreeMap::new(),
             media_wanted: BTreeSet::new(),
+            media_placeholders: BTreeMap::new(),
             sign_in_required: BTreeMap::new(),
             open_spoilers: BTreeSet::new(),
             collapsed_channels: BTreeMap::new(),
@@ -675,6 +693,7 @@ impl Default for PiluzViewState {
             pending_login: None,
             pending_open_urls: Vec::new(),
             messages_version: 0,
+            list_epoch: 0,
             composer: ComposerState::default(),
             edit_box: EditBoxState::default(),
             emoji_picker: None,
@@ -750,6 +769,7 @@ impl fmt::Debug for PiluzViewState {
             .field("status", &self.status)
             .field("media", &self.media.len())
             .field("media_over_cap", &self.media_over_cap.len())
+            .field("media_placeholders", &self.media_placeholders.len())
             .field("sign_in_required", &self.sign_in_required.len())
             .field("open_spoilers", &self.open_spoilers.len())
             .field("collapsed_channels", &self.collapsed_channels)
@@ -936,9 +956,9 @@ impl PiluzViewState {
     /// Re-projects `app` into the model-derived fields. UI-local state (spoilers, collapsed
     /// Channels, the login form, and pending intents) is kept, and so are the decoded images
     /// that [`PiluzViewState::referenced_media_urls`] still lists. `messages_version`
-    /// changes only when the view, the Conversation, or its messages do, or the edit box, a
-    /// Delete confirmation, or the selected message changes how a row draws. Composer text
-    /// follows the rules of [`PiluzViewState::sync_composer_from_app_state`]. The search field
+    /// changes only when the view, the Conversation, its messages, or whether it has older ones
+    /// do, or the edit box, a Delete confirmation, or the selected message changes how a row
+    /// draws. Composer text follows the rules of [`PiluzViewState::sync_composer_from_app_state`]. The search field
     /// takes the model's query only when that query changes, and empties when the user leaves
     /// the search results.
     pub fn sync_from_app_state(&mut self, app: &AppState) {
@@ -997,10 +1017,14 @@ impl PiluzViewState {
         }
         let view_changed =
             conversation.key != self.conversation.key || active_view != self.active_view;
-        if view_changed || conversation.messages != self.conversation.messages {
+        if view_changed
+            || conversation.has_older != self.conversation.has_older
+            || conversation.messages != self.conversation.messages
+        {
             self.messages_version = self.messages_version.wrapping_add(1);
         }
         if view_changed {
+            self.list_epoch = self.list_epoch.wrapping_add(1);
             self.emoji_picker = None;
             self.confirm_delete = None;
             self.selected_message_index = None;
@@ -1315,11 +1339,27 @@ impl PiluzViewState {
         self.media_clock += 1;
         self.media_over_cap.remove(&url);
         self.media_wanted.remove(&url);
+        self.media_placeholders.remove(&url);
         self.media_used.insert(url.clone(), self.media_clock);
         self.media_sizes.insert(url.clone(), bytes);
         self.media.insert(url, pixels);
         self.enforce_media_cap(MEDIA_BYTE_CAP);
         self.messages_version = self.messages_version.wrapping_add(1);
+    }
+
+    /// Has the placeholder of the image at `url` say why it does not load. Bumps
+    /// `messages_version` when that is a change.
+    pub fn set_media_placeholder(&mut self, url: String, kind: MediaPlaceholder) {
+        if self.media_placeholders.insert(url, kind) != Some(kind) {
+            self.messages_version = self.messages_version.wrapping_add(1);
+        }
+    }
+
+    /// Has the placeholder of the image at `url` say again that it is loading.
+    pub fn clear_media_placeholder(&mut self, url: &str) {
+        if self.media_placeholders.remove(url).is_some() {
+            self.messages_version = self.messages_version.wrapping_add(1);
+        }
     }
 
     /// What the images in `media` hold in memory, as counted against [`MEDIA_BYTE_CAP`].
@@ -1376,10 +1416,13 @@ impl PiluzViewState {
         }
     }
 
-    /// Drops the images no message on this view references any more. The disk cache in `app`
-    /// has them if the user comes back.
+    /// Drops the images no message on this view references any more, and why others among them do
+    /// not load. The disk cache in `app` has the images if the user comes back.
     fn prune_media(&mut self) {
-        if self.media.is_empty() && self.media_over_cap.is_empty() {
+        if self.media.is_empty()
+            && self.media_over_cap.is_empty()
+            && self.media_placeholders.is_empty()
+        {
             return;
         }
         let referenced: BTreeSet<String> = self.all_media_urls().into_iter().collect();
@@ -1389,11 +1432,15 @@ impl PiluzViewState {
         self.media_over_cap
             .retain(|url, _| referenced.contains(url));
         self.media_wanted.retain(|url| referenced.contains(url));
+        self.media_placeholders
+            .retain(|url, _| referenced.contains(url));
     }
 
-    /// Forgets every decoded image. Returns whether any was drawn.
+    /// Forgets every decoded image and why others do not load. Returns whether any of it was
+    /// drawn.
     pub(crate) fn clear_media(&mut self) -> bool {
-        let had_media = !self.media.is_empty();
+        let had_media = !self.media.is_empty() || !self.media_placeholders.is_empty();
+        self.media_placeholders.clear();
         self.media.clear();
         self.media_used.clear();
         self.media_sizes.clear();
@@ -1514,6 +1561,16 @@ fn message_media(m: &MessageRow) -> Vec<String> {
     out
 }
 
+/// A Topic's name as the user reads it. Zulip's unnamed Topic, whose name is empty on the wire and
+/// in a [`ConversationKey`], reads "general chat".
+pub(crate) fn display_topic(tr: Tr, topic: &str) -> &str {
+    if topic.is_empty() {
+        t!(tr, "topic.empty")
+    } else {
+        topic
+    }
+}
+
 /// `#channel › topic` for a Channel Topic, or the Direct Message label.
 fn conversation_label(acct: &AccountState, tr: Tr, key: &ConversationKey) -> String {
     match key {
@@ -1522,7 +1579,7 @@ fn conversation_label(acct: &AccountState, tr: Tr, key: &ConversationKey) -> Str
                 .channels
                 .get(channel_id)
                 .map_or(t!(tr, "people.unknown_channel"), |c| c.name.as_str());
-            format!("#{channel} › {topic}")
+            format!("#{channel} › {}", display_topic(tr, topic))
         }
         ConversationKey::DirectMessage(users) => dm_label(acct, tr, users),
     }
@@ -1632,6 +1689,7 @@ fn project_conversation(acct: &AccountState, tr: Tr) -> ConversationView {
         unread,
         topic_muted,
         channel_muted,
+        has_older: acct.messages.conversation.is_some() && !acct.messages.found_oldest(),
         detached: acct.detached_from_live,
         load_failed: acct.history_error.is_some(),
     }

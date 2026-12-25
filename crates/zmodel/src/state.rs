@@ -371,6 +371,7 @@ pub struct MessageWindow {
     messages: VecDeque<MessageView>,
     capacity: usize,
     awaiting_resync: bool,
+    found_oldest: bool,
     live_since_resync: BTreeSet<MessageId>,
     deleted_since_resync: BTreeSet<MessageId>,
 }
@@ -388,6 +389,7 @@ impl MessageWindow {
             messages: VecDeque::new(),
             capacity: capacity.max(1),
             awaiting_resync: false,
+            found_oldest: false,
             live_since_resync: BTreeSet::new(),
             deleted_since_resync: BTreeSet::new(),
         }
@@ -397,6 +399,7 @@ impl MessageWindow {
     pub fn reset(&mut self, conversation: Option<ConversationKey>) {
         self.awaiting_resync = conversation.is_some();
         self.conversation = conversation;
+        self.found_oldest = false;
         self.messages.clear();
         self.live_since_resync.clear();
         self.deleted_since_resync.clear();
@@ -406,12 +409,25 @@ impl MessageWindow {
     /// stay on screen until [`Self::finish_resync`] replaces them.
     pub fn begin_resync(&mut self) {
         self.awaiting_resync = self.conversation.is_some();
+        self.found_oldest = false;
         self.live_since_resync.clear();
         self.deleted_since_resync.clear();
     }
 
     pub fn is_awaiting_resync(&self) -> bool {
         self.awaiting_resync
+    }
+
+    /// Whether the window starts at the first message of its Conversation, so there is nothing
+    /// older to load.
+    pub fn found_oldest(&self) -> bool {
+        self.found_oldest
+    }
+
+    /// Records whether the window starts at the first message of its Conversation. Trimming the
+    /// oldest messages for capacity sets it back to false.
+    pub fn set_found_oldest(&mut self, found_oldest: bool) {
+        self.found_oldest = found_oldest;
     }
 
     /// Records a live message event for this window's Conversation, or a move into it. No-op
@@ -438,9 +454,10 @@ impl MessageWindow {
 
     /// Replaces the window with the newest history page `views`, keeping messages that
     /// arrived live after the resync began and dropping ones deleted since. Views of other
-    /// Conversations are ignored. Returns the live message IDs that were kept although
-    /// `views` lacked them, ascending.
-    pub fn finish_resync(&mut self, views: Vec<MessageView>) -> Vec<MessageId> {
+    /// Conversations are ignored. `found_oldest` says that the page starts at the first message
+    /// of the Conversation. Returns the live message IDs that were kept although `views` lacked
+    /// them, ascending.
+    pub fn finish_resync(&mut self, views: Vec<MessageView>, found_oldest: bool) -> Vec<MessageId> {
         let mut merged: BTreeMap<MessageId, MessageView> = views
             .into_iter()
             .filter(|v| self.conversation.as_ref() == Some(&v.conversation))
@@ -462,6 +479,7 @@ impl MessageWindow {
         let oldest = self.messages.front().map(|m| m.id);
         keep_live.retain(|id| oldest.is_some_and(|o| *id >= o));
         self.awaiting_resync = false;
+        self.found_oldest = found_oldest && skip == 0;
         self.live_since_resync.clear();
         self.deleted_since_resync.clear();
         keep_live
@@ -477,6 +495,7 @@ impl MessageWindow {
         self.insert(view);
         while self.messages.len() > self.capacity {
             self.messages.pop_front();
+            self.found_oldest = false;
         }
     }
 

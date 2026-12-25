@@ -16,6 +16,7 @@
   "sidebar.new_dm": "+ New direct message",
   "sidebar.new_topic": "+ New topic",
   "sidebar.new_topic_in": "New topic in #{channel}",
+  "topic.empty": "general chat",
   "sidebar.mark_read": "Mark read",
 
   "view.inbox": "Inbox",
@@ -183,6 +184,8 @@
   "doc.image": "Image",
   "doc.image_inline": "image",
   "doc.loading_image": "Loading image...",
+  "doc.external_image": "External image (open in browser)",
+  "doc.image_unavailable": "Image unavailable",
   "doc.spoiler": "Spoiler",
   "doc.code": "Code block",
   "doc.code_in": "{language} code",

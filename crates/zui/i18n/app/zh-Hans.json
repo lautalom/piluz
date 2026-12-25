@@ -16,6 +16,7 @@
   "sidebar.new_dm": "+ 新私信",
   "sidebar.new_topic": "+ 新话题",
   "sidebar.new_topic_in": "在 #{channel} 中新建话题",
+  "topic.empty": "综合聊天",
   "sidebar.mark_read": "标为已读",
 
   "view.inbox": "收件箱",
@@ -183,6 +184,8 @@
   "doc.image": "图片",
   "doc.image_inline": "图片",
   "doc.loading_image": "正在加载图片…",
+  "doc.external_image": "外部图片（在浏览器中打开）",
+  "doc.image_unavailable": "图片不可用",
   "doc.spoiler": "剧透",
   "doc.code": "代码块",
   "doc.code_in": "{language} 代码",

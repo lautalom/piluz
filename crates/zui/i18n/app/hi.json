@@ -16,6 +16,7 @@
   "sidebar.new_dm": "+ नया डायरेक्ट मैसेज",
   "sidebar.new_topic": "+ नया विषय",
   "sidebar.new_topic_in": "#{channel} में नया विषय",
+  "topic.empty": "सामान्य चैट",
   "sidebar.mark_read": "पढ़ा हुआ चिह्नित करें",
 
   "view.inbox": "इनबॉक्स",
@@ -183,6 +184,8 @@
   "doc.image": "चित्र",
   "doc.image_inline": "चित्र",
   "doc.loading_image": "चित्र लोड हो रहा है…",
+  "doc.external_image": "बाहरी चित्र (ब्राउज़र में खोलें)",
+  "doc.image_unavailable": "चित्र उपलब्ध नहीं है",
   "doc.spoiler": "स्पॉइलर",
   "doc.code": "कोड ब्लॉक",
   "doc.code_in": "{language} कोड",

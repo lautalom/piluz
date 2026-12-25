@@ -16,6 +16,7 @@
   "sidebar.new_dm": "+ ข้อความส่วนตัวใหม่",
   "sidebar.new_topic": "+ หัวข้อใหม่",
   "sidebar.new_topic_in": "หัวข้อใหม่ใน #{channel}",
+  "topic.empty": "แชททั่วไป",
   "sidebar.mark_read": "ทำเครื่องหมายว่าอ่านแล้ว",
 
   "view.inbox": "กล่องข้อความ",
@@ -183,6 +184,8 @@
   "doc.image": "รูปภาพ",
   "doc.image_inline": "รูปภาพ",
   "doc.loading_image": "กำลังโหลดรูปภาพ…",
+  "doc.external_image": "รูปภาพภายนอก (เปิดในเบราว์เซอร์)",
+  "doc.image_unavailable": "ไม่สามารถแสดงรูปภาพได้",
   "doc.spoiler": "สปอยเลอร์",
   "doc.code": "บล็อกโค้ด",
   "doc.code_in": "โค้ด {language}",

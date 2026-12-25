@@ -25,7 +25,7 @@ use crate::autocomplete::{
 };
 use crate::emoji::{CustomEmojiEntry, EmojiEntry, search_emoji};
 use crate::i18n::{Tr, t};
-use crate::state::{HasViewState, PiluzViewState};
+use crate::state::{HasViewState, PiluzViewState, display_topic};
 use crate::theme::{BODY, HEADING, Palette, SMALL};
 
 /// Rows the autocomplete popup lists.
@@ -254,7 +254,7 @@ fn sources_signature(acct: &AccountState) -> (usize, usize, usize, usize) {
     )
 }
 
-fn build_sources(acct: &AccountState) -> AutocompleteSources {
+fn build_sources(acct: &AccountState, tr: Tr) -> AutocompleteSources {
     AutocompleteSources {
         users: acct
             .users
@@ -273,6 +273,7 @@ fn build_sources(acct: &AccountState) -> AutocompleteSources {
             .iter()
             .map(|(id, topics)| (*id, topics.iter().map(|t| t.name.clone()).collect()))
             .collect(),
+        empty_topic: display_topic(tr, "").to_owned(),
         custom_emoji: acct
             .active_custom_emoji()
             .map(|e| CustomEmojiEntry {
@@ -566,6 +567,7 @@ impl PiluzViewState {
         if account_changed {
             self.clear_account_ui();
         }
+        let tr = self.tr();
         let c = &mut self.composer;
         let mut reload = false;
         if account_changed || c.draft_revision != acct.draft_revision {
@@ -595,7 +597,7 @@ impl PiluzViewState {
         }
         let signature = sources_signature(acct);
         if rebuild_sources || account_changed || c.sources_signature != signature {
-            let sources = build_sources(acct);
+            let sources = build_sources(acct, tr);
             if c.sources != sources {
                 c.sources = sources;
             }
@@ -610,10 +612,12 @@ impl PiluzViewState {
 
     /// Drops UI state that belongs to the Organization being left: the emoji picker, a pending
     /// Delete confirmation, a file picker error, open spoilers, decoded images, and the
-    /// virtual-view state listed on `clear_virtual_view_ui`. Spoilers go because another server
+    /// virtual-view state listed on `clear_virtual_view_ui`. The message list starts over, too, as
+    /// both Organizations can have the same Conversation open. Spoilers go because another server
     /// can use the same message IDs. Images go because each Organization decides which URLs may
     /// load, so one must never show what another one downloaded.
     fn clear_account_ui(&mut self) {
+        self.list_epoch = self.list_epoch.wrapping_add(1);
         self.emoji_picker = None;
         self.composer.attach_error = None;
         let had_media = self.clear_media();
