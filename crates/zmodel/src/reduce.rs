@@ -1675,14 +1675,23 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
             for view in views {
                 acct.messages.upsert(view);
             }
-        } else if h.before_id.is_none_or(|before| {
-            // The window starts at the anchor or, once cached rows are in, below it. It can
-            // start above only because the anchor left the Conversation, or because the window
-            // was filled anew since and this page is no longer next to it.
+        } else {
+            // The page ends just before its anchor, and the window starts at the anchor or, once
+            // cached rows are in, below it. A window that starts above it is not next to the
+            // page: it was filled anew or lost its oldest messages since.
             let front = acct.messages.id_range().map(|(oldest, _)| oldest);
-            front.is_none_or(|f| before >= f) || has_left(&changes, before)
-        }) {
-            acct.detached_from_live |= acct.messages.insert_older(views);
+            match h.before_id.zip(front) {
+                Some((before, front)) if before < front => {
+                    // The anchor was deleted or moved away. Nothing says whether messages are
+                    // missing between the page and the window, so ask from where the window
+                    // starts now.
+                    if has_left(&changes, before) {
+                        let page = HistoryPage::Before(front);
+                        fx.push(fetch_history(acct, h.conversation, page));
+                    }
+                }
+                _ => acct.detached_from_live |= acct.messages.insert_older(views),
+            }
         }
         attach_if_empty(acct, fx);
     }

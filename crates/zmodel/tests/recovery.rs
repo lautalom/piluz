@@ -1301,11 +1301,16 @@ fn a_detached_window_that_loses_every_message_returns_to_the_newest() {
 fn an_older_page_is_added_only_next_to_the_window() {
     let conv = topic("release");
     let older = || (90..100).map(message).collect::<Vec<_>>();
-    // The message it was asked to end before is gone, so the page is next to 101.
+    // The message it was asked to end before is gone. The window says nothing about what is
+    // between 99 and 101, so the page is asked for again, up to 101.
     let mut client = Client::with_open(&conv, 100..110);
     client.load_older(&conv, 100);
     client.event(json!({"type": "delete_message", "message_ids": [100]}));
-    client.older(&conv, 100, older(), false);
+    let fx = client.older(&conv, 100, older(), false);
+    assert_eq!(client.window(), (101..110).collect::<Vec<u64>>());
+    assert_eq!(history_fetches(&fx), [Anchor::Message(101)]);
+    let fx = client.older(&conv, 101, older(), false);
+    assert!(history_fetches(&fx).is_empty());
     assert_eq!(
         client.window(),
         [(90..100), (101..110)].map(Vec::from_iter).concat()
@@ -1323,6 +1328,35 @@ fn an_older_page_is_added_only_next_to_the_window() {
             .any(|e| matches!(e, Effect::PersistMessages { messages, .. } if messages.len() == 10)),
         "saved all the same"
     );
+}
+
+#[test]
+fn an_older_page_whose_anchor_was_deleted_stays_out_of_a_window_filled_anew() {
+    let conv = topic("release");
+    let page = || (90..100).map(message).collect::<Vec<_>>();
+    let mut client = Client::with_open(&conv, 100..110);
+    client.load_older(&conv, 100);
+    client.event(json!({"type": "delete_message", "message_ids": [100]}));
+    client.ui(UiAction::JumpToLatest);
+    client.newest(&conv, (1000..1050).map(message).collect());
+    let fx = client.older(&conv, 100, page(), false);
+    assert_eq!(client.window(), (1000..1050).collect::<Vec<u64>>());
+    assert_eq!(history_fetches(&fx), [Anchor::Message(1000)]);
+    client.older(&conv, 1000, (950..1000).map(message).collect(), false);
+    assert_eq!(client.window(), (950..1050).collect::<Vec<u64>>());
+
+    // A full window that lost its oldest messages to new ones is not next to the page either.
+    let mut client = Client::with_open(&conv, 1000..1050);
+    page_back(&mut client, &conv, 7);
+    assert_eq!(client.window(), (650..1050).collect::<Vec<u64>>());
+    client.load_older(&conv, 650);
+    client.event(json!({"type": "delete_message", "message_ids": [650]}));
+    for id in 1050..1055 {
+        client.event(message_event(id, &["read"]));
+    }
+    let fx = client.older(&conv, 650, (600..650).map(message).collect(), false);
+    assert_eq!(client.window(), (655..1055).collect::<Vec<u64>>());
+    assert_eq!(history_fetches(&fx), [Anchor::Message(655)]);
 }
 
 #[test]
