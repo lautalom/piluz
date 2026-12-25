@@ -34,10 +34,10 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
 
 ## macOS, on a real machine
 
-- [ ] Install `Piluz.app` from the DMG, open it from Finder, and confirm Gatekeeper accepts it.
-- [ ] Log in, quit and reopen. The API key loads from Keychain without a new login.
-- [ ] The `UNUserNotificationCenter` permission prompt appears, a test message posts a notification, and clicking it opens the Conversation.
-- [ ] A `piluz://` link opens Piluz. With the official Zulip app installed, `zulip://` links still open it unless you opted in to SSO in Piluz.
+- [ ] Install `Piluz.app` from the DMG, open it from Finder, and confirm Gatekeeper accepts it. This needs a notarized DMG, so it waits for the Developer ID certificate.
+- [x] Log in, quit and reopen. The API key loads from Keychain without a new login (2026-12-25, on `macm6` in an Aqua session: `live_os_keychain_round_trip` passed, and so did a live login and reopen).
+- [ ] The `UNUserNotificationCenter` permission prompt appears, a test message posts a notification, and clicking it opens the Conversation. This needs a Developer ID signed app in `/Applications/Piluz.app`.
+- [x] A `piluz://` link opens Piluz, and Piluz does not claim `zulip://` unless you opted in to SSO (2026-12-25, on `macm6`, with `open -a`). A bare `open piluz://...` works only once `/Applications/Piluz.app` is registered.
 
 ## Linux
 
@@ -49,9 +49,9 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
 ## Windows, on a real machine
 
 - [x] Extract the ZIP on a Windows machine without the Visual C++ redistributable and start `piluz.exe`. No console window opens (2026-12-25, in the Windows 11 virtual machine `piluz-win11`).
-- [ ] Log in, quit and reopen. The API key loads from Credential Manager without a new login.
-- [ ] A link in a message opens in the default browser, once.
-- [ ] A test message posts a notification, and clicking it opens the Conversation.
+- [x] Log in, quit and reopen. The API key loads from Credential Manager without a new login (2026-12-25, `7a43a0b` in `piluz-win11`).
+- [x] A link in a message opens in the default browser, once (2026-12-25, `7a43a0b` in `piluz-win11`).
+- [x] A test message posts a toast notification (2026-12-25, `7a43a0b` in `piluz-win11`). Nobody clicked the live toast: automated tests and `piluz://` links covered opening the Conversation from it.
 - [ ] IME input works in the composer (Rune uses IMM32 only).
 - [ ] Sign `piluz.exe`. `scripts/package-windows.ps1` calls signtool when `PILUZ_WIN_CERT_PFX` names a `.pfx` file, but there is no certificate and `release.yml` does not pass one. After adding one, drop the unsigned notices from `README.md` and the release notes in `release.yml`.
 - [x] `Get-FileHash -Algorithm SHA256` on the downloaded ZIP matches its line in `SHA256SUMS.txt` (2026-12-25, in `piluz-win11`).

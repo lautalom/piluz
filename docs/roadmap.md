@@ -6,7 +6,7 @@ Project Piluz builds a native Rust and Rune desktop client for Zulip (`zulip_fea
 
 1. Linux (x86_64) first, verified locally on `mfm`.
 2. macOS verified locally on a Mac laptop starting in M0 (window smoke check) and bundled as `.app` for M4 notifications and M5 signing.
-3. Windows (x86_64) last. CI is set up to build, test and package it, with `scripts/package-windows.ps1` producing the archives. On 2026-12-25 the portable ZIP passed a smoke check in a Windows 11 virtual machine: startup without the Visual C++ redistributable, rendering, single instance, `piluz://` links and `--version`. Signing in to a live server, Credential Manager, attaching files, external links, notifications and IMM32 IME input are still to be tested there, and `piluz.exe` is not signed.
+3. Windows (x86_64) last. CI is set up to build, test and package it, with `scripts/package-windows.ps1` producing the archives. On 2026-12-25 the portable ZIP passed a smoke check in a Windows 11 virtual machine: startup without the Visual C++ redistributable, rendering, single instance, `piluz://` links and `--version`. The same day `7a43a0b` passed there with a server on a loopback address: login, a Credential Manager key that survives a restart, sending Unicode text, opening an external link once, a toast notification, the embedded icon, the dark title bar and the centered window. Uploading a file to a live server and IMM32 IME input are still to be tested, `piluz.exe` has no Authenticode signature, and TSF IME input is not supported.
 
 ## Workflow, review, and Red Team policy
 
@@ -75,7 +75,7 @@ Each milestone ends with a runnable demo, full local test results, binary size r
 - Remaining human-only pre-release items before publishing a release (tracked in [docs/release-checklist.md](release-checklist.md)):
   - Bump workspace version from `0.0.0` to the release version (e.g. `0.1.0`).
   - Configure repository signing/notarization secrets plus `PILUZ_UPDATE_MANIFEST_URL` and `PILUZ_UPDATE_PUBLIC_KEYS` repository variables (`release.yml` passes them to the build), and close the open items in ADR 0007 before shipping updates.
-  - Run an interactive macOS GUI-session check for Keychain (`live_os_keychain_round_trip`) and `UNUserNotificationCenter` notifications on a bundled `Piluz.app`.
+  - Check `UNUserNotificationCenter` notifications with a Developer ID signed `/Applications/Piluz.app`. The interactive Keychain round trip (`live_os_keychain_round_trip`) passed on `macm6` in an Aqua session on 2026-12-25.
   - Run a manual real-browser SSO sign-in and OS `zulip://` claim/restore check on Linux and macOS.
   - Send a courtesy email to `support@zulip.com` regarding use of the compatibility phrase "Piluz, an unofficial native desktop client for Zulip" before any public release (no published trademark policy existed as of 2026-12-19).
 
@@ -98,4 +98,4 @@ Features intentionally left out of the initial milestones, tracked here for late
 - **Simultaneous multi-window support**: allow opening different Organizations in separate OS windows instead of only switching via the left rail.
 - **Cross-Organization unified search**: fan out search queries in Rust across each Account's SQLite database file and merge ranked results.
 - **Inline KaTeX math typesetting**: render inline `<span class="katex">` formulas graphically in addition to display math blocks.
-- **Windows runtime validation, signing, and TSF IME**: the portable ZIP and `.tar.zst` are packaged in CI, and the ZIP passed the Windows 11 smoke check described under [Platform order](#platform-order). Still open are the unchecked Windows items in [docs/release-checklist.md](release-checklist.md) (live-server login with Credential Manager, external links, notifications, IMM32 input), an Authenticode certificate, and TSF input, since Rune has IMM32 only.
+- **Windows runtime validation, signing, and TSF IME**: the portable ZIP and `.tar.zst` are packaged in CI, and the Windows 11 checks listed under [Platform order](#platform-order) passed, including login, Credential Manager, external links and notifications. Still open are file upload to a live server, IMM32 input and an Authenticode certificate (the last two are in [docs/release-checklist.md](release-checklist.md)), and TSF input, since Rune has IMM32 only.
