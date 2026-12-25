@@ -131,38 +131,23 @@ impl PageFetches {
         }
     }
 
-    /// Ends the fetch of a history page and returns the changes to replay over it. A page that
-    /// was not expected takes the changes of any other fetch for its Conversation.
+    /// Ends the fetch of a history page and returns the changes to replay over it. A page whose
+    /// fetch was given up gets every change still kept, and the other fetches keep theirs.
     pub fn finish_history(
         &mut self,
         conversation: &ConversationKey,
         page: HistoryPage,
     ) -> Vec<LiveChange> {
-        let exact = Target::History(conversation.clone(), page);
-        if self.in_flight.iter().any(|(t, _)| *t == exact) {
-            self.finish(|t| *t == exact)
-        } else {
-            self.finish(|t| matches!(t, Target::History(c, _) if c == conversation))
-        }
+        self.finish(&Target::History(conversation.clone(), page))
     }
 
     pub fn finish_feed(&mut self, generation: u64) -> Vec<LiveChange> {
-        self.finish(|t| *t == Target::Feed(generation))
+        self.finish(&Target::Feed(generation))
     }
 
-    /// Ends a failed history fetch and returns the page it was for. The failure does not say
-    /// which one, so with several in flight it is taken to be the last one started.
-    pub fn fail_history(&mut self, conversation: &ConversationKey) -> Option<HistoryPage> {
-        let at = self
-            .in_flight
-            .iter()
-            .rposition(|(t, _)| matches!(t, Target::History(c, _) if c == conversation))?;
-        let (target, _) = self.in_flight.remove(at);
-        self.trim();
-        match target {
-            Target::History(_, page) => Some(page),
-            Target::Feed(_) => None,
-        }
+    /// Ends the failed fetch of `page`. Other pages of the Conversation stay in flight.
+    pub fn fail_history(&mut self, conversation: &ConversationKey, page: HistoryPage) {
+        self.forget_last(&Target::History(conversation.clone(), page));
     }
 
     /// Forgets every fetch, as the supervisor does when it replaces its queue. Returns the
@@ -180,22 +165,20 @@ impl PageFetches {
 
     /// Two equal fetches cannot be told apart when one ends. Replaying from the start of the
     /// first and forgetting the last leaves both pages with every change they need.
-    fn finish(&mut self, matches: impl Fn(&Target) -> bool) -> Vec<LiveChange> {
-        let Some(start) = self
-            .in_flight
-            .iter()
-            .find(|(t, _)| matches(t))
-            .map(|(_, start)| *start)
-        else {
-            return self.changes.iter().cloned().collect();
-        };
+    fn finish(&mut self, target: &Target) -> Vec<LiveChange> {
+        let started = self.in_flight.iter().find(|(t, _)| t == target);
+        let start = started.map_or(self.first, |(_, start)| *start);
         let skip = usize::try_from(start - self.first).unwrap_or(usize::MAX);
         let changes = self.changes.iter().skip(skip).cloned().collect();
-        if let Some(last) = self.in_flight.iter().rposition(|(t, _)| matches(t)) {
-            self.in_flight.remove(last);
-        }
-        self.trim();
+        self.forget_last(target);
         changes
+    }
+
+    fn forget_last(&mut self, target: &Target) {
+        if let Some(last) = self.in_flight.iter().rposition(|(t, _)| t == target) {
+            self.in_flight.remove(last);
+            self.trim();
+        }
     }
 
     /// Drops the changes that no remaining fetch needs.
@@ -209,7 +192,8 @@ impl PageFetches {
 }
 
 /// Applies `changes` to a page, oldest first. `channel_name` gives a moved message its new
-/// Channel's name.
+/// Channel's name. When the Channel is unknown the name is left empty, so that the old Channel's
+/// name is not learned for it.
 pub(crate) fn replay(
     changes: &[LiveChange],
     page: &mut Vec<MessageDto>,
@@ -241,9 +225,8 @@ pub(crate) fn replay(
                 for m in page.iter_mut().filter(|m| ids.contains(&MessageId(m.id))) {
                     m.stream_id = Some(channel.0);
                     m.subject.clone_from(topic);
-                    if let Some(name) = channel_name(*channel) {
-                        m.display_recipient = DisplayRecipient::Channel(name);
-                    }
+                    m.display_recipient =
+                        DisplayRecipient::Channel(channel_name(*channel).unwrap_or_default());
                 }
             }
             LiveChange::Reaction { id, add, reaction } => on_message(page, *id, |m| {
@@ -369,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn equal_fetches_and_ambiguous_failures_keep_every_change_still_needed() {
+    fn equal_fetches_and_failures_keep_every_change_still_needed() {
         let mut pages = PageFetches::default();
         pages.begin_history(conv("a"), HistoryPage::Newest);
         pages.record(|| deleted(1));
@@ -382,18 +365,37 @@ mod tests {
             );
         }
 
+        let older = HistoryPage::Before(MessageId(5));
         pages.begin_history(conv("a"), HistoryPage::Newest);
         pages.record(|| deleted(3));
-        pages.begin_history(conv("a"), HistoryPage::Before(MessageId(5)));
+        pages.begin_history(conv("a"), older);
+        pages.record(|| deleted(4));
+        pages.fail_history(&conv("b"), HistoryPage::Newest);
+        pages.fail_history(&conv("a"), HistoryPage::Newest);
         assert_eq!(
-            pages.fail_history(&conv("a")),
-            Some(HistoryPage::Before(MessageId(5)))
+            pages.in_flight,
+            [(Target::History(conv("a"), older), pages.first)],
+            "only the page that failed is forgotten"
         );
-        assert_eq!(pages.fail_history(&conv("b")), None);
-        assert_eq!(
-            pages.finish_history(&conv("a"), HistoryPage::Newest),
-            [deleted(3)]
-        );
+        assert_eq!(pages.finish_history(&conv("a"), older), [deleted(4)]);
+    }
+
+    #[test]
+    fn a_page_whose_fetch_was_given_up_leaves_the_other_fetches_alone() {
+        let older = HistoryPage::Before(MessageId(1_000));
+        let mut pages = PageFetches::default();
+        pages.begin_history(conv("a"), HistoryPage::Newest);
+        pages.record(|| deleted(1));
+        pages.begin_history(conv("a"), older);
+        for id in 0..MAX_CHANGES as u64 {
+            pages.record(|| deleted(id));
+        }
+        assert_eq!(pages.in_flight.len(), 1, "the newest page was given up");
+        for page in [HistoryPage::Newest, older] {
+            let changes = pages.finish_history(&conv("a"), page);
+            assert_eq!(changes.len(), MAX_CHANGES, "{page:?}");
+        }
+        assert!(pages.changes.is_empty());
     }
 
     #[test]

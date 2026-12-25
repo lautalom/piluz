@@ -6,27 +6,34 @@
 //! the client's fetch effects from the server's current state. Outages drop events while the
 //! server keeps changing, then end with `QueueReset`, Topic fetches, and a history page that is
 //! computed before (and delivered after) a few more live changes of any kind. Now and then the
-//! queue is replaced as planned, with no event missing.
+//! queue is replaced as planned, with no event missing. The client also pages back, and those
+//! pages can arrive late and out of order.
+//!
+//! Most Conversations fit in one page, so the window has to hold all of the open one. The
+//! deep-window test adds a Topic with more messages than the window can hold. There the window has
+//! to be an unbroken run of the Topic, up to its newest message unless it is detached.
 //!
 //! A failure prints the seed and the operation log; rerun one seed with
-//! `RESYNC_SEED=<seed> cargo test -p zmodel --test resync_property`.
+//! `RESYNC_SEED=<seed> cargo test -p zmodel --test resync_property`. `RESYNC_TRIALS=<n>` changes
+//! how many trials each test runs.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
 use zapi::{
-    DisplayRecipient, FlagMessageDetail, FlagOp, MessageDto, ReactionDto, RecipientUser,
+    Anchor, DisplayRecipient, FlagMessageDetail, FlagOp, MessageDto, ReactionDto, RecipientUser,
     RegisterResponse, SubmessageDto, SubscriptionDto, TypingUserDto, UnreadChannelDto, UnreadDmDto,
     UnreadGroupDmDto, UnreadMsgsDto, UserDto, UserTopicDto, ZulipEvent, ZulipEventEnvelope,
 };
 use zmodel::{
     AccountId, AccountState, AppState, ChannelId, ConversationKey, Effect, HISTORY_PAGE,
-    HistoryLoaded, MessageId, ModelInput, QueueReset, TopicSummary, TopicsLoaded, UiAction, UserId,
-    reduce,
+    HistoryLoaded, MESSAGE_WINDOW_CAPACITY, MessageId, MessageView, ModelInput, QueueReset,
+    TopicSummary, TopicsLoaded, UiAction, UserId, reduce,
 };
 
 const TRIALS: u64 = 500;
+const DEEP_TRIALS: u64 = 50;
 const OPS: usize = 60;
 const ME: u64 = 1;
 const USERS: [u64; 4] = [1, 2, 3, 4];
@@ -41,6 +48,8 @@ const EMOJI: [(&str, &str, &str); 4] = [
 ];
 /// Keeps every Conversation inside one history page so a fresh fetch sees all of it.
 const MAX_PER_CONVERSATION: usize = 40;
+/// The Topic that outgrows the window in deep trials.
+const DEEP: (u64, &str) = (10, "alpha");
 
 /// SplitMix64: small, fast, and identical on every platform.
 struct Rng(u64);
@@ -95,6 +104,10 @@ impl Place {
                 ConversationKey::direct_message(users.iter().copied().map(UserId))
             }
         }
+    }
+
+    fn is_deep(&self) -> bool {
+        matches!(self, Place::Channel { stream_id, topic } if (*stream_id, topic.as_str()) == DEEP)
     }
 
     fn stream_id(&self) -> Option<u64> {
@@ -402,11 +415,21 @@ impl ReferenceServer {
             .collect()
     }
 
-    fn history(&self, account: &AccountId, conv: &ConversationKey) -> HistoryLoaded {
-        let all: Vec<&SrvMessage> = self
-            .messages
+    fn in_conversation(&self, conv: &ConversationKey) -> impl Iterator<Item = &SrvMessage> {
+        self.messages
             .values()
-            .filter(|m| &m.place.conversation() == conv)
+            .filter(move |m| &m.place.conversation() == conv)
+    }
+
+    fn history(
+        &self,
+        account: &AccountId,
+        conv: &ConversationKey,
+        before_id: Option<MessageId>,
+    ) -> HistoryLoaded {
+        let all: Vec<&SrvMessage> = self
+            .in_conversation(conv)
+            .filter(|m| before_id.is_none_or(|before| m.id < before.0))
             .collect();
         let page = usize::try_from(HISTORY_PAGE).unwrap_or(50);
         let skip = all.len().saturating_sub(page);
@@ -414,9 +437,9 @@ impl ReferenceServer {
             account: account.clone(),
             conversation: conv.clone(),
             messages: all[skip..].iter().map(|m| self.dto(m, true)).collect(),
-            before_id: None,
+            before_id,
             found_oldest: skip == 0,
-            found_newest: true,
+            found_newest: before_id.is_none(),
         }
     }
 
@@ -448,9 +471,13 @@ fn service(
             Effect::FetchHistory {
                 account,
                 conversation,
-                ..
+                query,
             } => {
-                let h = server.history(&account, &conversation);
+                let before = match query.anchor {
+                    Anchor::Message(id) => Some(MessageId(id)),
+                    _ => None,
+                };
+                let h = server.history(&account, &conversation, before);
                 if let Some(held) = held.as_deref_mut() {
                     held.push(h);
                     continue;
@@ -505,10 +532,57 @@ fn first(state: &AppState) -> &AccountState {
     }
 }
 
+/// Checks the window of a deep trial against the server. `bodies` compares every message in it
+/// as well, which takes most of the time.
+fn compare_window(ev: &AccountState, server: &ReferenceServer, bodies: bool) -> Result<(), String> {
+    let Some(conv) = &ev.messages.conversation else {
+        return Ok(());
+    };
+    let shown: Vec<u64> = ev.messages.iter().map(|v| v.id.0).collect();
+    let (Some(&from), Some(&last)) = (shown.first(), shown.last()) else {
+        // Everything shown was deleted. Older messages can remain on the server.
+        return if ev.detached_from_live {
+            Err("an empty window is detached".to_owned())
+        } else {
+            Ok(())
+        };
+    };
+    if shown.len() > MESSAGE_WINDOW_CAPACITY {
+        return Err(format!("{} messages in the window", shown.len()));
+    }
+    let to = if ev.detached_from_live {
+        last
+    } else {
+        u64::MAX
+    };
+    let expected: Vec<&SrvMessage> = server
+        .in_conversation(conv)
+        .filter(|m| (from..=to).contains(&m.id))
+        .collect();
+    let expected_ids: Vec<u64> = expected.iter().map(|m| m.id).collect();
+    if shown != expected_ids {
+        let missing: Vec<_> = expected_ids.iter().filter(|i| !shown.contains(i)).collect();
+        let extra: Vec<_> = shown.iter().filter(|i| !expected_ids.contains(i)).collect();
+        return Err(format!(
+            "window {from}..={last}, detached {}: missing {missing:?}, not on the server {extra:?}",
+            ev.detached_from_live
+        ));
+    }
+    if bodies {
+        for (view, m) in ev.messages.iter().zip(expected) {
+            if Some(view) != MessageView::from_dto(&server.dto(m, true), REALM).as_ref() {
+                return Err(format!("message view {} differs", m.id));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn compare(
     ev: &AccountState,
     fresh: &AccountState,
     server: &ReferenceServer,
+    deep: bool,
 ) -> Result<(), String> {
     macro_rules! same {
         ($what:literal, $a:expr, $b:expr) => {
@@ -582,6 +656,12 @@ fn compare(
     if ev.messages.is_awaiting_resync() || fresh.messages.is_awaiting_resync() {
         return Err("a window is still awaiting its resync".to_owned());
     }
+    if deep {
+        return Ok(());
+    }
+    if ev.detached_from_live {
+        return Err("detached, although everything fits in the window".to_owned());
+    }
     let ev_views: Vec<_> = ev.messages.iter().collect();
     let fresh_views: Vec<_> = fresh.messages.iter().collect();
     let ids: Vec<u64> = ev_views.iter().map(|v| v.id.0).collect();
@@ -627,13 +707,17 @@ struct Trial {
     account: AccountId,
     state: AppState,
     online: bool,
+    /// Whether [`DEEP`] has more messages than fit in the window.
+    deep: bool,
+    /// History pages the server has built and not sent yet, while pages arrive late.
+    late: Option<Vec<HistoryLoaded>>,
     /// Expected typing indicators: Conversation to user to expiry.
     typing: BTreeMap<ConversationKey, BTreeMap<u64, u64>>,
     log: Vec<String>,
 }
 
 impl Trial {
-    fn new(seed: u64) -> Self {
+    fn new(seed: u64, deep: bool) -> Self {
         let mut rng = Rng(seed);
         let mut channels = BTreeMap::new();
         for id in 10..14u64 {
@@ -670,6 +754,8 @@ impl Trial {
             account,
             state,
             online: false,
+            deep,
+            late: None,
             typing: BTreeMap::new(),
             log: Vec::new(),
         };
@@ -684,11 +770,33 @@ impl Trial {
             topic: "alpha".to_owned(),
         };
         trial.new_message(Some(unseen));
+        if deep {
+            let place = trial.deep_place();
+            for _ in 0..500 + trial.rng.below(300) {
+                trial.new_message(Some(place.clone()));
+            }
+            for m in trial.server.messages.values_mut() {
+                if trial.rng.chance(90) {
+                    m.flags.insert("read".to_owned());
+                }
+            }
+            trial.log.clear();
+        }
         trial.online = true;
         trial.queue_reset(false, false);
         let open = trial.random_conversation();
         trial.open(open);
+        for _ in 0..if deep { trial.rng.below(11) } else { 0 } {
+            trial.page_back(false);
+        }
         trial
+    }
+
+    fn deep_place(&self) -> Place {
+        Place::Channel {
+            stream_id: DEEP.0,
+            topic: DEEP.1.to_owned(),
+        }
     }
 
     fn acct(&self) -> &AccountState {
@@ -717,7 +825,7 @@ impl Trial {
 
     fn input(&mut self, input: ModelInput) {
         let fx = reduce(&mut self.state, input);
-        service(&self.server, &mut self.state, fx, None);
+        service(&self.server, &mut self.state, fx, self.late.as_mut());
     }
 
     /// Delivers `event` to the client if online, sometimes twice in a row.
@@ -833,7 +941,63 @@ impl Trial {
         }
     }
 
+    /// Asks for the page before the window. When it is `late`, more changes happen while it and
+    /// any other page are on their way, and the pages then arrive in any order.
+    fn page_back(&mut self, late: bool) {
+        let window = &self.acct().messages;
+        let (Some(conv), Some((oldest, _))) = (window.conversation.clone(), window.id_range())
+        else {
+            return;
+        };
+        self.note(format!("load older than {}, late {late}", oldest.0));
+        self.late = late.then(Vec::new);
+        self.input(ModelInput::Ui(UiAction::LoadOlderMessages {
+            conversation: conv.clone(),
+            before_id: oldest,
+        }));
+        let live = if late { self.rng.below(6) } else { 0 };
+        for _ in 0..live {
+            match self.rng.below(10) {
+                0..4 => self.new_message(Some(place_of(&conv))),
+                4..6 => self.delete(Some(&conv)),
+                6 => self.move_into(&conv),
+                7 if self.rng.chance(30) => {
+                    self.note("jump to latest".to_owned());
+                    self.input(ModelInput::Ui(UiAction::JumpToLatest));
+                }
+                _ => self.server_op(),
+            }
+        }
+        let mut pages = self.late.take().unwrap_or_default();
+        while !pages.is_empty() {
+            let h = pages.remove(self.rng.index(pages.len()));
+            self.note(format!("page before {:?} arrives", h.before_id));
+            self.input(ModelInput::HistoryLoaded(h));
+        }
+    }
+
+    /// Moves one of the newest messages of another Topic of the Channel into `conv`.
+    fn move_into(&mut self, conv: &ConversationKey) {
+        let target = place_of(conv);
+        let Place::Channel { stream_id, .. } = &target else {
+            return;
+        };
+        let candidates: Vec<u64> = self
+            .server
+            .messages
+            .values()
+            .filter(|m| m.place.stream_id() == Some(*stream_id) && m.place != target)
+            .map(|m| m.id)
+            .collect();
+        if let Some(&id) = self.rng.pick(&candidates) {
+            self.move_ids(vec![id], id, target);
+        }
+    }
+
     fn random_conversation(&mut self) -> ConversationKey {
+        if self.deep && self.rng.chance(75) {
+            return self.deep_place().conversation();
+        }
         match self.random_place() {
             Some(place) => place.conversation(),
             None => ConversationKey::direct_message([UserId(ME)]),
@@ -860,7 +1024,7 @@ impl Trial {
         let Some(place) = place.or_else(|| self.random_place()) else {
             return;
         };
-        if self.server.count_in(&place) >= MAX_PER_CONVERSATION {
+        if !(self.deep && place.is_deep()) && self.server.count_in(&place) >= MAX_PER_CONVERSATION {
             return;
         }
         let sender = match &place {
@@ -1037,7 +1201,38 @@ impl Trial {
             stream_id: new_stream.unwrap_or(stream_id),
             topic: new_topic.clone().unwrap_or_else(|| topic.clone()),
         };
-        if self.server.count_in(&target) + ids.len() > MAX_PER_CONVERSATION {
+        self.move_ids(ids, anchor, target);
+    }
+
+    /// Moves `ids`, which share a Topic, to `target`. The event names `anchor`.
+    fn move_ids(&mut self, ids: Vec<u64>, anchor: u64, target: Place) {
+        let Some(Place::Channel { stream_id, topic }) =
+            self.server.messages.get(&anchor).map(|m| m.place.clone())
+        else {
+            return;
+        };
+        let Place::Channel {
+            stream_id: to_stream,
+            topic: to_topic,
+        } = target.clone()
+        else {
+            return;
+        };
+        let new_stream = (to_stream != stream_id).then_some(to_stream);
+        let new_topic = (to_topic != topic).then_some(to_topic);
+        if self.deep && target.is_deep() {
+            // The client fetches the newest page after a move. It cannot learn that an older
+            // message has joined the part of the Topic it shows.
+            let conv = target.conversation();
+            let recent: Vec<u64> = self.server.in_conversation(&conv).map(|m| m.id).collect();
+            let oldest = recent.len().saturating_sub(MAX_PER_CONVERSATION);
+            if recent
+                .get(oldest)
+                .is_some_and(|min| ids.iter().any(|id| id < min))
+            {
+                return;
+            }
+        } else if self.server.count_in(&target) + ids.len() > MAX_PER_CONVERSATION {
             return;
         }
         self.tick_clock();
@@ -1462,7 +1657,7 @@ impl Trial {
             .server
             .subscribed()
             .into_iter()
-            .filter(|c| Some(*c) != active)
+            .filter(|c| Some(*c) != active && !(self.deep && *c == DEEP.0))
             .collect();
         if channels.len() < 2 {
             return;
@@ -1592,6 +1787,29 @@ impl Trial {
         self.input(ModelInput::Tick { now_ms: now });
     }
 
+    /// Deletes every message the window shows.
+    fn delete_window(&mut self) {
+        let ids: Vec<u64> = self.acct().messages.iter().map(|m| m.id.0).collect();
+        let Some(place) = ids
+            .first()
+            .and_then(|id| self.server.messages.get(id))
+            .map(|m| m.place.clone())
+        else {
+            return;
+        };
+        for id in &ids {
+            self.server.messages.remove(id);
+        }
+        self.note(format!("delete the window, {} messages", ids.len()));
+        self.deliver(ZulipEvent::DeleteMessage {
+            message_ids: ids,
+            message_id: None,
+            message_type: Some("stream".to_owned()),
+            stream_id: place.stream_id(),
+            topic: None,
+        });
+    }
+
     /// One server-side change, delivered live if online.
     fn server_op(&mut self) {
         match self.rng.below(100) {
@@ -1630,15 +1848,7 @@ impl Trial {
             let prefer = active.clone().filter(|_| self.rng.chance(60));
             match self.rng.below(10) {
                 0..4 => {
-                    let place = prefer.as_ref().map(|conv| match conv {
-                        ConversationKey::ChannelTopic { channel_id, topic } => Place::Channel {
-                            stream_id: channel_id.0,
-                            topic: topic.clone(),
-                        },
-                        ConversationKey::DirectMessage(users) => {
-                            Place::Direct(users.iter().map(|u| u.0).collect())
-                        }
-                    });
+                    let place = prefer.as_ref().map(place_of);
                     self.new_message(place);
                 }
                 4..6 => self.delete(prefer.as_ref()),
@@ -1654,6 +1864,15 @@ impl Trial {
     }
 
     fn step(&mut self) {
+        if self.rng.chance(if self.deep { 40 } else { 5 }) {
+            match self.rng.below(100) {
+                0..45 => self.page_back(false),
+                45..98 => self.page_back(true),
+                _ if self.deep => self.delete_window(),
+                _ => {}
+            }
+            return;
+        }
         match self.rng.below(100) {
             0..80 => self.server_op(),
             80..86 => {
@@ -1675,7 +1894,10 @@ impl Trial {
         let fresh_state =
             fresh_client(&self.server, &self.account, ev.active_conversation.as_ref());
         let fresh = first(&fresh_state);
-        if let Err(why) = compare(ev, fresh, &self.server) {
+        if let Err(why) = compare(ev, fresh, &self.server, self.deep) {
+            self.fail(step, &why);
+        }
+        if let Err(why) = compare_window(ev, &self.server, step.is_multiple_of(10)) {
             self.fail(step, &why);
         }
         let expected: BTreeMap<ConversationKey, Vec<(UserId, u64)>> = self
@@ -1716,8 +1938,18 @@ impl Trial {
     }
 }
 
-fn run_trial(seed: u64) {
-    let mut trial = Trial::new(seed);
+fn place_of(conv: &ConversationKey) -> Place {
+    match conv {
+        ConversationKey::ChannelTopic { channel_id, topic } => Place::Channel {
+            stream_id: channel_id.0,
+            topic: topic.clone(),
+        },
+        ConversationKey::DirectMessage(users) => Place::Direct(users.iter().map(|u| u.0).collect()),
+    }
+}
+
+fn run_trial(seed: u64, deep: bool) {
+    let mut trial = Trial::new(seed, deep);
     trial.check(0);
     for step in 1..=OPS {
         trial.step();
@@ -1725,16 +1957,26 @@ fn run_trial(seed: u64) {
     }
 }
 
-#[test]
-fn event_driven_state_matches_a_fresh_resync() {
-    if let Some(seed) = std::env::var("RESYNC_SEED")
-        .ok()
-        .and_then(|s| s.parse().ok())
-    {
-        run_trial(seed);
+fn run_trials(default: u64, deep: bool) {
+    let var = |name| std::env::var(name).ok().and_then(|s| s.parse().ok());
+    if let Some(seed) = var("RESYNC_SEED") {
+        run_trial(seed, deep);
         return;
     }
-    for trial in 0..TRIALS {
-        run_trial(0x5EED_0000_0000_0000 ^ trial.wrapping_mul(0x9E37_79B9));
+    for trial in 0..var("RESYNC_TRIALS").unwrap_or(default) {
+        run_trial(
+            0x5EED_0000_0000_0000 ^ trial.wrapping_mul(0x9E37_79B9),
+            deep,
+        );
     }
+}
+
+#[test]
+fn event_driven_state_matches_a_fresh_resync() {
+    run_trials(TRIALS, false);
+}
+
+#[test]
+fn a_window_that_outgrows_its_capacity_has_no_holes() {
+    run_trials(DEEP_TRIALS, true);
 }

@@ -161,6 +161,9 @@ pub struct ComposerState {
     pub last_emitted_body: String,
     /// The Topic name last sent as `SetNewTopicName`, or loaded from the model.
     pub last_emitted_topic: String,
+    /// The Account's send state, which can belong to another Draft than the one shown. Views go
+    /// through [`SendState::for_composer`] when they draw it, as the Draft can change without a
+    /// model sync.
     pub send_state: SendState,
     pub upload_state: UploadState,
     /// A failed edit, delete, or reaction, until dismissed.
@@ -581,10 +584,8 @@ impl PiluzViewState {
             c.mode = c.conversation.clone().map(ComposerMode::Reply);
             reload = true;
         }
-        let draft_key = c.mode.as_ref().map(ComposerMode::draft_key);
-        let send_state = acct.send_state.for_composer(draft_key.as_ref());
-        if c.send_state != *send_state {
-            c.send_state.clone_from(send_state);
+        if c.send_state != acct.send_state {
+            c.send_state.clone_from(&acct.send_state);
         }
         if c.upload_state != acct.upload_state {
             c.upload_state.clone_from(&acct.upload_state);
@@ -757,7 +758,7 @@ fn banners<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
     }
     let retry = t!(tr, "composer.retry");
     let dismiss = t!(tr, "composer.dismiss");
-    match &c.send_state {
+    match c.send_state.for_composer(v.active_draft_key().as_ref()) {
         SendState::Idle => {}
         SendState::Sending { .. } => out.push(banner(
             p,
@@ -766,19 +767,15 @@ fn banners<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
             t!(tr, "composer.sending"),
             false,
         )),
-        SendState::Failed { error, .. } => {
-            let key = v.active_draft_key();
-            let mut b = banner(p, "send-error", "alert", error, true);
-            if let Some(key) = key {
-                b = b.child(small_button(p, "retry", retry, retry, false).on_press(
-                    move |s: &mut S| {
-                        s.view_state_mut()
-                            .pending_actions
-                            .push(UiAction::RetrySend(key.clone()));
-                    },
-                ));
-            }
-            out.push(b);
+        SendState::Failed { key, error } => {
+            let key = key.clone();
+            out.push(banner(p, "send-error", "alert", error, true).child(
+                small_button(p, "retry", retry, retry, false).on_press(move |s: &mut S| {
+                    s.view_state_mut()
+                        .pending_actions
+                        .push(UiAction::RetrySend(key.clone()));
+                }),
+            ));
         }
     }
     match &c.upload_state {

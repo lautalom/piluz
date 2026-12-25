@@ -617,10 +617,12 @@ pub struct AccountState {
     /// Paging back dropped the newest messages from `messages`, so new ones are not added to
     /// it. [`crate::UiAction::JumpToLatest`] returns to them.
     pub detached_from_live: bool,
-    /// Why the last history fetch of the open Conversation failed.
+    /// Why the last history fetch of the open Conversation failed. It stays until every page that
+    /// failed has arrived.
     pub history_error: Option<String>,
-    /// The page to fetch again on the next change to [`ConnectionState::Connected`].
-    pub(crate) history_retry: Option<HistoryPage>,
+    /// The pages of the open Conversation that failed. They are fetched again on the next change
+    /// to [`ConnectionState::Connected`] or by [`crate::UiAction::RetryFailedFetches`].
+    pub(crate) history_retry: Vec<HistoryPage>,
     /// Messages of the feed views (Combined Feed, Starred, Mentions, Search), ascending by
     /// ID and capped at [`MESSAGE_WINDOW_CAPACITY`], newest kept.
     pub feed_messages: Vec<MessageView>,
@@ -634,6 +636,9 @@ pub struct AccountState {
     /// Channels whose Topic list could not be fetched, with the reason. They are fetched again
     /// on the next change to [`ConnectionState::Connected`].
     pub topics_errors: BTreeMap<ChannelId, String>,
+    /// Channels whose Topic list is being fetched. The supervisor drops these fetches when it
+    /// replaces its queue.
+    pub(crate) topics_pending: BTreeSet<ChannelId>,
     /// Pages on their way and the events to replay over them.
     pub(crate) page_fetches: PageFetches,
     /// `feed_messages` holds offline search results from the local cache.
@@ -704,12 +709,13 @@ impl AccountState {
             messages: MessageWindow::default(),
             detached_from_live: false,
             history_error: None,
-            history_retry: None,
+            history_retry: Vec::new(),
             feed_messages: Vec::new(),
             feed_loading: false,
             feed_generation: 0,
             feed_error: None,
             topics_errors: BTreeMap::new(),
+            topics_pending: BTreeSet::new(),
             page_fetches: PageFetches::default(),
             search_is_local: false,
             feed_dropped: BTreeSet::new(),
@@ -896,9 +902,8 @@ impl AccountState {
         if let Some(snapshot) = &reg.unread_msgs {
             unread.load_snapshot(snapshot, self.user_id);
         }
-        // Nothing in the sidebar would lead to these.
         for id in self.archived_channels.keys() {
-            unread.remove_channel(*id);
+            unread.set_channel_archived(*id, true);
         }
         self.unread = unread;
         self.star_writes.clear();
@@ -977,6 +982,7 @@ impl AccountState {
         } else {
             self.archived_channels.remove(&id);
         }
+        self.unread.set_channel_archived(id, dto.is_archived);
         self.channels.insert(
             id,
             ChannelSummary {
@@ -990,9 +996,9 @@ impl AccountState {
         );
     }
 
-    /// Hides an archived Channel with its Topics and unread messages, or brings an unarchived
-    /// one back. Returns whether that changed the known Channel `id`. Zulip marks the messages
-    /// of a Channel read when it is archived.
+    /// Hides an archived Channel with its Topics and unread counts, or brings an unarchived one
+    /// back. Returns whether that changed the known Channel `id`. Zulip's `do_deactivate_stream`
+    /// marks no message read, so the unread IDs are kept until it is unarchived.
     pub(crate) fn set_channel_archived(&mut self, id: ChannelId, archived: bool) -> bool {
         let Some(channel) = self.channels.get_mut(&id) else {
             return false;
@@ -1004,11 +1010,11 @@ impl AccountState {
             self.archived_channels.insert(id, channel.subscribed);
             channel.subscribed = false;
             self.topics.remove(&id);
-            self.unread.remove_channel(id);
         } else if self.archived_channels.remove(&id) == Some(true) {
             channel.subscribed = true;
             self.unread.set_channel_muted(id, channel.muted);
         }
+        self.unread.set_channel_archived(id, archived);
         true
     }
 

@@ -133,6 +133,32 @@ impl Client {
         })
     }
 
+    fn history_failed(&mut self, conversation: &ConversationKey, before: Option<u64>) {
+        let fx = self.run(ModelInput::HistoryFailed {
+            account: id(),
+            conversation: conversation.clone(),
+            before_id: before.map(MessageId),
+            error: "Timed out".to_owned(),
+        });
+        assert!(fx.is_empty());
+    }
+
+    fn reconnect(&mut self) -> Vec<Effect> {
+        self.connection(ConnectionState::Offline);
+        self.connection(ConnectionState::Connected)
+    }
+
+    fn cached(&mut self, conversation: &ConversationKey, ids: impl Iterator<Item = u64>) {
+        let view = |id| zmodel::MessageView::from_dto(&message(id), "https://chat.zune.test");
+        self.run(ModelInput::CachedMessagesLoaded(
+            zmodel::CachedMessagesLoaded {
+                account: id(),
+                conversation: conversation.clone(),
+                messages: ids.map(|id| view(id).unwrap()).collect(),
+            },
+        ));
+    }
+
     fn type_draft(&mut self, key: &DraftKey, text: &str) -> Vec<Effect> {
         self.ui(UiAction::EditDraft {
             key: key.clone(),
@@ -315,7 +341,8 @@ fn an_unchanged_draft_is_cleared_once_sent() {
 fn text_typed_while_sending_stays_in_the_draft() {
     for (typed, kept) in [
         ("hello\nnext thought", "next thought"),
-        ("hello, and more", ", and more"),
+        ("hello next", "next"),
+        ("hello\tnext", "\tnext"),
         // One line break joined the texts; the second one is the user's.
         ("hello\n\nnext", "\nnext"),
     ] {
@@ -331,6 +358,115 @@ fn text_typed_while_sending_stays_in_the_draft() {
             "the rest is saved"
         );
     }
+}
+
+#[test]
+fn a_draft_that_goes_on_from_the_sent_text_is_kept_whole() {
+    for (sent, typed) in [
+        ("hello", "hello, and more"),
+        ("hi", "hiking tomorrow?"),
+        ("no", "not yet"),
+        ("e", "e\u{301}clair"),
+        ("\u{1f44d}", "\u{1f44d}\u{1f3fd} great"),
+    ] {
+        let (mut client, key) = sending(sent);
+        client.type_draft(&key, typed);
+        let revision = client.acct().draft_revision;
+        assert!(client.sent(&key, Ok(200)).is_empty());
+        assert_eq!(client.draft(&key), Some(typed));
+        assert_eq!(client.acct().draft_revision, revision);
+        assert_eq!(client.acct().send_state, SendState::Idle);
+    }
+}
+
+#[test]
+fn a_failed_send_puts_the_text_back_into_an_emptied_draft() {
+    for blank in ["", " \n"] {
+        let (mut client, key) = sending("hello");
+        client.type_draft(&key, blank);
+        let revision = client.acct().draft_revision;
+        let fx = client.sent(&key, Err("Rate limited"));
+        assert!(
+            matches!(&fx[..], [Effect::PersistDraft { key: k, text, .. }] if *k == key && text.0 == "hello")
+        );
+        assert_eq!(client.draft(&key), Some("hello"));
+        assert_eq!(client.acct().draft_revision, revision + 1);
+
+        let fx = client.ui(UiAction::RetrySend(key.clone()));
+        assert!(matches!(
+            &fx[..],
+            [Effect::SendMessage { request, .. }] if request.content == "hello"
+        ));
+    }
+
+    // Text typed since is not overwritten.
+    for typed in ["hello", "another message"] {
+        let (mut client, key) = sending("hello");
+        client.type_draft(&key, typed);
+        let revision = client.acct().draft_revision;
+        assert!(client.sent(&key, Err("Rate limited")).is_empty());
+        assert_eq!(client.draft(&key), Some(typed));
+        assert_eq!(client.acct().draft_revision, revision);
+    }
+}
+
+#[test]
+fn emptying_a_draft_dismisses_its_failed_send() {
+    let (mut client, key) = sending("hello");
+    client.sent(&key, Err("Rate limited"));
+    client.type_draft(&draft_key("greetings"), "");
+    assert_eq!(client.acct().send_state.key(), Some(&key), "another Draft");
+    client.type_draft(&key, "");
+    assert_eq!(client.acct().send_state, SendState::Idle);
+}
+
+#[test]
+fn the_result_of_another_draft_does_not_end_a_running_send() {
+    let (mut client, key) = sending("hello");
+    let running = client.acct().send_state.clone();
+    for result in [Ok(200), Err("Rate limited")] {
+        assert!(client.sent(&draft_key("greetings"), result).is_empty());
+        assert_eq!(client.acct().send_state, running);
+    }
+    client.sent(&key, Ok(201));
+    assert_eq!(client.acct().send_state, SendState::Idle);
+    assert_eq!(client.draft(&key), None);
+}
+
+#[test]
+fn a_message_sent_from_a_detached_window_is_shown() {
+    let conv = topic("release");
+    let key = draft_key("release");
+    let send = |client: &mut Client, key: &DraftKey| {
+        client.type_draft(key, "hello");
+        client.ui(UiAction::SendDraft(key.clone()));
+    };
+    let mut client = Client::with_open(&conv, 1000..1050);
+    page_back(&mut client, &conv, 10);
+
+    // Neither a refused send nor one in another Conversation moves the window.
+    send(&mut client, &key);
+    let fx = client.sent(&key, Err("Rate limited"));
+    assert!(history_fetches(&fx).is_empty());
+    send(&mut client, &draft_key("greetings"));
+    let fx = client.sent(&draft_key("greetings"), Ok(1050));
+    assert!(history_fetches(&fx).is_empty());
+    assert!(client.acct().detached_from_live);
+
+    send(&mut client, &key);
+    let fx = client.sent(&key, Ok(1051));
+    assert_eq!(history_fetches(&fx), [Anchor::Newest]);
+    assert!(!client.acct().detached_from_live);
+    assert_eq!(client.draft(&key), None);
+    client.event(message_event(1051, &["read"]));
+    assert_eq!(client.window(), [1051], "shown before the page arrives");
+    client.newest(&conv, (1002..1052).map(message).collect());
+    assert_eq!(client.window(), (1002..1052).collect::<Vec<u64>>());
+
+    // An attached window has the message already.
+    send(&mut client, &key);
+    let fx = client.sent(&key, Ok(1052));
+    assert!(history_fetches(&fx).is_empty());
 }
 
 #[test]
@@ -419,40 +555,145 @@ fn a_failed_history_page_is_fetched_again_on_reconnect() {
     let conv = topic("release");
     let mut client = Client::new();
     client.open(&conv);
-    let failure = |error: &str| ModelInput::HistoryFailed {
-        account: id(),
-        conversation: topic("release"),
-        error: error.to_owned(),
-    };
-    assert!(client.run(failure("Timed out")).is_empty());
+    client.history_failed(&conv, None);
     assert_eq!(client.acct().history_error.as_deref(), Some("Timed out"));
 
     assert!(
         client.connection(ConnectionState::Connected).is_empty(),
         "already connected"
     );
-    client.connection(ConnectionState::Offline);
-    let fx = client.connection(ConnectionState::Connected);
+    let fx = client.reconnect();
     assert_eq!(history_fetches(&fx), [Anchor::Newest]);
     assert_eq!(client.acct().history_error, None);
     client.newest(&conv, vec![message(100)]);
 
     // An older page is asked for again with the same anchor, and only once.
     client.load_older(&conv, 100);
-    client.run(failure("Timed out"));
-    client.connection(ConnectionState::Offline);
-    let fx = client.connection(ConnectionState::Connected);
+    client.history_failed(&conv, Some(100));
+    let fx = client.reconnect();
     assert_eq!(history_fetches(&fx), [Anchor::Message(100)]);
     client.older(&conv, 100, vec![message(90)], false);
-    client.connection(ConnectionState::Offline);
-    let fx = client.connection(ConnectionState::Connected);
-    assert!(history_fetches(&fx).is_empty());
+    assert!(history_fetches(&client.reconnect()).is_empty());
     assert_eq!(client.window(), [90, 100]);
+    // Neither the failed fetch nor its repetition is still on its way.
+    assert!(history_fetches(&client.register(true, |_| {})).is_empty());
 
     // A failure for a Conversation that is no longer open shows nothing.
     client.open(&topic("greetings"));
-    client.run(failure("Timed out"));
+    client.history_failed(&conv, None);
     assert_eq!(client.acct().history_error, None);
+}
+
+#[test]
+fn a_failed_newest_page_is_not_forgotten_when_an_older_page_arrives() {
+    let conv = topic("release");
+    let mut client = Client::new();
+    client.open(&conv);
+    client.cached(&conv, 100..110);
+    client.load_older(&conv, 100);
+    client.history_failed(&conv, None);
+    // The older page is still in flight, with the events to replay over it.
+    client.event(json!({"type": "delete_message", "message_ids": [95]}));
+    client.older(&conv, 100, (90..100).map(message).collect(), false);
+    assert!(!client.window().contains(&95));
+    assert!(client.acct().messages.is_awaiting_resync());
+    assert_eq!(client.acct().history_error.as_deref(), Some("Timed out"));
+
+    assert_eq!(history_fetches(&client.reconnect()), [Anchor::Newest]);
+    client.newest(&conv, (100..120).map(message).collect());
+    assert_eq!(client.acct().history_error, None);
+    assert!(!client.acct().messages.is_awaiting_resync());
+}
+
+#[test]
+fn every_page_lost_in_an_outage_is_fetched_again() {
+    let conv = topic("release");
+    let mut client = Client::new();
+    client.open(&conv);
+    client.cached(&conv, 100..110);
+    client.load_older(&conv, 100);
+    client.history_failed(&conv, None);
+    client.history_failed(&conv, Some(100));
+    client.history_failed(&conv, Some(100));
+    let fx = client.reconnect();
+    assert_eq!(history_fetches(&fx), [Anchor::Newest, Anchor::Message(100)]);
+}
+
+#[test]
+fn a_page_that_failed_is_not_fetched_after_leaving_its_conversation() {
+    let conv = topic("release");
+    let mut client = Client::with_open(&conv, 100..101);
+    client.load_older(&conv, 100);
+    client.history_failed(&conv, Some(100));
+    client.open(&topic("greetings"));
+    assert!(history_fetches(&client.reconnect()).is_empty());
+}
+
+#[test]
+fn failed_fetches_are_retried_on_request_while_connected() {
+    let conv = topic("release");
+    let mut client = Client::with_open(&conv, 100..101);
+    client.load_older(&conv, 100);
+    client.history_failed(&conv, Some(100));
+    client.run(ModelInput::TopicsFailed {
+        account: id(),
+        channel_id: ChannelId(2),
+        error: "Rate limited".to_owned(),
+    });
+    client.connection(ConnectionState::Offline);
+    assert!(client.ui(UiAction::RetryFailedFetches).is_empty());
+    assert!(client.acct().history_error.is_some(), "kept for later");
+
+    client.app.accounts[0].connection = ConnectionState::Connected;
+    let fx = client.ui(UiAction::RetryFailedFetches);
+    assert_eq!(history_fetches(&fx), [Anchor::Message(100)]);
+    assert_eq!(topic_fetches(&fx), [2]);
+    assert_eq!(client.acct().history_error, None);
+    assert!(client.acct().topics_errors.is_empty());
+    assert!(client.ui(UiAction::RetryFailedFetches).is_empty(), "once");
+
+    client.ui(UiAction::OpenView(ActiveView::Mentions));
+    let generation = client.acct().feed_generation;
+    client.run(ModelInput::FeedFailed {
+        account: id(),
+        view: ActiveView::Mentions,
+        generation,
+        error: "Rate limited".to_owned(),
+    });
+    let fx = client.ui(UiAction::RetryFailedFetches);
+    assert_eq!(feed_generations(&fx), [generation + 1]);
+}
+
+#[test]
+fn an_offline_search_runs_on_the_server_after_reconnecting() {
+    let query = "hello".to_owned();
+    let view = ActiveView::Search {
+        query: query.clone(),
+    };
+    let searched_offline = || {
+        let mut client = Client::new();
+        client.connection(ConnectionState::Offline);
+        let fx = client.ui(UiAction::Search(query.clone()));
+        assert!(matches!(&fx[..], [Effect::SearchLocal { .. }]));
+        client.run(ModelInput::LocalSearchLoaded {
+            account: id(),
+            query: query.clone(),
+            messages: Vec::new(),
+        });
+        assert!(client.acct().search_is_local);
+        client
+    };
+    let mut client = searched_offline();
+    let fx = client.connection(ConnectionState::Connected);
+    assert!(matches!(&fx[..], [Effect::FetchFeed { view: v, .. }] if *v == view));
+    client.feed(view, vec![message(100)]);
+    assert!(!client.acct().search_is_local);
+    assert_eq!(client.acct().feed_messages.len(), 1);
+    assert!(feed_generations(&client.reconnect()).is_empty());
+
+    // A registration connects the Account as well.
+    let mut client = searched_offline();
+    assert_eq!(feed_generations(&client.register(true, |_| {})).len(), 1);
 }
 
 #[test]
@@ -504,6 +745,7 @@ fn debug_output_of_the_failures_names_no_topic_or_query() {
         ModelInput::HistoryFailed {
             account: id(),
             conversation: topic("swordfish"),
+            before_id: Some(MessageId(7)),
             error: "Timed out".to_owned(),
         },
         ModelInput::FeedFailed {
@@ -709,6 +951,103 @@ fn a_refused_visibility_change_restores_the_previous_policy() {
 }
 
 #[test]
+fn a_new_registration_outranks_a_late_refusal() {
+    let mut client = Client::with_open(&topic("release"), 100..101);
+    let star = client.ui(UiAction::ToggleStar(MessageId(100)));
+    client.ui(UiAction::SetTopicVisibility {
+        channel_id: ChannelId(4),
+        topic: "rich-content".to_owned(),
+        policy: VisibilityPolicy::Muted,
+    });
+    // The server did both before it answered with an error.
+    client.register(true, |raw| {
+        raw["starred_messages"] = json!([100]);
+        for t in raw["user_topics"].as_array_mut().unwrap() {
+            if t["topic_name"] == "rich-content" {
+                t["visibility_policy"] = json!(1);
+            }
+        }
+    });
+    client.flags_result(&star, Err("Timed out"));
+    client.run(ModelInput::TopicVisibilityUpdated {
+        account: id(),
+        channel_id: ChannelId(4),
+        topic: "rich-content".to_owned(),
+        previous_policy: VisibilityPolicy::Followed,
+        result: Err("Timed out".to_owned()),
+    });
+    assert!(client.acct().starred_ids.contains(&MessageId(100)));
+    assert_eq!(
+        client
+            .acct()
+            .unread
+            .topic_policy(ChannelId(4), "rich-content"),
+        VisibilityPolicy::Muted
+    );
+}
+
+#[test]
+fn a_refused_read_does_not_bring_back_a_mention_that_was_edited_out() {
+    let mut client = Client::with_open(&topic("release"), 100..101);
+    let (mentions, count) = {
+        let unread = &client.acct().unread;
+        (unread.mention_ids(), unread.mention_count())
+    };
+    client.event(message_event(101, &["mentioned"]));
+    client.event(message_event(102, &["topic_wildcard_mentioned"]));
+    client.event(message_event(103, &[]));
+    client.event(message_event(104, &[]));
+    let fx = client.ui(UiAction::MarkMessagesRead(ids(&[101, 102, 103, 104])));
+    for (message, flags) in [
+        (101, json!([])),
+        (102, json!([])),
+        (103, json!(["mentioned"])),
+        (104, json!(["stream_wildcard_mentioned"])),
+    ] {
+        client.event(json!({
+            "type": "update_message", "message_id": message, "message_ids": [message],
+            "stream_id": GENERAL, "rendered_content": "<p>edited</p>", "flags": flags
+        }));
+    }
+    client.flags_result(&fx, Err("Refused"));
+    let unread = &client.acct().unread;
+    assert!((101..105).all(|id| unread.is_unread(MessageId(id))));
+    assert_eq!(
+        unread.mention_ids(),
+        [mentions, ids(&[103])].concat(),
+        "an edit can add a mention as well"
+    );
+    assert_eq!(unread.mention_count(), count + 2);
+}
+
+#[test]
+fn a_refused_read_follows_its_message_to_another_topic() {
+    let mut client = Client::with_open(&topic("release"), 100..101);
+    client.event(message_event(101, &[]));
+    let fx = client.ui(UiAction::MarkMessagesRead(ids(&[101])));
+    client.event(moved(&[101], "release", "design"));
+    client.flags_result(&fx, Err("Refused"));
+    let unread = &client.acct().unread;
+    assert_eq!(unread.unread_ids(&topic("design")), ids(&[101]));
+    assert!(unread.unread_ids(&topic("release")).is_empty());
+}
+
+#[test]
+fn a_refused_read_in_a_channel_the_user_left_restores_nothing() {
+    let mut client = Client::with_open(&topic("release"), 100..101);
+    client.event(message_event(101, &[]));
+    let fx = client.ui(UiAction::MarkMessagesRead(ids(&[101])));
+    client.event(json!({
+        "type": "subscription", "op": "remove",
+        "subscriptions": [{"stream_id": GENERAL, "name": "general"}]
+    }));
+    let unread = client.app.total_unread();
+    client.flags_result(&fx, Err("Refused"));
+    assert!(!client.acct().unread.is_unread(MessageId(101)));
+    assert_eq!(client.app.total_unread(), unread);
+}
+
+#[test]
 fn a_reaction_is_taken_back_from_a_feed_view() {
     let mut client = Client::new();
     client.ui(UiAction::OpenView(ActiveView::CombinedFeed));
@@ -740,15 +1079,7 @@ fn an_older_page_removes_the_cached_messages_it_lacks() {
     let conv = topic("release");
     let mut client = Client::with_open(&conv, 100..110);
     // Cached rows, of which the server has deleted 82 and 84.
-    let cached = [70, 80, 82, 84, 90]
-        .map(|id| zmodel::MessageView::from_dto(&message(id), "https://chat.zune.test").unwrap());
-    client.run(ModelInput::CachedMessagesLoaded(
-        zmodel::CachedMessagesLoaded {
-            account: id(),
-            conversation: conv.clone(),
-            messages: cached.to_vec(),
-        },
-    ));
+    client.cached(&conv, [70, 80, 82, 84, 90].into_iter());
     client.load_older(&conv, 100);
     // Moved into the Conversation after the server built the page.
     client.event(moved(&[85], "greetings", "release"));
@@ -891,6 +1222,122 @@ fn reopening_or_a_newest_page_that_meets_the_window_ends_the_detachment() {
     assert!(!client.acct().detached_from_live);
     client.newest(&conv, (1000..1050).map(message).collect());
     assert_eq!(client.window(), (1000..1050).collect::<Vec<u64>>());
+}
+
+/// A window of messages 600 to 999, detached from the live edge at 1049.
+fn detached(conv: &ConversationKey) -> Client {
+    let mut client = Client::with_open(conv, 1000..1050);
+    page_back(&mut client, conv, 8);
+    assert_eq!(client.window(), (600..1000).collect::<Vec<u64>>());
+    assert!(client.acct().detached_from_live);
+    client
+}
+
+#[test]
+fn a_message_that_overtakes_the_page_ending_a_detachment_is_not_lost() {
+    let conv = topic("release");
+    let mut client = detached(&conv);
+    let fx = client.event(moved(&[1020], "greetings", "release"));
+    assert_eq!(history_fetches(&fx), [Anchor::Newest]);
+    // The server builds the page, up to 1049, before it accepts 1050.
+    client.event(message_event(1050, &["read"]));
+    let fx = client.newest(&conv, (999..1050).map(message).collect());
+    assert_eq!(history_fetches(&fx), [Anchor::Newest], "1050 is missing");
+    assert!(client.acct().detached_from_live);
+    client.event(message_event(1051, &["read"]));
+    assert!(!client.window().contains(&1051), "not next to a hole");
+
+    let fx = client.newest(&conv, (1002..1052).map(message).collect());
+    assert!(history_fetches(&fx).is_empty());
+    assert!(!client.acct().detached_from_live);
+    client.event(message_event(1052, &["read"]));
+    assert_eq!(client.window(), (653..1053).collect::<Vec<u64>>());
+
+    // A message that the page has, or that is gone again, does not keep the window detached.
+    let mut client = detached(&conv);
+    client.event(moved(&[1020], "greetings", "release"));
+    client.event(message_event(1050, &["read"]));
+    client.event(message_event(1051, &["read"]));
+    client.event(json!({"type": "delete_message", "message_ids": [1051]}));
+    let fx = client.newest(&conv, (999..1051).map(message).collect());
+    assert!(history_fetches(&fx).is_empty());
+    assert!(!client.acct().detached_from_live);
+}
+
+#[test]
+fn a_detached_window_that_loses_every_message_returns_to_the_newest() {
+    let conv = topic("release");
+    let all: Vec<u64> = (600..1000).collect();
+    type Empty<'a> = &'a dyn Fn(&mut Client) -> Vec<Effect>;
+    let empty_it: [Empty; 3] = [
+        &|client| client.event(json!({"type": "delete_message", "message_ids": all})),
+        &|client| client.event(moved(&all, "release", "greetings")),
+        // The server has nothing left before message 1000.
+        &|client| {
+            client.load_older(&conv, 1000);
+            client.older(&conv, 1000, Vec::new(), true)
+        },
+    ];
+    for (i, empty) in empty_it.into_iter().enumerate() {
+        let mut client = detached(&conv);
+        let fx = empty(&mut client);
+        assert!(client.window().is_empty(), "case {i}");
+        assert!(!client.acct().detached_from_live, "case {i}");
+        assert_eq!(history_fetches(&fx), [Anchor::Newest], "case {i}");
+        client.event(message_event(1050, &["read"]));
+        assert_eq!(client.window(), [1050], "case {i}");
+        client.newest(&conv, (1000..1051).map(message).collect());
+        assert_eq!(client.window(), (1000..1051).collect::<Vec<u64>>());
+    }
+
+    // One message left keeps the window where the user is reading.
+    let mut client = detached(&conv);
+    let fx = client.event(json!({"type": "delete_message", "message_ids": all[1..]}));
+    assert!(history_fetches(&fx).is_empty());
+    assert!(client.acct().detached_from_live);
+}
+
+#[test]
+fn an_older_page_is_added_only_next_to_the_window() {
+    let conv = topic("release");
+    let older = || (90..100).map(message).collect::<Vec<_>>();
+    // The message it was asked to end before is gone, so the page is next to 101.
+    let mut client = Client::with_open(&conv, 100..110);
+    client.load_older(&conv, 100);
+    client.event(json!({"type": "delete_message", "message_ids": [100]}));
+    client.older(&conv, 100, older(), false);
+    assert_eq!(
+        client.window(),
+        [(90..100), (101..110)].map(Vec::from_iter).concat()
+    );
+
+    // The window was filled anew, hundreds of messages later.
+    let mut client = Client::with_open(&conv, 100..110);
+    client.load_older(&conv, 100);
+    client.ui(UiAction::JumpToLatest);
+    client.newest(&conv, (1000..1050).map(message).collect());
+    let fx = client.older(&conv, 100, older(), false);
+    assert_eq!(client.window(), (1000..1050).collect::<Vec<u64>>());
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, Effect::PersistMessages { messages, .. } if messages.len() == 10)),
+        "saved all the same"
+    );
+}
+
+#[test]
+fn cached_rows_detach_a_full_window_and_do_not_join_a_detached_one() {
+    let conv = topic("release");
+    let mut client = Client::with_open(&conv, 1000..1050);
+    page_back(&mut client, &conv, 7);
+    assert!(!client.acct().detached_from_live, "exactly full");
+    client.cached(&conv, 640..650);
+    assert!(client.acct().detached_from_live);
+    assert_eq!(client.window(), (640..1040).collect::<Vec<u64>>());
+
+    // Rows on both sides of the gap at 1040.
+    client.cached(&conv, 1030..1050);
+    assert_eq!(client.window(), (640..1040).collect::<Vec<u64>>());
 }
 
 fn page_back_once_more(client: &mut Client, conv: &ConversationKey) {
@@ -1057,6 +1504,77 @@ fn a_message_moved_away_and_back_is_kept_by_the_page() {
 }
 
 #[test]
+fn a_page_given_up_leaves_the_events_of_another_page() {
+    let conv = topic("release");
+    let mut client = Client::with_open(&conv, 1000..1050);
+    client.event(moved(&[1020], "greetings", "release"));
+    let react = |client: &mut Client, op: &str| {
+        client.event(json!({
+            "type": "reaction", "op": op, "message_id": 1040, "user_id": 8,
+            "emoji_name": "tada", "emoji_code": "1f389", "reaction_type": "unicode_emoji"
+        }));
+    };
+    react(&mut client, "add");
+    client.load_older(&conv, 1000);
+    client.event(json!({"type": "delete_message", "message_ids": [980]}));
+    // 2,001 changes since the newest page was requested, one more than are kept.
+    for i in 0..1_999 {
+        react(&mut client, if i % 2 == 0 { "remove" } else { "add" });
+    }
+    client.newest(&conv, (1000..1050).map(message).collect());
+    client.older(&conv, 1000, (950..1000).map(message).collect(), false);
+    let expected: Vec<u64> = (950..1050).filter(|id| *id != 980).collect();
+    assert_eq!(client.window(), expected);
+}
+
+#[test]
+fn a_late_page_from_an_earlier_visit_keeps_newer_cached_messages() {
+    let conv = topic("release");
+    let mut client = Client::new();
+    client.open(&conv);
+    client.open(&topic("greetings"));
+    client.event(message_event(101, &["read"]));
+    client.event(message_event(102, &["read"]));
+    client.event(json!({"type": "delete_message", "message_ids": [102]}));
+    client.open(&conv);
+    client.event(message_event(103, &["read"]));
+    // The first page reaches 100. The server built it before 101.
+    let fx = client.newest(&conv, (90..101).map(message).collect());
+    assert!(matches!(
+        &fx[..],
+        [Effect::ReconcileCachedMessages { keep_live_ids, .. }] if *keep_live_ids == ids(&[101, 103])
+    ));
+
+    // Messages that the page has are not listed twice.
+    let fx = client.newest(&conv, (90..104).map(message).collect());
+    assert!(matches!(&fx[..], [Effect::PersistMessages { .. }]));
+    client.register(false, |_| {});
+    client.event(message_event(104, &["read"]));
+    let fx = client.newest(&conv, (90..105).map(message).collect());
+    assert!(matches!(
+        &fx[..],
+        [Effect::ReconcileCachedMessages { keep_live_ids, .. }] if keep_live_ids.is_empty()
+    ));
+}
+
+#[test]
+fn a_move_to_an_unknown_channel_does_not_name_it_after_the_old_one() {
+    let conv = topic("release");
+    let mut client = Client::with_open(&conv, 100..101);
+    client.load_older(&conv, 100);
+    client.event(json!({
+        "type": "update_message", "message_id": 90, "message_ids": [90], "stream_id": GENERAL,
+        "new_stream_id": 777, "orig_subject": "release"
+    }));
+    let fx = client.older(&conv, 100, vec![message(90)], false);
+    assert!(!client.acct().channels.contains_key(&ChannelId(777)));
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        Effect::PersistMessages { messages, .. } if messages[0].stream_id == Some(777)
+    )));
+}
+
+#[test]
 fn events_received_before_a_fetch_are_not_replayed_over_it() {
     let conv = topic("release");
     let mut client = Client::with_open(&conv, 100..101);
@@ -1123,6 +1641,43 @@ fn a_planned_replacement_keeps_the_feed_and_the_open_messages() {
 }
 
 #[test]
+fn a_planned_replacement_fetches_only_the_topic_lists_it_lacks() {
+    let mut client = Client::new();
+    let loaded = |client: &mut Client, channel| {
+        client.run(ModelInput::TopicsLoaded(zmodel::TopicsLoaded {
+            account: id(),
+            channel_id: ChannelId(channel),
+            topics: Vec::new(),
+        }));
+    };
+    assert_eq!(
+        topic_fetches(&client.register(true, |_| {})),
+        [1, 2, 3, 4],
+        "still on their way"
+    );
+    for channel in 1..=4 {
+        loaded(&mut client, channel);
+    }
+    assert!(topic_fetches(&client.register(true, |_| {})).is_empty());
+
+    client.run(ModelInput::TopicsFailed {
+        account: id(),
+        channel_id: ChannelId(2),
+        error: "Rate limited".to_owned(),
+    });
+    assert_eq!(topic_fetches(&client.register(true, |_| {})), [2]);
+    loaded(&mut client, 2);
+    // The deletion refreshes a list that the supervisor then drops with the old queue.
+    client.event(json!({
+        "type": "delete_message", "message_ids": [100], "stream_id": GENERAL
+    }));
+    assert_eq!(topic_fetches(&client.register(true, |_| {})), [GENERAL]);
+    loaded(&mut client, GENERAL);
+
+    assert_eq!(topic_fetches(&client.register(false, |_| {})), [1, 2, 3, 4]);
+}
+
+#[test]
 fn a_feed_page_of_an_earlier_fetch_is_dropped() {
     let mut client = Client::new();
     client.ui(UiAction::OpenView(ActiveView::CombinedFeed));
@@ -1176,8 +1731,13 @@ fn archived_channels_are_hidden_until_they_are_unarchived() {
         sidebar_changes(&fx)[..],
         [SidebarChange::UpsertChannel(c)] if c.id == general && c.subscribed
     ));
+    assert_eq!(
+        client.acct().unread.channel_unread_count(general),
+        2,
+        "the unread messages of the registration"
+    );
     client.event(message_event(100, &[]));
-    assert_eq!(client.acct().unread.channel_unread_count(general), 1);
+    assert_eq!(client.acct().unread.channel_unread_count(general), 3);
 
     let fx = client.event(archived(true));
     assert!(!client.acct().channels[&general].subscribed);
@@ -1188,6 +1748,134 @@ fn archived_channels_are_hidden_until_they_are_unarchived() {
         [SidebarChange::UpsertChannel(c)] if !c.subscribed
     ));
     assert!(client.event(archived(true)).is_empty(), "no change");
+}
+
+fn archive(value: bool) -> Value {
+    json!({
+        "type": "stream", "op": "update", "stream_id": GENERAL, "name": "general",
+        "property": "is_archived", "value": value
+    })
+}
+
+/// Every count that a Channel's unread messages add to.
+fn counts(client: &Client) -> (usize, usize, usize, usize, Vec<MessageId>, usize) {
+    let unread = &client.acct().unread;
+    (
+        client.app.total_unread(),
+        unread.channel_unread_count(ChannelId(GENERAL)),
+        unread.topic_unread_count(ChannelId(GENERAL), "release"),
+        unread.mention_count(),
+        unread.mention_ids(),
+        unread.inbox_entries().len(),
+    )
+}
+
+#[test]
+fn unread_messages_come_back_when_a_channel_is_unarchived() {
+    let mut client = Client::with_open(&topic("greetings"), 90..91);
+    let outside = {
+        let unread = &client.acct().unread;
+        let total = client.app.total_unread();
+        total - unread.channel_unread_count(ChannelId(GENERAL))
+    };
+    client.event(message_event(100, &["mentioned"]));
+    client.event(message_event(101, &["topic_wildcard_mentioned"]));
+    let before = counts(&client);
+    let fx = client.event(archive(true));
+    let archived = counts(&client);
+    assert_eq!((archived.0, archived.1, archived.2), (outside, 0, 0));
+    assert_eq!(archived.3, before.3 - 2);
+    assert!(!archived.4.contains(&MessageId(100)));
+    assert!(archived.5 < before.5);
+    let unread = &client.acct().unread;
+    assert!(!unread.topic_has_mention(ChannelId(GENERAL), "release"));
+    assert!(unread.channel_unread_ids(ChannelId(GENERAL)).is_empty());
+    assert!(fx.contains(&Effect::SetTrayBadge {
+        count: u32::try_from(outside).unwrap()
+    }));
+
+    client.event(archive(false));
+    assert_eq!(counts(&client), before);
+
+    // The same when the registration already lists the Channel as archived.
+    client.register(false, |raw| {
+        for sub in raw["subscriptions"].as_array_mut().unwrap() {
+            if sub["stream_id"] == GENERAL {
+                sub["is_archived"] = json!(true);
+            }
+        }
+    });
+    assert_eq!(counts(&client).0, outside);
+    client.event(archive(false));
+    assert!(client.app.total_unread() > outside);
+}
+
+#[test]
+fn live_events_in_an_archived_channel_do_not_count_until_it_is_unarchived() {
+    let mut client = Client::with_open(&topic("release"), 100..101);
+    client.event(message_event(101, &[]));
+    let before = counts(&client);
+    client.event(archive(true));
+    let archived = counts(&client);
+    let badge = |fx: &[Effect]| fx.iter().any(|e| matches!(e, Effect::SetTrayBadge { .. }));
+
+    let fx = client.event(message_event(102, &["mentioned"]));
+    assert!(!badge(&fx));
+    assert_eq!(counts(&client), archived);
+    let fx = client.event(json!({
+        "type": "update_message_flags", "op": "remove", "flag": "read", "messages": [100],
+        "all": false, "message_details": {
+            "100": {"type": "stream", "stream_id": GENERAL, "topic": "release", "mentioned": true}
+        }
+    }));
+    assert!(!badge(&fx));
+    assert_eq!(counts(&client), archived);
+    // Read on another device while archived.
+    client.event(json!({
+        "type": "update_message_flags", "op": "add", "flag": "read", "messages": [101],
+        "all": false
+    }));
+    assert_eq!(counts(&client), archived);
+
+    client.event(archive(false));
+    let after = counts(&client);
+    assert_eq!((after.0, after.1), (before.0 + 1, before.1 + 1));
+    assert_eq!(after.3, before.3 + 2);
+    assert_eq!(
+        client.acct().unread.unread_ids(&topic("release")),
+        ids(&[100, 102])
+    );
+
+    // A move into it hides the message, and a move out of it shows the message again.
+    client.event(archive(true));
+    let mut elsewhere = message_event(105, &[]);
+    elsewhere["message"]["stream_id"] = json!(2);
+    client.event(elsewhere);
+    assert_eq!(client.app.total_unread(), archived.0 + 1);
+    let move_to = |from: u64, to: u64| {
+        json!({
+            "type": "update_message", "message_id": 105, "message_ids": [105],
+            "stream_id": from, "new_stream_id": to, "orig_subject": "release"
+        })
+    };
+    client.event(move_to(2, GENERAL));
+    assert_eq!(client.app.total_unread(), archived.0);
+    client.event(move_to(GENERAL, 2));
+    assert_eq!(client.app.total_unread(), archived.0 + 1);
+    client.event(move_to(2, GENERAL));
+    client.event(archive(false));
+    assert_eq!(client.app.total_unread(), after.0 + 1);
+
+    // A deleted Channel leaves nothing behind that would hide a later one.
+    client.event(archive(true));
+    client.event(json!({"type": "stream", "op": "delete", "stream_ids": [GENERAL]}));
+    assert_eq!(client.app.total_unread(), archived.0);
+    client.event(json!({
+        "type": "subscription", "op": "add",
+        "subscriptions": [{"stream_id": GENERAL, "name": "general"}]
+    }));
+    client.event(message_event(110, &[]));
+    assert_eq!(client.app.total_unread(), archived.0 + 1);
 }
 
 #[test]

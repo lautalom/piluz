@@ -56,6 +56,9 @@ struct PendingRead {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UnreadTracker {
     muted_channels: BTreeSet<ChannelId>,
+    /// Channels whose unread messages are kept but left out of every count, mention list, and
+    /// Inbox entry until they are unarchived.
+    archived_channels: BTreeSet<ChannelId>,
     topic_policies: BTreeMap<(ChannelId, String), VisibilityPolicy>,
     channel_unreads: BTreeMap<(ChannelId, String), BTreeSet<MessageId>>,
     dm_unreads: BTreeMap<Vec<UserId>, BTreeSet<MessageId>>,
@@ -125,6 +128,31 @@ impl UnreadTracker {
 
     pub fn is_channel_muted(&self, channel: ChannelId) -> bool {
         self.muted_channels.contains(&channel)
+    }
+
+    /// Leaves the unread messages of an archived Channel out of the counts, or counts them again.
+    /// Archiving marks nothing read on the server, so the message IDs are kept.
+    pub fn set_channel_archived(&mut self, channel: ChannelId, archived: bool) {
+        if archived {
+            self.archived_channels.insert(channel);
+        } else {
+            self.archived_channels.remove(&channel);
+        }
+    }
+
+    /// Whether unread messages of this Topic count: it is not muted and its Channel is not
+    /// archived.
+    fn topic_counts(&self, channel: ChannelId, topic: &str) -> bool {
+        !self.archived_channels.contains(&channel) && !self.is_topic_muted(channel, topic)
+    }
+
+    /// Whether `id` is unread and outside every archived Channel.
+    fn is_active(&self, id: MessageId) -> bool {
+        match self.locations.get(&id) {
+            Some(Location::Channel(channel, _)) => !self.archived_channels.contains(channel),
+            Some(Location::Direct(_)) => true,
+            None => false,
+        }
     }
 
     /// Forgets an unsubscribed Channel: its mute state and its unread messages. The server
@@ -292,6 +320,15 @@ impl UnreadTracker {
         }
     }
 
+    /// Updates the mention marks that [`rollback_read`](Self::rollback_read) would restore, after
+    /// an edit of a message whose read mark is pending.
+    pub fn set_pending_mentions(&mut self, id: MessageId, mentioned: bool, wildcard: bool) {
+        if let Some(pending) = self.pending_reads.get_mut(&id) {
+            pending.mentioned = mentioned;
+            pending.wildcard_mentioned = wildcard;
+        }
+    }
+
     /// The server accepted a pending read.
     pub fn confirm_read(&mut self, id: MessageId) {
         self.pending_reads.remove(&id);
@@ -370,7 +407,7 @@ impl UnreadTracker {
         })
     }
 
-    /// Every unread message ID, ascending.
+    /// Every unread message ID, ascending. Archived Channels are included.
     pub fn unread_message_ids(&self) -> Vec<MessageId> {
         self.locations.keys().copied().collect()
     }
@@ -380,12 +417,12 @@ impl UnreadTracker {
     pub fn mention_ids(&self) -> Vec<MessageId> {
         self.mentions
             .iter()
-            .filter(|id| self.locations.contains_key(id))
+            .filter(|id| self.is_active(**id))
             .copied()
             .collect()
     }
 
-    /// Unread IDs in one Conversation, ascending.
+    /// Unread IDs in one Conversation, ascending, also when its Channel is archived.
     pub fn unread_ids(&self, conversation: &ConversationKey) -> Vec<MessageId> {
         let set = match conversation {
             ConversationKey::ChannelTopic { channel_id, topic } => {
@@ -396,30 +433,35 @@ impl UnreadTracker {
         set.map(|s| s.iter().copied().collect()).unwrap_or_default()
     }
 
-    /// Unread messages in one Topic, counted whether or not the Topic is muted.
+    /// Unread messages in one Topic, counted whether or not the Topic is muted. Zero in an
+    /// archived Channel.
     pub fn topic_unread_count(&self, channel: ChannelId, topic: &str) -> usize {
+        if self.archived_channels.contains(&channel) {
+            return 0;
+        }
         self.channel_unreads
             .get(&(channel, topic_key(topic)))
             .map_or(0, BTreeSet::len)
     }
 
-    /// Unread messages in a Channel's unmuted Topics.
+    /// Unread messages in a Channel's unmuted Topics. Zero for an archived Channel.
     pub fn channel_unread_count(&self, channel: ChannelId) -> usize {
         self.channel_unreads
             .range((channel, String::new())..)
             .take_while(|((c, _), _)| *c == channel)
-            .filter(|((c, topic), _)| !self.is_topic_muted(*c, topic))
+            .filter(|((c, topic), _)| self.topic_counts(*c, topic))
             .map(|(_, set)| set.len())
             .sum()
     }
 
-    /// Unread message IDs in a Channel's unmuted Topics, ascending.
+    /// Unread message IDs in a Channel's unmuted Topics, ascending. None for an archived
+    /// Channel.
     pub fn channel_unread_ids(&self, channel: ChannelId) -> Vec<MessageId> {
         self.collect_channel_ids(channel, false)
     }
 
-    /// Unread message IDs in every Topic of a Channel, muted or not, ascending. For marking a
-    /// whole Channel as read on request.
+    /// Unread message IDs in every Topic of a Channel, muted, archived or not, ascending. For
+    /// marking a whole Channel as read on request.
     pub fn channel_all_unread_ids(&self, channel: ChannelId) -> Vec<MessageId> {
         self.collect_channel_ids(channel, true)
     }
@@ -429,7 +471,7 @@ impl UnreadTracker {
             .channel_unreads
             .range((channel, String::new())..)
             .take_while(|((c, _), _)| *c == channel)
-            .filter(|((c, topic), _)| include_muted || !self.is_topic_muted(*c, topic))
+            .filter(|((c, topic), _)| include_muted || self.topic_counts(*c, topic))
             .flat_map(|(_, set)| set.iter().copied())
             .collect();
         ids.sort_unstable();
@@ -444,11 +486,14 @@ impl UnreadTracker {
         ids.iter().any(|id| self.wildcard_mentions.contains(id))
     }
 
-    /// Whether an unread message in this Topic mentions the user directly or by group.
+    /// Whether an unread message in this Topic mentions the user directly or by group. False in
+    /// an archived Channel.
     pub fn topic_has_mention(&self, channel: ChannelId, topic: &str) -> bool {
-        self.channel_unreads
-            .get(&(channel, topic_key(topic)))
-            .is_some_and(|ids| self.any_mention(ids))
+        !self.archived_channels.contains(&channel)
+            && self
+                .channel_unreads
+                .get(&(channel, topic_key(topic)))
+                .is_some_and(|ids| self.any_mention(ids))
     }
 
     /// Whether an unread message in this Direct Message Conversation mentions the user
@@ -460,7 +505,7 @@ impl UnreadTracker {
     }
 
     /// Direct Message Conversations and unmuted Channel Topics with unread messages, newest
-    /// unread message first.
+    /// unread message first. Archived Channels are left out.
     pub fn inbox_entries(&self) -> Vec<InboxEntry> {
         let entry = |conversation: ConversationKey, ids: &BTreeSet<MessageId>| {
             let latest_unread_id = ids.last().copied()?;
@@ -480,7 +525,7 @@ impl UnreadTracker {
         let topics = self
             .channel_unreads
             .iter()
-            .filter(|((c, topic), _)| !self.is_topic_muted(*c, topic))
+            .filter(|((c, topic), _)| self.topic_counts(*c, topic))
             .filter_map(|(key, ids)| {
                 let name = self.topic_names.get(key).map_or(&key.1, |(_, n)| n);
                 entry(ConversationKey::channel_topic(key.0, name.clone()), ids)
@@ -495,33 +540,30 @@ impl UnreadTracker {
     }
 
     /// Unread mentions: direct and group mentions always, wildcard mentions only in unmuted
-    /// Conversations.
+    /// Conversations, and neither in archived Channels.
     pub fn mention_count(&self) -> usize {
         let wildcard = self
             .wildcard_mentions
             .iter()
             .filter(|id| !self.mentions.contains(id))
             .filter(|id| match self.locations.get(id) {
-                Some(Location::Channel(c, t)) => !self.is_topic_muted(*c, t),
+                Some(Location::Channel(c, t)) => self.topic_counts(*c, t),
                 Some(Location::Direct(_)) => true,
                 None => false,
             })
             .count();
-        self.mentions
-            .iter()
-            .filter(|id| self.locations.contains_key(id))
-            .count()
-            + wildcard
+        let direct = self.mentions.iter().filter(|id| self.is_active(**id));
+        direct.count() + wildcard
     }
 
-    /// All unread Direct Messages plus unread Channel messages that are not muted, matching
-    /// the server's `unread_msgs.count`.
+    /// All unread Direct Messages plus unread Channel messages that are neither muted nor in an
+    /// archived Channel. Without archived Channels it matches the server's `unread_msgs.count`.
     pub fn total_unread_count(&self) -> usize {
         let dms: usize = self.dm_unreads.values().map(BTreeSet::len).sum();
         let channels: usize = self
             .channel_unreads
             .iter()
-            .filter(|((c, topic), _)| !self.is_topic_muted(*c, topic))
+            .filter(|((c, topic), _)| self.topic_counts(*c, topic))
             .map(|(_, set)| set.len())
             .sum();
         dms + channels

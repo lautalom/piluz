@@ -48,6 +48,10 @@ pub enum UiAction {
     /// Return to the newest messages of the open Conversation after paging back detached it
     /// from them.
     JumpToLatest,
+    /// Fetch again whatever failed: pages of the open Conversation, the active feed view, and
+    /// Topic lists. Ignored unless connected, as the next change to
+    /// [`ConnectionState::Connected`] does the same.
+    RetryFailedFetches,
     SetTopicVisibility {
         channel_id: ChannelId,
         topic: String,
@@ -133,6 +137,7 @@ impl fmt::Debug for UiAction {
                 .field("before_id", before_id)
                 .finish(),
             UiAction::JumpToLatest => f.write_str("JumpToLatest"),
+            UiAction::RetryFailedFetches => f.write_str("RetryFailedFetches"),
             UiAction::SetTopicVisibility {
                 channel_id,
                 topic,
@@ -341,10 +346,12 @@ pub enum ModelInput {
         found_oldest: bool,
         found_newest: bool,
     },
-    /// An [`Effect::FetchHistory`] for `conversation` failed.
+    /// An [`Effect::FetchHistory`] for `conversation` failed. `before_id` says which page, as in
+    /// [`HistoryLoaded::before_id`].
     HistoryFailed {
         account: AccountId,
         conversation: ConversationKey,
+        before_id: Option<MessageId>,
         error: String,
     },
     /// An [`Effect::FetchFeed`] failed. Ignored in the same cases as
@@ -509,11 +516,13 @@ impl fmt::Debug for ModelInput {
             ModelInput::HistoryFailed {
                 account,
                 conversation,
+                before_id,
                 error,
             } => f
                 .debug_struct("HistoryFailed")
                 .field("account", account)
                 .field("conversation", &ConversationIds(conversation))
+                .field("before_id", before_id)
                 .field("error", error)
                 .finish(),
             ModelInput::FeedFailed {
@@ -1185,6 +1194,7 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
         ModelInput::TopicsLoaded(t) => {
             if let Some(acct) = state.account_mut(&t.account) {
                 acct.topics_errors.remove(&t.channel_id);
+                acct.topics_pending.remove(&t.channel_id);
                 acct.apply_topics(t.channel_id, t.topics);
             }
         }
@@ -1378,13 +1388,17 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
         ModelInput::HistoryFailed {
             account,
             conversation,
+            before_id,
             error,
         } => {
             if let Some(acct) = state.account_mut(&account) {
-                let page = acct.page_fetches.fail_history(&conversation);
+                let page = HistoryPage::from(before_id);
+                acct.page_fetches.fail_history(&conversation, page);
                 if acct.active_conversation.as_ref() == Some(&conversation) {
                     acct.history_error = Some(error);
-                    acct.history_retry = Some(page.unwrap_or(HistoryPage::Newest));
+                    if !acct.history_retry.contains(&page) {
+                        acct.history_retry.push(page);
+                    }
                 }
             }
         }
@@ -1394,6 +1408,7 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
             error,
         } => {
             if let Some(acct) = state.account_mut(&account) {
+                acct.topics_pending.remove(&channel_id);
                 acct.topics_errors.insert(channel_id, error);
             }
         }
@@ -1478,10 +1493,11 @@ fn queue_reset(acct: &mut AccountState, q: &QueueReset, fx: &mut Vec<Effect>) {
     // The old queue is gone, and the server forgot its typing state with it.
     acct.outgoing_typing = None;
     acct.apply_register(&q.register);
-    acct.topics_errors.clear();
     // The supervisor drops its fetches before it registers again.
+    let mut stale_topics = std::mem::take(&mut acct.topics_pending);
+    stale_topics.extend(std::mem::take(&mut acct.topics_errors).into_keys());
     let mut pages = acct.page_fetches.clear(acct.active_conversation.as_ref());
-    pages.extend(acct.history_retry.take());
+    pages.append(&mut acct.history_retry);
     acct.history_error = None;
     if !q.planned_replacement {
         acct.detached_from_live = false;
@@ -1499,7 +1515,7 @@ fn queue_reset(acct: &mut AccountState, q: &QueueReset, fx: &mut Vec<Effect>) {
             }
         }
     }
-    let feed_is_current = !acct.feed_loading && acct.feed_error.is_none();
+    let feed_is_current = !acct.feed_loading && acct.feed_error.is_none() && !acct.search_is_local;
     if let Some(view) = acct.active_view.clone()
         && !(q.planned_replacement && feed_is_current)
     {
@@ -1510,18 +1526,25 @@ fn queue_reset(acct: &mut AccountState, q: &QueueReset, fx: &mut Vec<Effect>) {
         .values()
         .filter(|c| c.subscribed)
         .map(|c| c.id)
+        // Events kept the lists current, except those that were on their way or had failed.
+        .filter(|id| {
+            !q.planned_replacement || !acct.topics.contains_key(id) || stale_topics.contains(id)
+        })
         .collect();
     fx.extend(channels.into_iter().filter_map(|c| fetch_topics(acct, c)));
 }
 
-/// Fetches again what failed while the connection was down.
+/// Fetches again what failed, and runs a search on the server whose results came from the local
+/// cache. Call it only when connected.
 fn refetch_failed(acct: &mut AccountState, fx: &mut Vec<Effect>) {
     acct.history_error = None;
-    if let (Some(page), Some(conv)) = (acct.history_retry.take(), acct.active_conversation.clone())
-    {
-        fx.push(fetch_history(acct, conv, page));
+    let pages = std::mem::take(&mut acct.history_retry);
+    if let Some(conv) = acct.active_conversation.clone() {
+        for page in pages {
+            fx.push(fetch_history(acct, conv.clone(), page));
+        }
     }
-    if acct.feed_error.is_some()
+    if (acct.feed_error.is_some() || acct.search_is_local)
         && let Some(view) = acct.active_view.clone()
     {
         start_feed(acct, view, fx);
@@ -1558,9 +1581,11 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
     if resync {
         messages.retain(|m| !acct.messages.is_deleted_since_resync(MessageId(m.id)));
     }
-    if same_conv && acct.history_retry.is_none_or(|p| p == page) {
-        acct.history_retry = None;
-        acct.history_error = None;
+    if same_conv {
+        acct.history_retry.retain(|p| *p != page);
+        if acct.history_retry.is_empty() {
+            acct.history_error = None;
+        }
     }
     for dto in &messages {
         acct.learn_names_from_message(dto);
@@ -1577,8 +1602,15 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
     if let Some(id) = max_id {
         acct.note_conversation(&h.conversation, id);
     }
+    let kept_ids = sorted_ids(messages.iter().map(|m| m.id));
+    let live = arrivals(&changes, &h.conversation);
     if resync && h.found_newest && page == HistoryPage::Newest {
-        let keep_live_ids = acct.messages.finish_resync(views);
+        // The window knows only what arrived since it was opened. When the page was requested on
+        // an earlier visit, `live` has the rest.
+        let mut keep_live_ids = acct.messages.finish_resync(views);
+        keep_live_ids.extend(live.iter().filter(|id| kept_ids.binary_search(id).is_err()));
+        keep_live_ids.sort_unstable();
+        keep_live_ids.dedup();
         acct.detached_from_live = false;
         fx.push(Effect::ReconcileCachedMessages {
             account: h.account,
@@ -1595,8 +1627,6 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
         && (page_min.is_some() || h.found_oldest)
     {
         let min_id = page_min.filter(|_| !h.found_oldest);
-        let kept_ids = sorted_ids(messages.iter().map(|m| m.id));
-        let live = arrivals(&changes, &h.conversation);
         if same_conv {
             acct.messages.retain_range(min_id, before_id, |id| {
                 kept_ids.binary_search(&id).is_ok() || live.contains(&id)
@@ -1604,13 +1634,14 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
         }
         fx.push(Effect::ReconcileConversationRange {
             account: h.account.clone(),
-            conversation: h.conversation,
-            kept_ids,
+            conversation: h.conversation.clone(),
+            kept_ids: kept_ids.clone(),
             min_id,
             before_id,
             found_oldest: h.found_oldest,
             live_ids: live
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|id| *id < before_id && min_id.is_none_or(|min| *id >= min))
                 .collect(),
         });
@@ -1625,9 +1656,18 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
                 .zip(page_min)
                 .is_some_and(|((_, newest), min)| min <= newest);
             if meets || !acct.detached_from_live {
-                acct.detached_from_live = false;
+                // Nor may one that arrived after the server built the page: a detached window
+                // did not take it. The next page has it.
+                let missed = acct.detached_from_live
+                    && live.iter().any(|id| {
+                        kept_ids.binary_search(id).is_err() && !acct.messages.contains(*id)
+                    });
+                acct.detached_from_live = missed;
                 for view in views {
                     acct.messages.upsert(view);
+                }
+                if missed {
+                    fx.push(fetch_history(acct, h.conversation, HistoryPage::Newest));
                 }
             }
         } else if resync {
@@ -1644,6 +1684,7 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
         }) {
             acct.detached_from_live |= acct.messages.insert_older(views);
         }
+        attach_if_empty(acct, fx);
     }
     if !messages.is_empty() {
         fx.push(Effect::PersistMessages {
@@ -1668,6 +1709,26 @@ fn narrow_for(acct: &AccountState, conv: &ConversationKey) -> Vec<NarrowTerm> {
     }
 }
 
+/// Points the window at the newest messages of the open Conversation and requests them.
+fn jump_to_latest(acct: &mut AccountState, fx: &mut Vec<Effect>) {
+    let Some(conv) = acct.active_conversation.clone() else {
+        return;
+    };
+    acct.detached_from_live = false;
+    acct.history_error = None;
+    acct.history_retry.clear();
+    acct.messages.reset(Some(conv.clone()));
+    fx.push(fetch_history(acct, conv, HistoryPage::Newest));
+}
+
+/// Leaves the detached state when deletions or moves emptied the window: no page can meet an
+/// empty window. The newest messages exist all the same, so they are fetched.
+fn attach_if_empty(acct: &mut AccountState, fx: &mut Vec<Effect>) {
+    if acct.detached_from_live && acct.messages.is_empty() {
+        jump_to_latest(acct, fx);
+    }
+}
+
 /// Requests a history page. Events are kept from now on, to be replayed over it.
 fn fetch_history(
     acct: &mut AccountState,
@@ -1689,15 +1750,14 @@ fn fetch_history(
 }
 
 /// A Topic list refresh for `channel`, if the user is subscribed to it.
-fn fetch_topics(acct: &AccountState, channel: ChannelId) -> Option<Effect> {
-    acct.channels
-        .get(&channel)
-        .filter(|c| c.subscribed)
-        .map(|_| Effect::FetchChannelTopics {
-            account: acct.id.clone(),
-            channel_id: channel,
-            allow_empty_topic_name: acct.feature_level >= 334,
-        })
+fn fetch_topics(acct: &mut AccountState, channel: ChannelId) -> Option<Effect> {
+    acct.channels.get(&channel).filter(|c| c.subscribed)?;
+    acct.topics_pending.insert(channel);
+    Some(Effect::FetchChannelTopics {
+        account: acct.id.clone(),
+        channel_id: channel,
+        allow_empty_topic_name: acct.feature_level >= 334,
+    })
 }
 
 fn sorted_ids(ids: impl IntoIterator<Item = u64>) -> Vec<MessageId> {
@@ -1715,13 +1775,18 @@ fn is_wildcard_mention(flags: &[String]) -> bool {
     has_flag(flags, "stream_wildcard_mentioned") || has_flag(flags, "topic_wildcard_mentioned")
 }
 
-/// Records the mention marks of an unread message from its flags. A direct mention wins
-/// over a wildcard one, as for new messages.
-fn set_mentions(acct: &mut AccountState, id: MessageId, flags: &[String]) {
+/// Whether `flags` hold a direct mention, and a wildcard one. A direct mention wins over a
+/// wildcard one, as for new messages.
+fn mention_marks(flags: &[String]) -> (bool, bool) {
     let mentioned = has_flag(flags, "mentioned");
+    (mentioned, !mentioned && is_wildcard_mention(flags))
+}
+
+/// Records the mention marks of an unread message from its flags.
+fn set_mentions(acct: &mut AccountState, id: MessageId, flags: &[String]) {
+    let (mentioned, wildcard) = mention_marks(flags);
     acct.unread.set_mention(id, mentioned);
-    acct.unread
-        .set_wildcard_mention(id, !mentioned && is_wildcard_mention(flags));
+    acct.unread.set_wildcard_mention(id, wildcard);
 }
 
 fn remove_typer(acct: &mut AccountState, conv: &ConversationKey, user: UserId) {
@@ -1775,6 +1840,9 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
                 acct.star_writes.remove(&id);
                 if acct.unread.is_unread(id) {
                     set_mentions(acct, id, &flags);
+                } else {
+                    let (mentioned, wildcard) = mention_marks(&flags);
+                    acct.unread.set_pending_mentions(id, mentioned, wildcard);
                 }
                 if has_flag(&flags, "starred") {
                     acct.starred_ids.insert(id);
@@ -1819,6 +1887,7 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
                 acct.drop_from_feed(*id);
                 acct.starred_ids.remove(id);
             }
+            attach_if_empty(acct, fx);
             fx.push(Effect::DeleteMessagesLocal {
                 account: acct.id.clone(),
                 message_ids: ids,
@@ -2099,6 +2168,7 @@ fn stream_event(acct: &mut AccountState, raw: &RawEvent, fx: &mut Vec<Effect>) {
                 acct.topics_errors.remove(&id);
                 acct.archived_channels.remove(&id);
                 acct.unread.remove_channel(id);
+                acct.unread.set_channel_archived(id, false);
                 if acct.channels.remove(&id).is_some() {
                     persist_sidebar(acct, SidebarChange::RemoveChannel(id), fx);
                 }
@@ -2307,12 +2377,14 @@ fn move_messages(
         topic: topic.clone(),
     });
     let target = ConversationKey::channel_topic(channel, topic.clone());
-    if acct.channels.get(&channel).is_some_and(|c| c.subscribed) {
+    if acct.is_subscribed(channel) {
         acct.unread.move_channel_messages(&ids, channel, &topic);
-        acct.note_topic(channel, &topic, max_id);
     } else {
         // The server leaves unsubscribed Channels out of `unread_msgs`.
         acct.unread.mark_read(&ids);
+    }
+    if acct.channels.get(&channel).is_some_and(|c| c.subscribed) {
+        acct.note_topic(channel, &topic, max_id);
     }
     if acct.messages.conversation.as_ref() == Some(&target) {
         // They may have been recorded as gone by an earlier move during the same resync.
@@ -2325,6 +2397,7 @@ fn move_messages(
             acct.messages.remove(*id);
             acct.messages.note_live_delete(*id);
         }
+        attach_if_empty(acct, fx);
     }
     for id in &ids {
         if let Some(view) = acct.feed_get_mut(*id) {
@@ -2681,25 +2754,62 @@ fn send_finished(
         SendState::Sending { .. } => return,
         SendState::Idle | SendState::Failed { .. } => None,
     };
-    match (result, sent) {
-        (Err(error), _) => acct.send_state = SendState::Failed { key, error },
-        (Ok(_), Some(body)) => {
-            acct.send_state = SendState::Idle;
-            take_sent_text(acct, key, &body, fx);
+    match result {
+        Err(error) => {
+            if let Some(body) = sent {
+                restore_unsent_text(acct, &key, body, fx);
+            }
+            acct.send_state = SendState::Failed { key, error };
         }
-        (Ok(_), None) => {}
+        Ok(_) => {
+            // A detached window does not take the new message.
+            if acct.detached_from_live
+                && matches!(&key, DraftKey::Conversation(conv) if acct.active_conversation.as_ref() == Some(conv))
+            {
+                jump_to_latest(acct, fx);
+            }
+            if let Some(body) = sent {
+                acct.send_state = SendState::Idle;
+                take_sent_text(acct, key, &body, fx);
+            }
+        }
     }
 }
 
+/// Puts the text of a refused send back when its Draft was emptied meanwhile, so that it is not
+/// lost and Retry has something to send. A Draft with other text stays as it is.
+fn restore_unsent_text(
+    acct: &mut AccountState,
+    key: &DraftKey,
+    body: String,
+    fx: &mut Vec<Effect>,
+) {
+    let draft = acct.drafts.get(key);
+    if draft.is_some_and(|d| !d.0.trim().is_empty()) {
+        return;
+    }
+    let text = DraftText(body);
+    acct.drafts.insert(key.clone(), text.clone());
+    acct.draft_revision += 1;
+    fx.push(Effect::PersistDraft {
+        account: acct.id.clone(),
+        key: key.clone(),
+        text,
+    });
+}
+
 /// Takes the text of a finished send out of its Draft, which may have changed since: the user
-/// can go on typing, and a finished upload adds a link. A Draft that no longer starts with
-/// `sent` is a different message and stays as it is.
+/// can go on typing, and a finished upload adds a link. `sent` is cut only where whitespace or
+/// the end of the Draft follows it. Any other Draft is taken to be a different message and stays
+/// as it is: "hiking" must not become "king" once "hi" is sent.
 fn take_sent_text(acct: &mut AccountState, key: DraftKey, sent: &str, fx: &mut Vec<Effect>) {
     let rest = match acct.drafts.get(&key) {
         Some(draft) => match draft.0.strip_prefix(sent) {
             // The line break or space that joined the new text to the old one goes too.
-            Some(rest) => rest.strip_prefix(['\n', ' ']).unwrap_or(rest).to_owned(),
-            None => return,
+            Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => {
+                rest.strip_prefix(['\n', ' ']).unwrap_or(rest).to_owned()
+            }
+            _ => return,
         },
         None => String::new(),
     };
@@ -2766,7 +2876,7 @@ fn require_online(acct: &mut AccountState, offline: &str) -> bool {
 fn leave_view(acct: &mut AccountState, next: Option<&ConversationKey>, fx: &mut Vec<Effect>) {
     acct.write_error = None;
     acct.history_error = None;
-    acct.history_retry = None;
+    acct.history_retry.clear();
     acct.detached_from_live = false;
     if acct
         .outgoing_typing
@@ -3108,13 +3218,10 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
                 HistoryPage::Before(before_id),
             ));
         }
-        UiAction::JumpToLatest => {
-            if let Some(conv) = acct.active_conversation.clone() {
-                acct.detached_from_live = false;
-                acct.history_error = None;
-                acct.history_retry = None;
-                acct.messages.reset(Some(conv.clone()));
-                fx.push(fetch_history(acct, conv, HistoryPage::Newest));
+        UiAction::JumpToLatest => jump_to_latest(acct, fx),
+        UiAction::RetryFailedFetches => {
+            if acct.connection == ConnectionState::Connected {
+                refetch_failed(acct, fx);
             }
         }
         UiAction::SetTopicVisibility {

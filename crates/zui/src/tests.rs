@@ -2450,6 +2450,49 @@ mod write {
     }
 
     #[test]
+    fn a_failed_send_shows_only_in_the_composer_of_its_own_draft() {
+        let mut live = Live::new(demo_app_state());
+        live.change(|acct| {
+            acct.send_state = SendState::Failed {
+                key: open_key(),
+                error: "Message too long".to_owned(),
+            };
+        });
+        assert!(live.rt.find("send-error/retry").is_some());
+
+        // Starting a new Topic queues no action, so no model sync follows.
+        live.rt.click("channel-9/new-topic");
+        frames(&mut live.rt, 2);
+        assert!(live.rt.find("send-error").is_none());
+        assert!(live.rt.state.pending_actions.is_empty());
+
+        live.rt.click("leave-new-topic");
+        frames(&mut live.rt, 2);
+        assert!(live.rt.find("send-error").is_some());
+        live.rt.click("send-error/retry");
+        assert_eq!(
+            take_actions(&mut live.rt),
+            [UiAction::RetrySend(open_key())]
+        );
+
+        // The other way round: the send of a new Topic failed, and the user goes back to replying.
+        let new_topic = DraftKey::NewTopic {
+            channel_id: ChannelId(9),
+        };
+        live.rt.click("channel-9/new-topic");
+        live.change(|acct| {
+            acct.send_state = SendState::Failed {
+                key: new_topic.clone(),
+                error: "Message too long".to_owned(),
+            };
+        });
+        assert!(live.rt.find("send-error").is_some());
+        live.rt.click("leave-new-topic");
+        frames(&mut live.rt, 2);
+        assert!(live.rt.find("send-error").is_none());
+    }
+
+    #[test]
     fn composer_sync_skips_sidebar_and_messages() {
         let mut app = demo_live_app_state();
         let mut view = PiluzViewState::from_app_state(&app);

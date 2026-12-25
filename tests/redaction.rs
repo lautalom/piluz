@@ -16,8 +16,8 @@ use zapi::{
 };
 use zmodel::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionState, DraftKey, DraftText,
-    EditMessageState, Effect, LocalMessageUpdate, MessageId, MessageView, ModelInput, UiAction,
-    parse_search_query, reduce,
+    EditMessageState, Effect, LocalMessageUpdate, MessageId, MessageView, ModelInput, SendState,
+    UiAction, parse_search_query, reduce,
 };
 use zplatform::logging::{TRUNCATED, build_redacting_subscriber, make_redacting_writer};
 use zstore::StoredMessage;
@@ -350,6 +350,31 @@ fn m3_edits_and_uploads_never_reach_the_log() {
     assert!(out.contains("has_error: true"), "{out}");
     assert!(out.contains("filename_len"), "{out}");
     assert!(out.contains("has_content: true"), "{out}");
+}
+
+#[test]
+fn the_text_of_a_running_send_never_reaches_the_log() {
+    let send_state = SendState::Sending {
+        key: DraftKey::NewTopic {
+            channel_id: ChannelId(3),
+        },
+        body: BODY.to_owned(),
+    };
+    let mut acct = AccountState::new(AccountId("acct-1".to_owned()), "https://zune.test");
+    acct.send_state = send_state.clone();
+    let forbidden = ["secret plan", "line two"];
+    // The type itself must not print the text; the log scrubber is a second layer.
+    assert_clean(&format!("{send_state:?}"), &forbidden);
+    assert_clean(&format!("{send_state:#?}"), &forbidden);
+    assert_clean(&format!("{acct:?}"), &forbidden);
+
+    let out = capture(|| {
+        tracing::info!("sending {send_state:?}");
+        tracing::info!(state = ?send_state, "sending");
+        tracing::info!("account {acct:?}");
+    });
+    assert_clean(&out, &forbidden);
+    assert!(out.contains("body_len"), "{out}");
 }
 
 #[test]
