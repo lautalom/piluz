@@ -87,6 +87,8 @@ mod tests {
         Some(OsStr::new(v))
     }
 
+    // `/x/data` has no drive letter, so Windows does not call it absolute.
+    #[cfg(unix)]
     #[test]
     fn linux_prefers_xdg_data_home() -> Result<(), PlatformError> {
         let dir = resolve_data_dir(Os::Unix, s("/x/data"), s("/home/u"), None, None)?;

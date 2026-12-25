@@ -7,12 +7,14 @@
 //! [`MemoryTrayController`] serve headless runs and unit tests. [`RuneUpdater`] checks and
 //! downloads signed releases through `rune-update`, with [`MemoryUpdater`] for tests.
 //! [`UrlSchemeConsentStore`] records whether the user opted into the `zulip://` SSO scheme, and
-//! [`MemoryDeepLinkHandler`] records scheme registrations in tests.
+//! [`MemoryDeepLinkHandler`] records scheme registrations in tests. [`open_external_url`] opens
+//! web links on Windows.
 
 pub mod deeplink;
 mod fsutil;
 pub mod logging;
 pub mod notify;
+mod open_url;
 pub mod paths;
 pub mod secrets;
 pub mod tray;
@@ -26,6 +28,7 @@ pub use notify::{
     APP_IDENTITY_ID, DeepLinkTarget, MemoryNotifier, RuneNotifier, app_focused, bring_to_front,
     default_notifier, format_deep_link, install_click_handler, parse_deep_link,
 };
+pub use open_url::open_external_url;
 pub use paths::default_data_dir;
 pub use secrets::{
     RuneSecretStore, SECRET_SERVICE_NAME, StoredCredentials, default_secret_store,

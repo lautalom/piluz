@@ -542,10 +542,11 @@ fn open_external(url: &Url) -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        // `cmd /C start` re-parses its arguments, so it cannot carry an untrusted URL.
-        // Windows support is deferred (docs/roadmap.md) until `ShellExecuteW` is wired.
-        tracing::warn!("external links are not yet enabled on Windows");
-        false
+        let opened = zplatform::open_external_url(url.as_str()).is_ok();
+        if !opened {
+            tracing::warn!("could not open an external link");
+        }
+        opened
     }
     #[cfg(not(target_os = "windows"))]
     {

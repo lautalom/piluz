@@ -1,6 +1,8 @@
 //! Piluz desktop client. This binary only wires the other crates together.
 
 #![forbid(unsafe_code)]
+// Otherwise Windows opens a console window next to Piluz. Debug builds keep it for the log.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::ffi::OsString;
 use std::sync::Arc;

@@ -58,6 +58,7 @@ These signatures define the initial M0 contract. Workers implement bodies inside
 - `pub enum DeepLinkTarget`: `ChannelTopic { account_id, channel_id, topic }`, `DirectMessage { account_id, user_ids }`, with `format_deep_link(&DeepLinkTarget) -> String` and `parse_deep_link(&str) -> Option<DeepLinkTarget>` (supporting FL 334+ empty topics `.../topic/`).
 - `pub struct RuneNotifier`, `pub struct MemoryNotifier`, `pub fn default_notifier() -> Box<dyn Notifier>`, `pub fn install_click_handler(...)`, `pub fn app_focused() -> bool`, `pub fn bring_to_front()`.
 - `pub struct RuneTrayController`, `pub struct MemoryTrayController`, `pub fn default_tray_controller() -> Box<dyn TrayController>`.
+- `pub fn open_external_url(url: &str) -> Result<(), PlatformError>`: opens an `http` or `https` link in the default browser on Windows, through `rune_shell::open_url::open` (`ShellExecuteW`, no shell parsing). It refuses other schemes, empty strings, whitespace, control characters, and links without a host with `PlatformError::Backend`. On other systems a link that passes returns `PlatformError::Unavailable`; `app::host` starts `open` or `xdg-open` there. No error contains any part of the URL.
 - `pub trait Updater: Send + Sync`: `fn check_for_updates(&self) -> Result<Option<UpdateInfo>, PlatformError>`.
 - `pub enum PlatformError` (`thiserror::Error`).
 
