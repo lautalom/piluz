@@ -60,6 +60,10 @@
   "fetch.messages_failed": "Berichten konden niet worden geladen.",
   "fetch.topics_failed": "Sommige onderwerpen konden niet worden geladen.",
   "account.signed_out": "De server accepteert deze aanmelding niet meer.",
+  "account.remove": "Verwijderen",
+  "account.remove_hint": "Organisatie verwijderen",
+  "account.confirm_remove": "{name} verwijderen?",
+  "account.confirm_remove_body": "Opgeslagen berichten en concepten worden van deze computer verwijderd.",
 
   "message.list": "Berichten",
   "message.load_older": "Oudere berichten laden",

@@ -415,6 +415,43 @@ fn failed_fetches_pass_the_audit() {
     }
 }
 
+/// The daily driver asking whether to remove the Organization on screen.
+fn removing_an_organization() -> PiluzViewState {
+    let mut v = PiluzViewState::demo_daily_driver();
+    v.confirm_remove = v.active_account().cloned();
+    assert!(v.confirm_remove.is_some());
+    v
+}
+
+#[test]
+fn removing_an_organization_passes_the_audit() {
+    for locale in ["en"].into_iter().chain(TRANSLATED) {
+        for (name, v) in [
+            ("Remove button", PiluzViewState::demo_daily_driver()),
+            ("Remove question", removing_an_organization()),
+        ] {
+            let v = in_locale(v, locale);
+            let rt = runtime(v.clone());
+            let shown: Vec<&str> = ["remove-org", "confirm-remove-org", "cancel-remove"]
+                .into_iter()
+                .filter(|key| rt.find(key).is_some())
+                .collect();
+            let want: &[&str] = match name {
+                "Remove button" => &["remove-org"],
+                _ => &["confirm-remove-org", "cancel-remove"],
+            };
+            assert_eq!(shown, want, "{name} {locale}");
+            for e in rt.elements() {
+                if shown.iter().any(|key| e.path.ends_with(key)) {
+                    let [_, _, w, h] = e.rect;
+                    assert!(w >= 24.0 && h >= 24.0, "{} {locale}: {w} x {h}", e.path);
+                }
+            }
+            assert_clean(&format!("{name} {locale}"), v);
+        }
+    }
+}
+
 #[test]
 fn rtl_demos_pass_the_audit() {
     assert_clean("demo_rtl ar", PiluzViewState::demo_rtl());

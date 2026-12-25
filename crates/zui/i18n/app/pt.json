@@ -60,6 +60,10 @@
   "fetch.messages_failed": "Não foi possível carregar as mensagens.",
   "fetch.topics_failed": "Não foi possível carregar alguns tópicos.",
   "account.signed_out": "O servidor não aceita mais este login.",
+  "account.remove": "Remover",
+  "account.remove_hint": "Remover organização",
+  "account.confirm_remove": "Remover {name}?",
+  "account.confirm_remove_body": "As mensagens salvas e os rascunhos serão excluídos deste computador.",
 
   "message.list": "Mensagens",
   "message.load_older": "Carregar mensagens anteriores",

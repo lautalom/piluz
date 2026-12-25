@@ -60,6 +60,10 @@
   "fetch.messages_failed": "无法加载消息。",
   "fetch.topics_failed": "无法加载部分话题。",
   "account.signed_out": "服务器不再接受此登录信息。",
+  "account.remove": "移除",
+  "account.remove_hint": "移除组织",
+  "account.confirm_remove": "要移除 {name} 吗？",
+  "account.confirm_remove_body": "其已保存的消息和草稿将从这台电脑上删除。",
 
   "message.list": "消息",
   "message.load_older": "加载更早的消息",

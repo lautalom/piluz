@@ -35,6 +35,8 @@ mod layout_tests;
 #[cfg(test)]
 mod names_tests;
 #[cfg(test)]
+mod remove_org_tests;
+#[cfg(test)]
 mod sso_tests;
 #[cfg(test)]
 mod tests;

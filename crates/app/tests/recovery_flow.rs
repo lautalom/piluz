@@ -3,7 +3,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,8 @@ use zmodel::{
 };
 use zplatform::{MemorySecretStore, SecretStore};
 use zstore::{
-    AccountIndex, AccountIndexEntry, AccountStore, MediaCache, StoredMessage, account_db_path,
+    AccountIndex, AccountIndexEntry, AccountStore, DEFAULT_MAX_CACHED_MESSAGES, MediaCache,
+    StoredMessage, account_db_path,
 };
 
 const EMAIL: &str = "recovery@zune.test";
@@ -999,4 +1000,417 @@ fn unread_messages_seen_offline_are_marked_read_after_reconnecting() {
         assert!(Instant::now() < deadline, "still unread after reconnecting");
         pump(&mut ui);
     }
+}
+
+/// Writes a deflate stream with the fixed Huffman codes of RFC 1951.
+#[derive(Default)]
+struct Deflate {
+    out: Vec<u8>,
+    bits: u64,
+    len: u32,
+}
+
+impl Deflate {
+    /// Appends `count` bits of `value`, the lowest first.
+    fn put(&mut self, value: u32, count: u32) {
+        self.bits |= u64::from(value) << self.len;
+        self.len += count;
+        while self.len >= 8 {
+            self.out.push(self.bits as u8);
+            self.bits >>= 8;
+            self.len -= 8;
+        }
+    }
+
+    /// Appends a Huffman code, which goes highest bit first.
+    fn code(&mut self, code: u32, count: u32) {
+        self.put(code.reverse_bits() >> (32 - count), count);
+    }
+
+    /// Appends a byte below 144.
+    fn literal(&mut self, byte: u8) {
+        assert!(byte < 144);
+        self.code(0x30 + u32::from(byte), 8);
+    }
+
+    /// Repeats the last byte `n` times, for the `n` that [`png_photo`] needs.
+    fn repeat(&mut self, n: u32) {
+        match n {
+            258 => self.code(0xc5, 8),
+            195..=226 => {
+                self.code(0xc3, 8);
+                self.put(n - 195, 5);
+            }
+            _ => panic!("no code for a run of {n}"),
+        }
+        // Distance 1.
+        self.code(0, 5);
+    }
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(!0, |crc, byte| {
+        (0..8).fold(crc ^ u32::from(*byte), |c, _| {
+            (c >> 1) ^ (0xedb8_8320 & (c & 1).wrapping_neg())
+        })
+    })
+}
+
+/// The size of a 24 megapixel photo.
+const WIDTH: u32 = 6000;
+const HEIGHT: u32 = 4000;
+
+/// A photo as RGB PNG: black at the top, and one step lighter every 16 rows.
+fn png_photo() -> Vec<u8> {
+    let mut deflate = Deflate::default();
+    // The last block, with fixed codes.
+    deflate.put(0b011, 3);
+    // Adler-32 of the rows, a run of equal bytes at a time.
+    let (mut a, mut b) = (1u64, 0u64);
+    let mut sum = |byte: u8, n: u64| {
+        let byte = u64::from(byte);
+        b = (b + n * a + byte * (n * (n + 1) / 2)) % 65521;
+        a = (a + n * byte) % 65521;
+    };
+    for row in 0..HEIGHT {
+        // Filter 2 stores the difference from the row above, the same for the whole row.
+        let step = u8::from(row > 0 && row % 16 == 0);
+        deflate.literal(2);
+        deflate.literal(step);
+        for _ in 0..69 {
+            deflate.repeat(258);
+        }
+        deflate.repeat(WIDTH * 3 - 1 - 69 * 258);
+        sum(2, 1);
+        sum(step, u64::from(WIDTH) * 3);
+    }
+    // End of block, then up to the next whole byte.
+    deflate.code(0, 7);
+    deflate.put(0, 7);
+    let mut zlib = vec![0x78, 0x01];
+    zlib.extend(deflate.out);
+    zlib.extend(((b << 16 | a) as u32).to_be_bytes());
+
+    let mut header = [WIDTH.to_be_bytes(), HEIGHT.to_be_bytes()].concat();
+    header.extend([8, 2, 0, 0, 0]);
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    for (kind, data) in [(b"IHDR", header), (b"IDAT", zlib), (b"IEND", Vec::new())] {
+        let chunk = [kind.as_slice(), &data].concat();
+        png.extend((data.len() as u32).to_be_bytes());
+        png.extend(&chunk);
+        png.extend(crc32(&chunk).to_be_bytes());
+    }
+    png
+}
+
+/// The same photo as a baseline colour JPEG, which is what phones and cameras send. Rune holds
+/// the whole source while it scales one down, where it reads a PNG row by row.
+fn jpeg_photo() -> Vec<u8> {
+    let mut jpeg = vec![0xff, 0xd8];
+    let mut segment = |marker: u8, data: &[u8]| {
+        jpeg.extend([0xff, marker]);
+        jpeg.extend((data.len() as u16 + 2).to_be_bytes());
+        jpeg.extend(data);
+    };
+    // Every coefficient in steps of 8, so the mean of a block is stored as it is.
+    segment(0xdb, &[[0].as_slice(), &[8; 64]].concat());
+    let [h0, h1] = (HEIGHT as u16).to_be_bytes();
+    let [w0, w1] = (WIDTH as u16).to_be_bytes();
+    let frame = [8, h0, h1, w0, w1, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0];
+    segment(0xc0, &frame);
+    // Changes of the mean by 0, 1, or 8 bits, coded as 0, 10, and 110.
+    let mut means = [0; 20];
+    means[1..4].fill(1);
+    means[17..].copy_from_slice(&[0, 1, 8]);
+    segment(0xc4, &means);
+    // Nothing but "the rest of the block is flat", coded as 0.
+    let mut rest = [0; 18];
+    rest[0] = 0x10;
+    rest[1] = 1;
+    segment(0xc4, &rest);
+    segment(0xda, &[3, 1, 0, 2, 0, 3, 0, 0, 63, 0]);
+
+    let (mut bits, mut len) = (0u64, 0u32);
+    let mut put = |value: u64, count: u32| {
+        bits = bits << count | value;
+        len += count;
+        while len >= 8 {
+            len -= 8;
+            let byte = (bits >> len) as u8;
+            jpeg.push(byte);
+            if byte == 0xff {
+                jpeg.push(0);
+            }
+        }
+    };
+    for row in 0..HEIGHT / 8 {
+        for column in 0..WIDTH / 8 {
+            match (row, column) {
+                // 128 below the middle grey.
+                (0, 0) => put(0b110_0111_1111, 11),
+                (_, 0) if row % 2 == 0 => put(0b101, 3),
+                _ => put(0, 1),
+            }
+            // The end of that block, then two flat blocks of no colour.
+            put(0, 5);
+        }
+    }
+    put(0x7f, 7);
+    jpeg.extend([0xff, 0xd9]);
+    jpeg
+}
+
+#[test]
+fn a_24_megapixel_photo_is_scaled_down_and_shown() {
+    for (kind, photo) in [("PNG", png_photo()), ("JPEG", jpeg_photo())] {
+        let data = tempfile::tempdir().expect("tempdir");
+        let id = offline_account(data.path(), &[image_row(1)]);
+        let media = MediaCache::open(data.path(), &id).expect("media cache");
+        media.put(&upload_url(1), &photo).expect("cached");
+
+        let mut host = AppHost::new_offline(
+            data.path().to_path_buf(),
+            Arc::new(MemorySecretStore::new()),
+        );
+        host.start_runtime(Some(Arc::new(|| {})));
+        // An image that fails to decode is never tried again, so this would time out.
+        wait(&mut host, &format!("the {kind} photo"), |h| {
+            h.view.media.contains_key(&upload_url(1))
+        });
+        let bytes = host.view.media_bytes();
+        assert!(bytes <= 16 << 20, "{kind}: {bytes} bytes");
+        let (width, height, rgba) = host.view.media[&upload_url(1)].to_rgba().expect("pixels");
+        assert!((640..=2048).contains(&width), "{width} x {height}");
+        assert!((width * 2).abs_diff(height * 3) <= 3, "{width} x {height}");
+        // The whole photo is there: black at the top, 249 at the bottom.
+        let red = |row: u32| rgba[(row * width * 4) as usize];
+        for (row, want) in [(0, 0), (height / 2, 125), (height - 1, 249)] {
+            let red = red(row);
+            assert!(red.abs_diff(want) <= 2, "{kind}, row {row}: {red}");
+        }
+    }
+}
+
+/// What is on disk for the Account `id`: its database files, then its image directory.
+fn stored_files(data_dir: &Path, id: &AccountId) -> Vec<PathBuf> {
+    let db = account_db_path(data_dir, id).expect("path");
+    ["sqlite3", "sqlite3-wal", "sqlite3-shm"]
+        .map(|extension| db.with_extension(extension))
+        .into_iter()
+        .chain([data_dir.join("media").join(id.as_str())])
+        .filter(|path| path.exists())
+        .collect()
+}
+
+fn indexed(data_dir: &Path) -> Vec<AccountId> {
+    let index = AccountIndex::load(data_dir).expect("index");
+    index
+        .entries()
+        .iter()
+        .map(|e| e.account_id.clone())
+        .collect()
+}
+
+fn secret(bench: &Bench, id: &AccountId) -> Option<String> {
+    bench.secrets.get(id.as_str()).expect("secret store")
+}
+
+#[test]
+fn removing_an_organization_leaves_nothing_of_it() {
+    let (bench, _) = Bench::new(3);
+    let (other, _) = Bench::new(2);
+    let dir = bench.data.path();
+    let (mut host, first) = bench.connect();
+    other.sign_in(&mut host);
+    wait(&mut host, "the second Organization", |h| {
+        h.app_state.accounts.len() == 2
+            && active(h).id != first
+            && settled(h)
+            && !shown(h).is_empty()
+    });
+    let second = active(&host).id.clone();
+    let kept = shown(&host);
+    for id in [&first, &second] {
+        let media = MediaCache::open(dir, id).expect("media cache");
+        media.put(&upload_url(1), &gif(8, 1)).expect("cached");
+    }
+
+    // Leave something of the first one in every place that keeps state for an Account.
+    act(&mut host, UiAction::SelectAccount(first.clone()));
+    wait(&mut host, "the first Organization", |h| {
+        settled(h) && shown(h).len() == 3
+    });
+    host.view.composer.body.replace_text("half a thought");
+    host.poll_once();
+    let pixels = rune::Pixels::from_rgba(1, 1, vec![0; 4]);
+    host.view.insert_media(upload_url(1), pixels, 4);
+    host.view.open_spoilers.insert((MessageId(1), 0));
+    for id in [&first, &second] {
+        let url = bench.realm();
+        host.view.sign_in_required.insert(id.clone(), url);
+        host.view
+            .collapsed_channels
+            .insert(id.clone(), [CHANNEL].into());
+        assert_eq!(stored_files(dir, id).len(), 4);
+        assert!(secret(&bench, id).is_some());
+    }
+    assert_eq!(bench.server.live_queues().len(), 1);
+    assert_eq!(other.server.live_queues().len(), 1);
+
+    act(&mut host, UiAction::RemoveAccount(first.clone()));
+    // Gone from the disk and the window in the same poll.
+    assert_eq!(stored_files(dir, &first), [] as [PathBuf; 0]);
+    assert_eq!(indexed(dir), std::slice::from_ref(&second));
+    assert_eq!(host.app_state.accounts.len(), 1);
+    assert_eq!(active(&host).id, second);
+    assert_eq!(host.view.organizations.len(), 1);
+    assert!(host.view.organizations[0].active);
+    assert_eq!(shown(&host), kept, "the other one is open");
+    assert!(host.view.composer.body.text.is_empty());
+    assert!(host.view.media.is_empty() && host.view.open_spoilers.is_empty());
+    assert!(!host.view.sign_in_required.contains_key(&first));
+    assert!(!host.view.collapsed_channels.contains_key(&first));
+    assert!(host.view.sign_in_required.contains_key(&second));
+    assert!(host.view.collapsed_channels.contains_key(&second));
+    assert!(!host.view.login.open);
+
+    // Its supervisor deletes its queue, and its key goes, in the background.
+    wait(&mut host, "the first server to be left", |_| {
+        bench.server.live_queues().is_empty() && secret(&bench, &first).is_none()
+    });
+    let news = other.post("still here");
+    wait(&mut host, "a message in the other one", |h| {
+        shown(h).contains(&news)
+    });
+    assert_eq!(other.server.live_queues().len(), 1);
+    assert!(secret(&bench, &second).is_some());
+    assert_eq!(stored_files(dir, &second).len(), 4);
+    // Removing it again, as from a second click, changes nothing.
+    act(&mut host, UiAction::RemoveAccount(first.clone()));
+    assert_eq!(host.app_state.accounts.len(), 1);
+    drop(host);
+
+    let mut host = bench.host();
+    wait(&mut host, "the other one after a restart", settled);
+    assert_eq!(host.app_state.accounts.len(), 1);
+    assert_eq!(active(&host).id, second);
+    assert_eq!(stored_files(dir, &first), [] as [PathBuf; 0]);
+    assert!(bench.server.live_queues().is_empty());
+
+    // Quitting right after removing the last one still deletes its queue and its key.
+    act(&mut host, UiAction::RemoveAccount(second.clone()));
+    assert!(host.app_state.accounts.is_empty() && host.app_state.active_account.is_none());
+    assert!(host.view.organizations.is_empty() && shown(&host).is_empty());
+    let login = &host.view.login;
+    assert!(login.open && !login.submitting && login.error.is_none());
+    assert!(login.realm_url.text.is_empty() && login.api_key.text.is_empty());
+    drop(host);
+    assert!(other.server.live_queues().is_empty());
+    assert_eq!(secret(&bench, &second), None);
+    assert_eq!(stored_files(dir, &second), [] as [PathBuf; 0]);
+    assert!(indexed(dir).is_empty());
+
+    let host = bench.host();
+    assert!(host.app_state.accounts.is_empty() && host.view.login.open);
+}
+
+#[test]
+fn an_organization_removed_while_offline_loses_its_key_too() {
+    let (bench, _) = Bench::new(2);
+    let (host, id) = bench.connect();
+    drop(host);
+    // Never started, so there is no network runtime.
+    let dir = bench.data.path();
+    let mut host = AppHost::new_offline(dir.to_path_buf(), bench.secrets.clone());
+    act(&mut host, UiAction::RemoveAccount(id.clone()));
+    assert_eq!(secret(&bench, &id), None);
+    assert_eq!(stored_files(dir, &id), [] as [PathBuf; 0]);
+    assert!(indexed(dir).is_empty() && host.view.login.open);
+}
+
+#[test]
+fn signing_in_again_around_a_removal_keeps_the_new_key() {
+    // Removed just before the sign-in starts, and while it is on its way.
+    for in_flight in [false, true] {
+        let (bench, ids) = Bench::new(3);
+        let (mut host, id) = bench.connect();
+        host.view.composer.body.replace_text("half a thought");
+        host.poll_once();
+        bench.sign_in(&mut host);
+        if in_flight {
+            let delay = Fault::Delay(Duration::from_millis(300));
+            bench.server.push_fault_for("/api/v1/register", delay);
+            host.poll_once();
+        }
+        act(&mut host, UiAction::RemoveAccount(id.clone()));
+        assert!(host.app_state.accounts.is_empty());
+        assert!(host.view.login.open && host.view.login.submitting);
+        wait(&mut host, "the new sign-in", |h| {
+            settled(h) && shown(h) == ids
+        });
+        assert_eq!(active(&host).id, id);
+        assert!(active(&host).drafts.is_empty(), "a new Account");
+        assert!(!host.view.login.open);
+        drop(host);
+
+        let mut host = bench.host();
+        wait(&mut host, "the connection after a restart", settled);
+        assert_eq!(indexed(bench.data.path()), [id]);
+    }
+}
+
+#[test]
+fn the_cache_is_pruned_on_start_and_on_a_new_queue_but_not_in_the_open_conversation() {
+    let (bench, ids) = Bench::new(3);
+    let (host, id) = bench.connect();
+    drop(host);
+    let elsewhere = ConversationKey::channel_topic(CHANNEL, "elsewhere");
+    // Newer than everything in the open Topic, so by age alone that would go first.
+    let first = 1_000_000;
+    let limit = DEFAULT_MAX_CACHED_MESSAGES as u64;
+    let rows = |ids: std::ops::Range<u64>| -> Vec<StoredMessage> {
+        ids.map(|i| StoredMessage {
+            conversation: elsewhere.clone(),
+            ..cached_row(i, "elsewhere")
+        })
+        .collect()
+    };
+    let mut store = bench.store(&id);
+    store
+        .upsert_messages(&rows(first..first + limit + 40))
+        .expect("rows");
+    let count = |store: &AccountStore| store.stats().expect("stats").message_count;
+    let open = |store: &AccountStore| -> Vec<u64> {
+        let rows = store.load_recent_messages(&topic(), 50).expect("rows");
+        rows.iter().map(|m| m.id.0).collect()
+    };
+    let oldest = |store: &AccountStore, from: u64| {
+        let before = MessageId(from + 5);
+        let rows = store
+            .load_messages_before(&elsewhere, before, 50)
+            .expect("rows");
+        rows.first().map(|m| m.id.0)
+    };
+    assert_eq!(count(&store), limit + 43);
+
+    let mut host = bench.host();
+    assert_eq!(count(&store), limit + 3, "on start");
+    assert_eq!(open(&store), ids);
+    assert_eq!(shown(&host), ids);
+    assert_eq!(oldest(&store, first + 40), Some(first + 40));
+
+    wait(&mut host, "the connection", settled);
+    let more = first + limit + 40;
+    store.upsert_messages(&rows(more..more + 7)).expect("rows");
+    poll_for(&mut host, Duration::from_millis(200));
+    assert_eq!(count(&store), limit + 10, "not while running");
+    let queue = host.last_queue_id(&id).map(str::to_owned);
+    bench.server.expire_all_queues();
+    wait(&mut host, "the new queue", |h| {
+        h.last_queue_id(&id).map(str::to_owned) != queue && settled(h)
+    });
+    assert_eq!(count(&store), limit + 3, "on a new queue");
+    assert_eq!(open(&store), ids);
+    assert_eq!(shown(&host), ids);
+    assert_eq!(oldest(&store, first + 47), Some(first + 47));
 }

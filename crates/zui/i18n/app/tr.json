@@ -60,6 +60,10 @@
   "fetch.messages_failed": "Mesajlar yüklenemedi.",
   "fetch.topics_failed": "Bazı konular yüklenemedi.",
   "account.signed_out": "Sunucu bu girişi artık kabul etmiyor.",
+  "account.remove": "Kaldır",
+  "account.remove_hint": "Kuruluşu kaldır",
+  "account.confirm_remove": "{name} kaldırılsın mı?",
+  "account.confirm_remove_body": "Kayıtlı mesajlar ve taslaklar bu bilgisayardan silinir.",
 
   "message.list": "Mesajlar",
   "message.load_older": "Daha eski mesajları yükle",

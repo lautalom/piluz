@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rune::{Image, ImageCache, ImageLimits, LocalTime, Waker};
@@ -29,11 +30,12 @@ use zmodel::{
 };
 use zplatform::{
     DeepLinkTarget, MemoryNotifier, MemorySecretStore, MemoryTrayController, NotificationRequest,
-    Notifier, SecretStore, StoredCredentials, TrayController, UpdateInfo, Updater,
+    Notifier, PlatformError, SecretStore, StoredCredentials, TrayController, UpdateInfo, Updater,
 };
 use zstore::{
-    AccountIndex, AccountIndexEntry, AccountStore, CachedDmConversation, MediaCache,
-    SidebarSnapshot, StoreError, StoredMessage, StoredSubmessage, account_db_path,
+    AccountIndex, AccountIndexEntry, AccountStore, CachedDmConversation,
+    DEFAULT_MAX_CACHED_MESSAGES, MediaCache, SidebarSnapshot, StoreError, StoredMessage,
+    StoredSubmessage, account_db_path, remove_account_db,
 };
 use zsync::{
     AccountSupervisor, MediaFetchErrorKind, SignalSender, SyncCommand, SyncConfig, SyncSignal,
@@ -192,11 +194,13 @@ fn image_limits() -> ImageLimits {
 
 /// [`image_limits`] for an image that is scaled down as it is decoded. The source may be larger,
 /// so a photo from a phone shows, and a small file that claims a huge canvas still fails.
+/// Rune holds most sources whole while it scales them down, a JPEG at three bytes a pixel and other
+/// formats at up to four, so 256 MiB admits the whole 8192 px square.
 fn scaled_image_limits() -> ImageLimits {
     image_limits()
         .with_max_source_side(8192)
         .with_max_source_pixels(8192 * 8192)
-        .with_max_source_alloc(64 * 1024 * 1024)
+        .with_max_source_alloc(256 * 1024 * 1024)
 }
 
 /// A login that passed every server check, with the API key already in the secret store.
@@ -204,6 +208,40 @@ struct LoginSuccess {
     entry: AccountIndexEntry,
     register: RegisterResponse,
     client: ZulipClient,
+    /// Held since before the API key was written. See [`AppHost::key_writes`].
+    key_guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// The background half of removing an Account: stopping its supervisor and deleting its API key.
+struct Removal {
+    account: AccountId,
+    /// Set when the user signed in to the Account again before its key was deleted.
+    keep_key: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// Deletes an Account's API key, and logs a failure by kind only.
+fn delete_credentials(store: &dyn SecretStore, id: &AccountId) {
+    if let Err(err) = store.delete(id.as_str()) {
+        let kind = match err {
+            PlatformError::Unavailable(_) => "unavailable",
+            PlatformError::Backend(_) => "backend",
+            PlatformError::Logging(_) => "logging",
+            PlatformError::Poisoned => "poisoned",
+        };
+        tracing::warn!(account = %id, error = kind, "could not delete the stored sign-in");
+    }
+}
+
+/// Deletes messages past the cache limit, except those of `keep`, and logs only their number.
+fn prune_cache(id: &AccountId, store: &mut AccountStore, keep: Option<&ConversationKey>) {
+    match store.prune_old_messages(DEFAULT_MAX_CACHED_MESSAGES, keep) {
+        Ok(0) => {}
+        Ok(pruned) => tracing::info!(account = %id, pruned, "deleted old cached messages"),
+        Err(err) => {
+            tracing::warn!(account = %id, error = %err, "could not delete old cached messages");
+        }
+    }
 }
 
 /// Results that background tasks hand back to the UI thread.
@@ -260,6 +298,12 @@ pub struct AppHost {
     /// Accounts whose sidebar changed in ways only a full snapshot can save. Saved at the end of
     /// the poll, once for everything that happened in it.
     dirty_snapshots: BTreeSet<AccountId>,
+    /// Removed Accounts whose supervisor is still stopping or whose API key is still there.
+    removals: Vec<Removal>,
+    /// Held to delete the API key of a removed Account, and by a sign-in from writing its key
+    /// until [`Self::finish_login`]. Signing in to a removed Organization again thus either
+    /// writes its key after the deletion or calls the deletion off.
+    key_writes: Arc<tokio::sync::Mutex<()>>,
     /// The active Account just connected, so unread messages on screen are queued again:
     /// messages seen offline were not marked read.
     recheck_seen: bool,
@@ -637,6 +681,7 @@ async fn login(
     realm_url: Url,
     creds: StoredCredentials,
     store: Arc<dyn SecretStore>,
+    key_writes: Arc<tokio::sync::Mutex<()>>,
     index: AccountIndex,
 ) -> Result<LoginSuccess, String> {
     let client = ZulipClient::new(Credentials {
@@ -671,6 +716,7 @@ async fn login(
         .or_else(|| register.realm_name.clone())
         .unwrap_or_else(|| realm.clone());
     let key = account_id.0.clone();
+    let key_guard = key_writes.lock_owned().await;
     tokio::task::spawn_blocking(move || zplatform::store_credentials(store.as_ref(), &key, &creds))
         .await
         .map_err(|_| "Saving the API key was interrupted.".to_owned())?
@@ -684,6 +730,7 @@ async fn login(
         },
         register,
         client,
+        key_guard,
     })
 }
 
@@ -771,6 +818,8 @@ impl AppHost {
             pending_images: Vec::new(),
             media_dirty: true,
             dirty_snapshots: BTreeSet::new(),
+            removals: Vec::new(),
+            key_writes: Arc::default(),
             recheck_seen: false,
             picker_search: None,
             started_at: Instant::now(),
@@ -946,6 +995,11 @@ impl AppHost {
         // have to reach the one they were made in before another becomes active.
         self.view.collect_composer_edits();
         self.drain_actions();
+        if self.app_state.account(&account).is_none() {
+            // One of those actions removed it.
+            self.view.sync_from_app_state(&self.app_state);
+            return false;
+        }
         self.view.login.open = false;
         self.view.dm_picker = None;
         self.view.leave_sidebar();
@@ -967,7 +1021,7 @@ impl AppHost {
         let opened = account_db_path(data_dir, &id)
             .and_then(AccountStore::open)
             .and_then(|store| Ok((store, MediaCache::open(data_dir, &id)?)));
-        let (store, media) = match opened {
+        let (mut store, media) = match opened {
             Ok(pair) => pair,
             Err(err) => {
                 tracing::warn!(account = %id, error = %err, "could not open the account cache");
@@ -989,6 +1043,7 @@ impl AppHost {
             .flatten()
             .and_then(|json| serde_json::from_str::<ConversationKey>(&json).ok())
             .or_else(|| newest_cached_conversation(&acct));
+        prune_cache(&id, &mut store, active.as_ref());
         self.app_state.accounts.push(acct);
         self.restore_saved_input(&id, &store);
         let mut res = AccountRes::new(store, media, &entry.realm_url);
@@ -1566,8 +1621,13 @@ impl AppHost {
                         planned_replacement,
                     }),
                 );
-                self.dirty_snapshots.insert(id);
+                self.dirty_snapshots.insert(id.clone());
                 self.run_effects(fx);
+                if !planned_replacement && let Some(res) = self.accounts.get_mut(&id) {
+                    let acct = self.app_state.account(&id);
+                    let open = acct.and_then(|a| a.active_conversation.as_ref());
+                    prune_cache(&id, &mut res.store, open);
+                }
             }
             SyncSignal::TopicsLoaded { channel_id, topics } => {
                 self.on_topics(&id, channel_id, topics);
@@ -2686,17 +2746,23 @@ impl AppHost {
         let actions = std::mem::take(&mut self.view.pending_actions);
         let acted = !actions.is_empty();
         let text_only = actions.iter().all(is_text_edit);
+        // Whether the Organization on screen was removed. Until the view is projected again, the
+        // user still sees it, so what they do next is not meant for the one that took its place.
+        let mut gone = false;
         for action in actions {
             match action {
-                UiAction::OpenConversation(conv)
-                | UiAction::OpenView(ActiveView::Conversation(conv)) => {
-                    self.open_conversation(conv);
-                }
-                UiAction::SelectAccount(id) => {
+                UiAction::RemoveAccount(id) => gone |= self.remove_account(id),
+                UiAction::SelectAccount(id) if self.app_state.account(&id).is_some() => {
+                    gone = false;
                     if self.app_state.active_account.as_ref() != Some(&id) {
                         self.clear_pending_seen();
                     }
                     self.reduce_and_run(ModelInput::Ui(UiAction::SelectAccount(id)));
+                }
+                _ if gone => {}
+                UiAction::OpenConversation(conv)
+                | UiAction::OpenView(ActiveView::Conversation(conv)) => {
+                    self.open_conversation(conv);
                 }
                 UiAction::LoadOlderMessages {
                     conversation,
@@ -2729,6 +2795,113 @@ impl AppHost {
             }
         }
         (acted, text_only)
+    }
+
+    /// Forgets the Account `id`: its place in the account list, its cache, its images, and, in
+    /// the background, its event queue and its API key. A step that fails is logged and the
+    /// others still run. Returns whether it was the active Account.
+    fn remove_account(&mut self, id: AccountId) -> bool {
+        let res = self.accounts.remove(&id);
+        if res.is_none() && self.app_state.account(&id).is_none() {
+            return false;
+        }
+        // The list goes first, so a crash halfway does not bring back an emptied Account.
+        if let Some(data_dir) = &self.data_dir {
+            if self.index.is_none() {
+                self.index = AccountIndex::load(data_dir).ok();
+            }
+            let saved = self.index.as_mut().map(|index| {
+                index.remove(&id);
+                index.save()
+            });
+            if let Some(Err(err)) = saved {
+                tracing::warn!(account = %id, error = %err, "could not save the account list");
+            }
+        }
+        let (supervisor, media) = match res {
+            Some(res) => {
+                // Dropping the store joins its writer thread, which then has nothing to write.
+                if let Err(err) = res.store.flush_drafts() {
+                    tracing::warn!(account = %id, error = %err, "could not flush drafts");
+                }
+                (res.supervisor, Some(res.media))
+            }
+            None => (None, None),
+        };
+        self.delete_sign_in(&id, supervisor);
+        if let Some(data_dir) = &self.data_dir {
+            if let Err(err) = remove_account_db(data_dir, &id) {
+                tracing::warn!(account = %id, error = %err, "could not delete the message cache");
+            }
+            let deleted = match media {
+                Some(media) => media.remove_all(),
+                None => MediaCache::open(data_dir, &id).and_then(MediaCache::remove_all),
+            };
+            if let Err(err) = deleted {
+                tracing::warn!(account = %id, error = %err, "could not delete the image cache");
+            }
+        }
+
+        let was_active = self.app_state.active_account.as_ref() == Some(&id);
+        if was_active || self.pending_seen.as_ref().is_some_and(|p| p.0 == id) {
+            self.clear_pending_seen();
+        }
+        self.pending_images.retain(|(account, _, _)| *account != id);
+        self.dirty_snapshots.remove(&id);
+        self.view.sign_in_required.remove(&id);
+        self.view.collapsed_channels.remove(&id);
+        self.view.pending_uploads.retain(|u| u.account != id);
+        // The projection that follows drops the decoded images and the open spoilers, as it does
+        // whenever the active Account changes, and redraws the rows that showed them.
+        self.reduce_and_run(ModelInput::Ui(UiAction::RemoveAccount(id.clone())));
+        if self.app_state.accounts.is_empty() {
+            // A sign-in under way keeps its form.
+            if !self.view.login.submitting && self.pending_sso.is_none() {
+                self.reset_login_form();
+            }
+            self.view.open_login();
+        }
+        tracing::info!(account = %id, "organization removed");
+        was_active
+    }
+
+    /// Stops the supervisor of a removed Account, which deletes its event queue, and deletes the
+    /// Account's API key. Both can take long, so they run on the network runtime, and
+    /// [`Self::shutdown`] waits for them.
+    fn delete_sign_in(&mut self, id: &AccountId, supervisor: Option<AccountSupervisor>) {
+        let Some(runtime) = &self.runtime else {
+            delete_credentials(self.secret_store.as_ref(), id);
+            return;
+        };
+        let keep_key = Arc::new(AtomicBool::new(false));
+        let keep = keep_key.clone();
+        let key_writes = self.key_writes.clone();
+        let store = self.secret_store.clone();
+        let account = id.clone();
+        let delete_key = async move {
+            let guard = key_writes.lock_owned().await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                if !keep.load(Ordering::SeqCst) {
+                    delete_credentials(store.as_ref(), &account);
+                }
+            })
+            .await;
+        };
+        let stop = async move {
+            if let Some(supervisor) = supervisor {
+                supervisor.shutdown().await;
+            }
+        };
+        let task = runtime.spawn(async move {
+            tokio::join!(delete_key, stop);
+        });
+        self.removals.retain(|r| !r.task.is_finished());
+        self.removals.push(Removal {
+            account: id.clone(),
+            keep_key,
+            task,
+        });
     }
 
     /// Whether the Account has a supervisor that is not connected right now.
@@ -2813,10 +2986,11 @@ impl AppHost {
             }
         };
         let store = self.secret_store.clone();
+        let key_writes = self.key_writes.clone();
         let events = self.events_tx.clone();
         let waker = self.waker.clone();
         runtime.spawn(async move {
-            let event = match login(realm_url, creds, store, index).await {
+            let event = match login(realm_url, creds, store, key_writes, index).await {
                 Ok(success) => HostEvent::LoginSucceeded(Box::new(success)),
                 Err(reason) => HostEvent::LoginFailed(reason),
             };
@@ -2830,6 +3004,7 @@ impl AppHost {
             entry,
             register,
             client,
+            key_guard: _key_guard,
         } = success;
         let Some(data_dir) = self.data_dir.clone() else {
             self.fail_login(NO_DATA_DIR.to_owned());
@@ -2854,6 +3029,9 @@ impl AppHost {
         if let Err(reason) = saved {
             self.fail_login(reason);
             return;
+        }
+        for removal in self.removals.iter().filter(|r| r.account == id) {
+            removal.keep_key.store(true, Ordering::SeqCst);
         }
         // Signing in again keeps the Account's open store, which may hold writes in its queue.
         let opened = match self.accounts.remove(&id) {
@@ -2919,15 +3097,19 @@ impl AppHost {
         self.dirty_snapshots.insert(id.clone());
         self.pending_sso = None;
         self.checked_sso = None;
-        // The form starts over, but who handles zulip:// did not change.
+        self.reset_login_form();
+        self.spawn_supervisor(&id, client);
+        self.run_effects(fx);
+        tracing::info!(account = %id, "organization added");
+    }
+
+    /// Closes and empties the login form. Who handles `zulip://` did not change.
+    fn reset_login_form(&mut self) {
         self.view.login = LoginFormState {
             zulip_scheme_opted_in: self.view.login.zulip_scheme_opted_in,
             zulip_scheme_owned_by_other: self.view.login.zulip_scheme_owned_by_other,
             ..LoginFormState::default()
         };
-        self.spawn_supervisor(&id, client);
-        self.run_effects(fx);
-        tracing::info!(account = %id, "organization added");
     }
 
     fn drain_open_urls(&mut self) {
@@ -3058,8 +3240,8 @@ impl AppHost {
         changed
     }
 
-    /// Stops every supervisor (each deletes its event queue) within a bounded time, then the
-    /// runtime. Also run on drop.
+    /// Stops every supervisor (each deletes its event queue) and finishes removing Accounts, all
+    /// within a bounded time, then stops the runtime. Also run on drop.
     pub fn shutdown(&mut self) {
         self.cancel_typing_wakeup();
         self.clear_pending_seen();
@@ -3094,9 +3276,13 @@ impl AppHost {
             return;
         }
         let started = Instant::now();
+        // A sign-in nobody will finish must not hold up the deletion of an API key.
+        while self.events_rx.try_recv().is_ok() {}
+        let removals = std::mem::take(&mut self.removals);
         let handles: Vec<_> = supervisors
             .into_iter()
             .map(|s| runtime.spawn(s.shutdown()))
+            .chain(removals.into_iter().map(|r| r.task))
             .collect();
         let finished = runtime.block_on(async {
             tokio::time::timeout(SHUTDOWN_TIMEOUT, async {
@@ -3124,7 +3310,7 @@ impl Drop for AppHost {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use zmodel::TypingEntry;
 
@@ -3666,6 +3852,108 @@ mod tests {
             assert_eq!(m.res(&a).store.load_drafts()?, [(key, text)]);
             assert!(m.res(&b).store.load_drafts()?.is_empty());
         }
+        Ok(())
+    }
+
+    /// What the user does before the view shows the next Account was meant for the removed one.
+    #[test]
+    fn actions_after_a_removal_never_reach_the_next_account()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for back in [false, true] {
+            let mut m = media_host()?;
+            let (a, b) = (m.a.clone(), m.b.clone());
+            let edit = |m: &MediaHost, text: &str| UiAction::EditDraft {
+                key: m.host.view.active_draft_key().unwrap_or_else(|| {
+                    panic!("no Draft to write in");
+                }),
+                text: zmodel::DraftText(text.to_owned()),
+            };
+            let mut actions = vec![UiAction::RemoveAccount(a.clone()), edit(&m, "for A")];
+            if back {
+                actions.extend([UiAction::SelectAccount(b.clone()), edit(&m, "for B")]);
+            }
+            m.host.view.pending_actions = actions;
+            m.host.poll_once();
+            assert_eq!(m.host.app_state.accounts.len(), 1);
+            let drafts: Vec<_> = m.host.app_state.accounts[0].drafts.values().collect();
+            assert_eq!(drafts.len(), usize::from(back));
+            assert!(drafts.iter().all(|d| d.0 == "for B"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_deep_link_to_an_account_removed_just_before_does_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let (a, b) = (m.a.clone(), m.b.clone());
+        let link = |id: &AccountId| format!("piluz://conversation/{}/channel/5/topic/images", id.0);
+        m.host.view.pending_actions = vec![UiAction::RemoveAccount(a.clone())];
+        assert!(!m.host.handle_deep_link(&link(&a)));
+        assert_eq!(m.host.app_state.active_account, Some(b.clone()));
+        assert_eq!(m.host.view.organizations.len(), 1);
+
+        m.host.view.pending_actions = vec![UiAction::RemoveAccount(b.clone())];
+        assert!(!m.host.handle_deep_link(&link(&b)));
+        assert!(m.host.view.login.open, "the login form stays");
+        Ok(())
+    }
+
+    /// A sign-in that wrote its key before the removal got to delete it keeps that key.
+    #[test]
+    fn a_sign_in_calls_off_the_deletion_of_its_key() -> Result<(), Box<dyn std::error::Error>> {
+        for signs_in in [false, true] {
+            let mut m = media_host()?;
+            let a = m.a.clone();
+            m.host.secret_store.set(a.as_str(), "key")?;
+            // The sign-in holds this from before it writes its key.
+            let key_guard = m.host.key_writes.clone().try_lock_owned()?;
+            m.host.remove_account(a.clone());
+            if signs_in {
+                let register = r#"{"result":"success","msg":"","queue_id":"q","last_event_id":-1,
+                    "zulip_feature_level":400,"user_id":1}"#;
+                m.host.finish_login(LoginSuccess {
+                    entry: AccountIndexEntry {
+                        account_id: a.clone(),
+                        realm_url: m.realm.to_string(),
+                        display_name: "Owner".to_owned(),
+                        user_id: UserId(1),
+                    },
+                    register: serde_json::from_str(register)?,
+                    client: ZulipClient::new(Credentials {
+                        realm_url: m.realm.clone(),
+                        username: "media@zune.test".to_owned(),
+                        api_key: SecretString::new("M5mediaKEYq1w2e3r4t5y6u7i8o9p0ZX".to_owned()),
+                    })?,
+                    key_guard,
+                });
+                assert_eq!(m.host.view.login.error, None);
+            } else {
+                assert!(m.host.secret_store.get(a.as_str())?.is_some());
+                drop(key_guard);
+            }
+            // Waits for the removal.
+            m.host.shutdown();
+            assert_eq!(m.host.secret_store.get(a.as_str())?.is_some(), signs_in);
+        }
+        Ok(())
+    }
+
+    /// The Account is in the list, but its files could not be opened, so it has no resources.
+    #[test]
+    fn an_account_whose_cache_did_not_open_can_be_removed() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        let db = account_db_path(m._data.path(), &a)?;
+        let media = m._data.path().join("media").join(a.as_str());
+        m.host.accounts.remove(&a);
+        std::fs::write(&db, b"not a database")?;
+        std::fs::write(media.join("x.bin"), b"x")?;
+        m.host.view.pending_actions = vec![UiAction::RemoveAccount(a)];
+        m.host.poll_once();
+        assert!(!db.exists() && !media.exists());
+        assert_eq!(m.host.app_state.accounts.len(), 1);
         Ok(())
     }
 
@@ -4267,6 +4555,7 @@ mod tests {
                 username: "media@zune.test".to_owned(),
                 api_key: SecretString::new("M5mediaKEYq1w2e3r4t5y6u7i8o9p0ZX".to_owned()),
             })?,
+            key_guard: m.host.key_writes.clone().try_lock_owned()?,
         });
         assert_eq!(m.host.view.login.error.as_deref(), Some(ID_TAKEN));
         assert_eq!(AccountIndex::load(&data_dir)?.entries(), [owner]);

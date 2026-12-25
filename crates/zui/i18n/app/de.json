@@ -60,6 +60,10 @@
   "fetch.messages_failed": "Nachrichten konnten nicht geladen werden.",
   "fetch.topics_failed": "Einige Themen konnten nicht geladen werden.",
   "account.signed_out": "Der Server akzeptiert diese Anmeldung nicht mehr.",
+  "account.remove": "Entfernen",
+  "account.remove_hint": "Organisation entfernen",
+  "account.confirm_remove": "{name} entfernen?",
+  "account.confirm_remove_body": "Gespeicherte Nachrichten und Entwürfe werden von diesem Computer gelöscht.",
 
   "message.list": "Nachrichten",
   "message.load_older": "Ältere Nachrichten laden",

@@ -507,7 +507,7 @@ fn a_window_with_nothing_open_fits_in_every_locale() {
                 rt.click("toggle-sidebar");
             }
             let header = element(&rt, "sidebar-header").rect;
-            let name = element(&rt, "sidebar-header/org-name");
+            let name = element(&rt, "sidebar-header/org/org-name");
             assert!(
                 within(name.rect, header) && name.text_cut,
                 "{locale}: {:?} in {header:?}",
@@ -573,6 +573,73 @@ fn a_delete_question_fits_in_a_tiled_window_in_every_locale() {
             assert_eq!(rt.state.confirm_delete, None, "{locale}");
         }
         assert!(rt.state.pending_actions.is_empty());
+    }
+}
+
+#[test]
+fn the_question_about_removing_an_organization_fits_in_every_locale() {
+    let window = [0.0, 0.0, TILED.0, TILED.1];
+    for locale in supported_locales() {
+        for name in [
+            "Zune Labs".to_owned(),
+            "An Organization with a rather long name ".repeat(3),
+            format!("https://{}.example.test/", "chat".repeat(20)),
+        ] {
+            let mut app = demo_daily_driver_app_state();
+            app.accounts[0].realm_name = name;
+            let mut v = PiluzViewState::from_app_state(&app);
+            v.set_locale(locale);
+            // The Conversation's own header has no part of this.
+            let mut rt = sized(v, TILED);
+            assert!(rt.find("remove-org").is_none(), "{locale}");
+            rt.click("toggle-sidebar");
+            settle(&mut rt);
+            for size in [TILED, SHORT] {
+                rt.set_viewport(size, 1.0);
+                settle(&mut rt);
+                let header = element(&rt, "sidebar-header").rect;
+                assert_apart(
+                    &rt,
+                    locale,
+                    header,
+                    &["sidebar-header/app-name", "org/org-name", "remove-org"],
+                );
+                let [_, _, w, h] = element(&rt, "remove-org").rect;
+                assert!(w >= 24.0 && h >= 24.0, "{locale}: {w} x {h}");
+                let org = element(&rt, "org/org-name").rect;
+                assert!(org[2] >= 90.0, "{locale}: {org:?} for the name");
+                assert_audit_clean(&rt, locale);
+
+                rt.click("remove-org");
+                settle(&mut rt);
+                let panel = element(&rt, "confirm-remove").rect;
+                assert!(within(panel, element(&rt, "panes/sidebar").rect));
+                assert_apart(
+                    &rt,
+                    locale,
+                    panel,
+                    &[
+                        "confirm-remove/question",
+                        "confirm-remove/body",
+                        "confirm-remove-org",
+                        "cancel-remove",
+                    ],
+                );
+                for key in ["confirm-remove-org", "cancel-remove"] {
+                    let button = element(&rt, key).rect;
+                    let text = element(&rt, &format!("{key}/text")).rect;
+                    assert!(within(text, button), "{locale}: {text:?} in {button:?}");
+                }
+                let lists = element(&rt, "sidebar-lists").rect;
+                assert!(within(lists, window) || size == SHORT, "{locale}");
+                assert!(lists[3] >= 150.0, "{locale}: {lists:?}");
+                assert_audit_clean(&rt, locale);
+                press(&mut rt, Key::Escape);
+                settle(&mut rt);
+                assert_eq!(rt.state.confirm_remove, None, "{locale}");
+                assert!(rt.find("panes/sidebar").is_some(), "{locale}");
+            }
+        }
     }
 }
 

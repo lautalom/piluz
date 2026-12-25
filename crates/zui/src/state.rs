@@ -590,6 +590,8 @@ pub struct PiluzViewState {
     pub emoji_picker: Option<EmojiPickerState>,
     /// The message whose Delete button asked for confirmation.
     pub confirm_delete: Option<MessageId>,
+    /// The Organization whose Remove button asked for confirmation: always the one on screen.
+    pub confirm_remove: Option<AccountId>,
     /// Files attached since `app` last called [`PiluzViewState::drain_uploads`].
     pub pending_uploads: Vec<PendingUpload>,
     /// What the main pane shows, as the model last said.
@@ -677,6 +679,7 @@ impl Default for PiluzViewState {
             edit_box: EditBoxState::default(),
             emoji_picker: None,
             confirm_delete: None,
+            confirm_remove: None,
             pending_uploads: Vec::new(),
             active_view: None,
             inbox: Vec::new(),
@@ -759,6 +762,7 @@ impl fmt::Debug for PiluzViewState {
             .field("edit_box", &self.edit_box)
             .field("emoji_picker", &self.emoji_picker)
             .field("confirm_delete", &self.confirm_delete)
+            .field("confirm_remove", &self.confirm_remove)
             .field("pending_uploads", &self.pending_uploads)
             .field(
                 "active_view",
@@ -881,10 +885,12 @@ impl PiluzViewState {
         }
     }
 
-    /// Opens the login form, closing the Direct Message picker.
+    /// Opens the login form, closing the Direct Message picker and a question about removing an
+    /// Organization.
     pub fn open_login(&mut self) {
         self.login.open = true;
         self.dm_picker = None;
+        self.confirm_remove = None;
     }
 
     /// Opens the login form when no Organization exists, for first start.
@@ -959,6 +965,9 @@ impl PiluzViewState {
             has_accounts: !app.accounts.is_empty(),
             total_unread: app.total_unread(),
         };
+        if self.confirm_remove != app.active_account {
+            self.confirm_remove = None;
+        }
 
         let acct = app.active();
         let (sidebar, conversation) = match acct {
@@ -1065,6 +1074,13 @@ impl PiluzViewState {
     /// Whether the sidebar is drawn in place of the Conversation.
     pub(crate) fn sidebar_covers_conversation(&self) -> bool {
         self.narrow_window && self.sidebar_open == Some(true) && !self.login.open
+    }
+
+    /// Whether the sidebar shows, with a question about removing the Organization in it.
+    pub(crate) fn remove_question_shown(&self) -> bool {
+        self.confirm_remove.is_some()
+            && !self.login.open
+            && self.sidebar_open.unwrap_or(!self.narrow_window)
     }
 
     /// Takes back a Delete button's question.

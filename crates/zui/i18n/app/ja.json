@@ -60,6 +60,10 @@
   "fetch.messages_failed": "メッセージを読み込めませんでした。",
   "fetch.topics_failed": "一部のトピックを読み込めませんでした。",
   "account.signed_out": "サーバーがこのサインイン情報を受け付けなくなりました。",
+  "account.remove": "削除",
+  "account.remove_hint": "組織を削除",
+  "account.confirm_remove": "{name} を削除しますか？",
+  "account.confirm_remove_body": "保存済みのメッセージと下書きがこのコンピューターから削除されます。",
 
   "message.list": "メッセージ",
   "message.load_older": "以前のメッセージを読み込む",

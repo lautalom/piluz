@@ -235,10 +235,12 @@ fn org_rail<S: HasViewState>(
             .center()
             .hover(p.raised)
             .on_press(move |s: &mut S| {
+                let v = s.view_state_mut();
                 let show = !sidebar_shown;
                 // Going back to what this width shows anyway is no choice to keep, or it would
                 // stick at the other width.
-                s.view_state_mut().sidebar_open = (show == narrow).then_some(show);
+                v.sidebar_open = (show == narrow).then_some(show);
+                v.confirm_remove = None;
             })
             .child(bar("top"))
             .child(bar("middle"))
@@ -292,6 +294,7 @@ fn org_tile<S: HasViewState>(p: &Palette, tr: Tr, org: &OrgRailItem) -> El {
             let v = s.view_state_mut();
             v.close_login();
             v.dm_picker = None;
+            v.confirm_remove = None;
             v.pending_actions.push(UiAction::SelectAccount(id.clone()));
         })
         .child(
@@ -552,9 +555,122 @@ fn dm_row<S: HasViewState>(p: &Palette, tr: Tr, i: usize, dm: &DmRow) -> El {
         .children(unread_badge(p, dm.unread))
 }
 
+/// Key of the button that asks whether to remove the Organization on screen.
+const REMOVE_ORG: &str = "remove-org";
+/// Key of the question it asks.
+const CONFIRM_REMOVE: &str = "confirm-remove";
+
+/// Takes back the question about removing an Organization. Focus inside it goes back to the
+/// button that asked.
+pub(crate) fn cancel_remove(v: &mut PiluzViewState, tx: &mut Tx) {
+    v.confirm_remove = None;
+    if tx.focus_within(CONFIRM_REMOVE) {
+        tx.return_focus(REMOVE_ORG, tx.focus_visible());
+    }
+}
+
+/// The Remove button at the end of the Organization's name.
+fn remove_org_button<S: HasViewState>(p: &Palette, tr: Tr, org: &OrgRailItem) -> El {
+    let id = org.account_id.clone();
+    let remove = t!(tr, "account.remove");
+    el().key(REMOVE_ORG)
+        .role("button")
+        .label(name_for(remove, &org.name))
+        .help(t!(tr, "account.remove_hint"))
+        .h(24.0)
+        .min_w(24.0)
+        .px(8.0)
+        .radius(6.0)
+        .center()
+        .hover(p.raised)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            s.view_state_mut().confirm_remove = Some(id.clone());
+            // This button makes way for the question. A second press on Return cancels.
+            tx.focus("cancel-remove", tx.focus_visible());
+        })
+        .child(
+            text(remove)
+                .key("text")
+                .font(SMALL)
+                .color(p.text_faint)
+                .a11y_hidden(),
+        )
+}
+
+/// Asks whether to remove `org`, under the sidebar's header.
+fn confirm_remove_panel<S: HasViewState>(p: &Palette, tr: Tr, org: &OrgRailItem) -> El {
+    let id = org.account_id.clone();
+    let question = t!(tr, "account.confirm_remove", name = org.name);
+    let remove = t!(tr, "account.remove");
+    let cancel = t!(tr, "message.cancel");
+    col()
+        .key(CONFIRM_REMOVE)
+        .role("alertdialog")
+        .label(question.clone())
+        .mx(8.0)
+        .my(8.0)
+        .gap(6.0)
+        .px(10.0)
+        .py(8.0)
+        .radius(6.0)
+        .fill(p.danger.alpha(0.15))
+        .border(1.0, p.danger)
+        .child(
+            text(question)
+                .key("question")
+                .font(BODY)
+                .color(p.text)
+                .w_full()
+                .wrap_anywhere()
+                .a11y_hidden(),
+        )
+        .child(
+            text(t!(tr, "account.confirm_remove_body"))
+                .key("body")
+                .font(SMALL)
+                .color(p.text_muted)
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            row()
+                .key("buttons")
+                .w_full()
+                .flex_wrap()
+                .gap(8.0)
+                .child(
+                    action_button(
+                        p,
+                        "confirm-remove-org",
+                        remove,
+                        &name_for(remove, &org.name),
+                    )
+                    .on_press(move |s: &mut S| {
+                        let v = s.view_state_mut();
+                        v.confirm_remove = None;
+                        // Typed text names no Account, so it has to be queued before another
+                        // one becomes active.
+                        v.collect_composer_edits();
+                        v.pending_actions.push(UiAction::RemoveAccount(id.clone()));
+                    }),
+                )
+                .child(
+                    action_button(
+                        p,
+                        "cancel-remove",
+                        cancel,
+                        &name_for(cancel, t!(tr, "account.remove_hint")),
+                    )
+                    .on_press(|s: &mut S, tx: &mut Tx| cancel_remove(s.view_state_mut(), tx)),
+                ),
+        )
+}
+
 fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
     let s = &v.sidebar;
+    let org = v.organizations.iter().find(|o| o.active);
+    let asking = org.filter(|o| v.confirm_remove.as_ref() == Some(&o.account_id));
     let org_name = if s.organization_name.is_empty() {
         t!(tr, "sidebar.no_org").to_owned()
     } else {
@@ -564,7 +680,6 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .key("sidebar-header")
         .h(HEADER_HEIGHT)
         .px(16.0)
-        .gap(2.0)
         .justify_center()
         .border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
         .child(
@@ -574,11 +689,26 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 .color(p.text),
         )
         .child(
-            text(org_name)
-                .key("org-name")
-                .font(SMALL)
-                .color(p.text_muted)
-                .truncate(),
+            row()
+                .key("org")
+                .w_full()
+                .h(24.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(org_name)
+                        .key("org-name")
+                        .font(SMALL)
+                        .color(p.text_muted)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .children(
+                    org.filter(|_| asking.is_none())
+                        // Its text, not its padding, ends where the header's content does.
+                        .map(|o| remove_org_button::<S>(p, tr, o).mr(-8.0)),
+                ),
         );
 
     // Skeleton bars only stand in before any Organization exists; a connected Organization
@@ -623,6 +753,7 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .fill(p.sidebar)
         .border_sides([0.0, 1.0, 0.0, 0.0], p.hairline)
         .child(header)
+        .children(asking.map(|o| confirm_remove_panel::<S>(p, tr, o)))
         .child(
             col()
                 .key("sidebar-lists")

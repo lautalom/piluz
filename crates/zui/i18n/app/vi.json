@@ -60,6 +60,10 @@
   "fetch.messages_failed": "Không thể tải tin nhắn.",
   "fetch.topics_failed": "Không thể tải một số chủ đề.",
   "account.signed_out": "Máy chủ không còn chấp nhận thông tin đăng nhập này.",
+  "account.remove": "Gỡ",
+  "account.remove_hint": "Gỡ tổ chức",
+  "account.confirm_remove": "Gỡ {name}?",
+  "account.confirm_remove_body": "Tin nhắn và bản nháp đã lưu sẽ bị xóa khỏi máy tính này.",
 
   "message.list": "Tin nhắn",
   "message.load_older": "Tải tin nhắn cũ hơn",

@@ -60,6 +60,10 @@
   "fetch.messages_failed": "Не вдалося завантажити повідомлення.",
   "fetch.topics_failed": "Не вдалося завантажити деякі теми.",
   "account.signed_out": "Сервер більше не приймає ці дані для входу.",
+  "account.remove": "Прибрати",
+  "account.remove_hint": "Прибрати організацію",
+  "account.confirm_remove": "Прибрати {name}?",
+  "account.confirm_remove_body": "Збережені повідомлення та чернетки буде видалено з цього комп’ютера.",
 
   "message.list": "Повідомлення",
   "message.load_older": "Завантажити давніші повідомлення",

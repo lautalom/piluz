@@ -60,6 +60,10 @@
   "fetch.messages_failed": "संदेश लोड नहीं हो सके।",
   "fetch.topics_failed": "कुछ विषय लोड नहीं हो सके।",
   "account.signed_out": "सर्वर अब यह साइन इन स्वीकार नहीं करता।",
+  "account.remove": "हटाएँ",
+  "account.remove_hint": "संगठन हटाएँ",
+  "account.confirm_remove": "{name} को हटाएँ?",
+  "account.confirm_remove_body": "सहेजे गए संदेश और ड्राफ़्ट इस कंप्यूटर से हटा दिए जाएँगे।",
 
   "message.list": "संदेश",
   "message.load_older": "पुराने संदेश लोड करें",

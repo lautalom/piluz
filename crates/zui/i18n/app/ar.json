@@ -60,6 +60,10 @@
   "fetch.messages_failed": "تعذّر تحميل الرسائل.",
   "fetch.topics_failed": "تعذّر تحميل بعض المواضيع.",
   "account.signed_out": "لم يعد الخادم يقبل تسجيل الدخول هذا.",
+  "account.remove": "إزالة",
+  "account.remove_hint": "إزالة المؤسسة",
+  "account.confirm_remove": "إزالة {name}؟",
+  "account.confirm_remove_body": "ستُحذف رسائلها ومسوداتها المحفوظة من هذا الكمبيوتر.",
 
   "message.list": "الرسائل",
   "message.load_older": "تحميل الرسائل الأقدم",

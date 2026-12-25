@@ -30,8 +30,8 @@ pub use index::{AccountIndex, AccountIndexEntry};
 pub use media::{DEFAULT_MEDIA_CAPACITY_BYTES, MediaCache};
 pub use sha256::{sha256, sha256_hex};
 pub use store::{
-    AccountStore, CACHE_SIZE_KIB, DRAFT_DEBOUNCE, SCHEMA_VERSION, SNAPSHOT_DEBOUNCE, StoredMessage,
-    StoredSubmessage,
+    AccountStore, CACHE_SIZE_KIB, DEFAULT_MAX_CACHED_MESSAGES, DRAFT_DEBOUNCE, SCHEMA_VERSION,
+    SNAPSHOT_DEBOUNCE, StoredMessage, StoredSubmessage,
 };
 
 /// Errors from the store.
@@ -191,6 +191,27 @@ pub fn account_db_path(data_dir: &Path, id: &AccountId) -> Result<PathBuf, Store
         .join(format!("{name}.sqlite3")))
 }
 
+/// Deletes the Account's database with its `-wal` and `-shm` files. A missing file is not an
+/// error. When one cannot be deleted the others still are, and the first failure is returned.
+///
+/// Drop the Account's [`AccountStore`] first: Windows does not delete open files, and elsewhere
+/// SQLite would go on writing to the deleted ones.
+pub fn remove_account_db(data_dir: &Path, account_id: &AccountId) -> Result<(), StoreError> {
+    let db = account_db_path(data_dir, account_id)?;
+    let mut result = Ok(());
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = db.clone().into_os_string();
+        file.push(suffix);
+        match std::fs::remove_file(PathBuf::from(file)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                result = result.and(Err(e.into()));
+            }
+            _ => {}
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +226,83 @@ mod tests {
             account_db_path(dir, &AccountId("acct_1-x".to_owned())),
             Ok(p) if p == Path::new("/data/accounts/acct_1-x.sqlite3")
         ));
+    }
+
+    #[test]
+    fn removing_an_account_deletes_its_three_database_files() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let id = |s: &str| AccountId(s.to_owned());
+        let files = |name: &str| {
+            ["", "-wal", "-shm"].map(|suffix| {
+                dir.path()
+                    .join("accounts")
+                    .join(format!("{name}.sqlite3{suffix}"))
+            })
+        };
+        let kept = AccountStore::open(account_db_path(dir.path(), &id("a10"))?)?;
+        let store = AccountStore::open(account_db_path(dir.path(), &id("a1"))?)?;
+        store.set_sync_value("k", "v")?;
+        // Closing the store would checkpoint and delete these two.
+        assert!(files("a1").iter().all(|f| f.is_file()));
+        let copies = files("a1").map(|f| (std::fs::read(&f), f));
+        drop(store);
+        for (bytes, file) in copies {
+            std::fs::write(file, bytes?)?;
+        }
+
+        remove_account_db(dir.path(), &id("a1"))?;
+        assert!(files("a1").iter().all(|f| !f.exists()));
+        assert!(files("a10").iter().all(|f| f.is_file()));
+        assert_eq!(kept.stats()?.message_count, 0);
+
+        // Nothing is left to delete, here or in a data directory that was never used.
+        remove_account_db(dir.path(), &id("a1"))?;
+        remove_account_db(&dir.path().join("missing"), &id("a1"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn removing_an_account_refuses_ids_that_are_paths() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("accounts"))?;
+        let outside = dir.path().join("victim.sqlite3");
+        std::fs::write(&outside, b"keep")?;
+        for bad in [
+            "../victim",
+            "",
+            "a/b",
+            "a\\b",
+            "..",
+            "/etc/passwd",
+            "a1.sqlite3",
+        ] {
+            assert!(
+                matches!(
+                    remove_account_db(dir.path(), &AccountId(bad.to_owned())),
+                    Err(StoreError::InvalidAccountId)
+                ),
+                "{bad:?}"
+            );
+        }
+        assert!(outside.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_deleted_does_not_keep_the_others() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let id = AccountId("a1".to_owned());
+        let db = account_db_path(dir.path(), &id)?;
+        // `remove_file` refuses a directory.
+        std::fs::create_dir_all(&db)?;
+        let wal = db.with_extension("sqlite3-wal");
+        std::fs::write(&wal, b"x")?;
+        assert!(matches!(
+            remove_account_db(dir.path(), &id),
+            Err(StoreError::Io(_))
+        ));
+        assert!(!wal.exists());
+        Ok(())
     }
 
     #[test]

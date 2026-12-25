@@ -31,6 +31,8 @@ pub const HISTORY_PAGE: u32 = 50;
 #[derive(Clone, PartialEq, Eq)]
 pub enum UiAction {
     SelectAccount(AccountId),
+    /// Forget an Account. The model drops its state; `app` deletes what is stored for it.
+    RemoveAccount(AccountId),
     OpenConversation(ConversationKey),
     EditDraft {
         key: DraftKey,
@@ -115,6 +117,7 @@ impl fmt::Debug for UiAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             UiAction::SelectAccount(id) => f.debug_tuple("SelectAccount").field(id).finish(),
+            UiAction::RemoveAccount(id) => f.debug_tuple("RemoveAccount").field(id).finish(),
             UiAction::OpenConversation(conv) => {
                 f.debug_tuple("OpenConversation").field(conv).finish()
             }
@@ -1172,6 +1175,7 @@ impl fmt::Debug for Effect {
 /// Applies `input` to `state` and returns the effects to run.
 pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
     let unread_before = state.total_unread();
+    let accounts_before = state.accounts.len();
     let mut fx = Vec::new();
     match input {
         ModelInput::Server(account, envelope) => {
@@ -1480,7 +1484,7 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
         }
     }
     let unread_after = state.total_unread();
-    if unread_after != unread_before {
+    if unread_after != unread_before || state.accounts.len() != accounts_before {
         fx.push(Effect::SetTrayBadge {
             count: u32::try_from(unread_after).unwrap_or(u32::MAX),
         });
@@ -3192,19 +3196,39 @@ fn widget_action(acct: &mut AccountState, action: UiAction, fx: &mut Vec<Effect>
     post_widget(acct, content.0, content.1, fx);
 }
 
-fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
-    if let UiAction::SelectAccount(id) = &action {
-        if state.account(id).is_some() {
-            state.active_account = Some(id.clone());
-        }
+/// Drops the Account `id`. When it was the active one, the Account after it takes its place, or
+/// the one before it if it was the last in the list.
+fn remove_account(state: &mut AppState, id: &AccountId) {
+    let Some(index) = state.accounts.iter().position(|a| &a.id == id) else {
         return;
+    };
+    state.accounts.remove(index);
+    if state.active_account.as_ref() == Some(id) {
+        state.active_account = state
+            .accounts
+            .get(index)
+            .or(state.accounts.last())
+            .map(|a| a.id.clone());
+    }
+}
+
+fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
+    match &action {
+        UiAction::SelectAccount(id) => {
+            if state.account(id).is_some() {
+                state.active_account = Some(id.clone());
+            }
+            return;
+        }
+        UiAction::RemoveAccount(id) => return remove_account(state, id),
+        _ => {}
     }
     let now_ms = state.now_ms;
     let Some(acct) = active_account_mut(state) else {
         return;
     };
     match action {
-        UiAction::SelectAccount(_) => {}
+        UiAction::SelectAccount(_) | UiAction::RemoveAccount(_) => {}
         UiAction::OpenConversation(conv) => open_conversation(acct, conv, fx),
         UiAction::EditDraft { key, text } => {
             if let DraftKey::Conversation(conv) = &key {
@@ -3489,6 +3513,89 @@ mod tests {
                 "display_recipient": "general", "content": "<p>hi</p>", "timestamp": 1
             }
         }))
+    }
+
+    /// Three Accounts, `a` with one unread message, `b` with two, and `c` with none.
+    fn three_accounts(active: &str) -> Result<AppState, serde_json::Error> {
+        let mut state = AppState::default();
+        for (name, unread) in [("a", 1), ("b", 2), ("c", 0)] {
+            let id = AccountId(name.to_owned());
+            state
+                .accounts
+                .push(AccountState::new(id.clone(), "https://chat.zune.test"));
+            for n in 1..=unread {
+                reduce(
+                    &mut state,
+                    ModelInput::Server(id.clone(), message_event(n, &[])?),
+                );
+            }
+        }
+        state.active_account = Some(AccountId(active.to_owned()));
+        assert_eq!(state.total_unread(), 3);
+        Ok(state)
+    }
+
+    fn remove(state: &mut AppState, id: &str) -> Vec<Effect> {
+        let action = UiAction::RemoveAccount(AccountId(id.to_owned()));
+        reduce(state, ModelInput::Ui(action))
+    }
+
+    /// The Accounts left, and the active one.
+    fn left(state: &AppState) -> (Vec<&str>, Option<&str>) {
+        (
+            state.accounts.iter().map(|a| a.id.as_str()).collect(),
+            state.active_account.as_ref().map(AccountId::as_str),
+        )
+    }
+
+    #[test]
+    fn removing_the_active_account_opens_the_next_one() -> Result<(), serde_json::Error> {
+        let mut state = three_accounts("b")?;
+        assert_eq!(remove(&mut state, "b"), [Effect::SetTrayBadge { count: 1 }]);
+        assert_eq!(left(&state), (vec!["a", "c"], Some("c")));
+        // Nothing comes after `c`, and it had no unread messages.
+        assert_eq!(remove(&mut state, "c"), [Effect::SetTrayBadge { count: 1 }]);
+        assert_eq!(left(&state), (vec!["a"], Some("a")));
+        Ok(())
+    }
+
+    #[test]
+    fn removing_another_account_keeps_the_active_one() -> Result<(), serde_json::Error> {
+        let mut state = three_accounts("b")?;
+        assert_eq!(remove(&mut state, "a"), [Effect::SetTrayBadge { count: 2 }]);
+        assert_eq!(left(&state), (vec!["b", "c"], Some("b")));
+
+        // An Account that is not there, such as one removed a moment ago.
+        let before = state.clone();
+        assert!(remove(&mut state, "a").is_empty());
+        assert_eq!(state, before);
+        Ok(())
+    }
+
+    #[test]
+    fn removing_the_last_account_leaves_none_active() -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        reduce(
+            &mut state,
+            ModelInput::Server(id.clone(), message_event(1, &[])?),
+        );
+        let fx = remove(&mut state, id.as_str());
+        assert_eq!(fx, [Effect::SetTrayBadge { count: 0 }]);
+        assert_eq!(left(&state), (vec![], None));
+        // What its supervisor still reports changes nothing.
+        let late = ModelInput::Server(id, message_event(2, &[])?);
+        assert!(reduce(&mut state, late).is_empty());
+        assert_eq!(left(&state), (vec![], None));
+        Ok(())
+    }
+
+    #[test]
+    fn remove_account_debug_names_the_account_only() {
+        let action = UiAction::RemoveAccount(AccountId("acct-1".to_owned()));
+        assert_eq!(
+            format!("{action:?}"),
+            "RemoveAccount(AccountId(\"acct-1\"))"
+        );
     }
 
     #[test]

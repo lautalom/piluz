@@ -60,6 +60,10 @@
   "fetch.messages_failed": "โหลดข้อความไม่ได้",
   "fetch.topics_failed": "โหลดบางหัวข้อไม่ได้",
   "account.signed_out": "เซิร์ฟเวอร์ไม่ยอมรับการลงชื่อเข้าใช้นี้อีกต่อไป",
+  "account.remove": "นำออก",
+  "account.remove_hint": "นำองค์กรออก",
+  "account.confirm_remove": "นำ {name} ออกไหม",
+  "account.confirm_remove_body": "ข้อความและฉบับร่างที่บันทึกไว้จะถูกลบออกจากคอมพิวเตอร์เครื่องนี้",
 
   "message.list": "ข้อความ",
   "message.load_older": "โหลดข้อความที่เก่ากว่า",

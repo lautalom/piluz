@@ -21,6 +21,7 @@ use zmodel::{ActiveView, ConversationKey, UiAction, VisibilityPolicy};
 
 use crate::composer::{ComposerMode, autocomplete_key, close_emoji_picker};
 use crate::state::{HasViewState, PiluzViewState};
+use crate::view::cancel_remove;
 
 /// Key of the search field in the Conversation pane header.
 pub(crate) const SEARCH_INPUT: &str = "search-input";
@@ -102,14 +103,16 @@ fn select_account(v: &mut PiluzViewState, index: usize) -> bool {
     let id = org.account_id.clone();
     v.close_login();
     v.dm_picker = None;
+    v.confirm_remove = None;
     v.pending_actions.push(UiAction::SelectAccount(id));
     true
 }
 
-/// Escape closes the innermost open thing: the shortcuts help, the Direct Message picker, a
-/// sidebar that covers the Conversation, the emoji picker, the autocomplete popup, a Delete
-/// confirmation, the message edit box, then the search (cleared, or unfocused when already
-/// empty). Returns false when none of those is open, so Escape keeps its default meaning.
+/// Escape closes the innermost open thing: the shortcuts help, the Direct Message picker, the
+/// question about removing an Organization, a sidebar that covers the Conversation, the emoji
+/// picker, the autocomplete popup, a Delete confirmation, the message edit box, then the search
+/// (cleared, or unfocused when already empty). Returns false when none of those is open, so
+/// Escape keeps its default meaning.
 fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
     if v.show_shortcuts_help {
         v.show_shortcuts_help = false;
@@ -117,6 +120,10 @@ fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
     }
     if v.dm_picker.is_some() {
         v.dm_picker = None;
+        return true;
+    }
+    if v.remove_question_shown() {
+        cancel_remove(v, tx);
         return true;
     }
     // Everything below is in the Conversation, out of sight.

@@ -60,6 +60,10 @@
   "fetch.messages_failed": "메시지를 불러올 수 없습니다.",
   "fetch.topics_failed": "일부 토픽을 불러올 수 없습니다.",
   "account.signed_out": "서버가 이 로그인 정보를 더 이상 허용하지 않습니다.",
+  "account.remove": "제거",
+  "account.remove_hint": "조직 제거",
+  "account.confirm_remove": "{name} 조직을 제거할까요?",
+  "account.confirm_remove_body": "저장된 메시지와 임시 저장본이 이 컴퓨터에서 삭제됩니다.",
 
   "message.list": "메시지",
   "message.load_older": "이전 메시지 불러오기",

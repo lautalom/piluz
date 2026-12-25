@@ -60,6 +60,10 @@
   "fetch.messages_failed": "Could not load messages.",
   "fetch.topics_failed": "Could not load some Topics.",
   "account.signed_out": "The server no longer accepts this sign-in.",
+  "account.remove": "Remove",
+  "account.remove_hint": "Remove Organization",
+  "account.confirm_remove": "Remove {name}?",
+  "account.confirm_remove_body": "This deletes its saved messages and drafts from this computer.",
 
   "message.list": "Messages",
   "message.load_older": "Load older messages",

@@ -60,6 +60,10 @@
   "fetch.messages_failed": "Nie udało się wczytać wiadomości.",
   "fetch.topics_failed": "Nie udało się wczytać niektórych wątków.",
   "account.signed_out": "Serwer nie akceptuje już tego logowania.",
+  "account.remove": "Usuń",
+  "account.remove_hint": "Usuń organizację",
+  "account.confirm_remove": "Usunąć {name}?",
+  "account.confirm_remove_body": "Zapisane wiadomości i wersje robocze zostaną usunięte z tego komputera.",
 
   "message.list": "Wiadomości",
   "message.load_older": "Wczytaj starsze wiadomości",

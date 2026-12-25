@@ -60,6 +60,10 @@
   "fetch.messages_failed": "無法載入訊息。",
   "fetch.topics_failed": "無法載入部分主題。",
   "account.signed_out": "伺服器不再接受此登入資訊。",
+  "account.remove": "移除",
+  "account.remove_hint": "移除組織",
+  "account.confirm_remove": "要移除 {name} 嗎？",
+  "account.confirm_remove_body": "其已儲存的訊息和草稿將從這部電腦上刪除。",
 
   "message.list": "訊息",
   "message.load_older": "載入較早的訊息",

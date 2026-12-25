@@ -60,6 +60,10 @@
   "fetch.messages_failed": "No se pudieron cargar los mensajes.",
   "fetch.topics_failed": "No se pudieron cargar algunos temas.",
   "account.signed_out": "El servidor ya no acepta esta sesión.",
+  "account.remove": "Quitar",
+  "account.remove_hint": "Quitar organización",
+  "account.confirm_remove": "¿Quitar {name}?",
+  "account.confirm_remove_body": "Se borrarán de este equipo sus mensajes guardados y borradores.",
 
   "message.list": "Mensajes",
   "message.load_older": "Cargar mensajes anteriores",

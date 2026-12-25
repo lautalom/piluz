@@ -26,6 +26,9 @@ pub const DRAFT_DEBOUNCE: Duration = Duration::from_millis(50);
 /// Queued sidebar writes are committed together at most this long after the first one.
 pub const SNAPSHOT_DEBOUNCE: Duration = Duration::from_millis(250);
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How many messages of one Account `app` keeps cached, for
+/// [`AccountStore::prune_old_messages`].
+pub const DEFAULT_MAX_CACHED_MESSAGES: usize = 100_000;
 
 /// Schema migrations, applied in order. Entry `i` upgrades version `i` to `i + 1`.
 const MIGRATIONS: &[&str] = &[
@@ -505,6 +508,41 @@ impl AccountStore {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Deletes cached messages older than the newest `max_messages`, in one transaction, and
+    /// returns how many. The search index follows through its delete trigger.
+    ///
+    /// Every message of `keep_conversation` stays, however old, so the cache can hold that
+    /// Conversation's older messages on top of `max_messages`. Message IDs grow with time, so
+    /// the oldest messages are the ones with the lowest IDs.
+    ///
+    /// Nothing else calls this: `open` and `upsert_messages` never prune.
+    pub fn prune_old_messages(
+        &mut self,
+        max_messages: usize,
+        keep_conversation: Option<&ConversationKey>,
+    ) -> Result<usize, StoreError> {
+        let max = i64::try_from(max_messages).unwrap_or(i64::MAX);
+        // Counts index entries, which are far smaller than the rows, and takes no write lock.
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+        if count <= max {
+            return Ok(0);
+        }
+        let keep = keep_conversation.map(encode_key).transpose()?;
+        let tx = self.conn.transaction()?;
+        // The subquery finds the newest message past the limit. It is NULL, and nothing is
+        // deleted, if another connection brought the count under the limit meanwhile.
+        let deleted = tx.execute(
+            "DELETE FROM messages
+             WHERE id <= (SELECT id FROM messages ORDER BY id DESC LIMIT 1 OFFSET ?1)
+               AND (?2 IS NULL OR conversation <> ?2)",
+            params![max, keep],
+        )?;
+        tx.commit()?;
+        Ok(deleted)
     }
 
     /// Replaces a message's rendered content. The FTS5 update trigger refreshes the index.
@@ -1723,6 +1761,73 @@ mod tests {
         store.delete_messages(&[MessageId(1), MessageId(3), MessageId(99)])?;
         assert_eq!(ids(&store, &conv)?, vec![2]);
         assert_eq!(store.search_fts("needle", 10)?, vec![MessageId(2)]);
+        Ok(())
+    }
+
+    /// Every indexed message ID, straight from the FTS5 table. `search_fts` joins `messages`,
+    /// which would hide leftovers.
+    fn indexed(store: &AccountStore) -> Result<Vec<i64>, StoreError> {
+        store.conn.execute(
+            "INSERT INTO messages_fts (messages_fts, rank) VALUES ('integrity-check', 1)",
+            [],
+        )?;
+        let mut stmt = store.conn.prepare(
+            "SELECT rowid FROM messages_fts WHERE messages_fts MATCH 'needle' ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    #[test]
+    fn pruning_keeps_the_newest_messages_and_one_conversation() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let open = ConversationKey::channel_topic(ChannelId(1), "open");
+        let other = ConversationKey::channel_topic(ChannelId(1), "other");
+        let dm = ConversationKey::direct_message([UserId(1), UserId(2)]);
+        // The open Conversation has the two oldest messages and one of the newest.
+        let rows: Vec<_> = (1..=12)
+            .map(|id| match id {
+                1 | 2 | 11 => stored(&open, id),
+                3 | 9 => stored(&dm, id),
+                _ => stored(&other, id),
+            })
+            .collect();
+        store.upsert_messages(&rows)?;
+
+        assert_eq!(store.prune_old_messages(5, Some(&open))?, 5);
+        assert_eq!(ids(&store, &open)?, [1, 2, 11]);
+        assert_eq!(ids(&store, &other)?, [8, 10, 12]);
+        assert_eq!(ids(&store, &dm)?, [9]);
+        assert_eq!(indexed(&store)?, [1, 2, 8, 9, 10, 11, 12]);
+
+        // Seven are left because two of them are kept. Asking again changes nothing.
+        assert_eq!(store.prune_old_messages(5, Some(&open))?, 0);
+        assert_eq!(store.stats()?.message_count, 7);
+
+        assert_eq!(store.prune_old_messages(5, None)?, 2);
+        assert_eq!(indexed(&store)?, [8, 9, 10, 11, 12]);
+        assert_eq!(store.prune_old_messages(0, None)?, 5);
+        assert!(indexed(&store)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_does_nothing_up_to_the_limit() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        assert_eq!(store.prune_old_messages(0, None)?, 0);
+        let conv = ConversationKey::channel_topic(ChannelId(1), "t");
+        store.upsert_messages(&(1..=4).map(|id| stored(&conv, id)).collect::<Vec<_>>())?;
+        for max in [4, 5, DEFAULT_MAX_CACHED_MESSAGES, usize::MAX] {
+            assert_eq!(store.prune_old_messages(max, None)?, 0, "{max}");
+        }
+        assert_eq!(indexed(&store)?, [1, 2, 3, 4]);
+
+        // Neither opening the database nor adding messages prunes.
+        let path = store.path().to_path_buf();
+        drop(store);
+        let mut store = AccountStore::open(path)?;
+        store.upsert_messages(&[stored(&conv, 5)])?;
+        assert_eq!(store.stats()?.message_count, 5);
         Ok(())
     }
 

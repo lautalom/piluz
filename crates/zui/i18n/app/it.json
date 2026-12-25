@@ -60,6 +60,10 @@
   "fetch.messages_failed": "Impossibile caricare i messaggi.",
   "fetch.topics_failed": "Impossibile caricare alcuni argomenti.",
   "account.signed_out": "Il server non accetta più questo accesso.",
+  "account.remove": "Rimuovi",
+  "account.remove_hint": "Rimuovi organizzazione",
+  "account.confirm_remove": "Rimuovere {name}?",
+  "account.confirm_remove_body": "I messaggi salvati e le bozze verranno eliminati da questo computer.",
 
   "message.list": "Messaggi",
   "message.load_older": "Carica messaggi precedenti",

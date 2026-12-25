@@ -60,6 +60,10 @@
   "fetch.messages_failed": "לא ניתן לטעון את ההודעות.",
   "fetch.topics_failed": "לא ניתן לטעון חלק מהנושאים.",
   "account.signed_out": "השרת כבר לא מקבל את ההתחברות הזו.",
+  "account.remove": "הסרה",
+  "account.remove_hint": "הסרת הארגון",
+  "account.confirm_remove": "להסיר את {name}?",
+  "account.confirm_remove_body": "ההודעות והטיוטות השמורות שלו יימחקו מהמחשב הזה.",
 
   "message.list": "הודעות",
   "message.load_older": "טעינת הודעות ישנות יותר",

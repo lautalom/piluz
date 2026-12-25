@@ -60,6 +60,10 @@
   "fetch.messages_failed": "Impossible de charger les messages.",
   "fetch.topics_failed": "Impossible de charger certains sujets.",
   "account.signed_out": "Le serveur n’accepte plus cette connexion.",
+  "account.remove": "Retirer",
+  "account.remove_hint": "Retirer l’organisation",
+  "account.confirm_remove": "Retirer {name} ?",
+  "account.confirm_remove_body": "Ses messages enregistrés et ses brouillons seront supprimés de cet ordinateur.",
 
   "message.list": "Messages",
   "message.load_older": "Charger les messages plus anciens",

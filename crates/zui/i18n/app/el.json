@@ -60,6 +60,10 @@
   "fetch.messages_failed": "Δεν ήταν δυνατή η φόρτωση των μηνυμάτων.",
   "fetch.topics_failed": "Δεν ήταν δυνατή η φόρτωση ορισμένων θεμάτων.",
   "account.signed_out": "Ο διακομιστής δεν δέχεται πλέον αυτή τη σύνδεση.",
+  "account.remove": "Αφαίρεση",
+  "account.remove_hint": "Αφαίρεση οργανισμού",
+  "account.confirm_remove": "Αφαίρεση: {name};",
+  "account.confirm_remove_body": "Τα αποθηκευμένα μηνύματα και τα πρόχειρα θα διαγραφούν από αυτόν τον υπολογιστή.",
 
   "message.list": "Μηνύματα",
   "message.load_older": "Φόρτωση παλαιότερων μηνυμάτων",
