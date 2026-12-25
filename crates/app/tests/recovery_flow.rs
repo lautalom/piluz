@@ -4,6 +4,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ use zmodel::{
     AccountId, AccountState, ActiveView, ChannelId, ConnectionState, ConversationKey, DraftKey,
     DraftText, MESSAGE_WINDOW_CAPACITY, MessageId, UiAction, UserId, UserSummary, VisibilityPolicy,
 };
-use zplatform::{MemorySecretStore, SecretStore};
+use zplatform::{MemorySecretStore, PlatformError, SecretStore};
 use zstore::{
     AccountIndex, AccountIndexEntry, AccountStore, DEFAULT_MAX_CACHED_MESSAGES, MediaCache,
     StoredMessage, account_db_path,
@@ -82,7 +83,11 @@ impl Bench {
     }
 
     fn host(&self) -> AppHost {
-        let mut host = AppHost::new_offline(self.data.path().to_path_buf(), self.secrets.clone());
+        self.host_with(self.secrets.clone())
+    }
+
+    fn host_with(&self, secrets: Arc<dyn SecretStore>) -> AppHost {
+        let mut host = AppHost::new_offline(self.data.path().to_path_buf(), secrets);
         host.start_runtime(Some(Arc::new(|| {})));
         host
     }
@@ -100,7 +105,11 @@ impl Bench {
 
     /// A signed-in host with the Topic open and its newest messages loaded.
     fn connect(&self) -> (AppHost, AccountId) {
-        let mut host = self.host();
+        self.connect_with(self.secrets.clone())
+    }
+
+    fn connect_with(&self, secrets: Arc<dyn SecretStore>) -> (AppHost, AccountId) {
+        let mut host = self.host_with(secrets);
         self.sign_in(&mut host);
         wait(&mut host, "the first sync", |h| {
             h.view.conversation.key == Some(topic())
@@ -1002,6 +1011,35 @@ fn unread_messages_seen_offline_are_marked_read_after_reconnecting() {
     }
 }
 
+#[test]
+fn large_images_follow_each_other_without_other_events() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let rows: Vec<_> = (1..=4).map(image_row).collect();
+    let id = offline_account(data.path(), &rows);
+    let media = MediaCache::open(data.path(), &id).expect("media cache");
+    // Over two megapixels each. The last two are the same file.
+    for (n, side) in [(1, 1500), (2, 1501), (3, 1502), (4, 1502)] {
+        media.put(&upload_url(n), &gif(side, 1)).expect("cached");
+    }
+    let (tx, wakes) = mpsc::channel();
+    let mut host = AppHost::new_offline(
+        data.path().to_path_buf(),
+        Arc::new(MemorySecretStore::new()),
+    );
+    host.start_runtime(Some(Arc::new(move || {
+        let _ = tx.send(());
+    })));
+    host.poll_once();
+    while host.view.media.len() < 4 {
+        assert!(
+            wakes.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "no wake after {} images",
+            host.view.media.len()
+        );
+        host.poll_once();
+    }
+}
+
 /// Writes a deflate stream with the fixed Huffman codes of RFC 1951.
 #[derive(Default)]
 struct Deflate {
@@ -1104,8 +1142,9 @@ fn png_photo() -> Vec<u8> {
 }
 
 /// The same photo as a baseline colour JPEG, which is what phones and cameras send. Rune holds
-/// the whole source while it scales one down, where it reads a PNG row by row.
-fn jpeg_photo() -> Vec<u8> {
+/// the whole source while it scales one down, where it reads a PNG row by row. Both sides have to
+/// be multiples of 8, and past 4096 rows the photo stays white.
+fn jpeg_photo(width: u32, height: u32) -> Vec<u8> {
     let mut jpeg = vec![0xff, 0xd8];
     let mut segment = |marker: u8, data: &[u8]| {
         jpeg.extend([0xff, marker]);
@@ -1114,8 +1153,8 @@ fn jpeg_photo() -> Vec<u8> {
     };
     // Every coefficient in steps of 8, so the mean of a block is stored as it is.
     segment(0xdb, &[[0].as_slice(), &[8; 64]].concat());
-    let [h0, h1] = (HEIGHT as u16).to_be_bytes();
-    let [w0, w1] = (WIDTH as u16).to_be_bytes();
+    let [h0, h1] = (height as u16).to_be_bytes();
+    let [w0, w1] = (width as u16).to_be_bytes();
     let frame = [8, h0, h1, w0, w1, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0];
     segment(0xc0, &frame);
     // Changes of the mean by 0, 1, or 8 bits, coded as 0, 10, and 110.
@@ -1143,8 +1182,8 @@ fn jpeg_photo() -> Vec<u8> {
             }
         }
     };
-    for row in 0..HEIGHT / 8 {
-        for column in 0..WIDTH / 8 {
+    for row in 0..height / 8 {
+        for column in 0..width / 8 {
             match (row, column) {
                 // 128 below the middle grey.
                 (0, 0) => put(0b110_0111_1111, 11),
@@ -1162,7 +1201,7 @@ fn jpeg_photo() -> Vec<u8> {
 
 #[test]
 fn a_24_megapixel_photo_is_scaled_down_and_shown() {
-    for (kind, photo) in [("PNG", png_photo()), ("JPEG", jpeg_photo())] {
+    for (kind, photo) in [("PNG", png_photo()), ("JPEG", jpeg_photo(WIDTH, HEIGHT))] {
         let data = tempfile::tempdir().expect("tempdir");
         let id = offline_account(data.path(), &[image_row(1)]);
         let media = MediaCache::open(data.path(), &id).expect("media cache");
@@ -1191,6 +1230,26 @@ fn a_24_megapixel_photo_is_scaled_down_and_shown() {
     }
 }
 
+#[test]
+fn a_67_megapixel_photo_is_refused_and_the_next_one_shows() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let id = offline_account(data.path(), &[image_row(1), image_row(2)]);
+    let media = MediaCache::open(data.path(), &id).expect("media cache");
+    for (n, photo) in [(1, jpeg_photo(8192, 8192)), (2, jpeg_photo(WIDTH, HEIGHT))] {
+        media.put(&upload_url(n), &photo).expect("cached");
+    }
+    let mut host = AppHost::new_offline(
+        data.path().to_path_buf(),
+        Arc::new(MemorySecretStore::new()),
+    );
+    host.start_runtime(Some(Arc::new(|| {})));
+    let has = |h: &AppHost, n: u64| h.view.media.contains_key(&upload_url(n));
+    // Large images are decoded in order, so the first one has failed by then.
+    wait(&mut host, "the smaller photo", |h| has(h, 2));
+    poll_for(&mut host, Duration::from_millis(100));
+    assert!(!has(&host, 1));
+}
+
 /// What is on disk for the Account `id`: its database files, then its image directory.
 fn stored_files(data_dir: &Path, id: &AccountId) -> Vec<PathBuf> {
     let db = account_db_path(data_dir, id).expect("path");
@@ -1209,6 +1268,12 @@ fn indexed(data_dir: &Path) -> Vec<AccountId> {
         .iter()
         .map(|e| e.account_id.clone())
         .collect()
+}
+
+/// Removed Accounts that something may be left of.
+fn unfinished(data_dir: &Path) -> Vec<AccountId> {
+    let index = AccountIndex::load(data_dir).expect("index");
+    index.pending_removals().to_vec()
 }
 
 fn secret(bench: &Bench, id: &AccountId) -> Option<String> {
@@ -1276,7 +1341,9 @@ fn removing_an_organization_leaves_nothing_of_it() {
 
     // Its supervisor deletes its queue, and its key goes, in the background.
     wait(&mut host, "the first server to be left", |_| {
-        bench.server.live_queues().is_empty() && secret(&bench, &first).is_none()
+        bench.server.live_queues().is_empty()
+            && secret(&bench, &first).is_none()
+            && unfinished(dir).is_empty()
     });
     let news = other.post("still here");
     wait(&mut host, "a message in the other one", |h| {
@@ -1308,7 +1375,7 @@ fn removing_an_organization_leaves_nothing_of_it() {
     assert!(other.server.live_queues().is_empty());
     assert_eq!(secret(&bench, &second), None);
     assert_eq!(stored_files(dir, &second), [] as [PathBuf; 0]);
-    assert!(indexed(dir).is_empty());
+    assert!(indexed(dir).is_empty() && unfinished(dir).is_empty());
 
     let host = bench.host();
     assert!(host.app_state.accounts.is_empty() && host.view.login.open);
@@ -1326,6 +1393,157 @@ fn an_organization_removed_while_offline_loses_its_key_too() {
     assert_eq!(secret(&bench, &id), None);
     assert_eq!(stored_files(dir, &id), [] as [PathBuf; 0]);
     assert!(indexed(dir).is_empty() && host.view.login.open);
+    assert!(unfinished(dir).is_empty());
+}
+
+/// A keychain that can take as long as a test wants to save a key, or refuse to delete one.
+#[derive(Default)]
+struct Keychain {
+    keys: MemorySecretStore,
+    /// Saving a key waits while this is set.
+    held: AtomicBool,
+    /// Deleting a key fails while this is set.
+    locked: AtomicBool,
+    /// Whether a key is being saved.
+    saving: AtomicBool,
+}
+
+impl SecretStore for Keychain {
+    fn get(&self, account_id: &str) -> Result<Option<String>, PlatformError> {
+        self.keys.get(account_id)
+    }
+
+    fn set(&self, account_id: &str, secret: &str) -> Result<(), PlatformError> {
+        self.saving.store(true, Ordering::SeqCst);
+        while self.held.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let saved = self.keys.set(account_id, secret);
+        self.saving.store(false, Ordering::SeqCst);
+        saved
+    }
+
+    fn delete(&self, account_id: &str) -> Result<(), PlatformError> {
+        if self.locked.load(Ordering::SeqCst) {
+            return Err(PlatformError::Backend("locked".to_owned()));
+        }
+        self.keys.delete(account_id)
+    }
+}
+
+#[test]
+fn quitting_while_a_sign_in_saves_its_key_still_deletes_the_key_of_a_removed_organization() {
+    let (bench, _) = Bench::new(2);
+    let dir = bench.data.path();
+    let keychain = Arc::new(Keychain::default());
+    let (mut host, id) = bench.connect_with(keychain.clone());
+    keychain.held.store(true, Ordering::SeqCst);
+    bench.sign_in(&mut host);
+    wait(&mut host, "the sign-in to save its key", |_| {
+        keychain.saving.load(Ordering::SeqCst)
+    });
+    act(&mut host, UiAction::RemoveAccount(id.clone()));
+
+    // The user answers the keychain's prompt while Piluz is quitting.
+    let release = keychain.clone();
+    let answer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        release.held.store(false, Ordering::SeqCst);
+    });
+    let started = Instant::now();
+    host.shutdown();
+    let took = started.elapsed();
+    answer.join().expect("answered");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert_eq!(keychain.get(id.as_str()).expect("keychain"), None);
+    drop(host);
+    assert!(indexed(dir).is_empty());
+
+    // The sign-in was cut short, so the next start looks for its key once more.
+    assert_eq!(unfinished(dir), [id]);
+    let mut host = bench.host_with(keychain);
+    assert!(host.app_state.accounts.is_empty() && host.view.login.open);
+    wait(&mut host, "nothing left to delete", |_| {
+        unfinished(dir).is_empty()
+    });
+}
+
+#[test]
+fn an_api_key_that_could_not_be_deleted_goes_on_the_next_start() {
+    let (bench, _) = Bench::new(2);
+    let dir = bench.data.path();
+    let keychain = Arc::new(Keychain::default());
+    let (mut host, id) = bench.connect_with(keychain.clone());
+    let key = || keychain.get(id.as_str()).expect("keychain");
+    keychain.locked.store(true, Ordering::SeqCst);
+    act(&mut host, UiAction::RemoveAccount(id.clone()));
+    drop(host);
+    assert!(key().is_some());
+    assert!(indexed(dir).is_empty());
+    assert_eq!(unfinished(dir), std::slice::from_ref(&id));
+
+    // It is still locked, and a database file came back, as from a backup.
+    drop(open_store(dir, &id));
+    let mut host = bench.host_with(keychain.clone());
+    assert!(host.app_state.accounts.is_empty() && host.view.login.open);
+    assert_eq!(stored_files(dir, &id), [] as [PathBuf; 0]);
+    poll_for(&mut host, Duration::from_millis(100));
+    assert_eq!(unfinished(dir), std::slice::from_ref(&id));
+    drop(host);
+    assert!(key().is_some());
+
+    keychain.locked.store(false, Ordering::SeqCst);
+    let mut host = bench.host_with(keychain.clone());
+    wait(&mut host, "nothing left to delete", |_| {
+        key().is_none() && unfinished(dir).is_empty()
+    });
+}
+
+#[test]
+fn signing_in_again_never_brings_back_what_a_removal_left() {
+    // The files are found by the start, or come back after it.
+    let (bench, ids) = Bench::new(3);
+    let dir = bench.data.path();
+    let keychain = Arc::new(Keychain::default());
+    let (host, id) = bench.connect_with(keychain.clone());
+    drop(host);
+    let old = 1;
+    let leave_files = || {
+        let mut store = open_store(dir, &id);
+        store
+            .upsert_messages(&[cached_row(old, "old")])
+            .expect("rows");
+        let text = DraftText("old draft".to_owned());
+        store
+            .save_draft_debounced(&draft_key(), &text)
+            .expect("Draft");
+    };
+    // As after a crash halfway through the removal.
+    let mut index = AccountIndex::load(dir).expect("index");
+    index.mark_pending_removal(id.clone()).expect("marked");
+    index.save().expect("saved");
+    keychain.locked.store(true, Ordering::SeqCst);
+
+    let mut host = bench.host_with(keychain.clone());
+    assert_eq!(stored_files(dir, &id), [] as [PathBuf; 0]);
+    leave_files();
+    bench.sign_in(&mut host);
+    wait(&mut host, "the new sign-in", |h| {
+        settled(h) && shown(h) == ids
+    });
+    assert_eq!(active(&host).id, id);
+    assert!(active(&host).drafts.is_empty());
+    let store = bench.store(&id);
+    let rows = store.load_recent_messages(&topic(), 50).expect("rows");
+    assert!(rows.iter().all(|m| m.id.0 != old));
+    assert_eq!(indexed(dir), std::slice::from_ref(&id));
+    assert!(unfinished(dir).is_empty());
+    drop((store, host));
+
+    // The new key stays, also once the keychain works again.
+    keychain.locked.store(false, Ordering::SeqCst);
+    let mut host = bench.host_with(keychain);
+    wait(&mut host, "the connection after a restart", settled);
 }
 
 #[test]
@@ -1368,6 +1586,8 @@ fn the_cache_is_pruned_on_start_and_on_a_new_queue_but_not_in_the_open_conversat
     // Newer than everything in the open Topic, so by age alone that would go first.
     let first = 1_000_000;
     let limit = DEFAULT_MAX_CACHED_MESSAGES as u64;
+    // More than ten batches past the limit.
+    let extra = 10_040;
     let rows = |ids: std::ops::Range<u64>| -> Vec<StoredMessage> {
         ids.map(|i| StoredMessage {
             conversation: elsewhere.clone(),
@@ -1377,7 +1597,7 @@ fn the_cache_is_pruned_on_start_and_on_a_new_queue_but_not_in_the_open_conversat
     };
     let mut store = bench.store(&id);
     store
-        .upsert_messages(&rows(first..first + limit + 40))
+        .upsert_messages(&rows(first..first + limit + extra))
         .expect("rows");
     let count = |store: &AccountStore| store.stats().expect("stats").message_count;
     let open = |store: &AccountStore| -> Vec<u64> {
@@ -1391,16 +1611,25 @@ fn the_cache_is_pruned_on_start_and_on_a_new_queue_but_not_in_the_open_conversat
             .expect("rows");
         rows.first().map(|m| m.id.0)
     };
-    assert_eq!(count(&store), limit + 43);
+    assert_eq!(count(&store), limit + extra + 3);
 
-    let mut host = bench.host();
-    assert_eq!(count(&store), limit + 3, "on start");
+    // The host is there, with the open Conversation, long before the prune is done. It is not
+    // started yet, so nothing but the start asks for one.
+    let mut host = AppHost::new_offline(bench.data.path().to_path_buf(), bench.secrets.clone());
+    assert!(count(&store) > limit + 3, "the start waited for the prune");
+    assert_eq!(shown(&host), ids);
+    wait(&mut host, "the prune on start", |_| {
+        count(&store) == limit + 3
+    });
     assert_eq!(open(&store), ids);
     assert_eq!(shown(&host), ids);
-    assert_eq!(oldest(&store, first + 40), Some(first + 40));
+    assert_eq!(oldest(&store, first + extra), Some(first + extra));
 
+    host.start_runtime(Some(Arc::new(|| {})));
     wait(&mut host, "the connection", settled);
-    let more = first + limit + 40;
+    // The new queue asked for a prune too, which must not run into the messages added now.
+    poll_for(&mut host, Duration::from_millis(500));
+    let more = first + limit + extra;
     store.upsert_messages(&rows(more..more + 7)).expect("rows");
     poll_for(&mut host, Duration::from_millis(200));
     assert_eq!(count(&store), limit + 10, "not while running");
@@ -1409,8 +1638,11 @@ fn the_cache_is_pruned_on_start_and_on_a_new_queue_but_not_in_the_open_conversat
     wait(&mut host, "the new queue", |h| {
         h.last_queue_id(&id).map(str::to_owned) != queue && settled(h)
     });
-    assert_eq!(count(&store), limit + 3, "on a new queue");
+    wait(&mut host, "the prune on a new queue", |_| {
+        count(&store) == limit + 3
+    });
     assert_eq!(open(&store), ids);
     assert_eq!(shown(&host), ids);
-    assert_eq!(oldest(&store, first + 47), Some(first + 47));
+    let kept = first + extra + 7;
+    assert_eq!(oldest(&store, kept), Some(kept));
 }

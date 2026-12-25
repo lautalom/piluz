@@ -27,7 +27,7 @@ pub const DRAFT_DEBOUNCE: Duration = Duration::from_millis(50);
 pub const SNAPSHOT_DEBOUNCE: Duration = Duration::from_millis(250);
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many messages of one Account `app` keeps cached, for
-/// [`AccountStore::prune_old_messages`].
+/// [`AccountStore::queue_prune_old_messages`].
 pub const DEFAULT_MAX_CACHED_MESSAGES: usize = 100_000;
 
 /// Schema migrations, applied in order. Entry `i` upgrades version `i` to `i + 1`.
@@ -545,6 +545,25 @@ impl AccountStore {
         Ok(deleted)
     }
 
+    /// [`prune_old_messages`](Self::prune_old_messages) on the writer thread, for a cache that may
+    /// be far past the limit. Returns at once. Each batch of up to 1,000 messages is its own
+    /// transaction, with a pause after it, so other writes do not wait for the whole prune. A
+    /// failed batch is logged and tried again, first after a second and then up to a minute.
+    ///
+    /// [`flush_drafts`](Self::flush_drafts), [`load_drafts`](Self::load_drafts), which calls it,
+    /// and dropping the store give up what is left of a prune instead of waiting for it. The
+    /// batches done so far stay deleted, and the next prune continues from there.
+    pub fn queue_prune_old_messages(
+        &self,
+        max_messages: usize,
+        keep_conversation: Option<&ConversationKey>,
+    ) -> Result<(), StoreError> {
+        self.writer.send(WriteOp::PruneOldMessages {
+            max_messages,
+            keep_conversation: keep_conversation.map(encode_key).transpose()?,
+        })
+    }
+
     /// Replaces a message's rendered content. The FTS5 update trigger refreshes the index.
     /// With `rendering_only`, `last_edit_timestamp` is left alone; otherwise `Some(ts)` records
     /// the edit time and `None` keeps any earlier one.
@@ -1059,7 +1078,8 @@ impl AccountStore {
     }
 
     /// Blocks until queued Draft and sidebar writes are committed. Tries both, and returns an
-    /// error if either fails. What was not written stays queued and is tried again later.
+    /// error if either fails. What was not written stays queued and is tried again later. Gives up
+    /// a queued [prune](Self::queue_prune_old_messages).
     pub fn flush_drafts(&self) -> Result<(), StoreError> {
         let (ack_tx, ack_rx) = mpsc::channel();
         self.writer.send(WriteOp::Flush(ack_tx))?;
@@ -1179,6 +1199,8 @@ impl AccountStore {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
     fn open_temp() -> Result<(tempfile::TempDir, AccountStore), StoreError> {
@@ -1828,6 +1850,91 @@ mod tests {
         let mut store = AccountStore::open(path)?;
         store.upsert_messages(&[stored(&conv, 5)])?;
         assert_eq!(store.stats()?.message_count, 5);
+        Ok(())
+    }
+
+    /// Waits until the cache holds `count` messages, for a prune on the writer thread.
+    fn wait_for_count(store: &AccountStore, count: u64) -> Result<(), StoreError> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let now = store.stats()?.message_count;
+            if now == count {
+                return Ok(());
+            }
+            assert!(Instant::now() < deadline, "{now} messages, not {count}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_queued_prune_deletes_in_batches_and_keeps_one_conversation() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let open = ConversationKey::channel_topic(ChannelId(1), "open");
+        let other = ConversationKey::channel_topic(ChannelId(1), "other");
+        // The open Conversation has the ten oldest messages.
+        let rows: Vec<_> = (1..=2_510)
+            .map(|id| stored(if id <= 10 { &open } else { &other }, id))
+            .collect();
+        store.upsert_messages(&rows)?;
+
+        store.queue_prune_old_messages(500, Some(&open))?;
+        // Other writes get their turn while it runs.
+        let mut sizes = BTreeSet::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !sizes.contains(&510) {
+            assert!(Instant::now() < deadline, "{sizes:?}");
+            sizes.insert(store.stats()?.message_count);
+            store.set_sync_value("k", "v")?;
+        }
+        assert!(sizes.iter().any(|n| (511..2_510).contains(n)), "{sizes:?}");
+        assert_eq!(ids(&store, &open)?, (1..=10).collect::<Vec<_>>());
+        let left = [(1..=10), (2_011..=2_510)].into_iter().flatten();
+        assert_eq!(indexed(&store)?, left.collect::<Vec<i64>>());
+
+        // Nothing is left to do, and the next prune works too.
+        store.queue_prune_old_messages(500, Some(&open))?;
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(store.stats()?.message_count, 510);
+        store.queue_prune_old_messages(500, None)?;
+        wait_for_count(&store, 500)?;
+        assert_eq!(indexed(&store)?, (2_011..=2_510).collect::<Vec<_>>());
+        store.queue_prune_old_messages(usize::MAX, None)?;
+        store.queue_prune_old_messages(0, None)?;
+        wait_for_count(&store, 0)
+    }
+
+    #[test]
+    fn dropping_or_flushing_the_store_gives_up_a_queued_prune() -> Result<(), StoreError> {
+        const ROWS: u64 = 20_000;
+        for flush in [false, true] {
+            let (_dir, mut store) = open_temp()?;
+            let conv = ConversationKey::channel_topic(ChannelId(1), "t");
+            let rows: Vec<_> = (1..=ROWS).map(|id| stored(&conv, id)).collect();
+            store.upsert_messages(&rows)?;
+            let key = DraftKey::Conversation(conv);
+            store.queue_prune_old_messages(0, None)?;
+            store.save_draft_debounced(&key, &DraftText("kept".to_owned()))?;
+            while store.stats()?.message_count == ROWS {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let started = Instant::now();
+            if flush {
+                store.flush_drafts()?;
+                let left = store.stats()?.message_count;
+                std::thread::sleep(Duration::from_millis(200));
+                assert_eq!(store.stats()?.message_count, left);
+            }
+            let path = store.path().to_path_buf();
+            drop(store);
+            assert!(started.elapsed() < Duration::from_secs(1), "flush {flush}");
+
+            let store = AccountStore::open(path)?;
+            // Whole batches are gone, and most of the messages are still there.
+            let left = store.stats()?.message_count;
+            assert!(left % 1_000 == 0 && left > 0 && left < ROWS, "{left}");
+            assert_eq!(indexed(&store)?.len() as u64, left);
+            assert_eq!(store.load_drafts()?.len(), 1);
+        }
         Ok(())
     }
 

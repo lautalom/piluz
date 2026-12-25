@@ -23,6 +23,9 @@ pub struct AccountIndexEntry {
 struct IndexFile {
     version: u32,
     accounts: Vec<AccountIndexEntry>,
+    /// Left out while empty, so version 1 files from before it was added stay as they are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_removals: Vec<AccountId>,
 }
 
 /// Reads and writes `accounts.json`.
@@ -30,6 +33,7 @@ struct IndexFile {
 pub struct AccountIndex {
     path: PathBuf,
     entries: Vec<AccountIndexEntry>,
+    pending_removals: Vec<AccountId>,
 }
 
 impl AccountIndex {
@@ -41,12 +45,16 @@ impl AccountIndex {
         let path = data_dir.join(Self::FILE_NAME);
         private::restrict_data_dir(data_dir);
         private::restrict(&path);
-        let entries = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<IndexFile>(&bytes)?.accounts,
-            Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+        let file = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<IndexFile>(&bytes)?,
+            Err(e) if e.kind() == ErrorKind::NotFound => IndexFile::default(),
             Err(e) => return Err(e.into()),
         };
-        Ok(Self { path, entries })
+        Ok(Self {
+            path,
+            entries: file.accounts,
+            pending_removals: file.pending_removals,
+        })
     }
 
     pub fn entries(&self) -> &[AccountIndexEntry] {
@@ -79,9 +87,11 @@ impl AccountIndex {
         self.upsert(entry)
     }
 
-    /// Adds or replaces the entry with the same `account_id`.
+    /// Adds or replaces the entry with the same `account_id`. The Account is no longer waiting to
+    /// be removed.
     pub fn upsert(&mut self, entry: AccountIndexEntry) -> Result<(), StoreError> {
         validate_account_id(&entry.account_id)?;
+        self.clear_pending_removal(&entry.account_id);
         match self
             .entries
             .iter_mut()
@@ -98,6 +108,30 @@ impl AccountIndex {
         Some(self.entries.remove(pos))
     }
 
+    /// Removed Accounts whose database, images, or API key may still be there.
+    pub fn pending_removals(&self) -> &[AccountId] {
+        &self.pending_removals
+    }
+
+    /// Takes the Account out of [`entries`](Self::entries) and keeps its ID in
+    /// [`pending_removals`](Self::pending_removals) until
+    /// [`clear_pending_removal`](Self::clear_pending_removal).
+    pub fn mark_pending_removal(&mut self, id: AccountId) -> Result<(), StoreError> {
+        validate_account_id(&id)?;
+        self.remove(&id);
+        if !self.pending_removals.contains(&id) {
+            self.pending_removals.push(id);
+        }
+        Ok(())
+    }
+
+    /// Forgets a removal that is complete. Returns whether `id` was waiting for one.
+    pub fn clear_pending_removal(&mut self, id: &AccountId) -> bool {
+        let before = self.pending_removals.len();
+        self.pending_removals.retain(|pending| pending != id);
+        self.pending_removals.len() != before
+    }
+
     /// Writes the index atomically (temporary file, sync, then rename), owner-only on Unix.
     pub fn save(&self) -> Result<(), StoreError> {
         if let Some(data_dir) = self.path.parent() {
@@ -107,6 +141,7 @@ impl AccountIndex {
         let file = IndexFile {
             version: 1,
             accounts: self.entries.clone(),
+            pending_removals: self.pending_removals.clone(),
         };
         private::write_atomic(&self.path, &serde_json::to_vec_pretty(&file)?)?;
         Ok(())
@@ -197,6 +232,77 @@ mod tests {
         assert_eq!(found("https://a.test/", 8), Some(("a2", "Other user")));
         assert_eq!(found("https://a.test/", 9), None);
         assert_eq!(found("https://b.test/", 7), None);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_removals_round_trip_until_cleared() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let id = |s: &str| AccountId(s.to_owned());
+        let mut index = AccountIndex::load(dir.path())?;
+        for name in ["a1", "a2", "a3"] {
+            index.upsert(entry(name, "https://a.test/", 7, "Owner"))?;
+        }
+        index.mark_pending_removal(id("a1"))?;
+        index.mark_pending_removal(id("a2"))?;
+        // Marking twice, or an Account that is not in the list, keeps one entry each.
+        index.mark_pending_removal(id("a1"))?;
+        index.mark_pending_removal(id("gone"))?;
+        assert!(matches!(
+            index.mark_pending_removal(id("../a3")),
+            Err(StoreError::InvalidAccountId)
+        ));
+        index.save()?;
+
+        let mut index = AccountIndex::load(dir.path())?;
+        assert_eq!(index.pending_removals(), [id("a1"), id("a2"), id("gone")]);
+        assert_eq!(index.entries().len(), 1);
+        assert_eq!(index.entries()[0].account_id, id("a3"));
+        assert!(index.clear_pending_removal(&id("a2")));
+        assert!(!index.clear_pending_removal(&id("a2")));
+
+        // Signing in again calls the removal off, and a refused sign-in does not.
+        index.mark_pending_removal(id("a3"))?;
+        assert!(
+            index
+                .upsert(entry("../a1", "https://a.test/", 7, ""))
+                .is_err()
+        );
+        assert_eq!(index.pending_removals().len(), 3);
+        index.upsert_checked(entry("a1", "https://b.test/", 8, "Back"))?;
+        index.upsert(entry("gone", "https://a.test/", 9, "Back"))?;
+        assert_eq!(index.pending_removals(), [id("a3")]);
+        assert_eq!(index.entries().len(), 2);
+        index.save()?;
+        let index = AccountIndex::load(dir.path())?;
+        assert_eq!(index.pending_removals(), [id("a3")]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_without_pending_removals_loads_and_stays_the_same() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join(AccountIndex::FILE_NAME);
+        let old = r#"{
+  "version": 1,
+  "accounts": [
+    {
+      "account_id": "a1",
+      "realm_url": "https://a.test/",
+      "display_name": "Owner",
+      "user_id": 7
+    }
+  ]
+}"#;
+        fs::write(&file, old)?;
+        let index = AccountIndex::load(dir.path())?;
+        assert_eq!(
+            index.entries(),
+            [entry("a1", "https://a.test/", 7, "Owner")]
+        );
+        assert!(index.pending_removals().is_empty());
+        index.save()?;
+        assert_eq!(fs::read_to_string(&file)?, old);
         Ok(())
     }
 

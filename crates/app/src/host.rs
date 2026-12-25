@@ -1,6 +1,7 @@
 //! [`AppHost`]: the Rune app state that owns the model, the view projection, the per-Account
 //! stores, and the sync supervisors.
 
+mod image_size;
 mod ship;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -42,6 +43,7 @@ use zsync::{
 };
 use zui::{HasViewState, LoginFormState, PendingUpload, PiluzViewState};
 
+use self::image_size::is_large_image_source;
 pub use self::ship::UrlOpener;
 use self::ship::{ActiveSsoAttempt, CheckedSso, SchemeUpdate, SsoChecked};
 use crate::url_scheme::UrlSchemeController;
@@ -73,6 +75,13 @@ const OFFLINE_FETCH: &str = "Offline.";
 /// Images are decoded to fit a square of this many points at [`MEDIA_SCALE`].
 const MEDIA_SIDE_PT: f32 = 640.0;
 const MEDIA_SCALE: f32 = 2.0;
+/// How many bytes of images waiting to be decoded are held because they are not on disk.
+const DEFERRED_BYTES_CAP: usize = 32 * 1024 * 1024;
+/// Shown when removing an Organization could not be saved, so it may come back.
+const LIST_NOT_SAVED: &str = "Could not save the list of Organizations.";
+/// Shown in an Organization whose database or image cache does not open.
+const CACHE_UNREADABLE: &str =
+    "Could not open this Organization's local cache. Remove it and sign in again.";
 /// Name sent for an attachment whose file name is not valid UTF-8.
 const FALLBACK_UPLOAD_NAME: &str = "upload.bin";
 
@@ -194,12 +203,16 @@ fn image_limits() -> ImageLimits {
 
 /// [`image_limits`] for an image that is scaled down as it is decoded. The source may be larger,
 /// so a photo from a phone shows, and a small file that claims a huge canvas still fails.
+///
 /// Rune holds most sources whole while it scales them down, a JPEG at three bytes a pixel and other
-/// formats at up to four, so 256 MiB admits the whole 8192 px square.
+/// formats at up to four, so 256 MiB admits 50 megapixels in any format. A progressive JPEG also
+/// needs its coefficients, two bytes for each colour sample, which Rune does not count towards the
+/// 256 MiB: without chroma subsampling 50 megapixels take 450 MB in all. That is why
+/// [`AppHost::decode_media`] decodes large sources one at a time.
 fn scaled_image_limits() -> ImageLimits {
     image_limits()
         .with_max_source_side(8192)
-        .with_max_source_pixels(8192 * 8192)
+        .with_max_source_pixels(50_000_000)
         .with_max_source_alloc(256 * 1024 * 1024)
 }
 
@@ -217,30 +230,47 @@ struct Removal {
     account: AccountId,
     /// Set when the user signed in to the Account again before its key was deleted.
     keep_key: Arc<AtomicBool>,
-    task: tokio::task::JoinHandle<()>,
+    /// Returns whether nothing of the Account is left, as in [`HostEvent::RemovalFinished`].
+    task: tokio::task::JoinHandle<bool>,
 }
 
-/// Deletes an Account's API key, and logs a failure by kind only.
-fn delete_credentials(store: &dyn SecretStore, id: &AccountId) {
-    if let Err(err) = store.delete(id.as_str()) {
-        let kind = match err {
-            PlatformError::Unavailable(_) => "unavailable",
-            PlatformError::Backend(_) => "backend",
-            PlatformError::Logging(_) => "logging",
-            PlatformError::Poisoned => "poisoned",
-        };
-        tracing::warn!(account = %id, error = kind, "could not delete the stored sign-in");
-    }
+/// An image being decoded, with the Account it was loaded for.
+struct PendingImage {
+    account: AccountId,
+    url: String,
+    image: Image,
+    /// Whether [`is_large_image_source`] holds for it.
+    large: bool,
 }
 
-/// Deletes messages past the cache limit, except those of `keep`, and logs only their number.
-fn prune_cache(id: &AccountId, store: &mut AccountStore, keep: Option<&ConversationKey>) {
-    match store.prune_old_messages(DEFAULT_MAX_CACHED_MESSAGES, keep) {
-        Ok(0) => {}
-        Ok(pruned) => tracing::info!(account = %id, pruned, "deleted old cached messages"),
-        Err(err) => {
-            tracing::warn!(account = %id, error = %err, "could not delete old cached messages");
-        }
+/// A large image waiting until the one being decoded is done.
+struct DeferredImage {
+    account: AccountId,
+    url: String,
+    /// The file, unless it can be read from the image cache again.
+    fallback_bytes: Option<Vec<u8>>,
+}
+
+/// Deletes an Account's API key, and logs a failure by kind only. Returns whether the key is gone,
+/// which it also is when there was none.
+fn delete_credentials(store: &dyn SecretStore, id: &AccountId) -> bool {
+    let Err(err) = store.delete(id.as_str()) else {
+        return true;
+    };
+    let kind = match err {
+        PlatformError::Unavailable(_) => "unavailable",
+        PlatformError::Backend(_) => "backend",
+        PlatformError::Logging(_) => "logging",
+        PlatformError::Poisoned => "poisoned",
+    };
+    tracing::warn!(account = %id, error = kind, "could not delete the stored sign-in");
+    false
+}
+
+/// Has the store's writer thread delete messages past the cache limit, except those of `keep`.
+fn prune_cache(id: &AccountId, store: &AccountStore, keep: Option<&ConversationKey>) {
+    if let Err(err) = store.queue_prune_old_messages(DEFAULT_MAX_CACHED_MESSAGES, keep) {
+        tracing::warn!(account = %id, error = %err, "could not delete old cached messages");
     }
 }
 
@@ -266,6 +296,12 @@ enum HostEvent {
     SsoChecked(SsoChecked),
     /// The `zulip://` handler after a change or the startup look.
     SchemeUpdated(SchemeUpdate),
+    /// The API key of a removed Account was deleted, or could not be. `completed` when that worked
+    /// and its files are gone too. Sent before a sign-in can write a new key.
+    RemovalFinished {
+        account: AccountId,
+        completed: bool,
+    },
     /// The newer release, if any. The error text holds no URL query or credentials.
     UpdateChecked(Result<Option<UpdateInfo>, String>),
 }
@@ -292,8 +328,10 @@ pub struct AppHost {
     events_tx: mpsc::UnboundedSender<HostEvent>,
     events_rx: mpsc::UnboundedReceiver<HostEvent>,
     signals_tx: Option<SignalSender>,
-    /// Images being decoded, with the Account they were loaded for and their URL.
-    pending_images: Vec<(AccountId, String, Image)>,
+    /// Images being decoded, at most one of them large.
+    pending_images: Vec<PendingImage>,
+    /// Large images of the active Account waiting for that one, each once.
+    deferred_large_images: VecDeque<DeferredImage>,
     media_dirty: bool,
     /// Accounts whose sidebar changed in ways only a full snapshot can save. Saved at the end of
     /// the poll, once for everything that happened in it.
@@ -342,6 +380,9 @@ pub struct AppHost {
     /// The local calendar day (year, month, day) of the last poll. Message times leave out
     /// the date for today's messages, so the message list redraws when this changes.
     last_local_day: Option<(i32, u32, u32)>,
+    /// How many of the next attempts to save the Account list fail, for unit tests.
+    #[cfg(test)]
+    failing_index_saves: u32,
     /// Commands that found no supervisor, kept so unit tests can see what the model asked
     /// for while offline.
     #[cfg(test)]
@@ -816,6 +857,7 @@ impl AppHost {
             events_rx,
             signals_tx: None,
             pending_images: Vec::new(),
+            deferred_large_images: VecDeque::new(),
             media_dirty: true,
             dirty_snapshots: BTreeSet::new(),
             removals: Vec::new(),
@@ -840,6 +882,8 @@ impl AppHost {
             updater: None,
             update_check_running: false,
             last_local_day: None,
+            #[cfg(test)]
+            failing_index_saves: 0,
             #[cfg(test)]
             dropped_commands: Vec::new(),
             #[cfg(test)]
@@ -1012,7 +1056,8 @@ impl AppHost {
         true
     }
 
-    /// Opens one cached Account and returns how many messages it loaded.
+    /// Opens one cached Account and returns how many messages it loaded. An Account whose cache does
+    /// not open is still listed, without resources, so that the user can remove it.
     fn load_cached_account(&mut self, entry: &AccountIndexEntry) -> usize {
         let Some(data_dir) = &self.data_dir else {
             return 0;
@@ -1021,15 +1066,18 @@ impl AppHost {
         let opened = account_db_path(data_dir, &id)
             .and_then(AccountStore::open)
             .and_then(|store| Ok((store, MediaCache::open(data_dir, &id)?)));
-        let (mut store, media) = match opened {
+        let mut acct = AccountState::new(id.clone(), entry.realm_url.clone());
+        acct.user_id = Some(entry.user_id);
+        let (store, media) = match opened {
             Ok(pair) => pair,
             Err(err) => {
                 tracing::warn!(account = %id, error = %err, "could not open the account cache");
+                acct.realm_name = entry.display_name.clone();
+                acct.write_error = Some(CACHE_UNREADABLE.to_owned());
+                self.app_state.accounts.push(acct);
                 return 0;
             }
         };
-        let mut acct = AccountState::new(id.clone(), entry.realm_url.clone());
-        acct.user_id = Some(entry.user_id);
         let user_topics = match store.load_sidebar_snapshot() {
             Ok(snap) => apply_snapshot(&mut acct, snap),
             Err(err) => {
@@ -1043,9 +1091,10 @@ impl AppHost {
             .flatten()
             .and_then(|json| serde_json::from_str::<ConversationKey>(&json).ok())
             .or_else(|| newest_cached_conversation(&acct));
-        prune_cache(&id, &mut store, active.as_ref());
         self.app_state.accounts.push(acct);
         self.restore_saved_input(&id, &store);
+        // After the Drafts are read, which would give up a queued prune.
+        prune_cache(&id, &store, active.as_ref());
         let mut res = AccountRes::new(store, media, &entry.realm_url);
         res.user_topics = user_topics;
         self.accounts.insert(id.clone(), res);
@@ -1170,6 +1219,7 @@ impl AppHost {
         self.offline_scene = true;
         self.checked_sso = None;
         self.pending_images.clear();
+        self.deferred_large_images.clear();
     }
 
     /// The `m1-rich` scene: the rich-content demo Organization.
@@ -1224,7 +1274,8 @@ impl AppHost {
 
     /// Starts background work: the Tokio runtime, image decoding (when `waker` is given),
     /// credential loading off the UI thread, and one supervisor per Account with stored
-    /// credentials. Does nothing in an offline scene or when already started.
+    /// credentials. Also tries again to delete what is left of Accounts removed earlier. Does
+    /// nothing in an offline scene or when already started.
     pub fn start_runtime(&mut self, waker: Option<Waker>) {
         if self.offline_scene || self.runtime.is_some() {
             return;
@@ -1259,7 +1310,9 @@ impl AppHost {
         });
         self.signals_tx = Some(signals_tx);
 
-        for acct in &self.app_state.accounts {
+        // An Account whose cache did not open has nowhere to keep what a supervisor fetches.
+        let with_store = |acct: &&AccountState| self.accounts.contains_key(&acct.id);
+        for acct in self.app_state.accounts.iter().filter(with_store) {
             let account = acct.id.clone();
             let realm_url = acct.realm_url.clone();
             let store = self.secret_store.clone();
@@ -1307,6 +1360,22 @@ impl AppHost {
         }
         self.runtime = Some(runtime);
         self.media_dirty = true;
+        self.retry_removals();
+    }
+
+    /// Deletes what earlier runs left of removed Accounts, such as an API key in a keychain that
+    /// was locked.
+    fn retry_removals(&mut self) {
+        let Some(index) = &self.index else {
+            return;
+        };
+        let listed = |id: &AccountId| index.entries().iter().any(|e| e.account_id == *id);
+        let pending = index.pending_removals().iter();
+        let unfinished: Vec<AccountId> = pending.filter(|id| !listed(id)).cloned().collect();
+        for id in unfinished {
+            let files_deleted = self.delete_files(&id, None);
+            self.delete_sign_in(&id, None, files_deleted);
+        }
     }
 
     fn spawn_supervisor(&mut self, id: &AccountId, client: ZulipClient) {
@@ -1478,6 +1547,11 @@ impl AppHost {
                     zplatform::bring_to_front();
                 }
             }
+            HostEvent::RemovalFinished { account, completed } => {
+                if completed {
+                    self.forget_removals(&[account]);
+                }
+            }
             HostEvent::SsoChecked(checked) => self.on_sso_checked(checked),
             HostEvent::SchemeUpdated(update) => self.on_scheme_updated(update),
             HostEvent::UpdateChecked(result) => self.on_update_checked(result),
@@ -1623,10 +1697,10 @@ impl AppHost {
                 );
                 self.dirty_snapshots.insert(id.clone());
                 self.run_effects(fx);
-                if !planned_replacement && let Some(res) = self.accounts.get_mut(&id) {
+                if !planned_replacement && let Some(res) = self.accounts.get(&id) {
                     let acct = self.app_state.account(&id);
                     let open = acct.and_then(|a| a.active_conversation.as_ref());
-                    prune_cache(&id, &mut res.store, open);
+                    prune_cache(&id, &res.store, open);
                 }
             }
             SyncSignal::TopicsLoaded { channel_id, topics } => {
@@ -1696,10 +1770,11 @@ impl AppHost {
                 res.media_inflight.remove(&url);
                 match result {
                     Ok(bytes) => {
-                        if let Err(err) = res.media.put(&url, &bytes) {
+                        let cached = res.media.put(&url, &bytes);
+                        if let Err(err) = &cached {
                             tracing::warn!(error = %err, "media cache write failed");
                         }
-                        self.decode_media(&id, url, bytes);
+                        self.decode_media(&id, url, bytes, cached.is_ok());
                     }
                     Err(err) => {
                         tracing::debug!(account = %id, error = %err.message, "media fetch failed");
@@ -2799,24 +2874,27 @@ impl AppHost {
 
     /// Forgets the Account `id`: its place in the account list, its cache, its images, and, in
     /// the background, its event queue and its API key. A step that fails is logged and the
-    /// others still run. Returns whether it was the active Account.
+    /// others still run. Until all of them have worked, the list keeps the ID in its pending
+    /// removals, for [`Self::retry_removals`]. Returns whether it was the active Account.
     fn remove_account(&mut self, id: AccountId) -> bool {
         let res = self.accounts.remove(&id);
         if res.is_none() && self.app_state.account(&id).is_none() {
             return false;
         }
         // The list goes first, so a crash halfway does not bring back an emptied Account.
+        let mut saved = true;
         if let Some(data_dir) = &self.data_dir {
             if self.index.is_none() {
                 self.index = AccountIndex::load(data_dir).ok();
             }
-            let saved = self.index.as_mut().map(|index| {
+            if let Some(index) = self.index.as_mut()
+                && let Err(err) = index.mark_pending_removal(id.clone())
+            {
+                // No files or keychain entry can have an ID like this.
+                tracing::warn!(account = %id, error = %err, "could not record the removal");
                 index.remove(&id);
-                index.save()
-            });
-            if let Some(Err(err)) = saved {
-                tracing::warn!(account = %id, error = %err, "could not save the account list");
             }
+            saved = self.save_index();
         }
         let (supervisor, media) = match res {
             Some(res) => {
@@ -2828,25 +2906,18 @@ impl AppHost {
             }
             None => (None, None),
         };
-        self.delete_sign_in(&id, supervisor);
-        if let Some(data_dir) = &self.data_dir {
-            if let Err(err) = remove_account_db(data_dir, &id) {
-                tracing::warn!(account = %id, error = %err, "could not delete the message cache");
-            }
-            let deleted = match media {
-                Some(media) => media.remove_all(),
-                None => MediaCache::open(data_dir, &id).and_then(MediaCache::remove_all),
-            };
-            if let Err(err) = deleted {
-                tracing::warn!(account = %id, error = %err, "could not delete the image cache");
-            }
-        }
+        let files_deleted = self.delete_files(&id, media);
+        // Deleting the files may have made the room that was missing.
+        saved = saved || self.save_index();
+        self.delete_sign_in(&id, supervisor, files_deleted);
 
         let was_active = self.app_state.active_account.as_ref() == Some(&id);
         if was_active || self.pending_seen.as_ref().is_some_and(|p| p.0 == id) {
             self.clear_pending_seen();
         }
-        self.pending_images.retain(|(account, _, _)| *account != id);
+        // Rune may not stop a decode it has started, so a large one counts until it is done.
+        self.pending_images.retain(|p| p.large || p.account != id);
+        self.deferred_large_images.retain(|d| d.account != id);
         self.dirty_snapshots.remove(&id);
         self.view.sign_in_required.remove(&id);
         self.view.collapsed_channels.remove(&id);
@@ -2861,16 +2932,87 @@ impl AppHost {
             }
             self.view.open_login();
         }
+        if !saved {
+            let error = Some(LIST_NOT_SAVED.to_owned());
+            let active = self.app_state.active_account.clone();
+            match active.and_then(|id| self.app_state.account_mut(&id)) {
+                Some(acct) => acct.write_error = error,
+                None => self.view.login.error = error,
+            }
+        }
         tracing::info!(account = %id, "organization removed");
         was_active
     }
 
+    /// Saves the Account list. Returns whether it is saved; a failure is logged.
+    fn save_index(&mut self) -> bool {
+        #[cfg(test)]
+        if self.failing_index_saves > 0 {
+            self.failing_index_saves -= 1;
+            return false;
+        }
+        match self.index.as_ref().map(AccountIndex::save) {
+            Some(Ok(())) => true,
+            Some(Err(err)) => {
+                tracing::warn!(error = %err, "could not save the account list");
+                false
+            }
+            None => {
+                tracing::warn!("no account list to save");
+                false
+            }
+        }
+    }
+
+    /// Deletes the database and the images of an Account whose store is closed. Returns whether
+    /// both are gone.
+    fn delete_files(&self, id: &AccountId, media: Option<MediaCache>) -> bool {
+        let Some(data_dir) = &self.data_dir else {
+            return true;
+        };
+        let db = remove_account_db(data_dir, id);
+        if let Err(err) = &db {
+            tracing::warn!(account = %id, error = %err, "could not delete the message cache");
+        }
+        let images = match media {
+            Some(media) => media.remove_all(),
+            None => MediaCache::open(data_dir, id).and_then(MediaCache::remove_all),
+        };
+        if let Err(err) = &images {
+            tracing::warn!(account = %id, error = %err, "could not delete the image cache");
+        }
+        db.is_ok() && images.is_ok()
+    }
+
+    /// Takes Accounts of which nothing is left out of the pending removals. If that is not saved,
+    /// the next start finds nothing to delete and clears them.
+    fn forget_removals(&mut self, ids: &[AccountId]) {
+        let Some(index) = self.index.as_mut() else {
+            return;
+        };
+        let mut changed = false;
+        for id in ids {
+            changed |= index.clear_pending_removal(id);
+        }
+        if changed {
+            self.save_index();
+        }
+    }
+
     /// Stops the supervisor of a removed Account, which deletes its event queue, and deletes the
     /// Account's API key. Both can take long, so they run on the network runtime, and
-    /// [`Self::shutdown`] waits for them.
-    fn delete_sign_in(&mut self, id: &AccountId, supervisor: Option<AccountSupervisor>) {
+    /// [`Self::shutdown`] waits for them. The removal is complete once the key is deleted, if the
+    /// files are gone too.
+    fn delete_sign_in(
+        &mut self,
+        id: &AccountId,
+        supervisor: Option<AccountSupervisor>,
+        files_deleted: bool,
+    ) {
         let Some(runtime) = &self.runtime else {
-            delete_credentials(self.secret_store.as_ref(), id);
+            if delete_credentials(self.secret_store.as_ref(), id) && files_deleted {
+                self.forget_removals(std::slice::from_ref(id));
+            }
             return;
         };
         let keep_key = Arc::new(AtomicBool::new(false));
@@ -2878,24 +3020,30 @@ impl AppHost {
         let key_writes = self.key_writes.clone();
         let store = self.secret_store.clone();
         let account = id.clone();
+        let events = self.events_tx.clone();
+        let waker = self.waker.clone();
         let delete_key = async move {
             let guard = key_writes.lock_owned().await;
-            let _ = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 let _guard = guard;
-                if !keep.load(Ordering::SeqCst) {
-                    delete_credentials(store.as_ref(), &account);
+                if keep.load(Ordering::SeqCst) {
+                    return false;
                 }
+                let completed = delete_credentials(store.as_ref(), &account) && files_deleted;
+                // Under the lock, so that it arrives before the result of any later sign-in.
+                let _ = events.send(HostEvent::RemovalFinished { account, completed });
+                wake(&waker);
+                completed
             })
-            .await;
+            .await
+            .unwrap_or(false)
         };
         let stop = async move {
             if let Some(supervisor) = supervisor {
                 supervisor.shutdown().await;
             }
         };
-        let task = runtime.spawn(async move {
-            tokio::join!(delete_key, stop);
-        });
+        let task = runtime.spawn(async move { tokio::join!(delete_key, stop).0 });
         self.removals.retain(|r| !r.task.is_finished());
         self.removals.push(Removal {
             account: id.clone(),
@@ -3014,6 +3162,17 @@ impl AppHost {
         if self.index.is_none() {
             self.index = AccountIndex::load(&data_dir).ok();
         }
+        // What an unfinished removal left would come back as this Account's messages and Drafts.
+        // An ID waiting for removal belongs to no Account in the list.
+        let unfinished = !self.accounts.contains_key(&id)
+            && self
+                .index
+                .as_ref()
+                .is_some_and(|index| index.pending_removals().contains(&id));
+        if unfinished && !self.delete_files(&id, None) {
+            self.fail_login("Could not delete this Organization's old local cache.".to_owned());
+            return;
+        }
         // Checked before anything of the Account is touched: a server picks its users' IDs, so
         // it could aim for the ID of another Organization's Account.
         let saved = match self.index.as_mut() {
@@ -3128,12 +3287,56 @@ impl AppHost {
         }
     }
 
-    /// Starts decoding an image loaded for Account `id`. Another Account's image is dropped:
-    /// it is in the disk cache for when that Account opens.
-    fn decode_media(&mut self, id: &AccountId, url: String, bytes: Vec<u8>) {
+    /// Decodes an image loaded for Account `id`. Another Account's image is dropped: it is in the
+    /// disk cache for when that Account opens.
+    ///
+    /// Large images go one at a time, because each can take hundreds of megabytes while it is
+    /// decoded. The others wait in `deferred_large_images`, as their URL alone when `cached_on_disk`
+    /// says that the file can be read again.
+    fn decode_media(&mut self, id: &AccountId, url: String, bytes: Vec<u8>, cached_on_disk: bool) {
         if self.app_state.active_account.as_ref() != Some(id) {
             return;
         }
+        let large = is_large_image_source(&bytes);
+        if !large || !self.is_decoding_large_image() {
+            self.start_decode(id.clone(), url, bytes, large);
+            return;
+        }
+        if self.is_deferred(id, &url) {
+            return;
+        }
+        let fallback_bytes = (!cached_on_disk).then_some(bytes);
+        let held = self.deferred_large_images.iter();
+        let held: usize = held
+            .filter_map(|d| d.fallback_bytes.as_ref())
+            .chain(&fallback_bytes)
+            .map(Vec::len)
+            .sum();
+        if fallback_bytes.is_some() && held > DEFERRED_BYTES_CAP {
+            tracing::debug!(account = %id, "too many images wait to be decoded");
+            if let Some(res) = self.accounts.get_mut(id) {
+                res.media_retry.insert(url);
+            }
+            return;
+        }
+        self.deferred_large_images.push_back(DeferredImage {
+            account: id.clone(),
+            url,
+            fallback_bytes,
+        });
+    }
+
+    fn is_decoding_large_image(&self) -> bool {
+        self.pending_images.iter().any(|p| p.large)
+    }
+
+    fn is_deferred(&self, id: &AccountId, url: &str) -> bool {
+        self.deferred_large_images
+            .iter()
+            .any(|d| d.account == *id && d.url == url)
+    }
+
+    fn start_decode(&mut self, account: AccountId, url: String, bytes: Vec<u8>, large: bool) {
         if let Some(cache) = &self.image_cache {
             let image = cache.load_scaled_with_limits(
                 bytes,
@@ -3141,7 +3344,40 @@ impl AppHost {
                 MEDIA_SCALE,
                 scaled_image_limits(),
             );
-            self.pending_images.push((id.clone(), url, image));
+            self.pending_images.push(PendingImage {
+                account,
+                url,
+                image,
+                large,
+            });
+        }
+    }
+
+    /// Drops the waiting images of Accounts that are no longer active, then starts on the next one
+    /// unless a large image is still being decoded.
+    fn decode_next_large_image(&mut self) {
+        let active = self.app_state.active_account.as_ref();
+        self.deferred_large_images
+            .retain(|d| Some(&d.account) == active);
+        while !self.is_decoding_large_image()
+            && let Some(next) = self.deferred_large_images.pop_front()
+        {
+            let bytes = next.fallback_bytes.or_else(|| {
+                let res = self.accounts.get(&next.account)?;
+                res.media.get(&next.url).ok().flatten()
+            });
+            match bytes {
+                Some(bytes) => {
+                    self.start_decode(next.account, next.url, bytes, true);
+                    // A decode that is over at once wakes nobody.
+                    let done = |p: &PendingImage| p.image.is_ready() || p.image.error().is_some();
+                    if self.pending_images.last().is_some_and(done) {
+                        wake(&self.waker);
+                    }
+                }
+                // The disk cache has dropped it since. The next poll requests it again.
+                None => self.on_media_needed(),
+            }
         }
     }
 
@@ -3156,27 +3392,27 @@ impl AppHost {
         let Some(id) = self.app_state.active_account.clone() else {
             return;
         };
-        let Some(res) = self.accounts.get(&id) else {
-            return;
-        };
-        let mut hits = Vec::new();
         let mut fetches = Vec::new();
         let mut allowed_emoji = None;
         for url in self.view.referenced_media_urls() {
+            let Some(res) = self.accounts.get(&id) else {
+                return;
+            };
             if self.view.media.contains_key(&url)
                 || res.media_inflight.contains(&url)
                 || res.media_failed.contains(&url)
                 || res.media_retry.contains(&url)
+                || self.is_deferred(&id, &url)
                 || self
                     .pending_images
                     .iter()
-                    .any(|(account, u, _)| *account == id && *u == url)
+                    .any(|p| p.account == id && p.url == url)
             {
                 continue;
             }
             match res.media.get(&url) {
                 Ok(Some(bytes)) => {
-                    hits.push((url, bytes));
+                    self.decode_media(&id, url, bytes, true);
                     continue;
                 }
                 Ok(None) => {}
@@ -3199,9 +3435,6 @@ impl AppHost {
                 fetches.push((url.clone(), SyncCommand::FetchPublicMedia { url }));
             }
         }
-        for (url, bytes) in hits {
-            self.decode_media(&id, url, bytes);
-        }
         for (url, command) in fetches {
             // A command that was not sent never reports back, so it must not count as in flight.
             if self.send_command(&id, command)
@@ -3213,35 +3446,43 @@ impl AppHost {
     }
 
     /// Moves decoded images into the view, dropping those loaded for an Account that is no
-    /// longer active. Returns whether the view changed.
+    /// longer active, and starts on the next large image. Returns whether the view changed.
     fn poll_pending_images(&mut self) -> bool {
         let mut changed = false;
-        for (id, url, image) in std::mem::take(&mut self.pending_images) {
-            if self.app_state.active_account.as_ref() != Some(&id) {
-                continue;
-            }
-            if image.error().is_some() {
-                tracing::debug!("media decode failed");
-                if let Some(res) = self.accounts.get_mut(&id) {
-                    res.media_failed.insert(url);
+        for pending in std::mem::take(&mut self.pending_images) {
+            let failed = pending.image.error().is_some();
+            let ready = pending.image.is_ready();
+            if self.app_state.active_account.as_ref() != Some(&pending.account) {
+                // Rune may not stop a decode it has started, so a large one counts until it is
+                // done.
+                if pending.large && !failed && !ready {
+                    self.pending_images.push(pending);
                 }
-            } else if image.is_ready() {
+            } else if failed {
+                tracing::debug!("media decode failed");
+                if let Some(res) = self.accounts.get_mut(&pending.account) {
+                    res.media_failed.insert(pending.url);
+                }
+            } else if ready {
+                let image = pending.image;
                 self.view
-                    .insert_media(url, image.pixels().clone(), image.decoded_bytes());
+                    .insert_media(pending.url, image.pixels().clone(), image.decoded_bytes());
                 changed = true;
                 // Making room may have dropped a smaller image that is still on screen.
                 if self.view.wants_dropped_media() {
                     self.on_media_needed();
                 }
             } else {
-                self.pending_images.push((id, url, image));
+                self.pending_images.push(pending);
             }
         }
+        self.decode_next_large_image();
         changed
     }
 
     /// Stops every supervisor (each deletes its event queue) and finishes removing Accounts, all
-    /// within a bounded time, then stops the runtime. Also run on drop.
+    /// within a bounded time, then stops the runtime. The host cannot start again. Also run on
+    /// drop.
     pub fn shutdown(&mut self) {
         self.cancel_typing_wakeup();
         self.clear_pending_seen();
@@ -3276,16 +3517,32 @@ impl AppHost {
             return;
         }
         let started = Instant::now();
-        // A sign-in nobody will finish must not hold up the deletion of an API key.
-        while self.events_rx.try_recv().is_ok() {}
-        let removals = std::mem::take(&mut self.removals);
+        // A sign-in nobody will finish must not hold up the deletion of an API key. Its result
+        // holds the lock for that, also when it is sent only after this loop.
+        self.events_rx.close();
+        let mut removed = Vec::new();
+        while let Ok(event) = self.events_rx.try_recv() {
+            if let HostEvent::RemovalFinished {
+                account,
+                completed: true,
+            } = event
+            {
+                removed.push(account);
+            }
+        }
         let handles: Vec<_> = supervisors
             .into_iter()
             .map(|s| runtime.spawn(s.shutdown()))
-            .chain(removals.into_iter().map(|r| r.task))
             .collect();
         let finished = runtime.block_on(async {
             tokio::time::timeout(SHUTDOWN_TIMEOUT, async {
+                for removal in std::mem::take(&mut self.removals) {
+                    let completed = removal.task.await.unwrap_or(false);
+                    // Not if the Account has been added again since.
+                    if completed && !removal.keep_key.load(Ordering::SeqCst) {
+                        removed.push(removal.account);
+                    }
+                }
                 for handle in handles {
                     let _ = handle.await;
                 }
@@ -3294,6 +3551,11 @@ impl AppHost {
             .is_ok()
         });
         runtime.shutdown_timeout(Duration::from_millis(500));
+        // A sign-in cut short may have written its key after the old one was deleted. The next
+        // start then deletes that one.
+        if !self.view.login.submitting {
+            self.forget_removals(&removed);
+        }
         tracing::info!(
             shutdown_ms = elapsed_ms(started),
             clean = finished,
@@ -3939,21 +4201,136 @@ mod tests {
         Ok(())
     }
 
-    /// The Account is in the list, but its files could not be opened, so it has no resources.
+    fn index_entry(id: &AccountId, realm_url: &str) -> AccountIndexEntry {
+        AccountIndexEntry {
+            account_id: id.clone(),
+            realm_url: realm_url.to_owned(),
+            display_name: "Zune Chat".to_owned(),
+            user_id: UserId(1),
+        }
+    }
+
     #[test]
     fn an_account_whose_cache_did_not_open_can_be_removed() -> Result<(), Box<dyn std::error::Error>>
     {
+        // Broken are the database, or the directory of the images.
+        for broken_db in [true, false] {
+            let data = tempfile::tempdir()?;
+            let id = AccountId("acct-a".to_owned());
+            let mut index = AccountIndex::load(data.path())?;
+            index.upsert(index_entry(&id, "https://chat.zune.test/"))?;
+            index.save()?;
+            let db = account_db_path(data.path(), &id)?;
+            drop(AccountStore::open(&db)?);
+            let media = data.path().join("media").join(id.as_str());
+            if broken_db {
+                std::fs::write(&db, b"not a database, but long enough to have a header")?;
+                std::fs::create_dir_all(&media)?;
+                std::fs::write(media.join("x.bin"), b"x")?;
+            } else {
+                std::fs::create_dir_all(data.path().join("media"))?;
+                std::fs::write(&media, b"not a directory")?;
+            }
+            let secrets = Arc::new(MemorySecretStore::new());
+            let creds = StoredCredentials {
+                username: "owner@zune.test".to_owned(),
+                api_key: "L4cacheKEYq1w2e3r4t5y6u7i8o9p0ZX".to_owned(),
+            };
+            zplatform::store_credentials(secrets.as_ref(), id.as_str(), &creds)?;
+
+            let mut host = AppHost::new_offline(data.path().to_path_buf(), secrets.clone());
+            assert!(host.accounts.is_empty());
+            assert_eq!(host.view.organizations.len(), 1);
+            let [acct] = host.app_state.accounts.as_slice() else {
+                panic!("the Account is not listed");
+            };
+            assert_eq!((&acct.id, acct.user_id), (&id, Some(UserId(1))));
+            assert_eq!(acct.realm_name, "Zune Chat");
+            assert_eq!(acct.write_error.as_deref(), Some(CACHE_UNREADABLE));
+            assert!(!CACHE_UNREADABLE.contains(['/', '\\']));
+            // No client is made for it: nothing could keep what a supervisor fetches.
+            host.start_runtime(Some(Arc::new(|| {})));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(host.events_rx.is_empty());
+
+            if !broken_db {
+                // `MediaCache` refuses a file where its directory should be.
+                std::fs::remove_file(&media)?;
+            }
+            host.view.pending_actions = vec![UiAction::RemoveAccount(id.clone())];
+            host.poll_once();
+            assert!(!db.exists() && !media.exists());
+            assert!(host.app_state.accounts.is_empty() && host.view.login.open);
+            drop(host);
+            assert_eq!(secrets.get(id.as_str())?, None);
+            let index = AccountIndex::load(data.path())?;
+            assert!(index.entries().is_empty() && index.pending_removals().is_empty());
+            let store = AccountStore::open(&db)?;
+            assert_eq!(store.stats()?.message_count, 0);
+        }
+        Ok(())
+    }
+
+    /// Lists both Accounts of `m` in `accounts.json`.
+    fn list_accounts(m: &mut MediaHost) -> Result<(), StoreError> {
+        let mut index = AccountIndex::load(m._data.path())?;
+        for (id, user_id) in [(&m.a, 1), (&m.b, 2)] {
+            index.upsert(AccountIndexEntry {
+                user_id: UserId(user_id),
+                ..index_entry(id, m.realm.as_str())
+            })?;
+        }
+        index.save()?;
+        m.host.index = Some(index);
+        Ok(())
+    }
+
+    #[test]
+    fn the_account_list_is_saved_again_after_the_files_are_deleted()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut m = media_host()?;
-        let a = m.a.clone();
-        let db = account_db_path(m._data.path(), &a)?;
-        let media = m._data.path().join("media").join(a.as_str());
-        m.host.accounts.remove(&a);
-        std::fs::write(&db, b"not a database")?;
-        std::fs::write(media.join("x.bin"), b"x")?;
+        list_accounts(&mut m)?;
+        let (a, b) = (m.a.clone(), m.b.clone());
+        // As on a full disk, until the files are gone.
+        m.host.failing_index_saves = 1;
+        m.host.view.pending_actions = vec![UiAction::RemoveAccount(a.clone())];
+        m.host.poll_once();
+        assert_eq!(m.host.failing_index_saves, 0);
+        assert_eq!(m.host.app_state.accounts[0].write_error, None);
+        let index = AccountIndex::load(m._data.path())?;
+        assert_eq!(index.entries().len(), 1);
+        assert_eq!(index.entries()[0].account_id, b);
+        Ok(())
+    }
+
+    #[test]
+    fn a_removal_that_is_not_saved_shows_an_error() -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        list_accounts(&mut m)?;
+        let (a, b) = (m.a.clone(), m.b.clone());
+        // Nothing can be renamed over a directory.
+        let file = m._data.path().join(AccountIndex::FILE_NAME);
+        std::fs::remove_file(&file)?;
+        std::fs::create_dir(&file)?;
+        assert!(!LIST_NOT_SAVED.contains(['/', '\\']));
+
         m.host.view.pending_actions = vec![UiAction::RemoveAccount(a)];
         m.host.poll_once();
-        assert!(!db.exists() && !media.exists());
-        assert_eq!(m.host.app_state.accounts.len(), 1);
+        let next = &m.host.app_state.accounts[0];
+        assert_eq!(
+            (&next.id, next.write_error.as_deref()),
+            (&b, Some(LIST_NOT_SAVED))
+        );
+        assert_eq!(
+            m.host.view.composer.write_error.as_deref(),
+            Some(LIST_NOT_SAVED)
+        );
+        assert_eq!(m.host.view.login.error, None);
+
+        m.host.view.pending_actions = vec![UiAction::RemoveAccount(b)];
+        m.host.poll_once();
+        assert!(m.host.app_state.accounts.is_empty() && m.host.view.login.open);
+        assert_eq!(m.host.view.login.error.as_deref(), Some(LIST_NOT_SAVED));
         Ok(())
     }
 
@@ -4344,7 +4721,7 @@ mod tests {
         let mut m = media_host()?;
         let (a, upload) = (m.a.clone(), m.upload.clone());
         m.host
-            .decode_media(&a, upload.clone(), b"not an image".to_vec());
+            .decode_media(&a, upload.clone(), b"not an image".to_vec(), false);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !m.res(&a).media_failed.contains(&upload) {
             assert!(Instant::now() < deadline, "the decode did not fail");
@@ -4577,7 +4954,7 @@ mod tests {
         m.host.media_dirty = true;
         assert!(m.shows(&foreign));
         // Still decoding when the switch happens.
-        m.host.decode_media(&a, upload.clone(), PNG.to_vec());
+        m.host.decode_media(&a, upload.clone(), PNG.to_vec(), false);
         assert_eq!(m.host.pending_images.len(), 1);
 
         m.select(&b);
@@ -4599,6 +4976,151 @@ mod tests {
         // Account A gets both back from its disk cache.
         m.select(&a);
         assert!(m.shows(&foreign) && m.shows(&upload));
+        Ok(())
+    }
+
+    /// A BMP over two megapixels, all of it `shade`.
+    fn large_bmp(shade: u8) -> Vec<u8> {
+        bmp(shade, 1500, 1400)
+    }
+
+    /// A BMP of `width`, a multiple of 4, by `height` pixels.
+    fn bmp(shade: u8, width: u32, height: u32) -> Vec<u8> {
+        let pixels = width * height * 3;
+        let mut out = b"BM".to_vec();
+        out.extend((54 + pixels).to_le_bytes());
+        out.extend([0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0]);
+        out.extend(width.to_le_bytes());
+        out.extend(height.to_le_bytes());
+        out.extend([1, 0, 24, 0]);
+        out.extend([0; 24]);
+        out.resize(54 + pixels as usize, shade);
+        out
+    }
+
+    /// Polls until every one of `urls` is decoded, and checks that large images are decoded one
+    /// at a time meanwhile.
+    fn decode_all(m: &mut MediaHost, urls: &[String]) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !urls.iter().all(|u| m.host.view.media.contains_key(u)) {
+            assert!(Instant::now() < deadline, "not every image was decoded");
+            m.host.poll_once();
+            let large = m.host.pending_images.iter().filter(|p| p.large).count();
+            assert!(large <= 1, "{large} large images at once");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(m.host.pending_images.is_empty());
+        assert!(m.host.deferred_large_images.is_empty());
+    }
+
+    #[test]
+    fn large_images_are_decoded_one_at_a_time() -> Result<(), Box<dyn std::error::Error>> {
+        let urls: Vec<String> = (0..4)
+            .map(|n| format!("https://chat.zune.test/user_uploads/2/{n}.bmp"))
+            .collect();
+        for on_disk in [true, false] {
+            let mut m = media_host()?;
+            let (a, b, upload) = (m.a.clone(), m.b.clone(), m.upload.clone());
+            for (shade, url) in (10..).zip(&urls) {
+                if on_disk {
+                    m.res(&a).media.put(url, &large_bmp(shade))?;
+                }
+                // Twice, and only one of them counts.
+                for _ in 0..2 {
+                    if !m.host.pending_images.iter().any(|p| p.url == *url) {
+                        m.host
+                            .decode_media(&a, url.clone(), large_bmp(shade), on_disk);
+                    }
+                }
+            }
+            // A small image does not wait.
+            m.host.decode_media(&a, upload.clone(), PNG.to_vec(), false);
+            let large = |m: &MediaHost| -> Vec<bool> {
+                m.host.pending_images.iter().map(|p| p.large).collect()
+            };
+            assert_eq!(large(&m), [true, false]);
+            let waiting = m.host.deferred_large_images.iter();
+            let waiting: Vec<_> = waiting
+                .map(|d| (d.url.as_str(), d.fallback_bytes.is_some()))
+                .collect();
+            let expected: Vec<_> = urls[1..].iter().map(|u| (u.as_str(), !on_disk)).collect();
+            assert_eq!(waiting, expected);
+            decode_all(&mut m, &[urls.clone(), vec![upload]].concat());
+
+            // Neither a switch nor a removal starts a second one next to one that is running, and
+            // both drop those that wait.
+            for remove in [false, true] {
+                m.host.view.media.clear();
+                // The first one takes far longer to decode than a poll takes to run.
+                let slow = bmp(20 + u8::from(remove), 6000, 6000);
+                m.host.decode_media(&a, urls[0].clone(), slow, false);
+                for (shade, url) in (30..).zip(&urls[1..]) {
+                    m.host
+                        .decode_media(&a, url.clone(), large_bmp(shade), false);
+                }
+                let running = m.host.pending_images[0].image.clone();
+                assert_eq!(m.host.deferred_large_images.len(), 3);
+                m.host.view.pending_actions = vec![if remove {
+                    UiAction::RemoveAccount(a.clone())
+                } else {
+                    UiAction::SelectAccount(b.clone())
+                }];
+                m.host.poll_once();
+                assert_eq!(m.host.app_state.active_account.as_ref(), Some(&b));
+                assert!(m.host.deferred_large_images.is_empty());
+                let decoding = m.host.pending_images.len();
+                assert!(decoding == 1 || running.is_ready(), "it was forgotten");
+                m.host
+                    .decode_media(&b, urls[0].clone(), large_bmp(40), false);
+                assert!(large(&m).len() <= 1);
+                assert_eq!(m.host.deferred_large_images.len(), decoding);
+                decode_all(&mut m, &urls[..1]);
+                assert_eq!(m.host.view.media.len(), 1, "only the image of the new one");
+                if !remove {
+                    m.select(&a);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn waiting_images_that_are_not_on_disk_hold_a_bounded_amount()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let (a, foreign) = (m.a.clone(), m.foreign.clone());
+        m.res(&a).media.put(&foreign, &large_bmp(1))?;
+        m.host.media_dirty = true;
+        m.host.poll_once();
+        assert_eq!(m.host.pending_images.len(), 1);
+        // Not an image, so it counts as large.
+        let part = vec![0; DEFERRED_BYTES_CAP / 2];
+        for n in 0..3 {
+            m.host
+                .decode_media(&a, format!("held-{n}"), part.clone(), false);
+        }
+        assert_eq!(m.host.deferred_large_images.len(), 2);
+        // The third is fetched again later instead.
+        assert!(m.res(&a).media_retry.contains("held-2"));
+        // One that is on disk takes nothing.
+        m.host.decode_media(&a, "cached".to_owned(), part, true);
+        assert_eq!(m.host.deferred_large_images.len(), 3);
+        let held = m.host.deferred_large_images.iter();
+        let held: usize = held
+            .filter_map(|d| d.fallback_bytes.as_ref())
+            .map(Vec::len)
+            .sum();
+        assert_eq!(held, DEFERRED_BYTES_CAP);
+        // It has left the disk cache by the time it is due, and the others do not decode.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !m.host.deferred_large_images.is_empty() || !m.host.pending_images.is_empty() {
+            assert!(Instant::now() < deadline, "an image got stuck");
+            m.host.poll_once();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(m.host.view.media.contains_key(&foreign));
+        assert_eq!(m.res(&a).media_failed.len(), 2);
+        assert!(m.host.media_dirty, "the next poll requests it again");
         Ok(())
     }
 

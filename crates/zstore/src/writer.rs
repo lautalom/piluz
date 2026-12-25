@@ -1,4 +1,4 @@
-//! The background thread that writes Drafts and the sidebar cache.
+//! The background thread that writes Drafts and the sidebar cache, and prunes old messages.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -17,6 +17,13 @@ use crate::{SidebarSnapshot, StoreError};
 /// failure in a row, up to [`MAX_RETRY_DELAY`].
 const MIN_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+/// The most messages one prune transaction deletes. It holds the write lock for a few
+/// milliseconds, far below the busy timeout of a write on the UI thread.
+pub(crate) const PRUNE_BATCH_SIZE: usize = 1_000;
+/// How long a prune waits before its first batch, so that the reads at startup finish first.
+const PRUNE_START_DELAY: Duration = Duration::from_millis(50);
+/// The pause between two batches, in which other writes get the lock.
+const PRUNE_BATCH_PAUSE: Duration = Duration::from_millis(20);
 
 pub(crate) enum WriteOp {
     SaveDraft(String, String),
@@ -24,7 +31,13 @@ pub(crate) enum WriteOp {
     Sidebar(SidebarWrite),
     /// Forget the queued sidebar writes, because newer state is about to be saved directly.
     DiscardSidebar(mpsc::Sender<()>),
-    /// Write everything now.
+    /// Delete the messages past the newest `max_messages`, except those of the Conversation with
+    /// the key `keep_conversation`. Replaces a prune that is still running.
+    PruneOldMessages {
+        max_messages: usize,
+        keep_conversation: Option<String>,
+    },
+    /// Write the queued Drafts and sidebar changes now, and forget a queued prune.
     Flush(mpsc::Sender<Flushed>),
 }
 
@@ -35,7 +48,8 @@ pub(crate) struct Flushed {
     pub(crate) sidebar: Result<(), StoreError>,
 }
 
-/// Handle to the writer thread. Dropping it writes what is queued and joins the thread.
+/// Handle to the writer thread. Dropping it writes the queued Drafts and sidebar changes, gives up
+/// a queued prune, and joins the thread.
 pub(crate) struct Writer {
     tx: Option<mpsc::Sender<WriteOp>>,
     handle: Option<JoinHandle<()>>,
@@ -198,6 +212,45 @@ impl SidebarQueue {
     }
 }
 
+/// Messages waiting to be deleted, a batch at a time.
+struct PruneJob {
+    max_messages: i64,
+    keep_conversation: Option<String>,
+    /// How many are deleted so far.
+    deleted: usize,
+}
+
+impl PruneJob {
+    /// Deletes the oldest messages past the limit, at most [`PRUNE_BATCH_SIZE`], and returns how
+    /// many.
+    fn delete_batch(&self, conn: &Connection) -> Result<usize, StoreError> {
+        // Counts index entries, which are far smaller than the rows, and takes no write lock.
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+        if count <= self.max_messages {
+            return Ok(0);
+        }
+        in_transaction(conn, |tx| {
+            // The inner subquery finds the newest message past the limit. It is NULL, and nothing
+            // is deleted, if the other connection brought the count under the limit meanwhile.
+            Ok(tx.execute(
+                "DELETE FROM messages
+                 WHERE id IN (
+                     SELECT id FROM messages
+                     WHERE id <= (SELECT id FROM messages ORDER BY id DESC LIMIT 1 OFFSET ?1)
+                       AND (?2 IS NULL OR conversation <> ?2)
+                     ORDER BY id ASC
+                     LIMIT ?3
+                 )",
+                params![
+                    self.max_messages,
+                    self.keep_conversation,
+                    PRUNE_BATCH_SIZE as i64
+                ],
+            )?)
+        })
+    }
+}
+
 /// Queued writes and when each kind is due.
 #[derive(Default)]
 struct Pending {
@@ -206,6 +259,8 @@ struct Pending {
     drafts_schedule: Schedule,
     sidebar: SidebarQueue,
     sidebar_schedule: Schedule,
+    prune: Option<PruneJob>,
+    prune_schedule: Schedule,
 }
 
 impl Pending {
@@ -227,12 +282,35 @@ impl Pending {
         self.sidebar_schedule = Schedule::default();
     }
 
+    /// The newest request counts. One that replaces a running prune goes on at its pace.
+    fn queue_prune(
+        &mut self,
+        max_messages: usize,
+        keep_conversation: Option<String>,
+        now: Instant,
+    ) {
+        self.prune = Some(PruneJob {
+            max_messages: i64::try_from(max_messages).unwrap_or(i64::MAX),
+            keep_conversation,
+            deleted: self.prune.as_ref().map_or(0, |job| job.deleted),
+        });
+        self.prune_schedule.start_at(now + PRUNE_START_DELAY);
+    }
+
+    fn discard_prune(&mut self) {
+        self.prune = None;
+        self.prune_schedule = Schedule::default();
+    }
+
     fn next_due(&self) -> Option<Instant> {
-        self.drafts_schedule
-            .due
-            .into_iter()
-            .chain(self.sidebar_schedule.due)
-            .min()
+        [
+            &self.drafts_schedule,
+            &self.sidebar_schedule,
+            &self.prune_schedule,
+        ]
+        .into_iter()
+        .filter_map(|schedule| schedule.due)
+        .min()
     }
 
     /// Failures are logged and tried again later.
@@ -243,11 +321,47 @@ impl Pending {
         if self.sidebar_schedule.is_due(now) {
             let _ = self.write_sidebar(conn);
         }
+        if self.prune_schedule.is_due(now) {
+            self.prune_batch(conn);
+        }
     }
 
-    /// Writes both queues without waiting for their due times. One failing does not stop the
-    /// other.
+    /// Deletes one batch of old messages, then plans the next one or ends the prune. A batch that
+    /// is not full was the last one.
+    fn prune_batch(&mut self, conn: &Connection) {
+        let Some(job) = &mut self.prune else {
+            return;
+        };
+        match job.delete_batch(conn) {
+            Ok(deleted) => {
+                job.deleted += deleted;
+                if deleted < PRUNE_BATCH_SIZE {
+                    if job.deleted > 0 {
+                        tracing::info!(deleted = job.deleted, "pruned cached messages");
+                    }
+                    self.discard_prune();
+                } else {
+                    self.prune_schedule = Schedule::default();
+                    self.prune_schedule
+                        .start_at(Instant::now() + PRUNE_BATCH_PAUSE);
+                }
+            }
+            Err(e) => {
+                let retry = self.prune_schedule.failed(Instant::now());
+                tracing::warn!(
+                    error = %e,
+                    retry_secs = retry.as_secs(),
+                    "cache prune failed"
+                );
+            }
+        }
+    }
+
+    /// Writes the Drafts and the sidebar without waiting for their due times. One failing does
+    /// not stop the other. A prune is given up, because the caller waits: it can take long, and
+    /// the next start asks for it again.
     fn write_all(&mut self, conn: &Connection) -> Flushed {
+        self.discard_prune();
         Flushed {
             drafts: self.write_drafts(conn),
             sidebar: self.write_sidebar(conn),
@@ -311,18 +425,18 @@ impl Pending {
     }
 }
 
-fn in_transaction(
+fn in_transaction<T>(
     conn: &Connection,
-    write: impl FnOnce(&Connection) -> Result<(), StoreError>,
-) -> Result<(), StoreError> {
+    write: impl FnOnce(&Connection) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
     let tx = conn.unchecked_transaction()?;
-    write(&tx)?;
+    let written = write(&tx)?;
     tx.commit()?;
-    Ok(())
+    Ok(written)
 }
 
-/// Runs until every [`Writer`] sender is gone. Queued writes are tried before a flush is
-/// answered, and once more before the thread ends.
+/// Runs until every [`Writer`] sender is gone. Queued Drafts and sidebar changes are tried before a
+/// flush is answered, and once more before the thread ends.
 fn writer_loop(conn: &Connection, rx: &mpsc::Receiver<WriteOp>) {
     let mut pending = Pending::default();
     loop {
@@ -335,6 +449,10 @@ fn writer_loop(conn: &Connection, rx: &mpsc::Receiver<WriteOp>) {
             Ok(WriteOp::SaveDraft(key, text)) => pending.queue_draft(key, Some(text), now),
             Ok(WriteOp::ClearDraft(key)) => pending.queue_draft(key, None, now),
             Ok(WriteOp::Sidebar(write)) => pending.queue_sidebar(write, now),
+            Ok(WriteOp::PruneOldMessages {
+                max_messages,
+                keep_conversation,
+            }) => pending.queue_prune(max_messages, keep_conversation, now),
             Ok(WriteOp::Flush(ack)) => {
                 let _ = ack.send(pending.write_all(conn));
             }
