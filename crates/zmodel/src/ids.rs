@@ -137,15 +137,62 @@ impl fmt::Debug for DraftText {
     }
 }
 
-/// State of the composer's send for one Draft (ADR 0003: online-only sends in M3).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The Account's last send and the Draft it came from (ADR 0003: online-only sends in M3). One
+/// send runs at a time. `Debug` prints the length of the submitted text, never the text.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SendState {
     #[default]
     Idle,
-    Sending,
-    Failed {
-        reason: String,
+    /// `body` is the text as submitted. The Draft can change while the send is running.
+    Sending {
+        key: DraftKey,
+        body: String,
     },
+    Failed {
+        key: DraftKey,
+        error: String,
+    },
+}
+
+impl SendState {
+    /// The Draft being sent, or the one whose send failed.
+    pub fn key(&self) -> Option<&DraftKey> {
+        match self {
+            SendState::Idle => None,
+            SendState::Sending { key, .. } | SendState::Failed { key, .. } => Some(key),
+        }
+    }
+
+    pub fn is_sending(&self) -> bool {
+        matches!(self, SendState::Sending { .. })
+    }
+
+    /// The state to show in the composer of `key`: a failure belongs to its own Draft only,
+    /// while a running send blocks every composer of the Account.
+    pub fn for_composer(&self, key: Option<&DraftKey>) -> &SendState {
+        match self {
+            SendState::Failed { key: failed, .. } if Some(failed) != key => &SendState::Idle,
+            state => state,
+        }
+    }
+}
+
+impl fmt::Debug for SendState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SendState::Idle => f.write_str("Idle"),
+            SendState::Sending { key, body } => f
+                .debug_struct("Sending")
+                .field("key", key)
+                .field("body_len", &body.len())
+                .finish(),
+            SendState::Failed { key, error } => f
+                .debug_struct("Failed")
+                .field("key", key)
+                .field("error", error)
+                .finish(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -179,5 +226,30 @@ mod tests {
             format!("{:?}", DraftText("secret plan".to_owned())),
             "[REDACTED]"
         );
+    }
+
+    #[test]
+    fn send_state_names_its_draft_and_hides_the_submitted_text() {
+        let key = |id| DraftKey::NewTopic {
+            channel_id: ChannelId(id),
+        };
+        let sending = SendState::Sending {
+            key: key(1),
+            body: "secret plan".to_owned(),
+        };
+        let shown = format!("{sending:?}");
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(shown.contains("body_len: 11"), "{shown}");
+        assert_eq!(sending.key(), Some(&key(1)));
+        assert_eq!(sending.for_composer(Some(&key(2))), &sending);
+
+        let failed = SendState::Failed {
+            key: key(1),
+            error: "no".to_owned(),
+        };
+        assert_eq!(failed.for_composer(Some(&key(1))), &failed);
+        assert_eq!(failed.for_composer(Some(&key(2))), &SendState::Idle);
+        assert_eq!(failed.for_composer(None), &SendState::Idle);
+        assert_eq!(SendState::Idle.key(), None);
     }
 }

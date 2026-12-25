@@ -1,0 +1,414 @@
+//! History and feed pages being fetched, and the events that overtake them.
+//!
+//! The server builds a page at some moment and the client receives it later. Events for the
+//! time in between are already applied when the page arrives, so storing the page as it is would
+//! undo them. [`PageFetches`] keeps those events while a page is on its way, and [`replay`]
+//! applies them to the page. Replaying an event the page already reflects changes nothing.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::fmt;
+
+use zapi::{DisplayRecipient, MessageDto, ReactionDto, SubmessageDto};
+
+use crate::{ChannelId, ConversationKey, MessageId};
+
+/// Events kept while pages are being fetched. Past this, the oldest fetch is given up: its page
+/// is still accepted, but events from before the kept ones are not replayed over it.
+const MAX_CHANGES: usize = 2_000;
+
+/// One page of a Conversation's history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryPage {
+    Newest,
+    /// The page of messages older than this one.
+    Before(MessageId),
+}
+
+impl From<Option<MessageId>> for HistoryPage {
+    fn from(before_id: Option<MessageId>) -> Self {
+        before_id.map_or(Self::Newest, Self::Before)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Target {
+    History(ConversationKey, HistoryPage),
+    /// A feed page, by its `feed_generation`.
+    Feed(u64),
+}
+
+/// A change to messages, taken from an event. `Debug` prints IDs only.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum LiveChange {
+    /// A new message.
+    Arrived {
+        id: MessageId,
+        conversation: ConversationKey,
+    },
+    Edited {
+        id: MessageId,
+        html: String,
+        rendering_only: bool,
+        edit_timestamp: Option<i64>,
+    },
+    /// The message now has exactly these flags.
+    FlagsSet {
+        id: MessageId,
+        flags: Vec<String>,
+    },
+    /// The messages now belong to `topic` in `channel`.
+    Moved {
+        ids: Vec<MessageId>,
+        channel: ChannelId,
+        topic: String,
+    },
+    Deleted(Vec<MessageId>),
+    Reaction {
+        id: MessageId,
+        add: bool,
+        reaction: ReactionDto,
+    },
+    Submessage(SubmessageDto),
+    /// One flag added to or removed from `ids`, or from every message with `all`.
+    FlagChanged {
+        ids: Vec<MessageId>,
+        all: bool,
+        add: bool,
+        flag: String,
+    },
+}
+
+impl fmt::Debug for LiveChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Arrived { id, .. } => f.debug_tuple("Arrived").field(id).finish(),
+            Self::Edited { id, .. } => f.debug_tuple("Edited").field(id).finish(),
+            Self::FlagsSet { id, .. } => f.debug_tuple("FlagsSet").field(id).finish(),
+            Self::Moved { ids, .. } => f.debug_tuple("Moved").field(ids).finish(),
+            Self::Deleted(ids) => f.debug_tuple("Deleted").field(ids).finish(),
+            Self::Reaction { id, .. } => f.debug_tuple("Reaction").field(id).finish(),
+            Self::Submessage(sub) => f.debug_tuple("Submessage").field(&sub.message_id).finish(),
+            Self::FlagChanged { ids, .. } => f.debug_tuple("FlagChanged").field(ids).finish(),
+        }
+    }
+}
+
+/// The pages one Account is waiting for, and the changes received since the oldest was asked for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PageFetches {
+    /// Each target with the sequence number of the first change it has to be corrected by, in
+    /// the order the fetches started.
+    in_flight: Vec<(Target, u64)>,
+    changes: VecDeque<LiveChange>,
+    /// The sequence number of `changes[0]`.
+    first: u64,
+}
+
+impl PageFetches {
+    pub fn begin_history(&mut self, conversation: ConversationKey, page: HistoryPage) {
+        self.begin(Target::History(conversation, page));
+    }
+
+    pub fn begin_feed(&mut self, generation: u64) {
+        self.begin(Target::Feed(generation));
+    }
+
+    fn begin(&mut self, target: Target) {
+        let next = self.first + self.changes.len() as u64;
+        self.in_flight.push((target, next));
+    }
+
+    /// Records a change for the pages on their way. `change` does not run when there are none.
+    pub fn record(&mut self, change: impl FnOnce() -> LiveChange) {
+        if self.in_flight.is_empty() {
+            return;
+        }
+        self.changes.push_back(change());
+        if self.changes.len() > MAX_CHANGES {
+            let first = self.first;
+            self.in_flight.retain(|(_, start)| *start != first);
+            self.trim();
+        }
+    }
+
+    /// Ends the fetch of a history page and returns the changes to replay over it. A page that
+    /// was not expected takes the changes of any other fetch for its Conversation.
+    pub fn finish_history(
+        &mut self,
+        conversation: &ConversationKey,
+        page: HistoryPage,
+    ) -> Vec<LiveChange> {
+        let exact = Target::History(conversation.clone(), page);
+        if self.in_flight.iter().any(|(t, _)| *t == exact) {
+            self.finish(|t| *t == exact)
+        } else {
+            self.finish(|t| matches!(t, Target::History(c, _) if c == conversation))
+        }
+    }
+
+    pub fn finish_feed(&mut self, generation: u64) -> Vec<LiveChange> {
+        self.finish(|t| *t == Target::Feed(generation))
+    }
+
+    /// Ends a failed history fetch and returns the page it was for. The failure does not say
+    /// which one, so with several in flight it is taken to be the last one started.
+    pub fn fail_history(&mut self, conversation: &ConversationKey) -> Option<HistoryPage> {
+        let at = self
+            .in_flight
+            .iter()
+            .rposition(|(t, _)| matches!(t, Target::History(c, _) if c == conversation))?;
+        let (target, _) = self.in_flight.remove(at);
+        self.trim();
+        match target {
+            Target::History(_, page) => Some(page),
+            Target::Feed(_) => None,
+        }
+    }
+
+    /// Forgets every fetch, as the supervisor does when it replaces its queue. Returns the
+    /// history pages that were on their way for `conversation`.
+    pub fn clear(&mut self, conversation: Option<&ConversationKey>) -> Vec<HistoryPage> {
+        self.changes.clear();
+        std::mem::take(&mut self.in_flight)
+            .into_iter()
+            .filter_map(|(target, _)| match target {
+                Target::History(c, page) if Some(&c) == conversation => Some(page),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Two equal fetches cannot be told apart when one ends. Replaying from the start of the
+    /// first and forgetting the last leaves both pages with every change they need.
+    fn finish(&mut self, matches: impl Fn(&Target) -> bool) -> Vec<LiveChange> {
+        let Some(start) = self
+            .in_flight
+            .iter()
+            .find(|(t, _)| matches(t))
+            .map(|(_, start)| *start)
+        else {
+            return self.changes.iter().cloned().collect();
+        };
+        let skip = usize::try_from(start - self.first).unwrap_or(usize::MAX);
+        let changes = self.changes.iter().skip(skip).cloned().collect();
+        if let Some(last) = self.in_flight.iter().rposition(|(t, _)| matches(t)) {
+            self.in_flight.remove(last);
+        }
+        self.trim();
+        changes
+    }
+
+    /// Drops the changes that no remaining fetch needs.
+    fn trim(&mut self) {
+        let end = self.first + self.changes.len() as u64;
+        let needed = self.in_flight.iter().map(|(_, s)| *s).min().unwrap_or(end);
+        let drop = usize::try_from(needed - self.first).unwrap_or(usize::MAX);
+        self.changes.drain(..drop.min(self.changes.len()));
+        self.first = needed;
+    }
+}
+
+/// Applies `changes` to a page, oldest first. `channel_name` gives a moved message its new
+/// Channel's name.
+pub(crate) fn replay(
+    changes: &[LiveChange],
+    page: &mut Vec<MessageDto>,
+    channel_name: impl Fn(ChannelId) -> Option<String>,
+) {
+    for change in changes {
+        match change {
+            LiveChange::Arrived { .. } => {}
+            LiveChange::Deleted(ids) => page.retain(|m| !ids.contains(&MessageId(m.id))),
+            LiveChange::Edited {
+                id,
+                html,
+                rendering_only,
+                edit_timestamp,
+            } => on_message(page, *id, |m| {
+                m.content.clone_from(html);
+                if !rendering_only {
+                    m.last_edit_timestamp = edit_timestamp.or(m.last_edit_timestamp);
+                }
+            }),
+            LiveChange::FlagsSet { id, flags } => {
+                on_message(page, *id, |m| m.flags.clone_from(flags));
+            }
+            LiveChange::Moved {
+                ids,
+                channel,
+                topic,
+            } => {
+                for m in page.iter_mut().filter(|m| ids.contains(&MessageId(m.id))) {
+                    m.stream_id = Some(channel.0);
+                    m.subject.clone_from(topic);
+                    if let Some(name) = channel_name(*channel) {
+                        m.display_recipient = DisplayRecipient::Channel(name);
+                    }
+                }
+            }
+            LiveChange::Reaction { id, add, reaction } => on_message(page, *id, |m| {
+                m.reactions.retain(|r| {
+                    (r.user_id, &r.reaction_type, &r.emoji_code)
+                        != (
+                            reaction.user_id,
+                            &reaction.reaction_type,
+                            &reaction.emoji_code,
+                        )
+                });
+                if *add {
+                    m.reactions.push(reaction.clone());
+                }
+            }),
+            LiveChange::Submessage(sub) => on_message(page, MessageId(sub.message_id), |m| {
+                if m.submessages.iter().all(|s| s.id != sub.id) {
+                    m.submessages.push(sub.clone());
+                    m.submessages.sort_by_key(|s| s.id);
+                }
+            }),
+            LiveChange::FlagChanged {
+                ids,
+                all,
+                add,
+                flag,
+            } => {
+                for m in page
+                    .iter_mut()
+                    .filter(|m| *all || ids.contains(&MessageId(m.id)))
+                {
+                    m.flags.retain(|f| f != flag);
+                    if *add {
+                        m.flags.push(flag.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn on_message(page: &mut [MessageDto], id: MessageId, change: impl FnOnce(&mut MessageDto)) {
+    if let Some(message) = page.iter_mut().find(|m| m.id == id.0) {
+        change(message);
+    }
+}
+
+/// Whether `changes` deleted or moved the message.
+pub(crate) fn has_left(changes: &[LiveChange], id: MessageId) -> bool {
+    changes.iter().any(|change| match change {
+        LiveChange::Deleted(ids) | LiveChange::Moved { ids, .. } => ids.contains(&id),
+        _ => false,
+    })
+}
+
+/// The messages that `changes` brought into `conversation` and left there, new or moved. A page
+/// built before they came lacks them.
+pub(crate) fn arrivals(
+    changes: &[LiveChange],
+    conversation: &ConversationKey,
+) -> BTreeSet<MessageId> {
+    let mut found = BTreeSet::new();
+    for change in changes {
+        match change {
+            LiveChange::Arrived {
+                id,
+                conversation: c,
+            } if c == conversation => {
+                found.insert(*id);
+            }
+            LiveChange::Moved {
+                ids,
+                channel,
+                topic,
+            } => {
+                let here = matches!(conversation, ConversationKey::ChannelTopic { channel_id, topic: t }
+                    if channel_id == channel && t == topic);
+                for id in ids {
+                    if here {
+                        found.insert(*id);
+                    } else {
+                        found.remove(id);
+                    }
+                }
+            }
+            LiveChange::Deleted(ids) => {
+                for id in ids {
+                    found.remove(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conv(topic: &str) -> ConversationKey {
+        ConversationKey::channel_topic(ChannelId(9), topic)
+    }
+
+    fn deleted(id: u64) -> LiveChange {
+        LiveChange::Deleted(vec![MessageId(id)])
+    }
+
+    #[test]
+    fn a_page_gets_the_changes_since_its_own_fetch() {
+        let mut pages = PageFetches::default();
+        pages.record(|| panic!("nothing is in flight"));
+        pages.begin_history(conv("a"), HistoryPage::Newest);
+        pages.record(|| deleted(1));
+        pages.begin_feed(7);
+        pages.record(|| deleted(2));
+        assert_eq!(pages.finish_feed(7), [deleted(2)]);
+        assert_eq!(
+            pages.finish_history(&conv("a"), HistoryPage::Newest),
+            [deleted(1), deleted(2)]
+        );
+        assert!(pages.changes.is_empty(), "nobody needs them any more");
+    }
+
+    #[test]
+    fn equal_fetches_and_ambiguous_failures_keep_every_change_still_needed() {
+        let mut pages = PageFetches::default();
+        pages.begin_history(conv("a"), HistoryPage::Newest);
+        pages.record(|| deleted(1));
+        pages.begin_history(conv("a"), HistoryPage::Newest);
+        pages.record(|| deleted(2));
+        for _ in 0..2 {
+            assert_eq!(
+                pages.finish_history(&conv("a"), HistoryPage::Newest),
+                [deleted(1), deleted(2)]
+            );
+        }
+
+        pages.begin_history(conv("a"), HistoryPage::Newest);
+        pages.record(|| deleted(3));
+        pages.begin_history(conv("a"), HistoryPage::Before(MessageId(5)));
+        assert_eq!(
+            pages.fail_history(&conv("a")),
+            Some(HistoryPage::Before(MessageId(5)))
+        );
+        assert_eq!(pages.fail_history(&conv("b")), None);
+        assert_eq!(
+            pages.finish_history(&conv("a"), HistoryPage::Newest),
+            [deleted(3)]
+        );
+    }
+
+    #[test]
+    fn a_fetch_that_never_ends_does_not_keep_changes_without_limit() {
+        let mut pages = PageFetches::default();
+        pages.begin_feed(1);
+        for id in 0..MAX_CHANGES as u64 {
+            pages.record(|| deleted(id));
+        }
+        pages.begin_history(conv("a"), HistoryPage::Newest);
+        pages.record(|| deleted(9_999));
+        assert_eq!(pages.changes.len(), 1);
+        assert_eq!(
+            pages.finish_history(&conv("a"), HistoryPage::Newest),
+            [deleted(9_999)]
+        );
+    }
+}

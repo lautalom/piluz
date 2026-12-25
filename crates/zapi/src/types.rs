@@ -300,6 +300,9 @@ pub struct SubscriptionDto {
     pub pin_to_top: bool,
     #[serde(default)]
     pub color: Option<String>,
+    /// Sent because Piluz registers with the `archived_channels` client capability.
+    #[serde(default)]
+    pub is_archived: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1151,8 +1154,10 @@ pub enum ZulipEvent {
         subject: Option<String>,
         #[serde(default)]
         rendered_content: Option<String>,
+        /// Every flag the user has on `message_id` after the edit. `None` when the event does
+        /// not mention flags, which is different from an empty list.
         #[serde(default)]
-        flags: Vec<String>,
+        flags: Option<Vec<String>>,
         /// Seconds since the epoch.
         #[serde(default)]
         edit_timestamp: Option<i64>,
@@ -1687,6 +1692,28 @@ mod tests {
     }
 
     #[test]
+    fn update_message_tells_missing_flags_from_empty_ones() -> Result<(), serde_json::Error> {
+        for (flags, want) in [
+            (None, None),
+            (Some(serde_json::json!([])), Some(Vec::new())),
+            (
+                Some(serde_json::json!(["read"])),
+                Some(vec!["read".to_owned()]),
+            ),
+        ] {
+            let mut raw = serde_json::json!({"id": 1, "type": "update_message", "message_id": 5});
+            if let Some(flags) = flags {
+                raw["flags"] = flags;
+            }
+            let ZulipEvent::UpdateMessage { flags, .. } = parse_event(raw)? else {
+                panic!("not an update_message event");
+            };
+            assert_eq!(flags, want);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn channel_typing_event_keeps_ids_and_drops_email() -> Result<(), serde_json::Error> {
         let event = parse_event(serde_json::json!({
             "id": 1, "type": "typing", "op": "start", "message_type": "stream",
@@ -1841,6 +1868,7 @@ mod tests {
                 is_muted: true,
                 pin_to_top: false,
                 color: Some("#c2c2c2".to_owned()),
+                is_archived: false,
             }]
         );
         let shown = format!("{event:?}");
@@ -1987,6 +2015,7 @@ mod tests {
                 is_muted: false,
                 pin_to_top: false,
                 color: None,
+                is_archived: false,
             }])
         );
 
@@ -2136,7 +2165,7 @@ mod tests {
             "id": 1, "type": "stream", "op": "create", "streams": [
                 {"stream_id": 21, "name": "design", "invite_only": false},
                 {"name": "no id"},
-                {"stream_id": 22, "name": "ops"}
+                {"stream_id": 22, "name": "ops", "is_archived": true}
             ]
         }))?;
         let Some(StreamEvent::Create(streams)) = create.parse_stream() else {
@@ -2144,9 +2173,9 @@ mod tests {
         };
         let names: Vec<_> = streams
             .iter()
-            .map(|s| (s.stream_id, s.name.as_str()))
+            .map(|s| (s.stream_id, s.name.as_str(), s.is_archived))
             .collect();
-        assert_eq!(names, [(21, "design"), (22, "ops")]);
+        assert_eq!(names, [(21, "design", false), (22, "ops", true)]);
 
         for (property, value, change) in [
             (

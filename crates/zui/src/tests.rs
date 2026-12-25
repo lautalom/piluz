@@ -1280,7 +1280,7 @@ mod write {
         type_text(&mut live.rt, "hello");
         press(&mut live.rt, Key::Enter);
         live.apply_actions();
-        assert_eq!(live.app.accounts[0].send_state, SendState::Sending);
+        assert!(live.app.accounts[0].send_state.is_sending());
         assert_eq!(live.text("send-status/text").as_deref(), Some("Sending..."));
         assert!(live.rt.find("composer/controls/send").is_some());
 
@@ -1443,7 +1443,7 @@ mod write {
             live.rt.click("composer/controls/send");
             if in_flight {
                 assert_eq!(sends(&live.apply_actions()), 1);
-                assert_eq!(live.app.accounts[0].send_state, SendState::Sending);
+                assert!(live.app.accounts[0].send_state.is_sending());
             }
             type_on(&mut live.rt);
             assert_eq!(body(&live.rt), "helloaM");
@@ -2183,7 +2183,7 @@ mod write {
             text: DraftText("kickoff".to_owned()),
         }));
         assert_eq!(actions.last(), Some(&UiAction::SendDraft(key.clone())));
-        assert_eq!(live.app.accounts[0].send_state, SendState::Sending);
+        assert!(live.app.accounts[0].send_state.is_sending());
         assert_eq!(
             live.app.accounts[0]
                 .new_topic_names
@@ -2419,7 +2419,8 @@ mod write {
         assert!(live.rt.find("offline").is_none());
         live.change(|acct| {
             acct.send_state = SendState::Failed {
-                reason: "Message too long".to_owned(),
+                key: open_key(),
+                error: "Message too long".to_owned(),
             };
             acct.write_error = Some("Could not add the reaction.".to_owned());
             acct.connection = ConnectionState::Offline;
@@ -2469,11 +2470,14 @@ mod write {
             "no revision bump, no overwrite"
         );
         app.accounts[0].draft_revision += 1;
-        app.accounts[0].send_state = SendState::Sending;
+        app.accounts[0].send_state = SendState::Sending {
+            key: open_key(),
+            body: "sent".to_owned(),
+        };
         view.sync_composer_from_app_state(&app);
         assert_eq!(view.composer.body.text, "loaded");
         assert_eq!(view.composer.last_emitted_body, "loaded");
-        assert_eq!(view.composer.send_state, SendState::Sending);
+        assert!(view.composer.send_state.is_sending());
         assert_eq!(view.conversation.messages, messages, "messages untouched");
         assert_eq!(view.sidebar, sidebar, "sidebar untouched");
         assert_eq!(view.messages_version, v0);
@@ -2568,7 +2572,8 @@ mod write {
             path: PathBuf::from(SECRET_PATH),
         });
         view.composer.send_state = SendState::Failed {
-            reason: format!("could not send {SECRET_DRAFT}"),
+            key: open_key(),
+            error: format!("could not send {SECRET_DRAFT}"),
         };
         let dbg = format!("{view:?}");
         for leaked in [

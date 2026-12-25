@@ -32,6 +32,15 @@ enum Location {
     Direct(Vec<UserId>),
 }
 
+/// An unread message marked read here before the server confirmed it, with what is needed to
+/// make it unread again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingRead {
+    conversation: ConversationKey,
+    mentioned: bool,
+    wildcard_mentioned: bool,
+}
+
 /// Tracks unread message IDs per Conversation plus the Channel mute and Topic visibility
 /// state needed to decide which of them count.
 ///
@@ -56,6 +65,8 @@ pub struct UnreadTracker {
     /// Each Topic's name as spelled on its highest unread message ID seen so far, keyed like
     /// `channel_unreads`. Kept only while the Topic has unread messages.
     topic_names: BTreeMap<(ChannelId, String), (MessageId, String)>,
+    /// Reads waiting for the server. Any later news about a message ends its wait.
+    pending_reads: BTreeMap<MessageId, PendingRead>,
 }
 
 impl UnreadTracker {
@@ -72,6 +83,7 @@ impl UnreadTracker {
         self.wildcard_mentions.clear();
         self.locations.clear();
         self.topic_names.clear();
+        self.pending_reads.clear();
         for s in &dto.streams {
             for id in &s.unread_message_ids {
                 self.add_channel_message(MessageId(*id), ChannelId(s.stream_id), &s.topic);
@@ -127,6 +139,9 @@ impl UnreadTracker {
             .flat_map(|(_, set)| set.iter().copied())
             .collect();
         self.mark_read(&ids);
+        self.pending_reads.retain(|_, p| {
+            !matches!(&p.conversation, ConversationKey::ChannelTopic { channel_id, .. } if *channel_id == channel)
+        });
     }
 
     /// Muted Channels, ascending.
@@ -239,6 +254,9 @@ impl UnreadTracker {
     /// and wildcard mention marks. IDs that are not unread are skipped.
     pub fn move_channel_messages(&mut self, ids: &[MessageId], channel: ChannelId, topic: &str) {
         for &id in ids {
+            if let Some(pending) = self.pending_reads.get_mut(&id) {
+                pending.conversation = ConversationKey::channel_topic(channel, topic);
+            }
             if !self.is_unread(id) {
                 continue;
             }
@@ -256,6 +274,53 @@ impl UnreadTracker {
         }
     }
 
+    /// Marks the unread messages among `ids` read before the server has confirmed it. Settle
+    /// each one with [`confirm_read`](Self::confirm_read) or
+    /// [`rollback_read`](Self::rollback_read).
+    pub fn mark_read_pending(&mut self, ids: &[MessageId]) {
+        for &id in ids {
+            let Some(conversation) = self.location(id) else {
+                continue;
+            };
+            let pending = PendingRead {
+                conversation,
+                mentioned: self.mentions.contains(&id),
+                wildcard_mentioned: self.wildcard_mentions.contains(&id),
+            };
+            self.remove(id);
+            self.pending_reads.insert(id, pending);
+        }
+    }
+
+    /// The server accepted a pending read.
+    pub fn confirm_read(&mut self, id: MessageId) {
+        self.pending_reads.remove(&id);
+    }
+
+    /// The server refused a pending read: makes the message unread again, with its mention
+    /// marks. Returns false, changing nothing, when an event or a new snapshot has settled the
+    /// message since.
+    pub fn rollback_read(&mut self, id: MessageId) -> bool {
+        let Some(pending) = self.pending_reads.remove(&id) else {
+            return false;
+        };
+        self.add_message(id, &pending.conversation);
+        self.set_mention(id, pending.mentioned);
+        self.set_wildcard_mention(id, pending.wildcard_mentioned);
+        true
+    }
+
+    /// The Conversation of an unread message, with the Topic as last spelled.
+    fn location(&self, id: MessageId) -> Option<ConversationKey> {
+        Some(match self.locations.get(&id)? {
+            Location::Channel(channel, key) => {
+                let name = self.topic_names.get(&(*channel, key.clone()));
+                ConversationKey::channel_topic(*channel, name.map_or(key, |(_, n)| n).clone())
+            }
+            Location::Direct(users) => ConversationKey::DirectMessage(users.clone()),
+        })
+    }
+
     pub fn mark_all_read(&mut self) {
         self.channel_unreads.clear();
         self.dm_unreads.clear();
@@ -263,9 +328,11 @@ impl UnreadTracker {
         self.wildcard_mentions.clear();
         self.locations.clear();
         self.topic_names.clear();
+        self.pending_reads.clear();
     }
 
     fn remove(&mut self, id: MessageId) {
+        self.pending_reads.remove(&id);
         self.mentions.remove(&id);
         self.wildcard_mentions.remove(&id);
         match self.locations.remove(&id) {

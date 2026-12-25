@@ -6,16 +6,18 @@ use std::fmt;
 use serde::Deserialize as _;
 use zapi::{
     Anchor, FlagMessageDetail, FlagOp, FlagsForNarrowRequest, GetMessagesQuery, MessageDestination,
-    MessageDto, NarrowTerm, RawEvent, ReactionRequest, RealmEmojiDto, RegisterResponse,
-    SendMessageRequest, SubmessageDto, SubscriptionDto, TypingOp, TypingRequest, TypingUserDto,
-    UpdateMessageRequest, ZulipEvent, ZulipEventEnvelope,
+    MessageDto, NarrowTerm, RawEvent, ReactionDto, ReactionRequest, RealmEmojiDto, RealmUserEvent,
+    RegisterResponse, SendMessageRequest, StreamChange, StreamEvent, SubmessageDto,
+    SubscriptionDto, TypingOp, TypingRequest, TypingUserDto, UpdateMessageRequest, ZulipEvent,
+    ZulipEventEnvelope,
 };
 
+use crate::pages::{HistoryPage, LiveChange, arrivals, has_left, replay};
 use crate::state::{conversation_of, normalize_flags};
 use crate::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ChannelSummary, ConnectionState,
     ConversationKey, CustomEmoji, DraftKey, DraftText, EditMessageState, MessageId, MessageView,
-    OutgoingTypingState, SendState, TopicSummary, TypingEntry, UploadState, UserId,
+    OutgoingTypingState, SendState, TopicSummary, TypingEntry, UploadState, UserId, UserSummary,
     VisibilityPolicy, WidgetView, parse_search_query,
 };
 
@@ -35,6 +37,7 @@ pub enum UiAction {
         text: DraftText,
     },
     SendDraft(DraftKey),
+    /// Send the Draft whose send failed. The key is used only when no send has failed.
     RetrySend(DraftKey),
     MarkConversationRead(ConversationKey),
     /// Fetch the page of messages older than `before_id`.
@@ -42,6 +45,9 @@ pub enum UiAction {
         conversation: ConversationKey,
         before_id: MessageId,
     },
+    /// Return to the newest messages of the open Conversation after paging back detached it
+    /// from them.
+    JumpToLatest,
     SetTopicVisibility {
         channel_id: ChannelId,
         topic: String,
@@ -126,6 +132,7 @@ impl fmt::Debug for UiAction {
                 .field("conversation", conversation)
                 .field("before_id", before_id)
                 .finish(),
+            UiAction::JumpToLatest => f.write_str("JumpToLatest"),
             UiAction::SetTopicVisibility {
                 channel_id,
                 topic,
@@ -216,6 +223,9 @@ pub struct HistoryLoaded {
     pub account: AccountId,
     pub conversation: ConversationKey,
     pub messages: Vec<MessageDto>,
+    /// For a page of older history, the message it was asked to end before (the anchor of the
+    /// fetch). `None` for the newest page.
+    pub before_id: Option<MessageId>,
     pub found_oldest: bool,
     pub found_newest: bool,
 }
@@ -224,6 +234,10 @@ pub struct HistoryLoaded {
 pub struct QueueReset {
     pub account: AccountId,
     pub register: Box<RegisterResponse>,
+    /// The old queue still worked and was read to its end before this one replaced it, so no
+    /// event is missing. The open feed and the open Conversation's messages are kept, and only
+    /// pages that were on their way or had failed are fetched again. False after an expiry.
+    pub planned_replacement: bool,
 }
 
 /// A Channel's Topic list from `GET /users/me/{stream_id}/topics`.
@@ -317,13 +331,35 @@ pub enum ModelInput {
         filename: String,
         result: Result<String, String>,
     },
-    /// The first page of a feed view. Ignored unless `view` is still the active view.
+    /// The first page of a feed view. Ignored unless `view` is still the active view and
+    /// `generation` is that of its last [`Effect::FetchFeed`].
     FeedLoaded {
         account: AccountId,
         view: ActiveView,
+        generation: u64,
         messages: Vec<MessageDto>,
         found_oldest: bool,
         found_newest: bool,
+    },
+    /// An [`Effect::FetchHistory`] for `conversation` failed.
+    HistoryFailed {
+        account: AccountId,
+        conversation: ConversationKey,
+        error: String,
+    },
+    /// An [`Effect::FetchFeed`] failed. Ignored in the same cases as
+    /// [`ModelInput::FeedLoaded`].
+    FeedFailed {
+        account: AccountId,
+        view: ActiveView,
+        generation: u64,
+        error: String,
+    },
+    /// An [`Effect::FetchChannelTopics`] failed.
+    TopicsFailed {
+        account: AccountId,
+        channel_id: ChannelId,
+        error: String,
     },
     /// Offline search results from the local cache. Ignored unless a search for `query` is
     /// still the active view.
@@ -342,10 +378,42 @@ pub enum ModelInput {
         message_id: MessageId,
         result: Result<(), String>,
     },
+    /// The result of an [`Effect::MarkFlags`] or [`Effect::MarkFlagsForNarrow`], with that
+    /// effect's message IDs, flag, and operation. A failure undoes the local change to `ids`.
     FlagsUpdated {
         account: AccountId,
+        ids: Vec<MessageId>,
+        flag: String,
+        op: FlagOp,
         result: Result<(), String>,
     },
+    /// The result of an [`Effect::UpdateUserTopic`], with that effect's Topic and
+    /// `previous_policy`. A failure restores the previous policy.
+    TopicVisibilityUpdated {
+        account: AccountId,
+        channel_id: ChannelId,
+        topic: String,
+        previous_policy: VisibilityPolicy,
+        result: Result<(), String>,
+    },
+}
+
+/// Prints a Conversation as IDs, without its Topic name.
+struct ConversationIds<'a>(&'a ConversationKey);
+
+impl fmt::Debug for ConversationIds<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            ConversationKey::ChannelTopic { channel_id, topic } => f
+                .debug_struct("ChannelTopic")
+                .field("channel_id", channel_id)
+                .field("topic_len", &topic.len())
+                .finish(),
+            ConversationKey::DirectMessage(users) => {
+                f.debug_tuple("DirectMessage").field(users).finish()
+            }
+        }
+    }
 }
 
 /// Formats a result whose `Ok` value must stay out of logs, printing its length instead.
@@ -438,9 +506,47 @@ impl fmt::Debug for ModelInput {
                 .field("filename_len", &filename.len())
                 .field("result", &RedactedResult(result, "url_len"))
                 .finish(),
+            ModelInput::HistoryFailed {
+                account,
+                conversation,
+                error,
+            } => f
+                .debug_struct("HistoryFailed")
+                .field("account", account)
+                .field("conversation", &ConversationIds(conversation))
+                .field("error", error)
+                .finish(),
+            ModelInput::FeedFailed {
+                account,
+                view,
+                generation,
+                error,
+            } => {
+                let mut out = f.debug_struct("FeedFailed");
+                out.field("account", account);
+                match view {
+                    ActiveView::Conversation(conv) => out.field("view", &ConversationIds(conv)),
+                    // `ActiveView` prints only the length of a search query.
+                    other => out.field("view", other),
+                };
+                out.field("generation", generation)
+                    .field("error", error)
+                    .finish()
+            }
+            ModelInput::TopicsFailed {
+                account,
+                channel_id,
+                error,
+            } => f
+                .debug_struct("TopicsFailed")
+                .field("account", account)
+                .field("channel_id", channel_id)
+                .field("error", error)
+                .finish(),
             ModelInput::FeedLoaded {
                 account,
                 view,
+                generation,
                 messages,
                 found_oldest,
                 found_newest,
@@ -448,6 +554,7 @@ impl fmt::Debug for ModelInput {
                 .debug_struct("FeedLoaded")
                 .field("account", account)
                 .field("view", view)
+                .field("generation", generation)
                 .field("messages_len", &messages.len())
                 .field("found_oldest", found_oldest)
                 .field("found_newest", found_newest)
@@ -477,9 +584,32 @@ impl fmt::Debug for ModelInput {
                 .field("message_id", message_id)
                 .field("result", result)
                 .finish(),
-            ModelInput::FlagsUpdated { account, result } => f
+            ModelInput::FlagsUpdated {
+                account,
+                ids,
+                flag,
+                op,
+                result,
+            } => f
                 .debug_struct("FlagsUpdated")
                 .field("account", account)
+                .field("ids", ids)
+                .field("flag", flag)
+                .field("op", op)
+                .field("result", result)
+                .finish(),
+            ModelInput::TopicVisibilityUpdated {
+                account,
+                channel_id,
+                topic,
+                previous_policy,
+                result,
+            } => f
+                .debug_struct("TopicVisibilityUpdated")
+                .field("account", account)
+                .field("channel_id", channel_id)
+                .field("topic_len", &topic.len())
+                .field("previous_policy", previous_policy)
                 .field("result", result)
                 .finish(),
         }
@@ -509,6 +639,28 @@ impl fmt::Debug for LocalMessageUpdate {
             .field("last_edit_timestamp", &self.last_edit_timestamp)
             .field("rendering_only", &self.rendering_only)
             .finish()
+    }
+}
+
+/// One changed row of the cached sidebar. Each variant matches the `zstore` method of the same
+/// name. `Debug` prints the ID only.
+#[derive(Clone, PartialEq, Eq)]
+pub enum SidebarChange {
+    UpsertUser(UserSummary),
+    RemoveUser(UserId),
+    UpsertChannel(ChannelSummary),
+    /// Removes the Channel and its Topic list.
+    RemoveChannel(ChannelId),
+}
+
+impl fmt::Debug for SidebarChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UpsertUser(user) => f.debug_tuple("UpsertUser").field(&user.id).finish(),
+            Self::RemoveUser(id) => f.debug_tuple("RemoveUser").field(id).finish(),
+            Self::UpsertChannel(ch) => f.debug_tuple("UpsertChannel").field(&ch.id).finish(),
+            Self::RemoveChannel(id) => f.debug_tuple("RemoveChannel").field(id).finish(),
+        }
     }
 }
 
@@ -550,17 +702,27 @@ pub enum Effect {
         account: AccountId,
         messages: Vec<MessageDto>,
     },
+    /// Update one row of the cached sidebar.
+    PersistSidebarChange {
+        account: AccountId,
+        change: SidebarChange,
+    },
+    /// `POST /messages/flags`; the result comes back as [`ModelInput::FlagsUpdated`] with the
+    /// same IDs, operation, and flag.
     MarkFlags {
         account: AccountId,
         message_ids: Vec<MessageId>,
         op: FlagOp,
         flag: String,
     },
+    /// `POST /user_topics`; the result comes back as [`ModelInput::TopicVisibilityUpdated`]
+    /// with the same Topic and `previous_policy`.
     UpdateUserTopic {
         account: AccountId,
         channel_id: ChannelId,
         topic: String,
         policy: VisibilityPolicy,
+        previous_policy: VisibilityPolicy,
     },
     FetchMedia {
         account: AccountId,
@@ -622,6 +784,20 @@ pub enum Effect {
         found_newest: bool,
         keep_live_ids: Vec<MessageId>,
     },
+    /// A page of older history arrived. The cache should drop its messages of `conversation`
+    /// with an ID in `[min_id, before_id)` that are in neither `kept_ids` (the page) nor
+    /// `live_ids` (messages that came into the Conversation while the page was in flight).
+    /// `min_id` is `None` when the page reached the oldest message. The page itself is stored
+    /// by the [`Effect::PersistMessages`] that follows.
+    ReconcileConversationRange {
+        account: AccountId,
+        conversation: ConversationKey,
+        kept_ids: Vec<MessageId>,
+        min_id: Option<MessageId>,
+        before_id: MessageId,
+        found_oldest: bool,
+        live_ids: Vec<MessageId>,
+    },
     /// Fetch the Markdown source of a message for editing; the result comes back as
     /// [`ModelInput::RawMessageLoaded`].
     FetchRawMessage {
@@ -649,10 +825,12 @@ pub enum Effect {
         request: TypingRequest,
     },
     /// Fetch the newest page of a feed view; the result comes back as
-    /// [`ModelInput::FeedLoaded`] with the same `view`.
+    /// [`ModelInput::FeedLoaded`] or [`ModelInput::FeedFailed`] with the same `view` and
+    /// `generation`.
     FetchFeed {
         account: AccountId,
         view: ActiveView,
+        generation: u64,
         query: GetMessagesQuery,
     },
     /// Search the local cache with the FTS5 expression `fts_query`; the result comes back as
@@ -662,9 +840,11 @@ pub enum Effect {
         query: String,
         fts_query: String,
     },
-    /// `POST /messages/flags/narrow`; the result comes back as [`ModelInput::FlagsUpdated`].
+    /// `POST /messages/flags/narrow`; the result comes back as [`ModelInput::FlagsUpdated`]
+    /// with `message_ids`, the messages already changed locally.
     MarkFlagsForNarrow {
         account: AccountId,
+        message_ids: Vec<MessageId>,
         request: FlagsForNarrowRequest,
     },
     /// `POST /submessage`; the result comes back as [`ModelInput::SubmessagePosted`].
@@ -729,6 +909,11 @@ impl fmt::Debug for Effect {
                 .field("account", account)
                 .field("messages", messages)
                 .finish(),
+            Effect::PersistSidebarChange { account, change } => f
+                .debug_struct("PersistSidebarChange")
+                .field("account", account)
+                .field("change", change)
+                .finish(),
             Effect::MarkFlags {
                 account,
                 message_ids,
@@ -746,12 +931,14 @@ impl fmt::Debug for Effect {
                 channel_id,
                 topic,
                 policy,
+                previous_policy,
             } => f
                 .debug_struct("UpdateUserTopic")
                 .field("account", account)
                 .field("channel_id", channel_id)
                 .field("topic", topic)
                 .field("policy", policy)
+                .field("previous_policy", previous_policy)
                 .finish(),
             Effect::FetchMedia { account, url } => f
                 .debug_struct("FetchMedia")
@@ -851,6 +1038,24 @@ impl fmt::Debug for Effect {
                 .field("found_newest", found_newest)
                 .field("keep_live_ids", keep_live_ids)
                 .finish(),
+            Effect::ReconcileConversationRange {
+                account,
+                conversation,
+                kept_ids,
+                min_id,
+                before_id,
+                found_oldest,
+                live_ids,
+            } => f
+                .debug_struct("ReconcileConversationRange")
+                .field("account", account)
+                .field("conversation", &ConversationIds(conversation))
+                .field("kept_ids", kept_ids)
+                .field("min_id", min_id)
+                .field("before_id", before_id)
+                .field("found_oldest", found_oldest)
+                .field("live_ids", live_ids)
+                .finish(),
             Effect::FetchRawMessage {
                 account,
                 message_id,
@@ -897,11 +1102,13 @@ impl fmt::Debug for Effect {
             Effect::FetchFeed {
                 account,
                 view,
+                generation,
                 query,
             } => f
                 .debug_struct("FetchFeed")
                 .field("account", account)
                 .field("view", view)
+                .field("generation", generation)
                 .field("anchor", &query.anchor)
                 .field("num_before", &query.num_before)
                 .field("num_after", &query.num_after)
@@ -917,9 +1124,14 @@ impl fmt::Debug for Effect {
                 .field("query_len", &query.len())
                 .field("fts_query_len", &fts_query.len())
                 .finish(),
-            Effect::MarkFlagsForNarrow { account, request } => f
+            Effect::MarkFlagsForNarrow {
+                account,
+                message_ids,
+                request,
+            } => f
                 .debug_struct("MarkFlagsForNarrow")
                 .field("account", account)
+                .field("message_ids", message_ids)
                 .field("anchor", &request.anchor)
                 .field("num_before", &request.num_before)
                 .field("num_after", &request.num_after)
@@ -967,28 +1179,12 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
         }
         ModelInput::QueueReset(q) => {
             if let Some(acct) = state.account_mut(&q.account) {
-                acct.typing.clear();
-                // The old queue is gone, and the server forgot its typing state with it.
-                acct.outgoing_typing = None;
-                acct.apply_register(&q.register);
-                acct.messages.begin_resync();
-                let channels: Vec<ChannelId> = acct
-                    .channels
-                    .values()
-                    .filter(|c| c.subscribed)
-                    .map(|c| c.id)
-                    .collect();
-                fx.extend(channels.into_iter().filter_map(|c| fetch_topics(acct, c)));
-                if let Some(conv) = acct.active_conversation.clone() {
-                    fx.push(fetch_history(acct, conv));
-                }
-                if let Some(view) = acct.active_view.clone() {
-                    start_feed(acct, view, &mut fx);
-                }
+                queue_reset(acct, &q, &mut fx);
             }
         }
         ModelInput::TopicsLoaded(t) => {
             if let Some(acct) = state.account_mut(&t.account) {
+                acct.topics_errors.remove(&t.channel_id);
                 acct.apply_topics(t.channel_id, t.topics);
             }
         }
@@ -999,7 +1195,10 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
         }
         ModelInput::ConnectionChanged(c) => {
             if let Some(acct) = state.account_mut(&c.account) {
-                acct.connection = c.state;
+                let was = std::mem::replace(&mut acct.connection, c.state);
+                if c.state == ConnectionState::Connected && was != c.state {
+                    refetch_failed(acct, &mut fx);
+                }
             }
         }
         ModelInput::Ui(action) => ui_action(state, action, &mut fx),
@@ -1013,21 +1212,7 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
         }
         ModelInput::SendFinished(s) => {
             if let Some(acct) = state.account_mut(&s.account) {
-                match s.result {
-                    Ok(_) => {
-                        acct.send_state = SendState::Idle;
-                        acct.drafts.remove(&s.key);
-                        if let DraftKey::NewTopic { channel_id } = &s.key {
-                            acct.new_topic_names.remove(channel_id);
-                        }
-                        acct.draft_revision += 1;
-                        fx.push(Effect::ClearDraft {
-                            account: s.account,
-                            key: s.key,
-                        });
-                    }
-                    Err(reason) => acct.send_state = SendState::Failed { reason },
-                }
+                send_finished(acct, s.key, s.result, &mut fx);
             }
         }
         ModelInput::Tick { now_ms } => {
@@ -1148,15 +1333,16 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
         ModelInput::FeedLoaded {
             account,
             view,
-            messages,
+            generation,
+            mut messages,
             ..
         } => {
-            // Only the first page after a fetch starts applies. A later response for the
-            // same view would replace messages that have since arrived live.
-            if let Some(acct) = state
-                .account_mut(&account)
-                .filter(|a| a.feed_loading && a.active_view.as_ref() == Some(&view))
-            {
+            let Some(acct) = state.account_mut(&account) else {
+                return fx;
+            };
+            let changes = acct.page_fetches.finish_feed(generation);
+            if awaits_feed(acct, &view, generation) {
+                replay_over(acct, &changes, &mut messages);
                 for dto in &messages {
                     acct.learn_names_from_message(dto);
                 }
@@ -1172,6 +1358,43 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
                 if !messages.is_empty() {
                     fx.push(Effect::PersistMessages { account, messages });
                 }
+            }
+        }
+        ModelInput::FeedFailed {
+            account,
+            view,
+            generation,
+            error,
+        } => {
+            if let Some(acct) = state.account_mut(&account) {
+                acct.page_fetches.finish_feed(generation);
+                if awaits_feed(acct, &view, generation) {
+                    acct.feed_loading = false;
+                    acct.feed_dropped.clear();
+                    acct.feed_error = Some(error);
+                }
+            }
+        }
+        ModelInput::HistoryFailed {
+            account,
+            conversation,
+            error,
+        } => {
+            if let Some(acct) = state.account_mut(&account) {
+                let page = acct.page_fetches.fail_history(&conversation);
+                if acct.active_conversation.as_ref() == Some(&conversation) {
+                    acct.history_error = Some(error);
+                    acct.history_retry = Some(page.unwrap_or(HistoryPage::Newest));
+                }
+            }
+        }
+        ModelInput::TopicsFailed {
+            account,
+            channel_id,
+            error,
+        } => {
+            if let Some(acct) = state.account_mut(&account) {
+                acct.topics_errors.insert(channel_id, error);
             }
         }
         ModelInput::LocalSearchLoaded {
@@ -1195,10 +1418,46 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
         }
         ModelInput::SubmessagePosted {
             account, result, ..
-        }
-        | ModelInput::FlagsUpdated { account, result } => {
+        } => {
             if let (Some(acct), Err(e)) = (state.account_mut(&account), result) {
                 acct.write_error = Some(e);
+            }
+        }
+        ModelInput::FlagsUpdated {
+            account,
+            ids,
+            flag,
+            op,
+            result,
+        } => {
+            if let Some(acct) = state.account_mut(&account) {
+                settle_flags(acct, &ids, &flag, op, result.is_ok());
+                if let Err(e) = result {
+                    acct.write_error = Some(e);
+                }
+            }
+        }
+        ModelInput::TopicVisibilityUpdated {
+            account,
+            channel_id,
+            topic,
+            previous_policy,
+            result,
+        } => {
+            if let Some(acct) = state.account_mut(&account) {
+                let key = (channel_id, topic.to_lowercase());
+                if let Some(writes) = acct.policy_writes.get_mut(&key) {
+                    let restore = writes.finish(previous_policy, result.is_ok());
+                    if writes.is_empty() {
+                        acct.policy_writes.remove(&key);
+                    }
+                    if let Some(policy) = restore {
+                        acct.unread.set_topic_policy(channel_id, &topic, policy);
+                    }
+                }
+                if let Err(e) = result {
+                    acct.write_error = Some(e);
+                }
             }
         }
     }
@@ -1211,19 +1470,98 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
     fx
 }
 
+/// Applies a fresh `/register` snapshot and fetches what the snapshot does not hold. What the
+/// user is looking at comes first: a server with the default rate limit answers about 200
+/// requests a minute, and there is one Topic list per Channel.
+fn queue_reset(acct: &mut AccountState, q: &QueueReset, fx: &mut Vec<Effect>) {
+    acct.typing.clear();
+    // The old queue is gone, and the server forgot its typing state with it.
+    acct.outgoing_typing = None;
+    acct.apply_register(&q.register);
+    acct.topics_errors.clear();
+    // The supervisor drops its fetches before it registers again.
+    let mut pages = acct.page_fetches.clear(acct.active_conversation.as_ref());
+    pages.extend(acct.history_retry.take());
+    acct.history_error = None;
+    if !q.planned_replacement {
+        acct.detached_from_live = false;
+        acct.messages.begin_resync();
+        pages.clear();
+    }
+    if acct.messages.is_awaiting_resync() {
+        pages.retain(|p| *p != HistoryPage::Newest);
+        pages.insert(0, HistoryPage::Newest);
+    }
+    if let Some(conv) = acct.active_conversation.clone() {
+        for (i, page) in pages.iter().enumerate() {
+            if !pages[..i].contains(page) {
+                fx.push(fetch_history(acct, conv.clone(), *page));
+            }
+        }
+    }
+    let feed_is_current = !acct.feed_loading && acct.feed_error.is_none();
+    if let Some(view) = acct.active_view.clone()
+        && !(q.planned_replacement && feed_is_current)
+    {
+        start_feed(acct, view, fx);
+    }
+    let channels: Vec<ChannelId> = acct
+        .channels
+        .values()
+        .filter(|c| c.subscribed)
+        .map(|c| c.id)
+        .collect();
+    fx.extend(channels.into_iter().filter_map(|c| fetch_topics(acct, c)));
+}
+
+/// Fetches again what failed while the connection was down.
+fn refetch_failed(acct: &mut AccountState, fx: &mut Vec<Effect>) {
+    acct.history_error = None;
+    if let (Some(page), Some(conv)) = (acct.history_retry.take(), acct.active_conversation.clone())
+    {
+        fx.push(fetch_history(acct, conv, page));
+    }
+    if acct.feed_error.is_some()
+        && let Some(view) = acct.active_view.clone()
+    {
+        start_feed(acct, view, fx);
+    }
+    let channels = std::mem::take(&mut acct.topics_errors);
+    fx.extend(channels.into_keys().filter_map(|c| fetch_topics(acct, c)));
+}
+
+/// Whether the active feed is waiting for the page of `view` with this generation.
+fn awaits_feed(acct: &AccountState, view: &ActiveView, generation: u64) -> bool {
+    acct.feed_loading
+        && acct.feed_generation == generation
+        && acct.active_view.as_ref() == Some(view)
+}
+
+/// Applies the events that overtook a page to the page.
+fn replay_over(acct: &AccountState, changes: &[LiveChange], page: &mut Vec<MessageDto>) {
+    replay(changes, page, |id| {
+        acct.channels.get(&id).map(|c| c.name.clone())
+    });
+}
+
 fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect>) {
+    let page = HistoryPage::from(h.before_id);
+    let changes = acct.page_fetches.finish_history(&h.conversation, page);
+    let page_min = h.messages.iter().map(|m| MessageId(m.id)).min();
+    let mut messages = h.messages;
+    replay_over(acct, &changes, &mut messages);
+
     // Deletions and moves recorded since the resync began belong to the window's
     // Conversation; pages for any other Conversation are taken as they are.
     let same_conv = acct.messages.conversation.as_ref() == Some(&h.conversation);
     let resync = same_conv && acct.messages.is_awaiting_resync();
-    let messages: Vec<MessageDto> = if resync {
-        h.messages
-            .into_iter()
-            .filter(|m| !acct.messages.is_deleted_since_resync(MessageId(m.id)))
-            .collect()
-    } else {
-        h.messages
-    };
+    if resync {
+        messages.retain(|m| !acct.messages.is_deleted_since_resync(MessageId(m.id)));
+    }
+    if same_conv && acct.history_retry.is_none_or(|p| p == page) {
+        acct.history_retry = None;
+        acct.history_error = None;
+    }
     for dto in &messages {
         acct.learn_names_from_message(dto);
     }
@@ -1236,11 +1574,12 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
         .filter(|v| v.conversation == h.conversation)
         .map(|v| v.id)
         .max();
-    if resync && h.found_newest {
+    if let Some(id) = max_id {
+        acct.note_conversation(&h.conversation, id);
+    }
+    if resync && h.found_newest && page == HistoryPage::Newest {
         let keep_live_ids = acct.messages.finish_resync(views);
-        if let Some(id) = max_id {
-            acct.note_conversation(&h.conversation, id);
-        }
+        acct.detached_from_live = false;
         fx.push(Effect::ReconcileCachedMessages {
             account: h.account,
             conversation: h.conversation,
@@ -1251,11 +1590,60 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
         });
         return;
     }
-    for view in views {
-        acct.messages.upsert(view);
+    // An empty page that did not reach the oldest message says nothing about any range.
+    if let Some(before_id) = h.before_id
+        && (page_min.is_some() || h.found_oldest)
+    {
+        let min_id = page_min.filter(|_| !h.found_oldest);
+        let kept_ids = sorted_ids(messages.iter().map(|m| m.id));
+        let live = arrivals(&changes, &h.conversation);
+        if same_conv {
+            acct.messages.retain_range(min_id, before_id, |id| {
+                kept_ids.binary_search(&id).is_ok() || live.contains(&id)
+            });
+        }
+        fx.push(Effect::ReconcileConversationRange {
+            account: h.account.clone(),
+            conversation: h.conversation,
+            kept_ids,
+            min_id,
+            before_id,
+            found_oldest: h.found_oldest,
+            live_ids: live
+                .into_iter()
+                .filter(|id| *id < before_id && min_id.is_none_or(|min| *id >= min))
+                .collect(),
+        });
     }
-    if let Some(id) = max_id {
-        acct.note_conversation(&h.conversation, id);
+    if same_conv {
+        if h.found_newest && page == HistoryPage::Newest {
+            // A detached window takes the newest page only if the two meet. Otherwise the
+            // messages between them would be missing without a trace.
+            let meets = acct
+                .messages
+                .id_range()
+                .zip(page_min)
+                .is_some_and(|((_, newest), min)| min <= newest);
+            if meets || !acct.detached_from_live {
+                acct.detached_from_live = false;
+                for view in views {
+                    acct.messages.upsert(view);
+                }
+            }
+        } else if resync {
+            // The newest page will replace the window.
+            for view in views {
+                acct.messages.upsert(view);
+            }
+        } else if h.before_id.is_none_or(|before| {
+            // The window starts at the anchor or, once cached rows are in, below it. It can
+            // start above only because the anchor left the Conversation, or because the window
+            // was filled anew since and this page is no longer next to it.
+            let front = acct.messages.id_range().map(|(oldest, _)| oldest);
+            front.is_none_or(|f| before >= f) || has_left(&changes, before)
+        }) {
+            acct.detached_from_live |= acct.messages.insert_older(views);
+        }
     }
     if !messages.is_empty() {
         fx.push(Effect::PersistMessages {
@@ -1280,9 +1668,19 @@ fn narrow_for(acct: &AccountState, conv: &ConversationKey) -> Vec<NarrowTerm> {
     }
 }
 
-fn fetch_history(acct: &AccountState, conversation: ConversationKey) -> Effect {
+/// Requests a history page. Events are kept from now on, to be replayed over it.
+fn fetch_history(
+    acct: &mut AccountState,
+    conversation: ConversationKey,
+    page: HistoryPage,
+) -> Effect {
     let mut query = GetMessagesQuery::newest(narrow_for(acct, &conversation), HISTORY_PAGE);
+    if let HistoryPage::Before(id) = page {
+        query.anchor = Anchor::Message(id.0);
+        query.include_anchor = false;
+    }
     query.allow_empty_topic_name = acct.feature_level >= 334;
+    acct.page_fetches.begin_history(conversation.clone(), page);
     Effect::FetchHistory {
         account: acct.id.clone(),
         conversation,
@@ -1367,9 +1765,14 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
                     fx,
                 );
             }
-            if let Some(id) = message_id.filter(|_| !flags.is_empty()) {
+            if let (Some(id), Some(flags)) = (message_id, flags) {
                 let id = MessageId(id);
                 let flags = normalize_flags(flags);
+                acct.page_fetches.record(|| LiveChange::FlagsSet {
+                    id,
+                    flags: flags.clone(),
+                });
+                acct.star_writes.remove(&id);
                 if acct.unread.is_unread(id) {
                     set_mentions(acct, id, &flags);
                 }
@@ -1406,8 +1809,11 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
             if ids.is_empty() {
                 return;
             }
+            acct.page_fetches
+                .record(|| LiveChange::Deleted(ids.clone()));
             acct.unread.mark_read(&ids);
             for id in &ids {
+                acct.star_writes.remove(id);
                 acct.messages.remove(*id);
                 acct.messages.note_live_delete(*id);
                 acct.drop_from_feed(*id);
@@ -1436,6 +1842,16 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
             };
             let id = MessageId(message_id);
             let user = UserId(user_id);
+            acct.page_fetches.record(|| LiveChange::Reaction {
+                id,
+                add,
+                reaction: ReactionDto {
+                    emoji_name: emoji_name.clone(),
+                    emoji_code: emoji_code.clone(),
+                    reaction_type: reaction_type.clone(),
+                    user_id,
+                },
+            });
             acct.update_open_message(id, |view| {
                 if add {
                     view.add_reaction(&reaction_type, &emoji_code, &emoji_name, user);
@@ -1467,6 +1883,8 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
                 msg_type,
                 content,
             };
+            acct.page_fetches
+                .record(|| LiveChange::Submessage(sub.clone()));
             acct.update_open_message(MessageId(message_id), |view| {
                 view.apply_submessage(sub.clone());
             });
@@ -1483,6 +1901,12 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
             message_details,
         } => {
             let ids: Vec<MessageId> = messages.into_iter().map(MessageId).collect();
+            acct.page_fetches.record(|| LiveChange::FlagChanged {
+                ids: ids.clone(),
+                all,
+                add: op == FlagOp::Add,
+                flag: flag.clone(),
+            });
             flags_event(acct, &ids, all, op, &flag, &message_details);
             fx.push(Effect::UpdateMessageFlagsLocal {
                 account: acct.id.clone(),
@@ -1494,6 +1918,8 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
         }
         ZulipEvent::UserTopic(t) => {
             if let Ok(policy) = VisibilityPolicy::try_from(t.visibility_policy) {
+                acct.policy_writes
+                    .remove(&(ChannelId(t.stream_id), t.topic_name.to_lowercase()));
                 acct.unread
                     .set_topic_policy(ChannelId(t.stream_id), &t.topic_name, policy);
             }
@@ -1520,6 +1946,9 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
                     if let Some(ch) = acct.channels.get_mut(&id) {
                         ch.subscribed = false;
                         ch.pinned = false;
+                    }
+                    if let Some(subscribed) = acct.archived_channels.get_mut(&id) {
+                        *subscribed = false;
                     }
                     acct.topics.remove(&id);
                     acct.unread.remove_channel(id);
@@ -1578,9 +2007,133 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
             }
         }
         ZulipEvent::RealmEmoji(raw) => realm_emoji_event(acct, &raw),
-        ZulipEvent::Restart(_) => acct.connection = ConnectionState::Connecting,
+        ZulipEvent::RealmUser(raw) => realm_user_event(acct, &raw, fx),
+        ZulipEvent::Stream(raw) => stream_event(acct, &raw, fx),
+        // `Restart` included: the supervisor owns the connection state, and it replaces the
+        // queue by itself when the server was upgraded.
         _ => {}
     }
+}
+
+/// Applies a `realm_user` event: a user joined, changed, or is no longer visible.
+fn realm_user_event(acct: &mut AccountState, raw: &RawEvent, fx: &mut Vec<Effect>) {
+    let change = match raw.parse_realm_user() {
+        Some(RealmUserEvent::Add(dto)) => {
+            let user = UserSummary::from_dto(&dto, true);
+            acct.users.insert(user.id, user.clone());
+            SidebarChange::UpsertUser(user)
+        }
+        Some(RealmUserEvent::Update(update)) => {
+            let id = UserId(update.user_id);
+            let Some(user) = acct.users.get_mut(&id) else {
+                return;
+            };
+            let before = user.clone();
+            if let Some(active) = update.is_active {
+                user.is_active = active;
+            }
+            if let Some(name) = update.full_name {
+                user.full_name = name;
+            }
+            if *user == before {
+                return;
+            }
+            let user = user.clone();
+            if user.full_name != before.full_name {
+                let open = acct.messages.iter_mut().chain(&mut acct.feed_messages);
+                for view in open.filter(|v| v.sender_id == id) {
+                    view.sender_name.clone_from(&user.full_name);
+                }
+            }
+            SidebarChange::UpsertUser(user)
+        }
+        Some(RealmUserEvent::Remove { user_id }) => {
+            let id = UserId(user_id);
+            if acct.users.remove(&id).is_none() {
+                return;
+            }
+            SidebarChange::RemoveUser(id)
+        }
+        None => return,
+    };
+    persist_sidebar(acct, change, fx);
+}
+
+/// Applies a `stream` event: Channels appeared, changed, or are gone.
+fn stream_event(acct: &mut AccountState, raw: &RawEvent, fx: &mut Vec<Effect>) {
+    match raw.parse_stream() {
+        Some(StreamEvent::Create(streams)) => {
+            for dto in streams {
+                let id = ChannelId(dto.stream_id);
+                match acct.channels.get_mut(&id) {
+                    Some(channel) => {
+                        channel.name.clone_from(&dto.name);
+                        channel_archived(acct, id, dto.is_archived, fx);
+                    }
+                    None => acct.put_channel(&dto, false, false),
+                }
+                persist_channel(acct, id, fx);
+            }
+        }
+        Some(StreamEvent::Update { stream_id, change }) => {
+            let id = ChannelId(stream_id);
+            match change {
+                StreamChange::Name(name) => {
+                    let Some(channel) = acct.channels.get_mut(&id) else {
+                        return;
+                    };
+                    channel.name = name;
+                }
+                StreamChange::Archived(archived) => {
+                    if !channel_archived(acct, id, archived, fx) {
+                        return;
+                    }
+                }
+                StreamChange::Other => return,
+            }
+            persist_channel(acct, id, fx);
+        }
+        Some(StreamEvent::Delete(ids)) => {
+            for id in ids.into_iter().map(ChannelId) {
+                acct.topics.remove(&id);
+                acct.topics_errors.remove(&id);
+                acct.archived_channels.remove(&id);
+                acct.unread.remove_channel(id);
+                if acct.channels.remove(&id).is_some() {
+                    persist_sidebar(acct, SidebarChange::RemoveChannel(id), fx);
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+/// Archives or unarchives a Channel, fetching the Topics of one that is back in the sidebar.
+/// Returns whether anything changed.
+fn channel_archived(
+    acct: &mut AccountState,
+    id: ChannelId,
+    archived: bool,
+    fx: &mut Vec<Effect>,
+) -> bool {
+    let changed = acct.set_channel_archived(id, archived);
+    if changed && !archived {
+        fx.extend(fetch_topics(acct, id));
+    }
+    changed
+}
+
+fn persist_channel(acct: &AccountState, id: ChannelId, fx: &mut Vec<Effect>) {
+    if let Some(channel) = acct.channels.get(&id) {
+        persist_sidebar(acct, SidebarChange::UpsertChannel(channel.clone()), fx);
+    }
+}
+
+fn persist_sidebar(acct: &AccountState, change: SidebarChange, fx: &mut Vec<Effect>) {
+    fx.push(Effect::PersistSidebarChange {
+        account: acct.id.clone(),
+        change,
+    });
 }
 
 /// Applies a `realm_emoji` event: `add` and `update_one` carry one emoji, and the older `update`
@@ -1640,6 +2193,10 @@ fn message_event(
     };
     let id = MessageId(message.id);
     remove_typer(acct, &conv, UserId(message.sender_id));
+    acct.page_fetches.record(|| LiveChange::Arrived {
+        id,
+        conversation: conv.clone(),
+    });
     if acct.messages.is_awaiting_resync() && acct.messages.conversation.as_ref() == Some(&conv) {
         acct.messages.note_live_insert(id);
     }
@@ -1665,7 +2222,10 @@ fn message_event(
         if feed_accepts(acct, &message.flags) {
             acct.feed_upsert(view.clone());
         }
-        acct.messages.upsert(view);
+        // A resync replaces the window, so messages for it are collected in any case.
+        if !acct.detached_from_live || acct.messages.is_awaiting_resync() {
+            acct.messages.upsert(view);
+        }
     }
     if notify {
         fx.push(Effect::Notify {
@@ -1699,6 +2259,12 @@ fn content_edit(
     edit_timestamp: Option<i64>,
     fx: &mut Vec<Effect>,
 ) {
+    acct.page_fetches.record(|| LiveChange::Edited {
+        id,
+        html: html.clone(),
+        rendering_only,
+        edit_timestamp,
+    });
     let body = zrender::parse_zulip_html(&html, &acct.realm_url);
     let plain_text = body.plain_text();
     let existing = acct.open_message(id).and_then(|v| v.last_edit_timestamp);
@@ -1735,6 +2301,11 @@ fn move_messages(
     let Some(max_id) = ids.last().copied() else {
         return;
     };
+    acct.page_fetches.record(|| LiveChange::Moved {
+        ids: ids.clone(),
+        channel,
+        topic: topic.clone(),
+    });
     let target = ConversationKey::channel_topic(channel, topic.clone());
     if acct.channels.get(&channel).is_some_and(|c| c.subscribed) {
         acct.unread.move_channel_messages(&ids, channel, &topic);
@@ -1744,7 +2315,11 @@ fn move_messages(
         acct.unread.mark_read(&ids);
     }
     if acct.messages.conversation.as_ref() == Some(&target) {
-        fx.push(fetch_history(acct, target.clone()));
+        // They may have been recorded as gone by an earlier move during the same resync.
+        for id in &ids {
+            acct.messages.note_live_insert(*id);
+        }
+        fx.push(fetch_history(acct, target.clone(), HistoryPage::Newest));
     } else {
         for id in &ids {
             acct.messages.remove(*id);
@@ -1827,6 +2402,12 @@ fn flags_event(
 /// Keeps `starred_ids` and the Starred view in step with a `starred` flag event.
 fn starred_event(acct: &mut AccountState, ids: &[MessageId], all: bool, add: bool) {
     let starred_view = acct.active_view == Some(ActiveView::Starred);
+    if all {
+        acct.star_writes.clear();
+    }
+    for id in ids {
+        acct.star_writes.remove(id);
+    }
     match (add, all) {
         // The server never stars every message at once; there are no IDs to record.
         (true, true) => {}
@@ -1900,17 +2481,7 @@ fn subscribe(acct: &mut AccountState, subs: Vec<SubscriptionDto>, fx: &mut Vec<E
     for s in subs {
         let id = ChannelId(s.stream_id);
         acct.unread.set_channel_muted(id, s.is_muted);
-        acct.channels.insert(
-            id,
-            ChannelSummary {
-                id,
-                name: s.name,
-                subscribed: true,
-                muted: s.is_muted,
-                pinned: s.pin_to_top,
-                color: s.color,
-            },
-        );
+        acct.put_channel(&s, true, s.is_muted);
         fx.extend(fetch_topics(acct, id));
     }
 }
@@ -2033,7 +2604,7 @@ const OFFLINE_SEND: &str = "Offline. Draft saved; retry once connected.";
 /// Handles [`UiAction::SendDraft`] and [`UiAction::RetrySend`]. Sends are online-only (ADR
 /// 0003): offline, the Draft stays and the send fails at once.
 fn send_draft(acct: &mut AccountState, key: DraftKey, fx: &mut Vec<Effect>) {
-    if acct.send_state == SendState::Sending {
+    if acct.send_state.is_sending() {
         return;
     }
     let Some(content) = acct
@@ -2046,7 +2617,8 @@ fn send_draft(acct: &mut AccountState, key: DraftKey, fx: &mut Vec<Effect>) {
     };
     if acct.connection != ConnectionState::Connected {
         acct.send_state = SendState::Failed {
-            reason: OFFLINE_SEND.to_owned(),
+            key,
+            error: OFFLINE_SEND.to_owned(),
         };
         return;
     }
@@ -2061,7 +2633,8 @@ fn send_draft(acct: &mut AccountState, key: DraftKey, fx: &mut Vec<Effect>) {
             // Servers before FL 334 reject an empty Topic name.
             if topic.is_empty() && acct.feature_level < 334 {
                 acct.send_state = SendState::Failed {
-                    reason: "Enter a topic name.".to_owned(),
+                    key,
+                    error: "Enter a topic name.".to_owned(),
                 };
                 return;
             }
@@ -2071,7 +2644,10 @@ fn send_draft(acct: &mut AccountState, key: DraftKey, fx: &mut Vec<Effect>) {
     let Some(to) = destination(acct, &conv) else {
         return;
     };
-    acct.send_state = SendState::Sending;
+    acct.send_state = SendState::Sending {
+        key: key.clone(),
+        body: content.clone(),
+    };
     fx.push(Effect::SendMessage {
         account: acct.id.clone(),
         key,
@@ -2089,6 +2665,56 @@ fn send_draft(acct: &mut AccountState, key: DraftKey, fx: &mut Vec<Effect>) {
         .is_some_and(|t| t.conversation == conv)
     {
         stop_typing(acct, fx);
+    }
+}
+
+/// Handles [`ModelInput::SendFinished`].
+fn send_finished(
+    acct: &mut AccountState,
+    key: DraftKey,
+    result: Result<MessageId, String>,
+    fx: &mut Vec<Effect>,
+) {
+    let sent = match &acct.send_state {
+        SendState::Sending { key: sending, body } if *sending == key => Some(body.clone()),
+        // The result of a send this state no longer knows says nothing about another one.
+        SendState::Sending { .. } => return,
+        SendState::Idle | SendState::Failed { .. } => None,
+    };
+    match (result, sent) {
+        (Err(error), _) => acct.send_state = SendState::Failed { key, error },
+        (Ok(_), Some(body)) => {
+            acct.send_state = SendState::Idle;
+            take_sent_text(acct, key, &body, fx);
+        }
+        (Ok(_), None) => {}
+    }
+}
+
+/// Takes the text of a finished send out of its Draft, which may have changed since: the user
+/// can go on typing, and a finished upload adds a link. A Draft that no longer starts with
+/// `sent` is a different message and stays as it is.
+fn take_sent_text(acct: &mut AccountState, key: DraftKey, sent: &str, fx: &mut Vec<Effect>) {
+    let rest = match acct.drafts.get(&key) {
+        Some(draft) => match draft.0.strip_prefix(sent) {
+            // The line break or space that joined the new text to the old one goes too.
+            Some(rest) => rest.strip_prefix(['\n', ' ']).unwrap_or(rest).to_owned(),
+            None => return,
+        },
+        None => String::new(),
+    };
+    acct.draft_revision += 1;
+    let account = acct.id.clone();
+    if rest.trim().is_empty() {
+        acct.drafts.remove(&key);
+        if let DraftKey::NewTopic { channel_id } = &key {
+            acct.new_topic_names.remove(channel_id);
+        }
+        fx.push(Effect::ClearDraft { account, key });
+    } else {
+        let text = DraftText(rest);
+        acct.drafts.insert(key.clone(), text.clone());
+        fx.push(Effect::PersistDraft { account, key, text });
     }
 }
 
@@ -2134,12 +2760,14 @@ fn require_online(acct: &mut AccountState, offline: &str) -> bool {
     online
 }
 
-/// Clears per-view composer state before the main pane switches to `next`.
+/// Clears per-view state before the main pane switches to `next`. The send state stays: it names
+/// its own Draft, so [`SendState::for_composer`] hides a failure everywhere else and shows it
+/// again when the user returns.
 fn leave_view(acct: &mut AccountState, next: Option<&ConversationKey>, fx: &mut Vec<Effect>) {
-    if matches!(acct.send_state, SendState::Failed { .. }) {
-        acct.send_state = SendState::Idle;
-    }
     acct.write_error = None;
+    acct.history_error = None;
+    acct.history_retry = None;
+    acct.detached_from_live = false;
     if acct
         .outgoing_typing
         .as_ref()
@@ -2154,7 +2782,7 @@ fn open_conversation(acct: &mut AccountState, conv: ConversationKey, fx: &mut Ve
     acct.set_active_view(Some(ActiveView::Conversation(conv.clone())));
     acct.clear_feed(false);
     acct.messages.reset(Some(conv.clone()));
-    fx.push(fetch_history(acct, conv));
+    fx.push(fetch_history(acct, conv, HistoryPage::Newest));
 }
 
 /// Handles [`UiAction::OpenView`].
@@ -2170,12 +2798,17 @@ fn open_view(acct: &mut AccountState, view: ActiveView, fx: &mut Vec<Effect>) {
     start_feed(acct, view, fx);
 }
 
-fn fetch_feed(acct: &AccountState, view: ActiveView, narrow: Vec<NarrowTerm>) -> Effect {
+/// Requests a feed page under a new generation, so that the answer to an earlier request is no
+/// longer accepted.
+fn fetch_feed(acct: &mut AccountState, view: ActiveView, narrow: Vec<NarrowTerm>) -> Effect {
     let mut query = GetMessagesQuery::newest(narrow, HISTORY_PAGE);
     query.allow_empty_topic_name = acct.feature_level >= 334;
+    acct.feed_generation += 1;
+    acct.page_fetches.begin_feed(acct.feed_generation);
     Effect::FetchFeed {
         account: acct.id.clone(),
         view,
+        generation: acct.feed_generation,
         query,
     }
 }
@@ -2213,12 +2846,51 @@ fn start_feed(acct: &mut AccountState, view: ActiveView, fx: &mut Vec<Effect>) {
     fx.push(fetch_feed(acct, view, narrow));
 }
 
-/// Marks `ids` read in the unread counts and on every in-memory copy of the messages.
+/// Marks `ids` read in the unread counts and on every in-memory copy of the messages, before
+/// the server has confirmed it. [`settle_flags`] ends the wait.
 fn mark_read_locally(acct: &mut AccountState, ids: &[MessageId]) {
-    acct.unread.mark_read(ids);
+    acct.unread.mark_read_pending(ids);
     for id in ids {
         acct.update_open_message(*id, |view| view.set_flag("read", true));
     }
+}
+
+/// Ends the wait for a `read` or `starred` change of `ids` made by this client, undoing it when
+/// the server refused it. Messages that an event or a new snapshot has settled since are left
+/// alone.
+fn settle_flags(acct: &mut AccountState, ids: &[MessageId], flag: &str, op: FlagOp, ok: bool) {
+    for &id in ids {
+        match (flag, op) {
+            ("read", FlagOp::Add) if ok => acct.unread.confirm_read(id),
+            ("read", FlagOp::Add) => {
+                if acct.unread.rollback_read(id) {
+                    acct.update_open_message(id, |view| view.set_flag("read", false));
+                }
+            }
+            ("starred", _) => {
+                let Some(writes) = acct.star_writes.get_mut(&id) else {
+                    continue;
+                };
+                let restore = writes.finish(op == FlagOp::Remove, ok);
+                if writes.is_empty() {
+                    acct.star_writes.remove(&id);
+                }
+                if let Some(starred) = restore {
+                    set_star(acct, id, starred);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn set_star(acct: &mut AccountState, id: MessageId, starred: bool) {
+    if starred {
+        acct.starred_ids.insert(id);
+    } else {
+        acct.starred_ids.remove(&id);
+    }
+    acct.update_open_message(id, |view| view.set_flag("starred", starred));
 }
 
 /// `s` as a JSON string literal.
@@ -2387,6 +3059,11 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
                 note_draft_typing(acct, conv.clone(), text.0.trim().is_empty(), now_ms, fx);
             }
             if text.0.is_empty() {
+                // Nothing is left to retry.
+                if matches!(&acct.send_state, SendState::Failed { key: failed, .. } if *failed == key)
+                {
+                    acct.send_state = SendState::Idle;
+                }
                 acct.drafts.remove(&key);
                 fx.push(Effect::ClearDraft {
                     account: acct.id.clone(),
@@ -2401,7 +3078,14 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
                 });
             }
         }
-        UiAction::SendDraft(key) | UiAction::RetrySend(key) => send_draft(acct, key, fx),
+        UiAction::SendDraft(key) => send_draft(acct, key, fx),
+        UiAction::RetrySend(key) => {
+            let key = match &acct.send_state {
+                SendState::Failed { key: failed, .. } => failed.clone(),
+                _ => key,
+            };
+            send_draft(acct, key, fx);
+        }
         UiAction::MarkConversationRead(conv) => {
             let ids = acct.unread.unread_ids(&conv);
             if !ids.is_empty() {
@@ -2418,33 +3102,38 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
             conversation,
             before_id,
         } => {
-            let query = GetMessagesQuery {
-                anchor: Anchor::Message(before_id.0),
-                include_anchor: false,
-                num_before: HISTORY_PAGE,
-                num_after: 0,
-                narrow: narrow_for(acct, &conversation),
-                apply_markdown: true,
-                client_gravatar: true,
-                allow_empty_topic_name: acct.feature_level >= 334,
-            };
-            fx.push(Effect::FetchHistory {
-                account: acct.id.clone(),
+            fx.push(fetch_history(
+                acct,
                 conversation,
-                query,
-            });
+                HistoryPage::Before(before_id),
+            ));
+        }
+        UiAction::JumpToLatest => {
+            if let Some(conv) = acct.active_conversation.clone() {
+                acct.detached_from_live = false;
+                acct.history_error = None;
+                acct.history_retry = None;
+                acct.messages.reset(Some(conv.clone()));
+                fx.push(fetch_history(acct, conv, HistoryPage::Newest));
+            }
         }
         UiAction::SetTopicVisibility {
             channel_id,
             topic,
             policy,
         } => {
+            let previous_policy = acct.unread.topic_policy(channel_id, &topic);
+            acct.policy_writes
+                .entry((channel_id, topic.to_lowercase()))
+                .or_default()
+                .begin(previous_policy);
             acct.unread.set_topic_policy(channel_id, &topic, policy);
             fx.push(Effect::UpdateUserTopic {
                 account: acct.id.clone(),
                 channel_id,
                 topic,
                 policy,
+                previous_policy,
             });
         }
         UiAction::SetNewTopicName { channel_id, topic } => {
@@ -2519,7 +3208,7 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
                 return;
             }
             let me = acct.user_id;
-            let already_reacted = acct.messages.get(message_id).is_some_and(|m| {
+            let already_reacted = acct.open_message(message_id).is_some_and(|m| {
                 m.reactions.iter().any(|r| {
                     r.reaction_type == reaction_type
                         && r.emoji_code == emoji_code
@@ -2550,12 +3239,8 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
                 return;
             }
             let add = !acct.starred_ids.contains(&id);
-            if add {
-                acct.starred_ids.insert(id);
-            } else {
-                acct.starred_ids.remove(&id);
-            }
-            acct.update_open_message(id, |view| view.set_flag("starred", add));
+            acct.star_writes.entry(id).or_default().begin(!add);
+            set_star(acct, id, add);
             fx.push(Effect::MarkFlags {
                 account: acct.id.clone(),
                 message_ids: vec![id],
@@ -2564,6 +3249,11 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
             });
         }
         UiAction::MarkMessagesRead(ids) => {
+            // Raised by scrolling, so there is no error to show. Read marks made offline would
+            // hide messages that every other client still counts as unread.
+            if acct.connection != ConnectionState::Connected {
+                return;
+            }
             let mut ids: Vec<MessageId> = ids
                 .into_iter()
                 .filter(|id| acct.unread.is_unread(*id))
@@ -2591,6 +3281,7 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
             // oldest unread covers the Channel unless it has over `num_after` of them.
             fx.push(Effect::MarkFlagsForNarrow {
                 account: acct.id.clone(),
+                message_ids: ids,
                 request: FlagsForNarrowRequest {
                     anchor: Anchor::Oldest,
                     include_anchor: true,
@@ -2713,7 +3404,10 @@ mod tests {
             if request.to == MessageDestination::Direct { user_ids: vec![5] }));
         assert_eq!(
             state.active().map(|a| a.send_state.clone()),
-            Some(SendState::Sending)
+            Some(SendState::Sending {
+                key: key.clone(),
+                body: "hello".to_owned(),
+            })
         );
         let fx = reduce(
             &mut state,
@@ -2774,6 +3468,7 @@ mod tests {
             ModelInput::QueueReset(QueueReset {
                 account: id.clone(),
                 register,
+                planned_replacement: false,
             }),
         );
         assert_eq!(
@@ -2796,6 +3491,7 @@ mod tests {
             ModelInput::QueueReset(QueueReset {
                 account: id.clone(),
                 register,
+                planned_replacement: false,
             }),
         );
         assert_eq!(dm_keys(&state), vec![(vec![8, 9], 27), (vec![7, 9], 14)]);
@@ -2823,6 +3519,7 @@ mod tests {
                 ModelInput::QueueReset(QueueReset {
                     account: id.clone(),
                     register,
+                    planned_replacement: false,
                 }),
             );
             let fetched: Vec<(u64, bool)> = fx
@@ -3011,6 +3708,7 @@ mod tests {
                 account: id.clone(),
                 conversation: conv.clone(),
                 messages: vec![msg(10)?, msg(31)?, msg(20)?],
+                before_id: None,
                 found_oldest: false,
                 found_newest: true,
             }),
@@ -3028,6 +3726,7 @@ mod tests {
                 account: id,
                 conversation: conv,
                 messages: vec![msg(5)?],
+                before_id: None,
                 found_oldest: true,
                 found_newest: false,
             }),
@@ -3116,6 +3815,7 @@ mod tests {
                 .into_iter()
                 .map(serde_json::from_value)
                 .collect::<Result<_, _>>()?,
+            before_id: None,
             found_oldest: true,
             found_newest: true,
         }))
@@ -3166,6 +3866,7 @@ mod tests {
             ModelInput::QueueReset(QueueReset {
                 account: id.clone(),
                 register,
+                planned_replacement: false,
             }),
         );
         // The old messages stay visible while the resync is pending.
@@ -3704,6 +4405,7 @@ mod tests {
             ModelInput::QueueReset(QueueReset {
                 account: id.clone(),
                 register,
+                planned_replacement: false,
             }),
         );
         let acct = state.active();
@@ -3719,6 +4421,7 @@ mod tests {
             ModelInput::QueueReset(QueueReset {
                 account: id,
                 register,
+                planned_replacement: false,
             }),
         );
         assert_eq!(state.active().map(|a| a.typing_expiry_ms), Some(45_000));
@@ -3864,7 +4567,8 @@ mod tests {
         assert_eq!(
             acct(&state).send_state,
             SendState::Failed {
-                reason: "Offline. Draft saved; retry once connected.".to_owned()
+                key: key.clone(),
+                error: "Offline. Draft saved; retry once connected.".to_owned()
             }
         );
         assert_eq!(
@@ -3876,7 +4580,7 @@ mod tests {
         acct_mut(&mut state).connection = ConnectionState::Connected;
         let fx = ui(&mut state, UiAction::RetrySend(key.clone()));
         assert_eq!(sent_requests(&fx).len(), 1);
-        assert_eq!(acct(&state).send_state, SendState::Sending);
+        assert!(acct(&state).send_state.is_sending());
         // A second send while one is in flight is ignored.
         assert!(ui(&mut state, UiAction::SendDraft(key.clone())).is_empty());
         reduce(
@@ -3890,7 +4594,8 @@ mod tests {
         assert_eq!(
             acct(&state).send_state,
             SendState::Failed {
-                reason: "server said no".to_owned()
+                key: key.clone(),
+                error: "server said no".to_owned()
             }
         );
         assert!(acct(&state).drafts.contains_key(&key));
@@ -3904,19 +4609,29 @@ mod tests {
     }
 
     #[test]
-    fn open_conversation_clears_send_failure_and_write_error() {
+    fn open_conversation_keeps_the_send_state_and_clears_the_write_error() {
         let (mut state, _) = app();
-        acct_mut(&mut state).send_state = SendState::Failed {
-            reason: "x".to_owned(),
+        let other = DraftKey::Conversation(ConversationKey::direct_message([UserId(5)]));
+        let failed = SendState::Failed {
+            key: other.clone(),
+            error: "x".to_owned(),
         };
+        acct_mut(&mut state).send_state = failed.clone();
         acct_mut(&mut state).write_error = Some("y".to_owned());
         ui(&mut state, UiAction::OpenConversation(release()));
-        assert_eq!(acct(&state).send_state, SendState::Idle);
         assert_eq!(acct(&state).write_error, None);
+        let here = DraftKey::Conversation(release());
+        let shown = |key| acct(&state).send_state.for_composer(Some(key)).clone();
+        assert_eq!(shown(&here), SendState::Idle);
+        assert_eq!(shown(&other), failed);
 
-        acct_mut(&mut state).send_state = SendState::Sending;
+        let sending = SendState::Sending {
+            key: other,
+            body: "x".to_owned(),
+        };
+        acct_mut(&mut state).send_state = sending.clone();
         ui(&mut state, UiAction::OpenConversation(release()));
-        assert_eq!(acct(&state).send_state, SendState::Sending);
+        assert_eq!(acct(&state).send_state, sending);
     }
 
     #[test]
@@ -3933,7 +4648,8 @@ mod tests {
         assert_eq!(
             acct(&state).send_state,
             SendState::Failed {
-                reason: "Enter a topic name.".to_owned()
+                key: key.clone(),
+                error: "Enter a topic name.".to_owned()
             }
         );
 
@@ -4084,6 +4800,7 @@ mod tests {
             ModelInput::QueueReset(QueueReset {
                 account: id,
                 register,
+                planned_replacement: false,
             }),
         );
         assert_eq!(acct(&state).typing_started_wait_ms, 2_000);
@@ -4189,6 +4906,7 @@ mod tests {
             ModelInput::QueueReset(QueueReset {
                 account: id,
                 register: fixture_register(|_| {})?,
+                planned_replacement: false,
             }),
         );
         assert!(typing_ops(&fx).is_empty());
@@ -4676,6 +5394,7 @@ mod tests {
             ModelInput::QueueReset(QueueReset {
                 account: id.clone(),
                 register,
+                planned_replacement: false,
             }),
         );
         let a = acct(&state);
@@ -4713,6 +5432,7 @@ mod tests {
             ModelInput::QueueReset(QueueReset {
                 account: id,
                 register,
+                planned_replacement: false,
             }),
         );
         let a = acct(&state);
@@ -4734,6 +5454,7 @@ mod tests {
             ModelInput::QueueReset(QueueReset {
                 account: id.clone(),
                 register,
+                planned_replacement: false,
             }),
         );
         Ok(())
@@ -5017,6 +5738,7 @@ mod tests {
             ModelInput::FeedLoaded {
                 account: id,
                 view: ActiveView::CombinedFeed,
+                generation: 1,
                 messages: dtos(vec![msg(3, 52, "feed", 62)])?,
                 found_oldest: true,
                 found_newest: true,
@@ -5231,14 +5953,16 @@ mod tests {
         let (mut state, id) = app();
         ui(&mut state, UiAction::OpenView(ActiveView::CombinedFeed));
         let page = dtos(vec![channel_msg(5, "release"), channel_msg(3, "release")])?;
-        let loaded = |view: ActiveView, messages: Vec<MessageDto>| ModelInput::FeedLoaded {
-            account: id.clone(),
-            view,
-            messages,
-            found_oldest: true,
-            found_newest: true,
-        };
-        let fx = reduce(&mut state, loaded(ActiveView::Starred, page.clone()));
+        let loaded =
+            |generation: u64, view: ActiveView, messages: Vec<MessageDto>| ModelInput::FeedLoaded {
+                account: id.clone(),
+                view,
+                generation,
+                messages,
+                found_oldest: true,
+                found_newest: true,
+            };
+        let fx = reduce(&mut state, loaded(1, ActiveView::Starred, page.clone()));
         assert!(fx.is_empty());
         assert!(acct(&state).feed_loading && feed_ids(&state).is_empty());
 
@@ -5251,7 +5975,10 @@ mod tests {
             }),
         );
         assert_eq!(feed_ids(&state), [9]);
-        let fx = reduce(&mut state, loaded(ActiveView::CombinedFeed, page.clone()));
+        let fx = reduce(
+            &mut state,
+            loaded(1, ActiveView::CombinedFeed, page.clone()),
+        );
         assert_eq!(feed_ids(&state), [3, 5, 9]);
         assert!(!acct(&state).feed_loading && !acct(&state).search_is_local);
         assert!(
@@ -5274,11 +6001,11 @@ mod tests {
             query: "new".to_owned(),
         };
         // No fetch is in flight, so a late page is dropped.
-        reduce(&mut state, loaded(search.clone(), page.clone()));
+        reduce(&mut state, loaded(2, search.clone(), page.clone()));
         assert_eq!(feed_ids(&state), [20, 40]);
         // A server page fetched while local results are on screen replaces them.
         acct_mut(&mut state).feed_loading = true;
-        reduce(&mut state, loaded(search.clone(), page.clone()));
+        reduce(&mut state, loaded(2, search.clone(), page.clone()));
         assert_eq!(feed_ids(&state), [3, 5]);
         assert!(!acct(&state).search_is_local && !acct(&state).feed_loading);
         // A second response for the same fetch cannot replace the applied page.
@@ -5290,7 +6017,7 @@ mod tests {
                 "message_type": "stream", "stream_id": 9, "topic": "release"
             }),
         );
-        reduce(&mut state, loaded(search, page));
+        reduce(&mut state, loaded(2, search, page));
         assert_eq!(feed_ids(&state), [5]);
         Ok(())
     }
@@ -5325,6 +6052,7 @@ mod tests {
             ModelInput::FeedLoaded {
                 account: id.clone(),
                 view: ActiveView::Starred,
+                generation: 1,
                 messages: page,
                 found_oldest: true,
                 found_newest: true,
@@ -5461,6 +6189,7 @@ mod tests {
             ModelInput::QueueReset(QueueReset {
                 account: id,
                 register,
+                planned_replacement: false,
             }),
         );
         assert_eq!(
@@ -5576,7 +6305,11 @@ mod tests {
         let fx = ui(&mut state, UiAction::MarkChannelRead(ChannelId(9)));
         assert_eq!(acct(&state).unread.unread_message_ids(), [MessageId(3)]);
         let request = fx.iter().find_map(|e| match e {
-            Effect::MarkFlagsForNarrow { account, request } if *account == id => Some(request),
+            Effect::MarkFlagsForNarrow {
+                account,
+                message_ids,
+                request,
+            } if *account == id && message_ids[..] == [MessageId(1), MessageId(2)] => Some(request),
             _ => None,
         });
         assert_eq!(
@@ -5642,6 +6375,9 @@ mod tests {
             &mut state,
             ModelInput::FlagsUpdated {
                 account: id,
+                ids: Vec::new(),
+                flag: "read".to_owned(),
+                op: FlagOp::Add,
                 result: Err("rate limited".to_owned()),
             },
         );
@@ -5860,6 +6596,7 @@ mod tests {
                 Effect::FetchFeed {
                     account: id.clone(),
                     view: search.clone(),
+                    generation: 1,
                     query: GetMessagesQuery::newest(
                         vec![
                             NarrowTerm::search("swordfish"),
@@ -5881,6 +6618,7 @@ mod tests {
                 "{:?}",
                 Effect::MarkFlagsForNarrow {
                     account: id.clone(),
+                    message_ids: Vec::new(),
                     request: FlagsForNarrowRequest {
                         anchor: Anchor::Oldest,
                         include_anchor: true,
@@ -5914,6 +6652,7 @@ mod tests {
                 ModelInput::FeedLoaded {
                     account: id,
                     view: search,
+                    generation: 1,
                     messages: Vec::new(),
                     found_oldest: false,
                     found_newest: true,

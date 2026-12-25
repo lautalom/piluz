@@ -10,9 +10,11 @@ use zapi::{
 };
 use zrender::RenderDoc;
 
+use crate::pages::{HistoryPage, PageFetches};
+use crate::pending::PendingWrites;
 use crate::{
     AccountId, ChannelId, ConversationKey, DraftKey, DraftText, MessageId, SendState,
-    UnreadTracker, UserId, WidgetView, replay_submessages,
+    UnreadTracker, UserId, VisibilityPolicy, WidgetView, replay_submessages,
 };
 
 /// Messages kept in memory for the open Conversation. Older ones stay in `zstore`.
@@ -65,7 +67,7 @@ fn default_true() -> bool {
 }
 
 impl UserSummary {
-    fn from_dto(dto: &UserDto, is_active: bool) -> Self {
+    pub(crate) fn from_dto(dto: &UserDto, is_active: bool) -> Self {
         Self {
             id: UserId(dto.user_id),
             full_name: dto.full_name.clone(),
@@ -79,33 +81,12 @@ impl UserSummary {
 pub struct ChannelSummary {
     pub id: ChannelId,
     pub name: String,
+    /// False also for an archived Channel, which keeps it out of the sidebar and the
+    /// autocomplete. See [`AccountState::archived_channels`].
     pub subscribed: bool,
     pub muted: bool,
     pub pinned: bool,
     pub color: Option<String>,
-}
-
-impl ChannelSummary {
-    fn subscribed(dto: &SubscriptionDto) -> Self {
-        Self {
-            id: ChannelId(dto.stream_id),
-            name: dto.name.clone(),
-            subscribed: true,
-            muted: dto.is_muted,
-            pinned: dto.pin_to_top,
-            color: dto.color.clone(),
-        }
-    }
-
-    /// A Channel the user left or never joined. It is never pinned.
-    fn not_subscribed(dto: &SubscriptionDto, muted: bool) -> Self {
-        Self {
-            subscribed: false,
-            muted,
-            pinned: false,
-            ..Self::subscribed(dto)
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -433,8 +414,8 @@ impl MessageWindow {
         self.awaiting_resync
     }
 
-    /// Records a live message event for this window's Conversation. No-op unless awaiting a
-    /// resync.
+    /// Records a live message event for this window's Conversation, or a move into it. No-op
+    /// unless awaiting a resync.
     pub fn note_live_insert(&mut self, id: MessageId) {
         if self.awaiting_resync {
             self.deleted_since_resync.remove(&id);
@@ -493,13 +474,48 @@ impl MessageWindow {
         if self.conversation.as_ref() != Some(&view.conversation) {
             return;
         }
+        self.insert(view);
+        while self.messages.len() > self.capacity {
+            self.messages.pop_front();
+        }
+    }
+
+    /// Inserts or replaces older messages of this window's Conversation, dropping the newest
+    /// past capacity so that paging back always gets further. Returns whether any were
+    /// dropped, which leaves the window detached from the live edge.
+    pub fn insert_older(&mut self, views: Vec<MessageView>) -> bool {
+        for view in views {
+            if self.conversation.as_ref() == Some(&view.conversation) {
+                self.insert(view);
+            }
+        }
+        let dropped = self.messages.len() > self.capacity;
+        self.messages.truncate(self.capacity);
+        dropped
+    }
+
+    fn insert(&mut self, view: MessageView) {
         match self.messages.binary_search_by_key(&view.id, |m| m.id) {
             Ok(i) => self.messages[i] = view,
             Err(i) => self.messages.insert(i, view),
         }
-        while self.messages.len() > self.capacity {
-            self.messages.pop_front();
-        }
+    }
+
+    /// Removes the messages with an ID in `[min_id, before_id)` that `keep` refuses. `None`
+    /// leaves the lower end open.
+    pub fn retain_range(
+        &mut self,
+        min_id: Option<MessageId>,
+        before_id: MessageId,
+        keep: impl Fn(MessageId) -> bool,
+    ) {
+        self.messages
+            .retain(|m| m.id >= before_id || min_id.is_some_and(|min| m.id < min) || keep(m.id));
+    }
+
+    /// The smallest and the largest message ID in the window.
+    pub fn id_range(&self) -> Option<(MessageId, MessageId)> {
+        Some((self.messages.front()?.id, self.messages.back()?.id))
     }
 
     pub fn remove(&mut self, id: MessageId) {
@@ -585,6 +601,9 @@ pub struct AccountState {
     pub last_event_id: Option<i64>,
     pub users: BTreeMap<UserId, UserSummary>,
     pub channels: BTreeMap<ChannelId, ChannelSummary>,
+    /// Archived Channels, with whether the user is subscribed. Their entries in `channels` say
+    /// `subscribed: false` until they are unarchived.
+    pub archived_channels: BTreeMap<ChannelId, bool>,
     /// Known Topics per Channel, most recent first.
     pub topics: BTreeMap<ChannelId, Vec<TopicSummary>>,
     /// Direct Message Conversations, most recent first.
@@ -595,11 +614,28 @@ pub struct AccountState {
     pub active_conversation: Option<ConversationKey>,
     pub active_view: Option<ActiveView>,
     pub messages: MessageWindow,
+    /// Paging back dropped the newest messages from `messages`, so new ones are not added to
+    /// it. [`crate::UiAction::JumpToLatest`] returns to them.
+    pub detached_from_live: bool,
+    /// Why the last history fetch of the open Conversation failed.
+    pub history_error: Option<String>,
+    /// The page to fetch again on the next change to [`ConnectionState::Connected`].
+    pub(crate) history_retry: Option<HistoryPage>,
     /// Messages of the feed views (Combined Feed, Starred, Mentions, Search), ascending by
     /// ID and capped at [`MESSAGE_WINDOW_CAPACITY`], newest kept.
     pub feed_messages: Vec<MessageView>,
     /// Waiting for the first page of the active feed view.
     pub feed_loading: bool,
+    /// Counts feed fetches. A page answers the current one only if it carries this number.
+    pub feed_generation: u64,
+    /// Why the last fetch of the active feed view failed. The feed is fetched again on the
+    /// next change to [`ConnectionState::Connected`].
+    pub feed_error: Option<String>,
+    /// Channels whose Topic list could not be fetched, with the reason. They are fetched again
+    /// on the next change to [`ConnectionState::Connected`].
+    pub topics_errors: BTreeMap<ChannelId, String>,
+    /// Pages on their way and the events to replay over them.
+    pub(crate) page_fetches: PageFetches,
     /// `feed_messages` holds offline search results from the local cache.
     pub search_is_local: bool,
     /// Messages deleted, or unstarred in the Starred view, while the feed was loading. The
@@ -607,6 +643,12 @@ pub struct AccountState {
     pub feed_dropped: BTreeSet<MessageId>,
     /// Every starred message, from `/register` and kept current by events.
     pub starred_ids: BTreeSet<MessageId>,
+    /// Star changes the server has not confirmed yet. The value is whether the message was
+    /// starred.
+    pub(crate) star_writes: BTreeMap<MessageId, PendingWrites<bool>>,
+    /// Topic visibility changes the server has not confirmed yet, by Channel and lowercased
+    /// Topic.
+    pub(crate) policy_writes: BTreeMap<(ChannelId, String), PendingWrites<VisibilityPolicy>>,
     /// Mark messages read as they are shown. Persisted per Account.
     pub auto_mark_read: bool,
     pub drafts: BTreeMap<DraftKey, DraftText>,
@@ -635,7 +677,7 @@ pub struct AccountState {
     pub draft_revision: u64,
     pub editing: Option<EditMessageState>,
     pub upload_state: UploadState,
-    /// Last failed edit, delete, or reaction outside the edit box, shown until dismissed.
+    /// The last write that failed outside the composer and the edit box, shown until dismissed.
     pub write_error: Option<String>,
     /// Set while this client has told the server the user is typing.
     pub outgoing_typing: Option<OutgoingTypingState>,
@@ -653,17 +695,27 @@ impl AccountState {
             last_event_id: None,
             users: BTreeMap::new(),
             channels: BTreeMap::new(),
+            archived_channels: BTreeMap::new(),
             topics: BTreeMap::new(),
             dm_conversations: Vec::new(),
             unread: UnreadTracker::new(),
             active_conversation: None,
             active_view: None,
             messages: MessageWindow::default(),
+            detached_from_live: false,
+            history_error: None,
+            history_retry: None,
             feed_messages: Vec::new(),
             feed_loading: false,
+            feed_generation: 0,
+            feed_error: None,
+            topics_errors: BTreeMap::new(),
+            page_fetches: PageFetches::default(),
             search_is_local: false,
             feed_dropped: BTreeSet::new(),
             starred_ids: BTreeSet::new(),
+            star_writes: BTreeMap::new(),
+            policy_writes: BTreeMap::new(),
             auto_mark_read: true,
             drafts: BTreeMap::new(),
             send_state: SendState::Idle,
@@ -696,6 +748,7 @@ impl AccountState {
         self.feed_messages.clear();
         self.feed_dropped.clear();
         self.feed_loading = loading;
+        self.feed_error = None;
         self.search_is_local = false;
     }
 
@@ -722,6 +775,7 @@ impl AccountState {
         self.set_feed(views);
         self.feed_dropped.clear();
         self.feed_loading = false;
+        self.feed_error = None;
     }
 
     /// Inserts or replaces a feed message, keeping ID order and dropping the oldest past
@@ -792,7 +846,9 @@ impl AccountState {
             .unwrap_or_default()
     }
 
-    /// Replaces queue-derived state with a fresh `/register` snapshot.
+    /// Replaces queue-derived state with a fresh `/register` snapshot. Writes in flight lose
+    /// their local effect and their undo: the snapshot says what the server has, and an event
+    /// follows for each one it accepts.
     pub fn apply_register(&mut self, reg: &RegisterResponse) {
         self.feature_level = reg.zulip_feature_level;
         self.last_event_id = Some(reg.last_event_id);
@@ -840,7 +896,13 @@ impl AccountState {
         if let Some(snapshot) = &reg.unread_msgs {
             unread.load_snapshot(snapshot, self.user_id);
         }
+        // Nothing in the sidebar would lead to these.
+        for id in self.archived_channels.keys() {
+            unread.remove_channel(*id);
+        }
         self.unread = unread;
+        self.star_writes.clear();
+        self.policy_writes.clear();
         if let Some(starred) = &reg.starred_messages {
             self.starred_ids = starred.iter().copied().map(MessageId).collect();
         }
@@ -879,26 +941,75 @@ impl AccountState {
     fn load_channels(&mut self, reg: &RegisterResponse) {
         if reg.subscriptions.is_some() {
             self.channels.clear();
+            self.archived_channels.clear();
         }
         let never = reg.never_subscribed.iter().flatten();
         let left = reg.unsubscribed.iter().flatten();
         let others = never
-            .map(|s| ChannelSummary::not_subscribed(s, false))
-            .chain(left.map(|s| ChannelSummary::not_subscribed(s, s.is_muted)));
-        for channel in others {
-            if !self.channels.get(&channel.id).is_some_and(|c| c.subscribed) {
-                self.channels.insert(channel.id, channel);
+            .map(|s| (s, false))
+            .chain(left.map(|s| (s, s.is_muted)));
+        for (dto, muted) in others {
+            if !self.is_subscribed(ChannelId(dto.stream_id)) {
+                self.put_channel(dto, false, muted);
             }
         }
         if let Some(subs) = &reg.subscriptions {
             for s in subs {
-                self.channels
-                    .insert(ChannelId(s.stream_id), ChannelSummary::subscribed(s));
+                self.put_channel(s, true, s.is_muted);
             }
             let channels = &self.channels;
             self.topics
                 .retain(|id, _| channels.get(id).is_some_and(|c| c.subscribed));
         }
+    }
+
+    /// Whether the user is subscribed to `id`, archived or not.
+    pub(crate) fn is_subscribed(&self, id: ChannelId) -> bool {
+        self.channels.get(&id).is_some_and(|c| c.subscribed)
+            || self.archived_channels.get(&id) == Some(&true)
+    }
+
+    /// Adds or replaces a Channel. One the user is not subscribed to is never pinned.
+    pub(crate) fn put_channel(&mut self, dto: &SubscriptionDto, subscribed: bool, muted: bool) {
+        let id = ChannelId(dto.stream_id);
+        if dto.is_archived {
+            self.archived_channels.insert(id, subscribed);
+        } else {
+            self.archived_channels.remove(&id);
+        }
+        self.channels.insert(
+            id,
+            ChannelSummary {
+                id,
+                name: dto.name.clone(),
+                subscribed: subscribed && !dto.is_archived,
+                muted,
+                pinned: subscribed && dto.pin_to_top,
+                color: dto.color.clone(),
+            },
+        );
+    }
+
+    /// Hides an archived Channel with its Topics and unread messages, or brings an unarchived
+    /// one back. Returns whether that changed the known Channel `id`. Zulip marks the messages
+    /// of a Channel read when it is archived.
+    pub(crate) fn set_channel_archived(&mut self, id: ChannelId, archived: bool) -> bool {
+        let Some(channel) = self.channels.get_mut(&id) else {
+            return false;
+        };
+        if archived == self.archived_channels.contains_key(&id) {
+            return false;
+        }
+        if archived {
+            self.archived_channels.insert(id, channel.subscribed);
+            channel.subscribed = false;
+            self.topics.remove(&id);
+            self.unread.remove_channel(id);
+        } else if self.archived_channels.remove(&id) == Some(true) {
+            channel.subscribed = true;
+            self.unread.set_channel_muted(id, channel.muted);
+        }
+        true
     }
 
     /// Replaces the custom emoji, sorting them by `(name, id)`.
@@ -1062,7 +1173,9 @@ impl AccountState {
     }
 
     /// Fills the open window with messages loaded from the local cache. Messages already in
-    /// the window are newer (live events or a server fetch) and are kept as they are.
+    /// the window are newer (live events or a server fetch) and are kept as they are. A page
+    /// older than the whole window can detach it from the live edge, as in
+    /// [`MessageWindow::insert_older`].
     pub fn apply_cached_messages(
         &mut self,
         conversation: &ConversationKey,
@@ -1077,8 +1190,18 @@ impl AccountState {
             return;
         };
         if self.messages.conversation.as_ref() == Some(conversation) {
-            for view in messages {
-                if !self.messages.contains(view.id) {
+            let new: Vec<MessageView> = messages
+                .into_iter()
+                .filter(|m| !self.messages.contains(m.id))
+                .collect();
+            let older = self
+                .messages
+                .id_range()
+                .is_some_and(|(min, _)| new.iter().all(|m| m.id < min));
+            if older {
+                self.detached_from_live |= self.messages.insert_older(new);
+            } else if !self.detached_from_live {
+                for view in new {
                     self.messages.upsert(view);
                 }
             }

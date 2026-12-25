@@ -5,7 +5,8 @@
 //! it, delivers the matching events to the event-driven client (sometimes twice), and answers
 //! the client's fetch effects from the server's current state. Outages drop events while the
 //! server keeps changing, then end with `QueueReset`, Topic fetches, and a history page that is
-//! computed before (and delivered after) a few more live inserts and deletes.
+//! computed before (and delivered after) a few more live changes of any kind. Now and then the
+//! queue is replaced as planned, with no event missing.
 //!
 //! A failure prints the seed and the operation log; rerun one seed with
 //! `RESYNC_SEED=<seed> cargo test -p zmodel --test resync_property`.
@@ -379,6 +380,7 @@ impl ReferenceServer {
             is_muted: c.muted,
             pin_to_top: c.pinned,
             color: Some(c.color.clone()),
+            is_archived: false,
         }
     }
 
@@ -412,6 +414,7 @@ impl ReferenceServer {
             account: account.clone(),
             conversation: conv.clone(),
             messages: all[skip..].iter().map(|m| self.dto(m, true)).collect(),
+            before_id: None,
             found_oldest: skip == 0,
             found_newest: true,
         }
@@ -481,6 +484,7 @@ fn fresh_client(
         ModelInput::QueueReset(QueueReset {
             account: account.clone(),
             register: Box::new(server.register()),
+            planned_replacement: false,
         }),
     );
     service(server, &mut state, fx, None);
@@ -681,7 +685,7 @@ impl Trial {
         };
         trial.new_message(Some(unseen));
         trial.online = true;
-        trial.queue_reset(false);
+        trial.queue_reset(false, false);
         let open = trial.random_conversation();
         trial.open(open);
         trial
@@ -791,14 +795,15 @@ impl Trial {
         }
     }
 
-    fn queue_reset(&mut self, hold_history: bool) -> Vec<HistoryLoaded> {
-        self.note("QueueReset".to_owned());
+    fn queue_reset(&mut self, planned: bool, hold_history: bool) -> Vec<HistoryLoaded> {
+        self.note(format!("QueueReset, planned {planned}"));
         self.typing.clear();
         let fx = reduce(
             &mut self.state,
             ModelInput::QueueReset(QueueReset {
                 account: self.account.clone(),
                 register: Box::new(self.server.register()),
+                planned_replacement: planned,
             }),
         );
         let mut held = Vec::new();
@@ -958,7 +963,7 @@ impl Trial {
             orig_subject: None,
             subject: None,
             rendered_content: Some(m.html.clone()),
-            flags: m.flags.iter().cloned().collect(),
+            flags: Some(m.flags.iter().cloned().collect()),
             edit_timestamp: Some(now),
         };
         self.note(format!(
@@ -1045,8 +1050,7 @@ impl Trial {
             .server
             .messages
             .get(&anchor)
-            .map(|m| m.flags.iter().cloned().collect())
-            .unwrap_or_default();
+            .map(|m| m.flags.iter().cloned().collect());
         let event = ZulipEvent::UpdateMessage {
             message_id: Some(anchor),
             message_ids: ids.clone(),
@@ -1314,7 +1318,9 @@ impl Trial {
         }
         let mut details = BTreeMap::new();
         for id in &ids {
-            let in_window = self.acct().messages.contains(MessageId(*id));
+            // A window that still waits for its resync can show a message where it no longer is.
+            let window = &self.acct().messages;
+            let in_window = window.contains(MessageId(*id)) && !window.is_awaiting_resync();
             let omit = in_window && self.rng.chance(30);
             let Some(m) = self.server.messages.get_mut(id) else {
                 continue;
@@ -1474,6 +1480,7 @@ impl Trial {
             is_muted: false,
             pin_to_top: false,
             color: None,
+            is_archived: false,
         };
         let by_list = self.rng.chance(70);
         if by_list {
@@ -1616,24 +1623,27 @@ impl Trial {
             self.server_op();
         }
         self.online = true;
-        let held = self.queue_reset(true);
+        let held = self.queue_reset(false, true);
         let active = self.acct().active_conversation.clone();
-        let live = self.rng.below(4);
+        let live = self.rng.below(6);
         for _ in 0..live {
             let prefer = active.clone().filter(|_| self.rng.chance(60));
-            if self.rng.chance(60) {
-                let place = prefer.as_ref().map(|conv| match conv {
-                    ConversationKey::ChannelTopic { channel_id, topic } => Place::Channel {
-                        stream_id: channel_id.0,
-                        topic: topic.clone(),
-                    },
-                    ConversationKey::DirectMessage(users) => {
-                        Place::Direct(users.iter().map(|u| u.0).collect())
-                    }
-                });
-                self.new_message(place);
-            } else {
-                self.delete(prefer.as_ref());
+            match self.rng.below(10) {
+                0..4 => {
+                    let place = prefer.as_ref().map(|conv| match conv {
+                        ConversationKey::ChannelTopic { channel_id, topic } => Place::Channel {
+                            stream_id: channel_id.0,
+                            topic: topic.clone(),
+                        },
+                        ConversationKey::DirectMessage(users) => {
+                            Place::Direct(users.iter().map(|u| u.0).collect())
+                        }
+                    });
+                    self.new_message(place);
+                }
+                4..6 => self.delete(prefer.as_ref()),
+                // Edits, reactions, votes, and flags on messages of the page in flight.
+                _ => self.server_op(),
             }
         }
         for h in held {
@@ -1651,7 +1661,11 @@ impl Trial {
                 self.open(conv);
             }
             86..90 => self.mark_conversation_read(),
-            90..94 => self.tick(),
+            90..92 => self.tick(),
+            92..94 => {
+                // No event is missing, so nothing is fetched again except Topic lists.
+                self.queue_reset(true, false);
+            }
             _ => self.outage(),
         }
     }

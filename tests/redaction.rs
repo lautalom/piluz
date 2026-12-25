@@ -132,7 +132,7 @@ fn secret_and_message_types_never_reach_the_log() {
         orig_subject: None,
         subject: None,
         rendered_content: Some("<p>rendered swordfish</p>".to_owned()),
-        flags: vec![],
+        flags: Some(vec![]),
         edit_timestamp: Some(1_700_000_100),
     };
     let sub_event = ZulipEvent::Submessage {
@@ -406,6 +406,7 @@ fn m4_searches_and_widget_writes_never_reach_the_log() {
         ModelInput::FeedLoaded {
             account: account.clone(),
             view: view.clone(),
+            generation: 1,
             messages: vec![message_dto()],
             found_oldest: true,
             found_newest: true,
@@ -420,6 +421,7 @@ fn m4_searches_and_widget_writes_never_reach_the_log() {
         Effect::FetchFeed {
             account: account.clone(),
             view,
+            generation: 1,
             query: GetMessagesQuery::newest(parsed.terms.clone(), 50),
         },
         Effect::SearchLocal {
@@ -429,6 +431,7 @@ fn m4_searches_and_widget_writes_never_reach_the_log() {
         },
         Effect::MarkFlagsForNarrow {
             account: account.clone(),
+            message_ids: Vec::new(),
             request: FlagsForNarrowRequest {
                 anchor: Anchor::Oldest,
                 include_anchor: true,

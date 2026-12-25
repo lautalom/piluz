@@ -7,8 +7,8 @@
 
 use rune::{A11yAuditOptions, A11yAuditRule, A11yIssue, Key, KeyEvent, Mods, Runtime, TextEdit};
 use zmodel::{
-    ActiveView, AppState, ConnectionState, DraftText, EditMessageState, MessageId, MessageView,
-    SendState, UploadState,
+    ActiveView, AppState, ConnectionState, DraftKey, DraftText, EditMessageState, MessageId,
+    MessageView, SendState, UploadState,
 };
 
 use crate::tests::{frames, runtime};
@@ -250,9 +250,12 @@ fn write_demo_states_pass_the_audit() {
     let mut app = demo_write_app_state();
     let acct = &mut app.accounts[0];
     acct.connection = ConnectionState::Offline;
-    acct.send_state = SendState::Failed {
-        reason: "Offline. Connect and try again.".to_owned(),
-    };
+    if let Some(open) = acct.active_conversation.clone() {
+        acct.send_state = SendState::Failed {
+            key: DraftKey::Conversation(open),
+            error: "Offline. Connect and try again.".to_owned(),
+        };
+    }
     acct.upload_state = UploadState::Failed {
         reason: "The file is too large.".to_owned(),
     };

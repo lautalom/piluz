@@ -5,6 +5,8 @@
 
 mod ids;
 mod narrow;
+mod pages;
+mod pending;
 mod reduce;
 mod state;
 mod unread;
@@ -15,9 +17,11 @@ pub use ids::{
     VisibilityPolicy,
 };
 pub use narrow::{ParsedSearch, parse_search_query};
+pub use pages::HistoryPage;
 pub use reduce::{
     CachedMessagesLoaded, ConnectionChanged, DraftLoaded, Effect, HISTORY_PAGE, HistoryLoaded,
-    LocalMessageUpdate, ModelInput, QueueReset, SendFinished, TopicsLoaded, UiAction, reduce,
+    LocalMessageUpdate, ModelInput, QueueReset, SendFinished, SidebarChange, TopicsLoaded,
+    UiAction, reduce,
 };
 pub use state::{
     AccountState, ActiveView, AppState, ChannelSummary, ConnectionState, CustomEmoji,

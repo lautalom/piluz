@@ -1376,6 +1376,7 @@ impl AppHost {
                     ModelInput::QueueReset(QueueReset {
                         account: id.clone(),
                         register: reg,
+                        planned_replacement: false,
                     }),
                 );
                 self.save_snapshot(&id);
@@ -1392,6 +1393,8 @@ impl AppHost {
                     account: id.clone(),
                     conversation,
                     messages: response.messages,
+                    // The signal does not carry the anchor yet, so older pages only merge.
+                    before_id: None,
                     found_oldest: response.found_oldest,
                     found_newest: response.found_newest,
                 });
@@ -1522,18 +1525,25 @@ impl AppHost {
                 });
             }
             SyncSignal::FeedLoaded { view, response } => {
+                // The signal does not carry the generation yet, so every page counts as current.
+                let generation = self.app_state.account(&id).map_or(0, |a| a.feed_generation);
                 let input = ModelInput::FeedLoaded {
                     account: id.clone(),
                     view,
+                    generation,
                     messages: response.messages,
                     found_oldest: response.found_oldest,
                     found_newest: response.found_newest,
                 };
                 self.reduce_and_save_names(&id, input);
             }
+            // The signals do not say what was changed yet, so a failure only shows its error.
             SyncSignal::FlagsUpdated { result } | SyncSignal::UserTopicUpdated { result } => {
                 self.reduce_and_run(ModelInput::FlagsUpdated {
                     account: id,
+                    ids: Vec::new(),
+                    flag: String::new(),
+                    op: FlagOp::Add,
                     result,
                 });
             }
@@ -1734,6 +1744,10 @@ impl AppHost {
                         )
                     });
                 }
+                // Nothing to do until `HistoryLoaded` gets a `before_id` above.
+                Effect::ReconcileConversationRange { .. } => {}
+                // The next full snapshot includes the change.
+                Effect::PersistSidebarChange { .. } => {}
                 Effect::DeleteMessagesLocal {
                     account,
                     message_ids,
@@ -1797,6 +1811,7 @@ impl AppHost {
                 Effect::FetchFeed {
                     account,
                     view,
+                    generation,
                     query,
                 } => {
                     let command = SyncCommand::FetchFeed {
@@ -1808,6 +1823,7 @@ impl AppHost {
                         self.reduce_and_run(ModelInput::FeedLoaded {
                             account,
                             view,
+                            generation,
                             messages: Vec::new(),
                             found_oldest: true,
                             found_newest: true,
@@ -1833,21 +1849,32 @@ impl AppHost {
                     flag,
                 } => {
                     let command = SyncCommand::MarkFlags {
-                        message_ids,
+                        message_ids: message_ids.clone(),
                         op,
-                        flag,
+                        flag: flag.clone(),
                     };
                     if !self.send_command(&account, command) {
                         self.reduce_and_run(ModelInput::FlagsUpdated {
                             account,
+                            ids: message_ids,
+                            flag,
+                            op,
                             result: Err(OFFLINE_WRITE.to_owned()),
                         });
                     }
                 }
-                Effect::MarkFlagsForNarrow { account, request } => {
+                Effect::MarkFlagsForNarrow {
+                    account,
+                    message_ids,
+                    request,
+                } => {
+                    let (op, flag) = (request.op, request.flag.clone());
                     if !self.send_command(&account, SyncCommand::MarkFlagsForNarrow { request }) {
                         self.reduce_and_run(ModelInput::FlagsUpdated {
                             account,
+                            ids: message_ids,
+                            flag,
+                            op,
                             result: Err(OFFLINE_WRITE.to_owned()),
                         });
                     }
@@ -1857,15 +1884,19 @@ impl AppHost {
                     channel_id,
                     topic,
                     policy,
+                    previous_policy,
                 } => {
                     let command = SyncCommand::UpdateUserTopic {
                         channel_id,
-                        topic,
+                        topic: topic.clone(),
                         policy,
                     };
                     if !self.send_command(&account, command) {
-                        self.reduce_and_run(ModelInput::FlagsUpdated {
+                        self.reduce_and_run(ModelInput::TopicVisibilityUpdated {
                             account,
+                            channel_id,
+                            topic,
+                            previous_policy,
                             result: Err(OFFLINE_WRITE.to_owned()),
                         });
                     }
@@ -2353,6 +2384,7 @@ impl AppHost {
             ModelInput::QueueReset(QueueReset {
                 account: id.clone(),
                 register: Box::new(register),
+                planned_replacement: false,
             }),
         );
         // The supervisor spawned below registers its own live queue right away and its

@@ -190,7 +190,7 @@ impl fmt::Debug for ComposerState {
             .field("mode", &self.mode)
             .field("body_len", &self.body.text.len())
             .field("new_topic_len", &self.new_topic.text.len())
-            .field("send_state", &matches!(self.send_state, SendState::Sending))
+            .field("sending", &self.send_state.is_sending())
             .field(
                 "send_failed",
                 &matches!(self.send_state, SendState::Failed { .. }),
@@ -581,8 +581,10 @@ impl PiluzViewState {
             c.mode = c.conversation.clone().map(ComposerMode::Reply);
             reload = true;
         }
-        if c.send_state != acct.send_state {
-            c.send_state.clone_from(&acct.send_state);
+        let draft_key = c.mode.as_ref().map(ComposerMode::draft_key);
+        let send_state = acct.send_state.for_composer(draft_key.as_ref());
+        if c.send_state != *send_state {
+            c.send_state.clone_from(send_state);
         }
         if c.upload_state != acct.upload_state {
             c.upload_state.clone_from(&acct.upload_state);
@@ -757,16 +759,16 @@ fn banners<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
     let dismiss = t!(tr, "composer.dismiss");
     match &c.send_state {
         SendState::Idle => {}
-        SendState::Sending => out.push(banner(
+        SendState::Sending { .. } => out.push(banner(
             p,
             "send-status",
             "status",
             t!(tr, "composer.sending"),
             false,
         )),
-        SendState::Failed { reason } => {
+        SendState::Failed { error, .. } => {
             let key = v.active_draft_key();
-            let mut b = banner(p, "send-error", "alert", reason, true);
+            let mut b = banner(p, "send-error", "alert", error, true);
             if let Some(key) = key {
                 b = b.child(small_button(p, "retry", retry, retry, false).on_press(
                     move |s: &mut S| {
@@ -1265,7 +1267,7 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 v.submit_draft();
             }
         });
-    let sending = c.send_state == SendState::Sending;
+    let sending = c.send_state.is_sending();
     let controls = row()
         .key("controls")
         .w_full()
