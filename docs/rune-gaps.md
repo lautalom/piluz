@@ -88,7 +88,7 @@ Gaps in `anomalyco/rune` at pinned commit `f89a243c4c26616d73d5c2773ac441ced71c4
 
 - `Runtime::click` calls `settle_all`, which re-sticks `ScrollSpec { stick_bottom: true }` containers to the bottom; tests that click elements after scrolling must send pointer events (`pointer_move`, `pointer_down`, `pointer_up`) instead.
 - `rune::Pixels` does not implement `PartialEq`, so view state holding `Pixels` (`PiluzViewState`) cannot derive `PartialEq`.
-- Release builds omit Rune's `tooling` feature by default, so `--snap` is ignored in release binaries (it works in debug builds).
+- Release builds omit Rune's `tooling` feature by default, so Rune ignores `--snap` and `--scene` in release binaries (they work in debug builds). Piluz's release builds print an error for either flag and exit with code 2.
 
 ## Gap 12: `El::key_layer` runs before text input only when focus is outside the layer
 

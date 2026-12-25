@@ -6,7 +6,7 @@ Project Piluz builds a native Rust and Rune desktop client for Zulip (`zulip_fea
 
 1. Linux (x86_64) first, verified locally on `mfm`.
 2. macOS verified locally on a Mac laptop starting in M0 (window smoke check) and bundled as `.app` for M4 notifications and M5 signing.
-3. Windows (x86_64) last. CI is set up to build, test and package it, with `scripts/package-windows.ps1` producing the archives. Running Piluz on a Windows machine, IMM32 IME included, is still to do.
+3. Windows (x86_64) last. CI is set up to build, test and package it, with `scripts/package-windows.ps1` producing the archives. On 2026-12-25 the portable ZIP passed a smoke check in a Windows 11 virtual machine: startup without the Visual C++ redistributable, rendering, single instance, `piluz://` links and `--version`. Signing in to a live server, Credential Manager, attaching files, external links, notifications and IMM32 IME input are still to be tested there, and `piluz.exe` is not signed.
 
 ## Workflow, review, and Red Team policy
 
@@ -98,4 +98,4 @@ Features intentionally left out of the initial milestones, tracked here for late
 - **Simultaneous multi-window support**: allow opening different Organizations in separate OS windows instead of only switching via the left rail.
 - **Cross-Organization unified search**: fan out search queries in Rust across each Account's SQLite database file and merge ranked results.
 - **Inline KaTeX math typesetting**: render inline `<span class="katex">` formulas graphically in addition to display math blocks.
-- **Windows runtime validation, signing, and TSF IME**: the portable ZIP and `.tar.zst` are packaged in CI. Still open are the checks on a real Windows machine in [docs/release-checklist.md](release-checklist.md), an Authenticode certificate, and TSF input, since Rune has IMM32 only.
+- **Windows runtime validation, signing, and TSF IME**: the portable ZIP and `.tar.zst` are packaged in CI, and the ZIP passed the Windows 11 smoke check described under [Platform order](#platform-order). Still open are the unchecked Windows items in [docs/release-checklist.md](release-checklist.md) (live-server login with Credential Manager, external links, notifications, IMM32 input), an Authenticode certificate, and TSF input, since Rune has IMM32 only.

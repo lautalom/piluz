@@ -2,7 +2,7 @@
 
 Piluz is a native desktop client for [Zulip](https://zulip.com), written in Rust with Anomaly's Rune UI framework. It does not use Electron. It runs on Linux (x86_64) and macOS (Apple silicon) and connects to servers with `zulip_feature_level >= 277` (Zulip 9.0 and later).
 
-The CI and release workflows also build a portable ZIP for Windows x86_64. Nobody has run Piluz on a Windows machine yet, and `piluz.exe` is not signed.
+The CI and release workflows also build a portable ZIP for Windows x86_64. On 2026-12-25 that build ran in a Windows 11 virtual machine without the Visual C++ redistributable: the window opened and rendered, a second launch handed over to the first, `piluz://` links opened Piluz, and `--version` worked. Signing in to a live server, Credential Manager, attaching files, opening external links and notifications have not been tested on Windows yet. `piluz.exe` is not signed.
 
 Each account has its own SQLite cache, so cached messages open without a network connection. API keys are stored in the operating system's keychain: the Secret Service on Linux, Keychain on macOS, and Credential Manager on Windows.
 
@@ -53,11 +53,18 @@ Extract `piluz-<version>-windows-x86_64.zip` to a directory you can write to and
 
 `piluz.exe` prints nothing to the PowerShell prompt it was started from. To read its version, pipe the output: `.\piluz.exe --version | Out-String`.
 
-Piluz writes its log and any panic message to stderr. To keep them, redirect stderr to a file. `PILUZ_LOG` sets the level (`error`, `warn`, `info`, `debug`, `trace` or `off`) and defaults to `info`:
+Piluz writes its log and any panic message to stderr. To keep them, redirect stderr to a file in PowerShell 7. `PILUZ_LOG` sets the level (`error`, `warn`, `info`, `debug`, `trace` or `off`) and defaults to `info`:
 
 ```powershell
 $env:PILUZ_LOG = 'debug'
 .\piluz.exe 2> piluz.log
+```
+
+`2> piluz.log` also works in `cmd.exe`, where `set PILUZ_LOG=debug` sets the level. Windows PowerShell 5.1, the version that comes with Windows, wraps redirected stderr in `NativeCommandError` records and saves it as UTF-16LE. There, use `Start-Process`, which writes the log unchanged:
+
+```powershell
+$env:PILUZ_LOG = 'debug'
+Start-Process .\piluz.exe -RedirectStandardError piluz.log
 ```
 
 ## Build from source
@@ -69,7 +76,7 @@ cargo run --release -p app
 cargo run --release -p app -- --version
 ```
 
-`--snap` renders one frame to a PNG without opening a window. Set `PILUZ_DATA_DIR` to a temporary directory so the run does not read your accounts:
+`--snap` renders one frame to a PNG without opening a window, and `--scene` picks a built-in demo screen. Both are only available in debug builds, so run them without `--release`; a release build prints an error and exits with code 2. Set `PILUZ_DATA_DIR` to a temporary directory so the run does not read your accounts:
 
 ```sh
 PILUZ_DATA_DIR="$(mktemp -d)" cargo run -p app -- --snap piluz.png --scene skeleton

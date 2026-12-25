@@ -48,13 +48,13 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
 
 ## Windows, on a real machine
 
-- [ ] Extract the ZIP on a Windows machine without the Visual C++ redistributable and start `piluz.exe`. No console window opens.
+- [x] Extract the ZIP on a Windows machine without the Visual C++ redistributable and start `piluz.exe`. No console window opens (2026-12-25, in the Windows 11 virtual machine `piluz-win11`).
 - [ ] Log in, quit and reopen. The API key loads from Credential Manager without a new login.
 - [ ] A link in a message opens in the default browser, once.
 - [ ] A test message posts a notification, and clicking it opens the Conversation.
 - [ ] IME input works in the composer (Rune uses IMM32 only).
 - [ ] Sign `piluz.exe`. `scripts/package-windows.ps1` calls signtool when `PILUZ_WIN_CERT_PFX` names a `.pfx` file, but there is no certificate and `release.yml` does not pass one. After adding one, drop the unsigned notices from `README.md` and the release notes in `release.yml`.
-- [ ] `Get-FileHash -Algorithm SHA256` on the downloaded ZIP matches its line in `SHA256SUMS.txt`.
+- [x] `Get-FileHash -Algorithm SHA256` on the downloaded ZIP matches its line in `SHA256SUMS.txt` (2026-12-25, in `piluz-win11`).
 
 ## Size and publishing
 

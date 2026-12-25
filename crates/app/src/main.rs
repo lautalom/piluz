@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::sync::Arc;
 
 use app::{AppHost, RuneUrlSchemeController};
-use rune::{App, AppSpec, Tx, Waker};
+use rune::{App, AppSpec, ColorScheme, Tx, Waker};
 
 /// Wires display math to the window, then starts sync, image decoding, notification clicks,
 /// `piluz://` registration, and the update check, except in scripted scenes and headless runs
@@ -53,16 +53,25 @@ fn wants_version(args: impl IntoIterator<Item = OsString>) -> bool {
         .any(|arg| arg == "--version" || arg == "-V")
 }
 
+/// Whether `args` asks Rune to render to a file or show a scripted scene.
+fn has_scripted_flag(args: impl IntoIterator<Item = OsString>) -> bool {
+    let args: Vec<OsString> = args.into_iter().collect();
+    ["--snap", "--scene"]
+        .iter()
+        .any(|name| has_flag(args.iter().cloned(), name))
+}
+
 /// Whether this launch renders or shows a scripted scene. Such a run must neither hand itself
-/// to a running Piluz nor take its links.
+/// to a running Piluz nor take its links. `main` refuses the flags in release builds.
 fn is_scripted_run() -> bool {
-    launched_with("--snap") || launched_with("--scene") || rune::is_headless()
+    (cfg!(debug_assertions) && has_scripted_flag(std::env::args_os().skip(1)))
+        || rune::is_headless()
 }
 
 /// The state a launch starts from: an empty offline host for a `--scene` run, which replaces
 /// it anyway, else the user's cached Accounts.
 fn initial_host() -> AppHost {
-    if launched_with("--scene") {
+    if cfg!(debug_assertions) && launched_with("--scene") {
         AppHost::new_scene()
     } else {
         AppHost::new_from_env()
@@ -85,6 +94,12 @@ fn main() {
     if wants_version(std::env::args_os().skip(1)) {
         println!("piluz {}", env!("CARGO_PKG_VERSION"));
         return;
+    }
+    // Rune ignores these flags in a release build, which would open the user's Accounts instead
+    // of the scene that was asked for.
+    if !cfg!(debug_assertions) && has_scripted_flag(std::env::args_os().skip(1)) {
+        eprintln!("piluz: --snap and --scene are only available in debug builds");
+        std::process::exit(2);
     }
     if let Err(err) = zplatform::logging::init_redacting_tracing() {
         eprintln!("piluz: {err}");
@@ -119,7 +134,18 @@ fn main() {
     };
     let app = App::new(spec)
         .app_id(zplatform::APP_IDENTITY_ID)
+        .color_scheme(ColorScheme::Dark)
+        .centered()
         .on_open_url(on_open_url);
+    // On macOS this would replace the Dock icon that Piluz.app takes from its .icns.
+    #[cfg(not(target_os = "macos"))]
+    if !is_scripted_run()
+        && let Err(err) = rune::set_app_icon(include_bytes!(
+            "../../../packaging/icons/io.piluz.client-256.png"
+        ))
+    {
+        tracing::warn!("could not set window icon: {err}");
+    }
     let handle = app.handle();
     // Outside a `--scene` run, cached state from SQLite, painted before any network call.
     app.init(move || {
@@ -357,6 +383,19 @@ mod tests {
         assert!(!has(&["--snap", "out.png"]));
         assert!(!has(&["--scenery", "scene", "piluz://x?--scene"]));
         assert!(!has(&[]));
+    }
+
+    #[test]
+    fn scripted_flags_do_not_match_inside_links() {
+        let scripted = |args: &[&str]| has_scripted_flag(args.iter().map(OsString::from));
+        assert!(scripted(&["--snap"]));
+        assert!(scripted(&["--snap=out.png"]));
+        assert!(scripted(&["--scene"]));
+        assert!(scripted(&["--scene=m4-daily"]));
+        assert!(!scripted(&["--version"]));
+        assert!(!scripted(&["-V"]));
+        assert!(!scripted(&[]));
+        assert!(!scripted(&["piluz://conversation/acct/dm/1?x=--scene"]));
     }
 
     #[test]
