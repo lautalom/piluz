@@ -19,7 +19,7 @@
 use rune::{Key, KeyEvent, Tx};
 use zmodel::{ActiveView, ConversationKey, UiAction, VisibilityPolicy};
 
-use crate::composer::{ComposerMode, autocomplete_key};
+use crate::composer::{ComposerMode, autocomplete_key, close_emoji_picker};
 use crate::state::{HasViewState, PiluzViewState};
 
 /// Key of the search field in the Conversation pane header.
@@ -125,7 +125,7 @@ fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
         return true;
     }
     if v.emoji_picker.is_some() {
-        v.emoji_picker = None;
+        close_emoji_picker(v, tx);
         return true;
     }
     if v.composer.autocomplete.is_some() {
@@ -200,13 +200,13 @@ pub(crate) fn layer_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) 
     match &ev.key {
         Key::Down if !ev.mods.shift => v.move_message_selection(1),
         Key::Up if !ev.mods.shift => v.move_message_selection(-1),
-        Key::Text(t) => return single_key(v, t, tx),
+        Key::Text(t) => return single_key(v, t, ev.mods.shift, tx),
         _ => return false,
     }
     true
 }
 
-fn single_key(v: &mut PiluzViewState, key: &str, tx: &mut Tx) -> bool {
+fn single_key(v: &mut PiluzViewState, key: &str, shift: bool, tx: &mut Tx) -> bool {
     match key {
         "i" => open_view(v, ActiveView::Inbox),
         "a" => open_view(v, ActiveView::CombinedFeed),
@@ -218,7 +218,8 @@ fn single_key(v: &mut PiluzViewState, key: &str, tx: &mut Tx) -> bool {
         "k" => v.move_message_selection(-1),
         "r" => reply(v, tx),
         "c" => return new_topic(v, tx),
-        "M" => return toggle_topic_mute(v),
+        // With Caps Lock on, `m` alone arrives as `M` too.
+        "M" if shift => return toggle_topic_mute(v),
         "?" => v.show_shortcuts_help = !v.show_shortcuts_help,
         _ => return false,
     }

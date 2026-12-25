@@ -1,6 +1,7 @@
 {
   "app.name": "Piluz",
   "count.unread": "{count, plural, one {# अपठित} other {# अपठित}}",
+  "count.messages": "{count, plural, one {# संदेश} other {# संदेश}}",
 
   "rail.label": "संगठन",
   "rail.add_org": "संगठन जोड़ें",

@@ -19,6 +19,9 @@ use crate::i18n::{self, DEFAULT_LOCALE, Tr, t};
 /// Topics listed per Channel in the sidebar, most recent first.
 pub const SIDEBAR_TOPIC_CAP: usize = 50;
 
+/// How many bytes of decoded pixels [`PiluzViewState::media`] keeps, at four bytes a pixel.
+pub const MEDIA_BYTE_CAP: usize = 64 * 1024 * 1024;
+
 /// Gives the views access to the [`PiluzViewState`] inside whatever state type the window runs
 /// on, so [`crate::view`] works with `AppSpec<PiluzViewState>` and with a larger app host alike.
 pub trait HasViewState: 'static {
@@ -534,12 +537,24 @@ pub struct PiluzViewState {
     pub sidebar: SidebarView,
     pub conversation: ConversationView,
     pub status: StatusView,
-    /// Decoded images keyed by the URL string a [`RenderDoc`] carries. `app` fills it.
+    /// Decoded images keyed by the URL string a [`RenderDoc`] carries. `app` fills it through
+    /// [`PiluzViewState::insert_media`], which keeps it under [`MEDIA_BYTE_CAP`].
     pub media: BTreeMap<String, Pixels>,
+    /// When each image in `media` was last inserted or on screen, on `media_clock`. An image
+    /// missing here counts as the oldest.
+    media_used: BTreeMap<String, u64>,
+    media_clock: u64,
+    /// Images in the messages last seen on screen, decoded or not.
+    media_on_screen: BTreeSet<String>,
+    /// Images still referenced but dropped for [`MEDIA_BYTE_CAP`], with their decoded size.
+    /// Asking for them again at once would only push others out, so they wait until their
+    /// message is on screen.
+    media_over_cap: BTreeMap<String, usize>,
     /// Spoilers the user opened, by message and spoiler position in that message.
     pub open_spoilers: BTreeSet<(MessageId, usize)>,
-    /// Channels whose Topic list is collapsed in the sidebar.
-    pub collapsed_channels: BTreeSet<ChannelId>,
+    /// Channels whose Topic list is collapsed in the sidebar, by Account: two servers can give
+    /// different Channels the same ID.
+    pub collapsed_channels: BTreeMap<AccountId, BTreeSet<ChannelId>>,
     pub login: LoginFormState,
     /// Intents raised by handlers since `app` last drained them.
     pub pending_actions: Vec<UiAction>,
@@ -624,8 +639,12 @@ impl Default for PiluzViewState {
             conversation: ConversationView::default(),
             status: StatusView::default(),
             media: BTreeMap::new(),
+            media_used: BTreeMap::new(),
+            media_clock: 0,
+            media_on_screen: BTreeSet::new(),
+            media_over_cap: BTreeMap::new(),
             open_spoilers: BTreeSet::new(),
-            collapsed_channels: BTreeSet::new(),
+            collapsed_channels: BTreeMap::new(),
             login: LoginFormState::default(),
             pending_actions: Vec::new(),
             pending_login: None,
@@ -704,6 +723,7 @@ impl fmt::Debug for PiluzViewState {
             .field("messages", &self.conversation.messages)
             .field("status", &self.status)
             .field("media", &self.media.len())
+            .field("media_over_cap", &self.media_over_cap.len())
             .field("open_spoilers", &self.open_spoilers.len())
             .field("collapsed_channels", &self.collapsed_channels)
             .field("login", &self.login)
@@ -758,6 +778,13 @@ fn initials(name: &str) -> String {
     } else {
         letters
     }
+}
+
+fn pixel_bytes(pixels: &Pixels) -> usize {
+    let (width, height) = pixels.size();
+    (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4)
 }
 
 fn user_name(acct: &AccountState, tr: Tr, id: UserId) -> &str {
@@ -866,8 +893,9 @@ impl PiluzViewState {
         Tr::new(&self.locale)
     }
 
-    /// Re-projects `app` into the model-derived fields. UI-local state (media, spoilers,
-    /// collapsed Channels, the login form, and pending intents) is kept. `messages_version`
+    /// Re-projects `app` into the model-derived fields. UI-local state (spoilers, collapsed
+    /// Channels, the login form, and pending intents) is kept, and so are the decoded images
+    /// that [`PiluzViewState::referenced_media_urls`] still lists. `messages_version`
     /// changes only when the view, the Conversation, or its messages do, or the edit box, a
     /// Delete confirmation, or the selected message changes how a row draws. Composer text
     /// follows the rules of [`PiluzViewState::sync_composer_from_app_state`]. The search field
@@ -943,7 +971,15 @@ impl PiluzViewState {
         }
         self.active_view = active_view;
         self.conversation = conversation;
+        // Deleted elsewhere, a message takes its Delete question along. Left set, the question
+        // would swallow the next Escape.
+        if let Some(id) = self.confirm_delete
+            && !self.conversation.messages.iter().any(|m| m.id == id)
+        {
+            self.confirm_delete = None;
+        }
         self.sync_composer_inner(app, true);
+        self.prune_media();
         self.sync_search_from_view();
         if self.auto_mark_read && !auto_mark_was_on {
             self.recheck_visible_rows();
@@ -1063,6 +1099,7 @@ impl PiluzViewState {
             return false;
         }
         let queued = self.queue_visible_rows(&rows);
+        self.note_media_on_screen(&rows);
         self.last_visible_rows = Some((self.messages_version, rows));
         queued
     }
@@ -1131,7 +1168,7 @@ impl PiluzViewState {
                 unread: acct.unread.channel_unread_count(c.id),
                 muted: c.muted,
                 color: c.color.clone(),
-                expanded: !self.collapsed_channels.contains(&c.id),
+                expanded: !self.is_channel_collapsed(&acct.id, c.id),
                 topics: acct
                     .topics
                     .get(&c.id)
@@ -1176,35 +1213,175 @@ impl PiluzViewState {
         }
     }
 
+    /// The Account of the Organization on screen.
+    pub(crate) fn active_account(&self) -> Option<&AccountId> {
+        self.organizations
+            .iter()
+            .find(|o| o.active)
+            .map(|o| &o.account_id)
+    }
+
+    /// Whether the user collapsed `channel` in `account`'s sidebar.
+    pub fn is_channel_collapsed(&self, account: &AccountId, channel: ChannelId) -> bool {
+        self.collapsed_channels
+            .get(account)
+            .is_some_and(|c| c.contains(&channel))
+    }
+
+    /// Collapses or expands `channel` in the Organization on screen.
+    pub(crate) fn toggle_channel(&mut self, channel: ChannelId) {
+        let Some(account) = self.active_account().cloned() else {
+            return;
+        };
+        let collapsed = self.collapsed_channels.entry(account).or_default();
+        let expanded = collapsed.remove(&channel);
+        if !expanded {
+            collapsed.insert(channel);
+        }
+        for row in &mut self.sidebar.channels {
+            if row.id == channel {
+                row.expanded = expanded;
+            }
+        }
+    }
+
     /// Stores decoded pixels for `url` and bumps `messages_version`, so message rows that are
-    /// already mounted rebuild and swap their placeholder for the image.
+    /// already mounted rebuild and swap their placeholder for the image. Over
+    /// [`MEDIA_BYTE_CAP`], the images least recently inserted or on screen go first, and those on
+    /// screen now go last. An image larger than the cap is not kept, and its message keeps the
+    /// placeholder.
     pub fn insert_media(&mut self, url: String, pixels: Pixels) {
+        self.media_clock += 1;
+        self.media_over_cap.remove(&url);
+        self.media_used.insert(url.clone(), self.media_clock);
         self.media.insert(url, pixels);
+        self.enforce_media_cap(MEDIA_BYTE_CAP);
         self.messages_version = self.messages_version.wrapping_add(1);
+    }
+
+    /// Drops images until `media` holds at most `cap` bytes: first those that could never fit,
+    /// so that they do not push the others out, then the least recently used off screen, then
+    /// those on screen.
+    fn enforce_media_cap(&mut self, cap: usize) {
+        let mut images: Vec<(bool, bool, u64, String, usize)> = self
+            .media
+            .iter()
+            .map(|(url, px)| {
+                let used = self.media_used.get(url).copied().unwrap_or(0);
+                let bytes = pixel_bytes(px);
+                let on_screen = self.media_on_screen.contains(url);
+                (bytes <= cap, on_screen, used, url.clone(), bytes)
+            })
+            .collect();
+        let mut total = images
+            .iter()
+            .fold(0_usize, |sum, (.., bytes)| sum.saturating_add(*bytes));
+        images.sort_unstable();
+        for (.., url, bytes) in images {
+            if total <= cap {
+                break;
+            }
+            total -= bytes;
+            self.media.remove(&url);
+            self.media_used.remove(&url);
+            self.media_over_cap.insert(url, bytes);
+        }
+    }
+
+    /// Drops the images no message on this view references any more. The disk cache in `app`
+    /// has them if the user comes back.
+    fn prune_media(&mut self) {
+        if self.media.is_empty() && self.media_over_cap.is_empty() {
+            return;
+        }
+        let referenced: BTreeSet<String> = self.all_media_urls().into_iter().collect();
+        self.media.retain(|url, _| referenced.contains(url));
+        self.media_used.retain(|url, _| referenced.contains(url));
+        self.media_over_cap
+            .retain(|url, _| referenced.contains(url));
+    }
+
+    /// Forgets every decoded image. Returns whether any was drawn.
+    pub(crate) fn clear_media(&mut self) -> bool {
+        let had_media = !self.media.is_empty();
+        self.media.clear();
+        self.media_used.clear();
+        self.media_over_cap.clear();
+        self.media_on_screen.clear();
+        had_media
+    }
+
+    /// Marks the images of the messages in `rows` as used now. Those dropped for the cap are
+    /// asked for again, as long as they fit beside the others on screen.
+    fn note_media_on_screen(&mut self, rows: &VisibleRows) {
+        let urls: BTreeSet<String> = rows
+            .overlapping
+            .clone()
+            .filter_map(|i| self.conversation.messages.get(i.checked_sub(1)?))
+            .flat_map(message_media)
+            .collect();
+        self.media_clock += 1;
+        let mut on_screen = 0_usize;
+        for url in &urls {
+            if let Some(px) = self.media.get(url) {
+                on_screen = on_screen.saturating_add(pixel_bytes(px));
+                self.media_used.insert(url.clone(), self.media_clock);
+            }
+        }
+        for url in &urls {
+            if let Some(&bytes) = self.media_over_cap.get(url)
+                && on_screen.saturating_add(bytes) <= MEDIA_BYTE_CAP
+            {
+                on_screen += bytes;
+                self.media_over_cap.remove(url);
+            }
+        }
+        self.media_on_screen = urls;
     }
 
     /// Every image URL the open Conversation's messages reference, each once, in message
     /// order: block images, link preview thumbnails, custom emoji, inline images, and custom
     /// emoji reactions. While the emoji picker is open, the custom emoji it lists follow.
+    /// Images dropped for [`MEDIA_BYTE_CAP`] are left out until their message is on screen, or
+    /// `app` would decode them again on every event.
     pub fn referenced_media_urls(&self) -> Vec<String> {
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
-        let mut add = |url: &str| {
-            if !url.is_empty() && seen.insert(url.to_owned()) {
-                out.push(url.to_owned());
-            }
-        };
-        for m in &self.conversation.messages {
-            collect_block_media(&m.body.blocks, &mut add);
-            for url in m.reactions.iter().filter_map(|r| r.image_url.as_deref()) {
-                add(url);
-            }
-        }
-        for url in self.picker_emoji().iter().filter_map(EmojiEntry::image_url) {
-            add(url);
-        }
-        out
+        let mut urls = self.all_media_urls();
+        urls.retain(|url| !self.media_over_cap.contains_key(url));
+        urls
     }
+
+    /// [`PiluzViewState::referenced_media_urls`], including the images dropped for the cap.
+    fn all_media_urls(&self) -> Vec<String> {
+        let picker = self.picker_emoji();
+        let mut seen = BTreeSet::new();
+        self.conversation
+            .messages
+            .iter()
+            .flat_map(message_media)
+            .chain(
+                picker
+                    .iter()
+                    .filter_map(EmojiEntry::image_url)
+                    .map(str::to_owned),
+            )
+            .filter(|url| seen.insert(url.clone()))
+            .collect()
+    }
+}
+
+/// The image URLs in one message: its body's, then its reactions'.
+fn message_media(m: &MessageRow) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut add = |url: &str| {
+        if !url.is_empty() {
+            out.push(url.to_owned());
+        }
+    };
+    collect_block_media(&m.body.blocks, &mut add);
+    for url in m.reactions.iter().filter_map(|r| r.image_url.as_deref()) {
+        add(url);
+    }
+    out
 }
 
 /// `#channel › topic` for a Channel Topic, or the Direct Message label.
@@ -1453,6 +1630,126 @@ mod tests {
         assert_eq!(view.sidebar.channels[0].name, "general");
         assert!(view.sidebar.channels[0].expanded);
         assert_eq!(view.status.label(), "Offline · showing saved messages");
+    }
+
+    /// An image of `side` by `side` pixels.
+    fn square(side: u32) -> Pixels {
+        Pixels::from_rgba(side, side, vec![0; side as usize * side as usize * 4])
+    }
+
+    /// A view whose messages, numbered from 1, each show one image: `u1`, `u2`, and so on.
+    fn view_with_images(n: u64) -> PiluzViewState {
+        let mut view = PiluzViewState::demo_rich();
+        let template = view.conversation.messages[0].clone();
+        view.conversation.messages = (1..=n)
+            .map(|i| MessageRow {
+                id: MessageId(i),
+                body: RenderDoc {
+                    blocks: vec![Block::Image {
+                        src: format!("u{i}"),
+                        href: None,
+                        alt: String::new(),
+                        dimensions: None,
+                        placeholder: false,
+                    }],
+                },
+                ..template.clone()
+            })
+            .collect();
+        view
+    }
+
+    fn kept(view: &PiluzViewState) -> Vec<&str> {
+        view.media.keys().map(String::as_str).collect()
+    }
+
+    fn media_bytes(view: &PiluzViewState) -> usize {
+        view.media.values().map(pixel_bytes).sum()
+    }
+
+    /// Message `i` alone on screen, below the "Load older" row.
+    fn showing(i: usize) -> VisibleRows {
+        VisibleRows {
+            overlapping: i..i + 1,
+            fully_visible: i..i + 1,
+        }
+    }
+
+    #[test]
+    fn projection_drops_images_no_message_references() {
+        let mut app = crate::demo_app_state();
+        let mut view = PiluzViewState::from_app_state(&app);
+        let shown = view.referenced_media_urls();
+        assert!(shown.len() > 1);
+        for url in shown.iter().cloned().chain(["gone".to_owned()]) {
+            view.insert_media(url, square(1));
+        }
+        let version = view.messages_version;
+        view.sync_from_app_state(&app);
+        assert_eq!(view.media.len(), shown.len());
+        assert_eq!(view.media_used.len(), shown.len());
+        assert!(!view.media.contains_key("gone"));
+        assert_eq!(view.messages_version, version, "nothing drawn changed");
+
+        // Another Conversation in the same Organization keeps none of them.
+        let dm = ConversationKey::direct_message([UserId(10), UserId(8)]);
+        app.accounts[0].active_conversation = Some(dm.clone());
+        app.accounts[0].messages.reset(Some(dm));
+        view.sync_from_app_state(&app);
+        assert!(view.media.is_empty() && view.media_used.is_empty());
+    }
+
+    #[test]
+    fn decoded_images_stay_under_the_byte_cap() {
+        // 16 MiB each, so four fit.
+        let mut view = view_with_images(6);
+        for i in 1..=5 {
+            view.insert_media(format!("u{i}"), square(2048));
+            assert!(media_bytes(&view) <= MEDIA_BYTE_CAP);
+        }
+        assert_eq!(kept(&view), ["u2", "u3", "u4", "u5"], "the oldest goes");
+
+        // On screen counts as used.
+        view.record_visible_rows(showing(2));
+        view.insert_media("u6".to_owned(), square(2048));
+        assert_eq!(kept(&view), ["u2", "u4", "u5", "u6"]);
+
+        // Images arriving for messages off screen never replace the one on screen.
+        for url in ["u1", "u3", "u4", "u5"] {
+            view.insert_media(url.to_owned(), square(2048));
+        }
+        assert_eq!(kept(&view), ["u2", "u3", "u4", "u5"]);
+
+        // One image over the cap does not push out the others.
+        view.insert_media("u1".to_owned(), square(4097));
+        assert_eq!(kept(&view), ["u2", "u3", "u4", "u5"]);
+        assert!(media_bytes(&view) <= MEDIA_BYTE_CAP);
+    }
+
+    #[test]
+    fn an_image_dropped_for_the_cap_is_asked_for_again_on_screen() {
+        let mut view = view_with_images(5);
+        assert_eq!(view.referenced_media_urls(), ["u1", "u2", "u3", "u4", "u5"]);
+        for i in 1..=5 {
+            view.insert_media(format!("u{i}"), square(2048));
+        }
+        let wanted = |view: &PiluzViewState| view.referenced_media_urls().contains(&"u1".into());
+        assert!(!wanted(&view), "or `app` would decode it on every event");
+        view.record_visible_rows(showing(5));
+        view.prune_media();
+        assert!(!wanted(&view));
+        view.record_visible_rows(showing(1));
+        assert!(wanted(&view));
+        view.insert_media("u1".to_owned(), square(2048));
+        assert_eq!(kept(&view), ["u1", "u3", "u4", "u5"]);
+
+        // An image that can never fit is not asked for again.
+        view.insert_media("u2".to_owned(), square(4097));
+        view.record_visible_rows(showing(2));
+        assert!(!view.referenced_media_urls().contains(&"u2".to_owned()));
+
+        view.clear_media();
+        assert_eq!(view.referenced_media_urls().len(), 5);
     }
 
     #[test]

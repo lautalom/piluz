@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 
 use rune::{Env, Pixels, Runtime, TextEdit};
 use zmodel::{
-    AccountState, AppState, ChannelId, ConversationKey, MessageId, MessageView, ModelInput,
-    TypingEntry, UiAction, UserId, UserSummary, VisibilityPolicy, WidgetView,
+    AccountId, AccountState, AppState, ChannelId, ConversationKey, MessageId, MessageView,
+    ModelInput, TypingEntry, UiAction, UserId, UserSummary, VisibilityPolicy, WidgetView,
 };
 use zrender::{Block, Inline};
 
@@ -197,10 +197,12 @@ fn sync_preserves_ui_state_and_bumps_version_only_on_message_changes() {
     let mut view = PiluzViewState::from_app_state(&app);
     let v0 = view.messages_version;
 
-    view.media
-        .insert("https://x.test/a.png".to_owned(), Pixels::new());
+    let demo = AccountId("demo".to_owned());
+    let image = view.referenced_media_urls().remove(0);
+    view.media.insert(image, Pixels::new());
     view.open_spoilers.insert((MessageId(103), 0));
-    view.collapsed_channels.insert(ChannelId(9));
+    view.collapsed_channels
+        .insert(demo.clone(), BTreeSet::from([ChannelId(9)]));
     view.login.open = true;
     view.login.email = TextEdit::new("typed@zune.test");
     view.pending_actions.push(UiAction::MarkConversationRead(
@@ -218,7 +220,7 @@ fn sync_preserves_ui_state_and_bumps_version_only_on_message_changes() {
     assert_eq!(view.messages_version, v0);
     assert_eq!(view.media.len(), 1);
     assert!(view.open_spoilers.contains(&(MessageId(103), 0)));
-    assert!(view.collapsed_channels.contains(&ChannelId(9)));
+    assert!(view.is_channel_collapsed(&demo, ChannelId(9)));
     assert!(
         !view.sidebar.channels[1].expanded,
         "collapsed set feeds rows"
@@ -409,13 +411,14 @@ fn view_renders_demo_headlessly_and_routes_clicks() {
 
     assert!(rt.find("channel-9/topic-0").is_some());
     rt.click("channel-9/header/toggle");
-    assert!(rt.state.collapsed_channels.contains(&ChannelId(9)));
+    let demo = AccountId("demo".to_owned());
+    assert!(rt.state.is_channel_collapsed(&demo, ChannelId(9)));
     assert!(
         rt.find("channel-9/topic-0").is_none(),
         "collapse hides Topics at once"
     );
     rt.click("channel-9/header/toggle");
-    assert!(!rt.state.collapsed_channels.contains(&ChannelId(9)));
+    assert!(!rt.state.is_channel_collapsed(&demo, ChannelId(9)));
     assert!(
         rt.find("channel-9/topic-0").is_some(),
         "expand shows Topics again"
@@ -1410,6 +1413,106 @@ mod write {
         type_text(&mut rt, "hi @_ia");
         rt.click("composer/autocomplete/ac-0");
         assert_eq!(body(&rt), "hi @_**Iago** ");
+        type_on(&mut rt);
+        assert_eq!(body(&rt), "hi @_**Iago** aM");
+    }
+
+    /// Types `aM`, the keys of two single-key shortcuts: `a` opens the Combined Feed, and `M`
+    /// mutes the open Topic. Fails if either one ran.
+    fn type_on(rt: &mut Runtime<PiluzViewState>) {
+        frames(rt, 2);
+        take_actions(rt);
+        type_text(rt, "a");
+        press_shift(rt, Key::Text("M".to_owned()));
+        let ran = take_actions(rt).into_iter().find(|a| {
+            matches!(
+                a,
+                UiAction::OpenView(_) | UiAction::SetTopicVisibility { .. }
+            )
+        });
+        assert_eq!(ran, None, "typing ran a shortcut");
+    }
+
+    #[test]
+    fn typing_goes_on_in_the_composer_after_a_click_on_send() {
+        // The button is disabled once the model has the message on its way.
+        for in_flight in [false, true] {
+            let mut live = Live::new(demo_app_state());
+            live.rt.click("composer/body");
+            type_text(&mut live.rt, "hello");
+            live.rt.click("composer/controls/send");
+            if in_flight {
+                assert_eq!(sends(&live.apply_actions()), 1);
+                assert_eq!(live.app.accounts[0].send_state, SendState::Sending);
+            }
+            type_on(&mut live.rt);
+            assert_eq!(body(&live.rt), "helloaM");
+        }
+    }
+
+    /// A new Topic named "plans" with "ship it" typed as its message.
+    fn started_topic() -> Runtime<PiluzViewState> {
+        let mut rt = runtime(PiluzViewState::demo_rich());
+        rt.click("channel-9/new-topic");
+        rt.click("topic-name");
+        type_text(&mut rt, "plans");
+        rt.click("composer/body");
+        type_text(&mut rt, "ship it");
+        rt
+    }
+
+    #[test]
+    fn typing_goes_on_in_the_message_of_a_new_topic_after_the_emoji_picker() {
+        type Leave = fn(&mut Runtime<PiluzViewState>);
+        let ways: [(&str, Leave, &str); 5] = [
+            (
+                "pick",
+                |rt| rt.click("emoji-picker/emoji-scroll/emoji-grid/emoji-0"),
+                "ship it:tada: aM",
+            ),
+            ("Return", |rt| press(rt, Key::Enter), "ship it:tada: aM"),
+            (
+                "Emoji button",
+                |rt| rt.click("composer/controls/emoji"),
+                "ship itaM",
+            ),
+            (
+                "Close",
+                |rt| rt.click("emoji-picker/emoji-header/emoji-close"),
+                "ship itaM",
+            ),
+            ("Escape", |rt| press(rt, Key::Escape), "ship itaM"),
+        ];
+        for (way, leave, expected) in ways {
+            let mut rt = started_topic();
+            rt.click("composer/controls/emoji");
+            type_text(&mut rt, "tada");
+            leave(&mut rt);
+            assert!(rt.state.emoji_picker.is_none(), "{way}");
+            type_on(&mut rt);
+            assert_eq!(body(&rt), expected, "{way}");
+            assert_eq!(rt.state.composer.new_topic.text, "plans", "{way}");
+        }
+    }
+
+    #[test]
+    fn typing_goes_on_in_the_composer_after_the_file_picker() {
+        for picked in [None, Some(PathBuf::from("/tmp/zune-test/report.pdf"))] {
+            let mut rt = runtime(PiluzViewState::demo_rich());
+            rt.click("composer/controls/attach");
+            assert!(rt.resolve_file_dialog(picked).is_ok());
+            type_on(&mut rt);
+            assert_eq!(body(&rt), "aM");
+        }
+
+        // A dialog that is not modal lets the user move on. Their focus stays where it is.
+        let mut rt = runtime(PiluzViewState::demo_rich());
+        rt.click("composer/controls/attach");
+        rt.click("search-input");
+        assert!(rt.resolve_file_dialog(None).is_ok());
+        type_on(&mut rt);
+        assert_eq!(rt.state.search.text, "aM");
+        assert_eq!(body(&rt), "");
     }
 
     #[test]
@@ -1889,6 +1992,7 @@ mod write {
         assert_eq!(view.edit_box.text.text, "demo edit");
         view.open_emoji_picker(EmojiPickerTarget::Reaction(MessageId(104)));
         view.confirm_delete = Some(MessageId(104));
+        view.open_spoilers.insert((MessageId(103), 0));
         view.composer.attach_error = Some("No file dialog".to_owned());
         view.media
             .insert("https://x.test/a.png".to_owned(), rune::Pixels::new());
@@ -1901,6 +2005,7 @@ mod write {
         assert_eq!(view.confirm_delete, None);
         assert!(view.composer.attach_error.is_none());
         assert!(view.media.is_empty());
+        assert!(view.open_spoilers.is_empty());
         assert!(view.messages_version > v0, "rows drop the confirmation");
         assert_eq!(view.edit_box.text.text, "other edit");
         assert_eq!(view.edit_box.last_emitted_edit, "other edit");
@@ -1911,16 +2016,85 @@ mod write {
         // No active Organization: the same state clears, and the edit box closes.
         view.open_emoji_picker(EmojiPickerTarget::Composer);
         view.confirm_delete = Some(MessageId(104));
+        view.open_spoilers.insert((MessageId(103), 0));
         view.composer.attach_error = Some("No file dialog".to_owned());
         app.active_account = None;
         view.sync_from_app_state(&app);
         assert!(view.emoji_picker.is_none());
         assert_eq!(view.confirm_delete, None);
         assert!(view.composer.attach_error.is_none());
+        assert!(view.open_spoilers.is_empty());
         assert!(view.edit_box.message_id.is_none());
         let v1 = view.messages_version;
         view.sync_from_app_state(&app);
         assert_eq!(view.messages_version, v1, "a repeat sync changes nothing");
+    }
+
+    #[test]
+    fn open_spoilers_close_when_the_rows_of_two_organizations_are_the_same() {
+        let mut app = demo_app_state();
+        let mut other = app.accounts[0].clone();
+        other.id = AccountId("other".to_owned());
+        app.accounts.push(other);
+        let mut view = PiluzViewState::from_app_state(&app);
+        view.open_spoilers.insert((MessageId(103), 0));
+        let v0 = view.messages_version;
+        app.active_account = Some(AccountId("other".to_owned()));
+        view.sync_from_app_state(&app);
+        assert!(view.open_spoilers.is_empty());
+        assert_ne!(view.messages_version, v0, "mounted rows redraw");
+    }
+
+    #[test]
+    fn collapsing_a_channel_leaves_the_same_id_in_another_organization_open() {
+        let mut app = demo_app_state();
+        let other_id = AccountId("other".to_owned());
+        let mut other = app.accounts[0].clone();
+        other.id = other_id.clone();
+        app.accounts.push(other);
+        let mut live = Live::new(app);
+        let topic = "channel-9/topic-0";
+
+        live.rt.click("channel-9/header/toggle");
+        assert!(live.rt.find(topic).is_none());
+
+        live.app.active_account = Some(other_id.clone());
+        live.sync();
+        assert!(live.rt.find(topic).is_some(), "other shows its Topics");
+        assert!(live.rt.state.sidebar.channels.iter().all(|c| c.expanded));
+        live.rt.click("channel-3/header/toggle");
+
+        live.app.active_account = Some(account());
+        live.sync();
+        assert!(live.rt.find(topic).is_none(), "demo stays collapsed");
+        assert!(live.rt.find("channel-3/topic-0").is_some());
+        let collapsed = |id: &AccountId, channel: u64| {
+            live.rt.state.is_channel_collapsed(id, ChannelId(channel))
+        };
+        assert!(collapsed(&account(), 9) && !collapsed(&account(), 3));
+        assert!(collapsed(&other_id, 3) && !collapsed(&other_id, 9));
+    }
+
+    #[test]
+    fn a_message_deleted_elsewhere_takes_its_delete_question_along() {
+        let mut live = Live::new(demo_app_state());
+        live.rt.click("m105/meta/actions/delete");
+        live.change(|acct| {
+            acct.messages.remove(MessageId(101));
+        });
+        assert_eq!(
+            live.rt.state.confirm_delete,
+            Some(MessageId(105)),
+            "another message going does not matter"
+        );
+        live.change(|acct| {
+            acct.messages.remove(MessageId(105));
+        });
+        assert_eq!(live.rt.state.confirm_delete, None);
+        // Escape does what it would have done without the question.
+        live.rt.state.search.replace_text("roadmap");
+        press(&mut live.rt, Key::Escape);
+        assert_eq!(live.rt.state.search.text, "");
     }
 
     #[test]
@@ -2545,6 +2719,12 @@ mod daily_driver {
         }
         assert!(rt.find("view-feed/unread").is_none());
         assert!(rt.find("channels-label").is_some());
+        // Starred messages are counted whether read or not.
+        assert_eq!(
+            rt.find_all_by_role("button", "Starred, 2 messages").len(),
+            1
+        );
+        assert_eq!(rt.find_all_by_role("button", "Mentions, 1 unread").len(), 1);
         assert!(scroll_into_view(&mut rt, "m104/widget/add-option/input"));
     }
 
@@ -2895,6 +3075,10 @@ mod daily_driver {
             }]
         );
 
+        // Caps Lock turns `m` into `M` with no Shift held.
+        type_text(&mut live.rt, "M");
+        assert!(take(&mut live.rt).is_empty());
+
         // `c` starts a new Topic in the open Channel; `r` focuses the composer.
         type_text(&mut live.rt, "c");
         assert!(matches!(
@@ -2943,7 +3127,7 @@ mod daily_driver {
         live.rt.click("channel-9/header/mark-read");
         assert_eq!(take(&mut live.rt), [UiAction::MarkChannelRead(DESIGN)]);
         assert!(
-            !live.rt.state.collapsed_channels.contains(&DESIGN),
+            !live.rt.state.is_channel_collapsed(&demo(), DESIGN),
             "the header itself was not pressed"
         );
 

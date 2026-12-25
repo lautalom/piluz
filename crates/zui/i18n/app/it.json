@@ -1,6 +1,7 @@
 {
   "app.name": "Piluz",
   "count.unread": "{count, plural, one {# non letto} other {# non letti}}",
+  "count.messages": "{count, plural, one {# messaggio} other {# messaggi}}",
 
   "rail.label": "Organizzazioni",
   "rail.add_org": "Aggiungi organizzazione",

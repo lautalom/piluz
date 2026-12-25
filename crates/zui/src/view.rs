@@ -250,16 +250,29 @@ fn org_rail<S: HasViewState>(
         .label(t!(tr, "rail.label"))
         .w(RAIL_WIDTH)
         .h_full()
-        .pt(12.0)
+        .py(12.0)
         .gap(10.0)
         .items_center()
         .fill(p.rail)
         .border_sides([0.0, 1.0, 0.0, 0.0], p.hairline)
         .child(monogram)
-        // Above the tiles, which can run past the bottom of a short window.
         .children(toggle_sidebar)
         .child(el().key("rail-divider").w(24.0).h(1.0).fill(p.hairline))
-        .children(tiles)
+        // As tall as its tiles until the rail runs out of height. Only the tiles scroll, so the
+        // buttons above and below stay in the window.
+        .children((!v.organizations.is_empty()).then(|| {
+            col()
+                .key("org-tiles")
+                .w_full()
+                .shrink()
+                .min_h(0.0)
+                // Room for the unread badge, which rises above its tile.
+                .py(4.0)
+                .gap(10.0)
+                .items_center()
+                .scroll(ScrollSpec::default())
+                .children(tiles)
+        }))
         .child(add)
 }
 
@@ -387,7 +400,9 @@ fn channel_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, ch: &ChannelRow
     let channel_id = ch.id;
     // Read the UI-local set, not `ch.expanded`: a header click changes the set at once, while
     // the projected row only catches up on the next `sync_from_app_state`.
-    let expanded = !v.collapsed_channels.contains(&ch.id);
+    let expanded = !v
+        .active_account()
+        .is_some_and(|a| v.is_channel_collapsed(a, ch.id));
     let topics = expanded
         .then(|| {
             ch.topics.iter().enumerate().map(move |(i, t)| {
@@ -483,16 +498,7 @@ fn channel_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, ch: &ChannelRow
         .pr(if mark_read.is_some() { 0.0 } else { 16.0 })
         .gap(8.0)
         .center_y()
-        .on_press(move |s: &mut S| {
-            let v = s.view_state_mut();
-            let expanded = v.collapsed_channels.remove(&channel_id);
-            if !expanded {
-                v.collapsed_channels.insert(channel_id);
-            }
-            for row in v.sidebar.channels.iter_mut().filter(|c| c.id == channel_id) {
-                row.expanded = expanded;
-            }
-        })
+        .on_press(move |s: &mut S| s.view_state_mut().toggle_channel(channel_id))
         .children(dot)
         .child(
             text(format!("#{}", ch.name))
@@ -571,7 +577,8 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
             text(org_name)
                 .key("org-name")
                 .font(SMALL)
-                .color(p.text_muted),
+                .color(p.text_muted)
+                .truncate(),
         );
 
     // Skeleton bars only stand in before any Organization exists; a connected Organization
@@ -1372,6 +1379,7 @@ fn status_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .w_full()
         .h(STATUS_HEIGHT)
         .px(12.0)
+        .gap(10.0)
         .center_y()
         .justify_between()
         .fill(p.rail)
@@ -1379,6 +1387,8 @@ fn status_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .child(
             row()
                 .key("connection")
+                .shrink()
+                .min_w(0.0)
                 .gap(8.0)
                 .center_y()
                 .child(el().key("dot").size(8.0, 8.0).radius(4.0).fill(dot))
@@ -1387,6 +1397,7 @@ fn status_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                         .key("label")
                         .font(SMALL)
                         .color(p.text_muted)
+                        .truncate()
                         .a11y_hidden(),
                 ),
         )
