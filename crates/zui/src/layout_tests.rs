@@ -1,21 +1,30 @@
-//! Layout at the smallest supported windows: the Conversation header at 941x508 and 1024x680,
-//! and the login card at 941x508.
+//! Layout at small windows: the Conversation header at 941x508 and 1024x680, the login card and
+//! the full emoji picker at 941x508, and the whole window at 461x508, a tiled third of a screen.
 
-use rune::{A11yAuditOptions, ElementInfo, Env, Key, KeyEvent, Runtime, TextEdit};
+use rune::{A11yAuditOptions, ElementInfo, Env, Key, KeyEvent, Runtime, TextEdit, row, text};
+use zmodel::{ActiveView, CustomEmoji, UiAction};
 
 use crate::tests::{frames, tap};
-use crate::{PiluzViewState, SsoMethodItem, supported_locales};
+use crate::{
+    EMOJI_PICKER_LIMIT, EmojiPickerTarget, PiluzViewState, SsoMethodItem,
+    demo_daily_driver_app_state, supported_locales,
+};
 
 const SHORT: (f32, f32) = (941.0, 508.0);
 const NARROW: (f32, f32) = (1024.0, 680.0);
+const TILED: (f32, f32) = (461.0, 508.0);
 
 fn sized(state: PiluzViewState, size: (f32, f32)) -> Runtime<PiluzViewState> {
     let mut rt = Runtime::new(state, crate::view, size, Env::new(true, 1.0));
+    settle(&mut rt);
+    rt
+}
+
+fn settle(rt: &mut Runtime<PiluzViewState>) {
     for _ in 0..6 {
         rt.settle_all();
-        frames(&mut rt, 1);
+        frames(rt, 1);
     }
-    rt
 }
 
 fn element(rt: &Runtime<PiluzViewState>, suffix: &str) -> ElementInfo {
@@ -68,6 +77,34 @@ fn header_controls_fit_side_by_side_in_every_locale() {
                 "{size:?} {locale}: the header overflows: {parts:?}"
             );
         }
+    }
+}
+
+#[test]
+fn the_search_placeholder_fits_in_every_locale() {
+    for locale in supported_locales() {
+        let mut v = busy_header(locale);
+        v.search = TextEdit::default();
+        let placeholder = crate::i18n::t!(v.tr(), "search.placeholder");
+        let field = element(&sized(v, SHORT), "search/search-input").rect;
+        let mut natural = Runtime::new(
+            placeholder,
+            |s: &&'static str, _: &mut rune::Cx<&'static str>| {
+                row().child(text(*s).key("placeholder").font(crate::theme::BODY))
+            },
+            SHORT,
+            Env::new(true, 1.0),
+        );
+        natural.frame(1.0 / 60.0);
+        let width = natural
+            .elements()
+            .into_iter()
+            .find(|e| e.path.ends_with("placeholder"))
+            .map_or(0.0, |e| e.rect[2]);
+        assert!(
+            width > 0.0 && width <= field[2] - 16.0,
+            "{locale}: {width} in {field:?}"
+        );
     }
 }
 
@@ -139,4 +176,209 @@ fn a_short_window_scrolls_the_login_card_to_the_sign_in_button() {
     );
     tap(&mut rt, "sign-in");
     assert!(rt.state.pending_login.is_some(), "Sign in submits the form");
+}
+
+/// Whether `inner` lies within `outer`, to half a point.
+fn within([x, y, w, h]: [f32; 4], [ox, oy, ow, oh]: [f32; 4]) -> bool {
+    x >= ox - 0.5 && y >= oy - 0.5 && x + w <= ox + ow + 0.5 && y + h <= oy + oh + 0.5
+}
+
+fn overlap([ax, ay, aw, ah]: [f32; 4], [bx, by, bw, bh]: [f32; 4]) -> bool {
+    ax + 0.5 < bx + bw && bx + 0.5 < ax + aw && ay + 0.5 < by + bh && by + 0.5 < ay + ah
+}
+
+/// Fails unless every element is inside `area` and none covers another.
+fn assert_apart(rt: &Runtime<PiluzViewState>, what: &str, area: [f32; 4], keys: &[&str]) {
+    let rects: Vec<(&str, [f32; 4])> = keys.iter().map(|k| (*k, element(rt, k).rect)).collect();
+    for (i, (key, rect)) in rects.iter().enumerate() {
+        assert!(
+            within(*rect, area),
+            "{what}: {key} {rect:?} leaves {area:?}"
+        );
+        for (other, r) in &rects[..i] {
+            assert!(
+                !overlap(*rect, *r),
+                "{what}: {key} {rect:?} covers {other} {r:?}"
+            );
+        }
+    }
+}
+
+fn assert_audit_clean(rt: &Runtime<PiluzViewState>, what: &str) {
+    let issues = rt.a11y_audit_with(&A11yAuditOptions::all());
+    assert!(issues.is_empty(), "{what}: {issues:?}");
+}
+
+#[test]
+fn a_full_emoji_picker_scrolls_inside_its_box() {
+    let mut app = demo_daily_driver_app_state();
+    app.accounts[0].set_custom_emoji(
+        (0..120)
+            .map(|i| CustomEmoji {
+                id: i.to_string(),
+                name: format!("custom_emoji_number_{i}"),
+                source_url: format!("/user_avatars/2/emoji/images/{i}.png"),
+                deactivated: false,
+            })
+            .collect(),
+    );
+    let mut v = PiluzViewState::from_app_state(&app);
+    v.open_emoji_picker(EmojiPickerTarget::Composer);
+    let mut rt = sized(v, SHORT);
+    let picker = element(&rt, "emoji-picker").rect;
+    let search = element(&rt, "emoji-search").rect;
+    let scroll = element(&rt, "emoji-scroll").rect;
+    println!("picker {picker:?}, search {search:?}, scroll {scroll:?}");
+    assert!(search[3] >= 29.5, "search {search:?}");
+    assert!(picker[3] <= 260.5, "picker {picker:?}");
+    assert!(scroll[3] >= 150.0, "scroll {scroll:?}");
+    assert_apart(
+        &rt,
+        "picker",
+        picker,
+        &["emoji-header", "emoji-search", "emoji-scroll"],
+    );
+    let window = [0.0, 0.0, SHORT.0, SHORT.1];
+    assert_apart(
+        &rt,
+        "window",
+        window,
+        &[
+            "emoji-picker",
+            "composer/body",
+            "controls/attach",
+            "controls/emoji",
+            "controls/send",
+        ],
+    );
+    assert_audit_clean(&rt, "emoji picker");
+
+    let last = format!("emoji-grid/emoji-{}", EMOJI_PICKER_LIMIT - 1);
+    assert!(!within(element(&rt, &last).rect, scroll));
+    let (x, y) = (scroll[0] + scroll[2] / 2.0, scroll[1] + scroll[3] / 2.0);
+    rt.pointer_move(x, y);
+    for _ in 0..20 {
+        rt.wheel(x, y, -120.0);
+        frames(&mut rt, 2);
+    }
+    assert!(within(element(&rt, &last).rect, scroll));
+    assert_eq!(element(&rt, "emoji-search").rect, search);
+    tap(&mut rt, &last);
+    assert!(rt.state.emoji_picker.is_none(), "the last emoji is picked");
+
+    // A search with one result does not leave an empty box behind.
+    rt.update(|s, _tx| {
+        s.open_emoji_picker(EmojiPickerTarget::Composer);
+        if let Some(picker) = &mut s.emoji_picker {
+            picker.search.replace_text("rocket");
+        }
+    });
+    settle(&mut rt);
+    let picker = element(&rt, "emoji-picker").rect;
+    assert!((100.0..=130.0).contains(&picker[3]), "{picker:?}");
+}
+
+/// A Conversation with a file picker error and an uploaded file's link in the composer.
+fn tiled(locale: &str) -> PiluzViewState {
+    let mut v = busy_header(locale);
+    let unavailable = crate::i18n::t!(v.tr(), "composer.attach_unavailable");
+    v.composer.attach_error = Some(unavailable.to_owned());
+    v.composer.body = TextEdit::new(format!(
+        "[piluz-upload-test.png](/user_uploads/26/{}/piluz-upload-test.png)",
+        "p_A9-4oFn1JnAxRkInjuJS".repeat(4)
+    ));
+    v
+}
+
+#[test]
+fn everything_fits_in_a_tiled_window_in_every_locale() {
+    let window = [0.0, 0.0, TILED.0, TILED.1];
+    for locale in supported_locales() {
+        let rt = sized(tiled(locale), TILED);
+        assert!(rt.find("panes/sidebar").is_none(), "{locale}");
+        assert_apart(
+            &rt,
+            locale,
+            window,
+            &[
+                "org-rail",
+                "conversation-header/controls/heading",
+                "conversation-header/controls/mark-read",
+                "auto-mark-read",
+                "search/search-input",
+                "search-clear",
+                "attach-error/text",
+                "attach-error/dismiss",
+                "composer/body",
+                "controls/attach",
+                "controls/emoji",
+                "controls/hint",
+                "controls/send",
+                "status-bar",
+            ],
+        );
+        let banner = element(&rt, "attach-error").rect;
+        assert_apart(
+            &rt,
+            locale,
+            banner,
+            &["attach-error/text", "attach-error/dismiss"],
+        );
+        // Every message row, too.
+        for e in rt.elements() {
+            let [x, _, w, _] = e.rect;
+            if !e.exiting && e.path.contains("message-rows/") && e.path.contains("/meta") {
+                assert!(
+                    x >= -0.5 && x + w <= TILED.0 + 0.5,
+                    "{locale}: {} {:?}",
+                    e.path,
+                    e.rect
+                );
+            }
+        }
+        assert_audit_clean(&rt, locale);
+        if *locale == "en" {
+            for key in [
+                "attach-error/text",
+                "attach-error/dismiss",
+                "composer/body",
+                "controls/attach",
+                "controls/emoji",
+                "controls/send",
+                "conversation",
+            ] {
+                println!("{key} {:?}", element(&rt, key).rect);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_sidebar_takes_turns_with_the_conversation_in_a_tiled_window() {
+    let mut rt = sized(tiled("en"), TILED);
+    rt.click("toggle-sidebar");
+    assert!(rt.find("panes/conversation").is_none());
+    let [x, _, w, _] = element(&rt, "panes/sidebar").rect;
+    assert!((x + w - TILED.0).abs() < 0.5, "{x} {w}");
+    assert_audit_clean(&rt, "sidebar");
+    rt.click("toggle-sidebar");
+    assert!(rt.find("panes/sidebar").is_none());
+    assert!(rt.find("panes/conversation").is_some());
+
+    // Picking a view goes back to the pane that shows it.
+    rt.click("toggle-sidebar");
+    rt.click("view-inbox");
+    assert_eq!(
+        rt.state.pending_actions.last(),
+        Some(&UiAction::OpenView(ActiveView::Inbox))
+    );
+    assert!(rt.find("panes/sidebar").is_none());
+
+    // A wide window shows both until the user hides the sidebar.
+    let mut rt = sized(busy_header("en"), SHORT);
+    assert!(rt.find("panes/sidebar").is_some());
+    rt.click("toggle-sidebar");
+    assert!(rt.find("panes/sidebar").is_none());
+    rt.click("toggle-sidebar");
+    assert!(rt.find("panes/sidebar").is_some() && rt.find("panes/conversation").is_some());
 }

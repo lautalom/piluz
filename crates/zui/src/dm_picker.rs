@@ -11,6 +11,7 @@ use rune::{Align, Color, Direction, El, ScrollSpec, TextEdit, Tx, col, el, row, 
 use zmodel::{ConversationKey, UserId};
 
 use crate::composer::action_button;
+use crate::fold::fold_for_search;
 use crate::i18n::{Tr, t};
 use crate::shortcuts::layer_key;
 use crate::state::{HasViewState, PiluzViewState};
@@ -54,14 +55,15 @@ impl DmPickerState {
     }
 }
 
-/// The people whose name contains `query`, ignoring case, at most [`DM_PICKER_LIMIT`]. Names
-/// that start with it come first; within each group the order of `users` stays.
+/// The people whose name contains `query`, ignoring case and accents, at most
+/// [`DM_PICKER_LIMIT`]. Names that start with it come first; within each group the order of
+/// `users` stays.
 fn matching<'a>(users: &'a [DmPickerUser], query: &str) -> Vec<&'a DmPickerUser> {
-    let query = query.trim().to_lowercase();
+    let query = fold_for_search(query.trim());
     let mut prefix = Vec::new();
     let mut rest = Vec::new();
     for user in users {
-        let name = user.full_name.to_lowercase();
+        let name = fold_for_search(&user.full_name);
         if name.starts_with(&query) {
             prefix.push(user);
         } else if name.contains(&query) {
@@ -105,15 +107,24 @@ fn labels(tr: Tr, users: &[DmPickerUser], me: Option<UserId>) -> BTreeMap<UserId
         .collect()
 }
 
-fn toggle(v: &mut PiluzViewState, id: UserId) {
-    let Some(picker) = v.dm_picker.as_mut() else {
-        return;
-    };
-    match picker.selected.iter().position(|&u| u == id) {
-        Some(i) => {
-            picker.selected.remove(i);
+/// Selects `id`, clearing the search that found them, or takes them out of the selection. Focus
+/// goes back to the search field, so the next name can be typed straight away and a Space in it
+/// does not press the row again.
+fn toggle<S: HasViewState>(id: UserId) -> impl Fn(&mut S, &mut Tx) + 'static {
+    move |s: &mut S, tx: &mut Tx| {
+        let Some(picker) = s.view_state_mut().dm_picker.as_mut() else {
+            return;
+        };
+        match picker.selected.iter().position(|&u| u == id) {
+            Some(i) => {
+                picker.selected.remove(i);
+            }
+            None => {
+                picker.selected.push(id);
+                picker.search.replace_text(String::new());
+            }
         }
-        None => picker.selected.push(id),
+        tx.focus(SEARCH, false);
     }
 }
 
@@ -197,7 +208,7 @@ fn chip<S: HasViewState>(p: &Palette, tr: Tr, id: UserId, label: &str) -> El {
         .fill(p.accent.alpha(0.2))
         .border(1.0, p.accent)
         .hover(p.raised)
-        .on_press(move |s: &mut S| toggle(s.view_state_mut(), id))
+        .on_press(toggle::<S>(id))
         .child(
             text(label.to_owned())
                 .key("name")
@@ -235,7 +246,7 @@ fn person<S: HasViewState>(p: &Palette, id: UserId, label: &str, selected: bool)
             Color::TRANSPARENT
         })
         .hover(p.raised)
-        .on_press(move |s: &mut S| toggle(s.view_state_mut(), id))
+        .on_press(toggle::<S>(id))
         .child(
             text(if selected { "[x]" } else { "[ ]" })
                 .key("box")

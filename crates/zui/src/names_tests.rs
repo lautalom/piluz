@@ -8,7 +8,7 @@ use zmodel::{
 };
 
 use crate::tests::Live;
-use crate::{DEMO_REALM, demo_daily_driver_app_state};
+use crate::{DEMO_REALM, EmojiPickerTarget, demo_daily_driver_app_state};
 
 const ME: UserId = UserId(10);
 const IAGO: UserId = UserId(8);
@@ -100,6 +100,52 @@ fn reaction_images_are_referenced_once_and_drawn_once_decoded() {
     }
     assert_eq!(live.text(&pill(thumb, "emoji")).as_deref(), Some("👍"));
     assert_eq!(live.text(&pill(shipit, "count")).as_deref(), Some("1"));
+}
+
+#[test]
+fn the_open_picker_references_and_draws_custom_emoji_images() {
+    let mut app = demo_daily_driver_app_state();
+    app.accounts[0].set_custom_emoji(vec![
+        emoji("9", "parrot", "/user_avatars/2/emoji/images/9.png", false),
+        emoji("3", "unsafe", "javascript:alert(1)", false),
+        emoji("7", "retired", CDN, true),
+    ]);
+    let mut live = Live::new(app);
+    let parrot = format!("{DEMO_REALM}user_avatars/2/emoji/images/9.png");
+    let closed = live.rt.state.referenced_media_urls();
+    assert!(!closed.contains(&parrot));
+
+    live.rt.click("composer/controls/emoji");
+    let mut opened = closed.clone();
+    opened.push(parrot.clone());
+    assert_eq!(live.rt.state.referenced_media_urls(), opened);
+    let cell = |part: &str| format!("emoji-grid/emoji-0/{part}");
+    assert_eq!(live.text(&cell("glyph")).as_deref(), Some(":parrot:"));
+    assert!(live.rt.find(&cell("emoji-img")).is_none());
+
+    let pixels = Pixels::from_rgba(1, 1, vec![255; 4]);
+    live.rt.update(move |s, _tx| s.insert_media(parrot, pixels));
+    live.rt.frame(1.0 / 60.0);
+    assert!(live.rt.find(&cell("emoji-img")).is_some());
+    assert!(live.rt.find(&cell("glyph")).is_none());
+    assert_eq!(live.rt.find_all_by_role("button", "parrot").len(), 1);
+    assert_eq!(
+        live.text("emoji-grid/emoji-1/glyph").as_deref(),
+        Some(":unsafe:")
+    );
+    let shown = format!("{:?}", live.rt.state.picker_emoji());
+    assert!(!shown.contains("http"), "{shown}");
+
+    // A search narrows what is requested, and a closed picker requests nothing.
+    if let Some(picker) = &mut live.rt.state.emoji_picker {
+        assert_eq!(picker.target, EmojiPickerTarget::Composer);
+        picker.search.replace_text("rocket");
+    }
+    assert_eq!(live.rt.state.referenced_media_urls(), closed);
+    live.rt.state.open_emoji_picker(EmojiPickerTarget::Composer);
+    assert_eq!(live.rt.state.referenced_media_urls(), opened);
+    live.rt.state.emoji_picker = None;
+    assert_eq!(live.rt.state.referenced_media_urls(), closed);
 }
 
 #[test]

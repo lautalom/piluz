@@ -13,6 +13,7 @@ use zrender::{Block, Inline, RenderDoc};
 
 use crate::composer::{ComposerMode, ComposerState, EditBoxState, EmojiPickerState, PendingUpload};
 use crate::dm_picker::{DmPickerState, DmPickerUser};
+use crate::emoji::EmojiEntry;
 use crate::i18n::{self, DEFAULT_LOCALE, Tr, t};
 
 /// Topics listed per Channel in the sidebar, most recent first.
@@ -576,6 +577,9 @@ pub struct PiluzViewState {
     /// `conversation.messages`.
     pub selected_message_index: Option<usize>,
     pub show_shortcuts_help: bool,
+    /// Whether the user opened or closed the sidebar. `None` shows it when the window is wide
+    /// enough.
+    pub sidebar_open: Option<bool>,
     /// Unread messages that were on screen while auto-mark-read was on, waiting for `app` to
     /// drain them with [`PiluzViewState::drain_seen_messages`].
     pub pending_seen_messages: Vec<MessageId>,
@@ -640,6 +644,7 @@ impl Default for PiluzViewState {
             search_synced: None,
             selected_message_index: None,
             show_shortcuts_help: false,
+            sidebar_open: None,
             pending_seen_messages: Vec::new(),
             widget_drafts: BTreeMap::new(),
             last_visible_rows: None,
@@ -719,6 +724,7 @@ impl fmt::Debug for PiluzViewState {
             .field("search_len", &self.search.text.len())
             .field("selected_message_index", &self.selected_message_index)
             .field("show_shortcuts_help", &self.show_shortcuts_help)
+            .field("sidebar_open", &self.sidebar_open)
             .field("pending_seen_messages", &self.pending_seen_messages.len())
             .field("widget_drafts", &self.widget_drafts.len())
             .field("locale", &self.locale)
@@ -974,6 +980,14 @@ impl PiluzViewState {
         self.last_visible_rows = None;
     }
 
+    /// Closes a sidebar the user opened, which in a narrow window covers the Conversation. A
+    /// wide window shows it either way.
+    pub(crate) fn leave_sidebar(&mut self) {
+        if self.sidebar_open == Some(true) {
+            self.sidebar_open = None;
+        }
+    }
+
     /// Messages that scrolled into view while auto-mark-read was on, for `app` to mark read.
     pub fn drain_seen_messages(&mut self) -> Vec<MessageId> {
         std::mem::take(&mut self.pending_seen_messages)
@@ -1156,7 +1170,7 @@ impl PiluzViewState {
 
     /// Every image URL the open Conversation's messages reference, each once, in message
     /// order: block images, link preview thumbnails, custom emoji, inline images, and custom
-    /// emoji reactions.
+    /// emoji reactions. While the emoji picker is open, the custom emoji it lists follow.
     pub fn referenced_media_urls(&self) -> Vec<String> {
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
@@ -1170,6 +1184,9 @@ impl PiluzViewState {
             for url in m.reactions.iter().filter_map(|r| r.image_url.as_deref()) {
                 add(url);
             }
+        }
+        for url in self.picker_emoji().iter().filter_map(EmojiEntry::image_url) {
+            add(url);
         }
         out
     }

@@ -13,6 +13,7 @@ mod composer;
 mod demo;
 mod dm_picker;
 mod emoji;
+mod fold;
 mod i18n;
 mod login;
 mod render_doc;
@@ -51,7 +52,7 @@ pub use demo::{
     demo_rtl_app_state, demo_write_app_state,
 };
 pub use dm_picker::{DM_PICKER_LIMIT, DmPickerState, DmPickerUser};
-pub use emoji::{EmojiEntry, UNICODE_EMOJI, UnicodeEmoji, search_emoji};
+pub use emoji::{CustomEmojiEntry, EmojiEntry, UNICODE_EMOJI, UnicodeEmoji, search_emoji};
 pub use i18n::{
     DEFAULT_LOCALE, is_rtl_locale, negotiate_locale, resolve_locale, supported_locales,
 };

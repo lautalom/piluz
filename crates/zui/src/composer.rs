@@ -11,8 +11,8 @@ use std::fmt;
 use std::path::PathBuf;
 
 use rune::{
-    Align, Direction, El, FileDialogOptions, Key, KeyEvent, TextEdit, Tx, col, el, row, text,
-    text_input,
+    Align, Direction, El, FileDialogOptions, Key, KeyEvent, ScrollSpec, SurfaceFit, TextEdit, Tx,
+    col, el, row, text, text_input,
 };
 use zmodel::{
     AccountId, AccountState, AppState, ChannelId, ConnectionState, ConversationKey, DraftKey,
@@ -23,7 +23,7 @@ use crate::autocomplete::{
     AutocompleteSources, Suggestion, Trigger, WILDCARDS, apply_suggestion, detect_trigger,
     replace_range, suggestions,
 };
-use crate::emoji::{EmojiEntry, search_emoji};
+use crate::emoji::{CustomEmojiEntry, EmojiEntry, search_emoji};
 use crate::i18n::{Tr, t};
 use crate::state::{HasViewState, PiluzViewState};
 use crate::theme::{BODY, HEADING, Palette, SMALL};
@@ -215,6 +215,8 @@ pub struct EditBoxState {
     pub text: TextEdit,
     /// The text last sent as `UpdateEditContent`, or loaded from the model.
     pub last_emitted_edit: String,
+    /// The box opened with its text and has not been given focus yet.
+    pub(crate) pending_focus: bool,
 }
 
 impl fmt::Debug for EditBoxState {
@@ -257,7 +259,14 @@ fn build_sources(acct: &AccountState) -> AutocompleteSources {
             .iter()
             .map(|(id, topics)| (*id, topics.iter().map(|t| t.name.clone()).collect()))
             .collect(),
-        custom_emoji: acct.active_custom_emoji().cloned().collect(),
+        custom_emoji: acct
+            .active_custom_emoji()
+            .map(|e| CustomEmojiEntry {
+                id: e.id.clone(),
+                name: e.name.clone(),
+                image_url: acct.resolve_custom_emoji_url("realm_emoji", &e.id, &e.name),
+            })
+            .collect(),
     }
 }
 
@@ -270,6 +279,20 @@ impl PiluzViewState {
     /// Files attached since the last call, for `app` to upload.
     pub fn drain_uploads(&mut self) -> Vec<PendingUpload> {
         std::mem::take(&mut self.pending_uploads)
+    }
+
+    /// Whether an edit box has opened with its text since the last call. The caller then focuses
+    /// `"edit-input"`: the text arrives between frames, where no view handler can ask for focus.
+    pub fn take_focus_edit_input(&mut self) -> bool {
+        std::mem::take(&mut self.edit_box.pending_focus)
+    }
+
+    /// Whether the message being edited is in the open list, with its text loaded or not. The
+    /// model keeps an edit open when the user moves to another view.
+    pub(crate) fn edit_box_shown(&self) -> bool {
+        self.edit_box
+            .message_id
+            .is_some_and(|id| self.conversation.messages.iter().any(|m| m.id == id))
     }
 
     /// Queues `EditDraft`, `SetNewTopicName`, and `UpdateEditContent` for text that changed
@@ -412,6 +435,7 @@ impl PiluzViewState {
 
     /// Switches the composer to a new Topic in `channel_id`, loading any saved Draft for it.
     pub fn enter_new_topic(&mut self, channel_id: ChannelId, channel_name: String) {
+        self.leave_sidebar();
         self.composer.mode = Some(ComposerMode::NewTopic {
             channel_id,
             channel_name,
@@ -443,6 +467,18 @@ impl PiluzViewState {
                 });
             }
         }
+    }
+
+    /// The emoji the open picker lists for its search, or none while it is closed.
+    pub(crate) fn picker_emoji(&self) -> Vec<EmojiEntry> {
+        let Some(picker) = &self.emoji_picker else {
+            return Vec::new();
+        };
+        search_emoji(
+            &picker.search.text,
+            &self.composer.sources.custom_emoji,
+            EMOJI_PICKER_LIMIT,
+        )
     }
 
     /// Opens the emoji picker for `target`, replacing any open one.
@@ -586,7 +622,14 @@ impl PiluzViewState {
             if eb.text.text != content {
                 eb.text.replace_text(content.clone());
             }
+            if message_id.is_some() && !loading {
+                eb.text.set_caret(content.len());
+                eb.pending_focus = true;
+            }
             eb.last_emitted_edit = content;
+        }
+        if message_id.is_none() {
+            eb.pending_focus = false;
         }
         eb.message_id = message_id;
         eb.loading = loading;
@@ -653,6 +696,7 @@ fn banner(p: &Palette, key: &'static str, role: &'static str, message: &str, dan
         .role(role)
         .label(message.to_owned())
         .w_full()
+        .flex_wrap()
         .min_h(30.0)
         .px(10.0)
         .py(4.0)
@@ -667,8 +711,9 @@ fn banner(p: &Palette, key: &'static str, role: &'static str, message: &str, dan
                 .font(SMALL)
                 .color(p.text)
                 .grow(1.0)
-                .min_w(0.0)
-                .wrap()
+                // Next to too little text, the button wraps onto a line of its own.
+                .min_w_frac(0.6)
+                .wrap_anywhere()
                 .a11y_hidden(),
         )
 }
@@ -873,19 +918,25 @@ fn picker_search<S: HasViewState>(s: &mut S) -> Option<&mut TextEdit> {
 pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
     let picker = v.emoji_picker.as_ref()?;
     let tr = v.tr();
-    let results = search_emoji(
-        &picker.search.text,
-        &v.composer.sources.custom_emoji,
-        EMOJI_PICKER_LIMIT,
-    );
     let title = match picker.target {
         EmojiPickerTarget::Composer => t!(tr, "composer.insert_emoji"),
         EmojiPickerTarget::Reaction(_) => t!(tr, "message.react"),
     };
-    let cells = results.into_iter().enumerate().map(|(i, entry)| {
-        let shown = entry
-            .glyph()
-            .map_or_else(|| format!(":{}:", entry.name()), str::to_owned);
+    let cells = v.picker_emoji().into_iter().enumerate().map(|(i, entry)| {
+        let shown = match entry.image_url().and_then(|url| v.media.get(url)) {
+            Some(px) => el()
+                .key("emoji-img")
+                .size(20.0, 20.0)
+                .pixels_fit(px, SurfaceFit::Fit),
+            None => text(
+                entry
+                    .glyph()
+                    .map_or_else(|| format!(":{}:", entry.name()), str::to_owned),
+            )
+            .key("glyph")
+            .font(HEADING)
+            .color(p.text),
+        };
         let label = entry.name().to_owned();
         el().key(format!("emoji-{i}"))
             .role("button")
@@ -898,13 +949,7 @@ pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
             .center()
             .hover(p.raised)
             .on_press(move |s: &mut S| s.view_state_mut().pick_emoji(&entry))
-            .child(
-                text(shown)
-                    .key("glyph")
-                    .font(HEADING)
-                    .color(p.text)
-                    .a11y_hidden(),
-            )
+            .child(shown.a11y_hidden())
     });
     let search = text_input(&picker.search, BODY)
         .key("emoji-search")
@@ -916,6 +961,7 @@ pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
         .dir(Direction::Ltr)
         .w_full()
         .h(30.0)
+        .shrink_by(0.0)
         .px(8.0)
         .align_y(Align::Center)
         .radius(6.0)
@@ -949,6 +995,7 @@ pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
                 row()
                     .key("emoji-header")
                     .w_full()
+                    .shrink_by(0.0)
                     .gap(8.0)
                     .center_y()
                     .justify_between()
@@ -965,13 +1012,22 @@ pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
                     ),
             )
             .child(search)
+            // As tall as its rows, until the picker reaches its height limit.
             .child(
-                row()
-                    .key("emoji-grid")
+                col()
+                    .key("emoji-scroll")
                     .w_full()
-                    .flex_wrap()
-                    .gap(2.0)
-                    .children(cells),
+                    .shrink()
+                    .min_h(0.0)
+                    .scroll(ScrollSpec::default())
+                    .child(
+                        row()
+                            .key("emoji-grid")
+                            .w_full()
+                            .flex_wrap()
+                            .gap(2.0)
+                            .children(cells),
+                    ),
             ),
     )
 }
@@ -997,8 +1053,12 @@ fn attach<S: HasViewState>(s: &mut S, tx: &mut Tx) {
                     v.composer.attach_error = None;
                     v.pending_uploads.push(PendingUpload { key, path });
                 }
-                Ok(None) => {}
-                Err(e) => v.composer.attach_error = Some(e.to_string()),
+                Ok(None) => v.composer.attach_error = None,
+                // Rune's error text is for developers.
+                Err(_) => {
+                    v.composer.attach_error =
+                        Some(t!(v.tr(), "composer.attach_unavailable").to_owned());
+                }
             }
         },
     );
@@ -1107,6 +1167,9 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .dir(Direction::Auto)
         .color(p.text)
         .w_full()
+        .min_w(0.0)
+        // An upload's link is one long word.
+        .wrap_anywhere()
         .min_h(40.0)
         .max_h(200.0)
         .px(12.0)
@@ -1135,6 +1198,7 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let controls = row()
         .key("controls")
         .w_full()
+        .flex_wrap()
         .gap(6.0)
         .center_y()
         .child(
@@ -1172,12 +1236,16 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 }
             }),
         )
-        .child(el().key("spacer").grow(1.0))
+        // Takes the space between the buttons, and gives it up first.
         .child(
             text(t!(tr, "composer.newline_hint"))
                 .key("hint")
                 .font(SMALL)
-                .color(p.text_faint),
+                .color(p.text_faint)
+                .align(Align::End)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
         )
         .child(
             small_button(

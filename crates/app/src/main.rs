@@ -67,10 +67,14 @@ fn initial_host() -> AppHost {
     }
 }
 
-fn poll(host: &mut AppHost, _now: f64, _tx: &mut Tx) -> bool {
+fn poll(host: &mut AppHost, _now: f64, tx: &mut Tx) -> bool {
     // Both run every time: `poll_math` also flushes renders a full queue held back.
     let host_changed = host.poll_once();
     let math_changed = host.poll_math();
+    // Someone who went on to type in another field keeps it.
+    if host.view.take_focus_edit_input() && !tx.text_focused() {
+        tx.focus_when_shown("edit-input", false);
+    }
     host_changed || math_changed
 }
 
@@ -126,7 +130,140 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
+    use rune::{Env, Key, KeyEvent, Runtime};
+    use zmock::{FEATURE_LEVEL_13_5, MockConfig, MockServer};
+    use zmodel::{ActiveView, ConnectionState, MessageId};
+
     use super::*;
+
+    type Window = Runtime<AppHost>;
+
+    /// One turn of the window's loop: the poll hook, then a frame.
+    fn turn(ui: &mut Window) {
+        ui.update(|host, tx| {
+            poll(host, 0.0, tx);
+        });
+        ui.frame(1.0 / 60.0);
+    }
+
+    fn wait_for(ui: &mut Window, what: &str, done: impl Fn(&Window) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done(ui) {
+            assert!(Instant::now() < deadline, "{what}: timed out");
+            turn(ui);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Each key gets a turn, as it does when typed by hand.
+    fn type_text(ui: &mut Window, s: &str) {
+        for c in s.chars() {
+            ui.key(KeyEvent::from(Key::Text(c.to_string())));
+            turn(ui);
+        }
+        // The poll that sends the last key to the model.
+        turn(ui);
+    }
+
+    /// Signs in to a mock server and opens the edit box of the user's own newest message, whose
+    /// text is still on its way.
+    fn editing_window(
+        rt: &tokio::runtime::Runtime,
+        data: &std::path::Path,
+    ) -> Result<(MockServer, Window, MessageId), Box<dyn std::error::Error>> {
+        let mut config = MockConfig::new(FEATURE_LEVEL_13_5);
+        config.poll_wait = Duration::from_millis(500);
+        let (email, api_key, me) = (
+            config.username.clone(),
+            config.api_key.clone(),
+            config.user_id,
+        );
+        let server = rt.block_on(MockServer::spawn(config))?;
+        let own = MessageId(server.post_as(
+            me,
+            "Mock User",
+            5,
+            "edit-focus",
+            "<p>lunch at noon</p>",
+            &["read"],
+        ));
+
+        let secrets = Arc::new(zplatform::MemorySecretStore::new());
+        let mut host = AppHost::new_offline(data.to_path_buf(), secrets);
+        host.start_runtime(Some(Arc::new(|| {})));
+        let login = &mut host.view.login;
+        login.realm_url.replace_text(server.url().as_str());
+        login.email.replace_text(email);
+        login.api_key.replace_text(api_key);
+        host.view.pending_login = login.submission();
+        let mut ui = Runtime::new(host, app::view, (1100.0, 760.0), Env::new(true, 1.0));
+
+        let edit = format!("m{}/meta/actions/edit", own.0);
+        wait_for(&mut ui, "sign-in", |ui| {
+            let online = ui
+                .state
+                .app_state
+                .active()
+                .is_some_and(|a| a.connection == ConnectionState::Connected);
+            online && ui.find(&edit).is_some()
+        });
+        ui.settle_all();
+        ui.click(&edit);
+        turn(&mut ui);
+        // The server may have answered already, but only a later poll can apply the answer.
+        assert!(ui.state.view.edit_box.loading);
+        assert_eq!(ui.state.view.edit_box.message_id, Some(own));
+        Ok((server, ui, own))
+    }
+
+    #[test]
+    fn the_edit_box_takes_typing_as_soon_as_its_text_arrives()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rt = tokio::runtime::Runtime::new()?;
+        let data = tempfile::tempdir()?;
+        let (_server, mut ui, own) = editing_window(&rt, data.path())?;
+        let view = ui.state.view.active_view.clone();
+        assert!(matches!(view, Some(ActiveView::Conversation(_))));
+
+        // `i` opens the Inbox when no edit is under way. It also drops the focus request the
+        // Edit button made.
+        ui.key(KeyEvent::from(Key::Text("i".to_owned())));
+        ui.frame(1.0 / 60.0);
+        assert!(ui.state.view.edit_box.loading);
+        assert!(ui.state.view.pending_actions.is_empty());
+        wait_for(&mut ui, "edit text", |ui| !ui.state.view.edit_box.loading);
+        assert_eq!(ui.state.view.active_view, view);
+
+        ui.frame(1.0 / 60.0);
+        type_text(&mut ui, " (edited)");
+        assert!(ui.find(&format!("m{}/edit/edit-input", own.0)).is_some());
+        assert_eq!(ui.state.view.edit_box.text.text, "lunch at noon (edited)");
+        assert_eq!(ui.state.view.active_view, view);
+        let saved = ui.state.app_state.active().and_then(|a| a.editing.as_ref());
+        assert_eq!(
+            saved.map(|e| e.content.0.as_str()),
+            Some("lunch at noon (edited)")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_arriving_edit_text_does_not_take_focus_from_the_composer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rt = tokio::runtime::Runtime::new()?;
+        let data = tempfile::tempdir()?;
+        let (_server, mut ui, _) = editing_window(&rt, data.path())?;
+        ui.click("composer/body");
+        ui.key(KeyEvent::from(Key::Text("h".to_owned())));
+        ui.frame(1.0 / 60.0);
+        wait_for(&mut ui, "edit text", |ui| !ui.state.view.edit_box.loading);
+        type_text(&mut ui, "i");
+        assert_eq!(ui.state.view.composer.body.text, "hi");
+        assert_eq!(ui.state.view.edit_box.text.text, "lunch at noon");
+        Ok(())
+    }
 
     #[test]
     fn flags_match_alone_or_with_an_inline_value() {

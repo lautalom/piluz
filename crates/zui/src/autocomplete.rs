@@ -7,9 +7,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use zmodel::{ChannelId, CustomEmoji, UserId};
+use zmodel::{ChannelId, UserId};
 
-use crate::emoji::search_emoji;
+use crate::emoji::{CustomEmojiEntry, search_emoji};
+use crate::fold::fold_for_search;
 
 /// Wildcard mentions offered after the matching users.
 pub const WILDCARDS: &[(&str, &str)] = &[
@@ -102,7 +103,7 @@ pub struct AutocompleteSources {
     pub channels: Vec<(ChannelId, String)>,
     /// Known Topic names per Channel, most recent first.
     pub topics: BTreeMap<ChannelId, Vec<String>>,
-    pub custom_emoji: Vec<CustomEmoji>,
+    pub custom_emoji: Vec<CustomEmojiEntry>,
 }
 
 impl fmt::Debug for AutocompleteSources {
@@ -215,13 +216,13 @@ pub fn detect_trigger(text: &str, caret: usize) -> Option<Trigger> {
     None
 }
 
-/// How well `name` matches the lowercased `query`: 0 exact, 1 prefix, 2 prefix of a later
+/// How well `name` matches the folded `query`, ignoring case and accents: 0 exact, 1 prefix, 2 prefix of a later
 /// word, 3 any other substring, `None` for no match. An empty query matches everything at 0.
 fn rank(name: &str, query: &str) -> Option<u8> {
     if query.is_empty() {
         return Some(0);
     }
-    let name = name.to_lowercase();
+    let name = fold_for_search(name);
     if name == query {
         Some(0)
     } else if name.starts_with(query) {
@@ -327,11 +328,19 @@ fn topic_suggestions(
     sources: &AutocompleteSources,
     limit: usize,
 ) -> Vec<Suggestion> {
-    let channel = channel.to_lowercase();
+    let lower = channel.to_lowercase();
+    let folded = fold_for_search(channel);
+    // `#diseño>` means that Channel even when a `#diseno` exists too.
     let Some((id, name)) = sources
         .channels
         .iter()
-        .find(|(_, name)| name.to_lowercase() == channel)
+        .find(|(_, name)| name.to_lowercase() == lower)
+        .or_else(|| {
+            sources
+                .channels
+                .iter()
+                .find(|(_, name)| fold_for_search(name) == folded)
+        })
     else {
         return Vec::new();
     };
@@ -377,12 +386,12 @@ pub fn suggestions(
     sources: &AutocompleteSources,
     limit: usize,
 ) -> Vec<Suggestion> {
-    let query = trigger.query.to_lowercase();
+    let query = fold_for_search(&trigger.query);
     match &trigger.kind {
         TriggerKind::Mention { silent } => mention_suggestions(*silent, &query, sources, limit),
         TriggerKind::Channel => channel_suggestions(&query, sources, limit),
         TriggerKind::Topic { channel } => topic_suggestions(channel, &query, sources, limit),
-        TriggerKind::Emoji => emoji_suggestions(&query, sources, limit),
+        TriggerKind::Emoji => emoji_suggestions(&trigger.query, sources, limit),
     }
 }
 
@@ -445,11 +454,10 @@ mod tests {
                 (ChannelId(11), "dev-ops".to_owned()),
             ],
             topics,
-            custom_emoji: vec![CustomEmoji {
+            custom_emoji: vec![CustomEmojiEntry {
                 id: "2".to_owned(),
                 name: "shipit".to_owned(),
-                source_url: "/user_avatars/2/emoji/images/2.png".to_owned(),
-                deactivated: false,
+                image_url: None,
             }],
         }
     }
@@ -646,6 +654,47 @@ mod tests {
         assert_eq!(replace_range("éa", 1, 1, "x"), ("xéa".to_owned(), 1));
         assert_eq!(replace_range("ab", 2, 0, "x "), ("abx ".to_owned(), 4));
         assert!(detect_trigger("", 3).is_none());
+    }
+
+    #[test]
+    fn names_match_without_their_accents() {
+        let mut sources = sources();
+        sources.users = [
+            (60, "Iván García"),
+            (61, "Iva\u{301}n Paz"),
+            (62, "Ñandú Pérez"),
+        ]
+        .into_iter()
+        .map(|(id, n)| (UserId(id), n.to_owned()))
+        .collect();
+        sources.channels = vec![
+            (ChannelId(20), "diseno".to_owned()),
+            (ChannelId(21), "Diseño".to_owned()),
+            (ChannelId(22), "Educación".to_owned()),
+        ];
+        sources.topics = [
+            (ChannelId(20), vec!["plain".to_owned()]),
+            (ChannelId(21), vec!["Reunión".to_owned()]),
+            (ChannelId(22), vec!["Matrícula".to_owned()]),
+        ]
+        .into_iter()
+        .collect();
+        let labels = |text: &str| -> Vec<String> {
+            suggestions(&trig(text, text.len()), &sources, 10)
+                .into_iter()
+                .map(|s| s.label)
+                .collect()
+        };
+        for query in ["@ivan garc", "@iván garc", "@garcia"] {
+            assert_eq!(labels(query), ["Iván García"], "{query}");
+        }
+        assert_eq!(labels("@IVA\u{301}N P"), ["Iva\u{301}n Paz"]);
+        assert_eq!(labels("@nandu"), ["Ñandú Pérez"]);
+        assert_eq!(labels("#educacion"), ["Educación"]);
+        assert_eq!(labels("#educacion>matric"), ["Matrícula"]);
+        // Two Channels that differ by an accent stay apart.
+        assert_eq!(labels("#diseño>"), ["Reunión"]);
+        assert_eq!(labels("#diseno>"), ["plain"]);
     }
 
     #[test]

@@ -14,7 +14,7 @@
 //!   With nothing focused it runs first; with focus inside the window it runs at the window
 //!   boundary, after the focused element passed the key on. It handles the chords above plus
 //!   the single-key shortcuts, and checks [`Tx::text_focused`] and the edit box so typing `i`
-//!   or `j` into a text field never fires them.
+//!   or `j` into a text field, or while an edit box is still loading, never fires them.
 
 use rune::{Key, KeyEvent, Tx};
 use zmodel::{ActiveView, ConversationKey, UiAction, VisibilityPolicy};
@@ -24,6 +24,8 @@ use crate::state::{HasViewState, PiluzViewState};
 
 /// Key of the search field in the Conversation pane header.
 pub(crate) const SEARCH_INPUT: &str = "search-input";
+/// Key of the field in a message's edit box.
+pub(crate) const EDIT_INPUT: &str = "edit-input";
 
 /// The keys of one shortcut in the help overlay. Key names that read differently by locale
 /// are looked up when the overlay draws.
@@ -105,8 +107,9 @@ fn select_account(v: &mut PiluzViewState, index: usize) -> bool {
 }
 
 /// Escape closes the innermost open thing: the shortcuts help, the Direct Message picker, the
-/// emoji picker, the autocomplete popup, then the search (cleared, or unfocused when already
-/// empty). Returns false when none of those is open, so Escape keeps its default meaning.
+/// emoji picker, the autocomplete popup, the message edit box, then the search (cleared, or
+/// unfocused when already empty). Returns false when none of those is open, so Escape keeps its
+/// default meaning.
 fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
     if v.show_shortcuts_help {
         v.show_shortcuts_help = false;
@@ -127,8 +130,12 @@ fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
     if v.login.open {
         return false;
     }
+    if v.edit_box_shown() && (tx.focus_within(EDIT_INPUT) || !tx.text_focused()) {
+        v.pending_actions.push(UiAction::CancelEditMessage);
+        return true;
+    }
     let search_focused = tx.focus_within(SEARCH_INPUT);
-    // Escape typed into another field (the composer, an edit box) is that field's.
+    // Escape typed into another field, such as the composer, is that field's.
     if tx.text_focused() && !search_focused {
         return false;
     }
@@ -176,14 +183,9 @@ pub(crate) fn layer_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) 
     if ev.key == Key::Escape {
         return escape(v, tx);
     }
-    // `Tx::text_focused` is false for a read-only field, and the edit box turns read-only
-    // while a save is in flight, so check it by name too.
-    if tx.text_focused()
-        || v.login.open
-        || v.dm_picker.is_some()
-        || v.edit_box.text.focused
-        || tx.focus_within("edit-input")
-    {
+    // An open edit box turns them off wherever focus is: it takes focus only once its text has
+    // loaded, and it is read-only while a save is in flight, when `Tx::text_focused` is false.
+    if tx.text_focused() || v.login.open || v.dm_picker.is_some() || v.edit_box_shown() {
         return false;
     }
     match &ev.key {
@@ -218,6 +220,7 @@ pub(crate) fn open_view(v: &mut PiluzViewState, view: ActiveView) {
     if matches!(v.composer.mode, Some(ComposerMode::NewTopic { .. })) {
         v.leave_new_topic();
     }
+    v.leave_sidebar();
     v.pending_actions.push(UiAction::OpenView(view));
 }
 

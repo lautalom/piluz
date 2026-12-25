@@ -340,7 +340,7 @@ fn submit_search<S: HasViewState>(s: &mut S, _tx: &mut Tx) {
     });
 }
 
-/// The search field with its clear button.
+/// The search field with its clear button. The header sets its width.
 pub(crate) fn search_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
     let clear = (!v.search.text.is_empty()).then(|| {
@@ -354,9 +354,6 @@ pub(crate) fn search_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El
         .key("search")
         .role("search")
         .label(t!(tr, "search.label"))
-        .grow(0.55)
-        .min_w(140.0)
-        .max_w(260.0)
         .gap(4.0)
         .center_y()
         .child(
@@ -365,6 +362,7 @@ pub(crate) fn search_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El
                 .single_line()
                 .label(t!(tr, "search.label"))
                 .placeholder(t!(tr, "search.placeholder"), p.text_faint)
+                .help(t!(tr, "search.help"))
                 .dir(Direction::Auto)
                 .color(p.text)
                 .grow(1.0)

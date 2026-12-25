@@ -1137,7 +1137,8 @@ mod write {
     use rune::{Key, KeyEvent, Mods, Runtime};
     use zmodel::{
         AccountId, AppState, ChannelId, ConnectionState, ConversationKey, DraftKey, DraftText,
-        MessageId, ModelInput, SendFinished, SendState, UiAction, UploadState, reduce,
+        EditMessageState, MessageId, ModelInput, SendFinished, SendState, UiAction, UploadState,
+        reduce,
     };
 
     use super::{GENERAL, Live, frames, runtime};
@@ -1421,7 +1422,7 @@ mod write {
         rt.click("emoji-picker/emoji-search");
         type_text(&mut rt, "tada");
         assert_eq!(rt.find_all_by_role("button", "tada").len(), 1);
-        rt.click("emoji-picker/emoji-grid/emoji-0");
+        rt.click("emoji-picker/emoji-scroll/emoji-grid/emoji-0");
         assert!(rt.state.emoji_picker.is_none());
         assert_eq!(body(&rt), "ship it:tada: ");
 
@@ -1445,7 +1446,7 @@ mod write {
         );
         rt.click("emoji-picker/emoji-search");
         type_text(&mut rt, "rocket");
-        rt.click("emoji-picker/emoji-grid/emoji-0");
+        rt.click("emoji-picker/emoji-scroll/emoji-grid/emoji-0");
         assert_eq!(
             take_actions(&mut rt).last(),
             Some(&UiAction::ToggleReaction {
@@ -1581,6 +1582,122 @@ mod write {
         assert!(
             live.rt.find("m105/body").is_some(),
             "the message shows again"
+        );
+    }
+
+    fn load_edit(live: &mut Live, text: &str) {
+        live.input(ModelInput::RawMessageLoaded {
+            account: account(),
+            message_id: MessageId(105),
+            result: Ok(text.to_owned()),
+        });
+    }
+
+    /// What `app`'s poll does once the edit box has opened.
+    fn focus_edit_input(live: &mut Live) {
+        live.rt.update(|s, tx| {
+            if s.take_focus_edit_input() {
+                tx.focus_when_shown("edit-input", false);
+            }
+        });
+        frames(&mut live.rt, 2);
+    }
+
+    #[test]
+    fn typing_right_after_edit_lands_at_the_end_of_the_message() {
+        // The text is there on the next frame: the button's own focus request is enough.
+        let mut live = Live::new(demo_app_state());
+        live.rt.click("m105/meta/actions/edit");
+        assert_eq!(
+            take_actions(&mut live.rt),
+            [UiAction::BeginEditMessage(MessageId(105))]
+        );
+        live.change(|acct| {
+            acct.editing = Some(EditMessageState {
+                message_id: MessageId(105),
+                loading: false,
+                saving: false,
+                content: DraftText("lunch at noon".to_owned()),
+                error: None,
+            });
+        });
+        type_text(&mut live.rt, " (edited)");
+        assert_eq!(live.rt.state.edit_box.text.text, "lunch at noon (edited)");
+        assert!(
+            take_actions(&mut live.rt)
+                .iter()
+                .all(|a| matches!(a, UiAction::UpdateEditContent(_)))
+        );
+    }
+
+    #[test]
+    fn typing_while_the_edit_box_loads_does_nothing_and_then_edits() {
+        let mut live = Live::new(demo_app_state());
+        let view = live.rt.state.active_view.clone();
+        live.rt.click("m105/meta/actions/edit");
+        live.apply_actions();
+        assert!(live.rt.state.edit_box.loading);
+        assert!(!live.rt.state.take_focus_edit_input(), "nothing to focus");
+        type_text(&mut live.rt, "ia*@jk/rcM?");
+        assert!(live.rt.state.pending_actions.is_empty());
+        assert_eq!(live.rt.state.selected_message_index, None);
+        assert!(!live.rt.state.show_shortcuts_help);
+        assert!(!live.rt.state.search.focused && !live.rt.state.composer.body.focused);
+        assert!(matches!(
+            live.rt.state.composer.mode,
+            Some(ComposerMode::Reply(_))
+        ));
+
+        load_edit(&mut live, "/todo ñandú");
+        focus_edit_input(&mut live);
+        type_text(&mut live.rt, " (edited)");
+        assert_eq!(live.rt.state.edit_box.text.text, "/todo ñandú (edited)");
+        live.apply_actions();
+        assert_eq!(live.rt.state.active_view, view);
+        assert!(!live.rt.state.take_focus_edit_input(), "asked for once");
+    }
+
+    #[test]
+    fn escape_cancels_an_edit_unless_another_field_has_focus() {
+        let mut live = Live::new(demo_app_state());
+        // While the text loads.
+        live.rt.click("m105/meta/actions/edit");
+        live.apply_actions();
+        press(&mut live.rt, Key::Escape);
+        assert_eq!(live.apply_actions(), [UiAction::CancelEditMessage]);
+        assert!(live.rt.state.edit_box.message_id.is_none());
+
+        // With the edit box focused, and only after the emoji picker has closed.
+        live.rt.click("m105/meta/actions/edit");
+        live.apply_actions();
+        load_edit(&mut live, "draft");
+        focus_edit_input(&mut live);
+        live.rt.state.open_emoji_picker(EmojiPickerTarget::Composer);
+        press(&mut live.rt, Key::Escape);
+        assert!(live.rt.state.emoji_picker.is_none());
+        assert!(live.rt.state.pending_actions.is_empty());
+
+        // From the composer it leaves the edit alone.
+        live.rt.click("composer/body");
+        press(&mut live.rt, Key::Escape);
+        assert!(live.rt.state.pending_actions.is_empty());
+        live.rt.click("m105/edit/edit-input");
+        press(&mut live.rt, Key::Escape);
+        assert_eq!(live.apply_actions(), [UiAction::CancelEditMessage]);
+    }
+
+    #[test]
+    fn an_edit_left_open_in_another_view_does_not_block_shortcuts() {
+        let mut live = Live::new(demo_app_state());
+        live.rt.click("m105/meta/actions/edit");
+        live.apply_actions();
+        live.rt.click("view-inbox");
+        live.apply_actions();
+        assert!(live.rt.state.edit_box.message_id.is_some());
+        type_text(&mut live.rt, "a");
+        assert_eq!(
+            take_actions(&mut live.rt),
+            [UiAction::OpenView(zmodel::ActiveView::CombinedFeed)]
         );
     }
 
@@ -1886,6 +2003,36 @@ mod write {
             dropped
         );
         assert!(uploads.iter().all(|u| u.key == open_key()));
+    }
+
+    #[test]
+    fn a_file_picker_error_shows_a_localized_message() {
+        for (locale, expected) in [
+            (
+                "en",
+                "Could not open the file picker. Drag and drop a file into the window instead.",
+            ),
+            (
+                "es",
+                "No se pudo abrir el selector de archivos. Arrastra y suelta un archivo en la \
+                 ventana.",
+            ),
+        ] {
+            let mut v = PiluzViewState::demo_rich();
+            v.set_locale(locale);
+            let mut rt = runtime(v);
+            rt.click("composer/controls/attach");
+            // Rune answers a second dialog with an error while the first is open.
+            rt.click("composer/controls/attach");
+            frames(&mut rt, 2);
+            assert_eq!(rt.state.composer.attach_error.as_deref(), Some(expected));
+            assert!(rt.find("attach-error").is_some());
+
+            // The first dialog did open, so its answer clears the message.
+            assert!(rt.resolve_file_dialog(None).is_ok());
+            frames(&mut rt, 2);
+            assert_eq!(rt.state.composer.attach_error, None);
+        }
     }
 
     #[test]
@@ -2842,7 +2989,8 @@ mod daily_driver {
         tap(&mut live.rt, "m107/meta/actions/react");
         frames(&mut live.rt, 2);
         assert!(live.rt.find("emoji-picker").is_some());
-        live.rt.click("emoji-picker/emoji-grid/emoji-0");
+        live.rt
+            .click("emoji-picker/emoji-scroll/emoji-grid/emoji-0");
         let actions = take(&mut live.rt);
         assert!(
             matches!(

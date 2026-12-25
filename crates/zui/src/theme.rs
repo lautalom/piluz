@@ -71,6 +71,10 @@ pub(crate) fn dark() -> Palette {
 pub(crate) const RAIL_WIDTH: f32 = 64.0;
 pub(crate) const SIDEBAR_WIDTH: f32 = 252.0;
 pub(crate) const HEADER_HEIGHT: f32 = 52.0;
+/// Below this window width the sidebar and the Conversation take turns.
+pub(crate) const NARROW_WINDOW: f32 = 700.0;
+/// Below this pane width the Conversation header puts the search field on a second line.
+pub(crate) const COMPACT_HEADER: f32 = 600.0;
 pub(crate) const STATUS_HEIGHT: f32 = 26.0;
 
 /// Message images are scaled down to fit this box, in points.

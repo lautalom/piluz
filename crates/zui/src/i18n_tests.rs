@@ -262,7 +262,7 @@ fn pane_xs(state: PiluzViewState) -> (f32, f32, f32) {
     let rt = runtime(state);
     (
         rect_of(&rt, "org-rail")[0],
-        rect_of(&rt, "sidebar")[0],
+        rect_of(&rt, "panes/sidebar")[0],
         rect_of(&rt, "conversation")[0],
     )
 }

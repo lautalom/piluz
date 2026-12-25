@@ -138,6 +138,8 @@ pub struct AppHost {
     /// Images being decoded, with the Account they were loaded for and their URL.
     pending_images: Vec<(AccountId, String, Image)>,
     media_dirty: bool,
+    /// The open emoji picker's search text when its images were last requested.
+    picker_search: Option<String>,
     /// Origin of the model clock passed in [`ModelInput::Tick`].
     started_at: Instant,
     /// The typing deadline (model time) the pending wakeup timer is set for, and the handle
@@ -612,6 +614,7 @@ impl AppHost {
             signals_tx: None,
             pending_images: Vec::new(),
             media_dirty: true,
+            picker_search: None,
             started_at: Instant::now(),
             typing_wakeup: None,
             notifier: Arc::new(MemoryNotifier::new()),
@@ -1209,6 +1212,12 @@ impl AppHost {
         }
         // Turning auto-mark-read on re-queues the rows on screen during the projection.
         self.ingest_seen();
+        // Opening the emoji picker or searching in it lists other custom emoji.
+        let picker = self.view.emoji_picker.as_ref();
+        if picker.map(|p| p.search.text.as_str()) != self.picker_search.as_deref() {
+            self.picker_search = picker.map(|p| p.search.text.clone());
+            self.media_dirty = true;
+        }
         // Text edits never change which images the messages reference.
         if full || self.media_dirty {
             self.media_dirty = false;
@@ -2388,10 +2397,10 @@ impl AppHost {
         }
     }
 
-    /// Requests every image the open Conversation shows that is not decoded yet: from the
-    /// disk cache when present, from the server for same-origin uploads and avatars, or without
-    /// credentials for the Organization's custom emoji. Any other URL, such as an external
-    /// image in a message body, is never requested.
+    /// Requests every image the open Conversation or emoji picker shows that is not decoded
+    /// yet: from the disk cache when present, from the server for same-origin uploads and
+    /// avatars, or without credentials for the Organization's custom emoji. Any other URL, such
+    /// as an external image in a message body, is never requested.
     fn request_media(&mut self) {
         if self.image_cache.is_none() {
             return;
@@ -3304,6 +3313,50 @@ mod tests {
         // Account A gets both back from its disk cache.
         m.select(&a);
         assert!(m.shows(&foreign) && m.shows(&upload));
+        Ok(())
+    }
+
+    #[test]
+    fn the_emoji_picker_requests_only_the_images_it_lists() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        let emoji = |id: &str, name: &str, source_url: &str| zmodel::CustomEmoji {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            source_url: source_url.to_owned(),
+            deactivated: false,
+        };
+        let parrot = format!("{}user_avatars/2/emoji/images/1.png", m.realm);
+        let cdn = "https://cdn.zune.test/emoji/2.png".to_owned();
+        if let Some(acct) = m.host.app_state.account_mut(&a) {
+            acct.set_custom_emoji(vec![
+                emoji("1", "parrot", "/user_avatars/2/emoji/images/1.png"),
+                emoji("2", "mate", &cdn),
+            ]);
+        }
+        m.supervise(&a)?;
+        m.host.view.sync_from_app_state(&m.host.app_state);
+        m.host.poll_once();
+        let wanted = |m: &mut MediaHost| -> Vec<bool> {
+            let inflight = &m.res(&a).media_inflight;
+            vec![inflight.contains(&parrot), inflight.contains(&cdn)]
+        };
+        assert_eq!(wanted(&mut m), [false, false], "the picker is closed");
+
+        m.host
+            .view
+            .open_emoji_picker(zui::EmojiPickerTarget::Composer);
+        if let Some(picker) = &mut m.host.view.emoji_picker {
+            picker.search.replace_text("parrot");
+        }
+        m.host.poll_once();
+        assert_eq!(wanted(&mut m), [true, false], "only the match");
+        if let Some(picker) = &mut m.host.view.emoji_picker {
+            picker.search.replace_text("");
+        }
+        m.host.poll_once();
+        assert_eq!(wanted(&mut m), [true, true]);
         Ok(())
     }
 

@@ -1,7 +1,7 @@
 //! A curated table of common Zulip Unicode emoji and a search over it plus the
 //! Organization's custom emoji.
 
-use zmodel::CustomEmoji;
+use std::fmt;
 
 /// One built-in emoji. `code` is Zulip's `emoji_code`: lowercase hex code points joined by `-`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,11 +150,30 @@ pub const UNICODE_EMOJI: &[UnicodeEmoji] = &[
     e("earth_americas", "1f30e", "\u{1f30e}"),
 ];
 
+/// A custom emoji of the Organization as the pickers use it. `Debug` never prints the URL.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CustomEmojiEntry {
+    pub id: String,
+    pub name: String,
+    /// The absolute image URL, or `None` when the server's URL is not safe to load.
+    pub image_url: Option<String>,
+}
+
+impl fmt::Debug for CustomEmojiEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CustomEmojiEntry")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("has_image", &self.image_url.is_some())
+            .finish()
+    }
+}
+
 /// An emoji the composer can insert or react with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EmojiEntry {
     Unicode(UnicodeEmoji),
-    Custom(CustomEmoji),
+    Custom(CustomEmojiEntry),
 }
 
 impl EmojiEntry {
@@ -170,6 +189,14 @@ impl EmojiEntry {
         match self {
             EmojiEntry::Unicode(u) => Some(u.glyph),
             EmojiEntry::Custom(_) => None,
+        }
+    }
+
+    /// The image to draw for a custom emoji.
+    pub fn image_url(&self) -> Option<&str> {
+        match self {
+            EmojiEntry::Unicode(_) => None,
+            EmojiEntry::Custom(c) => c.image_url.as_deref(),
         }
     }
 
@@ -210,7 +237,7 @@ fn match_rank(name: &str, query: &str) -> Option<u8> {
 /// Emoji whose name contains `query`, case-insensitively, at most `limit` of them. Exact and
 /// prefix matches come before matches inside the name; within a rank, custom emoji come first,
 /// then the built-in table order. An empty query lists custom emoji, then the table.
-pub fn search_emoji(query: &str, custom: &[CustomEmoji], limit: usize) -> Vec<EmojiEntry> {
+pub fn search_emoji(query: &str, custom: &[CustomEmojiEntry], limit: usize) -> Vec<EmojiEntry> {
     let query = query.trim().to_lowercase();
     let mut ranked: Vec<(u8, usize, EmojiEntry)> = Vec::new();
     let candidates = custom
@@ -241,12 +268,13 @@ mod tests {
 
     use super::*;
 
-    fn custom(id: &str, name: &str) -> CustomEmoji {
-        CustomEmoji {
+    fn custom(id: &str, name: &str) -> CustomEmojiEntry {
+        CustomEmojiEntry {
             id: id.to_owned(),
             name: name.to_owned(),
-            source_url: format!("/user_avatars/2/emoji/images/{id}.png"),
-            deactivated: false,
+            image_url: Some(format!(
+                "https://chat.zune.test/user_avatars/2/emoji/images/{id}.png"
+            )),
         }
     }
 
@@ -339,11 +367,19 @@ mod tests {
         assert_eq!(found[0].reaction_type(), "realm_emoji");
         assert_eq!(found[0].emoji_code(), "7");
         assert_eq!(found[0].glyph(), None);
+        assert_eq!(
+            found[0].image_url(),
+            Some("https://chat.zune.test/user_avatars/2/emoji/images/7.png")
+        );
+        let shown = format!("{found:?}");
+        assert!(shown.contains("has_image: true"), "{shown}");
+        assert!(!shown.contains("chat.zune.test"), "{shown}");
 
         let tada = search_emoji("tada", &org, 5);
         assert_eq!(tada[0].reaction_type(), "unicode_emoji");
         assert_eq!(tada[0].emoji_code(), "1f389");
         assert_eq!(tada[0].glyph(), Some("\u{1f389}"));
+        assert_eq!(tada[0].image_url(), None);
     }
 
     #[test]

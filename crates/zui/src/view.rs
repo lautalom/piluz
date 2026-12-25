@@ -22,8 +22,8 @@ use crate::state::{
     view_title,
 };
 use crate::theme::{
-    self, BODY, HEADER_HEIGHT, HEADING, MONOGRAM, Palette, RAIL_WIDTH, SECTION, SIDEBAR_WIDTH,
-    SMALL, STATUS_HEIGHT, TITLE,
+    self, BODY, COMPACT_HEADER, HEADER_HEIGHT, HEADING, MONOGRAM, NARROW_WINDOW, Palette,
+    RAIL_WIDTH, SECTION, SIDEBAR_WIDTH, SMALL, STATUS_HEIGHT, TITLE,
 };
 use crate::virtual_views::{
     composer_hint, conversation_badge, feed_empty, inbox_view, local_search_badge, search_bar,
@@ -43,18 +43,24 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
     cx.press_on_return();
     let v = state.view_state();
     let p = theme::dark();
+    let width = cx.window_width();
+    let narrow = width < NARROW_WINDOW;
+    let sidebar_shown = v.sidebar_open.unwrap_or(!narrow);
     let panes = row()
         .key("panes")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(org_rail::<S>(&p, v));
+        .child(org_rail::<S>(&p, v, sidebar_shown));
     let panes = if v.login.open {
         panes.child(login_view::<S>(&p, v))
+    } else if narrow && sidebar_shown {
+        panes.child(sidebar::<S>(&p, v).grow(1.0))
     } else {
+        let beside = RAIL_WIDTH + if sidebar_shown { SIDEBAR_WIDTH } else { 0.0 };
         panes
-            .child(sidebar::<S>(&p, v))
-            .child(conversation::<S>(&p, v))
+            .children(sidebar_shown.then(|| sidebar::<S>(&p, v)))
+            .child(conversation::<S>(&p, v, width - beside < COMPACT_HEADER))
     };
     let help = v.show_shortcuts_help.then(|| shortcuts_help::<S>(&p, v));
     let picker = dm_picker::dm_picker::<S>(&p, v);
@@ -96,6 +102,7 @@ pub(crate) fn go_to_conversation(v: &mut PiluzViewState, key: ConversationKey) {
     if matches!(v.composer.mode, Some(ComposerMode::NewTopic { .. })) {
         v.leave_new_topic();
     }
+    v.leave_sidebar();
     v.pending_actions.push(UiAction::OpenConversation(key));
 }
 
@@ -164,7 +171,7 @@ pub(crate) fn format_message_time(
     tr.date_time(sent_ms, skeleton, tz)
 }
 
-fn org_rail<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+fn org_rail<S: HasViewState>(p: &Palette, v: &PiluzViewState, sidebar_shown: bool) -> El {
     let tr = v.tr();
     let monogram = el()
         .key("monogram")
@@ -204,6 +211,24 @@ fn org_rail<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 .color(p.text_muted)
                 .a11y_hidden(),
         );
+    let toggle_sidebar = (!v.login.open).then(|| {
+        let bar = |key: &'static str| el().key(key).w(16.0).h(2.0).radius(1.0).fill(p.text_muted);
+        col()
+            .key("toggle-sidebar")
+            .role("button")
+            .label(t!(tr, "sidebar.label"))
+            .help(t!(tr, "sidebar.label"))
+            .expanded(sidebar_shown)
+            .size(40.0, 40.0)
+            .radius(12.0)
+            .gap(3.0)
+            .center()
+            .hover(p.raised)
+            .on_press(move |s: &mut S| s.view_state_mut().sidebar_open = Some(!sidebar_shown))
+            .child(bar("top"))
+            .child(bar("middle"))
+            .child(bar("bottom"))
+    });
     col()
         .key("org-rail")
         .role("navigation")
@@ -219,6 +244,7 @@ fn org_rail<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .child(el().key("rail-divider").w(24.0).h(1.0).fill(p.hairline))
         .children(tiles)
         .child(add)
+        .children(toggle_sidebar)
 }
 
 fn org_tile<S: HasViewState>(p: &Palette, tr: Tr, org: &OrgRailItem) -> El {
@@ -630,7 +656,14 @@ fn message_actions<S: HasViewState>(p: &Palette, tr: Tr, m: &MessageRow) -> El {
             t!(tr, "message.edit"),
             t!(tr, "message.edit_label"),
         )
-        .on_press(push_action::<S>(UiAction::BeginEditMessage(id)))
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            s.view_state_mut()
+                .pending_actions
+                .push(UiAction::BeginEditMessage(id));
+            // Any key pressed while the text loads drops this request, so `app` asks again when
+            // `take_focus_edit_input` says the box has opened.
+            tx.focus_when_shown(shortcuts::EDIT_INPUT, false);
+        })
     });
     let delete = m.is_mine.then(|| {
         action_button(
@@ -743,11 +776,12 @@ fn edit_area<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .gap(6.0)
         .child(
             text_input(&eb.text, BODY)
-                .key("edit-input")
+                .key(shortcuts::EDIT_INPUT)
                 .label(t!(tr, "message.edit_label"))
                 .dir(Direction::Auto)
                 .color(p.text)
                 .w_full()
+                .wrap_anywhere()
                 .min_h(40.0)
                 .max_h(240.0)
                 .px(10.0)
@@ -807,6 +841,7 @@ fn message_row<S: HasViewState>(
     let header = row()
         .key("meta")
         .w_full()
+        .flex_wrap()
         .gap(8.0)
         .center_y()
         .child(
@@ -814,7 +849,8 @@ fn message_row<S: HasViewState>(
                 .key("sender")
                 .font(HEADING)
                 .color(p.text)
-                .dir(Direction::Auto),
+                .dir(Direction::Auto)
+                .truncate(),
         )
         .child(
             text(format_message_time(
@@ -1097,7 +1133,8 @@ fn message_list<S: HasViewState>(v: &PiluzViewState) -> El {
         )
 }
 
-fn conversation_header<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+/// The pane's title and controls. In a `compact` pane the search field has a line of its own.
+fn conversation_header<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact: bool) -> El {
     let tr = v.tr();
     let conv = &v.conversation;
     let in_view = v.active_view.is_some() && conv.key.is_none();
@@ -1139,20 +1176,16 @@ fn conversation_header<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
             .on_press(push_action::<S>(UiAction::SetAutoMarkRead(!on)))
     });
     let search = v.status.has_accounts.then(|| search_bar::<S>(p, v));
-    row()
-        .key("conversation-header")
-        .h(HEADER_HEIGHT)
-        .px(20.0)
+    let controls = row()
         .gap(8.0)
         .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
         .child(
             col()
                 .key("heading")
                 .role("heading")
                 .label(title.clone())
                 .grow(1.0)
-                .min_w(160.0)
+                .min_w(if compact { 96.0 } else { 160.0 })
                 .gap(2.0)
                 .child(
                     text(title)
@@ -1171,11 +1204,25 @@ fn conversation_header<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 ),
         )
         .children(mark_read)
-        .children(auto_mark)
-        .children(search)
+        .children(auto_mark);
+    let header = if compact {
+        col()
+            .py(8.0)
+            .gap(8.0)
+            .child(controls.key("controls").w_full())
+            .children(search.map(El::w_full))
+    } else {
+        controls
+            .h(HEADER_HEIGHT)
+            .children(search.map(|s| s.grow(0.55).min_w(140.0).max_w(260.0)))
+    };
+    header
+        .key("conversation-header")
+        .px(20.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
 }
 
-fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact: bool) -> El {
     let conv = &v.conversation;
     let body = match &v.active_view {
         Some(ActiveView::Inbox) => inbox_view::<S>(p, v),
@@ -1232,7 +1279,7 @@ fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .h_full()
         .fill(p.content)
         .on_drop_files(composer::drop_files::<S>)
-        .child(conversation_header::<S>(p, v))
+        .child(conversation_header::<S>(p, v, compact))
         .children(local_badge)
         .child(body)
         .children(typing)

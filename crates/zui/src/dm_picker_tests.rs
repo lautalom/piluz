@@ -1,6 +1,6 @@
 //! The "New direct message" picker.
 
-use rune::{ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
+use rune::{ElementInfo, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
 use zmodel::{AccountId, AppState, ConversationKey, UiAction, UserId, UserSummary};
 
 use crate::a11y_tests::{assert_clean, in_locale};
@@ -215,6 +215,71 @@ fn a_group_is_built_with_chips_and_people_can_be_taken_out() {
 }
 
 #[test]
+fn picking_someone_clears_the_search_and_keeps_typing_in_it() {
+    let picker = |rt: &Runtime<PiluzViewState>| match &rt.state.dm_picker {
+        Some(p) => (p.search.text.clone(), p.selected.clone()),
+        None => panic!("the picker is open"),
+    };
+    let mut rt = opened();
+    type_text(&mut rt, "iago");
+    rt.click("dm-user-8");
+    assert_eq!(picker(&rt), (String::new(), vec![IAGO]));
+    type_text(&mut rt, " cordelia");
+    assert_eq!(picker(&rt), (" cordelia".to_owned(), vec![IAGO]));
+    assert_eq!(names(&rt), ["Cordelia Lear"]);
+    rt.click("dm-user-9");
+    assert_eq!(picker(&rt), (String::new(), vec![IAGO, CORDELIA]));
+
+    // Taking someone out, by the row or the chip, keeps the search text.
+    type_text(&mut rt, "cord");
+    rt.click("dm-user-9");
+    type_text(&mut rt, "e");
+    assert_eq!(picker(&rt), ("corde".to_owned(), vec![IAGO]));
+    rt.click("dm-chip-8");
+    type_text(&mut rt, "l");
+    assert_eq!(picker(&rt), ("cordel".to_owned(), vec![]));
+}
+
+#[test]
+fn search_ignores_accents() {
+    let mut app = app();
+    for (id, name) in [
+        (50, "Iván García"),
+        (51, "Iva\u{301}n Garci\u{301}a"),
+        (52, "Ñandú Pérez"),
+    ] {
+        app.accounts[0].users.insert(
+            UserId(id),
+            UserSummary {
+                id: UserId(id),
+                full_name: name.to_owned(),
+                is_bot: false,
+                is_active: true,
+            },
+        );
+    }
+    for (query, ids) in [
+        ("ivan garc", vec![50, 51]),
+        ("iván garc", vec![50, 51]),
+        ("IVA\u{301}N", vec![50, 51]),
+        ("nandu", vec![52]),
+        ("ñandú", vec![52]),
+        ("perez", vec![52]),
+    ] {
+        let mut v = PiluzViewState::from_app_state(&app);
+        v.dm_picker = Some(DmPickerState {
+            search: TextEdit::new(query),
+            selected: Vec::new(),
+        });
+        let rt = runtime(v);
+        let mut found: Vec<String> = rows(&rt).into_iter().filter_map(|r| r.key).collect();
+        found.sort();
+        let expected: Vec<String> = ids.iter().map(|id| format!("dm-user-{id}")).collect();
+        assert_eq!(found, expected, "{query:?}");
+    }
+}
+
+#[test]
 fn starting_a_conversation_leaves_a_new_topic_and_focuses_the_composer() {
     let mut live = Live::new(app());
     live.rt.click("channel-3/new-topic");
@@ -257,12 +322,12 @@ fn escape_closes_the_picker_and_nothing_else() {
     assert_eq!(rt.state.composer.body.text, draft);
     assert!(rt.state.pending_actions.is_empty());
 
-    // Also with a row focused, and by the close button.
+    // Also after picking someone, and by the close button.
     rt.click("new-dm");
     frames(&mut rt, 3);
     rt.click("dm-user-8");
     press(&mut rt, Key::Escape);
-    assert!(rt.state.dm_picker.is_none(), "with a row focused");
+    assert!(rt.state.dm_picker.is_none(), "after picking someone");
     rt.click("new-dm");
     frames(&mut rt, 3);
     rt.click("dm-picker-close");
