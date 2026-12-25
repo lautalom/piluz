@@ -7,7 +7,7 @@
 use std::ffi::OsString;
 use std::sync::Arc;
 
-use app::{AppHost, RuneUrlSchemeController};
+use app::{AppHost, RuneUrlSchemeController, UPDATE_CHANNEL};
 use rune::{App, AppSpec, Chrome, ColorScheme, Tx, Waker};
 
 /// Wires display math to the window, then starts sync, image decoding, notification clicks,
@@ -53,6 +53,12 @@ fn wants_version(args: impl IntoIterator<Item = OsString>) -> bool {
         .any(|arg| arg == "--version" || arg == "-V")
 }
 
+/// What `--version` prints: `piluz <version> (<channel>)`. An installed Piluz accepts an update
+/// only when the new binary answers with exactly this line for the version it downloaded.
+fn version_banner() -> String {
+    format!("piluz {} ({})", env!("CARGO_PKG_VERSION"), UPDATE_CHANNEL)
+}
+
 /// Whether `args` asks Rune to render to a file or show a scripted scene.
 fn has_scripted_flag(args: impl IntoIterator<Item = OsString>) -> bool {
     let args: Vec<OsString> = args.into_iter().collect();
@@ -86,6 +92,10 @@ fn poll(host: &mut AppHost, _now: f64, tx: &mut Tx) -> bool {
     if host.view.take_focus_edit_input() && !tx.text_focused() {
         tx.focus_when_shown("edit-input", false);
     }
+    // The update helper is waiting for this process to exit.
+    if host.take_quit_request() {
+        tx.quit();
+    }
     host_changed || math_changed
 }
 
@@ -100,9 +110,13 @@ fn window_chrome() -> Chrome {
 }
 
 fn main() {
+    // Exits when this process was started as the update helper. Before `--version`, because the
+    // helper's own arguments contain `--version <new version>`, and before the single-instance
+    // lock, which the version being replaced still holds.
+    zplatform::updater::run_apply_helper_if_asked(env!("CARGO_PKG_VERSION"), UPDATE_CHANNEL);
     // Before logging, the single-instance lock, and the data directory, so it has no side effects.
     if wants_version(std::env::args_os().skip(1)) {
-        println!("piluz {}", env!("CARGO_PKG_VERSION"));
+        println!("{}", version_banner());
         return;
     }
     // Rune ignores these flags in a release build, which would open the user's Accounts instead
@@ -274,6 +288,59 @@ mod tests {
     }
 
     #[test]
+    fn piluz_quits_once_the_update_helper_took_over() -> Result<(), Box<dyn std::error::Error>> {
+        let data = tempfile::tempdir()?;
+        let mut ui = window(data.path());
+        let updater = zplatform::MemoryUpdater::with_update(zplatform::UpdateInfo {
+            version: "9.9.9".to_owned(),
+            notes_url: None,
+        });
+        updater.set_can_self_update(true);
+        ui.state.set_updater(Arc::new(updater.clone()));
+        ui.state.trigger_update_check();
+        let reaches = |ui: &mut Window, install: zui::UpdateInstall| {
+            wait_for(ui, &format!("{install:?}"), |ui| {
+                let update = ui.state.view.available_update.as_ref();
+                update.is_some_and(|u| u.install == install)
+            });
+        };
+        reaches(&mut ui, zui::UpdateInstall::Available);
+        ui.settle_all();
+        ui.click("update-available");
+        reaches(&mut ui, zui::UpdateInstall::Ready);
+        assert_eq!(updater.applied_count(), 0);
+        assert_eq!(ui.take_shell_request(), None);
+
+        // A restart that fails leaves Piluz running.
+        updater.set_fail_installs(true);
+        ui.settle_all();
+        ui.click("update-available");
+        reaches(&mut ui, zui::UpdateInstall::Failed);
+        assert_eq!(ui.take_shell_request(), None);
+        updater.set_fail_installs(false);
+        ui.settle_all();
+        ui.click("update-available");
+        reaches(&mut ui, zui::UpdateInstall::Ready);
+
+        ui.settle_all();
+        ui.click("update-available");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let request = loop {
+            turn(&mut ui);
+            if let Some(request) = ui.take_shell_request() {
+                break request;
+            }
+            assert!(Instant::now() < deadline, "Piluz never quit");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(format!("{request:?}"), "Quit");
+        assert_eq!(updater.applied_count(), 1);
+        turn(&mut ui);
+        assert_eq!(ui.take_shell_request(), None, "it asks once");
+        Ok(())
+    }
+
+    #[test]
     fn the_edit_box_takes_typing_as_soon_as_its_text_arrives()
     -> Result<(), Box<dyn std::error::Error>> {
         let rt = tokio::runtime::Runtime::new()?;
@@ -414,6 +481,21 @@ mod tests {
         assert!(!scripted(&["-V"]));
         assert!(!scripted(&[]));
         assert!(!scripted(&["piluz://conversation/acct/dm/1?x=--scene"]));
+    }
+
+    #[test]
+    fn the_version_banner_names_the_channel() {
+        let expected = format!("piluz {} (stable)", env!("CARGO_PKG_VERSION"));
+        // Test builds set no channel, unless the developer's shell does.
+        if option_env!("PILUZ_UPDATE_CHANNEL").is_none_or(str::is_empty) {
+            assert_eq!(version_banner(), expected);
+        }
+        let (name, channel) = version_banner()
+            .split_once(" (")
+            .map(|(name, rest)| (name.to_owned(), rest.to_owned()))
+            .unwrap_or_default();
+        assert_eq!(name, format!("piluz {}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(channel, format!("{UPDATE_CHANNEL})"));
     }
 
     #[test]

@@ -24,6 +24,7 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
 
 - [ ] The seed was generated with `rune-update-sign keygen --out <file>` and stored in the `PILUZ_UPDATE_ED25519_KEY` secret.
 - [ ] The repository variables `PILUZ_UPDATE_MANIFEST_URL` and `PILUZ_UPDATE_PUBLIC_KEYS` are set. Without both, the build never checks for updates.
+- [ ] `piluz --version` from the downloaded build prints `piluz <version> (<channel>)` with the channel in `latest.json`. An installed Piluz refuses the update otherwise.
 - [ ] The seed has an offline backup outside GitHub.
 - [ ] The public key embedded in the app matches the seed in `PILUZ_UPDATE_ED25519_KEY`.
 - [ ] To rotate: generate a seed with `rune-update-sign keygen --out <file>`, ship one release that trusts both public keys, replace the secret, then remove the old public key in a later release. If the old seed leaked, remove its public key in the next build and tell users to reinstall by hand.

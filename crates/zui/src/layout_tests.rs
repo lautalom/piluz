@@ -7,12 +7,13 @@ use zmodel::{
     UiAction,
 };
 
+use crate::a11y_tests::UPDATE_INSTALLS;
 use crate::all_org_search_tests::{noted_views, searched_view};
 use crate::composer::EMOJI_PICKER_MIN_HEIGHT;
 use crate::tests::{frames, tap};
 use crate::{
-    EMOJI_PICKER_LIMIT, EmojiPickerTarget, PiluzViewState, SsoMethodItem, UpdateNotice,
-    demo_daily_driver_app_state, supported_locales,
+    EMOJI_PICKER_LIMIT, EmojiPickerTarget, PiluzViewState, SsoMethodItem, UpdateInstall,
+    UpdateNotice, demo_daily_driver_app_state, supported_locales,
 };
 
 const SHORT: (f32, f32) = (941.0, 508.0);
@@ -442,6 +443,7 @@ fn reconnecting_feed_fits(locale: &str) {
     v.available_update = Some(UpdateNotice {
         version: "10.20.30".to_owned(),
         notes_url: None,
+        install: UpdateInstall::Manual,
     });
     v.active_view = Some(ActiveView::CombinedFeed);
     for m in &mut v.conversation.messages {
@@ -485,6 +487,65 @@ fn reconnecting_feed_fits(locale: &str) {
     }
     assert!(badges >= 2, "{locale}: a badge and its text are on screen");
     assert_audit_clean(&rt, locale);
+}
+
+#[test]
+fn an_update_fits_in_a_tiled_window_in_every_locale() {
+    for locale in supported_locales() {
+        for install in UPDATE_INSTALLS {
+            let what = format!("{locale} {install:?}");
+            let mut v = tiled(locale);
+            v.status.connection = ConnectionState::Backoff {
+                retry_in_ms: 128_000,
+                attempt: 7,
+            };
+            v.status.total_unread = 128;
+            v.available_update = Some(UpdateNotice {
+                version: "10.20.30".to_owned(),
+                notes_url: Some("https://piluz.zune.test/notes".to_owned()),
+                install,
+            });
+            let rt = sized(v, TILED);
+            let bar = element(&rt, "status-bar").rect;
+            assert!(within(bar, [0.0, 0.0, TILED.0, TILED.1]), "{what}: {bar:?}");
+            // With the release notes button there is no room for the unread count.
+            let manual = install == UpdateInstall::Manual;
+            let last = if manual {
+                "status-right/right"
+            } else {
+                "status-right/update-notes"
+            };
+            assert_eq!(rt.find("status-right/right").is_some(), manual, "{what}");
+            assert_apart(
+                &rt,
+                &what,
+                [bar[0] + 12.0, bar[1], bar[2] - 24.0, bar[3]],
+                &[
+                    "connection/dot",
+                    "connection/label",
+                    "status-right/update-available",
+                    last,
+                ],
+            );
+            let update = element(&rt, "update-available").rect;
+            let text = element(&rt, "update-available/text").rect;
+            assert!(within(text, update), "{what}: {text:?} in {update:?}");
+            if install == UpdateInstall::Failed {
+                let row = element(&rt, "update-error-row").rect;
+                assert!(
+                    within(row, [0.0, 0.0, TILED.0, bar[1] + 0.5]),
+                    "{what}: {row:?}"
+                );
+                assert_apart(
+                    &rt,
+                    &what,
+                    row,
+                    &["update-error/text", "update-error/dismiss"],
+                );
+            }
+            assert_audit_clean(&rt, &what);
+        }
+    }
 }
 
 #[test]

@@ -42,6 +42,11 @@
   "status.version": "Piluz {version}",
   "status.update": "Обновление {version}",
   "status.update_hint": "открыть примечания к выпуску",
+  "status.update_install": "Установить обновление",
+  "status.update_downloading": "Загрузка обновления…",
+  "status.update_restart": "Перезапустить для обновления",
+  "status.update_notes": "Примечания к выпуску",
+  "status.update_failed": "Не удалось установить обновление.",
 
   "header.no_conversation": "Беседа не выбрана",
   "header.no_conversation_hint": "Выберите канал, тему или личное сообщение",

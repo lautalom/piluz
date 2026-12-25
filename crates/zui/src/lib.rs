@@ -68,7 +68,7 @@ pub use state::{
     ChannelRow, ConversationView, DmRow, HasViewState, HitOrigin, InboxRow, LoginFormState,
     LoginSubmission, MEDIA_BYTE_CAP, MediaPlaceholder, MessageRow, OrgRailItem, PendingSsoCheck,
     PendingSsoStart, PiluzViewState, ReactionPill, SIDEBAR_TOPIC_CAP, SidebarView, SsoMethodItem,
-    StatusView, TopicRow, UpdateNotice, UrlSchemeAction,
+    StatusView, TopicRow, UpdateInstall, UpdateNotice, UrlSchemeAction,
 };
 pub use view::view;
 pub use zmodel::UiAction;

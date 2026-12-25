@@ -4,8 +4,8 @@
 //! Real backends wrap Rune's shell crates at the pinned revision. [`RuneSecretStore`] is the OS
 //! keychain backend, [`RuneNotifier`] posts system notifications, and [`RuneTrayController`]
 //! sets the app-wide unread badge. [`MemorySecretStore`], [`MemoryNotifier`], and
-//! [`MemoryTrayController`] serve headless runs and unit tests. [`RuneUpdater`] checks and
-//! downloads signed releases through `rune-update`, with [`MemoryUpdater`] for tests.
+//! [`MemoryTrayController`] serve headless runs and unit tests. [`RuneUpdater`] checks for,
+//! downloads and installs signed releases through `rune-update`, with [`MemoryUpdater`] for tests.
 //! [`UrlSchemeConsentStore`] records whether the user opted into the `zulip://` SSO scheme, and
 //! [`MemoryDeepLinkHandler`] records scheme registrations in tests. [`open_external_url`] opens
 //! web links on Windows.
@@ -35,7 +35,7 @@ pub use secrets::{
     load_credentials, store_credentials,
 };
 pub use tray::{MemoryTrayController, RuneTrayController, default_tray_controller};
-pub use updater::{MemoryUpdater, RuneUpdater, UpdateConfig, VerifiedUpdate};
+pub use updater::{InstallOverride, MemoryUpdater, RuneUpdater, UpdateConfig, VerifiedUpdate};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -133,9 +133,31 @@ impl fmt::Debug for UpdateInfo {
     }
 }
 
-/// Checks for application updates.
+/// Checks for application updates and installs them.
+///
+/// Every method can block on the network, the file system, or another process, so callers must
+/// run them off the UI thread.
 pub trait Updater: Send + Sync {
     fn check_for_updates(&self) -> Result<Option<UpdateInfo>, PlatformError>;
+
+    /// Whether [`Self::stage_update`] can install a release over the running copy. When false,
+    /// the user has to install it by hand.
+    fn can_self_update(&self) -> bool {
+        false
+    }
+
+    /// Checks for a release again, downloads it, and prepares it next to the installed copy,
+    /// which stays as it is.
+    fn stage_update(&self) -> Result<UpdateInfo, PlatformError> {
+        Err(PlatformError::Unavailable("in-app updates"))
+    }
+
+    /// Hands the staged release to a helper process that installs and starts it. After `Ok` the
+    /// caller must quit soon: the helper waits for this process to exit, and gives up if it
+    /// does not.
+    fn apply_staged_update(&self) -> Result<(), PlatformError> {
+        Err(PlatformError::Unavailable("in-app updates"))
+    }
 }
 
 /// In-memory [`SecretStore`] for headless runs and tests. Contents vanish on drop.

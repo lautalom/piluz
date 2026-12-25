@@ -723,7 +723,13 @@ pub(crate) fn action_button(p: &Palette, key: &'static str, label: &str, a11y: &
         )
 }
 
-fn banner(p: &Palette, key: &'static str, role: &'static str, message: &str, danger: bool) -> El {
+pub(crate) fn banner(
+    p: &Palette,
+    key: &'static str,
+    role: &'static str,
+    message: &str,
+    danger: bool,
+) -> El {
     let (fill, border) = if danger {
         (p.danger.alpha(0.15), p.danger)
     } else {

@@ -42,6 +42,11 @@
   "status.version": "Piluz {version}",
   "status.update": "Güncelleme {version}",
   "status.update_hint": "sürüm notlarını aç",
+  "status.update_install": "Güncellemeyi yükle",
+  "status.update_downloading": "Güncelleme indiriliyor…",
+  "status.update_restart": "Güncellemek için yeniden başlat",
+  "status.update_notes": "Sürüm notları",
+  "status.update_failed": "Güncelleme yüklenemedi.",
 
   "header.no_conversation": "Sohbet seçilmedi",
   "header.no_conversation_hint": "Bir kanal, konu veya doğrudan mesaj seçin",

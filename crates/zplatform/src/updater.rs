@@ -4,6 +4,8 @@
 //! its Ed25519 signature against the configured public keys, refuses a release `sequence` lower
 //! than the last one this installation accepted, and downloads the payload through
 //! [`VerifiedBodyReader`] so a short, long, or altered payload never reaches its final path.
+//! [`Updater::stage_update`] and [`Updater::apply_staged_update`] install a release over the
+//! running copy, where [`Updater::can_self_update`] says that is possible.
 //!
 //! HTTP goes through an injected [`Transport`], so `zplatform` itself carries no HTTP or TLS
 //! stack. The types needed to write one are re-exported here.
@@ -11,12 +13,14 @@
 //! Nothing in this module logs or formats `state_path`, and URLs only appear with their
 //! userinfo, query, and fragment replaced by `[REDACTED]`.
 
+mod install;
+
 use std::cmp::Ordering as CmpOrdering;
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rune_update::feed::{CheckCtx, Feed, FeedOutcome, StaticJsonFeed, VersionPolicy};
@@ -25,12 +29,11 @@ use rune_update::model::{
     UpdateError, UpdateErrorKind,
 };
 use rune_update::transport::VerifiedBodyReader;
-use rune_update::trust::{
-    SequenceState, SignatureMode, TargetSigningMeta, TrustPolicy, check_monotonic_sequence,
-};
+use rune_update::trust::{SequenceState, TargetSigningMeta, check_monotonic_sequence};
 use rune_update::{Ed25519Verifier, SigningKeySet};
 use serde::{Deserialize, Serialize};
 
+use self::install::{Installer, StagedInstall};
 use crate::fsutil::{
     MAX_PRIVATE_FILE_BYTES, TempFileGuard, create_private_temp, read_private_bounded,
     write_private_atomic,
@@ -38,6 +41,7 @@ use crate::fsutil::{
 use crate::logging::{REDACTED, redact_str};
 use crate::{PlatformError, UpdateInfo, Updater};
 
+pub use self::install::{InstallOverride, run_apply_helper_if_asked};
 pub use rune_update::transport::{HttpRequest, HttpResponse, Transport, TransportError};
 
 /// Longest channel name [`RuneUpdater::new`] accepts.
@@ -62,12 +66,16 @@ pub struct UpdateConfig {
     /// Trusted Ed25519 public keys, each 32 bytes as standard base64 or 64 hex digits. A
     /// release signed by any one of them is accepted.
     pub public_keys: Vec<String>,
-    /// File recording the highest release `sequence` this installation has downloaded.
+    /// File recording the highest release `sequence` this installation has downloaded. Releases
+    /// are staged in the `updates` directory next to it.
     pub state_path: PathBuf,
     /// Accepts `http://127.0.0.1`, `http://localhost`, and `http://[::1]` manifest and asset
     /// URLs, for local test servers. Release builds (without `debug_assertions`) refuse them
     /// even when this is set, as `rune-update` does.
     pub allow_loopback_http: bool,
+    /// The install to update in a debug build, which otherwise never replaces itself. Release
+    /// builds update the running executable whatever this says.
+    pub install_override: Option<InstallOverride>,
 }
 
 impl fmt::Debug for UpdateConfig {
@@ -124,6 +132,11 @@ pub struct RuneUpdater {
     /// Serializes the final sequence check, file promotion, and state write of concurrent
     /// downloads on this updater.
     state_lock: Mutex<()>,
+    /// The release waiting for [`Updater::apply_staged_update`]. Held for the whole of a staging
+    /// or an apply, so two never run at once.
+    staged: Mutex<Option<StagedInstall>>,
+    /// The last check found a release without a file for this kind of install.
+    no_file_for_install: AtomicBool,
 }
 
 impl fmt::Debug for RuneUpdater {
@@ -187,7 +200,29 @@ impl RuneUpdater {
             transport,
             platform,
             state_lock: Mutex::new(()),
+            staged: Mutex::new(None),
+            no_file_for_install: AtomicBool::new(false),
         })
+    }
+
+    fn installer(&self) -> Installer<'_> {
+        Installer {
+            config: &self.config,
+            keys: &self.keys,
+            transport: &self.transport,
+        }
+    }
+
+    fn feed(&self) -> StaticJsonFeed {
+        StaticJsonFeed::new(self.config.manifest_url.clone())
+            .with_expected_identity(
+                self.config.app_name.clone(),
+                self.config.artifact_name.clone(),
+                self.config.channel.clone(),
+            )
+            .with_version_policy(VersionPolicy::SemverNewer)
+            // Flat (non-`schema: 1`) manifests carry no identity or sequence, so refuse them.
+            .with_require_rollout_percent(true)
     }
 
     /// Fetches the manifest and returns the offered release if it is newer than the running
@@ -197,18 +232,8 @@ impl RuneUpdater {
     /// app, artifact, or channel, whose payload URL is not allowed, or whose `sequence` is lower
     /// than the stored one (or equal to it with a different payload).
     pub fn check_verified(&self) -> Result<Option<VerifiedUpdate>, PlatformError> {
-        let target_key = self.platform.target_key();
-        let feed = StaticJsonFeed::new(self.config.manifest_url.clone())
-            .with_expected_identity(
-                self.config.app_name.clone(),
-                self.config.artifact_name.clone(),
-                self.config.channel.clone(),
-            )
-            .with_version_policy(VersionPolicy::SemverNewer)
-            // Flat (non-`schema: 1`) manifests carry no identity or sequence, so refuse them.
-            .with_require_rollout_percent(true)
-            .with_preferred_targets(vec![target_key.to_owned()]);
-        let preferred = [target_key];
+        let mut preferred = self.installer().preferred_targets().to_vec();
+        preferred.push(self.platform.target_key());
         let ctx = CheckCtx {
             transport: self.transport.as_ref(),
             platform: self.platform,
@@ -220,7 +245,8 @@ impl RuneUpdater {
             preferred_targets: &preferred,
             cache: None,
         };
-        let candidate = match feed
+        let candidate = match self
+            .feed()
             .check(&ctx)
             .map_err(|e| update_error("update check failed", &e))?
         {
@@ -245,13 +271,8 @@ impl RuneUpdater {
             .payload
             .as_ref()
             .ok_or_else(|| PlatformError::Backend("update manifest has no payload".into()))?;
-        let previous = self.load_sequence()?;
-        let policy = TrustPolicy {
-            signature_mode: SignatureMode::Required,
-            enforce_monotonic_sequence: true,
-            ..TrustPolicy::default()
-        };
-        policy
+        let previous = read_sequence(&self.config.state_path)?;
+        install::trust_policy()
             .verify_target_with_keys(
                 TargetSigningMeta {
                     app: &candidate.app,
@@ -397,23 +418,9 @@ impl RuneUpdater {
     /// The state to record for `sequence`, or an error when it is below the stored sequence
     /// (or equal to it with a different digest).
     fn next_sequence(&self, sequence: u64, digest: &str) -> Result<SequenceState, PlatformError> {
-        let previous = self.load_sequence()?;
+        let previous = read_sequence(&self.config.state_path)?;
         check_monotonic_sequence(previous.as_ref(), sequence, digest)
             .map_err(|e| update_error("update download refused", &e))
-    }
-
-    fn load_sequence(&self) -> Result<Option<SequenceState>, PlatformError> {
-        let bytes = match read_private_bounded(&self.config.state_path, MAX_PRIVATE_FILE_BYTES) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(io_error("reading update state", &e)),
-        };
-        let record: SequenceRecord = serde_json::from_slice(&bytes)
-            .map_err(|_| PlatformError::Backend("update state file is corrupt".into()))?;
-        Ok(Some(SequenceState {
-            last_sequence: record.last_sequence,
-            last_digest: record.last_digest,
-        }))
     }
 
     fn store_sequence(&self, state: &SequenceState) -> Result<(), PlatformError> {
@@ -430,8 +437,72 @@ impl RuneUpdater {
 
 impl Updater for RuneUpdater {
     fn check_for_updates(&self) -> Result<Option<UpdateInfo>, PlatformError> {
-        Ok(self.check_verified()?.map(|update| update.info))
+        let update = self.check_verified()?;
+        let no_file = update
+            .as_ref()
+            .is_some_and(|u| !self.installer().accepts_target(&u.target_key));
+        self.no_file_for_install.store(no_file, Ordering::Relaxed);
+        Ok(update.map(|update| update.info))
     }
+
+    fn can_self_update(&self) -> bool {
+        !self.no_file_for_install.load(Ordering::Relaxed) && self.installer().is_replaceable()
+    }
+
+    fn stage_update(&self) -> Result<UpdateInfo, PlatformError> {
+        let mut staged = self.staged.lock().map_err(|_| PlatformError::Poisoned)?;
+        *staged = None;
+        if !self.can_self_update() {
+            return Err(PlatformError::Unavailable(
+                "this copy of Piluz cannot update itself",
+            ));
+        }
+        let update = self
+            .check_verified()?
+            .ok_or_else(|| PlatformError::Backend("there is no newer release".into()))?;
+        let release = SequenceState {
+            last_sequence: update.sequence,
+            last_digest: format!("sha256:{}", update.sha256_hex),
+        };
+        let install =
+            self.installer()
+                .stage(Arc::new(self.feed()), &update.info.version, &release)?;
+        // As in `download_and_verify`, another download may have recorded a newer sequence.
+        let _state = self
+            .state_lock
+            .lock()
+            .map_err(|_| PlatformError::Poisoned)?;
+        self.store_sequence(&self.next_sequence(release.last_sequence, &release.last_digest)?)?;
+        *staged = Some(install);
+        Ok(update.info)
+    }
+
+    fn apply_staged_update(&self) -> Result<(), PlatformError> {
+        let mut staged = self.staged.lock().map_err(|_| PlatformError::Poisoned)?;
+        let Some(install) = staged.as_ref() else {
+            return Err(PlatformError::Backend("no update is ready".into()));
+        };
+        let result = install.apply();
+        if result.is_ok() || !install.is_ready() {
+            *staged = None;
+        }
+        result
+    }
+}
+
+/// The release `sequence` recorded at `path`, or `None` before the first download.
+fn read_sequence(path: &Path) -> Result<Option<SequenceState>, PlatformError> {
+    let bytes = match read_private_bounded(path, MAX_PRIVATE_FILE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_error("reading update state", &e)),
+    };
+    let record: SequenceRecord = serde_json::from_slice(&bytes)
+        .map_err(|_| PlatformError::Backend("update state file is corrupt".into()))?;
+    Ok(Some(SequenceState {
+        last_sequence: record.last_sequence,
+        last_digest: record.last_digest,
+    }))
 }
 
 /// Persisted form of [`SequenceState`].
@@ -446,6 +517,10 @@ struct SequenceRecord {
 pub struct MemoryUpdater {
     offered: Arc<Mutex<Option<UpdateInfo>>>,
     checks: Arc<AtomicU64>,
+    can_self_update: Arc<AtomicBool>,
+    fail_installs: Arc<AtomicBool>,
+    staged: Arc<AtomicBool>,
+    applied: Arc<AtomicU64>,
 }
 
 impl MemoryUpdater {
@@ -473,6 +548,21 @@ impl MemoryUpdater {
     pub fn check_count(&self) -> u64 {
         self.checks.load(Ordering::Relaxed)
     }
+
+    /// Sets what [`Updater::can_self_update`] answers, `false` at first.
+    pub fn set_can_self_update(&self, can: bool) {
+        self.can_self_update.store(can, Ordering::Relaxed);
+    }
+
+    /// Makes staging and applying fail, or work again.
+    pub fn set_fail_installs(&self, fail: bool) {
+        self.fail_installs.store(fail, Ordering::Relaxed);
+    }
+
+    /// How many staged updates were applied.
+    pub fn applied_count(&self) -> u64 {
+        self.applied.load(Ordering::Relaxed)
+    }
 }
 
 impl Updater for MemoryUpdater {
@@ -483,6 +573,32 @@ impl Updater for MemoryUpdater {
             .lock()
             .map_err(|_| PlatformError::Poisoned)?
             .clone())
+    }
+
+    fn can_self_update(&self) -> bool {
+        self.can_self_update.load(Ordering::Relaxed)
+    }
+
+    fn stage_update(&self) -> Result<UpdateInfo, PlatformError> {
+        if self.fail_installs.load(Ordering::Relaxed) {
+            return Err(PlatformError::Backend("staging failed".into()));
+        }
+        let offered = self.offered.lock().map_err(|_| PlatformError::Poisoned)?;
+        let info = offered
+            .clone()
+            .filter(|_| self.can_self_update())
+            .ok_or(PlatformError::Unavailable("nothing to stage"))?;
+        self.staged.store(true, Ordering::Relaxed);
+        Ok(info)
+    }
+
+    fn apply_staged_update(&self) -> Result<(), PlatformError> {
+        if self.fail_installs.load(Ordering::Relaxed) || !self.staged.swap(false, Ordering::Relaxed)
+        {
+            return Err(PlatformError::Backend("applying failed".into()));
+        }
+        self.applied.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -1000,6 +1116,7 @@ mod tests {
             public_keys: vec![key.public_key_base64()],
             state_path: state_path.to_owned(),
             allow_loopback_http,
+            install_override: None,
         }
     }
 

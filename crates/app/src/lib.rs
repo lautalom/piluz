@@ -27,6 +27,13 @@ pub fn view(host: &AppHost, cx: &mut rune::Cx<AppHost>) -> rune::El {
     })
 }
 
+/// The release channel this build updates from, set when a release is built. `--version` prints
+/// it, and `rune-update` runs that on a downloaded release before installing it.
+pub const UPDATE_CHANNEL: &str = match option_env!("PILUZ_UPDATE_CHANNEL") {
+    Some(channel) if !channel.is_empty() => channel,
+    _ => "stable",
+};
+
 /// Environment variable that overrides the data directory.
 pub const DATA_DIR_ENV: &str = "PILUZ_DATA_DIR";
 

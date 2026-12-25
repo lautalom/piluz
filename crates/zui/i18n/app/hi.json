@@ -42,6 +42,11 @@
   "status.version": "Piluz {version}",
   "status.update": "अपडेट {version}",
   "status.update_hint": "रिलीज़ नोट्स खोलें",
+  "status.update_install": "अपडेट इंस्टॉल करें",
+  "status.update_downloading": "अपडेट डाउनलोड हो रहा है…",
+  "status.update_restart": "अपडेट के लिए रीस्टार्ट करें",
+  "status.update_notes": "रिलीज़ नोट्स",
+  "status.update_failed": "अपडेट इंस्टॉल नहीं हो सका।",
 
   "header.no_conversation": "कोई बातचीत नहीं चुनी गई",
   "header.no_conversation_hint": "कोई चैनल, विषय या डायरेक्ट मैसेज चुनें",

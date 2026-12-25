@@ -42,6 +42,11 @@
   "status.version": "Piluz {version}",
   "status.update": "アップデート {version}",
   "status.update_hint": "リリースノートを開く",
+  "status.update_install": "アップデートをインストール",
+  "status.update_downloading": "アップデートをダウンロード中…",
+  "status.update_restart": "再起動してアップデート",
+  "status.update_notes": "リリースノート",
+  "status.update_failed": "アップデートをインストールできませんでした。",
 
   "header.no_conversation": "会話が選択されていません",
   "header.no_conversation_hint": "チャンネル、トピック、ダイレクトメッセージを選んでください",

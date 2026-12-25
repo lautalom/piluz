@@ -42,6 +42,11 @@
   "status.version": "Piluz {version}",
   "status.update": "Update {version}",
   "status.update_hint": "releaseopmerkingen openen",
+  "status.update_install": "Update installeren",
+  "status.update_downloading": "Update downloaden…",
+  "status.update_restart": "Herstarten om bij te werken",
+  "status.update_notes": "Releaseopmerkingen",
+  "status.update_failed": "De update kon niet worden geïnstalleerd.",
 
   "header.no_conversation": "Geen gesprek geselecteerd",
   "header.no_conversation_hint": "Kies een kanaal, onderwerp of direct bericht",

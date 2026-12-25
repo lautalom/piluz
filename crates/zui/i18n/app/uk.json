@@ -42,6 +42,11 @@
   "status.version": "Piluz {version}",
   "status.update": "Оновлення {version}",
   "status.update_hint": "відкрити примітки до випуску",
+  "status.update_install": "Встановити оновлення",
+  "status.update_downloading": "Завантаження оновлення…",
+  "status.update_restart": "Перезапустити для оновлення",
+  "status.update_notes": "Примітки до випуску",
+  "status.update_failed": "Не вдалося встановити оновлення.",
 
   "header.no_conversation": "Розмову не вибрано",
   "header.no_conversation_hint": "Виберіть канал, тему або особисте повідомлення",

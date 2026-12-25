@@ -5,8 +5,8 @@ use rune::{Runtime, TextEdit};
 
 use crate::tests::{frames, runtime, tap};
 use crate::{
-    LoginFormState, PendingSsoCheck, PendingSsoStart, PiluzViewState, SsoMethodItem, UpdateNotice,
-    UrlSchemeAction,
+    LoginFormState, PendingSsoCheck, PendingSsoStart, PiluzViewState, SsoMethodItem, UpdateInstall,
+    UpdateNotice, UrlSchemeAction,
 };
 
 const SECRET_QUERY: &str = "otp=s3cr3t-token";
@@ -142,6 +142,7 @@ fn update_notice_shows_only_with_an_update_and_queues_opening() {
     v.available_update = Some(UpdateNotice {
         version: "0.2.0".to_owned(),
         notes_url: Some(format!("https://piluz.zune.test/notes?{SECRET_QUERY}")),
+        install: UpdateInstall::Manual,
     });
     let mut rt = runtime(v);
     assert!(rt.find("update-available").is_some());
@@ -158,6 +159,90 @@ fn update_notice_shows_only_with_an_update_and_queues_opening() {
         rt.state.pending_open_urls.is_empty(),
         "the unchecked URL stays with the notice"
     );
+}
+
+fn update_label(rt: &Runtime<PiluzViewState>) -> String {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.path.ends_with("update-available"))
+        .and_then(|e| e.label)
+        .unwrap_or_default()
+}
+
+fn with_update(install: UpdateInstall, notes: bool) -> Runtime<PiluzViewState> {
+    let mut v = PiluzViewState::demo_rich();
+    v.available_update = Some(UpdateNotice {
+        version: "0.2.0".to_owned(),
+        notes_url: notes.then(|| format!("https://piluz.zune.test/notes?{SECRET_QUERY}")),
+        install,
+    });
+    runtime(v)
+}
+
+#[test]
+fn an_installable_update_is_installed_from_the_notice() {
+    for (install, shown) in [
+        (UpdateInstall::Available, "Install update"),
+        (UpdateInstall::Ready, "Restart to update"),
+        (UpdateInstall::Failed, "Install update"),
+    ] {
+        let mut rt = with_update(install, true);
+        assert_eq!(update_label(&rt), format!("{shown}, Update 0.2.0"));
+        assert!(!disabled(&rt, "update-available"), "{install:?}");
+        rt.click("update-available");
+        assert!(rt.state.pending_install_update, "{install:?}");
+        assert!(!rt.state.pending_open_update, "{install:?}");
+
+        // The release notes stay one click away.
+        rt.state.pending_install_update = false;
+        rt.click("update-notes");
+        assert!(rt.state.pending_open_update, "{install:?}");
+        assert!(!rt.state.pending_install_update, "{install:?}");
+        assert!(rt.state.pending_open_urls.is_empty(), "{install:?}");
+    }
+    for (install, shown) in [
+        (UpdateInstall::Downloading, "Downloading update..."),
+        (UpdateInstall::Restarting, "Restart to update"),
+    ] {
+        let mut rt = with_update(install, true);
+        assert_eq!(update_label(&rt), format!("{shown}, Update 0.2.0"));
+        assert!(disabled(&rt, "update-available"), "{install:?}");
+        rt.click("update-available");
+        assert!(!rt.state.pending_install_update, "{install:?}");
+        assert!(rt.find("update-notes").is_some(), "{install:?}");
+    }
+    // Nothing to link, and nothing but the notes to offer.
+    assert!(
+        with_update(UpdateInstall::Available, false)
+            .find("update-notes")
+            .is_none()
+    );
+    assert!(
+        with_update(UpdateInstall::Manual, true)
+            .find("update-notes")
+            .is_none()
+    );
+}
+
+#[test]
+fn a_failed_install_shows_a_banner_until_dismissed() {
+    for install in [
+        UpdateInstall::Manual,
+        UpdateInstall::Available,
+        UpdateInstall::Downloading,
+        UpdateInstall::Ready,
+        UpdateInstall::Restarting,
+    ] {
+        assert!(with_update(install, true).find("update-error").is_none());
+    }
+    let mut rt = with_update(UpdateInstall::Failed, true);
+    assert!(rt.find("update-error/text").is_some());
+    rt.click("update-error/dismiss");
+    let install = rt.state.available_update.as_ref().map(|u| u.install);
+    assert_eq!(install, Some(UpdateInstall::Available));
+    assert!(!rt.state.pending_install_update);
+    frames(&mut rt, 30);
+    assert!(rt.find("update-error/text").is_none());
 }
 
 #[test]
@@ -184,6 +269,7 @@ fn debug_never_prints_sso_or_update_secrets() {
     let notice = UpdateNotice {
         version: "0.2.0".to_owned(),
         notes_url: Some(format!("https://piluz.zune.test/notes?{SECRET_QUERY}")),
+        install: UpdateInstall::Manual,
     };
     let mut login = LoginFormState {
         open: true,

@@ -47,7 +47,7 @@ use zui::{HasViewState, LoginFormState, MediaPlaceholder, PendingUpload, PiluzVi
 use self::image_size::is_large_image_source;
 use self::jpeg::sanitize_jpeg_empty_dht;
 pub use self::ship::UrlOpener;
-use self::ship::{ActiveSsoAttempt, CheckedSso, SchemeUpdate, SsoChecked};
+use self::ship::{ActiveSsoAttempt, CheckedSso, OfferedUpdate, SchemeUpdate, SsoChecked};
 use crate::url_scheme::UrlSchemeController;
 use crate::{derive_account_id, resolve_data_dir, resolve_external_url, validate_realm_url};
 
@@ -316,7 +316,11 @@ enum HostEvent {
         completed: bool,
     },
     /// The newer release, if any. The error text holds no URL query or credentials.
-    UpdateChecked(Result<Option<UpdateInfo>, String>),
+    UpdateChecked(Result<Option<OfferedUpdate>, String>),
+    /// The release that is downloaded and ready to install.
+    UpdateStaged(Result<UpdateInfo, String>),
+    /// Whether the update helper took over, so Piluz has to quit.
+    UpdateApplied(Result<(), String>),
 }
 
 /// The state Rune runs: model, view projection, stores, and background work.
@@ -395,6 +399,8 @@ pub struct AppHost {
     in_poll: bool,
     /// The searches that wait: Account, query, and FTS5 expression, the newest one per Account.
     pending_all_org_searches: Vec<(AccountId, String, String)>,
+    /// The update helper is waiting for Piluz to exit.
+    quit_requested: bool,
     /// The local calendar day (year, month, day) of the last poll. Message times leave out
     /// the date for today's messages, so the message list redraws when this changes.
     last_local_day: Option<(i32, u32, u32)>,
@@ -904,6 +910,7 @@ impl AppHost {
             update_check_running: false,
             in_poll: false,
             pending_all_org_searches: Vec::new(),
+            quit_requested: false,
             last_local_day: None,
             #[cfg(test)]
             failing_index_saves: 0,
@@ -1538,6 +1545,7 @@ impl AppHost {
         full |= self.run_pending_all_org_searches();
         self.drain_open_urls();
         self.drain_open_update();
+        full |= self.drain_install_update();
         let mut changed = new_day || full || acted;
         if full {
             self.view.sync_from_app_state(&self.app_state);
@@ -1588,6 +1596,8 @@ impl AppHost {
             HostEvent::SsoChecked(checked) => self.on_sso_checked(checked),
             HostEvent::SchemeUpdated(update) => self.on_scheme_updated(update),
             HostEvent::UpdateChecked(result) => self.on_update_checked(result),
+            HostEvent::UpdateStaged(result) => self.on_update_staged(result),
+            HostEvent::UpdateApplied(result) => self.on_update_applied(result),
             HostEvent::LoginFailed(reason) => {
                 tracing::info!("sign-in failed");
                 self.fail_login(reason);

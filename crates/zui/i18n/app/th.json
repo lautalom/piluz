@@ -42,6 +42,11 @@
   "status.version": "Piluz {version}",
   "status.update": "อัปเดต {version}",
   "status.update_hint": "เปิดบันทึกประจำรุ่น",
+  "status.update_install": "ติดตั้งอัปเดต",
+  "status.update_downloading": "กำลังดาวน์โหลดอัปเดต…",
+  "status.update_restart": "รีสตาร์ทเพื่ออัปเดต",
+  "status.update_notes": "บันทึกประจำรุ่น",
+  "status.update_failed": "ติดตั้งอัปเดตไม่ได้",
 
   "header.no_conversation": "ยังไม่ได้เลือกการสนทนา",
   "header.no_conversation_hint": "เลือกช่อง หัวข้อ หรือข้อความส่วนตัว",

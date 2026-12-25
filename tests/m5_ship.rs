@@ -26,7 +26,7 @@ use zplatform::{
     PlatformError, RuneUpdater, SecretStore, UpdateConfig, UpdateInfo, Updater, UrlSchemeConsent,
     UrlSchemeConsentStore, ZULIP_SSO_URL_SCHEME,
 };
-use zui::{LoginSubmission, PendingSsoCheck, PendingSsoStart, UrlSchemeAction};
+use zui::{LoginSubmission, PendingSsoCheck, PendingSsoStart, UpdateInstall, UrlSchemeAction};
 
 const EMAIL: &str = "m5.owner@zune.test";
 const API_KEY: &str = "M5shipKEYz1x2c3v4b5n6m7a8s9d0fGH";
@@ -913,6 +913,7 @@ fn loopback_updater(
         public_keys: vec![format!("58{}", "66".repeat(31))],
         state_path: data.join("update_state.json"),
         allow_loopback_http: true,
+        install_override: None,
     };
     RuneUpdater::new(config, Arc::new(transport)).expect("updater")
 }
@@ -1061,6 +1062,170 @@ fn updater_transport_and_notice_wiring() -> TestResult {
     bench.host.trigger_update_check();
     std::thread::sleep(Duration::from_millis(30));
     assert_eq!(updater.check_count(), checks);
+    Ok(())
+}
+
+#[test]
+fn the_update_notice_installs_only_what_this_copy_can_replace() -> TestResult {
+    let mut bench = Bench::new();
+    let updater = MemoryUpdater::with_update(UpdateInfo {
+        version: "9.9.9".to_owned(),
+        notes_url: Some("https://piluz.zune.test/releases/9.9.9".to_owned()),
+    });
+    bench.host.set_updater(Arc::new(updater.clone()));
+    let install = |b: &Bench| b.host.view.available_update.as_ref().map(|u| u.install);
+    let check = |bench: &mut Bench, expected: UpdateInstall| {
+        bench.host.view.available_update = None;
+        bench.host.trigger_update_check();
+        bench.wait("update notice", |b| install(b) == Some(expected));
+    };
+    let click = |bench: &mut Bench| {
+        bench.host.view.pending_install_update = true;
+        bench.host.poll_once();
+        assert!(!bench.host.view.pending_install_update);
+    };
+
+    // This copy cannot be replaced, so the click has nothing to do.
+    check(&mut bench, UpdateInstall::Manual);
+    click(&mut bench);
+    assert_eq!(install(&bench), Some(UpdateInstall::Manual));
+
+    updater.set_can_self_update(true);
+    check(&mut bench, UpdateInstall::Available);
+    click(&mut bench);
+    bench.wait("downloaded", |b| install(b) == Some(UpdateInstall::Ready));
+    assert_eq!(updater.applied_count(), 0);
+    // A later check does not take the downloaded release away.
+    updater.set_update(None)?;
+    let checks = updater.check_count();
+    bench.host.trigger_update_check();
+    bench.wait("another check", |_| updater.check_count() > checks);
+    for _ in 0..50 {
+        bench.host.poll_once();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(install(&bench), Some(UpdateInstall::Ready));
+    assert!(!bench.host.take_quit_request());
+    click(&mut bench);
+    bench.wait("applied", |_| updater.applied_count() == 1);
+    let deadline = Instant::now() + TIMEOUT;
+    while !bench.host.take_quit_request() {
+        assert!(Instant::now() < deadline, "no quit request");
+        bench.host.poll_once();
+    }
+    assert!(!bench.host.take_quit_request());
+    assert_eq!(bench.opened(), Vec::<String>::new());
+
+    // An offline scene never installs.
+    updater.set_update(Some(UpdateInfo {
+        version: "9.9.9".to_owned(),
+        notes_url: None,
+    }))?;
+    check(&mut bench, UpdateInstall::Available);
+    let notice = bench.host.view.available_update.clone();
+    bench.host.show_demo_login_sso();
+    bench.host.view.available_update = notice;
+    click(&mut bench);
+    assert_eq!(install(&bench), Some(UpdateInstall::Available));
+    Ok(())
+}
+
+/// Runs the real binary as the update helper while something listens on Piluz's
+/// single-instance socket, which the version being replaced does until it exits.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_piluz_binary_applies_an_update_beside_a_running_piluz() -> TestResult {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::net::UnixListener;
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join("home");
+    let apps = home.join("apps");
+    let dest = apps.join("piluz");
+    let updates = dir.path().join("data/updates");
+    let ready = updates.join("ready-1-1");
+    let staged = ready.join("unpacked");
+    let runtime = dir.path().join("run");
+    fs::create_dir_all(&runtime)?;
+    for (root, text) in [(&dest, "old"), (&staged, "new")] {
+        fs::create_dir_all(root.join("bin"))?;
+        fs::write(root.join("bin/piluz"), text)?;
+        fs::set_permissions(root.join("bin/piluz"), fs::Permissions::from_mode(0o755))?;
+        fs::write(
+            root.join("install.json"),
+            r#"{"schema":1,"channel":"stable","installed_at":1,"xdg_registered":false,"installed_icons":[]}"#,
+        )?;
+    }
+    for private in [&updates, &ready, &runtime] {
+        fs::set_permissions(private, fs::Permissions::from_mode(0o700))?;
+    }
+    for shared in [&home, &apps, &dest] {
+        fs::set_permissions(shared, fs::Permissions::from_mode(0o755))?;
+    }
+    let running = UnixListener::bind(
+        runtime.join(format!("rune-instance-{}.sock", zplatform::APP_IDENTITY_ID)),
+    )?;
+    running.set_nonblocking(true)?;
+
+    let mut old = Command::new("true").spawn()?;
+    let old_pid = old.id();
+    old.wait()?;
+    let parent = fs::metadata(&apps)?;
+    let binary = fs::metadata(staged.join("bin/piluz"))?;
+    let ctime = binary.ctime() * 1_000_000_000 + binary.ctime_nsec();
+    let mut helper = Command::new(env!("CARGO_BIN_EXE_piluz"))
+        .arg("--apply-update")
+        .args(["--wait", &old_pid.to_string()])
+        .arg("--dest")
+        .arg(&dest)
+        .arg("--ready-dir")
+        .arg(&ready)
+        .args(["--staged-name", "unpacked"])
+        .args(["--parent-dev", &parent.dev().to_string()])
+        .args(["--parent-ino", &parent.ino().to_string()])
+        .args(["--staged-dev", &binary.dev().to_string()])
+        .args(["--staged-ino", &binary.ino().to_string()])
+        .args(["--staged-size", &binary.size().to_string()])
+        .args(["--staged-ctime", &ctime.to_string()])
+        .args(["--version", "9.9.9", "--sha256", &"ab".repeat(32)])
+        .arg("--updates")
+        .arg(&updates)
+        .arg("--cwd")
+        .arg(dir.path())
+        .args(["--unpacked", "--bin-name", "piluz", "--"])
+        .env_clear()
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("PILUZ_DATA_DIR", dir.path().join("data"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + TIMEOUT;
+    let status = loop {
+        if let Some(status) = helper.try_wait()? {
+            break status;
+        }
+        if Instant::now() > deadline {
+            helper.kill()?;
+            panic!("the helper did not exit");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success(), "{status}");
+    assert_eq!(fs::read_to_string(dest.join("bin/piluz"))?, "new");
+    // It neither handed its launch to the running Piluz nor started a second one.
+    let accepted = running.accept().map(|_| ());
+    assert_eq!(
+        accepted.map_err(|e| e.kind()),
+        Err(io::ErrorKind::WouldBlock)
+    );
+    let data: Vec<_> = fs::read_dir(dir.path().join("data"))?
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(data, ["updates"]);
     Ok(())
 }
 

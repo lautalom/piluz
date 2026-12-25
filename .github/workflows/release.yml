@@ -51,6 +51,11 @@ jobs:
             exit 1
           fi
           echo "VERSION=$version" >>"$GITHUB_ENV"
+          # Compiled into the binary, which prints it for --version. An installed Piluz refuses
+          # an update whose binary names another channel than the signed manifest does.
+          channel=stable
+          if [[ "$version" == *-* ]]; then channel=beta; fi
+          echo "PILUZ_UPDATE_CHANNEL=$channel" >>"$GITHUB_ENV"
 
       - name: Install Linux libraries
         if: runner.os == 'Linux'

@@ -1,6 +1,6 @@
 # Wrap rune-update behind zplatform::Updater
 
-Piluz updates itself with `rune-update` from the pinned Rune revision (ADR 0004), wrapped behind the `zplatform::Updater` trait so the rest of the app does not depend on `rune-update` types. Piluz enables the `runtime`, `ed25519`, `tar-zst` and `delta` features and leaves `net` off. HTTP goes through an implementation of `rune_update::transport::Transport` backed by `reqwest` with rustls and injected by the caller. `zapi` already links that TLS stack, so the binary gets no second HTTP client and no second set of TLS roots. Piluz crates keep `#![forbid(unsafe_code)]`.
+Piluz updates itself with `rune-update` from the pinned Rune revision (ADR 0004), wrapped behind the `zplatform::Updater` trait so the rest of the app does not depend on `rune-update` types. Piluz enables the `runtime`, `ed25519`, `tar-zst`, `delta` and `in-app` features and leaves `net` off. `in-app` is the installer for Linux and macOS and adds no crate to `Cargo.lock`. HTTP goes through an implementation of `rune_update::transport::Transport` backed by `reqwest` with rustls and injected by the caller. `zapi` already links that TLS stack, so the binary gets no second HTTP client and no second set of TLS roots. Piluz crates keep `#![forbid(unsafe_code)]`.
 
 ## Trust
 
@@ -22,9 +22,29 @@ The list limits which servers the updater contacts. Trust still rests on the Ed2
 
 `scripts/package-linux.sh` packs the Linux `.tar.zst` with `bin/piluz` and `share/` at the archive root, the `<root>/bin/<package>` layout `rune-update` installs from. `Piluz.AppDir` is still built for `appimagetool` and the Flatpak manifest.
 
+`piluz --version` prints `piluz <version> (<channel>)`. The channel is `PILUZ_UPDATE_CHANNEL` at build time, or `stable` when that is unset. The release job sets it to `beta` when the version has a `-` and to `stable` otherwise, the rule it also uses for the manifest.
+
 `.github/workflows/release.yml` passes the repository variables `PILUZ_UPDATE_MANIFEST_URL` and `PILUZ_UPDATE_PUBLIC_KEYS` to the release build. When either is unset, the build never checks for updates.
 
 The job signs that one Linux archive under three target keys. `zplatform::RuneUpdater` looks up `linux-x86_64`, and `rune-update`'s Linux installer looks up `linux-x64-zst`, then `linux-x86_64-zst`. The macOS archive uses `darwin-aarch64`. The Windows archive is signed under two: `RuneUpdater` looks up `windows-x86_64`, and `rune-update`'s Windows installer looks up `windows-x64-zst`.
+
+## Installing a release
+
+`Updater::can_self_update` says whether the running copy can be replaced. It is true for an unpacked Linux install whose directory holds the `install.json` receipt, for a writable Linux AppImage that the running binary was mounted from (a program started in another AppImage inherits its `APPIMAGE` variable), and for a `.app` on macOS with the bundle ID `io.piluz.client` that its user can replace. It is false for everything else: Flatpak, Snap and Nix, `~/.local` even with a receipt, an install directory that holds Piluz's data directory, a macOS binary outside a bundle, and Windows. A debug build answers false unless `UpdateConfig::install_override` names an install, which release builds ignore.
+
+When it is true, the status bar offers "Install update" with a separate "Release notes" button. When it is false, the notice opens the release notes, as before.
+
+1. `Updater::stage_update` checks the manifest: signature, app, artifact, channel, version, URLs and `sequence`.
+2. `rune-update`'s installer reads and verifies the manifest again. Staging goes on only if both checks accepted the same version, sequence and SHA-256.
+3. The archive is downloaded to `updates/` in the data directory, or beside the install when that is on another file system. Its size and SHA-256 are checked before it is unpacked.
+4. The staged `bin/piluz --version` must print exactly `piluz <version> (<channel>)`. macOS runs `codesign --verify` on the staged app.
+5. The `sequence` is written to `update_state.json`. A release that failed an earlier step does not raise it.
+6. "Restart to update" calls `Updater::apply_staged_update`, which starts a helper with `--apply-update`. `main` hands that flag to `zplatform::updater::run_apply_helper_if_asked` before anything else. The helper's arguments include `--version <new version>`, so a check for `--version` ahead of it would print the banner and exit. The helper opens no log or window and does not take the single-instance lock.
+7. On Linux the helper swaps the two directories, starts the new version and waits. The old one quits, and the new one takes over once that process is gone. If the new version exits before its first frame, the helper swaps back, starts the old version if it had already quit, and Piluz refuses to install that release again.
+
+`rune-update` describes problems in text that can hold paths and URLs. `zplatform::updater` replaces those errors with fixed sentences and drops the installer's log lines. The installer itself prints a few lines to stderr that Piluz cannot intercept. Its transport is wrapped so those lines never quote a URL, but some hold a local path: the staging directory when an archive has no `bin/piluz`, or the install directory when it is not writable. It also writes `apply.log` and `apply-timing.json`, with local paths, to the `updates` directory.
+
+`crates/zplatform/tests/self_update.rs` runs this on Linux x86_64 with an archive from `scripts/package-linux.sh`, a new Ed25519 key and a loopback HTTP server: 0.1.0 replaces itself with 0.2.0. It also covers an untrusted signature, a changed manifest, a changed archive, a lower `sequence`, a wrong `--version` line, a new version that exits early, and the installs that must not be replaced. `tests/m5_ship.rs` runs the real `piluz --apply-update` while its single-instance socket is taken.
 
 ## Not chosen
 
@@ -33,7 +53,8 @@ The `net` transport built into `rune-update` would add a second HTTP and TLS sta
 ## Open items
 
 - `docs/ground-truth.md` found no production user of `rune-update`. Test an update from one signed build to the next on Linux and macOS before shipping updates to users.
-- Piluz checks for a release and links to its notes. It does not install one yet: no code calls `rune-update`'s Linux or macOS installer.
-- `rune-update` runs `bin/piluz --version` on a staged Linux build and requires the output `piluz <version> (<channel>)`. Piluz prints `piluz <version>`, so that check fails until the channel is added.
-- `rune-update` updates an unpacked Linux install only in a directory that holds its `install.json` receipt, and it refuses `~/.local`, which contains the XDG data directory. An archive extracted into `~/.local` has to be updated by hand.
-- The release job publishes no delta patches.
+- The macOS path has not replaced a real bundle. It compiles, and nothing more is tested. It needs two builds signed with the Developer ID certificate. Until then `rune-update` runs with its default Team ID policy, which checks only that the staged app's own signature is intact, so the Ed25519 signature is the only proof of who built it.
+- The release job publishes no delta patches, so each update downloads the whole archive.
+- The release job builds and signs no AppImage, and an AppImage cannot be updated from the `.tar.zst`. Until `latest.json` has a `linux-x64-appimage` target, the notice in an AppImage opens the release notes. Installing one has not been tested.
+- An archive extracted into `~/.local` has no receipt, and `rune-update` refuses that directory in any case. It has to be updated by hand. `piluz --install-linux` makes an install that updates itself, in `~/.local/lib/piluz`. The launcher entry it writes says `Icon=piluz` and `Categories=Development`, which `rune-update` has fixed, and Piluz's icons are named `io.piluz.client`, so that entry shows no icon. `--no-xdg` skips it.
+- Windows has no in-app install. `rune-update` updates an installed bundle there, and Piluz ships a portable ZIP.

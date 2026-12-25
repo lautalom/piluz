@@ -42,6 +42,11 @@
   "status.version": "Piluz {version}",
   "status.update": "Bản cập nhật {version}",
   "status.update_hint": "mở ghi chú phát hành",
+  "status.update_install": "Cài đặt bản cập nhật",
+  "status.update_downloading": "Đang tải bản cập nhật…",
+  "status.update_restart": "Khởi động lại để cập nhật",
+  "status.update_notes": "Ghi chú phát hành",
+  "status.update_failed": "Không thể cài đặt bản cập nhật.",
 
   "header.no_conversation": "Chưa chọn cuộc trò chuyện",
   "header.no_conversation_hint": "Chọn một kênh, chủ đề hoặc tin nhắn trực tiếp",

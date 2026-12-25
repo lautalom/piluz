@@ -17,12 +17,12 @@ use zplatform::{
     PlatformError, RuneUpdater, StoredCredentials, UpdateInfo, Updater, UrlSchemeConsent,
     UrlSchemeConsentStore,
 };
-use zui::{SsoMethodItem, UpdateNotice, UrlSchemeAction};
+use zui::{SsoMethodItem, UpdateInstall, UpdateNotice, UrlSchemeAction};
 
 use super::{AppHost, HostEvent, login_error, open_external, wake};
 use crate::update_transport::{ReqwestUpdateTransport, github_release_redirect_hosts};
 use crate::url_scheme::{SchemeOwner, UrlSchemeController};
-use crate::{resolve_update_notes_url, validate_realm_url};
+use crate::{UPDATE_CHANNEL, resolve_update_notes_url, validate_realm_url};
 
 /// Hands an `http` or `https` URL to a browser and returns whether that worked. The URL can
 /// hold a one-time pad, so implementations must not log it.
@@ -104,6 +104,12 @@ pub(super) struct SchemeUpdate {
     message: Option<String>,
 }
 
+/// A newer release and whether this copy of Piluz can install it.
+pub(super) struct OfferedUpdate {
+    info: UpdateInfo,
+    can_install: bool,
+}
+
 /// The form `zui` compares [`zui::LoginFormState::sso_checked_url`] in.
 fn normalize_server_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
@@ -140,22 +146,16 @@ fn build_update_config(
     if manifest_url.is_empty() || public_keys.is_empty() {
         return None;
     }
-    let version = env!("CARGO_PKG_VERSION");
-    // As the release job names channels.
-    let channel = if version.contains('-') {
-        "beta"
-    } else {
-        "stable"
-    };
     Some(UpdateConfig {
         manifest_url: manifest_url.to_owned(),
-        current_version: version.to_owned(),
-        channel: channel.to_owned(),
+        current_version: env!("CARGO_PKG_VERSION").to_owned(),
+        channel: UPDATE_CHANNEL.to_owned(),
         app_name: UPDATE_APP.to_owned(),
         artifact_name: UPDATE_ARTIFACT.to_owned(),
         public_keys,
         state_path: data_dir.join(UPDATE_STATE_FILE),
         allow_loopback_http: false,
+        install_override: None,
     })
 }
 
@@ -643,7 +643,11 @@ impl AppHost {
         let waker = self.waker.clone();
         runtime.spawn(async move {
             let done = tokio::task::spawn_blocking(move || {
-                updater.check_for_updates().map_err(|e| e.to_string())
+                let info = updater.check_for_updates().map_err(|e| e.to_string())?;
+                Ok(info.map(|info| OfferedUpdate {
+                    info,
+                    can_install: updater.can_self_update(),
+                }))
             })
             .await;
             let result = done.unwrap_or_else(|_| Err("the check was interrupted".to_owned()));
@@ -652,18 +656,121 @@ impl AppHost {
         });
     }
 
-    pub(super) fn on_update_checked(&mut self, result: Result<Option<UpdateInfo>, String>) {
+    pub(super) fn on_update_checked(&mut self, result: Result<Option<OfferedUpdate>, String>) {
         self.update_check_running = false;
         match result {
-            Ok(info) => {
-                tracing::info!(available = info.is_some(), "checked for updates");
-                self.view.available_update = info.map(|u| UpdateNotice {
-                    version: u.version,
-                    notes_url: u.notes_url,
+            Ok(offer) => {
+                tracing::info!(
+                    available = offer.is_some(),
+                    can_install = offer.as_ref().is_some_and(|o| o.can_install),
+                    "checked for updates"
+                );
+                // An install under way keeps its notice.
+                if self.view.available_update.as_ref().is_some_and(|u| {
+                    matches!(
+                        u.install,
+                        UpdateInstall::Downloading
+                            | UpdateInstall::Ready
+                            | UpdateInstall::Restarting
+                    )
+                }) {
+                    return;
+                }
+                self.view.available_update = offer.map(|o| UpdateNotice {
+                    version: o.info.version,
+                    notes_url: o.info.notes_url,
+                    install: if o.can_install {
+                        UpdateInstall::Available
+                    } else {
+                        UpdateInstall::Manual
+                    },
                 });
             }
             Err(reason) => tracing::warn!(error = %reason, "update check failed"),
         }
+    }
+
+    /// Downloads the offered release, or restarts into the downloaded one, after a click on the
+    /// update notice. Returns whether it started something.
+    pub(super) fn drain_install_update(&mut self) -> bool {
+        if !std::mem::take(&mut self.view.pending_install_update) {
+            return false;
+        }
+        // An offline scene has no runtime.
+        let (Some(runtime), Some(updater)) = (&self.runtime, self.updater.clone()) else {
+            return false;
+        };
+        let Some(notice) = &mut self.view.available_update else {
+            return false;
+        };
+        let restart = match notice.install {
+            UpdateInstall::Available | UpdateInstall::Failed => false,
+            UpdateInstall::Ready => true,
+            UpdateInstall::Manual | UpdateInstall::Downloading | UpdateInstall::Restarting => {
+                return false;
+            }
+        };
+        notice.install = if restart {
+            UpdateInstall::Restarting
+        } else {
+            UpdateInstall::Downloading
+        };
+        let events = self.events_tx.clone();
+        let waker = self.waker.clone();
+        runtime.spawn(async move {
+            let interrupted = || "the update was interrupted".to_owned();
+            let event = if restart {
+                let done = tokio::task::spawn_blocking(move || {
+                    updater.apply_staged_update().map_err(|e| e.to_string())
+                });
+                HostEvent::UpdateApplied(done.await.unwrap_or_else(|_| Err(interrupted())))
+            } else {
+                let done = tokio::task::spawn_blocking(move || {
+                    updater.stage_update().map_err(|e| e.to_string())
+                });
+                HostEvent::UpdateStaged(done.await.unwrap_or_else(|_| Err(interrupted())))
+            };
+            let _ = events.send(event);
+            wake(&waker);
+        });
+        true
+    }
+
+    pub(super) fn on_update_staged(&mut self, result: Result<UpdateInfo, String>) {
+        match result {
+            Ok(info) => {
+                tracing::info!("an update is ready to install");
+                // The release may have changed since the notice was shown.
+                self.view.available_update = Some(UpdateNotice {
+                    version: info.version,
+                    notes_url: info.notes_url,
+                    install: UpdateInstall::Ready,
+                });
+            }
+            Err(reason) => self.fail_update(&reason),
+        }
+    }
+
+    pub(super) fn on_update_applied(&mut self, result: Result<(), String>) {
+        match result {
+            Ok(()) => {
+                tracing::info!("quitting for an update");
+                self.quit_requested = true;
+            }
+            Err(reason) => self.fail_update(&reason),
+        }
+    }
+
+    fn fail_update(&mut self, reason: &str) {
+        tracing::warn!(error = %reason, "could not install the update");
+        if let Some(notice) = &mut self.view.available_update {
+            notice.install = UpdateInstall::Failed;
+        }
+    }
+
+    /// Whether Piluz has to quit now for the update helper to finish. True once.
+    pub fn take_quit_request(&mut self) -> bool {
+        std::mem::take(&mut self.quit_requested)
     }
 
     /// Opens the release notes after a click on the update notice.
@@ -748,6 +855,8 @@ mod tests {
             assert_eq!(config.manifest_url, url);
             assert_eq!(config.public_keys, expected, "{keys:?}");
             assert_eq!(config.state_path, dir.join(UPDATE_STATE_FILE));
+            // The channel `--version` prints, which the installer compares.
+            assert_eq!(config.channel, UPDATE_CHANNEL);
             assert!(!config.allow_loopback_http);
             // zplatform refuses an empty key, which is what a trailing comma used to produce.
             let runtime = tokio::runtime::Runtime::new()?;

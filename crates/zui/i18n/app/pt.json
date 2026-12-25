@@ -42,6 +42,11 @@
   "status.version": "Piluz {version}",
   "status.update": "Atualização {version}",
   "status.update_hint": "abrir as notas da versão",
+  "status.update_install": "Instalar atualização",
+  "status.update_downloading": "Baixando atualização…",
+  "status.update_restart": "Reiniciar para atualizar",
+  "status.update_notes": "Notas da versão",
+  "status.update_failed": "Não foi possível instalar a atualização.",
 
   "header.no_conversation": "Nenhuma conversa selecionada",
   "header.no_conversation_hint": "Escolha um canal, tópico ou mensagem direta",

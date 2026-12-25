@@ -42,6 +42,11 @@
   "status.version": "Piluz {version}",
   "status.update": "更新 {version}",
   "status.update_hint": "打开版本说明",
+  "status.update_install": "安装更新",
+  "status.update_downloading": "正在下载更新…",
+  "status.update_restart": "重启以更新",
+  "status.update_notes": "版本说明",
+  "status.update_failed": "无法安装更新。",
 
   "header.no_conversation": "未选择会话",
   "header.no_conversation_hint": "请选择频道、话题或私信",

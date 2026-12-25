@@ -42,6 +42,11 @@
   "status.version": "Piluz {version}",
   "status.update": "Aktualizacja {version}",
   "status.update_hint": "otwórz informacje o wydaniu",
+  "status.update_install": "Zainstaluj aktualizację",
+  "status.update_downloading": "Pobieranie aktualizacji…",
+  "status.update_restart": "Uruchom ponownie, aby zaktualizować",
+  "status.update_notes": "Informacje o wydaniu",
+  "status.update_failed": "Nie udało się zainstalować aktualizacji.",
 
   "header.no_conversation": "Nie wybrano rozmowy",
   "header.no_conversation_hint": "Wybierz kanał, wątek lub wiadomość prywatną",

@@ -41,6 +41,15 @@ mkdir -p ~/.local && tar --zstd --no-overwrite-dir -xf piluz-<version>-linux-x86
 
 This installs `~/.local/bin/piluz` with its desktop entry and icons, and puts `LICENSE` and `THIRD_PARTY_NOTICES.md` in `~/.local`. `--no-overwrite-dir` keeps the permissions of directories you already have. To upgrade, extract the newer archive the same way.
 
+Piluz cannot update a copy in `~/.local` itself. For one that it can, extract the archive somewhere else and run the installer in it:
+
+```sh
+mkdir piluz && tar --zstd -xf piluz-<version>-linux-x86_64.tar.zst -C piluz
+./piluz/bin/piluz --install-linux
+```
+
+This installs to `~/.local/lib/piluz` and links `~/.local/bin/piluz` to it. When a new release is out, the status bar of that copy offers "Install update". The menu entry it creates has no icon yet; add `--no-xdg` to leave it out. If `~/.local/bin/piluz` is an earlier copy, delete it first. `./piluz/bin/piluz --uninstall-linux` removes the install and keeps your data.
+
 Piluz needs a Vulkan driver, a Secret Service provider such as GNOME Keyring, and the Wayland client and xkbcommon libraries. On Debian and Ubuntu:
 
 ```sh
@@ -75,6 +84,8 @@ Building needs Rust 1.99.1, which `rust-toolchain.toml` selects under rustup, an
 cargo run --release -p app
 cargo run --release -p app -- --version
 ```
+
+`--version` prints the version and the release channel, such as `piluz 0.1.0 (stable)`. `PILUZ_UPDATE_CHANNEL` sets the channel at build time and defaults to `stable`.
 
 `--snap` renders one frame to a PNG without opening a window, and `--scene` picks a built-in demo screen. Both are only available in debug builds, so run them without `--release`; a release build prints an error and exits with code 2. Set `PILUZ_DATA_DIR` to a temporary directory so the run does not read your accounts:
 

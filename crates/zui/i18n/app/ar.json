@@ -42,6 +42,11 @@
   "status.version": "Piluz {version}",
   "status.update": "تحديث {version}",
   "status.update_hint": "افتح ملاحظات الإصدار",
+  "status.update_install": "تثبيت التحديث",
+  "status.update_downloading": "جارٍ تنزيل التحديث…",
+  "status.update_restart": "أعد التشغيل للتحديث",
+  "status.update_notes": "ملاحظات الإصدار",
+  "status.update_failed": "تعذّر تثبيت التحديث.",
 
   "header.no_conversation": "لم تُحدَّد أي محادثة",
   "header.no_conversation_hint": "اختر قناة أو موضوعًا أو رسالة مباشرة",

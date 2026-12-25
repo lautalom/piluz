@@ -13,9 +13,19 @@ use zmodel::{
 
 use crate::tests::{frames, runtime};
 use crate::{
-    EmojiPickerTarget, PiluzViewState, UpdateNotice, demo_daily_driver_app_state,
+    EmojiPickerTarget, PiluzViewState, UpdateInstall, UpdateNotice, demo_daily_driver_app_state,
     demo_write_app_state,
 };
+
+/// Every step of an [`UpdateNotice`].
+pub(crate) const UPDATE_INSTALLS: [UpdateInstall; 6] = [
+    UpdateInstall::Manual,
+    UpdateInstall::Available,
+    UpdateInstall::Downloading,
+    UpdateInstall::Ready,
+    UpdateInstall::Restarting,
+    UpdateInstall::Failed,
+];
 
 fn describe(issue: &A11yIssue) -> String {
     format!(
@@ -367,12 +377,15 @@ fn daily_driver_views_pass_the_audit() {
     help.show_shortcuts_help = true;
     assert_clean("demo_daily_driver shortcuts help", help);
 
-    let mut update = PiluzViewState::demo_daily_driver();
-    update.available_update = Some(UpdateNotice {
-        version: "0.2.0".to_owned(),
-        notes_url: None,
-    });
-    assert_clean("demo_daily_driver update notice", update);
+    for install in UPDATE_INSTALLS {
+        let mut update = PiluzViewState::demo_daily_driver();
+        update.available_update = Some(UpdateNotice {
+            version: "0.2.0".to_owned(),
+            notes_url: Some("https://piluz.zune.test/notes".to_owned()),
+            install,
+        });
+        assert_clean(&format!("demo_daily_driver update {install:?}"), update);
+    }
 }
 
 /// The daily driver after failed fetches: the open Conversation or feed, and a Channel's Topics,
@@ -527,6 +540,7 @@ fn translated_states_pass_the_audit() {
                 v.available_update = Some(UpdateNotice {
                     version: "0.2.0".to_owned(),
                     notes_url: None,
+                    install: UpdateInstall::Manual,
                 });
                 v
             }),

@@ -42,6 +42,11 @@
   "status.version": "Piluz {version}",
   "status.update": "עדכון {version}",
   "status.update_hint": "פתיחת הערות הגרסה",
+  "status.update_install": "התקנת העדכון",
+  "status.update_downloading": "העדכון בהורדה…",
+  "status.update_restart": "הפעלה מחדש לעדכון",
+  "status.update_notes": "הערות הגרסה",
+  "status.update_failed": "לא ניתן להתקין את העדכון.",
 
   "header.no_conversation": "לא נבחרה שיחה",
   "header.no_conversation_hint": "בחרו ערוץ, נושא או הודעה ישירה",

@@ -452,12 +452,30 @@ pub enum UrlSchemeAction {
     RestoreZulipSso,
 }
 
+/// How far installing an [`UpdateNotice`] has come.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UpdateInstall {
+    /// Piluz cannot replace this copy of itself. Clicking the notice opens the release notes.
+    #[default]
+    Manual,
+    /// One click downloads the release.
+    Available,
+    Downloading,
+    /// Downloaded and checked. One click quits Piluz and starts the new version.
+    Ready,
+    /// Piluz is about to quit.
+    Restarting,
+    /// The download or the restart failed. One click tries again.
+    Failed,
+}
+
 /// A newer Piluz release, shown in the status bar. `Debug` prints only whether release notes
 /// exist, never their URL.
 #[derive(Clone, PartialEq, Eq)]
 pub struct UpdateNotice {
     pub version: String,
     pub notes_url: Option<String>,
+    pub install: UpdateInstall,
 }
 
 impl fmt::Debug for UpdateNotice {
@@ -465,6 +483,7 @@ impl fmt::Debug for UpdateNotice {
         f.debug_struct("UpdateNotice")
             .field("version", &self.version)
             .field("has_notes_url", &self.notes_url.is_some())
+            .field("install", &self.install)
             .finish()
     }
 }
@@ -726,9 +745,12 @@ pub struct PiluzViewState {
     pub pending_url_scheme_action: Option<UrlSchemeAction>,
     /// A newer release for the status bar to announce.
     pub available_update: Option<UpdateNotice>,
-    /// The user clicked the update notice. `app` opens the notice's release notes after
+    /// The user asked for the release notes. `app` opens the notice's release notes after
     /// checking the URL, so an unchecked URL never reaches `pending_open_urls`.
     pub pending_open_update: bool,
+    /// The user clicked "Install update" or "Restart to update". `app` takes the step that
+    /// [`UpdateNotice::install`] allows.
+    pub pending_install_update: bool,
     /// The people the Direct Message picker lists, by name: active users and the current user.
     pub active_users: Vec<DmPickerUser>,
     /// The open "New direct message" picker.
@@ -795,6 +817,7 @@ impl Default for PiluzViewState {
             pending_url_scheme_action: None,
             available_update: None,
             pending_open_update: false,
+            pending_install_update: false,
             active_users: Vec::new(),
             dm_picker: None,
             timestamp_tz: TimeZone::Local,
@@ -887,6 +910,7 @@ impl fmt::Debug for PiluzViewState {
             .field("pending_url_scheme_action", &self.pending_url_scheme_action)
             .field("available_update", &self.available_update)
             .field("pending_open_update", &self.pending_open_update)
+            .field("pending_install_update", &self.pending_install_update)
             .field("active_users", &self.active_users.len())
             .field("dm_picker", &self.dm_picker)
             .field("timestamp_tz", &self.timestamp_tz)

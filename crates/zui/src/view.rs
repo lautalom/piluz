@@ -19,7 +19,7 @@ use crate::render_doc::{decode_unicode_emoji, render_doc};
 use crate::shortcuts;
 use crate::state::{
     ChannelRow, DmRow, HasViewState, MessageRow, OrgRailItem, PiluzViewState, ReactionPill,
-    display_topic, view_title,
+    UpdateInstall, UpdateNotice, display_topic, view_title,
 };
 use crate::theme::{
     self, BODY, COMPACT_HEADER, HEADER_HEIGHT, HEADING, MONOGRAM, NARROW_WINDOW, Palette,
@@ -85,6 +85,7 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
         .on_key_preview(shortcuts::preview_key::<S>)
         .key_layer(shortcuts::layer_key::<S>)
         .child(panes)
+        .children(update_error::<S>(&p, v))
         .child(status_bar::<S>(&p, v))
         .children(picker)
         .children(help)
@@ -1528,11 +1529,32 @@ fn conv_label(v: &PiluzViewState) -> String {
 }
 
 /// The status bar's update notice. Clicking it only sets
-/// [`PiluzViewState::pending_open_update`]; `app` checks the release-notes URL and opens it.
-fn update_button<S: HasViewState>(p: &Palette, tr: Tr, version: &str) -> El {
-    let shown = t!(tr, "status.update", version = version);
-    let label = format!("{shown}, {}", t!(tr, "status.update_hint"));
-    el().key("update-available")
+/// [`PiluzViewState::pending_open_update`] or [`PiluzViewState::pending_install_update`]; `app`
+/// checks the release-notes URL and opens it, or installs the release.
+fn update_button<S: HasViewState>(p: &Palette, tr: Tr, update: &UpdateNotice) -> El {
+    let version = &update.version;
+    let named = t!(tr, "status.update", version = version);
+    let with_version = |shown: &str| (shown.to_owned(), format!("{shown}, {named}"));
+    let (shown, label) = match update.install {
+        UpdateInstall::Manual => {
+            let hint = t!(tr, "status.update_hint");
+            (named.clone(), format!("{named}, {hint}"))
+        }
+        UpdateInstall::Available | UpdateInstall::Failed => {
+            with_version(t!(tr, "status.update_install"))
+        }
+        UpdateInstall::Downloading => with_version(t!(tr, "status.update_downloading")),
+        UpdateInstall::Ready | UpdateInstall::Restarting => {
+            with_version(t!(tr, "status.update_restart"))
+        }
+    };
+    let manual = update.install == UpdateInstall::Manual;
+    let busy = matches!(
+        update.install,
+        UpdateInstall::Downloading | UpdateInstall::Restarting
+    );
+    let pill = el()
+        .key("update-available")
         .role("button")
         .label(label)
         .h(24.0)
@@ -1540,16 +1562,62 @@ fn update_button<S: HasViewState>(p: &Palette, tr: Tr, version: &str) -> El {
         .px(10.0)
         .radius(12.0)
         .center()
-        .fill(p.accent)
-        .hover(p.mention_text)
-        .on_press(|s: &mut S| s.view_state_mut().pending_open_update = true)
+        .fill(if busy { p.raised } else { p.accent })
+        .disabled(busy)
         .child(
             text(shown)
                 .key("text")
                 .font(SMALL)
-                .color(p.accent_text)
+                .color(if busy { p.text } else { p.accent_text })
                 .a11y_hidden(),
-        )
+        );
+    if busy {
+        return pill;
+    }
+    pill.hover(p.mention_text).on_press(move |s: &mut S| {
+        let v = s.view_state_mut();
+        if manual {
+            v.pending_open_update = true;
+        } else {
+            v.pending_install_update = true;
+        }
+    })
+}
+
+/// Opens the release notes of an update that the notice itself installs.
+fn update_notes_button<S: HasViewState>(p: &Palette, tr: Tr, update: &UpdateNotice) -> Option<El> {
+    if update.install == UpdateInstall::Manual || update.notes_url.is_none() {
+        return None;
+    }
+    let label = t!(tr, "status.update_notes");
+    Some(
+        action_button(p, "update-notes", label, label)
+            .on_press(|s: &mut S| s.view_state_mut().pending_open_update = true),
+    )
+}
+
+/// Says that installing the update failed. The notice in the status bar tries again.
+fn update_error<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
+    let update = v.available_update.as_ref()?;
+    if update.install != UpdateInstall::Failed {
+        return None;
+    }
+    let message = t!(v.tr(), "status.update_failed");
+    let dismiss = t!(v.tr(), "composer.dismiss");
+    let banner = composer::banner(p, "update-error", "alert", message, true).child(
+        composer::small_button(p, "dismiss", dismiss, dismiss, false).on_press(|s: &mut S| {
+            if let Some(update) = &mut s.view_state_mut().available_update {
+                update.install = UpdateInstall::Available;
+            }
+        }),
+    );
+    Some(
+        el().key("update-error-row")
+            .w_full()
+            .px(12.0)
+            .py(4.0)
+            .child(banner),
+    )
 }
 
 fn status_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
@@ -1567,10 +1635,12 @@ fn status_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         t!(tr, "status.version", version = env!("CARGO_PKG_VERSION"))
     };
     let label = status.label_tr(tr);
-    let update = v
-        .available_update
-        .as_ref()
-        .map(|u| update_button::<S>(p, tr, &u.version));
+    let update = v.available_update.as_ref();
+    let notes = update.and_then(|u| update_notes_button::<S>(p, tr, u));
+    // A narrow window has no room for both buttons and the count.
+    let right = (notes.is_none() || !v.narrow_window)
+        .then(|| text(right).key("right").font(SMALL).color(p.text_faint));
+    let update = update.map(|u| update_button::<S>(p, tr, u));
     row()
         .key("status-bar")
         .role("status")
@@ -1605,8 +1675,9 @@ fn status_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 .key("status-right")
                 .gap(10.0)
                 .center_y()
+                .children(notes)
                 .children(update)
-                .child(text(right).key("right").font(SMALL).color(p.text_faint)),
+                .children(right),
         )
 }
 

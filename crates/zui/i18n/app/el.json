@@ -42,6 +42,11 @@
   "status.version": "Piluz {version}",
   "status.update": "Ενημέρωση {version}",
   "status.update_hint": "άνοιγμα σημειώσεων έκδοσης",
+  "status.update_install": "Εγκατάσταση ενημέρωσης",
+  "status.update_downloading": "Λήψη ενημέρωσης…",
+  "status.update_restart": "Επανεκκίνηση για ενημέρωση",
+  "status.update_notes": "Σημειώσεις έκδοσης",
+  "status.update_failed": "Δεν ήταν δυνατή η εγκατάσταση της ενημέρωσης.",
 
   "header.no_conversation": "Δεν επιλέχθηκε συζήτηση",
   "header.no_conversation_hint": "Επιλέξτε κανάλι, θέμα ή άμεσο μήνυμα",

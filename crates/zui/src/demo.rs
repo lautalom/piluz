@@ -11,7 +11,7 @@ use zmodel::{
     UserId, UserSummary, WidgetView,
 };
 
-use crate::{PiluzViewState, SsoMethodItem, UpdateNotice};
+use crate::{PiluzViewState, SsoMethodItem, UpdateInstall, UpdateNotice};
 
 /// The demo Organization's URL; every relative URL in the demo HTML resolves against it.
 pub const DEMO_REALM: &str = "https://chat.zune.test/";
@@ -582,6 +582,7 @@ impl PiluzViewState {
         view.available_update = Some(UpdateNotice {
             version: "0.2.0".to_owned(),
             notes_url: Some("https://piluz.zune.test/releases/0.2.0".to_owned()),
+            install: UpdateInstall::Manual,
         });
         view
     }

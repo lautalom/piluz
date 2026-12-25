@@ -49,3 +49,31 @@ fn the_signing_keychain_is_deleted_right_after_packaging() -> Result<(), Box<dyn
     assert!(steps[import].1.contains(&format!("keychain={keychain}")));
     Ok(())
 }
+
+#[test]
+fn the_build_and_the_signed_manifest_name_the_same_channel()
+-> Result<(), Box<dyn std::error::Error>> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/release.yml");
+    let workflow = std::fs::read_to_string(path)?;
+    let steps = build_steps(&workflow);
+    let position = |title: &str| steps.iter().position(|(t, _)| t == title);
+    let check =
+        position("name: Check the tag against the workspace version").ok_or("no tag check step")?;
+    let build = position("name: Release build").ok_or("no build step")?;
+    assert!(check < build);
+    // `--version` prints this channel, and an installed Piluz compares it with the manifest's.
+    let rule = "channel=stable\n          if [[ \"$version\" == *-* ]]; then channel=beta; fi\n";
+    assert_eq!(workflow.matches(rule).count(), 2, "one rule for both");
+    let tag = &steps[check].1;
+    assert!(tag.contains(rule), "{tag}");
+    assert!(
+        tag.contains("echo \"PILUZ_UPDATE_CHANNEL=$channel\" >>\"$GITHUB_ENV\""),
+        "{tag}"
+    );
+    // rune-update's Linux installer looks up the last two.
+    for target in ["linux-x86_64", "linux-x86_64-zst", "linux-x64-zst"] {
+        let signed = format!("--target \"{target}=dist/$linux@$url/$linux\"");
+        assert!(workflow.contains(&signed), "{target}");
+    }
+    Ok(())
+}
