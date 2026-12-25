@@ -63,7 +63,11 @@ jobs:
       - name: Rune pins
         run: python3 scripts/check_rune_pins.py
 
+      # Repository variables. Without both, the build never checks for updates.
       - name: Release build
+        env:
+          PILUZ_UPDATE_MANIFEST_URL: ${{ vars.PILUZ_UPDATE_MANIFEST_URL }}
+          PILUZ_UPDATE_PUBLIC_KEYS: ${{ vars.PILUZ_UPDATE_PUBLIC_KEYS }}
         run: cargo build --release --locked -p app
 
       - name: Package (Linux)
@@ -172,11 +176,15 @@ jobs:
           url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
           linux="piluz-$version-linux-x86_64.tar.zst"
           macos="Piluz-$version-macos-arm64.app.tar.zst"
+          # Three keys for one Linux file: Piluz looks up linux-x86_64, rune-update's Linux
+          # installer looks up linux-x64-zst and then linux-x86_64-zst.
           # The signing time in seconds is the sequence, so each release gets a higher one.
           rune-update-sign manifest \
             --app piluz --artifact desktop --channel "$channel" \
             --version "$version" --sequence "$(date -u +%s)" \
             --target "linux-x86_64=dist/$linux@$url/$linux" \
+            --target "linux-x86_64-zst=dist/$linux@$url/$linux" \
+            --target "linux-x64-zst=dist/$linux@$url/$linux" \
             --target "darwin-aarch64=dist/$macos@$url/$macos" \
             --key-env PILUZ_UPDATE_ED25519_KEY \
             --out dist/latest.json
@@ -198,8 +206,35 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          cat >"$RUNNER_TEMP/notes.md" <<'NOTES'
+          Piluz is an unofficial native desktop client for Zulip and is not affiliated with, endorsed by, or sponsored by Kandra Labs, Inc. Zulip is a trademark of Kandra Labs, Inc.
+
+          ## Verify your download
+
+          Download Piluz only from this repository's official GitHub Releases page.
+
+          Put `SHA256SUMS.txt` in the same directory as the files you downloaded, then check them on Linux:
+
+          ```sh
+          sha256sum -c SHA256SUMS.txt
+          ```
+
+          or on macOS:
+
+          ```sh
+          shasum -a 256 -c SHA256SUMS.txt
+          ```
+
+          Add `--ignore-missing` if you did not download every file in the list.
+
+          On macOS, after copying Piluz to Applications, check that Gatekeeper accepts its signature:
+
+          ```sh
+          spctl --assess --type execute --verbose=2 /Applications/Piluz.app
+          ```
+          NOTES
           flags=(--draft --verify-tag)
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" dist/* "${flags[@]}" \
             --title "Piluz ${GITHUB_REF_NAME#v}" \
-            --notes "Piluz, an unofficial native desktop client for Zulip. Not affiliated with or endorsed by Kandra Labs, Inc."
+            --notes-file "$RUNNER_TEMP/notes.md"

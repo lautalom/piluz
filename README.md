@@ -1,0 +1,71 @@
+# Piluz
+
+Piluz is a native desktop client for [Zulip](https://zulip.com), written in Rust with Anomaly's Rune UI framework. It does not use Electron. It runs on Linux (x86_64) and macOS (Apple silicon) and connects to servers with `zulip_feature_level >= 277` (Zulip 9.0 and later).
+
+Each account has its own SQLite cache, so cached messages open without a network connection. API keys are stored in the operating system's keychain: the Secret Service on Linux and Keychain on macOS.
+
+Piluz is an unofficial native desktop client for Zulip and is not affiliated with, endorsed by, or sponsored by Kandra Labs, Inc. Zulip is a trademark of Kandra Labs, Inc.
+
+## Verify a release
+
+Download Piluz only from this project's official GitHub Releases page. Put `SHA256SUMS.txt` in the same directory as the files you downloaded and check them:
+
+```sh
+sha256sum -c SHA256SUMS.txt        # Linux
+shasum -a 256 -c SHA256SUMS.txt    # macOS
+```
+
+Add `--ignore-missing` if you did not download every file in the list.
+
+On macOS, copy Piluz to Applications and check that Gatekeeper accepts its signature:
+
+```sh
+spctl --assess --type execute --verbose=2 /Applications/Piluz.app
+```
+
+## Install on Linux
+
+Extract the `.tar.zst` archive into `~/.local`, replacing `<version>` with the version you downloaded:
+
+```sh
+tar --zstd --no-overwrite-dir -xf piluz-<version>-linux-x86_64.tar.zst -C ~/.local
+```
+
+This installs `~/.local/bin/piluz` with its desktop entry and icons, and puts `LICENSE` and `THIRD_PARTY_NOTICES.md` in `~/.local`. `--no-overwrite-dir` keeps the permissions of directories you already have. To upgrade, extract the newer archive the same way.
+
+Piluz needs a Vulkan driver, a Secret Service provider such as GNOME Keyring, and the Wayland client and xkbcommon libraries. On Debian and Ubuntu:
+
+```sh
+sudo apt-get install libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers
+```
+
+## Build from source
+
+Building needs Rust 1.99.1, which `rust-toolchain.toml` selects under rustup, and a C compiler. On macOS, install the Xcode command line tools. On Linux, install the libraries listed above.
+
+```sh
+cargo run --release -p app
+cargo run --release -p app -- --version
+```
+
+`--snap` renders one frame to a PNG without opening a window. Set `PILUZ_DATA_DIR` to a temporary directory so the run does not read your accounts:
+
+```sh
+PILUZ_DATA_DIR="$(mktemp -d)" cargo run -p app -- --snap piluz.png --scene skeleton
+```
+
+Run the CI checks on your machine with:
+
+```sh
+./scripts/ci-local.sh
+```
+
+## Documentation
+
+- [Roadmap](docs/roadmap.md)
+- [Release checklist](docs/release-checklist.md)
+- [Crate contracts](docs/contracts.md)
+- [Gaps found in Rune](docs/rune-gaps.md)
+- [Third-party notices](THIRD_PARTY_NOTICES.md)
+
+Piluz is licensed under the [Apache License 2.0](LICENSE).

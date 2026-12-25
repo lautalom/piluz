@@ -10,6 +10,14 @@ The client records the highest `sequence` it has accepted and rejects a lower on
 
 The client embeds the public keys. To rotate, ship a release that trusts both the old and the new key, then sign later releases with the new one.
 
+## Release artifacts
+
+`scripts/package-linux.sh` packs the Linux `.tar.zst` with `bin/piluz` and `share/` at the archive root, the `<root>/bin/<package>` layout `rune-update` installs from. `Piluz.AppDir` is still built for `appimagetool` and the Flatpak manifest.
+
+`.github/workflows/release.yml` passes the repository variables `PILUZ_UPDATE_MANIFEST_URL` and `PILUZ_UPDATE_PUBLIC_KEYS` to the release build. When either is unset, the build never checks for updates.
+
+The job signs that one Linux archive under three target keys. `zplatform::RuneUpdater` looks up `linux-x86_64`, and `rune-update`'s Linux installer looks up `linux-x64-zst`, then `linux-x86_64-zst`. The macOS archive uses `darwin-aarch64`.
+
 ## Not chosen
 
 The `net` transport built into `rune-update` would add a second HTTP and TLS stack. A Piluz-written updater would have to reimplement signature checks, archive unpacking, delta patches and the install swap on each OS.
@@ -17,5 +25,8 @@ The `net` transport built into `rune-update` would add a second HTTP and TLS sta
 ## Open items
 
 - `docs/ground-truth.md` found no production user of `rune-update`. Test an update from one signed build to the next on Linux and macOS before shipping updates to users.
-- The Linux `.tar.zst` from `scripts/package-linux.sh` holds `Piluz.AppDir/usr/bin/piluz`. `rune-update` installs unpacked Linux builds from a `<root>/bin/<package>` layout or replaces an AppImage, so the release has to produce one of those two before Linux updates can work. Switching to either one also requires `.github/workflows/release.yml` to use the matching suffixed `rune-update` target key, `linux-x86_64-zst` or `linux-x86_64-appimage`, in place of `linux-x86_64`.
+- Piluz checks for a release and links to its notes. It does not install one yet: no code calls `rune-update`'s Linux or macOS installer.
+- `rune-update` runs `bin/piluz --version` on a staged Linux build and requires the output `piluz <version> (<channel>)`. Piluz prints `piluz <version>`, so that check fails until the channel is added.
+- `rune-update` updates an unpacked Linux install only in a directory that holds its `install.json` receipt, and it refuses `~/.local`, which contains the XDG data directory. An archive extracted into `~/.local` has to be updated by hand.
+- `ReqwestUpdateTransport` refuses redirects, and GitHub answers release asset URLs with a 302. The manifest and the assets need a host that serves them directly, or the transport has to follow redirects to an allowed host.
 - The release job publishes no delta patches.

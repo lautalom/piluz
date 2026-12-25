@@ -12,7 +12,7 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
 
 - [ ] Set `version` under `[workspace.package]` in `Cargo.toml` to the release version. The release job fails if it differs from the `v*` tag.
 - [ ] Run `./scripts/ci-local.sh` with no warnings, and confirm CI passes on Linux and macOS.
-- [ ] Check `THIRD_PARTY_NOTICES.md` against `cargo tree -p app -e normal --target all -f '{p} {l}'`.
+- [x] Check `THIRD_PARTY_NOTICES.md` against `cargo tree -p app -e normal --target all -f '{p} | {l}'` (2026-12-24). Repeat after any `Cargo.lock` change.
 
 ## Signing and notarization
 
@@ -22,10 +22,13 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
 
 ## Ed25519 update key
 
+- [ ] The seed was generated with `rune-update-sign keygen --out <file>` and stored in the `PILUZ_UPDATE_ED25519_KEY` secret.
+- [ ] The repository variables `PILUZ_UPDATE_MANIFEST_URL` and `PILUZ_UPDATE_PUBLIC_KEYS` are set. Without both, the build never checks for updates.
 - [ ] The seed has an offline backup outside GitHub.
 - [ ] The public key embedded in the app matches the seed in `PILUZ_UPDATE_ED25519_KEY`.
 - [ ] To rotate: generate a seed with `rune-update-sign keygen --out <file>`, ship one release that trusts both public keys, replace the secret, then remove the old public key in a later release. If the old seed leaked, remove its public key in the next build and tell users to reinstall by hand.
 - [ ] `latest.json` has a higher `sequence` than the previous release.
+- [x] The Linux `.tar.zst` has the `bin/piluz` layout `rune-update` unpacks, and the release job signs it under `linux-x86_64`, `linux-x86_64-zst` and `linux-x64-zst`.
 - [ ] An installed previous version updates to this one on Linux and macOS (ADR 0007 lists the open items).
 
 ## macOS, on a real machine
@@ -39,11 +42,12 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
 
 - [ ] AppImage: package on a machine with `appimagetool` installed (the hosted runner does not have it), then start the image on Wayland and on X11.
 - [ ] Flatpak: build `packaging/linux/io.piluz.client.yml`, then check login, the Secret Service and notifications inside the sandbox.
-- [ ] `desktop-file-validate packaging/linux/io.piluz.client.desktop` and `appstreamcli validate --no-net packaging/linux/io.piluz.client.metainfo.xml` pass.
+- [x] `desktop-file-validate packaging/linux/io.piluz.client.desktop` passes, and `appstreamcli validate --no-net packaging/linux/io.piluz.client.metainfo.xml` reports nothing except `url-homepage-missing` (2026-12-24). That warning makes `appstreamcli` exit with status 3 until the next item is done.
 - [ ] The metainfo has no homepage URL yet, so `appstreamcli` warns `url-homepage-missing`. Once the public repository URL is published, add it as `<url type="homepage">`, before running `appimagetool`.
 
 ## Size and publishing
 
 - [ ] Record the Piluz binary and installed sizes on Linux and macOS next to the installed size of the current Zulip desktop (Electron) release, with its version number.
 - [ ] Download the artifacts and run `sha256sum -c SHA256SUMS.txt`.
+- [ ] Add the repository URL to `README.md`.
 - [ ] Publish the draft release.

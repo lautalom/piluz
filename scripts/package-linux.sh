@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Package a built piluz binary for Linux x86_64: AppDir, tarballs, optional AppImage, checksums.
+# Package a built piluz binary for Linux x86_64: tarballs, AppDir, optional AppImage, checksums.
+# The tarballs hold bin/ and share/ at the root, the layout rune-update installs from. The AppDir
+# feeds appimagetool and the Flatpak manifest.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -59,21 +61,27 @@ out="$(cd "$out" && pwd)"
 # A failed run leaves earlier outputs as they were.
 stage="$(mktemp -d "$out/.staging.XXXXXX")"
 trap 'rm -rf "${stage:?}"' EXIT
+unpacked="$stage/unpacked"
 appdir="$stage/Piluz.AppDir"
 
 icons="$root/packaging/icons"
 linux="$root/packaging/linux"
 
-install -Dm755 "$bin" "$appdir/usr/bin/piluz"
-install -Dm644 "$linux/io.piluz.client.desktop" "$appdir/usr/share/applications/io.piluz.client.desktop"
-install -Dm644 "$linux/io.piluz.client.metainfo.xml" "$appdir/usr/share/metainfo/io.piluz.client.metainfo.xml"
-for size in 128 256 512; do
-    install -Dm644 "$icons/io.piluz.client-$size.png" \
-        "$appdir/usr/share/icons/hicolor/${size}x${size}/apps/io.piluz.client.png"
+# Directory modes in the tarballs must not depend on the caller's umask.
+umask 022
+for prefix in "$unpacked" "$appdir/usr"; do
+    install -Dm755 "$bin" "$prefix/bin/piluz"
+    install -Dm644 "$linux/io.piluz.client.desktop" "$prefix/share/applications/io.piluz.client.desktop"
+    install -Dm644 "$linux/io.piluz.client.metainfo.xml" "$prefix/share/metainfo/io.piluz.client.metainfo.xml"
+    for size in 128 256 512; do
+        install -Dm644 "$icons/io.piluz.client-$size.png" \
+            "$prefix/share/icons/hicolor/${size}x${size}/apps/io.piluz.client.png"
+    done
+    install -Dm644 "$icons/io.piluz.client.svg" "$prefix/share/icons/hicolor/scalable/apps/io.piluz.client.svg"
 done
-install -Dm644 "$icons/io.piluz.client.svg" "$appdir/usr/share/icons/hicolor/scalable/apps/io.piluz.client.svg"
-install -Dm644 "$root/LICENSE" "$appdir/LICENSE"
-install -Dm644 "$root/THIRD_PARTY_NOTICES.md" "$appdir/THIRD_PARTY_NOTICES.md"
+for dir in "$unpacked" "$appdir"; do
+    install -m644 "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$dir/"
+done
 
 # AppImage expects the desktop entry and icon at the AppDir root.
 install -m644 "$linux/io.piluz.client.desktop" "$appdir/io.piluz.client.desktop"
@@ -91,7 +99,8 @@ base="piluz-$version-linux-x86_64"
 artifacts=("$base.tar.gz")
 # Fixed order, owner and mtime so the same inputs give the same archive.
 tar_args=(--sort=name --owner=0 --group=0 --numeric-owner --format=gnu
-    "--mtime=@${SOURCE_DATE_EPOCH:-0}" -C "$stage" -cf - Piluz.AppDir)
+    "--mtime=@${SOURCE_DATE_EPOCH:-0}" -C "$unpacked" -cf -
+    bin share LICENSE THIRD_PARTY_NOTICES.md)
 tar "${tar_args[@]}" | gzip -n -9 >"$stage/$base.tar.gz"
 if command -v zstd >/dev/null 2>&1; then
     tar "${tar_args[@]}" | zstd -q -19 -o "$stage/$base.tar.zst"

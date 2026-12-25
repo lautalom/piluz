@@ -74,7 +74,7 @@ Each milestone ends with a runnable demo, full local test results, binary size r
 - Scoped Red Team review across `zrender`, auth/SSO/redaction/`zplatform`, `zsync`, `app`, and release packaging completed; all 17 findings fixed with regression tests (0 Critical/High open).
 - Remaining human-only pre-release items before publishing a release (tracked in [docs/release-checklist.md](release-checklist.md)):
   - Bump workspace version from `0.0.0` to the release version (e.g. `0.1.0`).
-  - Configure repository signing/notarization secrets plus `PILUZ_UPDATE_MANIFEST_URL` and `PILUZ_UPDATE_PUBLIC_KEYS` build-time variables in CI (and resolve the Linux target-key layout in ADR 0007).
+  - Configure repository signing/notarization secrets plus `PILUZ_UPDATE_MANIFEST_URL` and `PILUZ_UPDATE_PUBLIC_KEYS` repository variables (`release.yml` passes them to the build), and close the open items in ADR 0007 before shipping updates.
   - Run an interactive macOS GUI-session check for Keychain (`live_os_keychain_round_trip`) and `UNUserNotificationCenter` notifications on a bundled `Piluz.app`.
   - Run a manual real-browser SSO sign-in and OS `zulip://` claim/restore check on Linux and macOS.
   - Send a courtesy email to `support@zulip.com` regarding use of the compatibility phrase "Piluz, an unofficial native desktop client for Zulip" before any public release (no published trademark policy existed as of 2026-12-19).
