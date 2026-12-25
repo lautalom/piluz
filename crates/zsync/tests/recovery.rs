@@ -1,5 +1,5 @@
 //! How `AccountSupervisor` recovers: from a short outage on a quiet Account, from a server
-//! restart, from proxies that answer for Zulip, and from rate limits. Also what it reports for
+//! restart or upgrade, from proxies that answer for Zulip, and from rate limits. Also what it reports for
 //! unfinished commands when it stops for good.
 
 use std::error::Error;
@@ -23,6 +23,8 @@ type TestResult = Result<(), Box<dyn Error>>;
 /// Upper bound for any single wait.
 const WAIT: Duration = Duration::from_secs(20);
 const CHANNEL: u64 = 5;
+/// A feature level after the one the servers here start at.
+const UPGRADED: u32 = FEATURE_LEVEL_13_5 + 1;
 const EVENTS: &str = "/api/v1/events";
 const REGISTER: &str = "/api/v1/register";
 const MESSAGES: &str = "/api/v1/messages";
@@ -147,6 +149,23 @@ fn is_backoff(s: &SyncSignal) -> bool {
     )
 }
 
+fn is_registered(s: &SyncSignal) -> bool {
+    matches!(s, SyncSignal::Registered(_))
+}
+
+fn is_queue_expired(s: &SyncSignal) -> bool {
+    matches!(s, SyncSignal::QueueExpired)
+}
+
+fn is_restart(s: &SyncSignal) -> bool {
+    matches!(s, SyncSignal::Event(e) if matches!(e.event, ZulipEvent::Restart(_)))
+}
+
+fn is_message(s: &SyncSignal, id: u64) -> bool {
+    matches!(s, SyncSignal::Event(e)
+        if matches!(&e.event, ZulipEvent::Message { message, .. } if message.id == id))
+}
+
 fn topic_key(topic: &str) -> ConversationKey {
     ConversationKey::channel_topic(ChannelId(CHANNEL), topic)
 }
@@ -207,7 +226,7 @@ async fn a_quiet_account_reconnects_without_waiting_for_the_next_event() -> Test
 }
 
 #[tokio::test]
-async fn a_server_restart_keeps_writes_live_and_replaces_the_queue_later() -> TestResult {
+async fn a_server_upgrade_keeps_writes_live_and_replaces_the_queue_later() -> TestResult {
     let mut s = Session::connected(SyncConfig {
         restart_reregister_delay: Duration::from_millis(1500),
         ..fast()
@@ -215,12 +234,8 @@ async fn a_server_restart_keeps_writes_live_and_replaces_the_queue_later() -> Te
     .await?;
     let first = s.server.live_queues();
     assert_eq!(first.len(), 1);
-    s.server.inject_restart();
-    s.wait_for(
-        1,
-        |s| matches!(s, SyncSignal::Event(e) if matches!(e.event, ZulipEvent::Restart(_))),
-    )
-    .await?;
+    s.server.inject_upgrade(UPGRADED);
+    s.wait_for(1, is_restart).await?;
     // `zmodel` stops writes on this event, so `Connected` is repeated right after it.
     s.wait_for(2, is_connected).await?;
 
@@ -234,8 +249,9 @@ async fn a_server_restart_keeps_writes_live_and_replaces_the_queue_later() -> Te
         .push_fault_for(MESSAGES, Fault::Delay(Duration::from_millis(2500)));
     s.sup.send(send("across"))?;
 
-    s.wait_for(2, |s| matches!(s, SyncSignal::Registered(_)))
-        .await?;
+    s.wait_for(2, is_registered).await?;
+    assert!(matches!(s.seen.last(), Some(SyncSignal::Registered(reg))
+            if reg.zulip_feature_level == UPGRADED));
     s.wait_for(2, |s| {
         matches!(s, SyncSignal::SendFinished { result: Ok(_), .. })
     })
@@ -243,11 +259,7 @@ async fn a_server_restart_keeps_writes_live_and_replaces_the_queue_later() -> Te
     let id = s
         .server
         .post_as(11, "Mock Friend", CHANNEL, "after", "<p>x</p>", &[]);
-    s.wait_for(1, |s| {
-        matches!(s, SyncSignal::Event(e)
-            if matches!(&e.event, ZulipEvent::Message { message, .. } if message.id == id))
-    })
-    .await?;
+    s.wait_for(1, |s| is_message(s, id)).await?;
 
     // Never offline on the way, and the old queue is gone.
     let states = s.states();
@@ -276,7 +288,7 @@ async fn a_server_restart_keeps_writes_live_and_replaces_the_queue_later() -> Te
 }
 
 #[tokio::test]
-async fn a_failed_replacement_after_a_restart_keeps_the_old_queue() -> TestResult {
+async fn a_failed_replacement_after_an_upgrade_keeps_the_old_queue() -> TestResult {
     let mut s = Session::connected(SyncConfig {
         restart_reregister_delay: Duration::from_millis(50),
         ..fast()
@@ -284,13 +296,218 @@ async fn a_failed_replacement_after_a_restart_keeps_the_old_queue() -> TestResul
     .await?;
     s.server.push_fault_for(REGISTER, Fault::Status(503));
     s.server.push_fault_for(REGISTER, Fault::DropConnection);
-    s.server.inject_restart();
-    s.wait_for(2, |s| matches!(s, SyncSignal::Registered(_)))
-        .await?;
+    s.server.inject_upgrade(UPGRADED);
+    s.wait_for(2, is_registered).await?;
     assert_eq!(s.server.pending_faults(), 0);
     assert_eq!(s.count(is_backoff), 0);
     assert_eq!(s.count(|s| matches!(s, SyncSignal::Error(_))), 0);
-    assert_eq!(s.count(|s| matches!(s, SyncSignal::QueueExpired)), 1);
+    assert_eq!(s.count(is_queue_expired), 1);
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_restart_at_the_same_feature_level_keeps_the_queue() -> TestResult {
+    let mut s = Session::connected(SyncConfig {
+        restart_reregister_delay: Duration::from_millis(50),
+        ..fast()
+    })
+    .await?;
+    let queues = s.server.live_queues();
+    s.server.inject_restart();
+    s.wait_for(1, is_restart).await?;
+    // Still said, because `zmodel` stops writes on this event.
+    s.wait_for(2, is_connected).await?;
+    s.collect_for(Duration::from_millis(500)).await?;
+    assert_eq!(s.count(is_registered), 1);
+    assert_eq!(s.count(is_queue_expired), 0);
+    assert_eq!(s.server.live_queues(), queues);
+    // The queue still delivers, and a later upgrade still replaces it.
+    let id = s
+        .server
+        .post_as(11, "Mock Friend", CHANNEL, "t", "<p>x</p>", &[]);
+    s.wait_for(1, |s| is_message(s, id)).await?;
+    s.server.inject_upgrade(UPGRADED);
+    s.wait_for(2, is_registered).await?;
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_restart_without_a_usable_feature_level_replaces_the_queue() -> TestResult {
+    let mut s = Session::connected(SyncConfig {
+        restart_reregister_delay: Duration::from_millis(50),
+        ..fast()
+    })
+    .await?;
+    for (n, event) in [
+        r#"{"type": "restart"}"#,
+        r#"{"type": "restart", "zulip_feature_level": null}"#,
+        r#"{"type": "restart", "zulip_feature_level": "517"}"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.server.broadcast_event(event.parse()?);
+        s.wait_for(n + 2, is_registered).await?;
+    }
+    s.stop().await
+}
+
+/// A Session whose queue is being replaced after an upgrade, with the replacement's
+/// `POST /register` held up for `delay`.
+async fn replacing(delay: Duration) -> Result<Session, Box<dyn Error>> {
+    let mut s = Session::connected(SyncConfig {
+        restart_reregister_delay: Duration::from_millis(50),
+        ..fast()
+    })
+    .await?;
+    s.server.push_fault_for(REGISTER, Fault::Delay(delay));
+    s.server.inject_upgrade(UPGRADED);
+    s.wait_for(1, is_restart).await?;
+    s.faults_taken().await?;
+    Ok(s)
+}
+
+/// Waits until the replacement queue exists next to the old one.
+async fn both_queues(s: &Session) -> TestResult {
+    let deadline = Instant::now() + WAIT;
+    while s.server.live_queues().len() < 2 {
+        assert!(Instant::now() < deadline, "no replacement queue");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_message_during_the_replacement_registration_is_delivered_once() -> TestResult {
+    let mut s = replacing(Duration::from_millis(1500)).await?;
+    let id = s
+        .server
+        .post_as(11, "Mock Friend", CHANNEL, "t", "<p>x</p>", &[]);
+    assert_eq!(s.server.live_queues().len(), 1, "registered too early");
+    s.wait_for(2, is_registered).await?;
+    s.collect_for(Duration::from_millis(300)).await?;
+    // It comes from the old queue, so before the snapshot that already counts it.
+    assert_eq!(s.count(|s| is_message(s, id)), 1);
+    let at = |pred: &dyn Fn(&SyncSignal) -> bool| s.seen.iter().rposition(pred);
+    assert!(at(&|s| is_message(s, id)) < at(&is_queue_expired));
+    assert!(at(&is_queue_expired) < at(&is_registered));
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_message_in_both_queues_is_delivered_once_after_the_snapshot() -> TestResult {
+    let mut s = replacing(Duration::from_millis(500)).await?;
+    // Holds up the last read of the old queue until the message is in both.
+    s.server
+        .push_fault_for(EVENTS, Fault::Delay(Duration::from_millis(1500)));
+    both_queues(&s).await?;
+    let id = s
+        .server
+        .post_as(11, "Mock Friend", CHANNEL, "t", "<p>x</p>", &[]);
+    s.wait_for(2, is_registered).await?;
+    assert_eq!(s.server.pending_faults(), 0);
+    // The snapshot was made before the message, so an event before it would be undone.
+    assert_eq!(s.count(|s| is_message(s, id)), 0);
+    s.wait_for(1, |s| is_message(s, id)).await?;
+    s.collect_for(Duration::from_millis(300)).await?;
+    assert_eq!(s.count(|s| is_message(s, id)), 1);
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_failed_last_read_does_not_stop_the_replacement() -> TestResult {
+    let mut s = replacing(Duration::from_millis(500)).await?;
+    s.server.push_fault_for(EVENTS, Fault::Status(503));
+    s.wait_for(2, is_registered).await?;
+    assert_eq!(s.server.pending_faults(), 0);
+    s.wait_for(3, is_connected).await?;
+    assert_eq!(s.count(is_backoff), 0);
+    assert_eq!(s.count(|s| matches!(s, SyncSignal::Error(_))), 0);
+    s.stop().await
+}
+
+#[tokio::test]
+async fn shutdown_during_the_last_read_deletes_both_queues() -> TestResult {
+    let s = replacing(Duration::from_millis(500)).await?;
+    s.server
+        .push_fault_for(EVENTS, Fault::Delay(Duration::from_secs(30)));
+    both_queues(&s).await?;
+    s.faults_taken().await?;
+    tokio::time::timeout(WAIT, s.sup.shutdown()).await?;
+    assert_eq!(s.server.live_queues(), Vec::<String>::new());
+    s.server.shutdown().await;
+    Ok(())
+}
+
+/// `(attempt, retry_in_ms)` of every `Backoff`.
+fn backoffs(s: &Session) -> Vec<(u32, u64)> {
+    s.states()
+        .into_iter()
+        .filter_map(|state| match state {
+            ConnectionState::Backoff {
+                attempt,
+                retry_in_ms,
+            } => Some((attempt, retry_in_ms)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn failing_long_polls_back_off_even_when_short_polls_work() -> TestResult {
+    const FAILURES: usize = 7;
+    let mut s = Session::connected(SyncConfig {
+        min_backoff: Duration::from_millis(20),
+        max_backoff: Duration::from_secs(2),
+        ..SyncConfig::default()
+    })
+    .await?;
+    s.server
+        .set_long_poll_fault(Some(Fault::GatewayStatus(504)));
+    s.wait_for(FAILURES, is_backoff).await?;
+    let seen = backoffs(&s);
+    let attempts: Vec<u32> = seen.iter().map(|(attempt, _)| *attempt).collect();
+    assert_eq!(attempts, [1, 2, 3, 4, 5, 6, 7]);
+    // Each delay is 50 to 100 % of 20 ms doubled per attempt, so none is below the one before.
+    assert!(seen.is_sorted_by_key(|(_, delay)| *delay), "{seen:?}");
+    assert!(seen[0].1 <= 20 && seen[FAILURES - 1].1 >= 640, "{seen:?}");
+    // The short poll after each failure still says that the Account is connected.
+    let states = s.states();
+    for pair in states[1..].chunks(2) {
+        assert!(
+            matches!(
+                pair,
+                [ConnectionState::Connected, ConnectionState::Backoff { .. }]
+            ),
+            "{states:?}"
+        );
+    }
+
+    // A long-poll that works ends the count.
+    s.server.set_long_poll_fault(None);
+    s.wait_for(FAILURES + 1, is_connected).await?;
+    let id = s
+        .server
+        .post_as(11, "Mock Friend", CHANNEL, "t", "<p>x</p>", &[]);
+    s.wait_for(1, |s| is_message(s, id)).await?;
+    s.server
+        .set_long_poll_fault(Some(Fault::GatewayStatus(504)));
+    s.wait_for(FAILURES + 1, is_backoff).await?;
+    assert_eq!(backoffs(&s)[FAILURES].0, 1);
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_proxy_401_on_long_polls_alone_still_stops_the_supervisor() -> TestResult {
+    let mut s = Session::connected(fast()).await?;
+    s.server
+        .set_long_poll_fault(Some(Fault::GatewayStatus(401)));
+    s.wait_for_end().await?;
+    // Two retries, each followed by a short poll that worked. The third 401 is the last.
+    assert_eq!(s.count(is_backoff), 2);
+    assert_eq!(s.count(is_connected), 3);
+    assert_eq!(s.count(|s| matches!(s, SyncSignal::Error(_))), 3);
+    assert_eq!(s.states().last(), Some(&ConnectionState::Offline));
     s.stop().await
 }
 
@@ -336,6 +553,11 @@ async fn a_401_from_a_proxy_stops_the_supervisor_only_when_it_repeats() -> TestR
     s.wait_for(5, is_backoff).await?;
     s.wait_for(2, is_connected).await?;
     assert!(!s.sup.is_finished());
+    // Only a long-poll that works ends the last row of two.
+    let id = s
+        .server
+        .post_as(11, "Mock Friend", CHANNEL, "t", "<p>x</p>", &[]);
+    s.wait_for(1, |s| is_message(s, id)).await?;
 
     s.server.set_blackout(Some(Fault::GatewayStatus(401)));
     s.wait_for_end().await?;
@@ -685,5 +907,51 @@ async fn a_rate_limited_fetch_holds_back_the_others_until_retry_after() -> TestR
     s.wait_for(1, |s| matches!(s, SyncSignal::MediaFetched { .. }))
         .await?;
     assert_eq!(s.count(is_backoff), 0);
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_rate_limited_emoji_host_does_not_hold_back_the_realm() -> TestResult {
+    let mut s = Session::connected(fast()).await?;
+    let cdn = MockServer::spawn(MockConfig::new(FEATURE_LEVEL_13_5)).await?;
+    cdn.add_public_emoji("2.png", vec![1, 2, 3]);
+    cdn.push_fault_for(
+        "/public_emoji/",
+        Fault::RateLimit {
+            retry_after_secs: 600,
+        },
+    );
+    let public = |name: &str| SyncCommand::FetchPublicMedia {
+        url: format!("{}public_emoji/{name}", cdn.url()),
+    };
+    s.sup.send(public("1.png"))?;
+    s.wait_for(1, |s| matches!(s, SyncSignal::MediaFetched { .. }))
+        .await?;
+    assert_eq!(cdn.pending_faults(), 0);
+    // Give the loop a moment to see that the task has ended.
+    s.collect_for(Duration::from_millis(50)).await?;
+
+    let started = Instant::now();
+    s.server.add_upload("1/a.png", vec![4, 5, 6]);
+    s.sup.send(fetch_history("welcome"))?;
+    s.sup.send(fetch_topics(CHANNEL))?;
+    s.sup.send(SyncCommand::FetchMedia {
+        url: "/user_uploads/1/a.png".to_owned(),
+    })?;
+    s.sup.send(public("2.png"))?;
+    s.wait_for(1, |s| matches!(s, SyncSignal::HistoryLoaded { .. }))
+        .await?;
+    s.wait_for(1, |s| matches!(s, SyncSignal::TopicsLoaded { .. }))
+        .await?;
+    s.wait_for(2, |s| {
+        matches!(s, SyncSignal::MediaFetched { result: Ok(_), .. })
+    })
+    .await?;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    cdn.shutdown().await;
     s.stop().await
 }

@@ -327,6 +327,14 @@ impl MockServer {
         self.shared.notify();
     }
 
+    /// Starts or ends a fault for every `GET /events` that waits for events, as from a gateway
+    /// that refuses long requests. Polls with `dont_block=true` and all other requests are served
+    /// normally. Long-polls already waiting end with the same fault, except for `Delay`. A
+    /// blackout takes precedence.
+    pub fn set_long_poll_fault(&self, fault: Option<Fault>) {
+        self.mutate(|st| st.long_poll_fault = fault);
+    }
+
     /// Marks every queue expired and wakes waiting long-polls, which then get
     /// `BAD_EVENT_QUEUE_ID`.
     pub fn expire_all_queues(&self) {
@@ -343,6 +351,15 @@ impl MockServer {
     /// restarts. The queues themselves survive, as they do on a real server.
     pub fn inject_restart(&self) {
         self.mutate(State::restart);
+    }
+
+    /// [`MockServer::inject_restart`] after an upgrade: the event and every later response name
+    /// `feature_level`. The version string stays the same.
+    pub fn inject_upgrade(&self, feature_level: u32) {
+        self.mutate(|st| {
+            st.config.feature_level = feature_level;
+            st.restart();
+        });
     }
 
     /// Queues `realm_user` with `op: "add"`, as when someone joins the Organization. This and

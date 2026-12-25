@@ -1780,6 +1780,50 @@ async fn submessage_ids_continue_after_fixture_submessages() -> TestResult {
 }
 
 #[tokio::test]
+async fn long_poll_fault_spares_every_other_request() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let (queue, last) = register_queue(&c).await?;
+    let waiter = tokio::spawn({
+        let c = c.clone();
+        let queue = queue.clone();
+        async move { c.get_events(&queue, last, Duration::from_secs(30)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = Instant::now();
+    s.set_long_poll_fault(Some(Fault::Status(504)));
+    let is_504 = |err| matches!(err, Some(ApiError::Http { status: 504, .. }));
+    assert!(is_504(waiter.await?.err()));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(is_504(c.get_events(&queue, last, POLL).await.err()));
+    assert!(c.get_events_now(&queue, last).await?.events.is_empty());
+    register_queue(&c).await?;
+
+    s.set_long_poll_fault(None);
+    s.post_as(11, "Mock Friend", 5, "t", "<p>x</p>", &[]);
+    assert_eq!(c.get_events(&queue, last, POLL).await?.events.len(), 1);
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrade_names_the_new_feature_level_in_the_event_and_later_responses() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let (queue, last) = register_queue(&c).await?;
+    s.inject_upgrade(518);
+    let events = c.get_events(&queue, last, POLL).await?.events;
+    assert!(
+        matches!(&events[..], [e] if matches!(&e.event, ZulipEvent::Restart(raw)
+            if raw.fields["zulip_feature_level"] == 518))
+    );
+    let reg = c.register(&RegisterRequest::default()).await?;
+    assert_eq!(reg.zulip_feature_level, 518);
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn delay_blackout_keeps_a_queued_out_of_order_rule() -> TestResult {
     let s = server(FEATURE_LEVEL_13_5).await?;
     let c = client(&s)?;

@@ -67,6 +67,8 @@ pub(crate) struct State {
     pub requests: u64,
     /// While set, every request gets this fault and one-shot rules are left alone.
     pub blackout: Option<Fault>,
+    /// While set, every `GET /events` without `dont_block=true` gets this fault.
+    pub long_poll_fault: Option<Fault>,
     /// `(stream_id, lower-cased topic) -> policy`. Topic names match case-insensitively, as
     /// in Zulip; policy 0 is not stored.
     user_topics: BTreeMap<(u64, String), UserTopic>,
@@ -140,6 +142,7 @@ impl State {
             rules: Vec::new(),
             requests: 0,
             blackout: None,
+            long_poll_fault: None,
             user_topics: BTreeMap::new(),
             next_submessage_id,
         }
@@ -181,6 +184,14 @@ impl State {
             "server_generation": unix_now(),
         });
         self.broadcast(&event);
+    }
+
+    /// The fault every request like this one gets at the moment, if any.
+    fn standing_fault(&self, req: &Request) -> Option<Fault> {
+        let long_poll = || req.method == "GET" && req.path == events_path() && !dont_block(req);
+        self.blackout
+            .clone()
+            .or_else(|| self.long_poll_fault.clone().filter(|_| long_poll()))
     }
 
     /// Removes and returns the first rule that applies to this request. `OutOfOrderEvents` is
@@ -763,6 +774,11 @@ fn bad_queue(queue_id: &str) -> Response {
     )
 }
 
+/// Whether a `GET /events` asks to be answered at once.
+fn dont_block(req: &Request) -> bool {
+    req.param("dont_block").as_deref() == Some("true")
+}
+
 impl Shared {
     pub fn new(state: State, shutdown: watch::Receiver<bool>) -> Self {
         let (changed, _) = watch::channel(0);
@@ -786,7 +802,7 @@ impl Shared {
         let fault = {
             let mut st = self.lock();
             st.requests += 1;
-            match st.blackout.clone() {
+            match st.standing_fault(req) {
                 Some(fault) => Some(fault),
                 None => st.take_fault(&req.method, &req.path),
             }
@@ -969,15 +985,15 @@ impl Shared {
             .param("last_event_id")
             .and_then(|v| v.parse().ok())
             .unwrap_or(-1);
-        let dont_block = req.param("dont_block").as_deref() == Some("true");
+        let dont_block = dont_block(req);
         let mut changes = self.changed.subscribe();
         let mut shutdown = self.shutdown.clone();
         let deadline = Instant::now() + self.lock().config.poll_wait;
         loop {
             {
                 let mut st = self.lock();
-                // A blackout that starts while this poll waits ends it the same way.
-                if let Some(fault) = st.blackout.clone()
+                // A standing fault that starts while this poll waits ends it the same way.
+                if let Some(fault) = st.standing_fault(req)
                     && !matches!(fault, Fault::Delay(_))
                 {
                     return fault_outcome(&fault, req);

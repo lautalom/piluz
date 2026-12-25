@@ -16,7 +16,7 @@
 //! unusable. It then reports a failure for every command it has not finished, so no caller waits
 //! for a result that never comes.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -26,8 +26,9 @@ use tokio::task::{self, JoinError, JoinHandle, JoinSet};
 use tokio::time::Instant;
 use zapi::{
     Anchor, ApiError, ChannelTopicDto, FlagOp, FlagsForNarrowRequest, GetMessagesQuery,
-    GetMessagesResponse, ReactionRequest, RegisterRequest, RegisterResponse, SendMessageRequest,
-    TypingRequest, UpdateMessageRequest, ZulipClient, ZulipEvent, ZulipEventEnvelope,
+    GetMessagesResponse, RawEvent, ReactionRequest, RegisterRequest, RegisterResponse,
+    SendMessageRequest, TypingRequest, UpdateMessageRequest, ZulipClient, ZulipEvent,
+    ZulipEventEnvelope,
 };
 use zmodel::{
     AccountId, ActiveView, ChannelId, ConversationKey, DraftKey, MessageId, VisibilityPolicy,
@@ -70,7 +71,12 @@ const CUT_OFF: &str = "stopped before finishing";
 /// Longest pause of fetches after a 429, whatever `Retry-After` says.
 const MAX_FETCH_PAUSE: Duration = Duration::from_secs(600);
 
+/// How long each request that reads a replaced queue one last time may take. The replacement is
+/// already registered, so its events wait for this.
+const LAST_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How many HTTP 401 answers in a row that did not come from Zulip stop the supervisor.
+/// `dont_block` polls that succeed in between do not break the row.
 const MAX_UNCONFIRMED_401S: u32 = 3;
 
 /// Reconnect and long-poll timing.
@@ -81,9 +87,9 @@ pub struct SyncConfig {
     /// Added to the server's `event_queue_longpoll_timeout_seconds`, kept within 10 to 300 s,
     /// for the HTTP timeout.
     pub longpoll_padding: Duration,
-    /// Upper bound of the random delay between a `restart` event and the re-registration that
-    /// picks up the server's new capabilities. Zulip asks clients to spread it over five
-    /// minutes or more, so they do not all register at once.
+    /// Upper bound of the random delay between a `restart` event with a new feature level and the
+    /// re-registration that picks up the server's new capabilities. Zulip asks clients to spread
+    /// it over five minutes or more, so they do not all register at once.
     pub restart_reregister_delay: Duration,
 }
 
@@ -109,7 +115,8 @@ impl Default for SyncConfig {
 /// At most 32 history and feed pages, 32 media downloads, 4 Topic lists, and 32 writes run at
 /// once. Each kind has its own queue of up to 1024 more (4096 for Topic lists), and commands past
 /// that report an error right away. When a fetch gets HTTP 429, no new fetch starts until the
-/// server's `Retry-After` has passed; the ones already sent report their own result.
+/// server's `Retry-After` has passed; the ones already sent report their own result. A 429 for
+/// `FetchPublicMedia` pauses nothing, because it can come from another server.
 ///
 /// `Debug` never prints message bodies, filenames, file bytes, media URLs (they can carry
 /// signed tokens), search queries, emails in narrows, or submessage content. `FetchFeed`,
@@ -772,6 +779,15 @@ enum Flow {
     Stop,
 }
 
+/// What [`Loop::deliver`] found in a batch of events.
+#[derive(Default)]
+struct Delivered {
+    /// At least one event that is new and not a heartbeat.
+    any: bool,
+    /// A `restart` event that does not name the feature level the queue was registered at.
+    upgraded: bool,
+}
+
 /// An HTTP 429 a fetch ran into, with its `Retry-After` in seconds.
 struct RateLimit(Option<u64>);
 
@@ -886,7 +902,7 @@ struct Loop {
     /// Every other command. A queue expiry leaves this lane alone so each write still reports
     /// its result; shutdown aborts it.
     writes: Lane,
-    /// Set after a fetch got a 429. No fetch starts before this time.
+    /// Set after a fetch from the realm got a 429. No fetch starts before this time.
     fetches_paused_until: Option<Instant>,
     /// HTTP 401 answers in a row that did not come from Zulip.
     unconfirmed_401s: u32,
@@ -952,8 +968,8 @@ fn failure(command: &SyncCommand, error: &str) -> Option<SyncSignal> {
     })
 }
 
-/// Runs one fetch and reports it, returning the rate limit it ran into, if any. The server's
-/// error text can quote a search query or a Topic name, so failures go through
+/// Runs one fetch and reports it, returning the realm's rate limit if it ran into it. The
+/// server's error text can quote a search query or a Topic name, so failures go through
 /// [`safe_write_error`]. A closed signal channel just drops the result.
 async fn run_fetch(
     client: ZulipClient,
@@ -1019,7 +1035,9 @@ async fn run_fetch(
         }
         SyncCommand::FetchPublicMedia { url } => {
             let result = client.fetch_public_media_bytes(&url).await;
-            media_fetched(url, result)
+            // The URL can name any host, such as an emoji CDN, whose rate limit says nothing
+            // about the realm's.
+            (media_fetched(url, result).0, None)
         }
         _ => return None,
     };
@@ -1439,6 +1457,46 @@ impl Loop {
         self.backoff(*attempt, delay).await
     }
 
+    /// Reports `events` in id order and never twice, whatever order or repetition the server
+    /// sent, and moves `last_event_id` past them. `feature_level` is the one the queue was
+    /// registered at. Returns `None` when nobody receives signals any more.
+    fn deliver(
+        &self,
+        mut events: Vec<ZulipEventEnvelope>,
+        last_event_id: &mut i64,
+        feature_level: u32,
+    ) -> Option<Delivered> {
+        events.sort_by_key(|e| e.id);
+        let mut delivered = Delivered::default();
+        for envelope in events {
+            if envelope.id <= *last_event_id {
+                continue;
+            }
+            *last_event_id = envelope.id;
+            let restarted = match &envelope.event {
+                ZulipEvent::Heartbeat => continue,
+                ZulipEvent::Restart(restart) => {
+                    delivered.upgraded |= !names_feature_level(restart, feature_level);
+                    true
+                }
+                _ => false,
+            };
+            delivered.any = true;
+            if let Flow::Stop = self.emit(SyncSignal::Event(envelope)) {
+                return None;
+            }
+            // The queue survived the restart, so nothing is offline. Say so again: `zmodel`
+            // leaves `Connected` when it sees this event.
+            if restarted
+                && let Flow::Stop =
+                    self.emit(SyncSignal::ConnectionState(ConnectionState::Connected))
+            {
+                return None;
+            }
+        }
+        Some(delivered)
+    }
+
     /// When to re-register after a `restart` event: a random time within
     /// `restart_reregister_delay`.
     fn restart_reregister_at(&mut self) -> Instant {
@@ -1450,16 +1508,19 @@ impl Loop {
     /// answer.
     async fn stop_with_queue(&mut self, client: &ZulipClient, queue_id: &str) {
         self.abort_tasks();
-        let _ = tokio::time::timeout(DELETE_QUEUE_TIMEOUT, client.delete_queue(queue_id)).await;
+        delete_queue(client, queue_id).await;
     }
 
     async fn run(mut self) {
         let client = self.client.clone();
         let request = self.register.clone();
+        // Failures since the last registration or long-poll that worked. A `dont_block` poll or a
+        // planned replacement that works does not end the count: it says nothing about whether
+        // the next long-poll will.
         let mut attempt: u32 = 0;
         // Expiries in a row of queues that were not healthy (see the expiry arm below).
         let mut consecutive_queue_expiries: u32 = 0;
-        // A queue registered to replace one that still works, after a server restart.
+        // A queue registered to replace one that still works, after a server upgrade.
         let mut replacement: Option<RegisterResponse> = None;
         'register: loop {
             let reg = match replacement.take() {
@@ -1474,7 +1535,11 @@ impl Loop {
                         return;
                     };
                     match result {
-                        Ok(reg) => reg,
+                        Ok(reg) => {
+                            attempt = 0;
+                            self.unconfirmed_401s = 0;
+                            reg
+                        }
                         Err(err) => match self.fail(err, &mut attempt).await {
                             Flow::Continue => continue 'register,
                             Flow::Stop => return,
@@ -1482,24 +1547,22 @@ impl Loop {
                     }
                 }
             };
-            attempt = 0;
-            self.unconfirmed_401s = 0;
             let queue_id = reg.queue_id.clone();
             let mut last_event_id = reg.last_event_id;
             let timeout = longpoll_timeout(
                 reg.event_queue_longpoll_timeout_secs,
                 self.config.longpoll_padding,
             );
+            let feature_level = reg.zulip_feature_level;
             let registered_at = Instant::now();
             let mut queue_delivered = false;
             // Polls in a row that came back at once without a new event.
             let mut consecutive_no_progress: u32 = 0;
-            // Set by a `restart` event: when to replace this queue.
+            // Set by a failed poll, which leaves the Account in `Backoff`, until one succeeds.
+            let mut ask_now = false;
+            // Set by a `restart` event with a new feature level: when to replace this queue.
             let mut reregister_at: Option<Instant> = None;
-            tracing::info!(
-                feature_level = reg.zulip_feature_level,
-                "event queue registered"
-            );
+            tracing::info!(feature_level, "event queue registered");
             if let Flow::Stop = self.emit(SyncSignal::Registered(Box::new(reg))) {
                 return;
             }
@@ -1512,9 +1575,9 @@ impl Loop {
                 // After a failure, a poll that waits for the next event or heartbeat would keep
                 // the Account in `Backoff` for up to a minute after the network is back. Before
                 // replacing the queue, it only collects what is already there.
-                let ask_now = attempt > 0 || reregister;
+                let dont_block = ask_now || reregister;
                 let poll = async {
-                    if ask_now {
+                    if dont_block {
                         return Some(client.get_events_now(&queue_id, last_event_id).await);
                     }
                     let poll = client.get_events(&queue_id, last_event_id, timeout);
@@ -1534,47 +1597,27 @@ impl Loop {
                 };
                 match result {
                     Ok(batch) => {
-                        self.unconfirmed_401s = 0;
-                        if attempt > 0 {
+                        if !dont_block {
                             attempt = 0;
+                            self.unconfirmed_401s = 0;
+                        }
+                        if ask_now {
+                            ask_now = false;
                             if let Flow::Stop =
                                 self.emit(SyncSignal::ConnectionState(ConnectionState::Connected))
                             {
                                 return;
                             }
                         }
-                        // Deliver in id order and never twice, whatever order or
-                        // repetition the server sent.
-                        let mut events = batch.events;
-                        events.sort_by_key(|e| e.id);
-                        let mut progressed = false;
-                        for envelope in events {
-                            if envelope.id <= last_event_id {
-                                continue;
-                            }
-                            last_event_id = envelope.id;
-                            if envelope.event == ZulipEvent::Heartbeat {
-                                continue;
-                            }
-                            progressed = true;
-                            let restarted = matches!(envelope.event, ZulipEvent::Restart(_));
-                            if let Flow::Stop = self.emit(SyncSignal::Event(envelope)) {
-                                return;
-                            }
-                            if restarted {
-                                // The queue survived the restart, so nothing is offline. Say so
-                                // again: `zmodel` leaves `Connected` when it sees this event.
-                                if let Flow::Stop = self
-                                    .emit(SyncSignal::ConnectionState(ConnectionState::Connected))
-                                {
-                                    return;
-                                }
-                                if reregister_at.is_none() {
-                                    reregister_at = Some(self.restart_reregister_at());
-                                }
-                            }
+                        let Some(delivered) =
+                            self.deliver(batch.events, &mut last_event_id, feature_level)
+                        else {
+                            return;
+                        };
+                        if delivered.upgraded && reregister_at.is_none() {
+                            reregister_at = Some(self.restart_reregister_at());
                         }
-                        queue_delivered |= progressed;
+                        queue_delivered |= delivered.any;
                         if reregister {
                             let Some(result) = self.drive(client.register(&request)).await else {
                                 self.stop_with_queue(&client, &queue_id).await;
@@ -1582,7 +1625,22 @@ impl Loop {
                             };
                             match result {
                                 Ok(reg) => {
-                                    tracing::info!("replacing the event queue after a restart");
+                                    tracing::info!("replacing the event queue after an upgrade");
+                                    let leftover =
+                                        leftover_events(&client, &queue_id, last_event_id, &reg);
+                                    let Some(events) = self.drive(leftover).await else {
+                                        tokio::join!(
+                                            self.stop_with_queue(&client, &queue_id),
+                                            delete_queue(&client, &reg.queue_id),
+                                        );
+                                        return;
+                                    };
+                                    if self
+                                        .deliver(events, &mut last_event_id, feature_level)
+                                        .is_none()
+                                    {
+                                        return;
+                                    }
                                     // As after an expiry, results of these fetches would land
                                     // after the new snapshot.
                                     self.abort_fetches();
@@ -1602,7 +1660,7 @@ impl Loop {
                                     // The old queue still works, so keep it and try again later.
                                     tracing::debug!(
                                         error = %safe_write_error(&err),
-                                        "could not replace the event queue after a restart"
+                                        "could not replace the event queue after an upgrade"
                                     );
                                     let retry_at = self.restart_reregister_at();
                                     reregister_at = Some(retry_at + self.config.max_backoff);
@@ -1612,8 +1670,8 @@ impl Loop {
                         }
                         // An empty answer after a real wait is how an idle long-poll ends, and
                         // one that was asked not to wait says nothing about pacing.
-                        if progressed
-                            || ask_now
+                        if delivered.any
+                            || dont_block
                             || poll_started.elapsed() >= self.config.min_backoff
                         {
                             consecutive_no_progress = 0;
@@ -1672,6 +1730,7 @@ impl Loop {
                         continue 'register;
                     }
                     Err(err) => {
+                        ask_now = true;
                         if let Flow::Stop = self.fail(err, &mut attempt).await {
                             self.stop_with_queue(&client, &queue_id).await;
                             return;
@@ -1687,8 +1746,64 @@ impl Loop {
 /// the server drops idle queues by itself.
 fn delete_queue_in_background(client: ZulipClient, queue_id: String) {
     tokio::spawn(async move {
-        let _ = tokio::time::timeout(DELETE_QUEUE_TIMEOUT, client.delete_queue(&queue_id)).await;
+        delete_queue(&client, &queue_id).await;
     });
+}
+
+async fn delete_queue(client: &ZulipClient, queue_id: &str) {
+    let _ = tokio::time::timeout(DELETE_QUEUE_TIMEOUT, client.delete_queue(queue_id)).await;
+}
+
+/// Whether a `restart` event says that the server runs at `level`. False when the event names no
+/// level or one that is not a number.
+fn names_feature_level(restart: &RawEvent, level: u32) -> bool {
+    let named = restart.fields.get("zulip_feature_level");
+    named.and_then(|v| v.as_u64()) == Some(u64::from(level))
+}
+
+/// Events after `last_event_id` still held by the queue that `new` is about to replace. A message
+/// that arrived while `new` was being registered may be nowhere else: `new` can start after it.
+///
+/// Messages that `new` holds as well are left out, since `new` will deliver them. They have to
+/// come from there, because its snapshot does not count them and replaces what an earlier event
+/// said. Errors end the reading and are not reported: the old queue is no longer needed.
+async fn leftover_events(
+    client: &ZulipClient,
+    queue_id: &str,
+    last_event_id: i64,
+    new: &RegisterResponse,
+) -> Vec<ZulipEventEnvelope> {
+    let read = async |queue_id: &str, last_event_id: i64| {
+        let poll = client.get_events_now(queue_id, last_event_id);
+        match tokio::time::timeout(LAST_READ_TIMEOUT, poll).await {
+            Ok(Ok(batch)) => batch.events,
+            Ok(Err(err)) => {
+                tracing::debug!(error = %safe_write_error(&err), "could not read a queue again");
+                Vec::new()
+            }
+            Err(_) => Vec::new(),
+        }
+    };
+    let mut events = read(queue_id, last_event_id).await;
+    if events.iter().any(|e| new_message_id(e).is_some()) {
+        // Asked second: an event is added to both queues at once, so whatever the old queue
+        // returned is here too if `new` holds it.
+        let held: HashSet<u64> = read(&new.queue_id, new.last_event_id)
+            .await
+            .iter()
+            .filter_map(new_message_id)
+            .collect();
+        events.retain(|e| new_message_id(e).is_none_or(|id| !held.contains(&id)));
+    }
+    events
+}
+
+/// The ID of the message a `message` event brings.
+fn new_message_id(envelope: &ZulipEventEnvelope) -> Option<u64> {
+    match &envelope.event {
+        ZulipEvent::Message { message, .. } => Some(message.id),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
