@@ -47,6 +47,8 @@
   "status.update_restart": "अपडेट के लिए रीस्टार्ट करें",
   "status.update_notes": "रिलीज़ नोट्स",
   "status.update_failed": "अपडेट इंस्टॉल नहीं हो सका।",
+  "status.update_skipped": "अपडेट {version} छोड़ा गया",
+  "status.update_rolled_back": "अपडेट {version} पिछली बार शुरू नहीं हुआ, इसलिए पिछला संस्करण वापस लाया गया।",
 
   "header.no_conversation": "कोई बातचीत नहीं चुनी गई",
   "header.no_conversation_hint": "कोई चैनल, विषय या डायरेक्ट मैसेज चुनें",

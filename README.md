@@ -85,7 +85,7 @@ cargo run --release -p app
 cargo run --release -p app -- --version
 ```
 
-`--version` prints the version and the release channel, such as `piluz 0.1.0 (stable)`. `PILUZ_UPDATE_CHANNEL` sets the channel at build time and defaults to `stable`.
+`--version` prints the version and the release channel, such as `piluz 0.1.0 (stable)`. `PILUZ_UPDATE_CHANNEL` sets the channel at build time: `stable` (the default), `beta`, `dev` or `local`.
 
 `--snap` renders one frame to a PNG without opening a window, and `--scene` picks a built-in demo screen. Both are only available in debug builds, so run them without `--release`; a release build prints an error and exits with code 2. Set `PILUZ_DATA_DIR` to a temporary directory so the run does not read your accounts:
 

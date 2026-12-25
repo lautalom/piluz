@@ -47,6 +47,8 @@
   "status.update_restart": "Güncellemek için yeniden başlat",
   "status.update_notes": "Sürüm notları",
   "status.update_failed": "Güncelleme yüklenemedi.",
+  "status.update_skipped": "Güncelleme {version} atlandı",
+  "status.update_rolled_back": "Güncelleme {version} geçen sefer başlamadı ve geri alındı.",
 
   "header.no_conversation": "Sohbet seçilmedi",
   "header.no_conversation_hint": "Bir kanal, konu veya doğrudan mesaj seçin",

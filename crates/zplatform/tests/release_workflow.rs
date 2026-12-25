@@ -77,3 +77,34 @@ fn the_build_and_the_signed_manifest_name_the_same_channel()
     }
     Ok(())
 }
+
+/// Piluz links the release notes only when they are on the manifest's origin, and a copy that
+/// cannot update itself has nothing else to offer.
+#[test]
+fn the_signed_manifest_links_the_release_notes() -> Result<(), Box<dyn std::error::Error>> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/release.yml");
+    let workflow = std::fs::read_to_string(path)?;
+    let (_, sign) = workflow
+        .split_once("rune-update-sign manifest \\\n")
+        .ok_or("no signing command")?;
+    let (command, _) = sign
+        .split_once("--out dist/latest.json\n")
+        .ok_or("the signing command writes no manifest")?;
+    let notes = command
+        .split_once("--notes \"")
+        .and_then(|(_, rest)| rest.split_once("\" \\\n"))
+        .map(|(notes, _)| notes)
+        .ok_or("the signing command has no --notes")?;
+    assert_eq!(
+        notes,
+        "https://github.com/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME"
+    );
+    // `latest.json` is an asset of the release that `$url` names.
+    let (_, base) = workflow
+        .split_once("\n          url=\"")
+        .ok_or("no asset URL")?;
+    let (base, _) = base.split_once("\"\n").ok_or("no asset URL")?;
+    let origin = |url: &str| url::Url::parse(url).map(|url| url.origin());
+    assert_eq!(origin(notes)?, origin(base)?);
+    Ok(())
+}

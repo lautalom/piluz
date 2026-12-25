@@ -47,6 +47,8 @@
   "status.update_restart": "รีสตาร์ทเพื่ออัปเดต",
   "status.update_notes": "บันทึกประจำรุ่น",
   "status.update_failed": "ติดตั้งอัปเดตไม่ได้",
+  "status.update_skipped": "ข้ามอัปเดต {version} แล้ว",
+  "status.update_rolled_back": "อัปเดต {version} ไม่เริ่มทำงานเมื่อครั้งก่อน จึงย้อนกลับไปเป็นเวอร์ชันเดิม",
 
   "header.no_conversation": "ยังไม่ได้เลือกการสนทนา",
   "header.no_conversation_hint": "เลือกช่อง หัวข้อ หรือข้อความส่วนตัว",

@@ -47,6 +47,8 @@
   "status.update_restart": "重启以更新",
   "status.update_notes": "版本说明",
   "status.update_failed": "无法安装更新。",
+  "status.update_skipped": "已跳过更新 {version}",
+  "status.update_rolled_back": "更新 {version} 上次未能启动，已回退到之前的版本。",
 
   "header.no_conversation": "未选择会话",
   "header.no_conversation_hint": "请选择频道、话题或私信",

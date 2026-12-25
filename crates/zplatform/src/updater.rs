@@ -230,7 +230,8 @@ impl RuneUpdater {
     ///
     /// Rejects manifests that are unsigned or signed by an untrusted key, that name another
     /// app, artifact, or channel, whose payload URL is not allowed, or whose `sequence` is lower
-    /// than the stored one (or equal to it with a different payload).
+    /// than the stored one (or equal to it with a different payload). A release that was rolled
+    /// back is still offered, with [`UpdateInfo::blocked_after_rollback`] set.
     pub fn check_verified(&self) -> Result<Option<VerifiedUpdate>, PlatformError> {
         let mut preferred = self.installer().preferred_targets().to_vec();
         preferred.push(self.platform.target_key());
@@ -321,14 +322,19 @@ impl RuneUpdater {
             validate_update_url(notes, false, "release notes URL").is_ok()
                 && same_origin(notes, &self.config.manifest_url)
         });
+        let sha256_hex = payload.checksum.to_hex();
+        let blocked_after_rollback = self
+            .installer()
+            .is_version_blocked(&candidate.offer.version, &sha256_hex);
         Ok(Some(VerifiedUpdate {
             info: UpdateInfo {
                 version: candidate.offer.version.clone(),
                 notes_url,
+                blocked_after_rollback,
             },
             sequence,
             asset_url: payload.url.clone(),
-            sha256_hex: payload.checksum.to_hex(),
+            sha256_hex,
             size_bytes: payload.size,
             target_key: candidate.target_key,
         }))
@@ -483,8 +489,17 @@ impl Updater for RuneUpdater {
             return Err(PlatformError::Backend("no update is ready".into()));
         };
         let result = install.apply();
-        if result.is_ok() || !install.is_ready() {
+        // The new version may have exited while this one still ran, so say so now and not after
+        // another click.
+        let crashed = result.is_err()
+            && self
+                .installer()
+                .is_version_blocked(install.version(), install.sha256_hex());
+        if result.is_ok() || crashed || !install.is_ready() {
             *staged = None;
+        }
+        if crashed {
+            return Err(PlatformError::UpdateRolledBack);
         }
         result
     }
@@ -588,6 +603,9 @@ impl Updater for MemoryUpdater {
             .clone()
             .filter(|_| self.can_self_update())
             .ok_or(PlatformError::Unavailable("nothing to stage"))?;
+        if info.blocked_after_rollback {
+            return Err(PlatformError::UpdateRolledBack);
+        }
         self.staged.store(true, Ordering::Relaxed);
         Ok(info)
     }
@@ -1399,6 +1417,7 @@ mod tests {
             info: UpdateInfo {
                 version: "1.2.0".into(),
                 notes_url: None,
+                blocked_after_rollback: false,
             },
             sequence: 5,
             asset_url: http_asset.into(),
@@ -1660,6 +1679,7 @@ mod tests {
         let info = UpdateInfo {
             version: "1.2.0".into(),
             notes_url: Some("https://user:hunter2@piluz.test/notes?token=s3cret#frag".into()),
+            blocked_after_rollback: false,
         };
         let shown = format!("{info:?}");
         assert_hidden(&shown);
@@ -1763,6 +1783,7 @@ mod tests {
             info: UpdateInfo {
                 version: "1.2.0".into(),
                 notes_url: None,
+                blocked_after_rollback: false,
             },
             sequence: 0,
             asset_url: ASSET_URL.into(),
@@ -1845,6 +1866,7 @@ mod tests {
         let info = UpdateInfo {
             version: "2.0.0".into(),
             notes_url: None,
+            blocked_after_rollback: false,
         };
         clone.set_update(Some(info.clone()))?;
         assert_eq!(updater.check_for_updates()?, Some(info.clone()));

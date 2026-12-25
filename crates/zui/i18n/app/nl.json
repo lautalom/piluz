@@ -47,6 +47,8 @@
   "status.update_restart": "Herstarten om bij te werken",
   "status.update_notes": "Releaseopmerkingen",
   "status.update_failed": "De update kon niet worden geïnstalleerd.",
+  "status.update_skipped": "Update {version} overgeslagen",
+  "status.update_rolled_back": "Update {version} startte de vorige keer niet en is teruggedraaid.",
 
   "header.no_conversation": "Geen gesprek geselecteerd",
   "header.no_conversation_hint": "Kies een kanaal, onderwerp of direct bericht",

@@ -47,6 +47,8 @@
   "status.update_restart": "Επανεκκίνηση για ενημέρωση",
   "status.update_notes": "Σημειώσεις έκδοσης",
   "status.update_failed": "Δεν ήταν δυνατή η εγκατάσταση της ενημέρωσης.",
+  "status.update_skipped": "Η ενημέρωση {version} παραλείφθηκε",
+  "status.update_rolled_back": "Η ενημέρωση {version} δεν ξεκίνησε την προηγούμενη φορά και αναιρέθηκε.",
 
   "header.no_conversation": "Δεν επιλέχθηκε συζήτηση",
   "header.no_conversation_hint": "Επιλέξτε κανάλι, θέμα ή άμεσο μήνυμα",

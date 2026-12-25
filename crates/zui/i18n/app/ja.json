@@ -47,6 +47,8 @@
   "status.update_restart": "再起動してアップデート",
   "status.update_notes": "リリースノート",
   "status.update_failed": "アップデートをインストールできませんでした。",
+  "status.update_skipped": "アップデート {version} をスキップ",
+  "status.update_rolled_back": "アップデート {version} は前回起動しなかったため、元のバージョンに戻しました。",
 
   "header.no_conversation": "会話が選択されていません",
   "header.no_conversation_hint": "チャンネル、トピック、ダイレクトメッセージを選んでください",

@@ -47,6 +47,8 @@
   "status.update_restart": "Reiniciar para atualizar",
   "status.update_notes": "Notas da versão",
   "status.update_failed": "Não foi possível instalar a atualização.",
+  "status.update_skipped": "Atualização {version} ignorada",
+  "status.update_rolled_back": "A atualização {version} não iniciou da última vez e foi revertida.",
 
   "header.no_conversation": "Nenhuma conversa selecionada",
   "header.no_conversation_hint": "Escolha um canal, tópico ou mensagem direta",

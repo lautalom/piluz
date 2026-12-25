@@ -22,7 +22,7 @@ The list limits which servers the updater contacts. Trust still rests on the Ed2
 
 `scripts/package-linux.sh` packs the Linux `.tar.zst` with `bin/piluz` and `share/` at the archive root, the `<root>/bin/<package>` layout `rune-update` installs from. `Piluz.AppDir` is still built for `appimagetool` and the Flatpak manifest.
 
-`piluz --version` prints `piluz <version> (<channel>)`. The channel is `PILUZ_UPDATE_CHANNEL` at build time, or `stable` when that is unset. The release job sets it to `beta` when the version has a `-` and to `stable` otherwise, the rule it also uses for the manifest.
+`piluz --version` prints `piluz <version> (<channel>)`. The channel is `PILUZ_UPDATE_CHANNEL` at build time, or `stable` when that is unset or empty. `crates/app/build.rs` fails the build for any name other than `stable`, `beta`, `dev` and `local`, the ones `rune-update` knows. The release job sets it to `beta` when the version has a `-` and to `stable` otherwise, the rule it also uses for the manifest.
 
 `.github/workflows/release.yml` passes the repository variables `PILUZ_UPDATE_MANIFEST_URL` and `PILUZ_UPDATE_PUBLIC_KEYS` to the release build. When either is unset, the build never checks for updates.
 
@@ -32,7 +32,7 @@ The job signs that one Linux archive under three target keys. `zplatform::RuneUp
 
 `Updater::can_self_update` says whether the running copy can be replaced. It is true for an unpacked Linux install whose directory holds the `install.json` receipt, for a writable Linux AppImage that the running binary was mounted from (a program started in another AppImage inherits its `APPIMAGE` variable), and for a `.app` on macOS with the bundle ID `io.piluz.client` that its user can replace. It is false for everything else: Flatpak, Snap and Nix, `~/.local` even with a receipt, an install directory that holds Piluz's data directory, a macOS binary outside a bundle, and Windows. A debug build answers false unless `UpdateConfig::install_override` names an install, which release builds ignore.
 
-When it is true, the status bar offers "Install update" with a separate "Release notes" button. When it is false, the notice opens the release notes, as before.
+When it is true, the status bar offers "Install update" with a separate "Release notes" button. When it is false, the notice opens the release notes, or is plain text when the manifest names none. The release job passes the GitHub release page as `--notes`. `RuneUpdater` drops a link on another origin than the manifest's.
 
 1. `Updater::stage_update` checks the manifest: signature, app, artifact, channel, version, URLs and `sequence`.
 2. `rune-update`'s installer reads and verifies the manifest again. Staging goes on only if both checks accepted the same version, sequence and SHA-256.
@@ -40,11 +40,24 @@ When it is true, the status bar offers "Install update" with a separate "Release
 4. The staged `bin/piluz --version` must print exactly `piluz <version> (<channel>)`. macOS runs `codesign --verify` on the staged app.
 5. The `sequence` is written to `update_state.json`. A release that failed an earlier step does not raise it.
 6. "Restart to update" calls `Updater::apply_staged_update`, which starts a helper with `--apply-update`. `main` hands that flag to `zplatform::updater::run_apply_helper_if_asked` before anything else. The helper's arguments include `--version <new version>`, so a check for `--version` ahead of it would print the banner and exit. The helper opens no log or window and does not take the single-instance lock.
-7. On Linux the helper swaps the two directories, starts the new version and waits. The old one quits, and the new one takes over once that process is gone. If the new version exits before its first frame, the helper swaps back, starts the old version if it had already quit, and Piluz refuses to install that release again.
+7. On Linux the helper swaps the two directories, starts the new version and waits. The old one quits, and the new one takes over once that process is gone. Rune's `FIRST_FRAME_TIMEOUT` gives the new version 5 seconds to paint. If it exits before its first frame or takes longer than that, the helper stops it, swaps back and starts the old version if it had already quit.
+
+`AppHost::shutdown` runs before Piluz quits for the helper, and from Rune's `on_quit` hook when the window closes. Rune ends a quit with `_exit`, so destructors do not run. `shutdown` saves Drafts and deletes the event queues within about 8.5 seconds. The helper waits 30 seconds for the old process.
+
+The helper records a rolled-back release, by version and SHA-256, in the `updates` directory. The next check sets `UpdateInfo::blocked_after_rollback` for that release, and `stage_update` refuses it. The status bar then says that the version was skipped, a banner says why, and "Install update" is not offered. The block does not cover a release with another version or another archive.
 
 `rune-update` describes problems in text that can hold paths and URLs. `zplatform::updater` replaces those errors with fixed sentences and drops the installer's log lines. The installer itself prints a few lines to stderr that Piluz cannot intercept. Its transport is wrapped so those lines never quote a URL, but some hold a local path: the staging directory when an archive has no `bin/piluz`, or the install directory when it is not writable. It also writes `apply.log` and `apply-timing.json`, with local paths, to the `updates` directory.
 
 `crates/zplatform/tests/self_update.rs` runs this on Linux x86_64 with an archive from `scripts/package-linux.sh`, a new Ed25519 key and a loopback HTTP server: 0.1.0 replaces itself with 0.2.0. It also covers an untrusted signature, a changed manifest, a changed archive, a lower `sequence`, a wrong `--version` line, a new version that exits early, and the installs that must not be replaced. `tests/m5_ship.rs` runs the real `piluz --apply-update` while its single-instance socket is taken.
+
+### Migrations must survive a rollback
+
+The new version opens the local files before its first frame, and the version it replaces refuses an Account database with a newer schema. A migration that runs before the first frame can therefore leave the restored version without its cache and Drafts, and a slow migration can cause the rollback by itself.
+
+So a change to the SQLite schema (version 4 today), or to any local file that the previous release could then not read, must do one of these:
+
+- run after the first frame is painted and the hand-off is complete, or
+- write to a new versioned file, such as `account-v5.db`, and leave the previous file untouched until after the first frame.
 
 ## Not chosen
 
@@ -52,6 +65,7 @@ The `net` transport built into `rune-update` would add a second HTTP and TLS sta
 
 ## Open items
 
+- The helper starts the new version, or the restored one, with the arguments the old process was started with. `rune-update` removes only Rune's own `--window-script` and `--inspect-*` flags, and neither `LinuxUpdateConfig` nor `ApplyHostConfig` has a setting to remove others. A `piluz://` link that Piluz was first started with can therefore open its Conversation again after an update. A repeated `zulip://login` callback is ignored, because no sign-in is waiting for it.
 - `docs/ground-truth.md` found no production user of `rune-update`. Test an update from one signed build to the next on Linux and macOS before shipping updates to users.
 - The macOS path has not replaced a real bundle. It compiles, and nothing more is tested. It needs two builds signed with the Developer ID certificate. Until then `rune-update` runs with its default Team ID policy, which checks only that the staged app's own signature is intact, so the Ed25519 signature is the only proof of who built it.
 - The release job publishes no delta patches, so each update downloads the whole archive.

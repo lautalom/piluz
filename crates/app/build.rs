@@ -1,6 +1,7 @@
-//! Embeds the Piluz icon in `piluz.exe`, where Explorer and the taskbar look for it. Builds for
-//! other targets do nothing here. Without `rc.exe` a Windows build only warns, unless
-//! `PILUZ_REQUIRE_WIN_ICON=1`, which the release workflow sets, makes that an error.
+//! Refuses an unknown `PILUZ_UPDATE_CHANNEL`, then embeds the Piluz icon in `piluz.exe`, where
+//! Explorer and the taskbar look for it. Builds for other targets skip the icon. Without `rc.exe` a
+//! Windows build only warns, unless `PILUZ_REQUIRE_WIN_ICON=1`, which the release workflow sets,
+//! makes that an error.
 
 #![forbid(unsafe_code)]
 
@@ -9,10 +10,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+#[path = "src/update_channel.rs"]
+mod update_channel;
+
 fn main() -> ExitCode {
     println!("cargo:rerun-if-changed=../../packaging/icons/io.piluz.client.ico");
     println!("cargo:rerun-if-env-changed=WindowsSdkDir");
     println!("cargo:rerun-if-env-changed=PILUZ_REQUIRE_WIN_ICON");
+    println!("cargo:rerun-if-env-changed=PILUZ_UPDATE_CHANNEL");
+    // Any other name compiles, but such a build could never install an update.
+    if let Err(err) = update_channel::check(env::var_os("PILUZ_UPDATE_CHANNEL").as_deref()) {
+        eprintln!("{err}");
+        return ExitCode::FAILURE;
+    }
     let env_is = |name: &str, value: &str| env::var(name).is_ok_and(|v| v == value);
     if !env_is("CARGO_CFG_TARGET_OS", "windows") || !env_is("CARGO_CFG_TARGET_ENV", "msvc") {
         return ExitCode::SUCCESS;

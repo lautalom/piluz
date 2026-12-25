@@ -47,6 +47,8 @@
   "status.update_restart": "重新啟動以更新",
   "status.update_notes": "版本資訊",
   "status.update_failed": "無法安裝更新。",
+  "status.update_skipped": "已略過更新 {version}",
+  "status.update_rolled_back": "更新 {version} 上次未能啟動，已還原為先前的版本。",
 
   "header.no_conversation": "未選取對話",
   "header.no_conversation_hint": "請選擇頻道、主題或私人訊息",

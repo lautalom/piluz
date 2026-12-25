@@ -47,6 +47,8 @@
   "status.update_restart": "Uruchom ponownie, aby zaktualizować",
   "status.update_notes": "Informacje o wydaniu",
   "status.update_failed": "Nie udało się zainstalować aktualizacji.",
+  "status.update_skipped": "Pominięto aktualizację {version}",
+  "status.update_rolled_back": "Aktualizacja {version} ostatnio się nie uruchomiła i została wycofana.",
 
   "header.no_conversation": "Nie wybrano rozmowy",
   "header.no_conversation_hint": "Wybierz kanał, wątek lub wiadomość prywatną",

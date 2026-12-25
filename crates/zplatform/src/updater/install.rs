@@ -20,11 +20,12 @@ use rune_update::engine::UpdateEngine;
 use rune_update::feed::Feed;
 use rune_update::machine::Target;
 use rune_update::model::{BuildChannel, UpdateError};
-use rune_update::platform::{Platform, StageStep};
+use rune_update::platform::{LastApplyFailure, Platform, StageStep};
 use rune_update::store::{ApplyFailureKind, FileUpdateStore, StoreData, UpdateStore};
 use rune_update::transport::{HttpRequest, HttpResponse, Transport, TransportError};
 use rune_update::trust::{SequenceState, SignatureMode, TrustPolicy};
 
+use self::os::last_apply_failure;
 use super::{UpdateConfig, read_sequence};
 use crate::PlatformError;
 
@@ -212,6 +213,17 @@ impl Installer<'_> {
         preferred.is_empty() || preferred.contains(&target_key)
     }
 
+    /// Whether `version` with this SHA-256 was installed before, did not start, and was rolled
+    /// back. A record without a checksum blocks every build of that version.
+    ///
+    /// Reads the record that [`Platform::peek_last_apply_failure`] reads. Building a
+    /// [`Platform`] for it would also clean up staged releases, which a check must not do.
+    pub fn is_version_blocked(&self, version: &str, sha256_hex: &str) -> bool {
+        self.updates_dir()
+            .and_then(|updates| last_apply_failure(&updates))
+            .is_some_and(|failure| crashed_as(&failure, version, sha256_hex))
+    }
+
     /// Where releases are staged: next to the update state, in Piluz's data directory.
     fn updates_dir(&self) -> Option<PathBuf> {
         Some(self.config.state_path.parent()?.join("updates"))
@@ -234,6 +246,7 @@ impl Installer<'_> {
 
 #[cfg(target_os = "linux")]
 mod os {
+    pub(super) use rune_update::linux::receipt::peek_apply_failure_info as last_apply_failure;
     use rune_update::linux::{InstallKind, Linux, LinuxUpdateConfig, detect_install};
     use rune_update::model::TargetArch;
 
@@ -255,7 +268,11 @@ mod os {
             // then replace that app. Only an AppImage's own programs run from its `$APPDIR`.
             if let InstallKind::AppImageInPlace { .. } = kind {
                 let mounted = std::env::var_os("APPDIR").map(PathBuf::from)?;
-                if !mounted.is_absolute() || !exe.starts_with(&mounted) {
+                // Every program runs from below `/`, so that says nothing.
+                if !mounted.is_absolute()
+                    || mounted.parent().is_none()
+                    || !exe.starts_with(&mounted)
+                {
                     return None;
                 }
             }
@@ -307,6 +324,7 @@ mod os {
 #[cfg(target_os = "macos")]
 mod os {
     use rune_update::macos::bundle::check_replaceable;
+    pub(super) use rune_update::macos::receipt::peek_apply_failure_info as last_apply_failure;
     use rune_update::macos::{
         MacPlatform, MacUpdateConfig, bundle_info, bundle_root_from_exe, updates_disabled_by_policy,
     };
@@ -351,6 +369,11 @@ mod os {
 mod os {
     use super::*;
 
+    /// Nothing is ever installed here, so nothing was rolled back.
+    pub(super) fn last_apply_failure(_updates: &Path) -> Option<LastApplyFailure> {
+        None
+    }
+
     impl Installer<'_> {
         /// The Windows package is a portable ZIP, which has no installer to update it.
         pub fn is_replaceable(&self) -> bool {
@@ -365,6 +388,16 @@ mod os {
             None
         }
     }
+}
+
+/// Whether `failure` is a rollback of `version` after it did not start.
+fn crashed_as(failure: &LastApplyFailure, version: &str, sha256_hex: &str) -> bool {
+    failure.kind == ApplyFailureKind::ReplacementCrashed
+        && failure.version == version
+        && failure
+            .digest
+            .as_deref()
+            .is_none_or(|d| d.eq_ignore_ascii_case(sha256_hex))
 }
 
 fn refused(reason: &str) -> PlatformError {
@@ -388,6 +421,8 @@ fn stage_error(step: Option<StageStep>) -> PlatformError {
 /// A release unpacked and checked next to the installed copy.
 pub(super) struct StagedInstall {
     platform: Box<dyn Platform>,
+    version: String,
+    sha256_hex: String,
 }
 
 impl Installer<'_> {
@@ -443,16 +478,8 @@ impl Installer<'_> {
             return Err(refused("the offered release changed during the check"));
         }
         let digest = expected.last_digest.trim_start_matches("sha256:");
-        if platform.peek_last_apply_failure().is_some_and(|failure| {
-            failure.kind == ApplyFailureKind::ReplacementCrashed
-                && failure.version == version
-                && failure
-                    .digest
-                    .is_none_or(|d| d.eq_ignore_ascii_case(digest))
-        }) {
-            return Err(refused(
-                "this release did not start the last time it was installed",
-            ));
+        if self.is_version_blocked(version, digest) {
+            return Err(PlatformError::UpdateRolledBack);
         }
 
         let step = std::cell::Cell::new(None);
@@ -465,7 +492,11 @@ impl Installer<'_> {
         {
             return Err(refused("the staged files are not the offered release"));
         }
-        Ok(StagedInstall { platform })
+        Ok(StagedInstall {
+            platform,
+            version: version.to_owned(),
+            sha256_hex: digest.to_owned(),
+        })
     }
 }
 
@@ -476,6 +507,14 @@ impl StagedInstall {
         self.platform
             .install()
             .map_err(|_| refused("the update helper could not replace the installed version"))
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    pub fn sha256_hex(&self) -> &str {
+        &self.sha256_hex
     }
 
     /// Whether [`Self::apply`] can be tried again. A staged release that failed a check is

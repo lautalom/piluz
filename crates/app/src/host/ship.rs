@@ -679,7 +679,9 @@ impl AppHost {
                 self.view.available_update = offer.map(|o| UpdateNotice {
                     version: o.info.version,
                     notes_url: o.info.notes_url,
-                    install: if o.can_install {
+                    install: if o.info.blocked_after_rollback {
+                        UpdateInstall::RolledBack
+                    } else if o.can_install {
                         UpdateInstall::Available
                     } else {
                         UpdateInstall::Manual
@@ -706,9 +708,10 @@ impl AppHost {
         let restart = match notice.install {
             UpdateInstall::Available | UpdateInstall::Failed => false,
             UpdateInstall::Ready => true,
-            UpdateInstall::Manual | UpdateInstall::Downloading | UpdateInstall::Restarting => {
-                return false;
-            }
+            UpdateInstall::Manual
+            | UpdateInstall::Downloading
+            | UpdateInstall::Restarting
+            | UpdateInstall::RolledBack => return false,
         };
         notice.install = if restart {
             UpdateInstall::Restarting
@@ -718,16 +721,12 @@ impl AppHost {
         let events = self.events_tx.clone();
         let waker = self.waker.clone();
         runtime.spawn(async move {
-            let interrupted = || "the update was interrupted".to_owned();
+            let interrupted = || PlatformError::Backend("the update was interrupted".to_owned());
             let event = if restart {
-                let done = tokio::task::spawn_blocking(move || {
-                    updater.apply_staged_update().map_err(|e| e.to_string())
-                });
+                let done = tokio::task::spawn_blocking(move || updater.apply_staged_update());
                 HostEvent::UpdateApplied(done.await.unwrap_or_else(|_| Err(interrupted())))
             } else {
-                let done = tokio::task::spawn_blocking(move || {
-                    updater.stage_update().map_err(|e| e.to_string())
-                });
+                let done = tokio::task::spawn_blocking(move || updater.stage_update());
                 HostEvent::UpdateStaged(done.await.unwrap_or_else(|_| Err(interrupted())))
             };
             let _ = events.send(event);
@@ -736,7 +735,7 @@ impl AppHost {
         true
     }
 
-    pub(super) fn on_update_staged(&mut self, result: Result<UpdateInfo, String>) {
+    pub(super) fn on_update_staged(&mut self, result: Result<UpdateInfo, PlatformError>) {
         match result {
             Ok(info) => {
                 tracing::info!("an update is ready to install");
@@ -751,7 +750,7 @@ impl AppHost {
         }
     }
 
-    pub(super) fn on_update_applied(&mut self, result: Result<(), String>) {
+    pub(super) fn on_update_applied(&mut self, result: Result<(), PlatformError>) {
         match result {
             Ok(()) => {
                 tracing::info!("quitting for an update");
@@ -761,10 +760,13 @@ impl AppHost {
         }
     }
 
-    fn fail_update(&mut self, reason: &str) {
+    fn fail_update(&mut self, reason: &PlatformError) {
         tracing::warn!(error = %reason, "could not install the update");
         if let Some(notice) = &mut self.view.available_update {
-            notice.install = UpdateInstall::Failed;
+            notice.install = match reason {
+                PlatformError::UpdateRolledBack => UpdateInstall::RolledBack,
+                _ => UpdateInstall::Failed,
+            };
         }
     }
 

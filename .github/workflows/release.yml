@@ -224,6 +224,7 @@ jobs:
           rune-update-sign manifest \
             --app piluz --artifact desktop --channel "$channel" \
             --version "$version" --sequence "$(date -u +%s)" \
+            --notes "https://github.com/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME" \
             --target "linux-x86_64=dist/$linux@$url/$linux" \
             --target "linux-x86_64-zst=dist/$linux@$url/$linux" \
             --target "linux-x64-zst=dist/$linux@$url/$linux" \

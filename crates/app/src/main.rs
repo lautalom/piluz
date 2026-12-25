@@ -94,9 +94,25 @@ fn poll(host: &mut AppHost, _now: f64, tx: &mut Tx) -> bool {
     }
     // The update helper is waiting for this process to exit.
     if host.take_quit_request() {
+        host.shutdown();
         tx.quit();
     }
     host_changed || math_changed
+}
+
+/// Rune ends a quit with `_exit`, which runs no destructor, so [`AppHost`]'s `Drop` is not reached.
+fn on_quit(host: &mut AppHost, _tx: &mut Tx) {
+    host.shutdown();
+}
+
+/// The window settings and hooks of the main window.
+fn configure(app: App<AppHost>) -> App<AppHost> {
+    app.app_id(zplatform::APP_IDENTITY_ID)
+        .chrome(window_chrome())
+        .color_scheme(ColorScheme::Dark)
+        .centered()
+        .on_open_url(on_open_url)
+        .on_quit(on_quit)
 }
 
 /// A standard titled window. By default Rune draws the app under a transparent macOS titlebar,
@@ -156,12 +172,7 @@ fn main() {
         poll: Some(poll),
         ..AppSpec::new("Piluz", (1024.0, 680.0), initial_host, app::view)
     };
-    let app = App::new(spec)
-        .app_id(zplatform::APP_IDENTITY_ID)
-        .chrome(window_chrome())
-        .color_scheme(ColorScheme::Dark)
-        .centered()
-        .on_open_url(on_open_url);
+    let app = configure(App::new(spec));
     // On macOS this would replace the Dock icon that Piluz.app takes from its .icns.
     #[cfg(not(target_os = "macos"))]
     if !is_scripted_run()
@@ -234,6 +245,73 @@ mod tests {
         Runtime::new(host, app::view, (1100.0, 760.0), Env::new(true, 1.0))
     }
 
+    /// Everything logged on this thread, for the tests below.
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let mut log = self
+                .0
+                .lock()
+                .map_err(|_| std::io::Error::other("poisoned"))?;
+            log.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Log {
+        /// Captures this thread's log until the guard is dropped.
+        fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+            let log = Self::default();
+            let writer = log.clone();
+            let subscriber = zplatform::logging::build_redacting_subscriber(
+                move || writer.clone(),
+                tracing::level_filters::LevelFilter::INFO,
+            );
+            (log, tracing::subscriber::set_default(subscriber))
+        }
+
+        /// How many times [`AppHost::shutdown`] stopped the network.
+        fn shutdowns(&self) -> usize {
+            let log = self.0.lock().map(|log| log.clone()).unwrap_or_default();
+            String::from_utf8_lossy(&log)
+                .matches("network stopped")
+                .count()
+        }
+    }
+
+    #[test]
+    fn closing_the_window_shuts_the_host_down_once() -> Result<(), Box<dyn std::error::Error>> {
+        let data = tempfile::tempdir()?;
+        let secrets = Arc::new(zplatform::MemorySecretStore::new());
+        let mut host = AppHost::new_offline(data.path().to_path_buf(), secrets);
+        host.start_runtime(None);
+        let (log, _guard) = Log::start();
+        let size = (1100.0, 760.0);
+        // `init` replaces the spec's state, as it does in `main`.
+        let spec = AppSpec {
+            poll: Some(poll),
+            ..AppSpec::new("Piluz", size, AppHost::new_scene, app::view)
+        };
+        let mut ui = configure(App::new(spec))
+            .init(move || host)
+            .headless_runtime(size, Env::new(true, 1.0));
+        ui.frame(1.0 / 60.0);
+        assert_eq!(log.shutdowns(), 0);
+        ui.request_quit(rune::QuitReason::User);
+        assert!(ui.quitted());
+        assert_eq!(log.shutdowns(), 1);
+        // The destructor that a headless window still runs.
+        drop(ui);
+        assert_eq!(log.shutdowns(), 1);
+        Ok(())
+    }
+
     fn submit_login(ui: &mut Window, realm_url: &str, email: String, api_key: String) {
         let view = &mut ui.state.view;
         let login = &mut view.login;
@@ -290,10 +368,12 @@ mod tests {
     #[test]
     fn piluz_quits_once_the_update_helper_took_over() -> Result<(), Box<dyn std::error::Error>> {
         let data = tempfile::tempdir()?;
+        let (log, _guard) = Log::start();
         let mut ui = window(data.path());
         let updater = zplatform::MemoryUpdater::with_update(zplatform::UpdateInfo {
             version: "9.9.9".to_owned(),
             notes_url: None,
+            blocked_after_rollback: false,
         });
         updater.set_can_self_update(true);
         ui.state.set_updater(Arc::new(updater.clone()));
@@ -330,13 +410,18 @@ mod tests {
             if let Some(request) = ui.take_shell_request() {
                 break request;
             }
+            assert_eq!(log.shutdowns(), 0);
             assert!(Instant::now() < deadline, "Piluz never quit");
             std::thread::sleep(Duration::from_millis(2));
         };
         assert_eq!(format!("{request:?}"), "Quit");
+        // Rune exits without running a destructor, so this has to be done by now.
+        assert_eq!(log.shutdowns(), 1);
         assert_eq!(updater.applied_count(), 1);
         turn(&mut ui);
         assert_eq!(ui.take_shell_request(), None, "it asks once");
+        drop(ui);
+        assert_eq!(log.shutdowns(), 1);
         Ok(())
     }
 

@@ -490,62 +490,84 @@ fn reconnecting_feed_fits(locale: &str) {
 }
 
 #[test]
-fn an_update_fits_in_a_tiled_window_in_every_locale() {
-    for locale in supported_locales() {
-        for install in UPDATE_INSTALLS {
-            let what = format!("{locale} {install:?}");
-            let mut v = tiled(locale);
-            v.status.connection = ConnectionState::Backoff {
-                retry_in_ms: 128_000,
-                attempt: 7,
-            };
-            v.status.total_unread = 128;
-            v.available_update = Some(UpdateNotice {
-                version: "10.20.30".to_owned(),
-                notes_url: Some("https://piluz.zune.test/notes".to_owned()),
-                install,
-            });
-            let rt = sized(v, TILED);
-            let bar = element(&rt, "status-bar").rect;
-            assert!(within(bar, [0.0, 0.0, TILED.0, TILED.1]), "{what}: {bar:?}");
-            // With the release notes button there is no room for the unread count.
-            let manual = install == UpdateInstall::Manual;
-            let last = if manual {
-                "status-right/right"
-            } else {
-                "status-right/update-notes"
-            };
-            assert_eq!(rt.find("status-right/right").is_some(), manual, "{what}");
-            assert_apart(
-                &rt,
-                &what,
-                [bar[0] + 12.0, bar[1], bar[2] - 24.0, bar[3]],
-                &[
-                    "connection/dot",
-                    "connection/label",
-                    "status-right/update-available",
-                    last,
-                ],
-            );
-            let update = element(&rt, "update-available").rect;
-            let text = element(&rt, "update-available/text").rect;
-            assert!(within(text, update), "{what}: {text:?} in {update:?}");
-            if install == UpdateInstall::Failed {
-                let row = element(&rt, "update-error-row").rect;
-                assert!(
-                    within(row, [0.0, 0.0, TILED.0, bar[1] + 0.5]),
-                    "{what}: {row:?}"
-                );
-                assert_apart(
-                    &rt,
-                    &what,
-                    row,
-                    &["update-error/text", "update-error/dismiss"],
-                );
+fn an_update_fits_in_a_small_window_in_every_locale() {
+    // Every step with release notes, and the two that look different without them.
+    let states = UPDATE_INSTALLS
+        .map(|install| (install, true))
+        .into_iter()
+        .chain([
+            (UpdateInstall::Manual, false),
+            (UpdateInstall::RolledBack, false),
+        ]);
+    let states: Vec<(UpdateInstall, bool)> = states.collect();
+    for size in [TILED, SHORT] {
+        for locale in supported_locales() {
+            for (install, notes) in states.iter().copied() {
+                assert_update_fits(size, locale, install, notes);
             }
-            assert_audit_clean(&rt, &what);
         }
     }
+}
+
+fn assert_update_fits(size: (f32, f32), locale: &str, install: UpdateInstall, notes: bool) {
+    let what = format!("{size:?} {locale} {install:?} notes {notes}");
+    let mut v = tiled(locale);
+    v.status.connection = ConnectionState::Backoff {
+        retry_in_ms: 128_000,
+        attempt: 7,
+    };
+    v.status.total_unread = 128;
+    v.available_update = Some(UpdateNotice {
+        version: "10.20.30".to_owned(),
+        notes_url: notes.then(|| "https://piluz.zune.test/notes".to_owned()),
+        install,
+    });
+    let rt = sized(v, size);
+    let bar = element(&rt, "status-bar").rect;
+    assert!(within(bar, [0.0, 0.0, size.0, size.1]), "{what}: {bar:?}");
+    // A tiled window has no room for the unread count next to the release notes button.
+    let notes_button = notes && install != UpdateInstall::Manual;
+    let count = !notes_button || size != TILED;
+    assert_eq!(
+        rt.find("status-right/update-notes").is_some(),
+        notes_button,
+        "{what}"
+    );
+    assert_eq!(rt.find("status-right/right").is_some(), count, "{what}");
+    let mut parts = vec![
+        "connection/dot",
+        "connection/label",
+        "status-right/update-available",
+    ];
+    if notes_button {
+        parts.push("status-right/update-notes");
+    }
+    if count {
+        parts.push("status-right/right");
+    }
+    assert_apart(
+        &rt,
+        &what,
+        [bar[0] + 12.0, bar[1], bar[2] - 24.0, bar[3]],
+        &parts,
+    );
+    let update = element(&rt, "update-available").rect;
+    let text = element(&rt, "update-available/text").rect;
+    assert!(within(text, update), "{what}: {text:?} in {update:?}");
+    if matches!(install, UpdateInstall::Failed | UpdateInstall::RolledBack) {
+        let row = element(&rt, "update-error-row").rect;
+        assert!(
+            within(row, [0.0, 0.0, size.0, bar[1] + 0.5]),
+            "{what}: {row:?}"
+        );
+        assert_apart(
+            &rt,
+            &what,
+            row,
+            &["update-error/text", "update-error/dismiss"],
+        );
+    }
+    assert_audit_clean(&rt, &what);
 }
 
 #[test]

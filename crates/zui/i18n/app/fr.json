@@ -47,6 +47,8 @@
   "status.update_restart": "Redémarrer pour mettre à jour",
   "status.update_notes": "Notes de version",
   "status.update_failed": "Impossible d’installer la mise à jour.",
+  "status.update_skipped": "Mise à jour {version} ignorée",
+  "status.update_rolled_back": "La mise à jour {version} n’a pas démarré la dernière fois et a été annulée.",
 
   "header.no_conversation": "Aucune conversation sélectionnée",
   "header.no_conversation_hint": "Choisissez un canal, un sujet ou un message direct",

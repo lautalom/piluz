@@ -134,7 +134,9 @@ fn run_old_version(settings: &OsString) {
     let updater = RuneUpdater::new(config, Arc::new(LoopbackTransport)).unwrap();
     let can = updater.can_self_update();
     // The notice asks again once it knows the release.
-    let can_install_offer = can && updater.check_for_updates().is_ok() && updater.can_self_update();
+    let offer = can.then(|| updater.check_for_updates());
+    let can_install_offer = matches!(offer, Some(Ok(_))) && updater.can_self_update();
+    let offered = offer.and_then(Result::ok).flatten();
     let staged = updater.stage_update().map(|info| info.version);
     if let Some(path) = settings["append_to_staged"].as_str() {
         let updates = PathBuf::from(text("state_path")).with_file_name("updates");
@@ -148,6 +150,11 @@ fn run_old_version(settings: &OsString) {
     let applied = staged
         .is_ok()
         .then(|| updater.apply_staged_update().map_err(|e| e.to_string()));
+    let blocked_now = applied
+        .as_ref()
+        .is_some_and(Result::is_err)
+        .then(|| updater.check_for_updates().ok().flatten())
+        .flatten();
     // A failed apply that dropped the release leaves nothing to apply again.
     let retry = applied
         .as_ref()
@@ -158,6 +165,9 @@ fn run_old_version(settings: &OsString) {
         json!({
             "can": can,
             "can_install_offer": can_install_offer,
+            "offered": offered.as_ref().map(|info| &info.version),
+            "blocked": offered.as_ref().map(|info| info.blocked_after_rollback),
+            "blocked_after_apply": blocked_now.map(|info| info.blocked_after_rollback),
             "staged": staged.as_ref().ok(),
             "stage_error": staged.as_ref().err().map(ToString::to_string),
             "applied": matches!(applied, Some(Ok(()))),
@@ -763,8 +773,10 @@ fn restores_after_early_exit(mocks: &Mocks) {
     let result = bench.run_old_version();
     assert_eq!(result["staged"], "0.2.0", "{result}");
     assert_eq!(result["applied"], false, "{result}");
+    assert_eq!(result["blocked"], false, "{result}");
     let error = result["apply_error"].as_str().unwrap();
-    assert!(error.contains("could not replace"), "{error}");
+    assert!(error.contains("did not start the last time"), "{error}");
+    assert_eq!(result["blocked_after_apply"], true, "{result}");
     let retry = result["retry_error"].as_str().unwrap();
     assert!(retry.contains("did not start the last time"), "{retry}");
     assert!(!bench.helper_result());
@@ -775,6 +787,9 @@ fn restores_after_early_exit(mocks: &Mocks) {
     fs::remove_file(bench.updates().join("apply-timing.json")).unwrap();
     bench.publish(mocks, "new", 8);
     let result = bench.run_old_version();
+    // The same version from another archive is not the release that failed.
+    assert_eq!(result["offered"], "0.2.0", "{result}");
+    assert_eq!(result["blocked"], false, "{result}");
     assert_eq!(result["applied"], true, "{result}");
     assert!(bench.helper_result());
     assert_eq!(bench.installed_banner(), NEW);
@@ -790,6 +805,9 @@ fn restores_after_late_exit(mocks: &Mocks) {
     bench.wait_started(OLD);
     bench.assert_untouched(Some(7));
     let result = bench.run_old_version();
+    // The check already says so, before anyone clicks.
+    assert_eq!(result["offered"], "0.2.0", "{result}");
+    assert_eq!(result["blocked"], true, "{result}");
     assert_stage_error(&result, "did not start the last time");
 }
 
@@ -867,6 +885,12 @@ fn never_replaces_another_appimage(mocks: &Mocks) {
         .env
         .push(("APPDIR", mounted.to_str().unwrap().to_owned()));
     assert_not_replaceable(&bench, &exe);
+    // Everything runs from below the root directory.
+    for root in ["/", "//", "/."] {
+        bench.env.pop();
+        bench.env.push(("APPDIR", root.to_owned()));
+        assert_not_replaceable(&bench, &exe);
+    }
 }
 
 fn never_replaces_dot_local(mocks: &Mocks) {

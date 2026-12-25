@@ -47,6 +47,8 @@
   "status.update_restart": "Перезапустити для оновлення",
   "status.update_notes": "Примітки до випуску",
   "status.update_failed": "Не вдалося встановити оновлення.",
+  "status.update_skipped": "Оновлення {version} пропущено",
+  "status.update_rolled_back": "Оновлення {version} минулого разу не запустилося, і було відновлено попередню версію.",
 
   "header.no_conversation": "Розмову не вибрано",
   "header.no_conversation_hint": "Виберіть канал, тему або особисте повідомлення",

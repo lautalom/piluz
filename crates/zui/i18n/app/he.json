@@ -47,6 +47,8 @@
   "status.update_restart": "הפעלה מחדש לעדכון",
   "status.update_notes": "הערות הגרסה",
   "status.update_failed": "לא ניתן להתקין את העדכון.",
+  "status.update_skipped": "העדכון {version} דולג",
+  "status.update_rolled_back": "העדכון {version} לא הופעל בפעם הקודמת, והגרסה הקודמת שוחזרה.",
 
   "header.no_conversation": "לא נבחרה שיחה",
   "header.no_conversation_hint": "בחרו ערוץ, נושא או הודעה ישירה",

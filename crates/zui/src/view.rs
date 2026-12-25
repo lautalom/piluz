@@ -1530,12 +1530,18 @@ fn conv_label(v: &PiluzViewState) -> String {
 
 /// The status bar's update notice. Clicking it only sets
 /// [`PiluzViewState::pending_open_update`] or [`PiluzViewState::pending_install_update`]; `app`
-/// checks the release-notes URL and opens it, or installs the release.
+/// checks the release-notes URL and opens it, or installs the release. It is plain text when there
+/// is nothing to do: no release notes to open, or a release that was rolled back.
 fn update_button<S: HasViewState>(p: &Palette, tr: Tr, update: &UpdateNotice) -> El {
     let version = &update.version;
     let named = t!(tr, "status.update", version = version);
     let with_version = |shown: &str| (shown.to_owned(), format!("{shown}, {named}"));
     let (shown, label) = match update.install {
+        UpdateInstall::Manual if update.notes_url.is_none() => (named.clone(), named),
+        UpdateInstall::RolledBack => {
+            let skipped = t!(tr, "status.update_skipped", version = version);
+            (skipped.clone(), skipped)
+        }
         UpdateInstall::Manual => {
             let hint = t!(tr, "status.update_hint");
             (named.clone(), format!("{named}, {hint}"))
@@ -1549,29 +1555,32 @@ fn update_button<S: HasViewState>(p: &Palette, tr: Tr, update: &UpdateNotice) ->
         }
     };
     let manual = update.install == UpdateInstall::Manual;
+    let inert =
+        update.install == UpdateInstall::RolledBack || (manual && update.notes_url.is_none());
     let busy = matches!(
         update.install,
         UpdateInstall::Downloading | UpdateInstall::Restarting
     );
+    let quiet = busy || inert;
     let pill = el()
         .key("update-available")
-        .role("button")
+        .role(if inert { "note" } else { "button" })
         .label(label)
         .h(24.0)
         .min_w(24.0)
         .px(10.0)
         .radius(12.0)
         .center()
-        .fill(if busy { p.raised } else { p.accent })
+        .fill(if quiet { p.raised } else { p.accent })
         .disabled(busy)
         .child(
             text(shown)
                 .key("text")
                 .font(SMALL)
-                .color(if busy { p.text } else { p.accent_text })
+                .color(if quiet { p.text } else { p.accent_text })
                 .a11y_hidden(),
         );
-    if busy {
+    if quiet {
         return pill;
     }
     pill.hover(p.mention_text).on_press(move |s: &mut S| {
@@ -1584,7 +1593,7 @@ fn update_button<S: HasViewState>(p: &Palette, tr: Tr, update: &UpdateNotice) ->
     })
 }
 
-/// Opens the release notes of an update that the notice itself installs.
+/// Opens the release notes of an update whose notice does something else.
 fn update_notes_button<S: HasViewState>(p: &Palette, tr: Tr, update: &UpdateNotice) -> Option<El> {
     if update.install == UpdateInstall::Manual || update.notes_url.is_none() {
         return None;
@@ -1596,17 +1605,28 @@ fn update_notes_button<S: HasViewState>(p: &Palette, tr: Tr, update: &UpdateNoti
     )
 }
 
-/// Says that installing the update failed. The notice in the status bar tries again.
+/// Says that installing the update failed, which the notice in the status bar tries again, or that
+/// the release was rolled back.
 fn update_error<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
     let update = v.available_update.as_ref()?;
-    if update.install != UpdateInstall::Failed {
-        return None;
-    }
-    let message = t!(v.tr(), "status.update_failed");
+    let version = &update.version;
+    let message = match update.install {
+        UpdateInstall::Failed => t!(v.tr(), "status.update_failed").to_owned(),
+        UpdateInstall::RolledBack if v.dismissed_rollback.as_ref() != Some(version) => {
+            t!(v.tr(), "status.update_rolled_back", version = version)
+        }
+        _ => return None,
+    };
     let dismiss = t!(v.tr(), "composer.dismiss");
-    let banner = composer::banner(p, "update-error", "alert", message, true).child(
+    let banner = composer::banner(p, "update-error", "alert", &message, true).child(
         composer::small_button(p, "dismiss", dismiss, dismiss, false).on_press(|s: &mut S| {
-            if let Some(update) = &mut s.view_state_mut().available_update {
+            let v = s.view_state_mut();
+            let Some(update) = &mut v.available_update else {
+                return;
+            };
+            if update.install == UpdateInstall::RolledBack {
+                v.dismissed_rollback = Some(update.version.clone());
+            } else {
                 update.install = UpdateInstall::Available;
             }
         }),

@@ -47,6 +47,8 @@
   "status.update_restart": "Restart to update",
   "status.update_notes": "Release notes",
   "status.update_failed": "Could not install the update.",
+  "status.update_skipped": "Update {version} skipped",
+  "status.update_rolled_back": "Update {version} did not start last time and was rolled back.",
 
   "header.no_conversation": "No Conversation selected",
   "header.no_conversation_hint": "Pick a Channel, Topic, or Direct Message",

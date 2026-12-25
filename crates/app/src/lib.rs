@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 mod host;
+#[cfg(test)]
+mod update_channel;
 mod update_transport;
 mod url_scheme;
 
@@ -28,7 +30,8 @@ pub fn view(host: &AppHost, cx: &mut rune::Cx<AppHost>) -> rune::El {
 }
 
 /// The release channel this build updates from, set when a release is built. `--version` prints
-/// it, and `rune-update` runs that on a downloaded release before installing it.
+/// it, and `rune-update` runs that on a downloaded release before installing it. `build.rs` refuses
+/// a name `rune-update` does not know.
 pub const UPDATE_CHANNEL: &str = match option_env!("PILUZ_UPDATE_CHANNEL") {
     Some(channel) if !channel.is_empty() => channel,
     _ => "stable",
@@ -171,6 +174,22 @@ const MALFORMED_URLS: [&str; 16] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_known_update_channels_build() {
+        let check = |value: &str| update_channel::check(Some(value.as_ref()));
+        assert_eq!(update_channel::check(None), Ok(()));
+        for ok in ["", "stable", "beta", "dev", "local", UPDATE_CHANNEL] {
+            assert_eq!(check(ok), Ok(()), "{ok:?}");
+        }
+        for bad in [
+            " ", "nightly", "foo bar", "Stable", "stable ", "beta\n", "other",
+        ] {
+            let err = check(bad).err().unwrap_or_default();
+            assert!(err.contains(&format!("{bad:?}")), "{bad:?}: {err}");
+            assert!(err.contains("stable, beta, dev, local"), "{bad:?}: {err}");
+        }
+    }
 
     #[test]
     fn account_ids_are_opaque_and_stable() {

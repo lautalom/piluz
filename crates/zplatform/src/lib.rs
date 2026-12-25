@@ -56,6 +56,9 @@ pub enum PlatformError {
     /// A lock guarding in-process state was poisoned by a panicking thread.
     #[error("platform state lock poisoned")]
     Poisoned,
+    /// The release was installed before, did not start, and was rolled back.
+    #[error("update not installed: this release did not start the last time it was installed")]
+    UpdateRolledBack,
 }
 
 /// Stores Account API keys in the OS keychain.
@@ -115,10 +118,13 @@ pub trait DeepLinkHandler: Send + Sync {
 }
 
 /// A release newer than the running build.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct UpdateInfo {
     pub version: String,
     pub notes_url: Option<String>,
+    /// This release was installed before, did not start, and was rolled back.
+    /// [`Updater::stage_update`] refuses it with [`PlatformError::UpdateRolledBack`].
+    pub blocked_after_rollback: bool,
 }
 
 impl fmt::Debug for UpdateInfo {
@@ -129,6 +135,7 @@ impl fmt::Debug for UpdateInfo {
                 "notes_url",
                 &self.notes_url.as_deref().map(updater::redact_url),
             )
+            .field("blocked_after_rollback", &self.blocked_after_rollback)
             .finish()
     }
 }

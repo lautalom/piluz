@@ -47,6 +47,8 @@
   "status.update_restart": "Für Update neu starten",
   "status.update_notes": "Versionshinweise",
   "status.update_failed": "Das Update konnte nicht installiert werden.",
+  "status.update_skipped": "Update {version} übersprungen",
+  "status.update_rolled_back": "Update {version} ist beim letzten Mal nicht gestartet und wurde zurückgesetzt.",
 
   "header.no_conversation": "Keine Unterhaltung ausgewählt",
   "header.no_conversation_hint": "Wähle einen Kanal, ein Thema oder eine Direktnachricht",

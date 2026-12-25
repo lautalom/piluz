@@ -275,6 +275,7 @@ fn delete_credentials(store: &dyn SecretStore, id: &AccountId) -> bool {
         PlatformError::Backend(_) => "backend",
         PlatformError::Logging(_) => "logging",
         PlatformError::Poisoned => "poisoned",
+        PlatformError::UpdateRolledBack => "update rolled back",
     };
     tracing::warn!(account = %id, error = kind, "could not delete the stored sign-in");
     false
@@ -318,9 +319,9 @@ enum HostEvent {
     /// The newer release, if any. The error text holds no URL query or credentials.
     UpdateChecked(Result<Option<OfferedUpdate>, String>),
     /// The release that is downloaded and ready to install.
-    UpdateStaged(Result<UpdateInfo, String>),
+    UpdateStaged(Result<UpdateInfo, PlatformError>),
     /// Whether the update helper took over, so Piluz has to quit.
-    UpdateApplied(Result<(), String>),
+    UpdateApplied(Result<(), PlatformError>),
 }
 
 /// The state Rune runs: model, view projection, stores, and background work.
@@ -401,6 +402,8 @@ pub struct AppHost {
     pending_all_org_searches: Vec<(AccountId, String, String)>,
     /// The update helper is waiting for Piluz to exit.
     quit_requested: bool,
+    /// [`Self::shutdown`] has run.
+    shut_down: bool,
     /// The local calendar day (year, month, day) of the last poll. Message times leave out
     /// the date for today's messages, so the message list redraws when this changes.
     last_local_day: Option<(i32, u32, u32)>,
@@ -802,6 +805,34 @@ async fn login(
     })
 }
 
+/// What the update helper sets for the version it starts. `RUNE_UPDATE_*` keys that a later Rune
+/// adds are matched by prefix.
+#[cfg(not(target_os = "windows"))]
+const UPDATE_HANDOFF_ENV: [&str; 7] = [
+    "RUNE_RELAUNCH_AFTER",
+    "RUNE_READY_DIR",
+    "RUNE_UPDATE_READY_FD",
+    "RUNE_UPDATE_WAIT_FD",
+    "RUNE_UPDATE_STDERR_PIPE",
+    "RUNE_UPDATE_WARMED",
+    "RUNE_UPDATE_PREV_PID",
+];
+
+/// Keeps the update helper's variables from `cmd`. They stay in Piluz's own environment after an
+/// update (docs/rune-gaps.md, gap 21), and a browser would pass them on to the `piluz <link>` it
+/// starts later. That process would wait for a helper and exit without delivering the link.
+#[cfg(not(target_os = "windows"))]
+fn scrub_update_handoff_env(cmd: &mut std::process::Command) {
+    for key in UPDATE_HANDOFF_ENV {
+        cmd.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|k| k.starts_with("RUNE_UPDATE_")) {
+            cmd.env_remove(key);
+        }
+    }
+}
+
 /// Hands `url` to the OS opener without waiting on it, and returns whether the opener started.
 /// Anything but `http` and `https` is refused. The URL is passed as a single argument, never
 /// through a shell, and the opener's output is dropped because it can repeat the URL.
@@ -824,6 +855,7 @@ fn open_external(url: &Url) -> bool {
         let mut cmd = std::process::Command::new("open");
         #[cfg(not(target_os = "macos"))]
         let mut cmd = std::process::Command::new("xdg-open");
+        scrub_update_handoff_env(&mut cmd);
         cmd.arg(url.as_str())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -911,6 +943,7 @@ impl AppHost {
             in_poll: false,
             pending_all_org_searches: Vec::new(),
             quit_requested: false,
+            shut_down: false,
             last_local_day: None,
             #[cfg(test)]
             failing_index_saves: 0,
@@ -3660,8 +3693,12 @@ impl AppHost {
 
     /// Stops every supervisor (each deletes its event queue) and finishes removing Accounts, all
     /// within a bounded time, then stops the runtime. The host cannot start again. Also run on
-    /// drop.
+    /// drop. A second call does nothing.
     pub fn shutdown(&mut self) {
+        // A runtime started after the first call still has to stop.
+        if std::mem::replace(&mut self.shut_down, true) && self.runtime.is_none() {
+            return;
+        }
         self.cancel_typing_wakeup();
         self.clear_pending_seen();
         self.pending_sso = None;
@@ -4537,6 +4574,121 @@ mod tests {
             store.load_sidebar_snapshot()?.topics,
             [(ChannelId(5), vec![saved])]
         );
+        Ok(())
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let mut log = self
+                .0
+                .lock()
+                .map_err(|_| std::io::Error::other("poisoned"))?;
+            log.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_second_shutdown_does_nothing() -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let log = LogBuf::default();
+        let writer = log.clone();
+        let subscriber = zplatform::logging::build_redacting_subscriber(
+            move || writer.clone(),
+            tracing::level_filters::LevelFilter::INFO,
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            m.host.shutdown();
+            // A second pass over the stores would take this out.
+            m.host.dirty_snapshots.insert(m.a.clone());
+            m.host.shutdown();
+            assert_eq!(m.host.dirty_snapshots.len(), 1);
+            drop(m);
+        });
+        let log = log.0.lock().map(|log| log.clone()).unwrap_or_default();
+        let log = String::from_utf8_lossy(&log);
+        assert_eq!(log.matches("network stopped").count(), 1, "{log}");
+        Ok(())
+    }
+
+    /// Where the opener in [`the_url_opener_gets_no_update_variables`] writes its environment.
+    #[cfg(unix)]
+    const OPENER_PROBE: &str = "PILUZ_TEST_OPENER_PROBE";
+
+    /// The child process of the test below. Does nothing in a normal test run.
+    #[cfg(unix)]
+    #[test]
+    fn opener_child_opens_a_link() -> Result<(), Box<dyn std::error::Error>> {
+        let Some(probe) = std::env::var_os(OPENER_PROBE).map(PathBuf::from) else {
+            return Ok(());
+        };
+        // As after an update: Piluz itself still has them.
+        assert!(std::env::var_os("RUNE_UPDATE_WAIT_FD").is_some());
+        assert!(open_external(&Url::parse("https://chat.zune.test/")?));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !probe.exists() {
+            assert!(Instant::now() < deadline, "the opener never ran");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    /// Runs [`open_external`] in a child process that has the variables the update helper sets,
+    /// because changing this process's environment is `unsafe`.
+    #[cfg(unix)]
+    #[test]
+    fn the_url_opener_gets_no_update_variables() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let probe = dir.path().join("env");
+        for name in ["xdg-open", "open"] {
+            let opener = dir.path().join(name);
+            let script = format!(
+                "#!/bin/sh\n/usr/bin/env >\"${OPENER_PROBE}.part\"\n\
+                 /bin/mv \"${OPENER_PROBE}.part\" \"${OPENER_PROBE}\"\n"
+            );
+            std::fs::write(&opener, script)?;
+            std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755))?;
+        }
+        let handoff = [
+            "RUNE_UPDATE_READY_FD",
+            "RUNE_UPDATE_WAIT_FD",
+            "RUNE_UPDATE_STDERR_PIPE",
+            "RUNE_UPDATE_WARMED",
+            "RUNE_UPDATE_PREV_PID",
+            "RUNE_RELAUNCH_AFTER",
+            "RUNE_READY_DIR",
+            // One this Piluz does not know by name.
+            "RUNE_UPDATE_ADDED_LATER",
+        ];
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "host::tests::opener_child_opens_a_link"])
+            .env("PATH", dir.path())
+            .env(OPENER_PROBE, &probe)
+            .env("PILUZ_TEST_KEPT", "kept")
+            .envs(handoff.map(|name| (name, "7")))
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(
+            stdout.contains("1 passed"),
+            "the child ran no test: {stdout}"
+        );
+
+        let seen = std::fs::read_to_string(&probe)?;
+        let has = |name: &str| seen.lines().any(|l| l.split('=').next() == Some(name));
+        for name in handoff {
+            assert!(!has(name), "{name} reached the opener");
+        }
+        assert!(seen.lines().any(|l| l == "PILUZ_TEST_KEPT=kept"));
         Ok(())
     }
 

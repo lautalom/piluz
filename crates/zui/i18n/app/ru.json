@@ -47,6 +47,8 @@
   "status.update_restart": "Перезапустить для обновления",
   "status.update_notes": "Примечания к выпуску",
   "status.update_failed": "Не удалось установить обновление.",
+  "status.update_skipped": "Обновление {version} пропущено",
+  "status.update_rolled_back": "Обновление {version} в прошлый раз не запустилось, и была восстановлена прежняя версия.",
 
   "header.no_conversation": "Беседа не выбрана",
   "header.no_conversation_hint": "Выберите канал, тему или личное сообщение",

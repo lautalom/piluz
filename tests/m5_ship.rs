@@ -1018,6 +1018,7 @@ fn updater_transport_and_notice_wiring() -> TestResult {
     let offer = |notes: Option<&str>| UpdateInfo {
         version: "9.9.9".to_owned(),
         notes_url: notes.map(str::to_owned),
+        blocked_after_rollback: false,
     };
     let good = "https://piluz.zune.test/releases/9.9.9";
     for (notes, opens) in [
@@ -1071,6 +1072,7 @@ fn the_update_notice_installs_only_what_this_copy_can_replace() -> TestResult {
     let updater = MemoryUpdater::with_update(UpdateInfo {
         version: "9.9.9".to_owned(),
         notes_url: Some("https://piluz.zune.test/releases/9.9.9".to_owned()),
+        blocked_after_rollback: false,
     });
     bench.host.set_updater(Arc::new(updater.clone()));
     let install = |b: &Bench| b.host.view.available_update.as_ref().map(|u| u.install);
@@ -1120,6 +1122,7 @@ fn the_update_notice_installs_only_what_this_copy_can_replace() -> TestResult {
     updater.set_update(Some(UpdateInfo {
         version: "9.9.9".to_owned(),
         notes_url: None,
+        blocked_after_rollback: false,
     }))?;
     check(&mut bench, UpdateInstall::Available);
     let notice = bench.host.view.available_update.clone();
@@ -1127,6 +1130,49 @@ fn the_update_notice_installs_only_what_this_copy_can_replace() -> TestResult {
     bench.host.view.available_update = notice;
     click(&mut bench);
     assert_eq!(install(&bench), Some(UpdateInstall::Available));
+    Ok(())
+}
+
+#[test]
+fn a_rolled_back_release_is_not_offered_for_install() -> TestResult {
+    let mut bench = Bench::new();
+    let offer = |version: &str, blocked: bool| UpdateInfo {
+        version: version.to_owned(),
+        notes_url: Some("https://piluz.zune.test/releases/9.9.9".to_owned()),
+        blocked_after_rollback: blocked,
+    };
+    let updater = MemoryUpdater::with_update(offer("9.9.9", true));
+    updater.set_can_self_update(true);
+    bench.host.set_updater(Arc::new(updater.clone()));
+    let install = |b: &Bench| b.host.view.available_update.as_ref().map(|u| u.install);
+    let check = |bench: &mut Bench, expected: UpdateInstall| {
+        bench.host.view.available_update = None;
+        bench.host.trigger_update_check();
+        bench.wait("update notice", |b| install(b) == Some(expected));
+    };
+
+    check(&mut bench, UpdateInstall::RolledBack);
+    bench.host.view.pending_install_update = true;
+    bench.host.poll_once();
+    assert_eq!(install(&bench), Some(UpdateInstall::RolledBack));
+    // The release notes still open.
+    bench.host.view.pending_open_update = true;
+    bench.host.poll_once();
+    assert_eq!(bench.opened(), ["https://piluz.zune.test/releases/9.9.9"]);
+
+    // Blocked only after the notice was shown.
+    updater.set_update(Some(offer("9.9.9", false)))?;
+    check(&mut bench, UpdateInstall::Available);
+    updater.set_update(Some(offer("9.9.9", true)))?;
+    bench.host.view.pending_install_update = true;
+    bench.wait("the refusal", |b| {
+        install(b) == Some(UpdateInstall::RolledBack)
+    });
+
+    // Any other release installs.
+    updater.set_update(Some(offer("9.9.10", false)))?;
+    check(&mut bench, UpdateInstall::Available);
+    assert_eq!(updater.applied_count(), 0);
     Ok(())
 }
 
@@ -1507,6 +1553,7 @@ fn m5_ship_logs_redact_sso_otp_callbacks_keys_and_restore_tokens() -> TestResult
             .set_updater(Arc::new(MemoryUpdater::with_update(UpdateInfo {
                 version: "9.9.9".to_owned(),
                 notes_url: Some(notes.clone()),
+                blocked_after_rollback: false,
             })));
         bench.host.trigger_update_check();
         bench.wait("update notice", |b| {

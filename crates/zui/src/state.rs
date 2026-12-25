@@ -455,7 +455,8 @@ pub enum UrlSchemeAction {
 /// How far installing an [`UpdateNotice`] has come.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum UpdateInstall {
-    /// Piluz cannot replace this copy of itself. Clicking the notice opens the release notes.
+    /// Piluz cannot replace this copy of itself. Clicking the notice opens the release notes, when
+    /// there are any.
     #[default]
     Manual,
     /// One click downloads the release.
@@ -467,6 +468,9 @@ pub enum UpdateInstall {
     Restarting,
     /// The download or the restart failed. One click tries again.
     Failed,
+    /// The release was installed before, did not start, and was rolled back. It is not offered
+    /// again.
+    RolledBack,
 }
 
 /// A newer Piluz release, shown in the status bar. `Debug` prints only whether release notes
@@ -745,6 +749,8 @@ pub struct PiluzViewState {
     pub pending_url_scheme_action: Option<UrlSchemeAction>,
     /// A newer release for the status bar to announce.
     pub available_update: Option<UpdateNotice>,
+    /// The version whose [`UpdateInstall::RolledBack`] banner the user dismissed.
+    pub dismissed_rollback: Option<String>,
     /// The user asked for the release notes. `app` opens the notice's release notes after
     /// checking the URL, so an unchecked URL never reaches `pending_open_urls`.
     pub pending_open_update: bool,
@@ -816,6 +822,7 @@ impl Default for PiluzViewState {
             pending_sso_cancel: false,
             pending_url_scheme_action: None,
             available_update: None,
+            dismissed_rollback: None,
             pending_open_update: false,
             pending_install_update: false,
             active_users: Vec::new(),
@@ -909,6 +916,7 @@ impl fmt::Debug for PiluzViewState {
             .field("pending_sso_cancel", &self.pending_sso_cancel)
             .field("pending_url_scheme_action", &self.pending_url_scheme_action)
             .field("available_update", &self.available_update)
+            .field("dismissed_rollback", &self.dismissed_rollback)
             .field("pending_open_update", &self.pending_open_update)
             .field("pending_install_update", &self.pending_install_update)
             .field("active_users", &self.active_users.len())

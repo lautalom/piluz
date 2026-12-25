@@ -224,6 +224,83 @@ fn an_installable_update_is_installed_from_the_notice() {
     );
 }
 
+fn role_of(rt: &Runtime<PiluzViewState>, key: &str) -> &'static str {
+    rt.elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.path.ends_with(key))
+        .map(|e| e.role)
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_manual_update_is_a_button_only_with_release_notes() {
+    let mut rt = with_update(UpdateInstall::Manual, true);
+    assert_eq!(update_label(&rt), "Update 0.2.0, open the release notes");
+    assert_eq!(role_of(&rt, "update-available"), "button");
+    rt.click("update-available");
+    assert!(rt.state.pending_open_update);
+
+    let mut rt = with_update(UpdateInstall::Manual, false);
+    assert_eq!(update_label(&rt), "Update 0.2.0");
+    assert_eq!(role_of(&rt, "update-available"), "note");
+    rt.click("update-available");
+    assert!(!rt.state.pending_open_update);
+    assert!(!rt.state.pending_install_update);
+    assert!(rt.find("update-notes").is_none());
+}
+
+#[test]
+fn a_rolled_back_update_is_explained_and_not_offered() {
+    let mut rt = with_update(UpdateInstall::RolledBack, false);
+    assert!(rt.find("update-notes").is_none());
+    rt.click("update-available");
+    assert!(!rt.state.pending_install_update && !rt.state.pending_open_update);
+
+    let mut rt = with_update(UpdateInstall::RolledBack, true);
+    assert_eq!(update_label(&rt), "Update 0.2.0 skipped");
+    assert_eq!(role_of(&rt, "update-available"), "note");
+    rt.click("update-available");
+    assert!(!rt.state.pending_install_update && !rt.state.pending_open_update);
+    rt.click("update-notes");
+    assert!(rt.state.pending_open_update);
+
+    let message = |rt: &Runtime<PiluzViewState>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.path.ends_with("update-error/text"))
+            .and_then(|e| e.text)
+    };
+    assert_eq!(
+        message(&rt).as_deref(),
+        Some("Update 0.2.0 did not start last time and was rolled back.")
+    );
+    rt.click("update-error/dismiss");
+    frames(&mut rt, 30);
+    assert_eq!(message(&rt), None);
+    // The release stays skipped, also when a later check finds it again.
+    let notice = rt.state.available_update.clone();
+    assert_eq!(
+        notice.as_ref().map(|u| u.install),
+        Some(UpdateInstall::RolledBack)
+    );
+    rt.update(|v, _| v.available_update = None);
+    frames(&mut rt, 30);
+    assert!(rt.find("update-available").is_none());
+    rt.update(|v, _| v.available_update = notice);
+    frames(&mut rt, 2);
+    assert_eq!(update_label(&rt), "Update 0.2.0 skipped");
+    assert_eq!(message(&rt), None);
+
+    // Another release that fails gets its own banner.
+    rt.update(|v, _| {
+        if let Some(update) = &mut v.available_update {
+            update.version = "0.3.0".to_owned();
+        }
+    });
+    frames(&mut rt, 2);
+    assert!(message(&rt).is_some_and(|m| m.contains("0.3.0")));
+}
+
 #[test]
 fn a_failed_install_shows_a_banner_until_dismissed() {
     for install in [

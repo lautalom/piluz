@@ -18,13 +18,14 @@ use crate::{
 };
 
 /// Every step of an [`UpdateNotice`].
-pub(crate) const UPDATE_INSTALLS: [UpdateInstall; 6] = [
+pub(crate) const UPDATE_INSTALLS: [UpdateInstall; 7] = [
     UpdateInstall::Manual,
     UpdateInstall::Available,
     UpdateInstall::Downloading,
     UpdateInstall::Ready,
     UpdateInstall::Restarting,
     UpdateInstall::Failed,
+    UpdateInstall::RolledBack,
 ];
 
 fn describe(issue: &A11yIssue) -> String {
@@ -378,13 +379,16 @@ fn daily_driver_views_pass_the_audit() {
     assert_clean("demo_daily_driver shortcuts help", help);
 
     for install in UPDATE_INSTALLS {
-        let mut update = PiluzViewState::demo_daily_driver();
-        update.available_update = Some(UpdateNotice {
-            version: "0.2.0".to_owned(),
-            notes_url: Some("https://piluz.zune.test/notes".to_owned()),
-            install,
-        });
-        assert_clean(&format!("demo_daily_driver update {install:?}"), update);
+        for notes in [true, false] {
+            let mut update = PiluzViewState::demo_daily_driver();
+            update.available_update = Some(UpdateNotice {
+                version: "0.2.0".to_owned(),
+                notes_url: notes.then(|| "https://piluz.zune.test/notes".to_owned()),
+                install,
+            });
+            let name = format!("demo_daily_driver update {install:?}, notes {notes}");
+            assert_clean(&name, update);
+        }
     }
 }
 

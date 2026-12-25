@@ -47,6 +47,8 @@
   "status.update_restart": "Khởi động lại để cập nhật",
   "status.update_notes": "Ghi chú phát hành",
   "status.update_failed": "Không thể cài đặt bản cập nhật.",
+  "status.update_skipped": "Đã bỏ qua bản cập nhật {version}",
+  "status.update_rolled_back": "Bản cập nhật {version} không khởi động được ở lần trước và đã được hoàn tác.",
 
   "header.no_conversation": "Chưa chọn cuộc trò chuyện",
   "header.no_conversation_hint": "Chọn một kênh, chủ đề hoặc tin nhắn trực tiếp",

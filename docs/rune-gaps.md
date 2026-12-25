@@ -152,3 +152,19 @@ Gaps in `anomalyco/rune` at pinned commit `f89a243c4c26616d73d5c2773ac441ced71c4
 - What is missing: at `f89a243c`, a virtual list keeps the first visible row in place when rows are put above it, even at offset 0. When that row is the "Load older" button, the button stays and the message under it moves down by the height of the new page. The list also keeps its offset and the height it grew to under its element path. A view that shows other content under the same key starts from there and glides to its own position: with 40 messages replaced by 3, the first one started 381 pt down and took 39 frames to arrive.
 - Workaround: row 0 of the list has `.no_scroll_anchor()`, so the first visible message is held. `message_list` puts the list in a container keyed `list-<n>`, where `n` changes with every other view or Account. The keys inside, `"messages"` and `"message-rows"`, stay the same.
 - Upstream status: not drafted yet.
+
+## Gap 21: The update hand-off leaves its variables in the environment without `unsafe`
+
+- What we needed: a Piluz that has just updated itself must start a browser without the variables its update helper set.
+- What is missing: the helper sets `RUNE_RELAUNCH_AFTER` and `RUNE_UPDATE_*` for the version it starts, and a supervisor can set `RUNE_READY_DIR`. `rune_core::handoff::enter_main` removes `RUNE_READY_DIR` and the `RUNE_UPDATE_*` ones, but it is an `unsafe fn`, which a crate with `#![forbid(unsafe_code)]` cannot call. `rune::single_instance` uses the safe `enter_if_not_yet`, which leaves them. A browser started by Piluz passes them on to `piluz <link>`, and that process waits for a helper that does not exist and exits with status 0 without delivering the link.
+- Source: `crates/rune-core/src/handoff.rs` at `f89a243c`.
+- Workaround: `scrub_update_handoff_env` in `crates/app/src/host.rs` removes them from the `xdg-open` or `open` command, the only program that `app` and `zplatform` start themselves. Any new `std::process::Command` in those crates needs the same call. Programs that Rune starts still inherit them.
+- Upstream status: not drafted yet.
+
+## Gap 22: An update restarts the app with its first arguments
+
+- What we needed: a link that Piluz was started with must be opened once, and not again after an update.
+- What is missing: `rune-update` passes the old process's arguments to the new version and removes only `--window-script`, `--inspect-socket` and `--inspect-background` (`rune_core::handoff::without_relaunch_drops`). `LinuxUpdateConfig` and `ApplyHostConfig` have no field for other arguments to drop.
+- Source: `crates/rune-update/src/linux/mod.rs:468`, `crates/rune-update/src/macos/mod.rs:395` and `crates/rune-core/src/handoff.rs` at `f89a243c`.
+- Workaround: none. A `piluz://` link from the first start can open its Conversation a second time ([ADR 0007](adr/0007-auto-updater-rune-update.md)).
+- Upstream status: not drafted yet.

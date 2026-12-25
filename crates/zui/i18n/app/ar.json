@@ -47,6 +47,8 @@
   "status.update_restart": "أعد التشغيل للتحديث",
   "status.update_notes": "ملاحظات الإصدار",
   "status.update_failed": "تعذّر تثبيت التحديث.",
+  "status.update_skipped": "تم تخطي التحديث {version}",
+  "status.update_rolled_back": "لم يبدأ التحديث {version} في المرة السابقة، فتمت استعادة الإصدار السابق.",
 
   "header.no_conversation": "لم تُحدَّد أي محادثة",
   "header.no_conversation_hint": "اختر قناة أو موضوعًا أو رسالة مباشرة",
