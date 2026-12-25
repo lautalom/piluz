@@ -56,6 +56,11 @@
   "empty.nothing": "لا شيء هنا بعد",
   "empty.nothing_body": "أضف مؤسسة لتبدأ القراءة. يحتفظ Piluz بنسخة محلية، فتبقى الرسائل المحفوظة متاحة دون اتصال.",
 
+  "conversation.jump_to_latest": "الانتقال إلى الأحدث",
+  "fetch.messages_failed": "تعذّر تحميل الرسائل.",
+  "fetch.topics_failed": "تعذّر تحميل بعض المواضيع.",
+  "account.signed_out": "لم يعد الخادم يقبل تسجيل الدخول هذا.",
+
   "message.list": "الرسائل",
   "message.load_older": "تحميل الرسائل الأقدم",
   "message.star": "تمييز الرسالة بنجمة",

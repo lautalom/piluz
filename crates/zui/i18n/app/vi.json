@@ -56,6 +56,11 @@
   "empty.nothing": "Chưa có gì ở đây",
   "empty.nothing_body": "Thêm một tổ chức để bắt đầu đọc. Piluz giữ một bản sao cục bộ, nên tin nhắn đã lưu vẫn đọc được khi ngoại tuyến.",
 
+  "conversation.jump_to_latest": "Đến tin nhắn mới nhất",
+  "fetch.messages_failed": "Không thể tải tin nhắn.",
+  "fetch.topics_failed": "Không thể tải một số chủ đề.",
+  "account.signed_out": "Máy chủ không còn chấp nhận thông tin đăng nhập này.",
+
   "message.list": "Tin nhắn",
   "message.load_older": "Tải tin nhắn cũ hơn",
   "message.star": "Gắn sao tin nhắn",

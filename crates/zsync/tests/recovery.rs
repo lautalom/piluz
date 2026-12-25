@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use zapi::{
-    FlagOp, GetMessagesQuery, MessageDestination, NarrowTerm, RegisterRequest, SendMessageRequest,
-    TypingOp, TypingRequest, ZulipClient, ZulipEvent,
+    Anchor, FlagOp, GetMessagesQuery, MessageDestination, NarrowTerm, RegisterRequest,
+    SendMessageRequest, TypingOp, TypingRequest, ZulipClient, ZulipEvent,
 };
 use zmock::{FEATURE_LEVEL_13_5, Fault, MockConfig, MockServer};
 use zmodel::{
@@ -150,7 +150,25 @@ fn is_backoff(s: &SyncSignal) -> bool {
 }
 
 fn is_registered(s: &SyncSignal) -> bool {
-    matches!(s, SyncSignal::Registered(_))
+    matches!(s, SyncSignal::Registered { .. })
+}
+
+/// Whether each registration so far said it took over from a queue read to its end.
+fn planned(s: &Session) -> Vec<bool> {
+    s.seen
+        .iter()
+        .filter_map(|s| match s {
+            SyncSignal::Registered {
+                planned_replacement,
+                ..
+            } => Some(*planned_replacement),
+            _ => None,
+        })
+        .collect()
+}
+
+fn is_auth_failed(s: &SyncSignal) -> bool {
+    matches!(s, SyncSignal::AuthFailed(_))
 }
 
 fn is_queue_expired(s: &SyncSignal) -> bool {
@@ -236,7 +254,7 @@ async fn a_server_upgrade_keeps_writes_live_and_replaces_the_queue_later() -> Te
     assert_eq!(first.len(), 1);
     s.server.inject_upgrade(UPGRADED);
     s.wait_for(1, is_restart).await?;
-    // `zmodel` stops writes on this event, so `Connected` is repeated right after it.
+    // `Connected` is repeated right after it.
     s.wait_for(2, is_connected).await?;
 
     s.sup.send(send("before"))?;
@@ -250,8 +268,10 @@ async fn a_server_upgrade_keeps_writes_live_and_replaces_the_queue_later() -> Te
     s.sup.send(send("across"))?;
 
     s.wait_for(2, is_registered).await?;
-    assert!(matches!(s.seen.last(), Some(SyncSignal::Registered(reg))
-            if reg.zulip_feature_level == UPGRADED));
+    assert!(
+        matches!(s.seen.last(), Some(SyncSignal::Registered { response, planned_replacement: true })
+            if response.zulip_feature_level == UPGRADED)
+    );
     s.wait_for(2, |s| {
         matches!(s, SyncSignal::SendFinished { result: Ok(_), .. })
     })
@@ -272,7 +292,7 @@ async fn a_server_upgrade_keeps_writes_live_and_replaces_the_queue_later() -> Te
         |pred: fn(&SyncSignal) -> bool| s.seen.iter().rposition(pred).unwrap_or_default();
     assert!(
         position(|s| matches!(s, SyncSignal::QueueExpired))
-            < position(|s| matches!(s, SyncSignal::Registered(_)))
+            < position(|s| matches!(s, SyncSignal::Registered { .. }))
     );
     let deadline = Instant::now() + WAIT;
     loop {
@@ -315,7 +335,7 @@ async fn a_restart_at_the_same_feature_level_keeps_the_queue() -> TestResult {
     let queues = s.server.live_queues();
     s.server.inject_restart();
     s.wait_for(1, is_restart).await?;
-    // Still said, because `zmodel` stops writes on this event.
+    // Said again, although nothing was offline.
     s.wait_for(2, is_connected).await?;
     s.collect_for(Duration::from_millis(500)).await?;
     assert_eq!(s.count(is_registered), 1);
@@ -386,6 +406,7 @@ async fn a_message_during_the_replacement_registration_is_delivered_once() -> Te
     assert_eq!(s.server.live_queues().len(), 1, "registered too early");
     s.wait_for(2, is_registered).await?;
     s.collect_for(Duration::from_millis(300)).await?;
+    assert_eq!(planned(&s), [false, true]);
     // It comes from the old queue, so before the snapshot that already counts it.
     assert_eq!(s.count(|s| is_message(s, id)), 1);
     let at = |pred: &dyn Fn(&SyncSignal) -> bool| s.seen.iter().rposition(pred);
@@ -406,6 +427,7 @@ async fn a_message_in_both_queues_is_delivered_once_after_the_snapshot() -> Test
         .post_as(11, "Mock Friend", CHANNEL, "t", "<p>x</p>", &[]);
     s.wait_for(2, is_registered).await?;
     assert_eq!(s.server.pending_faults(), 0);
+    assert_eq!(planned(&s), [false, true]);
     // The snapshot was made before the message, so an event before it would be undone.
     assert_eq!(s.count(|s| is_message(s, id)), 0);
     s.wait_for(1, |s| is_message(s, id)).await?;
@@ -420,9 +442,49 @@ async fn a_failed_last_read_does_not_stop_the_replacement() -> TestResult {
     s.server.push_fault_for(EVENTS, Fault::Status(503));
     s.wait_for(2, is_registered).await?;
     assert_eq!(s.server.pending_faults(), 0);
+    // Messages can be missing, so the receiver has to load its state again.
+    assert_eq!(planned(&s), [false, false]);
     s.wait_for(3, is_connected).await?;
     assert_eq!(s.count(is_backoff), 0);
     assert_eq!(s.count(|s| matches!(s, SyncSignal::Error(_))), 0);
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_last_read_that_times_out_is_not_a_clean_replacement() -> TestResult {
+    let mut s = replacing(Duration::from_millis(500)).await?;
+    // Longer than the 10 s the read may take.
+    s.server
+        .push_fault_for(EVENTS, Fault::Delay(Duration::from_secs(60)));
+    s.wait_for(2, is_registered).await?;
+    assert_eq!(s.server.pending_faults(), 0);
+    assert_eq!(planned(&s), [false, false]);
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_failed_look_at_the_new_queue_is_not_a_clean_replacement() -> TestResult {
+    let mut s = replacing(Duration::from_millis(1500)).await?;
+    let id = s
+        .server
+        .post_as(11, "Mock Friend", CHANNEL, "t", "<p>x</p>", &[]);
+    // The old queue answers after the message is in it, then the new one does not answer.
+    s.server
+        .push_fault_for(EVENTS, Fault::Delay(Duration::from_millis(1)));
+    s.server.push_fault_for(EVENTS, Fault::Status(503));
+    s.wait_for(2, is_registered).await?;
+    assert_eq!(s.server.pending_faults(), 0);
+    assert_eq!(s.count(|s| is_message(s, id)), 1, "the message is kept");
+    assert_eq!(planned(&s), [false, false]);
+    s.stop().await
+}
+
+#[tokio::test]
+async fn an_expired_queue_is_not_a_planned_replacement() -> TestResult {
+    let mut s = Session::connected(fast()).await?;
+    s.server.expire_all_queues();
+    s.wait_for(2, is_registered).await?;
+    assert_eq!(planned(&s), [false, false]);
     s.stop().await
 }
 
@@ -562,6 +624,8 @@ async fn a_401_from_a_proxy_stops_the_supervisor_only_when_it_repeats() -> TestR
     s.server.set_blackout(Some(Fault::GatewayStatus(401)));
     s.wait_for_end().await?;
     assert_eq!(s.count(is_backoff), 7, "two more retries");
+    let auth_failed = SyncSignal::AuthFailed("HTTP 401 from a proxy".to_owned());
+    assert_eq!(s.count(|s| *s == auth_failed), 1);
     assert_eq!(s.states().last(), Some(&ConnectionState::Offline));
     s.stop().await
 }
@@ -598,6 +662,7 @@ async fn a_zulip_401_reports_every_unfinished_command_before_stopping() -> TestR
         channel_id: ChannelId(CHANNEL),
         topic: "t".to_owned(),
         policy: VisibilityPolicy::Muted,
+        previous_policy: VisibilityPolicy::Followed,
     })?;
     s.sup.send(fetch_topics(CHANNEL))?;
     s.sup.send(SyncCommand::FetchMedia {
@@ -642,13 +707,23 @@ async fn a_zulip_401_reports_every_unfinished_command_before_stopping() -> TestR
             message_id: MessageId(100),
             result: cut_off(),
         },
-        SyncSignal::FlagsUpdated { result: cut_off() },
+        SyncSignal::FlagsUpdated {
+            message_ids: vec![MessageId(101)],
+            op: FlagOp::Add,
+            flag: "read".to_owned(),
+            result: cut_off(),
+        },
         SyncSignal::FileUploaded {
             key: draft_key("upload"),
             filename: "plan.pdf".to_owned(),
             result: Err(CUT_OFF.to_owned()),
         },
-        SyncSignal::UserTopicUpdated { result: cut_off() },
+        SyncSignal::UserTopicUpdated {
+            channel_id: ChannelId(CHANNEL),
+            topic: "t".to_owned(),
+            previous_policy: VisibilityPolicy::Followed,
+            result: cut_off(),
+        },
         SyncSignal::TopicsFailed {
             channel_id: ChannelId(CHANNEL),
             error: CUT_OFF.to_owned(),
@@ -663,7 +738,8 @@ async fn a_zulip_401_reports_every_unfinished_command_before_stopping() -> TestR
         ),
         1
     );
-    // The reason comes first and `Offline` last, once nothing is unfinished.
+    // The reason comes first and `Offline` last, once nothing is unfinished. The request to sign
+    // in again comes just before `Offline`.
     let error = SyncSignal::Error("unauthorized".to_owned());
     let error_at = s.seen.iter().position(|s| *s == error);
     let first_failure = s
@@ -672,9 +748,13 @@ async fn a_zulip_401_reports_every_unfinished_command_before_stopping() -> TestR
         .position(|s| matches!(s, SyncSignal::SendFinished { .. }));
     assert!(error_at.is_some() && error_at < first_failure);
     assert_eq!(
-        s.seen.last(),
-        Some(&SyncSignal::ConnectionState(ConnectionState::Offline))
+        s.seen[s.seen.len() - 2..],
+        [
+            SyncSignal::AuthFailed("unauthorized".to_owned()),
+            SyncSignal::ConnectionState(ConnectionState::Offline)
+        ]
     );
+    assert_eq!(s.count(is_auth_failed), 1);
     assert_eq!(s.count(is_backoff), 0);
     // Nothing can be handed to a supervisor that has stopped.
     assert!(s.sup.send(send("late")).is_err());
@@ -729,6 +809,7 @@ async fn failed_fetches_name_what_failed() -> TestResult {
     s.server.push_fault_for(MESSAGES, Fault::DropConnection);
     s.sup.send(SyncCommand::FetchFeed {
         view: ActiveView::Starred,
+        generation: 7,
         query: GetMessagesQuery::newest(vec![NarrowTerm::is("starred")], 10),
     })?;
     s.wait_for(1, |s| matches!(s, SyncSignal::FeedFailed { .. }))
@@ -741,10 +822,12 @@ async fn failed_fetches_name_what_failed() -> TestResult {
     for expected in [
         SyncSignal::HistoryFailed {
             conversation: topic_key("secret plan"),
+            before_id: None,
             error: "HTTP 500 (MOCK_FAULT)".to_owned(),
         },
         SyncSignal::FeedFailed {
             view: ActiveView::Starred,
+            generation: 7,
             error: "network error".to_owned(),
         },
         SyncSignal::TopicsFailed {
@@ -755,6 +838,29 @@ async fn failed_fetches_name_what_failed() -> TestResult {
         assert_eq!(s.count(|s| *s == expected), 1, "{expected:?}");
         assert!(!format!("{expected:?}").contains("secret plan"));
     }
+    // An older page names the message it was asked for, whether it fails or not.
+    s.server.push_fault_for(MESSAGES, Fault::Status(500));
+    for _ in 0..2 {
+        s.sup.send(SyncCommand::FetchHistory {
+            conversation: topic_key("secret plan"),
+            query: GetMessagesQuery {
+                anchor: Anchor::Message(101),
+                ..GetMessagesQuery::newest(Vec::new(), 10)
+            },
+        })?;
+        s.collect_for(Duration::from_millis(200)).await?;
+    }
+    let anchor = Some(MessageId(101));
+    s.wait_for(
+        1,
+        |s| matches!(s, SyncSignal::HistoryLoaded { before_id, .. } if *before_id == anchor),
+    )
+    .await?;
+    assert_eq!(
+        s.count(|s| matches!(s, SyncSignal::HistoryFailed { before_id, .. }
+            if *before_id == anchor)),
+        1
+    );
     assert_eq!(s.count(|s| matches!(s, SyncSignal::Error(_))), 0);
     s.stop().await
 }
@@ -763,12 +869,14 @@ async fn failed_fetches_name_what_failed() -> TestResult {
 fn failed_fetch_debug_hides_topics_and_queries() {
     let failed = |view| SyncSignal::FeedFailed {
         view,
+        generation: 1,
         error: "HTTP 500".to_owned(),
     };
     for (signal, shown) in [
         (
             SyncSignal::HistoryFailed {
                 conversation: topic_key("swordfish"),
+                before_id: Some(MessageId(9)),
                 error: "HTTP 500".to_owned(),
             },
             "topic_len: 9",

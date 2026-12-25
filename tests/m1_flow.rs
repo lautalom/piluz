@@ -323,14 +323,6 @@ fn m1_login_sync_media_and_offline_cold_start() {
             .load_recent_messages(&rich_content(), 50)
             .expect("cached messages");
         assert_eq!(cached.len(), 11);
-        let snapshot = store.load_sidebar_snapshot().expect("snapshot");
-        assert!(snapshot.channels.iter().any(|c| c.name == "zune-fixtures"));
-        assert!(
-            snapshot
-                .topics
-                .iter()
-                .any(|(c, t)| *c == CHANNEL && t.iter().any(|t| t.name == TOPIC))
-        );
     }
     let stored = secrets
         .get(account.as_str())
@@ -349,6 +341,20 @@ fn m1_login_sync_media_and_offline_cold_start() {
     );
     rt.block_on(server.shutdown());
     drop(rt);
+
+    // Shutting down wrote the sidebar, which is saved in the background.
+    {
+        let store =
+            AccountStore::open(account_db_path(&data_dir, &account).expect("path")).expect("db");
+        let snapshot = store.load_sidebar_snapshot().expect("snapshot");
+        assert!(snapshot.channels.iter().any(|c| c.name == "zune-fixtures"));
+        assert!(
+            snapshot
+                .topics
+                .iter()
+                .any(|(c, t)| *c == CHANNEL && t.iter().any(|t| t.name == TOPIC))
+        );
+    }
 
     // No plaintext secret or email anywhere in the data directory.
     for path in files_under(&data_dir) {

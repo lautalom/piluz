@@ -56,6 +56,11 @@
   "empty.nothing": "まだ何もありません",
   "empty.nothing_body": "組織を追加すると読み始められます。Piluz はローカルコピーを保持するので、保存済みのメッセージはオフラインでも読めます。",
 
+  "conversation.jump_to_latest": "最新のメッセージへ移動",
+  "fetch.messages_failed": "メッセージを読み込めませんでした。",
+  "fetch.topics_failed": "一部のトピックを読み込めませんでした。",
+  "account.signed_out": "サーバーがこのサインイン情報を受け付けなくなりました。",
+
   "message.list": "メッセージ",
   "message.load_older": "以前のメッセージを読み込む",
   "message.star": "メッセージにスターを付ける",

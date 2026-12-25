@@ -56,6 +56,11 @@
   "empty.nothing": "아직 아무것도 없습니다",
   "empty.nothing_body": "조직을 추가하면 읽기를 시작할 수 있습니다. Piluz는 로컬 사본을 보관하므로 저장된 메시지는 오프라인에서도 읽을 수 있습니다.",
 
+  "conversation.jump_to_latest": "최신 메시지로 이동",
+  "fetch.messages_failed": "메시지를 불러올 수 없습니다.",
+  "fetch.topics_failed": "일부 토픽을 불러올 수 없습니다.",
+  "account.signed_out": "서버가 이 로그인 정보를 더 이상 허용하지 않습니다.",
+
   "message.list": "메시지",
   "message.load_older": "이전 메시지 불러오기",
   "message.star": "메시지에 별표",

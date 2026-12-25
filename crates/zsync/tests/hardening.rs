@@ -549,7 +549,7 @@ async fn fetches_and_writes_run_at_most_32_at_a_time() -> TestResult {
     s.wait_for(EACH, |s| matches!(s, SyncSignal::HistoryLoaded { .. }))
         .await?;
     s.wait_for(EACH, |s| {
-        matches!(s, SyncSignal::FlagsUpdated { result: Ok(()) })
+        matches!(s, SyncSignal::FlagsUpdated { result: Ok(()), .. })
     })
     .await?;
     for path in [MESSAGES, FLAGS] {
@@ -604,10 +604,16 @@ async fn commands_past_the_waiting_limit_are_refused_with_a_result() -> TestResu
         .map(|n| format!("/user_uploads/1/{n}.png"))
         .collect();
     assert_eq!(media, expected);
-    let flags = SyncSignal::FlagsUpdated {
-        result: Err("too many pending requests".to_owned()),
-    };
-    assert_eq!(s.count(|s| *s == flags), EXTRA);
+    // Each refusal names the messages it was for.
+    for n in first..first + EXTRA {
+        let flags = SyncSignal::FlagsUpdated {
+            message_ids: vec![MessageId(n as u64)],
+            op: FlagOp::Add,
+            flag: "read".to_owned(),
+            result: Err("too many pending requests".to_owned()),
+        };
+        assert_eq!(s.count(|s| *s == flags), 1, "{n}");
+    }
     // Shutdown drops everything that is running or waiting.
     let started = Instant::now();
     s.sup.send(SyncCommand::Shutdown)?;
@@ -660,11 +666,11 @@ async fn a_queue_expiry_drops_waiting_fetches_but_keeps_waiting_writes() -> Test
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     expire.send(true)?;
-    s.wait_for(2, |s| matches!(s, SyncSignal::Registered(_)))
+    s.wait_for(2, |s| matches!(s, SyncSignal::Registered { .. }))
         .await?;
     release.send(true)?;
     s.wait_for(EACH, |s| {
-        matches!(s, SyncSignal::FlagsUpdated { result: Ok(()) })
+        matches!(s, SyncSignal::FlagsUpdated { result: Ok(()), .. })
     })
     .await?;
     s.collect_for(Duration::from_millis(200)).await?;

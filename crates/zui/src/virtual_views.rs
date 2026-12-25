@@ -252,7 +252,7 @@ pub(crate) fn pane_message(p: &Palette, key: &'static str, title: &str, body: &s
         )
 }
 
-/// The message pane of a feed view with no messages: loading or empty.
+/// The message pane of a feed view with no messages: loading, failed, or empty.
 pub(crate) fn feed_empty(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
     if v.feed_loading {
@@ -262,6 +262,15 @@ pub(crate) fn feed_empty(p: &Palette, v: &PiluzViewState) -> El {
             .font(BODY)
             .color(p.text_muted)
             .padding(20.0);
+    }
+    if v.conversation.load_failed {
+        // Nothing is known to be missing or absent, so none of the texts below fits.
+        return pane_message(
+            p,
+            "feed-failed",
+            t!(tr, "fetch.messages_failed"),
+            t!(tr, "feed.empty"),
+        );
     }
     let body = match &v.active_view {
         Some(ActiveView::Starred) => t!(tr, "feed.starred_empty"),

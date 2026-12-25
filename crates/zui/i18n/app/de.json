@@ -56,6 +56,11 @@
   "empty.nothing": "Hier ist noch nichts",
   "empty.nothing_body": "Füge eine Organisation hinzu, um mit dem Lesen zu beginnen. Piluz behält eine lokale Kopie, damit gespeicherte Nachrichten auch offline lesbar bleiben.",
 
+  "conversation.jump_to_latest": "Zu den neuesten springen",
+  "fetch.messages_failed": "Nachrichten konnten nicht geladen werden.",
+  "fetch.topics_failed": "Einige Themen konnten nicht geladen werden.",
+  "account.signed_out": "Der Server akzeptiert diese Anmeldung nicht mehr.",
+
   "message.list": "Nachrichten",
   "message.load_older": "Ältere Nachrichten laden",
   "message.star": "Nachricht markieren",

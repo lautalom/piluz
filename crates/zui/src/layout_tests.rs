@@ -358,6 +358,78 @@ fn everything_fits_in_a_tiled_window_in_every_locale() {
     }
 }
 
+/// [`tiled`] with messages and Topics that did not load, a sign-in the server refused, and a
+/// message list that paging back detached from the newest messages.
+fn tiled_with_failures(locale: &str) -> PiluzViewState {
+    let mut app = demo_daily_driver_app_state();
+    let acct = &mut app.accounts[0];
+    acct.connection = ConnectionState::Connected;
+    acct.detached_from_live = true;
+    acct.history_error = Some("HTTP 502".to_owned());
+    acct.topics_errors
+        .insert(ChannelId(3), "HTTP 502".to_owned());
+    let realm = acct.realm_url.clone();
+    let mut v = tiled(locale);
+    v.sync_from_app_state(&app);
+    v.set_locale(locale);
+    let account = app.accounts[0].id.clone();
+    v.sign_in_required.insert(account, realm);
+    v
+}
+
+#[test]
+fn failures_and_the_way_back_to_the_newest_fit_in_a_tiled_window_in_every_locale() {
+    let window = [0.0, 0.0, TILED.0, TILED.1];
+    for locale in supported_locales() {
+        let mut rt = sized(tiled_with_failures(locale), TILED);
+        assert_apart(
+            &rt,
+            locale,
+            window,
+            &[
+                "org-rail",
+                "conversation-header/controls/heading",
+                "search/search-input",
+                "messages",
+                "jump-to-latest",
+                "signed-out/text",
+                "signed-out/sign-in-again",
+                "load-error/text",
+                "load-error/retry",
+                "attach-error/text",
+                "attach-error/dismiss",
+                "composer/body",
+                "controls/send",
+                "status-bar",
+            ],
+        );
+        for (banner, parts) in [
+            (
+                "signed-out",
+                ["signed-out/text", "signed-out/sign-in-again"],
+            ),
+            ("load-error", ["load-error/text", "load-error/retry"]),
+        ] {
+            assert_apart(&rt, locale, element(&rt, banner).rect, &parts);
+        }
+        let list = element(&rt, "messages").rect;
+        assert!(list[3] >= 60.0, "{locale}: {list:?} still shows a message");
+        assert_audit_clean(&rt, locale);
+
+        rt.click("toggle-sidebar");
+        settle(&mut rt);
+        let row = element(&rt, "topics-error-row").rect;
+        assert!(within(row, element(&rt, "panes/sidebar").rect), "{locale}");
+        assert_apart(
+            &rt,
+            locale,
+            row,
+            &["topics-error/text", "topics-error/retry"],
+        );
+        assert_audit_clean(&rt, locale);
+    }
+}
+
 /// The widest status bar, over a feed whose messages come from Conversations with long names.
 fn reconnecting_feed_fits(locale: &str) {
     let mut v = tiled(locale);

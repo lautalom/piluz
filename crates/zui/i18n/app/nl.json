@@ -56,6 +56,11 @@
   "empty.nothing": "Hier staat nog niets",
   "empty.nothing_body": "Voeg een organisatie toe om te beginnen met lezen. Piluz bewaart een lokale kopie, zodat opgeslagen berichten offline leesbaar blijven.",
 
+  "conversation.jump_to_latest": "Naar de nieuwste",
+  "fetch.messages_failed": "Berichten konden niet worden geladen.",
+  "fetch.topics_failed": "Sommige onderwerpen konden niet worden geladen.",
+  "account.signed_out": "De server accepteert deze aanmelding niet meer.",
+
   "message.list": "Berichten",
   "message.load_older": "Oudere berichten laden",
   "message.star": "Bericht een ster geven",

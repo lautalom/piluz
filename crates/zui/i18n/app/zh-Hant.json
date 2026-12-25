@@ -56,6 +56,11 @@
   "empty.nothing": "這裡還沒有任何內容",
   "empty.nothing_body": "新增組織即可開始閱讀。Piluz 會保留本機副本，離線時也能閱讀已儲存的訊息。",
 
+  "conversation.jump_to_latest": "跳到最新訊息",
+  "fetch.messages_failed": "無法載入訊息。",
+  "fetch.topics_failed": "無法載入部分主題。",
+  "account.signed_out": "伺服器不再接受此登入資訊。",
+
   "message.list": "訊息",
   "message.load_older": "載入較早的訊息",
   "message.star": "為訊息加上星號",

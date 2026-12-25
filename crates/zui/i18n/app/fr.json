@@ -56,6 +56,11 @@
   "empty.nothing": "Rien ici pour l’instant",
   "empty.nothing_body": "Ajoutez une organisation pour commencer à lire. Piluz conserve une copie locale : les messages enregistrés restent lisibles hors ligne.",
 
+  "conversation.jump_to_latest": "Aller aux plus récents",
+  "fetch.messages_failed": "Impossible de charger les messages.",
+  "fetch.topics_failed": "Impossible de charger certains sujets.",
+  "account.signed_out": "Le serveur n’accepte plus cette connexion.",
+
   "message.list": "Messages",
   "message.load_older": "Charger les messages plus anciens",
   "message.star": "Ajouter aux favoris",

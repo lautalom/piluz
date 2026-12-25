@@ -56,6 +56,11 @@
   "empty.nothing": "ยังไม่มีอะไรที่นี่",
   "empty.nothing_body": "เพิ่มองค์กรเพื่อเริ่มอ่าน Piluz เก็บสำเนาไว้ในเครื่อง จึงอ่านข้อความที่บันทึกไว้ได้แม้ออฟไลน์",
 
+  "conversation.jump_to_latest": "ไปที่ข้อความล่าสุด",
+  "fetch.messages_failed": "โหลดข้อความไม่ได้",
+  "fetch.topics_failed": "โหลดบางหัวข้อไม่ได้",
+  "account.signed_out": "เซิร์ฟเวอร์ไม่ยอมรับการลงชื่อเข้าใช้นี้อีกต่อไป",
+
   "message.list": "ข้อความ",
   "message.load_older": "โหลดข้อความที่เก่ากว่า",
   "message.star": "ติดดาวข้อความ",

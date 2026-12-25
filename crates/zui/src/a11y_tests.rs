@@ -375,6 +375,46 @@ fn daily_driver_views_pass_the_audit() {
     assert_clean("demo_daily_driver update notice", update);
 }
 
+/// The daily driver after failed fetches: the open Conversation or feed, and a Channel's Topics,
+/// did not load, the message list is detached from the newest messages, and the server refused
+/// the sign-in.
+fn failed_fetches(view: Option<ActiveView>) -> PiluzViewState {
+    let mut app = demo_daily_driver_app_state();
+    let acct = &mut app.accounts[0];
+    acct.connection = ConnectionState::Connected;
+    let feed = view.is_some();
+    if feed {
+        acct.set_active_view(view);
+        acct.feed_error = Some("HTTP 502".to_owned());
+    } else {
+        acct.history_error = Some("HTTP 502".to_owned());
+        acct.detached_from_live = true;
+    }
+    acct.topics_errors
+        .insert(zmodel::ChannelId(3), "HTTP 502".to_owned());
+    let (account, realm) = (acct.id.clone(), acct.realm_url.clone());
+    let mut v = PiluzViewState::from_app_state(&app);
+    if !feed {
+        v.sign_in_required.insert(account, realm);
+    }
+    v
+}
+
+#[test]
+fn failed_fetches_pass_the_audit() {
+    for locale in ["en"].into_iter().chain(TRANSLATED) {
+        for (name, v) in [
+            ("Conversation", failed_fetches(None)),
+            ("Starred", failed_fetches(Some(ActiveView::Starred))),
+        ] {
+            assert_clean(
+                &format!("failed fetches, {name} {locale}"),
+                in_locale(v, locale),
+            );
+        }
+    }
+}
+
 #[test]
 fn rtl_demos_pass_the_audit() {
     assert_clean("demo_rtl ar", PiluzViewState::demo_rtl());

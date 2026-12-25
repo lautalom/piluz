@@ -508,7 +508,7 @@ fn insert_media_replaces_a_mounted_image_placeholder() {
     // `app` delivers decoded images from outside a handler, as `Runtime::update` does.
     let pixels = Pixels::from_rgba(4, 3, vec![200; 48]);
     let url = image_url.clone();
-    rt.update(move |s, _tx| s.insert_media(url, pixels));
+    rt.update(move |s, _tx| s.insert_media(url, pixels, 0));
     assert_eq!(rt.state.messages_version, version + 1);
     rt.frame(1.0 / 60.0);
     assert!(rt.state.media.contains_key(&image_url));
@@ -2915,6 +2915,98 @@ mod daily_driver {
         live.rt.click("search/search-clear");
         assert_eq!(take(&mut live.rt), [UiAction::ClearSearch]);
         assert_eq!(live.rt.state.search.text, "");
+    }
+
+    #[test]
+    fn failed_fetches_offer_retry_while_connected() {
+        let mut app = demo_daily_driver_app_state();
+        app.accounts[0].history_error = Some("HTTP 502".to_owned());
+        app.accounts[0]
+            .topics_errors
+            .insert(zmodel::ChannelId(3), "HTTP 502".to_owned());
+        app.accounts[0].connection = zmodel::ConnectionState::Connected;
+        let mut live = Live::new(app);
+        for retry in ["load-error/retry", "topics-error/retry"] {
+            live.rt.click(retry);
+            assert_eq!(take(&mut live.rt), [UiAction::RetryFailedFetches]);
+        }
+
+        // Reconnecting fetches again by itself, and the offline banner says what is wrong.
+        live.app.accounts[0].connection = zmodel::ConnectionState::Offline;
+        live.sync();
+        assert!(live.rt.find("load-error").is_none());
+        assert!(live.rt.find("topics-error").is_none());
+
+        live.app.accounts[0].connection = zmodel::ConnectionState::Connected;
+        live.sync();
+        assert!(live.rt.find("load-error/retry").is_some());
+        live.app.accounts[0].history_error = None;
+        live.app.accounts[0].topics_errors.clear();
+        live.sync();
+        assert!(live.rt.find("load-error").is_none());
+        assert!(live.rt.find("topics-error").is_none());
+
+        // A feed that never loaded is not called empty.
+        let acct = &mut live.app.accounts[0];
+        acct.connection = zmodel::ConnectionState::Connected;
+        acct.set_active_view(Some(ActiveView::Starred));
+        acct.feed_error = Some("HTTP 502".to_owned());
+        live.sync();
+        assert!(live.rt.find("feed-failed").is_some());
+        live.rt.click("load-error/retry");
+        assert_eq!(take(&mut live.rt), [UiAction::RetryFailedFetches]);
+    }
+
+    #[test]
+    fn a_detached_list_offers_a_jump_to_the_latest() {
+        let mut live = Live::new(demo_daily_driver_app_state());
+        assert!(live.rt.find("jump-to-latest").is_none());
+        live.app.accounts[0].detached_from_live = true;
+        live.sync();
+        live.rt.click("jump-to-latest");
+        assert_eq!(take(&mut live.rt), [UiAction::JumpToLatest]);
+    }
+
+    #[test]
+    fn a_refused_sign_in_opens_the_login_form_with_the_server_filled_in() {
+        let mut live = Live::new(demo_daily_driver_app_state());
+        let acct = &live.app.accounts[0];
+        let (id, realm) = (acct.id.clone(), acct.realm_url.clone());
+        assert!(live.rt.find("signed-out").is_none());
+        // Another Organization's refusal does not show here.
+        live.rt
+            .state
+            .sign_in_required
+            .insert(AccountId("elsewhere".to_owned()), "https://b.test/".into());
+        live.sync();
+        assert!(live.rt.find("signed-out").is_none());
+        live.rt.state.sign_in_required.insert(id, realm.clone());
+        live.sync();
+        live.rt.click("signed-out/sign-in-again");
+        assert!(live.rt.state.login.open);
+        assert_eq!(live.rt.state.login.realm_url.text, realm);
+    }
+
+    #[test]
+    fn closing_the_emoji_picker_leaves_focus_in_another_field() {
+        let mut live = Live::new(demo_daily_driver_app_state());
+        live.rt.state.search.replace_text("");
+        live.rt.click("composer/controls/emoji");
+        live.rt.click("search-input");
+        press(&mut live.rt, Key::Escape);
+        assert!(live.rt.state.emoji_picker.is_none());
+        type_text(&mut live.rt, "kept");
+        assert_eq!(live.rt.state.search.text, "kept");
+        assert_eq!(live.rt.state.composer.body.text, "");
+
+        // From the picker's own search, the composer gets the focus back.
+        live.rt.click("composer/controls/emoji");
+        live.rt.click("emoji-picker/emoji-search");
+        press(&mut live.rt, Key::Escape);
+        assert!(live.rt.state.emoji_picker.is_none());
+        type_text(&mut live.rt, "hello");
+        assert_eq!(live.rt.state.composer.body.text, "hello");
+        assert_eq!(live.rt.state.search.text, "kept");
     }
 
     #[test]

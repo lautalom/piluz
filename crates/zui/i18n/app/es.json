@@ -56,6 +56,11 @@
   "empty.nothing": "Aún no hay nada aquí",
   "empty.nothing_body": "Añade una organización para empezar a leer. Piluz guarda una copia local, así que los mensajes guardados se pueden leer sin conexión.",
 
+  "conversation.jump_to_latest": "Ir a los más recientes",
+  "fetch.messages_failed": "No se pudieron cargar los mensajes.",
+  "fetch.topics_failed": "No se pudieron cargar algunos temas.",
+  "account.signed_out": "El servidor ya no acepta esta sesión.",
+
   "message.list": "Mensajes",
   "message.load_older": "Cargar mensajes anteriores",
   "message.star": "Destacar mensaje",

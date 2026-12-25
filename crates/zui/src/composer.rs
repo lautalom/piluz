@@ -670,7 +670,13 @@ impl PiluzViewState {
 // Views.
 
 /// A labelled button. `a11y` is its accessible name, which starts with the visible `label`.
-fn small_button(p: &Palette, key: &'static str, label: &str, a11y: &str, primary: bool) -> El {
+pub(crate) fn small_button(
+    p: &Palette,
+    key: &'static str,
+    label: &str,
+    a11y: &str,
+    primary: bool,
+) -> El {
     el().key(key)
         .role("button")
         .label(a11y.to_owned())
@@ -747,7 +753,11 @@ fn banners<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
     let tr = v.tr();
     let c = &v.composer;
     let mut out = Vec::new();
-    if v.status.has_accounts && v.status.connection != ConnectionState::Connected {
+    // The signed-out banner explains the lost connection itself.
+    let offline = v.status.has_accounts
+        && v.status.connection != ConnectionState::Connected
+        && signed_out_realm(v).is_none();
+    if offline {
         out.push(banner(
             p,
             "offline",
@@ -817,6 +827,62 @@ pub(crate) fn write_error_banner<S: HasViewState>(p: &Palette, v: &PiluzViewStat
     ))
 }
 
+/// A failed fetch with its Retry button. Shown only while connected: offline the button could
+/// do nothing, and the model fetches everything that failed again on the next connection.
+fn fetch_error<S: HasViewState>(
+    p: &Palette,
+    v: &PiluzViewState,
+    key: &'static str,
+    failed: bool,
+    message: &str,
+) -> Option<El> {
+    if !failed || v.status.connection != ConnectionState::Connected {
+        return None;
+    }
+    let retry = t!(v.tr(), "composer.retry");
+    Some(banner(p, key, "alert", message, true).child(
+        small_button(p, "retry", retry, retry, false).on_press(|s: &mut S| {
+            s.view_state_mut()
+                .pending_actions
+                .push(UiAction::RetryFailedFetches);
+        }),
+    ))
+}
+
+/// Says that messages of the open Conversation or feed did not load.
+pub(crate) fn load_error_banner<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
+    let message = t!(v.tr(), "fetch.messages_failed");
+    fetch_error::<S>(p, v, "load-error", v.conversation.load_failed, message)
+}
+
+/// Says that some Channel's Topic list did not load. Drawn in the sidebar.
+pub(crate) fn topics_error_banner<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
+    let message = t!(v.tr(), "fetch.topics_failed");
+    fetch_error::<S>(p, v, "topics-error", v.sidebar.topics_failed, message)
+}
+
+/// The URL of the Organization on screen, when its server refused the stored sign-in.
+fn signed_out_realm(v: &PiluzViewState) -> Option<&String> {
+    v.active_account().and_then(|id| v.sign_in_required.get(id))
+}
+
+/// Asks to sign in again after the server refused the stored API key. The button opens the
+/// login form with the server filled in.
+pub(crate) fn signed_out_banner<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
+    let realm = signed_out_realm(v)?.clone();
+    let tr = v.tr();
+    let sign_in = t!(tr, "login.sign_in");
+    Some(
+        banner(p, "signed-out", "alert", t!(tr, "account.signed_out"), true).child(
+            small_button(p, "sign-in-again", sign_in, sign_in, true).on_press(move |s: &mut S| {
+                let v = s.view_state_mut();
+                v.login.realm_url.replace_text(realm.clone());
+                v.open_login();
+            }),
+        ),
+    )
+}
+
 /// Moves focus to the composer's text. Clicking a button takes focus away from it, and keys
 /// typed after that run the window's single-key shortcuts.
 fn focus_body(tx: &mut Tx) {
@@ -824,10 +890,12 @@ fn focus_body(tx: &mut Tx) {
 }
 
 /// Closes the emoji picker. The composer's hands focus back to the text, which the emoji goes
-/// into; one opened for a reaction does not.
+/// into, unless the user is typing in a field outside the picker. One opened for a reaction
+/// leaves focus alone.
 pub(crate) fn close_emoji_picker(v: &mut PiluzViewState, tx: &mut Tx) {
     let picker = v.emoji_picker.take();
-    if picker.is_some_and(|p| p.target == EmojiPickerTarget::Composer) {
+    let typing_elsewhere = tx.text_focused() && !tx.focus_within("emoji-picker");
+    if picker.is_some_and(|p| p.target == EmojiPickerTarget::Composer) && !typing_elsewhere {
         focus_body(tx);
     }
 }

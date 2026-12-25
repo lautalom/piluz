@@ -106,7 +106,7 @@ async fn next_media(rx: &mut Signals) -> Result<SyncSignal, Box<dyn Error>> {
 
 async fn registered(rx: &mut Signals) -> Result<zapi::RegisterResponse, Box<dyn Error>> {
     next_matching(rx, |s| match s {
-        SyncSignal::Registered(reg) => Some(*reg),
+        SyncSignal::Registered { response, .. } => Some(*response),
         _ => None,
     })
     .await
@@ -144,6 +144,7 @@ async fn concurrent_fetches_do_not_restart_the_long_poll(feature_level: u32) -> 
             match signal {
                 SyncSignal::HistoryLoaded {
                     conversation: c,
+                    before_id: None,
                     response,
                 } => history = Some((c, response)),
                 SyncSignal::TopicsLoaded {
@@ -247,7 +248,7 @@ async fn servers_below_9_0_stop_the_supervisor() -> TestResult {
     let (s, sup, mut rx) = start(MockConfig::new(FEATURE_LEVEL_8_0)).await?;
     let err = next_matching(&mut rx, |s| match s {
         SyncSignal::Error(e) => Some(e),
-        SyncSignal::Registered(_) => panic!("registered with an 8.0 server"),
+        SyncSignal::Registered { .. } => panic!("registered with an 8.0 server"),
         _ => None,
     })
     .await?;

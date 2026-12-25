@@ -638,6 +638,10 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                     "channels-label",
                     t!(tr, "sidebar.channels"),
                 ))
+                .children(
+                    composer::topics_error_banner::<S>(p, v)
+                        .map(|banner| col().key("topics-error-row").px(12.0).pb(6.0).child(banner)),
+                )
                 .children(channels)
                 .child(section_label(p, "dms-label", t!(tr, "sidebar.dms")))
                 .children(
@@ -1097,6 +1101,20 @@ fn message_list_row<S: HasViewState>(s: &S, i: usize, now_secs: i64) -> El {
     }
 }
 
+/// The way back to the newest messages after paging back dropped them from the list.
+fn jump_to_latest_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
+    row().w_full().justify_center().child(
+        composer::small_button(
+            p,
+            "jump-to-latest",
+            t!(tr, "conversation.jump_to_latest"),
+            t!(tr, "conversation.jump_to_latest"),
+            true,
+        )
+        .on_press(push_action::<S>(UiAction::JumpToLatest)),
+    )
+}
+
 fn empty_state(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
     let (title, body) = if v.conversation.key.is_some() {
@@ -1128,11 +1146,15 @@ fn empty_state(p: &Palette, v: &PiluzViewState) -> El {
 }
 
 /// Hands the visible rows to [`PiluzViewState::record_visible_rows`] and tells the host when
-/// that queued unread messages. Returns false, as this is bookkeeping the view does not draw,
-/// so no frame or rebuild follows.
+/// that queued unread messages or asked again for an image. Returns false, as this is
+/// bookkeeping the view does not draw, so no frame or rebuild follows.
 fn note_visible_rows<S: HasViewState>(s: &mut S, rows: VisibleRows) -> bool {
-    if s.view_state_mut().record_visible_rows(rows) {
+    let noted = s.view_state_mut().record_visible_rows(rows);
+    if noted.seen_queued {
         s.on_seen_messages_queued();
+    }
+    if noted.media_needed {
+        s.on_media_needed();
     }
     false
 }
@@ -1299,6 +1321,12 @@ fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact: bool)
     });
     let write_error = composer::write_error_banner::<S>(p, v)
         .map(|banner| overlay("write-error-overlay").child(banner));
+    let load_error = composer::load_error_banner::<S>(p, v)
+        .map(|banner| overlay("load-error-overlay").child(banner));
+    let signed_out = composer::signed_out_banner::<S>(p, v)
+        .map(|banner| overlay("signed-out-overlay").child(banner));
+    let jump = (conv.key.is_some() && conv.detached)
+        .then(|| overlay("jump-overlay").child(jump_to_latest_row::<S>(p, tr)));
     col()
         .key("conversation")
         .role("main")
@@ -1311,8 +1339,11 @@ fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact: bool)
         .child(conversation_header::<S>(p, v, compact))
         .children(local_badge)
         .child(body)
+        .children(jump)
         .children(typing)
         .children(picker)
+        .children(signed_out)
+        .children(load_error)
         .children(write_error)
         .child(composer)
 }

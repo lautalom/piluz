@@ -56,6 +56,11 @@
   "empty.nothing": "Nothing here yet",
   "empty.nothing_body": "Add an Organization to start reading. Piluz keeps a local copy, so saved messages stay readable offline.",
 
+  "conversation.jump_to_latest": "Jump to latest",
+  "fetch.messages_failed": "Could not load messages.",
+  "fetch.topics_failed": "Could not load some Topics.",
+  "account.signed_out": "The server no longer accepts this sign-in.",
+
   "message.list": "Messages",
   "message.load_older": "Load older messages",
   "message.star": "Star message",

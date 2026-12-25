@@ -645,7 +645,7 @@ async fn queue_expiry_aborts_fetches_but_lets_a_send_finish() -> TestResult {
         .rec
         .snapshot()
         .iter()
-        .filter(|s| matches!(s, SyncSignal::Registered(_)))
+        .filter(|s| matches!(s, SyncSignal::Registered { .. }))
         .count();
     assert_eq!(registrations, 2);
     h.finish().await

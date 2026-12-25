@@ -38,33 +38,26 @@ pub fn resolve_data_dir() -> Result<PathBuf, zplatform::PlatformError> {
     }
 }
 
-/// FNV-1a, 64-bit.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in bytes {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
-/// The opaque local ID of the Account `user_id` on `realm_url`: `acct-<16 hex digits>`. It
-/// never contains the email address, so it can name files and keychain entries.
+/// The opaque local ID of the Account `user_id` on `realm_url`: `acct-` and the first 128 bits
+/// of a SHA-256 as two groups of 16 hex digits. It never contains the email address, so it can
+/// name files and keychain entries. The groups are split because the log redactor takes 32
+/// letters and digits in a row for an API key.
+///
+/// Accounts added before this scheme keep the ID stored in `accounts.json`, so look one up by
+/// realm and user before deriving an ID.
 pub fn derive_account_id(realm_url: &str, user_id: u64) -> AccountId {
-    let input = format!("{realm_url}\n{user_id}");
-    AccountId(format!("acct-{:016x}", fnv1a(input.as_bytes())))
+    let hash = zstore::sha256_hex(format!("{realm_url}\n{user_id}").as_bytes());
+    AccountId(format!("acct-{}-{}", &hash[..16], &hash[16..32]))
 }
 
-/// Whether `url`'s host is the local machine: `localhost`, a `*.localhost` name, an address in
-/// `127.0.0.0/8`, or `::1`. Names compare case-insensitively.
+/// Whether `url`'s host is the local machine, by the rule `zapi` applies before it sends an
+/// API key: `localhost` in any letter case, an address in `127.0.0.0/8`, or `::1`. A
+/// `*.localhost` name does not count, since a resolver may send it to another machine.
 fn is_loopback_host(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(url::Host::Domain(name)) => {
-            let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
-            name == "localhost" || name.ends_with(".localhost")
-        }
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
         None => false,
     }
 }
@@ -174,8 +167,26 @@ mod tests {
         assert_eq!(a, derive_account_id("https://chat.zune.test/", 7));
         assert_ne!(a, derive_account_id("https://chat.zune.test/", 8));
         assert!(a.as_str().starts_with("acct-"));
-        assert_eq!(a.as_str().len(), 21);
+        assert_eq!(a.as_str().len(), "acct-".len() + 16 + 1 + 16);
         assert!(!a.as_str().contains("piluz"));
+    }
+
+    /// The first scheme, a 64-bit FNV-1a, gave these two Accounts `acct-fba510c160b81e4b`.
+    #[test]
+    fn accounts_that_collided_under_the_first_scheme_get_ids_of_their_own() {
+        let victim = derive_account_id("https://chat.example.com/", 7);
+        let attacker = derive_account_id("https://z0.evil.test/", 1_974_008_762_615_337_117);
+        assert_ne!(victim, attacker);
+    }
+
+    #[test]
+    fn account_ids_survive_log_redaction() {
+        for user in 0..200 {
+            let id = derive_account_id("https://chat.zune.test/", user);
+            let line = format!("could not open the account cache account={id}");
+            assert_eq!(zplatform::logging::redact_str(&line), line);
+            assert_eq!(zplatform::logging::redact_str(id.as_str()), id.as_str());
+        }
     }
 
     #[test]
@@ -215,8 +226,6 @@ mod tests {
             "http://[::1]:9991/",
             "http://localhost:9991",
             "http://LOCALHOST/",
-            "http://zulip.localhost/",
-            "http://Chat.Dev.LocalHost:8080/",
             "https://chat.zune.test",
             "https://192.0.2.7/",
         ] {
@@ -228,6 +237,8 @@ mod tests {
             "http://[2001:db8::1]/",
             "http://localhost.evil.test/",
             "http://notlocalhost/",
+            "http://foo.localhost:9991",
+            "http://Chat.Dev.LocalHost:8080/",
             "http://128.0.0.1/",
         ] {
             let err = validate_realm_url(bad).err().unwrap_or_default();

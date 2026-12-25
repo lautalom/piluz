@@ -56,6 +56,11 @@
   "empty.nothing": "אין כאן עדיין כלום",
   "empty.nothing_body": "הוסיפו ארגון כדי להתחיל לקרוא. Piluz שומר עותק מקומי, כך שהודעות שמורות נשארות זמינות גם בלי חיבור.",
 
+  "conversation.jump_to_latest": "מעבר להודעות האחרונות",
+  "fetch.messages_failed": "לא ניתן לטעון את ההודעות.",
+  "fetch.topics_failed": "לא ניתן לטעון חלק מהנושאים.",
+  "account.signed_out": "השרת כבר לא מקבל את ההתחברות הזו.",
+
   "message.list": "הודעות",
   "message.load_older": "טעינת הודעות ישנות יותר",
   "message.star": "סימון ההודעה בכוכב",

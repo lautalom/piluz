@@ -176,7 +176,7 @@ impl Harness {
     async fn flags_updated(&self, n: usize) -> Result<Result<(), String>, Box<dyn Error>> {
         let (_, result) = self
             .wait_nth("FlagsUpdated", n, |s| match s {
-                SyncSignal::FlagsUpdated { result } => Some(result.clone()),
+                SyncSignal::FlagsUpdated { result, .. } => Some(result.clone()),
                 _ => None,
             })
             .await?;
@@ -191,10 +191,15 @@ impl Harness {
     ) -> Result<GetMessagesResponse, Box<dyn Error>> {
         self.send(SyncCommand::FetchFeed {
             view: view.clone(),
+            generation: 3,
             query: GetMessagesQuery::newest(narrow, 100),
         })?;
         self.wait_for("FeedLoaded", |s| match s {
-            SyncSignal::FeedLoaded { view: v, response } if *v == view => Some(response.clone()),
+            SyncSignal::FeedLoaded {
+                view: v,
+                generation: 3,
+                response,
+            } if *v == view => Some(response.clone()),
             _ => None,
         })
         .await
@@ -311,6 +316,7 @@ async fn queue_expiry_aborts_a_delayed_feed_fetch() -> TestResult {
         .push_fault_for("/api/v1/messages", Fault::Delay(HOLD));
     h.send(SyncCommand::FetchFeed {
         view: ActiveView::CombinedFeed,
+        generation: 1,
         query: GetMessagesQuery::newest(Vec::new(), 50),
     })?;
     h.rec
@@ -325,7 +331,7 @@ async fn queue_expiry_aborts_a_delayed_feed_fetch() -> TestResult {
     })
     .await?;
     h.wait_nth("second Registered", 2, |s| {
-        matches!(s, SyncSignal::Registered(_)).then_some(())
+        matches!(s, SyncSignal::Registered { .. }).then_some(())
     })
     .await?;
 
@@ -353,11 +359,12 @@ async fn fetch_feed_reports_a_server_error_without_the_query() -> TestResult {
         view: ActiveView::Search {
             query: "SECRETQUERY".to_owned(),
         },
+        generation: 1,
         query: GetMessagesQuery::newest(vec![NarrowTerm::search("SECRETQUERY")], 50),
     })?;
     let err = h
         .wait_for("FeedFailed", |s| match s {
-            SyncSignal::FeedFailed { view, error } => {
+            SyncSignal::FeedFailed { view, error, .. } => {
                 assert!(matches!(view, ActiveView::Search { query } if query == "SECRETQUERY"));
                 assert!(!format!("{s:?}").contains("SECRETQUERY"), "{s:?}");
                 Some(error.clone())
@@ -586,10 +593,16 @@ async fn update_user_topic_reports_and_echoes_each_policy() -> TestResult {
             channel_id: ChannelId(CHANNEL),
             topic: topic.to_owned(),
             policy,
+            previous_policy: VisibilityPolicy::None,
         })?;
         let (_, result) = h
             .wait_nth("UserTopicUpdated", n + 1, |s| match s {
-                SyncSignal::UserTopicUpdated { result } => Some(result.clone()),
+                SyncSignal::UserTopicUpdated {
+                    channel_id: ChannelId(CHANNEL),
+                    topic: t,
+                    previous_policy: VisibilityPolicy::None,
+                    result,
+                } if t == topic => Some(result.clone()),
                 _ => None,
             })
             .await?;
@@ -729,6 +742,7 @@ fn debug_omits_queries_emails_topics_and_widget_text() {
     let commands = [
         SyncCommand::FetchFeed {
             view: view.clone(),
+            generation: 1,
             query: GetMessagesQuery::newest(narrow.clone(), 50),
         },
         SyncCommand::MarkFlagsForNarrow {
@@ -738,6 +752,7 @@ fn debug_omits_queries_emails_topics_and_widget_text() {
             channel_id: ChannelId(CHANNEL),
             topic: topic.to_owned(),
             policy: VisibilityPolicy::Muted,
+            previous_policy: VisibilityPolicy::None,
         },
         SyncCommand::PostSubmessage {
             message_id: MessageId(42),
@@ -771,6 +786,7 @@ fn debug_omits_queries_emails_topics_and_widget_text() {
     let signals = [
         SyncSignal::FeedLoaded {
             view,
+            generation: 1,
             response: GetMessagesResponse {
                 messages: vec![message],
                 found_anchor: false,
@@ -779,9 +795,17 @@ fn debug_omits_queries_emails_topics_and_widget_text() {
             },
         },
         SyncSignal::FlagsUpdated {
+            message_ids: vec![MessageId(7)],
+            op: FlagOp::Remove,
+            flag: "read".to_owned(),
             result: Err("HTTP 400 (BAD_REQUEST)".to_owned()),
         },
-        SyncSignal::UserTopicUpdated { result: Ok(()) },
+        SyncSignal::UserTopicUpdated {
+            channel_id: ChannelId(CHANNEL),
+            topic: topic.to_owned(),
+            previous_policy: VisibilityPolicy::Followed,
+            result: Ok(()),
+        },
         SyncSignal::SubmessagePosted {
             message_id: MessageId(42),
             result: Ok(()),
@@ -814,5 +838,7 @@ fn debug_omits_queries_emails_topics_and_widget_text() {
     assert!(texts[5].contains("messages: 1"), "{}", texts[5]);
     assert!(texts[5].contains("found_newest: true"), "{}", texts[5]);
     assert!(texts[6].contains("HTTP 400"), "{}", texts[6]);
+    assert!(texts[7].contains("topic_len: 19"), "{}", texts[7]);
+    assert!(texts[7].contains("Followed"), "{}", texts[7]);
     assert!(texts[8].contains("MessageId(42)"), "{}", texts[8]);
 }

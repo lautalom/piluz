@@ -56,6 +56,11 @@
   "empty.nothing": "Ainda não há nada aqui",
   "empty.nothing_body": "Adicione uma organização para começar a ler. O Piluz mantém uma cópia local, então as mensagens salvas continuam legíveis offline.",
 
+  "conversation.jump_to_latest": "Ir para as mais recentes",
+  "fetch.messages_failed": "Não foi possível carregar as mensagens.",
+  "fetch.topics_failed": "Não foi possível carregar alguns tópicos.",
+  "account.signed_out": "O servidor não aceita mais este login.",
+
   "message.list": "Mensagens",
   "message.load_older": "Carregar mensagens anteriores",
   "message.star": "Marcar mensagem com estrela",

@@ -3,7 +3,7 @@
 
 mod ship;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -12,18 +12,20 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rune::{Image, ImageCache, LocalTime, Waker};
+use rune::{Image, ImageCache, ImageLimits, LocalTime, Waker};
 use tokio::sync::mpsc;
 use url::Url;
 use zapi::{
-    ApiError, ChannelTopicDto, Credentials, FlagOp, MessageDto, RegisterRequest, RegisterResponse,
-    SecretString, SubmessageDto, ZulipClient, ZulipEvent,
+    Anchor, ApiError, ChannelTopicDto, Credentials, DisplayRecipient, FlagOp,
+    FlagsForNarrowRequest, MessageDto, RegisterRequest, RegisterResponse, SecretString,
+    SubmessageDto, ZulipClient, ZulipEvent, ZulipEventEnvelope,
 };
 use zmodel::{
     AccountId, AccountState, ActiveView, AppState, CachedMessagesLoaded, ChannelId,
-    ConnectionChanged, ConnectionState, ConversationKey, DraftKey, DraftLoaded, Effect,
-    HISTORY_PAGE, HistoryLoaded, MessageId, MessageView, ModelInput, QueueReset, SendFinished,
-    TopicSummary, TopicsLoaded, UiAction, UserId, VisibilityPolicy, reduce,
+    ConnectionChanged, ConnectionState, ConversationKey, CustomEmoji, DraftKey, DraftLoaded,
+    Effect, HISTORY_PAGE, HistoryLoaded, MessageId, MessageView, ModelInput, QueueReset,
+    SendFinished, SidebarChange, TopicSummary, TopicsLoaded, UiAction, UserId, VisibilityPolicy,
+    conversation_of, reduce,
 };
 use zplatform::{
     DeepLinkTarget, MemoryNotifier, MemorySecretStore, MemoryTrayController, NotificationRequest,
@@ -31,9 +33,11 @@ use zplatform::{
 };
 use zstore::{
     AccountIndex, AccountIndexEntry, AccountStore, CachedDmConversation, MediaCache,
-    SidebarSnapshot, StoredMessage, StoredSubmessage, account_db_path,
+    SidebarSnapshot, StoreError, StoredMessage, StoredSubmessage, account_db_path,
 };
-use zsync::{AccountSupervisor, SignalSender, SyncCommand, SyncConfig, SyncSignal};
+use zsync::{
+    AccountSupervisor, MediaFetchErrorKind, SignalSender, SyncCommand, SyncConfig, SyncSignal,
+};
 use zui::{HasViewState, LoginFormState, PendingUpload, PiluzViewState};
 
 pub use self::ship::UrlOpener;
@@ -56,8 +60,17 @@ const MAX_TYPING_WAKEUP_MS: u64 = 3_600_000;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
 /// Shown when a file is attached while the Account has no live connection.
 const OFFLINE_UPLOAD: &str = "Offline. Connect to upload files.";
+/// Shown when a sign-in has nowhere to save the Organization.
+const NO_DATA_DIR: &str = "There is no data directory to save this Organization in.";
+/// Shown when a sign-in would take over the cache and API key of another Account.
+const ID_TAKEN: &str = "This Organization cannot be added: its local ID is already in use.";
 /// Shown when a write could not be handed to the Account's supervisor.
 const OFFLINE_WRITE: &str = "Offline. Connect and try again.";
+/// The reason recorded for a fetch that could not be handed to the Account's supervisor.
+const OFFLINE_FETCH: &str = "Offline.";
+/// Images are decoded to fit a square of this many points at [`MEDIA_SCALE`].
+const MEDIA_SIDE_PT: f32 = 640.0;
+const MEDIA_SCALE: f32 = 2.0;
 /// Name sent for an attachment whose file name is not valid UTF-8.
 const FALLBACK_UPLOAD_NAME: &str = "upload.bin";
 
@@ -76,8 +89,114 @@ struct AccountRes {
     last_queue_id: Option<String>,
     /// Image URLs handed to `supervisor` that have not come back yet.
     media_inflight: BTreeSet<String>,
-    /// Image URLs that could not be fetched or decoded, and are not tried again.
+    /// Image URLs the server refused or whose bytes do not decode. They are not tried again.
     media_failed: BTreeSet<String>,
+    /// Image URLs that failed for a passing reason, such as a lost connection. They are tried
+    /// again after the next connection or registration.
+    media_retry: BTreeSet<String>,
+    /// Requests to mark every message in a narrow, with the messages the model changed for each.
+    /// The first one is on its way. They go one at a time because their results do not say which
+    /// request they answer.
+    narrow_flags: VecDeque<(Vec<MessageId>, FlagsForNarrowRequest)>,
+}
+
+impl AccountRes {
+    fn new(store: AccountStore, media: MediaCache, realm_url: &str) -> Self {
+        Self {
+            store,
+            media,
+            realm: Url::parse(realm_url).ok(),
+            user_topics: Vec::new(),
+            supervisor: None,
+            last_queue_id: None,
+            media_inflight: BTreeSet::new(),
+            media_failed: BTreeSet::new(),
+            media_retry: BTreeSet::new(),
+            narrow_flags: VecDeque::new(),
+        }
+    }
+}
+
+/// What an event changes in the cached sidebar, worked out before the model applies it.
+enum SidebarSave {
+    /// A new message: its Conversation's newest ID, and the users and the Channel it names for
+    /// the first time.
+    Message {
+        conversation: ConversationKey,
+        users: Vec<UserId>,
+        channel: Option<ChannelId>,
+    },
+    TopicPolicy(ChannelId, String, VisibilityPolicy),
+    /// The custom emoji before the event.
+    Emoji(Vec<CustomEmoji>),
+    /// More than single rows can express.
+    Snapshot,
+}
+
+impl SidebarSave {
+    fn of(acct: &AccountState, event: &ZulipEvent) -> Option<Self> {
+        match event {
+            ZulipEvent::Message { message, .. } => {
+                let conversation = conversation_of(message)?;
+                let recipients = match &message.display_recipient {
+                    DisplayRecipient::Users(users) => users.as_slice(),
+                    DisplayRecipient::Channel(_) => &[],
+                };
+                let mut users: Vec<UserId> = recipients
+                    .iter()
+                    .map(|u| UserId(u.id))
+                    .chain([UserId(message.sender_id)])
+                    .filter(|id| !acct.users.contains_key(id))
+                    .collect();
+                users.sort_unstable();
+                users.dedup();
+                let channel = match &conversation {
+                    ConversationKey::ChannelTopic { channel_id, .. } => Some(*channel_id),
+                    ConversationKey::DirectMessage(_) => None,
+                }
+                .filter(|id| !acct.channels.contains_key(id));
+                Some(Self::Message {
+                    conversation,
+                    users,
+                    channel,
+                })
+            }
+            ZulipEvent::UserTopic(t) => Some(Self::TopicPolicy(
+                ChannelId(t.stream_id),
+                t.topic_name.clone(),
+                VisibilityPolicy::try_from(t.visibility_policy).unwrap_or(VisibilityPolicy::None),
+            )),
+            ZulipEvent::RealmEmoji(_) => Some(Self::Emoji(acct.custom_emoji.clone())),
+            ZulipEvent::Subscription { .. } | ZulipEvent::DeleteMessage { .. } => {
+                Some(Self::Snapshot)
+            }
+            ZulipEvent::UpdateMessage {
+                subject,
+                new_stream_id,
+                ..
+            } => (subject.is_some() || new_stream_id.is_some()).then_some(Self::Snapshot),
+            _ => None,
+        }
+    }
+}
+
+/// The largest decoded image kept, and the size from which an animation is decoded as it plays.
+/// A 2048 px square takes 16 MiB, a quarter of [`zui::MEDIA_BYTE_CAP`].
+fn image_limits() -> ImageLimits {
+    ImageLimits::new()
+        .with_max_side(2048)
+        .with_max_pixels(2048 * 2048)
+        .with_max_alloc(16 * 1024 * 1024)
+        .with_stream_animations_over(4 * 1024 * 1024)
+}
+
+/// [`image_limits`] for an image that is scaled down as it is decoded. The source may be larger,
+/// so a photo from a phone shows, and a small file that claims a huge canvas still fails.
+fn scaled_image_limits() -> ImageLimits {
+    image_limits()
+        .with_max_source_side(8192)
+        .with_max_source_pixels(8192 * 8192)
+        .with_max_source_alloc(64 * 1024 * 1024)
 }
 
 /// A login that passed every server check, with the API key already in the secret store.
@@ -138,6 +257,12 @@ pub struct AppHost {
     /// Images being decoded, with the Account they were loaded for and their URL.
     pending_images: Vec<(AccountId, String, Image)>,
     media_dirty: bool,
+    /// Accounts whose sidebar changed in ways only a full snapshot can save. Saved at the end of
+    /// the poll, once for everything that happened in it.
+    dirty_snapshots: BTreeSet<AccountId>,
+    /// The active Account just connected, so unread messages on screen are queued again:
+    /// messages seen offline were not marked read.
+    recheck_seen: bool,
     /// The open emoji picker's search text when its images were last requested.
     picker_search: Option<String>,
     /// Origin of the model clock passed in [`ModelInput::Tick`].
@@ -213,6 +338,13 @@ impl HasViewState for AppHost {
     fn on_seen_messages_queued(&mut self) {
         self.ingest_seen();
         self.schedule_seen_wakeup();
+    }
+
+    /// An image dropped for the memory cap scrolled back on screen. This too runs after the
+    /// round's poll, so wake up for another.
+    fn on_media_needed(&mut self) {
+        self.media_dirty = true;
+        wake(&self.waker);
     }
 }
 
@@ -474,8 +606,27 @@ fn login_error(err: &ApiError) -> String {
     }
 }
 
+/// The ID for the Account `user_id` on `realm_url`: the one in `index` when it was added before,
+/// so that signing in again finds its cache and keychain entry, else a new one. Fails when
+/// another Account owns the new one.
+fn account_id_for(
+    index: &AccountIndex,
+    realm_url: &str,
+    user_id: UserId,
+) -> Result<AccountId, String> {
+    if let Some(entry) = index.find_by_realm_user(realm_url, user_id) {
+        return Ok(entry.account_id.clone());
+    }
+    let id = derive_account_id(realm_url, user_id.0);
+    if index.entries().iter().any(|e| e.account_id == id) {
+        return Err(ID_TAKEN.to_owned());
+    }
+    Ok(id)
+}
+
 /// Checks the server, registers once to learn the user and initial state, deletes that queue
-/// so the supervisor owns the live one, and stores the credentials.
+/// so the supervisor owns the live one, and stores the credentials. `index` is the Account list
+/// as saved, which decides the Account's ID before anything is written.
 ///
 /// The plain key lives only inside `creds`, which clears it on drop; the client gets its own
 /// copy as a `SecretString`.
@@ -483,6 +634,7 @@ async fn login(
     realm_url: Url,
     creds: StoredCredentials,
     store: Arc<dyn SecretStore>,
+    index: AccountIndex,
 ) -> Result<LoginSuccess, String> {
     let client = ZulipClient::new(Credentials {
         realm_url,
@@ -506,7 +658,7 @@ async fn login(
         .user_id
         .ok_or_else(|| "The server did not report your user ID.".to_owned())?;
     let realm = client.realm_url().to_string();
-    let account_id = derive_account_id(&realm, user_id);
+    let account_id = account_id_for(&index, &realm, UserId(user_id))?;
     let display_name = register
         .realm_users
         .iter()
@@ -615,6 +767,8 @@ impl AppHost {
             signals_tx: None,
             pending_images: Vec::new(),
             media_dirty: true,
+            dirty_snapshots: BTreeSet::new(),
+            recheck_seen: false,
             picker_search: None,
             started_at: Instant::now(),
             typing_wakeup: None,
@@ -827,6 +981,23 @@ impl AppHost {
             .and_then(|json| serde_json::from_str::<ConversationKey>(&json).ok())
             .or_else(|| newest_cached_conversation(&acct));
         self.app_state.accounts.push(acct);
+        self.restore_saved_input(&id, &store);
+        let mut res = AccountRes::new(store, media, &entry.realm_url);
+        res.user_topics = user_topics;
+        self.accounts.insert(id.clone(), res);
+        let Some(conv) = active else {
+            return 0;
+        };
+        if let Some(acct) = self.app_state.account_mut(&id) {
+            acct.set_active_view(Some(ActiveView::Conversation(conv.clone())));
+            acct.messages.reset(Some(conv.clone()));
+        }
+        self.load_cached_messages(&id, &conv, None)
+    }
+
+    /// Loads the auto-mark-read setting and the Drafts saved in `store` into the Account's model
+    /// state, so they show at once, before any network call.
+    fn restore_saved_input(&mut self, id: &AccountId, store: &AccountStore) {
         match store.sync_value(AUTO_MARK_READ_KEY) {
             Ok(Some(value)) if value == "1" || value == "0" => {
                 reduce(
@@ -842,7 +1013,6 @@ impl AppHost {
                 tracing::warn!(account = %id, error = %err, "could not read the auto-mark-read setting");
             }
         }
-        // Saved Drafts show at once, before any network call.
         match store.load_drafts() {
             Ok(drafts) => {
                 for (key, text) in drafts {
@@ -858,27 +1028,21 @@ impl AppHost {
             }
             Err(err) => tracing::warn!(account = %id, error = %err, "could not read drafts"),
         }
-        self.accounts.insert(
-            id.clone(),
-            AccountRes {
-                store,
-                media,
-                realm: Url::parse(&entry.realm_url).ok(),
-                user_topics,
-                supervisor: None,
-                last_queue_id: None,
-                media_inflight: BTreeSet::new(),
-                media_failed: BTreeSet::new(),
-            },
-        );
-        let Some(conv) = active else {
-            return 0;
-        };
-        if let Some(acct) = self.app_state.account_mut(&id) {
-            acct.set_active_view(Some(ActiveView::Conversation(conv.clone())));
-            acct.messages.reset(Some(conv.clone()));
+    }
+
+    /// Loads the cached messages before `before_id`, if the open Conversation still starts at
+    /// that message. The cache may hold a sparse range, so this stands in for the server's page
+    /// only while there is none.
+    fn load_older_cached(&mut self, id: &AccountId, conv: &ConversationKey, before_id: MessageId) {
+        let adjacent = self.app_state.account(id).is_some_and(|a| {
+            a.messages.conversation.as_ref() == Some(conv)
+                && a.messages
+                    .id_range()
+                    .is_some_and(|(min, _)| min == before_id)
+        });
+        if adjacent {
+            self.load_cached_messages(id, conv, Some(before_id));
         }
-        self.load_cached_messages(&id, &conv, None)
     }
 
     /// Reads a page of cached messages (the newest, or those before `before`) into the model.
@@ -1013,7 +1177,9 @@ impl AppHost {
                 return;
             }
         };
-        self.image_cache = waker.clone().map(ImageCache::new);
+        self.image_cache = waker
+            .clone()
+            .map(|w| ImageCache::new(w).with_default_limits(image_limits()));
         self.waker = waker;
 
         let (signals_tx, mut signals_rx) = mpsc::unbounded_channel::<(AccountId, SyncSignal)>();
@@ -1097,8 +1263,9 @@ impl AppHost {
         if let Some(old) = res.supervisor.replace(supervisor) {
             let _ = old.send(SyncCommand::Shutdown);
         }
-        // The old supervisor reports nothing for the fetches it drops.
+        // The old supervisor reports nothing for the requests it drops.
         res.media_inflight.clear();
+        res.narrow_flags.clear();
     }
 
     /// The event queue ID of the newest registration for `id`, once the supervisor has
@@ -1192,13 +1359,15 @@ impl AppHost {
         let new_day = self.note_local_day((now.year, now.month, now.day));
         // An idle tick changes nothing visible, so only expired typing counts as a change.
         let mut full = self.tick(elapsed_ms(self.started_at));
+        // Typed text goes first: a finished upload or send changes the Draft, and an edit handed
+        // over after that would put the old text back.
+        self.view.collect_composer_edits();
+        let (acted, text_only) = self.drain_actions();
+        full |= acted && !text_only;
         while let Ok(event) = self.events_rx.try_recv() {
             self.handle_event(event);
             full = true;
         }
-        self.view.collect_composer_edits();
-        let (acted, text_only) = self.drain_actions();
-        full |= acted && !text_only;
         full |= self.drain_login();
         full |= self.drain_sso();
         full |= self.drain_uploads();
@@ -1211,6 +1380,9 @@ impl AppHost {
             self.view.sync_from_app_state(&self.app_state);
         } else if acted {
             self.view.sync_composer_from_app_state(&self.app_state);
+        }
+        if std::mem::take(&mut self.recheck_seen) {
+            self.view.recheck_visible_rows();
         }
         // Turning auto-mark-read on re-queues the rows on screen during the projection.
         self.ingest_seen();
@@ -1226,6 +1398,7 @@ impl AppHost {
             self.request_media();
         }
         changed |= self.poll_pending_images();
+        self.save_dirty_snapshots();
         self.schedule_typing_wakeup();
         self.schedule_seen_wakeup();
         changed
@@ -1292,14 +1465,14 @@ impl AppHost {
         self.run_effects(fx);
     }
 
-    /// Applies a page of messages of Account `id`, and saves the sidebar snapshot when the page
-    /// named users or Channels not known before, so their names survive an offline restart.
+    /// Applies a page of messages of Account `id`, and saves the sidebar when the page named users
+    /// or Channels not known before, so their names survive an offline restart.
     fn reduce_and_save_names(&mut self, id: &AccountId, input: ModelInput) {
         let known = |app: &AppState| app.account(id).map(|a| (a.users.len(), a.channels.len()));
         let before = known(&self.app_state);
         let fx = reduce(&mut self.app_state, input);
         if known(&self.app_state) > before {
-            self.save_snapshot(id);
+            self.dirty_snapshots.insert(id.clone());
         }
         self.run_effects(fx);
     }
@@ -1366,20 +1539,25 @@ impl AppHost {
 
     fn on_signal(&mut self, id: AccountId, signal: SyncSignal) {
         match signal {
-            SyncSignal::Registered(reg) => {
+            SyncSignal::Registered {
+                response,
+                planned_replacement,
+            } => {
                 if let Some(res) = self.accounts.get_mut(&id) {
-                    res.user_topics = user_topics_of(&reg);
-                    res.last_queue_id = Some(reg.queue_id.clone());
+                    res.user_topics = user_topics_of(&response);
+                    res.last_queue_id = Some(response.queue_id.clone());
                 }
+                self.view.sign_in_required.remove(&id);
+                self.retry_media(&id);
                 let fx = reduce(
                     &mut self.app_state,
                     ModelInput::QueueReset(QueueReset {
                         account: id.clone(),
-                        register: reg,
-                        planned_replacement: false,
+                        register: response,
+                        planned_replacement,
                     }),
                 );
-                self.save_snapshot(&id);
+                self.dirty_snapshots.insert(id);
                 self.run_effects(fx);
             }
             SyncSignal::TopicsLoaded { channel_id, topics } => {
@@ -1387,63 +1565,61 @@ impl AppHost {
             }
             SyncSignal::HistoryLoaded {
                 conversation,
+                before_id,
                 response,
             } => {
                 let input = ModelInput::HistoryLoaded(HistoryLoaded {
                     account: id.clone(),
                     conversation,
                     messages: response.messages,
-                    // The signal does not carry the anchor yet, so older pages only merge.
-                    before_id: None,
+                    before_id,
                     found_oldest: response.found_oldest,
                     found_newest: response.found_newest,
                 });
                 self.reduce_and_save_names(&id, input);
             }
-            SyncSignal::Event(envelope) => {
-                // Events that change Topic lists, unread counts, visibility policies, or custom
-                // emoji.
-                let sidebar = match &envelope.event {
-                    ZulipEvent::Message { .. }
-                    | ZulipEvent::Subscription { .. }
-                    | ZulipEvent::UserTopic(_)
-                    | ZulipEvent::RealmEmoji(_)
-                    | ZulipEvent::DeleteMessage { .. } => true,
-                    ZulipEvent::UpdateMessage {
-                        subject,
-                        new_stream_id,
-                        ..
-                    } => subject.is_some() || new_stream_id.is_some(),
-                    _ => false,
-                };
-                if let (ZulipEvent::UserTopic(t), Some(res)) =
-                    (&envelope.event, self.accounts.get_mut(&id))
-                {
-                    let channel = ChannelId(t.stream_id);
-                    res.user_topics
-                        .retain(|(c, name, _)| !(*c == channel && *name == t.topic_name));
-                    if let Ok(policy) = VisibilityPolicy::try_from(t.visibility_policy)
-                        && policy != VisibilityPolicy::None
-                    {
-                        res.user_topics
-                            .push((channel, t.topic_name.clone(), policy));
-                    }
-                }
-                let fx = reduce(
-                    &mut self.app_state,
-                    ModelInput::Server(id.clone(), envelope),
-                );
-                self.run_effects(fx);
-                if sidebar {
-                    self.save_snapshot(&id);
-                }
+            SyncSignal::HistoryFailed {
+                conversation,
+                before_id,
+                error,
+            } => {
+                tracing::debug!(account = %id, error = %error, "history fetch failed");
+                self.history_failed(id, conversation, before_id, error);
             }
+            SyncSignal::FeedFailed {
+                view,
+                generation,
+                error,
+            } => {
+                tracing::debug!(account = %id, error = %error, "feed fetch failed");
+                self.reduce_and_run(ModelInput::FeedFailed {
+                    account: id,
+                    view,
+                    generation,
+                    error,
+                });
+            }
+            SyncSignal::TopicsFailed { channel_id, error } => {
+                tracing::debug!(account = %id, error = %error, "topics fetch failed");
+                self.reduce_and_run(ModelInput::TopicsFailed {
+                    account: id,
+                    channel_id,
+                    error,
+                });
+            }
+            SyncSignal::Event(envelope) => self.on_event(id, envelope),
             SyncSignal::ConnectionState(state) => {
-                reduce(
-                    &mut self.app_state,
-                    ModelInput::ConnectionChanged(ConnectionChanged { account: id, state }),
-                );
+                if state == ConnectionState::Connected {
+                    self.retry_media(&id);
+                    self.recheck_seen |= self.app_state.active_account.as_ref() == Some(&id);
+                }
+                // Connecting fetches again what failed before.
+                self.reduce_and_run(ModelInput::ConnectionChanged(ConnectionChanged {
+                    account: id,
+                    state,
+                }));
             }
+            SyncSignal::AuthFailed(error) => self.on_auth_failed(&id, &error),
             SyncSignal::MediaFetched { url, result } => {
                 let Some(res) = self.accounts.get_mut(&id) else {
                     return;
@@ -1456,9 +1632,12 @@ impl AppHost {
                         }
                         self.decode_media(&id, url, bytes);
                     }
-                    Err(_) => {
-                        tracing::debug!(account = %id, "media fetch failed; not retrying");
-                        res.media_failed.insert(url);
+                    Err(err) => {
+                        tracing::debug!(account = %id, error = %err.message, "media fetch failed");
+                        match err.kind {
+                            MediaFetchErrorKind::Permanent => res.media_failed.insert(url),
+                            MediaFetchErrorKind::Transient => res.media_retry.insert(url),
+                        };
                     }
                 }
             }
@@ -1471,11 +1650,6 @@ impl AppHost {
             }
             SyncSignal::Error(summary) => {
                 tracing::warn!(account = %id, error = %summary, "sync error");
-            }
-            SyncSignal::HistoryFailed { error, .. }
-            | SyncSignal::FeedFailed { error, .. }
-            | SyncSignal::TopicsFailed { error, .. } => {
-                tracing::debug!(account = %id, error = %error, "fetch failed");
             }
             SyncSignal::SendFinished { key, result } => {
                 self.reduce_and_run(ModelInput::SendFinished(SendFinished {
@@ -1524,9 +1698,11 @@ impl AppHost {
                     result,
                 });
             }
-            SyncSignal::FeedLoaded { view, response } => {
-                // The signal does not carry the generation yet, so every page counts as current.
-                let generation = self.app_state.account(&id).map_or(0, |a| a.feed_generation);
+            SyncSignal::FeedLoaded {
+                view,
+                generation,
+                response,
+            } => {
                 let input = ModelInput::FeedLoaded {
                     account: id.clone(),
                     view,
@@ -1537,13 +1713,45 @@ impl AppHost {
                 };
                 self.reduce_and_save_names(&id, input);
             }
-            // The signals do not say what was changed yet, so a failure only shows its error.
-            SyncSignal::FlagsUpdated { result } | SyncSignal::UserTopicUpdated { result } => {
+            SyncSignal::FlagsUpdated {
+                message_ids,
+                op,
+                flag,
+                result,
+            } => {
+                // Only a narrow's result comes without IDs; the queue knows which ones it had.
+                let narrow = message_ids.is_empty();
+                let ids = if narrow {
+                    self.accounts
+                        .get_mut(&id)
+                        .and_then(|r| r.narrow_flags.pop_front())
+                        .map(|(ids, _)| ids)
+                        .unwrap_or_default()
+                } else {
+                    message_ids
+                };
                 self.reduce_and_run(ModelInput::FlagsUpdated {
+                    account: id.clone(),
+                    ids,
+                    flag,
+                    op,
+                    result,
+                });
+                if narrow {
+                    self.send_next_narrow_flags(&id);
+                }
+            }
+            SyncSignal::UserTopicUpdated {
+                channel_id,
+                topic,
+                previous_policy,
+                result,
+            } => {
+                self.reduce_and_run(ModelInput::TopicVisibilityUpdated {
                     account: id,
-                    ids: Vec::new(),
-                    flag: String::new(),
-                    op: FlagOp::Add,
+                    channel_id,
+                    topic,
+                    previous_policy,
                     result,
                 });
             }
@@ -1554,6 +1762,171 @@ impl AppHost {
                     result,
                 });
             }
+        }
+    }
+
+    /// Applies one server event and saves what it changed in the sidebar.
+    fn on_event(&mut self, id: AccountId, envelope: ZulipEventEnvelope) {
+        let save = self
+            .app_state
+            .account(&id)
+            .and_then(|acct| SidebarSave::of(acct, &envelope.event));
+        if let (Some(SidebarSave::TopicPolicy(channel, topic, policy)), Some(res)) =
+            (&save, self.accounts.get_mut(&id))
+        {
+            res.user_topics
+                .retain(|(c, name, _)| !(c == channel && name == topic));
+            if *policy != VisibilityPolicy::None {
+                res.user_topics.push((*channel, topic.clone(), *policy));
+            }
+        }
+        let fx = reduce(
+            &mut self.app_state,
+            ModelInput::Server(id.clone(), envelope),
+        );
+        self.run_effects(fx);
+        if let Some(save) = save {
+            self.save_sidebar(&id, save);
+        }
+    }
+
+    /// Queues the rows `save` names, as they are in the model now, for the store's writer thread.
+    fn save_sidebar(&mut self, id: &AccountId, save: SidebarSave) {
+        let (Some(acct), Some(res)) = (self.app_state.account(id), self.accounts.get(id)) else {
+            return;
+        };
+        let store = &res.store;
+        let saved = match save {
+            SidebarSave::Message {
+                conversation,
+                users,
+                channel,
+            } => {
+                let names = users
+                    .iter()
+                    .filter_map(|u| acct.users.get(u))
+                    .try_for_each(|u| store.upsert_user(u))
+                    .and_then(|()| {
+                        channel
+                            .and_then(|c| acct.channels.get(&c))
+                            .map_or(Ok(()), |c| store.upsert_channel(c))
+                    });
+                names.and_then(|()| match &conversation {
+                    ConversationKey::ChannelTopic { channel_id, topic } => acct
+                        .topics
+                        .get(channel_id)
+                        .and_then(|topics| topics.iter().find(|t| t.name == *topic))
+                        .map_or(Ok(()), |t| store.upsert_topic_meta(*channel_id, t)),
+                    ConversationKey::DirectMessage(user_ids) => acct
+                        .dm_conversations
+                        .iter()
+                        .find(|d| d.key == conversation)
+                        .map_or(Ok(()), |d| {
+                            store.upsert_dm_meta(&CachedDmConversation {
+                                user_ids: user_ids.clone(),
+                                max_message_id: d.max_message_id,
+                            })
+                        }),
+                })
+            }
+            SidebarSave::TopicPolicy(channel, topic, policy) => {
+                store.upsert_user_topic_policy(channel, &topic, policy)
+            }
+            // There is no single-row removal.
+            SidebarSave::Emoji(before)
+                if before
+                    .iter()
+                    .any(|b| !acct.custom_emoji.iter().any(|e| e.id == b.id)) =>
+            {
+                self.dirty_snapshots.insert(id.clone());
+                Ok(())
+            }
+            SidebarSave::Emoji(before) => acct
+                .custom_emoji
+                .iter()
+                .filter(|e| !before.contains(e))
+                .try_for_each(|e| store.upsert_custom_emoji(e)),
+            SidebarSave::Snapshot => {
+                self.dirty_snapshots.insert(id.clone());
+                Ok(())
+            }
+        };
+        if let Err(err) = saved {
+            tracing::warn!(account = %id, error = %err, "could not cache a sidebar change");
+        }
+    }
+
+    /// Applies a failed history page. Cached rows stand in for an older page until the model
+    /// fetches it again.
+    fn history_failed(
+        &mut self,
+        account: AccountId,
+        conversation: ConversationKey,
+        before_id: Option<MessageId>,
+        error: String,
+    ) {
+        if let Some(before_id) = before_id {
+            self.load_older_cached(&account, &conversation, before_id);
+        }
+        self.reduce_and_run(ModelInput::HistoryFailed {
+            account,
+            conversation,
+            before_id,
+            error,
+        });
+    }
+
+    /// Lets images that failed for a passing reason be requested again.
+    fn retry_media(&mut self, id: &AccountId) {
+        if let Some(res) = self.accounts.get_mut(id) {
+            res.media_retry.clear();
+            self.media_dirty = true;
+        }
+    }
+
+    /// The server refused the stored API key, and the supervisor stopped for good. Forgets it
+    /// and has the view ask to sign in again.
+    fn on_auth_failed(&mut self, id: &AccountId, error: &str) {
+        let Some(res) = self.accounts.get_mut(id) else {
+            return;
+        };
+        // A supervisor started since, by signing in again, is not the one that failed.
+        if res.supervisor.as_ref().is_some_and(|s| !s.is_stopped()) {
+            return;
+        }
+        tracing::warn!(account = %id, error = %error, "the server refused the stored sign-in");
+        res.supervisor = None;
+        res.media_inflight.clear();
+        if let Some(acct) = self.app_state.account(id) {
+            self.view
+                .sign_in_required
+                .insert(id.clone(), acct.realm_url.clone());
+        }
+    }
+
+    /// Sends the first waiting request to mark a narrow, if any. Requests that cannot be sent
+    /// fail at once.
+    fn send_next_narrow_flags(&mut self, id: &AccountId) {
+        while let Some((_, request)) = self.accounts.get(id).and_then(|r| r.narrow_flags.front()) {
+            let request = request.clone();
+            let (op, flag) = (request.op, request.flag.clone());
+            if self.send_command(id, SyncCommand::MarkFlagsForNarrow { request }) {
+                return;
+            }
+            let Some((ids, _)) = self
+                .accounts
+                .get_mut(id)
+                .and_then(|r| r.narrow_flags.pop_front())
+            else {
+                return;
+            };
+            self.reduce_and_run(ModelInput::FlagsUpdated {
+                account: id.clone(),
+                ids,
+                flag,
+                op,
+                result: Err(OFFLINE_WRITE.to_owned()),
+            });
         }
     }
 
@@ -1578,7 +1951,7 @@ impl AppHost {
             }),
         );
         self.run_effects(fx);
-        self.save_snapshot(id);
+        self.dirty_snapshots.insert(id.clone());
         // A fresh Account has nothing open yet: open its newest Topic so its last page of
         // messages loads without a click. A virtual view opened meanwhile is left alone.
         let is_active = self.app_state.active_account.as_ref() == Some(id);
@@ -1596,10 +1969,11 @@ impl AppHost {
 
     /// Carries out model effects: fetches and writes go to the supervisor, Drafts, settings,
     /// and `*Local` effects to the Account's cache, notifications and the badge to the
-    /// platform backends. A write that finds no supervisor fails at once, so the model never
-    /// waits on a result that cannot come.
+    /// platform backends. A write or fetch that finds no supervisor fails at once, so the model
+    /// never waits on a result that cannot come.
     fn run_effects(&mut self, fx: Vec<Effect>) {
         let senders = notification_senders(&fx);
+        let mut emptied = Vec::new();
         for effect in fx {
             match effect {
                 Effect::PersistDraft { account, key, text } => {
@@ -1695,11 +2069,25 @@ impl AppHost {
                     conversation,
                     query,
                 } => {
+                    let before_id = match query.anchor {
+                        Anchor::Message(id) => Some(MessageId(id)),
+                        _ => None,
+                    };
+                    if before_id.is_none() && self.shows_nothing_of(&account, &conversation) {
+                        emptied.push((account.clone(), conversation.clone()));
+                    }
                     let command = SyncCommand::FetchHistory {
-                        conversation,
+                        conversation: conversation.clone(),
                         query,
                     };
-                    self.send_command(&account, command);
+                    if !self.send_command(&account, command) {
+                        self.history_failed(
+                            account,
+                            conversation,
+                            before_id,
+                            OFFLINE_FETCH.to_owned(),
+                        );
+                    }
                 }
                 Effect::FetchChannelTopics {
                     account,
@@ -1710,7 +2098,13 @@ impl AppHost {
                         channel_id,
                         allow_empty_topic_name,
                     };
-                    self.send_command(&account, command);
+                    if !self.send_command(&account, command) {
+                        self.reduce_and_run(ModelInput::TopicsFailed {
+                            account,
+                            channel_id,
+                            error: OFFLINE_FETCH.to_owned(),
+                        });
+                    }
                 }
                 Effect::FetchMedia { account, url } => {
                     self.send_command(&account, SyncCommand::FetchMedia { url });
@@ -1744,10 +2138,30 @@ impl AppHost {
                         )
                     });
                 }
-                // Nothing to do until `HistoryLoaded` gets a `before_id` above.
-                Effect::ReconcileConversationRange { .. } => {}
-                // The next full snapshot includes the change.
-                Effect::PersistSidebarChange { .. } => {}
+                // Runs before the `PersistMessages` that follows, which stores the page.
+                Effect::ReconcileConversationRange {
+                    account,
+                    conversation,
+                    kept_ids,
+                    min_id,
+                    before_id,
+                    found_oldest,
+                    live_ids,
+                } => self.with_store(&account, "reconcile an older page", |store| {
+                    store
+                        .reconcile_conversation_range(
+                            &conversation,
+                            &kept_ids,
+                            min_id,
+                            Some(before_id),
+                            found_oldest,
+                            &live_ids,
+                        )
+                        .map(|_| ())
+                }),
+                Effect::PersistSidebarChange { account, change } => {
+                    self.persist_sidebar_change(&account, change);
+                }
                 Effect::DeleteMessagesLocal {
                     account,
                     message_ids,
@@ -1816,17 +2230,15 @@ impl AppHost {
                 } => {
                     let command = SyncCommand::FetchFeed {
                         view: view.clone(),
+                        generation,
                         query,
                     };
                     if !self.send_command(&account, command) {
-                        // Nothing will answer: an empty page ends the loading state.
-                        self.reduce_and_run(ModelInput::FeedLoaded {
+                        self.reduce_and_run(ModelInput::FeedFailed {
                             account,
                             view,
                             generation,
-                            messages: Vec::new(),
-                            found_oldest: true,
-                            found_newest: true,
+                            error: OFFLINE_FETCH.to_owned(),
                         });
                     }
                 }
@@ -1868,15 +2280,19 @@ impl AppHost {
                     message_ids,
                     request,
                 } => {
-                    let (op, flag) = (request.op, request.flag.clone());
-                    if !self.send_command(&account, SyncCommand::MarkFlagsForNarrow { request }) {
+                    let Some(res) = self.accounts.get_mut(&account) else {
                         self.reduce_and_run(ModelInput::FlagsUpdated {
                             account,
                             ids: message_ids,
-                            flag,
-                            op,
+                            flag: request.flag,
+                            op: request.op,
                             result: Err(OFFLINE_WRITE.to_owned()),
                         });
+                        continue;
+                    };
+                    res.narrow_flags.push_back((message_ids, request));
+                    if res.narrow_flags.len() == 1 {
+                        self.send_next_narrow_flags(&account);
                     }
                 }
                 Effect::UpdateUserTopic {
@@ -1890,6 +2306,7 @@ impl AppHost {
                         channel_id,
                         topic: topic.clone(),
                         policy,
+                        previous_policy,
                     };
                     if !self.send_command(&account, command) {
                         self.reduce_and_run(ModelInput::TopicVisibilityUpdated {
@@ -1954,6 +2371,42 @@ impl AppHost {
                 }
             }
         }
+        // Last, so that the rows this batch deleted or moved are not read back.
+        for (account, conversation) in emptied {
+            self.load_cached_messages(&account, &conversation, None);
+        }
+    }
+
+    /// Whether `conv` is open in the Account with no messages loaded, as after jumping to the
+    /// latest ones.
+    fn shows_nothing_of(&self, id: &AccountId, conv: &ConversationKey) -> bool {
+        self.app_state.account(id).is_some_and(|a| {
+            a.messages.conversation.as_ref() == Some(conv) && a.messages.is_empty()
+        })
+    }
+
+    /// Queues one changed sidebar row for the store's writer thread.
+    fn persist_sidebar_change(&mut self, id: &AccountId, change: SidebarChange) {
+        // An archived Channel loses its Topic list along with its place in the sidebar, and
+        // removing the row is what drops the cached Topics.
+        let drops_topics = match &change {
+            SidebarChange::UpsertChannel(channel) => self
+                .app_state
+                .account(id)
+                .is_some_and(|a| a.topics.get(&channel.id).is_none_or(Vec::is_empty)),
+            _ => false,
+        };
+        self.with_store(id, "cache a sidebar change", |store| match &change {
+            SidebarChange::UpsertUser(user) => store.upsert_user(user),
+            SidebarChange::RemoveUser(id) => store.remove_user(*id),
+            SidebarChange::UpsertChannel(channel) => {
+                if drops_topics {
+                    store.remove_channel(channel.id)?;
+                }
+                store.upsert_channel(channel)
+            }
+            SidebarChange::RemoveChannel(id) => store.remove_channel(*id),
+        });
     }
 
     /// Runs one write on the Account's cache and logs a failure with the Account ID and the
@@ -2197,14 +2650,18 @@ impl AppHost {
         }
     }
 
-    fn save_snapshot(&mut self, id: &AccountId) {
-        let (Some(acct), Some(res)) = (self.app_state.account(id), self.accounts.get_mut(id))
-        else {
-            return;
-        };
-        let snapshot = snapshot_of(acct, &res.user_topics);
-        if let Err(err) = res.store.save_sidebar_snapshot(&snapshot) {
-            tracing::warn!(account = %id, error = %err, "could not cache the sidebar");
+    /// Queues a full sidebar snapshot of each Account in `dirty_snapshots` for its store's writer
+    /// thread.
+    fn save_dirty_snapshots(&mut self) {
+        for id in std::mem::take(&mut self.dirty_snapshots) {
+            let (Some(acct), Some(res)) = (self.app_state.account(&id), self.accounts.get(&id))
+            else {
+                continue;
+            };
+            let snapshot = snapshot_of(acct, &res.user_topics);
+            if let Err(err) = res.store.save_snapshot_async(snapshot) {
+                tracing::warn!(account = %id, error = %err, "could not cache the sidebar");
+            }
         }
     }
 
@@ -2230,8 +2687,13 @@ impl AppHost {
                     conversation,
                     before_id,
                 } => {
-                    if let Some(id) = self.app_state.active_account.clone() {
-                        self.load_cached_messages(&id, &conversation, Some(before_id));
+                    // A connected supervisor answers with a complete page, and the cache may have
+                    // gaps, so cached rows wait until that page fails. While reconnecting the
+                    // page can take long, and without a supervisor it fails at once.
+                    if let Some(id) = self.app_state.active_account.clone()
+                        && self.is_reconnecting(&id)
+                    {
+                        self.load_older_cached(&id, &conversation, before_id);
                     }
                     let fx = reduce(
                         &mut self.app_state,
@@ -2246,6 +2708,17 @@ impl AppHost {
             }
         }
         (acted, text_only)
+    }
+
+    /// Whether the Account has a supervisor that is not connected right now.
+    fn is_reconnecting(&self, id: &AccountId) -> bool {
+        self.accounts
+            .get(id)
+            .is_some_and(|r| r.supervisor.is_some())
+            && self
+                .app_state
+                .account(id)
+                .is_some_and(|a| a.connection != ConnectionState::Connected)
     }
 
     /// Opens `conv` in the active Account: shows cached messages at once, remembers it for
@@ -2305,11 +2778,24 @@ impl AppHost {
             self.fail_login("Signing in is not available in this offline preview.".to_owned());
             return;
         };
+        // Read again rather than shared with `self.index`, which stays on this thread.
+        let index = match self.data_dir.as_deref().map(AccountIndex::load) {
+            Some(Ok(index)) => index,
+            Some(Err(err)) => {
+                tracing::warn!(error = %err, "could not read the account list");
+                self.fail_login("Could not read the list of Organizations.".to_owned());
+                return;
+            }
+            None => {
+                self.fail_login(NO_DATA_DIR.to_owned());
+                return;
+            }
+        };
         let store = self.secret_store.clone();
         let events = self.events_tx.clone();
         let waker = self.waker.clone();
         runtime.spawn(async move {
-            let event = match login(realm_url, creds, store).await {
+            let event = match login(realm_url, creds, store, index).await {
                 Ok(success) => HostEvent::LoginSucceeded(Box::new(success)),
                 Err(reason) => HostEvent::LoginFailed(reason),
             };
@@ -2325,26 +2811,44 @@ impl AppHost {
             client,
         } = success;
         let Some(data_dir) = self.data_dir.clone() else {
-            self.fail_login("There is no data directory to save this Organization in.".to_owned());
+            self.fail_login(NO_DATA_DIR.to_owned());
             return;
         };
         let id = entry.account_id.clone();
         if self.index.is_none() {
             self.index = AccountIndex::load(&data_dir).ok();
         }
+        // Checked before anything of the Account is touched: a server picks its users' IDs, so
+        // it could aim for the ID of another Organization's Account.
         let saved = match self.index.as_mut() {
             Some(index) => index
-                .upsert(entry.clone())
+                .upsert_checked(entry.clone())
                 .and_then(|()| index.save())
-                .map_err(|e| e.to_string()),
-            None => Err("the account list is unreadable".to_owned()),
+                .map_err(|e| match e {
+                    StoreError::AccountIdCollision => ID_TAKEN.to_owned(),
+                    e => format!("Could not save this Organization locally: {e}"),
+                }),
+            None => Err("Could not read the list of Organizations.".to_owned()),
         };
-        let opened = saved.and_then(|()| {
-            account_db_path(&data_dir, &id)
+        if let Err(reason) = saved {
+            self.fail_login(reason);
+            return;
+        }
+        // Signing in again keeps the Account's open store, which may hold writes in its queue.
+        let opened = match self.accounts.remove(&id) {
+            Some(old) => {
+                if let Some(supervisor) = old.supervisor {
+                    let _ = supervisor.send(SyncCommand::Shutdown);
+                }
+                if let Err(err) = old.store.flush_drafts() {
+                    tracing::warn!(account = %id, error = %err, "could not flush drafts");
+                }
+                Ok((old.store, old.media))
+            }
+            None => account_db_path(&data_dir, &id)
                 .and_then(AccountStore::open)
-                .and_then(|store| Ok((store, MediaCache::open(&data_dir, &id)?)))
-                .map_err(|e| e.to_string())
-        });
+                .and_then(|store| Ok((store, MediaCache::open(&data_dir, &id)?))),
+        };
         let (store, media) = match opened {
             Ok(pair) => pair,
             Err(err) => {
@@ -2352,28 +2856,21 @@ impl AppHost {
                 return;
             }
         };
-        if let Some(old) = self.accounts.remove(&id)
-            && let Some(supervisor) = old.supervisor
-        {
-            let _ = supervisor.send(SyncCommand::Shutdown);
+        let mut acct = AccountState::new(id.clone(), entry.realm_url.clone());
+        match self.app_state.account_mut(&id) {
+            Some(old) => {
+                acct.new_topic_names = std::mem::take(&mut old.new_topic_names);
+                // The composer reloads its text when this changes.
+                acct.draft_revision = old.draft_revision + 1;
+                *old = acct;
+            }
+            None => self.app_state.accounts.push(acct),
         }
-        self.app_state.accounts.retain(|a| a.id != id);
-        self.app_state
-            .accounts
-            .push(AccountState::new(id.clone(), entry.realm_url.clone()));
-        self.accounts.insert(
-            id.clone(),
-            AccountRes {
-                store,
-                media,
-                realm: Url::parse(&entry.realm_url).ok(),
-                user_topics: user_topics_of(&register),
-                supervisor: None,
-                last_queue_id: None,
-                media_inflight: BTreeSet::new(),
-                media_failed: BTreeSet::new(),
-            },
-        );
+        self.restore_saved_input(&id, &store);
+        let mut res = AccountRes::new(store, media, &entry.realm_url);
+        res.user_topics = user_topics_of(&register);
+        self.accounts.insert(id.clone(), res);
+        self.view.sign_in_required.remove(&id);
         self.clear_pending_seen();
         reduce(
             &mut self.app_state,
@@ -2398,7 +2895,7 @@ impl AppHost {
                     | Effect::FetchFeed { .. }
             )
         });
-        self.save_snapshot(&id);
+        self.dirty_snapshots.insert(id.clone());
         self.pending_sso = None;
         self.checked_sso = None;
         // The form starts over, but who handles zulip:// did not change.
@@ -2435,7 +2932,12 @@ impl AppHost {
             return;
         }
         if let Some(cache) = &self.image_cache {
-            let image = cache.load(bytes);
+            let image = cache.load_scaled_with_limits(
+                bytes,
+                MEDIA_SIDE_PT,
+                MEDIA_SCALE,
+                scaled_image_limits(),
+            );
             self.pending_images.push((id.clone(), url, image));
         }
     }
@@ -2461,6 +2963,7 @@ impl AppHost {
             if self.view.media.contains_key(&url)
                 || res.media_inflight.contains(&url)
                 || res.media_failed.contains(&url)
+                || res.media_retry.contains(&url)
                 || self
                     .pending_images
                     .iter()
@@ -2520,8 +3023,13 @@ impl AppHost {
                     res.media_failed.insert(url);
                 }
             } else if image.is_ready() {
-                self.view.insert_media(url, image.pixels().clone());
+                self.view
+                    .insert_media(url, image.pixels().clone(), image.decoded_bytes());
                 changed = true;
+                // Making room may have dropped a smaller image that is still on screen.
+                if self.view.wants_dropped_media() {
+                    self.on_media_needed();
+                }
             } else {
                 self.pending_images.push((id, url, image));
             }
@@ -2537,11 +3045,12 @@ impl AppHost {
         self.pending_sso = None;
         self.scheme_job_running = false;
         self.update_check_running = false;
-        // A clean exit commits debounced Drafts now rather than leaving them to the writer
-        // thread's timer.
+        self.save_dirty_snapshots();
+        // A clean exit commits debounced Drafts and sidebar changes now rather than leaving them
+        // to the writer thread's timer.
         for (id, res) in &self.accounts {
             if let Err(err) = res.store.flush_drafts() {
-                tracing::warn!(account = %id, error = %err, "could not flush drafts");
+                tracing::warn!(account = %id, error = %err, "could not save drafts and the sidebar");
             }
         }
         let supervisors: Vec<AccountSupervisor> = self
@@ -3251,19 +3760,10 @@ mod tests {
                 submessages: Vec::new(),
             });
             host.app_state.accounts.push(acct);
-            host.accounts.insert(
-                id.clone(),
-                AccountRes {
-                    store: AccountStore::open(account_db_path(data.path(), id)?)?,
-                    media: MediaCache::open(data.path(), id)?,
-                    realm: Some(realm.clone()),
-                    user_topics: Vec::new(),
-                    supervisor: None,
-                    last_queue_id: None,
-                    media_inflight: BTreeSet::new(),
-                    media_failed: BTreeSet::new(),
-                },
-            );
+            let store = AccountStore::open(account_db_path(data.path(), id)?)?;
+            let media = MediaCache::open(data.path(), id)?;
+            let res = AccountRes::new(store, media, realm.as_str());
+            host.accounts.insert(id.clone(), res);
         }
         host.app_state.active_account = Some(a.clone());
         host.view.sync_from_app_state(&host.app_state);
@@ -3311,15 +3811,15 @@ mod tests {
             Ok(())
         }
 
-        fn fail_fetch(&mut self, id: &AccountId) {
+        fn fail_fetch(&mut self, id: &AccountId, kind: MediaFetchErrorKind) {
             let url = self.upload.clone();
             self.host.on_signal(
                 id.clone(),
                 SyncSignal::MediaFetched {
                     url,
                     result: Err(zsync::MediaFetchError {
-                        kind: zsync::MediaFetchErrorKind::Permanent,
-                        message: "HTTP 404".to_owned(),
+                        kind,
+                        message: "no image".to_owned(),
                     }),
                 },
             );
@@ -3345,7 +3845,7 @@ mod tests {
         // Account B has the image on disk.
         let mut m = media_host()?;
         let (a, b, upload) = (m.a.clone(), m.b.clone(), m.upload.clone());
-        m.fail_fetch(&a);
+        m.fail_fetch(&a, MediaFetchErrorKind::Permanent);
         assert!(m.res(&a).media_failed.contains(&upload));
         m.res(&b).media.put(&upload, PNG)?;
         m.select(&b);
@@ -3356,7 +3856,7 @@ mod tests {
             let mut m = media_host()?;
             let (a, b, upload) = (m.a.clone(), m.b.clone(), m.upload.clone());
             if fail {
-                m.fail_fetch(&a);
+                m.fail_fetch(&a, MediaFetchErrorKind::Permanent);
             } else {
                 m.res(&a).media_inflight.insert(upload.clone());
             }
@@ -3365,6 +3865,242 @@ mod tests {
             assert!(m.res(&b).media_inflight.contains(&upload));
             assert!(m.res(&b).media_failed.is_empty());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn only_passing_media_failures_are_tried_again() -> Result<(), Box<dyn std::error::Error>> {
+        let connected = SyncSignal::ConnectionState(ConnectionState::Connected);
+        for kind in [
+            MediaFetchErrorKind::Transient,
+            MediaFetchErrorKind::Permanent,
+        ] {
+            let mut m = media_host()?;
+            let (a, upload) = (m.a.clone(), m.upload.clone());
+            m.supervise(&a)?;
+            m.fail_fetch(&a, kind);
+            m.host.media_dirty = true;
+            m.host.poll_once();
+            assert!(m.res(&a).media_inflight.is_empty(), "{kind:?}: at once");
+
+            m.host.on_signal(a.clone(), connected.clone());
+            m.host.poll_once();
+            assert_eq!(
+                m.res(&a).media_inflight.contains(&upload),
+                kind == MediaFetchErrorKind::Transient,
+                "{kind:?}: after connecting"
+            );
+        }
+
+        // Bytes that do not decode never will.
+        let mut m = media_host()?;
+        let (a, upload) = (m.a.clone(), m.upload.clone());
+        m.host
+            .decode_media(&a, upload.clone(), b"not an image".to_vec());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !m.res(&a).media_failed.contains(&upload) {
+            assert!(Instant::now() < deadline, "the decode did not fail");
+            m.host.poll_once();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        m.host.on_signal(a.clone(), connected);
+        assert!(m.res(&a).media_failed.contains(&upload));
+        Ok(())
+    }
+
+    /// What the user types and what finishes uploading while a message is on its way belongs to
+    /// the next one, and a failure stays with the Draft that failed.
+    #[test]
+    fn a_send_in_flight_leaves_later_text_and_other_drafts_alone()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        m.supervise(&a)?;
+        let connected = SyncSignal::ConnectionState(ConnectionState::Connected);
+        m.host.on_signal(a.clone(), connected);
+        m.host.poll_once();
+        let Some(key) = m.host.view.active_draft_key() else {
+            panic!("no Draft to write in");
+        };
+        let type_text = |m: &mut MediaHost, text: &str| {
+            m.host.view.composer.body.replace_text(text);
+            m.host.poll_once();
+        };
+        // The way signals arrive, so that the view is redrawn after them.
+        let deliver = |m: &mut MediaHost, signal| {
+            let event = HostEvent::Sync(m.a.clone(), signal);
+            assert!(m.host.events_tx.send(event).is_ok());
+            m.host.poll_once();
+        };
+        type_text(&mut m, "first");
+        m.host.view.submit_draft();
+        m.host.poll_once();
+        assert!(matches!(
+            &m.host.app_state.accounts[0].send_state,
+            zmodel::SendState::Sending { key: k, .. } if *k == key
+        ));
+
+        // The text and the finished upload reach the same round.
+        m.host.view.composer.body.replace_text("first second");
+        deliver(
+            &mut m,
+            SyncSignal::FileUploaded {
+                key: key.clone(),
+                filename: "plan.png".to_owned(),
+                result: Ok("/user_uploads/2/plan.png".to_owned()),
+            },
+        );
+        let link = "[plan.png](/user_uploads/2/plan.png)";
+        let body = m.host.view.composer.body.text.trim_end().to_owned();
+        assert_eq!(body, format!("first second {link}"));
+        let finished = |key: &DraftKey, result| SyncSignal::SendFinished {
+            key: key.clone(),
+            result,
+        };
+        m.host
+            .view
+            .composer
+            .body
+            .replace_text(format!("first second {link} third"));
+        deliver(&mut m, finished(&key, Ok(MessageId(2))));
+        let body = m.host.view.composer.body.text.clone();
+        assert_eq!(body, format!("second {link} third"));
+        assert_eq!(
+            m.host.app_state.accounts[0].drafts.get(&key).map(|d| &d.0),
+            Some(&body)
+        );
+
+        // This one fails while another Conversation, then a new Topic, is open.
+        m.host.view.submit_draft();
+        m.host.poll_once();
+        let other = ConversationKey::channel_topic(ChannelId(5), "elsewhere");
+        m.host
+            .view
+            .pending_actions
+            .push(UiAction::OpenConversation(other));
+        m.host.poll_once();
+        type_text(&mut m, "elsewhere");
+        deliver(&mut m, finished(&key, Err("HTTP 400".to_owned())));
+        assert_eq!(m.host.view.composer.body.text, "elsewhere");
+        let failed = m.host.app_state.accounts[0].send_state.clone();
+        assert!(matches!(&failed, zmodel::SendState::Failed { key: k, .. } if *k == key));
+        let shown = m.host.view.active_draft_key();
+        assert_eq!(
+            failed.for_composer(shown.as_ref()),
+            &zmodel::SendState::Idle
+        );
+        m.host
+            .view
+            .enter_new_topic(ChannelId(5), "general".to_owned());
+        m.host.poll_once();
+        assert!(m.host.view.composer.body.text.is_empty());
+        let shown = m.host.view.active_draft_key();
+        assert_eq!(
+            failed.for_composer(shown.as_ref()),
+            &zmodel::SendState::Idle
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_marks_go_one_at_a_time_and_each_undoes_its_own_messages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        m.supervise(&a)?;
+        let connected = SyncSignal::ConnectionState(ConnectionState::Connected);
+        m.host.on_signal(a.clone(), connected);
+        for (id, channel) in [(11, 5), (12, 6)] {
+            m.host.app_state.accounts[0].unread.add_channel_message(
+                MessageId(id),
+                ChannelId(channel),
+                "t",
+            );
+        }
+        for channel in [5, 6] {
+            let action = UiAction::MarkChannelRead(ChannelId(channel));
+            m.host.reduce_and_run(ModelInput::Ui(action));
+        }
+        let unread = |m: &MediaHost| m.host.app_state.accounts[0].unread.unread_message_ids();
+        assert!(unread(&m).is_empty());
+        assert_eq!(m.res(&a).narrow_flags.len(), 2);
+
+        let finish = |m: &mut MediaHost, result| {
+            let signal = SyncSignal::FlagsUpdated {
+                message_ids: Vec::new(),
+                op: FlagOp::Add,
+                flag: "read".to_owned(),
+                result,
+            };
+            m.host.on_signal(a.clone(), signal);
+        };
+        finish(&mut m, Ok(()));
+        assert!(unread(&m).is_empty());
+        finish(&mut m, Err("HTTP 400".to_owned()));
+        assert_eq!(unread(&m), [MessageId(12)], "the second request's message");
+        assert!(m.res(&m.a.clone()).narrow_flags.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_refusal_from_a_replaced_supervisor_is_ignored() -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        let refused = || SyncSignal::AuthFailed("unauthorized".to_owned());
+        m.supervise(&a)?;
+        m.host.on_signal(a.clone(), refused());
+        assert!(m.res(&a).supervisor.is_some());
+        assert!(m.host.view.sign_in_required.is_empty());
+
+        m.res(&a).supervisor = None;
+        m.host.on_signal(a.clone(), refused());
+        assert_eq!(
+            m.host.view.sign_in_required.get(&a),
+            Some(&m.realm.to_string())
+        );
+        Ok(())
+    }
+
+    /// The Account list can change between the check in [`login`] and the end of the sign-in.
+    #[test]
+    fn finishing_a_sign_in_refuses_an_id_taken_meanwhile() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        let data_dir = m.host.data_dir.clone().unwrap_or_default();
+        let mut index = AccountIndex::load(&data_dir)?;
+        let owner = AccountIndexEntry {
+            account_id: a.clone(),
+            realm_url: m.realm.to_string(),
+            display_name: "Owner".to_owned(),
+            user_id: UserId(8),
+        };
+        index.upsert(owner.clone())?;
+        index.save()?;
+        m.supervise(&a)?;
+
+        let register = r#"{"result":"success","msg":"","queue_id":"q","last_event_id":-1,
+            "zulip_feature_level":400,"user_id":1}"#;
+        m.host.finish_login(LoginSuccess {
+            entry: AccountIndexEntry {
+                realm_url: "https://z0.evil.test/".to_owned(),
+                user_id: UserId(1),
+                ..owner.clone()
+            },
+            register: serde_json::from_str(register)?,
+            client: ZulipClient::new(Credentials {
+                realm_url: m.realm.clone(),
+                username: "media@zune.test".to_owned(),
+                api_key: SecretString::new("M5mediaKEYq1w2e3r4t5y6u7i8o9p0ZX".to_owned()),
+            })?,
+        });
+        assert_eq!(m.host.view.login.error.as_deref(), Some(ID_TAKEN));
+        assert_eq!(AccountIndex::load(&data_dir)?.entries(), [owner]);
+        assert_eq!(m.host.app_state.accounts.len(), 2);
+        let kept = &m.host.app_state.accounts[0];
+        assert!(kept.realm_url == m.realm.as_str() && !kept.messages.is_empty());
+        let supervisor = m.res(&a).supervisor.as_ref();
+        assert!(supervisor.is_some_and(|s| !s.is_stopped()));
         Ok(())
     }
 

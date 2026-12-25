@@ -56,6 +56,11 @@
   "empty.nothing": "Nic tu jeszcze nie ma",
   "empty.nothing_body": "Dodaj organizację, aby zacząć czytać. Piluz przechowuje kopię lokalną, więc zapisane wiadomości można czytać offline.",
 
+  "conversation.jump_to_latest": "Przejdź do najnowszych",
+  "fetch.messages_failed": "Nie udało się wczytać wiadomości.",
+  "fetch.topics_failed": "Nie udało się wczytać niektórych wątków.",
+  "account.signed_out": "Serwer nie akceptuje już tego logowania.",
+
   "message.list": "Wiadomości",
   "message.load_older": "Wczytaj starsze wiadomości",
   "message.star": "Oznacz wiadomość gwiazdką",

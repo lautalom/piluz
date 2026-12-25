@@ -1,0 +1,806 @@
+//! End to end against `zmock`: what the host does when fetches and writes fail, when the
+//! connection or the sign-in goes away, and what it keeps in the local cache meanwhile.
+
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::path::Path;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use app::{AppHost, derive_account_id};
+use rune::{Env, Runtime};
+use zmock::{FEATURE_LEVEL_13_5, Fault, MockConfig, MockServer};
+use zmodel::{
+    AccountId, AccountState, ActiveView, ChannelId, ConnectionState, ConversationKey, DraftKey,
+    DraftText, MESSAGE_WINDOW_CAPACITY, MessageId, UiAction, UserId, UserSummary, VisibilityPolicy,
+};
+use zplatform::{MemorySecretStore, SecretStore};
+use zstore::{
+    AccountIndex, AccountIndexEntry, AccountStore, MediaCache, StoredMessage, account_db_path,
+};
+
+const EMAIL: &str = "recovery@zune.test";
+const API_KEY: &str = "W2recoverKEYq1w2e3r4t5y6u7i8o9p0";
+/// zmock's canned `general` Channel.
+const CHANNEL: ChannelId = ChannelId(5);
+const TOPIC: &str = "recovery";
+const FRIEND: u64 = 11;
+/// The logged-in user.
+const ME: u64 = 10;
+const TIMEOUT: Duration = Duration::from_secs(30);
+const HISTORY: &str = "/api/v1/messages";
+
+fn topic() -> ConversationKey {
+    ConversationKey::channel_topic(CHANNEL, TOPIC)
+}
+
+fn draft_key() -> DraftKey {
+    DraftKey::Conversation(topic())
+}
+
+/// A mock server, a data directory, and what a test needs to sign in to it.
+struct Bench {
+    data: tempfile::TempDir,
+    secrets: Arc<MemorySecretStore>,
+    server: MockServer,
+    /// Last, so the server stops inside its runtime.
+    _rt: tokio::runtime::Runtime,
+}
+
+impl Bench {
+    /// Starts a server whose Topic holds `n` read messages. Returns their IDs too.
+    fn new(n: usize) -> (Self, Vec<u64>) {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let mut config = MockConfig::new(FEATURE_LEVEL_13_5);
+        config.username = EMAIL.to_owned();
+        config.api_key = API_KEY.to_owned();
+        config.poll_wait = Duration::from_millis(500);
+        let server = rt.block_on(MockServer::spawn(config)).expect("zmock");
+        let bench = Self {
+            data: tempfile::tempdir().expect("tempdir"),
+            secrets: Arc::new(MemorySecretStore::new()),
+            server,
+            _rt: rt,
+        };
+        let ids = (0..n).map(|i| bench.post(&format!("seed {i}"))).collect();
+        (bench, ids)
+    }
+
+    fn post(&self, text: &str) -> u64 {
+        let html = format!("<p>{text}</p>");
+        self.server
+            .post_as(FRIEND, "Mock Friend", CHANNEL.0, TOPIC, &html, &["read"])
+    }
+
+    fn realm(&self) -> String {
+        self.server.url().to_string()
+    }
+
+    fn host(&self) -> AppHost {
+        let mut host = AppHost::new_offline(self.data.path().to_path_buf(), self.secrets.clone());
+        host.start_runtime(Some(Arc::new(|| {})));
+        host
+    }
+
+    /// Submits the login form.
+    fn sign_in(&self, host: &mut AppHost) {
+        let login = &mut host.view.login;
+        login.realm_url.replace_text(self.realm());
+        login.email.replace_text(EMAIL);
+        login.api_key.replace_text(API_KEY);
+        let submission = login.submission().expect("form complete");
+        login.submitting = true;
+        host.view.pending_login = Some(submission);
+    }
+
+    /// A signed-in host with the Topic open and its newest messages loaded.
+    fn connect(&self) -> (AppHost, AccountId) {
+        let mut host = self.host();
+        self.sign_in(&mut host);
+        wait(&mut host, "the first sync", |h| {
+            h.view.conversation.key == Some(topic())
+                && settled(h)
+                && !h.view.conversation.messages.is_empty()
+        });
+        let id = active(&host).id.clone();
+        (host, id)
+    }
+
+    /// Another connection to the Account's cache.
+    fn store(&self, id: &AccountId) -> AccountStore {
+        open_store(self.data.path(), id)
+    }
+}
+
+fn open_store(data_dir: &Path, id: &AccountId) -> AccountStore {
+    AccountStore::open(account_db_path(data_dir, id).expect("path")).expect("db")
+}
+
+fn active(host: &AppHost) -> &AccountState {
+    host.app_state.active().expect("an active Account")
+}
+
+fn settled(host: &AppHost) -> bool {
+    host.app_state.active().is_some_and(|a| {
+        a.connection == ConnectionState::Connected && !a.messages.is_awaiting_resync()
+    })
+}
+
+fn wait(host: &mut AppHost, what: &str, done: impl Fn(&AppHost) -> bool) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        host.poll_once();
+        if done(host) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what}: {:?}, login error {:?}",
+            host.app_state.active().map(|a| a.connection),
+            host.view.login.error
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn poll_for(host: &mut AppHost, duration: Duration) {
+    let end = Instant::now() + duration;
+    while Instant::now() < end {
+        host.poll_once();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn act(host: &mut AppHost, action: UiAction) {
+    host.view.pending_actions.push(action);
+    host.poll_once();
+}
+
+fn shown(host: &AppHost) -> Vec<u64> {
+    let messages = &host.view.conversation.messages;
+    messages.iter().map(|m| m.id.0).collect()
+}
+
+fn cached_row(id: u64, text: &str) -> StoredMessage {
+    StoredMessage {
+        id: MessageId(id),
+        conversation: topic(),
+        sender_id: UserId(FRIEND),
+        sender_name: "Mock Friend".to_owned(),
+        timestamp: 1_797_758_100,
+        content_html: format!("<p>{text}</p>"),
+        plain_text: text.to_owned(),
+        flags: vec!["read".to_owned()],
+        last_edit_timestamp: None,
+        reactions: Vec::new(),
+        submessages: Vec::new(),
+    }
+}
+
+fn load_older(before: u64) -> UiAction {
+    UiAction::LoadOlderMessages {
+        conversation: topic(),
+        before_id: MessageId(before),
+    }
+}
+
+fn go_offline(bench: &Bench, host: &mut AppHost) {
+    bench.server.set_blackout(Some(Fault::Status(503)));
+    wait(host, "backoff", |h| {
+        matches!(active(h).connection, ConnectionState::Backoff { .. })
+    });
+}
+
+#[test]
+fn load_older_waits_for_the_server_page_and_drops_what_it_lacks() {
+    let (bench, ids) = Bench::new(130);
+    // Deleted before this client ever connected, and still in its cache.
+    let ghost = ids[70];
+    assert!(bench.server.delete_message_server(ghost));
+    let (mut host, id) = bench.connect();
+    assert_eq!(shown(&host), &ids[80..]);
+
+    // Rows from an old visit, with a gap of messages the cache never saw above them.
+    let mut rows: Vec<_> = ids[..5]
+        .iter()
+        .map(|i| cached_row(*i, "old visit"))
+        .collect();
+    rows.push(cached_row(ghost, "ghostly quagga"));
+    bench.store(&id).upsert_messages(&rows).expect("seed rows");
+    assert_eq!(bench.store(&id).search_fts("quagga", 5).unwrap().len(), 1);
+
+    let delay = Duration::from_millis(400);
+    bench.server.push_fault_for(HISTORY, Fault::Delay(delay));
+    act(&mut host, load_older(ids[80]));
+    poll_for(&mut host, delay / 2);
+    assert_eq!(shown(&host), &ids[80..], "sparse cached rows are not shown");
+
+    wait(&mut host, "the older page", |h| shown(h).len() > 50);
+    let page: Vec<u64> = ids[29..].iter().copied().filter(|i| *i != ghost).collect();
+    assert_eq!(shown(&host), page);
+
+    // The ghost left SQLite and the search index. Rows the page does not cover stay.
+    let store = bench.store(&id);
+    assert!(store.search_fts("quagga", 5).unwrap().is_empty());
+    let cached: Vec<u64> = store
+        .load_recent_messages(&topic(), 200)
+        .unwrap()
+        .iter()
+        .map(|m| m.id.0)
+        .collect();
+    assert!(!cached.contains(&ghost));
+    assert_eq!(cached, [&ids[..5], page.as_slice()].concat());
+}
+
+#[test]
+fn load_older_shows_cached_rows_while_the_server_is_away() {
+    let (bench, ids) = Bench::new(130);
+    let (mut host, id) = bench.connect();
+    let rows: Vec<_> = ids[..80].iter().map(|i| cached_row(*i, "cached")).collect();
+    bench.store(&id).upsert_messages(&rows).expect("seed rows");
+
+    go_offline(&bench, &mut host);
+    act(&mut host, load_older(ids[80]));
+    assert_eq!(shown(&host), &ids[30..], "in the same poll");
+    bench.server.set_blackout(None);
+    wait(&mut host, "the reconnect", settled);
+    drop(host);
+
+    // Without a supervisor nothing will ever answer.
+    let mut host = AppHost::new_offline(bench.data.path().to_path_buf(), bench.secrets.clone());
+    assert_eq!(shown(&host), &ids[80..]);
+    act(&mut host, load_older(ids[80]));
+    assert_eq!(shown(&host), &ids[30..]);
+}
+
+#[test]
+fn a_failed_older_page_falls_back_to_the_cache_and_can_be_retried() {
+    let (bench, ids) = Bench::new(130);
+    let (mut host, id) = bench.connect();
+    let rows = [cached_row(ids[78], "cached"), cached_row(ids[79], "cached")];
+    bench.store(&id).upsert_messages(&rows).expect("seed rows");
+
+    bench.server.push_fault_for(HISTORY, Fault::Status(500));
+    act(&mut host, load_older(ids[80]));
+    wait(&mut host, "the failure", |h| {
+        h.view.conversation.load_failed
+    });
+    assert_eq!(shown(&host), &ids[78..]);
+
+    act(&mut host, UiAction::RetryFailedFetches);
+    wait(&mut host, "the retried page", |h| shown(h) == ids[30..]);
+    assert!(!host.view.conversation.load_failed);
+}
+
+#[test]
+fn failed_feeds_and_topic_lists_recover() {
+    let (bench, ids) = Bench::new(3);
+    let (mut host, _) = bench.connect();
+
+    // A feed comes back by itself with the connection.
+    bench.server.push_fault_for(HISTORY, Fault::Status(500));
+    act(&mut host, UiAction::OpenView(ActiveView::CombinedFeed));
+    wait(&mut host, "the failed feed", |h| {
+        h.view.conversation.load_failed
+    });
+    assert!(!host.view.feed_loading && shown(&host).is_empty());
+    go_offline(&bench, &mut host);
+    bench.server.set_blackout(None);
+    wait(&mut host, "the feed", |h| shown(h).ends_with(&ids));
+    assert!(!host.view.conversation.load_failed);
+
+    // A Topic list comes back with the Retry button.
+    let topics = format!("/api/v1/users/me/{}/topics", CHANNEL.0);
+    bench.server.push_fault_for(&topics, Fault::Status(500));
+    bench.server.expire_all_queues();
+    wait(&mut host, "the failed Topic list", |h| {
+        h.view.sidebar.topics_failed
+    });
+    act(&mut host, UiAction::RetryFailedFetches);
+    wait(&mut host, "the Topic list", |h| {
+        !h.view.sidebar.topics_failed && !h.view.sidebar.channels[0].topics.is_empty()
+    });
+    assert_eq!(bench.server.pending_faults(), 0);
+}
+
+#[test]
+fn refused_flag_and_visibility_changes_are_undone() {
+    let (bench, ids) = Bench::new(2);
+    let (mut host, _) = bench.connect();
+    let unread = bench
+        .server
+        .post_as(FRIEND, "Mock Friend", CHANNEL.0, TOPIC, "<p>new</p>", &[]);
+    wait(&mut host, "an unread message", |h| {
+        shown(h).contains(&unread)
+    });
+
+    let refused =
+        |host: &mut AppHost, path: &str, action: UiAction, changed: fn(&AppHost) -> bool| {
+            assert!(!changed(host), "{path}: changed before the action");
+            bench.server.push_fault_for(path, Fault::Status(400));
+            act(host, action);
+            assert!(changed(host), "{path}: the change shows at once");
+            wait(host, path, |h| active(h).write_error.is_some());
+            assert!(!changed(host), "{path}: the refused change stayed");
+            act(host, UiAction::DismissWriteError);
+        };
+    refused(
+        &mut host,
+        "/api/v1/messages/flags",
+        UiAction::ToggleStar(MessageId(ids[0])),
+        |h| h.view.conversation.messages[0].starred,
+    );
+    refused(
+        &mut host,
+        "/api/v1/user_topics",
+        UiAction::SetTopicVisibility {
+            channel_id: CHANNEL,
+            topic: TOPIC.to_owned(),
+            policy: VisibilityPolicy::Muted,
+        },
+        |h| active(h).unread.is_topic_muted(CHANNEL, TOPIC),
+    );
+    refused(
+        &mut host,
+        "/api/v1/messages/flags/narrow",
+        UiAction::MarkChannelRead(CHANNEL),
+        |h| h.view.sidebar.channels[0].unread == 0,
+    );
+
+    // Accepted ones stay, with a second Channel request right behind the first.
+    act(&mut host, UiAction::MarkChannelRead(CHANNEL));
+    act(&mut host, UiAction::MarkChannelRead(CHANNEL));
+    act(&mut host, UiAction::ToggleStar(MessageId(ids[0])));
+    poll_for(&mut host, Duration::from_millis(300));
+    assert_eq!(active(&host).write_error, None);
+    assert_eq!(host.view.sidebar.channels[0].unread, 0);
+    assert!(host.view.conversation.messages[0].starred);
+}
+
+#[test]
+fn a_restart_event_after_a_failed_poll_leaves_the_account_able_to_send() {
+    let (bench, _) = Bench::new(2);
+    let (mut host, id) = bench.connect();
+    let queue = host.last_queue_id(&id).map(str::to_owned);
+    bench
+        .server
+        .push_fault_for("/api/v1/events", Fault::GatewayStatus(502));
+    wait(&mut host, "backoff", |h| {
+        matches!(active(h).connection, ConnectionState::Backoff { .. })
+    });
+    bench.server.inject_restart();
+    wait(&mut host, "the connection", settled);
+    poll_for(&mut host, Duration::from_millis(700));
+    assert_eq!(active(&host).connection, ConnectionState::Connected);
+    assert_eq!(host.last_queue_id(&id).map(str::to_owned), queue);
+
+    host.view.composer.body.replace_text("sent after a restart");
+    host.poll_once();
+    host.view.submit_draft();
+    wait(&mut host, "the sent message", |h| {
+        h.view
+            .conversation
+            .messages
+            .iter()
+            .any(|m| m.is_mine && m.body.plain_text().contains("sent after a restart"))
+            && active(h).drafts.is_empty()
+    });
+}
+
+#[test]
+fn signing_in_again_keeps_drafts_settings_and_new_topic_names() {
+    let (bench, _) = Bench::new(2);
+    let (mut host, id) = bench.connect();
+    host.view.composer.body.replace_text("half a thought");
+    host.poll_once();
+    act(&mut host, UiAction::SetAutoMarkRead(false));
+    act(
+        &mut host,
+        UiAction::SetNewTopicName {
+            channel_id: CHANNEL,
+            topic: "plans".to_owned(),
+        },
+    );
+    let queue = host.last_queue_id(&id).map(str::to_owned);
+
+    bench.sign_in(&mut host);
+    wait(&mut host, "the second sync", |h| {
+        h.last_queue_id(&id)
+            .is_some_and(|q| Some(q) != queue.as_deref())
+            && settled(h)
+    });
+    assert_eq!(host.app_state.accounts.len(), 1);
+    let acct = active(&host);
+    assert_eq!(acct.id, id);
+    assert_eq!(
+        acct.drafts.get(&draft_key()),
+        Some(&DraftText("half a thought".to_owned()))
+    );
+    assert!(!acct.auto_mark_read);
+    assert_eq!(
+        acct.new_topic_names.get(&CHANNEL).map(String::as_str),
+        Some("plans")
+    );
+    wait(&mut host, "the Topic", |h| {
+        h.view.conversation.key == Some(topic())
+    });
+    assert_eq!(host.view.composer.body.text, "half a thought");
+}
+
+fn entry(id: &AccountId, realm_url: &str, user_id: u64) -> AccountIndexEntry {
+    AccountIndexEntry {
+        account_id: id.clone(),
+        realm_url: realm_url.to_owned(),
+        display_name: "Owner".to_owned(),
+        user_id: UserId(user_id),
+    }
+}
+
+fn save_index(bench: &Bench, entry: AccountIndexEntry) {
+    let mut index = AccountIndex::load(bench.data.path()).expect("index");
+    index.upsert(entry).expect("entry");
+    index.save().expect("saved");
+}
+
+#[test]
+fn a_sign_in_never_takes_over_the_id_of_another_account() {
+    let (bench, _) = Bench::new(2);
+    // Some other Account already has the ID this sign-in would get.
+    let id = derive_account_id(&bench.realm(), ME);
+    let owner = entry(&id, "https://chat.zune.test/", 7);
+    save_index(&bench, owner.clone());
+    bench
+        .store(&id)
+        .set_sync_value("marker", "owner")
+        .expect("marker");
+    // Not valid credentials, so the owner's Account stays offline.
+    bench.secrets.set(id.as_str(), "the owner's key").unwrap();
+
+    let mut host = bench.host();
+    bench.sign_in(&mut host);
+    wait(&mut host, "the refusal", |h| h.view.login.error.is_some());
+    assert!(!host.view.login.submitting);
+    assert_eq!(
+        bench.secrets.get(id.as_str()).unwrap().as_deref(),
+        Some("the owner's key")
+    );
+    assert_eq!(host.app_state.accounts.len(), 1);
+    assert_eq!(active(&host).realm_url, "https://chat.zune.test/");
+    drop(host);
+    assert_eq!(
+        bench.store(&id).sync_value("marker").unwrap().as_deref(),
+        Some("owner")
+    );
+    let index = AccountIndex::load(bench.data.path()).unwrap();
+    assert_eq!(index.entries(), [owner]);
+}
+
+#[test]
+fn signing_in_again_reuses_an_id_from_the_first_scheme() {
+    let (bench, _) = Bench::new(2);
+    let legacy = AccountId("acct-fba510c160b81e4b".to_owned());
+    save_index(&bench, entry(&legacy, &bench.realm(), ME));
+    bench
+        .store(&legacy)
+        .save_draft_debounced(&draft_key(), &DraftText("from before".to_owned()))
+        .expect("draft");
+
+    let (host, id) = bench.connect();
+    assert_eq!(id, legacy);
+    assert_eq!(host.app_state.accounts.len(), 1);
+    assert_eq!(host.view.composer.body.text, "from before");
+    let secret = bench.secrets.get(legacy.as_str()).unwrap();
+    assert!(secret.is_some_and(|s| s.contains(API_KEY)));
+    let index = AccountIndex::load(bench.data.path()).unwrap();
+    assert_eq!(index.entries().len(), 1);
+}
+
+#[test]
+fn a_refused_sign_in_asks_to_sign_in_again() {
+    let (bench, _) = Bench::new(2);
+    let (mut host, id) = bench.connect();
+    bench.server.set_blackout(Some(Fault::Status(401)));
+    wait(&mut host, "the refusal", |h| {
+        h.view.sign_in_required.contains_key(&id)
+            && active(h).connection == ConnectionState::Offline
+    });
+    assert_eq!(host.view.sign_in_required.get(&id), Some(&bench.realm()));
+    assert!(!shown(&host).is_empty(), "saved messages stay readable");
+
+    bench.server.set_blackout(None);
+    bench.sign_in(&mut host);
+    wait(&mut host, "the new sign-in", settled);
+    assert!(host.view.sign_in_required.is_empty());
+}
+
+#[test]
+fn sidebar_changes_are_saved_one_row_at_a_time() {
+    let (bench, _) = Bench::new(2);
+    let (mut host, id) = bench.connect();
+    // Let the snapshot of the first sync reach the disk.
+    let store = bench.store(&id);
+    wait(&mut host, "the first snapshot", |_| {
+        store
+            .load_sidebar_snapshot()
+            .is_ok_and(|s| s.channels.len() == 1 && !s.topics.is_empty())
+    });
+    poll_for(&mut host, Duration::from_millis(500));
+    // The model does not know this user, so any full rewrite would drop the row.
+    let sentinel = UserSummary {
+        id: UserId(999),
+        full_name: "Sentinel".to_owned(),
+        is_bot: false,
+        is_active: true,
+    };
+    store.upsert_user(&sentinel).expect("queued");
+    store.flush_drafts().expect("written");
+
+    bench
+        .server
+        .post_as(77, "Newcomer", CHANNEL.0, "fresh topic", "<p>hi</p>", &[]);
+    let dm = bench
+        .server
+        .post_dm_as(78, "Second Newcomer", &[ME], "<p>hi</p>", &[]);
+    bench.server.set_user_topic_server(CHANNEL.0, TOPIC, 1);
+    bench.server.rename_realm_user(FRIEND, "Renamed Friend");
+    bench.server.create_channel(6, "extra");
+    let dm_key = ConversationKey::direct_message([UserId(78), UserId(ME)]);
+    wait(&mut host, "the events", |h| {
+        let a = active(h);
+        a.dm_conversations.iter().any(|d| d.key == dm_key)
+            && a.unread.is_topic_muted(CHANNEL, TOPIC)
+            && a.users[&UserId(FRIEND)].full_name == "Renamed Friend"
+            && a.channels.contains_key(&ChannelId(6))
+    });
+    drop(host);
+
+    let snap = bench.store(&id).load_sidebar_snapshot().expect("snapshot");
+    let user = |id: u64| {
+        let user = snap.users.iter().find(|u| u.id == UserId(id));
+        user.map(|u| u.full_name.as_str())
+    };
+    assert_eq!(user(999), Some("Sentinel"), "a full rewrite ran");
+    assert_eq!(user(77), Some("Newcomer"));
+    assert_eq!(user(78), Some("User 78"), "as zmock names recipients");
+    assert_eq!(user(FRIEND), Some("Renamed Friend"));
+    assert!(snap.channels.iter().any(|c| c.name == "extra"));
+    let topics = snap
+        .topics
+        .iter()
+        .find(|(c, _)| *c == CHANNEL)
+        .expect("topics");
+    assert!(topics.1.iter().any(|t| t.name == "fresh topic"));
+    let cached_dm = snap
+        .dm_conversations
+        .iter()
+        .find(|d| ConversationKey::direct_message(d.user_ids.iter().copied()) == dm_key);
+    assert_eq!(cached_dm.map(|d| d.max_message_id), Some(MessageId(dm)));
+    assert_eq!(
+        snap.user_topics,
+        [(CHANNEL, TOPIC.to_owned(), VisibilityPolicy::Muted)]
+    );
+}
+
+#[test]
+fn jumping_to_the_latest_messages_works_offline() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let last = MESSAGE_WINDOW_CAPACITY as u64 + 200;
+    let rows: Vec<_> = (1..=last).map(|i| cached_row(i, "cached")).collect();
+    offline_account(data.path(), &rows);
+
+    let mut host = AppHost::new_offline(
+        data.path().to_path_buf(),
+        Arc::new(MemorySecretStore::new()),
+    );
+    while !host.view.conversation.detached {
+        let first = shown(&host)[0];
+        assert!(first > 1, "never detached");
+        act(&mut host, load_older(first));
+    }
+    assert!(!shown(&host).contains(&last));
+    act(&mut host, UiAction::JumpToLatest);
+    assert!(!host.view.conversation.detached);
+    assert_eq!(shown(&host), (last - 49..=last).collect::<Vec<_>>());
+}
+
+/// An Account in `data_dir` that is never online, with `rows` cached and the Topic open.
+fn offline_account(data_dir: &Path, rows: &[StoredMessage]) -> AccountId {
+    let id = AccountId("acct-offline".to_owned());
+    let mut index = AccountIndex::load(data_dir).expect("index");
+    index
+        .upsert(entry(&id, "https://chat.zune.test/", ME))
+        .expect("entry");
+    index.save().expect("saved");
+    let mut store = open_store(data_dir, &id);
+    store.upsert_messages(rows).expect("rows");
+    store
+        .set_sync_value(
+            "active_conversation",
+            &serde_json::to_string(&topic()).expect("json"),
+        )
+        .expect("open Topic");
+    id
+}
+
+/// A GIF of `frames` frames, each `side` by `side` pixels of one colour, without compression:
+/// a clear code before the dictionary would grow keeps every code at 8 bits.
+fn gif(side: u16, frames: u8) -> Vec<u8> {
+    let [lo, hi] = side.to_le_bytes();
+    let mut out = b"GIF89a".to_vec();
+    // A global table of 128 greys.
+    out.extend([lo, hi, lo, hi, 0b1111_0110, 0, 0]);
+    out.extend((0..128u8).flat_map(|i| [i, i, i]));
+    for frame in 0..frames {
+        // A tenth of a second.
+        out.extend([0x21, 0xf9, 4, 0, 10, 0, 0, 0]);
+        out.extend([0x2c, 0, 0, 0, 0, lo, hi, lo, hi, 0, 7]);
+        let mut codes = Vec::new();
+        for i in 0..usize::from(side) * usize::from(side) {
+            if i % 120 == 0 {
+                codes.push(128);
+            }
+            codes.push(frame);
+        }
+        codes.push(129);
+        for block in codes.chunks(255) {
+            out.push(block.len() as u8);
+            out.extend(block);
+        }
+        out.push(0);
+    }
+    out.push(0x3b);
+    out
+}
+
+fn upload_url(n: u64) -> String {
+    format!("https://chat.zune.test/user_uploads/2/{n}.gif")
+}
+
+/// A cached message showing the upload `n`.
+fn image_row(n: u64) -> StoredMessage {
+    StoredMessage {
+        content_html: format!("<p><img src=\"{}\"></p>", upload_url(n)),
+        ..cached_row(n, "image")
+    }
+}
+
+#[test]
+fn an_animation_counts_what_it_really_holds() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let id = offline_account(data.path(), &[image_row(1), image_row(2)]);
+    let media = MediaCache::open(data.path(), &id).expect("media cache");
+    let mut host = AppHost::new_offline(
+        data.path().to_path_buf(),
+        Arc::new(MemorySecretStore::new()),
+    );
+    host.start_runtime(Some(Arc::new(|| {})));
+
+    // Under the streaming limit every frame is decoded: 10 frames of 160 kB.
+    media.put(&upload_url(1), &gif(200, 10)).expect("cached");
+    act(&mut host, UiAction::OpenConversation(topic()));
+    wait(&mut host, "the small animation", |h| {
+        h.view.media.len() == 1
+    });
+    let small = host.view.media_bytes();
+    assert!(small >= 10 * 200 * 200 * 4, "{small}");
+
+    // Over it, the frames are decoded as they play: 24 of them would take 34 MB.
+    media.put(&upload_url(2), &gif(600, 24)).expect("cached");
+    act(&mut host, UiAction::OpenConversation(topic()));
+    wait(&mut host, "the large animation", |h| {
+        h.view.media.len() == 2
+    });
+    let large = host.view.media_bytes() - small;
+    assert!((600 * 600 * 4..16 << 20).contains(&large), "{large}");
+}
+
+#[test]
+fn scrolling_back_to_a_dropped_image_wakes_the_host_to_decode_it() {
+    // 1280 px squares take at least 6.5 MB each, so they do not all fit under the cap.
+    const N: u64 = 14;
+    let data = tempfile::tempdir().expect("tempdir");
+    let rows: Vec<_> = (1..=N).map(image_row).collect();
+    let id = offline_account(data.path(), &rows);
+    let media = MediaCache::open(data.path(), &id).expect("media cache");
+    let image = gif(1280, 1);
+    for n in 1..=N {
+        media.put(&upload_url(n), &image).expect("cached");
+    }
+    let (tx, wakes) = mpsc::channel();
+    let mut host = AppHost::new_offline(
+        data.path().to_path_buf(),
+        Arc::new(MemorySecretStore::new()),
+    );
+    host.start_runtime(Some(Arc::new(move || {
+        let _ = tx.send(());
+    })));
+    let mut ui = Runtime::new(host, app::view, (1000.0, 700.0), Env::new(true, 1.0));
+    // Draws once, then polls only when woken, as the event loop does.
+    let run = |ui: &mut Runtime<AppHost>, what: &str, done: &dyn Fn(&AppHost) -> bool| {
+        let deadline = Instant::now() + TIMEOUT;
+        while !done(&ui.state) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                wakes
+                    .recv_timeout(left.min(Duration::from_secs(10)))
+                    .is_ok(),
+                "no wake for {what}: {} images, {} wanted",
+                ui.state.view.media.len(),
+                ui.state.view.referenced_media_urls().len()
+            );
+            while wakes.try_recv().is_ok() {}
+            ui.update(|host, _tx| {
+                host.poll_once();
+            });
+            ui.frame(1.0 / 60.0);
+        }
+    };
+    ui.frame(1.0 / 60.0);
+    ui.update(|host, _tx| {
+        host.poll_once();
+    });
+    let has = |h: &AppHost, n: u64| h.view.media.contains_key(&upload_url(n));
+    // Everything asked for is decoded, and some of it was dropped to make room.
+    let settled = |h: &AppHost| {
+        let kept = h.view.media.len();
+        kept > 0 && kept < N as usize && h.view.referenced_media_urls().len() == kept
+    };
+    run(&mut ui, "the first images", &settled);
+    assert!(ui.state.view.media_bytes() <= zui::MEDIA_BYTE_CAP);
+    assert!(
+        has(&ui.state, N) && !has(&ui.state, 1),
+        "the oldest was dropped"
+    );
+
+    // Scroll to the top. Nothing else happens: no event, no message, no input to the host.
+    let (x, y) = ui.find("messages").expect("the message list");
+    ui.pointer_move(x, y);
+    for _ in 0..60 {
+        ui.wheel(x, y, 400.0);
+        ui.frame(1.0 / 60.0);
+    }
+    run(&mut ui, "the dropped image", &|h| has(h, 1));
+    assert!(ui.state.view.media_bytes() <= zui::MEDIA_BYTE_CAP);
+}
+
+#[test]
+fn unread_messages_seen_offline_are_marked_read_after_reconnecting() {
+    let (bench, _) = Bench::new(2);
+    let (mut host, _) = bench.connect();
+    host.set_seen_debounce(Duration::from_millis(20));
+    act(&mut host, UiAction::SetAutoMarkRead(true));
+    let unread = bench
+        .server
+        .post_as(FRIEND, "Mock Friend", CHANNEL.0, TOPIC, "<p>new</p>", &[]);
+    wait(&mut host, "an unread message", |h| {
+        shown(h).contains(&unread)
+    });
+    go_offline(&bench, &mut host);
+
+    let mut ui = Runtime::new(host, app::view, (1000.0, 700.0), Env::new(true, 1.0));
+    let pump = |ui: &mut Runtime<AppHost>| {
+        ui.update(|host, _tx| {
+            host.poll_once();
+        });
+        ui.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let is_unread = |h: &AppHost| active(h).unread.is_unread(MessageId(unread));
+    pump(&mut ui);
+    ui.state.set_window_focused(true);
+    for _ in 0..60 {
+        pump(&mut ui);
+    }
+    assert!(is_unread(&ui.state), "nothing is marked read offline");
+
+    bench.server.set_blackout(None);
+    let deadline = Instant::now() + TIMEOUT;
+    while is_unread(&ui.state) {
+        assert!(Instant::now() < deadline, "still unread after reconnecting");
+        pump(&mut ui);
+    }
+}

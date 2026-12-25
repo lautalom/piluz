@@ -19,7 +19,8 @@ use crate::i18n::{self, DEFAULT_LOCALE, Tr, t};
 /// Topics listed per Channel in the sidebar, most recent first.
 pub const SIDEBAR_TOPIC_CAP: usize = 50;
 
-/// How many bytes of decoded pixels [`PiluzViewState::media`] keeps, at four bytes a pixel.
+/// How many bytes of decoded pixels [`PiluzViewState::media`] keeps, counting each image as
+/// [`PiluzViewState::insert_media`] was told.
 pub const MEDIA_BYTE_CAP: usize = 64 * 1024 * 1024;
 
 /// Gives the views access to the [`PiluzViewState`] inside whatever state type the window runs
@@ -33,6 +34,11 @@ pub trait HasViewState: 'static {
     /// poll for that round, so a host that debounces marking them read should take them here
     /// and arm its own timer; an idle window may not poll again until something wakes it.
     fn on_seen_messages_queued(&mut self) {}
+
+    /// Called from the message list when an image dropped for [`MEDIA_BYTE_CAP`] is wanted
+    /// again because its message came on screen. Scrolling alone runs no poll, so a host should
+    /// request [`PiluzViewState::referenced_media_urls`] soon after.
+    fn on_media_needed(&mut self) {}
 }
 
 impl HasViewState for PiluzViewState {
@@ -95,6 +101,8 @@ pub struct SidebarView {
     pub mention_count: usize,
     /// Starred messages, for the Starred badge.
     pub starred_count: usize,
+    /// The Topic list of some Channel could not be loaded.
+    pub topics_failed: bool,
 }
 
 /// One unread Conversation in the Inbox view. `Debug` omits the label, which holds the
@@ -206,6 +214,10 @@ pub struct ConversationView {
     pub topic_muted: bool,
     /// The open Channel Topic's Channel is muted.
     pub channel_muted: bool,
+    /// Paging back dropped the newest messages from the list, so new ones do not show.
+    pub detached: bool,
+    /// Messages of the open Conversation or feed could not be loaded.
+    pub load_failed: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -543,13 +555,21 @@ pub struct PiluzViewState {
     /// When each image in `media` was last inserted or on screen, on `media_clock`. An image
     /// missing here counts as the oldest.
     media_used: BTreeMap<String, u64>,
+    /// The decoded size of each image in `media`, as given to
+    /// [`PiluzViewState::insert_media`]. An image missing here counts four bytes a pixel.
+    media_sizes: BTreeMap<String, usize>,
     media_clock: u64,
     /// Images in the messages last seen on screen, decoded or not.
     media_on_screen: BTreeSet<String>,
     /// Images still referenced but dropped for [`MEDIA_BYTE_CAP`], with their decoded size.
     /// Asking for them again at once would only push others out, so they wait until their
-    /// message is on screen.
+    /// message is on screen, and stay listed until they are inserted again.
     media_over_cap: BTreeMap<String, usize>,
+    /// The images of `media_over_cap` the last visible rows asked for again.
+    media_wanted: BTreeSet<String>,
+    /// Accounts whose sign-in the server no longer accepts, with their Organization's URL. `app`
+    /// keeps the list; the Conversation pane offers to sign in again.
+    pub sign_in_required: BTreeMap<AccountId, String>,
     /// Spoilers the user opened, by message and spoiler position in that message.
     pub open_spoilers: BTreeSet<(MessageId, usize)>,
     /// Channels whose Topic list is collapsed in the sidebar, by Account: two servers can give
@@ -640,9 +660,12 @@ impl Default for PiluzViewState {
             status: StatusView::default(),
             media: BTreeMap::new(),
             media_used: BTreeMap::new(),
+            media_sizes: BTreeMap::new(),
             media_clock: 0,
             media_on_screen: BTreeSet::new(),
             media_over_cap: BTreeMap::new(),
+            media_wanted: BTreeSet::new(),
+            sign_in_required: BTreeMap::new(),
             open_spoilers: BTreeSet::new(),
             collapsed_channels: BTreeMap::new(),
             login: LoginFormState::default(),
@@ -724,6 +747,7 @@ impl fmt::Debug for PiluzViewState {
             .field("status", &self.status)
             .field("media", &self.media.len())
             .field("media_over_cap", &self.media_over_cap.len())
+            .field("sign_in_required", &self.sign_in_required.len())
             .field("open_spoilers", &self.open_spoilers.len())
             .field("collapsed_channels", &self.collapsed_channels)
             .field("login", &self.login)
@@ -780,6 +804,16 @@ fn initials(name: &str) -> String {
     }
 }
 
+/// What [`PiluzViewState::record_visible_rows`] found for the host.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RowsNoted {
+    /// Unread messages were queued to be marked read.
+    pub seen_queued: bool,
+    /// An image dropped for the cap is wanted again.
+    pub media_needed: bool,
+}
+
+/// What an image with one frame takes, at four bytes a pixel.
 fn pixel_bytes(pixels: &Pixels) -> usize {
     let (width, height) = pixels.size();
     (width as usize)
@@ -1092,20 +1126,23 @@ impl PiluzViewState {
     }
 
     /// Records the message list's visible rows and, with auto-mark-read on, queues the unread
-    /// messages among them. Only a Conversation or a feed view records rows. Returns whether
-    /// any message was newly queued.
-    pub(crate) fn record_visible_rows(&mut self, rows: VisibleRows) -> bool {
+    /// messages among them. Only a Conversation or a feed view records rows. Returns what the
+    /// host has to hear about.
+    pub(crate) fn record_visible_rows(&mut self, rows: VisibleRows) -> RowsNoted {
         if self.conversation.key.is_none() && !self.is_feed_view() {
-            return false;
+            return RowsNoted::default();
         }
-        let queued = self.queue_visible_rows(&rows);
-        self.note_media_on_screen(&rows);
+        let seen_queued = self.queue_visible_rows(&rows);
+        let media_needed = self.note_media_on_screen(&rows);
         self.last_visible_rows = Some((self.messages_version, rows));
-        queued
+        RowsNoted {
+            seen_queued,
+            media_needed,
+        }
     }
 
-    /// Queues the unread messages on screen again, as after turning auto-mark-read on, when the
-    /// rows were last measured for the list as it is drawn now.
+    /// Queues the unread messages on screen again, as after turning auto-mark-read on or
+    /// reconnecting, when the rows were last measured for the list as it is drawn now.
     pub fn recheck_visible_rows(&mut self) {
         if !self.auto_mark_read {
             return;
@@ -1210,6 +1247,7 @@ impl PiluzViewState {
             inbox_unread: acct.unread.total_unread_count(),
             mention_count: acct.unread.mention_count(),
             starred_count: acct.starred_ids.len(),
+            topics_failed: !acct.topics_errors.is_empty(),
         }
     }
 
@@ -1246,44 +1284,78 @@ impl PiluzViewState {
     }
 
     /// Stores decoded pixels for `url` and bumps `messages_version`, so message rows that are
-    /// already mounted rebuild and swap their placeholder for the image. Over
-    /// [`MEDIA_BYTE_CAP`], the images least recently inserted or on screen go first, and those on
-    /// screen now go last. An image larger than the cap is not kept, and its message keeps the
-    /// placeholder.
-    pub fn insert_media(&mut self, url: String, pixels: Pixels) {
+    /// already mounted rebuild and swap their placeholder for the image. `decoded_bytes` is what
+    /// the image holds in memory, all frames of an animation included; 0 counts four bytes a
+    /// pixel.
+    ///
+    /// Over [`MEDIA_BYTE_CAP`], the images least recently inserted or on screen go first, then
+    /// those on screen now, and those the open emoji picker lists go last. An image larger than
+    /// the cap is not kept, and its message keeps the placeholder.
+    pub fn insert_media(&mut self, url: String, pixels: Pixels, decoded_bytes: usize) {
+        let bytes = match decoded_bytes {
+            0 => pixel_bytes(&pixels),
+            bytes => bytes,
+        };
         self.media_clock += 1;
         self.media_over_cap.remove(&url);
+        self.media_wanted.remove(&url);
         self.media_used.insert(url.clone(), self.media_clock);
+        self.media_sizes.insert(url.clone(), bytes);
         self.media.insert(url, pixels);
         self.enforce_media_cap(MEDIA_BYTE_CAP);
         self.messages_version = self.messages_version.wrapping_add(1);
     }
 
+    /// What the images in `media` hold in memory, as counted against [`MEDIA_BYTE_CAP`].
+    pub fn media_bytes(&self) -> usize {
+        self.media
+            .keys()
+            .fold(0_usize, |sum, url| sum.saturating_add(self.media_size(url)))
+    }
+
+    /// The decoded size of an image in `media`, or 0 for one that is not there.
+    fn media_size(&self, url: &str) -> usize {
+        self.media.get(url).map_or(0, |px| {
+            self.media_sizes
+                .get(url)
+                .copied()
+                .unwrap_or_else(|| pixel_bytes(px))
+        })
+    }
+
     /// Drops images until `media` holds at most `cap` bytes: first those that could never fit,
     /// so that they do not push the others out, then the least recently used off screen, then
-    /// those on screen.
+    /// those on screen, then those in the open emoji picker.
     fn enforce_media_cap(&mut self, cap: usize) {
-        let mut images: Vec<(bool, bool, u64, String, usize)> = self
+        let mut total = self.media_bytes();
+        if total <= cap {
+            return;
+        }
+        let picker = self.picker_media();
+        let mut images: Vec<(bool, bool, bool, u64, String, usize)> = self
             .media
-            .iter()
-            .map(|(url, px)| {
-                let used = self.media_used.get(url).copied().unwrap_or(0);
-                let bytes = pixel_bytes(px);
-                let on_screen = self.media_on_screen.contains(url);
-                (bytes <= cap, on_screen, used, url.clone(), bytes)
+            .keys()
+            .map(|url| {
+                let bytes = self.media_size(url);
+                (
+                    bytes <= cap,
+                    picker.contains(url),
+                    self.media_on_screen.contains(url),
+                    self.media_used.get(url).copied().unwrap_or(0),
+                    url.clone(),
+                    bytes,
+                )
             })
             .collect();
-        let mut total = images
-            .iter()
-            .fold(0_usize, |sum, (.., bytes)| sum.saturating_add(*bytes));
         images.sort_unstable();
         for (.., url, bytes) in images {
             if total <= cap {
                 break;
             }
-            total -= bytes;
+            total = total.saturating_sub(bytes);
             self.media.remove(&url);
             self.media_used.remove(&url);
+            self.media_sizes.remove(&url);
             self.media_over_cap.insert(url, bytes);
         }
     }
@@ -1297,8 +1369,10 @@ impl PiluzViewState {
         let referenced: BTreeSet<String> = self.all_media_urls().into_iter().collect();
         self.media.retain(|url, _| referenced.contains(url));
         self.media_used.retain(|url, _| referenced.contains(url));
+        self.media_sizes.retain(|url, _| referenced.contains(url));
         self.media_over_cap
             .retain(|url, _| referenced.contains(url));
+        self.media_wanted.retain(|url| referenced.contains(url));
     }
 
     /// Forgets every decoded image. Returns whether any was drawn.
@@ -1306,14 +1380,16 @@ impl PiluzViewState {
         let had_media = !self.media.is_empty();
         self.media.clear();
         self.media_used.clear();
+        self.media_sizes.clear();
         self.media_over_cap.clear();
+        self.media_wanted.clear();
         self.media_on_screen.clear();
         had_media
     }
 
-    /// Marks the images of the messages in `rows` as used now. Those dropped for the cap are
-    /// asked for again, as long as they fit beside the others on screen.
-    fn note_media_on_screen(&mut self, rows: &VisibleRows) {
+    /// Marks the images of the messages in `rows` as used now. Returns whether one dropped for
+    /// the cap is asked for again that the last rows did not ask for.
+    fn note_media_on_screen(&mut self, rows: &VisibleRows) -> bool {
         let urls: BTreeSet<String> = rows
             .overlapping
             .clone()
@@ -1321,49 +1397,87 @@ impl PiluzViewState {
             .flat_map(message_media)
             .collect();
         self.media_clock += 1;
-        let mut on_screen = 0_usize;
         for url in &urls {
-            if let Some(px) = self.media.get(url) {
-                on_screen = on_screen.saturating_add(pixel_bytes(px));
+            if self.media.contains_key(url) {
                 self.media_used.insert(url.clone(), self.media_clock);
             }
         }
-        for url in &urls {
-            if let Some(&bytes) = self.media_over_cap.get(url)
-                && on_screen.saturating_add(bytes) <= MEDIA_BYTE_CAP
-            {
-                on_screen += bytes;
-                self.media_over_cap.remove(url);
+        self.media_on_screen = urls;
+        let wanted = self.wanted_over_cap();
+        let needed = !wanted.is_subset(&self.media_wanted);
+        self.media_wanted = wanted;
+        needed
+    }
+
+    /// The images dropped for [`MEDIA_BYTE_CAP`] that would stay if they were decoded again:
+    /// those in the open emoji picker, then those on screen, as long as they fit beside the
+    /// images of either kind that are still decoded.
+    fn wanted_over_cap(&self) -> BTreeSet<String> {
+        let mut wanted = BTreeSet::new();
+        if self.media_over_cap.is_empty() {
+            return wanted;
+        }
+        let picker = self.picker_media();
+        let on_screen: BTreeSet<String> =
+            self.media_on_screen.difference(&picker).cloned().collect();
+        let mut total = 0_usize;
+        for urls in [&picker, &on_screen] {
+            for url in urls {
+                total = total.saturating_add(self.media_size(url));
+            }
+            for url in urls {
+                if let Some(&bytes) = self.media_over_cap.get(url)
+                    && total.saturating_add(bytes) <= MEDIA_BYTE_CAP
+                {
+                    total += bytes;
+                    wanted.insert(url.clone());
+                }
             }
         }
-        self.media_on_screen = urls;
+        wanted
+    }
+
+    /// Whether an image dropped for [`MEDIA_BYTE_CAP`] is in
+    /// [`PiluzViewState::referenced_media_urls`] again, waiting to be decoded.
+    pub fn wants_dropped_media(&self) -> bool {
+        !self.wanted_over_cap().is_empty()
     }
 
     /// Every image URL the open Conversation's messages reference, each once, in message
     /// order: block images, link preview thumbnails, custom emoji, inline images, and custom
     /// emoji reactions. While the emoji picker is open, the custom emoji it lists follow.
-    /// Images dropped for [`MEDIA_BYTE_CAP`] are left out until their message is on screen, or
-    /// `app` would decode them again on every event.
+    ///
+    /// Images dropped for [`MEDIA_BYTE_CAP`] are left out until their message is on screen or
+    /// the picker lists them, or `app` would decode them again on every event. Even then, one
+    /// that would not fit beside the others on screen stays out.
     pub fn referenced_media_urls(&self) -> Vec<String> {
+        let wanted = self.wanted_over_cap();
         let mut urls = self.all_media_urls();
-        urls.retain(|url| !self.media_over_cap.contains_key(url));
+        urls.retain(|url| !self.media_over_cap.contains_key(url) || wanted.contains(url));
         urls
+    }
+
+    /// The images of the emoji the open picker lists, in the picker's order.
+    fn picker_media_urls(&self) -> Vec<String> {
+        self.picker_emoji()
+            .iter()
+            .filter_map(EmojiEntry::image_url)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn picker_media(&self) -> BTreeSet<String> {
+        self.picker_media_urls().into_iter().collect()
     }
 
     /// [`PiluzViewState::referenced_media_urls`], including the images dropped for the cap.
     fn all_media_urls(&self) -> Vec<String> {
-        let picker = self.picker_emoji();
         let mut seen = BTreeSet::new();
         self.conversation
             .messages
             .iter()
             .flat_map(message_media)
-            .chain(
-                picker
-                    .iter()
-                    .filter_map(EmojiEntry::image_url)
-                    .map(str::to_owned),
-            )
+            .chain(self.picker_media_urls())
             .filter(|url| seen.insert(url.clone()))
             .collect()
     }
@@ -1464,6 +1578,7 @@ fn project_conversation(acct: &AccountState, tr: Tr) -> ConversationView {
                     .iter()
                     .map(|m| project_message(acct, tr, m))
                     .collect(),
+                load_failed: acct.feed_error.is_some(),
                 ..ConversationView::default()
             };
         }
@@ -1501,6 +1616,8 @@ fn project_conversation(acct: &AccountState, tr: Tr) -> ConversationView {
         unread,
         topic_muted,
         channel_muted,
+        detached: acct.detached_from_live,
+        load_failed: acct.history_error.is_some(),
     }
 }
 
@@ -1682,7 +1799,7 @@ mod tests {
         let shown = view.referenced_media_urls();
         assert!(shown.len() > 1);
         for url in shown.iter().cloned().chain(["gone".to_owned()]) {
-            view.insert_media(url, square(1));
+            view.insert_media(url, square(1), 0);
         }
         let version = view.messages_version;
         view.sync_from_app_state(&app);
@@ -1704,24 +1821,24 @@ mod tests {
         // 16 MiB each, so four fit.
         let mut view = view_with_images(6);
         for i in 1..=5 {
-            view.insert_media(format!("u{i}"), square(2048));
+            view.insert_media(format!("u{i}"), square(2048), 0);
             assert!(media_bytes(&view) <= MEDIA_BYTE_CAP);
         }
         assert_eq!(kept(&view), ["u2", "u3", "u4", "u5"], "the oldest goes");
 
         // On screen counts as used.
         view.record_visible_rows(showing(2));
-        view.insert_media("u6".to_owned(), square(2048));
+        view.insert_media("u6".to_owned(), square(2048), 0);
         assert_eq!(kept(&view), ["u2", "u4", "u5", "u6"]);
 
         // Images arriving for messages off screen never replace the one on screen.
         for url in ["u1", "u3", "u4", "u5"] {
-            view.insert_media(url.to_owned(), square(2048));
+            view.insert_media(url.to_owned(), square(2048), 0);
         }
         assert_eq!(kept(&view), ["u2", "u3", "u4", "u5"]);
 
         // One image over the cap does not push out the others.
-        view.insert_media("u1".to_owned(), square(4097));
+        view.insert_media("u1".to_owned(), square(4097), 0);
         assert_eq!(kept(&view), ["u2", "u3", "u4", "u5"]);
         assert!(media_bytes(&view) <= MEDIA_BYTE_CAP);
     }
@@ -1731,7 +1848,7 @@ mod tests {
         let mut view = view_with_images(5);
         assert_eq!(view.referenced_media_urls(), ["u1", "u2", "u3", "u4", "u5"]);
         for i in 1..=5 {
-            view.insert_media(format!("u{i}"), square(2048));
+            view.insert_media(format!("u{i}"), square(2048), 0);
         }
         let wanted = |view: &PiluzViewState| view.referenced_media_urls().contains(&"u1".into());
         assert!(!wanted(&view), "or `app` would decode it on every event");
@@ -1740,16 +1857,101 @@ mod tests {
         assert!(!wanted(&view));
         view.record_visible_rows(showing(1));
         assert!(wanted(&view));
-        view.insert_media("u1".to_owned(), square(2048));
+        view.insert_media("u1".to_owned(), square(2048), 0);
         assert_eq!(kept(&view), ["u1", "u3", "u4", "u5"]);
 
         // An image that can never fit is not asked for again.
-        view.insert_media("u2".to_owned(), square(4097));
+        view.insert_media("u2".to_owned(), square(4097), 0);
         view.record_visible_rows(showing(2));
         assert!(!view.referenced_media_urls().contains(&"u2".to_owned()));
 
         view.clear_media();
         assert_eq!(view.referenced_media_urls().len(), 5);
+    }
+
+    #[test]
+    fn an_animation_counts_every_frame_against_the_cap() {
+        let mut view = view_with_images(3);
+        let megabytes = |n: usize| n * 1024 * 1024;
+        view.insert_media("u1".to_owned(), square(8), megabytes(40));
+        view.insert_media("u2".to_owned(), square(8), megabytes(20));
+        assert_eq!(view.media_bytes(), megabytes(60));
+        view.insert_media("u3".to_owned(), square(8), megabytes(30));
+        assert_eq!(kept(&view), ["u2", "u3"]);
+        assert_eq!(view.media_bytes(), megabytes(50));
+
+        // Its real size decides whether it can come back, too.
+        view.record_visible_rows(showing(1));
+        assert!(view.referenced_media_urls().contains(&"u1".to_owned()));
+        view.insert_media("u1".to_owned(), square(8), megabytes(70));
+        view.record_visible_rows(showing(1));
+        assert!(!view.referenced_media_urls().contains(&"u1".to_owned()));
+        assert!(!view.wants_dropped_media());
+    }
+
+    #[test]
+    fn a_dropped_image_is_wanted_until_it_is_back() {
+        let mut view = view_with_images(5);
+        for i in 1..=5 {
+            view.insert_media(format!("u{i}"), square(2048), 0);
+        }
+        assert!(!view.wants_dropped_media());
+        let noted = view.record_visible_rows(showing(1));
+        assert!(noted.media_needed, "the host has to hear about it");
+        assert!(view.wants_dropped_media());
+
+        // The rows are measured again before the image is decoded.
+        assert!(!view.record_visible_rows(showing(1)).media_needed);
+        assert!(view.referenced_media_urls().contains(&"u1".to_owned()));
+
+        // It leaves the screen, so decoding it would push out an image that is needed more.
+        assert!(!view.record_visible_rows(showing(5)).media_needed);
+        assert!(!view.referenced_media_urls().contains(&"u1".to_owned()));
+        assert!(view.record_visible_rows(showing(1)).media_needed);
+
+        view.insert_media("u1".to_owned(), square(2048), 0);
+        assert!(!view.wants_dropped_media());
+        assert!(view.media.contains_key("u1"));
+    }
+
+    #[test]
+    fn the_emoji_pickers_images_go_last_and_come_back_first() {
+        let mut view = view_with_images(5);
+        let emoji = |i: usize| format!("https://chat.zune.test/emoji/{i}.png");
+        view.composer.sources.custom_emoji = (0..2)
+            .map(|i| crate::CustomEmojiEntry {
+                id: i.to_string(),
+                name: format!("shipit{i}"),
+                image_url: Some(emoji(i)),
+            })
+            .collect();
+        view.open_emoji_picker(crate::EmojiPickerTarget::Composer);
+        if let Some(picker) = &mut view.emoji_picker {
+            picker.search.replace_text("shipit");
+        }
+        let listed = view.picker_media();
+        assert_eq!(listed, BTreeSet::from([emoji(0), emoji(1)]));
+
+        view.insert_media(emoji(0), square(2048), 0);
+        view.insert_media(emoji(1), square(2048), 0);
+        view.record_visible_rows(showing(1));
+        for i in 1..=5 {
+            view.insert_media(format!("u{i}"), square(2048), 0);
+        }
+        assert!(view.media.contains_key(&emoji(0)) && view.media.contains_key(&emoji(1)));
+        assert!(view.media.contains_key("u1"), "on screen");
+
+        // Reopened after its images were dropped, the picker asks for them again.
+        let picker = view.emoji_picker.take();
+        view.insert_media("u2".to_owned(), square(2048), 0);
+        view.insert_media("u3".to_owned(), square(2048), 0);
+        view.insert_media("u4".to_owned(), square(2048), 0);
+        assert!(!view.media.contains_key(&emoji(0)));
+        assert!(!view.wants_dropped_media());
+        view.emoji_picker = picker;
+        assert!(view.wants_dropped_media());
+        let urls = view.referenced_media_urls();
+        assert!(urls.contains(&emoji(0)) && urls.contains(&emoji(1)));
     }
 
     #[test]

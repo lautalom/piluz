@@ -56,6 +56,11 @@
   "empty.nothing": "Burada henüz bir şey yok",
   "empty.nothing_body": "Okumaya başlamak için bir kuruluş ekleyin. Piluz yerel bir kopya tutar, böylece kayıtlı mesajlar çevrimdışıyken de okunabilir.",
 
+  "conversation.jump_to_latest": "En yenilere git",
+  "fetch.messages_failed": "Mesajlar yüklenemedi.",
+  "fetch.topics_failed": "Bazı konular yüklenemedi.",
+  "account.signed_out": "Sunucu bu girişi artık kabul etmiyor.",
+
   "message.list": "Mesajlar",
   "message.load_older": "Daha eski mesajları yükle",
   "message.star": "Mesajı yıldızla",

@@ -56,6 +56,11 @@
   "empty.nothing": "这里还什么都没有",
   "empty.nothing_body": "添加一个组织即可开始阅读。Piluz 会保留本地副本，离线时也能阅读已保存的消息。",
 
+  "conversation.jump_to_latest": "跳到最新消息",
+  "fetch.messages_failed": "无法加载消息。",
+  "fetch.topics_failed": "无法加载部分话题。",
+  "account.signed_out": "服务器不再接受此登录信息。",
+
   "message.list": "消息",
   "message.load_older": "加载更早的消息",
   "message.star": "为消息加星标",

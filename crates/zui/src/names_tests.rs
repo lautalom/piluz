@@ -93,7 +93,7 @@ fn reaction_images_are_referenced_once_and_drawn_once_decoded() {
     let pixels = Pixels::from_rgba(1, 1, vec![255; 4]);
     for (url, i) in [(shipit_url(), shipit), (CDN.to_owned(), retired)] {
         assert!(live.rt.find(&pill(i, "emoji-img")).is_none());
-        live.rt.state.insert_media(url, pixels.clone());
+        live.rt.state.insert_media(url, pixels.clone(), 0);
         live.sync();
         assert!(live.rt.find(&pill(i, "emoji-img")).is_some());
         assert!(live.rt.find(&pill(i, "emoji")).is_none());
@@ -124,7 +124,8 @@ fn the_open_picker_references_and_draws_custom_emoji_images() {
     assert!(live.rt.find(&cell("emoji-img")).is_none());
 
     let pixels = Pixels::from_rgba(1, 1, vec![255; 4]);
-    live.rt.update(move |s, _tx| s.insert_media(parrot, pixels));
+    live.rt
+        .update(move |s, _tx| s.insert_media(parrot, pixels, 0));
     live.rt.frame(1.0 / 60.0);
     assert!(live.rt.find(&cell("emoji-img")).is_some());
     assert!(live.rt.find(&cell("glyph")).is_none());

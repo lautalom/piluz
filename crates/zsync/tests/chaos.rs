@@ -104,7 +104,7 @@ fn registrations(signals: &[SyncSignal]) -> Vec<&zapi::RegisterResponse> {
     signals
         .iter()
         .filter_map(|s| match s {
-            SyncSignal::Registered(reg) => Some(&**reg),
+            SyncSignal::Registered { response, .. } => Some(&**response),
             _ => None,
         })
         .collect()
@@ -587,7 +587,7 @@ async fn queue_expiry_drops_stale_fetches() -> TestResult {
         signals[expired_at + 1..]
             .iter()
             .find(|s| !matches!(s, SyncSignal::ConnectionState(_))),
-        Some(SyncSignal::Registered(_))
+        Some(SyncSignal::Registered { .. })
     ));
     tokio::time::timeout(WAIT, sup.shutdown()).await?;
     rec.finish().await?;
@@ -698,7 +698,10 @@ async fn outage_scenario() -> TestResult {
     let cap_ms = sync.max_backoff.as_millis() as u64;
     assert!(waits.iter().all(|(_, ms)| *ms <= cap_ms), "{waits:?}");
     assert_eq!(
-        count(&outage_signals, |s| matches!(s, SyncSignal::Registered(_))),
+        count(&outage_signals, |s| matches!(
+            s,
+            SyncSignal::Registered { .. }
+        )),
         0
     );
 
@@ -708,7 +711,7 @@ async fn outage_scenario() -> TestResult {
             let reg = regs.get(1).copied().cloned()?;
             let after = sig
                 .iter()
-                .rposition(|s| matches!(s, SyncSignal::Registered(_)))?;
+                .rposition(|s| matches!(s, SyncSignal::Registered { .. }))?;
             sig[after..].iter().any(is_connected).then_some(reg)
         })
         .await?;
@@ -721,7 +724,7 @@ async fn outage_scenario() -> TestResult {
         + mark;
     let registered_at = signals
         .iter()
-        .rposition(|s| matches!(s, SyncSignal::Registered(_)))
+        .rposition(|s| matches!(s, SyncSignal::Registered { .. }))
         .ok_or("no Registered")?;
     assert!(expired_at < registered_at);
     assert_eq!(
@@ -801,7 +804,7 @@ fn check_generations(signals: &[SyncSignal]) -> Result<usize, String> {
     let mut seen = HashSet::new();
     for signal in signals {
         match signal {
-            SyncSignal::Registered(reg) => {
+            SyncSignal::Registered { response: reg, .. } => {
                 generations += 1;
                 next_id = Some(reg.last_event_id + 1);
                 awaiting_register = false;

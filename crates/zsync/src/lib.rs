@@ -133,9 +133,11 @@ pub enum SyncCommand {
     },
     /// `GET /messages` for a feed view such as the Combined Feed, Starred, Mentions, or a
     /// search. Reports [`SyncSignal::FeedLoaded`] or [`SyncSignal::FeedFailed`] with the same
-    /// `view`.
+    /// `view` and `generation`, so the caller can tell an answer to an earlier request for the
+    /// view from the answer to the latest one.
     FetchFeed {
         view: ActiveView,
+        generation: u64,
         query: GetMessagesQuery,
     },
     /// `GET /users/me/{channel_id}/topics`. Reports [`SyncSignal::TopicsLoaded`] or
@@ -191,11 +193,13 @@ pub enum SyncCommand {
     /// more matching messages after the last one it processed. Pages after the first start
     /// just after that message. Reports one [`SyncSignal::FlagsUpdated`].
     MarkFlagsForNarrow { request: FlagsForNarrowRequest },
-    /// `POST /user_topics`. Reports [`SyncSignal::UserTopicUpdated`].
+    /// `POST /user_topics`. Reports [`SyncSignal::UserTopicUpdated`] with the same
+    /// `previous_policy`, which is what the caller goes back to when the server refuses.
     UpdateUserTopic {
         channel_id: ChannelId,
         topic: String,
         policy: VisibilityPolicy,
+        previous_policy: VisibilityPolicy,
     },
     /// `POST /submessage` for a poll or todo widget; `content` is a JSON string. Reports
     /// [`SyncSignal::SubmessagePosted`].
@@ -220,9 +224,14 @@ impl fmt::Debug for SyncCommand {
                 .field("conversation", conversation)
                 .field("query", query)
                 .finish(),
-            Self::FetchFeed { view, query } => f
+            Self::FetchFeed {
+                view,
+                generation,
+                query,
+            } => f
                 .debug_struct("FetchFeed")
                 .field("view", view)
+                .field("generation", generation)
                 .field("anchor", &query.anchor)
                 .field("num_before", &query.num_before)
                 .field("num_after", &query.num_after)
@@ -311,11 +320,13 @@ impl fmt::Debug for SyncCommand {
                 channel_id,
                 topic,
                 policy,
+                previous_policy,
             } => f
                 .debug_struct("UpdateUserTopic")
                 .field("channel_id", channel_id)
                 .field("topic_len", &topic.len())
                 .field("policy", policy)
+                .field("previous_policy", previous_policy)
                 .finish(),
             Self::PostSubmessage {
                 message_id,
@@ -407,34 +418,50 @@ impl fmt::Debug for ConversationIds<'_> {
 /// Reports from a supervisor, tagged with the Account on the shared channel.
 ///
 /// `Debug` prints sizes and IDs only: no media or upload URLs, no bytes, no filenames, no
-/// message content, and no search queries. The failed-fetch signals also leave out the Topic
-/// name. Every error text comes from [`safe_write_error`] or is fixed.
+/// message content, and no search queries. The failed-fetch signals and `UserTopicUpdated` also
+/// leave out the Topic name. Every error text comes from [`safe_write_error`] or is fixed.
 #[derive(Clone, PartialEq)]
 // `Event` (about 360 bytes) is the largest variant and also the most frequent one, so
 // boxing it would cost an allocation per event to shrink the rare signals.
 #[allow(clippy::large_enum_variant)]
 pub enum SyncSignal {
-    /// Boxed: a `RegisterResponse` is far larger than any other variant and arrives once per
-    /// queue.
-    Registered(Box<RegisterResponse>),
+    /// A queue is registered and its snapshot is in `response`.
+    ///
+    /// `planned_replacement` is true when this queue took over from one that still worked, after
+    /// a server upgrade, and every event of the old queue was delivered first. What the caller
+    /// has loaded is then still complete. It is false for the first queue, after an expiry, and
+    /// when the old queue could not be read to its end, because messages can be missing.
+    Registered {
+        /// Boxed: a `RegisterResponse` is far larger than any other variant and arrives once
+        /// per queue.
+        response: Box<RegisterResponse>,
+        planned_replacement: bool,
+    },
     Event(ZulipEventEnvelope),
+    /// The result of [`SyncCommand::FetchHistory`] for `conversation`. `before_id` is the
+    /// message the query was anchored at: `Some` for an older page, `None` for the newest one.
     HistoryLoaded {
         conversation: ConversationKey,
+        before_id: Option<MessageId>,
         response: GetMessagesResponse,
     },
-    /// A [`SyncCommand::FetchHistory`] for `conversation` failed.
+    /// A [`SyncCommand::FetchHistory`] for `conversation` failed. `before_id` is as in
+    /// `HistoryLoaded`.
     HistoryFailed {
         conversation: ConversationKey,
+        before_id: Option<MessageId>,
         error: String,
     },
     /// The result of [`SyncCommand::FetchFeed`] for `view`.
     FeedLoaded {
         view: ActiveView,
+        generation: u64,
         response: GetMessagesResponse,
     },
     /// A [`SyncCommand::FetchFeed`] for `view` failed.
     FeedFailed {
         view: ActiveView,
+        generation: u64,
         error: String,
     },
     TopicsLoaded {
@@ -481,11 +508,18 @@ pub enum SyncSignal {
         result: Result<String, String>,
     },
     /// The result of [`SyncCommand::MarkFlags`] or [`SyncCommand::MarkFlagsForNarrow`].
+    /// `message_ids` is empty for the latter, whose messages only the server knows.
     FlagsUpdated {
+        message_ids: Vec<MessageId>,
+        op: FlagOp,
+        flag: String,
         result: Result<(), String>,
     },
     /// The result of [`SyncCommand::UpdateUserTopic`].
     UserTopicUpdated {
+        channel_id: ChannelId,
+        topic: String,
+        previous_policy: VisibilityPolicy,
         result: Result<(), String>,
     },
     /// The result of [`SyncCommand::PostSubmessage`].
@@ -502,53 +536,77 @@ pub enum SyncSignal {
     /// Registering or polling for events failed. The text comes from [`safe_write_error`],
     /// without any server text. Failed commands have their own signals.
     Error(String),
+    /// The credentials do not work any more, or a proxy keeps answering 401, and the supervisor
+    /// is stopping: only a new sign-in helps. The text comes from [`safe_write_error`]. The
+    /// failures of unfinished commands came before this, and
+    /// [`ConnectionState::Offline`] follows.
+    AuthFailed(String),
     ConnectionState(ConnectionState),
 }
 
 impl fmt::Debug for SyncSignal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Registered(reg) => f
+            Self::Registered {
+                response,
+                planned_replacement,
+            } => f
                 .debug_struct("Registered")
-                .field("zulip_feature_level", &reg.zulip_feature_level)
-                .field("last_event_id", &reg.last_event_id)
+                .field("zulip_feature_level", &response.zulip_feature_level)
+                .field("last_event_id", &response.last_event_id)
+                .field("planned_replacement", planned_replacement)
                 .finish_non_exhaustive(),
             Self::Event(envelope) => f.debug_tuple("Event").field(envelope).finish(),
             Self::HistoryLoaded {
                 conversation,
+                before_id,
                 response,
             } => f
                 .debug_struct("HistoryLoaded")
                 .field("conversation", conversation)
+                .field("before_id", before_id)
                 .field("messages", &response.messages.len())
                 .field("found_oldest", &response.found_oldest)
                 .field("found_newest", &response.found_newest)
                 .finish(),
             Self::HistoryFailed {
                 conversation,
+                before_id,
                 error,
             } => f
                 .debug_struct("HistoryFailed")
                 .field("conversation", &ConversationIds(conversation))
+                .field("before_id", before_id)
                 .field("error", error)
                 .finish(),
-            Self::FeedFailed { view, error } => {
+            Self::FeedFailed {
+                view,
+                generation,
+                error,
+            } => {
                 let mut out = f.debug_struct("FeedFailed");
                 match view {
                     ActiveView::Conversation(conv) => out.field("view", &ConversationIds(conv)),
                     // `ActiveView` prints only the length of a search query.
                     other => out.field("view", other),
                 };
-                out.field("error", error).finish()
+                out.field("generation", generation)
+                    .field("error", error)
+                    .finish()
             }
             Self::TopicsFailed { channel_id, error } => f
                 .debug_struct("TopicsFailed")
                 .field("channel_id", channel_id)
                 .field("error", error)
                 .finish(),
-            Self::FeedLoaded { view, response } => f
+            Self::FeedLoaded {
+                view,
+                generation,
+                response,
+            } => f
                 .debug_struct("FeedLoaded")
                 .field("view", view)
+                .field("generation", generation)
                 .field("messages", &response.messages.len())
                 .field("found_oldest", &response.found_oldest)
                 .field("found_newest", &response.found_newest)
@@ -610,12 +668,28 @@ impl fmt::Debug for SyncSignal {
                     .field("url_len", &result)
                     .finish()
             }
-            Self::FlagsUpdated { result } => f
+            Self::FlagsUpdated {
+                message_ids,
+                op,
+                flag,
+                result,
+            } => f
                 .debug_struct("FlagsUpdated")
+                .field("messages", &message_ids.len())
+                .field("op", op)
+                .field("flag", flag)
                 .field("result", result)
                 .finish(),
-            Self::UserTopicUpdated { result } => f
+            Self::UserTopicUpdated {
+                channel_id,
+                topic,
+                previous_policy,
+                result,
+            } => f
                 .debug_struct("UserTopicUpdated")
+                .field("channel_id", channel_id)
+                .field("topic_len", &topic.len())
+                .field("previous_policy", previous_policy)
                 .field("result", result)
                 .finish(),
             Self::SubmessagePosted { message_id, result } => f
@@ -625,6 +699,7 @@ impl fmt::Debug for SyncSignal {
                 .finish(),
             Self::QueueExpired => f.write_str("QueueExpired"),
             Self::Error(err) => f.debug_tuple("Error").field(err).finish(),
+            Self::AuthFailed(err) => f.debug_tuple("AuthFailed").field(err).finish(),
             Self::ConnectionState(state) => f.debug_tuple("ConnectionState").field(state).finish(),
         }
     }
@@ -755,6 +830,12 @@ impl AccountSupervisor {
 
     pub fn is_finished(&self) -> bool {
         self.task.is_finished()
+    }
+
+    /// Whether the loop stopped taking commands: [`send`](Self::send) fails from now on. True
+    /// before [`SyncSignal::AuthFailed`] is sent.
+    pub fn is_stopped(&self) -> bool {
+        self.commands.is_closed()
     }
 
     /// Asks the loop to abort its fetches and writes, delete its queue, and stop, then waits
@@ -908,17 +989,33 @@ struct Loop {
     unconfirmed_401s: u32,
 }
 
+/// The message a history query is anchored at, which is the oldest one loaded when it asks for an
+/// older page.
+fn before_id(query: &GetMessagesQuery) -> Option<MessageId> {
+    match query.anchor {
+        Anchor::Message(id) => Some(MessageId(id)),
+        _ => None,
+    }
+}
+
 /// The signal that reports `command` as failed with `error`, or `None` for the commands that
 /// report nothing.
 fn failure(command: &SyncCommand, error: &str) -> Option<SyncSignal> {
     let err = || error.to_owned();
     Some(match command {
-        SyncCommand::FetchHistory { conversation, .. } => SyncSignal::HistoryFailed {
+        SyncCommand::FetchHistory {
+            conversation,
+            query,
+        } => SyncSignal::HistoryFailed {
             conversation: conversation.clone(),
+            before_id: before_id(query),
             error: err(),
         },
-        SyncCommand::FetchFeed { view, .. } => SyncSignal::FeedFailed {
+        SyncCommand::FetchFeed {
+            view, generation, ..
+        } => SyncSignal::FeedFailed {
             view: view.clone(),
+            generation: *generation,
             error: err(),
         },
         SyncCommand::FetchChannelTopics { channel_id, .. } => SyncSignal::TopicsFailed {
@@ -956,10 +1053,33 @@ fn failure(command: &SyncCommand, error: &str) -> Option<SyncSignal> {
             filename: filename.clone(),
             result: Err(err()),
         },
-        SyncCommand::MarkFlags { .. } | SyncCommand::MarkFlagsForNarrow { .. } => {
-            SyncSignal::FlagsUpdated { result: Err(err()) }
-        }
-        SyncCommand::UpdateUserTopic { .. } => SyncSignal::UserTopicUpdated { result: Err(err()) },
+        SyncCommand::MarkFlags {
+            message_ids,
+            op,
+            flag,
+        } => SyncSignal::FlagsUpdated {
+            message_ids: message_ids.clone(),
+            op: *op,
+            flag: flag.clone(),
+            result: Err(err()),
+        },
+        SyncCommand::MarkFlagsForNarrow { request } => SyncSignal::FlagsUpdated {
+            message_ids: Vec::new(),
+            op: request.op,
+            flag: request.flag.clone(),
+            result: Err(err()),
+        },
+        SyncCommand::UpdateUserTopic {
+            channel_id,
+            topic,
+            previous_policy,
+            ..
+        } => SyncSignal::UserTopicUpdated {
+            channel_id: *channel_id,
+            topic: topic.clone(),
+            previous_policy: *previous_policy,
+            result: Err(err()),
+        },
         SyncCommand::PostSubmessage { message_id, .. } => SyncSignal::SubmessagePosted {
             message_id: *message_id,
             result: Err(err()),
@@ -985,6 +1105,7 @@ async fn run_fetch(
             Ok(response) => (
                 SyncSignal::HistoryLoaded {
                     conversation,
+                    before_id: before_id(&query),
                     response,
                 },
                 None,
@@ -992,16 +1113,29 @@ async fn run_fetch(
             Err(err) => (
                 SyncSignal::HistoryFailed {
                     conversation,
+                    before_id: before_id(&query),
                     error: safe_write_error(&err),
                 },
                 Some(err),
             ),
         },
-        SyncCommand::FetchFeed { view, query } => match client.get_messages(&query).await {
-            Ok(response) => (SyncSignal::FeedLoaded { view, response }, None),
+        SyncCommand::FetchFeed {
+            view,
+            generation,
+            query,
+        } => match client.get_messages(&query).await {
+            Ok(response) => (
+                SyncSignal::FeedLoaded {
+                    view,
+                    generation,
+                    response,
+                },
+                None,
+            ),
             Err(err) => (
                 SyncSignal::FeedFailed {
                     view,
+                    generation,
                     error: safe_write_error(&err),
                 },
                 Some(err),
@@ -1181,24 +1315,42 @@ async fn run_write(
                 .update_message_flags(&ids, op, &flag)
                 .await
                 .map_err(|err| safe_write_error(&err));
-            SyncSignal::FlagsUpdated { result }
+            SyncSignal::FlagsUpdated {
+                message_ids,
+                op,
+                flag,
+                result,
+            }
         }
         SyncCommand::MarkFlagsForNarrow { request } => {
+            let op = request.op;
+            let flag = request.flag.clone();
             let result = mark_flags_for_narrow(&client, request)
                 .await
                 .map_err(|err| safe_write_error(&err));
-            SyncSignal::FlagsUpdated { result }
+            SyncSignal::FlagsUpdated {
+                message_ids: Vec::new(),
+                op,
+                flag,
+                result,
+            }
         }
         SyncCommand::UpdateUserTopic {
             channel_id,
             topic,
             policy,
+            previous_policy,
         } => {
             let result = client
                 .update_user_topic(channel_id.0, &topic, policy.as_api())
                 .await
                 .map_err(|err| safe_write_error(&err));
-            SyncSignal::UserTopicUpdated { result }
+            SyncSignal::UserTopicUpdated {
+                channel_id,
+                topic,
+                previous_policy,
+                result,
+            }
         }
         SyncCommand::PostSubmessage {
             message_id,
@@ -1438,6 +1590,9 @@ impl Loop {
         };
         if is_fatal(&err) || self.unconfirmed_401s >= MAX_UNCONFIRMED_401S {
             self.fail_unfinished().await;
+            if matches!(err, ApiError::Unauthorized | ApiError::ProxyUnauthorized) {
+                let _ = self.emit(SyncSignal::AuthFailed(safe_write_error(&err)));
+            }
             let _ = self.emit(SyncSignal::ConnectionState(ConnectionState::Offline));
             return Flow::Stop;
         }
@@ -1485,8 +1640,9 @@ impl Loop {
             if let Flow::Stop = self.emit(SyncSignal::Event(envelope)) {
                 return None;
             }
-            // The queue survived the restart, so nothing is offline. Say so again: `zmodel`
-            // leaves `Connected` when it sees this event.
+            // The queue survived the restart, so the Account is still connected. `zmodel` keeps
+            // its state on this event; saying so again only tells receivers that watch
+            // `ConnectionState` that the restart is over.
             if restarted
                 && let Flow::Stop =
                     self.emit(SyncSignal::ConnectionState(ConnectionState::Connected))
@@ -1520,11 +1676,12 @@ impl Loop {
         let mut attempt: u32 = 0;
         // Expiries in a row of queues that were not healthy (see the expiry arm below).
         let mut consecutive_queue_expiries: u32 = 0;
-        // A queue registered to replace one that still works, after a server upgrade.
-        let mut replacement: Option<RegisterResponse> = None;
+        // A queue registered to replace one that still works, after a server upgrade, and whether
+        // the old one was read to its end.
+        let mut replacement: Option<(RegisterResponse, bool)> = None;
         'register: loop {
-            let reg = match replacement.take() {
-                Some(reg) => reg,
+            let (reg, planned_replacement) = match replacement.take() {
+                Some(replacement) => replacement,
                 None => {
                     if let Flow::Stop =
                         self.emit(SyncSignal::ConnectionState(ConnectionState::Connecting))
@@ -1538,7 +1695,7 @@ impl Loop {
                         Ok(reg) => {
                             attempt = 0;
                             self.unconfirmed_401s = 0;
-                            reg
+                            (reg, false)
                         }
                         Err(err) => match self.fail(err, &mut attempt).await {
                             Flow::Continue => continue 'register,
@@ -1563,7 +1720,11 @@ impl Loop {
             // Set by a `restart` event with a new feature level: when to replace this queue.
             let mut reregister_at: Option<Instant> = None;
             tracing::info!(feature_level, "event queue registered");
-            if let Flow::Stop = self.emit(SyncSignal::Registered(Box::new(reg))) {
+            let registered = SyncSignal::Registered {
+                response: Box::new(reg),
+                planned_replacement,
+            };
+            if let Flow::Stop = self.emit(registered) {
                 return;
             }
             if let Flow::Stop = self.emit(SyncSignal::ConnectionState(ConnectionState::Connected)) {
@@ -1628,7 +1789,7 @@ impl Loop {
                                     tracing::info!("replacing the event queue after an upgrade");
                                     let leftover =
                                         leftover_events(&client, &queue_id, last_event_id, &reg);
-                                    let Some(events) = self.drive(leftover).await else {
+                                    let Some(leftover) = self.drive(leftover).await else {
                                         tokio::join!(
                                             self.stop_with_queue(&client, &queue_id),
                                             delete_queue(&client, &reg.queue_id),
@@ -1636,7 +1797,7 @@ impl Loop {
                                         return;
                                     };
                                     if self
-                                        .deliver(events, &mut last_event_id, feature_level)
+                                        .deliver(leftover.events, &mut last_event_id, feature_level)
                                         .is_none()
                                     {
                                         return;
@@ -1648,7 +1809,7 @@ impl Loop {
                                         return;
                                     }
                                     delete_queue_in_background(client.clone(), queue_id);
-                                    replacement = Some(reg);
+                                    replacement = Some((reg, leftover.complete));
                                     continue 'register;
                                 }
                                 Err(err) if is_fatal(&err) => {
@@ -1761,41 +1922,59 @@ fn names_feature_level(restart: &RawEvent, level: u32) -> bool {
     named.and_then(|v| v.as_u64()) == Some(u64::from(level))
 }
 
+/// What [`leftover_events`] read.
+struct Leftover {
+    events: Vec<ZulipEventEnvelope>,
+    /// No read failed or timed out, so nothing the old queue held is missing or repeated.
+    complete: bool,
+}
+
 /// Events after `last_event_id` still held by the queue that `new` is about to replace. A message
 /// that arrived while `new` was being registered may be nowhere else: `new` can start after it.
 ///
 /// Messages that `new` holds as well are left out, since `new` will deliver them. They have to
 /// come from there, because its snapshot does not count them and replaces what an earlier event
-/// said. Errors end the reading and are not reported: the old queue is no longer needed.
+/// said. A failed read ends the reading and is reported only as `complete: false`: the old queue
+/// is about to be deleted, so there is no point in asking it again.
 async fn leftover_events(
     client: &ZulipClient,
     queue_id: &str,
     last_event_id: i64,
     new: &RegisterResponse,
-) -> Vec<ZulipEventEnvelope> {
+) -> Leftover {
     let read = async |queue_id: &str, last_event_id: i64| {
         let poll = client.get_events_now(queue_id, last_event_id);
         match tokio::time::timeout(LAST_READ_TIMEOUT, poll).await {
-            Ok(Ok(batch)) => batch.events,
+            Ok(Ok(batch)) => Some(batch.events),
             Ok(Err(err)) => {
                 tracing::debug!(error = %safe_write_error(&err), "could not read a queue again");
-                Vec::new()
+                None
             }
-            Err(_) => Vec::new(),
+            Err(_) => {
+                tracing::debug!("reading a queue again timed out");
+                None
+            }
         }
     };
-    let mut events = read(queue_id, last_event_id).await;
+    let Some(mut events) = read(queue_id, last_event_id).await else {
+        return Leftover {
+            events: Vec::new(),
+            complete: false,
+        };
+    };
+    let mut complete = true;
     if events.iter().any(|e| new_message_id(e).is_some()) {
         // Asked second: an event is added to both queues at once, so whatever the old queue
         // returned is here too if `new` holds it.
-        let held: HashSet<u64> = read(&new.queue_id, new.last_event_id)
-            .await
-            .iter()
-            .filter_map(new_message_id)
-            .collect();
-        events.retain(|e| new_message_id(e).is_none_or(|id| !held.contains(&id)));
+        match read(&new.queue_id, new.last_event_id).await {
+            Some(newer) => {
+                let held: HashSet<u64> = newer.iter().filter_map(new_message_id).collect();
+                events.retain(|e| new_message_id(e).is_none_or(|id| !held.contains(&id)));
+            }
+            None => complete = false,
+        }
     }
-    events
+    Leftover { events, complete }
 }
 
 /// The ID of the message a `message` event brings.
