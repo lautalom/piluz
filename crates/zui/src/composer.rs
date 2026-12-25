@@ -606,15 +606,16 @@ impl PiluzViewState {
     }
 
     /// Drops UI state that belongs to the Organization being left: the emoji picker, a pending
-    /// Delete confirmation, a file picker error, decoded images, and the virtual-view state
-    /// listed on `clear_virtual_view_ui`. Images go because each Organization decides which
-    /// URLs may load, so one must never show what another one downloaded.
+    /// Delete confirmation, a file picker error, open spoilers, decoded images, and the
+    /// virtual-view state listed on `clear_virtual_view_ui`. Spoilers go because another server
+    /// can use the same message IDs. Images go because each Organization decides which URLs may
+    /// load, so one must never show what another one downloaded.
     fn clear_account_ui(&mut self) {
         self.emoji_picker = None;
         self.composer.attach_error = None;
-        let had_media = !self.media.is_empty();
-        self.media.clear();
-        if self.confirm_delete.take().is_some() || had_media {
+        let had_media = self.clear_media();
+        let had_spoilers = !std::mem::take(&mut self.open_spoilers).is_empty();
+        if self.confirm_delete.take().is_some() || had_media || had_spoilers {
             self.messages_version = self.messages_version.wrapping_add(1);
         }
         self.clear_virtual_view_ui();
@@ -817,6 +818,30 @@ pub(crate) fn write_error_banner<S: HasViewState>(p: &Palette, v: &PiluzViewStat
     ))
 }
 
+/// Moves focus to the composer's text. Clicking a button takes focus away from it, and keys
+/// typed after that run the window's single-key shortcuts.
+fn focus_body(tx: &mut Tx) {
+    tx.focus_in("composer", "body", false);
+}
+
+/// Closes the emoji picker. The composer's hands focus back to the text, which the emoji goes
+/// into; one opened for a reaction does not.
+pub(crate) fn close_emoji_picker(v: &mut PiluzViewState, tx: &mut Tx) {
+    let picker = v.emoji_picker.take();
+    if picker.is_some_and(|p| p.target == EmojiPickerTarget::Composer) {
+        focus_body(tx);
+    }
+}
+
+/// [`PiluzViewState::pick_emoji`], handing focus back as [`close_emoji_picker`] does.
+fn pick_emoji(v: &mut PiluzViewState, entry: &EmojiEntry, tx: &mut Tx) {
+    let target = v.emoji_picker.as_ref().map(|p| p.target);
+    v.pick_emoji(entry);
+    if target == Some(EmojiPickerTarget::Composer) {
+        focus_body(tx);
+    }
+}
+
 /// Routes keys to the open autocomplete popup while the composer body has focus. Keys typed
 /// into another field (the emoji search, a message edit box) pass through, and so does
 /// everything while the emoji picker is open. The window's `on_key_preview` calls it.
@@ -884,6 +909,8 @@ fn autocomplete_popup<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Optio
             .radius(4.0)
             .fill(if selected { p.raised } else { p.sidebar })
             .hover(p.raised)
+            // The text keeps focus, so what the user types next goes into the message.
+            .preserve_focus_on_press(true)
             .on_press(move |s: &mut S| {
                 let v = s.view_state_mut();
                 if let Some(ac) = v.composer.autocomplete.as_mut() {
@@ -973,7 +1000,7 @@ pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
             .radius(6.0)
             .center()
             .hover(p.raised)
-            .on_press(move |s: &mut S| s.view_state_mut().pick_emoji(&entry))
+            .on_press(move |s: &mut S, tx: &mut Tx| pick_emoji(s.view_state_mut(), &entry, tx))
             .child(shown.a11y_hidden())
     });
     let search = text_input(&picker.search, BODY)
@@ -993,14 +1020,14 @@ pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
         .fill(p.window)
         .border(1.0, p.hairline)
         .on_edit_opt(picker_search::<S>)
-        .on_submit(|s: &mut S, _tx: &mut Tx| {
+        .on_submit(|s: &mut S, tx: &mut Tx| {
             let v = s.view_state_mut();
             let Some(picker) = v.emoji_picker.as_ref() else {
                 return;
             };
             let top = search_emoji(&picker.search.text, &v.composer.sources.custom_emoji, 1);
             if let Some(entry) = top.first() {
-                v.pick_emoji(entry);
+                pick_emoji(v, entry, tx);
             }
         });
     Some(
@@ -1017,7 +1044,7 @@ pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
             .radius(8.0)
             .fill(p.sidebar)
             .border(1.0, p.hairline)
-            .on_escape(|s: &mut S, _tx: &mut Tx| s.view_state_mut().emoji_picker = None)
+            .on_escape(|s: &mut S, tx: &mut Tx| close_emoji_picker(s.view_state_mut(), tx))
             .child(
                 row()
                     .key("emoji-header")
@@ -1035,7 +1062,9 @@ pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
                             t!(tr, "composer.close_picker"),
                             false,
                         )
-                        .on_press(|s: &mut S| s.view_state_mut().emoji_picker = None),
+                        .on_press(|s: &mut S, tx: &mut Tx| {
+                            close_emoji_picker(s.view_state_mut(), tx);
+                        }),
                     ),
             )
             .child(search)
@@ -1080,7 +1109,11 @@ fn attach<S: HasViewState>(s: &mut S, tx: &mut Tx) {
     v.composer.file_dialog_open = true;
     tx.open_file(
         FileDialogOptions::default(),
-        move |s: &mut S, result, _tx: &mut Tx| {
+        move |s: &mut S, result, tx: &mut Tx| {
+            // Unless the user went elsewhere while the dialog was open.
+            if tx.focus_within("attach") {
+                focus_body(tx);
+            }
             let v = s.view_state_mut();
             v.composer.file_dialog_open = false;
             if v.composer.account.as_ref() == Some(&account) {
@@ -1134,6 +1167,7 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                     .key("placeholder")
                     .font(BODY)
                     .color(p.text_faint)
+                    .truncate()
                     .a11y_hidden(),
             );
     };
@@ -1266,7 +1300,7 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                     v.emoji_picker.as_ref().map(|e| e.target),
                     Some(EmojiPickerTarget::Composer)
                 ) {
-                    v.emoji_picker = None;
+                    close_emoji_picker(v, tx);
                 } else {
                     v.open_emoji_picker(EmojiPickerTarget::Composer);
                     tx.focus_when_shown("emoji-search", false);
@@ -1301,7 +1335,10 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 true,
             )
             .disabled(sending)
-            .on_press(|s: &mut S| s.view_state_mut().submit_draft()),
+            .on_press(|s: &mut S, tx: &mut Tx| {
+                s.view_state_mut().submit_draft();
+                focus_body(tx);
+            }),
         );
     col()
         .key("composer")

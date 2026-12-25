@@ -1,6 +1,7 @@
 {
   "app.name": "Piluz",
   "count.unread": "{count, plural, other {# chưa đọc}}",
+  "count.messages": "{count, plural, other {# tin nhắn}}",
 
   "rail.label": "Tổ chức",
   "rail.add_org": "Thêm tổ chức",

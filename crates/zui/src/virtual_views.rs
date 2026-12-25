@@ -14,12 +14,14 @@ use crate::state::{HasViewState, InboxRow, MessageRow, PiluzViewState};
 use crate::theme::{BODY, HEADING, MONO, Palette, SMALL, TITLE};
 use crate::view::{open_conversation, push_action, section_label, unread_badge, with_unread};
 
-/// One row of the VIEWS section.
+/// One row of the VIEWS section. `a11y` is its accessible name: `label`, then what `badge`
+/// counts.
 fn view_row<S: HasViewState>(
     p: &Palette,
     v: &PiluzViewState,
     key: &'static str,
     label: &'static str,
+    a11y: String,
     view: ActiveView,
     badge: usize,
 ) -> El {
@@ -30,7 +32,7 @@ fn view_row<S: HasViewState>(
     row()
         .key(key)
         .role("button")
-        .label(with_unread(v.tr(), label, badge))
+        .label(a11y)
         .checked(active)
         .h(28.0)
         .px(16.0)
@@ -52,6 +54,15 @@ fn view_row<S: HasViewState>(
         .children(unread_badge(p, badge))
 }
 
+/// `name`, followed by a count of messages, read or not, when there are any.
+fn with_messages(tr: Tr, name: &str, count: usize) -> String {
+    if count == 0 {
+        name.to_owned()
+    } else {
+        format!("{name}, {}", t!(tr, "count.messages", count = count))
+    }
+}
+
 /// The VIEWS label and rows, shown above CHANNELS once an Organization exists.
 pub(crate) fn views_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
     if !v.status.has_accounts {
@@ -59,13 +70,16 @@ pub(crate) fn views_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
     }
     let s = &v.sidebar;
     let tr = v.tr();
+    let (inbox, feed) = (t!(tr, "view.inbox"), t!(tr, "view.feed"));
+    let (mentions, starred) = (t!(tr, "view.mentions"), t!(tr, "view.starred"));
     vec![
         section_label(p, "views-label", t!(tr, "sidebar.views")),
         view_row::<S>(
             p,
             v,
             "view-inbox",
-            t!(tr, "view.inbox"),
+            inbox,
+            with_unread(tr, inbox, s.inbox_unread),
             ActiveView::Inbox,
             s.inbox_unread,
         ),
@@ -73,7 +87,8 @@ pub(crate) fn views_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
             p,
             v,
             "view-feed",
-            t!(tr, "view.feed"),
+            feed,
+            feed.to_owned(),
             ActiveView::CombinedFeed,
             0,
         ),
@@ -81,7 +96,8 @@ pub(crate) fn views_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
             p,
             v,
             "view-mentions",
-            t!(tr, "view.mentions"),
+            mentions,
+            with_unread(tr, mentions, s.mention_count),
             ActiveView::Mentions,
             s.mention_count,
         ),
@@ -89,7 +105,8 @@ pub(crate) fn views_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
             p,
             v,
             "view-starred",
-            t!(tr, "view.starred"),
+            starred,
+            with_messages(tr, starred, s.starred_count),
             ActiveView::Starred,
             s.starred_count,
         ),
@@ -289,6 +306,8 @@ pub(crate) fn conversation_badge<S: HasViewState>(p: &Palette, m: &MessageRow) -
             .label(m.conversation_label.clone())
             .h(24.0)
             .min_w(24.0)
+            .shrink()
+            .max_w_full()
             .px(8.0)
             .radius(12.0)
             .center()

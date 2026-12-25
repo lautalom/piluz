@@ -3,13 +3,14 @@
 
 use rune::{A11yAuditOptions, ElementInfo, Env, Key, KeyEvent, Runtime, TextEdit, row, text};
 use zmodel::{
-    ActiveView, ChannelId, CustomEmoji, DraftText, EditMessageState, MessageId, UiAction,
+    ActiveView, ChannelId, ConnectionState, CustomEmoji, DraftText, EditMessageState, MessageId,
+    UiAction,
 };
 
 use crate::composer::EMOJI_PICKER_MIN_HEIGHT;
 use crate::tests::{frames, tap};
 use crate::{
-    EMOJI_PICKER_LIMIT, EmojiPickerTarget, PiluzViewState, SsoMethodItem,
+    EMOJI_PICKER_LIMIT, EmojiPickerTarget, PiluzViewState, SsoMethodItem, UpdateNotice,
     demo_daily_driver_app_state, supported_locales,
 };
 
@@ -353,6 +354,95 @@ fn everything_fits_in_a_tiled_window_in_every_locale() {
                 println!("{key} {:?}", element(&rt, key).rect);
             }
         }
+        reconnecting_feed_fits(locale);
+    }
+}
+
+/// The widest status bar, over a feed whose messages come from Conversations with long names.
+fn reconnecting_feed_fits(locale: &str) {
+    let mut v = tiled(locale);
+    v.status.connection = ConnectionState::Backoff {
+        retry_in_ms: 128_000,
+        attempt: 7,
+    };
+    v.status.total_unread = 128;
+    v.available_update = Some(UpdateNotice {
+        version: "10.20.30".to_owned(),
+        notes_url: None,
+    });
+    v.active_view = Some(ActiveView::CombinedFeed);
+    for m in &mut v.conversation.messages {
+        m.conversation_label = format!("#{} › {}", "long-channel ".repeat(5), "topic ".repeat(10));
+    }
+    let rt = sized(v, TILED);
+    let bar = element(&rt, "status-bar").rect;
+    assert!(within(bar, [0.0, 0.0, TILED.0, TILED.1]), "{locale}");
+    assert_apart(
+        &rt,
+        locale,
+        [bar[0] + 12.0, bar[1], bar[2] - 24.0, bar[3]],
+        &[
+            "connection/dot",
+            "connection/label",
+            "status-right/update-available",
+            "status-right/right",
+        ],
+    );
+    let label = element(&rt, "connection/label").rect;
+    assert!(label[2] >= 80.0, "{locale}: {label:?}");
+    let update = element(&rt, "update-available").rect;
+    let text = element(&rt, "update-available/text").rect;
+    assert!(within(text, update), "{locale}: {text:?} in {update:?}");
+
+    let pane = element(&rt, "panes/conversation").rect;
+    let mut badges = 0;
+    for e in rt.elements() {
+        if e.exiting || !e.path.contains("/conversation-badge/open") {
+            continue;
+        }
+        badges += 1;
+        let [x, _, w, _] = e.rect;
+        assert!(
+            x >= pane[0] + 19.5 && x + w <= pane[0] + pane[2] - 19.5,
+            "{locale}: {} {:?} leaves {pane:?}",
+            e.path,
+            e.rect
+        );
+        assert!(!e.path.ends_with("/text") || e.text_cut, "{locale}");
+    }
+    assert!(badges >= 2, "{locale}: a badge and its text are on screen");
+    assert_audit_clean(&rt, locale);
+}
+
+#[test]
+fn a_window_with_nothing_open_fits_in_every_locale() {
+    for locale in supported_locales() {
+        let mut app = demo_daily_driver_app_state();
+        app.accounts[0].set_active_view(None);
+        app.accounts[0].active_conversation = None;
+        app.accounts[0].realm_name = "An Organization with a rather long name ".repeat(3);
+        let mut v = PiluzViewState::from_app_state(&app);
+        v.set_locale(locale);
+        let mut rt = sized(v, TILED);
+        let note = element(&rt, "composer").rect;
+        assert!(within(note, element(&rt, "panes/conversation").rect));
+        let text = element(&rt, "composer/placeholder").rect;
+        assert!(within(text, note), "{locale}: {text:?} in {note:?}");
+
+        for size in [TILED, SHORT] {
+            resize(&mut rt, size);
+            if rt.find("panes/sidebar").is_none() {
+                rt.click("toggle-sidebar");
+            }
+            let header = element(&rt, "sidebar-header").rect;
+            let name = element(&rt, "sidebar-header/org-name");
+            assert!(
+                within(name.rect, header) && name.text_cut,
+                "{locale}: {:?} in {header:?}",
+                name.rect
+            );
+            assert_audit_clean(&rt, locale);
+        }
     }
 }
 
@@ -555,6 +645,55 @@ fn many_organizations_leave_the_sidebar_button_in_reach() {
     assert_eq!((w, h), (40.0, 40.0));
     rt.click("toggle-sidebar");
     assert!(rt.find("panes/sidebar").is_some());
+}
+
+#[test]
+fn ten_organizations_scroll_and_leave_the_add_button_in_the_window() {
+    let window = [0.0, 0.0, TILED.0, TILED.1];
+    let mut v = busy_header("en");
+    let tile = v.organizations[1].clone();
+    v.organizations.truncate(1);
+    for i in 2..=10 {
+        let mut org = tile.clone();
+        org.account_id = zmodel::AccountId(format!("extra-{i}"));
+        v.organizations.push(org);
+    }
+    let mut rt = sized(v, TILED);
+    let rail = [
+        "toggle-sidebar",
+        "org-rail/org-tiles",
+        "add-org",
+        "status-bar",
+    ];
+    assert_apart(&rt, "rail", window, &rail);
+    let tiles = element(&rt, "org-rail/org-tiles").rect;
+    let last = "org-tiles/org-extra-10";
+    let badge = element(&rt, "org-demo/unread").rect;
+    assert!(within(badge, tiles), "{badge:?} in {tiles:?}");
+    assert!(!within(element(&rt, last).rect, tiles), "too many to show");
+
+    let (x, y) = (tiles[0] + tiles[2] / 2.0, tiles[1] + tiles[3] / 2.0);
+    rt.pointer_move(x, y);
+    for _ in 0..10 {
+        rt.wheel(x, y, -60.0);
+        frames(&mut rt, 2);
+    }
+    assert!(within(element(&rt, last).rect, tiles), "the rail scrolls");
+    assert_apart(&rt, "scrolled rail", window, &rail);
+    assert_audit_clean(&rt, "rail");
+    tap(&mut rt, last);
+    assert!(matches!(
+        rt.state.pending_actions.last(),
+        Some(UiAction::SelectAccount(id)) if id.0 == "extra-10"
+    ));
+    tap(&mut rt, "add-org");
+    assert!(rt.state.login.open);
+
+    // With room to spare, the add button follows the last tile.
+    let rt = sized(busy_header("en"), TILED);
+    let labs = element(&rt, "org-tiles/org-labs").rect;
+    let add = element(&rt, "add-org").rect;
+    assert!(add[1] - (labs[1] + labs[3]) < 20.0, "{labs:?} {add:?}");
 }
 
 #[test]

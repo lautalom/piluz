@@ -1,6 +1,7 @@
 {
   "app.name": "Piluz",
   "count.unread": "{count, plural, one {# непрочитане} few {# непрочитані} many {# непрочитаних} other {# непрочитаного}}",
+  "count.messages": "{count, plural, one {# повідомлення} few {# повідомлення} many {# повідомлень} other {# повідомлення}}",
 
   "rail.label": "Організації",
   "rail.add_org": "Додати організацію",

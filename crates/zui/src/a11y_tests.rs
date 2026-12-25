@@ -610,7 +610,8 @@ fn keyboard_operates_the_rail_and_sidebar() {
         focused(&rt)
     );
     press(&mut rt, Key::Enter);
-    assert!(rt.state.collapsed_channels.contains(&zmodel::ChannelId(9)));
+    let demo = zmodel::AccountId("demo".to_owned());
+    assert!(rt.state.is_channel_collapsed(&demo, zmodel::ChannelId(9)));
 }
 
 #[test]

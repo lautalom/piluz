@@ -1,6 +1,7 @@
 {
   "app.name": "Piluz",
   "count.unread": "{count, plural, other {# 条未读}}",
+  "count.messages": "{count, plural, other {# 条消息}}",
 
   "rail.label": "组织",
   "rail.add_org": "添加组织",

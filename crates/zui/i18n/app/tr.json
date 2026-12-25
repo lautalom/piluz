@@ -1,6 +1,7 @@
 {
   "app.name": "Piluz",
   "count.unread": "{count, plural, one {# okunmamış} other {# okunmamış}}",
+  "count.messages": "{count, plural, one {# mesaj} other {# mesaj}}",
 
   "rail.label": "Kuruluşlar",
   "rail.add_org": "Kuruluş ekle",
