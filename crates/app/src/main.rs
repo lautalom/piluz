@@ -44,6 +44,13 @@ fn launched_with(name: &str) -> bool {
     has_flag(std::env::args_os().skip(1), name)
 }
 
+/// Whether `args` asks for the version. Only the exact flags count, so a link or another flag's
+/// value that contains one does not.
+fn wants_version(args: impl IntoIterator<Item = OsString>) -> bool {
+    args.into_iter()
+        .any(|arg| arg == "--version" || arg == "-V")
+}
+
 /// Whether this launch renders or shows a scripted scene. Such a run must neither hand itself
 /// to a running Piluz nor take its links.
 fn is_scripted_run() -> bool {
@@ -68,6 +75,11 @@ fn poll(host: &mut AppHost, _now: f64, _tx: &mut Tx) -> bool {
 }
 
 fn main() {
+    // Before logging, the single-instance lock, and the data directory, so it has no side effects.
+    if wants_version(std::env::args_os().skip(1)) {
+        println!("piluz {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if let Err(err) = zplatform::logging::init_redacting_tracing() {
         eprintln!("piluz: {err}");
     }
@@ -124,5 +136,19 @@ mod tests {
         assert!(!has(&["--snap", "out.png"]));
         assert!(!has(&["--scenery", "scene", "piluz://x?--scene"]));
         assert!(!has(&[]));
+    }
+
+    #[test]
+    fn version_flags_match_exactly() {
+        let wants = |args: &[&str]| wants_version(args.iter().map(OsString::from));
+        assert!(wants(&["--version"]));
+        assert!(wants(&["-V"]));
+        assert!(wants(&["--scene", "skeleton", "--version"]));
+        assert!(!wants(&[]));
+        assert!(!wants(&["-v"]));
+        assert!(!wants(&["--version=1"]));
+        assert!(!wants(&["--versions"]));
+        assert!(!wants(&["piluz://x?--version", "piluz://x/-V"]));
+        assert!(!wants(&["--snap=--version"]));
     }
 }
