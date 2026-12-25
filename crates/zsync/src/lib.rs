@@ -418,8 +418,9 @@ impl fmt::Debug for ConversationIds<'_> {
 /// Reports from a supervisor, tagged with the Account on the shared channel.
 ///
 /// `Debug` prints sizes and IDs only: no media or upload URLs, no bytes, no filenames, no
-/// message content, and no search queries. The failed-fetch signals and `UserTopicUpdated` also
-/// leave out the Topic name. Every error text comes from [`safe_write_error`] or is fixed.
+/// message content, and no search queries. `HistoryLoaded`, the failed-fetch signals, and
+/// `UserTopicUpdated` also leave out the Topic name. Every error text comes from
+/// [`safe_write_error`] or is fixed.
 #[derive(Clone, PartialEq)]
 // `Event` (about 360 bytes) is the largest variant and also the most frequent one, so
 // boxing it would cost an allocation per event to shrink the rare signals.
@@ -563,7 +564,7 @@ impl fmt::Debug for SyncSignal {
                 response,
             } => f
                 .debug_struct("HistoryLoaded")
-                .field("conversation", conversation)
+                .field("conversation", &ConversationIds(conversation))
                 .field("before_id", before_id)
                 .field("messages", &response.messages.len())
                 .field("found_oldest", &response.found_oldest)

@@ -623,6 +623,10 @@ pub struct AccountState {
     /// The pages of the open Conversation that failed. They are fetched again on the next change
     /// to [`ConnectionState::Connected`] or by [`crate::UiAction::RetryFailedFetches`].
     pub(crate) history_retry: Vec<HistoryPage>,
+    /// The anchors of the older pages the user is waiting for: pressing "Load older" and retrying
+    /// add one. When such a page no longer meets the window, one more fetch follows from the
+    /// window's oldest message. That one is not added here.
+    pub(crate) older_asked: BTreeSet<MessageId>,
     /// Messages of the feed views (Combined Feed, Starred, Mentions, Search), ascending by
     /// ID and capped at [`MESSAGE_WINDOW_CAPACITY`], newest kept.
     pub feed_messages: Vec<MessageView>,
@@ -710,6 +714,7 @@ impl AccountState {
             detached_from_live: false,
             history_error: None,
             history_retry: Vec::new(),
+            older_asked: BTreeSet::new(),
             feed_messages: Vec::new(),
             feed_loading: false,
             feed_generation: 0,

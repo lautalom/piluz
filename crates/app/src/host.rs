@@ -92,7 +92,7 @@ struct AccountRes {
     /// Image URLs the server refused or whose bytes do not decode. They are not tried again.
     media_failed: BTreeSet<String>,
     /// Image URLs that failed for a passing reason, such as a lost connection. They are tried
-    /// again after the next connection or registration.
+    /// again after the next connection or registration, or on `RetryFailedFetches`.
     media_retry: BTreeSet<String>,
     /// Requests to mark every message in a narrow, with the messages the model changed for each.
     /// The first one is on its way. They go one at a time because their results do not say which
@@ -302,6 +302,9 @@ pub struct AppHost {
     /// for while offline.
     #[cfg(test)]
     dropped_commands: Vec<SyncCommand>,
+    /// Commands handed to a supervisor, for unit tests.
+    #[cfg(test)]
+    sent_commands: Vec<SyncCommand>,
 }
 
 /// Counts only: no URLs, names, or message content.
@@ -790,6 +793,8 @@ impl AppHost {
             last_local_day: None,
             #[cfg(test)]
             dropped_commands: Vec::new(),
+            #[cfg(test)]
+            sent_commands: Vec::new(),
         }
     }
 
@@ -937,6 +942,10 @@ impl AppHost {
             tracing::info!("ignored a deep link for an unknown account");
             return false;
         }
+        // The OS opens links between polls. Typed text and queued actions name no Account, so they
+        // have to reach the one they were made in before another becomes active.
+        self.view.collect_composer_edits();
+        self.drain_actions();
         self.view.login.open = false;
         self.view.dm_picker = None;
         self.view.leave_sidebar();
@@ -2430,7 +2439,13 @@ impl AppHost {
     fn send_command(&mut self, id: &AccountId, command: SyncCommand) -> bool {
         match self.accounts.get(id).and_then(|r| r.supervisor.as_ref()) {
             Some(supervisor) => {
+                #[cfg(test)]
+                let logged = command.clone();
                 let sent = supervisor.send(command).is_ok();
+                #[cfg(test)]
+                if sent {
+                    self.sent_commands.push(logged);
+                }
                 if !sent {
                     tracing::debug!(account = %id, "supervisor stopped; command dropped");
                 }
@@ -2703,6 +2718,12 @@ impl AppHost {
                         }),
                     );
                     self.run_effects(fx);
+                }
+                UiAction::RetryFailedFetches => {
+                    if let Some(id) = self.app_state.active_account.clone() {
+                        self.retry_media(&id);
+                    }
+                    self.reduce_and_run(ModelInput::Ui(UiAction::RetryFailedFetches));
                 }
                 other => self.reduce_and_run(ModelInput::Ui(other)),
             }
@@ -3613,6 +3634,118 @@ mod tests {
         assert!(!host.handle_deep_link("https://chat.zune.test/"));
     }
 
+    /// A link opens between two polls, and both Accounts have the Topic it names.
+    #[test]
+    fn a_deep_link_leaves_typed_text_and_sends_in_their_own_account()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for send in [false, true] {
+            let mut m = media_host()?;
+            let (a, b) = (m.a.clone(), m.b.clone());
+            m.connect(&a)?;
+            let Some(key) = m.host.view.active_draft_key() else {
+                panic!("no Draft to write in");
+            };
+            m.host.view.composer.body.replace_text("private to A");
+            if send {
+                m.host.view.submit_draft();
+            }
+            let link = format!("piluz://conversation/{}/channel/5/topic/images", b.0);
+            assert!(m.host.handle_incoming_url(&link));
+            assert_eq!(m.host.app_state.active_account.as_ref(), Some(&b));
+            m.host.poll_once();
+            assert_eq!(m.host.view.active_draft_key().as_ref(), Some(&key));
+            assert!(m.host.view.composer.body.text.is_empty());
+
+            let [in_a, in_b] = [0, 1].map(|i| &m.host.app_state.accounts[i]);
+            let text = zmodel::DraftText("private to A".to_owned());
+            assert_eq!(in_a.drafts.get(&key), Some(&text));
+            assert_eq!(in_a.send_state.is_sending(), send);
+            assert!(in_b.drafts.is_empty());
+            assert_eq!(in_b.send_state, zmodel::SendState::Idle);
+            m.host.shutdown();
+            assert_eq!(m.res(&a).store.load_drafts()?, [(key, text)]);
+            assert!(m.res(&b).store.load_drafts()?.is_empty());
+        }
+        Ok(())
+    }
+
+    /// `shutdown` can come before the poll that would have saved the sidebar.
+    #[test]
+    fn shutting_down_saves_a_changed_sidebar() -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        let topics = vec![ChannelTopicDto {
+            name: "late news".to_owned(),
+            max_id: 9,
+        }];
+        let signal = SyncSignal::TopicsLoaded {
+            channel_id: ChannelId(5),
+            topics,
+        };
+        m.host.on_signal(a.clone(), signal);
+        m.host.shutdown();
+        let data_dir = m.host.data_dir.clone().unwrap_or_default();
+        let store = AccountStore::open(account_db_path(&data_dir, &a)?)?;
+        let saved = TopicSummary {
+            name: "late news".to_owned(),
+            max_message_id: MessageId(9),
+        };
+        assert_eq!(
+            store.load_sidebar_snapshot()?.topics,
+            [(ChannelId(5), vec![saved])]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_unplanned_new_queue_replaces_what_is_open() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let registered = |planned_replacement| -> Result<SyncSignal, serde_json::Error> {
+            let register = r#"{"result":"success","msg":"","queue_id":"q","last_event_id":-1,
+                "zulip_feature_level":400,"user_id":1}"#;
+            Ok(SyncSignal::Registered {
+                response: Box::new(serde_json::from_str(register)?),
+                planned_replacement,
+            })
+        };
+        for planned in [true, false] {
+            let mut m = media_host()?;
+            let a = m.a.clone();
+            m.connect(&a)?;
+            let conv = ConversationKey::channel_topic(ChannelId(5), "images");
+            m.host
+                .reduce_and_run(ModelInput::HistoryLoaded(HistoryLoaded {
+                    account: a.clone(),
+                    conversation: conv,
+                    messages: vec![dto(1, "Mock Friend")],
+                    before_id: None,
+                    found_oldest: true,
+                    found_newest: true,
+                }));
+            assert!(!m.host.app_state.accounts[0].messages.is_awaiting_resync());
+            m.host.on_signal(a.clone(), registered(planned)?);
+            let resyncs = m.host.app_state.accounts[0].messages.is_awaiting_resync();
+            assert_eq!(resyncs, !planned, "window");
+
+            m.host
+                .reduce_and_run(ModelInput::Ui(UiAction::OpenView(ActiveView::CombinedFeed)));
+            let generation = m.host.app_state.accounts[0].feed_generation;
+            m.host.reduce_and_run(ModelInput::FeedLoaded {
+                account: a.clone(),
+                view: ActiveView::CombinedFeed,
+                generation,
+                messages: vec![dto(1, "Mock Friend")],
+                found_oldest: true,
+                found_newest: true,
+            });
+            m.host.on_signal(a, registered(planned)?);
+            let acct = &m.host.app_state.accounts[0];
+            assert_eq!(acct.feed_loading, !planned, "feed");
+            assert_eq!(acct.feed_messages.len(), usize::from(planned));
+        }
+        Ok(())
+    }
+
     #[test]
     fn m4_writes_and_feeds_without_a_supervisor_settle_at_once() {
         let (mut host, _) = typing_host();
@@ -3811,6 +3944,26 @@ mod tests {
             Ok(())
         }
 
+        /// Gives Account `id` a supervisor and marks it connected. The supervisor reports
+        /// `Connecting` once from its own thread and then waits for the server, which never
+        /// answers. That report has to be handled first, or a later poll would take the Account
+        /// offline again.
+        fn connect(&mut self, id: &AccountId) -> Result<(), Box<dyn std::error::Error>> {
+            self.supervise(id)?;
+            let state = |m: &Self| m.host.app_state.account(id).map(|a| a.connection);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while state(self) != Some(ConnectionState::Connecting) {
+                assert!(Instant::now() < deadline, "the supervisor did not start");
+                self.host.poll_once();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let connected = SyncSignal::ConnectionState(ConnectionState::Connected);
+            self.host.on_signal(id.clone(), connected);
+            self.host.poll_once();
+            assert_eq!(state(self), Some(ConnectionState::Connected));
+            Ok(())
+        }
+
         fn fail_fetch(&mut self, id: &AccountId, kind: MediaFetchErrorKind) {
             let url = self.upload.clone();
             self.host.on_signal(
@@ -3871,25 +4024,32 @@ mod tests {
     #[test]
     fn only_passing_media_failures_are_tried_again() -> Result<(), Box<dyn std::error::Error>> {
         let connected = SyncSignal::ConnectionState(ConnectionState::Connected);
+        let retry = UiAction::RetryFailedFetches;
         for kind in [
             MediaFetchErrorKind::Transient,
             MediaFetchErrorKind::Permanent,
         ] {
-            let mut m = media_host()?;
-            let (a, upload) = (m.a.clone(), m.upload.clone());
-            m.supervise(&a)?;
-            m.fail_fetch(&a, kind);
-            m.host.media_dirty = true;
-            m.host.poll_once();
-            assert!(m.res(&a).media_inflight.is_empty(), "{kind:?}: at once");
+            for reconnect in [true, false] {
+                let mut m = media_host()?;
+                let (a, upload) = (m.a.clone(), m.upload.clone());
+                m.supervise(&a)?;
+                m.fail_fetch(&a, kind);
+                m.host.media_dirty = true;
+                m.host.poll_once();
+                assert!(m.res(&a).media_inflight.is_empty(), "{kind:?}: at once");
 
-            m.host.on_signal(a.clone(), connected.clone());
-            m.host.poll_once();
-            assert_eq!(
-                m.res(&a).media_inflight.contains(&upload),
-                kind == MediaFetchErrorKind::Transient,
-                "{kind:?}: after connecting"
-            );
+                if reconnect {
+                    m.host.on_signal(a.clone(), connected.clone());
+                } else {
+                    m.host.view.pending_actions.push(retry.clone());
+                }
+                m.host.poll_once();
+                assert_eq!(
+                    m.res(&a).media_inflight.contains(&upload),
+                    kind == MediaFetchErrorKind::Transient,
+                    "{kind:?}: reconnected {reconnect}"
+                );
+            }
         }
 
         // Bytes that do not decode never will.
@@ -3915,10 +4075,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let mut m = media_host()?;
         let a = m.a.clone();
-        m.supervise(&a)?;
-        let connected = SyncSignal::ConnectionState(ConnectionState::Connected);
-        m.host.on_signal(a.clone(), connected);
-        m.host.poll_once();
+        m.connect(&a)?;
         let Some(key) = m.host.view.active_draft_key() else {
             panic!("no Draft to write in");
         };
@@ -4007,9 +4164,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let mut m = media_host()?;
         let a = m.a.clone();
-        m.supervise(&a)?;
-        let connected = SyncSignal::ConnectionState(ConnectionState::Connected);
-        m.host.on_signal(a.clone(), connected);
+        m.connect(&a)?;
         for (id, channel) in [(11, 5), (12, 6)] {
             m.host.app_state.accounts[0].unread.add_channel_message(
                 MessageId(id),
@@ -4024,6 +4179,24 @@ mod tests {
         let unread = |m: &MediaHost| m.host.app_state.accounts[0].unread.unread_message_ids();
         assert!(unread(&m).is_empty());
         assert_eq!(m.res(&a).narrow_flags.len(), 2);
+        // The Channel of each request sent so far.
+        let sent = |m: &MediaHost| -> Vec<Option<zapi::NarrowTerm>> {
+            let commands = m.host.sent_commands.iter();
+            commands
+                .filter_map(|c| match c {
+                    SyncCommand::MarkFlagsForNarrow { request } => {
+                        Some(request.narrow.first().cloned())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let [first, second] = [5, 6].map(|id| Some(zapi::NarrowTerm::channel(id)));
+        assert_eq!(
+            sent(&m),
+            std::slice::from_ref(&first),
+            "the second one waits"
+        );
 
         let finish = |m: &mut MediaHost, result| {
             let signal = SyncSignal::FlagsUpdated {
@@ -4036,6 +4209,7 @@ mod tests {
         };
         finish(&mut m, Ok(()));
         assert!(unread(&m).is_empty());
+        assert_eq!(sent(&m), [first, second]);
         finish(&mut m, Err("HTTP 400".to_owned()));
         assert_eq!(unread(&m), [MessageId(12)], "the second request's message");
         assert!(m.res(&m.a.clone()).narrow_flags.is_empty());

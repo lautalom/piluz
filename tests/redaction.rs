@@ -15,9 +15,9 @@ use zapi::{
     ZulipEvent, build_sso_login_url, encrypt_sso_api_key, parse_sso_callback,
 };
 use zmodel::{
-    AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionState, DraftKey, DraftText,
-    EditMessageState, Effect, LocalMessageUpdate, MessageId, MessageView, ModelInput, SendState,
-    UiAction, parse_search_query, reduce,
+    AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionState, ConversationKey,
+    DraftKey, DraftText, EditMessageState, Effect, LocalMessageUpdate, MessageId, MessageView,
+    ModelInput, SendState, UiAction, parse_search_query, reduce,
 };
 use zplatform::logging::{TRUNCATED, build_redacting_subscriber, make_redacting_writer};
 use zstore::StoredMessage;
@@ -731,6 +731,33 @@ fn escaped_quote_in_debug_json_does_not_end_the_value() {
     let out = capture(|| tracing::info!("request {escaped}"));
     assert_clean(&out, &["abc", "TAIL"]);
     assert!(out.contains(r#"\"note\": \"ok\""#), "{out}");
+}
+
+#[test]
+fn fetched_history_never_names_its_topic() -> Result<(), serde_json::Error> {
+    let response = serde_json::json!({"messages": [], "found_oldest": true});
+    let conversation = ConversationKey::channel_topic(ChannelId(5), "swordfish plans");
+    let loaded = zsync::SyncSignal::HistoryLoaded {
+        conversation: conversation.clone(),
+        before_id: Some(MessageId(42)),
+        response: serde_json::from_value(response)?,
+    };
+    let failed = zsync::SyncSignal::HistoryFailed {
+        conversation,
+        before_id: Some(MessageId(42)),
+        error: "HTTP 500".to_owned(),
+    };
+    // Checked before the log pipeline too, so its scrubbing cannot hide a leak.
+    for signal in [loaded, failed] {
+        let direct = format!("{signal:?}");
+        let out = capture(|| tracing::info!("signal {signal:?}"));
+        for shown in [&direct, &out] {
+            assert_clean(shown, &["swordfish"]);
+            assert!(shown.contains("topic_len: 15"), "{shown}");
+            assert!(shown.contains("MessageId(42)"), "{shown}");
+        }
+    }
+    Ok(())
 }
 
 #[test]

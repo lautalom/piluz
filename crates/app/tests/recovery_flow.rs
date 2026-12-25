@@ -276,6 +276,157 @@ fn a_failed_older_page_falls_back_to_the_cache_and_can_be_retried() {
     assert!(!host.view.conversation.load_failed);
 }
 
+/// A Topic of 130 messages with the newest 50 open and the first 5 in the cache from an old
+/// visit.
+fn sparse_cache() -> (Bench, AppHost, Vec<u64>) {
+    let (bench, ids) = Bench::new(130);
+    let (host, id) = bench.connect();
+    let rows: Vec<_> = ids[..5]
+        .iter()
+        .map(|i| cached_row(*i, "old visit"))
+        .collect();
+    bench.store(&id).upsert_messages(&rows).expect("seed rows");
+    assert_eq!(shown(&host), &ids[80..]);
+    (bench, host, ids)
+}
+
+/// Presses "Load older" until it brings nothing new, and checks that no message was left out.
+fn page_to_the_start(host: &mut AppHost, ids: &[u64]) {
+    for _ in 0..3 {
+        let first = shown(host)[0];
+        act(host, load_older(first));
+        if first > ids[0] {
+            wait(host, "an older page", |h| shown(h)[0] < first);
+        }
+    }
+    poll_for(host, Duration::from_millis(100));
+    assert_eq!(shown(host), ids);
+    assert!(!host.view.conversation.load_failed);
+}
+
+#[test]
+fn a_retried_older_page_leaves_no_hole_above_sparse_cached_rows() {
+    let (bench, mut host, ids) = sparse_cache();
+    bench.server.push_fault_for(HISTORY, Fault::Status(500));
+    act(&mut host, load_older(ids[80]));
+    wait(&mut host, "the failure", |h| {
+        h.view.conversation.load_failed
+    });
+    assert_eq!(shown(&host), [&ids[..5], &ids[80..]].concat());
+
+    act(&mut host, UiAction::RetryFailedFetches);
+    wait(&mut host, "the retried page", |h| {
+        shown(h).contains(&ids[30])
+    });
+    assert_eq!(shown(&host), &ids[30..]);
+    page_to_the_start(&mut host, &ids);
+}
+
+#[test]
+fn an_older_page_after_reconnecting_leaves_no_hole_above_sparse_cached_rows() {
+    let (bench, mut host, ids) = sparse_cache();
+    go_offline(&bench, &mut host);
+    act(&mut host, load_older(ids[80]));
+    assert_eq!(shown(&host), [&ids[..5], &ids[80..]].concat());
+
+    bench.server.set_blackout(None);
+    wait(&mut host, "the older page", |h| shown(h).contains(&ids[30]));
+    wait(&mut host, "the connection", settled);
+    assert_eq!(shown(&host), &ids[30..]);
+    page_to_the_start(&mut host, &ids);
+}
+
+#[test]
+fn retrying_an_older_page_works_after_its_anchor_was_deleted() {
+    let (bench, ids) = Bench::new(130);
+    let (mut host, _) = bench.connect();
+    bench.server.push_fault_for(HISTORY, Fault::Status(500));
+    act(&mut host, load_older(ids[80]));
+    wait(&mut host, "the failure", |h| {
+        h.view.conversation.load_failed
+    });
+    assert!(bench.server.delete_message_server(ids[80]));
+    wait(&mut host, "the deletion", |h| shown(h) == ids[81..]);
+
+    act(&mut host, UiAction::RetryFailedFetches);
+    wait(&mut host, "the retried page", |h| shown(h).len() > 49);
+    assert_eq!(shown(&host), [&ids[30..80], &ids[81..]].concat());
+    assert!(!host.view.conversation.load_failed);
+}
+
+#[test]
+fn a_late_failure_adds_no_cached_rows_to_a_window_that_starts_elsewhere() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let rows: Vec<_> = (1..=200).map(|i| cached_row(i, "cached")).collect();
+    offline_account(data.path(), &rows);
+    let mut host = AppHost::new_offline(
+        data.path().to_path_buf(),
+        Arc::new(MemorySecretStore::new()),
+    );
+    act(&mut host, load_older(151));
+    assert_eq!(shown(&host), (101..=200).collect::<Vec<_>>());
+    act(&mut host, UiAction::JumpToLatest);
+    assert_eq!(shown(&host), (151..=200).collect::<Vec<_>>());
+
+    // Asked for from the start of the longer window. Rows 51 to 100 would leave a hole.
+    act(&mut host, load_older(101));
+    assert_eq!(shown(&host), (151..=200).collect::<Vec<_>>());
+}
+
+#[test]
+fn an_image_the_server_could_not_send_is_loaded_on_retry() {
+    let (bench, _) = Bench::new(2);
+    let (mut host, _) = bench.connect();
+    let path = "/user_uploads/2/plan.gif";
+    let url = format!("{}{}", bench.realm().trim_end_matches('/'), path);
+    bench.server.add_upload("2/plan.gif", gif(8, 1));
+    bench.server.push_fault_for(path, Fault::Status(503));
+    let body = format!("<p><img src=\"{url}\"></p>");
+    let post = |text: &str| {
+        bench
+            .server
+            .post_as(FRIEND, "Mock Friend", CHANNEL.0, TOPIC, text, &["read"])
+    };
+    post(&body);
+    wait(&mut host, "the refused download", |_| {
+        bench.server.pending_faults() == 0
+    });
+    // New messages do not ask for it again.
+    let next = post("<p>next</p>");
+    wait(&mut host, "the next message", |h| shown(h).contains(&next));
+    poll_for(&mut host, Duration::from_millis(200));
+    assert!(host.view.media.is_empty());
+
+    act(&mut host, UiAction::RetryFailedFetches);
+    wait(&mut host, "the image", |h| h.view.media.contains_key(&url));
+}
+
+#[test]
+fn an_archived_channel_loses_its_cached_topics() {
+    let (bench, _) = Bench::new(2);
+    let (mut host, id) = bench.connect();
+    let store = bench.store(&id);
+    let topics = || store.load_sidebar_snapshot().expect("snapshot").topics;
+    wait(&mut host, "the first snapshot", |_| !topics().is_empty());
+    // No full snapshot may be waiting, since that would drop the Topics too.
+    poll_for(&mut host, Duration::from_millis(500));
+
+    let archived = serde_json::Value::Bool(true);
+    bench
+        .server
+        .update_channel(CHANNEL.0, "general", "is_archived", archived);
+    wait(&mut host, "the event", |h| {
+        active(h).archived_channels.contains_key(&CHANNEL)
+    });
+    drop(host);
+    assert!(topics().is_empty());
+    let channels = store.load_sidebar_snapshot().expect("snapshot").channels;
+    assert!(
+        channels.iter().any(|c| c.id == CHANNEL && !c.subscribed),
+        "the Channel's name stays for old messages"
+    );
+}
+
 #[test]
 fn failed_feeds_and_topic_lists_recover() {
     let (bench, ids) = Bench::new(3);
@@ -765,6 +916,51 @@ fn scrolling_back_to_a_dropped_image_wakes_the_host_to_decode_it() {
     }
     run(&mut ui, "the dropped image", &|h| has(h, 1));
     assert!(ui.state.view.media_bytes() <= zui::MEDIA_BYTE_CAP);
+}
+
+#[test]
+fn a_new_image_that_pushes_out_a_small_one_on_screen_wakes_the_host() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let rows: Vec<_> = (1..=3).map(image_row).collect();
+    let id = offline_account(data.path(), &rows);
+    let (tx, wakes) = mpsc::channel();
+    let mut host = AppHost::new_offline(
+        data.path().to_path_buf(),
+        Arc::new(MemorySecretStore::new()),
+    );
+    host.start_runtime(Some(Arc::new(move || {
+        let _ = tx.send(());
+    })));
+    let mut ui = Runtime::new(host, app::view, (1000.0, 1600.0), Env::new(true, 1.0));
+    ui.frame(1.0 / 60.0);
+    // All three are on screen. The first two fill the memory cap exactly.
+    let pixels = || rune::Pixels::from_rgba(1, 1, vec![0; 4]);
+    let view = &mut ui.state.view;
+    view.insert_media(upload_url(1), pixels(), 1);
+    view.insert_media(upload_url(2), pixels(), zui::MEDIA_BYTE_CAP - 1);
+    assert_eq!(view.media.len(), 2);
+
+    // The third pushes out both, and then there is room for the first again.
+    let media = MediaCache::open(data.path(), &id).expect("media cache");
+    for n in [1, 3] {
+        media.put(&upload_url(n), &gif(8, 1)).expect("cached");
+    }
+    let has = |h: &AppHost, n: u64| h.view.media.contains_key(&upload_url(n));
+    act(&mut ui.state, UiAction::OpenConversation(topic()));
+    // No frame is drawn, so only the host itself can notice.
+    let run = |host: &mut AppHost, n: u64| {
+        while !has(host, n) {
+            assert!(
+                wakes.recv_timeout(Duration::from_secs(5)).is_ok(),
+                "no wake for image {n}"
+            );
+            host.poll_once();
+        }
+    };
+    run(&mut ui.state, 3);
+    assert!(!has(&ui.state, 2));
+    run(&mut ui.state, 1);
+    assert!(has(&ui.state, 3) && !has(&ui.state, 2));
 }
 
 #[test]

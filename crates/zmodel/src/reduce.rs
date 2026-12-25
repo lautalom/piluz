@@ -12,7 +12,7 @@ use zapi::{
     ZulipEventEnvelope,
 };
 
-use crate::pages::{HistoryPage, LiveChange, arrivals, has_left, replay};
+use crate::pages::{HistoryPage, LiveChange, arrivals, replay};
 use crate::state::{conversation_of, normalize_flags};
 use crate::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ChannelSummary, ConnectionState,
@@ -1395,6 +1395,9 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
                 let page = HistoryPage::from(before_id);
                 acct.page_fetches.fail_history(&conversation, page);
                 if acct.active_conversation.as_ref() == Some(&conversation) {
+                    if let Some(id) = before_id {
+                        acct.older_asked.remove(&id);
+                    }
                     acct.history_error = Some(error);
                     if !acct.history_retry.contains(&page) {
                         acct.history_retry.push(page);
@@ -1502,19 +1505,14 @@ fn queue_reset(acct: &mut AccountState, q: &QueueReset, fx: &mut Vec<Effect>) {
     if !q.planned_replacement {
         acct.detached_from_live = false;
         acct.messages.begin_resync();
+        acct.older_asked.clear();
         pages.clear();
     }
     if acct.messages.is_awaiting_resync() {
         pages.retain(|p| *p != HistoryPage::Newest);
         pages.insert(0, HistoryPage::Newest);
     }
-    if let Some(conv) = acct.active_conversation.clone() {
-        for (i, page) in pages.iter().enumerate() {
-            if !pages[..i].contains(page) {
-                fx.push(fetch_history(acct, conv.clone(), *page));
-            }
-        }
-    }
+    fetch_pages_again(acct, pages, fx);
     let feed_is_current = !acct.feed_loading && acct.feed_error.is_none() && !acct.search_is_local;
     if let Some(view) = acct.active_view.clone()
         && !(q.planned_replacement && feed_is_current)
@@ -1539,11 +1537,7 @@ fn queue_reset(acct: &mut AccountState, q: &QueueReset, fx: &mut Vec<Effect>) {
 fn refetch_failed(acct: &mut AccountState, fx: &mut Vec<Effect>) {
     acct.history_error = None;
     let pages = std::mem::take(&mut acct.history_retry);
-    if let Some(conv) = acct.active_conversation.clone() {
-        for page in pages {
-            fx.push(fetch_history(acct, conv.clone(), page));
-        }
-    }
+    fetch_pages_again(acct, pages, fx);
     if (acct.feed_error.is_some() || acct.search_is_local)
         && let Some(view) = acct.active_view.clone()
     {
@@ -1551,6 +1545,34 @@ fn refetch_failed(acct: &mut AccountState, fx: &mut Vec<Effect>) {
     }
     let channels = std::mem::take(&mut acct.topics_errors);
     fx.extend(channels.into_keys().filter_map(|c| fetch_topics(acct, c)));
+}
+
+/// Fetches pages of the open Conversation that failed or were dropped, each one once. The window
+/// can have lost its oldest messages since, and with them the anchor of an older page: that page
+/// is asked for from where the window starts now. An anchor above the start of the window is
+/// kept, even when its message is gone, because the rows below it are cached ones that the page
+/// has to join.
+fn fetch_pages_again(acct: &mut AccountState, pages: Vec<HistoryPage>, fx: &mut Vec<Effect>) {
+    let Some(conv) = acct.active_conversation.clone() else {
+        return;
+    };
+    let front = acct.messages.id_range().map(|(oldest, _)| oldest);
+    let mut asked = Vec::new();
+    for page in pages {
+        let page = match (page, front) {
+            (HistoryPage::Before(anchor), Some(front)) if anchor < front => {
+                HistoryPage::Before(front)
+            }
+            _ => page,
+        };
+        if !asked.contains(&page) {
+            asked.push(page);
+            if let HistoryPage::Before(anchor) = page {
+                acct.older_asked.insert(anchor);
+            }
+            fx.push(fetch_history(acct, conv.clone(), page));
+        }
+    }
 }
 
 /// Whether the active feed is waiting for the page of `view` with this generation.
@@ -1587,6 +1609,7 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
             acct.history_error = None;
         }
     }
+    let asked = same_conv && h.before_id.is_some_and(|id| acct.older_asked.remove(&id));
     for dto in &messages {
         acct.learn_names_from_message(dto);
     }
@@ -1682,15 +1705,23 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
             let front = acct.messages.id_range().map(|(oldest, _)| oldest);
             match h.before_id.zip(front) {
                 Some((before, front)) if before < front => {
-                    // The anchor was deleted or moved away. Nothing says whether messages are
-                    // missing between the page and the window, so ask from where the window
-                    // starts now.
-                    if has_left(&changes, before) {
+                    // Nothing says whether messages are missing between the page and the window,
+                    // so ask from where the window starts now. Only for a page the user asked
+                    // for: this one is not in `older_asked`, so it is never followed by another.
+                    if asked {
                         let page = HistoryPage::Before(front);
                         fx.push(fetch_history(acct, h.conversation, page));
                     }
                 }
-                _ => acct.detached_from_live |= acct.messages.insert_older(views),
+                _ => {
+                    // Rows below the page came from the cache. Nothing says what lies between
+                    // them and the page, and the next older page starts from the window's oldest
+                    // message, so a hole above it would never be filled.
+                    if let Some(min) = page_min.filter(|_| !h.found_oldest) {
+                        acct.messages.retain_range(None, min, |_| false);
+                    }
+                    acct.detached_from_live |= acct.messages.insert_older(views);
+                }
             }
         }
         attach_if_empty(acct, fx);
@@ -1726,6 +1757,7 @@ fn jump_to_latest(acct: &mut AccountState, fx: &mut Vec<Effect>) {
     acct.detached_from_live = false;
     acct.history_error = None;
     acct.history_retry.clear();
+    acct.older_asked.clear();
     acct.messages.reset(Some(conv.clone()));
     fx.push(fetch_history(acct, conv, HistoryPage::Newest));
 }
@@ -2886,6 +2918,7 @@ fn leave_view(acct: &mut AccountState, next: Option<&ConversationKey>, fx: &mut 
     acct.write_error = None;
     acct.history_error = None;
     acct.history_retry.clear();
+    acct.older_asked.clear();
     acct.detached_from_live = false;
     if acct
         .outgoing_typing
@@ -3221,6 +3254,9 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
             conversation,
             before_id,
         } => {
+            if acct.active_conversation.as_ref() == Some(&conversation) {
+                acct.older_asked.insert(before_id);
+            }
             fx.push(fetch_history(
                 acct,
                 conversation,

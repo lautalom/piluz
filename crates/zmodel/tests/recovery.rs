@@ -1098,11 +1098,23 @@ fn an_older_page_removes_the_cached_messages_it_lacks() {
         }
     );
     assert!(matches!(persist, Effect::PersistMessages { messages, .. } if messages.len() == 2));
-    assert_eq!(
-        client.window()[..4],
-        [70, 80, 90, 100],
-        "70 is below the page's range"
-    );
+    // Nothing says whether messages are missing between 70 and 80. The next page brings 70 back.
+    assert_eq!(client.window()[..3], [80, 90, 100]);
+    let oldest = client.window()[0];
+    let fx = client.load_older(&conv, oldest);
+    assert_eq!(history_fetches(&fx), [Anchor::Message(80)]);
+    client.older(&conv, 80, [60, 70, 75].map(message).to_vec(), false);
+    assert_eq!(client.window()[..6], [60, 70, 75, 80, 90, 100]);
+}
+
+#[test]
+fn a_page_that_reaches_the_first_message_leaves_no_row_below_it() {
+    let conv = topic("release");
+    let mut client = Client::with_open(&conv, 100..110);
+    client.cached(&conv, [70, 90].into_iter());
+    client.load_older(&conv, 100);
+    client.older(&conv, 100, [80, 90].map(message).to_vec(), true);
+    assert_eq!(client.window()[..3], [80, 90, 100], "70 was deleted");
 }
 
 #[test]
@@ -1341,9 +1353,10 @@ fn an_older_page_whose_anchor_was_deleted_stays_out_of_a_window_filled_anew() {
     client.newest(&conv, (1000..1050).map(message).collect());
     let fx = client.older(&conv, 100, page(), false);
     assert_eq!(client.window(), (1000..1050).collect::<Vec<u64>>());
-    assert_eq!(history_fetches(&fx), [Anchor::Message(1000)]);
-    client.older(&conv, 1000, (950..1000).map(message).collect(), false);
-    assert_eq!(client.window(), (950..1050).collect::<Vec<u64>>());
+    assert!(
+        history_fetches(&fx).is_empty(),
+        "nobody waits for older messages after jumping to the latest"
+    );
 
     // A full window that lost its oldest messages to new ones is not next to the page either.
     let mut client = Client::with_open(&conv, 1000..1050);
@@ -1357,6 +1370,110 @@ fn an_older_page_whose_anchor_was_deleted_stays_out_of_a_window_filled_anew() {
     let fx = client.older(&conv, 650, (600..650).map(message).collect(), false);
     assert_eq!(client.window(), (655..1055).collect::<Vec<u64>>());
     assert_eq!(history_fetches(&fx), [Anchor::Message(655)]);
+}
+
+/// The failed page, retried by [`UiAction::RetryFailedFetches`] or by a new queue that keeps the
+/// window.
+fn retries() -> [fn(&mut Client) -> Vec<Effect>; 2] {
+    [
+        |client| client.ui(UiAction::RetryFailedFetches),
+        |client| client.register(true, |_| {}),
+    ]
+}
+
+#[test]
+fn retrying_an_older_page_whose_anchor_was_deleted_adds_messages() {
+    let conv = topic("release");
+    for retry in retries() {
+        let mut client = Client::with_open(&conv, 100..110);
+        client.load_older(&conv, 100);
+        client.history_failed(&conv, Some(100));
+        client.event(json!({"type": "delete_message", "message_ids": [100]}));
+        let fx = retry(&mut client);
+        assert_eq!(history_fetches(&fx), [Anchor::Message(101)]);
+        let fx = client.older(&conv, 101, (90..100).map(message).collect(), false);
+        assert!(history_fetches(&fx).is_empty());
+        assert_eq!(
+            client.window()[..11],
+            [Vec::from_iter(90..100), vec![101]].concat()
+        );
+        assert_eq!(client.acct().history_error, None);
+    }
+}
+
+#[test]
+fn retrying_from_a_deleted_anchor_above_cached_rows_leaves_no_hole() {
+    let conv = topic("release");
+    for retry in retries() {
+        let mut client = Client::with_open(&conv, 100..110);
+        client.load_older(&conv, 100);
+        client.cached(&conv, 1..6);
+        client.history_failed(&conv, Some(100));
+        client.event(json!({"type": "delete_message", "message_ids": [100]}));
+        // The page before 1 would leave 6 to 99 out for good.
+        let fx = retry(&mut client);
+        assert_eq!(history_fetches(&fx), [Anchor::Message(100)]);
+        client.older(&conv, 100, (50..100).map(message).collect(), false);
+        assert_eq!(
+            client.window()[..51],
+            [Vec::from_iter(50..100), vec![101]].concat()
+        );
+    }
+}
+
+#[test]
+fn pages_that_fail_with_a_lost_anchor_are_retried_as_one() {
+    let conv = topic("release");
+    let mut client = Client::with_open(&conv, 100..110);
+    for id in [100, 101] {
+        client.load_older(&conv, id);
+        client.history_failed(&conv, Some(id));
+        client.event(json!({"type": "delete_message", "message_ids": [id]}));
+    }
+    let fx = client.ui(UiAction::RetryFailedFetches);
+    assert_eq!(history_fetches(&fx), [Anchor::Message(102)]);
+}
+
+#[test]
+fn an_older_page_overtaken_by_live_messages_is_followed_by_one_more() {
+    let conv = topic("release");
+    let mut client = Client::with_open(&conv, 1000..1050);
+    page_back(&mut client, &conv, 7);
+    assert_eq!(client.window().len(), MESSAGE_WINDOW_CAPACITY);
+    let mut next = 1050;
+    // Each new message pushes the oldest one out of the full window.
+    let mut live = |client: &mut Client| {
+        client.event(message_event(next, &["read"]));
+        next += 1;
+    };
+    let page = |before: u64| (before - 50..before).map(message).collect::<Vec<_>>();
+
+    client.load_older(&conv, 650);
+    live(&mut client);
+    let fx = client.older(&conv, 650, page(650), false);
+    assert_eq!(client.window()[0], 651);
+    assert_eq!(history_fetches(&fx), [Anchor::Message(651)]);
+    // It is overtaken as well. A third fetch could be too, and so on.
+    live(&mut client);
+    let fx = client.older(&conv, 651, page(651), false);
+    assert_eq!(client.window()[0], 652);
+    assert!(history_fetches(&fx).is_empty(), "one per press");
+
+    // The next press gets its own.
+    client.load_older(&conv, 652);
+    live(&mut client);
+    let fx = client.older(&conv, 652, page(652), false);
+    assert_eq!(history_fetches(&fx), [Anchor::Message(653)]);
+    client.older(&conv, 653, page(653), false);
+    assert_eq!(client.window()[0], 603);
+
+    // A page nobody waits for any more is not followed.
+    client.load_older(&conv, 603);
+    client.open(&conv);
+    client.newest(&conv, (1003..1053).map(message).collect());
+    let fx = client.older(&conv, 603, page(603), false);
+    assert!(history_fetches(&fx).is_empty());
+    assert_eq!(client.window()[0], 1003);
 }
 
 #[test]

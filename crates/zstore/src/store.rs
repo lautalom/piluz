@@ -771,9 +771,9 @@ impl AccountStore {
 
     /// Replaces the cached sidebar state in one transaction, so removed items do not linger.
     ///
-    /// Runs on the calling thread and rewrites every row. On the UI thread use
-    /// [`save_snapshot_async`](Self::save_snapshot_async) or one of the single-row methods. This
-    /// one stays for `app`'s `AppHost`, which still calls it for each event.
+    /// Runs on the calling thread and rewrites every row, so it suits examples and tests that fill
+    /// a cache. `app`'s `AppHost` runs on the UI thread and uses
+    /// [`save_snapshot_async`](Self::save_snapshot_async) and the single-row methods.
     pub fn save_sidebar_snapshot(&mut self, snapshot: &SidebarSnapshot) -> Result<(), StoreError> {
         if self.sidebar_queued.get() {
             // `snapshot` is newer than all of them, so none may be written after it.

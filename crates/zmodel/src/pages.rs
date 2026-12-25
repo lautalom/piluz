@@ -274,14 +274,6 @@ fn on_message(page: &mut [MessageDto], id: MessageId, change: impl FnOnce(&mut M
     }
 }
 
-/// Whether `changes` deleted or moved the message.
-pub(crate) fn has_left(changes: &[LiveChange], id: MessageId) -> bool {
-    changes.iter().any(|change| match change {
-        LiveChange::Deleted(ids) | LiveChange::Moved { ids, .. } => ids.contains(&id),
-        _ => false,
-    })
-}
-
 /// The messages that `changes` brought into `conversation` and left there, new or moved. A page
 /// built before they came lacks them.
 pub(crate) fn arrivals(
