@@ -10,6 +10,14 @@ The client records the highest `sequence` it has accepted and rejects a lower on
 
 The client embeds the public keys. To rotate, ship a release that trusts both the old and the new key, then sign later releases with the new one.
 
+## Redirects
+
+GitHub answers a release asset URL with a 302 to `release-assets.githubusercontent.com`, and `releases/latest/download/` first with a 302 to the tag's URL on `github.com`. `ReqwestUpdateTransport` refuses every redirect by default. When `PILUZ_UPDATE_MANIFEST_URL` is an `https://github.com` URL, `AppHost::configure_updater_from_build` allows redirects to `github.com`, `objects.githubusercontent.com` and `release-assets.githubusercontent.com`. A manifest on any other host gets no redirects, for itself or for its assets.
+
+The transport follows at most five redirects per request, and one timeout covers all of them and the body. Each target goes through the same URL check as the first request and must have its exact host on the list. A redirect from `https://` to `http://`, or from another machine to a loopback address, is refused even when the host is listed. The caller's headers go only to the scheme, host and port of the first URL. Errors do not quote the target, whose query carries a signature.
+
+The list limits which servers the updater contacts. Trust still rests on the Ed25519 signature and the SHA-256 in the manifest.
+
 ## Release artifacts
 
 `scripts/package-linux.sh` packs the Linux `.tar.zst` with `bin/piluz` and `share/` at the archive root, the `<root>/bin/<package>` layout `rune-update` installs from. `Piluz.AppDir` is still built for `appimagetool` and the Flatpak manifest.
@@ -28,5 +36,4 @@ The `net` transport built into `rune-update` would add a second HTTP and TLS sta
 - Piluz checks for a release and links to its notes. It does not install one yet: no code calls `rune-update`'s Linux or macOS installer.
 - `rune-update` runs `bin/piluz --version` on a staged Linux build and requires the output `piluz <version> (<channel>)`. Piluz prints `piluz <version>`, so that check fails until the channel is added.
 - `rune-update` updates an unpacked Linux install only in a directory that holds its `install.json` receipt, and it refuses `~/.local`, which contains the XDG data directory. An archive extracted into `~/.local` has to be updated by hand.
-- `ReqwestUpdateTransport` refuses redirects, and GitHub answers release asset URLs with a 302. The manifest and the assets need a host that serves them directly, or the transport has to follow redirects to an allowed host.
 - The release job publishes no delta patches.

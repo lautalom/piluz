@@ -12,7 +12,7 @@ use zapi::{
     ApiError, ExternalAuthMethod, SsoOtp, ZulipClient, build_sso_login_url, is_zulip_sso_callback,
     parse_sso_callback,
 };
-use zplatform::updater::UpdateConfig;
+use zplatform::updater::{TransportError, UpdateConfig};
 use zplatform::{
     PlatformError, RuneUpdater, StoredCredentials, UpdateInfo, Updater, UrlSchemeConsent,
     UrlSchemeConsentStore,
@@ -20,7 +20,7 @@ use zplatform::{
 use zui::{SsoMethodItem, UpdateNotice, UrlSchemeAction};
 
 use super::{AppHost, HostEvent, login_error, open_external, wake};
-use crate::update_transport::ReqwestUpdateTransport;
+use crate::update_transport::{ReqwestUpdateTransport, github_release_redirect_hosts};
 use crate::url_scheme::{SchemeOwner, UrlSchemeController};
 use crate::{resolve_update_notes_url, validate_realm_url};
 
@@ -157,6 +157,16 @@ fn build_update_config(
         state_path: data_dir.join(UPDATE_STATE_FILE),
         allow_loopback_http: false,
     })
+}
+
+/// The transport of a shipped build: `https://` only, with redirects followed only between the
+/// GitHub release hosts, and only when the manifest is on GitHub.
+fn build_update_transport(
+    runtime: tokio::runtime::Handle,
+    manifest_url: &str,
+) -> Result<ReqwestUpdateTransport, TransportError> {
+    Ok(ReqwestUpdateTransport::new(runtime, false)?
+        .with_redirect_hosts(github_release_redirect_hosts(manifest_url)))
 }
 
 fn start_schemes(
@@ -610,7 +620,7 @@ impl AppHost {
         let Some(config) = build_update_config(manifest_url, keys, data_dir) else {
             return;
         };
-        let updater = ReqwestUpdateTransport::new(runtime.handle().clone(), false)
+        let updater = build_update_transport(runtime.handle().clone(), &config.manifest_url)
             .map_err(|e| PlatformError::Backend(e.to_string()))
             .and_then(|transport| RuneUpdater::new(config, Arc::new(transport)));
         match updater {
@@ -743,6 +753,27 @@ mod tests {
             let runtime = tokio::runtime::Runtime::new()?;
             let transport = ReqwestUpdateTransport::new(runtime.handle().clone(), false)?;
             RuneUpdater::new(config, Arc::new(transport))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_github_manifest_gets_redirect_hosts() -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        for (manifest_url, hosts) in [
+            (
+                "https://github.com/lautalom/piluz/releases/latest/download/latest.json",
+                r#"["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"]"#,
+            ),
+            ("https://updates.piluz.test/latest.json", "[]"),
+        ] {
+            let transport = build_update_transport(runtime.handle().clone(), manifest_url)?;
+            let shown = format!("{transport:?}");
+            assert!(
+                shown.contains(&format!("allowed_redirect_hosts: {hosts}")),
+                "{manifest_url}: {shown}"
+            );
+            assert!(shown.contains("allow_loopback_http: false"), "{shown}");
         }
         Ok(())
     }

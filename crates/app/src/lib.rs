@@ -16,7 +16,7 @@ use url::Url;
 use zmodel::AccountId;
 
 pub use host::{AppHost, UrlOpener};
-pub use update_transport::ReqwestUpdateTransport;
+pub use update_transport::{ReqwestUpdateTransport, github_release_redirect_hosts};
 pub use url_scheme::{RuneUrlSchemeController, SchemeOwner, UrlSchemeController};
 
 /// The main window: [`zui::view`] with the window's focus changes reported to the host,
@@ -105,14 +105,18 @@ pub fn resolve_external_url(raw: &str, realm_url: Option<&str>) -> Option<Url> {
     allowed.then_some(url)
 }
 
+/// Whether `raw` has an ASCII control character, whitespace, or a backslash. `Url` drops or
+/// rewrites these instead of refusing them.
+fn has_unsafe_url_byte(raw: &str) -> bool {
+    raw.bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
+}
+
 /// Whether `raw` is `scheme://authority...` as written, before `Url::parse` repairs it: that
 /// drops tabs and newlines, reads `\` as `/`, and forgets an empty user name. Refuses ASCII
 /// control characters, whitespace, backslashes, and `@` in the authority.
 fn is_strict_url_text(raw: &str) -> bool {
-    if raw
-        .bytes()
-        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
-    {
+    if has_unsafe_url_byte(raw) {
         return false;
     }
     let Some((_, rest)) = raw.split_once("://") else {

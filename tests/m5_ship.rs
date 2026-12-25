@@ -818,6 +818,11 @@ fn one_sign_in_runs_at_a_time() {
 
 /// Serves `respond(path)` as a raw HTTP response for every connection, on a loopback port.
 fn serve(respond: impl Fn(&str) -> Vec<u8> + Send + 'static) -> String {
+    serve_heads(move |head| respond(path_in(head)))
+}
+
+/// [`serve`] with the whole request head, from the request line to the blank line.
+fn serve_heads(respond: impl Fn(&str) -> Vec<u8> + Send + 'static) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
     std::thread::spawn(move || {
@@ -836,8 +841,11 @@ fn answer(mut stream: TcpStream, respond: &impl Fn(&str) -> Vec<u8>) -> io::Resu
         head.push(byte[0]);
     }
     let head = String::from_utf8_lossy(&head).into_owned();
-    let path = head.split(' ').nth(1).unwrap_or_default();
-    stream.write_all(&respond(path))
+    stream.write_all(&respond(&head))
+}
+
+fn path_in(head: &str) -> &str {
+    head.split(' ').nth(1).unwrap_or_default()
 }
 
 fn response(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
@@ -1053,6 +1061,173 @@ fn updater_transport_and_notice_wiring() -> TestResult {
     bench.host.trigger_update_check();
     std::thread::sleep(Duration::from_millis(30));
     assert_eq!(updater.check_count(), checks);
+    Ok(())
+}
+
+/// The request heads one server received, lowercased.
+type Heads = Arc<Mutex<Vec<String>>>;
+
+/// [`serve`], also recording what each request sent.
+fn serve_recorded(respond: impl Fn(&str) -> Vec<u8> + Send + 'static) -> (String, Heads) {
+    let heads = Heads::default();
+    let seen = heads.clone();
+    let base = serve_heads(move |head| {
+        seen.lock().unwrap().push(head.to_ascii_lowercase());
+        respond(path_in(head))
+    });
+    (base, heads)
+}
+
+fn redirect_to(location: &str) -> Vec<u8> {
+    response("302 Found", &format!("Location: {location}\r\n"), b"")
+}
+
+/// The error for `url`, which must be a refused redirect that repeats nothing of its target.
+fn refused_redirect(transport: &ReqwestUpdateTransport, url: &str) -> String {
+    match transport.get(&get(url)) {
+        Err(err @ TransportError::RedirectRefused(_)) => {
+            let text = format!("{err} {err:?}");
+            for part in [MANIFEST_SECRET, "evil.test", "127.0.0.1", "tok="] {
+                assert!(!text.contains(part), "{url}: {text}");
+            }
+            text
+        }
+        Err(other) => panic!("{url}: {other:?}"),
+        Ok(answer) => panic!("{url} answered HTTP {}", answer.status),
+    }
+}
+
+#[test]
+fn updater_follows_redirects_to_listed_hosts_only() -> TestResult {
+    log_capture();
+    let rt = tokio_rt();
+    let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    let big_body = big.clone();
+    let (assets, assets_heads) = serve_recorded(move |path| match path {
+        "/asset?sig=1" => redirect_to("final"),
+        "/final" => response("200 OK", "X-Piluz: asset\r\n", &big_body),
+        _ => response("404 Not Found", "", b""),
+    });
+    let asset_url = format!("{assets}/asset?sig=1");
+    let (base, heads) = serve_recorded(move |path| match path {
+        "/latest/file" => redirect_to("../v1/file"),
+        "/v1/file" => redirect_to(&asset_url),
+        "/moved/301" => response("301 Moved Permanently", "Location: /ok\r\n", b""),
+        "/moved/303" => response("303 See Other", "Location: /ok\r\n", b""),
+        "/moved/307" => response("307 Temporary Redirect", "Location: /ok\r\n", b""),
+        "/moved/308" => response("308 Permanent Redirect", "Location: /ok\r\n", b""),
+        "/moved/300" => response("300 Multiple Choices", "Location: /ok\r\n", b""),
+        "/moved/304" => {
+            b"HTTP/1.1 304 Not Modified\r\nLocation: /ok\r\nConnection: close\r\n\r\n".to_vec()
+        }
+        "/ok" => response("200 OK", "", b"ok"),
+        "/evil" => redirect_to(&format!("https://evil.test/x?tok={MANIFEST_SECRET}")),
+        "/nowhere" => response("302 Found", "", b""),
+        "/latin1" => {
+            let mut out = b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\nLocation: /ok".to_vec();
+            out.extend_from_slice(b"\xe9\r\nConnection: close\r\n\r\n");
+            out
+        }
+        "/loop" => redirect_to("/loop"),
+        // `/hops/n` takes n redirects to reach `/hops/0`.
+        "/hops/0" => response("200 OK", "", b"there"),
+        hops => match hops
+            .strip_prefix("/hops/")
+            .and_then(|n| n.parse::<u32>().ok())
+        {
+            Some(n) => redirect_to(&format!("/hops/{}", n - 1)),
+            None => response("404 Not Found", "", b""),
+        },
+    });
+    let closed = ReqwestUpdateTransport::new(rt.handle().clone(), true)?;
+    let open = closed.clone().with_redirect_hosts(["127.0.0.1"]);
+
+    // Two hops on the first server, then two on another port.
+    let request = HttpRequest {
+        headers: vec![
+            ("Authorization".to_owned(), "Bearer hunter2".to_owned()),
+            ("X-Custom".to_owned(), "hunter2".to_owned()),
+        ],
+        ..get(format!("{base}/latest/file"))
+    };
+    let mut answer = open.get(&request)?;
+    assert_eq!(answer.status, 200);
+    assert_eq!(answer.header("x-piluz"), Some("asset"));
+    let mut body = Vec::new();
+    answer.body.read_to_end(&mut body)?;
+    assert!(body == big, "the redirected body changed in transit");
+    let paths = |heads: &Heads| -> Vec<String> {
+        let heads = heads.lock().unwrap();
+        heads.iter().map(|h| path_in(h).to_owned()).collect()
+    };
+    assert_eq!(paths(&heads), ["/latest/file", "/v1/file"]);
+    for head in heads.lock().unwrap().iter() {
+        assert!(head.contains("authorization: bearer hunter2"), "{head}");
+        assert!(head.contains("x-custom: hunter2"), "{head}");
+    }
+    assert_eq!(paths(&assets_heads), ["/asset?sig=1", "/final"]);
+    for head in assets_heads.lock().unwrap().iter() {
+        assert!(!head.contains("hunter2"), "{head}");
+        assert!(!head.contains("authorization") && !head.contains("x-custom"));
+        assert!(head.contains("user-agent: piluz/"), "{head}");
+    }
+
+    for status in [301, 303, 307, 308] {
+        let answer = open.get(&get(format!("{base}/moved/{status}")))?;
+        assert_eq!(answer.status, 200, "HTTP {status}");
+    }
+    for status in [300, 304] {
+        let text = refused_redirect(&open, &format!("{base}/moved/{status}"));
+        assert!(text.contains(&format!("HTTP {status}")), "{text}");
+    }
+
+    // Five redirects are followed and a sixth is not.
+    assert_eq!(open.get(&get(format!("{base}/hops/5")))?.status, 200);
+    refused_redirect(&open, &format!("{base}/hops/6"));
+    heads.lock().unwrap().clear();
+    refused_redirect(&open, &format!("{base}/loop"));
+    assert_eq!(heads.lock().unwrap().len(), 6);
+
+    for path in ["/evil", "/nowhere", "/latin1"] {
+        refused_redirect(&open, &format!("{base}{path}"));
+    }
+
+    // Without the server's own host on the list, nothing is requested after the first answer.
+    let elsewhere = closed.clone().with_redirect_hosts(["updates.piluz.test"]);
+    for transport in [&closed, &elsewhere] {
+        heads.lock().unwrap().clear();
+        refused_redirect(transport, &format!("{base}/latest/file"));
+        assert_eq!(paths(&heads), ["/latest/file"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn redirects_share_one_request_timeout() -> TestResult {
+    let rt = tokio_rt();
+    let base = serve(|path| {
+        std::thread::sleep(Duration::from_millis(400));
+        match path {
+            "/1" => redirect_to("/2"),
+            "/2" => redirect_to("/3"),
+            "/3" => redirect_to("/4"),
+            _ => response("200 OK", "", b"late"),
+        }
+    });
+    let transport =
+        ReqwestUpdateTransport::new(rt.handle().clone(), true)?.with_redirect_hosts(["127.0.0.1"]);
+    // Longer than each answer takes and shorter than the four together.
+    let request = HttpRequest {
+        timeout: Some(Duration::from_millis(1200)),
+        ..get(format!("{base}/1"))
+    };
+    match transport.get(&request) {
+        Err(TransportError::Network(why)) => {
+            assert_eq!(why, "the update server took too long to answer");
+        }
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("each hop got a fresh timeout"),
+    }
     Ok(())
 }
 
