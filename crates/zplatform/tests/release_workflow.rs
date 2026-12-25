@@ -128,17 +128,23 @@ fn the_release_notes_match_how_the_macos_app_was_signed() -> Result<(), Box<dyn 
     let workflow = std::fs::read_to_string(path)?;
     let (head, draft) = draft_step(&workflow).ok_or("no draft step")?;
     let has_cert = "      HAS_MAC_CERT: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}\n";
+    let has_notary = "      HAS_NOTARY: ${{ secrets.APPLE_ID != '' }}\n";
     assert_eq!(workflow.matches(has_cert).count(), 2, "one rule for both");
+    assert_eq!(workflow.matches(has_notary).count(), 2, "one rule for both");
     let (_, job_env) = head.split_once("\n    env:\n").ok_or("no job env")?;
-    assert!(format!("{job_env}\n").contains(has_cert), "{head}");
+    let job_env = format!("{job_env}\n");
+    assert!(job_env.contains(has_cert), "{head}");
+    assert!(job_env.contains(has_notary), "{head}");
 
     let (common, rest) = draft
-        .split_once("\n          if [[ \"$HAS_MAC_CERT\" == true ]]; then\n")
-        .ok_or("the notes do not depend on HAS_MAC_CERT")?;
+        .split_once(
+            "\n          if [[ \"$HAS_MAC_CERT\" == true && \"$HAS_NOTARY\" == true ]]; then\n",
+        )
+        .ok_or("the notes do not depend on HAS_MAC_CERT and HAS_NOTARY")?;
     let (signed, rest) = rest
         .split_once("\n          else\n")
         .ok_or("no else branch")?;
-    let (ad_hoc, rest) = rest.split_once("\n          fi\n").ok_or("no fi")?;
+    let (unnotarized, rest) = rest.split_once("\n          fi\n").ok_or("no fi")?;
     let assess = "spctl --assess --type execute --verbose=2 /Applications/Piluz.app\n";
     let unblock = "xattr -dr com.apple.quarantine /Applications/Piluz.app\n";
     assert!(
@@ -146,8 +152,8 @@ fn the_release_notes_match_how_the_macos_app_was_signed() -> Result<(), Box<dyn 
         "{signed}"
     );
     assert!(
-        ad_hoc.contains(unblock) && !ad_hoc.contains("spctl"),
-        "{ad_hoc}"
+        unnotarized.contains(unblock) && !unnotarized.contains("spctl"),
+        "{unnotarized}"
     );
     for both in [common, rest] {
         assert!(!both.contains("spctl") && !both.contains("xattr"), "{both}");
@@ -155,7 +161,8 @@ fn the_release_notes_match_how_the_macos_app_was_signed() -> Result<(), Box<dyn 
     Ok(())
 }
 
-/// Runs the part of the draft step that writes the notes, with and without the certificate.
+/// Runs the part of the draft step that writes the notes, for every combination of certificate
+/// and notarization credentials.
 #[cfg(unix)]
 #[test]
 fn the_release_notes_are_written_for_both_kinds_of_build() -> Result<(), Box<dyn std::error::Error>>
@@ -174,43 +181,51 @@ fn the_release_notes_are_written_for_both_kinds_of_build() -> Result<(), Box<dyn
         .map(|line| format!("{}\n", line.strip_prefix("          ").unwrap_or(line)))
         .collect();
 
-    let notes = |has_cert: &str| -> Result<String, Box<dyn std::error::Error>> {
+    let notes = |has_cert: &str, has_notary: &str| -> Result<String, Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
         // GitHub runs a step that names no shell with `bash -e`. `-u` catches a misspelled name.
         let status = std::process::Command::new("bash")
             .args(["-euc", &script])
             .env("RUNNER_TEMP", temp.path())
             .env("HAS_MAC_CERT", has_cert)
+            .env("HAS_NOTARY", has_notary)
             .status()?;
         assert!(status.success(), "{status}");
         Ok(std::fs::read_to_string(temp.path().join("notes.md"))?)
     };
-    let (signed, ad_hoc) = (notes("true")?, notes("false")?);
-    for notes in [&signed, &ad_hoc] {
+    let signed = notes("true", "true")?;
+    let unnotarized_runs = [
+        notes("true", "false")?,
+        notes("false", "true")?,
+        notes("false", "false")?,
+    ];
+    for text in std::iter::once(&signed).chain(unnotarized_runs.iter()) {
         for part in [
             "\nsha256sum -c SHA256SUMS.txt\n",
             "\nshasum -a 256 -c SHA256SUMS.txt\n",
             "\nGet-FileHash -Algorithm SHA256 piluz-*.zip\n",
             "\nThe Windows executable has no Authenticode signature",
         ] {
-            assert!(notes.contains(part), "no {part:?} in {notes}");
+            assert!(text.contains(part), "no {part:?} in {text}");
         }
-        assert_eq!(notes.matches("```").count() % 2, 0, "{notes}");
-        assert!(!notes.contains("NOTES"), "{notes}");
+        assert_eq!(text.matches("```").count() % 2, 0, "{text}");
+        assert!(!text.contains("NOTES"), "{text}");
     }
     let assess =
         "\n```sh\nspctl --assess --type execute --verbose=2 /Applications/Piluz.app\n```\n";
     let unblock = "\n```sh\nxattr -dr com.apple.quarantine /Applications/Piluz.app\n```\n";
     assert!(signed.ends_with(assess), "{signed}");
-    assert!(!signed.contains("xattr") && !signed.contains("ad-hoc"));
-    assert!(ad_hoc.ends_with(unblock), "{ad_hoc}");
-    assert!(!ad_hoc.contains("spctl"), "{ad_hoc}");
-    for part in [
-        "ad-hoc signed and not notarized with an Apple Developer ID",
-        "System Settings -> Privacy & Security",
-        "Open Anyway",
-    ] {
-        assert!(ad_hoc.contains(part), "no {part:?} in {ad_hoc}");
+    assert!(!signed.contains("xattr") && !signed.contains("not notarized"));
+    for unnotarized in &unnotarized_runs {
+        assert!(unnotarized.ends_with(unblock), "{unnotarized}");
+        assert!(!unnotarized.contains("spctl"), "{unnotarized}");
+        for part in [
+            "not notarized with an Apple Developer ID",
+            "System Settings -> Privacy & Security",
+            "Open Anyway",
+        ] {
+            assert!(unnotarized.contains(part), "no {part:?} in {unnotarized}");
+        }
     }
     Ok(())
 }
