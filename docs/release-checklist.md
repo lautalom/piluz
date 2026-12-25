@@ -11,7 +11,7 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
 ## Version and checks
 
 - [ ] Set `version` under `[workspace.package]` in `Cargo.toml` to the release version. The release job fails if it differs from the `v*` tag.
-- [ ] Run `./scripts/ci-local.sh` with no warnings, and confirm CI passes on Linux and macOS.
+- [ ] Run `./scripts/ci-local.sh` with no warnings, and confirm CI passes on Linux, macOS and Windows.
 - [x] Check `THIRD_PARTY_NOTICES.md` against `cargo tree -p app -e normal --target all -f '{p} | {l}'` and include the license texts and copyright notices the shipped crates require (2026-12-24). Repeat after any `Cargo.lock` change.
 
 ## Signing and notarization
@@ -29,6 +29,7 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
 - [ ] To rotate: generate a seed with `rune-update-sign keygen --out <file>`, ship one release that trusts both public keys, replace the secret, then remove the old public key in a later release. If the old seed leaked, remove its public key in the next build and tell users to reinstall by hand.
 - [ ] `latest.json` has a higher `sequence` than the previous release.
 - [x] The Linux `.tar.zst` has the `bin/piluz` layout `rune-update` unpacks, and the release job signs it under `linux-x86_64`, `linux-x86_64-zst` and `linux-x64-zst`.
+- [ ] `latest.json` lists the Windows `.tar.zst` under `windows-x86_64` and `windows-x64-zst`.
 - [ ] An installed previous version updates to this one on Linux and macOS (ADR 0007 lists the open items).
 
 ## macOS, on a real machine
@@ -44,6 +45,16 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
 - [ ] Flatpak: build `packaging/linux/io.piluz.client.yml`, then check login, the Secret Service and notifications inside the sandbox.
 - [x] `desktop-file-validate packaging/linux/io.piluz.client.desktop` passes, and `appstreamcli validate --no-net packaging/linux/io.piluz.client.metainfo.xml` reports nothing except `url-homepage-missing` (2026-12-24). That warning makes `appstreamcli` exit with status 3 until the next item is done.
 - [ ] The metainfo has no homepage URL yet, so `appstreamcli` warns `url-homepage-missing`. Once the public repository URL is published, add it as `<url type="homepage">`, before running `appimagetool`.
+
+## Windows, on a real machine
+
+- [ ] Extract the ZIP on a Windows machine without the Visual C++ redistributable and start `piluz.exe`. No console window opens.
+- [ ] Log in, quit and reopen. The API key loads from Credential Manager without a new login.
+- [ ] A link in a message opens in the default browser, once.
+- [ ] A test message posts a notification, and clicking it opens the Conversation.
+- [ ] IME input works in the composer (Rune uses IMM32 only).
+- [ ] Sign `piluz.exe`. `scripts/package-windows.ps1` calls signtool when `PILUZ_WIN_CERT_PFX` names a `.pfx` file, but there is no certificate and `release.yml` does not pass one. After adding one, drop the unsigned notices from `README.md` and the release notes in `release.yml`.
+- [ ] `Get-FileHash -Algorithm SHA256` on the downloaded ZIP matches its line in `SHA256SUMS.txt`.
 
 ## Size and publishing
 

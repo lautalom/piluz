@@ -3,6 +3,7 @@ name: ci
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,7 +15,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    # On Windows the default is pwsh, which only reports the exit code of a step's last command.
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
 
@@ -47,7 +52,6 @@ jobs:
           cargo test -p app --test redaction
 
       - name: Dependency DAG
-        shell: bash
         run: |
           zui_tree="$(cargo tree -p zui --edges normal)"
           if grep -E '\b(reqwest|tokio|rusqlite|zsync|zstore) v' <<<"$zui_tree"; then
@@ -69,9 +73,22 @@ jobs:
           rm -rf "$tmp_dir"
 
       - name: Release build and binary size
-        shell: bash
         run: |
           cargo build --release -p app
           bin=target/release/piluz
-          if stat --version >/dev/null 2>&1; then size="$(stat -c %s "$bin")"; else size="$(stat -f %z "$bin")"; fi
+          if [[ "$RUNNER_OS" == Windows ]]; then bin+=.exe; fi
+          size="$(wc -c <"$bin" | tr -d '[:space:]')"
           echo "release binary: $size bytes"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: scripts/package-windows.ps1
+
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: piluz-windows-ci
+          retention-days: 3
+          if-no-files-found: error
+          path: dist/windows/*

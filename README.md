@@ -2,7 +2,9 @@
 
 Piluz is a native desktop client for [Zulip](https://zulip.com), written in Rust with Anomaly's Rune UI framework. It does not use Electron. It runs on Linux (x86_64) and macOS (Apple silicon) and connects to servers with `zulip_feature_level >= 277` (Zulip 9.0 and later).
 
-Each account has its own SQLite cache, so cached messages open without a network connection. API keys are stored in the operating system's keychain: the Secret Service on Linux and Keychain on macOS.
+The CI and release workflows also build a portable ZIP for Windows x86_64. Nobody has run Piluz on a Windows machine yet, and `piluz.exe` is not signed.
+
+Each account has its own SQLite cache, so cached messages open without a network connection. API keys are stored in the operating system's keychain: the Secret Service on Linux, Keychain on macOS, and Credential Manager on Windows.
 
 Piluz is an unofficial native desktop client for Zulip and is not affiliated with, endorsed by, or sponsored by Kandra Labs, Inc. Zulip is a trademark of Kandra Labs, Inc.
 
@@ -16,6 +18,12 @@ shasum -a 256 -c SHA256SUMS.txt    # macOS
 ```
 
 Add `--ignore-missing` if you did not download every file in the list.
+
+On Windows, print the hash in PowerShell and compare it with the line for the ZIP in `SHA256SUMS.txt`. Upper and lower case do not matter:
+
+```powershell
+Get-FileHash -Algorithm SHA256 piluz-*.zip
+```
 
 On macOS, copy Piluz to Applications and check that Gatekeeper accepts its signature:
 
@@ -39,6 +47,12 @@ Piluz needs a Vulkan driver, a Secret Service provider such as GNOME Keyring, an
 sudo apt-get install libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers
 ```
 
+## Run on Windows
+
+Extract `piluz-<version>-windows-x86_64.zip` to a directory you can write to and start `piluz.exe`. There is no installer. Windows SmartScreen can warn about it, because it is not signed. Piluz keeps its data in `%LOCALAPPDATA%\Piluz`.
+
+`piluz.exe` prints nothing to the PowerShell prompt it was started from. To read its version, pipe the output: `.\piluz.exe --version | Out-String`.
+
 ## Build from source
 
 Building needs Rust 1.99.1, which `rust-toolchain.toml` selects under rustup, and a C compiler. On macOS, install the Xcode command line tools. On Linux, install the libraries listed above.
@@ -59,6 +73,8 @@ Run the CI checks on your machine with:
 ```sh
 ./scripts/ci-local.sh
 ```
+
+On Windows, package a release build with `scripts/package-windows.ps1`, which needs PowerShell 7. It writes the ZIP and `SHA256SUMS.txt` to `dist\windows`, and a `.tar.zst` when `zstd` is installed.
 
 ## Documentation
 

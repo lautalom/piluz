@@ -1,0 +1,3 @@
+# Tests compare files byte for byte, and bash cannot run a script with CRLF line endings, so every
+# text file is checked out with LF, on Windows too.
+* text=auto eol=lf
