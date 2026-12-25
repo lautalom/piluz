@@ -114,6 +114,7 @@ fn create_new(path: &Path) -> io::Result<File> {
 ///
 /// If `path` is a symbolic link to a missing file, SQLite creates that file with the umask's
 /// mode, so call [`restrict`] on `path` again once the database is open.
+#[cfg(unix)]
 pub(crate) fn prepare_database(path: &Path) -> io::Result<()> {
     match create_new(path) {
         Ok(_) => Ok(()),
@@ -128,6 +129,11 @@ pub(crate) fn prepare_database(path: &Path) -> io::Result<()> {
         }
         Err(e) => Err(e),
     }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn prepare_database(_path: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// Replaces `path` with `bytes`: writes an owner-only temporary file next to it, syncs it, and

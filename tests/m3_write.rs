@@ -319,16 +319,27 @@ fn push(host: &mut AppHost, action: UiAction) {
     host.view.pending_actions.push(action);
 }
 
-/// Drafts as SQLite has them, read through a second connection once the debounce passed.
-fn stored_drafts(data_dir: &Path, account: &AccountId) -> Vec<(DraftKey, String)> {
-    std::thread::sleep(Duration::from_millis(150));
+/// Polls SQLite through a second connection until the stored Drafts match `expected` or the
+/// debounce timeout expires. Never flushes the host's own writer.
+fn wait_stored_drafts(
+    data_dir: &Path,
+    account: &AccountId,
+    expected: &[(DraftKey, String)],
+) -> Vec<(DraftKey, String)> {
     let store = AccountStore::open(account_db_path(data_dir, account).expect("path")).expect("db");
-    store
-        .load_drafts()
-        .expect("drafts")
-        .into_iter()
-        .map(|(k, t)| (k, t.0))
-        .collect()
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let drafts: Vec<(DraftKey, String)> = store
+            .load_drafts()
+            .expect("drafts")
+            .into_iter()
+            .map(|(k, t)| (k, t.0))
+            .collect();
+        if drafts == expected || Instant::now() >= deadline {
+            return drafts;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Logs in through the form against `server` and waits for the seeded Topic to open with a
@@ -450,7 +461,7 @@ fn sends_to_a_topic_a_dm_and_a_new_topic_clear_their_drafts() {
     );
 
     // No Draft survives in SQLite.
-    assert!(stored_drafts(&data_dir, &account).is_empty());
+    assert!(wait_stored_drafts(&data_dir, &account, &[]).is_empty());
     drop(host);
     assert_logs_clean(logs, &[&data_dir]);
 }
@@ -480,9 +491,10 @@ fn offline_send_keeps_the_draft_and_retry_succeeds() {
     );
     assert_eq!(draft(&host, &topic_key()).as_deref(), Some(OFFLINE_DRAFT));
     assert_eq!(composer_body(&host), OFFLINE_DRAFT);
+    let expected = vec![(topic_key(), OFFLINE_DRAFT.to_owned())];
     assert_eq!(
-        stored_drafts(&data_dir, &account),
-        vec![(topic_key(), OFFLINE_DRAFT.to_owned())],
+        wait_stored_drafts(&data_dir, &account, &expected),
+        expected,
         "the Draft is not in SQLite"
     );
 
@@ -502,7 +514,7 @@ fn offline_send_keeps_the_draft_and_retry_succeeds() {
             && composer_body(h).is_empty()
             && send_state(h) == SendState::Idle
     });
-    assert!(stored_drafts(&data_dir, &account).is_empty());
+    assert!(wait_stored_drafts(&data_dir, &account, &[]).is_empty());
     drop(host);
     assert_logs_clean(logs, &[&data_dir]);
 }
@@ -826,12 +838,19 @@ fn draft_crash_child_helper() {
     let Some(dir) = std::env::var_os(CRASH_DIR_ENV) else {
         return;
     };
-    let mut host = AppHost::new_offline(PathBuf::from(dir), Arc::new(MemorySecretStore::new()));
+    let dir = PathBuf::from(dir);
+    let mut host = AppHost::new_offline(dir.clone(), Arc::new(MemorySecretStore::new()));
     assert_eq!(host.view.active_draft_key(), Some(topic_key()));
     host.view.composer.body.replace_text(CRASH_DRAFT);
     host.poll_once();
     assert_eq!(draft(&host, &topic_key()).as_deref(), Some(CRASH_DRAFT));
-    std::thread::sleep(Duration::from_millis(150));
+    let account = host.app_state.accounts[0].id.clone();
+    let expected = vec![(topic_key(), CRASH_DRAFT.to_owned())];
+    assert_eq!(
+        wait_stored_drafts(&dir, &account, &expected),
+        expected,
+        "the debounced Draft did not reach SQLite"
+    );
     let mut out = io::stdout().lock();
     out.write_all(b"READY\n").expect("stdout");
     out.flush().expect("flush");
