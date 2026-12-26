@@ -10,7 +10,7 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
 
 ## Version and checks
 
-- [ ] Set `version` under `[workspace.package]` in `Cargo.toml` to the release version. The release job fails if it differs from the `v*` tag.
+- [x] Set `version` under `[workspace.package]` in `Cargo.toml` to the release version (`0.1.0`, 2026-12-26). The release job fails if it differs from the `v*` tag.
 - [ ] Run `./scripts/ci-local.sh` with no warnings, and confirm CI passes on Linux, macOS and Windows.
 - [x] Check `THIRD_PARTY_NOTICES.md` against `cargo tree -p app -e normal --target all -f '{p} | {l}'` and include the license texts and copyright notices the shipped crates require (2026-12-24). Repeat after any `Cargo.lock` change.
 
