@@ -32,6 +32,9 @@ pub(crate) struct Palette {
     pub syntax_function: Color,
     pub syntax_type: Color,
     pub syntax_builtin: Color,
+    /// What a round avatar is filled with under the initials, while there is no image. `text` meets
+    /// 4.5:1 on each.
+    pub avatar_bg: [Color; 6],
 }
 
 pub(crate) fn dark() -> Palette {
@@ -65,12 +68,17 @@ pub(crate) fn dark() -> Palette {
         syntax_function: Color::srgb(0x82aaff),
         syntax_type: Color::srgb(0xffcb6b),
         syntax_builtin: Color::srgb(0x89ddff),
+        avatar_bg: [0x3b4a8c, 0x7a3b5e, 0x2f6650, 0x7a4a2a, 0x2b5f78, 0x5b4590].map(Color::srgb),
     }
 }
 
 pub(crate) const RAIL_WIDTH: f32 = 64.0;
 pub(crate) const SIDEBAR_WIDTH: f32 = 252.0;
 pub(crate) const HEADER_HEIGHT: f32 = 52.0;
+/// Width of the Inbox's list beside the open Direct Message.
+pub(crate) const DM_LIST_WIDTH: f32 = 260.0;
+/// From this pane width on, the Inbox shows its list and the open Direct Message side by side.
+pub(crate) const DM_SPLIT_MIN_WIDTH: f32 = 580.0;
 /// Below this window width the sidebar and the Conversation take turns.
 pub(crate) const NARROW_WINDOW: f32 = 700.0;
 /// Below this pane width the Conversation header puts the search field on a second line.
@@ -83,6 +91,7 @@ pub(crate) const IMAGE_MAX: (f32, f32) = (480.0, 320.0);
 pub(crate) const TITLE: TextStyle = TextStyle::new(15.0, 600.0);
 pub(crate) const HEADING: TextStyle = TextStyle::new(14.0, 600.0);
 pub(crate) const BODY: TextStyle = TextStyle::new(13.0, 400.0);
+pub(crate) const BODY_STRONG: TextStyle = TextStyle::new(13.0, 600.0);
 pub(crate) const SMALL: TextStyle = TextStyle::new(12.0, 400.0);
 pub(crate) const SECTION: TextStyle = TextStyle::new(11.0, 600.0);
 pub(crate) const MONOGRAM: TextStyle = TextStyle::new(16.0, 700.0);
@@ -130,6 +139,9 @@ mod tests {
             }
         }
         pairs.push(("accent_text", p.accent_text, "accent", p.accent));
+        for bg in p.avatar_bg {
+            pairs.push(("text", p.text, "avatar", bg));
+        }
         pairs.push(("mention_text", p.mention_text, "mention_bg", p.mention_bg));
         for (name, c) in [
             ("syntax_keyword", p.syntax_keyword),

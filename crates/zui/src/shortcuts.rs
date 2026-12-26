@@ -20,6 +20,7 @@ use rune::{Key, KeyEvent, Tx};
 use zmodel::{ActiveView, ConversationKey, UiAction, VisibilityPolicy};
 
 use crate::composer::{ComposerMode, autocomplete_key, close_emoji_picker};
+use crate::dm_inbox::DM_INBOX_SEARCH;
 use crate::state::{HasViewState, PiluzViewState};
 use crate::view::cancel_remove;
 
@@ -53,6 +54,7 @@ pub(crate) enum ArrowKey {
 pub(crate) enum ShortcutAction {
     SwitchOrg,
     Inbox,
+    Unread,
     Feed,
     Starred,
     Mentions,
@@ -70,6 +72,7 @@ pub(crate) enum ShortcutAction {
 pub(crate) const SHORTCUTS: &[(ShortcutKeys, ShortcutAction)] = &[
     (ShortcutKeys::OrgChord, ShortcutAction::SwitchOrg),
     (ShortcutKeys::Literal("i"), ShortcutAction::Inbox),
+    (ShortcutKeys::Literal("u"), ShortcutAction::Unread),
     (ShortcutKeys::Literal("a"), ShortcutAction::Feed),
     (ShortcutKeys::Literal("*"), ShortcutAction::Starred),
     (ShortcutKeys::Literal("@"), ShortcutAction::Mentions),
@@ -110,8 +113,8 @@ fn select_account(v: &mut PiluzViewState, index: usize) -> bool {
 
 /// Escape closes the innermost open thing: the shortcuts help, the Direct Message picker, the
 /// question about removing an Organization, a sidebar that covers the Conversation, the emoji
-/// picker, the autocomplete popup, a Delete confirmation, the message edit box, then the search
-/// (cleared, or unfocused when already empty). Returns false when none of those is open, so
+/// picker, the autocomplete popup, a Delete confirmation, the message edit box, then the search of
+/// the Inbox or of the pane header (cleared, or unfocused when already empty). Returns false when none of those is open, so
 /// Escape keeps its default meaning.
 fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
     if v.show_shortcuts_help {
@@ -150,6 +153,10 @@ fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
         v.pending_actions.push(UiAction::CancelEditMessage);
         return true;
     }
+    if matches!(v.active_view, Some(ActiveView::Inbox { .. })) {
+        // The header with the message search is not on screen.
+        return escape_dm_inbox_search(v, tx);
+    }
     let search_focused = tx.focus_within(SEARCH_INPUT);
     // Escape typed into another field, such as the composer, is that field's.
     if tx.text_focused() && !search_focused {
@@ -171,6 +178,21 @@ fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
         return true;
     }
     false
+}
+
+fn escape_dm_inbox_search(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
+    let focused = tx.focus_within(DM_INBOX_SEARCH);
+    if tx.text_focused() && !focused {
+        return false;
+    }
+    if !v.dm_inbox_search.text.is_empty() {
+        v.clear_dm_inbox_search();
+        return true;
+    }
+    if focused {
+        tx.blur();
+    }
+    focused
 }
 
 /// The root's `on_key_preview`: chords that work while a text field has focus.
@@ -218,10 +240,12 @@ pub(crate) fn layer_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) 
 
 fn single_key(v: &mut PiluzViewState, key: &str, shift: bool, tx: &mut Tx) -> bool {
     match key {
-        "i" => open_view(v, ActiveView::Unread),
+        "i" => open_view(v, ActiveView::Inbox { selected: None }),
+        "u" => open_view(v, ActiveView::Unread),
         "a" => open_view(v, ActiveView::CombinedFeed),
         "*" => open_view(v, ActiveView::Starred),
         "@" => open_view(v, ActiveView::Mentions),
+        "/" if matches!(v.active_view, Some(ActiveView::Inbox { .. })) => search_dm_inbox(v, tx),
         "/" if uncover_conversation(v) => tx.focus_when_shown(SEARCH_INPUT, true),
         "/" => tx.focus(SEARCH_INPUT, true),
         "j" => v.move_message_selection(1),
@@ -243,6 +267,21 @@ pub(crate) fn open_view(v: &mut PiluzViewState, view: ActiveView) {
     }
     v.leave_sidebar();
     v.pending_actions.push(UiAction::OpenView(view));
+}
+
+/// Focuses the search over the Inbox's list, going back to the list if the open Direct Message
+/// took its place.
+fn search_dm_inbox(v: &mut PiluzViewState, tx: &mut Tx) {
+    let covered = uncover_conversation(v);
+    let list_hidden = v.conversation.key.is_some() && !v.dm_inbox_is_split();
+    if list_hidden {
+        open_view(v, ActiveView::Inbox { selected: None });
+    }
+    if covered || list_hidden {
+        tx.focus_when_shown(DM_INBOX_SEARCH, true);
+    } else {
+        tx.focus(DM_INBOX_SEARCH, true);
+    }
 }
 
 /// Closes a sidebar that covers the Conversation. Returns whether there was one: the

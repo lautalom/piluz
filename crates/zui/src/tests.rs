@@ -402,7 +402,7 @@ fn view_renders_demo_headlessly_and_routes_clicks() {
         )))
     );
 
-    rt.click("dm-0");
+    rt.click("person-8");
     assert_eq!(
         rt.state.pending_actions.pop(),
         Some(UiAction::OpenConversation(ConversationKey::direct_message(
@@ -724,19 +724,20 @@ fn a_named_image_that_will_not_load_shows_its_name_and_why() {
 fn connected_organization_without_rows_shows_empty_labels() {
     let mut app = demo_app_state();
     app.accounts[0].channels.clear();
-    app.accounts[0].dm_conversations.clear();
+    app.accounts[0].users.clear();
+    app.accounts[0].user_id = None;
     let rt = runtime(PiluzViewState::from_app_state(&app));
     assert!(rt.find("channels-empty").is_some());
-    assert!(rt.find("dms-empty").is_some());
+    assert!(rt.find("people-empty").is_some());
     assert!(rt.find("channel-skeleton-0").is_none());
-    assert!(rt.find("dm-skeleton-0").is_none());
+    assert!(rt.find("people-skeleton-0").is_none());
 
     let rt = runtime(PiluzViewState::from_app_state(&AppState::default()));
     assert!(
         rt.find("channel-skeleton-0").is_some(),
         "no Organization: skeleton bars"
     );
-    assert!(rt.find("dms-empty").is_none());
+    assert!(rt.find("people-empty").is_none());
 }
 
 // Live updates. `zui` has no `zapi` dependency, so these tests cannot build `ZulipEvent`s for
@@ -1176,7 +1177,7 @@ fn live_topic_mutes_and_read_flags_update_sidebar_counts() {
     assert_eq!(channel_badge(&live, 9).as_deref(), Some("1"));
     let dm = ConversationKey::direct_message([ME, IAGO]);
     live.change(|acct| acct.unread.mark_read(&[MessageId(130)]));
-    assert!(live.text("dm-0/unread/count").is_none());
+    assert!(live.text("person-8/unread/count").is_none());
     assert_eq!(live.rt.state.status.total_unread, 1);
 
     // `update_message_flags` remove `read` restores both.
@@ -1188,7 +1189,7 @@ fn live_topic_mutes_and_read_flags_update_sidebar_counts() {
         acct.unread.add_message(MessageId(130), &dm);
     });
     assert_eq!(topic_badge(&live, 9, 0).as_deref(), Some("2"));
-    assert_eq!(live.text("dm-0/unread/count").as_deref(), Some("1"));
+    assert_eq!(live.text("person-8/unread/count").as_deref(), Some("1"));
     assert_eq!(live.rt.state.status.total_unread, 3);
 }
 
@@ -2093,7 +2094,7 @@ mod write {
         let mut live = Live::new(demo_app_state());
         live.rt.click("m105/meta/actions/edit");
         live.apply_actions();
-        live.rt.click("view-inbox");
+        live.rt.click("view-unread");
         live.apply_actions();
         assert!(live.rt.state.edit_box.message_id.is_some());
         type_text(&mut live.rt, "a");
@@ -2314,7 +2315,7 @@ mod write {
         assert!(rt.find("composer/new-topic-row").is_none());
 
         rt.click("channel-9/new-topic");
-        rt.click("dm-0");
+        rt.click("person-8");
         assert_eq!(rt.state.composer.mode, Some(ComposerMode::Reply(open())));
         assert_eq!(
             take_actions(&mut rt),
@@ -2924,7 +2925,7 @@ mod daily_driver {
         assert!(view.organizations.iter().all(|o| o.unread > 0));
         assert_eq!(view.sidebar.starred_count, 2);
         assert_eq!(view.sidebar.mention_count, 1);
-        assert_eq!(view.sidebar.inbox_unread, view.organizations[0].unread);
+        assert_eq!(view.sidebar.unread_count, view.organizations[0].unread);
         assert!(view.auto_mark_read);
         assert_eq!(
             view.active_view,
@@ -2944,16 +2945,17 @@ mod daily_driver {
                 .iter()
                 .all(|m| m.conversation_label == "#general › M1 demo")
         );
-        let inbox: Vec<&str> = view.inbox.iter().map(|r| r.label.as_str()).collect();
-        assert!(inbox.contains(&"#design › mockups"), "{inbox:?}");
-        assert!(inbox.contains(&"Iago"), "{inbox:?}");
-        assert!(view.inbox.iter().any(|r| r.has_mention));
+        let unread: Vec<&str> = view.unread_rows.iter().map(|r| r.label.as_str()).collect();
+        assert!(unread.contains(&"#design › mockups"), "{unread:?}");
+        assert!(unread.contains(&"Iago"), "{unread:?}");
+        assert!(view.unread_rows.iter().any(|r| r.has_mention));
 
         let mut rt = runtime(view);
         for key in [
             "org-demo/unread",
             "org-labs/unread",
             "view-inbox/unread",
+            "view-unread/unread",
             "view-mentions/unread",
             "view-starred/unread",
             "search-input",
@@ -2976,27 +2978,27 @@ mod daily_driver {
     }
 
     #[test]
-    fn views_switch_by_click_and_show_inbox_and_feeds() {
+    fn views_switch_by_click_and_show_unread_and_feeds() {
         let mut live = Live::new(demo_daily_driver_app_state());
-        live.rt.click("view-inbox");
+        live.rt.click("view-unread");
         assert_eq!(apply(&mut live), [UiAction::OpenView(ActiveView::Unread)]);
-        assert!(live.rt.find("inbox-0/open").is_some());
+        assert!(live.rt.find("unread-0/open").is_some());
         assert!(live.rt.find("composer/hint").is_some(), "no reply composer");
         assert!(live.rt.find("composer/body").is_none());
-        let first = live.rt.state.inbox[0].conversation.clone();
-        live.rt.click("inbox-0/mark-read");
+        let first = live.rt.state.unread_rows[0].conversation.clone();
+        live.rt.click("unread-0/mark-read");
         assert_eq!(
             take(&mut live.rt),
             [UiAction::MarkConversationRead(first.clone())]
         );
-        live.rt.click("inbox-0/open");
+        live.rt.click("unread-0/open");
         assert_eq!(take(&mut live.rt), [UiAction::OpenConversation(first)]);
 
-        // Reading everything empties the Inbox.
+        // Reading everything empties the list.
         live.change(|acct| acct.unread.mark_all_read());
-        assert!(live.rt.find("inbox-empty").is_some());
+        assert!(live.rt.find("unread-empty").is_some());
         assert_eq!(
-            live.text("inbox-empty/title").as_deref(),
+            live.text("unread-empty/title").as_deref(),
             Some("All caught up")
         );
 
@@ -3052,7 +3054,8 @@ mod daily_driver {
     fn single_key_shortcuts_switch_views_when_no_text_field_has_focus() {
         let mut live = Live::new(demo_daily_driver_app_state());
         for (key, view) in [
-            ("i", ActiveView::Unread),
+            ("i", ActiveView::Inbox { selected: None }),
+            ("u", ActiveView::Unread),
             ("a", ActiveView::CombinedFeed),
             ("*", ActiveView::Starred),
             ("@", ActiveView::Mentions),
@@ -3661,7 +3664,7 @@ mod daily_driver {
         assert!(dbg.contains("widget_drafts: 2"), "{dbg}");
         assert!(dbg.contains("search_len: 12"), "{dbg}");
         assert!(
-            view.inbox
+            view.unread_rows
                 .iter()
                 .all(|r| !format!("{r:?}").contains("design"))
         );
@@ -3764,7 +3767,7 @@ mod daily_driver {
         assert_eq!(live.rt.state.selected_message_index, Some(0));
         ctrl(&mut live.rt, '2');
         assert_eq!(take(&mut live.rt), [UiAction::SelectAccount(labs())]);
-        type_text(&mut live.rt, "i");
+        type_text(&mut live.rt, "u");
         assert_eq!(take(&mut live.rt), [UiAction::OpenView(ActiveView::Unread)]);
         assert_eq!(live.rt.state.composer.body.text, "@Co");
     }
@@ -3860,7 +3863,7 @@ mod daily_driver {
     #[test]
     fn new_topic_composer_opens_from_a_virtual_view() {
         let mut live = Live::new(demo_daily_driver_app_state());
-        live.rt.click("view-inbox");
+        live.rt.click("view-unread");
         apply(&mut live);
         assert!(live.rt.find("composer/hint").is_some());
         live.rt.click("channel-3/new-topic");

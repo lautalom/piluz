@@ -320,6 +320,25 @@ fn a_mute_event_settles_the_change_before_its_answer() {
 }
 
 #[test]
+fn joining_or_losing_a_channel_forgets_mute_changes_in_flight() {
+    let general = json!({"stream_id": 5, "name": "general", "is_muted": true});
+    for before_joining in [
+        json!({"type": "subscription", "op": "add", "subscriptions": [general.clone()]}),
+        json!({"type": "stream", "op": "delete", "stream_ids": [5], "streams": [{"stream_id": 5}]}),
+    ] {
+        let mut client = Client::new();
+        client.set_muted(GENERAL, true);
+        client.event(before_joining);
+        client.event(json!({
+            "type": "subscription", "op": "add", "subscriptions": [general.clone()]
+        }));
+        // A change from before, which would otherwise go back to not muted.
+        assert!(client.mute_finished(false, refused()).is_empty());
+        assert!(client.muted(GENERAL));
+    }
+}
+
+#[test]
 fn a_new_queue_forgets_mute_changes_in_flight() {
     let mut client = Client::new();
     client.set_muted(GENERAL, true);

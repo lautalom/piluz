@@ -475,6 +475,55 @@ async fn an_outage_holds_reports_back_until_the_connection_is_back() -> TestResu
     s.stop().await
 }
 
+/// The computer may have been asleep, and only an answer says what time the server has.
+#[tokio::test]
+async fn a_queue_that_survived_an_outage_reports_at_once() -> TestResult {
+    let mut s = Session::start(once(), |_| {}).await?;
+    s.wait_for(1, is_answer).await?;
+    let outage = async |s: &mut Session, n: usize| -> TestResult {
+        s.server.set_blackout(Some(Fault::DropConnection));
+        s.wait_for(n, |s| {
+            matches!(
+                s,
+                SyncSignal::ConnectionState(ConnectionState::Backoff { .. })
+            )
+        })
+        .await?;
+        s.server.set_blackout(None);
+        let connected = s.count(is_connected);
+        s.wait_for(connected + 1, is_connected).await
+    };
+    outage(&mut s, 1).await?;
+    s.wait_for(2, is_answer).await?;
+    assert_eq!(s.count(is_registered), 1, "the queue is the same one");
+
+    // `Retry-After` still counts.
+    s.server.push_fault_for(
+        PRESENCE,
+        Fault::RateLimit {
+            retry_after_secs: 60,
+        },
+    );
+    let backoffs = s.count(|s| {
+        matches!(
+            s,
+            SyncSignal::ConnectionState(ConnectionState::Backoff { .. })
+        )
+    });
+    outage(&mut s, backoffs + 1).await?;
+    s.faults_taken().await?;
+    let backoffs = s.count(|s| {
+        matches!(
+            s,
+            SyncSignal::ConnectionState(ConnectionState::Backoff { .. })
+        )
+    });
+    outage(&mut s, backoffs + 1).await?;
+    s.collect_for(Duration::from_millis(200)).await?;
+    assert_eq!(s.count(is_answer), 2);
+    s.stop().await
+}
+
 #[tokio::test]
 async fn recent_dms_arrive_or_say_why_not() -> TestResult {
     let mut id = 0;

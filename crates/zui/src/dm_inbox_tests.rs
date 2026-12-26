@@ -1,0 +1,878 @@
+//! The Inbox split view, the sidebar's people, and the Unread view beside them.
+
+use rune::{Key, Pixels, Runtime, TextEdit};
+use rune_i18n::TimeZone;
+use zmodel::{
+    AccountId, AccountState, ActiveView, AppState, ConnectionState, ConversationKey, DmPreview,
+    MessageId, PresenceStatus, UiAction, UserId, UserPresence, UserSummary,
+};
+
+use crate::dm_inbox::format_compact_time;
+use crate::i18n::Tr;
+use crate::layout_tests::{
+    SHORT, TILED, assert_apart, assert_audit_clean, element, press, resize, settle, sized,
+    type_text,
+};
+use crate::{
+    DM_INBOX_PEOPLE_CAP, DM_INBOX_RECENT_AVATAR_CAP, DmPickerState, PiluzViewState,
+    SIDEBAR_PEOPLE_CAP, demo_daily_driver_app_state, demo_dm_inbox_app_state, supported_locales,
+};
+
+const ME: UserId = UserId(10);
+const IAGO: UserId = UserId(8);
+const CORDELIA: UserId = UserId(9);
+const PROSPERO: UserId = UserId(13);
+const INBOX: ActiveView = ActiveView::Inbox { selected: None };
+/// What the demo's clock says, in Unix seconds.
+const NOW: i64 = 1_797_764_400;
+
+type Window = Runtime<PiluzViewState>;
+
+fn dm(others: &[UserId]) -> ConversationKey {
+    ConversationKey::direct_message(others.iter().copied().chain([ME]))
+}
+
+/// The demo's model with `view` open.
+fn demo_in(view: ActiveView) -> AppState {
+    let mut app = demo_dm_inbox_app_state();
+    let acct = &mut app.accounts[0];
+    if view.conversation().is_none() {
+        acct.messages.reset(None);
+    }
+    acct.set_active_view(Some(view));
+    app
+}
+
+fn view_of(app: &AppState) -> PiluzViewState {
+    let mut v = PiluzViewState::from_app_state(app);
+    v.timestamp_tz = TimeZone::Utc;
+    v.timestamp_now_secs = Some(NOW);
+    v
+}
+
+fn row_labels(v: &PiluzViewState) -> Vec<&str> {
+    v.dm_inbox_rows()
+        .iter()
+        .map(|dm| dm.label.as_str())
+        .collect()
+}
+
+fn people(v: &PiluzViewState) -> Vec<&str> {
+    let names = v.dm_inbox_people.iter().map(|p| p.full_name.as_str());
+    names.collect()
+}
+
+fn label_of(rt: &Window, key: &str) -> String {
+    element(rt, key).label.unwrap_or_default()
+}
+
+/// Fails if anything in the main pane sticks out of it sideways, or if text that must not be cut
+/// is.
+fn assert_inside_the_pane(rt: &Window, what: &str) {
+    let [left, _, width, _] = element(rt, "panes/dm-inbox").rect;
+    for e in rt.elements() {
+        let [x, _, w, _] = e.rect;
+        if e.exiting || !e.path.contains("/dm-inbox/") {
+            continue;
+        }
+        assert!(
+            x >= left - 0.5 && x + w <= left + width + 0.5,
+            "{what}: {} {:?} leaves the pane at {left} to {}",
+            e.path,
+            e.rect,
+            left + width
+        );
+        let whole = ["dm-inbox-empty/", "dm-inbox-no-rows", "start-new/text"];
+        assert!(
+            !(e.text_cut && whole.iter().any(|key| e.path.contains(key))),
+            "{what}: {} is cut",
+            e.path
+        );
+    }
+}
+
+/// The states the layout tests draw: nothing open, a Direct Message open, only unread ones, and a
+/// search. The names are too long for their rows.
+fn layout_states(locale: &str) -> Vec<(&'static str, PiluzViewState)> {
+    let long = |mut app: AppState| {
+        for (id, name) in [
+            (IAGO, "Iago Bartholomew of the Venetian Arsenal and Cyprus"),
+            (
+                UserId(14),
+                "Aaron Wolfeschlegelsteinhausenbergerdorff the Moor",
+            ),
+        ] {
+            if let Some(user) = app.accounts[0].users.get_mut(&id) {
+                user.full_name = name.to_owned();
+            }
+        }
+        let mut v = view_of(&app);
+        v.set_locale(locale);
+        v.sync_from_app_state(&app);
+        v
+    };
+    let open = long(demo_dm_inbox_app_state());
+    let empty = long(demo_in(INBOX));
+    let mut unread = empty.clone();
+    unread.dm_inbox_unread_only = true;
+    unread.refresh_dm_inbox();
+    let mut search = empty.clone();
+    search.dm_inbox_search = TextEdit::new("or");
+    search.refresh_dm_inbox();
+    let mut nothing = empty.clone();
+    nothing.dm_inbox_search = TextEdit::new("nobody is called this");
+    nothing.refresh_dm_inbox();
+    vec![
+        ("empty", empty),
+        ("open", open),
+        ("unread", unread),
+        ("search", search),
+        ("no match", nothing),
+    ]
+}
+
+fn assert_inbox_fits(size: (f32, f32), locales: &[&'static str]) {
+    let split = size == SHORT;
+    for locale in locales {
+        for (state, v) in layout_states(locale) {
+            let what = format!("{size:?} {locale} {state}");
+            let open = v.conversation.key.is_some();
+            let has_query = !v.dm_inbox_search.text.is_empty();
+            let rt = sized(v, size);
+            assert_inside_the_pane(&rt, &what);
+            assert_audit_clean(&rt, &what);
+            assert_eq!(rt.find("dm-list").is_some(), split || !open, "{what}");
+            assert_eq!(rt.find("dm-thread").is_some(), split || open, "{what}");
+            if split || !open {
+                let list = element(&rt, "dm-inbox/dm-list").rect;
+                let mut keys = vec![
+                    "dm-list/header/dm-inbox-new",
+                    "dm-list/header/title",
+                    "dm-list/header/dm-inbox-filter",
+                    "search/dm-inbox-search",
+                    "dm-list/dm-inbox-list",
+                ];
+                keys.extend(has_query.then_some("dm-inbox-search-clear"));
+                assert_apart(&rt, &what, list, &keys);
+                let title = element(&rt, "dm-list/header/title").rect;
+                assert!(title[2] >= 64.0, "{what}: {title:?}");
+                assert!(!element(&rt, "dm-inbox-filter/text").text_cut, "{what}");
+            }
+            if open {
+                let header = element(&rt, "dm-thread-header").rect;
+                let mut keys = vec![
+                    "dm-thread-header/avatar",
+                    "dm-thread-header/heading",
+                    "dm-thread-header/mark-read",
+                    "dm-thread-header/auto-mark-read",
+                ];
+                keys.extend((!split).then_some("dm-inbox-back"));
+                assert_apart(&rt, &what, header, &keys);
+                let heading = element(&rt, "dm-thread-header/heading").rect;
+                assert!(heading[2] >= 95.5, "{what}: {heading:?}");
+                let thread = element(&rt, "dm-inbox/dm-thread").rect;
+                assert_apart(
+                    &rt,
+                    &what,
+                    thread,
+                    &[
+                        "dm-thread-header",
+                        "composer/body",
+                        "controls/attach",
+                        "controls/emoji",
+                        "controls/send",
+                    ],
+                );
+            }
+        }
+    }
+}
+
+fn assert_unread_fits(size: (f32, f32), locales: &[&'static str]) {
+    for locale in locales {
+        let mut v = view_of(&demo_in(ActiveView::Unread));
+        v.set_locale(locale);
+        let rt = sized(v, size);
+        let what = format!("{size:?} {locale}");
+        assert_audit_clean(&rt, &what);
+        let pane = element(&rt, "panes/conversation").rect;
+        for i in 0..5 {
+            let (open, read) = (format!("unread-{i}/open"), format!("unread-{i}/mark-read"));
+            assert_apart(&rt, &what, pane, &[&open, &read]);
+        }
+    }
+}
+
+/// `f` on every locale, on several threads: one locale takes a second or two.
+fn in_every_locale(f: impl Fn(&[&'static str]) + Sync) {
+    let locales = supported_locales();
+    std::thread::scope(|scope| {
+        for part in locales.chunks(locales.len().div_ceil(6)) {
+            scope.spawn(|| f(part));
+        }
+    });
+}
+
+#[test]
+fn the_split_inbox_fits_in_every_locale() {
+    in_every_locale(|locales| assert_inbox_fits(SHORT, locales));
+}
+
+#[test]
+fn the_inbox_fits_in_a_tiled_window_in_every_locale() {
+    in_every_locale(|locales| assert_inbox_fits(TILED, locales));
+}
+
+#[test]
+fn the_unread_view_fits_in_small_windows_in_every_locale() {
+    in_every_locale(|locales| {
+        assert_unread_fits(SHORT, locales);
+        assert_unread_fits(TILED, locales);
+    });
+}
+
+#[test]
+fn inbox_and_unread_pass_the_audit_with_avatars_and_logos() {
+    for size in [SHORT, TILED, (1024.0, 680.0)] {
+        for (name, v) in [
+            ("open", PiluzViewState::demo_dm_inbox()),
+            ("empty", PiluzViewState::demo_dm_inbox_empty()),
+            ("unread", PiluzViewState::demo_unread()),
+        ] {
+            let mut rt = sized(v, size);
+            assert_audit_clean(&rt, &format!("{name} {size:?}"));
+            if size == TILED {
+                rt.click("toggle-sidebar");
+                settle(&mut rt);
+                assert_audit_clean(&rt, &format!("{name} {size:?}, sidebar"));
+            }
+        }
+    }
+}
+
+#[test]
+fn the_list_and_the_thread_take_turns_in_a_narrow_pane() {
+    let mut rt = sized(view_of(&demo_dm_inbox_app_state()), SHORT);
+    let list = element(&rt, "dm-inbox/dm-list").rect;
+    let thread = element(&rt, "dm-inbox/dm-thread").rect;
+    // The divider has the last of the list's 260 points.
+    assert_eq!((list[2], thread[2]), (259.0, 365.0));
+    assert!(rt.find("dm-inbox-back").is_none());
+
+    resize(&mut rt, TILED);
+    assert!(rt.find("dm-list").is_none());
+    assert_eq!(element(&rt, "dm-inbox/dm-thread").rect[2], 397.0);
+    rt.click("dm-inbox-back");
+    assert_eq!(rt.state.pending_actions, [UiAction::OpenView(INBOX)]);
+
+    let mut rt = sized(view_of(&demo_in(INBOX)), TILED);
+    assert!(rt.find("dm-thread").is_none());
+    assert_eq!(element(&rt, "dm-inbox/dm-list").rect[2], 397.0);
+    rt.click("dm-inbox-row-0");
+    assert_eq!(
+        rt.state.pending_actions,
+        [UiAction::OpenConversation(dm(&[IAGO]))]
+    );
+}
+
+#[test]
+fn rows_say_who_is_around_what_was_last_said_and_when() {
+    let app = demo_in(INBOX);
+    let v = view_of(&app);
+    let rows = &v.sidebar.direct_messages;
+    assert_eq!(rows.len(), 6);
+    let preview = |i: usize| rows[i].preview_text.as_deref().unwrap_or_default();
+    assert!(preview(0).starts_with("Great. "), "{}", preview(0));
+    assert!(preview(1).starts_with("Cordelia Lear: Can"));
+    assert!(preview(2).starts_with("You: Thanks"));
+    assert!(preview(5).starts_with("You: Reading"));
+    assert!(rows[1].is_group);
+    assert_eq!((rows[1].presence, &rows[1].avatar_url), (None, &None));
+    assert_eq!(rows[1].initials, "CH");
+    assert_eq!(rows[0].presence, Some(PresenceStatus::Online));
+    assert_eq!(rows[3].presence, Some(PresenceStatus::Idle));
+    assert_eq!(rows[4].presence, Some(PresenceStatus::Offline));
+    assert_eq!(rows[5].label, "Ada Lovelace (you)");
+    assert_eq!(rows[5].initials, "AL");
+    assert_eq!(
+        rows[0].avatar_url.as_deref(),
+        Some("https://chat.zune.test/user_avatars/2/demo/8.png")
+    );
+
+    let rt = sized(v, (1024.0, 680.0));
+    assert_eq!(
+        label_of(&rt, "dm-inbox-row-0"),
+        "Iago, Online, 2 unread, Great. I will bring the printed copies to the review., now"
+    );
+    assert_eq!(
+        label_of(&rt, "dm-inbox-person-14"),
+        "Aaron Moor, Online",
+        "the Chat chip is decoration"
+    );
+    assert_eq!(label_of(&rt, "person-8"), "Iago, Online, 2 unread");
+}
+
+#[test]
+fn a_preview_names_its_sender_as_they_are_called_now() {
+    let mut app = demo_in(INBOX);
+    let acct = &mut app.accounts[0];
+    let group = dm(&[CORDELIA, UserId(12)]);
+    let set = |acct: &mut AccountState, sender: UserId, name: &str, text: &str| {
+        let row = acct.dm_conversations.iter_mut().find(|d| d.key == group);
+        if let Some(row) = row {
+            row.preview = Some(DmPreview {
+                message_id: MessageId(131),
+                sender_id: sender,
+                sender_name: name.to_owned(),
+                preview_text: text.to_owned(),
+                timestamp: NOW,
+            });
+        }
+    };
+    let shown = |app: &AppState| view_of(app).sidebar.direct_messages[1].preview_text.clone();
+    set(acct, CORDELIA, "Cordelia Oldname", "hi");
+    assert_eq!(shown(&app).as_deref(), Some("Cordelia Lear: hi"));
+    set(&mut app.accounts[0], UserId(999), "Left Longago", "bye");
+    assert_eq!(shown(&app).as_deref(), Some("Left Longago: bye"));
+    // A lone image has no text.
+    set(&mut app.accounts[0], CORDELIA, "Cordelia Lear", "");
+    assert_eq!(shown(&app), None);
+
+    set(&mut app.accounts[0], ME, "Ada Lovelace", "hola");
+    let mut v = view_of(&app);
+    v.set_locale("es");
+    v.sync_from_app_state(&app);
+    let row = &v.sidebar.direct_messages[1];
+    assert_eq!(row.preview_text.as_deref(), Some("Tú: hola"));
+}
+
+#[test]
+fn search_and_filter_apply_before_the_next_sync() {
+    let mut rt = sized(view_of(&demo_in(INBOX)), (1024.0, 680.0));
+    rt.click("dm-inbox-search");
+    type_text(&mut rt, "ICÓNS");
+    assert_eq!(row_labels(&rt.state), ["Cordelia Lear, Hamlet Prince"]);
+    assert!(rt.find("dm-inbox-row-0").is_some() && rt.find("dm-inbox-row-1").is_none());
+    assert!(rt.find("dm-inbox-people").is_none(), "nobody is called so");
+
+    rt.click("dm-inbox-search-clear");
+    assert_eq!(rt.state.dm_inbox_search.text, "");
+    assert_eq!(row_labels(&rt.state).len(), 6);
+    type_text(&mut rt, "moor");
+    assert!(row_labels(&rt.state).is_empty());
+    assert_eq!(people(&rt.state), ["Aaron Moor", "Othello Moor"]);
+    settle(&mut rt);
+    assert_eq!(
+        element(&rt, "dm-inbox-no-rows").text.as_deref(),
+        Some("No direct messages match this search.")
+    );
+    press(&mut rt, Key::Enter);
+    assert_eq!(
+        rt.state.pending_actions.pop(),
+        Some(UiAction::OpenConversation(dm(&[UserId(14)]))),
+        "Return opens the first match"
+    );
+    assert!(rt.state.pending_actions.is_empty());
+
+    rt.click("dm-inbox-search-clear");
+    rt.click("dm-inbox-filter");
+    settle(&mut rt);
+    assert!(rt.state.dm_inbox_unread_only);
+    assert_eq!(row_labels(&rt.state), ["Iago", "Desdemona Brabantio"]);
+    assert!(rt.find("dm-inbox-people").is_none());
+    assert_eq!(
+        element(&rt, "dm-inbox-filter/text").text.as_deref(),
+        Some("Unread")
+    );
+    // A search still finds people.
+    rt.click("dm-inbox-search");
+    type_text(&mut rt, "rosa");
+    assert_eq!(people(&rt.state), ["Rosalind Arden"]);
+    settle(&mut rt);
+    assert!(rt.find("dm-inbox-person-19").is_some());
+}
+
+#[test]
+fn a_direct_message_read_while_open_stays_in_the_unread_list() {
+    let mut app = demo_dm_inbox_app_state();
+    let mut v = view_of(&app);
+    v.dm_inbox_unread_only = true;
+    app.accounts[0].unread.mark_all_read();
+    v.sync_from_app_state(&app);
+    assert_eq!(row_labels(&v), ["Iago"]);
+    app.accounts[0].set_active_view(Some(INBOX));
+    v.sync_from_app_state(&app);
+    assert!(row_labels(&v).is_empty());
+    let rt = sized(v, SHORT);
+    assert_eq!(
+        element(&rt, "dm-inbox-no-rows").text.as_deref(),
+        Some("No unread direct messages.")
+    );
+}
+
+#[test]
+fn people_go_online_first_and_recent_partners_lead_the_offline_ones() {
+    let v = view_of(&demo_in(INBOX));
+    let names: Vec<&str> = v
+        .sidebar
+        .people
+        .iter()
+        .map(|p| p.full_name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "Aaron Moor",
+            "Ada Lovelace (you)",
+            "Beatrice Messina",
+            "Iago",
+            "Zoe Quinn",
+            "Cordelia Lear",
+            "Desdemona Brabantio",
+            "Hamlet Prince",
+            "Prospero Duke",
+            "Othello Moor",
+            "Polonius Elsinore",
+            "Rosalind Arden",
+        ]
+    );
+    assert_eq!(v.sidebar.total_people, 12);
+    assert_eq!(v.sidebar.dm_unread, 4);
+    // The Inbox lists the others.
+    assert_eq!(
+        people(&v),
+        [
+            "Aaron Moor",
+            "Beatrice Messina",
+            "Cordelia Lear",
+            "Hamlet Prince",
+            "Othello Moor",
+            "Polonius Elsinore",
+            "Rosalind Arden",
+        ]
+    );
+}
+
+#[test]
+fn bots_and_namesakes_in_the_people_lists() {
+    let mut app = demo_in(INBOX);
+    let users = &mut app.accounts[0].users;
+    let template = users[&IAGO].clone();
+    let mut add = |id: u64, name: &str, is_bot: bool| {
+        let user = UserSummary {
+            id: UserId(id),
+            full_name: name.to_owned(),
+            is_bot,
+            avatar_url: None,
+            ..template.clone()
+        };
+        users.insert(user.id, user);
+    };
+    add(30, "Sam Smith", false);
+    add(31, "Sam Smith", false);
+    add(32, "Weather Bot", true);
+    let mut v = view_of(&app);
+    let listed: Vec<&str> = v
+        .sidebar
+        .people
+        .iter()
+        .map(|p| p.full_name.as_str())
+        .collect();
+    assert!(listed.contains(&"Sam Smith (#30)") && listed.contains(&"Sam Smith (#31)"));
+    assert!(!listed.contains(&"Weather Bot"));
+    assert_eq!(v.sidebar.total_people, 14, "bots do not count");
+    v.dm_inbox_search = TextEdit::new("weather");
+    v.refresh_dm_inbox();
+    assert_eq!(people(&v), ["Weather Bot"], "a search finds them");
+}
+
+/// The size of the test Organization on zulip.com's own scale.
+const MANY: u64 = 2_589;
+
+fn large_organization() -> AppState {
+    let mut acct = AccountState::new(AccountId("big".to_owned()), "https://big.zune.test/");
+    acct.realm_name = "Big".to_owned();
+    acct.user_id = Some(ME);
+    acct.connection = ConnectionState::Connected;
+    acct.server_clock_offset_secs = Some(NOW);
+    for id in 1..=MANY {
+        acct.users.insert(
+            UserId(id),
+            UserSummary {
+                id: UserId(id),
+                full_name: format!("Person {id:04}"),
+                is_bot: false,
+                is_active: true,
+                avatar_url: Some(format!("/user_avatars/1/{id}.png")),
+            },
+        );
+    }
+    // 60 recent Direct Messages with people from the end of the alphabet, newest first.
+    for (message, id) in (1_u64..).zip(MANY - 59..=MANY) {
+        acct.note_dm(dm(&[UserId(id)]), MessageId(message));
+    }
+    acct.presence.insert(
+        UserId(2_000),
+        UserPresence {
+            active_timestamp: Some(NOW),
+            idle_timestamp: Some(NOW),
+        },
+    );
+    acct.set_active_view(Some(INBOX));
+    AppState {
+        active_account: Some(acct.id.clone()),
+        accounts: vec![acct],
+        now_ms: 0,
+    }
+}
+
+#[test]
+fn a_large_organization_keeps_the_lists_and_the_avatars_bounded() {
+    let mut app = large_organization();
+    let mut v = view_of(&app);
+    assert_eq!(v.active_users.len(), 2_589);
+    assert_eq!(v.sidebar.total_people, 2_589);
+    assert_eq!(v.sidebar.people.len(), SIDEBAR_PEOPLE_CAP);
+    assert_eq!(v.dm_inbox_people.len(), DM_INBOX_PEOPLE_CAP);
+    let ids: Vec<u64> = v.sidebar.people.iter().map(|p| p.id.0).take(4).collect();
+    assert_eq!(
+        ids,
+        [10, 2_000, MANY, MANY - 1],
+        "online, then the partners"
+    );
+    let last = v.sidebar.people.last().map(|p| p.id.0);
+    assert_eq!(last, Some(MANY - 47), "partners before strangers");
+
+    let bound = DM_INBOX_RECENT_AVATAR_CAP + DM_INBOX_PEOPLE_CAP;
+    assert_eq!(v.referenced_media_urls().len(), bound);
+    v.dm_inbox_search = TextEdit::new("person");
+    v.refresh_dm_inbox();
+    assert_eq!(v.dm_inbox_people.len(), DM_INBOX_PEOPLE_CAP);
+    assert!(v.referenced_media_urls().len() <= bound);
+    v.dm_inbox_search = TextEdit::new("person 0123");
+    v.refresh_dm_inbox();
+    assert_eq!(
+        v.referenced_media_urls(),
+        ["https://big.zune.test/user_avatars/1/123.png"]
+    );
+    v.clear_dm_inbox_search();
+
+    // The open Direct Message's avatar comes on top, once.
+    let open = dm(&[UserId(MANY)]);
+    app.accounts[0].set_active_view(Some(ActiveView::for_conversation(open)));
+    v.sync_from_app_state(&app);
+    assert_eq!(v.referenced_media_urls().len(), bound);
+    let stranger = dm(&[UserId(1_500)]);
+    app.accounts[0].set_active_view(Some(ActiveView::for_conversation(stranger)));
+    v.sync_from_app_state(&app);
+    assert_eq!(v.referenced_media_urls().len(), bound + 1);
+    // Other views load none.
+    app.accounts[0].set_active_view(Some(ActiveView::Unread));
+    v.sync_from_app_state(&app);
+    assert!(v.referenced_media_urls().is_empty());
+
+    let mut rt = sized(v, (1024.0, 2_400.0));
+    rt.click("more-people");
+    assert_eq!(rt.state.pending_actions, [UiAction::OpenView(INBOX)]);
+}
+
+#[test]
+fn resolved_avatar_urls_are_remembered_and_follow_changes() {
+    let mut app = large_organization();
+    let mut v = view_of(&app);
+    assert_eq!(v.avatar_urls.len(), 2_589);
+    for round in 0..3 {
+        for user in app.accounts[0].users.values_mut() {
+            user.avatar_url = Some(format!("/user_avatars/1/{}-{round}.png", user.id.0));
+        }
+        v.sync_from_app_state(&app);
+        assert!(v.avatar_urls.len() <= 3 * 2_589, "old URLs go");
+        assert_eq!(
+            v.active_users[0].avatar_url.as_deref(),
+            Some(format!("https://big.zune.test/user_avatars/1/1-{round}.png").as_str())
+        );
+    }
+    // The same relative URL on another server.
+    app.accounts[0].realm_url = "https://other.zune.test/".to_owned();
+    v.sync_from_app_state(&app);
+    let url = v.active_users[0].avatar_url.clone().unwrap_or_default();
+    assert!(url.starts_with("https://other.zune.test/"), "{url}");
+}
+
+#[test]
+fn time_alone_changes_who_is_around() {
+    let mut app = demo_in(INBOX);
+    let v = view_of(&app);
+    assert!(!v.presence_status_changed(&app));
+    let threshold = app.accounts[0].presence_offline_threshold_secs;
+    app.now_ms = (threshold - 60) * 1000;
+    assert!(!v.presence_status_changed(&app), "nobody is late yet");
+    app.now_ms = (threshold + 60) * 1000;
+    assert!(v.presence_status_changed(&app));
+    let later = view_of(&app);
+    assert!(!later.presence_status_changed(&app));
+    assert_eq!(
+        later.sidebar.direct_messages[0].presence,
+        Some(PresenceStatus::Offline)
+    );
+    assert!(!v.presence_status_changed(&AppState::default()));
+}
+
+#[test]
+fn nobody_has_a_status_while_the_organization_has_presence_off() {
+    let mut app = demo_dm_inbox_app_state();
+    app.accounts[0].presence_disabled = true;
+    let v = view_of(&app);
+    assert!(v.sidebar.presence_disabled);
+    assert!(
+        v.sidebar
+            .direct_messages
+            .iter()
+            .all(|d| d.presence.is_none())
+    );
+    app.now_ms = 10_000_000;
+    assert!(!v.presence_status_changed(&app));
+    let rt = sized(v, (1024.0, 680.0));
+    assert_eq!(label_of(&rt, "person-8"), "Iago, 2 unread");
+    assert!(rt.find("person-8/dot").is_none());
+    assert!(rt.find("dm-inbox-row-0/avatar/presence").is_none());
+    assert!(rt.find("dm-inbox-person-14/text/status").is_none());
+    assert_eq!(
+        element(&rt, "dm-thread-header/heading/subtitle")
+            .text
+            .as_deref(),
+        Some("5 messages loaded")
+    );
+}
+
+#[test]
+fn a_direct_message_nobody_wrote_in_yet_has_a_header() {
+    let mut app = demo_in(ActiveView::for_conversation(dm(&[UserId(14)])));
+    app.accounts[0].messages.reset(Some(dm(&[UserId(14)])));
+    let v = view_of(&app);
+    assert!(v.sidebar.direct_messages.iter().all(|d| !d.active));
+    let open = v.open_dm();
+    let open = open.as_ref();
+    assert_eq!(open.map(|d| d.initials.as_str()), Some("AM"));
+    assert_eq!(open.and_then(|d| d.presence), Some(PresenceStatus::Online));
+    assert!(open.is_some_and(|d| d.avatar_url.is_some()));
+    let rt = sized(v, SHORT);
+    assert_eq!(
+        element(&rt, "heading/title").text.as_deref(),
+        Some("Aaron Moor")
+    );
+    assert!(rt.find("dm-thread/empty-state").is_some());
+    assert!(rt.find("composer/body").is_some());
+}
+
+#[test]
+fn slash_and_escape_work_the_inbox_search() {
+    let mut rt = sized(view_of(&demo_dm_inbox_app_state()), SHORT);
+    type_text(&mut rt, "/");
+    type_text(&mut rt, "zoe");
+    assert_eq!(rt.state.dm_inbox_search.text, "zoe");
+    assert_eq!(rt.state.search.text, "");
+    press(&mut rt, Key::Escape);
+    assert_eq!(rt.state.dm_inbox_search.text, "", "cleared first");
+    assert_eq!(row_labels(&rt.state).len(), 6);
+    assert!(rt.state.dm_inbox_search.focused);
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.dm_inbox_search.focused, "then left");
+    assert!(rt.state.pending_actions.is_empty());
+
+    // Text left in the search goes from anywhere but another field.
+    rt.click("dm-inbox-search");
+    type_text(&mut rt, "zoe");
+    rt.click("composer/body");
+    press(&mut rt, Key::Escape);
+    assert_eq!(rt.state.dm_inbox_search.text, "zoe");
+
+    // Whatever is on top goes first.
+    rt.state.dm_picker = Some(DmPickerState::new());
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.dm_picker.is_none());
+    assert_eq!(rt.state.dm_inbox_search.text, "zoe");
+}
+
+#[test]
+fn slash_goes_back_to_the_list_when_the_thread_took_its_place() {
+    let mut app = demo_dm_inbox_app_state();
+    let mut rt = sized(view_of(&app), TILED);
+    type_text(&mut rt, "/");
+    assert_eq!(
+        std::mem::take(&mut rt.state.pending_actions),
+        [UiAction::OpenView(INBOX)]
+    );
+    app.accounts[0].set_active_view(Some(INBOX));
+    rt.update(move |s, _| s.sync_from_app_state(&app));
+    settle(&mut rt);
+    type_text(&mut rt, "zoe");
+    assert_eq!(rt.state.dm_inbox_search.text, "zoe");
+    assert_eq!(row_labels(&rt.state), ["Zoe Quinn"]);
+}
+
+#[test]
+fn both_new_chat_buttons_open_the_picker_ready_to_type() {
+    for key in ["dm-inbox-new", "dm-inbox-start-new"] {
+        let mut rt = sized(view_of(&demo_in(INBOX)), SHORT);
+        rt.click(key);
+        settle(&mut rt);
+        type_text(&mut rt, "ros");
+        let picker = rt.state.dm_picker.as_ref();
+        assert_eq!(picker.map(|p| p.search.text.as_str()), Some("ros"), "{key}");
+        press(&mut rt, Key::Enter);
+        assert_eq!(
+            rt.state.pending_actions,
+            [UiAction::OpenConversation(dm(&[UserId(19)]))]
+        );
+    }
+}
+
+#[test]
+fn sidebar_people_open_their_direct_message() {
+    let mut rt = sized(
+        view_of(&demo_in(ActiveView::CombinedFeed)),
+        (1024.0, 1200.0),
+    );
+    rt.click("person-13");
+    assert_eq!(
+        rt.state.pending_actions.pop(),
+        Some(UiAction::OpenConversation(dm(&[PROSPERO])))
+    );
+    rt.click("person-10");
+    assert_eq!(
+        rt.state.pending_actions.pop(),
+        Some(UiAction::OpenConversation(ConversationKey::direct_message(
+            [ME]
+        ))),
+        "notes to oneself"
+    );
+    assert!(rt.find("more-people").is_none(), "all of them are listed");
+}
+
+#[test]
+fn a_new_topic_started_from_the_inbox_has_its_composer() {
+    for size in [SHORT, TILED] {
+        let mut v = view_of(&demo_in(INBOX));
+        v.enter_new_topic(zmodel::ChannelId(3), "general".to_owned());
+        let rt = sized(v, size);
+        assert!(rt.find("new-topic-row/topic-name").is_some(), "{size:?}");
+        assert_audit_clean(&rt, &format!("{size:?}"));
+    }
+}
+
+#[test]
+fn failures_show_in_the_narrow_list_too() {
+    let mut app = demo_in(INBOX);
+    app.accounts[0].write_error = Some("The server refused it.".to_owned());
+    let rt = sized(view_of(&app), TILED);
+    assert!(rt.find("write-error-overlay").is_some());
+    assert_audit_clean(&rt, "write error");
+}
+
+#[test]
+fn search_and_filter_belong_to_one_organization() {
+    let mut app = demo_in(INBOX);
+    let mut v = view_of(&app);
+    v.dm_inbox_search = TextEdit::new("zoe");
+    v.dm_inbox_unread_only = true;
+    v.sync_from_app_state(&app);
+    assert_eq!(v.dm_inbox_search.text, "zoe");
+    app.active_account = Some(AccountId("labs".to_owned()));
+    v.sync_from_app_state(&app);
+    assert_eq!(v.dm_inbox_search.text, "");
+    assert!(!v.dm_inbox_unread_only);
+    assert_eq!(people(&v), ["Ada Lovelace (you)", "Grace Hopper"]);
+}
+
+#[test]
+fn logos_replace_initials_and_leave_the_badge_whole() {
+    let app = demo_daily_driver_app_state();
+    let mut v = view_of(&app);
+    let labs = AccountId("labs".to_owned());
+    v.org_icons
+        .insert(labs, Pixels::from_rgba(2, 2, vec![255; 16]));
+    // Syncing prunes images that no message shows. Logos stay.
+    v.sync_from_app_state(&app);
+    assert_eq!(v.org_icons.len(), 1);
+    assert_eq!(v.media_bytes(), 0);
+    let rt = sized(v, (1024.0, 680.0));
+    assert!(rt.find("org-labs/icon").is_some());
+    assert!(rt.find("org-labs/initials").is_none());
+    assert!(rt.find("org-demo/initials").is_some());
+    let tile = element(&rt, "org-tiles/org-labs").rect;
+    let badge = element(&rt, "org-labs/unread").rect;
+    assert!(badge[1] < tile[1], "the badge rises above the tile");
+    assert_eq!(label_of(&rt, "org-labs"), "Zune Labs, 4 unread");
+}
+
+#[test]
+fn an_avatar_replaces_the_initials_once_it_is_decoded() {
+    let mut v = view_of(&demo_in(INBOX));
+    let url = "https://chat.zune.test/user_avatars/2/demo/8.png".to_owned();
+    assert_eq!(v.referenced_media_urls().first(), Some(&url));
+    let rt = sized(v.clone(), SHORT);
+    assert!(rt.find("dm-inbox-row-0/avatar/face").is_some());
+    v.insert_media(url, Pixels::from_rgba(2, 2, vec![255; 16]), 0);
+    let rt = sized(v, SHORT);
+    assert!(rt.find("dm-inbox-row-0/avatar/img").is_some());
+    assert!(rt.find("dm-inbox-row-0/avatar/face").is_none());
+    assert_eq!(
+        element(&rt, "dm-inbox-row-0/avatar/img").rect[2..],
+        [36.0; 2]
+    );
+}
+
+#[test]
+fn compact_times_stay_short() {
+    const HOUR: i64 = 3_600;
+    const DAY: i64 = 24 * HOUR;
+    let shown = |locale: &str, ago: i64| {
+        format_compact_time(Tr::new(locale), NOW - ago, NOW, TimeZone::Utc)
+    };
+    for (ago, text) in [
+        (-30, "now"),
+        (0, "now"),
+        (59, "now"),
+        (60, "1m"),
+        (59 * 60 + 59, "59m"),
+        (HOUR, "1h"),
+        (DAY - 1, "23h"),
+        (DAY, "1d"),
+        (7 * DAY - 1, "6d"),
+        (7 * DAY, "1w"),
+        (35 * DAY - 1, "4w"),
+        (35 * DAY, "Nov 15"),
+        (400 * DAY, "Nov 15, 2025"),
+    ] {
+        assert_eq!(shown("en", ago), text, "{ago}");
+    }
+    assert_eq!(shown("es", 5 * 60), "5 min");
+    for locale in supported_locales() {
+        for ago in [0, 59 * 60, 23 * HOUR, 6 * DAY, 30 * DAY, 300 * DAY] {
+            let text = shown(locale, ago);
+            assert!((1..=14).contains(&text.chars().count()), "{locale}: {text}");
+        }
+    }
+    // Nonsense from the server.
+    for sent in [i64::MIN, i64::MAX] {
+        assert!(!format_compact_time(Tr::new("en"), sent, NOW, TimeZone::Utc).is_empty());
+    }
+}
+
+#[test]
+fn debug_output_names_nobody_and_quotes_nothing() {
+    let mut v = PiluzViewState::demo_dm_inbox();
+    v.dm_inbox_search = TextEdit::new("secret search");
+    let out = format!(
+        "{v:?} {:?} {:?} {:?} {:?}",
+        v.sidebar, v.dm_inbox_people, v.active_users, v.conversation.key
+    );
+    for private in [
+        "Iago", "Cordelia", "Aaron", "Great", "Thanks", "avatars", "secret",
+    ] {
+        assert!(!out.contains(private), "{private:?} in {out}");
+    }
+    assert!(out.contains("dm_inbox_search_len: 13"), "{out}");
+    assert!(out.contains("org_icons: 2"), "{out}");
+}

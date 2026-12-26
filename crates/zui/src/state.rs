@@ -1,13 +1,14 @@
 //! The UI projection of the model.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 
 use rune::{Pixels, TextEdit, VisibleRows};
 use rune_i18n::TimeZone;
 use zmodel::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionState, ConversationKey,
-    MessageId, MessageView, UiAction, UserId, WidgetView, parse_search_query,
+    DmPreview, MessageId, MessageView, PresenceStatus, UiAction, UserId, WidgetView,
+    parse_search_query,
 };
 use zrender::{Block, Inline, RenderDoc};
 
@@ -20,6 +21,16 @@ use crate::theme::IMAGE_MAX;
 
 /// Topics listed per Channel in the sidebar, most recent first.
 pub const SIDEBAR_TOPIC_CAP: usize = 50;
+
+/// People listed in the sidebar.
+pub const SIDEBAR_PEOPLE_CAP: usize = 50;
+
+/// People listed under the Direct Messages in the Inbox.
+pub const DM_INBOX_PEOPLE_CAP: usize = 30;
+
+/// How many Direct Message rows of the Inbox load an avatar, from the top of the list. The rest
+/// draw initials.
+pub const DM_INBOX_RECENT_AVATAR_CAP: usize = 40;
 
 /// How many bytes of decoded pixels [`PiluzViewState::media`] keeps, counting each image as
 /// [`PiluzViewState::insert_media`] was told.
@@ -97,12 +108,74 @@ pub struct ChannelRow {
     pub topics: Vec<TopicRow>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One Direct Message Conversation. `Debug` omits the participants' names, the avatar's URL, and
+/// the preview.
+#[derive(Clone, PartialEq, Eq)]
 pub struct DmRow {
     pub key: ConversationKey,
     pub label: String,
     pub unread: usize,
     pub active: bool,
+    /// Drawn while there is no avatar.
+    pub initials: String,
+    /// The other user's avatar, or the current user's in a self-DM. `None` in a group.
+    pub avatar_url: Option<String>,
+    /// More than one other user takes part.
+    pub is_group: bool,
+    /// Whether the other user is around. `None` in a group, and while the Organization has
+    /// presence turned off.
+    pub presence: Option<PresenceStatus>,
+    /// The newest message on one line, after "You: " or, in a group, its sender's name. `None`
+    /// until one is loaded and for a message without text.
+    pub preview_text: Option<String>,
+    /// When the newest message was sent, in Unix seconds.
+    pub last_timestamp: Option<i64>,
+}
+
+impl fmt::Debug for DmRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DmRow")
+            .field("unread", &self.unread)
+            .field("active", &self.active)
+            .field("is_group", &self.is_group)
+            .field("presence", &self.presence)
+            .field("has_avatar", &self.avatar_url.is_some())
+            .field("has_preview", &self.preview_text.is_some())
+            .field("last_timestamp", &self.last_timestamp)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One person in the sidebar's PEOPLE section or the Inbox. `Debug` omits the name and the
+/// avatar's URL.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PersonRow {
+    pub id: UserId,
+    /// The name as lists show it: "(you)" follows the current user's, and the user ID follows a
+    /// name that more than one person has.
+    pub full_name: String,
+    /// Drawn while there is no avatar.
+    pub initials: String,
+    pub avatar_url: Option<String>,
+    pub presence: PresenceStatus,
+    /// The Direct Message Conversation with this person alone.
+    pub dm_key: ConversationKey,
+    /// Unread messages in that Conversation.
+    pub unread: usize,
+    /// That Conversation is open.
+    pub active: bool,
+}
+
+impl fmt::Debug for PersonRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PersonRow")
+            .field("id", &self.id)
+            .field("presence", &self.presence)
+            .field("has_avatar", &self.avatar_url.is_some())
+            .field("unread", &self.unread)
+            .field("active", &self.active)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -110,8 +183,17 @@ pub struct SidebarView {
     pub organization_name: String,
     pub channels: Vec<ChannelRow>,
     pub direct_messages: Vec<DmRow>,
-    /// Unread messages outside muted Topics and Channels, for the Inbox badge.
-    pub inbox_unread: usize,
+    /// Unread Direct Messages, for the Inbox badge.
+    pub dm_unread: usize,
+    /// Unread messages outside muted Topics and Channels, for the Unread badge.
+    pub unread_count: usize,
+    /// Active people, bots left out: online first, then idle, then offline, where those with a
+    /// recent Direct Message lead. At most [`SIDEBAR_PEOPLE_CAP`].
+    pub people: Vec<PersonRow>,
+    /// How many people `people` was cut from.
+    pub total_people: usize,
+    /// The Organization has presence turned off, so nobody's status is known.
+    pub presence_disabled: bool,
     /// Unread mentions, for the Mentions badge.
     pub mention_count: usize,
     /// Starred messages, for the Starred badge.
@@ -120,10 +202,10 @@ pub struct SidebarView {
     pub topics_failed: bool,
 }
 
-/// One unread Conversation in the Inbox view. `Debug` omits the label, which holds the
+/// One Conversation in the Unread view. `Debug` omits the label, which holds the
 /// Topic name or the Direct Message participants.
 #[derive(Clone, PartialEq, Eq)]
-pub struct InboxRow {
+pub struct UnreadRow {
     pub conversation: ConversationKey,
     /// `#channel › topic` with the Topic's display casing, or the Direct Message label.
     pub label: String,
@@ -134,13 +216,13 @@ pub struct InboxRow {
     pub has_wildcard_mention: bool,
 }
 
-impl fmt::Debug for InboxRow {
+impl fmt::Debug for UnreadRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self.conversation {
             ConversationKey::ChannelTopic { .. } => "ChannelTopic",
             ConversationKey::DirectMessage(_) => "DirectMessage",
         };
-        f.debug_struct("InboxRow")
+        f.debug_struct("UnreadRow")
             .field("kind", &kind)
             .field("label_len", &self.label.len())
             .field("unread", &self.unread)
@@ -718,8 +800,23 @@ pub struct PiluzViewState {
     pub pending_uploads: Vec<PendingUpload>,
     /// What the main pane shows, as the model last said.
     pub active_view: Option<ActiveView>,
-    /// Unread Conversations for the Inbox view, newest unread first.
-    pub inbox: Vec<InboxRow>,
+    /// Unread Conversations for the Unread view, newest unread first.
+    pub unread_rows: Vec<UnreadRow>,
+    /// Decoded Organization logos. `app` keeps them, for inactive Accounts too, so they are
+    /// neither counted against [`MEDIA_BYTE_CAP`] nor dropped with the images in `media`.
+    pub org_icons: BTreeMap<AccountId, Pixels>,
+    /// The search field over the Inbox's Direct Message list. After changing it from code, call
+    /// [`PiluzViewState::refresh_dm_inbox`].
+    pub dm_inbox_search: TextEdit,
+    /// The Inbox lists only Direct Messages with unread messages.
+    pub dm_inbox_unread_only: bool,
+    /// The people under the Direct Messages in the Inbox, at most [`DM_INBOX_PEOPLE_CAP`]: those
+    /// the search finds, or without a search, everyone who has no recent Direct Message.
+    pub dm_inbox_people: Vec<PersonRow>,
+    /// Absolute avatar URLs by the URL the server sent, for the Account in `avatar_realm`.
+    /// Resolving thousands of them on every event would take milliseconds.
+    pub(crate) avatar_urls: HashMap<String, Option<String>>,
+    pub(crate) avatar_realm: String,
     /// The active feed view waits for its first page.
     pub feed_loading: bool,
     /// The feed holds offline search results from the local cache.
@@ -749,6 +846,8 @@ pub struct PiluzViewState {
     pub sidebar_open: Option<bool>,
     /// The window was narrow at its last layout. Handlers read this; views read the width itself.
     pub(crate) narrow_window: bool,
+    /// The window's width at its last layout, for handlers.
+    pub(crate) window_width: f32,
     /// Unread messages that were on screen while auto-mark-read was on, waiting for `app` to
     /// drain them with [`PiluzViewState::drain_seen_messages`].
     pub pending_seen_messages: Vec<MessageId>,
@@ -828,7 +927,13 @@ impl Default for PiluzViewState {
             confirm_remove: None,
             pending_uploads: Vec::new(),
             active_view: None,
-            inbox: Vec::new(),
+            unread_rows: Vec::new(),
+            org_icons: BTreeMap::new(),
+            dm_inbox_search: TextEdit::default(),
+            dm_inbox_unread_only: false,
+            dm_inbox_people: Vec::new(),
+            avatar_urls: HashMap::new(),
+            avatar_realm: String::new(),
             feed_loading: false,
             search_is_local: false,
             search_ignored_operators: false,
@@ -842,6 +947,7 @@ impl Default for PiluzViewState {
             show_shortcuts_help: false,
             sidebar_open: None,
             narrow_window: false,
+            window_width: 0.0,
             pending_seen_messages: Vec::new(),
             widget_drafts: BTreeMap::new(),
             last_visible_rows: None,
@@ -932,7 +1038,12 @@ impl fmt::Debug for PiluzViewState {
                 "active_view",
                 &self.active_view.as_ref().map(DebugActiveView),
             )
-            .field("inbox", &self.inbox)
+            .field("unread_rows", &self.unread_rows)
+            .field("people", &self.sidebar.people.len())
+            .field("org_icons", &self.org_icons.len())
+            .field("dm_inbox_search_len", &self.dm_inbox_search.text.len())
+            .field("dm_inbox_unread_only", &self.dm_inbox_unread_only)
+            .field("dm_inbox_people", &self.dm_inbox_people.len())
             .field("feed_loading", &self.feed_loading)
             .field("search_is_local", &self.search_is_local)
             .field("search_ignored_operators", &self.search_ignored_operators)
@@ -963,7 +1074,7 @@ impl fmt::Debug for PiluzViewState {
     }
 }
 
-fn initials(name: &str) -> String {
+pub(crate) fn initials(name: &str) -> String {
     let letters: String = name
         .split_whitespace()
         .filter_map(|w| w.chars().next())
@@ -975,6 +1086,19 @@ fn initials(name: &str) -> String {
     } else {
         letters
     }
+}
+
+/// The first letters of the first two names in the label of a group.
+pub(crate) fn group_initials(label: &str) -> String {
+    let first = |name: &str| name.trim_start().chars().next();
+    initials(
+        &label
+            .split(',')
+            .filter_map(first)
+            .take(2)
+            .map(|c| format!("{c} "))
+            .collect::<String>(),
+    )
 }
 
 /// What [`PiluzViewState::record_visible_rows`] found for the host.
@@ -994,7 +1118,7 @@ fn pixel_bytes(pixels: &Pixels) -> usize {
         .saturating_mul(4)
 }
 
-fn user_name(acct: &AccountState, tr: Tr, id: UserId) -> &str {
+pub(crate) fn user_name(acct: &AccountState, tr: Tr, id: UserId) -> &str {
     acct.users
         .get(&id)
         .map_or(t!(tr, "people.unknown_user"), |u| u.full_name.as_str())
@@ -1017,21 +1141,22 @@ fn dm_label(acct: &AccountState, tr: Tr, users: &[UserId]) -> String {
     }
 }
 
-/// Everyone a new Direct Message can go to: active users, plus the current user even if marked
-/// inactive, sorted by name.
-fn project_active_users(acct: &AccountState) -> Vec<DmPickerUser> {
-    let mut users: Vec<DmPickerUser> = acct
-        .users
-        .values()
-        .filter(|u| u.is_active || acct.user_id == Some(u.id))
-        .map(|u| DmPickerUser {
-            id: u.id,
-            full_name: u.full_name.clone(),
-            is_bot: u.is_bot,
-        })
-        .collect();
-    users.sort_by_cached_key(|u| (u.full_name.to_lowercase(), u.id));
-    users
+/// The newest message of a Direct Message as its list row shows it.
+fn preview_line(acct: &AccountState, tr: Tr, is_group: bool, p: &DmPreview) -> Option<String> {
+    if p.preview_text.is_empty() {
+        return None;
+    }
+    let sender = if acct.user_id == Some(p.sender_id) {
+        t!(tr, "people.you")
+    } else if is_group {
+        // The name in the message is the one its sender had then.
+        acct.users
+            .get(&p.sender_id)
+            .map_or(p.sender_name.as_str(), |u| u.full_name.as_str())
+    } else {
+        return Some(p.preview_text.clone());
+    };
+    Some(format!("{sender}: {}", p.preview_text))
 }
 
 impl PiluzViewState {
@@ -1139,17 +1264,20 @@ impl PiluzViewState {
         }
 
         let acct = app.active();
+        self.active_users = acct
+            .map(|a| self.project_active_users(a, app.now_ms))
+            .unwrap_or_default();
         let (sidebar, conversation) = match acct {
             Some(acct) => (
-                self.project_sidebar(acct),
+                self.project_sidebar(acct, app.now_ms),
                 project_conversation(app, acct, self.tr()),
             ),
             None => (SidebarView::default(), ConversationView::default()),
         };
         let active_view = acct.and_then(|a| a.active_view.clone());
         self.sidebar = sidebar;
-        self.inbox = acct
-            .map(|a| project_inbox(a, self.tr()))
+        self.unread_rows = acct
+            .map(|a| project_unread(a, self.tr()))
             .unwrap_or_default();
         self.feed_loading = acct.is_some_and(|a| a.feed_loading);
         self.search_is_local = acct.is_some_and(|a| a.search_is_local);
@@ -1173,7 +1301,6 @@ impl PiluzViewState {
         let auto_mark_was_on = self.auto_mark_read;
         self.auto_mark_read = acct.is_some_and(|a| a.auto_mark_read);
         self.current_user = acct.and_then(|a| a.user_id);
-        self.active_users = acct.map(project_active_users).unwrap_or_default();
         if let Some(picker) = &mut self.dm_picker {
             // Someone deactivated while selected can no longer be messaged.
             let users = &self.active_users;
@@ -1230,6 +1357,8 @@ impl PiluzViewState {
             self.confirm_delete = None;
         }
         self.sync_composer_inner(app, true);
+        // After the composer, which clears the search when the Organization changed.
+        self.refresh_dm_inbox();
         self.prune_media();
         self.sync_search_from_view();
         if self.auto_mark_read && !auto_mark_was_on {
@@ -1299,9 +1428,12 @@ impl PiluzViewState {
     }
 
     /// Drops UI state tied to the Organization being left: the Direct Message picker, search
-    /// text, widget drafts, the selected message, and messages seen but not yet drained.
+    /// text, the Inbox's search and filter, widget drafts, the selected message, and messages seen
+    /// but not yet drained.
     pub(crate) fn clear_virtual_view_ui(&mut self) {
         self.dm_picker = None;
+        self.dm_inbox_search.replace_text(String::new());
+        self.dm_inbox_unread_only = false;
         if !self.search.text.is_empty() {
             self.search.replace_text(String::new());
         }
@@ -1473,7 +1605,7 @@ impl PiluzViewState {
         self.pending_seen_messages.len() > before
     }
 
-    fn project_sidebar(&self, acct: &AccountState) -> SidebarView {
+    fn project_sidebar(&mut self, acct: &AccountState, now_ms: u64) -> SidebarView {
         let active = acct.active_conversation.as_ref();
         let mut channels: Vec<_> = acct.channels.values().filter(|c| c.subscribed).collect();
         channels.sort_by_cached_key(|c| (!c.pinned, c.name.to_lowercase()));
@@ -1505,26 +1637,49 @@ impl PiluzViewState {
                     .collect(),
             })
             .collect();
-        let direct_messages = acct
+        let direct_messages: Vec<DmRow> = acct
             .dm_conversations
             .iter()
             .filter_map(|dm| {
                 let ConversationKey::DirectMessage(users) = &dm.key else {
                     return None;
                 };
+                let tr = self.tr();
+                let label = dm_label(acct, tr, users);
+                let person = only_person(users, acct.user_id);
+                let is_group = person.is_none();
                 Some(DmRow {
-                    key: dm.key.clone(),
-                    label: dm_label(acct, self.tr(), users),
+                    initials: match person {
+                        Some(id) => initials(user_name(acct, tr, id)),
+                        None => group_initials(&label),
+                    },
+                    label,
                     unread: acct.unread.dm_unread_count(users),
                     active: active == Some(&dm.key),
+                    avatar_url: person.and_then(|id| self.avatar_url(acct, id)),
+                    is_group,
+                    presence: person
+                        .filter(|_| !acct.presence_disabled)
+                        .map(|id| acct.presence_status(id, now_ms)),
+                    preview_text: dm
+                        .preview
+                        .as_ref()
+                        .and_then(|p| preview_line(acct, tr, is_group, p)),
+                    last_timestamp: dm.preview.as_ref().map(|p| p.timestamp),
+                    key: dm.key.clone(),
                 })
             })
             .collect();
+        let (people, total_people) = self.sidebar_people(acct.user_id, &direct_messages);
         SidebarView {
             organization_name: acct.realm_name.clone(),
             channels,
             direct_messages,
-            inbox_unread: acct.unread.total_unread_count(),
+            dm_unread: acct.unread.dm_total_unread_count(),
+            unread_count: acct.unread.total_unread_count(),
+            people,
+            total_people,
+            presence_disabled: acct.presence_disabled,
             mention_count: acct.unread.mention_count(),
             starred_count: acct.starred_ids.len(),
             topics_failed: !acct.topics_errors.is_empty(),
@@ -1873,7 +2028,8 @@ impl PiluzViewState {
     /// Every image URL the open Conversation's messages reference, each once, in message
     /// order: block images, link preview thumbnails, custom emoji, inline images, and custom
     /// emoji reactions. While the emoji picker is open, the custom emoji it lists follow. The
-    /// spinner Zulip sends until a thumbnail is ready is left out.
+    /// spinner Zulip sends until a thumbnail is ready is left out. In the Inbox, the avatars its
+    /// list draws come first.
     ///
     /// Images dropped for [`MEDIA_BYTE_CAP`] are left out until their message is on screen or
     /// the picker lists them, or `app` would decode them again on every event. Even then, one
@@ -1901,10 +2057,9 @@ impl PiluzViewState {
     /// [`PiluzViewState::referenced_media_urls`], including the images dropped for the cap.
     fn all_media_urls(&self) -> Vec<String> {
         let mut seen = BTreeSet::new();
-        self.conversation
-            .messages
-            .iter()
-            .flat_map(message_media)
+        self.dm_inbox_avatar_urls()
+            .into_iter()
+            .chain(self.conversation.messages.iter().flat_map(message_media))
             .chain(self.picker_media_urls())
             .filter(|url| seen.insert(url.clone()))
             .collect()
@@ -1939,6 +2094,17 @@ fn message_media(m: &MessageRow) -> Vec<String> {
         add(url);
     }
     out
+}
+
+/// The one other person in a Direct Message with `users`, or the current user in a self-DM. `None`
+/// for a group.
+pub(crate) fn only_person(users: &[UserId], me: Option<UserId>) -> Option<UserId> {
+    let mut others = users.iter().copied().filter(|u| Some(*u) != me);
+    match (others.next(), others.next()) {
+        (Some(other), None) => Some(other),
+        (None, _) => me,
+        (Some(_), Some(_)) => None,
+    }
 }
 
 /// A Topic's name as the user reads it. Zulip's unnamed Topic, whose name is empty on the wire and
@@ -2052,8 +2218,8 @@ fn project_hits(app: &AppState, active: &AccountState, tr: Tr) -> Vec<MessageRow
 /// The title of a virtual view's pane header.
 pub(crate) fn view_title(tr: Tr, view: &ActiveView) -> &'static str {
     match view {
-        // The Direct Message list has no pane yet, so both keep the label the unread list had.
-        ActiveView::Unread | ActiveView::Inbox { .. } => t!(tr, "view.inbox"),
+        ActiveView::Inbox { .. } => t!(tr, "view.inbox"),
+        ActiveView::Unread => t!(tr, "view.unread"),
         ActiveView::CombinedFeed => t!(tr, "view.feed"),
         ActiveView::Starred => t!(tr, "view.starred_title"),
         ActiveView::Mentions => t!(tr, "view.mentions"),
@@ -2136,11 +2302,11 @@ fn project_conversation(app: &AppState, acct: &AccountState, tr: Tr) -> Conversa
     }
 }
 
-fn project_inbox(acct: &AccountState, tr: Tr) -> Vec<InboxRow> {
+fn project_unread(acct: &AccountState, tr: Tr) -> Vec<UnreadRow> {
     acct.unread
         .inbox_entries()
         .into_iter()
-        .map(|e| InboxRow {
+        .map(|e| UnreadRow {
             label: conversation_label(acct, tr, &e.conversation),
             conversation: e.conversation,
             unread: e.unread_count,

@@ -364,6 +364,19 @@ fn nobody_else_is_online_until_the_server_has_named_its_time() {
 }
 
 #[test]
+fn a_server_time_counts_from_the_first_millisecond_of_the_app() {
+    let mut client = Client::registered(|reg| reg["server_timestamp"] = json!(null));
+    client.app.now_ms = 0;
+    client.run(ModelInput::PresenceUpdated {
+        account: id(),
+        presences: BTreeMap::from([(ALICE, seen(Some(NOW), None))]),
+        server_timestamp: Some(NOW as f64),
+    });
+    assert_eq!(client.acct().server_clock_offset_secs, Some(NOW));
+    assert_eq!(client.status(ALICE), PresenceStatus::Online);
+}
+
+#[test]
 fn a_deactivated_user_is_forgotten_at_once() {
     let mut client = Client::new();
     client.see(ALICE, Some(NOW), Some(NOW));

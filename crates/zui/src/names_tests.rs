@@ -251,14 +251,14 @@ fn unsubscribed_channels_are_named_but_not_listed() {
             acct.set_active_view(Some(ActiveView::Unread));
         });
         assert!(live.rt.find(&format!("channel-{}", channel.0)).is_none());
-        let inbox: Vec<&str> = live
+        let unread: Vec<&str> = live
             .rt
             .state
-            .inbox
+            .unread_rows
             .iter()
             .map(|r| r.label.as_str())
             .collect();
-        assert!(inbox.iter().any(|t| t.contains(name)), "{inbox:?}");
+        assert!(unread.iter().any(|t| t.contains(name)), "{unread:?}");
 
         let Some(mut mention) = live.app.accounts[0].messages.iter().next().cloned() else {
             panic!("no message");
@@ -391,16 +391,21 @@ fn the_unnamed_topic_reads_general_chat_everywhere() {
         );
         crate::a11y_tests::assert_clean("unnamed topic", live.rt.state.clone());
 
-        // The Inbox.
+        // The Unread view.
         let acct = &mut app.accounts[0];
         let feed: Vec<_> = acct.messages.iter().cloned().collect();
         acct.messages.reset(None);
         acct.set_active_view(Some(ActiveView::Unread));
         let live = live_in(&app, locale);
-        let row = live.rt.state.inbox.iter().find(|r| r.conversation == conv);
+        let row = live
+            .rt
+            .state
+            .unread_rows
+            .iter()
+            .find(|r| r.conversation == conv);
         assert_eq!(row.map(|r| r.label.as_str()), Some(full.as_str()));
-        assert!(live.texts_under("inbox").contains(&full), "{locale}: Inbox");
-        crate::a11y_tests::assert_clean("unnamed topic, Inbox", live.rt.state.clone());
+        assert!(live.texts_under("unread").contains(&full), "{locale}");
+        crate::a11y_tests::assert_clean("unnamed topic, Unread", live.rt.state.clone());
 
         // The Combined Feed.
         let acct = &mut app.accounts[0];

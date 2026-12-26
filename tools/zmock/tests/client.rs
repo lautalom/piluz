@@ -3427,6 +3427,28 @@ async fn subscribing_and_unsubscribing_move_the_channel_and_queue_events() -> Te
 }
 
 #[tokio::test]
+async fn created_renamed_and_deleted_channels_change_the_lists() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    s.create_channel(30, "design");
+    s.update_channel(30, "design", "name", json!("art"));
+    s.update_channel(404, "nowhere", "name", json!("somewhere"));
+    assert_eq!(channel_lists(&c).await?, [vec![5], vec![], vec![30]]);
+    assert!(c.subscribe_channel("design").await.is_err(), "the old name");
+    c.subscribe_channel("art").await?;
+    s.update_channel(30, "art", "description", json!("Pixels"));
+    let reg = c.register(&RegisterRequest::default()).await?;
+    let subscriptions = reg.subscriptions.unwrap_or_default();
+    let art = subscriptions.iter().find(|c| c.stream_id == 30);
+    let art = art.map(|c| (c.name.as_str(), c.description.as_str()));
+    assert_eq!(art, Some(("art", "Pixels")));
+    s.delete_channel(30);
+    assert_eq!(channel_lists(&c).await?, [vec![5], vec![], vec![]]);
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn muting_a_channel_queues_both_events_and_lasts() -> TestResult {
     let s = server(FEATURE_LEVEL_13_5).await?;
     let c = client(&s)?;

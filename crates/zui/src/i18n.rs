@@ -124,6 +124,11 @@ impl Tr {
     pub(crate) fn date_time(self, epoch_ms: i64, skeleton: DateSkeleton, tz: TimeZone) -> String {
         formats(self.0).date_time(epoch_ms, skeleton, tz)
     }
+
+    /// `epoch_ms` as a date in `tz`, in this locale's field order.
+    pub(crate) fn date(self, epoch_ms: i64, skeleton: DateSkeleton, tz: TimeZone) -> String {
+        formats(self.0).date(epoch_ms, skeleton, tz)
+    }
 }
 
 /// The formatters of the catalog locale at `index`. English uses the `en-US` data: Rune picks

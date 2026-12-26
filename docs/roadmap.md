@@ -58,7 +58,7 @@ Each milestone ends with a runnable demo, full local test results, binary size r
 
 - Exact unread parity with Zulip web (`is_row_muted` / `aggregate_unread_data` rules, `user_topic` visibility policies, split wildcard-mention flags) verified against `ghcr.io/zulip/zulip-server:13.5-0`.
 - Debounced auto-mark-as-read on scroll when the window is focused (`POST /api/v1/messages/flags`), manual mark-Conversation and mark-Channel-as-read actions, and a toggle to disable auto-mark-on-scroll.
-- Virtual views: Combined Feed, Inbox, Starred, and Mentions.
+- Virtual views: Combined Feed, Unread (called Inbox until [ADR 0008](adr/0008-dm-inbox-unread-and-presence.md)), Starred, and Mentions.
 - Keyboard-first navigation mirroring Zulip web shortcuts where applicable.
 - Search using Zulip Narrow syntax (and local `zstore` FTS5).
 - Native notifications through `rune-notify` (click-to-focus on Linux; bundled `.app` on macOS).

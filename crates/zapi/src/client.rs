@@ -570,8 +570,8 @@ impl ZulipClient {
     pub async fn subscribe_channel(&self, name: &str) -> Result<(), ApiError> {
         let form = [
             ("subscriptions", json!([{"name": name}]).to_string()),
-            // Without this a refusal comes back as a success that lists the Channel under
-            // `unauthorized`.
+            // Zulip's default. With `false`, a refusal comes back as a success that lists the
+            // Channel under `unauthorized`.
             ("authorization_errors_fatal", "true".to_owned()),
         ];
         let _: Ignored = self

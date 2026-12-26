@@ -11,6 +11,7 @@ use rune_i18n::{DateSkeleton, TimeZone};
 use zmodel::{ActiveView, ConversationKey, UiAction};
 
 use crate::composer::{self, ComposerMode, EmojiPickerTarget, action_button};
+use crate::dm_inbox::{beside_width, dm_inbox, presence_dot, with_presence};
 use crate::dm_picker;
 use crate::i18n::{Tr, t};
 
@@ -18,7 +19,7 @@ use crate::login::login_view;
 use crate::render_doc::{decode_unicode_emoji, render_doc};
 use crate::shortcuts;
 use crate::state::{
-    ChannelRow, DmRow, HasViewState, MessageRow, OrgRailItem, PiluzViewState, ReactionPill,
+    ChannelRow, HasViewState, MessageRow, OrgRailItem, PersonRow, PiluzViewState, ReactionPill,
     UpdateInstall, UpdateNotice, display_topic, view_title,
 };
 use crate::theme::{
@@ -26,8 +27,8 @@ use crate::theme::{
     RAIL_WIDTH, SECTION, SIDEBAR_WIDTH, SMALL, STATUS_HEIGHT, TITLE,
 };
 use crate::virtual_views::{
-    composer_hint, conversation_badge, feed_empty, inbox_view, local_search_badge,
-    local_search_notes, search_bar, search_scope, shortcuts_help, toggle_button, views_section,
+    composer_hint, conversation_badge, feed_empty, local_search_badge, local_search_notes,
+    search_bar, search_scope, shortcuts_help, toggle_button, unread_view, views_section,
 };
 use crate::widget::widget_card;
 
@@ -57,10 +58,13 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
     } else if narrow && sidebar_shown {
         panes.child(sidebar::<S>(&p, v).grow(1.0))
     } else {
-        let beside = RAIL_WIDTH + if sidebar_shown { SIDEBAR_WIDTH } else { 0.0 };
+        let main_width = width - beside_width(sidebar_shown);
         panes
             .children(sidebar_shown.then(|| sidebar::<S>(&p, v)))
-            .child(conversation::<S>(&p, v, width - beside < COMPACT_HEADER))
+            .child(match &v.active_view {
+                Some(ActiveView::Inbox { .. }) => dm_inbox::<S>(&p, v, main_width),
+                _ => conversation::<S>(&p, v, main_width < COMPACT_HEADER),
+            })
     };
     let help = v.show_shortcuts_help.then(|| shortcuts_help::<S>(&p, v));
     let picker = dm_picker::dm_picker::<S>(&p, v);
@@ -79,7 +83,9 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
         .fill(p.window)
         // The view reads the width itself, so noting it here redraws nothing.
         .on_layout_tx(|s: &mut S, [_, _, width, _], tx| {
-            s.view_state_mut().narrow_window = width < NARROW_WINDOW;
+            let v = s.view_state_mut();
+            v.narrow_window = width < NARROW_WINDOW;
+            v.window_width = width;
             tx.live_only();
         })
         .on_key_preview(shortcuts::preview_key::<S>)
@@ -152,7 +158,7 @@ pub(crate) fn current_unix_secs() -> i64 {
 }
 
 /// `epoch_ms` on the clock and calendar of `tz`.
-fn civil_time(epoch_ms: i64, tz: TimeZone) -> LocalTime {
+pub(crate) fn civil_time(epoch_ms: i64, tz: TimeZone) -> LocalTime {
     match tz {
         TimeZone::Local => LocalTime::at(epoch_ms),
         TimeZone::Utc => LocalTime::at_offset(epoch_ms, 0),
@@ -204,7 +210,7 @@ fn org_rail<S: HasViewState>(
                 .color(p.accent_text)
                 .a11y_hidden(),
         );
-    let tiles = v.organizations.iter().map(|o| org_tile::<S>(p, tr, o));
+    let tiles = v.organizations.iter().map(|o| org_tile::<S>(p, v, o));
     let add = el()
         .key("add-org")
         .role("button")
@@ -284,15 +290,32 @@ fn org_rail<S: HasViewState>(
         .child(add)
 }
 
-fn org_tile<S: HasViewState>(p: &Palette, tr: Tr, org: &OrgRailItem) -> El {
+/// An Organization's tile: its logo once decoded, else its initials.
+fn org_tile<S: HasViewState>(p: &Palette, v: &PiluzViewState, org: &OrgRailItem) -> El {
+    let tr = v.tr();
     let id = org.account_id.clone();
+    let radius = if org.active { 12.0 } else { 20.0 };
+    let face = match v.org_icons.get(&org.account_id) {
+        // Its own element, so that rounding the logo does not cut off the badge.
+        Some(pixels) => el()
+            .key("icon")
+            .size(40.0, 40.0)
+            .radius(radius)
+            .pixels_fit(pixels, SurfaceFit::Fill)
+            .a11y_hidden(),
+        None => text(org.initials.clone())
+            .key("initials")
+            .font(HEADING)
+            .color(p.text)
+            .a11y_hidden(),
+    };
     el().key(format!("org-{}", org.account_id))
         .role("button")
         .label(with_unread(tr, &org.name, org.unread))
         .help(org.name.clone())
         .checked(org.active)
         .size(40.0, 40.0)
-        .radius(if org.active { 12.0 } else { 20.0 })
+        .radius(radius)
         .center()
         .fill(if org.active { p.raised } else { p.sidebar })
         .hover(p.hairline)
@@ -303,13 +326,7 @@ fn org_tile<S: HasViewState>(p: &Palette, tr: Tr, org: &OrgRailItem) -> El {
             v.confirm_remove = None;
             v.pending_actions.push(UiAction::SelectAccount(id.clone()));
         })
-        .child(
-            text(org.initials.clone())
-                .key("initials")
-                .font(HEADING)
-                .color(p.text)
-                .a11y_hidden(),
-        )
+        .child(face)
         .children((org.unread > 0).then(|| {
             el().key("unread")
                 .absolute(24.0, -4.0)
@@ -331,7 +348,7 @@ fn org_tile<S: HasViewState>(p: &Palette, tr: Tr, org: &OrgRailItem) -> El {
 }
 
 /// A badge count, capped at `99+`.
-fn badge_count(n: usize) -> String {
+pub(crate) fn badge_count(n: usize) -> String {
     if n > 99 {
         "99+".to_owned()
     } else {
@@ -537,29 +554,62 @@ fn channel_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, ch: &ChannelRow
         .children(new_topic)
 }
 
-fn dm_row<S: HasViewState>(p: &Palette, tr: Tr, i: usize, dm: &DmRow) -> El {
+/// A person in the PEOPLE section. Pressing the row opens the Direct Message with them.
+fn person_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, person: &PersonRow) -> El {
+    let tr = v.tr();
+    let presence = (!v.sidebar.presence_disabled).then_some(person.presence);
+    let name = with_presence(tr, &person.full_name, presence);
     row()
-        .key(format!("dm-{i}"))
+        .key(format!("person-{}", person.id.0))
         .role("button")
-        .label(with_unread(tr, &dm.label, dm.unread))
-        .checked(dm.active)
+        .label(with_unread(tr, &name, person.unread))
+        .checked(person.active)
         .h(28.0)
         .px(16.0)
+        .gap(8.0)
         .center_y()
-        .justify_between()
-        .fill(if dm.active { p.raised } else { p.sidebar })
+        .fill(if person.active { p.raised } else { p.sidebar })
         .hover(p.raised)
-        .on_press(open_conversation::<S>(dm.key.clone()))
+        .on_press(open_conversation::<S>(person.dm_key.clone()))
+        .children(presence.map(|status| presence_dot(p, status)))
         .child(
-            text(dm.label.clone())
+            text(person.full_name.clone())
                 .key("name")
                 .font(BODY)
                 .color(p.text)
+                .dir(Direction::Auto)
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate(),
         )
-        .children(unread_badge(p, dm.unread))
+        .children(unread_badge(p, person.unread))
+}
+
+/// Opens the Inbox, whose search finds everyone, when the sidebar does not list all people.
+fn more_people<S: HasViewState>(p: &Palette, tr: Tr) -> El {
+    let label = t!(tr, "sidebar.more_people");
+    row()
+        .key("more-people")
+        .role("button")
+        .label(label)
+        .w_full()
+        .h(28.0)
+        .px(16.0)
+        .center_y()
+        .hover(p.raised)
+        .on_press(|s: &mut S| {
+            shortcuts::open_view(s.view_state_mut(), ActiveView::Inbox { selected: None });
+        })
+        .child(
+            text(label)
+                .key("text")
+                .font(SMALL)
+                .color(p.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .a11y_hidden(),
+        )
 }
 
 /// Key of the button that asks whether to remove the Organization on screen.
@@ -737,19 +787,19 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
             .map(|c| channel_row::<S>(p, v, c))
             .collect()
     };
-    let dms: Vec<El> = if s.direct_messages.is_empty() {
+    let people: Vec<El> = if s.people.is_empty() {
         if loading {
-            skeleton_rows(p, "dm-skeleton", &[100.0, 132.0, 84.0])
+            skeleton_rows(p, "people-skeleton", &[100.0, 132.0, 84.0])
         } else {
-            vec![empty_label(p, "dms-empty", t!(tr, "sidebar.no_dms"))]
+            vec![empty_label(p, "people-empty", t!(tr, "sidebar.no_people"))]
         }
     } else {
-        s.direct_messages
+        s.people
             .iter()
-            .enumerate()
-            .map(|(i, d)| dm_row::<S>(p, tr, i, d))
+            .map(|person| person_row::<S>(p, v, person))
             .collect()
     };
+    let more = (s.total_people > s.people.len()).then(|| more_people::<S>(p, tr));
 
     col()
         .key("sidebar")
@@ -781,13 +831,14 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                         .map(|banner| col().key("topics-error-row").px(12.0).pb(6.0).child(banner)),
                 )
                 .children(channels)
-                .child(section_label(p, "dms-label", t!(tr, "sidebar.dms")))
+                .child(section_label(p, "people-label", t!(tr, "sidebar.people")))
                 .children(
                     v.status
                         .has_accounts
                         .then(|| dm_picker::new_dm_button::<S>(p, tr)),
                 )
-                .children(dms),
+                .children(people)
+                .children(more),
         )
 }
 
@@ -1264,7 +1315,8 @@ fn jump_to_latest_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
     )
 }
 
-fn empty_state(p: &Palette, v: &PiluzViewState) -> El {
+/// What the pane shows in place of a message list without messages.
+pub(crate) fn empty_state(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
     let (title, body) = if v.conversation.key.is_some() {
         (
@@ -1280,13 +1332,16 @@ fn empty_state(p: &Palette, v: &PiluzViewState) -> El {
         .key("empty-state")
         .grow(1.0)
         .min_h(0.0)
+        .w_full()
+        .px(16.0)
         .center()
         .gap(8.0)
         .child(text(title).key("title").font(TITLE).color(p.text))
         .child(
             text(body)
                 .key("body")
-                .w(360.0)
+                .w_full()
+                .max_w(360.0)
                 .wrap()
                 .align(Align::Center)
                 .font(BODY)
@@ -1308,7 +1363,7 @@ fn note_visible_rows<S: HasViewState>(s: &mut S, rows: VisibleRows) -> bool {
     false
 }
 
-fn message_list<S: HasViewState>(v: &PiluzViewState) -> El {
+pub(crate) fn message_list<S: HasViewState>(v: &PiluzViewState) -> El {
     // One clock reading for the whole list, so its rows agree on what "today" is.
     let now_secs = v.timestamp_now_secs.unwrap_or_else(current_unix_secs);
     let list = col()
@@ -1352,7 +1407,9 @@ fn conversation_header<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact
     let in_view = v.active_view.is_some() && conv.key.is_none();
     let (title, subtitle) = if conv.key.is_some() || in_view {
         let subtitle = match (&v.active_view, conv.messages.len()) {
-            (Some(ActiveView::Unread), _) => t!(tr, "header.inbox_count", count = v.inbox.len()),
+            (Some(ActiveView::Unread), _) => {
+                t!(tr, "header.inbox_count", count = v.unread_rows.len())
+            }
             (_, n) => t!(tr, "header.loaded", count = n),
         };
         // A virtual view's title follows the locale at once; a Conversation's comes from the
@@ -1434,22 +1491,10 @@ fn conversation_header<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact
         .border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
 }
 
-fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact: bool) -> El {
+/// What goes between the messages and the composer, from the top: the way back to the newest
+/// messages, who is typing, the emoji picker, and what went wrong.
+pub(crate) fn pane_overlays<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
     let conv = &v.conversation;
-    let body = match &v.active_view {
-        Some(ActiveView::Unread) => inbox_view::<S>(p, v),
-        _ if v.is_feed_view() && conv.messages.is_empty() => feed_empty(p, v),
-        _ if conv.messages.is_empty() => empty_state(p, v),
-        _ => message_list::<S>(v),
-    };
-    let local_badge = v.is_feed_view().then(|| local_search_badge(p, v)).flatten();
-    let notes = if local_badge.is_some() {
-        local_search_notes(p, v)
-    } else {
-        Vec::new()
-    };
-    let scope = search_scope::<S>(p, v);
-
     let tr = v.tr();
     let typing = conv.typing_label.as_ref().map(|label| {
         row()
@@ -1468,11 +1513,6 @@ fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact: bool)
                     .a11y_hidden(),
             )
     });
-    let composer = if v.hides_composer() {
-        composer_hint(p, tr)
-    } else {
-        composer::composer::<S>(p, v)
-    };
     // The emoji picker (reactions work in every view) and the write-error banner, outside the
     // composer so the read-only views show them. Each wrapper exists only while its content is
     // open, and only the picker's gives up height to a long Draft.
@@ -1491,6 +1531,33 @@ fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact: bool)
         .map(|banner| overlay("signed-out-overlay").child(banner));
     let jump = (conv.key.is_some() && conv.detached)
         .then(|| overlay("jump-overlay").child(jump_to_latest_row::<S>(p, tr)));
+    [jump, typing, picker, signed_out, load_error, write_error]
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact: bool) -> El {
+    let conv = &v.conversation;
+    let body = match &v.active_view {
+        Some(ActiveView::Unread) => unread_view::<S>(p, v),
+        _ if v.is_feed_view() && conv.messages.is_empty() => feed_empty(p, v),
+        _ if conv.messages.is_empty() => empty_state(p, v),
+        _ => message_list::<S>(v),
+    };
+    let local_badge = v.is_feed_view().then(|| local_search_badge(p, v)).flatten();
+    let notes = if local_badge.is_some() {
+        local_search_notes(p, v)
+    } else {
+        Vec::new()
+    };
+    let scope = search_scope::<S>(p, v);
+
+    let composer = if v.hides_composer() {
+        composer_hint(p, v.tr())
+    } else {
+        composer::composer::<S>(p, v)
+    };
     col()
         .key("conversation")
         .role("main")
@@ -1505,12 +1572,7 @@ fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact: bool)
         .children(local_badge)
         .children(notes)
         .child(body)
-        .children(jump)
-        .children(typing)
-        .children(picker)
-        .children(signed_out)
-        .children(load_error)
-        .children(write_error)
+        .children(pane_overlays::<S>(p, v))
         .child(composer)
 }
 

@@ -605,6 +605,184 @@ fn presence_compares_the_clocks_of_the_host_and_the_server() {
     }
 }
 
+/// The Direct Message Conversation with the mock server's canned message.
+fn friend_dm() -> ConversationKey {
+    ConversationKey::direct_message([UserId(ME), UserId(FRIEND)])
+}
+
+fn preview(host: &AppHost) -> Option<&str> {
+    let dms = &active(host).dm_conversations;
+    let dm = dms.iter().find(|d| d.key == friend_dm())?;
+    dm.preview.as_ref().map(|p| p.preview_text.as_str())
+}
+
+#[test]
+fn dm_previews_come_from_the_server_and_then_from_the_cache() {
+    let (bench, _) = Bench::new(1);
+    let (mut host, _) = bench.connect();
+    // Nobody opened the Conversation.
+    wait(&mut host, "the preview", |h| preview(h) == Some("hello"));
+    let row = |h: &AppHost| {
+        let rows = &h.view.sidebar.direct_messages;
+        let row = rows.iter().find(|r| r.key == friend_dm());
+        row.and_then(|r| r.preview_text.clone())
+    };
+    assert_eq!(row(&host).as_deref(), Some("hello"));
+    act(&mut host, UiAction::OpenConversation(friend_dm()));
+    wait(&mut host, "the Direct Message", |h| shown(h) == [103]);
+    drop(host);
+
+    // Offline, the preview is there and the saved Conversation is open in the Inbox.
+    let host = AppHost::new_offline(bench.data.path().to_path_buf(), bench.secrets.clone());
+    assert_eq!(preview(&host), Some("hello"));
+    assert_eq!(row(&host).as_deref(), Some("hello"));
+    let selected = Some(friend_dm());
+    assert_eq!(
+        active(&host).active_view,
+        Some(ActiveView::Inbox { selected })
+    );
+    assert_eq!(shown(&host), [103]);
+}
+
+#[test]
+fn avatars_on_another_host_load_without_credentials() {
+    let (bench, _) = Bench::new(1);
+    let (mut host, _) = bench.connect();
+    let realm = bench.realm();
+    let own = format!("{realm}user_avatars/2/friend.gif");
+    let cdn = format!("{realm}public_emoji/cdn.gif");
+    let insecure = "http://avatars.zune.test/a.gif".to_owned();
+    let stranger = format!("{realm}public_emoji/stranger.gif");
+    bench.server.add_avatar("2/friend.gif", gif(8, 1));
+    for path in ["cdn.gif", "stranger.gif"] {
+        bench.server.add_public_emoji(path, gif(9, 1));
+    }
+    bench.server.add_realm_user(12, "Cordelia", false);
+    bench.server.add_realm_user(13, "Prospero", false);
+    bench
+        .server
+        .set_avatar(FRIEND, "/user_avatars/2/friend.gif");
+    bench.server.set_avatar(12, &cdn);
+    bench.server.set_avatar(13, &insecure);
+    wait(&mut host, "the avatars", |h| {
+        let user = active(h).users.get(&UserId(13));
+        user.is_some_and(|u| u.avatar_url.as_deref() == Some(insecure.as_str()))
+    });
+    poll_for(&mut host, Duration::from_millis(200));
+    assert!(host.view.media.is_empty(), "no view shows an avatar yet");
+    assert!(bench.server.public_emoji_requests().is_empty());
+
+    act(
+        &mut host,
+        UiAction::OpenView(ActiveView::Inbox { selected: None }),
+    );
+    wait(&mut host, "both images", |h| {
+        h.view.media.contains_key(&own) && h.view.media.contains_key(&cdn)
+    });
+    // An image in a message body on that host is nobody's avatar.
+    let body = format!("<p><img src=\"{stranger}\"></p>");
+    let id = bench
+        .server
+        .post_dm_as(FRIEND, "Mock Friend", &[ME, FRIEND], &body, &["read"]);
+    act(&mut host, UiAction::OpenConversation(friend_dm()));
+    wait(&mut host, "the message", |h| shown(h).contains(&id));
+    poll_for(&mut host, Duration::from_millis(200));
+    assert!(!host.view.media.contains_key(&insecure));
+    assert!(!host.view.media.contains_key(&stranger));
+    let requests = bench.server.public_emoji_requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].path.ends_with("/cdn.gif") && !requests[0].had_authorization);
+}
+
+/// The width of the logo in the rail, by Account.
+fn icon_widths(host: &AppHost) -> Vec<(AccountId, u32)> {
+    let icons = host.view.org_icons.iter();
+    icons.map(|(id, px)| (id.clone(), px.size().0)).collect()
+}
+
+fn saved_icon(bench: &Bench, id: &AccountId) -> Option<String> {
+    let index = AccountIndex::load(bench.data.path()).expect("index");
+    let mut entries = index.entries().iter();
+    let entry = entries.find(|e| e.account_id == *id).expect("listed");
+    entry.realm_icon_url.clone()
+}
+
+#[test]
+fn every_organization_shows_its_own_logo_offline_too() {
+    const ICON: &str = "/user_avatars/2/realm/icon.png";
+    let (bench, _) = Bench::new(1);
+    let (other, _) = Bench::new(1);
+    // The same path on both servers.
+    for (server, side) in [(&bench.server, 8), (&other.server, 12)] {
+        server.add_avatar("2/realm/icon.png", gif(side, 1));
+        server.set_realm_icon(ICON, "U");
+    }
+    let (mut host, first) = bench.connect();
+    other.sign_in(&mut host);
+    wait(&mut host, "the second Organization", |h| {
+        active(h).id != first && settled(h)
+    });
+    let second = active(&host).id.clone();
+    let mut both = vec![(first.clone(), 8), (second.clone(), 12)];
+    both.sort();
+    wait(&mut host, "both logos", |h| icon_widths(h) == both);
+    assert!(host.view.media.is_empty(), "no message shows them");
+    assert_eq!(saved_icon(&bench, &first).as_deref(), Some(ICON));
+    assert_eq!(saved_icon(&bench, &second).as_deref(), Some(ICON));
+    drop(host);
+
+    // Without its keys nothing can connect, so the logos come from the image caches.
+    let mut host = bench.host_with(Arc::new(MemorySecretStore::new()));
+    wait(&mut host, "both logos offline", |h| icon_widths(h) == both);
+    drop(host);
+
+    // The first Organization is not on screen when its logo changes: first to one on a CDN, then
+    // to none.
+    let mut host = bench.host();
+    act(&mut host, UiAction::SelectAccount(second.clone()));
+    wait(&mut host, "both connections", |h| {
+        let connected = |a: &AccountState| a.connection == ConnectionState::Connected;
+        h.app_state.accounts.iter().all(connected)
+    });
+    let cdn = format!("{}public_emoji/logo.gif", bench.realm());
+    bench.server.add_public_emoji("logo.gif", gif(20, 1));
+    bench.server.set_realm_icon(&cdn, "U");
+    let width = |h: &AppHost| h.view.org_icons.get(&first).map(|px| px.size().0);
+    wait(&mut host, "the new logo", |h| width(h) == Some(20));
+    assert_eq!(saved_icon(&bench, &first), Some(cdn));
+    let requests = bench.server.public_emoji_requests();
+    assert!(!requests.is_empty() && requests.iter().all(|r| !r.had_authorization));
+    bench
+        .server
+        .set_realm_icon("https://secure.gravatar.com/avatar/1", "G");
+    wait(&mut host, "the initials", |h| width(h).is_none());
+    assert_eq!(saved_icon(&bench, &first), None);
+
+    assert!(host.view.org_icons.contains_key(&second));
+    act(&mut host, UiAction::RemoveAccount(second));
+    assert!(host.view.org_icons.is_empty());
+}
+
+#[test]
+fn a_logo_that_failed_for_a_passing_reason_loads_after_reconnecting() {
+    let (bench, _) = Bench::new(1);
+    let path = "/user_avatars/2/realm/icon.png";
+    bench.server.add_avatar("2/realm/icon.png", gif(8, 1));
+    bench.server.push_fault_for(path, Fault::Status(503));
+    bench.server.set_realm_icon(path, "U");
+    let (mut host, id) = bench.connect();
+    wait(&mut host, "the refused download", |_| {
+        bench.server.pending_faults() == 0
+    });
+    poll_for(&mut host, Duration::from_millis(200));
+    assert!(host.view.org_icons.is_empty());
+    go_offline(&bench, &mut host);
+    bench.server.set_blackout(None);
+    wait(&mut host, "the logo", |h| {
+        h.view.org_icons.contains_key(&id)
+    });
+}
+
 #[test]
 fn a_restart_event_after_a_failed_poll_leaves_the_account_able_to_send() {
     let (bench, _) = Bench::new(2);
@@ -1772,6 +1950,8 @@ fn signing_in_again_around_a_removal_keeps_the_new_key() {
 #[test]
 fn the_cache_is_pruned_on_start_and_on_a_new_queue_but_not_in_the_open_conversation() {
     let (bench, ids) = Bench::new(3);
+    // Every new queue would cache the one Direct Message of the mock server again.
+    assert!(bench.server.delete_message_server(103));
     let (host, id) = bench.connect();
     drop(host);
     let elsewhere = ConversationKey::channel_topic(CHANNEL, "elsewhere");

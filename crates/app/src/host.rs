@@ -3,6 +3,7 @@
 
 mod image_size;
 mod jpeg;
+mod org_icon;
 mod png;
 mod ship;
 
@@ -29,7 +30,7 @@ use zmodel::{
     ChannelId, ConnectionChanged, ConnectionState, ConversationKey, CrossOrgHit, CustomEmoji,
     DraftKey, DraftLoaded, Effect, HISTORY_PAGE, HistoryLoaded, MessageId, MessageView, ModelInput,
     QueueReset, SendFinished, SidebarChange, TopicSummary, TopicsLoaded, UiAction, UserId,
-    VisibilityPolicy, conversation_of, reduce,
+    UserPresence, VisibilityPolicy, conversation_of, reduce,
 };
 use zplatform::{
     DeepLinkTarget, MemoryNotifier, MemorySecretStore, MemoryTrayController, NotificationRequest,
@@ -47,6 +48,7 @@ use zui::{HasViewState, LoginFormState, MediaPlaceholder, PendingUpload, PiluzVi
 
 use self::image_size::{is_large_image_source, upright_dimensions};
 use self::jpeg::sanitize_jpeg_empty_dht;
+use self::org_icon::OrgIcon;
 use self::png::trim_png_trailing_bytes;
 pub use self::ship::UrlOpener;
 use self::ship::{ActiveSsoAttempt, CheckedSso, OfferedUpdate, SchemeUpdate, SsoChecked};
@@ -62,6 +64,10 @@ const AUTO_MARK_READ_KEY: &str = "auto_mark_read";
 const DEFAULT_SEEN_DEBOUNCE: Duration = Duration::from_millis(500);
 /// Shown in a notification title for Zulip's empty "general chat" Topic.
 const EMPTY_TOPIC_LABEL: &str = "general chat";
+/// The shortest time between two [`SyncCommand::ReportActivity`] for one Account.
+const ACTIVITY_REPORT_INTERVAL: Duration = Duration::from_secs(30);
+/// How often the host checks who has gone idle or offline by saying nothing.
+const DEFAULT_PRESENCE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// Longest typing wakeup timer. A later expiry is re-armed by the poll after the wakeup.
 const MAX_TYPING_WAKEUP_MS: u64 = 3_600_000;
 /// Upper bound for stopping every supervisor (each deletes its queue with a 5 s limit).
@@ -113,6 +119,10 @@ struct AccountRes {
     /// The first one is on its way. They go one at a time because their results do not say which
     /// request they answer.
     narrow_flags: VecDeque<(Vec<MessageId>, FlagsForNarrowRequest)>,
+    /// The Organization's logo on its way to [`PiluzViewState::org_icons`].
+    icon: OrgIcon,
+    /// When `supervisor` was last told that the user is active.
+    activity_reported: Option<Instant>,
 }
 
 impl AccountRes {
@@ -128,7 +138,15 @@ impl AccountRes {
             media_failed: BTreeSet::new(),
             media_retry: BTreeSet::new(),
             narrow_flags: VecDeque::new(),
+            icon: OrgIcon::default(),
+            activity_reported: None,
         }
+    }
+
+    /// Forgets the image requests of a supervisor that will not answer them any more.
+    fn forget_media_requests(&mut self) {
+        self.media_inflight.clear();
+        self.icon.forget_request();
     }
 }
 
@@ -367,11 +385,17 @@ pub struct AppHost {
     recheck_seen: bool,
     /// The open emoji picker's search text when its images were last requested.
     picker_search: Option<String>,
+    /// What the search fields and the Inbox filter held at the last poll.
+    typed: TypedInput,
     /// Origin of the model clock passed in [`ModelInput::Tick`].
     started_at: Instant,
     /// The typing deadline (model time) the pending wakeup timer is set for, and the handle
     /// that cancels it.
     typing_wakeup: Option<(u64, tokio::task::AbortHandle)>,
+    /// When to check next whether somebody on screen went idle or offline, and the handle that
+    /// cancels the timer for it. `None` while no connected Organization has presence.
+    presence_wakeup: Option<(Instant, tokio::task::AbortHandle)>,
+    presence_check_interval: Duration,
     notifier: Arc<dyn Notifier>,
     tray: Box<dyn TrayController>,
     /// Display math renders for this window.
@@ -422,6 +446,30 @@ pub struct AppHost {
     /// Commands handed to a supervisor, for unit tests.
     #[cfg(test)]
     sent_commands: Vec<SyncCommand>,
+}
+
+/// Text the user types that reaches the host through no [`UiAction`].
+#[derive(Default, PartialEq, Eq)]
+struct TypedInput {
+    search: String,
+    dm_inbox_search: String,
+    dm_inbox_unread_only: bool,
+}
+
+impl TypedInput {
+    fn is_in(&self, view: &PiluzViewState) -> bool {
+        self.search == view.search.text
+            && self.dm_inbox_search == view.dm_inbox_search.text
+            && self.dm_inbox_unread_only == view.dm_inbox_unread_only
+    }
+
+    fn of(view: &PiluzViewState) -> Self {
+        Self {
+            search: view.search.text.clone(),
+            dm_inbox_search: view.dm_inbox_search.text.clone(),
+            dm_inbox_unread_only: view.dm_inbox_unread_only,
+        }
+    }
 }
 
 /// Counts only: no URLs, names, or message content.
@@ -944,8 +992,11 @@ impl AppHost {
             key_writes: Arc::default(),
             recheck_seen: false,
             picker_search: None,
+            typed: TypedInput::default(),
             started_at: Instant::now(),
             typing_wakeup: None,
+            presence_wakeup: None,
+            presence_check_interval: DEFAULT_PRESENCE_CHECK_INTERVAL,
             notifier: Arc::new(MemoryNotifier::new()),
             tray: Box::new(MemoryTrayController::new()),
             math: zui::MathClient::default(),
@@ -1156,6 +1207,7 @@ impl AppHost {
             .and_then(|store| Ok((store, MediaCache::open(data_dir, &id)?)));
         let mut acct = AccountState::new(id.clone(), entry.realm_url.clone());
         acct.user_id = Some(entry.user_id);
+        acct.realm_icon_url = entry.realm_icon_url.clone();
         let (store, media) = match opened {
             Ok(pair) => pair,
             Err(err) => {
@@ -1173,6 +1225,12 @@ impl AppHost {
                 Vec::new()
             }
         };
+        match store.load_dm_previews() {
+            Ok(previews) => acct.apply_cached_dm_previews(previews),
+            Err(err) => {
+                tracing::warn!(account = %id, error = %err, "could not read the cached DM previews");
+            }
+        }
         let active = store
             .sync_value(ACTIVE_CONVERSATION_KEY)
             .ok()
@@ -1348,6 +1406,25 @@ impl AppHost {
         self.view = PiluzViewState::demo_daily_driver();
     }
 
+    /// The `dm-inbox` scene: the Inbox with a Direct Message open, avatars, and logos.
+    pub fn show_demo_dm_inbox(&mut self) {
+        self.reset_offline_scene();
+        self.app_state = zui::demo_dm_inbox_app_state();
+        self.view = PiluzViewState::demo_dm_inbox();
+    }
+
+    /// The `dm-inbox-empty` scene: the Inbox with no Direct Message open.
+    pub fn show_demo_dm_inbox_empty(&mut self) {
+        self.reset_offline_scene();
+        self.view = PiluzViewState::demo_dm_inbox_empty();
+    }
+
+    /// The `unread` scene: the Unread view.
+    pub fn show_demo_unread(&mut self) {
+        self.reset_offline_scene();
+        self.view = PiluzViewState::demo_unread();
+    }
+
     /// The `login` scene: no Organization, login form open.
     pub fn show_login(&mut self) {
         self.reset_offline_scene();
@@ -1493,8 +1570,9 @@ impl AppHost {
             let _ = old.send(SyncCommand::Shutdown);
         }
         // The old supervisor reports nothing for the requests it drops.
-        res.media_inflight.clear();
+        res.forget_media_requests();
         res.narrow_flags.clear();
+        res.activity_reported = None;
     }
 
     /// The event queue ID of the newest registration for `id`, once the supervisor has
@@ -1592,6 +1670,10 @@ impl AppHost {
         // Typed text goes first: a finished upload or send changes the Draft, and an edit handed
         // over after that would put the old text back.
         self.view.collect_composer_edits();
+        let typed = !self.typed.is_in(&self.view);
+        if typed || !self.view.pending_actions.is_empty() {
+            self.report_activity();
+        }
         let (acted, text_only) = self.drain_actions();
         full |= acted && !text_only;
         while let Ok(event) = self.events_rx.try_recv() {
@@ -1604,6 +1686,7 @@ impl AppHost {
         self.ingest_seen();
         full |= self.mark_due_seen();
         self.in_poll = false;
+        full |= self.presence_went_stale();
         full |= self.run_pending_all_org_searches();
         self.drain_open_urls();
         self.drain_open_update();
@@ -1625,19 +1708,88 @@ impl AppHost {
             self.picker_search = picker.map(|p| p.search.text.clone());
             self.media_dirty = true;
         }
+        // A search in the Inbox lists other people, and so does its filter.
+        if !self.typed.is_in(&self.view) {
+            self.typed = TypedInput::of(&self.view);
+            self.media_dirty = true;
+        }
         // Text edits never change which images the messages reference.
         if full || self.media_dirty {
             self.media_dirty = false;
             let version = self.view.messages_version;
             self.request_media();
+            changed |= self.request_org_icons();
             // A caption may have changed.
             changed |= self.view.messages_version != version;
         }
         changed |= self.poll_pending_images();
+        changed |= self.poll_org_icons();
         self.save_dirty_snapshots();
         self.schedule_typing_wakeup();
         self.schedule_seen_wakeup();
+        self.schedule_presence_wakeup();
         changed
+    }
+
+    /// Tells the active Account's supervisor that the user is at the keyboard, at most once every
+    /// [`ACTIVITY_REPORT_INTERVAL`]. A window without focus gets no input worth reporting.
+    fn report_activity(&mut self) {
+        let Some(id) = self.app_state.active_account.clone() else {
+            return;
+        };
+        let due = |res: &AccountRes| {
+            res.supervisor.is_some()
+                && res
+                    .activity_reported
+                    .is_none_or(|at| at.elapsed() >= ACTIVITY_REPORT_INTERVAL)
+        };
+        if self.window_focused
+            && self.accounts.get(&id).is_some_and(due)
+            && self.send_command(&id, SyncCommand::ReportActivity)
+            && let Some(res) = self.accounts.get_mut(&id)
+        {
+            res.activity_reported = Some(Instant::now());
+        }
+    }
+
+    /// Whether the presence timer is due and somebody on screen went idle or offline since the
+    /// view was projected. The caller has advanced the model clock.
+    fn presence_went_stale(&mut self) -> bool {
+        let due = |(at, _): &mut (Instant, tokio::task::AbortHandle)| Instant::now() >= *at;
+        self.presence_wakeup.take_if(due).is_some()
+            && self.view.presence_status_changed(&self.app_state)
+    }
+
+    /// Keeps one timer that wakes the UI thread to look for people whose clients stopped
+    /// reporting, which no event tells. There is none while no Account is connected to an
+    /// Organization with presence, and everyone shows as offline then.
+    fn schedule_presence_wakeup(&mut self) {
+        let shows_presence =
+            |a: &AccountState| a.connection == ConnectionState::Connected && !a.presence_disabled;
+        if !self.app_state.accounts.iter().any(shows_presence) {
+            self.cancel_presence_wakeup();
+            return;
+        }
+        if self.presence_wakeup.is_some() {
+            return;
+        }
+        let (Some(runtime), Some(waker)) = (&self.runtime, &self.waker) else {
+            return;
+        };
+        let interval = self.presence_check_interval;
+        let due = Instant::now() + interval;
+        let waker = Some(waker.clone());
+        let task = runtime.spawn(async move {
+            tokio::time::sleep(interval).await;
+            wake(&waker);
+        });
+        self.presence_wakeup = Some((due, task.abort_handle()));
+    }
+
+    fn cancel_presence_wakeup(&mut self) {
+        if let Some((_, handle)) = self.presence_wakeup.take() {
+            handle.abort();
+        }
     }
 
     fn handle_event(&mut self, event: HostEvent) {
@@ -1801,6 +1953,7 @@ impl AppHost {
                     }),
                 );
                 self.dirty_snapshots.insert(id.clone());
+                self.save_realm_icon(&id);
                 self.run_effects(fx);
                 if !planned_replacement && let Some(res) = self.accounts.get(&id) {
                     let acct = self.app_state.account(&id);
@@ -1872,17 +2025,33 @@ impl AppHost {
                 let Some(res) = self.accounts.get_mut(&id) else {
                     return;
                 };
-                res.media_inflight.remove(&url);
+                let for_view = res.media_inflight.remove(&url);
+                let for_icon = res.icon.is_requested(&url);
                 match result {
                     Ok(bytes) => {
                         let cached = res.media.put(&url, &bytes);
                         if let Err(err) = &cached {
                             tracing::warn!(error = %err, "media cache write failed");
                         }
-                        self.decode_media(&id, url, bytes, cached.is_ok());
+                        if for_icon {
+                            self.decode_org_icon(&id, bytes.clone());
+                        }
+                        // The view has no use for a logo that no message shows.
+                        if for_view || !for_icon {
+                            self.decode_media(&id, url, bytes, cached.is_ok());
+                        }
                     }
                     Err(err) => {
                         tracing::debug!(account = %id, error = %err.message, "media fetch failed");
+                        if for_icon {
+                            self.org_icon_failed(&id, err.kind);
+                            if !for_view {
+                                return;
+                            }
+                        }
+                        let Some(res) = self.accounts.get_mut(&id) else {
+                            return;
+                        };
                         match err.kind {
                             MediaFetchErrorKind::Permanent => {
                                 res.media_failed.insert(url.clone());
@@ -1902,7 +2071,7 @@ impl AppHost {
                 tracing::info!(account = %id, "event queue expired; re-registering");
                 // The supervisor dropped its fetches without reporting them.
                 if let Some(res) = self.accounts.get_mut(&id) {
-                    res.media_inflight.clear();
+                    res.forget_media_requests();
                 }
             }
             SyncSignal::Error(summary) => {
@@ -2036,10 +2205,31 @@ impl AppHost {
                     result,
                 });
             }
-            // Nothing asks for the newest Direct Messages or shows presence yet.
-            SyncSignal::RecentDmsLoaded { .. }
-            | SyncSignal::RecentDmsFailed { .. }
-            | SyncSignal::PresenceUpdated { .. } => {}
+            SyncSignal::RecentDmsLoaded { response } => {
+                let input = ModelInput::RecentDmsLoaded {
+                    account: id.clone(),
+                    messages: response.messages,
+                };
+                self.reduce_and_save_names(&id, input);
+            }
+            // Only previews are missing then, so the user is not told.
+            SyncSignal::RecentDmsFailed { error } => {
+                tracing::warn!(account = %id, error = %error, "recent DMs fetch failed");
+                self.reduce_and_run(ModelInput::RecentDmsFailed { account: id });
+            }
+            SyncSignal::PresenceUpdated { response } => {
+                // Servers that ignore `slim_presence` key them by email address.
+                let presences: BTreeMap<UserId, UserPresence> = response
+                    .presences
+                    .into_iter()
+                    .filter_map(|(key, dto)| Some((UserId(key.parse().ok()?), dto.into())))
+                    .collect();
+                self.reduce_and_run(ModelInput::PresenceUpdated {
+                    account: id,
+                    presences,
+                    server_timestamp: response.server_timestamp,
+                });
+            }
             SyncSignal::SubmessagePosted { message_id, result } => {
                 self.reduce_and_run(ModelInput::SubmessagePosted {
                     account: id,
@@ -2065,11 +2255,15 @@ impl AppHost {
                 res.user_topics.push((*channel, topic.clone(), *policy));
             }
         }
+        let is_realm_event = matches!(envelope.event, ZulipEvent::Realm(_));
         let fx = reduce(
             &mut self.app_state,
             ModelInput::Server(id.clone(), envelope),
         );
         self.run_effects(fx);
+        if is_realm_event {
+            self.save_realm_icon(&id);
+        }
         if let Some(save) = save {
             self.save_sidebar(&id, save);
         }
@@ -2165,6 +2359,7 @@ impl AppHost {
     fn retry_media(&mut self, id: &AccountId) {
         if let Some(res) = self.accounts.get_mut(id) {
             res.media_retry.clear();
+            res.icon.retry();
             self.media_dirty = true;
         }
     }
@@ -2181,7 +2376,7 @@ impl AppHost {
         }
         tracing::warn!(account = %id, error = %error, "the server refused the stored sign-in");
         res.supervisor = None;
-        res.media_inflight.clear();
+        res.forget_media_requests();
         if let Some(acct) = self.app_state.account(id) {
             self.view
                 .sign_in_required
@@ -2391,10 +2586,12 @@ impl AppHost {
                         });
                     }
                 }
-                // Not sent to the supervisor yet. The failure ends the wait, so the model stops
-                // keeping events to replay over a page that never comes.
-                Effect::FetchRecentDms { account, query: _ } => {
-                    self.reduce_and_run(ModelInput::RecentDmsFailed { account });
+                Effect::FetchRecentDms { account, query } => {
+                    // The failure ends the wait, so the model stops keeping events to replay over
+                    // a page that never comes.
+                    if !self.send_command(&account, SyncCommand::FetchRecentDms { query }) {
+                        self.reduce_and_run(ModelInput::RecentDmsFailed { account });
+                    }
                 }
                 Effect::FetchMedia { account, url } => {
                     self.send_command(&account, SyncCommand::FetchMedia { url });
@@ -3234,6 +3431,7 @@ impl AppHost {
         self.deferred_large_images.retain(|d| d.account != id);
         self.dirty_snapshots.remove(&id);
         self.view.sign_in_required.remove(&id);
+        self.view.org_icons.remove(&id);
         self.view.collapsed_channels.remove(&id);
         self.view.pending_uploads.retain(|u| u.account != id);
         // The projection that follows drops the decoded images and the open spoilers, as it does
@@ -3476,6 +3674,13 @@ impl AppHost {
         if self.index.is_none() {
             self.index = AccountIndex::load(&data_dir).ok();
         }
+        // The logo from before stays until the server says otherwise, which it may leave out.
+        let mut entry = entry;
+        entry.realm_icon_url = self
+            .index
+            .as_ref()
+            .and_then(|i| i.entries().iter().find(|e| e.account_id == id))
+            .and_then(|e| e.realm_icon_url.clone());
         // What an unfinished removal left would come back as this Account's messages and Drafts.
         // An ID waiting for removal belongs to no Account in the list.
         let unfinished = !self.accounts.contains_key(&id)
@@ -3529,6 +3734,7 @@ impl AppHost {
             }
         };
         let mut acct = AccountState::new(id.clone(), entry.realm_url.clone());
+        acct.realm_icon_url = entry.realm_icon_url.clone();
         match self.app_state.account_mut(&id) {
             Some(old) => {
                 acct.new_topic_names = std::mem::take(&mut old.new_topic_names);
@@ -3569,6 +3775,7 @@ impl AppHost {
             )
         });
         self.dirty_snapshots.insert(id.clone());
+        self.save_realm_icon(&id);
         self.pending_sso = None;
         self.checked_sso = None;
         self.reset_login_form();
@@ -3703,9 +3910,10 @@ impl AppHost {
     }
 
     /// Requests every image the open Conversation or emoji picker shows that is not decoded
-    /// yet: from the disk cache when present, from the server for same-origin uploads and
-    /// avatars, or without credentials for the Organization's custom emoji. Any other URL, such
-    /// as an external image in a message body, is never requested.
+    /// yet, and the avatars in the Inbox: from the disk cache when present, from the server for
+    /// same-origin uploads and avatars, or without credentials for the Organization's custom
+    /// emoji and the avatars it keeps on another host. Any other URL, such as an external image
+    /// in a message body, is never requested.
     ///
     /// Also tells the view which images will not load, offline and before the runtime starts too.
     fn request_media(&mut self) {
@@ -3714,6 +3922,9 @@ impl AppHost {
         };
         let mut fetches = Vec::new();
         let mut allowed_emoji = None;
+        let mut allowed_avatars = None;
+        let shown_avatars: BTreeSet<String> =
+            self.view.dm_inbox_avatar_urls().into_iter().collect();
         for url in self.view.referenced_media_urls() {
             let Some(res) = self.accounts.get(&id) else {
                 return;
@@ -3746,8 +3957,21 @@ impl AppHost {
                         .map(AccountState::allowed_custom_emoji_urls)
                         .unwrap_or_default()
                 });
-                (allowed_emoji.contains(&url) && ZulipClient::is_public_media_url(realm, &url))
-                    .then(|| SyncCommand::FetchPublicMedia { url: url.clone() })
+                // Listing the avatars of thousands of users is left to views that show one.
+                let mut is_avatar = || {
+                    shown_avatars.contains(&url)
+                        && allowed_avatars
+                            .get_or_insert_with(|| {
+                                self.app_state
+                                    .account(&id)
+                                    .map(AccountState::allowed_avatar_urls)
+                                    .unwrap_or_default()
+                            })
+                            .contains(&url)
+                };
+                ((allowed_emoji.contains(&url) || is_avatar())
+                    && ZulipClient::is_public_media_url(realm, &url))
+                .then(|| SyncCommand::FetchPublicMedia { url: url.clone() })
             });
             if command.is_some() && self.image_cache.is_none() {
                 continue;
@@ -3830,6 +4054,7 @@ impl AppHost {
             return;
         }
         self.cancel_typing_wakeup();
+        self.cancel_presence_wakeup();
         self.clear_pending_seen();
         self.pending_sso = None;
         self.scheme_job_running = false;
@@ -5868,6 +6093,243 @@ mod tests {
         m.res(&a).media_inflight.insert(upload);
         m.host.on_signal(a.clone(), SyncSignal::QueueExpired);
         assert!(m.res(&a).media_inflight.is_empty());
+        Ok(())
+    }
+
+    /// The [`SyncCommand::ReportActivity`] handed to supervisors so far.
+    fn activity_reports(host: &AppHost) -> usize {
+        let commands = host.sent_commands.iter();
+        commands
+            .filter(|c| matches!(c, SyncCommand::ReportActivity))
+            .count()
+    }
+
+    #[test]
+    fn activity_is_reported_with_focus_and_twice_a_minute_at_most()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let (a, b) = (m.a.clone(), m.b.clone());
+        m.connect(&a)?;
+        m.connect(&b)?;
+        let act = |m: &mut MediaHost| {
+            let action = UiAction::OpenView(ActiveView::Unread);
+            m.host.view.pending_actions.push(action);
+            m.host.poll_once();
+        };
+        act(&mut m);
+        assert_eq!(activity_reports(&m.host), 0, "without focus");
+
+        m.host.set_window_focused(true);
+        m.host.poll_once();
+        assert_eq!(activity_reports(&m.host), 0, "without input");
+        act(&mut m);
+        assert_eq!(activity_reports(&m.host), 1);
+        act(&mut m);
+        assert_eq!(activity_reports(&m.host), 1, "too soon");
+
+        let forget = |m: &mut MediaHost, id: &AccountId| {
+            m.res(id).activity_reported = Instant::now().checked_sub(ACTIVITY_REPORT_INTERVAL);
+        };
+        forget(&mut m, &a);
+        m.host.poll_once();
+        assert_eq!(activity_reports(&m.host), 1, "without new input");
+        // Text in the search fields comes with no action.
+        m.host.view.search.replace_text("walrus");
+        m.host.poll_once();
+        assert_eq!(activity_reports(&m.host), 2);
+        forget(&mut m, &a);
+        m.host.view.dm_inbox_search.replace_text("cordelia");
+        m.host.poll_once();
+        assert_eq!(activity_reports(&m.host), 3);
+
+        // Each Organization hears of it on its own.
+        m.select(&b);
+        act(&mut m);
+        assert_eq!(activity_reports(&m.host), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn a_change_in_the_inbox_requests_images_again() {
+        let (mut host, _) = typing_host();
+        let id = host.app_state.accounts[0].id.clone();
+        host.app_state.active_account = Some(id);
+        host.poll_once();
+        assert!(host.typed.is_in(&host.view) && !host.media_dirty);
+        host.view.dm_inbox_unread_only = true;
+        assert!(!host.typed.is_in(&host.view));
+        host.poll_once();
+        assert!(host.typed.is_in(&host.view));
+    }
+
+    /// Two people, seen `ago` seconds before the server time 1,800,000,000.
+    fn presences(host: &mut AppHost, id: &AccountId, server_timestamp: Option<f64>, ago: i64) {
+        let seen = zapi::UserPresenceDto {
+            active_timestamp: Some(1_800_000_000 - ago),
+            idle_timestamp: Some(1_800_000_000 - ago),
+        };
+        let keys = ["11", "cordelia@zune.test", "-3"];
+        let presences = keys.map(|k| (k.to_owned(), seen)).into_iter().collect();
+        let response = zapi::UpdatePresenceResponse {
+            presences,
+            presence_last_update_id: Some(1),
+            server_timestamp,
+        };
+        host.on_signal(id.clone(), SyncSignal::PresenceUpdated { response });
+    }
+
+    #[test]
+    fn presence_reports_are_read_by_user_id() {
+        let (mut host, _) = typing_host();
+        let id = host.app_state.accounts[0].id.clone();
+        host.app_state.accounts[0].connection = ConnectionState::Connected;
+        let status = |host: &AppHost| {
+            let acct = &host.app_state.accounts[0];
+            acct.presence_status(UserId(11), host.app_state.now_ms)
+        };
+        // Without the server's time nobody can tell how old the report is.
+        presences(&mut host, &id, None, 5);
+        assert_eq!(host.app_state.accounts[0].presence.len(), 1);
+        assert_eq!(status(&host), zmodel::PresenceStatus::Offline);
+        presences(&mut host, &id, Some(1_800_000_000.25), 5);
+        assert_eq!(host.app_state.accounts[0].presence.len(), 1);
+        assert_eq!(status(&host), zmodel::PresenceStatus::Online);
+    }
+
+    #[test]
+    fn the_presence_timer_runs_while_connected_and_redraws_only_changes() {
+        let (mut host, wakes) = typing_host();
+        let id = host.app_state.accounts[0].id.clone();
+        host.app_state.active_account = Some(id.clone());
+        host.app_state.accounts[0].users.insert(
+            UserId(11),
+            zmodel::UserSummary {
+                id: UserId(11),
+                full_name: "Cordelia".to_owned(),
+                is_bot: false,
+                is_active: true,
+                avatar_url: None,
+            },
+        );
+        host.presence_check_interval = Duration::from_millis(100);
+        host.poll_once();
+        assert!(host.presence_wakeup.is_none(), "offline");
+
+        host.app_state.accounts[0].connection = ConnectionState::Connected;
+        host.app_state.accounts[0].presence_disabled = true;
+        host.poll_once();
+        assert!(host.presence_wakeup.is_none(), "presence is off");
+
+        // Fresh for as long as the model clock stands before the threshold.
+        host.app_state.accounts[0].presence_disabled = false;
+        presences(&mut host, &id, Some(1_800_000_000.0), 0);
+        host.view.sync_from_app_state(&host.app_state);
+        let shown = |host: &AppHost| {
+            let mut people = host.view.sidebar.people.iter();
+            people.find(|p| p.id == UserId(11)).map(|p| p.presence)
+        };
+        assert_eq!(shown(&host), Some(zmodel::PresenceStatus::Online));
+        host.poll_once();
+        let first = host.presence_wakeup.as_ref().map(|w| w.0);
+        assert!(first.is_some());
+        host.poll_once();
+        assert_eq!(host.presence_wakeup.as_ref().map(|w| w.0), first);
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+        // Nobody changed: one wakeup, and nothing to draw.
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(!host.poll_once());
+        assert_ne!(host.presence_wakeup.as_ref().map(|w| w.0), first, "again");
+
+        // The report is old by the next one.
+        let threshold = host.app_state.accounts[0].presence_offline_threshold_secs * 1000;
+        host.app_state.now_ms += threshold + 2_000;
+        assert!(!host.poll_once(), "not due yet");
+        assert_eq!(shown(&host), Some(zmodel::PresenceStatus::Online));
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(host.poll_once());
+        assert_eq!(shown(&host), Some(zmodel::PresenceStatus::Offline));
+
+        assert!(host.presence_wakeup.is_some());
+        host.app_state.accounts[0].connection = ConnectionState::Connecting;
+        host.poll_once();
+        assert!(host.presence_wakeup.is_none(), "disconnected");
+        host.app_state.accounts[0].connection = ConnectionState::Connected;
+        host.poll_once();
+        assert!(host.presence_wakeup.is_some());
+        host.shutdown();
+        assert!(host.presence_wakeup.is_none());
+    }
+
+    #[test]
+    fn a_page_of_recent_dms_that_cannot_load_is_given_up_quietly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        let fetch = |account: &AccountId| Effect::FetchRecentDms {
+            account: account.clone(),
+            query: zapi::GetMessagesQuery::newest(vec![zapi::NarrowTerm::is("dm")], 10),
+        };
+        let asked = |commands: &[SyncCommand]| {
+            let recent = |c: &&SyncCommand| matches!(c, SyncCommand::FetchRecentDms { .. });
+            commands.iter().filter(recent).count()
+        };
+        m.host.run_effects(vec![fetch(&a)]);
+        assert_eq!(asked(&m.host.dropped_commands), 1);
+        m.supervise(&a)?;
+        m.host.run_effects(vec![fetch(&a)]);
+        assert_eq!(asked(&m.host.sent_commands), 1);
+        let error = "HTTP 503".to_owned();
+        m.host
+            .on_signal(a.clone(), SyncSignal::RecentDmsFailed { error });
+        let acct = m.host.app_state.account(&a).ok_or("no Account")?;
+        assert_eq!(acct.write_error, None);
+        assert!(acct.dm_conversations.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn signing_in_again_keeps_a_logo_the_server_did_not_name()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const ICON: &str = "/user_avatars/2/realm/icon.png";
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        let data_dir = m.host.data_dir.clone().unwrap_or_default();
+        let mut index = AccountIndex::load(&data_dir)?;
+        index.upsert(AccountIndexEntry {
+            realm_icon_url: Some(ICON.to_owned()),
+            ..index_entry(&a, m.realm.as_str())
+        })?;
+        index.save()?;
+        let mut sign_in = |icon: &str| -> Result<_, Box<dyn std::error::Error>> {
+            let register = format!(
+                r#"{{"result":"success","msg":"","queue_id":"q","last_event_id":-1,
+                "zulip_feature_level":400,"user_id":1{icon}}}"#
+            );
+            m.host.finish_login(LoginSuccess {
+                entry: index_entry(&a, m.realm.as_str()),
+                register: serde_json::from_str(&register)?,
+                client: ZulipClient::new(Credentials {
+                    realm_url: m.realm.clone(),
+                    username: "media@zune.test".to_owned(),
+                    api_key: SecretString::new("M5mediaKEYq1w2e3r4t5y6u7i8o9p0ZX".to_owned()),
+                })?,
+                key_guard: m.host.key_writes.clone().try_lock_owned()?,
+            });
+            assert_eq!(m.host.view.login.error, None);
+            let acct = m.host.app_state.account(&a).ok_or("no Account")?;
+            let saved = AccountIndex::load(&data_dir)?;
+            let mut saved = saved.entries().iter().filter(|e| e.account_id == a);
+            let saved = saved.next().and_then(|e| e.realm_icon_url.clone());
+            assert_eq!(acct.realm_icon_url, saved);
+            Ok(saved)
+        };
+        assert_eq!(sign_in("")?.as_deref(), Some(ICON));
+        let named = r#","realm_icon_url":"/user_avatars/2/new.png","realm_icon_source":"U""#;
+        assert_eq!(sign_in(named)?.as_deref(), Some("/user_avatars/2/new.png"));
+        let generated = r#","realm_icon_source":"G""#;
+        assert_eq!(sign_in(generated)?, None);
         Ok(())
     }
 

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use rune::{Align, Color, Direction, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
-use zmodel::{ConversationKey, UserId};
+use zmodel::{ConversationKey, PresenceStatus, UserId};
 
 use crate::composer::action_button;
 use crate::fold::SearchQuery;
@@ -23,12 +23,26 @@ pub const DM_PICKER_LIMIT: usize = 24;
 
 const SEARCH: &str = "dm-picker-search";
 
-/// A person the picker can start a Direct Message with.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A person the picker can start a Direct Message with. `Debug` omits the name and the avatar's
+/// URL.
+#[derive(Clone, PartialEq, Eq)]
 pub struct DmPickerUser {
     pub id: UserId,
     pub full_name: String,
     pub is_bot: bool,
+    pub presence: PresenceStatus,
+    pub avatar_url: Option<String>,
+}
+
+impl fmt::Debug for DmPickerUser {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DmPickerUser")
+            .field("id", &self.id)
+            .field("is_bot", &self.is_bot)
+            .field("presence", &self.presence)
+            .field("has_avatar", &self.avatar_url.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// The open picker. `Debug` prints lengths only, never the search text or who is selected.
@@ -159,6 +173,14 @@ fn submit<S: HasViewState>(s: &mut S, tx: &mut Tx) {
     open_with(v, targets, tx);
 }
 
+/// Opens the picker with its search field focused.
+pub(crate) fn open_picker<S: HasViewState>(s: &mut S, tx: &mut Tx) {
+    let v = s.view_state_mut();
+    v.emoji_picker = None;
+    v.dm_picker = Some(DmPickerState::new());
+    tx.focus_when_shown(SEARCH, false);
+}
+
 /// The sidebar button that opens the picker.
 pub(crate) fn new_dm_button<S: HasViewState>(p: &Palette, tr: Tr) -> El {
     row()
@@ -170,12 +192,7 @@ pub(crate) fn new_dm_button<S: HasViewState>(p: &Palette, tr: Tr) -> El {
         .px(16.0)
         .center_y()
         .hover(p.raised)
-        .on_press(|s: &mut S, tx: &mut Tx| {
-            let v = s.view_state_mut();
-            v.emoji_picker = None;
-            v.dm_picker = Some(DmPickerState::new());
-            tx.focus_when_shown(SEARCH, false);
-        })
+        .on_press(open_picker::<S>)
         .child(
             text(t!(tr, "sidebar.new_dm"))
                 .key("text")

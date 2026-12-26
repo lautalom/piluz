@@ -16,24 +16,24 @@ use crate::{
     UpdateNotice, demo_daily_driver_app_state, supported_locales,
 };
 
-const SHORT: (f32, f32) = (941.0, 508.0);
+pub(crate) const SHORT: (f32, f32) = (941.0, 508.0);
 const NARROW: (f32, f32) = (1024.0, 680.0);
-const TILED: (f32, f32) = (461.0, 508.0);
+pub(crate) const TILED: (f32, f32) = (461.0, 508.0);
 
-fn sized(state: PiluzViewState, size: (f32, f32)) -> Runtime<PiluzViewState> {
+pub(crate) fn sized(state: PiluzViewState, size: (f32, f32)) -> Runtime<PiluzViewState> {
     let mut rt = Runtime::new(state, crate::view, size, Env::new(true, 1.0));
     settle(&mut rt);
     rt
 }
 
-fn settle(rt: &mut Runtime<PiluzViewState>) {
+pub(crate) fn settle(rt: &mut Runtime<PiluzViewState>) {
     for _ in 0..6 {
         rt.settle_all();
         frames(rt, 1);
     }
 }
 
-fn element(rt: &Runtime<PiluzViewState>, suffix: &str) -> ElementInfo {
+pub(crate) fn element(rt: &Runtime<PiluzViewState>, suffix: &str) -> ElementInfo {
     rt.elements()
         .into_iter()
         .find(|e| !e.exiting && e.path.ends_with(suffix))
@@ -114,7 +114,7 @@ fn the_search_placeholder_fits_in_every_locale() {
     }
 }
 
-fn type_text(rt: &mut Runtime<PiluzViewState>, s: &str) {
+pub(crate) fn type_text(rt: &mut Runtime<PiluzViewState>, s: &str) {
     for c in s.chars() {
         rt.key(KeyEvent::from(Key::Text(c.to_string())));
         frames(rt, 1);
@@ -185,7 +185,7 @@ fn a_short_window_scrolls_the_login_card_to_the_sign_in_button() {
 }
 
 /// Whether `inner` lies within `outer`, to half a point.
-fn within([x, y, w, h]: [f32; 4], [ox, oy, ow, oh]: [f32; 4]) -> bool {
+pub(crate) fn within([x, y, w, h]: [f32; 4], [ox, oy, ow, oh]: [f32; 4]) -> bool {
     x >= ox - 0.5 && y >= oy - 0.5 && x + w <= ox + ow + 0.5 && y + h <= oy + oh + 0.5
 }
 
@@ -194,7 +194,12 @@ fn overlap([ax, ay, aw, ah]: [f32; 4], [bx, by, bw, bh]: [f32; 4]) -> bool {
 }
 
 /// Fails unless every element is inside `area` and none covers another.
-fn assert_apart(rt: &Runtime<PiluzViewState>, what: &str, area: [f32; 4], keys: &[&str]) {
+pub(crate) fn assert_apart(
+    rt: &Runtime<PiluzViewState>,
+    what: &str,
+    area: [f32; 4],
+    keys: &[&str],
+) {
     let rects: Vec<(&str, [f32; 4])> = keys.iter().map(|k| (*k, element(rt, k).rect)).collect();
     for (i, (key, rect)) in rects.iter().enumerate() {
         assert!(
@@ -210,7 +215,7 @@ fn assert_apart(rt: &Runtime<PiluzViewState>, what: &str, area: [f32; 4], keys: 
     }
 }
 
-fn assert_audit_clean(rt: &Runtime<PiluzViewState>, what: &str) {
+pub(crate) fn assert_audit_clean(rt: &Runtime<PiluzViewState>, what: &str) {
     let issues = rt.a11y_audit_with(&A11yAuditOptions::all());
     assert!(issues.is_empty(), "{what}: {issues:?}");
 }
@@ -616,7 +621,7 @@ fn the_sidebar_takes_turns_with_the_conversation_in_a_tiled_window() {
 
     // Picking a view goes back to the pane that shows it.
     rt.click("toggle-sidebar");
-    rt.click("view-inbox");
+    rt.click("view-unread");
     assert_eq!(
         rt.state.pending_actions.last(),
         Some(&UiAction::OpenView(ActiveView::Unread))
@@ -976,12 +981,12 @@ fn a_long_custom_emoji_name_stays_inside_the_picker() {
     }
 }
 
-fn press(rt: &mut Runtime<PiluzViewState>, key: Key) {
+pub(crate) fn press(rt: &mut Runtime<PiluzViewState>, key: Key) {
     rt.key(KeyEvent::from(key));
     frames(rt, 2);
 }
 
-fn resize(rt: &mut Runtime<PiluzViewState>, size: (f32, f32)) {
+pub(crate) fn resize(rt: &mut Runtime<PiluzViewState>, size: (f32, f32)) {
     rt.set_viewport(size, 1.0);
     settle(rt);
 }

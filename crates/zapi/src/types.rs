@@ -2966,7 +2966,7 @@ mod tests {
             "server_presence_offline_threshold_seconds": -1,
             "server_presence_ping_interval_seconds": 1.5,
             "realm_presence_disabled": "no",
-            "presence_last_update_id": null,
+            "presence_last_update_id": 1.5,
             "server_timestamp": [],
         }))?;
         assert_eq!(reg, register(serde_json::json!({}))?);
@@ -2989,7 +2989,7 @@ mod tests {
         let debug = format!("{reg:?}");
         assert!(debug.contains("has_realm_icon: true"), "{debug}");
         assert!(!debug.contains("icon.png"), "{debug}");
-        let bad = register(5.into(), Value::Null)?;
+        let bad = register(5.into(), 5.into())?;
         assert_eq!((bad.realm_icon_url, bad.realm_icon_source), (None, None));
 
         let settings = |icon: Value| {

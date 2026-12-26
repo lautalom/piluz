@@ -25,8 +25,6 @@ const WAIT: Duration = Duration::from_secs(20);
 const CHANNEL: u64 = 5;
 /// A feature level after the one the servers here start at.
 const UPGRADED: u32 = FEATURE_LEVEL_13_5 + 1;
-/// Also the start of the path for a Channel's properties.
-const SUBSCRIPTIONS: &str = "/api/v1/users/me/subscriptions";
 const EVENTS: &str = "/api/v1/events";
 const REGISTER: &str = "/api/v1/register";
 const MESSAGES: &str = "/api/v1/messages";
@@ -246,10 +244,12 @@ async fn a_quiet_account_reconnects_without_waiting_for_the_next_event() -> Test
         "{:?}",
         restored.elapsed()
     );
-    // The poll after that waits again: a second non-blocking one would follow at once.
-    let requests = s.server.request_count();
+    // The poll after that waits again: a second non-blocking one would follow at once. A presence
+    // report goes out beside it.
+    let polls = |s: &Session| s.server.request_count() - s.server.presence_requests().len() as u64;
+    let before = polls(&s);
     s.collect_for(Duration::from_millis(300)).await?;
-    assert!(s.server.request_count() <= requests + 1);
+    assert!(polls(&s) <= before + 1);
     s.stop().await
 }
 
@@ -643,16 +643,14 @@ async fn a_401_from_a_proxy_stops_the_supervisor_only_when_it_repeats() -> TestR
 #[tokio::test]
 async fn a_zulip_401_reports_every_unfinished_command_before_stopping() -> TestResult {
     let mut s = Session::connected(fast()).await?;
-    // Nine requests hang on the server: these seven writes and two of the fetches below.
+    // Six requests hang on the server: the first four writes and the two fetches below. Channel
+    // changes run one at a time, so the three after `UpdateUserTopic` wait for it.
     const HANG: Fault = Fault::Delay(Duration::from_secs(30));
     for path in [
         "/api/v1/messages/100",
         "/api/v1/messages/flags",
         "/api/v1/user_uploads",
         "/api/v1/user_topics",
-        SUBSCRIPTIONS,
-        SUBSCRIPTIONS,
-        SUBSCRIPTIONS,
         &topics_path(CHANNEL),
         "/user_uploads/",
     ] {
@@ -710,8 +708,8 @@ async fn a_zulip_401_reports_every_unfinished_command_before_stopping() -> TestR
         },
     })?;
     let deadline = Instant::now() + WAIT;
-    while s.server.pending_faults() > 15 {
-        assert!(Instant::now() < deadline, "25 sends did not start");
+    while s.server.pending_faults() > 11 {
+        assert!(Instant::now() < deadline, "29 sends did not start");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 

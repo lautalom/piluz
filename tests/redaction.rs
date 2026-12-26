@@ -1113,3 +1113,66 @@ fn channel_changes_never_name_the_channel_in_the_log() {
     let dms = ModelInput::RecentDmsFailed { account: account() };
     assert_debug_and_log_clean(&dms, &["swordfish"], "acct-1");
 }
+
+/// The rows of the Inbox and the sidebar, and the view that holds them.
+#[test]
+fn the_inbox_and_its_people_never_reach_the_log() {
+    const AVATAR: &str = "https://avatars.zune.test/user_avatars/2/a1b2c3.png?sig=SIGVALUE1";
+    let forbidden = [
+        "swordfish",
+        "launch",
+        "Alice",
+        "avatars.zune.test",
+        "a1b2c3",
+        "SIGVALUE1",
+        "mandrake",
+    ];
+    let account = AccountId("acct-1".to_owned());
+    let mut app = AppState::default();
+    let mut acct = AccountState::new(account.clone(), "https://zune.test");
+    acct.user_id = Some(UserId(1));
+    acct.connection = ConnectionState::Connected;
+    let alice = UserSummary {
+        id: UserId(7),
+        full_name: "Alice Smith".to_owned(),
+        is_bot: false,
+        is_active: true,
+        avatar_url: Some(AVATAR.to_owned()),
+    };
+    acct.users.insert(alice.id, alice);
+    let dm = ConversationKey::direct_message([UserId(1), UserId(7)]);
+    let preview = DmPreview {
+        message_id: MessageId(42),
+        sender_id: UserId(7),
+        sender_name: "Alice Smith".to_owned(),
+        preview_text: "launch codes: swordfish".to_owned(),
+        timestamp: 1_700_000_000,
+    };
+    acct.apply_dm_preview(&dm, preview);
+    acct.set_active_view(Some(ActiveView::Inbox { selected: Some(dm) }));
+    app.active_account = Some(account.clone());
+    app.accounts.push(acct);
+
+    let mut view = zui::PiluzViewState::from_app_state(&app);
+    let row = view.sidebar.direct_messages.first().expect("a DM row");
+    assert_eq!(row.preview_text.as_deref(), Some("launch codes: swordfish"));
+    assert_eq!(row.avatar_url.as_deref(), Some(AVATAR));
+    assert_debug_and_log_clean(row, &forbidden, "has_preview: true");
+    let mut people = view.sidebar.people.iter();
+    let person = people.find(|p| p.id == UserId(7)).expect("a person");
+    assert_eq!(person.avatar_url.as_deref(), Some(AVATAR));
+    assert_debug_and_log_clean(person, &forbidden, "has_avatar: true");
+    let mut users = view.active_users.iter();
+    let user = users.find(|u| u.id == UserId(7)).expect("a picker entry");
+    assert_eq!(user.avatar_url.as_deref(), Some(AVATAR));
+    assert_debug_and_log_clean(user, &forbidden, "has_avatar: true");
+    assert_debug_and_log_clean(&view.sidebar, &forbidden, "total_people");
+
+    view.dm_inbox_search.replace_text("mandrake");
+    view.refresh_dm_inbox();
+    let pixels = zui::PiluzViewState::demo_dm_inbox().org_icons;
+    let pixels = pixels.into_values().next().expect("a demo logo");
+    view.org_icons.insert(account, pixels);
+    assert_debug_and_log_clean(&view, &forbidden, "dm_inbox_search_len: 8");
+    assert_debug_and_log_clean(&view, &forbidden, "org_icons: 1");
+}

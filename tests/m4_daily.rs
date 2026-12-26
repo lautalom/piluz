@@ -475,21 +475,21 @@ fn virtual_views_search_star_and_mark_channel_read() {
     let unread_at_start = account(&host, &id).unread.total_unread_count();
     assert!(unread_at_start > usize::try_from(BULK_UNREAD).unwrap_or(0));
 
-    // Inbox: unread Conversations, the mention flagged.
+    // Unread view: unread Conversations, the mention flagged.
     push(&mut host, UiAction::OpenView(ActiveView::Unread));
     host.poll_once();
     assert_eq!(active(&host).active_view, Some(ActiveView::Unread));
     assert!(
         host.view
-            .inbox
+            .unread_rows
             .iter()
             .any(|r| r.conversation == topic("views") && r.has_mention),
-        "inbox rows: {}",
-        host.view.inbox.len()
+        "unread rows: {}",
+        host.view.unread_rows.len()
     );
     assert!(
         host.view
-            .inbox
+            .unread_rows
             .iter()
             .any(|r| r.conversation == topic("bulk"))
     );

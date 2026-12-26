@@ -688,6 +688,62 @@ async fn channel_changes_report_and_echo() -> TestResult {
     h.finish().await
 }
 
+/// The server keeps the value of the request it handles last. A first change that is slow to
+/// arrive must not land after the second.
+#[tokio::test]
+async fn channel_changes_reach_the_server_in_the_order_they_were_made() -> TestResult {
+    let h = Harness::connected().await?;
+    let slow = Fault::Delay(Duration::from_millis(300));
+    h.server
+        .push_fault_for("/api/v1/users/me/subscriptions", slow);
+    for muted in [true, false] {
+        h.send(SyncCommand::SetChannelMuted {
+            channel_id: ChannelId(CHANNEL),
+            muted,
+            previous_muted: !muted,
+        })?;
+    }
+    for n in 1..=2 {
+        let (_, (previous, result)) = h
+            .wait_nth("ChannelMuteUpdated", n, |s| match s {
+                SyncSignal::ChannelMuteUpdated {
+                    previous_muted,
+                    result,
+                    ..
+                } => Some((*previous_muted, result.clone())),
+                _ => None,
+            })
+            .await?;
+        assert_eq!((previous, result), (n == 2, Ok(())), "answer {n}");
+    }
+    let reg = h.client.register(&RegisterRequest::default()).await?;
+    let subscriptions = reg.subscriptions.unwrap_or_default();
+    let channel = subscriptions.iter().find(|c| c.stream_id == CHANNEL);
+    assert_eq!(channel.map(|c| c.is_muted), Some(false));
+
+    // Topic policies share the lane.
+    let slow = Fault::Delay(Duration::from_millis(300));
+    h.server.push_fault_for("/api/v1/user_topics", slow);
+    let (muted, followed) = (VisibilityPolicy::Muted, VisibilityPolicy::Followed);
+    for (policy, previous_policy) in [(muted, VisibilityPolicy::None), (followed, muted)] {
+        h.send(SyncCommand::UpdateUserTopic {
+            channel_id: ChannelId(CHANNEL),
+            topic: "t".to_owned(),
+            policy,
+            previous_policy,
+        })?;
+    }
+    h.wait_nth("UserTopicUpdated", 2, |s| {
+        matches!(s, SyncSignal::UserTopicUpdated { .. }).then_some(())
+    })
+    .await?;
+    let reg = h.client.register(&RegisterRequest::default()).await?;
+    let topics = reg.user_topics.unwrap_or_default();
+    let policies: Vec<u8> = topics.iter().map(|t| t.visibility_policy).collect();
+    assert_eq!(policies, [followed.as_api()]);
+    h.finish().await
+}
+
 /// Waits for the `submessage` event carrying `content` on `message_id`.
 async fn submessage_event(h: &Harness, message_id: MessageId, content: &str) -> TestResult {
     h.wait_for("submessage event", |s| match s {

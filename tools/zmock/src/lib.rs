@@ -296,6 +296,15 @@ impl MockServer {
             .insert(format!("/user_uploads/{path}"), bytes);
     }
 
+    /// Serves `bytes` at `/user_avatars/<path>`, with credentials only. Zulip keeps the logo of
+    /// an Organization there, too.
+    pub fn add_avatar(&self, path: &str, bytes: Vec<u8>) {
+        self.shared
+            .lock()
+            .uploads
+            .insert(format!("/user_avatars/{path}"), bytes);
+    }
+
     /// Serves `bytes` at `/public_emoji/<path>` without asking for credentials, as a CDN would.
     pub fn add_public_emoji(&self, path: &str, bytes: Vec<u8>) {
         self.put_public_emoji(path, PublicEmoji::Bytes(bytes));
@@ -405,6 +414,11 @@ impl MockServer {
         );
     }
 
+    /// Queues `realm_user` with `op: "update"` for a new avatar.
+    pub fn set_avatar(&self, user_id: u64, url: &str) {
+        self.realm_user_event("update", json!({"user_id": user_id, "avatar_url": url}));
+    }
+
     /// Queues `realm_user` with `op: "update"` for a deactivation or reactivation.
     pub fn set_realm_user_active(&self, user_id: u64, is_active: bool) {
         self.realm_user_event(
@@ -447,36 +461,21 @@ impl MockServer {
         });
     }
 
-    /// Queues `stream` with `op: "create"` for one Channel.
+    /// [`add_channel`](Self::add_channel) for a public Channel without a description.
     pub fn create_channel(&self, channel_id: u64, name: &str) {
-        self.broadcast_event(json!({
-            "type": "stream",
-            "op": "create",
-            "streams": [{"stream_id": channel_id, "name": name, "invite_only": false}],
-        }));
+        self.add_channel(channel_id, name, "", false);
     }
 
     /// Queues `stream` with `op: "update"`. `name` is the Channel's name before the change;
-    /// use `property` `"name"` for a rename and `"is_archived"` to archive.
+    /// use `property` `"name"` for a rename and `"is_archived"` to archive. Later registrations
+    /// and requests see the new value, if the Channel is one the mock user can see.
     pub fn update_channel(&self, channel_id: u64, name: &str, property: &str, value: Value) {
-        self.broadcast_event(json!({
-            "type": "stream",
-            "op": "update",
-            "stream_id": channel_id,
-            "name": name,
-            "property": property,
-            "value": value,
-        }));
+        self.mutate(|st| st.update_channel(channel_id, name, property, value));
     }
 
-    /// Queues `stream` with `op: "delete"` for one Channel.
+    /// Queues `stream` with `op: "delete"` for one Channel and takes it off the lists.
     pub fn delete_channel(&self, channel_id: u64) {
-        self.broadcast_event(json!({
-            "type": "stream",
-            "op": "delete",
-            "streams": [{"stream_id": channel_id}],
-            "stream_ids": [channel_id],
-        }));
+        self.mutate(|st| st.delete_channel(channel_id));
     }
 
     /// Runs `f` on the state, then wakes long-polls so queued events go out.

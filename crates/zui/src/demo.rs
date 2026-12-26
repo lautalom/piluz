@@ -1,14 +1,16 @@
 //! A rich M1 demo state built from Zulip 13.5 message HTML, covering every block, inline, and
 //! widget the views draw, an M2 variant with edits, reactions, typing, and unreads, an M3
 //! variant with a multi-line Draft and the write controls, and an M4 variant with two
-//! Organizations, starred messages, mentions, and display math.
+//! Organizations, starred messages, mentions, and display math. The Inbox variants add presence,
+//! Direct Message previews, avatars, and Organization logos.
 
+use rune::Pixels;
 use rune_i18n::TimeZone;
 use zmodel::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ChannelSummary, ConnectionState,
-    ConversationKey, CustomEmoji, DEFAULT_TYPING_EXPIRY_MS, DraftKey, DraftText, MessageId,
-    MessageView, PollOptionView, PollView, TodoTaskView, TodoView, TopicSummary, TypingEntry,
-    UserId, UserSummary, WidgetView,
+    ConversationKey, CustomEmoji, DEFAULT_TYPING_EXPIRY_MS, DmPreview, DraftKey, DraftText,
+    MessageId, MessageView, PollOptionView, PollView, TodoTaskView, TodoView, TopicSummary,
+    TypingEntry, UserId, UserPresence, UserSummary, WidgetView,
 };
 
 use crate::{PiluzViewState, SsoMethodItem, UpdateInstall, UpdateNotice};
@@ -442,6 +444,177 @@ pub fn demo_daily_driver_app_state() -> AppState {
     app
 }
 
+/// The other people in [`demo_dm_inbox_app_state`]: name, seconds since they were active, and
+/// seconds since a client of theirs was connected.
+const DEMO_PEOPLE: [(u64, &str, i64, i64); 9] = [
+    (11, "Zoe Quinn", 20, 20),
+    (12, "Hamlet Prince", 900, 30),
+    (13, "Prospero Duke", 90_000, 90_000),
+    (14, "Aaron Moor", 10, 10),
+    (15, "Beatrice Messina", 40, 40),
+    (16, "Desdemona Brabantio", 1_200, 45),
+    (17, "Othello Moor", 7_200, 7_200),
+    (18, "Polonius Elsinore", 86_400, 86_400),
+    (19, "Rosalind Arden", 260_000, 260_000),
+];
+
+/// [`demo_daily_driver_app_state`] for the Inbox scenes: more people, who is around, previews of
+/// one-to-one, group, and self Direct Messages, and avatars for some. The Direct Message with Iago
+/// is open.
+pub fn demo_dm_inbox_app_state() -> AppState {
+    let mut app = demo_daily_driver_app_state();
+    let acct = &mut app.accounts[0];
+    acct.users
+        .extend(DEMO_PEOPLE.map(|(id, name, _, _)| user(UserId(id), name)));
+    for id in [IAGO, CORDELIA, UserId(11), UserId(14), UserId(16)] {
+        if let Some(user) = acct.users.get_mut(&id) {
+            user.avatar_url = Some(format!("/user_avatars/2/demo/{}.png", id.0));
+        }
+    }
+    acct.server_clock_offset_secs = Some(DEMO_NOW_SECS);
+    let seen = |active: i64, idle: i64| UserPresence {
+        active_timestamp: Some(DEMO_NOW_SECS - active),
+        idle_timestamp: Some(DEMO_NOW_SECS - idle),
+    };
+    acct.presence = DEMO_PEOPLE
+        .iter()
+        .map(|(id, _, active, idle)| (UserId(*id), seen(*active, *idle)))
+        .chain([
+            (ME, seen(5, 5)),
+            (IAGO, seen(15, 15)),
+            (CORDELIA, seen(600, 25)),
+        ])
+        .collect();
+
+    let iago = ConversationKey::direct_message([ME, IAGO]);
+    let group = ConversationKey::direct_message([ME, CORDELIA, UserId(12)]);
+    let previews = [
+        (
+            iago.clone(),
+            133,
+            (IAGO, "Iago"),
+            40,
+            "Great. I will bring the printed copies to the review.",
+        ),
+        (
+            group,
+            131,
+            (CORDELIA, "Cordelia Lear"),
+            12 * 60,
+            "Can one of you check the new icons before lunch?",
+        ),
+        (
+            ConversationKey::direct_message([ME, UserId(11)]),
+            127,
+            (ME, "Ada Lovelace"),
+            3 * 3_600,
+            "Thanks, the crash is gone in this build.",
+        ),
+        (
+            ConversationKey::direct_message([ME, UserId(16)]),
+            119,
+            (UserId(16), "Desdemona Brabantio"),
+            2 * 86_400,
+            "See you on Thursday!",
+        ),
+        (
+            ConversationKey::direct_message([ME, UserId(13)]),
+            98,
+            (UserId(13), "Prospero Duke"),
+            16 * 86_400,
+            "The storm took the build server down again.",
+        ),
+        (
+            ConversationKey::direct_message([ME]),
+            40,
+            (ME, "Ada Lovelace"),
+            75 * 86_400,
+            "Reading list: Notes on the Analytical Engine",
+        ),
+    ];
+    for (key, id, sender, ago, text) in previews {
+        acct.note_dm(key.clone(), MessageId(id));
+        if let Some(dm) = acct.dm_conversations.iter_mut().find(|dm| dm.key == key) {
+            dm.preview = Some(DmPreview {
+                message_id: MessageId(id),
+                sender_id: sender.0,
+                sender_name: sender.1.to_owned(),
+                preview_text: text.to_owned(),
+                timestamp: DEMO_NOW_SECS - ago,
+            });
+        }
+    }
+    for (id, other) in [(118, 16), (119, 16)] {
+        if let ConversationKey::DirectMessage(users) =
+            ConversationKey::direct_message([ME, UserId(other)])
+        {
+            acct.unread.add_dm_message(MessageId(id), &users);
+        }
+    }
+
+    acct.set_active_view(Some(ActiveView::for_conversation(iago.clone())));
+    acct.messages.reset(Some(iago.clone()));
+    let from_iago = (IAGO, "Iago");
+    let me = (ME, "Ada Lovelace");
+    let t0 = DEMO_NOW_SECS - 1_500;
+    for (id, sender, after, html) in [
+        (128, from_iago, 0, "<p>Did the release notes go out?</p>"),
+        (
+            129,
+            me,
+            120,
+            "<p>Not yet. I am waiting for the <strong>macOS</strong> build.</p>",
+        ),
+        (
+            130,
+            from_iago,
+            300,
+            "<p>Fine by me. Could you add the new <code>--help</code> flag to them?</p>",
+        ),
+        (132, me, 900, "<p>Done, it is in the second section.</p>"),
+        (
+            133,
+            from_iago,
+            1_460,
+            "<p>Great. I will bring the printed copies to the review.</p>",
+        ),
+    ] {
+        acct.messages
+            .upsert(message(id, sender, t0 + after, &iago, html, None));
+    }
+    app
+}
+
+/// A square image for `seed` standing in for a downloaded avatar or logo: bright to its corners,
+/// so a missing round clip shows, with a pale shape in the middle.
+fn demo_image(seed: u32) -> Pixels {
+    const SIDE: u32 = 96;
+    const COLORS: [[u32; 3]; 5] = [
+        [230, 120, 60],
+        [70, 170, 200],
+        [200, 80, 150],
+        [90, 190, 110],
+        [150, 120, 230],
+    ];
+    let color = COLORS[seed as usize % COLORS.len()];
+    let inside = |x: u32, y: u32, cx: u32, cy: u32, r: u32| {
+        x.abs_diff(cx).pow(2) + y.abs_diff(cy).pow(2) <= r * r
+    };
+    let mut rgba = Vec::with_capacity((SIDE * SIDE * 4) as usize);
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            if inside(x, y, 48, 36, 17) || inside(x, y, 48, 96, 34) {
+                rgba.extend([250, 240, 225, 255]);
+            } else {
+                // Darker towards the bottom.
+                let shade = |c: u32| u8::try_from(c * (160 - y / 2) / 160).unwrap_or(u8::MAX);
+                rgba.extend([shade(color[0]), shade(color[1]), shade(color[2]), 255]);
+            }
+        }
+    }
+    Pixels::from_rgba(SIDE, SIDE, rgba)
+}
+
 /// The Organization in [`demo_rtl_app_state`].
 const RTL_REALM: &str = "https://shams.zune.test/";
 
@@ -551,6 +724,41 @@ impl PiluzViewState {
     /// [`demo_daily_driver_app_state`] projected for the `m4-daily` scene.
     pub fn demo_daily_driver() -> Self {
         Self::from_app_state(&demo_daily_driver_app_state()).with_demo_clock()
+    }
+
+    /// `app` with every avatar the view asks for and both Organizations' logos decoded.
+    fn demo_with_avatars(app: &AppState) -> Self {
+        let mut view = Self::from_app_state(app).with_demo_clock();
+        for (seed, url) in (0..).zip(view.dm_inbox_avatar_urls()) {
+            view.insert_media(url, demo_image(seed), 0);
+        }
+        for (seed, org) in (3..).zip(&view.organizations) {
+            view.org_icons
+                .insert(org.account_id.clone(), demo_image(seed));
+        }
+        view
+    }
+
+    /// [`demo_dm_inbox_app_state`] with its avatars and logos, for the `dm-inbox` scene.
+    pub fn demo_dm_inbox() -> Self {
+        Self::demo_with_avatars(&demo_dm_inbox_app_state())
+    }
+
+    /// The Inbox with no Direct Message open, for the `dm-inbox-empty` scene.
+    pub fn demo_dm_inbox_empty() -> Self {
+        Self::demo_dm_view(ActiveView::Inbox { selected: None })
+    }
+
+    /// The Unread view, for the `unread` scene.
+    pub fn demo_unread() -> Self {
+        Self::demo_dm_view(ActiveView::Unread)
+    }
+
+    fn demo_dm_view(view: ActiveView) -> Self {
+        let mut app = demo_dm_inbox_app_state();
+        app.accounts[0].set_active_view(Some(view));
+        app.accounts[0].messages.reset(None);
+        Self::demo_with_avatars(&app)
     }
 
     /// [`demo_rtl_app_state`] drawn in Arabic, right to left.

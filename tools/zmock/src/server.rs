@@ -156,6 +156,16 @@ impl Channels {
             .any(|c| channel_id(c) == id && channel_flag(c, "is_muted"))
     }
 
+    /// Changes one property of a Channel in whichever list has it.
+    fn set(&mut self, id: u64, property: &str, value: Value) {
+        self.changed = true;
+        let others = self.left.iter_mut().chain(&mut self.never_subscribed);
+        let channel = self.subscribed.iter_mut().chain(others);
+        for channel in channel.filter(|c| channel_id(c) == id) {
+            channel[property] = value.clone();
+        }
+    }
+
     /// Takes a Channel out of the lists.
     fn take(&mut self, id: u64) -> Option<Value> {
         self.changed = true;
@@ -303,6 +313,28 @@ impl State {
         self.channels.take(id);
         self.channels.never_subscribed.push(channel.clone());
         self.broadcast(&json!({"type": "stream", "op": "create", "streams": [channel]}));
+    }
+
+    pub fn update_channel(&mut self, id: u64, name: &str, property: &str, value: Value) {
+        self.channels.set(id, property, value.clone());
+        self.broadcast(&json!({
+            "type": "stream",
+            "op": "update",
+            "stream_id": id,
+            "name": name,
+            "property": property,
+            "value": value,
+        }));
+    }
+
+    pub fn delete_channel(&mut self, id: u64) {
+        self.channels.take(id);
+        self.broadcast(&json!({
+            "type": "stream",
+            "op": "delete",
+            "streams": [{"stream_id": id}],
+            "stream_ids": [id],
+        }));
     }
 
     /// Subscribes the mock user and queues `subscription` with `op: "add"`. Returns false when

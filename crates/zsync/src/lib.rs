@@ -54,11 +54,13 @@ const MAX_LONGPOLL_TIMEOUT_SECS: u64 = 300;
 /// Most history and feed pages, media downloads, Topic lists, and writes running at once. Later
 /// commands of the same kind wait their turn in the order they were sent. The kinds do not wait
 /// for each other, so opening a Conversation is not held up by the Topic lists of every Channel
-/// or by slow downloads.
+/// or by slow downloads. Channel changes run one at a time, because Zulip keeps the value of
+/// whichever request it handles last, and two requests at once can arrive in either order.
 const MAX_INFLIGHT_PAGES: usize = 32;
 const MAX_INFLIGHT_MEDIA: usize = 32;
 const MAX_INFLIGHT_TOPICS: usize = 4;
 const MAX_INFLIGHT_WRITES: usize = 32;
+const MAX_INFLIGHT_CHANNEL_WRITES: usize = 1;
 
 /// Most commands waiting behind each limit. A command that does not fit fails at once with
 /// [`QUEUE_FULL`] instead of growing memory. Topic lists get more room because registering asks
@@ -133,7 +135,9 @@ impl Default for SyncConfig {
 /// queue expiry aborts fetches but lets writes finish and report.
 ///
 /// At most 32 message pages (history, feeds, and recent Direct Messages), 32 media downloads, 4
-/// Topic lists, and 32 writes run at once. Each kind has its own queue of up to 1024 more (4096 for
+/// Topic lists, and 32 writes run at once. `SubscribeChannel`, `UnsubscribeChannel`,
+/// `SetChannelMuted`, and `UpdateUserTopic` run one at a time in the order they were sent, so the
+/// server ends at the last one. Each kind has its own queue of up to 1024 more (4096 for
 /// Topic lists), and commands past that report an error right away. When a fetch gets HTTP 429, no
 /// new fetch starts until the server's `Retry-After` has passed; the ones already sent report their
 /// own result. A 429 for `FetchPublicMedia` pauses nothing, because it can come from another
@@ -948,6 +952,7 @@ impl AccountSupervisor {
                 media: Lane::new(MAX_INFLIGHT_MEDIA, MAX_WAITING),
                 topics: Lane::new(MAX_INFLIGHT_TOPICS, MAX_WAITING_TOPICS),
                 writes: Lane::new(MAX_INFLIGHT_WRITES, MAX_WAITING),
+                channel_writes: Lane::new(MAX_INFLIGHT_CHANNEL_WRITES, MAX_WAITING),
                 presence: Presence::default(),
                 fetches_paused_until: None,
                 unconfirmed_401s: 0,
@@ -1119,6 +1124,8 @@ struct Presence {
     /// When the next report is due. `None` without a queue, while a report is in flight, and when
     /// disabled.
     due: Option<Instant>,
+    /// The end of the last `Retry-After`. No report goes out before it.
+    not_before: Option<Instant>,
     /// Holds at most one request. Dropping the set aborts it.
     in_flight: JoinSet<Result<UpdatePresenceResponse, ApiError>>,
     sent_at: Option<Instant>,
@@ -1160,6 +1167,17 @@ impl Presence {
         } else {
             self.last_update_id = registered_at;
             self.due = Some(now);
+        }
+    }
+
+    /// Reports again after an outage that the queue survived, at once unless the server asked to
+    /// wait. The computer may have been asleep, which the app's clock does not count, and the
+    /// server's time in the answer corrects for that.
+    fn resume(&mut self) {
+        self.paused = false;
+        if self.due.is_some() {
+            let now = Instant::now();
+            self.due = Some(self.not_before.map_or(now, |at| at.max(now)));
         }
     }
 
@@ -1249,7 +1267,9 @@ impl Presence {
                         self.due = None;
                     }
                     ApiError::RateLimited { retry_after_secs } => {
-                        self.due = Some(next.max(now + fetch_pause(retry_after_secs, config)));
+                        let until = now + fetch_pause(retry_after_secs, config);
+                        self.not_before = Some(until);
+                        self.due = Some(next.max(until));
                     }
                     _ => {}
                 }
@@ -1278,6 +1298,9 @@ struct Loop {
     /// Every other command. A queue expiry leaves this lane alone so each write still reports
     /// its result; shutdown aborts it.
     writes: Lane,
+    /// `SubscribeChannel`, `UnsubscribeChannel`, `SetChannelMuted`, and `UpdateUserTopic`, one at
+    /// a time. A queue expiry leaves this lane alone too.
+    channel_writes: Lane,
     presence: Presence,
     /// Set after a fetch from the realm got a 429. No fetch starts before this time.
     fetches_paused_until: Option<Instant>,
@@ -1782,6 +1805,7 @@ impl Loop {
     fn abort_tasks(&mut self) {
         self.abort_fetches();
         self.writes.abort();
+        self.channel_writes.abort();
         self.presence.stop();
     }
 
@@ -1793,6 +1817,7 @@ impl Loop {
         let mut signals = Vec::new();
         for lane in [
             &mut self.writes,
+            &mut self.channel_writes,
             &mut self.pages,
             &mut self.topics,
             &mut self.media,
@@ -1823,6 +1848,7 @@ impl Loop {
             run_write(client, account, signals, command)
         };
         self.writes.start(write);
+        self.channel_writes.start(write);
         if self.fetches_paused_until.is_some() {
             return;
         }
@@ -1885,11 +1911,11 @@ impl Loop {
             | SyncCommand::SetTyping { .. }
             | SyncCommand::MarkFlags { .. }
             | SyncCommand::MarkFlagsForNarrow { .. }
-            | SyncCommand::UpdateUserTopic { .. }
+            | SyncCommand::PostSubmessage { .. } => &mut self.writes,
+            SyncCommand::UpdateUserTopic { .. }
             | SyncCommand::SubscribeChannel { .. }
             | SyncCommand::UnsubscribeChannel { .. }
-            | SyncCommand::SetChannelMuted { .. }
-            | SyncCommand::PostSubmessage { .. } => &mut self.writes,
+            | SyncCommand::SetChannelMuted { .. } => &mut self.channel_writes,
         };
         if lane.is_full() {
             tracing::warn!("too many pending requests; refusing a command");
@@ -1941,6 +1967,7 @@ impl Loop {
                 Some(ended) = self.media.next_ended() => ended,
                 Some(ended) = self.topics.next_ended() => ended,
                 Some(ended) = self.writes.next_ended() => ended,
+                Some(ended) = self.channel_writes.next_ended() => ended,
             };
             self.on_ended(ended);
         }
@@ -2149,7 +2176,7 @@ impl Loop {
                         }
                         if ask_now {
                             ask_now = false;
-                            self.presence.paused = false;
+                            self.presence.resume();
                             if let Flow::Stop =
                                 self.emit(SyncSignal::ConnectionState(ConnectionState::Connected))
                             {

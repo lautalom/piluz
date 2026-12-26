@@ -1,4 +1,4 @@
-//! The virtual views: the sidebar's VIEWS section, the Inbox list, the feed views' status
+//! The virtual views: the sidebar's VIEWS section, the Unread list, the feed views' status
 //! and Conversation badges, the search field, and the shortcuts help overlay.
 
 use rune::{
@@ -10,7 +10,7 @@ use zmodel::{ActiveView, UiAction};
 use crate::composer::action_button;
 use crate::i18n::{Tr, t};
 use crate::shortcuts::{self, ArrowKey, SEARCH_INPUT, SHORTCUTS, ShortcutAction, ShortcutKeys};
-use crate::state::{HasViewState, InboxRow, MessageRow, PiluzViewState};
+use crate::state::{HasViewState, MessageRow, PiluzViewState, UnreadRow};
 use crate::theme::{BODY, HEADING, MONO, Palette, SMALL, TITLE};
 use crate::view::{
     leave_for, open_conversation, push_action, section_label, unread_badge, with_unread,
@@ -72,7 +72,8 @@ pub(crate) fn views_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
     }
     let s = &v.sidebar;
     let tr = v.tr();
-    let (inbox, feed) = (t!(tr, "view.inbox"), t!(tr, "view.feed"));
+    let (inbox, unread) = (t!(tr, "view.inbox"), t!(tr, "view.unread"));
+    let feed = t!(tr, "view.feed");
     let (mentions, starred) = (t!(tr, "view.mentions"), t!(tr, "view.starred"));
     vec![
         section_label(p, "views-label", t!(tr, "sidebar.views")),
@@ -81,9 +82,18 @@ pub(crate) fn views_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
             v,
             "view-inbox",
             inbox,
-            with_unread(tr, inbox, s.inbox_unread),
+            with_unread(tr, inbox, s.dm_unread),
+            ActiveView::Inbox { selected: None },
+            s.dm_unread,
+        ),
+        view_row::<S>(
+            p,
+            v,
+            "view-unread",
+            unread,
+            with_messages(tr, unread, s.unread_count),
             ActiveView::Unread,
-            s.inbox_unread,
+            s.unread_count,
         ),
         view_row::<S>(
             p,
@@ -115,8 +125,8 @@ pub(crate) fn views_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
     ]
 }
 
-/// What the Inbox row's `@` marker means, when it shows.
-fn mention_text(tr: Tr, row: &InboxRow) -> Option<(&'static str, &'static str)> {
+/// What the `@` marker of a row in the Unread view means, when it shows.
+fn mention_text(tr: Tr, row: &UnreadRow) -> Option<(&'static str, &'static str)> {
     if row.has_mention {
         Some(("@", t!(tr, "inbox.mentions_you")))
     } else if row.has_wildcard_mention {
@@ -126,7 +136,7 @@ fn mention_text(tr: Tr, row: &InboxRow) -> Option<(&'static str, &'static str)> 
     }
 }
 
-fn mention_marker(p: &Palette, tr: Tr, row: &InboxRow) -> Option<El> {
+fn mention_marker(p: &Palette, tr: Tr, row: &UnreadRow) -> Option<El> {
     let (glyph, _) = mention_text(tr, row)?;
     // The row's accessible name says who is mentioned, so the marker is decoration.
     Some(
@@ -147,7 +157,7 @@ fn mention_marker(p: &Palette, tr: Tr, row: &InboxRow) -> Option<El> {
     )
 }
 
-fn inbox_row<S: HasViewState>(p: &Palette, tr: Tr, i: usize, r: &InboxRow) -> El {
+fn unread_row<S: HasViewState>(p: &Palette, tr: Tr, i: usize, r: &UnreadRow) -> El {
     let key = r.conversation.clone();
     let mut label = with_unread(tr, &r.label, r.unread);
     if let Some((_, mention)) = mention_text(tr, r) {
@@ -181,7 +191,7 @@ fn inbox_row<S: HasViewState>(p: &Palette, tr: Tr, i: usize, r: &InboxRow) -> El
         .children(mention_marker(p, tr, r))
         .children(unread_badge(p, r.unread));
     row()
-        .key(format!("inbox-{i}"))
+        .key(format!("unread-{i}"))
         .w_full()
         .gap(8.0)
         .center_y()
@@ -197,19 +207,19 @@ fn inbox_row<S: HasViewState>(p: &Palette, tr: Tr, i: usize, r: &InboxRow) -> El
         )
 }
 
-/// The Inbox: one row per unread Conversation, or "All caught up".
-pub(crate) fn inbox_view<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+/// The Unread view: one row per Conversation with unread messages, or "All caught up".
+pub(crate) fn unread_view<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
-    if v.inbox.is_empty() {
+    if v.unread_rows.is_empty() {
         return pane_message(
             p,
-            "inbox-empty",
+            "unread-empty",
             t!(tr, "inbox.caught_up"),
             t!(tr, "inbox.no_unread"),
         );
     }
     col()
-        .key("inbox")
+        .key("unread")
         .role("list")
         .label(t!(tr, "inbox.list"))
         .scroll(ScrollSpec {
@@ -222,10 +232,10 @@ pub(crate) fn inbox_view<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El
         .py(8.0)
         .gap(2.0)
         .children(
-            v.inbox
+            v.unread_rows
                 .iter()
                 .enumerate()
-                .map(|(i, r)| inbox_row::<S>(p, tr, i, r)),
+                .map(|(i, r)| unread_row::<S>(p, tr, i, r)),
         )
 }
 
@@ -558,6 +568,7 @@ fn shortcut_action(tr: Tr, action: ShortcutAction) -> &'static str {
     match action {
         ShortcutAction::SwitchOrg => t!(tr, "shortcut.switch_org"),
         ShortcutAction::Inbox => t!(tr, "shortcut.inbox"),
+        ShortcutAction::Unread => t!(tr, "shortcut.unread"),
         ShortcutAction::Feed => t!(tr, "shortcut.feed"),
         ShortcutAction::Starred => t!(tr, "shortcut.starred"),
         ShortcutAction::Mentions => t!(tr, "shortcut.mentions"),
