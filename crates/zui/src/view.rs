@@ -479,18 +479,20 @@ fn person_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, person: &PersonR
 
 /// The PEOPLE section's rows: the first [`SIDEBAR_PEOPLE_PREVIEW`] and the person whose Direct
 /// Message is open, or everyone in [`crate::SidebarView::people`] once the user asks for more, and
-/// then the rows that switch between the two.
+/// then the rows that switch between the two when they differ.
 fn people_rows<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
     let tr = v.tr();
     let people = &v.sidebar.people;
-    let (expanded, folds) = (v.lists_all_people(), people.len() > SIDEBAR_PEOPLE_PREVIEW);
+    let expanded = v.lists_all_people();
+    let stays = |(i, person): &(usize, &PersonRow)| *i < SIDEBAR_PEOPLE_PREVIEW || person.active;
+    let folded = people.iter().enumerate().filter(stays).count();
     let mut rows: Vec<El> = people
         .iter()
         .enumerate()
-        .filter(|(i, person)| expanded || *i < SIDEBAR_PEOPLE_PREVIEW || person.active)
+        .filter(|row| expanded || stays(row))
         .map(|(_, person)| person_row::<S>(p, v, person))
         .collect();
-    if folds {
+    if folded < people.len() {
         rows.push(fold_people_row::<S>(p, tr, expanded));
         if !expanded {
             return rows;

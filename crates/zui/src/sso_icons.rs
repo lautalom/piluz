@@ -15,6 +15,7 @@ static GOOGLE: Icon = Icon {
     ),
 };
 
+/// `mark-github-16.svg` of Primer Octicons, under the MIT License (see `THIRD_PARTY_NOTICES.md`).
 static GITHUB: Icon = Icon {
     name: "piluz-sso-github",
     view: 16.0,
@@ -65,12 +66,14 @@ static KEY: Icon = Icon {
     body: r#"<path d="M8 10.75a2.75 2.75 0 1 1-5.5 0a2.75 2.75 0 1 1 5.5 0M7.2 8.8L13.25 2.75M10.75 5.25L13 7.5" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
-/// What a word of a method's name starts with, by provider.
-static PROVIDERS: [(&str, &Icon); 8] = [
+/// The words that name a provider.
+static PROVIDERS: [(&str, &Icon); 9] = [
     ("google", &GOOGLE),
     ("github", &GITHUB),
     ("gitlab", &GITLAB),
     ("azure", &MICROSOFT),
+    // Zulip's name for Microsoft Entra ID.
+    ("azuread", &MICROSOFT),
     ("microsoft", &MICROSOFT),
     ("entra", &MICROSOFT),
     ("apple", &APPLE),
@@ -87,10 +90,11 @@ pub(crate) fn sso_icon(method: &SsoMethodItem) -> &'static Icon {
 }
 
 fn provider(name: &str) -> Option<&'static Icon> {
-    let name = name.to_lowercase();
-    let mut words = name.split(|c: char| !c.is_alphanumeric());
+    let mut words = name.split(|c: char| !c.is_ascii_alphanumeric());
     words.find_map(|word| {
-        let (_, icon) = PROVIDERS.iter().find(|(key, _)| word.starts_with(key))?;
+        let (_, icon) = PROVIDERS
+            .iter()
+            .find(|(key, _)| word.eq_ignore_ascii_case(key))?;
         Some(*icon)
     })
 }
@@ -147,7 +151,6 @@ mod tests {
             ("google", "Google", "google"),
             ("github", "GitHub", "github"),
             ("gitlab", "GitLab", "gitlab"),
-            // Zulip's name for Microsoft Entra ID.
             ("azuread", "AzureAD", "microsoft"),
             ("azuread-oauth2", "Company login", "microsoft"),
             ("apple", "Apple", "apple"),
@@ -162,6 +165,14 @@ mod tests {
             ("openid_connect", "OpenID Connect", "key"),
             ("remoteuser/sso", "SSO", "key"),
             ("saml:pineapple", "Pineapple Inc.", "key"),
+            ("azure", "", "microsoft"),
+            ("microsoft", "", "microsoft"),
+            ("entra", "", "microsoft"),
+            ("oidc:google", "Company login", "google"),
+            // Companies whose names only start like a provider's.
+            ("saml:entrata", "Entrata", "key"),
+            ("saml:idp", "Applebee's", "key"),
+            ("saml:discordia", "Googleplex", "key"),
             ("", "", "key"),
         ] {
             assert_eq!(

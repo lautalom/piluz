@@ -27,7 +27,7 @@ const REASONS: [(SignInReason, &str); 3] = [
     ),
     (
         SignInReason::MissingCredentials,
-        "No saved sign-in was found for this organization.",
+        "No saved sign-in was found for this Organization.",
     ),
     (
         SignInReason::KeychainError,
@@ -258,6 +258,57 @@ fn signing_in_again_drops_what_the_form_held_about_another_server() {
     assert!(has(&rt, "sso-method-0"));
 }
 
+/// The form keeps what was typed when it closes, but only for the server it was typed for.
+#[test]
+fn credentials_typed_for_another_server_are_never_offered_to_this_one() {
+    let typed_for = |server: &str| {
+        let view = signed_out(ActiveView::CombinedFeed, SignInReason::MissingCredentials);
+        let mut rt = sized(view, WIDE);
+        rt.update(|v, _| v.open_login());
+        settle(&mut rt);
+        for (input, text) in [
+            (URL_INPUT, server),
+            ("email/input", "me@other.zune.test"),
+            ("api-key/input", "k3y"),
+        ] {
+            rt.click(input);
+            type_text(&mut rt, text);
+        }
+        rt.click("cancel");
+        settle(&mut rt);
+        assert!(!rt.state.login.open);
+        assert_eq!(rt.state.login.api_key.text, "k3y");
+        rt.click("signed-out/sign-in-again");
+        settle(&mut rt);
+        assert_eq!(rt.state.login.realm_url.text, "chat.zune.test");
+        assert!(rt.state.login.api_key.is_secure());
+        rt
+    };
+
+    let mut rt = typed_for("other.zune.test");
+    assert_eq!(rt.state.login.email.text, "");
+    assert_eq!(rt.state.login.api_key.text, "");
+    rt.click("sign-in");
+    assert!(rt.state.pending_login.is_none());
+    assert!(rt.state.login.error.is_some());
+    // The new edit is the one the field shows.
+    rt.click("api-key/input");
+    type_text(&mut rt, "n3w");
+    assert_eq!(rt.state.login.api_key.text, "n3w");
+    assert!(rt.state.login.api_key.is_secure());
+
+    // Drawing the field secures its edit, so this looks before that.
+    let mut v = login_form();
+    v.login.realm_url = TextEdit::new("other.zune.test");
+    v.login.api_key.replace_text("k3y");
+    v.open_login_for("https://chat.zune.test/");
+    assert!(v.login.api_key.is_secure() && v.login.api_key.text.is_empty());
+
+    let rt = typed_for("https://Chat.Zune.test/");
+    assert_eq!(rt.state.login.email.text, "me@other.zune.test");
+    assert_eq!(rt.state.login.api_key.text, "k3y");
+}
+
 #[test]
 fn a_server_that_is_not_https_keeps_its_scheme_in_the_form() {
     let app = offline_app(ActiveView::CombinedFeed);
@@ -360,6 +411,28 @@ fn the_grey_prefix_stands_in_for_a_scheme_and_goes_when_one_is_typed() {
     assert_eq!(rt.state.login.realm_url.text, "https:/");
     assert!(has(&rt, PREFIX));
     assert!(element(&rt, URL_INPUT).focused);
+}
+
+#[test]
+fn a_click_on_the_prefix_goes_to_the_url() {
+    let focused = |rt: &Window, suffix: &str| element(rt, suffix).focused;
+    let mut rt = sized(login_form(), WIDE);
+    for from in ["email/input", URL_INPUT] {
+        rt.click(from);
+        assert!(focused(&rt, from));
+        rt.click(PREFIX);
+        settle(&mut rt);
+        assert!(focused(&rt, URL_INPUT), "from {from}");
+    }
+    type_text(&mut rt, "chat.zune.test");
+    assert_eq!(rt.state.login.realm_url.text, "chat.zune.test");
+    assert_audit_clean(&rt, "the prefix");
+
+    // Tab never stops on it.
+    for _ in 0..12 {
+        press(&mut rt, Key::Tab);
+        assert!(!focused(&rt, PREFIX));
+    }
 }
 
 #[test]

@@ -4,7 +4,7 @@
 //! through a `zulip://` link, so its buttons stay disabled until the user lets Piluz handle
 //! those links; Piluz never claims the scheme on its own.
 
-use rune::{Align, Autofill, Direction, El, TextEdit, col, el, icon, row, text, text_input};
+use rune::{Align, Autofill, Direction, El, TextEdit, Tx, col, el, icon, row, text, text_input};
 
 use crate::i18n::{Tr, t};
 use crate::sso_icons::sso_icon;
@@ -181,7 +181,7 @@ fn field<S: HasViewState>(
 }
 
 /// The server URL field. A grey `https://` stands in front of the text until the text brings a
-/// scheme of its own, as a pasted URL does.
+/// scheme of its own, as a pasted URL does. A click on it goes to the text behind it.
 fn server_url_field<S: HasViewState>(p: &Palette, tr: Tr, edit: &TextEdit) -> El {
     let (key, label) = ("server-url", t!(tr, "login.server_url"));
     let input = field_input::<S>(
@@ -203,6 +203,9 @@ fn server_url_field<S: HasViewState>(p: &Palette, tr: Tr, edit: &TextEdit) -> El
             .fill(p.raised)
             .border_sides([0.0, 1.0, 0.0, 0.0], p.hairline)
             .a11y_hidden()
+            .focusable(false)
+            .preserve_focus_on_press(true)
+            .on_press(|_: &mut S, tx: &mut Tx| tx.focus_in("server-url", "input", false))
             .child(
                 text("https://")
                     .key("text")

@@ -144,16 +144,24 @@ impl PiluzViewState {
         resolved
     }
 
-    /// The sidebar's PEOPLE rows, and how many people there are in all.
+    /// The sidebar's PEOPLE rows, and how many people there are in all. The person whose Direct
+    /// Message is `open` takes the last row when they rank below it.
     pub(crate) fn sidebar_people(
         &self,
         me: Option<UserId>,
         dms: &[DmRow],
+        open: Option<&ConversationKey>,
     ) -> (Vec<PersonRow>, usize) {
         let mut people = self.ranked_people(me, dms, |user| (!user.is_bot).then_some(()));
         let total = people.len();
+        let open_person = open.and_then(|key| dm_person(key, me));
+        if let Some(at) = people.iter().position(|user| Some(user.id) == open_person)
+            && at >= SIDEBAR_PEOPLE_CAP
+        {
+            people.swap(SIDEBAR_PEOPLE_CAP - 1, at);
+        }
         people.truncate(SIDEBAR_PEOPLE_CAP);
-        (self.person_rows(me, dms, &people), total)
+        (self.person_rows(me, dms, &people, open), total)
     }
 
     /// The users that `rank` keeps, by its result, then online, idle, and offline, then those
@@ -190,6 +198,7 @@ impl PiluzViewState {
         me: Option<UserId>,
         dms: &[DmRow],
         people: &[&DmPickerUser],
+        open: Option<&ConversationKey>,
     ) -> Vec<PersonRow> {
         let shared = shared_names(&self.active_users);
         let tr = self.tr();
@@ -214,7 +223,7 @@ impl PiluzViewState {
                     avatar_url: user.avatar_url.clone(),
                     presence: user.presence,
                     unread: dm.map_or(0, |dm| dm.unread),
-                    active: dm.is_some_and(|dm| dm.active),
+                    active: open == Some(&dm_key),
                     dm_key,
                 }
             })
@@ -237,7 +246,7 @@ impl PiluzViewState {
             self.ranked_people(me, dms, |user| query.rank(&user.full_name, name_match))
         };
         people.truncate(DM_INBOX_PEOPLE_CAP);
-        let people = self.person_rows(me, dms, &people);
+        let people = self.person_rows(me, dms, &people, self.conversation.key.as_ref());
         self.dm_inbox_people = people;
         self.dm_inbox_matches = self.find_dms();
     }

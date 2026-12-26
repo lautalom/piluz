@@ -200,7 +200,8 @@ pub struct SidebarView {
     /// Unread messages outside muted Topics and Channels, for the Unread badge.
     pub unread_count: usize,
     /// Active people, bots left out: online first, then idle, then offline, where those with a
-    /// recent Direct Message lead. At most [`SIDEBAR_PEOPLE_CAP`].
+    /// recent Direct Message lead. At most [`SIDEBAR_PEOPLE_CAP`]. The one whose Direct
+    /// Message is open is never left out: they take the last row when they rank below it.
     pub people: Vec<PersonRow>,
     /// How many people `people` was cut from.
     pub total_people: usize,
@@ -527,7 +528,7 @@ pub(crate) fn display_realm_for_input(realm_url: &str) -> String {
 pub enum SignInReason {
     /// The server refused the saved API key.
     AuthRejected,
-    /// The keychain has no sign-in for the Account.
+    /// The keychain has no sign-in for the Account, or none that a client can be built from.
     MissingCredentials,
     /// The keychain could not be read, or what it holds is not a sign-in.
     KeychainError,
@@ -1308,13 +1309,16 @@ impl PiluzViewState {
         self.confirm_remove = None;
     }
 
-    /// Opens the login form for `realm_url`. What the form held about another server goes: its
-    /// sign-in methods, its error messages, and a browser sign-in waiting for its callback.
+    /// Opens the login form for `realm_url`. What the form held about another server goes: the
+    /// email and API key typed for it, its sign-in methods, its error messages, and a browser
+    /// sign-in waiting for its callback.
     pub(crate) fn open_login_for(&mut self, realm_url: &str) {
         let login = &mut self.login;
         login.error = None;
         login.sso_error = None;
         if normalize_server_url(&login.realm_url.text) != normalize_server_url(realm_url) {
+            login.email = TextEdit::default();
+            login.api_key = TextEdit::default().secure();
             login.sso_methods.clear();
             login.sso_checked_url = None;
             if login.sso_in_progress.take().is_some() {
@@ -1842,7 +1846,7 @@ impl PiluzViewState {
                 })
             })
             .collect();
-        let (people, total_people) = self.sidebar_people(acct.user_id, &direct_messages);
+        let (people, total_people) = self.sidebar_people(acct.user_id, &direct_messages, active);
         SidebarView {
             organization_name: acct.realm_name.clone(),
             channels,

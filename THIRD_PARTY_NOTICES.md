@@ -70,6 +70,12 @@ Piluz calls the Zulip HTTP API and parses rendered message HTML without copying 
 
 If any Zulip Apache-2.0 code, CSS, icons, or third-party emoji assets (such as Google/Noto Apache-2.0 or Twemoji CC-BY 4.0) are added later, update this file with Zulip's `NOTICE` text (`Copyright 2012-2015 Dropbox, Inc., 2015-2021 Kandra Labs, Inc., and contributors`) and the asset licenses before merging. Do not copy GPL-2.0+ scripts (such as `tools/check-thirdparty`) or Apple emoji images.
 
+## Sign-in provider logos
+
+The login form's buttons for browser sign-in show the logos of sign-in providers, drawn from `crates/zui/src/sso_icons.rs`. The path of the GitHub mark is `mark-github-16.svg` of Primer Octicons 10.0.0: MIT License, Copyright (c) 2020 GitHub Inc. The text is under [MIT](#mit).
+
+The Google, GitHub, GitLab, Microsoft, Apple, and Discord logos are trademarks of their respective owners. Piluz uses them only to name the sign-in provider of each button. The owners do not sponsor or endorse Piluz.
+
 ## License texts
 
 ### MIT
@@ -101,6 +107,7 @@ If any Zulip Apache-2.0 code, CSS, icons, or third-party emoji assets (such as G
 - RaTeX 0.1.16: Copyright (c) erweixin.
 - `phf`, `phf_shared`, `phf_generator` and `phf_macros` 0.13.1: Copyright (c) 2014-2022 Steven Fackler, Yuki Okushi.
 - Windows bindings in `rune-win32`: Copyright (c) Microsoft Corporation.
+- Primer Octicons 10.0.0 (the GitHub mark): Copyright (c) 2020 GitHub Inc.
 
 ````text
 Permission is hereby granted, free of charge, to any person obtaining a copy

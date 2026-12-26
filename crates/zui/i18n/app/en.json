@@ -91,7 +91,7 @@
   "fetch.messages_failed": "Could not load messages.",
   "fetch.topics_failed": "Could not load some Topics.",
   "account.signed_out": "The server no longer accepts this sign-in.",
-  "account.sign_in_missing": "No saved sign-in was found for this organization.",
+  "account.sign_in_missing": "No saved sign-in was found for this Organization.",
   "account.sign_in_keychain_error": "Could not read the saved sign-in from your keychain.",
   "account.remove": "Remove",
   "account.remove_hint": "Remove Organization",

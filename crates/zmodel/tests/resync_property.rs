@@ -22,9 +22,10 @@ use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
 use zapi::{
-    Anchor, DisplayRecipient, FlagMessageDetail, FlagOp, MessageDto, ReactionDto, RecipientUser,
-    RegisterResponse, SubmessageDto, SubscriptionDto, TypingUserDto, UnreadChannelDto, UnreadDmDto,
-    UnreadGroupDmDto, UnreadMsgsDto, UserDto, UserTopicDto, ZulipEvent, ZulipEventEnvelope,
+    Anchor, DisplayRecipient, FlagMessageDetail, FlagOp, MessageDto, RawEvent, ReactionDto,
+    RecipientUser, RegisterResponse, SubmessageDto, SubscriptionDto, TypingUserDto,
+    UnreadChannelDto, UnreadDmDto, UnreadGroupDmDto, UnreadMsgsDto, UserDto, UserSettingsDto,
+    UserTopicDto, ZulipEvent, ZulipEventEnvelope,
 };
 use zmodel::{
     AccountId, AccountState, AppState, ChannelId, ConversationKey, Effect, HISTORY_PAGE,
@@ -169,6 +170,8 @@ struct ReferenceServer {
     next_event: i64,
     clock_s: i64,
     typing_expiry: Option<u64>,
+    /// `user_settings.presence_enabled`. A server that leaves it out of `/register` has it on.
+    presence_enabled: Option<bool>,
 }
 
 fn user_name(id: u64) -> String {
@@ -342,7 +345,9 @@ impl ReferenceServer {
             server_timestamp: None,
             realm_icon_url: None,
             realm_icon_source: None,
-            user_settings: None,
+            user_settings: self.presence_enabled.map(|on| UserSettingsDto {
+                presence_enabled: Some(on),
+            }),
             subscriptions: Some(
                 self.channels
                     .iter()
@@ -607,6 +612,16 @@ fn compare(
     }
     same!("user ids", ev.user_id, fresh.user_id);
     same!("users", &ev.users, &fresh.users);
+    same!(
+        "user presence settings",
+        ev.user_presence_enabled,
+        fresh.user_presence_enabled
+    );
+    same!(
+        "user presence setting and the server's",
+        ev.user_presence_enabled,
+        server.presence_enabled.unwrap_or(true)
+    );
     same!("channels", &ev.channels, &fresh.channels);
     same!("topics", &ev.topics, &fresh.topics);
     same!("typing expiry", ev.typing_expiry_ms, fresh.typing_expiry_ms);
@@ -745,6 +760,8 @@ impl Trial {
         }
         let expiries = [None, Some(0), Some(15_000), Some(45_000), Some(3_000)];
         let typing_expiry = rng.pick(&expiries).copied().flatten();
+        let settings = [None, Some(true), Some(false)];
+        let presence_enabled = rng.pick(&settings).copied().flatten();
         let server = ReferenceServer {
             channels,
             user_topics: BTreeMap::new(),
@@ -755,6 +772,7 @@ impl Trial {
             next_event: 0,
             clock_s: 1_700_000_000,
             typing_expiry,
+            presence_enabled,
         };
         let account = AccountId("acct".to_owned());
         let state = new_client(&account);
@@ -1785,6 +1803,25 @@ impl Trial {
         self.deliver(event);
     }
 
+    /// Turns the user's own presence on or off, or changes a setting Piluz does not read.
+    fn user_settings(&mut self) {
+        let (property, value) = if self.rng.chance(80) {
+            let on = !self.server.presence_enabled.unwrap_or(true);
+            self.server.presence_enabled = Some(on);
+            ("presence_enabled", on)
+        } else {
+            ("enter_sends", self.rng.chance(50))
+        };
+        self.note(format!("user_settings {property} {value}"));
+        self.deliver(ZulipEvent::UserSettings(RawEvent {
+            op: Some("update".to_owned()),
+            fields: Map::from_iter([
+                ("property".to_owned(), Value::from(property)),
+                ("value".to_owned(), Value::Bool(value)),
+            ]),
+        }));
+    }
+
     fn tick(&mut self) {
         let soonest = self.typing.values().flat_map(|u| u.values()).min().copied();
         // Sometimes land exactly on an expiry to pin down the boundary.
@@ -1839,7 +1876,8 @@ impl Trial {
             80..82 => self.subscribe(),
             82..84 => self.unsubscribe(),
             84..88 => self.update_subscription(),
-            88..96 => self.typing_event(),
+            88..94 => self.typing_event(),
+            94..97 => self.user_settings(),
             _ => self.tick(),
         }
     }

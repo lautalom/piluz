@@ -1036,7 +1036,7 @@ fn a_start_without_the_saved_sign_in_asks_for_it() {
         bench.secrets.clone(),
         &id,
         SignInReason::MissingCredentials,
-        "No saved sign-in was found for this organization.",
+        "No saved sign-in was found for this Organization.",
         || {},
     );
     // It is saved again, so the next start connects by itself.

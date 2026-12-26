@@ -4,7 +4,7 @@ use rune::{Key, Pixels, Runtime, TextEdit};
 use rune_i18n::TimeZone;
 use zmodel::{
     AccountId, AccountState, ActiveView, AppState, ConnectionState, ConversationKey, DmPreview,
-    MessageId, PresenceStatus, UiAction, UserId, UserPresence, UserSummary,
+    MessageId, ModelInput, PresenceStatus, UiAction, UserId, UserPresence, UserSummary, reduce,
 };
 
 use crate::dm_inbox::format_compact_time;
@@ -691,6 +691,93 @@ fn the_person_whose_direct_message_is_open_is_listed_past_the_tenth() {
         sidebar_people(&sized(view_of(&app), TALL)),
         all[..SIDEBAR_PEOPLE_PREVIEW]
     );
+}
+
+/// An Organization of `n` people, all online and without Direct Messages, after the user opened
+/// the one with the person at `index`. Also returns everyone's ID, in the order of the list.
+fn open_the_first_message_with(n: u64, index: usize) -> (AppState, Vec<u64>) {
+    let mut app = organization_of(n);
+    let acct = &mut app.accounts[0];
+    let around = UserPresence {
+        active_timestamp: Some(NOW),
+        idle_timestamp: Some(NOW),
+    };
+    acct.presence = acct.users.keys().map(|id| (*id, around)).collect();
+    let v = view_of(&app);
+    assert!(v.sidebar.direct_messages.is_empty());
+    assert!(
+        v.active_users
+            .iter()
+            .all(|u| u.presence == PresenceStatus::Online)
+    );
+    let ids = v.active_users.iter().map(|u| u.id.0).collect::<Vec<_>>();
+    let open = dm(&[UserId(ids[index])]);
+    let open = ModelInput::Ui(UiAction::OpenConversation(open));
+    reduce(&mut app, open);
+    (app, ids)
+}
+
+#[test]
+fn opening_a_direct_message_nobody_wrote_in_lists_its_person() {
+    for index in [10, 49] {
+        let (app, ids) = open_the_first_message_with(50, index);
+        let v = view_of(&app);
+        assert!(v.sidebar.direct_messages.is_empty(), "still no messages");
+        let active: Vec<u64> = v
+            .sidebar
+            .people
+            .iter()
+            .filter(|p| p.active)
+            .map(|p| p.id.0)
+            .collect();
+        assert_eq!(active, [ids[index]]);
+        let mut rt = sized(v, TALL);
+        let mut expected = ids[..SIDEBAR_PEOPLE_PREVIEW].to_vec();
+        expected.push(ids[index]);
+        assert_eq!(sidebar_people(&rt), expected, "person {index}, folded");
+        rt.click("show-more-people");
+        settle(&mut rt);
+        assert_eq!(sidebar_people(&rt), ids, "person {index}, unfolded");
+    }
+}
+
+#[test]
+fn the_open_person_past_the_cap_takes_the_last_row() {
+    let (app, ids) = open_the_first_message_with(60, 54);
+    let v = view_of(&app);
+    assert_eq!(v.sidebar.people.len(), SIDEBAR_PEOPLE_CAP);
+    assert_eq!(v.sidebar.total_people, 60);
+    let mut rt = sized(v, TALL);
+    let mut folded = ids[..SIDEBAR_PEOPLE_PREVIEW].to_vec();
+    folded.push(ids[54]);
+    assert_eq!(sidebar_people(&rt), folded);
+    rt.click("show-more-people");
+    settle(&mut rt);
+    let mut all = ids[..SIDEBAR_PEOPLE_CAP - 1].to_vec();
+    all.push(ids[54]);
+    assert_eq!(sidebar_people(&rt), all);
+    assert!(has(&rt, "/more-people"));
+}
+
+#[test]
+fn eleven_people_with_the_eleventh_open_have_nothing_to_unfold() {
+    let (app, ids) = open_the_first_message_with(11, 10);
+    let mut rt = sized(view_of(&app), TALL);
+    let nothing_to_press = |rt: &Window| {
+        assert_eq!(sidebar_people(rt), ids);
+        assert!(!has(rt, "show-more-people") && !has(rt, "show-fewer-people"));
+        assert!(!has(rt, "/more-people"));
+    };
+    nothing_to_press(&rt);
+    // Unfolded before they were opened, the list has nothing to fold either.
+    rt.update(|v, _| v.list_all_people(true));
+    settle(&mut rt);
+    nothing_to_press(&rt);
+
+    let (app, _) = open_the_first_message_with(11, 0);
+    let rt = sized(view_of(&app), TALL);
+    assert_eq!(sidebar_people(&rt), ids[..SIDEBAR_PEOPLE_PREVIEW]);
+    assert!(has(&rt, "show-more-people"));
 }
 
 #[test]

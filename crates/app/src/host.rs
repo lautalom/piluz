@@ -1583,9 +1583,11 @@ impl AppHost {
                         let _ = events.send(HostEvent::ClientReady { account, client });
                         wake(&waker);
                     }
+                    // The keychain answered. A new sign-in replaces what cannot be used, such as
+                    // a damaged URL.
                     Err(err) => {
                         tracing::warn!(account = %account, error = %err, "could not build the client");
-                        unavailable(account, SignInReason::KeychainError);
+                        unavailable(account, SignInReason::MissingCredentials);
                     }
                 }
             });
@@ -1876,7 +1878,7 @@ impl AppHost {
     fn handle_event(&mut self, event: HostEvent) {
         match event {
             HostEvent::Sync(account, signal) => self.on_signal(account, signal),
-            HostEvent::ClientReady { account, client } => self.spawn_supervisor(&account, client),
+            HostEvent::ClientReady { account, client } => self.on_client_ready(&account, client),
             HostEvent::CredentialsUnavailable { account, reason } => {
                 self.on_credentials_unavailable(&account, reason);
             }
@@ -2451,14 +2453,28 @@ impl AppHost {
         }
     }
 
+    /// Whether a supervisor of the Account is running.
+    fn is_supervised(&self, id: &AccountId) -> bool {
+        let supervisor = self.accounts.get(id).and_then(|r| r.supervisor.as_ref());
+        supervisor.is_some_and(|s| !s.is_stopped())
+    }
+
+    /// Connects the Account with the credentials saved for it, unless the user signed in again or
+    /// removed it while they were being read.
+    fn on_client_ready(&mut self, id: &AccountId, client: ZulipClient) {
+        if !self.accounts.contains_key(id) || self.is_supervised(id) {
+            tracing::debug!(account = %id, "ignoring saved credentials that were read too late");
+            return;
+        }
+        self.spawn_supervisor(id, client);
+    }
+
     /// Has the view ask to sign in to the Account again, unless the user already did while its
     /// credentials were being read.
     fn on_credentials_unavailable(&mut self, id: &AccountId, reason: SignInReason) {
-        let supervisor = self.accounts.get(id).and_then(|r| r.supervisor.as_ref());
-        if supervisor.is_some_and(|s| !s.is_stopped()) {
-            return;
+        if !self.is_supervised(id) {
+            self.require_sign_in(id, reason);
         }
-        self.require_sign_in(id, reason);
     }
 
     fn require_sign_in(&mut self, id: &AccountId, reason: SignInReason) {
@@ -2474,13 +2490,13 @@ impl AppHost {
     /// The server refused the stored API key, and the supervisor stopped for good. Forgets it
     /// and has the view ask to sign in again.
     fn on_auth_failed(&mut self, id: &AccountId, error: &str) {
+        // A supervisor started since, by signing in again, is not the one that failed.
+        if self.is_supervised(id) {
+            return;
+        }
         let Some(res) = self.accounts.get_mut(id) else {
             return;
         };
-        // A supervisor started since, by signing in again, is not the one that failed.
-        if res.supervisor.as_ref().is_some_and(|s| !s.is_stopped()) {
-            return;
-        }
         tracing::warn!(account = %id, error = %error, "the server refused the stored sign-in");
         res.supervisor = None;
         res.forget_media_requests();
@@ -6016,6 +6032,77 @@ mod tests {
             reason: SignInReason::KeychainError,
         };
         assert_eq!(asked, [(&a, &prompt)]);
+        Ok(())
+    }
+
+    #[test]
+    fn credentials_read_late_never_replace_a_newer_sign_in()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let (a, b, realm) = (m.a.clone(), m.b.clone(), m.realm.clone());
+        let ready = |account: &AccountId| -> Result<HostEvent, zapi::ApiError> {
+            Ok(HostEvent::ClientReady {
+                account: account.clone(),
+                client: ZulipClient::new(Credentials {
+                    realm_url: realm.clone(),
+                    username: "old@zune.test".to_owned(),
+                    api_key: SecretString::new("M5mediaKEYq1w2e3r4t5y6u7i8o9p0ZX".to_owned()),
+                })?,
+            })
+        };
+        // The user signed in by hand meanwhile. A new supervisor would clear
+        // `activity_reported`.
+        m.supervise(&a)?;
+        m.res(&a).activity_reported = Some(Instant::now());
+        m.host.handle_event(ready(&a)?);
+        assert!(m.res(&a).activity_reported.is_some(), "the newer one stays");
+        assert!(m.host.is_supervised(&a));
+
+        // The other Account waited for its credentials.
+        assert!(!m.host.is_supervised(&b));
+        m.host.handle_event(ready(&b)?);
+        assert!(m.host.is_supervised(&b));
+
+        // Removed meanwhile.
+        m.host.accounts.remove(&b);
+        m.host.handle_event(ready(&b)?);
+        assert!(!m.host.accounts.contains_key(&b) && !m.host.is_supervised(&b));
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_realm_url_is_not_blamed_on_the_keychain() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let data = tempfile::tempdir()?;
+        let secrets = Arc::new(MemorySecretStore::new());
+        let mut host = AppHost::empty(Some(data.path().to_path_buf()), secrets.clone());
+        let ids = ["not a url", "ftp://chat.zune.test/"]
+            .map(|url| (AccountId(format!("acct-{}", url.len())), url));
+        for (id, url) in &ids {
+            let creds = StoredCredentials {
+                username: "ada@zune.test".to_owned(),
+                api_key: "M5mediaKEYq1w2e3r4t5y6u7i8o9p0ZX".to_owned(),
+            };
+            zplatform::store_credentials(secrets.as_ref(), id.as_str(), &creds)?;
+            let store = AccountStore::open(account_db_path(data.path(), id)?)?;
+            let media = MediaCache::open(data.path(), id)?;
+            let res = AccountRes::new(store, media, url);
+            host.accounts.insert(id.clone(), res);
+            host.app_state
+                .accounts
+                .push(AccountState::new(id.clone(), *url));
+        }
+        host.start_runtime(Some(Arc::new(|| {})));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while host.view.sign_in_required.len() < ids.len() {
+            assert!(Instant::now() < deadline, "nobody asked for a sign-in");
+            host.poll_once();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for (id, _) in &ids {
+            let reason = host.view.sign_in_required.get(id).map(|p| p.reason);
+            assert_eq!(reason, Some(SignInReason::MissingCredentials), "{id}");
+        }
         Ok(())
     }
 
