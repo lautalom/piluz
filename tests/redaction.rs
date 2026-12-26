@@ -1318,3 +1318,26 @@ fn piluz_crates_log_up_to_the_requested_level() {
     }
     assert_eq!(lines(LevelFilter::WARN), "");
 }
+
+#[test]
+fn http_libraries_stay_filtered_when_another_dispatcher_wants_debug() {
+    let plain = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_max_level(LevelFilter::TRACE)
+            .with_writer(io::sink)
+            .finish(),
+    );
+    let log = || {
+        tracing::debug!(
+            target: "hyper_util::client::legacy::connect::http",
+            "connecting to famaf.zulipchat.com:443"
+        );
+    };
+    tracing::dispatcher::with_default(&plain, log);
+    let out = capture(|| {
+        log();
+        tracing::info!(target: "piluz", "marker");
+    });
+    assert_clean(&out, &["famaf.zulipchat.com"]);
+    assert!(out.contains("marker"), "{out}");
+}

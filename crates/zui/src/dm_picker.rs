@@ -427,7 +427,7 @@ pub(crate) fn dm_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Opt
                     .key_layer(layer_key::<S>)
                     .w_full()
                     .max_w(440.0)
-                    .max_h_frac(0.92)
+                    .max_h_full()
                     .padding(20.0)
                     .gap(10.0)
                     .radius(10.0)

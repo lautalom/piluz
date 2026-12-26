@@ -506,6 +506,7 @@ fn the_picker_stays_in_place_while_its_list_gets_shorter() {
         let dialog = element(&rt, "dm-picker").rect;
         let start = element(&rt, "dm-picker-start").rect;
         assert!(dialog[1] >= 8.0 && dialog[1] + dialog[3] <= size.1 - 8.0);
+        assert_eq!(element(&rt, "dm-picker-list").rect[3], 280.0, "{size:?}");
         for (typed, found) in [("07", 1), ("zz", 0)] {
             type_text(&mut rt, typed);
             settle(&mut rt);

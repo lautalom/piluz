@@ -1336,9 +1336,9 @@ impl PiluzViewState {
         self.confirm_remove = None;
     }
 
-    /// Opens the login form to sign in again to the Organization at `realm_url`. What the form held about another server goes: the
-    /// email and API key typed for it, its sign-in methods, its error messages, and a browser
-    /// sign-in waiting for its callback.
+    /// Opens the login form to sign in again to the Organization at `realm_url`. What the form
+    /// held about another server goes: the email and API key typed for it, its sign-in methods,
+    /// its error messages, and a browser sign-in waiting for its callback.
     pub(crate) fn open_login_for(&mut self, realm_url: &str) {
         let login = &mut self.login;
         login.error = None;

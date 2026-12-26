@@ -79,5 +79,6 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
 
   Both apps were signed in to the same Docker Zulip `13.5-0` server, in headless Sway with GPU rendering. Piluz showed a Conversation with 2 messages and Zulip desktop its Inbox. On macOS only the download sizes of Zulip desktop are recorded, in the first table; its installed size is not measured.
 - [ ] Download the artifacts and run `sha256sum -c SHA256SUMS.txt`.
-- [ ] Add the repository URL to `README.md`.
+- [x] Add the repository URL to `README.md` (2026-12-26).
+- [ ] Confirm `https://piluz.app`, `https://github.com/lautalom/piluz/releases`, and `https://github.com/lautalom/piluz/issues` load signed out, and run `appstreamcli validate packaging/linux/app.piluz.client.metainfo.xml` without `--no-net`.
 - [ ] Publish the draft release.
