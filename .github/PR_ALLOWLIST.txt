@@ -1,0 +1,4 @@
+# GitHub usernames allowed to open pull requests on this repository.
+# One username per line (case-insensitive). Blank lines and # comments are ignored.
+# The repository owner is always allowed even if not listed here.
+lautalom

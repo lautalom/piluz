@@ -1,0 +1,76 @@
+name: close-unauthorized-prs
+
+on:
+  pull_request_target:
+    types: [opened, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: close-unauthorized-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  check-pr-author:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - name: Close unauthorized pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          pr_state="$(jq -r '.pull_request.state // ""' "$GITHUB_EVENT_PATH")"
+          if [[ "$pr_state" != "open" ]]; then
+            echo "PR is not open (state=$pr_state); skipping."
+            exit 0
+          fi
+
+          pr_number="$(jq -r '.pull_request.number // ""' "$GITHUB_EVENT_PATH")"
+          pr_author="$(jq -r '.pull_request.user.login // ""' "$GITHUB_EVENT_PATH")"
+          pr_assoc="$(jq -r '.pull_request.author_association // ""' "$GITHUB_EVENT_PATH")"
+          repo="$(jq -r '.repository.full_name // ""' "$GITHUB_EVENT_PATH")"
+          has_approved_label="$(jq -r 'any(.pull_request.labels[]?; .name == "approved-pr")' "$GITHUB_EVENT_PATH")"
+
+          if [[ ! "$pr_number" =~ ^[0-9]+$ ]] || [[ -z "$repo" ]]; then
+            echo "Missing PR number or repository name in event payload." >&2
+            exit 1
+          fi
+
+          if [[ "$pr_assoc" == "OWNER" ]]; then
+            echo "Allowed PR #$pr_number: repository owner."
+            exit 0
+          fi
+
+          if [[ "$has_approved_label" == "true" ]]; then
+            echo "Allowed PR #$pr_number: has approved-pr label."
+            exit 0
+          fi
+
+          pr_author_lc="${pr_author,,}"
+          allowlist=".github/PR_ALLOWLIST.txt"
+          if [[ -f "$allowlist" ]]; then
+            while IFS= read -r line || [[ -n "$line" ]]; do
+              line="${line%$'\r'}"
+              line="${line%%#*}"
+              line="${line#"${line%%[![:space:]]*}"}"
+              line="${line%"${line##*[![:space:]]}"}"
+              [[ -z "$line" ]] && continue
+              entry_lc="${line,,}"
+              if [[ "$entry_lc" == "$pr_author_lc" ]]; then
+                echo "Allowed PR #$pr_number: author is in $allowlist."
+                exit 0
+              fi
+            done <"$allowlist"
+          fi
+
+          comment="Piluz does not accept unsolicited pull requests, so this PR was closed automatically. Report bugs in Issues or post feature ideas in Discussions. See CONTRIBUTING.md for details."
+          gh pr close "$pr_number" --repo "$repo" --comment "$comment"
