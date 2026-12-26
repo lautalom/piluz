@@ -280,13 +280,6 @@ impl AppHost {
         self.url_opener = Some(opener);
     }
 
-    /// Draws the views in the catalog locale that best matches `langs`, most wanted first.
-    pub fn set_languages(&mut self, langs: &[String]) {
-        self.view.set_locale_from_languages(langs);
-        // Names the projection builds follow the locale only when it runs again.
-        self.view.sync_from_app_state(&self.app_state);
-    }
-
     pub(super) fn open_in_browser(&self, url: &Url) -> bool {
         match &self.url_opener {
             Some(open) => open(url),

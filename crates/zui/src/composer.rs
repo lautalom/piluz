@@ -16,7 +16,7 @@ use rune::{
 };
 use zmodel::{
     AccountId, AccountState, AppState, ChannelId, ConnectionState, ConversationKey, DraftKey,
-    DraftText, MessageId, SendState, UiAction, UploadState,
+    DraftText, MessageId, SendState, UiAction, UploadState, UserId,
 };
 
 use crate::autocomplete::{
@@ -285,6 +285,15 @@ fn build_sources(acct: &AccountState, tr: Tr) -> AutocompleteSources {
     }
 }
 
+/// A Zulip quote of `text`, which `sender` wrote. The mention is silent. The fence is longer than
+/// any run of backticks in `text`, so a code block in it does not end the quote.
+fn quote_block(sender: &str, sender_id: UserId, text: &str) -> String {
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest.saturating_add(1).max(3));
+    let id = sender_id.0;
+    format!("@_**{sender}|{id}** said:\n{fence}quote\n{text}\n{fence}\n")
+}
+
 impl PiluzViewState {
     /// The Draft the composer writes to, if any.
     pub fn active_draft_key(&self) -> Option<DraftKey> {
@@ -440,6 +449,33 @@ impl PiluzViewState {
         self.composer.body.replace_text_recorded(text);
         self.composer.body.set_caret(caret);
         self.collect_composer_edits();
+    }
+
+    /// Whether a message on screen can be quoted: there is a Draft to put the quote in.
+    pub(crate) fn can_quote(&self) -> bool {
+        self.composer.mode.is_some() && !self.hides_composer()
+    }
+
+    /// Adds the active Account's message `id` to the end of the Draft as a quote, on a line of its
+    /// own, as an undoable step. Returns whether it did.
+    pub(crate) fn quote_message(&mut self, id: MessageId) -> bool {
+        if !self.can_quote() {
+            return false;
+        }
+        let Some(m) = self.conversation.messages.iter().find(|m| m.is_own(id)) else {
+            return false;
+        };
+        let quote = quote_block(&m.sender, m.sender_id, &m.body.plain_text());
+        let mut text = self.composer.body.text.clone();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&quote);
+        let end = text.len();
+        self.composer.body.replace_text_recorded(text);
+        self.composer.body.set_caret(end);
+        self.collect_composer_edits();
+        true
     }
 
     /// Queues `SendDraft` for the active Draft when it holds more than whitespace.
@@ -898,7 +934,7 @@ pub(crate) fn signed_out_banner<S: HasViewState>(p: &Palette, v: &PiluzViewState
 
 /// Moves focus to the composer's text. Clicking a button takes focus away from it, and keys
 /// typed after that run the window's single-key shortcuts.
-fn focus_body(tx: &mut Tx) {
+pub(crate) fn focus_body(tx: &mut Tx) {
     tx.focus_in("composer", "body", false);
 }
 

@@ -15,10 +15,10 @@ use zapi::{
     ZulipEvent, build_sso_login_url, encrypt_sso_api_key, parse_sso_callback,
 };
 use zmodel::{
-    AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionState, ConversationKey,
-    CrossOrgHit, DmPreview, DraftKey, DraftText, EditMessageState, Effect, LocalMessageUpdate,
-    MessageId, MessageView, ModelInput, QueueReset, SendState, SidebarChange, UiAction, UserId,
-    UserPresence, UserSummary, parse_search_query, reduce,
+    AccountId, AccountState, ActiveView, AppState, ChannelId, ChannelSummary, ConnectionState,
+    ConversationKey, CrossOrgHit, DmPreview, DraftKey, DraftText, EditMessageState, Effect,
+    LocalMessageUpdate, MessageId, MessageView, ModelInput, QueueReset, SendState, SidebarChange,
+    UiAction, UserId, UserPresence, UserSummary, parse_search_query, reduce,
 };
 use zplatform::logging::{TRUNCATED, build_redacting_subscriber, make_redacting_writer};
 use zstore::{AccountIndexEntry, StoredMessage};
@@ -1156,6 +1156,10 @@ fn the_inbox_and_its_people_never_reach_the_log() {
     let mut view = zui::PiluzViewState::from_app_state(&app);
     let row = view.sidebar.direct_messages.first().expect("a DM row");
     assert_eq!(row.preview_text.as_deref(), Some("launch codes: swordfish"));
+    assert_eq!(
+        row.preview_snippet.as_deref(),
+        Some("launch codes: swordfish")
+    );
     assert_eq!(row.avatar_url.as_deref(), Some(AVATAR));
     assert_debug_and_log_clean(row, &forbidden, "has_preview: true");
     let mut people = view.sidebar.people.iter();
@@ -1175,4 +1179,41 @@ fn the_inbox_and_its_people_never_reach_the_log() {
     view.org_icons.insert(account, pixels);
     assert_debug_and_log_clean(&view, &forbidden, "dm_inbox_search_len: 8");
     assert_debug_and_log_clean(&view, &forbidden, "org_icons: 1");
+}
+
+/// The sidebar's filter, "Browse channels" and its search, and the settings.
+#[test]
+fn channel_filters_and_the_channel_browser_never_reach_the_log() {
+    let forbidden = ["swordfish", "launch", "mandrake", "wolfsbane"];
+    let account = AccountId("acct-1".to_owned());
+    let mut app = AppState::default();
+    let mut acct = AccountState::new(account.clone(), "https://zune.test");
+    acct.connection = ConnectionState::Connected;
+    acct.channels.insert(
+        ChannelId(5),
+        ChannelSummary {
+            id: ChannelId(5),
+            name: "swordfish".to_owned(),
+            subscribed: false,
+            muted: false,
+            pinned: false,
+            color: None,
+            description: "launch codes".to_owned(),
+            invite_only: true,
+        },
+    );
+    app.active_account = Some(account);
+    app.accounts.push(acct);
+
+    let mut view = zui::PiluzViewState::from_app_state(&app);
+    let row = view.all_channels.first().expect("a Channel to browse");
+    assert_eq!(row.description, "launch codes");
+    assert_debug_and_log_clean(row, &forbidden, "description_len: 12");
+    let mut browser = zui::ChannelBrowserState::default();
+    browser.search.replace_text("mandrake");
+    assert_debug_and_log_clean(&browser, &forbidden, "search_len: 8");
+    view.channel_browser = Some(browser);
+    view.sidebar_channel_filter.replace_text("wolfsbane");
+    assert_debug_and_log_clean(&view, &forbidden, "sidebar_channel_filter_len: 9");
+    assert_debug_and_log_clean(&view, &forbidden, "search_len: 8");
 }

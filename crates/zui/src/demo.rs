@@ -13,7 +13,7 @@ use zmodel::{
     TypingEntry, UserId, UserPresence, UserSummary, WidgetView,
 };
 
-use crate::{PiluzViewState, SsoMethodItem, UpdateInstall, UpdateNotice};
+use crate::{ChannelBrowserState, PiluzViewState, SsoMethodItem, UpdateInstall, UpdateNotice};
 
 /// The demo Organization's URL; every relative URL in the demo HTML resolves against it.
 pub const DEMO_REALM: &str = "https://chat.zune.test/";
@@ -444,6 +444,68 @@ pub fn demo_daily_driver_app_state() -> AppState {
     app
 }
 
+/// [`demo_daily_driver_app_state`] with a Channel of ten Topics, two muted Channels, a private one,
+/// and three that the user has not joined, for the `sidebar-channels`, `channel-browser`, and
+/// `settings` scenes.
+pub fn demo_channels_app_state() -> AppState {
+    let mut app = demo_daily_driver_app_state();
+    let acct = &mut app.accounts[0];
+    let more = [
+        (
+            21,
+            "random",
+            "#e79ab5",
+            "Lunch, music, and pictures of pets.",
+        ),
+        (22, "build-logs", "#c2c2c2", "Posted by the CI bot."),
+        (23, "leads", "#f4ae55", "Planning for team leads."),
+        (
+            24,
+            "events",
+            "#95a5fd",
+            "Meetups, talks, and the yearly retreat. Say hi if you want to help.",
+        ),
+        (
+            25,
+            "françois-interne",
+            "#a47462",
+            "Interne au bureau de Lyon",
+        ),
+        (26, "support", "#53a063", ""),
+    ];
+    for (id, name, color, description) in more {
+        let (id, mut row) = channel(ChannelId(id), name, color, false);
+        row.description = description.to_owned();
+        row.muted = matches!(name, "random" | "build-logs");
+        row.invite_only = name == "leads";
+        row.subscribed = row.muted || row.invite_only;
+        acct.unread.set_channel_muted(id, row.muted);
+        acct.channels.insert(id, row);
+    }
+    if let Some(general) = acct.channels.get_mut(&GENERAL) {
+        general.description = "Everything that fits nowhere else.".to_owned();
+    }
+    let topics = [
+        "release checklist",
+        "hiring",
+        "office moves",
+        "metrics dashboard",
+        "retrospective",
+        "travel",
+        "onboarding notes",
+    ];
+    for (id, name) in (80..90).rev().zip(topics) {
+        acct.note_topic(GENERAL, name, MessageId(id));
+    }
+    acct.apply_topics(
+        ChannelId(21),
+        vec![topic("lunch spots", 88), topic("pets", 70)],
+    );
+    acct.apply_topics(ChannelId(22), vec![topic("main", 87)]);
+    acct.apply_topics(ChannelId(23), vec![topic("roadmap", 86)]);
+    app
+}
+
 /// The other people in [`demo_dm_inbox_app_state`]: name, seconds since they were active, and
 /// seconds since a client of theirs was connected.
 const DEMO_PEOPLE: [(u64, &str, i64, i64); 9] = [
@@ -747,6 +809,34 @@ impl PiluzViewState {
     /// The Inbox with no Direct Message open, for the `dm-inbox-empty` scene.
     pub fn demo_dm_inbox_empty() -> Self {
         Self::demo_dm_view(ActiveView::Inbox { selected: None })
+    }
+
+    /// [`demo_channels_app_state`] for the `sidebar-channels` scene, with only `general` expanded.
+    pub fn demo_channels() -> Self {
+        let mut view = Self::from_app_state(&demo_channels_app_state()).with_demo_clock();
+        view.toggle_channel(DESIGN);
+        view.toggle_channel(ChannelId(23));
+        view
+    }
+
+    /// "Browse channels" for the `channel-browser` scene: one Channel is being joined, and the
+    /// question about leaving the private one is open.
+    pub fn demo_channel_browser() -> Self {
+        let mut view = Self::demo_channels();
+        view.channel_browser = Some(ChannelBrowserState {
+            pending_join: [ChannelId(24)].into(),
+            confirm_leave: Some(ChannelId(23)),
+            ..ChannelBrowserState::default()
+        });
+        view
+    }
+
+    /// The Settings dialog for the `settings` scene.
+    pub fn demo_settings() -> Self {
+        let mut view = Self::demo_channels();
+        view.notifications_muted = true;
+        view.show_settings = true;
+        view
     }
 
     /// The Unread view, for the `unread` scene.

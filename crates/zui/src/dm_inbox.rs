@@ -3,11 +3,12 @@
 //! With at least [`DM_SPLIT_MIN_WIDTH`] beside the sidebar the list and the thread share the pane.
 //! With less they take turns, and the thread's header has a way back to the list.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 use rune::{
-    Align, Color, Direction, El, Pixels, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, row, text,
-    text_input,
+    Align, Color, Direction, El, GrowthSpec, Pixels, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el,
+    row, text, text_input,
 };
 use rune_i18n::{DateSkeleton, TimeZone};
 use zmodel::{AccountState, ActiveView, ConversationKey, PresenceStatus, UiAction, UserId};
@@ -22,18 +23,22 @@ use crate::state::{
     PiluzViewState, SIDEBAR_PEOPLE_CAP, group_initials, initials, only_person,
 };
 use crate::theme::{
-    BODY, BODY_STRONG, DM_LIST_WIDTH, DM_SPLIT_MIN_WIDTH, HEADER_HEIGHT, HEADING, Palette,
+    self, BODY, BODY_STRONG, DM_LIST_WIDTH, DM_SPLIT_MIN_WIDTH, HEADER_HEIGHT, HEADING, Palette,
     RAIL_WIDTH, SECTION, SIDEBAR_WIDTH, SMALL, TITLE,
 };
 use crate::view::{
     badge_count, civil_time, current_unix_secs, empty_state, go_to_conversation, message_list,
-    name_for, open_conversation, pane_overlays, push_action, with_unread,
+    name_for, open_dm, pane_overlays, push_action, with_unread,
 };
 use crate::virtual_views::toggle_button;
 
 /// Key of the search field over the list.
 pub(crate) const DM_INBOX_SEARCH: &str = "dm-inbox-search";
 
+/// Height of a Direct Message or a person in the list.
+const LIST_ROW_HEIGHT: f32 = 56.0;
+/// Height of the label over the people in the list.
+const LIST_HEADING_HEIGHT: f32 = 36.0;
 /// Side of an avatar in the list and in the thread's header.
 const LIST_AVATAR: f32 = 36.0;
 const HEADER_AVATAR: f32 = 32.0;
@@ -232,29 +237,66 @@ impl PiluzViewState {
             self.ranked_people(me, dms, |user| query.rank(&user.full_name, name_match))
         };
         people.truncate(DM_INBOX_PEOPLE_CAP);
-        self.dm_inbox_people = self.person_rows(me, dms, &people);
+        let people = self.person_rows(me, dms, &people);
+        self.dm_inbox_people = people;
+        self.dm_inbox_matches = self.find_dms();
     }
 
-    /// The Direct Messages the Inbox lists: those whose participants or preview match the search,
-    /// and with `dm_inbox_unread_only` on, only those with unread messages and the open one, which
-    /// would otherwise leave the list as it is read.
-    pub(crate) fn dm_inbox_rows(&self) -> Vec<&DmRow> {
+    /// The Direct Messages the Inbox lists, by index: those whose participants or newest message
+    /// match the search, and with `dm_inbox_unread_only` on, only those with unread messages and
+    /// the open one, which would otherwise leave the list as it is read. Who wrote the newest
+    /// message does not count, or "you" would find every answer of the user's own.
+    fn find_dms(&self) -> Vec<usize> {
         let text = self.dm_inbox_search.text.trim();
         let query = (!text.is_empty()).then(|| SearchQuery::new(text));
         let contains = |text: &str, query: &str| text.contains(query).then_some(());
         self.sidebar
             .direct_messages
             .iter()
-            .filter(|dm| !self.dm_inbox_unread_only || dm.unread > 0 || dm.active)
-            .filter(|dm| {
+            .enumerate()
+            .filter(|(_, dm)| !self.dm_inbox_unread_only || dm.unread > 0 || dm.active)
+            .filter(|(_, dm)| {
                 query.as_ref().is_none_or(|query| {
-                    [Some(dm.label.as_str()), dm.preview_text.as_deref()]
+                    [Some(dm.label.as_str()), dm.preview_snippet.as_deref()]
                         .into_iter()
                         .flatten()
                         .any(|text| query.rank(text, contains).is_some())
                 })
             })
+            .map(|(i, _)| i)
             .collect()
+    }
+
+    /// The Direct Messages the Inbox lists, as [`PiluzViewState::refresh_dm_inbox`] found them.
+    pub(crate) fn dm_inbox_rows(&self) -> impl Iterator<Item = &DmRow> {
+        self.dm_inbox_matches
+            .iter()
+            .filter_map(|&i| self.sidebar.direct_messages.get(i))
+    }
+
+    /// What row `i` of the Inbox's list holds.
+    fn dm_inbox_item(&self, i: usize) -> Option<ListItem<'_>> {
+        let dms = self.dm_inbox_matches.len();
+        if let Some(&at) = self.dm_inbox_matches.get(i) {
+            return self.sidebar.direct_messages.get(at).map(ListItem::Dm);
+        }
+        let after = i.checked_sub(dms.max(1));
+        match after {
+            None => Some(ListItem::NoDms),
+            Some(_) if !self.dm_inbox_lists_people() => None,
+            Some(0) => Some(ListItem::PeopleHeading),
+            Some(n) => self.dm_inbox_people.get(n - 1).map(ListItem::Person),
+        }
+    }
+
+    /// How many rows the Inbox's list has.
+    fn dm_inbox_item_count(&self) -> usize {
+        let people = if self.dm_inbox_lists_people() {
+            1 + self.dm_inbox_people.len()
+        } else {
+            0
+        };
+        self.dm_inbox_matches.len().max(1) + people
     }
 
     /// Whether the Inbox lists people under the Direct Messages. Without a search nobody there has
@@ -296,6 +338,7 @@ impl PiluzViewState {
                 .filter(|_| !self.sidebar.presence_disabled)
                 .map(|u| u.presence),
             preview_text: None,
+            preview_snippet: None,
             last_timestamp: None,
         })
     }
@@ -305,7 +348,6 @@ impl PiluzViewState {
         if !matches!(self.active_view, Some(ActiveView::Inbox { .. })) {
             return Vec::new();
         }
-        let rows = self.dm_inbox_rows();
         let people: &[PersonRow] = if self.dm_inbox_lists_people() {
             &self.dm_inbox_people
         } else {
@@ -315,7 +357,7 @@ impl PiluzViewState {
             .and_then(|dm| dm.avatar_url)
             .into_iter()
             .chain(
-                rows.iter()
+                self.dm_inbox_rows()
                     .take(DM_INBOX_RECENT_AVATAR_CAP)
                     .filter_map(|dm| dm.avatar_url.clone()),
             )
@@ -361,6 +403,16 @@ impl PiluzViewState {
         self.dm_inbox_search.replace_text(String::new());
         self.refresh_dm_inbox();
     }
+}
+
+/// A row of the Inbox's list.
+#[derive(Clone, Copy)]
+enum ListItem<'a> {
+    Dm(&'a DmRow),
+    /// Says why there are no Direct Messages.
+    NoDms,
+    PeopleHeading,
+    Person(&'a PersonRow),
 }
 
 /// What the rail and the sidebar take from the window's width.
@@ -502,7 +554,7 @@ fn list_row(p: &Palette, key: String, label: String, active: bool) -> El {
         .label(label)
         .checked(active)
         .w_full()
-        .h(56.0)
+        .h(LIST_ROW_HEIGHT)
         .shrink_by(0.0)
         .px(12.0)
         .gap(10.0)
@@ -572,7 +624,7 @@ fn dm_row<S: HasViewState>(
         )
         .children(unread_pill(p, dm.unread));
     list_row(p, format!("dm-inbox-row-{i}"), label, dm.active)
-        .on_press(open_conversation::<S>(dm.key.clone()))
+        .on_press(open_dm::<S>(dm.key.clone()))
         .child(avatar_circle(
             p,
             pixels,
@@ -617,7 +669,7 @@ fn person_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, person: &PersonR
         label,
         person.active,
     )
-    .on_press(open_conversation::<S>(person.dm_key.clone()))
+    .on_press(open_dm::<S>(person.dm_key.clone()))
     .child(avatar_circle(
         p,
         pixels,
@@ -671,15 +723,16 @@ fn search_text<S: HasViewState>(s: &mut S) -> &mut TextEdit {
 }
 
 /// Return in the search opens the first row below it.
-fn submit_search<S: HasViewState>(s: &mut S, _tx: &mut Tx) {
+fn submit_search<S: HasViewState>(s: &mut S, tx: &mut Tx) {
     let v = s.view_state_mut();
     if v.dm_inbox_search.text.trim().is_empty() {
         return;
     }
-    let dm = v.dm_inbox_rows().first().map(|dm| dm.key.clone());
+    let dm = v.dm_inbox_rows().next().map(|dm| dm.key.clone());
     let person = v.dm_inbox_people.first().map(|p| p.dm_key.clone());
     if let Some(key) = dm.or(person) {
         go_to_conversation(v, key);
+        tx.focus_when_shown_in("composer", "body", false);
     }
 }
 
@@ -784,64 +837,66 @@ fn list_header<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .child(filter)
 }
 
-/// The list of Direct Messages, then people to start one with.
-fn dm_list_pane<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+fn list_item_key<S: HasViewState>(s: &S, i: usize) -> Cow<'_, str> {
+    match s.view_state().dm_inbox_item(i) {
+        Some(ListItem::Dm(_)) => Cow::Owned(format!("dm-inbox-row-{i}")),
+        Some(ListItem::NoDms) => Cow::Borrowed("dm-inbox-no-rows"),
+        Some(ListItem::PeopleHeading) => Cow::Borrowed("dm-inbox-people"),
+        Some(ListItem::Person(person)) => Cow::Owned(format!("dm-inbox-person-{}", person.id.0)),
+        None => Cow::Owned(format!("dm-inbox-gone-{i}")),
+    }
+}
+
+fn list_item<S: HasViewState>(s: &S, i: usize, now_secs: i64) -> El {
+    let v = s.view_state();
+    let p = theme::dark();
     let tr = v.tr();
-    let now_secs = v.timestamp_now_secs.unwrap_or_else(current_unix_secs);
-    let rows = v.dm_inbox_rows();
-    let dms = if rows.is_empty() {
-        let why = if !v.dm_inbox_search.text.trim().is_empty() {
-            t!(tr, "dm_inbox.no_matches")
-        } else if v.dm_inbox_unread_only {
-            t!(tr, "dm_inbox.no_unread")
-        } else {
-            t!(tr, "sidebar.no_dms")
-        };
-        text(why)
-            .key("dm-inbox-no-rows")
-            .role("status")
-            .font(BODY)
-            .color(p.text_muted)
-            .w_full()
-            .wrap()
-            .px(12.0)
-            .py(14.0)
-    } else {
-        col()
-            .key("dm-inbox-dms")
-            .role("group")
-            .label(t!(tr, "dm_inbox.list"))
-            .w_full()
-            .shrink_by(0.0)
-            .children(
-                rows.iter()
-                    .enumerate()
-                    .map(|(i, dm)| dm_row::<S>(p, v, i, dm, now_secs)),
-            )
-    };
-    let people = v.dm_inbox_lists_people().then(|| {
-        col()
+    match v.dm_inbox_item(i) {
+        Some(ListItem::Dm(dm)) => dm_row::<S>(&p, v, i, dm, now_secs),
+        Some(ListItem::Person(person)) => person_row::<S>(&p, v, person),
+        Some(ListItem::PeopleHeading) => row()
             .key("dm-inbox-people")
-            .role("group")
-            .label(t!(tr, "dm_picker.list"))
             .w_full()
-            .shrink_by(0.0)
+            .h(LIST_HEADING_HEIGHT)
+            .px(12.0)
+            .pt(8.0)
+            .center_y()
             .child(
                 text(t!(tr, "dm_picker.list"))
                     .key("label")
                     .role("heading")
                     .font(BODY_STRONG)
                     .color(p.text_muted)
-                    .px(12.0)
-                    .pt(14.0)
-                    .pb(4.0),
-            )
-            .children(
-                v.dm_inbox_people
-                    .iter()
-                    .map(|person| person_row::<S>(p, v, person)),
-            )
-    });
+                    .min_w(0.0)
+                    .truncate(),
+            ),
+        Some(ListItem::NoDms) => {
+            let why = if !v.dm_inbox_search.text.trim().is_empty() {
+                t!(tr, "dm_inbox.no_matches")
+            } else if v.dm_inbox_unread_only {
+                t!(tr, "dm_inbox.no_unread")
+            } else {
+                t!(tr, "sidebar.no_dms")
+            };
+            text(why)
+                .key("dm-inbox-no-rows")
+                .role("status")
+                .font(BODY)
+                .color(p.text_muted)
+                .w_full()
+                .wrap()
+                .px(12.0)
+                .py(14.0)
+        }
+        None => el().h(0.0),
+    }
+}
+
+/// The list of Direct Messages, then people to start one with. Only the rows near the ones on
+/// screen are built.
+fn dm_list_pane<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let tr = v.tr();
+    let now_secs = v.timestamp_now_secs.unwrap_or_else(current_unix_secs);
     col()
         .key("dm-list")
         .role("region")
@@ -860,9 +915,21 @@ fn dm_list_pane<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .w_full()
-                .pb(12.0)
-                .child(dms)
-                .children(people),
+                .child(
+                    col()
+                        .key("dm-inbox-rows")
+                        .role("group")
+                        .label(t!(tr, "dm_inbox.list"))
+                        .w_full()
+                        .pb(12.0)
+                        .growth(GrowthSpec::default())
+                        .virtual_rows::<S>(
+                            v.dm_inbox_item_count(),
+                            LIST_ROW_HEIGHT,
+                            list_item_key::<S>,
+                            move |s: &S, i| list_item::<S>(s, i, now_secs),
+                        ),
+                ),
         )
 }
 
@@ -951,9 +1018,9 @@ fn start_conversation<S: HasViewState>(p: &Palette, tr: Tr) -> El {
         )
 }
 
-/// A button in the thread's header that gives way, its text cut, when the pane is narrow. Its
+/// A button in the header of a thread or Conversation that gives way, its text cut, when the pane is narrow. Its
 /// accessible name and tooltip stay whole.
-fn header_button(p: &Palette, key: &'static str, label: &str, a11y: &str) -> El {
+pub(crate) fn header_button(p: &Palette, key: &'static str, label: &str, a11y: &str) -> El {
     el().key(key)
         .role("button")
         .label(a11y.to_owned())

@@ -12,15 +12,21 @@ use zmodel::{
 };
 use zrender::{Block, Inline, RenderDoc};
 
+use crate::channel_browser::{BrowseChannelRow, ChannelBrowserState, project_channels};
 use crate::composer::{ComposerMode, ComposerState, EditBoxState, EmojiPickerState, PendingUpload};
 use crate::dm_picker::{DmPickerState, DmPickerUser};
 use crate::emoji::EmojiEntry;
 use crate::i18n::{self, DEFAULT_LOCALE, Tr, t};
 use crate::render_doc::{INLINE_IMAGE_MAX, LINK_THUMB, UNKNOWN_IMAGE, fit_within};
+use crate::settings::SettingsChange;
 use crate::theme::IMAGE_MAX;
 
-/// Topics listed per Channel in the sidebar, most recent first.
+/// Topics kept per Channel for the sidebar, most recent first. Its filter searches all of them.
 pub const SIDEBAR_TOPIC_CAP: usize = 50;
+
+/// Topics the sidebar lists per Channel until the user asks for all of them. The open one is
+/// listed as well when it is older.
+pub const SIDEBAR_TOPIC_PREVIEW: usize = 5;
 
 /// People listed in the sidebar.
 pub const SIDEBAR_PEOPLE_CAP: usize = 50;
@@ -105,6 +111,7 @@ pub struct ChannelRow {
     pub color: Option<String>,
     /// False when the user collapsed the Channel's Topic list.
     pub expanded: bool,
+    /// At most [`SIDEBAR_TOPIC_CAP`], most recent first.
     pub topics: Vec<TopicRow>,
 }
 
@@ -128,6 +135,8 @@ pub struct DmRow {
     /// The newest message on one line, after "You: " or, in a group, its sender's name. `None`
     /// until one is loaded and for a message without text.
     pub preview_text: Option<String>,
+    /// `preview_text` without the name before it, which the Inbox's search reads.
+    pub preview_snippet: Option<String>,
     /// When the newest message was sent, in Unix seconds.
     pub last_timestamp: Option<i64>,
 }
@@ -813,6 +822,29 @@ pub struct PiluzViewState {
     /// The people under the Direct Messages in the Inbox, at most [`DM_INBOX_PEOPLE_CAP`]: those
     /// the search finds, or without a search, everyone who has no recent Direct Message.
     pub dm_inbox_people: Vec<PersonRow>,
+    /// The Direct Messages the Inbox lists, by index into `sidebar.direct_messages`. Found once per
+    /// change of the search, so that drawing a few rows does not search all of them again.
+    pub(crate) dm_inbox_matches: Vec<usize>,
+    /// Channels whose sidebar row lists all its Topics instead of the newest
+    /// [`SIDEBAR_TOPIC_PREVIEW`], by Account.
+    pub expanded_all_topics: BTreeMap<AccountId, BTreeSet<ChannelId>>,
+    /// Accounts whose muted Channels are unfolded in the sidebar. Missing means folded.
+    pub muted_channels_expanded: BTreeMap<AccountId, bool>,
+    /// The field over the sidebar's Channels, which filters them and their Topics.
+    pub sidebar_channel_filter: TextEdit,
+    /// Every Channel the "Browse channels" dialog lists, by name: subscribed or not, without the
+    /// archived ones.
+    pub all_channels: Vec<BrowseChannelRow>,
+    /// The open "Browse channels" dialog.
+    pub channel_browser: Option<ChannelBrowserState>,
+    /// The Settings dialog is open.
+    pub show_settings: bool,
+    /// Piluz shows no desktop notifications. `app` keeps it in step with its saved settings.
+    pub notifications_muted: bool,
+    /// The catalog locale the user picked in Settings, or `None` to follow the system.
+    pub locale_choice: Option<String>,
+    /// Settings the user changed, waiting for `app` to apply and save them.
+    pub pending_settings: Vec<SettingsChange>,
     /// Absolute avatar URLs by the URL the server sent, for the Account in `avatar_realm`.
     /// Resolving thousands of them on every event would take milliseconds.
     pub(crate) avatar_urls: HashMap<String, Option<String>>,
@@ -932,6 +964,16 @@ impl Default for PiluzViewState {
             dm_inbox_search: TextEdit::default(),
             dm_inbox_unread_only: false,
             dm_inbox_people: Vec::new(),
+            dm_inbox_matches: Vec::new(),
+            expanded_all_topics: BTreeMap::new(),
+            muted_channels_expanded: BTreeMap::new(),
+            sidebar_channel_filter: TextEdit::default(),
+            all_channels: Vec::new(),
+            channel_browser: None,
+            show_settings: false,
+            notifications_muted: false,
+            locale_choice: None,
+            pending_settings: Vec::new(),
             avatar_urls: HashMap::new(),
             avatar_realm: String::new(),
             feed_loading: false,
@@ -1044,6 +1086,19 @@ impl fmt::Debug for PiluzViewState {
             .field("dm_inbox_search_len", &self.dm_inbox_search.text.len())
             .field("dm_inbox_unread_only", &self.dm_inbox_unread_only)
             .field("dm_inbox_people", &self.dm_inbox_people.len())
+            .field("dm_inbox_matches", &self.dm_inbox_matches.len())
+            .field("expanded_all_topics", &self.expanded_all_topics)
+            .field("muted_channels_expanded", &self.muted_channels_expanded)
+            .field(
+                "sidebar_channel_filter_len",
+                &self.sidebar_channel_filter.text.len(),
+            )
+            .field("all_channels", &self.all_channels.len())
+            .field("channel_browser", &self.channel_browser)
+            .field("show_settings", &self.show_settings)
+            .field("notifications_muted", &self.notifications_muted)
+            .field("locale_choice", &self.locale_choice)
+            .field("pending_settings", &self.pending_settings)
             .field("feed_loading", &self.feed_loading)
             .field("search_is_local", &self.search_is_local)
             .field("search_ignored_operators", &self.search_ignored_operators)
@@ -1179,12 +1234,19 @@ impl PiluzViewState {
         }
     }
 
-    /// Opens the login form, closing the Direct Message picker and a question about removing an
+    /// Opens the login form, closing the dialogs over the window and a question about removing an
     /// Organization.
     pub fn open_login(&mut self) {
         self.login.open = true;
-        self.dm_picker = None;
+        self.close_dialogs();
         self.confirm_remove = None;
+    }
+
+    /// Closes the Direct Message picker, the "Browse channels" dialog, and Settings.
+    pub fn close_dialogs(&mut self) {
+        self.dm_picker = None;
+        self.channel_browser = None;
+        self.show_settings = false;
     }
 
     /// Opens the login form when no Organization exists, for first start.
@@ -1254,6 +1316,8 @@ impl PiluzViewState {
                 }
             })
             .collect();
+        self.all_channels = app.active().map(project_channels).unwrap_or_default();
+        self.sync_channel_browser();
         self.status = StatusView {
             connection: app.active().map(|a| a.connection).unwrap_or_default(),
             has_accounts: !app.accounts.is_empty(),
@@ -1427,11 +1491,13 @@ impl PiluzViewState {
         });
     }
 
-    /// Drops UI state tied to the Organization being left: the Direct Message picker, search
-    /// text, the Inbox's search and filter, widget drafts, the selected message, and messages seen
-    /// but not yet drained.
+    /// Drops UI state tied to the Organization being left: the Direct Message picker, the "Browse
+    /// channels" dialog, search text, the Inbox's search and filter, the Channel filter, widget
+    /// drafts, the selected message, and messages seen but not yet drained.
     pub(crate) fn clear_virtual_view_ui(&mut self) {
         self.dm_picker = None;
+        self.channel_browser = None;
+        self.sidebar_channel_filter.replace_text(String::new());
         self.dm_inbox_search.replace_text(String::new());
         self.dm_inbox_unread_only = false;
         if !self.search.text.is_empty() {
@@ -1661,6 +1727,11 @@ impl PiluzViewState {
                     presence: person
                         .filter(|_| !acct.presence_disabled)
                         .map(|id| acct.presence_status(id, now_ms)),
+                    preview_snippet: dm
+                        .preview
+                        .as_ref()
+                        .map(|p| p.preview_text.clone())
+                        .filter(|text| !text.is_empty()),
                     preview_text: dm
                         .preview
                         .as_ref()
@@ -1895,13 +1966,13 @@ impl PiluzViewState {
 
     /// Drops images until `media` holds at most `cap` bytes: first those that could never fit,
     /// so that they do not push the others out, then the least recently used off screen, then
-    /// those on screen, then those in the open emoji picker.
+    /// those on screen, then those in the open emoji picker and the avatars of the Inbox's list.
     fn enforce_media_cap(&mut self, cap: usize) {
         let mut total = self.media_bytes();
         if total <= cap {
             return;
         }
-        let picker = self.picker_media();
+        let chrome = self.media_outside_messages();
         let mut images: Vec<(bool, bool, bool, u64, String, usize)> = self
             .media
             .keys()
@@ -1909,7 +1980,7 @@ impl PiluzViewState {
                 let bytes = self.media_size(url);
                 (
                     bytes <= cap,
-                    picker.contains(url),
+                    chrome.contains(url),
                     self.media_on_screen.contains(url),
                     self.media_used.get(url).copied().unwrap_or(0),
                     url.clone(),
@@ -1992,18 +2063,18 @@ impl PiluzViewState {
     }
 
     /// The images dropped for [`MEDIA_BYTE_CAP`] that would stay if they were decoded again:
-    /// those in the open emoji picker, then those on screen, as long as they fit beside the
-    /// images of either kind that are still decoded.
+    /// those in the open emoji picker and the Inbox's list, then those on screen, as long as they
+    /// fit beside the images of either kind that are still decoded.
     fn wanted_over_cap(&self) -> BTreeSet<String> {
         let mut wanted = BTreeSet::new();
         if self.media_over_cap.is_empty() {
             return wanted;
         }
-        let picker = self.picker_media();
+        let chrome = self.media_outside_messages();
         let on_screen: BTreeSet<String> =
-            self.media_on_screen.difference(&picker).cloned().collect();
+            self.media_on_screen.difference(&chrome).cloned().collect();
         let mut total = 0_usize;
-        for urls in [&picker, &on_screen] {
+        for urls in [&chrome, &on_screen] {
             for url in urls {
                 total = total.saturating_add(self.media_size(url));
             }
@@ -2052,6 +2123,14 @@ impl PiluzViewState {
 
     fn picker_media(&self) -> BTreeSet<String> {
         self.picker_media_urls().into_iter().collect()
+    }
+
+    /// The images drawn beside the messages: those in the open emoji picker and the avatars of the
+    /// Inbox's list. They are small, and no message on screen should push them out.
+    fn media_outside_messages(&self) -> BTreeSet<String> {
+        let mut urls = self.picker_media();
+        urls.extend(self.dm_inbox_avatar_urls());
+        urls
     }
 
     /// [`PiluzViewState::referenced_media_urls`], including the images dropped for the cap.
@@ -2510,6 +2589,42 @@ mod tests {
             overlapping: i..i + 1,
             fully_visible: i..i + 1,
         }
+    }
+
+    /// Eleven photos of 1280x1280 are 69 MiB, over [`MEDIA_BYTE_CAP`].
+    #[test]
+    fn photos_in_the_thread_leave_the_inbox_its_avatars() {
+        let mut view = view_with_images(11);
+        view.active_view = PiluzViewState::demo_dm_inbox().active_view;
+        view.sidebar = PiluzViewState::demo_dm_inbox().sidebar;
+        view.refresh_dm_inbox();
+        view.dm_inbox_people.clear();
+        for (i, dm) in view.sidebar.direct_messages.iter_mut().enumerate() {
+            dm.avatar_url = Some(format!("avatar-{i}"));
+        }
+        let avatars = view.dm_inbox_avatar_urls();
+        assert!(avatars.len() >= 6, "{avatars:?}");
+        for url in &avatars {
+            view.insert_media(url.clone(), square(80), 0);
+        }
+        for i in 1..=11 {
+            view.note_media_on_screen(&showing(i));
+            view.insert_media(format!("u{i}"), square(1280), 0);
+        }
+        assert!(view.media_bytes() <= MEDIA_BYTE_CAP);
+        for url in &avatars {
+            assert!(view.media.contains_key(url), "{url} in {:?}", kept(&view));
+        }
+        assert!(!view.media.contains_key("u1"), "a photo went");
+
+        // An avatar that was dropped all the same is decoded again before a photo is.
+        view.enforce_media_cap(0);
+        view.note_media_on_screen(&showing(1));
+        let wanted = view.referenced_media_urls();
+        for url in avatars.iter().chain([&"u1".to_owned()]) {
+            assert!(wanted.contains(url), "{url} in {wanted:?}");
+        }
+        assert!(!wanted.contains(&"u2".to_owned()), "off screen");
     }
 
     #[test]

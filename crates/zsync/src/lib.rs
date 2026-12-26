@@ -1137,9 +1137,10 @@ struct Presence {
 
 impl Presence {
     /// Starts reporting for a newly registered queue. A planned replacement goes on where the old
-    /// queue was. Any other queue starts with a report at once. The first one of the supervisor
-    /// says that the user is active, because somebody has just started the app or signed in. Later
-    /// ones follow a lost connection or an expired queue, which nobody has to be there for.
+    /// queue was. Any other queue starts with a report at once, or after the last `Retry-After`. The
+    /// first one of the supervisor says that the user is active, because somebody has just started
+    /// the app or signed in. Later ones follow a lost connection or an expired queue, which nobody
+    /// has to be there for.
     fn begin(&mut self, reg: &RegisterResponse, planned_replacement: bool, config: &SyncConfig) {
         if !std::mem::replace(&mut self.registered_once, true) {
             self.activity_since_ping = true;
@@ -1166,8 +1167,13 @@ impl Presence {
             }
         } else {
             self.last_update_id = registered_at;
-            self.due = Some(now);
+            self.due = Some(self.earliest(now));
         }
+    }
+
+    /// `now`, or the end of the last `Retry-After` if that is later.
+    fn earliest(&self, now: Instant) -> Instant {
+        self.not_before.map_or(now, |at| at.max(now))
     }
 
     /// Reports again after an outage that the queue survived, at once unless the server asked to
@@ -1176,8 +1182,7 @@ impl Presence {
     fn resume(&mut self) {
         self.paused = false;
         if self.due.is_some() {
-            let now = Instant::now();
-            self.due = Some(self.not_before.map_or(now, |at| at.max(now)));
+            self.due = Some(self.earliest(Instant::now()));
         }
     }
 

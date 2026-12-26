@@ -9,6 +9,8 @@
 //! or on a host type that owns one.
 
 mod autocomplete;
+mod channel_browser;
+mod channel_list;
 mod composer;
 mod demo;
 mod dm_inbox;
@@ -18,6 +20,7 @@ mod fold;
 mod i18n;
 mod login;
 mod render_doc;
+mod settings;
 mod shortcuts;
 mod state;
 mod theme;
@@ -29,6 +32,8 @@ mod widget;
 mod a11y_tests;
 #[cfg(test)]
 mod all_org_search_tests;
+#[cfg(test)]
+mod daily_driver_tests;
 #[cfg(test)]
 mod dm_inbox_tests;
 #[cfg(test)]
@@ -52,13 +57,15 @@ pub use autocomplete::{
     AutocompleteSources, Suggestion, Trigger, TriggerKind, WILDCARDS, apply_suggestion,
     clamp_to_boundary, detect_trigger, replace_range, suggestions,
 };
+pub use channel_browser::{BrowseChannelRow, ChannelBrowserState};
 pub use composer::{
     AUTOCOMPLETE_LIMIT, AutocompleteState, ComposerMode, ComposerState, EMOJI_PICKER_LIMIT,
     EditBoxState, EmojiPickerState, EmojiPickerTarget, PendingUpload,
 };
 pub use demo::{
-    DEMO_REALM, DEMO_WRITE_DRAFT, demo_app_state, demo_daily_driver_app_state,
-    demo_dm_inbox_app_state, demo_live_app_state, demo_rtl_app_state, demo_write_app_state,
+    DEMO_REALM, DEMO_WRITE_DRAFT, demo_app_state, demo_channels_app_state,
+    demo_daily_driver_app_state, demo_dm_inbox_app_state, demo_live_app_state, demo_rtl_app_state,
+    demo_write_app_state,
 };
 pub use dm_picker::{DM_PICKER_LIMIT, DmPickerState, DmPickerUser};
 pub use emoji::{CustomEmojiEntry, EmojiEntry, UNICODE_EMOJI, UnicodeEmoji, search_emoji};
@@ -67,12 +74,14 @@ pub use i18n::{
 };
 pub use rune_i18n::TimeZone;
 pub use rune_kit::math::Client as MathClient;
+pub use settings::SettingsChange;
 pub use state::{
     ChannelRow, ConversationView, DM_INBOX_PEOPLE_CAP, DM_INBOX_RECENT_AVATAR_CAP, DmRow,
     HasViewState, HitOrigin, LoginFormState, LoginSubmission, MEDIA_BYTE_CAP, MEDIA_DIMENSIONS_CAP,
     MediaPlaceholder, MessageRow, OrgRailItem, PendingSsoCheck, PendingSsoStart, PersonRow,
-    PiluzViewState, ReactionPill, SIDEBAR_PEOPLE_CAP, SIDEBAR_TOPIC_CAP, SidebarView,
-    SsoMethodItem, StatusView, TopicRow, UnreadRow, UpdateInstall, UpdateNotice, UrlSchemeAction,
+    PiluzViewState, ReactionPill, SIDEBAR_PEOPLE_CAP, SIDEBAR_TOPIC_CAP, SIDEBAR_TOPIC_PREVIEW,
+    SidebarView, SsoMethodItem, StatusView, TopicRow, UnreadRow, UpdateInstall, UpdateNotice,
+    UrlSchemeAction,
 };
 pub use view::view;
 pub use zmodel::UiAction;

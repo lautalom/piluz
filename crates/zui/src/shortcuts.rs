@@ -8,9 +8,10 @@
 //!   handles the chords that must work while typing (`Cmd/Ctrl+1` to `Cmd/Ctrl+9` and
 //!   `Escape`) and the autocomplete popup's keys while the composer body has focus.
 //! - [`layer_key`] is the window's `key_layer`. Rune runs one layer at a time, so a second
-//!   layer elsewhere switches this one off while it is mounted. Only two modals have their
-//!   own: the shortcuts help, and the Direct Message picker, which carries [`layer_key`] too
-//!   because neither of the window's handlers runs behind a modal.
+//!   layer elsewhere switches this one off while it is mounted. Only modals have their own: the
+//!   shortcuts help has a handler for itself, and the Direct Message picker, "Browse channels",
+//!   and Settings carry [`layer_key`] too, because neither of the window's handlers runs behind a
+//!   modal.
 //!   With nothing focused it runs first; with focus inside the window it runs at the window
 //!   boundary, after the focused element passed the key on. It handles the chords above plus
 //!   the single-key shortcuts, and checks [`Tx::text_focused`] and the edit box so typing `i`
@@ -19,6 +20,8 @@
 use rune::{Key, KeyEvent, Tx};
 use zmodel::{ActiveView, ConversationKey, UiAction, VisibilityPolicy};
 
+use crate::channel_browser::cancel_leave;
+use crate::channel_list::escape_channel_filter;
 use crate::composer::{ComposerMode, autocomplete_key, close_emoji_picker};
 use crate::dm_inbox::DM_INBOX_SEARCH;
 use crate::state::{HasViewState, PiluzViewState};
@@ -105,20 +108,32 @@ fn select_account(v: &mut PiluzViewState, index: usize) -> bool {
     };
     let id = org.account_id.clone();
     v.close_login();
-    v.dm_picker = None;
+    v.close_dialogs();
     v.confirm_remove = None;
     v.pending_actions.push(UiAction::SelectAccount(id));
     true
 }
 
-/// Escape closes the innermost open thing: the shortcuts help, the Direct Message picker, the
+/// Escape closes the innermost open thing: the shortcuts help, Settings, the question about leaving
+/// a private Channel, the "Browse channels" dialog it is in, the Direct Message picker, the
 /// question about removing an Organization, a sidebar that covers the Conversation, the emoji
-/// picker, the autocomplete popup, a Delete confirmation, the message edit box, then the search of
-/// the Inbox or of the pane header (cleared, or unfocused when already empty). Returns false when none of those is open, so
-/// Escape keeps its default meaning.
+/// picker, the autocomplete popup, a Delete confirmation, the message edit box, then the Inbox's
+/// search, the sidebar's Channel filter, and the search of the pane header (each cleared, or
+/// unfocused when already empty). Returns false when none of those is open, so Escape keeps its
+/// default meaning.
 fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
     if v.show_shortcuts_help {
         v.show_shortcuts_help = false;
+        return true;
+    }
+    if v.show_settings {
+        v.show_settings = false;
+        return true;
+    }
+    if v.channel_browser.is_some() {
+        if !cancel_leave(v, tx) {
+            v.channel_browser = None;
+        }
         return true;
     }
     if v.dm_picker.is_some() {
@@ -153,9 +168,13 @@ fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
         v.pending_actions.push(UiAction::CancelEditMessage);
         return true;
     }
-    if matches!(v.active_view, Some(ActiveView::Inbox { .. })) {
+    let in_inbox = matches!(v.active_view, Some(ActiveView::Inbox { .. }));
+    if (in_inbox && escape_dm_inbox_search(v, tx)) || escape_channel_filter(v, tx) {
+        return true;
+    }
+    if in_inbox {
         // The header with the message search is not on screen.
-        return escape_dm_inbox_search(v, tx);
+        return false;
     }
     let search_focused = tx.focus_within(SEARCH_INPUT);
     // Escape typed into another field, such as the composer, is that field's.
@@ -226,7 +245,8 @@ pub(crate) fn layer_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) 
     }
     // An open edit box turns them off wherever focus is: it takes focus only once its text has
     // loaded, and it is read-only while a save is in flight, when `Tx::text_focused` is false.
-    if tx.text_focused() || v.login.open || v.dm_picker.is_some() || v.edit_box_shown() {
+    let in_dialog = v.dm_picker.is_some() || v.channel_browser.is_some() || v.show_settings;
+    if tx.text_focused() || v.login.open || in_dialog || v.edit_box_shown() {
         return false;
     }
     match &ev.key {
@@ -253,7 +273,12 @@ fn single_key(v: &mut PiluzViewState, key: &str, shift: bool, tx: &mut Tx) -> bo
         "r" => reply(v, tx),
         "c" => return new_topic(v, tx),
         // With Caps Lock on, `m` alone arrives as `M` too.
-        "M" if shift => return toggle_topic_mute(v),
+        "M" if shift => {
+            let Some(action) = topic_mute_action(v) else {
+                return false;
+            };
+            v.pending_actions.push(action);
+        }
         "?" => v.show_shortcuts_help = !v.show_shortcuts_help,
         _ => return false,
     }
@@ -334,22 +359,21 @@ fn new_topic(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
     true
 }
 
-/// Mutes the open Topic, or unmutes it. In a muted Channel, unmuting a Topic needs the
-/// explicit `Unmuted` policy; elsewhere it goes back to the default.
-fn toggle_topic_mute(v: &mut PiluzViewState) -> bool {
+/// The action that mutes the open Topic, or unmutes it. `None` when no Topic is open. In a muted
+/// Channel, unmuting a Topic needs the explicit `Unmuted` policy; elsewhere it goes back to the
+/// default.
+pub(crate) fn topic_mute_action(v: &PiluzViewState) -> Option<UiAction> {
     let Some(ConversationKey::ChannelTopic { channel_id, topic }) = &v.conversation.key else {
-        return false;
+        return None;
     };
     let policy = match (v.conversation.topic_muted, v.conversation.channel_muted) {
         (false, _) => VisibilityPolicy::Muted,
         (true, true) => VisibilityPolicy::Unmuted,
         (true, false) => VisibilityPolicy::None,
     };
-    let action = UiAction::SetTopicVisibility {
+    Some(UiAction::SetTopicVisibility {
         channel_id: *channel_id,
         topic: topic.clone(),
         policy,
-    };
-    v.pending_actions.push(action);
-    true
+    })
 }

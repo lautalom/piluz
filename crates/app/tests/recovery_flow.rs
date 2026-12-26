@@ -768,9 +768,10 @@ fn a_logo_that_failed_for_a_passing_reason_loads_after_reconnecting() {
     let (bench, _) = Bench::new(1);
     let path = "/user_avatars/2/realm/icon.png";
     bench.server.add_avatar("2/realm/icon.png", gif(8, 1));
+    // Before the registration, the refusal could arrive first, and connecting would ask again.
+    let (mut host, id) = bench.connect();
     bench.server.push_fault_for(path, Fault::Status(503));
     bench.server.set_realm_icon(path, "U");
-    let (mut host, id) = bench.connect();
     wait(&mut host, "the refused download", |_| {
         bench.server.pending_faults() == 0
     });

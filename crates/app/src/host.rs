@@ -5,6 +5,7 @@ mod image_size;
 mod jpeg;
 mod org_icon;
 mod png;
+mod settings;
 mod ship;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -37,7 +38,7 @@ use zplatform::{
     Notifier, PlatformError, SecretStore, StoredCredentials, TrayController, UpdateInfo, Updater,
 };
 use zstore::{
-    AccountIndex, AccountIndexEntry, AccountStore, CachedDmConversation,
+    AccountIndex, AccountIndexEntry, AccountStore, AppSettings, CachedDmConversation,
     DEFAULT_MAX_CACHED_MESSAGES, MediaCache, SidebarSnapshot, StoreError, StoredMessage,
     StoredSubmessage, account_db_path, remove_account_db,
 };
@@ -357,6 +358,9 @@ pub struct AppHost {
     /// Whether clicked links go to the OS opener. Off in tests.
     pub allow_external_open: bool,
     data_dir: Option<PathBuf>,
+    settings: AppSettings,
+    /// The languages the OS lists, most wanted first, for when the user picked none.
+    system_languages: Vec<String>,
     secret_store: Arc<dyn SecretStore>,
     index: Option<AccountIndex>,
     accounts: BTreeMap<AccountId, AccountRes>,
@@ -392,10 +396,13 @@ pub struct AppHost {
     /// The typing deadline (model time) the pending wakeup timer is set for, and the handle
     /// that cancels it.
     typing_wakeup: Option<(u64, tokio::task::AbortHandle)>,
-    /// When to check next whether somebody on screen went idle or offline, and the handle that
-    /// cancels the timer for it. `None` while no connected Organization has presence.
+    /// When to check next whether somebody on screen went idle or offline and how old the messages
+    /// in the Inbox's list are, and the handle that cancels the timer for it. `None` while no
+    /// connected Organization has presence and the Inbox is closed.
     presence_wakeup: Option<(Instant, tokio::task::AbortHandle)>,
     presence_check_interval: Duration,
+    /// How long after a passing failure an Organization's logo is asked for again.
+    org_icon_retry_delay: Duration,
     notifier: Arc<dyn Notifier>,
     tray: Box<dyn TrayController>,
     /// Display math renders for this window.
@@ -975,6 +982,8 @@ impl AppHost {
             offline_scene: false,
             allow_external_open: false,
             data_dir,
+            settings: AppSettings::default(),
+            system_languages: Vec::new(),
             secret_store,
             index: None,
             accounts: BTreeMap::new(),
@@ -997,6 +1006,7 @@ impl AppHost {
             typing_wakeup: None,
             presence_wakeup: None,
             presence_check_interval: DEFAULT_PRESENCE_CHECK_INTERVAL,
+            org_icon_retry_delay: org_icon::RETRY_AFTER,
             notifier: Arc::new(MemoryNotifier::new()),
             tray: Box::new(MemoryTrayController::new()),
             math: zui::MathClient::default(),
@@ -1095,7 +1105,9 @@ impl AppHost {
             messages += host.load_cached_account(entry);
         }
         host.app_state.active_account = host.app_state.accounts.first().map(|a| a.id.clone());
-        host.view = PiluzViewState::from_app_state(&host.app_state);
+        host.settings = settings::load(&data_dir);
+        host.apply_settings();
+        host.view.sync_from_app_state(&host.app_state);
         host.view.open_login_if_empty();
         // The first frame already says which images are external.
         host.request_media();
@@ -1184,7 +1196,7 @@ impl AppHost {
             return false;
         }
         self.view.login.open = false;
-        self.view.dm_picker = None;
+        self.view.close_dialogs();
         self.view.leave_sidebar();
         if self.app_state.active_account.as_ref() != Some(&account) {
             self.clear_pending_seen();
@@ -1368,6 +1380,7 @@ impl AppHost {
         self.accounts.clear();
         self.index = None;
         self.app_state = AppState::default();
+        self.settings = AppSettings::default();
         self.view = PiluzViewState::from_app_state(&self.app_state);
         self.view.login.open = false;
         self.offline_scene = true;
@@ -1417,6 +1430,27 @@ impl AppHost {
     pub fn show_demo_dm_inbox_empty(&mut self) {
         self.reset_offline_scene();
         self.view = PiluzViewState::demo_dm_inbox_empty();
+    }
+
+    /// The `sidebar-channels` scene: a Topic open beside Channels with many Topics, some muted.
+    pub fn show_demo_channels(&mut self) {
+        self.reset_offline_scene();
+        self.app_state = zui::demo_channels_app_state();
+        self.view = PiluzViewState::demo_channels();
+    }
+
+    /// The `channel-browser` scene: "Browse channels", asking about a private Channel.
+    pub fn show_demo_channel_browser(&mut self) {
+        self.reset_offline_scene();
+        self.app_state = zui::demo_channels_app_state();
+        self.view = PiluzViewState::demo_channel_browser();
+    }
+
+    /// The `settings` scene: the Settings dialog.
+    pub fn show_demo_settings(&mut self) {
+        self.reset_offline_scene();
+        self.app_state = zui::demo_channels_app_state();
+        self.view = PiluzViewState::demo_settings();
     }
 
     /// The `unread` scene: the Unread view.
@@ -1683,6 +1717,7 @@ impl AppHost {
         full |= self.drain_login();
         full |= self.drain_sso();
         full |= self.drain_uploads();
+        full |= self.drain_settings();
         self.ingest_seen();
         full |= self.mark_due_seen();
         self.in_poll = false;
@@ -1713,6 +1748,7 @@ impl AppHost {
             self.typed = TypedInput::of(&self.view);
             self.media_dirty = true;
         }
+        self.media_dirty |= self.retry_due_org_icons();
         // Text edits never change which images the messages reference.
         if full || self.media_dirty {
             self.media_dirty = false;
@@ -1752,21 +1788,41 @@ impl AppHost {
         }
     }
 
-    /// Whether the presence timer is due and somebody on screen went idle or offline since the
-    /// view was projected. The caller has advanced the model clock.
+    /// Whether the presence timer is due and the view shows something that time has changed since:
+    /// somebody went idle or offline, or the Inbox says how long ago messages were sent. The
+    /// caller has advanced the model clock.
     fn presence_went_stale(&mut self) -> bool {
         let due = |(at, _): &mut (Instant, tokio::task::AbortHandle)| Instant::now() >= *at;
         self.presence_wakeup.take_if(due).is_some()
-            && self.view.presence_status_changed(&self.app_state)
+            && (self.inbox_is_open() || self.view.presence_status_changed(&self.app_state))
+    }
+
+    /// Lets the "Browse channels" dialog offer a Channel again that the active Account could not
+    /// join. After a success it waits on, for the `subscription` event.
+    fn note_join_result(
+        &mut self,
+        account: &AccountId,
+        channel: ChannelId,
+        joining: bool,
+        result: &Result<(), String>,
+    ) {
+        if joining && result.is_err() && self.app_state.active_account.as_ref() == Some(account) {
+            self.view.channel_join_failed(channel);
+        }
+    }
+
+    fn inbox_is_open(&self) -> bool {
+        matches!(self.view.active_view, Some(ActiveView::Inbox { .. }))
     }
 
     /// Keeps one timer that wakes the UI thread to look for people whose clients stopped
-    /// reporting, which no event tells. There is none while no Account is connected to an
-    /// Organization with presence, and everyone shows as offline then.
+    /// reporting, which no event tells, and to age the times in the Inbox's list. Without the
+    /// Inbox there is none while no Account is connected to an Organization with presence, and
+    /// everyone shows as offline then.
     fn schedule_presence_wakeup(&mut self) {
         let shows_presence =
             |a: &AccountState| a.connection == ConnectionState::Connected && !a.presence_disabled;
-        if !self.app_state.accounts.iter().any(shows_presence) {
+        if !self.inbox_is_open() && !self.app_state.accounts.iter().any(shows_presence) {
             self.cancel_presence_wakeup();
             return;
         }
@@ -2186,6 +2242,7 @@ impl AppHost {
                 subscribed,
                 result,
             } => {
+                self.note_join_result(&id, channel_id, subscribed, &result);
                 self.reduce_and_run(ModelInput::ChannelSubscriptionFinished {
                     account: id,
                     channel_id,
@@ -2211,6 +2268,8 @@ impl AppHost {
                     messages: response.messages,
                 };
                 self.reduce_and_save_names(&id, input);
+                // Conversations nobody has opened yet are in the snapshot only.
+                self.dirty_snapshots.insert(id);
             }
             // Only previews are missing then, so the user is not told.
             SyncSignal::RecentDmsFailed { error } => {
@@ -2834,11 +2893,13 @@ impl AppHost {
                 } => {
                     let command = SyncCommand::SubscribeChannel { channel_id, name };
                     if !self.send_command(&account, command) {
+                        let result = Err(OFFLINE_WRITE.to_owned());
+                        self.note_join_result(&account, channel_id, true, &result);
                         self.reduce_and_run(ModelInput::ChannelSubscriptionFinished {
                             account,
                             channel_id,
                             subscribed: true,
-                            result: Err(OFFLINE_WRITE.to_owned()),
+                            result,
                         });
                     }
                 }
@@ -2919,6 +2980,9 @@ impl AppHost {
                     conversation,
                     message_id,
                 } => {
+                    if self.settings.notifications_muted {
+                        continue;
+                    }
                     let Some(req) =
                         self.notification_request(&account, &conversation, message_id, &senders)
                     else {
@@ -3433,6 +3497,8 @@ impl AppHost {
         self.view.sign_in_required.remove(&id);
         self.view.org_icons.remove(&id);
         self.view.collapsed_channels.remove(&id);
+        self.view.expanded_all_topics.remove(&id);
+        self.view.muted_channels_expanded.remove(&id);
         self.view.pending_uploads.retain(|u| u.account != id);
         // The projection that follows drops the decoded images and the open spoilers, as it does
         // whenever the active Account changes, and redraws the rows that showed them.
@@ -4624,6 +4690,87 @@ mod tests {
     }
 
     #[test]
+    fn muted_notifications_leave_the_tray_badge() {
+        let (host, notifier, id) = notify_host();
+        let tray = MemoryTrayController::new();
+        let mut host = host.with_tray(Box::new(tray.clone()));
+        let arrival = |count| {
+            vec![
+                Effect::Notify {
+                    account: id.clone(),
+                    conversation: ConversationKey::channel_topic(ChannelId(5), ""),
+                    message_id: MessageId(9),
+                },
+                Effect::SetTrayBadge { count },
+            ]
+        };
+        let mute = |host: &mut AppHost, muted| {
+            let change = zui::SettingsChange::NotificationsMuted(muted);
+            host.view.pending_settings.push(change);
+            assert!(host.poll_once(), "drawn again");
+        };
+        mute(&mut host, true);
+        host.run_effects(arrival(1));
+        assert_eq!((notifier.len(), tray.changes()), (0, vec![1]));
+        mute(&mut host, false);
+        host.run_effects(arrival(2));
+        assert_eq!((notifier.len(), tray.changes()), (1, vec![1, 2]));
+    }
+
+    /// Only the `subscription` event says that a Channel was joined. An error ends the wait, as no
+    /// event follows it.
+    #[test]
+    fn a_join_waits_for_the_event_or_an_error() {
+        let (mut host, _, id) = notify_host();
+        host.view.sync_from_app_state(&host.app_state);
+        host.view.channel_browser = Some(zui::ChannelBrowserState {
+            pending_join: [ChannelId(5), ChannelId(6)].into(),
+            ..zui::ChannelBrowserState::default()
+        });
+        let pending = |host: &AppHost| -> Vec<u64> {
+            let browser = host.view.channel_browser.iter();
+            browser
+                .flat_map(|b| b.pending_join.iter().map(|id| id.0))
+                .collect()
+        };
+        let finished = |channel, result| SyncSignal::ChannelSubscriptionFinished {
+            channel_id: ChannelId(channel),
+            subscribed: true,
+            result,
+        };
+        if let Some(general) = host.app_state.accounts[0].channels.get_mut(&ChannelId(5)) {
+            general.subscribed = false;
+        }
+        host.on_signal(id.clone(), finished(5, Ok(())));
+        host.on_signal(id.clone(), finished(6, Ok(())));
+        host.view.sync_from_app_state(&host.app_state);
+        assert_eq!(pending(&host), [5, 6], "HTTP 200 alone joins nothing");
+
+        let other = AccountId("acct-other".to_owned());
+        host.on_signal(other, finished(6, Err("no".to_owned())));
+        assert_eq!(pending(&host), [5, 6], "another Organization's Channel 6");
+        host.on_signal(id.clone(), finished(6, Err("no".to_owned())));
+        assert_eq!(pending(&host), [5]);
+
+        if let Some(general) = host.app_state.accounts[0].channels.get_mut(&ChannelId(5)) {
+            general.subscribed = true;
+        }
+        host.view.sync_from_app_state(&host.app_state);
+        assert!(pending(&host).is_empty());
+
+        // Without a connection to send it over, there is nothing to wait for.
+        if let Some(browser) = &mut host.view.channel_browser {
+            browser.pending_join.insert(ChannelId(6));
+        }
+        host.run_effects(vec![Effect::SubscribeChannel {
+            account: id,
+            channel_id: ChannelId(6),
+            name: "random".to_owned(),
+        }]);
+        assert!(pending(&host).is_empty());
+    }
+
+    #[test]
     fn deep_links_switch_accounts_and_open_the_conversation() {
         let (mut host, _, id) = notify_host();
         let other = AccountId("acct-other".to_owned());
@@ -4644,8 +4791,9 @@ mod tests {
 
         // The Account is active already, so no switch closes the picker.
         host.view.dm_picker = Some(zui::DmPickerState::new());
+        host.view.show_settings = true;
         assert!(host.handle_deep_link(&link));
-        assert!(host.view.dm_picker.is_none());
+        assert!(host.view.dm_picker.is_none() && !host.view.show_settings);
         // In a narrow window an open sidebar would cover the Conversation.
         host.view.sidebar_open = Some(true);
         assert!(host.handle_deep_link(&link));
@@ -4956,14 +5104,23 @@ mod tests {
 
     #[test]
     fn a_second_shutdown_does_nothing() -> Result<(), Box<dyn std::error::Error>> {
+        let subscriber = |log: &LogBuf| {
+            let writer = log.clone();
+            zplatform::logging::build_redacting_subscriber(
+                move || writer.clone(),
+                tracing::level_filters::LevelFilter::INFO,
+            )
+        };
+        // `tracing` keeps for each log line whether anyone listens. If another test's thread is the
+        // first to reach the line while the only subscriber is this thread's, it keeps a no. A new
+        // subscriber has it ask again, so let the line be reached once before the one that counts.
+        let mut first = media_host()?;
+        tracing::subscriber::with_default(subscriber(&LogBuf::default()), || {
+            first.host.shutdown();
+        });
         let mut m = media_host()?;
         let log = LogBuf::default();
-        let writer = log.clone();
-        let subscriber = zplatform::logging::build_redacting_subscriber(
-            move || writer.clone(),
-            tracing::level_filters::LevelFilter::INFO,
-        );
-        tracing::subscriber::with_default(subscriber, || {
+        tracing::subscriber::with_default(subscriber(&log), || {
             m.host.shutdown();
             // A second pass over the stores would take this out.
             m.host.dirty_snapshots.insert(m.a.clone());
@@ -6260,6 +6417,78 @@ mod tests {
         assert!(host.presence_wakeup.is_some());
         host.shutdown();
         assert!(host.presence_wakeup.is_none());
+    }
+
+    #[test]
+    fn the_inbox_ages_its_times_while_offline() {
+        let (mut host, wakes) = typing_host();
+        host.app_state.active_account = Some(host.app_state.accounts[0].id.clone());
+        host.presence_check_interval = Duration::from_millis(100);
+        host.poll_once();
+        assert!(host.presence_wakeup.is_none(), "offline, and no Inbox");
+
+        let open = |host: &mut AppHost, view: ActiveView| {
+            host.view.pending_actions.push(UiAction::OpenView(view));
+            host.poll_once();
+        };
+        open(&mut host, ActiveView::Inbox { selected: None });
+        assert!(host.presence_wakeup.is_some());
+        assert!(!host.poll_once(), "not due yet");
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(host.poll_once(), "drawn again");
+        assert!(host.presence_wakeup.is_some());
+
+        open(&mut host, ActiveView::Starred);
+        assert!(host.presence_wakeup.is_none(), "the Inbox is closed");
+        open(&mut host, ActiveView::Inbox { selected: None });
+        host.shutdown();
+        assert!(host.presence_wakeup.is_none());
+    }
+
+    #[test]
+    fn a_waiting_logo_is_asked_for_again_without_a_new_connection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        assert_eq!(m.host.org_icon_retry_delay, Duration::from_secs(300));
+        let a = m.a.clone();
+        m.supervise(&a)?;
+        let url = m.realm.join("/user_avatars/2/realm/icon.png")?.to_string();
+        if let Some(acct) = m
+            .host
+            .app_state
+            .accounts
+            .iter_mut()
+            .find(|acct| acct.id == a)
+        {
+            acct.realm_icon_url = Some(url.clone());
+        }
+        let asked = |host: &AppHost| {
+            let logo =
+                |c: &&SyncCommand| matches!(c, SyncCommand::FetchMedia { url: u } if *u == url);
+            host.sent_commands.iter().filter(logo).count()
+        };
+        m.host.request_org_icons();
+        assert_eq!(asked(&m.host), 1);
+        m.host
+            .org_icon_failed(&a, zsync::MediaFetchErrorKind::Transient);
+        m.host.media_dirty = true;
+        m.host.poll_once();
+        assert_eq!(asked(&m.host), 1, "too soon");
+
+        m.host.org_icon_retry_delay = Duration::from_millis(50);
+        std::thread::sleep(Duration::from_millis(60));
+        m.host.poll_once();
+        assert_eq!(asked(&m.host), 2);
+        m.host.poll_once();
+        assert_eq!(asked(&m.host), 2, "once");
+
+        m.host
+            .org_icon_failed(&a, zsync::MediaFetchErrorKind::Permanent);
+        std::thread::sleep(Duration::from_millis(60));
+        m.host.poll_once();
+        assert_eq!(asked(&m.host), 2, "refused for good");
+        Ok(())
     }
 
     #[test]

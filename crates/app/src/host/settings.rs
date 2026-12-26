@@ -1,0 +1,173 @@
+//! Applying and saving `settings.json`, and the language of the views.
+
+use std::path::Path;
+
+use zstore::AppSettings;
+use zui::SettingsChange;
+
+use super::AppHost;
+
+/// The saved settings, or the defaults when they cannot be read. The app starts either way.
+pub(super) fn load(data_dir: &Path) -> AppSettings {
+    let mut settings = AppSettings::load(data_dir).unwrap_or_else(|err| {
+        tracing::warn!(error = %err, "could not read the settings, using the defaults");
+        AppSettings::default()
+    });
+    // A later version can have languages that this one does not.
+    let known = |id: &String| zui::supported_locales().contains(&id.as_str());
+    if settings.locale.take_if(|id| !known(id)).is_some() {
+        tracing::warn!("the saved language is not one of this version's, following the system");
+    }
+    settings
+}
+
+impl AppHost {
+    /// Draws the views in the catalog locale that best matches `langs`, most wanted first, unless
+    /// the user picked one in Settings.
+    pub fn set_languages(&mut self, langs: &[String]) {
+        self.system_languages = langs.to_vec();
+        self.apply_settings();
+        // Names the projection builds follow the locale only when it runs again.
+        self.view.sync_from_app_state(&self.app_state);
+    }
+
+    /// Copies the settings into the view. The labels the projection builds follow with it.
+    pub(super) fn apply_settings(&mut self) {
+        self.view.notifications_muted = self.settings.notifications_muted;
+        self.view.locale_choice.clone_from(&self.settings.locale);
+        match &self.settings.locale {
+            Some(locale) => self.view.set_locale(locale),
+            None => self.view.set_locale_from_languages(&self.system_languages),
+        }
+    }
+
+    /// Applies what the user changed in Settings or the rail, and saves it. Returns whether there
+    /// was anything, so that the caller projects the view again.
+    pub(super) fn drain_settings(&mut self) -> bool {
+        let changes = std::mem::take(&mut self.view.pending_settings);
+        if changes.is_empty() {
+            return false;
+        }
+        let before = self.settings.clone();
+        for change in changes {
+            match change {
+                SettingsChange::NotificationsMuted(muted) => {
+                    self.settings.notifications_muted = muted;
+                }
+                SettingsChange::Locale(locale) => self.settings.locale = locale,
+            }
+        }
+        self.apply_settings();
+        // A scripted scene leaves the user's files alone.
+        if self.settings != before
+            && !self.offline_scene
+            && let Some(data_dir) = &self.data_dir
+            && let Err(err) = self.settings.save(data_dir)
+        {
+            tracing::warn!(error = %err, "could not save the settings");
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::Arc;
+
+    use zplatform::MemorySecretStore;
+    use zstore::StoreError;
+
+    use super::*;
+
+    fn host(data_dir: &Path) -> AppHost {
+        AppHost::new_offline(data_dir.to_path_buf(), Arc::new(MemorySecretStore::new()))
+    }
+
+    fn change(host: &mut AppHost, change: SettingsChange) {
+        host.view.pending_settings.push(change);
+        assert!(host.poll_once(), "drawn again");
+    }
+
+    fn french() -> [String; 1] {
+        ["fr-FR".to_owned()]
+    }
+
+    #[test]
+    fn changes_are_saved_and_loaded_at_the_next_start() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let mut first = host(dir.path());
+        assert!(!first.view.notifications_muted);
+        assert!(!dir.path().join(AppSettings::FILE_NAME).exists());
+        change(&mut first, SettingsChange::NotificationsMuted(true));
+        change(&mut first, SettingsChange::Locale(Some("es".to_owned())));
+        assert_eq!(
+            AppSettings::load(dir.path())?,
+            AppSettings {
+                notifications_muted: true,
+                locale: Some("es".to_owned()),
+            }
+        );
+        drop(first);
+
+        let mut second = host(dir.path());
+        assert!(second.view.notifications_muted);
+        assert_eq!(second.view.locale_choice.as_deref(), Some("es"));
+        assert_eq!(second.view.effective_locale(), "es");
+        second.set_languages(&french());
+        assert_eq!(
+            second.view.effective_locale(),
+            "es",
+            "the user's choice wins"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_language_follows_the_choice_and_then_the_system_again() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let mut host = host(dir.path());
+        host.set_languages(&french());
+        assert_eq!(host.view.effective_locale(), "fr");
+        change(&mut host, SettingsChange::Locale(Some("ar".to_owned())));
+        assert_eq!(host.view.effective_locale(), "ar");
+        assert!(host.view.is_rtl());
+        change(&mut host, SettingsChange::Locale(None));
+        assert_eq!(host.view.effective_locale(), "fr");
+        assert_eq!(AppSettings::load(dir.path())?.locale, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_broken_file_gives_the_defaults_and_the_next_change_replaces_it() -> Result<(), StoreError>
+    {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join(AppSettings::FILE_NAME);
+        fs::write(&file, "{ not json")?;
+        let mut broken = host(dir.path());
+        assert_eq!(broken.settings, AppSettings::default());
+        assert!(broken.view.login.open, "the app started");
+        assert_eq!(fs::read_to_string(&file)?, "{ not json", "left as it was");
+        change(&mut broken, SettingsChange::NotificationsMuted(true));
+        assert!(AppSettings::load(dir.path())?.notifications_muted);
+        drop(broken);
+
+        // A directory in its place can be neither read nor replaced.
+        fs::remove_file(&file)?;
+        fs::create_dir(&file)?;
+        let mut blocked = host(dir.path());
+        assert_eq!(blocked.settings, AppSettings::default());
+        change(&mut blocked, SettingsChange::NotificationsMuted(true));
+        assert!(blocked.view.notifications_muted, "kept until the app quits");
+        drop(blocked);
+
+        fs::remove_dir(&file)?;
+        fs::write(&file, r#"{"notifications_muted": true, "locale": "tlh"}"#)?;
+        let mut later = host(dir.path());
+        assert!(later.view.notifications_muted);
+        assert_eq!(later.view.locale_choice, None);
+        later.set_languages(&french());
+        assert_eq!(later.view.effective_locale(), "fr");
+        Ok(())
+    }
+}

@@ -4323,6 +4323,48 @@ mod tests {
         }))
     }
 
+    /// A Channel created again under the same ID must not inherit the old one's mute changes.
+    #[test]
+    fn deleting_a_channel_forgets_its_mute_changes_in_flight() -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        let event = |id: i64, event: serde_json::Value| {
+            let mut event = event;
+            event["id"] = id.into();
+            serde_json::from_value::<ZulipEventEnvelope>(event)
+        };
+        let added = event(
+            1,
+            serde_json::json!({
+                "type": "subscription", "op": "add",
+                "subscriptions": [{"stream_id": 9, "name": "design"}]
+            }),
+        )?;
+        reduce(&mut state, ModelInput::Server(id.clone(), added));
+        reduce(
+            &mut state,
+            ModelInput::Ui(UiAction::SetChannelMuted {
+                channel_id: ChannelId(9),
+                muted: true,
+            }),
+        );
+        let in_flight = |state: &AppState| {
+            state
+                .account(&id)
+                .map(|a| a.channel_mute_writes.keys().copied().collect::<Vec<_>>())
+        };
+        assert_eq!(in_flight(&state), Some(vec![ChannelId(9)]));
+        let deleted = event(
+            2,
+            serde_json::json!({
+                "type": "stream", "op": "delete",
+                "streams": [{"stream_id": 9, "name": "design"}], "stream_ids": [9]
+            }),
+        )?;
+        reduce(&mut state, ModelInput::Server(id.clone(), deleted));
+        assert_eq!(in_flight(&state), Some(Vec::new()));
+        Ok(())
+    }
+
     /// Three Accounts, `a` with one unread message, `b` with two, and `c` with none.
     fn three_accounts(active: &str) -> Result<AppState, serde_json::Error> {
         let mut state = AppState::default();

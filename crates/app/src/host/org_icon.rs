@@ -5,6 +5,8 @@
 //! Account keeps its own [`OrgIcon`], so `/user_avatars/2/realm/icon.png` of one Organization is
 //! never taken for that of another.
 
+use std::time::{Duration, Instant};
+
 use rune::Image;
 use zapi::ZulipClient;
 use zmodel::AccountId;
@@ -19,6 +21,9 @@ use super::{AppHost, MEDIA_SCALE, decode_error, scaled_image_limits};
 /// 40 points wide and crops what is not square.
 const ICON_SIDE_PT: f32 = 64.0;
 
+/// How long after a passing failure a logo is asked for again without a new connection.
+pub(super) const RETRY_AFTER: Duration = Duration::from_mins(5);
+
 /// How far the logo of one Account has come.
 #[derive(Default)]
 enum Step {
@@ -29,8 +34,9 @@ enum Step {
     Shown,
     /// The server refused it, or its bytes are not an image to show. It is not tried again.
     Failed,
-    /// It has to wait for the next connection or registration.
-    Waiting,
+    /// It failed for a passing reason at that time, and waits for the next connection or
+    /// registration, or for [`RETRY_AFTER`].
+    Waiting(Instant),
 }
 
 /// The logo of one Account.
@@ -56,9 +62,16 @@ impl OrgIcon {
 
     /// The Account connected, so what failed for a passing reason may work now.
     pub(super) fn retry(&mut self) {
-        if matches!(self.step, Step::Waiting) {
+        self.retry_after(Duration::ZERO);
+    }
+
+    /// Asks again if the last passing failure was at least `delay` ago. Returns whether it was.
+    fn retry_after(&mut self, delay: Duration) -> bool {
+        let due = matches!(self.step, Step::Waiting(since) if since.elapsed() >= delay);
+        if due {
             self.step = Step::Wanted;
         }
+        due
     }
 }
 
@@ -113,7 +126,7 @@ impl AppHost {
                 None => Step::Failed,
                 Some(command) => match self.send_command(&id, command) {
                     true => Step::Requested,
-                    false => Step::Waiting,
+                    false => Step::Waiting(Instant::now()),
                 },
             };
             if matches!(step, Step::Failed) {
@@ -122,6 +135,18 @@ impl AppHost {
             self.set_org_icon_step(&id, step);
         }
         changed
+    }
+
+    /// Makes the logos wanted again that failed for a passing reason long enough ago. Returns
+    /// whether there was one. [`AppHost::poll_once`] runs at least once a minute while an Account
+    /// is connected to an Organization with presence, so no timer of its own is needed.
+    pub(super) fn retry_due_org_icons(&mut self) -> bool {
+        let delay = self.org_icon_retry_delay;
+        let mut any = false;
+        for res in self.accounts.values_mut() {
+            any |= res.icon.retry_after(delay);
+        }
+        any
     }
 
     fn set_org_icon_step(&mut self, id: &AccountId, step: Step) {
@@ -155,7 +180,7 @@ impl AppHost {
                 self.view.org_icons.remove(id);
                 Step::Failed
             }
-            MediaFetchErrorKind::Transient => Step::Waiting,
+            MediaFetchErrorKind::Transient => Step::Waiting(Instant::now()),
         };
         self.set_org_icon_step(id, step);
     }

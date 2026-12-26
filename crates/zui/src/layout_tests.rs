@@ -58,6 +58,7 @@ fn header_controls_fit_side_by_side_in_every_locale() {
             let mut parts: Vec<(&str, [f32; 4])> = [
                 "conversation-header/heading",
                 "conversation-header/mark-read",
+                "conversation-header/toggle-topic-mute",
                 "auto-mark-read",
                 "search/search-input",
                 "search-clear",
@@ -315,6 +316,7 @@ fn everything_fits_in_a_tiled_window_in_every_locale() {
                 "org-rail",
                 "conversation-header/controls/heading",
                 "conversation-header/controls/mark-read",
+                "conversation-header/controls/toggle-topic-mute",
                 "auto-mark-read",
                 "search/search-input",
                 "search-clear",
@@ -924,6 +926,8 @@ fn ten_organizations_scroll_and_leave_the_add_button_in_the_window() {
         "toggle-sidebar",
         "org-rail/org-tiles",
         "add-org",
+        "mute-notifications",
+        "open-settings",
         "status-bar",
     ];
     assert_apart(&rt, "rail", window, &rail);
@@ -947,6 +951,12 @@ fn ten_organizations_scroll_and_leave_the_add_button_in_the_window() {
         rt.state.pending_actions.last(),
         Some(UiAction::SelectAccount(id)) if id.0 == "extra-10"
     ));
+    tap(&mut rt, "mute-notifications");
+    assert!(rt.state.notifications_muted);
+    tap(&mut rt, "open-settings");
+    assert!(rt.state.show_settings);
+    rt.state.show_settings = false;
+    settle(&mut rt);
     tap(&mut rt, "add-org");
     assert!(rt.state.login.open);
 

@@ -1,0 +1,932 @@
+//! The sidebar's Channels, "Browse channels", Settings, the buttons at the foot of the rail, and
+//! the Mute, Quote and Copy buttons.
+
+use rune::{Key, KeyEvent, Mods, Runtime, TextEdit};
+use zmodel::{
+    AccountId, ActiveView, AppState, ChannelId, ConnectionState, ConversationKey, DraftKey,
+    DraftText, MessageId, UiAction, VisibilityPolicy,
+};
+
+use crate::demo::DEMO_REALM;
+use crate::layout_tests::{
+    SHORT, TILED, assert_apart, assert_audit_clean, element, press, resize, settle, sized,
+    type_text, within,
+};
+use crate::settings::LANGUAGES;
+use crate::tests::frames;
+use crate::theme::dark;
+use crate::{
+    ChannelBrowserState, DmPickerState, PiluzViewState, SIDEBAR_TOPIC_PREVIEW, SettingsChange,
+    UpdateInstall, UpdateNotice, UrlSchemeAction, demo_channels_app_state, supported_locales,
+};
+
+type Window = Runtime<PiluzViewState>;
+
+const GENERAL: ChannelId = ChannelId(3);
+const DESIGN: ChannelId = ChannelId(9);
+const RANDOM: ChannelId = ChannelId(21);
+const LEADS: ChannelId = ChannelId(23);
+const EVENTS: ChannelId = ChannelId(24);
+const INTERNE: ChannelId = ChannelId(25);
+/// Room for the whole sidebar.
+const TALL: (f32, f32) = (1024.0, 1600.0);
+
+fn view_of(app: &AppState) -> PiluzViewState {
+    PiluzViewState::from_app_state(app)
+}
+
+fn topic(channel: ChannelId, name: &str) -> ConversationKey {
+    ConversationKey::channel_topic(channel, name)
+}
+
+/// The names of the Topics drawn under Channel `id`, top first.
+fn topics(rt: &Window, id: ChannelId) -> Vec<String> {
+    let channel = format!("/channel-{}/topic-", id.0);
+    rt.elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.path.contains(&channel) && e.path.ends_with("/name"))
+        .filter_map(|e| e.text)
+        .collect()
+}
+
+/// The Channels drawn in the sidebar, top first.
+fn channels(rt: &Window) -> Vec<u64> {
+    rt.elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.path.contains("/sidebar-lists/"))
+        .filter_map(|e| e.key?.strip_prefix("channel-")?.parse().ok())
+        .collect()
+}
+
+fn has(rt: &Window, suffix: &str) -> bool {
+    rt.elements()
+        .iter()
+        .any(|e| !e.exiting && e.path.ends_with(suffix))
+}
+
+fn text_of(rt: &Window, suffix: &str) -> String {
+    element(rt, suffix).text.unwrap_or_default()
+}
+
+fn click(rt: &mut Window, suffix: &str) {
+    rt.click(suffix);
+    settle(rt);
+}
+
+fn taken(rt: &mut Window) -> Vec<UiAction> {
+    std::mem::take(&mut rt.state.pending_actions)
+}
+
+fn picked(rt: &Window, language: &str) -> bool {
+    element(rt, language).border_color == Some(dark().accent)
+}
+
+fn copied(board: &rune::clipboard::MemoryClipboard) -> Option<String> {
+    board.text().map(|text| text.to_string())
+}
+
+fn filter(rt: &mut Window, query: &str) {
+    rt.state.sidebar_channel_filter = TextEdit::new(query);
+    settle(rt);
+}
+
+fn sync(rt: &mut Window, app: &AppState) {
+    let app = app.clone();
+    rt.update(move |s, _| s.sync_from_app_state(&app));
+    settle(rt);
+}
+
+/// Presses the button `key` of the message in `row`.
+fn click_in_message(rt: &mut Window, row: &str, key: &str) {
+    let (row, end) = (format!("/{row}/"), format!("/{key}"));
+    let found = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.path.contains(&row) && e.path.ends_with(&end));
+    let Some([x, y, w, h]) = found.map(|e| e.rect) else {
+        panic!("{row} has no {key}");
+    };
+    let (x, y) = (x + w / 2.0, y + h / 2.0);
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    frames(rt, 3);
+}
+
+/// `f` on every locale, on several threads.
+fn in_every_locale(f: impl Fn(&'static str) + Sync) {
+    let locales = supported_locales();
+    std::thread::scope(|scope| {
+        for part in locales.chunks(locales.len().div_ceil(6)) {
+            scope.spawn(|| part.iter().for_each(|locale| f(locale)));
+        }
+    });
+}
+
+fn in_locale(app: &AppState, locale: &str) -> PiluzViewState {
+    let mut v = view_of(app);
+    v.set_locale(locale);
+    v.sync_from_app_state(app);
+    v
+}
+
+#[test]
+fn a_channel_lists_its_five_newest_topics_until_asked_for_all() {
+    let mut app = demo_channels_app_state();
+    let mut rt = sized(view_of(&app), TALL);
+    let all: Vec<String> = rt.state.sidebar.channels[0]
+        .topics
+        .iter()
+        .map(|t| t.name.clone())
+        .collect();
+    assert_eq!(all.len(), 10);
+    assert_eq!(topics(&rt, GENERAL), all[..SIDEBAR_TOPIC_PREVIEW]);
+    assert_eq!(text_of(&rt, "show-all-topics/text"), "Show all topics (10)");
+    assert_eq!(element(&rt, "show-all-topics").rect[3], 24.0);
+    assert!(!has(&rt, "channel-9/show-all-topics"), "two Topics");
+
+    click(&mut rt, "show-all-topics");
+    assert_eq!(topics(&rt, GENERAL), all);
+    assert!(!has(&rt, "show-all-topics"));
+    assert_eq!(text_of(&rt, "show-fewer-topics/text"), "Show fewer topics");
+    sync(&mut rt, &app);
+    assert_eq!(topics(&rt, GENERAL), all, "a poll keeps them");
+    click(&mut rt, "show-fewer-topics");
+    assert_eq!(topics(&rt, GENERAL), all[..5]);
+
+    // The open Topic is listed wherever it is.
+    app.accounts[0].set_active_view(Some(ActiveView::Conversation(topic(GENERAL, &all[8]))));
+    sync(&mut rt, &app);
+    let mut shown = all[..5].to_vec();
+    shown.push(all[8].clone());
+    assert_eq!(topics(&rt, GENERAL), shown);
+    assert_eq!(element(&rt, "topic-8").fill, dark().raised);
+    assert!(has(&rt, "show-all-topics"));
+
+    // With only the open one left out there is nothing more to show or to hide.
+    let six: Vec<_> = app.accounts[0].topics[&GENERAL][..5]
+        .iter()
+        .chain([&app.accounts[0].topics[&GENERAL][8]])
+        .cloned()
+        .collect();
+    app.accounts[0].apply_topics(GENERAL, six);
+    sync(&mut rt, &app);
+    assert_eq!(topics(&rt, GENERAL), shown);
+    assert!(!has(&rt, "show-all-topics") && !has(&rt, "show-fewer-topics"));
+}
+
+#[test]
+fn the_filter_finds_channels_and_all_of_their_topics() {
+    let mut app = demo_channels_app_state();
+    if let Some(design) = app.accounts[0].channels.get_mut(&DESIGN) {
+        design.name = "diseño".to_owned();
+    }
+    let mut rt = sized(view_of(&app), TALL);
+    click(&mut rt, "channel-3/header/toggle");
+    assert!(topics(&rt, GENERAL).is_empty(), "collapsed");
+    click(&mut rt, "sidebar-channel-filter");
+    type_text(&mut rt, "Onboarding");
+    settle(&mut rt);
+    assert_eq!(rt.state.sidebar_channel_filter.text, "Onboarding");
+    assert_eq!(channels(&rt), [3]);
+    assert_eq!(topics(&rt, GENERAL), ["onboarding notes"], "the ninth");
+    assert!(!has(&rt, "show-all-topics"));
+    click(&mut rt, "topic-8");
+    assert_eq!(
+        taken(&mut rt),
+        [UiAction::OpenConversation(topic(
+            GENERAL,
+            "onboarding notes"
+        ))]
+    );
+
+    filter(&mut rt, "DISENO");
+    assert_eq!(channels(&rt), [9], "by name, without the accent");
+    assert_eq!(topics(&rt, DESIGN).len(), 2, "with the Topics it had");
+    filter(&mut rt, "#dis");
+    assert_eq!(channels(&rt), [9]);
+
+    // Muted Channels unfold for a match.
+    filter(&mut rt, "");
+    assert!(!has(&rt, "channel-21"));
+    filter(&mut rt, "lunch sp");
+    assert_eq!(channels(&rt), [21]);
+    assert_eq!(topics(&rt, RANDOM), ["lunch spots"]);
+    assert_eq!(element(&rt, "muted-channels-toggle").expanded, Some(true));
+
+    filter(&mut rt, "nothing is called this");
+    assert!(channels(&rt).is_empty());
+    let empty = text_of(&rt, "channels-no-matches");
+    assert_eq!(empty, "No channels or topics match.");
+    assert!(!has(&rt, "channels-empty"));
+    assert_audit_clean(&rt, "no matches");
+    click(&mut rt, "sidebar-channel-filter-clear");
+    assert_eq!(rt.state.sidebar_channel_filter.text, "");
+    assert!(!has(&rt, "sidebar-channel-filter-clear"));
+    assert!(topics(&rt, GENERAL).is_empty(), "collapsed as before");
+
+    // It belongs to one Organization.
+    filter(&mut rt, "lunch");
+    app.active_account = Some(AccountId("labs".to_owned()));
+    sync(&mut rt, &app);
+    assert_eq!(rt.state.sidebar_channel_filter.text, "");
+}
+
+#[test]
+fn escape_clears_the_channel_filter_and_then_leaves_it() {
+    let mut rt = sized(view_of(&demo_channels_app_state()), SHORT);
+    click(&mut rt, "sidebar-channel-filter");
+    type_text(&mut rt, "ran");
+    // The dialogs go first.
+    rt.state.dm_picker = Some(DmPickerState::new());
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.dm_picker.is_none());
+    assert_eq!(rt.state.sidebar_channel_filter.text, "ran");
+    press(&mut rt, Key::Escape);
+    assert_eq!(rt.state.sidebar_channel_filter.text, "");
+
+    click(&mut rt, "sidebar-channel-filter");
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.sidebar_channel_filter.focused);
+
+    // From another field Escape is that field's; from nowhere the filter goes before the search.
+    filter(&mut rt, "ran");
+    rt.state.search = TextEdit::new("roadmap");
+    click(&mut rt, "composer/body");
+    press(&mut rt, Key::Escape);
+    assert_eq!(rt.state.sidebar_channel_filter.text, "ran");
+    click(&mut rt, "conversation-header/heading");
+    press(&mut rt, Key::Escape);
+    assert_eq!(rt.state.sidebar_channel_filter.text, "");
+    assert_eq!(rt.state.search.text, "roadmap");
+    press(&mut rt, Key::Escape);
+    assert_eq!(rt.state.search.text, "");
+}
+
+#[test]
+fn muted_channels_fold_at_the_end() {
+    let mut app = demo_channels_app_state();
+    let mut rt = sized(view_of(&app), TALL);
+    assert_eq!(channels(&rt), [3, 9, 23]);
+    let toggle = element(&rt, "muted-channels-toggle");
+    assert_eq!(toggle.label.as_deref(), Some("Muted channels (2)"));
+    assert_eq!((toggle.role, toggle.expanded), ("button", Some(false)));
+    assert!(toggle.rect[1] > element(&rt, "channel-23").rect[1]);
+
+    click(&mut rt, "muted-channels-toggle");
+    assert_eq!(channels(&rt), [3, 9, 23, 22, 21]);
+    sync(&mut rt, &app);
+    assert_eq!(channels(&rt).len(), 5, "a poll keeps them");
+    assert_eq!(
+        text_of(&rt, "channel-21/toggle-channel-mute/text"),
+        "Unmute channel"
+    );
+    click(&mut rt, "channel-21/toggle-channel-mute");
+    click(&mut rt, "channel-3/toggle-channel-mute");
+    let mute = |channel_id, muted| UiAction::SetChannelMuted { channel_id, muted };
+    assert_eq!(taken(&mut rt), [mute(RANDOM, false), mute(GENERAL, true)]);
+    click(&mut rt, "muted-channels-toggle");
+    assert_eq!(channels(&rt), [3, 9, 23]);
+
+    // A Conversation in one of them unfolds them all.
+    app.accounts[0].set_active_view(Some(ActiveView::Conversation(topic(RANDOM, "pets"))));
+    sync(&mut rt, &app);
+    assert_eq!(channels(&rt), [3, 9, 23, 22, 21]);
+
+    for channel in app.accounts[0].channels.values_mut() {
+        channel.muted = false;
+    }
+    sync(&mut rt, &app);
+    assert!(!has(&rt, "muted-channels-toggle"));
+}
+
+#[test]
+fn browse_channels_is_there_without_any_subscription() {
+    let mut app = demo_channels_app_state();
+    for channel in app.accounts[0].channels.values_mut() {
+        channel.subscribed = false;
+    }
+    let mut rt = sized(view_of(&app), SHORT);
+    assert!(has(&rt, "channels-empty"));
+    assert!(!has(&rt, "sidebar-channel-filter"), "nothing to filter");
+    click(&mut rt, "browse-channels");
+    type_text(&mut rt, "FRANCOIS");
+    settle(&mut rt);
+    let browser = rt.state.channel_browser.as_ref();
+    assert_eq!(browser.map(|b| b.search.text.as_str()), Some("FRANCOIS"));
+    assert!(has(&rt, "browse-channel-25/line/actions/join"));
+    assert!(!has(&rt, "browse-channel-3"));
+    // Behind the dialog the search is another field.
+    assert_eq!(rt.state.search.text, "");
+
+    let rt = sized(PiluzViewState::default(), SHORT);
+    assert!(!has(&rt, "browse-channels"), "no Organization");
+}
+
+#[test]
+fn the_browser_lists_every_channel_that_is_not_archived() {
+    let mut app = demo_channels_app_state();
+    let acct = &mut app.accounts[0];
+    acct.archived_channels.insert(EVENTS, false);
+    let v = view_of(&app);
+    let names: Vec<&str> = v.all_channels.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "build-logs",
+            "design",
+            "françois-interne",
+            "general",
+            "leads",
+            "random",
+            "support"
+        ]
+    );
+    let of = |id| v.all_channels.iter().find(|c| c.id == id);
+    assert!(of(LEADS).is_some_and(|c| c.invite_only && c.subscribed && !c.muted));
+    assert!(of(RANDOM).is_some_and(|c| c.muted));
+    assert!(of(INTERNE).is_some_and(|c| !c.subscribed && !c.description.is_empty()));
+}
+
+#[test]
+fn joining_waits_for_the_subscription_event() {
+    let mut app = demo_channels_app_state();
+    let mut rt = sized(view_of(&app), TALL);
+    click(&mut rt, "browse-channels");
+    let join = "browse-channel-24/line/actions/join";
+    assert_eq!(element(&rt, join).label.as_deref(), Some("Join, #events"));
+    click(&mut rt, join);
+    assert_eq!(taken(&mut rt), [UiAction::SubscribeChannel(EVENTS)]);
+    let joining = element(&rt, join);
+    assert!(joining.disabled);
+    assert_eq!(joining.label.as_deref(), Some("Joining..., #events"));
+    rt.click(join);
+    assert!(taken(&mut rt).is_empty(), "asked once");
+    sync(&mut rt, &app);
+    assert!(element(&rt, join).disabled, "no event yet");
+
+    // The server refused.
+    rt.update(|s, _| s.channel_join_failed(EVENTS));
+    settle(&mut rt);
+    assert!(!element(&rt, join).disabled);
+    click(&mut rt, join);
+    if let Some(events) = app.accounts[0].channels.get_mut(&EVENTS) {
+        events.subscribed = true;
+    }
+    sync(&mut rt, &app);
+    assert!(!has(&rt, join));
+    assert!(has(&rt, "browse-channel-24/line/actions/leave"));
+    let pending = rt.state.channel_browser.as_ref().map(|b| &b.pending_join);
+    assert!(pending.is_some_and(std::collections::BTreeSet::is_empty));
+
+    // Offline the model refuses at once, so there is nothing to wait for.
+    app.accounts[0].connection = ConnectionState::Offline;
+    sync(&mut rt, &app);
+    click(&mut rt, "browse-channel-25/line/actions/join");
+    assert!(!element(&rt, "browse-channel-25/line/actions/join").disabled);
+}
+
+#[test]
+fn leaving_a_private_channel_asks_first() {
+    let mut rt = sized(view_of(&demo_channels_app_state()), TALL);
+    click(&mut rt, "browse-channels");
+    click(&mut rt, "browse-channel-9/line/actions/leave");
+    assert_eq!(taken(&mut rt), [UiAction::UnsubscribeChannel(DESIGN)]);
+
+    let leave = "browse-channel-23/line/actions/leave";
+    let asked = |rt: &Window| {
+        rt.state
+            .channel_browser
+            .as_ref()
+            .map(|browser| browser.confirm_leave)
+    };
+    click(&mut rt, leave);
+    assert!(taken(&mut rt).is_empty());
+    assert_eq!(asked(&rt), Some(Some(LEADS)));
+    assert_eq!(
+        text_of(&rt, "confirm-leave/question"),
+        "Leave private channel #leads?"
+    );
+    assert!(element(&rt, "cancel-leave").focused);
+    assert_audit_clean(&rt, "confirm");
+    // Escape takes back the question, then closes the dialog.
+    press(&mut rt, Key::Escape);
+    assert_eq!(asked(&rt), Some(None));
+    settle(&mut rt);
+    assert!(element(&rt, leave).focused);
+    press(&mut rt, Key::Escape);
+    assert_eq!(asked(&rt), None);
+    assert!(taken(&mut rt).is_empty());
+
+    click(&mut rt, "browse-channels");
+    click(&mut rt, leave);
+    click(&mut rt, "confirm-leave/buttons/cancel-leave");
+    assert_eq!(asked(&rt), Some(None));
+    click(&mut rt, leave);
+    click(&mut rt, "confirm-leave/buttons/confirm");
+    assert_eq!(taken(&mut rt), [UiAction::UnsubscribeChannel(LEADS)]);
+    assert_eq!(asked(&rt), Some(None));
+}
+
+#[test]
+fn a_joined_channel_in_the_browser_shows_itself_in_the_sidebar() {
+    let mut rt = sized(view_of(&demo_channels_app_state()), TALL);
+    click(&mut rt, "channel-3/header/toggle");
+    filter(&mut rt, "design");
+    click(&mut rt, "browse-channels");
+    click(&mut rt, "browse-channel-21/line/actions/toggle-mute");
+    assert_eq!(
+        taken(&mut rt),
+        [UiAction::SetChannelMuted {
+            channel_id: RANDOM,
+            muted: false
+        }]
+    );
+    assert_eq!(
+        element(&rt, "browse-channel-24/line/about/open").role,
+        "group"
+    );
+    click(&mut rt, "browse-channel-21/line/about/open");
+    assert!(rt.state.channel_browser.is_none());
+    assert_eq!(rt.state.sidebar_channel_filter.text, "");
+    assert_eq!(topics(&rt, RANDOM), ["lunch spots", "pets"], "unfolded");
+    assert_eq!(
+        taken(&mut rt),
+        [UiAction::OpenConversation(topic(RANDOM, "lunch spots"))]
+    );
+    click(&mut rt, "browse-channels");
+    click(&mut rt, "browse-channel-3/line/about/open");
+    assert_eq!(topics(&rt, GENERAL).len(), 5, "expanded");
+}
+
+#[test]
+fn the_header_mutes_the_open_topic_like_the_shortcut() {
+    let mut app = demo_channels_app_state();
+    let mut rt = sized(view_of(&app), SHORT);
+    let by_key = |rt: &mut Window| {
+        rt.key(KeyEvent {
+            key: Key::Text("M".to_owned()),
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        frames(rt, 1);
+        taken(rt)
+    };
+    let policy = |policy| {
+        vec![UiAction::SetTopicVisibility {
+            channel_id: GENERAL,
+            topic: "M1 demo".to_owned(),
+            policy,
+        }]
+    };
+    let button = "conversation-header/toggle-topic-mute";
+    assert_eq!(text_of(&rt, "toggle-topic-mute/text"), "Mute");
+    rt.click(button);
+    assert_eq!(taken(&mut rt), policy(VisibilityPolicy::Muted));
+    assert_eq!(by_key(&mut rt), policy(VisibilityPolicy::Muted));
+
+    let acct = &mut app.accounts[0];
+    acct.unread
+        .set_topic_policy(GENERAL, "M1 demo", VisibilityPolicy::Muted);
+    sync(&mut rt, &app);
+    assert_eq!(text_of(&rt, "toggle-topic-mute/text"), "Unmute");
+    rt.click(button);
+    assert_eq!(taken(&mut rt), policy(VisibilityPolicy::None));
+
+    // In a muted Channel only `Unmuted` brings a Topic back.
+    let acct = &mut app.accounts[0];
+    acct.unread
+        .set_topic_policy(GENERAL, "M1 demo", VisibilityPolicy::None);
+    if let Some(general) = acct.channels.get_mut(&GENERAL) {
+        general.muted = true;
+    }
+    acct.unread.set_channel_muted(GENERAL, true);
+    sync(&mut rt, &app);
+    rt.click(button);
+    assert_eq!(taken(&mut rt), policy(VisibilityPolicy::Unmuted));
+    assert_eq!(by_key(&mut rt), policy(VisibilityPolicy::Unmuted));
+
+    app.accounts[0].set_active_view(Some(ActiveView::CombinedFeed));
+    sync(&mut rt, &app);
+    assert!(!has(&rt, "toggle-topic-mute"));
+}
+
+#[test]
+fn a_quote_goes_to_the_end_of_the_draft() {
+    let mut app = demo_channels_app_state();
+    let open = topic(GENERAL, "M1 demo");
+    let mut code = app.accounts[0].messages.iter().last().cloned();
+    if let Some(m) = &mut code {
+        m.id = MessageId(108);
+        m.body = zrender::parse_zulip_html(
+            "<p>Write it as</p><pre><code>```quote\nx\n```\n</code></pre>",
+            DEMO_REALM,
+        );
+        app.accounts[0].messages.upsert(m.clone());
+    }
+    let mut rt = sized(view_of(&app), TALL);
+    let plain = |rt: &Window, id| {
+        let mut rows = rt.state.conversation.messages.iter();
+        let row = rows.find(|m| m.id == MessageId(id));
+        row.map(|m| m.body.plain_text()).unwrap_or_default()
+    };
+    let first = format!(
+        "@_**Cordelia Lear|9** said:\n```quote\n{}\n```\n",
+        plain(&rt, 107)
+    );
+    click_in_message(&mut rt, "m107", "quote");
+    assert_eq!(rt.state.composer.body.text, first);
+    let edit = |text: &str| UiAction::EditDraft {
+        key: DraftKey::Conversation(open.clone()),
+        text: DraftText(text.to_owned()),
+    };
+    assert_eq!(taken(&mut rt), [edit(&first)], "saved at once");
+    assert!(rt.state.composer.body.focused);
+    // The next key is text after the quote, and not a shortcut.
+    type_text(&mut rt, "j");
+    let mut text = format!("{first}j");
+    assert_eq!(rt.state.composer.body.text, text);
+    let _ = taken(&mut rt);
+
+    let quoted = plain(&rt, 108);
+    assert!(quoted.contains("```quote"), "{quoted:?}");
+    click_in_message(&mut rt, "m108", "quote");
+    text.push_str(&format!(
+        "\n@_**Cordelia Lear|9** said:\n````quote\n{quoted}\n````\n"
+    ));
+    assert_eq!(rt.state.composer.body.text, text);
+    assert_eq!(taken(&mut rt), [edit(&text)]);
+}
+
+#[test]
+fn copy_puts_the_plain_text_on_the_clipboard() {
+    let mut app = demo_channels_app_state();
+    let mut rt = sized(view_of(&app), TALL);
+    let board = rune::clipboard::memory();
+    rt.use_clipboard(&board);
+    click_in_message(&mut rt, "m107", "copy");
+    let mut rows = rt.state.conversation.messages.iter();
+    let text = rows.find(|m| m.id == MessageId(107));
+    let text = text.map(|m| m.body.plain_text());
+    assert!(text.as_ref().is_some_and(|t| t.starts_with("Budget check")));
+    assert_eq!(copied(&board), text);
+
+    // A feed can only be read, so there is nothing to quote into.
+    let page: Vec<_> = app.accounts[0].messages.iter().cloned().collect();
+    app.accounts[0].set_active_view(Some(ActiveView::CombinedFeed));
+    app.accounts[0].apply_feed_page(page, false);
+    sync(&mut rt, &app);
+    assert!(has(&rt, "/copy"));
+    assert!(!has(&rt, "/quote"));
+
+    // Another Organization's message in a search of all of them, beside one with the same ID.
+    let mut app = crate::all_org_search_tests::searched();
+    let labs = AccountId("labs".to_owned());
+    for hit in &mut app.accounts[0].all_org_hits {
+        if hit.account_id == labs && hit.message.id == MessageId(107) {
+            hit.message.body = zrender::parse_zulip_html("<p>From labs</p>", DEMO_REALM);
+        }
+    }
+    let mut rt = sized(view_of(&app), TALL);
+    rt.use_clipboard(&board);
+    click_in_message(&mut rt, "m107@labs", "copy");
+    assert_eq!(copied(&board).as_deref(), Some("From labs"));
+}
+
+#[test]
+fn the_rail_mutes_notifications_and_opens_settings() {
+    let mut rt = sized(view_of(&demo_channels_app_state()), SHORT);
+    let mute = element(&rt, "org-rail/mute-notifications");
+    assert_eq!(mute.label.as_deref(), Some("Mute notifications"));
+    assert_eq!(
+        (mute.role, mute.border_color),
+        ("button", Some(dark().hairline))
+    );
+    assert_eq!(mute.rect[2..], [40.0, 40.0]);
+    click(&mut rt, "mute-notifications");
+    assert!(rt.state.notifications_muted);
+    let mute = element(&rt, "org-rail/mute-notifications");
+    assert_eq!(mute.label.as_deref(), Some("Unmute notifications"));
+    assert_eq!(mute.border_color, Some(dark().danger));
+    assert_audit_clean(&rt, "muted");
+
+    click(&mut rt, "open-settings");
+    assert!(rt.state.show_settings);
+    assert_eq!(element(&rt, "settings-mute/track").fill, dark().accent);
+    click(&mut rt, "settings-mute");
+    assert!(!rt.state.notifications_muted);
+    assert_eq!(
+        rt.state.pending_settings,
+        [
+            SettingsChange::NotificationsMuted(true),
+            SettingsChange::NotificationsMuted(false),
+        ]
+    );
+}
+
+#[test]
+fn every_part_of_settings_works() {
+    let app = demo_channels_app_state();
+    let mut rt = sized(view_of(&app), TALL);
+    click(&mut rt, "open-settings");
+    click(&mut rt, "settings-auto-mark");
+    assert_eq!(taken(&mut rt), [UiAction::SetAutoMarkRead(false)]);
+
+    assert!(picked(&rt, "language-system"));
+    click(&mut rt, "language-ar");
+    assert!(picked(&rt, "language-ar"));
+    assert!(!picked(&rt, "language-system"));
+    click(&mut rt, "language-system");
+    assert_eq!(
+        rt.state.pending_settings,
+        [
+            SettingsChange::Locale(Some("ar".to_owned())),
+            SettingsChange::Locale(None),
+        ]
+    );
+
+    click(&mut rt, "settings-allow-links");
+    assert_eq!(
+        rt.state.pending_url_scheme_action.take(),
+        Some(UrlSchemeAction::OptInZulipSso)
+    );
+    rt.state.login.zulip_scheme_opted_in = true;
+    settle(&mut rt);
+    click(&mut rt, "settings-restore-links");
+    assert_eq!(
+        rt.state.pending_url_scheme_action.take(),
+        Some(UrlSchemeAction::RestoreZulipSso)
+    );
+
+    // Single keys stay off behind the dialog.
+    type_text(&mut rt, "?");
+    assert!(!rt.state.show_shortcuts_help);
+    click(&mut rt, "settings-shortcuts");
+    assert!(rt.state.show_shortcuts_help && !rt.state.show_settings);
+
+    // Without an Account there is nothing to read, and the rest is there.
+    let mut v = PiluzViewState::default();
+    v.show_settings = true;
+    let rt = sized(v, SHORT);
+    assert!(!has(&rt, "settings-auto-mark"));
+    assert!(has(&rt, "settings-mute") && has(&rt, "language-en"));
+}
+
+#[test]
+fn settings_offer_every_translated_language_once() {
+    let mut offered: Vec<&str> = LANGUAGES.iter().map(|(id, _)| *id).collect();
+    offered.sort_unstable();
+    let mut translated: Vec<&str> = supported_locales()
+        .iter()
+        .copied()
+        .filter(|id| {
+            let tr = crate::i18n::Tr::new(id);
+            *id == "en" || crate::i18n::t!(tr, "rail.settings") != "Settings"
+        })
+        .collect();
+    translated.sort_unstable();
+    assert_eq!(offered, translated);
+    assert_eq!(offered.len(), 21);
+}
+
+#[test]
+fn escape_closes_the_dialogs_from_the_top() {
+    let mut rt = sized(view_of(&demo_channels_app_state()), SHORT);
+    rt.state.show_shortcuts_help = true;
+    rt.state.show_settings = true;
+    rt.state.dm_picker = Some(DmPickerState::new());
+    rt.state.sidebar_channel_filter = TextEdit::new("ran");
+    rt.state.channel_browser = Some(ChannelBrowserState {
+        confirm_leave: Some(LEADS),
+        ..ChannelBrowserState::default()
+    });
+    settle(&mut rt);
+    let open = |rt: &Window| {
+        let v = &rt.state;
+        let browser = v.channel_browser.as_ref();
+        (
+            v.show_shortcuts_help,
+            v.show_settings,
+            browser.map(|b| b.confirm_leave.is_some()),
+            v.dm_picker.is_some(),
+            v.sidebar_channel_filter.text.is_empty(),
+        )
+    };
+    let expected = [
+        (true, true, Some(true), true, false),
+        (false, true, Some(true), true, false),
+        (false, false, Some(true), true, false),
+        (false, false, Some(false), true, false),
+        (false, false, None, true, false),
+        (false, false, None, false, false),
+        (false, false, None, false, true),
+    ];
+    for (i, state) in expected.into_iter().enumerate() {
+        assert_eq!(open(&rt), state, "after {i} presses");
+        press(&mut rt, Key::Escape);
+        settle(&mut rt);
+    }
+}
+
+/// Fails if anything under `area` leaves it sideways, or if one of the texts ending in `whole` is
+/// cut.
+fn assert_inside(rt: &Window, what: &str, area: &str, whole: &[&str]) {
+    let [left, _, width, _] = element(rt, area).rect;
+    let under = format!("{area}/");
+    for e in rt.elements() {
+        if e.exiting || !e.path.contains(&under) {
+            continue;
+        }
+        let [x, _, w, _] = e.rect;
+        assert!(
+            x >= left - 0.5 && x + w <= left + width + 0.5,
+            "{what}: {} {:?} leaves {left} to {}",
+            e.path,
+            e.rect,
+            left + width
+        );
+        assert!(
+            !(e.text_cut && whole.iter().any(|end| e.path.ends_with(end))),
+            "{what}: {} is cut",
+            e.path
+        );
+    }
+}
+
+#[test]
+fn the_sidebar_channels_fit_in_every_locale() {
+    let app = demo_channels_app_state();
+    in_every_locale(|locale| {
+        for size in [SHORT, TILED] {
+            for query in ["", "o", "zzz"] {
+                let what = format!("{size:?} {locale} {query:?}");
+                let mut v = in_locale(&app, locale);
+                v.sidebar_channel_filter = TextEdit::new(query);
+                v.sidebar_open = Some(true);
+                let mut rt = sized(v, size);
+                if query.is_empty() {
+                    rt.click("channel-3/show-all-topics");
+                    rt.state
+                        .muted_channels_expanded
+                        .insert(AccountId("demo".to_owned()), true);
+                    settle(&mut rt);
+                    assert!(has(&rt, "show-fewer-topics") && has(&rt, "channel-21"));
+                }
+                assert_inside(
+                    &rt,
+                    &what,
+                    "panes/sidebar",
+                    &[
+                        "show-all-topics/text",
+                        "show-fewer-topics/text",
+                        "new-topic/text",
+                        "toggle-channel-mute/text",
+                        "muted-channels-toggle/text",
+                        "browse-channels/text",
+                        "channels-no-matches",
+                    ],
+                );
+                assert_audit_clean(&rt, &what);
+                let window = [0.0, 0.0, size.0, size.1];
+                let rail = ["add-org", "mute-notifications", "open-settings"];
+                assert_apart(&rt, &what, window, &rail);
+            }
+        }
+    });
+}
+
+#[test]
+fn settings_fit_in_every_locale() {
+    let app = demo_channels_app_state();
+    in_every_locale(|locale| {
+        for size in [SHORT, TILED] {
+            let what = format!("{size:?} {locale}");
+            let mut v = in_locale(&app, locale);
+            v.show_settings = true;
+            v.available_update = Some(UpdateNotice {
+                version: "1.4.0".to_owned(),
+                notes_url: Some("https://zune.test/notes".to_owned()),
+                install: UpdateInstall::Ready,
+            });
+            let mut rt = sized(v, size);
+            let dialog = element(&rt, "settings-backdrop/settings").rect;
+            assert!(within(dialog, [0.0, 0.0, size.0, size.1]), "{what}");
+            assert!(dialog[3] <= size.1 * 0.92 + 0.5, "{what}: {dialog:?}");
+            assert_inside(
+                &rt,
+                &what,
+                "settings-backdrop/settings",
+                &["header/title", "/text", "/label", "/hint", "/name"],
+            );
+            assert_audit_clean(&rt, &what);
+            // The last button is in reach.
+            let body = element(&rt, "settings-body").rect;
+            let (x, y) = (body[0] + body[2] / 2.0, body[1] + body[3] / 2.0);
+            rt.pointer_move(x, y);
+            for _ in 0..20 {
+                rt.wheel(x, y, -80.0);
+                frames(&mut rt, 2);
+            }
+            let last = element(&rt, "settings-shortcuts").rect;
+            assert!(within(last, body), "{what}: {last:?} in {body:?}");
+        }
+    });
+}
+
+#[test]
+fn the_channel_browser_fits_in_every_locale() {
+    let mut app = demo_channels_app_state();
+    if let Some(leads) = app.accounts[0].channels.get_mut(&LEADS) {
+        leads.name = "a-channel-with-a-very-long-name-for-the-leads-of-every-team".to_owned();
+        leads.description = "What the leads talk about. ".repeat(8);
+    }
+    in_every_locale(|locale| {
+        for size in [SHORT, TILED] {
+            for search in ["", "lead", "zzz"] {
+                let what = format!("{size:?} {locale} {search:?}");
+                let mut v = in_locale(&app, locale);
+                v.channel_browser = Some(ChannelBrowserState {
+                    search: TextEdit::new(search),
+                    pending_join: [EVENTS].into(),
+                    confirm_leave: Some(LEADS),
+                });
+                let rt = sized(v, size);
+                let dialog = "channel-browser-backdrop/channel-browser";
+                let rect = element(&rt, dialog).rect;
+                assert!(within(rect, [0.0, 0.0, size.0, size.1]), "{what}");
+                assert!(rect[2] <= 500.5 && rect[3] <= size.1 * 0.92 + 0.5, "{what}");
+                assert_inside(&rt, &what, dialog, &["header/title", "/text", "/question"]);
+                assert_audit_clean(&rt, &what);
+                if search == "lead" {
+                    assert!(has(&rt, "confirm-leave/buttons/confirm"), "{what}");
+                    let row = element(&rt, "browse-channel-23").rect;
+                    let parts = [
+                        "browse-channel-23/line/about/open",
+                        "actions/toggle-mute",
+                        "actions/leave",
+                        "confirm-leave",
+                    ];
+                    assert_apart(&rt, &what, row, &parts);
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn message_actions_wrap_inside_their_row_in_every_locale() {
+    let app = demo_channels_app_state();
+    let inbox = crate::demo_dm_inbox_app_state();
+    in_every_locale(|locale| {
+        for size in [SHORT, TILED] {
+            for (app, pane) in [(&app, "panes/conversation"), (&inbox, "dm-inbox/dm-thread")] {
+                let what = format!("{size:?} {locale} {pane}");
+                let rt = sized(in_locale(app, locale), size);
+                let quotes = rt
+                    .elements()
+                    .iter()
+                    .any(|e| e.path.ends_with("/quote/text"));
+                assert!(quotes, "{what}");
+                assert_inside(&rt, &what, pane, &["/quote/text", "/copy/text"]);
+                assert_audit_clean(&rt, &what);
+            }
+        }
+    });
+}
+
+#[test]
+fn a_highlighted_row_leaves_the_sidebars_edge_whole() {
+    let mut rt = sized(view_of(&demo_channels_app_state()), SHORT);
+    let line = element(&rt, "panes/sidebar-divider").rect;
+    let sidebar = element(&rt, "panes/sidebar").rect;
+    assert_eq!((line[2], line[3]), (1.0, sidebar[3]));
+    assert_eq!(line[0], sidebar[0] + sidebar[2]);
+    let row = element(&rt, "topic-0").rect;
+    assert!(row[0] + row[2] <= line[0], "{row:?} covers {line:?}");
+    let main = element(&rt, "panes/conversation").rect;
+    assert_eq!(main[0], line[0] + 1.0);
+
+    // In a narrow window the sidebar has the pane to itself, without a line beside it.
+    rt.state.sidebar_open = Some(true);
+    resize(&mut rt, TILED);
+    assert!(!has(&rt, "sidebar-divider"));
+    let [x, _, w, _] = element(&rt, "panes/sidebar").rect;
+    assert_eq!(x + w, TILED.0);
+}
+
+#[test]
+fn debug_output_quotes_no_filter_channel_or_search() {
+    let mut v = PiluzViewState::demo_channel_browser();
+    v.sidebar_channel_filter = TextEdit::new("secret filter");
+    if let Some(browser) = &mut v.channel_browser {
+        browser.search = TextEdit::new("secret search");
+    }
+    let out = format!("{v:?} {:?} {:?}", v.all_channels, v.channel_browser);
+    for private in ["secret", "Planning", "leads", "random", "retreat"] {
+        assert!(!out.contains(private), "{private:?} in {out}");
+    }
+    assert!(out.contains("sidebar_channel_filter_len: 13"), "{out}");
+    assert!(out.contains("search_len: 13"), "{out}");
+}

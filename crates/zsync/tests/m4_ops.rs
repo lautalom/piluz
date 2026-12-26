@@ -744,6 +744,46 @@ async fn channel_changes_reach_the_server_in_the_order_they_were_made() -> TestR
     h.finish().await
 }
 
+/// Channel changes do not depend on the event queue. Those on their way when it expires reach the
+/// server and report.
+#[tokio::test]
+async fn queue_expiry_lets_delayed_channel_changes_finish() -> TestResult {
+    let h = Harness::connected().await?;
+    h.server
+        .push_fault_for("/api/v1/users/me/subscriptions", Fault::Delay(HOLD));
+    // The second one waits for the first.
+    for muted in [true, false] {
+        h.send(SyncCommand::SetChannelMuted {
+            channel_id: ChannelId(CHANNEL),
+            muted,
+            previous_muted: !muted,
+        })?;
+    }
+    h.rec
+        .wait_until("delay taken", |_| {
+            (h.server.pending_faults() == 0).then_some(())
+        })
+        .await?;
+
+    h.server.expire_all_queues();
+    let (expired_at, ()) = h
+        .wait_nth("QueueExpired", 1, |s| {
+            matches!(s, SyncSignal::QueueExpired).then_some(())
+        })
+        .await?;
+    for n in 1..=2 {
+        let (at, result) = h
+            .wait_nth("ChannelMuteUpdated", n, |s| match s {
+                SyncSignal::ChannelMuteUpdated { result, .. } => Some(result.clone()),
+                _ => None,
+            })
+            .await?;
+        assert!(at > expired_at, "change {n} finished after the expiry");
+        assert_eq!(result, Ok(()), "change {n}");
+    }
+    h.finish().await
+}
+
 /// Waits for the `submessage` event carrying `content` on `message_id`.
 async fn submessage_event(h: &Harness, message_id: MessageId, content: &str) -> TestResult {
     h.wait_for("submessage event", |s| match s {

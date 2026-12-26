@@ -10,17 +10,20 @@ use rune::{
 use rune_i18n::{DateSkeleton, TimeZone};
 use zmodel::{ActiveView, ConversationKey, UiAction};
 
-use crate::composer::{self, ComposerMode, EmojiPickerTarget, action_button};
-use crate::dm_inbox::{beside_width, dm_inbox, presence_dot, with_presence};
+use crate::channel_browser::channel_browser;
+use crate::channel_list::channels_section;
+use crate::composer::{self, ComposerMode, EmojiPickerTarget, action_button, focus_body};
+use crate::dm_inbox::{beside_width, dm_inbox, header_button, presence_dot, with_presence};
 use crate::dm_picker;
 use crate::i18n::{Tr, t};
 
 use crate::login::login_view;
 use crate::render_doc::{decode_unicode_emoji, render_doc};
+use crate::settings::{rail_buttons, settings_dialog};
 use crate::shortcuts;
 use crate::state::{
-    ChannelRow, HasViewState, MessageRow, OrgRailItem, PersonRow, PiluzViewState, ReactionPill,
-    UpdateInstall, UpdateNotice, display_topic, view_title,
+    HasViewState, MessageRow, OrgRailItem, PersonRow, PiluzViewState, ReactionPill, UpdateInstall,
+    UpdateNotice, view_title,
 };
 use crate::theme::{
     self, BODY, COMPACT_HEADER, HEADER_HEIGHT, HEADING, MONOGRAM, NARROW_WINDOW, Palette,
@@ -56,11 +59,19 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
     let panes = if v.login.open {
         panes.child(login_view::<S>(&p, v))
     } else if narrow && sidebar_shown {
-        panes.child(sidebar::<S>(&p, v).grow(1.0))
+        panes.child(sidebar::<S>(&p, v).w(SIDEBAR_WIDTH).grow(1.0))
     } else {
         let main_width = width - beside_width(sidebar_shown);
         panes
-            .children(sidebar_shown.then(|| sidebar::<S>(&p, v)))
+            .children(sidebar_shown.then(|| sidebar::<S>(&p, v).w(SIDEBAR_WIDTH - 1.0)))
+            // Not a border of the sidebar, whose rows would paint over it.
+            .children(sidebar_shown.then(|| {
+                el().key("sidebar-divider")
+                    .w(1.0)
+                    .h_full()
+                    .shrink_by(0.0)
+                    .fill(p.hairline)
+            }))
             .child(match &v.active_view {
                 Some(ActiveView::Inbox { .. }) => dm_inbox::<S>(&p, v, main_width),
                 _ => conversation::<S>(&p, v, main_width < COMPACT_HEADER),
@@ -68,6 +79,8 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
     };
     let help = v.show_shortcuts_help.then(|| shortcuts_help::<S>(&p, v));
     let picker = dm_picker::dm_picker::<S>(&p, v);
+    let browser = channel_browser::<S>(&p, v);
+    let settings = settings_dialog::<S>(&p, v);
     col()
         .key("window")
         .role("window")
@@ -94,6 +107,8 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
         .children(update_error::<S>(&p, v))
         .child(status_bar::<S>(&p, v))
         .children(picker)
+        .children(browser)
+        .children(settings)
         .children(help)
 }
 
@@ -107,6 +122,15 @@ pub(crate) fn open_conversation<S: HasViewState>(
     key: ConversationKey,
 ) -> impl Fn(&mut S) + 'static {
     move |s: &mut S| go_to_conversation(s.view_state_mut(), key.clone())
+}
+
+/// Opens the Direct Message `key` and moves focus to the composer, so the next keys are its text and
+/// not shortcuts.
+pub(crate) fn open_dm<S: HasViewState>(key: ConversationKey) -> impl Fn(&mut S, &mut Tx) + 'static {
+    move |s: &mut S, tx: &mut Tx| {
+        go_to_conversation(s.view_state_mut(), key.clone());
+        tx.focus_when_shown_in("composer", "body", false);
+    }
 }
 
 /// Queues opening `key`, leaving a new Topic in progress.
@@ -288,6 +312,8 @@ fn org_rail<S: HasViewState>(
                 .children(tiles)
         }))
         .child(add)
+        .child(el().key("rail-spacer").grow(1.0))
+        .children(rail_buttons::<S>(p, v))
 }
 
 /// An Organization's tile: its logo once decoded, else its initials.
@@ -322,7 +348,7 @@ fn org_tile<S: HasViewState>(p: &Palette, v: &PiluzViewState, org: &OrgRailItem)
         .on_press(move |s: &mut S| {
             let v = s.view_state_mut();
             v.close_login();
-            v.dm_picker = None;
+            v.close_dialogs();
             v.confirm_remove = None;
             v.pending_actions.push(UiAction::SelectAccount(id.clone()));
         })
@@ -368,7 +394,7 @@ pub(crate) fn section_label(p: &Palette, key: &'static str, label: &'static str)
 }
 
 /// Grey bars standing in for rows that load once an Organization is connected.
-fn skeleton_rows(p: &Palette, prefix: &'static str, widths: &[f32]) -> Vec<El> {
+pub(crate) fn skeleton_rows(p: &Palette, prefix: &'static str, widths: &[f32]) -> Vec<El> {
     widths
         .iter()
         .enumerate()
@@ -391,7 +417,7 @@ fn skeleton_rows(p: &Palette, prefix: &'static str, widths: &[f32]) -> Vec<El> {
         .collect()
 }
 
-fn empty_label(p: &Palette, key: &'static str, label: &'static str) -> El {
+pub(crate) fn empty_label(p: &Palette, key: &'static str, label: &'static str) -> El {
     text(label)
         .key(key)
         .font(SMALL)
@@ -420,140 +446,6 @@ pub(crate) fn unread_badge(p: &Palette, count: usize) -> Option<El> {
     })
 }
 
-fn channel_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, ch: &ChannelRow) -> El {
-    let tr = v.tr();
-    let name_color = if ch.muted { p.text_faint } else { p.text };
-    let channel_id = ch.id;
-    // Read the UI-local set, not `ch.expanded`: a header click changes the set at once, while
-    // the projected row only catches up on the next `sync_from_app_state`.
-    let expanded = !v
-        .active_account()
-        .is_some_and(|a| v.is_channel_collapsed(a, ch.id));
-    let topics = expanded
-        .then(|| {
-            ch.topics.iter().enumerate().map(move |(i, t)| {
-                let key = ConversationKey::channel_topic(channel_id, t.name.clone());
-                let unread = if t.muted { 0 } else { t.unread };
-                let name = display_topic(tr, &t.name);
-                row()
-                    .key(format!("topic-{i}"))
-                    .role("button")
-                    .label(with_unread(tr, name, unread))
-                    .checked(t.active)
-                    .h(24.0)
-                    .pl(36.0)
-                    .pr(12.0)
-                    .center_y()
-                    .justify_between()
-                    .fill(if t.active { p.raised } else { p.sidebar })
-                    .hover(p.raised)
-                    .on_press(open_conversation::<S>(key))
-                    .child(
-                        text(name.to_owned())
-                            .key("name")
-                            .font(SMALL)
-                            .color(if t.active {
-                                p.text
-                            } else if t.muted {
-                                p.text_faint
-                            } else {
-                                p.text_muted
-                            })
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .truncate(),
-                    )
-                    .children(unread_badge(p, unread))
-            })
-        })
-        .into_iter()
-        .flatten();
-    let channel_name = ch.name.clone();
-    let new_topic = expanded.then(|| {
-        row()
-            .key("new-topic")
-            .role("button")
-            .label(name_for(
-                t!(tr, "sidebar.new_topic"),
-                &format!("#{}", ch.name),
-            ))
-            .h(24.0)
-            .pl(36.0)
-            .pr(12.0)
-            .center_y()
-            .hover(p.raised)
-            .on_press(move |s: &mut S| {
-                s.view_state_mut()
-                    .enter_new_topic(channel_id, channel_name.clone());
-            })
-            .child(
-                text(t!(tr, "sidebar.new_topic"))
-                    .key("text")
-                    .font(SMALL)
-                    .color(p.text_faint)
-                    .a11y_hidden(),
-            )
-    });
-    let dot = ch.color.as_deref().and_then(parse_hex_color).map(|c| {
-        el().key("color")
-            .size(8.0, 8.0)
-            .radius(4.0)
-            .fill(c)
-            .a11y_hidden()
-    });
-    let mark_read = (ch.unread > 0).then(|| {
-        action_button(
-            p,
-            "mark-read",
-            t!(tr, "sidebar.mark_read"),
-            &name_for(t!(tr, "sidebar.mark_read"), &format!("#{}", ch.name)),
-        )
-        .on_press(push_action::<S>(UiAction::MarkChannelRead(channel_id)))
-        .mr(8.0)
-    });
-    // The expand toggle and "Mark read" sit side by side in a plain row: a button inside
-    // another button is not reachable on its own by assistive technology.
-    let toggle = row()
-        .key("toggle")
-        .role("button")
-        .label(with_unread(tr, &format!("#{}", ch.name), ch.unread))
-        .expanded(expanded)
-        .h_full()
-        .grow(1.0)
-        .min_w(0.0)
-        .pl(16.0)
-        .pr(if mark_read.is_some() { 0.0 } else { 16.0 })
-        .gap(8.0)
-        .center_y()
-        .on_press(move |s: &mut S| s.view_state_mut().toggle_channel(channel_id))
-        .children(dot)
-        .child(
-            text(format!("#{}", ch.name))
-                .key("name")
-                .font(BODY)
-                .color(name_color)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .children(unread_badge(p, ch.unread));
-    col()
-        .key(format!("channel-{}", ch.id.0))
-        .child(
-            row()
-                .key("header")
-                .w_full()
-                .h(28.0)
-                .gap(8.0)
-                .center_y()
-                .hover(p.raised)
-                .child(toggle)
-                .children(mark_read),
-        )
-        .children(topics)
-        .children(new_topic)
-}
-
 /// A person in the PEOPLE section. Pressing the row opens the Direct Message with them.
 fn person_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, person: &PersonRow) -> El {
     let tr = v.tr();
@@ -570,7 +462,7 @@ fn person_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, person: &PersonR
         .center_y()
         .fill(if person.active { p.raised } else { p.sidebar })
         .hover(p.raised)
-        .on_press(open_conversation::<S>(person.dm_key.clone()))
+        .on_press(open_dm::<S>(person.dm_key.clone()))
         .children(presence.map(|status| presence_dot(p, status)))
         .child(
             text(person.full_name.clone())
@@ -771,22 +663,6 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     // Skeleton bars only stand in before any Organization exists; a connected Organization
     // with nothing to list says so.
     let loading = !v.status.has_accounts;
-    let channels: Vec<El> = if s.channels.is_empty() {
-        if loading {
-            skeleton_rows(p, "channel-skeleton", &[120.0, 92.0, 140.0, 76.0, 108.0])
-        } else {
-            vec![empty_label(
-                p,
-                "channels-empty",
-                t!(tr, "sidebar.no_channels"),
-            )]
-        }
-    } else {
-        s.channels
-            .iter()
-            .map(|c| channel_row::<S>(p, v, c))
-            .collect()
-    };
     let people: Vec<El> = if s.people.is_empty() {
         if loading {
             skeleton_rows(p, "people-skeleton", &[100.0, 132.0, 84.0])
@@ -805,10 +681,8 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .key("sidebar")
         .role("navigation")
         .label(t!(tr, "sidebar.label"))
-        .w(SIDEBAR_WIDTH)
         .h_full()
         .fill(p.sidebar)
-        .border_sides([0.0, 1.0, 0.0, 0.0], p.hairline)
         .child(header)
         .children(asking.map(|o| confirm_remove_panel::<S>(p, tr, o)))
         .child(
@@ -821,16 +695,7 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 .min_h(0.0)
                 .pb(12.0)
                 .children(views_section::<S>(p, v))
-                .child(section_label(
-                    p,
-                    "channels-label",
-                    t!(tr, "sidebar.channels"),
-                ))
-                .children(
-                    composer::topics_error_banner::<S>(p, v)
-                        .map(|banner| col().key("topics-error-row").px(12.0).pb(6.0).child(banner)),
-                )
-                .children(channels)
+                .children(channels_section::<S>(p, v))
                 .child(section_label(p, "people-label", t!(tr, "sidebar.people")))
                 .children(
                     v.status
@@ -842,8 +707,51 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         )
 }
 
-fn message_actions<S: HasViewState>(p: &Palette, tr: Tr, m: &MessageRow) -> El {
+/// The buttons of a message. Another Account's can only be copied: the others name a message of
+/// the active one.
+fn message_actions<S: HasViewState>(p: &Palette, v: &PiluzViewState, m: &MessageRow) -> El {
+    let tr = v.tr();
+    let actions = row()
+        .key("actions")
+        .role("group")
+        .label(t!(tr, "message.actions"))
+        .max_w_full()
+        .flex_wrap()
+        .gap(4.0)
+        .center_y();
+    let origin = m.origin.as_ref().map(|o| o.account.clone());
     let id = m.id;
+    let copy = action_button(
+        p,
+        "copy",
+        t!(tr, "message.copy"),
+        t!(tr, "message.copy_label"),
+    )
+    .on_press(move |s: &mut S, tx: &mut Tx| {
+        let messages = &s.view_state().conversation.messages;
+        let is_this = |m: &&MessageRow| {
+            m.id == id && m.origin.as_ref().map(|o| &o.account) == origin.as_ref()
+        };
+        if let Some(m) = messages.iter().find(is_this) {
+            tx.copy(m.body.plain_text());
+        }
+    });
+    if m.is_foreign() {
+        return actions.child(copy);
+    }
+    let quote = v.can_quote().then(|| {
+        action_button(
+            p,
+            "quote",
+            t!(tr, "message.quote"),
+            t!(tr, "message.quote_label"),
+        )
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            if s.view_state_mut().quote_message(id) {
+                focus_body(tx);
+            }
+        })
+    });
     let star = action_button(
         p,
         "star",
@@ -894,14 +802,11 @@ fn message_actions<S: HasViewState>(p: &Palette, tr: Tr, m: &MessageRow) -> El {
             v.messages_version = v.messages_version.wrapping_add(1);
         })
     });
-    row()
-        .key("actions")
-        .role("group")
-        .label(t!(tr, "message.actions"))
-        .gap(4.0)
-        .center_y()
+    actions
         .child(star)
         .child(react)
+        .children(quote)
+        .child(copy)
         .children(edit)
         .children(delete)
 }
@@ -1096,8 +1001,7 @@ fn message_row<S: HasViewState>(
                 .color(p.text_faint)
         }))
         .child(el().key("spacer").grow(1.0))
-        // Star, react, edit, and delete name a message of the active Account.
-        .children((!m.is_foreign()).then(|| message_actions::<S>(p, tr, m)));
+        .child(message_actions::<S>(p, v, m));
     let reactions = (!m.reactions.is_empty()).then(|| {
         row().key("reactions").flex_wrap().gap(6.0).children(
             m.reactions
@@ -1426,13 +1330,18 @@ fn conversation_header<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact
         )
     };
     let mark_read = conv.key.clone().filter(|_| conv.unread > 0).map(|key| {
-        action_button(
-            p,
-            "mark-read",
-            t!(tr, "sidebar.mark_read"),
-            &name_for(t!(tr, "sidebar.mark_read"), &conv.title),
-        )
-        .on_press(push_action::<S>(UiAction::MarkConversationRead(key)))
+        let shown = t!(tr, "sidebar.mark_read");
+        header_button(p, "mark-read", shown, &name_for(shown, &conv.title))
+            .on_press(push_action::<S>(UiAction::MarkConversationRead(key)))
+    });
+    let mute = shortcuts::topic_mute_action(v).map(|action| {
+        let shown = if conv.topic_muted {
+            t!(tr, "header.unmute")
+        } else {
+            t!(tr, "header.mute")
+        };
+        header_button(p, "toggle-topic-mute", shown, &name_for(shown, &conv.title))
+            .on_press(push_action::<S>(action))
     });
     let auto_mark = v.status.has_accounts.then(|| {
         let on = v.auto_mark_read;
@@ -1473,6 +1382,7 @@ fn conversation_header<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact
                 ),
         )
         .children(mark_read)
+        .children(mute)
         .children(auto_mark);
     let header = if compact {
         col()
@@ -1591,7 +1501,7 @@ fn conv_label(v: &PiluzViewState) -> String {
 /// [`PiluzViewState::pending_open_update`] or [`PiluzViewState::pending_install_update`]; `app`
 /// checks the release-notes URL and opens it, or installs the release. It is plain text when there
 /// is nothing to do: no release notes to open, or a release that was rolled back.
-fn update_button<S: HasViewState>(p: &Palette, tr: Tr, update: &UpdateNotice) -> El {
+pub(crate) fn update_button<S: HasViewState>(p: &Palette, tr: Tr, update: &UpdateNotice) -> El {
     let version = &update.version;
     let named = t!(tr, "status.update", version = version);
     let with_version = |shown: &str| (shown.to_owned(), format!("{shown}, {named}"));
@@ -1653,7 +1563,11 @@ fn update_button<S: HasViewState>(p: &Palette, tr: Tr, update: &UpdateNotice) ->
 }
 
 /// Opens the release notes of an update whose notice does something else.
-fn update_notes_button<S: HasViewState>(p: &Palette, tr: Tr, update: &UpdateNotice) -> Option<El> {
+pub(crate) fn update_notes_button<S: HasViewState>(
+    p: &Palette,
+    tr: Tr,
+    update: &UpdateNotice,
+) -> Option<El> {
     if update.install == UpdateInstall::Manual || update.notes_url.is_none() {
         return None;
     }

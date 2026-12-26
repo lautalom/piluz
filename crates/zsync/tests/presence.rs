@@ -288,6 +288,30 @@ async fn a_rate_limited_report_waits_without_holding_back_fetches() -> TestResul
     s.stop().await
 }
 
+/// `Retry-After` is about the client, so a new queue does not end it.
+#[tokio::test]
+async fn a_new_queue_waits_out_the_last_retry_after() -> TestResult {
+    let mut s = Session::start(once(), |server| {
+        server.push_fault_for(
+            PRESENCE,
+            Fault::RateLimit {
+                retry_after_secs: 2,
+            },
+        );
+    })
+    .await?;
+    s.faults_taken().await?;
+    let limited = Instant::now();
+    s.collect_for(Duration::from_millis(50)).await?;
+    s.server.expire_all_queues();
+    s.wait_for(2, is_registered).await?;
+    assert!(limited.elapsed() < Duration::from_secs(1));
+    assert_eq!(s.count(is_answer), 0);
+    s.wait_for(1, is_answer).await?;
+    assert!(limited.elapsed() >= Duration::from_millis(1_900));
+    s.stop().await
+}
+
 #[tokio::test]
 async fn activity_decides_between_active_and_idle() -> TestResult {
     let mut s = Session::start(often(), |_| {}).await?;

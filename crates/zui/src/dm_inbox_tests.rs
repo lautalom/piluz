@@ -51,10 +51,7 @@ fn view_of(app: &AppState) -> PiluzViewState {
 }
 
 fn row_labels(v: &PiluzViewState) -> Vec<&str> {
-    v.dm_inbox_rows()
-        .iter()
-        .map(|dm| dm.label.as_str())
-        .collect()
+    v.dm_inbox_rows().map(|dm| dm.label.as_str()).collect()
 }
 
 fn people(v: &PiluzViewState) -> Vec<&str> {
@@ -576,6 +573,80 @@ fn a_large_organization_keeps_the_lists_and_the_avatars_bounded() {
     assert_eq!(rt.state.pending_actions, [UiAction::OpenView(INBOX)]);
 }
 
+/// Every key typed in the search builds the view again, so only the rows near those on screen are
+/// built.
+#[test]
+fn a_thousand_direct_messages_build_few_rows() {
+    let mut app = large_organization();
+    for (message, id) in (100_u64..).zip(1_000..1_940) {
+        app.accounts[0].note_dm(dm(&[UserId(id)]), MessageId(message));
+    }
+    let mut rt = sized(view_of(&app), SHORT);
+    assert_eq!(rt.state.dm_inbox_rows().count(), 1_000);
+    let built = |rt: &Window| {
+        let paths = rt.elements().into_iter().filter(|e| !e.exiting);
+        let rows = paths.filter_map(|e| e.key);
+        rows.filter(|key| key.starts_with("dm-inbox-row-")).count()
+    };
+    assert!((7..60).contains(&built(&rt)), "{}", built(&rt));
+    assert_audit_clean(&rt, "a thousand");
+    let list = element(&rt, "dm-inbox-list").rect;
+
+    rt.click("dm-inbox-search");
+    let start = std::time::Instant::now();
+    type_text(&mut rt, "person");
+    let six = start.elapsed();
+    assert_eq!(rt.state.dm_inbox_rows().count(), 1_000);
+    assert!(built(&rt) < 60, "{}", built(&rt));
+    println!(
+        "a key in the search of 1,000 Direct Messages: {:?}",
+        six / 6
+    );
+    // Far above what it takes, for a busy machine. All the rows took seconds.
+    assert!(six.as_secs() < 3, "{six:?}");
+
+    // The end is within reach, with the people under it.
+    let (x, y) = (list[0] + 50.0, list[1] + 50.0);
+    rt.pointer_move(x, y);
+    for _ in 0..80 {
+        rt.wheel(x, y, -2_000.0);
+        rt.frame(1.0 / 60.0);
+    }
+    settle(&mut rt);
+    let last = rt.state.dm_inbox_people.last().map(|p| p.id.0);
+    let last = format!("dm-inbox-person-{}", last.unwrap_or_default());
+    let person = element(&rt, &last).rect;
+    assert!(
+        crate::layout_tests::within(person, list),
+        "{person:?} in {list:?}"
+    );
+    assert!(built(&rt) < 60, "{}", built(&rt));
+}
+
+/// The name before a preview says who wrote it. It is not part of the message.
+#[test]
+fn the_search_reads_previews_without_the_name_before_them() {
+    let mut v = view_of(&demo_in(INBOX));
+    let own = v.dm_inbox_rows().any(|dm| {
+        dm.preview_text
+            .as_deref()
+            .is_some_and(|text| text.starts_with("You: Thanks"))
+    });
+    assert!(own, "the demo has one");
+    let mut find = |query: &str| {
+        v.dm_inbox_search = TextEdit::new(query);
+        v.refresh_dm_inbox();
+        row_labels(&v)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(find("you: "), Vec::<String>::new());
+    assert_eq!(find("thanks, the crash"), ["Zoe Quinn"]);
+    assert_eq!(find("lear: can one"), Vec::<String>::new());
+    assert_eq!(find("can one of"), ["Cordelia Lear, Hamlet Prince"]);
+}
+
 #[test]
 fn resolved_avatar_urls_are_remembered_and_follow_changes() {
     let mut app = large_organization();
@@ -748,6 +819,53 @@ fn sidebar_people_open_their_direct_message() {
         "notes to oneself"
     );
     assert!(rt.find("more-people").is_none(), "all of them are listed");
+}
+
+/// However a Direct Message is opened, the keys that follow are its text.
+#[test]
+fn typing_goes_to_the_direct_message_just_opened() {
+    type Way = (&'static str, fn(&mut Window));
+    let ways: [Way; 4] = [
+        ("row", |rt| rt.click("dm-inbox-row-1")),
+        ("person", |rt| {
+            rt.state.dm_inbox_search = TextEdit::new("cordelia");
+            rt.state.refresh_dm_inbox();
+            settle(rt);
+            rt.click("dm-inbox-person-9");
+        }),
+        ("search", |rt| {
+            type_text(rt, "/");
+            type_text(rt, "zoe");
+            press(rt, Key::Enter);
+        }),
+        ("sidebar", |rt| {
+            rt.state.sidebar_open = Some(true);
+            settle(rt);
+            let (x, y) = rt.find("sidebar-lists").unwrap_or_default();
+            rt.pointer_move(x, y);
+            for _ in 0..20 {
+                rt.wheel(x, y, -80.0);
+                rt.frame(1.0 / 60.0);
+            }
+            crate::tests::tap(rt, "sidebar-lists/person-9");
+        }),
+    ];
+    for size in [SHORT, TILED] {
+        for (way, open) in ways {
+            let mut app = demo_in(INBOX);
+            let mut rt = sized(view_of(&app), size);
+            open(&mut rt);
+            let actions = std::mem::take(&mut rt.state.pending_actions);
+            let Some(UiAction::OpenConversation(key)) = actions.last().cloned() else {
+                panic!("{size:?} {way}: {actions:?}");
+            };
+            app.accounts[0].set_active_view(Some(ActiveView::for_conversation(key)));
+            rt.update(move |s, _| s.sync_from_app_state(&app));
+            settle(&mut rt);
+            type_text(&mut rt, "hi");
+            assert_eq!(rt.state.composer.body.text, "hi", "{size:?} {way}");
+        }
+    }
 }
 
 #[test]
