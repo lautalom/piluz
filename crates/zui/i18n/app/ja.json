@@ -18,6 +18,8 @@
   "sidebar.no_dms": "ダイレクトメッセージはまだありません",
   "sidebar.new_dm": "+ 新しいダイレクトメッセージ",
   "sidebar.more_people": "ほかのユーザー",
+  "sidebar.show_more_people": "もっと見る",
+  "sidebar.show_fewer_people": "表示を減らす",
   "sidebar.no_people": "ユーザーはまだいません",
   "sidebar.new_topic": "+ 新しいトピック",
   "sidebar.new_topic_in": "#{channel} に新しいトピック",
@@ -54,6 +56,7 @@
 
   "status.no_org": "オフライン · 組織が追加されていません",
   "status.offline": "オフライン · 保存済みのメッセージを表示中",
+  "status.sign_in_required": "サインインが必要です · 保存済みのメッセージを表示中",
   "status.connecting": "接続中…",
   "status.connected": "接続済み",
   "status.backoff": "{seconds} 秒後に再接続 · 保存済みのメッセージを表示中",
@@ -88,6 +91,8 @@
   "fetch.messages_failed": "メッセージを読み込めませんでした。",
   "fetch.topics_failed": "一部のトピックを読み込めませんでした。",
   "account.signed_out": "サーバーがこのサインイン情報を受け付けなくなりました。",
+  "account.sign_in_missing": "この組織の保存済みサインイン情報が見つかりませんでした。",
+  "account.sign_in_keychain_error": "キーチェーンから保存済みのサインイン情報を読み取れませんでした。",
   "account.remove": "削除",
   "account.remove_hint": "組織を削除",
   "account.confirm_remove": "{name} を削除しますか？",
@@ -288,7 +293,7 @@
   "login.sso_scheme_ready": "Piluz が zulip:// リンクを扱います。",
   "login.sso_restore": "以前のアプリに戻す",
   "login.sso_method": "{name} でサインイン",
-  "login.sso_waiting": "ブラウザーで {name} のサインインが完了するのを待っています…",
+  "login.sso_waiting": "ブラウザーで {name} のサインインが完了するのを待っています。Piluz が再び開いたら、そのタブは閉じてかまいません。",
   "login.sso_cancel": "キャンセル（ブラウザーでのサインイン）",
   "login.api_key_title": "または API キーでサインイン"
 }

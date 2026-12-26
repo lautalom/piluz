@@ -26,7 +26,7 @@ use crate::autocomplete::{
 };
 use crate::emoji::{CustomEmojiEntry, EmojiEntry, search_emoji};
 use crate::i18n::{Tr, t};
-use crate::state::{HasViewState, PiluzViewState, display_topic};
+use crate::state::{HasViewState, PiluzViewState, SignInPrompt, SignInReason, display_topic};
 use crate::theme::{BODY, HEADING, Palette, SMALL};
 
 /// Rows the autocomplete popup lists.
@@ -851,7 +851,7 @@ fn banners<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
     // The signed-out banner explains the lost connection itself.
     let offline = v.status.has_accounts
         && v.status.connection != ConnectionState::Connected
-        && signed_out_realm(v).is_none();
+        && sign_in_prompt(v).is_none();
     if offline {
         out.push(banner(
             p,
@@ -956,24 +956,27 @@ pub(crate) fn topics_error_banner<S: HasViewState>(p: &Palette, v: &PiluzViewSta
     fetch_error::<S>(p, v, "topics-error", v.sidebar.topics_failed, message)
 }
 
-/// The URL of the Organization on screen, when its server refused the stored sign-in.
-fn signed_out_realm(v: &PiluzViewState) -> Option<&String> {
+/// Why the Organization on screen needs a new sign-in, if it does.
+pub(crate) fn sign_in_prompt(v: &PiluzViewState) -> Option<&SignInPrompt> {
     v.active_account().and_then(|id| v.sign_in_required.get(id))
 }
 
-/// Asks to sign in again after the server refused the stored API key. The button opens the
-/// login form with the server filled in.
+/// Says why the Account needs a new sign-in. The button opens the login form with the server
+/// filled in.
 pub(crate) fn signed_out_banner<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
-    let realm = signed_out_realm(v)?.clone();
+    let prompt = sign_in_prompt(v)?;
     let tr = v.tr();
+    let message = match prompt.reason {
+        SignInReason::AuthRejected => t!(tr, "account.signed_out"),
+        SignInReason::MissingCredentials => t!(tr, "account.sign_in_missing"),
+        SignInReason::KeychainError => t!(tr, "account.sign_in_keychain_error"),
+    };
     let sign_in = t!(tr, "login.sign_in");
+    let realm = prompt.realm_url.clone();
     Some(
-        banner(p, "signed-out", "alert", t!(tr, "account.signed_out"), true).child(
-            small_button(p, "sign-in-again", sign_in, sign_in, true).on_press(move |s: &mut S| {
-                let v = s.view_state_mut();
-                v.login.realm_url.replace_text(realm.clone());
-                v.open_login();
-            }),
+        banner(p, "signed-out", "alert", message, true).child(
+            small_button(p, "sign-in-again", sign_in, sign_in, true)
+                .on_press(move |s: &mut S| s.view_state_mut().open_login_for(&realm)),
         ),
     )
 }

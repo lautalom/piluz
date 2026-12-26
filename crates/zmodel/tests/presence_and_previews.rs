@@ -263,12 +263,100 @@ fn the_server_sets_the_offline_threshold() {
     assert_eq!(client.status(ALICE), PresenceStatus::Offline);
 }
 
+/// `user_settings.presence_enabled` in the registration.
+fn shows_presence(enabled: bool) -> impl FnOnce(&mut Value) {
+    move |reg| reg["user_settings"] = json!({"presence_enabled": enabled})
+}
+
+/// The event sent when the user turns their presence on or off in any client.
+fn presence_enabled_event(enabled: bool) -> Value {
+    json!({
+        "type": "user_settings", "op": "update", "property": "presence_enabled", "value": enabled
+    })
+}
+
+/// The server's report about the current user can be minutes old, or idle from another client,
+/// while they are using this one.
 #[test]
-fn the_current_user_is_online_until_the_server_says_otherwise() {
-    let mut client = Client::new();
+fn the_current_user_is_online_whatever_the_server_last_reported() {
+    let old = NOW - 9_000;
+    let mut client = Client::registered(|reg| {
+        reg["user_settings"] = json!({"presence_enabled": true});
+        reg["presences"] = json!({"9": {"active_timestamp": old, "idle_timestamp": old}});
+    });
+    assert_eq!(client.acct().presence[&ME], seen(Some(old), Some(old)));
     assert_eq!(client.status(ME), PresenceStatus::Online);
-    client.see(ME, Some(NOW - 900), Some(NOW));
-    assert_eq!(client.status(ME), PresenceStatus::Idle);
+
+    for report in [
+        seen(Some(old), Some(NOW)),
+        seen(None, Some(NOW)),
+        seen(None, None),
+    ] {
+        client.run(ModelInput::PresenceUpdated {
+            account: id(),
+            presences: BTreeMap::from([(ME, report), (ALICE, report)]),
+            server_timestamp: Some(NOW as f64),
+        });
+        assert_eq!(client.status(ME), PresenceStatus::Online, "{report:?}");
+    }
+    // Everyone else is what the reports say.
+    assert_eq!(client.status(ALICE), PresenceStatus::Idle);
+
+    // A server that sends no user settings says nothing about hiding.
+    let client = Client::registered(|reg| {
+        if let Some(reg) = reg.as_object_mut() {
+            reg.remove("user_settings");
+        }
+    });
+    assert!(client.acct().user_presence_enabled);
+    assert_eq!(client.status(ME), PresenceStatus::Online);
+}
+
+#[test]
+fn a_user_who_hides_their_presence_is_offline_to_themselves() {
+    let mut client = Client::registered(shows_presence(false));
+    for user in [ME, ALICE] {
+        client.run(ModelInput::PresenceUpdated {
+            account: id(),
+            presences: BTreeMap::from([(user, seen(Some(NOW), Some(NOW)))]),
+            server_timestamp: Some(NOW as f64),
+        });
+    }
+    assert_eq!(client.status(ME), PresenceStatus::Offline);
+    assert_eq!(client.status(ALICE), PresenceStatus::Online);
+
+    // The next registration has the say, whether or not it takes over the old queue.
+    client.register(true, shows_presence(true));
+    assert_eq!(client.status(ME), PresenceStatus::Online);
+    client.register(false, shows_presence(false));
+    assert_eq!(client.status(ME), PresenceStatus::Offline);
+}
+
+#[test]
+fn hiding_presence_in_another_client_shows_at_once() {
+    let mut client = Client::registered(shows_presence(true));
+    client.see(ALICE, Some(NOW), Some(NOW));
+    for (enabled, status) in [
+        (false, PresenceStatus::Offline),
+        (true, PresenceStatus::Online),
+        (false, PresenceStatus::Offline),
+    ] {
+        client.event(presence_enabled_event(enabled));
+        assert_eq!(client.status(ME), status);
+        assert_eq!(client.status(ALICE), PresenceStatus::Online);
+        // Other settings and values that are no boolean leave it as it is.
+        for other in [
+            json!({"type": "user_settings", "op": "update", "property": "timezone", "value": true}),
+            json!({"type": "user_settings", "op": "update", "property": "presence_enabled",
+                "value": "true"}),
+        ] {
+            client.event(other);
+            assert_eq!(client.status(ME), status);
+        }
+    }
+    client.event(presence_enabled_event(true));
+    client.connection(ConnectionState::Offline);
+    assert_eq!(client.status(ME), PresenceStatus::Offline, "disconnected");
 }
 
 #[test]

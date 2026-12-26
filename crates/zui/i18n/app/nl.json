@@ -18,6 +18,8 @@
   "sidebar.no_dms": "Nog geen directe berichten",
   "sidebar.new_dm": "+ Nieuw direct bericht",
   "sidebar.more_people": "Meer personen",
+  "sidebar.show_more_people": "Meer tonen",
+  "sidebar.show_fewer_people": "Minder tonen",
   "sidebar.no_people": "Nog geen personen",
   "sidebar.new_topic": "+ Nieuw onderwerp",
   "sidebar.new_topic_in": "Nieuw onderwerp in #{channel}",
@@ -54,6 +56,7 @@
 
   "status.no_org": "Offline · geen organisatie toegevoegd",
   "status.offline": "Offline · opgeslagen berichten worden getoond",
+  "status.sign_in_required": "Aanmelden vereist · opgeslagen berichten worden getoond",
   "status.connecting": "Verbinden…",
   "status.connected": "Verbonden",
   "status.backoff": "Opnieuw verbinden over {seconds} s · opgeslagen berichten worden getoond",
@@ -88,6 +91,8 @@
   "fetch.messages_failed": "Berichten konden niet worden geladen.",
   "fetch.topics_failed": "Sommige onderwerpen konden niet worden geladen.",
   "account.signed_out": "De server accepteert deze aanmelding niet meer.",
+  "account.sign_in_missing": "Er is geen opgeslagen aanmelding gevonden voor deze organisatie.",
+  "account.sign_in_keychain_error": "Kan de opgeslagen aanmelding niet uit je sleutelhanger lezen.",
   "account.remove": "Verwijderen",
   "account.remove_hint": "Organisatie verwijderen",
   "account.confirm_remove": "{name} verwijderen?",
@@ -288,7 +293,7 @@
   "login.sso_scheme_ready": "Piluz opent zulip://-links.",
   "login.sso_restore": "Vorige app herstellen",
   "login.sso_method": "Aanmelden met {name}",
-  "login.sso_waiting": "Wachten tot {name} klaar is in je browser…",
+  "login.sso_waiting": "Wachten tot {name} klaar is in je browser. Zodra Piluz weer opent, kun je dat tabblad sluiten.",
   "login.sso_cancel": "Annuleren: aanmelden via browser",
   "login.api_key_title": "Of meld je aan met een API-sleutel"
 }

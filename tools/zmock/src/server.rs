@@ -441,6 +441,16 @@ impl State {
         self.broadcast(&event);
     }
 
+    pub fn set_user_presence_enabled(&mut self, enabled: bool) {
+        self.config.user_presence_enabled = enabled;
+        self.broadcast(&json!({
+            "type": "user_settings",
+            "op": "update",
+            "property": "presence_enabled",
+            "value": enabled,
+        }));
+    }
+
     /// `presences` reported after `last_update_id`, keyed by user ID.
     fn presences_since(&self, last_update_id: i64) -> Value {
         self.presence
@@ -482,6 +492,13 @@ impl State {
             register
                 .entry("realm_presence_disabled")
                 .or_insert(json!(false));
+        }
+        let settings = register.entry("user_settings").or_insert_with(|| json!({}));
+        if let Some(settings) = settings.as_object_mut() {
+            settings.insert(
+                "presence_enabled".to_owned(),
+                json!(config.user_presence_enabled),
+            );
         }
         if !self.presence.is_empty() {
             register.insert("presences".to_owned(), self.presences_since(-1));

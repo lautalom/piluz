@@ -342,6 +342,7 @@ impl ReferenceServer {
             server_timestamp: None,
             realm_icon_url: None,
             realm_icon_source: None,
+            user_settings: None,
             subscriptions: Some(
                 self.channels
                     .iter()

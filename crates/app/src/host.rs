@@ -45,7 +45,10 @@ use zstore::{
 use zsync::{
     AccountSupervisor, MediaFetchErrorKind, SignalSender, SyncCommand, SyncConfig, SyncSignal,
 };
-use zui::{HasViewState, LoginFormState, MediaPlaceholder, PendingUpload, PiluzViewState};
+use zui::{
+    HasViewState, LoginFormState, MediaPlaceholder, PendingUpload, PiluzViewState, SignInPrompt,
+    SignInReason,
+};
 
 use self::image_size::{is_large_image_source, upright_dimensions};
 use self::jpeg::sanitize_jpeg_empty_dht;
@@ -315,6 +318,11 @@ enum HostEvent {
     ClientReady {
         account: AccountId,
         client: ZulipClient,
+    },
+    /// The Account has no sign-in to connect with, or none that can be read.
+    CredentialsUnavailable {
+        account: AccountId,
+        reason: SignInReason,
     },
     LoginSucceeded(Box<LoginSuccess>),
     LoginFailed(String),
@@ -1426,6 +1434,12 @@ impl AppHost {
         self.view = PiluzViewState::demo_dm_inbox();
     }
 
+    /// The `signed-out` scene: saved messages of an Organization whose sign-in is gone.
+    pub fn show_demo_signed_out(&mut self) {
+        self.reset_offline_scene();
+        self.view = PiluzViewState::demo_signed_out();
+    }
+
     /// The `dm-inbox-empty` scene: the Inbox with no Direct Message open.
     pub fn show_demo_dm_inbox_empty(&mut self) {
         self.reset_offline_scene();
@@ -1526,6 +1540,10 @@ impl AppHost {
             let events = self.events_tx.clone();
             let waker = self.waker.clone();
             runtime.spawn(async move {
+                let unavailable = |account: AccountId, reason: SignInReason| {
+                    let _ = events.send(HostEvent::CredentialsUnavailable { account, reason });
+                    wake(&waker);
+                };
                 let key = account.0.clone();
                 let loaded = tokio::task::spawn_blocking(move || {
                     zplatform::load_credentials(store.as_ref(), &key)
@@ -1535,13 +1553,19 @@ impl AppHost {
                     Ok(Ok(Some(creds))) => creds,
                     Ok(Ok(None)) => {
                         tracing::info!(account = %account, "no stored credentials; staying offline");
+                        unavailable(account, SignInReason::MissingCredentials);
                         return;
                     }
                     Ok(Err(err)) => {
                         tracing::warn!(account = %account, error = %err, "could not read credentials");
+                        unavailable(account, SignInReason::KeychainError);
                         return;
                     }
-                    Err(_) => return,
+                    Err(_) => {
+                        tracing::warn!(account = %account, "reading credentials did not finish");
+                        unavailable(account, SignInReason::KeychainError);
+                        return;
+                    }
                 };
                 let client = Url::parse(&realm_url)
                     .map_err(|e| ApiError::InvalidUrl(e.to_string()))
@@ -1561,6 +1585,7 @@ impl AppHost {
                     }
                     Err(err) => {
                         tracing::warn!(account = %account, error = %err, "could not build the client");
+                        unavailable(account, SignInReason::KeychainError);
                     }
                 }
             });
@@ -1852,6 +1877,9 @@ impl AppHost {
         match event {
             HostEvent::Sync(account, signal) => self.on_signal(account, signal),
             HostEvent::ClientReady { account, client } => self.spawn_supervisor(&account, client),
+            HostEvent::CredentialsUnavailable { account, reason } => {
+                self.on_credentials_unavailable(&account, reason);
+            }
             HostEvent::LoginSucceeded(success) => self.finish_login(*success),
             HostEvent::NotificationClicked(link) => {
                 if self.handle_deep_link(&link) && self.allow_external_open && !self.offline_scene {
@@ -2423,6 +2451,26 @@ impl AppHost {
         }
     }
 
+    /// Has the view ask to sign in to the Account again, unless the user already did while its
+    /// credentials were being read.
+    fn on_credentials_unavailable(&mut self, id: &AccountId, reason: SignInReason) {
+        let supervisor = self.accounts.get(id).and_then(|r| r.supervisor.as_ref());
+        if supervisor.is_some_and(|s| !s.is_stopped()) {
+            return;
+        }
+        self.require_sign_in(id, reason);
+    }
+
+    fn require_sign_in(&mut self, id: &AccountId, reason: SignInReason) {
+        if let Some(acct) = self.app_state.account(id) {
+            let prompt = SignInPrompt {
+                realm_url: acct.realm_url.clone(),
+                reason,
+            };
+            self.view.sign_in_required.insert(id.clone(), prompt);
+        }
+    }
+
     /// The server refused the stored API key, and the supervisor stopped for good. Forgets it
     /// and has the view ask to sign in again.
     fn on_auth_failed(&mut self, id: &AccountId, error: &str) {
@@ -2436,11 +2484,7 @@ impl AppHost {
         tracing::warn!(account = %id, error = %error, "the server refused the stored sign-in");
         res.supervisor = None;
         res.forget_media_requests();
-        if let Some(acct) = self.app_state.account(id) {
-            self.view
-                .sign_in_required
-                .insert(id.clone(), acct.realm_url.clone());
-        }
+        self.require_sign_in(id, SignInReason::AuthRejected);
     }
 
     /// Sends the first waiting request to mark a narrow, if any. Requests that cannot be sent
@@ -3499,6 +3543,7 @@ impl AppHost {
         self.view.collapsed_channels.remove(&id);
         self.view.expanded_all_topics.remove(&id);
         self.view.muted_channels_expanded.remove(&id);
+        self.view.sidebar_people_expanded.remove(&id);
         self.view.pending_uploads.retain(|u| u.account != id);
         // The projection that follows drops the decoded images and the open spoilers, as it does
         // whenever the active Account changes, and redraws the rows that showed them.
@@ -5936,8 +5981,41 @@ mod tests {
         m.host.on_signal(a.clone(), refused());
         assert_eq!(
             m.host.view.sign_in_required.get(&a),
-            Some(&m.realm.to_string())
+            Some(&SignInPrompt {
+                realm_url: m.realm.to_string(),
+                reason: SignInReason::AuthRejected,
+            })
         );
+        Ok(())
+    }
+
+    /// Reading the keychain can take as long as its unlock prompt stays open.
+    #[test]
+    fn a_missing_sign_in_reported_late_asks_for_nothing() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        let event = |account: &AccountId, reason| HostEvent::CredentialsUnavailable {
+            account: account.clone(),
+            reason,
+        };
+        // The user signed in by hand meanwhile, or removed the Account.
+        m.supervise(&a)?;
+        m.host
+            .handle_event(event(&a, SignInReason::MissingCredentials));
+        let gone = AccountId("gone".to_owned());
+        m.host
+            .handle_event(event(&gone, SignInReason::KeychainError));
+        assert!(m.host.view.sign_in_required.is_empty());
+
+        m.res(&a).supervisor = None;
+        m.host.handle_event(event(&a, SignInReason::KeychainError));
+        let asked: Vec<_> = m.host.view.sign_in_required.iter().collect();
+        let prompt = SignInPrompt {
+            realm_url: m.realm.to_string(),
+            reason: SignInReason::KeychainError,
+        };
+        assert_eq!(asked, [(&a, &prompt)]);
         Ok(())
     }
 

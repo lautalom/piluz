@@ -339,6 +339,17 @@ pub struct RegisterResponse {
     /// `U` for an uploaded logo, `G` for a Gravatar image.
     #[serde(default, deserialize_with = "lenient")]
     pub realm_icon_source: Option<String>,
+    /// The user's own settings. Sent with the `user_settings` event type.
+    #[serde(default, deserialize_with = "lenient")]
+    pub user_settings: Option<UserSettingsDto>,
+}
+
+/// The fields of `user_settings` in `/register` that Piluz reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserSettingsDto {
+    /// `false` while the user hides their own presence, which Zulip calls invisible mode.
+    #[serde(default, deserialize_with = "lenient")]
+    pub presence_enabled: Option<bool>,
 }
 
 impl fmt::Debug for RegisterResponse {
@@ -377,6 +388,7 @@ impl fmt::Debug for RegisterResponse {
             server_timestamp,
             realm_icon_url,
             realm_icon_source,
+            user_settings,
         } = self;
         f.debug_struct("RegisterResponse")
             .field("queue_id", queue_id)
@@ -429,6 +441,7 @@ impl fmt::Debug for RegisterResponse {
             .field("server_timestamp", server_timestamp)
             .field("has_realm_icon", &realm_icon_url.is_some())
             .field("realm_icon_source", realm_icon_source)
+            .field("user_settings", user_settings)
             .finish()
     }
 }
@@ -1309,9 +1322,10 @@ fn loggable_event_type(event_type: Option<&str>) -> String {
 
 /// Generic body for event types Piluz does not model field by field yet.
 ///
-/// [`RawEvent::parse_realm_user`], [`RawEvent::parse_stream`], [`RawEvent::parse_presence`], and
-/// [`RawEvent::parse_realm_icon`] read the bodies of [`ZulipEvent::RealmUser`],
-/// [`ZulipEvent::Stream`], [`ZulipEvent::Presence`], and [`ZulipEvent::Realm`].
+/// [`RawEvent::parse_realm_user`], [`RawEvent::parse_stream`], [`RawEvent::parse_presence`],
+/// [`RawEvent::parse_realm_icon`], and [`RawEvent::parse_user_settings_presence_enabled`] read the
+/// bodies of [`ZulipEvent::RealmUser`], [`ZulipEvent::Stream`], [`ZulipEvent::Presence`],
+/// [`ZulipEvent::Realm`], and [`ZulipEvent::UserSettings`].
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RawEvent {
     #[serde(default)]
@@ -1541,6 +1555,14 @@ impl RawEvent {
             icon_url: text("icon_url")?,
             icon_source: text("icon_source").unwrap_or_default(),
         })
+    }
+
+    /// Reads this as the body of a `user_settings` event that changes `presence_enabled`. `None` for
+    /// every other setting and when the value is not a boolean.
+    pub fn parse_user_settings_presence_enabled(&self) -> Option<bool> {
+        let is_presence = self.op.as_deref() == Some("update")
+            && self.fields.get("property").and_then(Value::as_str) == Some("presence_enabled");
+        self.fields.get("value").filter(|_| is_presence)?.as_bool()
     }
 
     /// Reads this as the body of a `stream` event. `None` for an unknown `op` or missing fields.
@@ -2854,6 +2876,82 @@ mod tests {
             "status=idle&ping_only=true&new_user_input=false&slim_presence=true\
              &last_update_id=-1&history_limit_days=14"
         );
+    }
+
+    #[test]
+    fn register_user_settings_say_whether_the_user_shows_presence() -> Result<(), serde_json::Error>
+    {
+        let parse = |settings: Value| {
+            serde_json::from_value::<RegisterResponse>(serde_json::json!({
+                "last_event_id": -1, "user_settings": settings
+            }))
+        };
+        let enabled = |settings: Value| {
+            parse(settings).map(|reg| reg.user_settings.and_then(|s| s.presence_enabled))
+        };
+        for on in [true, false] {
+            let settings = serde_json::json!({
+                "presence_enabled": on, "email_address_visibility": 1, "timezone": "Etc/Secret"
+            });
+            assert_eq!(enabled(settings)?, Some(on));
+        }
+        // Whatever else the server sends, the registration still parses.
+        for odd in [
+            serde_json::json!(null),
+            serde_json::json!("on"),
+            serde_json::json!({}),
+            serde_json::json!({"presence_enabled": null}),
+            serde_json::json!({"presence_enabled": "false"}),
+            serde_json::json!({"presence_enabled": 0}),
+        ] {
+            assert_eq!(enabled(odd.clone())?, None, "{odd}");
+        }
+        let bare: RegisterResponse =
+            serde_json::from_value(serde_json::json!({"last_event_id": -1}))?;
+        assert_eq!(bare.user_settings, None);
+
+        let debug = format!(
+            "{:?}",
+            parse(serde_json::json!({"presence_enabled": false, "timezone": "Etc/Secret"}))?
+        );
+        assert!(debug.contains("presence_enabled: Some(false)"), "{debug}");
+        assert!(!debug.contains("Secret"), "{debug}");
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_presence_enabled_update_with_a_boolean_is_read() -> Result<(), serde_json::Error> {
+        let read = |event: Value| {
+            serde_json::from_value::<ZulipEventEnvelope>(event).map(|e| match e.event {
+                ZulipEvent::UserSettings(raw) => raw.parse_user_settings_presence_enabled(),
+                other => panic!("not a user_settings event: {other:?}"),
+            })
+        };
+        let event = |op: &str, property: &str, value: Value| {
+            serde_json::json!({
+                "id": 1, "type": "user_settings", "op": op, "property": property, "value": value
+            })
+        };
+        for on in [true, false] {
+            let update = event("update", "presence_enabled", serde_json::json!(on));
+            assert_eq!(read(update)?, Some(on));
+        }
+        for other in [
+            event("update", "twenty_four_hour_time", serde_json::json!(true)),
+            event("add", "presence_enabled", serde_json::json!(true)),
+            event("update", "presence_enabled", serde_json::json!("true")),
+            event("update", "presence_enabled", serde_json::json!(1)),
+            event("update", "presence_enabled", serde_json::json!(null)),
+            serde_json::json!({
+                "id": 1, "type": "user_settings", "op": "update", "property": "presence_enabled"
+            }),
+            serde_json::json!({
+                "id": 1, "type": "user_settings", "property": "presence_enabled", "value": true
+            }),
+        ] {
+            assert_eq!(read(other.clone())?, None, "{other}");
+        }
+        Ok(())
     }
 
     #[test]

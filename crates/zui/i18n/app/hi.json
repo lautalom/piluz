@@ -18,6 +18,8 @@
   "sidebar.no_dms": "अभी कोई डायरेक्ट मैसेज नहीं है",
   "sidebar.new_dm": "+ नया डायरेक्ट मैसेज",
   "sidebar.more_people": "और लोग",
+  "sidebar.show_more_people": "और दिखाएँ",
+  "sidebar.show_fewer_people": "कम दिखाएँ",
   "sidebar.no_people": "अभी कोई नहीं है",
   "sidebar.new_topic": "+ नया विषय",
   "sidebar.new_topic_in": "#{channel} में नया विषय",
@@ -54,6 +56,7 @@
 
   "status.no_org": "ऑफ़लाइन · कोई संगठन नहीं जोड़ा गया",
   "status.offline": "ऑफ़लाइन · सहेजे गए संदेश दिखाए जा रहे हैं",
+  "status.sign_in_required": "साइन इन करना ज़रूरी है · सहेजे गए संदेश दिखाए जा रहे हैं",
   "status.connecting": "कनेक्ट हो रहा है…",
   "status.connected": "कनेक्ट है",
   "status.backoff": "{seconds} सेकंड में फिर से कनेक्ट होगा · सहेजे गए संदेश दिखाए जा रहे हैं",
@@ -88,6 +91,8 @@
   "fetch.messages_failed": "संदेश लोड नहीं हो सके।",
   "fetch.topics_failed": "कुछ विषय लोड नहीं हो सके।",
   "account.signed_out": "सर्वर अब यह साइन इन स्वीकार नहीं करता।",
+  "account.sign_in_missing": "इस संगठन के लिए कोई सहेजा गया साइन इन नहीं मिला।",
+  "account.sign_in_keychain_error": "आपके कीचेन से सहेजा गया साइन इन पढ़ा नहीं जा सका।",
   "account.remove": "हटाएँ",
   "account.remove_hint": "संगठन हटाएँ",
   "account.confirm_remove": "{name} को हटाएँ?",
@@ -288,7 +293,7 @@
   "login.sso_scheme_ready": "Piluz zulip:// लिंक खोलता है।",
   "login.sso_restore": "पिछला ऐप बहाल करें",
   "login.sso_method": "{name} से साइन इन करें",
-  "login.sso_waiting": "ब्राउज़र में {name} के पूरा होने की प्रतीक्षा हो रही है…",
+  "login.sso_waiting": "ब्राउज़र में {name} के पूरा होने की प्रतीक्षा हो रही है। Piluz फिर से खुलने के बाद आप वह टैब बंद कर सकते हैं।",
   "login.sso_cancel": "रद्द करें (ब्राउज़र साइन-इन)",
   "login.api_key_title": "या API कुंजी से साइन इन करें"
 }

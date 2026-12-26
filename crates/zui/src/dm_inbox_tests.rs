@@ -15,7 +15,8 @@ use crate::layout_tests::{
 };
 use crate::{
     DM_INBOX_PEOPLE_CAP, DM_INBOX_RECENT_AVATAR_CAP, DmPickerState, PiluzViewState,
-    SIDEBAR_PEOPLE_CAP, demo_daily_driver_app_state, demo_dm_inbox_app_state, supported_locales,
+    SIDEBAR_PEOPLE_CAP, SIDEBAR_PEOPLE_PREVIEW, demo_daily_driver_app_state,
+    demo_dm_inbox_app_state, supported_locales,
 };
 
 const ME: UserId = UserId(10);
@@ -569,8 +570,188 @@ fn a_large_organization_keeps_the_lists_and_the_avatars_bounded() {
     assert!(v.referenced_media_urls().is_empty());
 
     let mut rt = sized(v, (1024.0, 2_400.0));
+    assert!(!has(&rt, "/more-people"), "only under the whole list");
+    rt.click("show-more-people");
     rt.click("more-people");
     assert_eq!(rt.state.pending_actions, [UiAction::OpenView(INBOX)]);
+}
+
+/// The IDs of the people the sidebar draws, from the top.
+fn sidebar_people(rt: &Window) -> Vec<u64> {
+    let mut rows: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.path.contains("/sidebar-lists/"))
+        .filter_map(|e| {
+            let id = e.path.rsplit('/').next()?.strip_prefix("person-")?;
+            Some((e.rect[1], id.parse().ok()?))
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    rows.into_iter().map(|(_, id)| id).collect()
+}
+
+/// A window tall enough to draw every row of the sidebar.
+const TALL: (f32, f32) = (1024.0, 2_400.0);
+
+fn has(rt: &Window, key: &str) -> bool {
+    rt.elements()
+        .iter()
+        .any(|e| !e.exiting && e.path.ends_with(key))
+}
+
+/// [`large_organization`] with only its first `n` people.
+fn organization_of(n: u64) -> AppState {
+    let mut app = large_organization();
+    let acct = &mut app.accounts[0];
+    acct.users.retain(|id, _| id.0 <= n);
+    acct.dm_conversations.clear();
+    app
+}
+
+#[test]
+fn the_sidebar_lists_ten_people_until_asked_for_more() {
+    let app = large_organization();
+    let mut rt = sized(view_of(&app), TALL);
+    let listed =
+        |v: &PiluzViewState| -> Vec<u64> { v.sidebar.people.iter().map(|p| p.id.0).collect() };
+    let all = listed(&rt.state);
+    assert_eq!(all.len(), SIDEBAR_PEOPLE_CAP);
+    assert_eq!(sidebar_people(&rt), all[..SIDEBAR_PEOPLE_PREVIEW]);
+    assert_eq!(label_of(&rt, "show-more-people"), "Show more");
+    assert!(!has(&rt, "show-fewer-people") && !has(&rt, "/more-people"));
+
+    rt.click("show-more-people");
+    settle(&mut rt);
+    assert_eq!(sidebar_people(&rt), all);
+    assert_eq!(label_of(&rt, "show-fewer-people"), "Show fewer");
+    assert!(!has(&rt, "show-more-people") && has(&rt, "/more-people"));
+    // The choice outlives what the server sends.
+    rt.update(move |v, _| v.sync_from_app_state(&app));
+    settle(&mut rt);
+    assert_eq!(sidebar_people(&rt).len(), SIDEBAR_PEOPLE_CAP);
+
+    rt.click("show-fewer-people");
+    settle(&mut rt);
+    assert_eq!(sidebar_people(&rt), all[..SIDEBAR_PEOPLE_PREVIEW]);
+    assert!(has(&rt, "show-more-people") && !has(&rt, "/more-people"));
+    assert!(rt.state.pending_actions.is_empty());
+}
+
+#[test]
+fn the_keyboard_folds_and_unfolds_the_people_without_losing_its_place() {
+    let mut rt = sized(view_of(&large_organization()), TALL);
+    let focused = |rt: &Window| {
+        let elements = rt.elements();
+        let focused = elements.into_iter().find(|e| e.focused && !e.exiting);
+        focused.and_then(|e| e.key).unwrap_or_default()
+    };
+    for _ in 0..200 {
+        if focused(&rt) == "show-more-people" {
+            break;
+        }
+        press(&mut rt, Key::Tab);
+    }
+    assert_eq!(focused(&rt), "show-more-people");
+    press(&mut rt, Key::Enter);
+    settle(&mut rt);
+    assert_eq!(sidebar_people(&rt).len(), SIDEBAR_PEOPLE_CAP);
+    assert_eq!(focused(&rt), "show-fewer-people");
+    press(&mut rt, Key::Text(" ".to_owned()));
+    settle(&mut rt);
+    assert_eq!(sidebar_people(&rt).len(), SIDEBAR_PEOPLE_PREVIEW);
+    assert_eq!(focused(&rt), "show-more-people");
+}
+
+#[test]
+fn the_person_whose_direct_message_is_open_is_listed_past_the_tenth() {
+    let mut app = large_organization();
+    let all: Vec<u64> = view_of(&app)
+        .sidebar
+        .people
+        .iter()
+        .map(|p| p.id.0)
+        .collect();
+    for (index, extra) in [(10, true), (30, true), (3, false)] {
+        let open = dm(&[UserId(all[index])]);
+        app.accounts[0].set_active_view(Some(ActiveView::for_conversation(open)));
+        let rt = sized(view_of(&app), TALL);
+        let mut expected = all[..SIDEBAR_PEOPLE_PREVIEW].to_vec();
+        if extra {
+            expected.push(all[index]);
+        }
+        assert_eq!(sidebar_people(&rt), expected, "person {index} is open");
+        let row = format!("sidebar-lists/person-{}", all[index]);
+        assert!(element(&rt, &row).rect[1] < element(&rt, "show-more-people").rect[1]);
+    }
+    // A group Direct Message is nobody's row.
+    let group = dm(&[UserId(all[20]), UserId(all[30])]);
+    app.accounts[0].set_active_view(Some(ActiveView::for_conversation(group)));
+    assert_eq!(
+        sidebar_people(&sized(view_of(&app), TALL)),
+        all[..SIDEBAR_PEOPLE_PREVIEW]
+    );
+}
+
+#[test]
+fn an_organization_of_ten_has_nothing_to_unfold() {
+    for (n, folds) in [(9, false), (10, false), (11, true)] {
+        let app = organization_of(n);
+        let v = view_of(&app);
+        assert_eq!(v.sidebar.people.len() as u64, n);
+        let rt = sized(v, TALL);
+        assert_eq!(sidebar_people(&rt).len() as u64, n.min(10), "{n} people");
+        assert_eq!(has(&rt, "show-more-people"), folds, "{n} people");
+        assert!(!has(&rt, "show-fewer-people") && !has(&rt, "/more-people"));
+    }
+    // Unfolded, eleven are all there are.
+    let mut rt = sized(view_of(&organization_of(11)), TALL);
+    rt.click("show-more-people");
+    settle(&mut rt);
+    assert_eq!(sidebar_people(&rt).len(), 11);
+    assert!(has(&rt, "show-fewer-people") && !has(&rt, "/more-people"));
+}
+
+#[test]
+fn each_organization_remembers_whether_its_people_are_unfolded() {
+    let mut app = large_organization();
+    let mut second = large_organization().accounts.remove(0);
+    let (big, other) = (app.accounts[0].id.clone(), AccountId("other".to_owned()));
+    second.id = other.clone();
+    app.accounts.push(second);
+    let mut rt = sized(view_of(&app), TALL);
+    rt.click("show-more-people");
+    settle(&mut rt);
+    for (account, count) in [(&other, SIDEBAR_PEOPLE_PREVIEW), (&big, SIDEBAR_PEOPLE_CAP)] {
+        app.active_account = Some(account.clone());
+        let shown = app.clone();
+        rt.update(move |v, _| v.sync_from_app_state(&shown));
+        settle(&mut rt);
+        assert_eq!(sidebar_people(&rt).len(), count, "{account:?}");
+    }
+    assert_eq!(rt.state.sidebar_people_expanded.get(&big), Some(&true));
+    assert!(!rt.state.sidebar_people_expanded.contains_key(&other));
+}
+
+#[test]
+fn the_unfolded_people_pass_the_audit_in_every_locale() {
+    for locale in supported_locales() {
+        let app = large_organization();
+        for unfolded in [false, true] {
+            let mut v = view_of(&app);
+            v.set_locale(locale);
+            v.sync_from_app_state(&app);
+            v.list_all_people(unfolded);
+            let rt = sized(v, TALL);
+            let key = if unfolded {
+                "show-fewer-people"
+            } else {
+                "show-more-people"
+            };
+            assert!(!element(&rt, &format!("{key}/text")).text_cut, "{locale}");
+            assert_audit_clean(&rt, &format!("{locale} {key}"));
+        }
+    }
 }
 
 /// Every key typed in the search builds the view again, so only the rows near those on screen are
@@ -810,6 +991,7 @@ fn sidebar_people_open_their_direct_message() {
         rt.state.pending_actions.pop(),
         Some(UiAction::OpenConversation(dm(&[PROSPERO])))
     );
+    // The demo has twelve, and the user is among the first ten.
     rt.click("person-10");
     assert_eq!(
         rt.state.pending_actions.pop(),
@@ -818,7 +1000,9 @@ fn sidebar_people_open_their_direct_message() {
         ))),
         "notes to oneself"
     );
-    assert!(rt.find("more-people").is_none(), "all of them are listed");
+    rt.click("show-more-people");
+    settle(&mut rt);
+    assert!(!has(&rt, "/more-people"), "all of them are listed");
 }
 
 /// However a Direct Message is opened, the keys that follow are its text.

@@ -18,6 +18,8 @@
   "sidebar.no_dms": "لا توجد رسائل مباشرة بعد",
   "sidebar.new_dm": "+ رسالة مباشرة جديدة",
   "sidebar.more_people": "المزيد من الأشخاص",
+  "sidebar.show_more_people": "عرض المزيد",
+  "sidebar.show_fewer_people": "عرض أقل",
   "sidebar.no_people": "لا يوجد أشخاص بعد",
   "sidebar.new_topic": "+ موضوع جديد",
   "sidebar.new_topic_in": "موضوع جديد في #{channel}",
@@ -54,6 +56,7 @@
 
   "status.no_org": "غير متصل · لم تُضف أي مؤسسة",
   "status.offline": "غير متصل · تُعرض الرسائل المحفوظة",
+  "status.sign_in_required": "يلزم تسجيل الدخول · تُعرض الرسائل المحفوظة",
   "status.connecting": "جارٍ الاتصال…",
   "status.connected": "متصل",
   "status.backoff": "إعادة الاتصال خلال {seconds} ث · تُعرض الرسائل المحفوظة",
@@ -88,6 +91,8 @@
   "fetch.messages_failed": "تعذّر تحميل الرسائل.",
   "fetch.topics_failed": "تعذّر تحميل بعض المواضيع.",
   "account.signed_out": "لم يعد الخادم يقبل تسجيل الدخول هذا.",
+  "account.sign_in_missing": "لم يُعثر على تسجيل دخول محفوظ لهذه المؤسسة.",
+  "account.sign_in_keychain_error": "تعذّرت قراءة تسجيل الدخول المحفوظ من سلسلة المفاتيح.",
   "account.remove": "إزالة",
   "account.remove_hint": "إزالة المؤسسة",
   "account.confirm_remove": "إزالة {name}؟",
@@ -288,7 +293,7 @@
   "login.sso_scheme_ready": "يتولى Piluz روابط zulip://.",
   "login.sso_restore": "استعادة المعالج السابق",
   "login.sso_method": "تسجيل الدخول عبر {name}",
-  "login.sso_waiting": "بانتظار إكمال {name} في متصفحك…",
+  "login.sso_waiting": "بانتظار إكمال {name} في متصفحك. بعد أن يفتح Piluz مجددًا، يمكنك إغلاق علامة التبويب تلك.",
   "login.sso_cancel": "إلغاء تسجيل الدخول عبر المتصفح",
   "login.api_key_title": "أو سجّل الدخول بمفتاح API"
 }

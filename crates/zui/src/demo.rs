@@ -13,7 +13,10 @@ use zmodel::{
     TypingEntry, UserId, UserPresence, UserSummary, WidgetView,
 };
 
-use crate::{ChannelBrowserState, PiluzViewState, SsoMethodItem, UpdateInstall, UpdateNotice};
+use crate::{
+    ChannelBrowserState, PiluzViewState, SignInPrompt, SignInReason, SsoMethodItem, UpdateInstall,
+    UpdateNotice,
+};
 
 /// The demo Organization's URL; every relative URL in the demo HTML resolves against it.
 pub const DEMO_REALM: &str = "https://chat.zune.test/";
@@ -806,6 +809,20 @@ impl PiluzViewState {
         Self::demo_with_avatars(&demo_dm_inbox_app_state())
     }
 
+    /// [`demo_dm_inbox_app_state`] after a start without a saved sign-in, for the `signed-out`
+    /// scene.
+    pub fn demo_signed_out() -> Self {
+        let mut app = demo_dm_inbox_app_state();
+        let acct = &mut app.accounts[0];
+        acct.connection = ConnectionState::Offline;
+        let (id, realm_url) = (acct.id.clone(), acct.realm_url.clone());
+        let mut view = Self::demo_with_avatars(&app);
+        let reason = SignInReason::MissingCredentials;
+        view.sign_in_required
+            .insert(id, SignInPrompt { realm_url, reason });
+        view
+    }
+
     /// The Inbox with no Direct Message open, for the `dm-inbox-empty` scene.
     pub fn demo_dm_inbox_empty() -> Self {
         Self::demo_dm_view(ActiveView::Inbox { selected: None })
@@ -859,25 +876,25 @@ impl PiluzViewState {
         view.with_demo_clock()
     }
 
-    /// The login form for `https://chat.example.org` after "Check server" found two browser
-    /// sign-in methods, with `zulip://` owned by another app and not yet allowed, plus an
-    /// update notice in the status bar.
+    /// The login form for `chat.example.org` after "Check server" found four browser sign-in
+    /// methods, with `zulip://` owned by another app and not yet allowed, plus an update notice in
+    /// the status bar.
     pub fn demo_login_sso() -> Self {
         let mut view = Self::from_app_state(&AppState::default());
         view.login.open = true;
-        view.login.realm_url = rune::TextEdit::new("https://chat.example.org");
-        view.login.sso_methods = vec![
-            SsoMethodItem {
-                name: "github".to_owned(),
-                display_name: "GitHub".to_owned(),
-                login_url: "https://chat.example.org/accounts/login/social/github".to_owned(),
-            },
-            SsoMethodItem {
-                name: "saml:okta".to_owned(),
-                display_name: "SAML SSO".to_owned(),
-                login_url: "https://chat.example.org/accounts/login/social/saml/okta".to_owned(),
-            },
-        ];
+        view.login.realm_url = rune::TextEdit::new("chat.example.org");
+        view.login.sso_methods = [
+            ("google", "Google", "google"),
+            ("github", "GitHub", "github"),
+            ("azuread", "Microsoft", "azuread-oauth2"),
+            ("saml:okta", "SAML SSO", "saml/okta"),
+        ]
+        .map(|(name, display_name, path)| SsoMethodItem {
+            name: name.to_owned(),
+            display_name: display_name.to_owned(),
+            login_url: format!("https://chat.example.org/accounts/login/social/{path}"),
+        })
+        .to_vec();
         view.login.sso_checked_url = Some("https://chat.example.org".to_owned());
         view.login.zulip_scheme_owned_by_other = true;
         view.available_update = Some(UpdateNotice {

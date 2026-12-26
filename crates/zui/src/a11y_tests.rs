@@ -13,8 +13,8 @@ use zmodel::{
 
 use crate::tests::{frames, runtime};
 use crate::{
-    EmojiPickerTarget, PiluzViewState, UpdateInstall, UpdateNotice, demo_daily_driver_app_state,
-    demo_write_app_state,
+    EmojiPickerTarget, PiluzViewState, SignInPrompt, SignInReason, UpdateInstall, UpdateNotice,
+    demo_daily_driver_app_state, demo_write_app_state,
 };
 
 /// Every step of an [`UpdateNotice`].
@@ -412,7 +412,11 @@ fn failed_fetches(view: Option<ActiveView>) -> PiluzViewState {
     let (account, realm) = (acct.id.clone(), acct.realm_url.clone());
     let mut v = PiluzViewState::from_app_state(&app);
     if !feed {
-        v.sign_in_required.insert(account, realm);
+        let prompt = SignInPrompt {
+            realm_url: realm,
+            reason: SignInReason::AuthRejected,
+        };
+        v.sign_in_required.insert(account, prompt);
     }
     v
 }
@@ -631,7 +635,11 @@ fn tab_to(rt: &mut Runtime<PiluzViewState>, key: &str) -> bool {
 #[test]
 fn tab_and_shift_tab_walk_the_login_form() {
     let mut rt = runtime(login_open());
-    assert!(tab_to(&mut rt, "server-url/input"), "{}", focused(&rt));
+    assert!(
+        tab_to(&mut rt, "server-url/input-box/input"),
+        "{}",
+        focused(&rt)
+    );
     press(&mut rt, Key::Tab);
     assert!(focused(&rt).ends_with("check-server"), "{}", focused(&rt));
     press(&mut rt, Key::Tab);
@@ -674,7 +682,7 @@ fn keyboard_operates_the_sso_buttons() {
     );
     rt.state.login.zulip_scheme_opted_in = true;
     frames(&mut rt, 1);
-    assert!(tab_to(&mut rt, "sso-method-1"), "{}", focused(&rt));
+    assert!(tab_to(&mut rt, "sso-method-3"), "{}", focused(&rt));
     press(&mut rt, Key::Text(" ".to_owned()));
     assert_eq!(rt.state.login.sso_in_progress.as_deref(), Some("SAML SSO"));
     assert!(tab_to(&mut rt, "sso-cancel"), "{}", focused(&rt));

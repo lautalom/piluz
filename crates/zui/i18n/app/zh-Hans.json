@@ -18,6 +18,8 @@
   "sidebar.no_dms": "还没有私信",
   "sidebar.new_dm": "+ 新私信",
   "sidebar.more_people": "更多用户",
+  "sidebar.show_more_people": "显示更多",
+  "sidebar.show_fewer_people": "显示较少",
   "sidebar.no_people": "还没有用户",
   "sidebar.new_topic": "+ 新话题",
   "sidebar.new_topic_in": "在 #{channel} 中新建话题",
@@ -54,6 +56,7 @@
 
   "status.no_org": "离线 · 尚未添加组织",
   "status.offline": "离线 · 正在显示已保存的消息",
+  "status.sign_in_required": "需要登录 · 正在显示已保存的消息",
   "status.connecting": "正在连接…",
   "status.connected": "已连接",
   "status.backoff": "{seconds} 秒后重新连接 · 正在显示已保存的消息",
@@ -88,6 +91,8 @@
   "fetch.messages_failed": "无法加载消息。",
   "fetch.topics_failed": "无法加载部分话题。",
   "account.signed_out": "服务器不再接受此登录信息。",
+  "account.sign_in_missing": "未找到此组织已保存的登录信息。",
+  "account.sign_in_keychain_error": "无法从钥匙串读取已保存的登录信息。",
   "account.remove": "移除",
   "account.remove_hint": "移除组织",
   "account.confirm_remove": "要移除 {name} 吗？",
@@ -288,7 +293,7 @@
   "login.sso_scheme_ready": "Piluz 正在处理 zulip:// 链接。",
   "login.sso_restore": "恢复之前的应用",
   "login.sso_method": "使用 {name} 登录",
-  "login.sso_waiting": "正在等待 {name} 在浏览器中完成登录…",
+  "login.sso_waiting": "正在等待 {name} 在浏览器中完成登录。Piluz 再次打开后，你就可以关闭那个标签页。",
   "login.sso_cancel": "取消浏览器登录",
   "login.api_key_title": "或使用 API 密钥登录"
 }

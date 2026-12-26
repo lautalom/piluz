@@ -31,6 +31,9 @@ pub const SIDEBAR_TOPIC_PREVIEW: usize = 5;
 /// People listed in the sidebar.
 pub const SIDEBAR_PEOPLE_CAP: usize = 50;
 
+/// How many of them it lists until the user asks for more.
+pub const SIDEBAR_PEOPLE_PREVIEW: usize = 10;
+
 /// People listed under the Direct Messages in the Inbox.
 pub const DM_INBOX_PEOPLE_CAP: usize = 30;
 
@@ -487,10 +490,63 @@ impl fmt::Debug for DebugUrl<'_> {
     }
 }
 
-/// `url` trimmed, without trailing slashes, in ASCII lowercase: the form "Check server" results
-/// are matched against.
-pub(crate) fn normalize_server_url(url: &str) -> String {
-    url.trim().trim_end_matches('/').to_ascii_lowercase()
+/// `url` trimmed, without trailing slashes, in ASCII lowercase, and with `https://` in front when it
+/// names no scheme: the form "Check server" results are matched against. A blank `url` stays blank.
+pub fn normalize_server_url(url: &str) -> String {
+    let url = url.trim().trim_end_matches('/').to_ascii_lowercase();
+    if url.is_empty() || url.contains("://") {
+        url
+    } else {
+        format!("https://{url}")
+    }
+}
+
+/// `text` without `scheme` in front of it, in any letter case.
+fn strip_scheme<'a>(text: &'a str, scheme: &str) -> Option<&'a str> {
+    let (start, rest) = text.split_at_checked(scheme.len())?;
+    start.eq_ignore_ascii_case(scheme).then_some(rest)
+}
+
+/// Whether a server URL as typed brings its own `http://` or `https://`.
+pub(crate) fn has_web_scheme(text: &str) -> bool {
+    let text = text.trim_start();
+    ["http://", "https://"]
+        .iter()
+        .any(|scheme| strip_scheme(text, scheme).is_some())
+}
+
+/// `realm_url` as the server URL field shows it: without the `https://` that the field draws in
+/// front of its text, and without trailing slashes. Any other scheme stays.
+pub(crate) fn display_realm_for_input(realm_url: &str) -> String {
+    let url = realm_url.trim().trim_end_matches('/');
+    strip_scheme(url, "https://").unwrap_or(url).to_owned()
+}
+
+/// Why an Account cannot connect until the user signs in again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInReason {
+    /// The server refused the saved API key.
+    AuthRejected,
+    /// The keychain has no sign-in for the Account.
+    MissingCredentials,
+    /// The keychain could not be read, or what it holds is not a sign-in.
+    KeychainError,
+}
+
+/// An Account that waits for the user to sign in again.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SignInPrompt {
+    pub realm_url: String,
+    pub reason: SignInReason,
+}
+
+impl fmt::Debug for SignInPrompt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignInPrompt")
+            .field("realm_url", &DebugUrl(&self.realm_url))
+            .field("reason", &self.reason)
+            .finish()
+    }
 }
 
 /// One browser sign-in method the server offers, as `app` found it. `Debug` prints the login
@@ -775,9 +831,9 @@ pub struct PiluzViewState {
     /// Images that will not load, by URL, with the reason their placeholder shows. `app` sets them
     /// through [`PiluzViewState::set_media_placeholder`].
     pub media_placeholders: BTreeMap<String, MediaPlaceholder>,
-    /// Accounts whose sign-in the server no longer accepts, with their Organization's URL. `app`
-    /// keeps the list; the Conversation pane offers to sign in again.
-    pub sign_in_required: BTreeMap<AccountId, String>,
+    /// Accounts without a sign-in the server accepts, with their Organization's URL and what went
+    /// wrong. `app` keeps the list; the Conversation pane offers to sign in again.
+    pub sign_in_required: BTreeMap<AccountId, SignInPrompt>,
     /// Spoilers the user opened, by message and spoiler position in that message.
     pub open_spoilers: BTreeSet<(MessageId, usize)>,
     /// The same for rows of other Accounts in an all-Organizations search, whose message IDs can
@@ -830,6 +886,9 @@ pub struct PiluzViewState {
     pub expanded_all_topics: BTreeMap<AccountId, BTreeSet<ChannelId>>,
     /// Accounts whose muted Channels are unfolded in the sidebar. Missing means folded.
     pub muted_channels_expanded: BTreeMap<AccountId, bool>,
+    /// Accounts whose sidebar lists up to [`SIDEBAR_PEOPLE_CAP`] people. Missing means the first
+    /// [`SIDEBAR_PEOPLE_PREVIEW`].
+    pub sidebar_people_expanded: BTreeMap<AccountId, bool>,
     /// The field over the sidebar's Channels, which filters them and their Topics.
     pub sidebar_channel_filter: TextEdit,
     /// Every Channel the "Browse channels" dialog lists, by name: subscribed or not, without the
@@ -970,6 +1029,7 @@ impl Default for PiluzViewState {
             dm_inbox_matches: Vec::new(),
             expanded_all_topics: BTreeMap::new(),
             muted_channels_expanded: BTreeMap::new(),
+            sidebar_people_expanded: BTreeMap::new(),
             sidebar_channel_filter: TextEdit::default(),
             all_channels: Vec::new(),
             channel_browser: None,
@@ -1093,6 +1153,7 @@ impl fmt::Debug for PiluzViewState {
             .field("dm_inbox_matches", &self.dm_inbox_matches.len())
             .field("expanded_all_topics", &self.expanded_all_topics)
             .field("muted_channels_expanded", &self.muted_channels_expanded)
+            .field("sidebar_people_expanded", &self.sidebar_people_expanded)
             .field(
                 "sidebar_channel_filter_len",
                 &self.sidebar_channel_filter.text.len(),
@@ -1245,6 +1306,40 @@ impl PiluzViewState {
         self.login.open = true;
         self.close_dialogs();
         self.confirm_remove = None;
+    }
+
+    /// Opens the login form for `realm_url`. What the form held about another server goes: its
+    /// sign-in methods, its error messages, and a browser sign-in waiting for its callback.
+    pub(crate) fn open_login_for(&mut self, realm_url: &str) {
+        let login = &mut self.login;
+        login.error = None;
+        login.sso_error = None;
+        if normalize_server_url(&login.realm_url.text) != normalize_server_url(realm_url) {
+            login.sso_methods.clear();
+            login.sso_checked_url = None;
+            if login.sso_in_progress.take().is_some() {
+                self.pending_sso_cancel = true;
+            }
+        }
+        self.login
+            .realm_url
+            .replace_text(display_realm_for_input(realm_url));
+        self.open_login();
+    }
+
+    /// Whether the sidebar lists up to [`SIDEBAR_PEOPLE_CAP`] people of the active Account.
+    pub(crate) fn lists_all_people(&self) -> bool {
+        self.active_account()
+            .and_then(|account| self.sidebar_people_expanded.get(account))
+            .is_some_and(|expanded| *expanded)
+    }
+
+    /// Lists up to [`SIDEBAR_PEOPLE_CAP`] people of the active Account in the sidebar, or the first
+    /// [`SIDEBAR_PEOPLE_PREVIEW`].
+    pub(crate) fn list_all_people(&mut self, all: bool) {
+        if let Some(account) = self.active_account().cloned() {
+            self.sidebar_people_expanded.insert(account, all);
+        }
     }
 
     /// Closes the Direct Message picker, the "Browse channels" dialog, and Settings.

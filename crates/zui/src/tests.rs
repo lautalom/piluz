@@ -2845,7 +2845,9 @@ mod daily_driver {
     use zrender::{Block, RenderDoc};
 
     use super::{DESIGN, GENERAL, Live, frames, open_topic, runtime, scroll_into_view, tap};
-    use crate::{ComposerMode, PiluzViewState, demo_daily_driver_app_state};
+    use crate::{
+        ComposerMode, PiluzViewState, SignInPrompt, SignInReason, demo_daily_driver_app_state,
+    };
 
     fn press(rt: &mut Runtime<PiluzViewState>, key: Key) {
         rt.key(KeyEvent::from(key));
@@ -3174,19 +3176,25 @@ mod daily_driver {
         let mut live = Live::new(demo_daily_driver_app_state());
         let acct = &live.app.accounts[0];
         let (id, realm) = (acct.id.clone(), acct.realm_url.clone());
+        let refused = |realm_url: &str| SignInPrompt {
+            realm_url: realm_url.to_owned(),
+            reason: SignInReason::AuthRejected,
+        };
         assert!(live.rt.find("signed-out").is_none());
         // Another Organization's refusal does not show here.
-        live.rt
-            .state
-            .sign_in_required
-            .insert(AccountId("elsewhere".to_owned()), "https://b.test/".into());
+        live.rt.state.sign_in_required.insert(
+            AccountId("elsewhere".to_owned()),
+            refused("https://b.test/"),
+        );
         live.sync();
         assert!(live.rt.find("signed-out").is_none());
-        live.rt.state.sign_in_required.insert(id, realm.clone());
+        live.rt.state.sign_in_required.insert(id, refused(&realm));
         live.sync();
         live.rt.click("signed-out/sign-in-again");
         assert!(live.rt.state.login.open);
-        assert_eq!(live.rt.state.login.realm_url.text, realm);
+        // The field draws the `https://` itself.
+        assert_eq!(realm, "https://chat.zune.test/");
+        assert_eq!(live.rt.state.login.realm_url.text, "chat.zune.test");
     }
 
     #[test]

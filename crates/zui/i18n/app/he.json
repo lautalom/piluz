@@ -18,6 +18,8 @@
   "sidebar.no_dms": "אין עדיין הודעות ישירות",
   "sidebar.new_dm": "+ הודעה ישירה חדשה",
   "sidebar.more_people": "עוד אנשים",
+  "sidebar.show_more_people": "הצגת עוד",
+  "sidebar.show_fewer_people": "הצגת פחות",
   "sidebar.no_people": "אין אנשים עדיין",
   "sidebar.new_topic": "+ נושא חדש",
   "sidebar.new_topic_in": "נושא חדש ב־#{channel}",
@@ -54,6 +56,7 @@
 
   "status.no_org": "לא מחובר · לא נוסף ארגון",
   "status.offline": "לא מחובר · מוצגות הודעות שמורות",
+  "status.sign_in_required": "נדרשת התחברות · מוצגות הודעות שמורות",
   "status.connecting": "מתחבר…",
   "status.connected": "מחובר",
   "status.backoff": "התחברות מחדש בעוד {seconds} שנ׳ · מוצגות הודעות שמורות",
@@ -88,6 +91,8 @@
   "fetch.messages_failed": "לא ניתן לטעון את ההודעות.",
   "fetch.topics_failed": "לא ניתן לטעון חלק מהנושאים.",
   "account.signed_out": "השרת כבר לא מקבל את ההתחברות הזו.",
+  "account.sign_in_missing": "לא נמצאה התחברות שמורה לארגון הזה.",
+  "account.sign_in_keychain_error": "לא ניתן לקרוא את ההתחברות השמורה ממחזיק המפתחות.",
   "account.remove": "הסרה",
   "account.remove_hint": "הסרת הארגון",
   "account.confirm_remove": "להסיר את {name}?",
@@ -288,7 +293,7 @@
   "login.sso_scheme_ready": "‏Piluz מטפל בקישורי zulip://.",
   "login.sso_restore": "שחזור המטפל הקודם",
   "login.sso_method": "התחברות עם {name}",
-  "login.sso_waiting": "ממתין לסיום ההתחברות עם {name} בדפדפן…",
+  "login.sso_waiting": "ממתין לסיום ההתחברות עם {name} בדפדפן. לאחר ש־Piluz ייפתח שוב, אפשר לסגור את הכרטיסייה ההיא.",
   "login.sso_cancel": "ביטול ההתחברות דרך הדפדפן",
   "login.api_key_title": "או התחברות עם מפתח API"
 }

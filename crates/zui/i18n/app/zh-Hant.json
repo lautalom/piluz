@@ -18,6 +18,8 @@
   "sidebar.no_dms": "尚無私人訊息",
   "sidebar.new_dm": "+ 新私人訊息",
   "sidebar.more_people": "更多使用者",
+  "sidebar.show_more_people": "顯示更多",
+  "sidebar.show_fewer_people": "顯示較少",
   "sidebar.no_people": "還沒有使用者",
   "sidebar.new_topic": "+ 新主題",
   "sidebar.new_topic_in": "在 #{channel} 中建立新主題",
@@ -54,6 +56,7 @@
 
   "status.no_org": "離線 · 尚未新增組織",
   "status.offline": "離線 · 正在顯示已儲存的訊息",
+  "status.sign_in_required": "需要登入 · 正在顯示已儲存的訊息",
   "status.connecting": "連線中…",
   "status.connected": "已連線",
   "status.backoff": "{seconds} 秒後重新連線 · 正在顯示已儲存的訊息",
@@ -88,6 +91,8 @@
   "fetch.messages_failed": "無法載入訊息。",
   "fetch.topics_failed": "無法載入部分主題。",
   "account.signed_out": "伺服器不再接受此登入資訊。",
+  "account.sign_in_missing": "找不到此組織已儲存的登入資訊。",
+  "account.sign_in_keychain_error": "無法從鑰匙圈讀取已儲存的登入資訊。",
   "account.remove": "移除",
   "account.remove_hint": "移除組織",
   "account.confirm_remove": "要移除 {name} 嗎？",
@@ -288,7 +293,7 @@
   "login.sso_scheme_ready": "Piluz 正在處理 zulip:// 連結。",
   "login.sso_restore": "還原先前的應用程式",
   "login.sso_method": "使用 {name} 登入",
-  "login.sso_waiting": "正在等待 {name} 在瀏覽器中完成登入…",
+  "login.sso_waiting": "正在等待 {name} 在瀏覽器中完成登入。Piluz 再次開啟後，你就可以關閉那個分頁。",
   "login.sso_cancel": "取消瀏覽器登入",
   "login.api_key_title": "或使用 API 金鑰登入"
 }

@@ -18,6 +18,8 @@
   "sidebar.no_dms": "Δεν υπάρχουν ακόμη άμεσα μηνύματα",
   "sidebar.new_dm": "+ Νέο άμεσο μήνυμα",
   "sidebar.more_people": "Περισσότερα άτομα",
+  "sidebar.show_more_people": "Εμφάνιση περισσότερων",
+  "sidebar.show_fewer_people": "Εμφάνιση λιγότερων",
   "sidebar.no_people": "Δεν υπάρχουν ακόμη άτομα",
   "sidebar.new_topic": "+ Νέο θέμα",
   "sidebar.new_topic_in": "Νέο θέμα στο #{channel}",
@@ -54,6 +56,7 @@
 
   "status.no_org": "Εκτός σύνδεσης · δεν έχει προστεθεί οργανισμός",
   "status.offline": "Εκτός σύνδεσης · εμφανίζονται αποθηκευμένα μηνύματα",
+  "status.sign_in_required": "Απαιτείται σύνδεση · εμφανίζονται αποθηκευμένα μηνύματα",
   "status.connecting": "Σύνδεση…",
   "status.connected": "Συνδέθηκε",
   "status.backoff": "Επανασύνδεση σε {seconds} δ · εμφανίζονται αποθηκευμένα μηνύματα",
@@ -88,6 +91,8 @@
   "fetch.messages_failed": "Δεν ήταν δυνατή η φόρτωση των μηνυμάτων.",
   "fetch.topics_failed": "Δεν ήταν δυνατή η φόρτωση ορισμένων θεμάτων.",
   "account.signed_out": "Ο διακομιστής δεν δέχεται πλέον αυτή τη σύνδεση.",
+  "account.sign_in_missing": "Δεν βρέθηκε αποθηκευμένη σύνδεση για αυτόν τον οργανισμό.",
+  "account.sign_in_keychain_error": "Δεν ήταν δυνατή η ανάγνωση της αποθηκευμένης σύνδεσης από την κλειδοθήκη σας.",
   "account.remove": "Αφαίρεση",
   "account.remove_hint": "Αφαίρεση οργανισμού",
   "account.confirm_remove": "Αφαίρεση: {name};",
@@ -288,7 +293,7 @@
   "login.sso_scheme_ready": "Το Piluz ανοίγει τους συνδέσμους zulip://.",
   "login.sso_restore": "Επαναφορά προηγούμενης εφαρμογής",
   "login.sso_method": "Σύνδεση με {name}",
-  "login.sso_waiting": "Αναμονή για ολοκλήρωση της σύνδεσης {name} στο πρόγραμμα περιήγησης…",
+  "login.sso_waiting": "Αναμονή για ολοκλήρωση της σύνδεσης {name} στο πρόγραμμα περιήγησης. Όταν ανοίξει ξανά το Piluz, μπορείτε να κλείσετε εκείνη την καρτέλα.",
   "login.sso_cancel": "Ακύρωση σύνδεσης μέσω προγράμματος περιήγησης",
   "login.api_key_title": "Ή συνδεθείτε με κλειδί API"
 }

@@ -226,6 +226,7 @@ fn main() {
             ("dm-inbox", AppHost::show_demo_dm_inbox),
             ("dm-inbox-empty", AppHost::show_demo_dm_inbox_empty),
             ("unread", AppHost::show_demo_unread),
+            ("signed-out", AppHost::show_demo_signed_out),
             ("sidebar-channels", AppHost::show_demo_channels),
             ("channel-browser", AppHost::show_demo_channel_browser),
             ("settings", AppHost::show_demo_settings),

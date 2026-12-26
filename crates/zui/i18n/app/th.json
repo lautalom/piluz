@@ -18,6 +18,8 @@
   "sidebar.no_dms": "ยังไม่มีข้อความส่วนตัว",
   "sidebar.new_dm": "+ ข้อความส่วนตัวใหม่",
   "sidebar.more_people": "ผู้คนเพิ่มเติม",
+  "sidebar.show_more_people": "แสดงเพิ่มเติม",
+  "sidebar.show_fewer_people": "แสดงน้อยลง",
   "sidebar.no_people": "ยังไม่มีผู้คน",
   "sidebar.new_topic": "+ หัวข้อใหม่",
   "sidebar.new_topic_in": "หัวข้อใหม่ใน #{channel}",
@@ -54,6 +56,7 @@
 
   "status.no_org": "ออฟไลน์ · ยังไม่ได้เพิ่มองค์กร",
   "status.offline": "ออฟไลน์ · กำลังแสดงข้อความที่บันทึกไว้",
+  "status.sign_in_required": "ต้องลงชื่อเข้าใช้ · กำลังแสดงข้อความที่บันทึกไว้",
   "status.connecting": "กำลังเชื่อมต่อ…",
   "status.connected": "เชื่อมต่อแล้ว",
   "status.backoff": "จะเชื่อมต่อใหม่ใน {seconds} วินาที · กำลังแสดงข้อความที่บันทึกไว้",
@@ -88,6 +91,8 @@
   "fetch.messages_failed": "โหลดข้อความไม่ได้",
   "fetch.topics_failed": "โหลดบางหัวข้อไม่ได้",
   "account.signed_out": "เซิร์ฟเวอร์ไม่ยอมรับการลงชื่อเข้าใช้นี้อีกต่อไป",
+  "account.sign_in_missing": "ไม่พบการลงชื่อเข้าใช้ที่บันทึกไว้สำหรับองค์กรนี้",
+  "account.sign_in_keychain_error": "ไม่สามารถอ่านการลงชื่อเข้าใช้ที่บันทึกไว้จากพวงกุญแจของคุณ",
   "account.remove": "นำออก",
   "account.remove_hint": "นำองค์กรออก",
   "account.confirm_remove": "นำ {name} ออกไหม",
@@ -288,7 +293,7 @@
   "login.sso_scheme_ready": "Piluz เป็นผู้เปิดลิงก์ zulip://",
   "login.sso_restore": "คืนค่าแอปเดิม",
   "login.sso_method": "ลงชื่อเข้าใช้ด้วย {name}",
-  "login.sso_waiting": "กำลังรอให้ {name} ดำเนินการในเบราว์เซอร์ให้เสร็จ…",
+  "login.sso_waiting": "กำลังรอให้ {name} ดำเนินการในเบราว์เซอร์ให้เสร็จ เมื่อ Piluz เปิดขึ้นอีกครั้ง คุณปิดแท็บนั้นได้",
   "login.sso_cancel": "ยกเลิกการลงชื่อเข้าใช้ผ่านเบราว์เซอร์",
   "login.api_key_title": "หรือลงชื่อเข้าใช้ด้วยคีย์ API"
 }

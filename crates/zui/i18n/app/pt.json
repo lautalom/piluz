@@ -18,6 +18,8 @@
   "sidebar.no_dms": "Ainda não há mensagens diretas",
   "sidebar.new_dm": "+ Nova mensagem direta",
   "sidebar.more_people": "Mais pessoas",
+  "sidebar.show_more_people": "Mostrar mais",
+  "sidebar.show_fewer_people": "Mostrar menos",
   "sidebar.no_people": "Nenhuma pessoa ainda",
   "sidebar.new_topic": "+ Novo tópico",
   "sidebar.new_topic_in": "Novo tópico em #{channel}",
@@ -54,6 +56,7 @@
 
   "status.no_org": "Offline · nenhuma organização adicionada",
   "status.offline": "Offline · mostrando mensagens salvas",
+  "status.sign_in_required": "Login necessário · mostrando mensagens salvas",
   "status.connecting": "Conectando…",
   "status.connected": "Conectado",
   "status.backoff": "Reconectando em {seconds} s · mostrando mensagens salvas",
@@ -88,6 +91,8 @@
   "fetch.messages_failed": "Não foi possível carregar as mensagens.",
   "fetch.topics_failed": "Não foi possível carregar alguns tópicos.",
   "account.signed_out": "O servidor não aceita mais este login.",
+  "account.sign_in_missing": "Nenhum login salvo foi encontrado para esta organização.",
+  "account.sign_in_keychain_error": "Não foi possível ler o login salvo no seu chaveiro.",
   "account.remove": "Remover",
   "account.remove_hint": "Remover organização",
   "account.confirm_remove": "Remover {name}?",
@@ -288,7 +293,7 @@
   "login.sso_scheme_ready": "O Piluz abre os links zulip://.",
   "login.sso_restore": "Restaurar aplicativo anterior",
   "login.sso_method": "Entrar com {name}",
-  "login.sso_waiting": "Aguardando {name} concluir no navegador…",
+  "login.sso_waiting": "Aguardando {name} concluir no navegador. Quando o Piluz abrir novamente, você pode fechar essa aba.",
   "login.sso_cancel": "Cancelar login pelo navegador",
   "login.api_key_title": "Ou entre com uma chave de API"
 }

@@ -72,21 +72,38 @@ fn is_loopback_host(url: &Url) -> bool {
     }
 }
 
+const URL_UNREADABLE: &str = "Enter the server URL, such as chat.example.com.";
+const URL_SCHEME: &str = "The server URL must start with http:// or https://.";
+const URL_NO_HOST: &str = "The server URL needs a host name.";
+const URL_USERINFO: &str = "The server URL must not contain a user name or password.";
+
 /// Parses a server URL typed into the login form: `https` for any host, or `http` for a
 /// loopback host only, with a host name and without embedded credentials. Plain `http` to
-/// another machine would send the API key in the clear. The error text is shown to the user
-/// and never repeats the input.
+/// another machine would send the API key in the clear. Text without a scheme, such as
+/// `chat.example.com:8443/zulip`, means `https`. The error text is shown to the user and never
+/// repeats the input.
 pub fn validate_realm_url(raw: &str) -> Result<Url, String> {
-    let url = Url::parse(raw.trim())
-        .map_err(|_| "Enter the full server URL, such as https://chat.example.com.".to_owned())?;
+    let raw = raw.trim();
+    // `Url` drops or rewrites these instead of refusing them.
+    let unsafe_char = |c: char| c.is_control() || c.is_whitespace() || c == '\\';
+    if raw.is_empty() || raw.contains(unsafe_char) {
+        return Err(URL_UNREADABLE.to_owned());
+    }
+    let url = if raw.contains("://") {
+        Url::parse(raw)
+    } else {
+        check_bare_authority(raw)?;
+        Url::parse(&format!("https://{raw}"))
+    }
+    .map_err(|_| URL_UNREADABLE.to_owned())?;
     if !matches!(url.scheme(), "http" | "https") {
-        return Err("The server URL must start with http:// or https://.".to_owned());
+        return Err(URL_SCHEME.to_owned());
     }
     if url.host_str().is_none_or(str::is_empty) {
-        return Err("The server URL needs a host name.".to_owned());
+        return Err(URL_NO_HOST.to_owned());
     }
     if !url.username().is_empty() || url.password().is_some() {
-        return Err("The server URL must not contain a user name or password.".to_owned());
+        return Err(URL_USERINFO.to_owned());
     }
     if url.scheme() == "http" && !is_loopback_host(&url) {
         return Err(
@@ -96,6 +113,31 @@ pub fn validate_realm_url(raw: &str) -> Result<Url, String> {
         );
     }
     Ok(url)
+}
+
+/// Checks the authority of `raw`, a server URL typed without `://`, before `https://` goes in front
+/// of it. A colon may only start a port there: `javascript:alert(1)`, `file:/etc/passwd`, and
+/// `user:pw@host` would otherwise turn into the name of some host.
+fn check_bare_authority(raw: &str) -> Result<(), String> {
+    let authority = raw.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() {
+        return Err(URL_NO_HOST.to_owned());
+    }
+    if authority.contains('@') {
+        return Err(URL_USERINFO.to_owned());
+    }
+    let after_host = match authority.strip_prefix('[') {
+        // The colons of an IPv6 address are inside its brackets.
+        Some(rest) => rest.split_once(']').ok_or(URL_UNREADABLE)?.1,
+        None => authority.find(':').map_or("", |colon| &authority[colon..]),
+    };
+    let is_port =
+        |port: &str| (1..=5).contains(&port.len()) && port.bytes().all(|b| b.is_ascii_digit());
+    if after_host.is_empty() || after_host.strip_prefix(':').is_some_and(is_port) {
+        Ok(())
+    } else {
+        Err(URL_SCHEME.to_owned())
+    }
 }
 
 /// Resolves a clicked link against the active Organization and allows only `http` and
@@ -223,12 +265,94 @@ mod tests {
     fn realm_urls_are_validated() {
         assert!(validate_realm_url("https://chat.zune.test").is_ok());
         assert!(validate_realm_url(" http://127.0.0.1:9991/ ").is_ok());
-        assert!(validate_realm_url("chat.zune.test").is_err());
         assert!(validate_realm_url("ftp://chat.zune.test").is_err());
         assert!(validate_realm_url("file:///etc/passwd").is_err());
         assert!(validate_realm_url("https://user:pw@chat.zune.test").is_err());
         let err = validate_realm_url("https://owner@chat.zune.test").err();
         assert!(err.is_some_and(|e| !e.contains("owner")));
+    }
+
+    #[test]
+    fn a_server_url_without_a_scheme_means_https() {
+        for (typed, url) in [
+            ("famaf.zulipchat.com", "https://famaf.zulipchat.com/"),
+            (" chat.example.com/ ", "https://chat.example.com/"),
+            ("Chat.Example.COM", "https://chat.example.com/"),
+            ("chat.example.com:8443", "https://chat.example.com:8443/"),
+            ("chat.example.com/zulip", "https://chat.example.com/zulip"),
+            (
+                "chat.example.com:8443/a:b",
+                "https://chat.example.com:8443/a:b",
+            ),
+            ("192.0.2.7:443", "https://192.0.2.7/"),
+            ("[2001:db8::1]", "https://[2001:db8::1]/"),
+            ("[2001:db8::1]:8443", "https://[2001:db8::1]:8443/"),
+            ("localhost:9991", "https://localhost:9991/"),
+            // What people paste brings its own scheme.
+            ("https://chat.example.com", "https://chat.example.com/"),
+            ("HTTPS://chat.example.com/", "https://chat.example.com/"),
+            ("http://127.0.0.1:9991", "http://127.0.0.1:9991/"),
+        ] {
+            assert_eq!(
+                validate_realm_url(typed).map(String::from).as_deref(),
+                Ok(url),
+                "{typed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn server_urls_that_name_no_web_server_are_refused_without_repeating_them() {
+        for (bad, why) in [
+            ("", URL_UNREADABLE),
+            (" \n", URL_UNREADABLE),
+            ("https://", URL_UNREADABLE),
+            ("chat.example.com:8443x", URL_SCHEME),
+            ("chat.example.com:", URL_SCHEME),
+            ("chat.example.com:123456", URL_SCHEME),
+            ("chat.example.com:99999", URL_UNREADABLE),
+            ("chat.exa mple.com", URL_UNREADABLE),
+            ("chat.example.com/a b", URL_UNREADABLE),
+            ("chat.exa\tmple.com", URL_UNREADABLE),
+            ("chat.example.com\0", URL_UNREADABLE),
+            ("https://chat.exam\nple.com", URL_UNREADABLE),
+            ("chat.example.com\\@evil.test", URL_UNREADABLE),
+            ("https:\\\\chat.example.com", URL_UNREADABLE),
+            ("ftp://chat.example.com", URL_SCHEME),
+            ("ftp:chat.example.com", URL_SCHEME),
+            ("file:///etc/passwd", URL_SCHEME),
+            ("file:/etc/passwd", URL_SCHEME),
+            ("https:/chat.example.com", URL_SCHEME),
+            ("javascript:alert(1)", URL_SCHEME),
+            ("javascript://chat.example.com/%0aalert(1)", URL_SCHEME),
+            ("data:text/html,hi", URL_SCHEME),
+            ("mailto:a@b", URL_USERINFO),
+            ("user:pw@chat.test", URL_USERINFO),
+            ("user@chat.test", URL_USERINFO),
+            ("@chat.test", URL_USERINFO),
+            ("https://user:pw@chat.test", URL_USERINFO),
+            ("/etc/passwd", URL_NO_HOST),
+            ("//evil.test/x", URL_NO_HOST),
+            ("?chat.example.com", URL_NO_HOST),
+            ("[::1", URL_UNREADABLE),
+            ("[::1]9991", URL_SCHEME),
+            ("[::1]:port", URL_SCHEME),
+            ("[not-an-address]", URL_UNREADABLE),
+        ] {
+            assert_eq!(
+                validate_realm_url(bad).map(String::from),
+                Err(why.to_owned()),
+                "{bad:?}"
+            );
+        }
+        for remote in ["http://remote.test", "http://foo.localhost"] {
+            let err = validate_realm_url(remote).err().unwrap_or_default();
+            assert!(err.starts_with("Use https://"), "{remote}: {err:?}");
+            assert!(
+                !err.contains("remote.test") && !err.contains("foo"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

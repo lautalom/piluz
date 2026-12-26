@@ -17,7 +17,7 @@ use zplatform::{
     PlatformError, RuneUpdater, StoredCredentials, UpdateInfo, Updater, UrlSchemeConsent,
     UrlSchemeConsentStore,
 };
-use zui::{SsoMethodItem, UpdateInstall, UpdateNotice, UrlSchemeAction};
+use zui::{SsoMethodItem, UpdateInstall, UpdateNotice, UrlSchemeAction, normalize_server_url};
 
 use super::{AppHost, HostEvent, login_error, open_external, wake};
 use crate::update_transport::{ReqwestUpdateTransport, github_release_redirect_hosts};
@@ -108,11 +108,6 @@ pub(super) struct SchemeUpdate {
 pub(super) struct OfferedUpdate {
     info: UpdateInfo,
     can_install: bool,
-}
-
-/// The form `zui` compares [`zui::LoginFormState::sso_checked_url`] in.
-fn normalize_server_url(url: &str) -> String {
-    url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
 /// Text for a failed "Check server", without URLs or server-chosen secrets.

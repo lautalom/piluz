@@ -22,8 +22,8 @@ use crate::render_doc::{decode_unicode_emoji, render_doc};
 use crate::settings::{mute_button, rail_buttons, settings_dialog};
 use crate::shortcuts;
 use crate::state::{
-    HasViewState, MessageRow, OrgRailItem, PersonRow, PiluzViewState, ReactionPill, UpdateInstall,
-    UpdateNotice, view_title,
+    HasViewState, MessageRow, OrgRailItem, PersonRow, PiluzViewState, ReactionPill,
+    SIDEBAR_PEOPLE_PREVIEW, UpdateInstall, UpdateNotice, view_title,
 };
 use crate::theme::{
     self, BODY, COMPACT_HEADER, HEADER_HEIGHT, HEADING, MONOGRAM, NARROW_WINDOW, Palette,
@@ -477,11 +477,56 @@ fn person_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, person: &PersonR
         .children(unread_badge(p, person.unread))
 }
 
-/// Opens the Inbox, whose search finds everyone, when the sidebar does not list all people.
-fn more_people<S: HasViewState>(p: &Palette, tr: Tr) -> El {
-    let label = t!(tr, "sidebar.more_people");
+/// The PEOPLE section's rows: the first [`SIDEBAR_PEOPLE_PREVIEW`] and the person whose Direct
+/// Message is open, or everyone in [`crate::SidebarView::people`] once the user asks for more, and
+/// then the rows that switch between the two.
+fn people_rows<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
+    let tr = v.tr();
+    let people = &v.sidebar.people;
+    let (expanded, folds) = (v.lists_all_people(), people.len() > SIDEBAR_PEOPLE_PREVIEW);
+    let mut rows: Vec<El> = people
+        .iter()
+        .enumerate()
+        .filter(|(i, person)| expanded || *i < SIDEBAR_PEOPLE_PREVIEW || person.active)
+        .map(|(_, person)| person_row::<S>(p, v, person))
+        .collect();
+    if folds {
+        rows.push(fold_people_row::<S>(p, tr, expanded));
+        if !expanded {
+            return rows;
+        }
+    }
+    // The Inbox's search finds everyone.
+    if v.sidebar.total_people > people.len() {
+        rows.push(
+            people_link(p, "more-people", t!(tr, "sidebar.more_people")).on_press(|s: &mut S| {
+                shortcuts::open_view(s.view_state_mut(), ActiveView::Inbox { selected: None });
+            }),
+        );
+    }
+    rows
+}
+
+/// Lists the first people only, when `expanded`, or all of them. The button that takes this one's
+/// place gets its focus.
+fn fold_people_row<S: HasViewState>(p: &Palette, tr: Tr, expanded: bool) -> El {
+    const MORE: &str = "show-more-people";
+    const FEWER: &str = "show-fewer-people";
+    let (key, other, label) = if expanded {
+        (FEWER, MORE, t!(tr, "sidebar.show_fewer_people"))
+    } else {
+        (MORE, FEWER, t!(tr, "sidebar.show_more_people"))
+    };
+    people_link(p, key, label).on_press(move |s: &mut S, tx: &mut Tx| {
+        s.view_state_mut().list_all_people(!expanded);
+        tx.focus(other, tx.focus_visible());
+    })
+}
+
+/// A row under the people that changes what is listed.
+fn people_link(p: &Palette, key: &'static str, label: &'static str) -> El {
     row()
-        .key("more-people")
+        .key(key)
         .role("button")
         .label(label)
         .w_full()
@@ -489,9 +534,6 @@ fn more_people<S: HasViewState>(p: &Palette, tr: Tr) -> El {
         .px(16.0)
         .center_y()
         .hover(p.raised)
-        .on_press(|s: &mut S| {
-            shortcuts::open_view(s.view_state_mut(), ActiveView::Inbox { selected: None });
-        })
         .child(
             text(label)
                 .key("text")
@@ -670,12 +712,8 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
             vec![empty_label(p, "people-empty", t!(tr, "sidebar.no_people"))]
         }
     } else {
-        s.people
-            .iter()
-            .map(|person| person_row::<S>(p, v, person))
-            .collect()
+        people_rows::<S>(p, v)
     };
-    let more = (s.total_people > s.people.len()).then(|| more_people::<S>(p, tr));
 
     col()
         .key("sidebar")
@@ -702,8 +740,7 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                         .has_accounts
                         .then(|| dm_picker::new_dm_button::<S>(p, tr)),
                 )
-                .children(people)
-                .children(more),
+                .children(people),
         )
 }
 
@@ -1622,7 +1659,9 @@ fn status_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     use zmodel::ConnectionState;
     let tr = v.tr();
     let status = &v.status;
+    let signed_out = composer::sign_in_prompt(v).is_some();
     let dot = match (status.has_accounts, status.connection) {
+        _ if signed_out => p.danger,
         (true, ConnectionState::Connected) => p.online,
         (true, ConnectionState::Connecting | ConnectionState::Backoff { .. }) => p.warning,
         _ => p.offline,
@@ -1632,7 +1671,11 @@ fn status_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     } else {
         t!(tr, "status.version", version = env!("CARGO_PKG_VERSION"))
     };
-    let label = status.label_tr(tr);
+    let label = if signed_out {
+        t!(tr, "status.sign_in_required").to_owned()
+    } else {
+        status.label_tr(tr)
+    };
     let update = v.available_update.as_ref();
     let notes = update.and_then(|u| update_notes_button::<S>(p, tr, u));
     // A narrow window has no room for both buttons and the count.

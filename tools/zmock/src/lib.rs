@@ -93,6 +93,8 @@ pub struct MockConfig {
     /// Makes `POST /register` report that presence is disabled. False keeps the fixture's value,
     /// or false. The presence endpoint answers either way.
     pub realm_presence_disabled: bool,
+    /// `user_settings.presence_enabled` in the `POST /register` body. False is invisible mode.
+    pub user_presence_enabled: bool,
     /// The Organization's logo, in `POST /register` as `realm_icon_url` and in
     /// `GET /server_settings` as `realm_icon`. `None` keeps the fixture's, or leaves both out.
     pub realm_icon_url: Option<String>,
@@ -120,6 +122,7 @@ impl MockConfig {
             poll_wait: Duration::from_secs(2),
             external_authentication_methods: Vec::new(),
             realm_presence_disabled: false,
+            user_presence_enabled: true,
             realm_icon_url: None,
             realm_icon_source: None,
             server_presence_offline_threshold_seconds: None,
@@ -635,6 +638,12 @@ impl MockServer {
     /// Changes `realm_presence_disabled` for later registrations.
     pub fn set_realm_presence_disabled(&self, disabled: bool) {
         self.shared.lock().config.realm_presence_disabled = disabled;
+    }
+
+    /// Turns the mock user's own presence on or off, as another of their clients would, and queues
+    /// `user_settings`. Later registrations report it.
+    pub fn set_user_presence_enabled(&self, enabled: bool) {
+        self.mutate(|st| st.set_user_presence_enabled(enabled));
     }
 
     /// Adds or removes a flag on messages as another of the user's clients would, and

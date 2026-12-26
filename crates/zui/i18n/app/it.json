@@ -18,6 +18,8 @@
   "sidebar.no_dms": "Ancora nessun messaggio diretto",
   "sidebar.new_dm": "+ Nuovo messaggio diretto",
   "sidebar.more_people": "Altre persone",
+  "sidebar.show_more_people": "Mostra altro",
+  "sidebar.show_fewer_people": "Mostra meno",
   "sidebar.no_people": "Ancora nessuna persona",
   "sidebar.new_topic": "+ Nuovo argomento",
   "sidebar.new_topic_in": "Nuovo argomento in #{channel}",
@@ -54,6 +56,7 @@
 
   "status.no_org": "Offline · nessuna organizzazione aggiunta",
   "status.offline": "Offline · messaggi salvati in visualizzazione",
+  "status.sign_in_required": "Accesso richiesto · messaggi salvati in visualizzazione",
   "status.connecting": "Connessione…",
   "status.connected": "Connesso",
   "status.backoff": "Nuova connessione tra {seconds} s · messaggi salvati in visualizzazione",
@@ -88,6 +91,8 @@
   "fetch.messages_failed": "Impossibile caricare i messaggi.",
   "fetch.topics_failed": "Impossibile caricare alcuni argomenti.",
   "account.signed_out": "Il server non accetta più questo accesso.",
+  "account.sign_in_missing": "Nessun accesso salvato trovato per questa organizzazione.",
+  "account.sign_in_keychain_error": "Impossibile leggere l’accesso salvato dal portachiavi.",
   "account.remove": "Rimuovi",
   "account.remove_hint": "Rimuovi organizzazione",
   "account.confirm_remove": "Rimuovere {name}?",
@@ -288,7 +293,7 @@
   "login.sso_scheme_ready": "Piluz apre i link zulip://.",
   "login.sso_restore": "Ripristina l’app precedente",
   "login.sso_method": "Accedi con {name}",
-  "login.sso_waiting": "In attesa che {name} completi l’accesso nel browser…",
+  "login.sso_waiting": "In attesa che {name} completi l’accesso nel browser. Quando Piluz si riapre, puoi chiudere quella scheda.",
   "login.sso_cancel": "Annulla accesso nel browser",
   "login.api_key_title": "Oppure accedi con una chiave API"
 }

@@ -18,6 +18,8 @@
   "sidebar.no_dms": "Noch keine Direktnachrichten",
   "sidebar.new_dm": "+ Neue Direktnachricht",
   "sidebar.more_people": "Weitere Personen",
+  "sidebar.show_more_people": "Mehr anzeigen",
+  "sidebar.show_fewer_people": "Weniger anzeigen",
   "sidebar.no_people": "Noch keine Personen",
   "sidebar.new_topic": "+ Neues Thema",
   "sidebar.new_topic_in": "Neues Thema in #{channel}",
@@ -54,6 +56,7 @@
 
   "status.no_org": "Offline · keine Organisation hinzugefügt",
   "status.offline": "Offline · gespeicherte Nachrichten werden angezeigt",
+  "status.sign_in_required": "Anmeldung erforderlich · gespeicherte Nachrichten werden angezeigt",
   "status.connecting": "Verbindung wird hergestellt…",
   "status.connected": "Verbunden",
   "status.backoff": "Neuer Verbindungsversuch in {seconds} s · gespeicherte Nachrichten werden angezeigt",
@@ -88,6 +91,8 @@
   "fetch.messages_failed": "Nachrichten konnten nicht geladen werden.",
   "fetch.topics_failed": "Einige Themen konnten nicht geladen werden.",
   "account.signed_out": "Der Server akzeptiert diese Anmeldung nicht mehr.",
+  "account.sign_in_missing": "Für diese Organisation wurde keine gespeicherte Anmeldung gefunden.",
+  "account.sign_in_keychain_error": "Die gespeicherte Anmeldung konnte nicht aus dem Schlüsselbund gelesen werden.",
   "account.remove": "Entfernen",
   "account.remove_hint": "Organisation entfernen",
   "account.confirm_remove": "{name} entfernen?",
@@ -288,7 +293,7 @@
   "login.sso_scheme_ready": "Piluz öffnet zulip://-Links.",
   "login.sso_restore": "Vorherige App wiederherstellen",
   "login.sso_method": "Mit {name} anmelden",
-  "login.sso_waiting": "Warte, bis {name} die Anmeldung im Browser abschließt…",
+  "login.sso_waiting": "Warte, bis {name} die Anmeldung im Browser abschließt. Sobald sich Piluz wieder öffnet, kannst du den Tab schließen.",
   "login.sso_cancel": "Abbrechen: Anmeldung im Browser",
   "login.api_key_title": "Oder mit einem API-Schlüssel anmelden"
 }

@@ -74,7 +74,12 @@ fn sso_buttons_wait_for_the_zulip_scheme_opt_in() {
     let mut rt = runtime(PiluzViewState::demo_login_sso());
     assert!(rt.find("zulip-sso-opt-in").is_some());
     assert!(rt.find("zulip-sso-restore").is_none());
-    for key in ["sso-method-0", "sso-method-1"] {
+    for key in [
+        "sso-method-0",
+        "sso-method-1",
+        "sso-method-2",
+        "sso-method-3",
+    ] {
         assert!(disabled(&rt, key), "{key} enabled before the opt-in");
     }
     rt.click("sso-method-0");
@@ -90,6 +95,64 @@ fn sso_buttons_wait_for_the_zulip_scheme_opt_in() {
         rt.state.pending_url_scheme_action,
         Some(UrlSchemeAction::OptInZulipSso)
     );
+}
+
+/// The icons the frame draws under the login form's buttons, by button.
+fn drawn_icons(rt: &mut Runtime<PiluzViewState>) -> Vec<(String, String)> {
+    let paint = rt.frame_snapshot(1.0 / 60.0).snapshot.commands;
+    let elements = rt.elements();
+    paint
+        .into_iter()
+        .filter_map(|command| match command {
+            rune::PaintCommand::Icon {
+                element_index: Some(i),
+                name,
+                rect,
+                ..
+            } => {
+                let path = elements[i].path.strip_suffix("/icon")?;
+                let button = path.rsplit('/').next()?;
+                if !button.starts_with("sso-method-") {
+                    return None;
+                }
+                assert_eq!((rect[2], rect[3]), (16.0, 16.0), "{name}");
+                Some((button.to_owned(), name.into_owned()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn every_sso_button_draws_its_provider_beside_the_label() {
+    let mut rt = runtime(PiluzViewState::demo_login_sso());
+    let expected = ["google", "github", "microsoft", "key"];
+    let expected: Vec<_> = expected
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (format!("sso-method-{i}"), format!("piluz-sso-{name}")))
+        .collect();
+    assert_eq!(drawn_icons(&mut rt), expected);
+    let find = |suffix: String| {
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.path.ends_with(&suffix))
+            .unwrap_or_else(|| panic!("no element {suffix:?}"))
+    };
+    for i in 0..expected.len() {
+        let icon = find(format!("sso-method-{i}/icon"));
+        let text = find(format!("sso-method-{i}/text"));
+        let button = find(format!("sso-method-{i}"));
+        let gap = text.rect[0] - (icon.rect[0] + icon.rect[2]);
+        assert!((gap - 8.0).abs() < 0.6, "button {i}: {gap}");
+        // The two are centred together.
+        let left = icon.rect[0] - button.rect[0];
+        let right = button.rect[0] + button.rect[2] - (text.rect[0] + text.rect[2]);
+        assert!((left - right).abs() < 1.5, "button {i}: {left} {right}");
+        // A screen reader hears the label alone.
+        assert!(icon.label.is_none(), "button {i}");
+        assert_eq!(button.label, text.text, "button {i}");
+    }
 }
 
 #[test]
@@ -110,12 +173,12 @@ fn an_enabled_method_starts_and_cancels_browser_sign_in() {
     let mut v = PiluzViewState::demo_login_sso();
     v.login.zulip_scheme_opted_in = true;
     let mut rt = runtime(v);
-    assert!(!disabled(&rt, "sso-method-1"));
-    tap(&mut rt, "sso-method-1");
+    assert!(!disabled(&rt, "sso-method-3"));
+    tap(&mut rt, "sso-method-3");
     assert_eq!(
         rt.state.pending_sso_start,
         Some(PendingSsoStart {
-            realm_url: "https://chat.example.org".to_owned(),
+            realm_url: "chat.example.org".to_owned(),
             method_name: "saml:okta".to_owned(),
             login_url: "https://chat.example.org/accounts/login/social/saml/okta".to_owned(),
         })
@@ -498,7 +561,7 @@ fn closing_the_login_form_cancels_browser_sign_in() {
     assert_closed_and_cancelled(&rt.state, "Organization tile");
 
     let mut rt = runtime(login_over_orgs());
-    tap(&mut rt, "server-url/input");
+    tap(&mut rt, "server-url/input-box/input");
     rt.key(rune::KeyEvent {
         key: rune::Key::Command('1'),
         mods: rune::Mods {
@@ -516,7 +579,7 @@ fn return_in_the_server_url_checks_the_server_until_credentials_are_typed() {
     v.open_login_if_empty();
     v.login.realm_url = TextEdit::new("https://chat.example.org");
     let mut rt = runtime(v.clone());
-    tap(&mut rt, "server-url/input");
+    tap(&mut rt, "server-url/input-box/input");
     rt.key(rune::KeyEvent::from(rune::Key::Enter));
     frames(&mut rt, 1);
     assert_eq!(
@@ -530,7 +593,7 @@ fn return_in_the_server_url_checks_the_server_until_credentials_are_typed() {
     v.login.email = TextEdit::new(EMAIL);
     v.login.api_key.replace_text(API_KEY);
     let mut rt = runtime(v);
-    tap(&mut rt, "server-url/input");
+    tap(&mut rt, "server-url/input-box/input");
     rt.key(rune::KeyEvent::from(rune::Key::Enter));
     frames(&mut rt, 1);
     assert!(rt.state.pending_sso_check.is_none());

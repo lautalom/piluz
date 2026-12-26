@@ -18,6 +18,8 @@
   "sidebar.no_dms": "No direct messages yet",
   "sidebar.new_dm": "+ New direct message",
   "sidebar.more_people": "More people",
+  "sidebar.show_more_people": "Show more",
+  "sidebar.show_fewer_people": "Show fewer",
   "sidebar.no_people": "No people yet",
   "sidebar.new_topic": "+ New topic",
   "sidebar.new_topic_in": "New topic in #{channel}",
@@ -54,6 +56,7 @@
 
   "status.no_org": "Offline · no Organization added",
   "status.offline": "Offline · showing saved messages",
+  "status.sign_in_required": "Sign in required · showing saved messages",
   "status.connecting": "Connecting…",
   "status.connected": "Connected",
   "status.backoff": "Reconnecting in {seconds} s · showing saved messages",
@@ -88,6 +91,8 @@
   "fetch.messages_failed": "Could not load messages.",
   "fetch.topics_failed": "Could not load some Topics.",
   "account.signed_out": "The server no longer accepts this sign-in.",
+  "account.sign_in_missing": "No saved sign-in was found for this organization.",
+  "account.sign_in_keychain_error": "Could not read the saved sign-in from your keychain.",
   "account.remove": "Remove",
   "account.remove_hint": "Remove Organization",
   "account.confirm_remove": "Remove {name}?",
@@ -288,7 +293,7 @@
   "login.sso_scheme_ready": "Piluz handles zulip:// links.",
   "login.sso_restore": "Restore previous handler",
   "login.sso_method": "Sign in with {name}",
-  "login.sso_waiting": "Waiting for {name} to finish in your browser…",
+  "login.sso_waiting": "Waiting for {name} to finish in your browser. Once Piluz opens again, you can close that tab.",
   "login.sso_cancel": "Cancel browser sign-in",
   "login.api_key_title": "Or sign in with an API key"
 }

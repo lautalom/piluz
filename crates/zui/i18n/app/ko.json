@@ -18,6 +18,8 @@
   "sidebar.no_dms": "아직 다이렉트 메시지가 없습니다",
   "sidebar.new_dm": "+ 새 다이렉트 메시지",
   "sidebar.more_people": "사용자 더 보기",
+  "sidebar.show_more_people": "더 보기",
+  "sidebar.show_fewer_people": "적게 보기",
   "sidebar.no_people": "아직 사용자가 없습니다",
   "sidebar.new_topic": "+ 새 토픽",
   "sidebar.new_topic_in": "#{channel}에 새 토픽",
@@ -54,6 +56,7 @@
 
   "status.no_org": "오프라인 · 추가된 조직 없음",
   "status.offline": "오프라인 · 저장된 메시지 표시 중",
+  "status.sign_in_required": "로그인 필요 · 저장된 메시지 표시 중",
   "status.connecting": "연결 중…",
   "status.connected": "연결됨",
   "status.backoff": "{seconds}초 후 다시 연결 · 저장된 메시지 표시 중",
@@ -88,6 +91,8 @@
   "fetch.messages_failed": "메시지를 불러올 수 없습니다.",
   "fetch.topics_failed": "일부 토픽을 불러올 수 없습니다.",
   "account.signed_out": "서버가 이 로그인 정보를 더 이상 허용하지 않습니다.",
+  "account.sign_in_missing": "이 조직의 저장된 로그인 정보를 찾을 수 없습니다.",
+  "account.sign_in_keychain_error": "키체인에서 저장된 로그인 정보를 읽을 수 없습니다.",
   "account.remove": "제거",
   "account.remove_hint": "조직 제거",
   "account.confirm_remove": "{name} 조직을 제거할까요?",
@@ -288,7 +293,7 @@
   "login.sso_scheme_ready": "Piluz가 zulip:// 링크를 처리합니다.",
   "login.sso_restore": "이전 앱으로 복원",
   "login.sso_method": "{name}(으)로 로그인",
-  "login.sso_waiting": "브라우저에서 {name} 로그인이 끝나기를 기다리는 중…",
+  "login.sso_waiting": "브라우저에서 {name} 로그인이 끝나기를 기다리는 중입니다. Piluz가 다시 열리면 그 탭을 닫아도 됩니다.",
   "login.sso_cancel": "취소(브라우저 로그인)",
   "login.api_key_title": "또는 API 키로 로그인"
 }

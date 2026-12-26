@@ -12,8 +12,8 @@ use crate::all_org_search_tests::{noted_views, searched_view};
 use crate::composer::EMOJI_PICKER_MIN_HEIGHT;
 use crate::tests::{frames, tap};
 use crate::{
-    EMOJI_PICKER_LIMIT, EmojiPickerTarget, PiluzViewState, SsoMethodItem, UpdateInstall,
-    UpdateNotice, demo_daily_driver_app_state, supported_locales,
+    EMOJI_PICKER_LIMIT, EmojiPickerTarget, PiluzViewState, SignInPrompt, SignInReason,
+    SsoMethodItem, UpdateInstall, UpdateNotice, demo_daily_driver_app_state, supported_locales,
 };
 
 pub(crate) const SHORT: (f32, f32) = (941.0, 508.0);
@@ -382,7 +382,11 @@ fn tiled_with_failures(locale: &str) -> PiluzViewState {
     v.sync_from_app_state(&app);
     v.set_locale(locale);
     let account = app.accounts[0].id.clone();
-    v.sign_in_required.insert(account, realm);
+    let prompt = SignInPrompt {
+        realm_url: realm,
+        reason: SignInReason::AuthRejected,
+    };
+    v.sign_in_required.insert(account, prompt);
     v
 }
 

@@ -18,6 +18,8 @@
   "sidebar.no_dms": "Nie ma jeszcze wiadomości prywatnych",
   "sidebar.new_dm": "+ Nowa wiadomość prywatna",
   "sidebar.more_people": "Więcej osób",
+  "sidebar.show_more_people": "Pokaż więcej",
+  "sidebar.show_fewer_people": "Pokaż mniej",
   "sidebar.no_people": "Nie ma jeszcze nikogo",
   "sidebar.new_topic": "+ Nowy wątek",
   "sidebar.new_topic_in": "Nowy wątek w #{channel}",
@@ -54,6 +56,7 @@
 
   "status.no_org": "Offline · nie dodano organizacji",
   "status.offline": "Offline · wyświetlane są zapisane wiadomości",
+  "status.sign_in_required": "Wymagane logowanie · wyświetlane są zapisane wiadomości",
   "status.connecting": "Łączenie…",
   "status.connected": "Połączono",
   "status.backoff": "Ponowne łączenie za {seconds} s · wyświetlane są zapisane wiadomości",
@@ -88,6 +91,8 @@
   "fetch.messages_failed": "Nie udało się wczytać wiadomości.",
   "fetch.topics_failed": "Nie udało się wczytać niektórych wątków.",
   "account.signed_out": "Serwer nie akceptuje już tego logowania.",
+  "account.sign_in_missing": "Nie znaleziono zapisanego logowania dla tej organizacji.",
+  "account.sign_in_keychain_error": "Nie udało się odczytać zapisanego logowania z pęku kluczy.",
   "account.remove": "Usuń",
   "account.remove_hint": "Usuń organizację",
   "account.confirm_remove": "Usunąć {name}?",
@@ -288,7 +293,7 @@
   "login.sso_scheme_ready": "Piluz otwiera linki zulip://.",
   "login.sso_restore": "Przywróć poprzednią aplikację",
   "login.sso_method": "Zaloguj się przez {name}",
-  "login.sso_waiting": "Czekanie, aż {name} zakończy logowanie w przeglądarce…",
+  "login.sso_waiting": "Czekanie, aż {name} zakończy logowanie w przeglądarce. Gdy Piluz otworzy się ponownie, możesz zamknąć tę kartę.",
   "login.sso_cancel": "Anuluj logowanie w przeglądarce",
   "login.api_key_title": "Albo zaloguj się kluczem API"
 }

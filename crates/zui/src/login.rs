@@ -4,12 +4,13 @@
 //! through a `zulip://` link, so its buttons stay disabled until the user lets Piluz handle
 //! those links; Piluz never claims the scheme on its own.
 
-use rune::{Align, Autofill, Direction, El, TextEdit, col, el, row, text, text_input};
+use rune::{Align, Autofill, Direction, El, TextEdit, col, el, icon, row, text, text_input};
 
 use crate::i18n::{Tr, t};
+use crate::sso_icons::sso_icon;
 use crate::state::{
     HasViewState, LoginFormState, PendingSsoCheck, PendingSsoStart, PiluzViewState,
-    UrlSchemeAction, normalize_server_url,
+    UrlSchemeAction, has_web_scheme, normalize_server_url,
 };
 use crate::theme::{BODY, HEADING, Palette, SMALL, TITLE};
 
@@ -99,8 +100,8 @@ fn cancel_sso<S: HasViewState>(s: &mut S) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn field<S: HasViewState>(
+/// A form field's text, without the box around it.
+fn field_input<S: HasViewState>(
     p: &Palette,
     key: &'static str,
     label: &'static str,
@@ -118,13 +119,8 @@ fn field<S: HasViewState>(
         .placeholder(placeholder, p.text_faint)
         .color(p.text)
         .dir(Direction::Ltr)
-        .w_full()
-        .h(34.0)
         .px(10.0)
         .align_y(Align::Center)
-        .radius(6.0)
-        .fill(p.window)
-        .border(1.0, p.hairline)
         .on_edit(move |s: &mut S| bind(&mut s.view_state_mut().login))
         .on_submit(move |s: &mut S, _tx| {
             // Return in the server URL with no credentials typed checks the server first.
@@ -138,11 +134,25 @@ fn field<S: HasViewState>(
         });
     // The API key's `TextEdit` is already secure; marking the field too keeps it masked even
     // if a caller swaps in a plain edit.
-    let input = if edit.is_secure() || autofill == Autofill::CurrentPassword {
+    if edit.is_secure() || autofill == Autofill::CurrentPassword {
         input.secure()
     } else {
         input
-    };
+    }
+}
+
+/// The box a field's text sits in.
+fn field_box(p: &Palette, inner: El) -> El {
+    inner
+        .w_full()
+        .h(34.0)
+        .radius(6.0)
+        .fill(p.window)
+        .border(1.0, p.hairline)
+}
+
+/// `input` under its label.
+fn labeled(p: &Palette, key: &'static str, label: &'static str, input: El) -> El {
     col()
         .key(key)
         .w_full()
@@ -157,8 +167,73 @@ fn field<S: HasViewState>(
         .child(input)
 }
 
+fn field<S: HasViewState>(
+    p: &Palette,
+    key: &'static str,
+    label: &'static str,
+    placeholder: &'static str,
+    edit: &TextEdit,
+    autofill: Autofill,
+    bind: fn(&mut LoginFormState) -> &mut TextEdit,
+) -> El {
+    let input = field_input::<S>(p, key, label, placeholder, edit, autofill, bind);
+    labeled(p, key, label, field_box(p, input))
+}
+
+/// The server URL field. A grey `https://` stands in front of the text until the text brings a
+/// scheme of its own, as a pasted URL does.
+fn server_url_field<S: HasViewState>(p: &Palette, tr: Tr, edit: &TextEdit) -> El {
+    let (key, label) = ("server-url", t!(tr, "login.server_url"));
+    let input = field_input::<S>(
+        p,
+        key,
+        label,
+        "chat.example.com",
+        edit,
+        Autofill::Url,
+        |l| &mut l.realm_url,
+    );
+    let prefix = (!has_web_scheme(&edit.text)).then(|| {
+        row()
+            .key("https-prefix")
+            .h_full()
+            .shrink_by(0.0)
+            .px(10.0)
+            .center_y()
+            .fill(p.raised)
+            .border_sides([0.0, 1.0, 0.0, 0.0], p.hairline)
+            .a11y_hidden()
+            .child(
+                text("https://")
+                    .key("text")
+                    .font(BODY)
+                    .color(p.text_muted)
+                    .a11y_hidden(),
+            )
+    });
+    // The box, not the text alone, reads left to right, so the prefix stays on the left.
+    let boxed = field_box(p, row().key("input-box"))
+        .dir(Direction::Ltr)
+        .clip_rounded(6.0)
+        .children(prefix)
+        .child(input.grow(1.0).min_w(0.0).h_full());
+    labeled(p, key, label, boxed)
+}
+
 /// A form button. `a11y` is its accessible name and starts with the visible `label`.
 fn button(p: &Palette, key: impl Into<String>, label: &str, a11y: &str, primary: bool) -> El {
+    icon_button(p, key, None, label, a11y, primary)
+}
+
+/// [`button`] with `leading` in front of its text.
+fn icon_button(
+    p: &Palette,
+    key: impl Into<String>,
+    leading: Option<El>,
+    label: &str,
+    a11y: &str,
+    primary: bool,
+) -> El {
     el().key(key.into())
         .role("button")
         .label(a11y.to_owned())
@@ -167,8 +242,10 @@ fn button(p: &Palette, key: impl Into<String>, label: &str, a11y: &str, primary:
         .px(16.0)
         .radius(6.0)
         .center()
+        .gap(8.0)
         .fill(if primary { p.accent } else { p.raised })
         .border(1.0, if primary { p.accent } else { p.hairline })
+        .children(leading)
         .child(
             text(label.to_owned())
                 .key("text")
@@ -275,10 +352,21 @@ fn sso_section<S: HasViewState>(p: &Palette, tr: Tr, login: &LoginFormState) -> 
     let methods_disabled = sso_methods_disabled(login);
     let methods = login.sso_methods.iter().enumerate().map(|(i, m)| {
         let label = t!(tr, "login.sso_method", name = m.display_name);
-        button(p, format!("sso-method-{i}"), &label, &label, false)
-            .w_full()
-            .disabled(methods_disabled)
-            .on_press(move |s: &mut S| start_sso(s, i))
+        let mark = icon(sso_icon(m), 16.0)
+            .key("icon")
+            .color(p.text)
+            .a11y_hidden();
+        icon_button(
+            p,
+            format!("sso-method-{i}"),
+            Some(mark),
+            &label,
+            &label,
+            false,
+        )
+        .w_full()
+        .disabled(methods_disabled)
+        .on_press(move |s: &mut S| start_sso(s, i))
     });
     let waiting = login.sso_in_progress.as_deref().map(|name| {
         row()
@@ -420,15 +508,7 @@ pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) ->
                 ),
         )
         .children(error)
-        .child(field::<S>(
-            p,
-            "server-url",
-            t!(tr, "login.server_url"),
-            "https://chat.example.com",
-            &login.realm_url,
-            Autofill::Url,
-            |l| &mut l.realm_url,
-        ))
+        .child(server_url_field::<S>(p, tr, &login.realm_url))
         .child(
             row()
                 .key("server-actions")

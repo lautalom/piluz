@@ -18,6 +18,8 @@
   "sidebar.no_dms": "Личных сообщений пока нет",
   "sidebar.new_dm": "+ Новое личное сообщение",
   "sidebar.more_people": "Ещё люди",
+  "sidebar.show_more_people": "Показать больше",
+  "sidebar.show_fewer_people": "Показать меньше",
   "sidebar.no_people": "Пока никого нет",
   "sidebar.new_topic": "+ Новая тема",
   "sidebar.new_topic_in": "Новая тема в #{channel}",
@@ -54,6 +56,7 @@
 
   "status.no_org": "Не в сети · организация не добавлена",
   "status.offline": "Не в сети · показаны сохранённые сообщения",
+  "status.sign_in_required": "Требуется вход · показаны сохранённые сообщения",
   "status.connecting": "Подключение…",
   "status.connected": "Подключено",
   "status.backoff": "Повторное подключение через {seconds} с · показаны сохранённые сообщения",
@@ -88,6 +91,8 @@
   "fetch.messages_failed": "Не удалось загрузить сообщения.",
   "fetch.topics_failed": "Не удалось загрузить некоторые темы.",
   "account.signed_out": "Сервер больше не принимает эти данные для входа.",
+  "account.sign_in_missing": "Для этой организации не найдены сохранённые данные для входа.",
+  "account.sign_in_keychain_error": "Не удалось прочитать сохранённые данные для входа из связки ключей.",
   "account.remove": "Убрать",
   "account.remove_hint": "Убрать организацию",
   "account.confirm_remove": "Убрать {name}?",
@@ -288,7 +293,7 @@
   "login.sso_scheme_ready": "Piluz открывает ссылки zulip://.",
   "login.sso_restore": "Вернуть прежнее приложение",
   "login.sso_method": "Войти через {name}",
-  "login.sso_waiting": "Ожидание завершения входа через {name} в браузере…",
+  "login.sso_waiting": "Ожидание завершения входа через {name} в браузере. Когда Piluz снова откроется, эту вкладку можно закрыть.",
   "login.sso_cancel": "Отмена входа через браузер",
   "login.api_key_title": "Или войдите с ключом API"
 }

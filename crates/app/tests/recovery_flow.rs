@@ -21,6 +21,7 @@ use zstore::{
     AccountIndex, AccountIndexEntry, AccountStore, DEFAULT_MAX_CACHED_MESSAGES, MediaCache,
     StoredMessage, account_db_path,
 };
+use zui::{SignInPrompt, SignInReason};
 
 const EMAIL: &str = "recovery@zune.test";
 const API_KEY: &str = "W2recoverKEYq1w2e3r4t5y6u7i8o9p0";
@@ -196,6 +197,13 @@ fn load_older(before: u64) -> UiAction {
     UiAction::LoadOlderMessages {
         conversation: topic(),
         before_id: MessageId(before),
+    }
+}
+
+fn prompt(bench: &Bench, reason: SignInReason) -> SignInPrompt {
+    SignInPrompt {
+        realm_url: bench.realm(),
+        reason,
     }
 }
 
@@ -932,13 +940,244 @@ fn a_refused_sign_in_asks_to_sign_in_again() {
         h.view.sign_in_required.contains_key(&id)
             && active(h).connection == ConnectionState::Offline
     });
-    assert_eq!(host.view.sign_in_required.get(&id), Some(&bench.realm()));
+    assert_eq!(
+        host.view.sign_in_required.get(&id),
+        Some(&prompt(&bench, SignInReason::AuthRejected))
+    );
     assert!(!shown(&host).is_empty(), "saved messages stay readable");
 
     bench.server.set_blackout(None);
     bench.sign_in(&mut host);
     wait(&mut host, "the new sign-in", settled);
     assert!(host.view.sign_in_required.is_empty());
+}
+
+/// A window on `host`, whose state [`wait`] can go on polling.
+fn window(host: AppHost) -> Runtime<AppHost> {
+    let mut ui = Runtime::new(host, app::view, (1000.0, 700.0), Env::new(true, 1.0));
+    settle(&mut ui);
+    ui
+}
+
+fn settle(ui: &mut Runtime<AppHost>) {
+    for _ in 0..6 {
+        ui.settle_all();
+        ui.frame(1.0 / 60.0);
+    }
+}
+
+fn text(ui: &Runtime<AppHost>, suffix: &str) -> Option<String> {
+    let elements = ui.elements();
+    let element = elements
+        .into_iter()
+        .find(|e| !e.exiting && e.path.ends_with(suffix));
+    element.and_then(|e| e.text)
+}
+
+/// Starts without a usable sign-in for the one Account, follows the prompt, and signs in.
+fn a_start_without_a_sign_in_leads_back(
+    bench: &Bench,
+    secrets: Arc<dyn SecretStore>,
+    id: &AccountId,
+    reason: SignInReason,
+    message: &str,
+    before_signing_in: impl Fn(),
+) {
+    let mut host = bench.host_with(secrets);
+    assert!(!shown(&host).is_empty(), "saved messages, at once");
+    wait(&mut host, "the prompt", |h| {
+        h.view.sign_in_required.contains_key(id)
+    });
+    assert_eq!(
+        host.view.sign_in_required.get(id),
+        Some(&prompt(bench, reason))
+    );
+    assert_eq!(active(&host).connection, ConnectionState::Offline);
+    assert!(!shown(&host).is_empty());
+
+    let mut ui = window(host);
+    assert_eq!(text(&ui, "signed-out/text").as_deref(), Some(message));
+    assert_eq!(
+        text(&ui, "status-bar/connection/label").as_deref(),
+        Some("Sign in required · showing saved messages")
+    );
+    ui.click("signed-out/sign-in-again");
+    settle(&mut ui);
+    assert!(ui.state.view.login.open);
+    // The server is a loopback one, so the form shows its `http://`.
+    let typed = ui.state.view.login.realm_url.text.clone();
+    assert_eq!(typed, bench.realm().trim_end_matches('/'));
+
+    before_signing_in();
+    let login = &mut ui.state.view.login;
+    login.email.replace_text(EMAIL);
+    login.api_key.replace_text(API_KEY);
+    settle(&mut ui);
+    ui.click("sign-in");
+    wait(&mut ui.state, "the new sign-in", settled);
+    assert!(ui.state.view.sign_in_required.is_empty());
+    assert_eq!(active(&ui.state).id, *id, "the same Account");
+    settle(&mut ui);
+    assert!(ui.find("signed-out").is_none());
+    assert_eq!(
+        text(&ui, "status-bar/connection/label").as_deref(),
+        Some("Connected")
+    );
+}
+
+#[test]
+fn a_start_without_the_saved_sign_in_asks_for_it() {
+    let (bench, _) = Bench::new(2);
+    let (host, id) = bench.connect();
+    drop(host);
+    bench.secrets.delete(id.as_str()).expect("deleted");
+    a_start_without_a_sign_in_leads_back(
+        &bench,
+        bench.secrets.clone(),
+        &id,
+        SignInReason::MissingCredentials,
+        "No saved sign-in was found for this organization.",
+        || {},
+    );
+    // It is saved again, so the next start connects by itself.
+    let mut host = bench.host();
+    wait(&mut host, "the connection", settled);
+    assert!(host.view.sign_in_required.is_empty());
+}
+
+#[test]
+fn a_start_with_a_keychain_that_cannot_be_read_says_so() {
+    let (bench, _) = Bench::new(2);
+    let keychain = Arc::new(Keychain::default());
+    let (host, id) = bench.connect_with(keychain.clone());
+    drop(host);
+    keychain.unreadable.store(true, Ordering::SeqCst);
+    let message = "Could not read the saved sign-in from your keychain.";
+    a_start_without_a_sign_in_leads_back(
+        &bench,
+        keychain.clone(),
+        &id,
+        SignInReason::KeychainError,
+        message,
+        || keychain.unreadable.store(false, Ordering::SeqCst),
+    );
+
+    // The same when what the keychain holds is not a sign-in.
+    keychain.set(id.as_str(), "not a sign-in").expect("saved");
+    a_start_without_a_sign_in_leads_back(
+        &bench,
+        keychain,
+        &id,
+        SignInReason::KeychainError,
+        message,
+        || {},
+    );
+}
+
+#[test]
+fn only_the_organization_without_a_sign_in_asks_for_one() {
+    let (bench, _) = Bench::new(2);
+    let (other, _) = Bench::new(2);
+    let (mut host, first) = bench.connect();
+    other.sign_in(&mut host);
+    wait(&mut host, "the second Organization", |h| {
+        active(h).id != first && settled(h) && !shown(h).is_empty()
+    });
+    let second = active(&host).id.clone();
+    drop(host);
+    bench.secrets.delete(first.as_str()).expect("deleted");
+
+    let mut host = bench.host();
+    act(&mut host, UiAction::SelectAccount(second.clone()));
+    wait(&mut host, "one prompt and one connection", |h| {
+        settled(h) && h.view.sign_in_required.contains_key(&first)
+    });
+    assert_eq!(host.view.sign_in_required.len(), 1);
+    let mut ui = window(host);
+    assert!(ui.find("signed-out").is_none());
+    assert_eq!(
+        text(&ui, "status-bar/connection/label").as_deref(),
+        Some("Connected")
+    );
+    act(&mut ui.state, UiAction::SelectAccount(first.clone()));
+    settle(&mut ui);
+    assert!(ui.find("signed-out").is_some());
+
+    // Signing in to it leaves the other one connected, and a removed one takes its prompt along.
+    bench.sign_in(&mut ui.state);
+    wait(&mut ui.state, "the new sign-in", |h| {
+        settled(h) && active(h).id == first && h.view.sign_in_required.is_empty()
+    });
+    assert_eq!(
+        ui.state.app_state.account(&second).map(|a| a.connection),
+        Some(ConnectionState::Connected)
+    );
+}
+
+/// The server's own record of the user goes stale while they read, so it does not decide.
+#[test]
+fn the_user_sees_themselves_online_while_connected_and_not_hiding() {
+    let (bench, _) = Bench::new(1);
+    let stale = zapi::UserPresenceDto {
+        active_timestamp: Some(1),
+        idle_timestamp: Some(1),
+    };
+    bench.server.set_presence(ME, stale);
+    bench.server.set_presence(FRIEND, stale);
+    let (mut host, _) = bench.connect();
+    let status =
+        |h: &AppHost, user: u64| active(h).presence_status(UserId(user), h.app_state.now_ms);
+    let own_row = |h: &AppHost| {
+        let people = &h.view.sidebar.people;
+        people
+            .iter()
+            .find(|p| p.id == UserId(ME))
+            .map(|p| p.presence)
+    };
+    assert_eq!(status(&host, ME), PresenceStatus::Online);
+    assert_eq!(own_row(&host), Some(PresenceStatus::Online));
+    assert_eq!(status(&host, FRIEND), PresenceStatus::Offline);
+
+    // Hidden and shown again in another client.
+    bench.server.set_user_presence_enabled(false);
+    wait(&mut host, "the user to hide", |h| {
+        status(h, ME) == PresenceStatus::Offline
+    });
+    assert_eq!(own_row(&host), Some(PresenceStatus::Offline));
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs() as i64;
+    let fresh = zapi::UserPresenceDto {
+        active_timestamp: Some(now),
+        idle_timestamp: Some(now),
+    };
+    bench.server.send_presence_as(ME, fresh);
+    bench.server.send_presence_as(FRIEND, fresh);
+    wait(&mut host, "the friend's presence", |h| {
+        status(h, FRIEND) == PresenceStatus::Online
+    });
+    assert_eq!(status(&host, ME), PresenceStatus::Offline, "still hidden");
+    bench.server.set_user_presence_enabled(true);
+    wait(&mut host, "the user to show", |h| {
+        status(h, ME) == PresenceStatus::Online
+    });
+
+    go_offline(&bench, &mut host);
+    assert_eq!(status(&host, ME), PresenceStatus::Offline);
+}
+
+/// A new queue brings the setting with it.
+#[test]
+fn a_hidden_user_is_offline_to_themselves_from_the_first_sync() {
+    let (bench, _) = Bench::new(1);
+    bench.server.set_user_presence_enabled(false);
+    let (host, _) = bench.connect();
+    assert_eq!(active(&host).connection, ConnectionState::Connected);
+    assert_eq!(
+        active(&host).presence_status(UserId(ME), host.app_state.now_ms),
+        PresenceStatus::Offline
+    );
 }
 
 #[test]
@@ -1575,8 +1814,10 @@ fn removing_an_organization_leaves_nothing_of_it() {
     host.view.insert_media(upload_url(1), pixels, 4);
     host.view.open_spoilers.insert((MessageId(1), 0));
     for id in [&first, &second] {
-        let url = bench.realm();
-        host.view.sign_in_required.insert(id.clone(), url);
+        host.view
+            .sign_in_required
+            .insert(id.clone(), prompt(&bench, SignInReason::AuthRejected));
+        host.view.sidebar_people_expanded.insert(id.clone(), true);
         host.view
             .collapsed_channels
             .insert(id.clone(), [CHANNEL].into());
@@ -1599,6 +1840,8 @@ fn removing_an_organization_leaves_nothing_of_it() {
     assert!(host.view.media.is_empty() && host.view.open_spoilers.is_empty());
     assert!(!host.view.sign_in_required.contains_key(&first));
     assert!(!host.view.collapsed_channels.contains_key(&first));
+    assert!(!host.view.sidebar_people_expanded.contains_key(&first));
+    assert!(host.view.sidebar_people_expanded.contains_key(&second));
     assert!(host.view.sign_in_required.contains_key(&second));
     assert!(host.view.collapsed_channels.contains_key(&second));
     assert!(!host.view.login.open);
@@ -1775,12 +2018,17 @@ struct Keychain {
     held: AtomicBool,
     /// Deleting a key fails while this is set.
     locked: AtomicBool,
+    /// Reading a key fails while this is set.
+    unreadable: AtomicBool,
     /// Whether a key is being saved.
     saving: AtomicBool,
 }
 
 impl SecretStore for Keychain {
     fn get(&self, account_id: &str) -> Result<Option<String>, PlatformError> {
+        if self.unreadable.load(Ordering::SeqCst) {
+            return Err(PlatformError::Backend("locked".to_owned()));
+        }
         self.keys.get(account_id)
     }
 

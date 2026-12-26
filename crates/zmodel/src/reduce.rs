@@ -2631,6 +2631,11 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
                     custom_realm_icon(Some(&icon.icon_url), Some(&icon.icon_source));
             }
         }
+        ZulipEvent::UserSettings(raw) => {
+            if let Some(enabled) = raw.parse_user_settings_presence_enabled() {
+                acct.user_presence_enabled = enabled;
+            }
+        }
         // `Restart` included: the supervisor owns the connection state, and it replaces the
         // queue by itself when the server was upgraded.
         _ => {}

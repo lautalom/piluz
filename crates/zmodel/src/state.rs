@@ -959,6 +959,9 @@ pub struct AccountState {
     pub presence_offline_threshold_secs: u64,
     /// The Organization turned presence off.
     pub presence_disabled: bool,
+    /// The user shows others when they are around: `user_settings.presence_enabled`, true until
+    /// the server says otherwise.
+    pub user_presence_enabled: bool,
     /// The server's clock, in seconds since the epoch, minus `AppState::now_ms / 1000`, as of the
     /// last presence data that named the server's time. [`AppState::now_ms`] counts from the start
     /// of the app, so this is about the epoch time of that start. `None` until the server has
@@ -1026,6 +1029,7 @@ impl fmt::Debug for AccountState {
             presence,
             presence_offline_threshold_secs,
             presence_disabled,
+            user_presence_enabled,
             server_clock_offset_secs,
         } = self;
         f.debug_struct("AccountState")
@@ -1088,6 +1092,7 @@ impl fmt::Debug for AccountState {
                 presence_offline_threshold_secs,
             )
             .field("presence_disabled", presence_disabled)
+            .field("user_presence_enabled", user_presence_enabled)
             .field("server_clock_offset_secs", server_clock_offset_secs)
             .finish()
     }
@@ -1152,6 +1157,7 @@ impl AccountState {
             presence: BTreeMap::new(),
             presence_offline_threshold_secs: DEFAULT_PRESENCE_OFFLINE_THRESHOLD_SECS,
             presence_disabled: false,
+            user_presence_enabled: true,
             server_clock_offset_secs: None,
         }
     }
@@ -1294,23 +1300,26 @@ impl AccountState {
     /// Whether `user_id` is around at `now_ms`, which has to be [`AppState::now_ms`]: the server's
     /// time is that clock plus `server_clock_offset_secs`.
     ///
-    /// Everyone is offline while presence is disabled or the Account is not connected. The current
-    /// user is online until the server has said when they were last seen, and everyone else is
-    /// offline until it has named its time. A timestamp counts while it is within
-    /// `presence_offline_threshold_secs` of the server's time, on either side: one from further in
-    /// the future is as wrong as an old one.
+    /// Everyone is offline while presence is disabled or the Account is not connected. Otherwise the
+    /// current user is online, or offline while they hide their presence, whatever the server last
+    /// reported about them, as in Zulip's web app. Everyone else is offline until the server has
+    /// named its time. A timestamp counts while it is within `presence_offline_threshold_secs` of
+    /// the server's time, on either side: one from further in the future is as wrong as an old one.
     pub fn presence_status(&self, user_id: UserId, now_ms: u64) -> PresenceStatus {
         if self.presence_disabled || self.connection != ConnectionState::Connected {
             return PresenceStatus::Offline;
         }
-        let (Some(presence), Some(offset)) =
-            (self.presence.get(&user_id), self.server_clock_offset_secs)
-        else {
-            return if self.user_id == Some(user_id) {
+        if self.user_id == Some(user_id) {
+            return if self.user_presence_enabled {
                 PresenceStatus::Online
             } else {
                 PresenceStatus::Offline
             };
+        }
+        let (Some(presence), Some(offset)) =
+            (self.presence.get(&user_id), self.server_clock_offset_secs)
+        else {
+            return PresenceStatus::Offline;
         };
         let server_now = whole_secs(now_ms).saturating_add(offset);
         let is_fresh = |timestamp: Option<i64>| {
@@ -1413,6 +1422,11 @@ impl AccountState {
             );
         }
         self.presence_disabled = reg.realm_presence_disabled.unwrap_or(false);
+        self.user_presence_enabled = reg
+            .user_settings
+            .as_ref()
+            .and_then(|s| s.presence_enabled)
+            .unwrap_or(true);
         // Keys that are not user IDs come from servers that ignore `slim_presence`.
         self.merge_presence(
             reg.presences
