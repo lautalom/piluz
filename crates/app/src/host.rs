@@ -1797,7 +1797,7 @@ impl AppHost {
             && (self.inbox_is_open() || self.view.presence_status_changed(&self.app_state))
     }
 
-    /// Lets the "Browse channels" dialog offer a Channel again that the active Account could not
+    /// Lets "Browse channels", open or not, offer a Channel again that the active Account could not
     /// join. After a success it waits on, for the `subscription` event.
     fn note_join_result(
         &mut self,
@@ -4722,17 +4722,12 @@ mod tests {
     #[test]
     fn a_join_waits_for_the_event_or_an_error() {
         let (mut host, _, id) = notify_host();
+        host.app_state.accounts[0].connection = ConnectionState::Connected;
         host.view.sync_from_app_state(&host.app_state);
-        host.view.channel_browser = Some(zui::ChannelBrowserState {
-            pending_join: [ChannelId(5), ChannelId(6)].into(),
-            ..zui::ChannelBrowserState::default()
-        });
-        let pending = |host: &AppHost| -> Vec<u64> {
-            let browser = host.view.channel_browser.iter();
-            browser
-                .flat_map(|b| b.pending_join.iter().map(|id| id.0))
-                .collect()
-        };
+        // The dialog is closed, which does not end the wait.
+        host.view.pending_join = [ChannelId(5), ChannelId(6)].into();
+        let pending =
+            |host: &AppHost| -> Vec<u64> { host.view.pending_join.iter().map(|id| id.0).collect() };
         let finished = |channel, result| SyncSignal::ChannelSubscriptionFinished {
             channel_id: ChannelId(channel),
             subscribed: true,
@@ -4759,9 +4754,7 @@ mod tests {
         assert!(pending(&host).is_empty());
 
         // Without a connection to send it over, there is nothing to wait for.
-        if let Some(browser) = &mut host.view.channel_browser {
-            browser.pending_join.insert(ChannelId(6));
-        }
+        host.view.pending_join.insert(ChannelId(6));
         host.run_effects(vec![Effect::SubscribeChannel {
             account: id,
             channel_id: ChannelId(6),

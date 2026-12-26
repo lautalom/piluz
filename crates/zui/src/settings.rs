@@ -84,50 +84,73 @@ impl PiluzViewState {
     }
 }
 
+/// A button with only a picture, which keeps its `size` however little room there is.
+fn icon_button(
+    p: &Palette,
+    key: &'static str,
+    label: &str,
+    help: &str,
+    picture: &'static Icon,
+    ink: Color,
+    size: (f32, f32),
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label.to_owned())
+        .help(help.to_owned())
+        .size(size.0, size.1)
+        .shrink_by(0.0)
+        .center()
+        .hover(p.raised)
+        .child(
+            icon(picture, size.1.min(20.0))
+                .key("icon")
+                .color(ink)
+                .a11y_hidden(),
+        )
+}
+
+/// A bell that turns something quiet: crossed out and red while it is `muted`.
+pub(crate) fn mute_button(
+    p: &Palette,
+    key: &'static str,
+    label: &str,
+    help: &str,
+    muted: bool,
+    size: (f32, f32),
+) -> El {
+    let (picture, ink) = if muted {
+        (&BELL_OFF, p.text)
+    } else {
+        (&BELL, p.text_muted)
+    };
+    let button = icon_button(p, key, label, help, picture, ink, size).checked(muted);
+    if muted {
+        button.fill(p.danger.alpha(0.2)).border(1.0, p.danger)
+    } else {
+        button.border(1.0, p.hairline)
+    }
+}
+
 /// The buttons at the foot of the rail.
 pub(crate) fn rail_buttons<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> [El; 2] {
+    const SIZE: (f32, f32) = (40.0, 40.0);
     let tr = v.tr();
-    let button = |key: &'static str, label: &'static str, picture: &'static Icon, ink: Color| {
-        el().key(key)
-            .role("button")
-            .label(label)
-            .help(label)
-            .size(40.0, 40.0)
-            .shrink_by(0.0)
-            .radius(12.0)
-            .center()
-            .hover(p.raised)
-            .child(icon(picture, 20.0).key("icon").color(ink).a11y_hidden())
-    };
     let muted = v.notifications_muted;
-    let mute = if muted {
-        button(
-            "mute-notifications",
-            t!(tr, "rail.unmute_notifications"),
-            &BELL_OFF,
-            p.text,
-        )
-        .fill(p.danger.alpha(0.2))
-        .border(1.0, p.danger)
+    let shown = if muted {
+        t!(tr, "rail.unmute_notifications")
     } else {
-        button(
-            "mute-notifications",
-            t!(tr, "rail.mute_notifications"),
-            &BELL,
-            p.text_muted,
-        )
-        .border(1.0, p.hairline)
+        t!(tr, "rail.mute_notifications")
     };
-    let settings = button(
-        "open-settings",
-        t!(tr, "rail.settings"),
-        &SLIDERS,
-        p.text_muted,
-    );
+    let mute = mute_button(p, "mute-notifications", shown, shown, muted, SIZE);
+    let shown = t!(tr, "rail.settings");
+    let ink = p.text_muted;
+    let settings = icon_button(p, "open-settings", shown, shown, &SLIDERS, ink, SIZE);
     [
-        mute.checked(muted)
+        mute.radius(12.0)
             .on_press(move |s: &mut S| s.view_state_mut().mute_notifications(!muted)),
         settings
+            .radius(12.0)
             .border(1.0, p.hairline)
             .checked(v.show_settings)
             .on_press(|s: &mut S| {

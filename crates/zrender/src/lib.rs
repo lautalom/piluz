@@ -85,7 +85,8 @@ pub enum Block {
 }
 
 impl Block {
-    fn push_text(&self, out: &mut String) {
+    /// Adds the block's lines of [`RenderDoc::plain_text`], each with its newline.
+    pub fn push_text(&self, out: &mut String) {
         match self {
             Block::Paragraph(inlines) | Block::Heading { inlines, .. } => {
                 push_inlines(inlines, out);

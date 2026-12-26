@@ -50,6 +50,8 @@ struct Shown<'a> {
     channel: &'a ChannelRow,
     /// The Topics listed, by index into the Channel's.
     topics: Vec<usize>,
+    /// How many Topics there are to list: those the filter finds, or else all.
+    count: usize,
     more: Option<More>,
     /// The user has the Channel expanded. The filter lists the Topics it finds either way.
     expanded: bool,
@@ -122,31 +124,29 @@ impl PiluzViewState {
         let expanded = !self
             .active_account()
             .is_some_and(|a| self.is_channel_collapsed(a, channel.id));
-        let count = channel.topics.len();
-        let all = 0..if expanded { count } else { 0 };
+        let all = 0..channel.topics.len();
+        let mut topics: Vec<usize> = Vec::new();
         if let Some(query) = filter {
             let tr = self.tr();
             let found = |t: &TopicRow| query.rank(display_topic(tr, &t.name), contains).is_some();
-            let topics: Vec<usize> = (0..count).filter(|&i| found(&channel.topics[i])).collect();
+            topics.extend(all.clone().filter(|&i| found(&channel.topics[i])));
             if topics.is_empty() && query.rank(&channel.name, contains).is_none() {
                 return None;
             }
-            return Some(Shown {
-                channel,
-                topics: if topics.is_empty() {
-                    all.collect()
-                } else {
-                    topics
-                },
-                more: None,
-                expanded,
+        }
+        if topics.is_empty() && expanded {
+            topics.extend(all);
+        }
+        let count = topics.len();
+        let lists_all = self.lists_all_topics(channel.id);
+        if !lists_all {
+            let mut before = 0;
+            topics.retain(|&i| {
+                before += 1;
+                before <= SIDEBAR_TOPIC_PREVIEW || channel.topics[i].active
             });
         }
-        let lists_all = self.lists_all_topics(channel.id);
-        let topics: Vec<usize> = all
-            .filter(|&i| lists_all || i < SIDEBAR_TOPIC_PREVIEW || channel.topics[i].active)
-            .collect();
-        let more = if !expanded || count <= SIDEBAR_TOPIC_PREVIEW {
+        let more = if count <= SIDEBAR_TOPIC_PREVIEW {
             None
         } else if topics.len() < count {
             Some(More::Show)
@@ -158,6 +158,7 @@ impl PiluzViewState {
         Some(Shown {
             channel,
             topics,
+            count,
             more,
             expanded,
         })
@@ -239,15 +240,15 @@ fn topic_row<S: HasViewState>(p: &Palette, tr: Tr, id: ChannelId, i: usize, t: &
         .children(unread_badge(p, unread))
 }
 
-/// Lists all Topics of a Channel, or only its newest again. The button that takes this one's place
-/// gets its focus.
-fn more_row<S: HasViewState>(p: &Palette, tr: Tr, ch: &ChannelRow, more: More) -> El {
+/// Lists all `count` Topics of a Channel, or of those the filter finds, or only the newest again.
+/// The button that takes this one's place gets its focus.
+fn more_row<S: HasViewState>(p: &Palette, tr: Tr, ch: &ChannelRow, count: usize, more: More) -> El {
     let id = ch.id;
     let (key, other, shown) = match more {
         More::Show => (
             "show-all-topics",
             "show-fewer-topics",
-            t!(tr, "sidebar.show_all_topics", count = ch.topics.len()),
+            t!(tr, "sidebar.show_all_topics", count = count),
         ),
         More::Hide => (
             "show-fewer-topics",
@@ -272,7 +273,9 @@ fn channel_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, shown: &Shown<'
         .topics
         .iter()
         .filter_map(|&i| Some(topic_row::<S>(p, tr, id, i, ch.topics.get(i)?)));
-    let more = shown.more.map(|more| more_row::<S>(p, tr, ch, more));
+    let more = shown
+        .more
+        .map(|more| more_row::<S>(p, tr, ch, shown.count, more));
     let new_topic = shown.expanded.then(|| {
         let shown = t!(tr, "sidebar.new_topic");
         let name = ch.name.clone();
@@ -407,12 +410,14 @@ fn filter_field<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .children(clear)
 }
 
-/// Folds or unfolds the muted Channels under it.
+/// Folds or unfolds the muted Channels under it. While they are `held` open a press does nothing: it
+/// would show no change and still fold them later.
 fn muted_toggle<S: HasViewState>(
     p: &Palette,
     v: &PiluzViewState,
     count: usize,
     unfolded: bool,
+    held: bool,
 ) -> El {
     let shown = t!(v.tr(), "sidebar.muted_channels", count = count);
     let chevron = if unfolded {
@@ -433,7 +438,11 @@ fn muted_toggle<S: HasViewState>(
         .gap(6.0)
         .center_y()
         .hover(p.raised)
-        .on_press(move |s: &mut S| s.view_state_mut().unfold_muted_channels(!unfolded))
+        .on_press(move |s: &mut S| {
+            if !held {
+                s.view_state_mut().unfold_muted_channels(!unfolded);
+            }
+        })
         .child(
             icon(chevron, 14.0)
                 .key("chevron")
@@ -501,12 +510,12 @@ pub(crate) fn channels_section<S: HasViewState>(p: &Palette, v: &PiluzViewState)
     if !muted.is_empty() {
         let open = v.conversation.key.as_ref();
         let has_open = |shown: &Shown<'_>| matches!(open, Some(ConversationKey::ChannelTopic { channel_id, .. }) if *channel_id == shown.channel.id);
-        let unfolded = filter.is_some()
-            || muted.iter().any(has_open)
+        let held = filter.is_some() || muted.iter().any(has_open);
+        let unfolded = held
             || v.active_account()
                 .and_then(|account| v.muted_channels_expanded.get(account))
                 .is_some_and(|unfolded| *unfolded);
-        out.push(muted_toggle::<S>(p, v, muted.len(), unfolded));
+        out.push(muted_toggle::<S>(p, v, muted.len(), unfolded, held));
         if unfolded {
             out.extend(muted.iter().map(|shown| channel_row::<S>(p, v, shown)));
         }

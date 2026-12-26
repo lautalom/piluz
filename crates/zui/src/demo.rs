@@ -823,8 +823,8 @@ impl PiluzViewState {
     /// question about leaving the private one is open.
     pub fn demo_channel_browser() -> Self {
         let mut view = Self::demo_channels();
+        view.pending_join = [ChannelId(24)].into();
         view.channel_browser = Some(ChannelBrowserState {
-            pending_join: [ChannelId(24)].into(),
             confirm_leave: Some(ChannelId(23)),
             ..ChannelBrowserState::default()
         });

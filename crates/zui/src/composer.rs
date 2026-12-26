@@ -18,6 +18,7 @@ use zmodel::{
     AccountId, AccountState, AppState, ChannelId, ConnectionState, ConversationKey, DraftKey,
     DraftText, MessageId, SendState, UiAction, UploadState, UserId,
 };
+use zrender::{Block, RenderDoc};
 
 use crate::autocomplete::{
     AutocompleteSources, Suggestion, Trigger, WILDCARDS, apply_suggestion, detect_trigger,
@@ -285,13 +286,58 @@ fn build_sources(acct: &AccountState, tr: Tr) -> AutocompleteSources {
     }
 }
 
-/// A Zulip quote of `text`, which `sender` wrote. The mention is silent. The fence is longer than
-/// any run of backticks in `text`, so a code block in it does not end the quote.
-fn quote_block(sender: &str, sender_id: UserId, text: &str) -> String {
-    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+/// `body` in a fenced block that opens with `info`. The fence is longer than any run of backticks in
+/// `body`, so nothing in it ends the block.
+fn fenced(info: &str, body: &str) -> String {
+    let body = body.trim_end();
+    let longest = body.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     let fence = "`".repeat(longest.saturating_add(1).max(3));
-    let id = sender_id.0;
-    format!("@_**{sender}|{id}** said:\n{fence}quote\n{text}\n{fence}\n")
+    format!("{fence}{info}\n{body}\n{fence}\n")
+}
+
+/// Adds the text of `blocks` as a quote holds it: plain, but with every spoiler still a spoiler, so
+/// that the quote does not show what the message hides.
+fn push_quoted(blocks: &[Block], out: &mut String) {
+    for block in blocks {
+        match block {
+            Block::Spoiler { header, content } => {
+                let mut title = String::new();
+                Block::Paragraph(header.clone()).push_text(&mut title);
+                // Zulip does not take a line for the start of a spoiler when its title has one of
+                // these, and the content would be in the open.
+                let title = title.replace(['`', '~'], "");
+                let info: Vec<&str> = ["spoiler"]
+                    .into_iter()
+                    .chain(title.split_whitespace())
+                    .collect();
+                let mut body = String::new();
+                push_quoted(content, &mut body);
+                out.push_str(&fenced(&info.join(" "), &body));
+            }
+            Block::Quote(inner) => push_quoted(inner, out),
+            Block::List { items, .. } => items.iter().for_each(|item| push_quoted(item, out)),
+            _ => {
+                let mut text = String::new();
+                block.push_text(&mut text);
+                for line in text.split_inclusive('\n') {
+                    // At the start of a line these would open a code block, and a spoiler after it
+                    // would be part of the code. Zulip looks for them only there.
+                    if line.starts_with("```") || line.starts_with("~~~") {
+                        out.push(' ');
+                    }
+                    out.push_str(line);
+                }
+            }
+        }
+    }
+}
+
+/// A Zulip quote of `body`, which `sender` wrote. The mention is silent.
+fn quote_block(sender: &str, sender_id: UserId, body: &RenderDoc) -> String {
+    let mut text = String::new();
+    push_quoted(&body.blocks, &mut text);
+    let quote = fenced("quote", &text);
+    format!("@_**{sender}|{}** said:\n{quote}", sender_id.0)
 }
 
 impl PiluzViewState {
@@ -465,7 +511,7 @@ impl PiluzViewState {
         let Some(m) = self.conversation.messages.iter().find(|m| m.is_own(id)) else {
             return false;
         };
-        let quote = quote_block(&m.sender, m.sender_id, &m.body.plain_text());
+        let quote = quote_block(&m.sender, m.sender_id, &m.body);
         let mut text = self.composer.body.text.clone();
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');

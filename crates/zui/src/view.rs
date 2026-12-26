@@ -19,7 +19,7 @@ use crate::i18n::{Tr, t};
 
 use crate::login::login_view;
 use crate::render_doc::{decode_unicode_emoji, render_doc};
-use crate::settings::{rail_buttons, settings_dialog};
+use crate::settings::{mute_button, rail_buttons, settings_dialog};
 use crate::shortcuts;
 use crate::state::{
     HasViewState, MessageRow, OrgRailItem, PersonRow, PiluzViewState, ReactionPill, UpdateInstall,
@@ -1340,7 +1340,12 @@ fn conversation_header<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact
         } else {
             t!(tr, "header.mute")
         };
-        header_button(p, "toggle-topic-mute", shown, &name_for(shown, &conv.title))
+        let label = name_for(shown, &conv.title);
+        // A picture takes the same room in every language and leaves the rest to the title.
+        let size = (32.0, 24.0);
+        let muted = conv.topic_muted;
+        mute_button(p, "toggle-topic-mute", &label, shown, muted, size)
+            .radius(6.0)
             .on_press(push_action::<S>(action))
     });
     let auto_mark = v.status.has_accounts.then(|| {

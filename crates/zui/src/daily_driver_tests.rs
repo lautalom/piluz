@@ -232,6 +232,91 @@ fn the_filter_finds_channels_and_all_of_their_topics() {
     assert_eq!(rt.state.sidebar_channel_filter.text, "");
 }
 
+/// Both a filter that finds many Topics and one that finds only the Channel's name.
+#[test]
+fn a_broad_filter_lists_five_topics_per_channel_until_asked_for_all() {
+    let mut app = demo_channels_app_state();
+    let acct = &mut app.accounts[0];
+    let general = acct.channels[&GENERAL].clone();
+    acct.channels.clear();
+    acct.topics.clear();
+    let ids: Vec<ChannelId> = (100..150).map(ChannelId).collect();
+    for &id in &ids {
+        let mut channel = general.clone();
+        channel.id = id;
+        channel.name = format!("team {}", id.0);
+        channel.muted = false;
+        acct.channels.insert(id, channel);
+        // Newest first: every third one does not match, so that a match's place in the list of the
+        // Channel's Topics is not its place among the matches.
+        let topics = (0..75).map(|i| zmodel::TopicSummary {
+            name: match i % 3 {
+                0 => format!("other {i}"),
+                _ => format!("plan {i}"),
+            },
+            max_message_id: MessageId(10_000 - i),
+        });
+        acct.apply_topics(id, topics.collect());
+    }
+    acct.set_active_view(Some(ActiveView::Conversation(topic(ids[1], "plan 40"))));
+    let mut rt = sized(view_of(&app), TALL);
+    let first = ["plan 1", "plan 2", "plan 4", "plan 5", "plan 7"];
+    let rows = |rt: &Window| -> usize { ids.iter().map(|&id| topics(rt, id).len()).sum() };
+    assert_eq!(rows(&rt), 5 * 50 + 1, "without a filter");
+
+    click(&mut rt, "sidebar-channel-filter");
+    let start = std::time::Instant::now();
+    type_text(&mut rt, "PLAN");
+    let keys = start.elapsed();
+    settle(&mut rt);
+    assert_eq!(channels(&rt).len(), 50);
+    assert_eq!(rows(&rt), 5 * 50 + 1);
+    assert_eq!(topics(&rt, ids[0]), first);
+    assert_eq!(
+        topics(&rt, ids[1]),
+        [first.as_slice(), &["plan 40"]].concat(),
+        "with the open one"
+    );
+    let start = std::time::Instant::now();
+    for _ in 0..4 {
+        rt.update(|_, _| ());
+        frames(&mut rt, 1);
+    }
+    let redraws = start.elapsed();
+    println!("a key: {:?}, a redraw: {:?}", keys / 4, redraws / 4);
+    // Far above what they take, for a busy machine.
+    assert!(keys.as_secs() < 3 && redraws.as_secs() < 3);
+
+    // The Channel holds 50 Topics, of which 33 match.
+    let more = "channel-100/show-all-topics";
+    assert_eq!(
+        text_of(&rt, &format!("{more}/text")),
+        "Show all topics (33)"
+    );
+    click(&mut rt, more);
+    assert_eq!(topics(&rt, ids[0]).len(), 33);
+    assert_eq!(rows(&rt), 5 * 50 + 1 + 28, "only that Channel's");
+    click(&mut rt, "channel-100/show-fewer-topics");
+    assert_eq!(topics(&rt, ids[0]), first);
+    // A collapsed Channel lists what the filter finds, with the same limit.
+    click(&mut rt, "channel-100/header/toggle");
+    assert_eq!(topics(&rt, ids[0]), first);
+    assert!(has(&rt, more));
+
+    // The open Topic is listed only when it matches.
+    filter(&mut rt, "plan 1");
+    assert_eq!(topics(&rt, ids[1]).len(), 5);
+    assert!(!topics(&rt, ids[1]).contains(&"plan 40".to_owned()));
+
+    filter(&mut rt, "team 1");
+    assert!(topics(&rt, ids[0]).is_empty(), "collapsed");
+    assert_eq!(topics(&rt, ids[2]).len(), 5, "found by its name");
+    assert_eq!(
+        text_of(&rt, "channel-102/show-all-topics/text"),
+        "Show all topics (50)"
+    );
+}
+
 #[test]
 fn escape_clears_the_channel_filter_and_then_leaves_it() {
     let mut rt = sized(view_of(&demo_channels_app_state()), SHORT);
@@ -298,6 +383,35 @@ fn muted_channels_fold_at_the_end() {
     }
     sync(&mut rt, &app);
     assert!(!has(&rt, "muted-channels-toggle"));
+}
+
+#[test]
+fn a_press_that_cannot_fold_the_muted_channels_changes_nothing() {
+    let mut app = demo_channels_app_state();
+    let demo = AccountId("demo".to_owned());
+    let mut rt = sized(view_of(&app), TALL);
+    let unfolded = |rt: &Window| rt.state.muted_channels_expanded.get(&demo).copied();
+    let toggle = "muted-channels-toggle";
+    click(&mut rt, toggle);
+    assert_eq!(unfolded(&rt), Some(true));
+    filter(&mut rt, "lunch");
+    click(&mut rt, toggle);
+    assert_eq!(unfolded(&rt), Some(true));
+    filter(&mut rt, "");
+    assert_eq!(channels(&rt), [3, 9, 23, 22, 21], "as the user left them");
+
+    let open = app.accounts[0].active_view.clone();
+    let pets = topic(RANDOM, "pets");
+    app.accounts[0].set_active_view(Some(ActiveView::Conversation(pets)));
+    sync(&mut rt, &app);
+    click(&mut rt, toggle);
+    assert_eq!(unfolded(&rt), Some(true));
+    app.accounts[0].set_active_view(open);
+    sync(&mut rt, &app);
+    assert_eq!(channels(&rt).len(), 5);
+    click(&mut rt, toggle);
+    assert_eq!(unfolded(&rt), Some(false));
+    assert_eq!(channels(&rt), [3, 9, 23]);
 }
 
 #[test]
@@ -376,14 +490,96 @@ fn joining_waits_for_the_subscription_event() {
     sync(&mut rt, &app);
     assert!(!has(&rt, join));
     assert!(has(&rt, "browse-channel-24/line/actions/leave"));
-    let pending = rt.state.channel_browser.as_ref().map(|b| &b.pending_join);
-    assert!(pending.is_some_and(std::collections::BTreeSet::is_empty));
+    assert!(rt.state.pending_join.is_empty());
 
     // Offline the model refuses at once, so there is nothing to wait for.
     app.accounts[0].connection = ConnectionState::Offline;
     sync(&mut rt, &app);
     click(&mut rt, "browse-channel-25/line/actions/join");
     assert!(!element(&rt, "browse-channel-25/line/actions/join").disabled);
+}
+
+#[test]
+fn closing_browse_channels_does_not_forget_a_join() {
+    let mut app = demo_channels_app_state();
+    let mut rt = sized(view_of(&app), TALL);
+    let join = "browse-channel-24/line/actions/join";
+    let start = |rt: &mut Window| {
+        rt.state.channel_browser = None;
+        settle(rt);
+        click(rt, "browse-channels");
+        click(rt, join);
+        assert_eq!(taken(rt), [UiAction::SubscribeChannel(EVENTS)]);
+    };
+    start(&mut rt);
+    click(&mut rt, "channel-browser-close");
+    assert!(rt.state.channel_browser.is_none());
+    sync(&mut rt, &app);
+    click(&mut rt, "browse-channels");
+    let joining = element(&rt, join);
+    assert_eq!(joining.label.as_deref(), Some("Joining..., #events"));
+    assert!(joining.disabled);
+    rt.click(join);
+    assert!(taken(&mut rt).is_empty(), "asked once");
+
+    // An error counts while the dialog is closed, too.
+    click(&mut rt, "channel-browser-close");
+    rt.update(|s, _| s.channel_join_failed(EVENTS));
+    start(&mut rt);
+
+    // Without the connection nobody knows what became of the request.
+    let backoff = ConnectionState::Backoff {
+        attempt: 1,
+        retry_in_ms: 1_000,
+    };
+    for lost in [ConnectionState::Offline, backoff] {
+        app.accounts[0].connection = lost;
+        sync(&mut rt, &app);
+        assert!(rt.state.pending_join.is_empty(), "{lost:?}");
+        app.accounts[0].connection = ConnectionState::Connected;
+        sync(&mut rt, &app);
+        assert!(!element(&rt, join).disabled, "{lost:?}");
+        start(&mut rt);
+    }
+
+    // The other Organization's Channel 24 is another one.
+    let demo = app.active_account.replace(AccountId("labs".to_owned()));
+    sync(&mut rt, &app);
+    assert!(rt.state.pending_join.is_empty());
+    app.active_account = demo;
+    sync(&mut rt, &app);
+    start(&mut rt);
+
+    click(&mut rt, "channel-browser-close");
+    if let Some(events) = app.accounts[0].channels.get_mut(&EVENTS) {
+        events.subscribed = true;
+    }
+    sync(&mut rt, &app);
+    assert!(rt.state.pending_join.is_empty());
+    click(&mut rt, "browse-channels");
+    assert!(has(&rt, "browse-channel-24/line/actions/leave"));
+}
+
+#[test]
+fn a_new_search_takes_back_the_question_about_leaving() {
+    let mut rt = sized(view_of(&demo_channels_app_state()), TALL);
+    let asked = |rt: &Window| {
+        let browser = rt.state.channel_browser.as_ref();
+        browser.map(|browser| browser.confirm_leave)
+    };
+    click(&mut rt, "browse-channels");
+    click(&mut rt, "browse-channel-23/line/actions/leave");
+    assert_eq!(asked(&rt), Some(Some(LEADS)));
+    click(&mut rt, "channel-browser-search");
+    assert_eq!(asked(&rt), Some(Some(LEADS)), "nothing typed");
+    type_text(&mut rt, "events");
+    settle(&mut rt);
+    assert!(!has(&rt, "browse-channel-23"));
+    assert_eq!(asked(&rt), Some(None));
+    // One Escape closes the dialog.
+    press(&mut rt, Key::Escape);
+    assert_eq!(asked(&rt), None);
+    assert!(taken(&mut rt).is_empty());
 }
 
 #[test]
@@ -482,7 +678,14 @@ fn the_header_mutes_the_open_topic_like_the_shortcut() {
         }]
     };
     let button = "conversation-header/toggle-topic-mute";
-    assert_eq!(text_of(&rt, "toggle-topic-mute/text"), "Mute");
+    let drawn = |rt: &Window| {
+        let e = element(rt, button);
+        assert_eq!(e.rect[2..], [32.0, 24.0]);
+        (e.label.unwrap_or_default(), e.help.unwrap_or_default())
+    };
+    let named = |label: &str, help: &str| (label.to_owned(), help.to_owned());
+    assert_eq!(drawn(&rt), named("Mute, #general › M1 demo", "Mute"));
+    assert_eq!(element(&rt, button).border_color, Some(dark().hairline));
     rt.click(button);
     assert_eq!(taken(&mut rt), policy(VisibilityPolicy::Muted));
     assert_eq!(by_key(&mut rt), policy(VisibilityPolicy::Muted));
@@ -491,7 +694,8 @@ fn the_header_mutes_the_open_topic_like_the_shortcut() {
     acct.unread
         .set_topic_policy(GENERAL, "M1 demo", VisibilityPolicy::Muted);
     sync(&mut rt, &app);
-    assert_eq!(text_of(&rt, "toggle-topic-mute/text"), "Unmute");
+    assert_eq!(drawn(&rt), named("Unmute, #general › M1 demo", "Unmute"));
+    assert_eq!(element(&rt, button).border_color, Some(dark().danger));
     rt.click(button);
     assert_eq!(taken(&mut rt), policy(VisibilityPolicy::None));
 
@@ -511,6 +715,36 @@ fn the_header_mutes_the_open_topic_like_the_shortcut() {
     app.accounts[0].set_active_view(Some(ActiveView::CombinedFeed));
     sync(&mut rt, &app);
     assert!(!has(&rt, "toggle-topic-mute"));
+}
+
+#[test]
+fn the_mute_button_leaves_mark_read_whole_in_every_locale() {
+    let mut app = demo_channels_app_state();
+    app.accounts[0]
+        .unread
+        .add_channel_message(MessageId(107), GENERAL, "M1 demo");
+    in_every_locale(|locale| {
+        for size in [SHORT, TILED] {
+            for muted in [false, true] {
+                let what = format!("{size:?} {locale} {muted}");
+                let mut v = in_locale(&app, locale);
+                v.conversation.topic_muted = muted;
+                let rt = sized(v, size);
+                let button = element(&rt, "toggle-topic-mute");
+                assert_eq!(button.rect[2..], [32.0, 24.0], "{what}");
+                let header = element(&rt, "/conversation-header").rect;
+                for part in [&button, &element(&rt, "toggle-topic-mute/icon")] {
+                    assert!(within(part.rect, header), "{what}: {part:?}");
+                }
+                // The narrower window has never had room for every label.
+                if size == SHORT {
+                    let mark = element(&rt, "/mark-read/text");
+                    assert!(!mark.text_cut, "{what}: {:?}", mark.rect);
+                }
+                assert_audit_clean(&rt, &what);
+            }
+        }
+    });
 }
 
 #[test]
@@ -550,14 +784,98 @@ fn a_quote_goes_to_the_end_of_the_draft() {
     assert_eq!(rt.state.composer.body.text, text);
     let _ = taken(&mut rt);
 
-    let quoted = plain(&rt, 108);
-    assert!(quoted.contains("```quote"), "{quoted:?}");
+    assert_eq!(plain(&rt, 108), "Write it as\n```quote\nx\n```");
     click_in_message(&mut rt, "m108", "quote");
-    text.push_str(&format!(
-        "\n@_**Cordelia Lear|9** said:\n````quote\n{quoted}\n````\n"
-    ));
+    // The spaces keep Zulip from taking the lines of the code for the ends of a block.
+    text.push_str(
+        "\n@_**Cordelia Lear|9** said:\n````quote\nWrite it as\n ```quote\nx\n ```\n````\n",
+    );
     assert_eq!(rt.state.composer.body.text, text);
     assert_eq!(taken(&mut rt), [edit(&text)]);
+}
+
+/// What the Draft holds after a press on Quote on a message with `html` for its body, without the
+/// line that says who wrote it.
+fn quote_of(html: &str) -> String {
+    let mut app = demo_channels_app_state();
+    let Some(mut m) = app.accounts[0].messages.iter().last().cloned() else {
+        panic!("no messages");
+    };
+    m.id = MessageId(108);
+    m.body = zrender::parse_zulip_html(html, DEMO_REALM);
+    app.accounts[0].messages.upsert(m);
+    let mut rt = sized(view_of(&app), TALL);
+    assert!(rt.state.open_spoilers.is_empty(), "collapsed");
+    click_in_message(&mut rt, "m108", "quote");
+    let text = rt.state.composer.body.text.clone();
+    let quote = text.strip_prefix("@_**Cordelia Lear|9** said:\n");
+    quote.map(str::to_owned).unwrap_or(text)
+}
+
+/// The HTML of a spoiler, as Zulip renders it.
+fn spoiler(header: &str, content: &str) -> String {
+    format!(
+        "<div class=\"spoiler-block\"><div class=\"spoiler-header\">{header}</div>\
+         <div class=\"spoiler-content\" aria-hidden=\"true\">{content}</div></div>"
+    )
+}
+
+#[test]
+fn a_quoted_spoiler_stays_a_spoiler() {
+    let ending = spoiler("<p>Ending</p>", "<p>The butler did it</p>");
+    assert_eq!(
+        quote_of(&format!("<p>Seen it?</p>{ending}<p>I have</p>")),
+        "````quote\nSeen it?\n```spoiler Ending\nThe butler did it\n```\nI have\n````\n"
+    );
+    assert_eq!(
+        quote_of(&spoiler("", "<p>The butler did it</p>")),
+        "````quote\n```spoiler\nThe butler did it\n```\n````\n"
+    );
+    // Also one in a quote or a list.
+    let inside = "````quote\n```spoiler Ending\nThe butler did it\n```\n````\n";
+    assert_eq!(
+        quote_of(&format!("<blockquote>{ending}</blockquote>")),
+        inside
+    );
+    assert_eq!(quote_of(&format!("<ul><li>{ending}</li></ul>")), inside);
+}
+
+#[test]
+fn every_fence_of_a_quote_is_longer_than_the_backticks_in_it() {
+    let code = "<pre><code>````\ncode\n````\n</code></pre>";
+    let inner = spoiler("<p>Inner</p>", code);
+    let outer = spoiler("<p>Outer</p>", &format!("<p>Look:</p>{inner}<p>Done</p>"));
+    assert_eq!(
+        quote_of(&outer),
+        "```````quote\n\
+         ``````spoiler Outer\n\
+         Look:\n\
+         `````spoiler Inner\n \
+         ````\ncode\n ````\n\
+         `````\n\
+         Done\n\
+         ``````\n\
+         ```````\n"
+    );
+}
+
+/// Zulip takes a spoiler for text when its title has a backtick or a tilde, or when a code block
+/// before it is still open.
+#[test]
+fn nothing_in_a_message_opens_up_a_quoted_spoiler() {
+    let titled = spoiler("<p>Use <code>``` ~x~</code><br>\nnow</p>", "<p>secret</p>");
+    assert_eq!(
+        quote_of(&titled),
+        "````quote\n```spoiler Use x now\nsecret\n```\n````\n"
+    );
+    for fence in ["```", "~~~"] {
+        let before = format!("<pre><code>{fence}sh\n</code></pre>");
+        let quote = quote_of(&format!("{before}{}", spoiler("<p>T</p>", "<p>secret</p>")));
+        assert!(
+            quote.contains(&format!("\n {fence}sh\n")) && quote.contains("\n```spoiler T\nsecret"),
+            "{quote}"
+        );
+    }
 }
 
 #[test]
@@ -849,9 +1167,9 @@ fn the_channel_browser_fits_in_every_locale() {
                 let mut v = in_locale(&app, locale);
                 v.channel_browser = Some(ChannelBrowserState {
                     search: TextEdit::new(search),
-                    pending_join: [EVENTS].into(),
                     confirm_leave: Some(LEADS),
                 });
+                v.pending_join = [EVENTS].into();
                 let rt = sized(v, size);
                 let dialog = "channel-browser-backdrop/channel-browser";
                 let rect = element(&rt, dialog).rect;

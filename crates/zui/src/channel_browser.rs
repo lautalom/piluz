@@ -66,8 +66,6 @@ impl fmt::Debug for BrowseChannelRow {
 #[derive(Clone, Default)]
 pub struct ChannelBrowserState {
     pub search: TextEdit,
-    /// Channels the user asked to join whose `subscription` event has not arrived.
-    pub pending_join: BTreeSet<ChannelId>,
     /// The private Channel whose Leave button asked for confirmation.
     pub confirm_leave: Option<ChannelId>,
 }
@@ -76,7 +74,6 @@ impl fmt::Debug for ChannelBrowserState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ChannelBrowserState")
             .field("search_len", &self.search.text.len())
-            .field("pending_join", &self.pending_join)
             .field("confirm_leave", &self.confirm_leave)
             .finish()
     }
@@ -103,28 +100,33 @@ pub(crate) fn project_channels(acct: &AccountState) -> Vec<BrowseChannelRow> {
 }
 
 impl PiluzViewState {
-    /// Notes in the open dialog what the last events did: Channels that were joined are no longer
-    /// waited for, and one that is gone needs no question about leaving it.
+    /// Notes what the last events did, once the Channels and the connection are projected: Channels
+    /// that were joined are no longer waited for, and one that is gone needs no question about
+    /// leaving it. A lost connection may have taken a request with it, so every Channel can be asked
+    /// for again.
     pub(crate) fn sync_channel_browser(&mut self) {
-        let Some(browser) = &mut self.channel_browser else {
-            return;
-        };
         let subscribed: BTreeSet<ChannelId> = self
             .all_channels
             .iter()
             .filter(|c| c.subscribed)
             .map(|c| c.id)
             .collect();
-        browser.pending_join.retain(|id| !subscribed.contains(id));
-        browser.confirm_leave.take_if(|id| !subscribed.contains(id));
+        if matches!(
+            self.status.connection,
+            ConnectionState::Offline | ConnectionState::Backoff { .. }
+        ) {
+            self.pending_join.clear();
+        }
+        self.pending_join.retain(|id| !subscribed.contains(id));
+        if let Some(browser) = &mut self.channel_browser {
+            browser.confirm_leave.take_if(|id| !subscribed.contains(id));
+        }
     }
 
     /// The server refused to let the user into `channel`, or was never asked. `app` calls this, as
     /// no event follows.
     pub fn channel_join_failed(&mut self, channel: ChannelId) {
-        if let Some(browser) = &mut self.channel_browser {
-            browser.pending_join.remove(&channel);
-        }
+        self.pending_join.remove(&channel);
     }
 }
 
@@ -225,10 +227,8 @@ fn show_channel(v: &mut PiluzViewState, id: ChannelId, tx: &mut Tx) {
 fn join(v: &mut PiluzViewState, id: ChannelId) {
     v.pending_actions.push(UiAction::SubscribeChannel(id));
     // Offline the model refuses, and nothing will come to wait for.
-    if v.status.connection == ConnectionState::Connected
-        && let Some(browser) = &mut v.channel_browser
-    {
-        browser.pending_join.insert(id);
+    if v.status.connection == ConnectionState::Connected {
+        v.pending_join.insert(id);
     }
 }
 
@@ -430,12 +430,7 @@ fn channel_row<S: HasViewState>(v: &PiluzViewState, at: usize) -> El {
                         .child(name_line::<S>(&p, tr, ch))
                         .children(description),
                 )
-                .child(actions::<S>(
-                    &p,
-                    tr,
-                    ch,
-                    browser.pending_join.contains(&ch.id),
-                )),
+                .child(actions::<S>(&p, tr, ch, v.pending_join.contains(&ch.id))),
         )
         .children(asking.then(|| confirm_leave::<S>(&p, tr, ch)))
 }
@@ -514,6 +509,12 @@ pub(crate) fn channel_browser<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
                 .channel_browser
                 .as_mut()
                 .map(|browser| &mut browser.search)
+        })
+        // The question about leaving a Channel is in its row, which the search may take away.
+        .on_input_change(|s: &mut S, _tx: &mut Tx| {
+            if let Some(browser) = &mut s.view_state_mut().channel_browser {
+                browser.confirm_leave = None;
+            }
         });
     Some(
         el().key("channel-browser-backdrop")

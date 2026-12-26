@@ -837,6 +837,9 @@ pub struct PiluzViewState {
     pub all_channels: Vec<BrowseChannelRow>,
     /// The open "Browse channels" dialog.
     pub channel_browser: Option<ChannelBrowserState>,
+    /// The active Account's Channels the user asked to join whose `subscription` event has not
+    /// arrived. Closing the dialog does not end the wait.
+    pub pending_join: BTreeSet<ChannelId>,
     /// The Settings dialog is open.
     pub show_settings: bool,
     /// Piluz shows no desktop notifications. `app` keeps it in step with its saved settings.
@@ -970,6 +973,7 @@ impl Default for PiluzViewState {
             sidebar_channel_filter: TextEdit::default(),
             all_channels: Vec::new(),
             channel_browser: None,
+            pending_join: BTreeSet::new(),
             show_settings: false,
             notifications_muted: false,
             locale_choice: None,
@@ -1095,6 +1099,7 @@ impl fmt::Debug for PiluzViewState {
             )
             .field("all_channels", &self.all_channels.len())
             .field("channel_browser", &self.channel_browser)
+            .field("pending_join", &self.pending_join)
             .field("show_settings", &self.show_settings)
             .field("notifications_muted", &self.notifications_muted)
             .field("locale_choice", &self.locale_choice)
@@ -1317,12 +1322,12 @@ impl PiluzViewState {
             })
             .collect();
         self.all_channels = app.active().map(project_channels).unwrap_or_default();
-        self.sync_channel_browser();
         self.status = StatusView {
             connection: app.active().map(|a| a.connection).unwrap_or_default(),
             has_accounts: !app.accounts.is_empty(),
             total_unread: app.total_unread(),
         };
+        self.sync_channel_browser();
         if self.confirm_remove != app.active_account {
             self.confirm_remove = None;
         }
@@ -1492,11 +1497,12 @@ impl PiluzViewState {
     }
 
     /// Drops UI state tied to the Organization being left: the Direct Message picker, the "Browse
-    /// channels" dialog, search text, the Inbox's search and filter, the Channel filter, widget
-    /// drafts, the selected message, and messages seen but not yet drained.
+    /// channels" dialog, the Channels being joined, search text, the Inbox's search and filter, the
+    /// Channel filter, widget drafts, the selected message, and messages seen but not yet drained.
     pub(crate) fn clear_virtual_view_ui(&mut self) {
         self.dm_picker = None;
         self.channel_browser = None;
+        self.pending_join.clear();
         self.sidebar_channel_filter.replace_text(String::new());
         self.dm_inbox_search.replace_text(String::new());
         self.dm_inbox_unread_only = false;
