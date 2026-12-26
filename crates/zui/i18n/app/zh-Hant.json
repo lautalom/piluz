@@ -83,6 +83,7 @@
 
   "empty.no_messages": "尚無訊息",
   "empty.no_messages_body": "從伺服器或本機副本載入後，訊息會顯示在這裡。",
+  "empty.no_messages_loaded_body": "在下方傳送訊息，開始對話。",
   "empty.pick_body": "從側邊欄選擇一個主題或私人訊息。",
   "empty.nothing": "這裡還沒有任何內容",
   "empty.nothing_body": "新增組織即可開始閱讀。Piluz 會保留本機副本，離線時也能閱讀已儲存的訊息。",

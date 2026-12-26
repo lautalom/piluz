@@ -9,6 +9,8 @@ use std::io::{self, Write};
 
 use tracing::field::{Field, Visit};
 use tracing::level_filters::LevelFilter;
+use tracing::subscriber::Interest;
+use tracing::{Dispatch, Event, Metadata, Subscriber, span};
 use tracing_subscriber::field::RecordFields;
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{FormatFields, MakeWriter};
@@ -24,8 +26,23 @@ pub const REDACTED_EMAIL: &str = "[REDACTED_EMAIL]";
 pub const TRUNCATED: &str = "[TRUNCATED]";
 
 /// Environment variable read by [`init_redacting_tracing`] to pick the log level
-/// (`error`, `warn`, `info`, `debug`, `trace`, or `off`). Defaults to `info`.
+/// (`error`, `warn`, `info`, `debug`, `trace`, or `off`). Defaults to `info`. Other crates' lines
+/// stop at `warn` whatever it says.
 pub const LOG_LEVEL_ENV: &str = "PILUZ_LOG";
+
+/// The crates whose lines go up to the requested level. A target is one of these, or one of these
+/// followed by `::`.
+const PILUZ_TARGETS: &[&str] = &[
+    "piluz",
+    "app",
+    "zapi",
+    "zmodel",
+    "zstore",
+    "zsync",
+    "zplatform",
+    "zrender",
+    "zui",
+];
 
 /// Field names whose values are always redacted, matched case-insensitively against whole
 /// words (ASCII letters, digits, and `_`) in `key=value`, `key: value`, and JSON
@@ -179,19 +196,107 @@ pub fn init_redacting_tracing() -> Result<(), PlatformError> {
 /// Two layers defend against leaks. [`RedactingFieldFormatter`] drops the value of every
 /// sensitive field before it is formatted, and the [`RedactingWriter`] around `writer` runs
 /// [`redact_str`] over each finished line.
-pub fn build_redacting_subscriber<W>(
-    writer: W,
-    level: LevelFilter,
-) -> impl tracing::Subscriber + Send + Sync
+///
+/// Neither knows a server's hostname from any other word, and HTTP libraries log the ones they
+/// connect to at `debug` and `trace`. So other crates' spans and events stop at `warn`, and only
+/// Piluz's own go up to `level`.
+pub fn build_redacting_subscriber<W>(writer: W, level: LevelFilter) -> impl Subscriber + Send + Sync
 where
     W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
 {
-    tracing_subscriber::fmt()
+    let inner = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_max_level(level)
         .fmt_fields(RedactingFieldFormatter)
         .with_writer(RedactingMakeWriter(writer))
-        .finish()
+        .finish();
+    TargetFilter { inner, level }
+}
+
+/// Whether `target` belongs to one of [`PILUZ_TARGETS`].
+fn is_piluz_target(target: &str) -> bool {
+    let krate = target.split_once("::").map_or(target, |(krate, _)| krate);
+    PILUZ_TARGETS.contains(&krate)
+}
+
+/// Passes on to `inner` what Piluz logs up to `level`, and what other crates log up to `level` or
+/// `warn`, whichever says less.
+///
+/// Two methods keep their defaults. Overriding `downcast_raw` takes `unsafe`, and nothing looks for
+/// another subscriber inside this one. `tracing` does not re-export the type that `current_span`
+/// returns, so `Span::current()` is no span at all, which only code that opens spans would notice.
+struct TargetFilter<S> {
+    inner: S,
+    level: LevelFilter,
+}
+
+impl<S> TargetFilter<S> {
+    fn allows(&self, metadata: &Metadata<'_>) -> bool {
+        let most = if is_piluz_target(metadata.target()) {
+            self.level
+        } else {
+            self.level.min(LevelFilter::WARN)
+        };
+        *metadata.level() <= most
+    }
+}
+
+impl<S: Subscriber> Subscriber for TargetFilter<S> {
+    fn on_register_dispatch(&self, subscriber: &Dispatch) {
+        self.inner.on_register_dispatch(subscriber);
+    }
+
+    fn register_callsite(&self, metadata: &'static Metadata<'static>) -> Interest {
+        if self.allows(metadata) {
+            self.inner.register_callsite(metadata)
+        } else {
+            Interest::never()
+        }
+    }
+
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        self.allows(metadata) && self.inner.enabled(metadata)
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        self.inner.max_level_hint()
+    }
+
+    fn new_span(&self, span: &span::Attributes<'_>) -> span::Id {
+        self.inner.new_span(span)
+    }
+
+    fn record(&self, span: &span::Id, values: &span::Record<'_>) {
+        self.inner.record(span, values);
+    }
+
+    fn record_follows_from(&self, span: &span::Id, follows: &span::Id) {
+        self.inner.record_follows_from(span, follows);
+    }
+
+    fn event_enabled(&self, event: &Event<'_>) -> bool {
+        self.allows(event.metadata()) && self.inner.event_enabled(event)
+    }
+
+    fn event(&self, event: &Event<'_>) {
+        self.inner.event(event);
+    }
+
+    fn enter(&self, span: &span::Id) {
+        self.inner.enter(span);
+    }
+
+    fn exit(&self, span: &span::Id) {
+        self.inner.exit(span);
+    }
+
+    fn clone_span(&self, id: &span::Id) -> span::Id {
+        self.inner.clone_span(id)
+    }
+
+    fn try_close(&self, id: span::Id) -> bool {
+        self.inner.try_close(id)
+    }
 }
 
 /// A `tracing` field formatter that writes `[REDACTED]` in place of sensitive field values
@@ -1383,5 +1488,54 @@ mod tests {
         assert_clean(&out, &[KEY, "owner@zune.test"]);
         assert_eq!(out.lines().count(), 2);
         Ok(())
+    }
+
+    /// Answering `never` is what keeps a filtered line from being looked at again.
+    #[test]
+    fn filtered_callsites_are_never_of_interest() {
+        let everything = tracing_subscriber::fmt()
+            .with_max_level(LevelFilter::TRACE)
+            .with_writer(io::sink)
+            .finish();
+        let (own, other, warning) = tracing::subscriber::with_default(everything, || {
+            (
+                tracing::debug_span!(target: "zsync::events", "own"),
+                tracing::debug_span!(target: "hyper_util::client", "other"),
+                tracing::warn_span!(target: "hyper_util::client", "warning"),
+            )
+        });
+        let filter = TargetFilter {
+            inner: tracing_subscriber::fmt()
+                .with_max_level(LevelFilter::DEBUG)
+                .with_writer(io::sink)
+                .finish(),
+            level: LevelFilter::DEBUG,
+        };
+        let never = |span: &tracing::Span| {
+            let metadata = span.metadata().map(|m| filter.register_callsite(m));
+            metadata.map(|interest| interest.is_never())
+        };
+        assert_eq!(never(&own), Some(false));
+        assert_eq!(never(&other), Some(true));
+        assert_eq!(never(&warning), Some(false));
+    }
+
+    #[test]
+    fn only_whole_crate_names_are_piluz_targets() {
+        for target in PILUZ_TARGETS {
+            assert!(is_piluz_target(target));
+            assert!(is_piluz_target(&format!("{target}::module::inner")));
+        }
+        for target in [
+            "",
+            "::app",
+            "apps",
+            "app_core::net",
+            "hyper::app",
+            "zapi:x",
+            "rune",
+        ] {
+            assert!(!is_piluz_target(target), "{target:?}");
+        }
     }
 }

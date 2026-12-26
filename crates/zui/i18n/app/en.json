@@ -83,6 +83,7 @@
 
   "empty.no_messages": "No messages yet",
   "empty.no_messages_body": "Messages appear here once they load from the server or the local copy.",
+  "empty.no_messages_loaded_body": "Send a message below to start the conversation.",
   "empty.pick_body": "Pick a Topic or Direct Message from the sidebar.",
   "empty.nothing": "Nothing here yet",
   "empty.nothing_body": "Add an Organization to start reading. Piluz keeps a local copy, so saved messages stay readable offline.",

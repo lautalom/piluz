@@ -83,6 +83,7 @@
 
   "empty.no_messages": "Nog geen berichten",
   "empty.no_messages_body": "Berichten verschijnen hier zodra ze van de server of uit de lokale kopie zijn geladen.",
+  "empty.no_messages_loaded_body": "Stuur hieronder een bericht om het gesprek te starten.",
   "empty.pick_body": "Kies een onderwerp of direct bericht in de zijbalk.",
   "empty.nothing": "Hier staat nog niets",
   "empty.nothing_body": "Voeg een organisatie toe om te beginnen met lezen. Piluz bewaart een lokale kopie, zodat opgeslagen berichten offline leesbaar blijven.",

@@ -83,6 +83,7 @@
 
   "empty.no_messages": "还没有消息",
   "empty.no_messages_body": "从服务器或本地副本加载后，消息会显示在这里。",
+  "empty.no_messages_loaded_body": "在下方发送消息，开始对话。",
   "empty.pick_body": "从侧边栏中选择一个话题或私信。",
   "empty.nothing": "这里还什么都没有",
   "empty.nothing_body": "添加一个组织即可开始阅读。Piluz 会保留本地副本，离线时也能阅读已保存的消息。",

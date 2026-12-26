@@ -10,7 +10,7 @@ use crate::{PlatformError, SecretStore};
 
 /// Service name every Piluz secret is stored under. Each Account gets its own entry, keyed by
 /// its account id.
-pub const SECRET_SERVICE_NAME: &str = "io.piluz.client";
+pub const SECRET_SERVICE_NAME: &str = "app.piluz.client";
 
 /// [`SecretStore`] over [`rune_shell::credentials::Credentials`].
 ///
@@ -299,7 +299,7 @@ mod tests {
         assert!(!shown.contains("very-secret-key"));
 
         let leaky = map_error(CredentialError::Failed(
-            "acct-id-42 at io.piluz.client".into(),
+            "acct-id-42 at app.piluz.client".into(),
         ));
         assert!(!format!("{leaky:?} {leaky}").contains("acct-id-42"));
         assert!(matches!(

@@ -135,8 +135,8 @@ Gaps in `anomalyco/rune` at pinned commit `f89a243c4c26616d73d5c2773ac441ced71c4
 ## Gap 18: Desktop URL opening and app-ID metadata
 
 - What we needed: open SSO login URLs and release-notes links from host code without a `Tx`, register `piluz://` and opt-in `zulip://` under Piluz's display name, and keep window identity consistent.
-- What is missing: there is no free `rune::open_url` function on desktop (only `Tx::open_url*`); `App::app_id` applies only to the window, while URL-scheme registration reads process-wide `rune::set_app_id`; the `.desktop` file Rune generates on Linux uses the app ID (`io.piluz.client`) as its `Name` instead of `Piluz`.
-- Workaround: `crates/app` opens external URLs through an injectable OS opener (`xdg-open`/`open`, stdio redirected to null) and calls `rune::set_app_id("io.piluz.client")` and `rune::url_schemes(["piluz", "zulip"])` before `rune::single_instance`. Packaged Linux builds ship `packaging/linux/io.piluz.client.desktop` with `Name=Piluz`. Note that passing the SSO login URL as an argument to `xdg-open`/`open` exposes `mobile_flow_otp` briefly in that process's argv.
+- What is missing: there is no free `rune::open_url` function on desktop (only `Tx::open_url*`); `App::app_id` applies only to the window, while URL-scheme registration reads process-wide `rune::set_app_id`; the `.desktop` file Rune generates on Linux uses the app ID (`app.piluz.client`) as its `Name` instead of `Piluz`.
+- Workaround: `crates/app` opens external URLs through an injectable OS opener (`xdg-open`/`open`, stdio redirected to null) and calls `rune::set_app_id("app.piluz.client")` and `rune::url_schemes(["piluz", "zulip"])` before `rune::single_instance`. Packaged Linux builds ship `packaging/linux/app.piluz.client.desktop` with `Name=Piluz`. Note that passing the SSO login URL as an argument to `xdg-open`/`open` exposes `mobile_flow_otp` briefly in that process's argv.
 - Upstream status: not drafted yet.
 
 ## Gap 19: `rune-jpeg` refuses an empty Huffman table segment

@@ -78,23 +78,23 @@ linux="$root/packaging/linux"
 umask 022
 for prefix in "$unpacked" "$appdir/usr"; do
     install -Dm755 "$bin" "$prefix/bin/piluz"
-    install -Dm644 "$linux/io.piluz.client.desktop" "$prefix/share/applications/io.piluz.client.desktop"
-    install -Dm644 "$linux/io.piluz.client.metainfo.xml" "$prefix/share/metainfo/io.piluz.client.metainfo.xml"
+    install -Dm644 "$linux/app.piluz.client.desktop" "$prefix/share/applications/app.piluz.client.desktop"
+    install -Dm644 "$linux/app.piluz.client.metainfo.xml" "$prefix/share/metainfo/app.piluz.client.metainfo.xml"
     for size in 128 256 512; do
-        install -Dm644 "$icons/io.piluz.client-$size.png" \
-            "$prefix/share/icons/hicolor/${size}x${size}/apps/io.piluz.client.png"
+        install -Dm644 "$icons/app.piluz.client-$size.png" \
+            "$prefix/share/icons/hicolor/${size}x${size}/apps/app.piluz.client.png"
     done
-    install -Dm644 "$icons/io.piluz.client.svg" "$prefix/share/icons/hicolor/scalable/apps/io.piluz.client.svg"
+    install -Dm644 "$icons/app.piluz.client.svg" "$prefix/share/icons/hicolor/scalable/apps/app.piluz.client.svg"
 done
 for dir in "$unpacked" "$appdir"; do
     install -m644 "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$dir/"
 done
 
 # AppImage expects the desktop entry and icon at the AppDir root.
-install -m644 "$linux/io.piluz.client.desktop" "$appdir/io.piluz.client.desktop"
-install -m644 "$linux/io.piluz.client.metainfo.xml" "$appdir/io.piluz.client.metainfo.xml"
-install -m644 "$icons/io.piluz.client-256.png" "$appdir/io.piluz.client.png"
-install -m644 "$icons/io.piluz.client-256.png" "$appdir/.DirIcon"
+install -m644 "$linux/app.piluz.client.desktop" "$appdir/app.piluz.client.desktop"
+install -m644 "$linux/app.piluz.client.metainfo.xml" "$appdir/app.piluz.client.metainfo.xml"
+install -m644 "$icons/app.piluz.client-256.png" "$appdir/app.piluz.client.png"
+install -m644 "$icons/app.piluz.client-256.png" "$appdir/.DirIcon"
 cat >"$appdir/AppRun" <<'APPRUN'
 #!/bin/sh
 here="$(dirname "$(readlink -f "$0")")"

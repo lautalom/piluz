@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.piluz.client</id>
+  <id>app.piluz.client</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>Apache-2.0</project_license>
   <name>Piluz</name>
@@ -9,11 +9,13 @@
     <p>Piluz, an unofficial native desktop client for Zulip, shows channels, topics and direct messages from one or more Zulip organizations. It is written in Rust with the Rune UI library, caches messages in a SQLite database for each account and posts desktop notifications.</p>
     <p>Piluz is not affiliated with, endorsed by, or sponsored by Kandra Labs, Inc. or the Zulip project. Zulip is a trademark of Kandra Labs, Inc.</p>
   </description>
-  <launchable type="desktop-id">io.piluz.client.desktop</launchable>
-  <icon type="stock">io.piluz.client</icon>
-  <developer id="io.piluz">
+  <launchable type="desktop-id">app.piluz.client.desktop</launchable>
+  <icon type="stock">app.piluz.client</icon>
+  <developer id="app.piluz">
     <name>Piluz contributors</name>
   </developer>
+  <url type="homepage">https://piluz.app</url>
+  <url type="bugtracker">https://github.com/lautalom/piluz/issues</url>
   <categories>
     <category>Network</category>
     <category>InstantMessaging</category>

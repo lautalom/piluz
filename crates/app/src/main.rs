@@ -243,7 +243,7 @@ fn main() {
     #[cfg(not(target_os = "macos"))]
     if !is_scripted_run()
         && let Err(err) = rune::set_app_icon(include_bytes!(
-            "../../../packaging/icons/io.piluz.client-256.png"
+            "../../../packaging/icons/app.piluz.client-256.png"
         ))
     {
         tracing::warn!("could not set window icon: {err}");

@@ -47,6 +47,8 @@ mod layout_tests;
 #[cfg(test)]
 mod names_tests;
 #[cfg(test)]
+mod polish_tests;
+#[cfg(test)]
 mod remove_org_tests;
 #[cfg(test)]
 mod scroll_tests;

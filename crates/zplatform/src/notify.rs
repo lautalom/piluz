@@ -14,8 +14,8 @@ use rune_notify::{Click, Identity, Notification};
 use crate::{NotificationRequest, Notifier, PlatformError};
 
 /// Reverse-DNS id Piluz registers as its notification identity and Linux desktop entry
-/// (`io.piluz.client.desktop`).
-pub const APP_IDENTITY_ID: &str = "io.piluz.client";
+/// (`app.piluz.client.desktop`).
+pub const APP_IDENTITY_ID: &str = "app.piluz.client";
 
 /// Display name shown on notifications where the platform takes it from the identity.
 const APP_DISPLAY_NAME: &str = "Piluz";

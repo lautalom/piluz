@@ -1,9 +1,9 @@
 # Piluz, an unofficial native desktop client for Zulip. Not affiliated with Kandra Labs, Inc.
 # Flatpak manifest skeleton. It installs the tree that scripts/package-linux.sh stages in
 # dist/linux/Piluz.AppDir, so run that script first:
-#   flatpak-builder --user --install --force-clean build-flatpak packaging/linux/io.piluz.client.yml
+#   flatpak-builder --user --install --force-clean build-flatpak packaging/linux/app.piluz.client.yml
 # A Flathub submission needs a from-source build with vendored Cargo dependencies instead.
-app-id: io.piluz.client
+app-id: app.piluz.client
 runtime: org.freedesktop.Platform
 runtime-version: '26.08'
 sdk: org.freedesktop.Sdk
@@ -26,11 +26,11 @@ modules:
     buildsystem: simple
     build-commands:
       - install -Dm755 usr/bin/piluz /app/bin/piluz
-      - install -Dm644 usr/share/applications/io.piluz.client.desktop -t /app/share/applications
-      - install -Dm644 usr/share/metainfo/io.piluz.client.metainfo.xml -t /app/share/metainfo
+      - install -Dm644 usr/share/applications/app.piluz.client.desktop -t /app/share/applications
+      - install -Dm644 usr/share/metainfo/app.piluz.client.metainfo.xml -t /app/share/metainfo
       - mkdir -p /app/share/icons
       - cp -r usr/share/icons/hicolor /app/share/icons/
-      - install -Dm644 LICENSE THIRD_PARTY_NOTICES.md -t /app/share/licenses/io.piluz.client
+      - install -Dm644 LICENSE THIRD_PARTY_NOTICES.md -t /app/share/licenses/app.piluz.client
     sources:
       - type: dir
         path: ../../dist/linux/Piluz.AppDir

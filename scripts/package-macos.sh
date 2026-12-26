@@ -92,8 +92,8 @@ python3 "$root/packaging/icons/generate_icons.py" --out-dir "$tmp/png" \
 iconset="$tmp/Piluz.iconset"
 mkdir "$iconset"
 for size in 16 32 128 256 512; do
-    cp "$tmp/png/io.piluz.client-$size.png" "$iconset/icon_${size}x${size}.png"
-    cp "$tmp/png/io.piluz.client-$((size * 2)).png" "$iconset/icon_${size}x${size}@2x.png"
+    cp "$tmp/png/app.piluz.client-$size.png" "$iconset/icon_${size}x${size}.png"
+    cp "$tmp/png/app.piluz.client-$((size * 2)).png" "$iconset/icon_${size}x${size}@2x.png"
 done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/Piluz.icns"
 

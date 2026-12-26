@@ -1,6 +1,6 @@
 //! Piluz's 6B-0 Signal Overlap mark and monochrome tray glyph.
 //!
-//! Geometry matches `packaging/icons/io.piluz.client.svg` on the `512x512` grid.
+//! Geometry matches `packaging/icons/app.piluz.client.svg` on the `512x512` grid.
 
 use rune::Icon;
 

@@ -163,9 +163,11 @@ impl fmt::Debug for DmRow {
 #[derive(Clone, PartialEq, Eq)]
 pub struct PersonRow {
     pub id: UserId,
-    /// The name as lists show it: "(you)" follows the current user's, and the user ID follows a
-    /// name that more than one person has.
+    /// The name as lists show it: "(you)" follows the current user's.
     pub full_name: String,
+    /// The user ID, as in `(#123)`, when more than one person has this name. Drawn after the name
+    /// and never cut short.
+    pub disambiguator: Option<String>,
     /// Drawn while there is no avatar.
     pub initials: String,
     pub avatar_url: Option<String>,
@@ -176,6 +178,21 @@ pub struct PersonRow {
     pub unread: usize,
     /// That Conversation is open.
     pub active: bool,
+}
+
+impl PersonRow {
+    /// The name and the disambiguator, for the row's accessible name.
+    pub fn label(&self) -> String {
+        label_with_id(&self.full_name, self.disambiguator.as_deref())
+    }
+}
+
+/// `name`, followed by `disambiguator` when there is one.
+pub(crate) fn label_with_id(name: &str, disambiguator: Option<&str>) -> String {
+    match disambiguator {
+        Some(id) => format!("{name} {id}"),
+        None => name.to_owned(),
+    }
 }
 
 impl fmt::Debug for PersonRow {
@@ -392,6 +409,9 @@ pub struct ConversationView {
     pub channel_muted: bool,
     /// The open Conversation may have messages older than the first one in the list.
     pub has_older: bool,
+    /// The first message of the open Conversation is loaded, so without messages it is empty, and
+    /// not still loading.
+    pub found_oldest: bool,
     /// Paging back dropped the newest messages from the list, so new ones do not show.
     pub detached: bool,
     /// Messages of the open Conversation or feed could not be loaded.
@@ -694,6 +714,9 @@ impl fmt::Debug for LoginSubmission {
 #[derive(Clone, PartialEq)]
 pub struct LoginFormState {
     pub open: bool,
+    /// The form asks for a new sign-in to an Organization that is already listed, so its title does
+    /// not offer to add one.
+    pub reauth: bool,
     pub realm_url: TextEdit,
     pub email: TextEdit,
     /// A secure edit: masked on screen, no undo or copy, redacted by `TextEdit`'s `Debug`.
@@ -722,6 +745,7 @@ impl Default for LoginFormState {
     fn default() -> Self {
         Self {
             open: false,
+            reauth: false,
             realm_url: TextEdit::default(),
             email: TextEdit::default(),
             api_key: TextEdit::default().secure(),
@@ -743,6 +767,7 @@ impl fmt::Debug for LoginFormState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LoginFormState")
             .field("open", &self.open)
+            .field("reauth", &self.reauth)
             .field("realm_url", &DebugUrl(&self.realm_url.text))
             .field("email", &"[REDACTED]")
             .field("api_key", &"[REDACTED]")
@@ -1294,6 +1319,7 @@ impl PiluzViewState {
     pub fn close_login(&mut self) {
         let login = &mut self.login;
         login.open = false;
+        login.reauth = false;
         login.error = None;
         login.sso_error = None;
         if login.sso_in_progress.take().is_some() {
@@ -1301,15 +1327,16 @@ impl PiluzViewState {
         }
     }
 
-    /// Opens the login form, closing the dialogs over the window and a question about removing an
-    /// Organization.
+    /// Opens the login form to add an Organization, closing the dialogs over the window and a
+    /// question about removing an Organization.
     pub fn open_login(&mut self) {
         self.login.open = true;
+        self.login.reauth = false;
         self.close_dialogs();
         self.confirm_remove = None;
     }
 
-    /// Opens the login form for `realm_url`. What the form held about another server goes: the
+    /// Opens the login form to sign in again to the Organization at `realm_url`. What the form held about another server goes: the
     /// email and API key typed for it, its sign-in methods, its error messages, and a browser
     /// sign-in waiting for its callback.
     pub(crate) fn open_login_for(&mut self, realm_url: &str) {
@@ -1329,6 +1356,7 @@ impl PiluzViewState {
             .realm_url
             .replace_text(display_realm_for_input(realm_url));
         self.open_login();
+        self.login.reauth = true;
     }
 
     /// Whether the sidebar lists up to [`SIDEBAR_PEOPLE_CAP`] people of the active Account.
@@ -2481,6 +2509,8 @@ fn project_conversation(app: &AppState, acct: &AccountState, tr: Tr) -> Conversa
         topic_muted,
         channel_muted,
         has_older: acct.messages.conversation.is_some() && !acct.messages.found_oldest(),
+        found_oldest: acct.messages.conversation.as_ref() == acct.active_conversation.as_ref()
+            && acct.messages.found_oldest(),
         detached: acct.detached_from_live,
         load_failed: acct.history_error.is_some(),
     }

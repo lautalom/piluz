@@ -921,3 +921,33 @@ fn only_direct_messages_count_as_unread_dms() {
     assert_eq!(client.acct().unread.dm_total_unread_count(), 4);
     assert!(client.acct().unread.total_unread_count() > 4);
 }
+
+// An empty Conversation
+
+/// An open Conversation without messages is still loading until its newest page says that there is
+/// nothing before it.
+#[test]
+fn a_new_direct_message_finds_its_oldest_message_only_when_its_page_arrives() {
+    let mut client = Client::new();
+    let new = ConversationKey::direct_message([ME, UserId(4_242)]);
+    client.open(&new);
+    let window = &client.acct().messages;
+    assert_eq!(window.conversation.as_ref(), Some(&new));
+    assert!(window.is_empty() && !window.found_oldest(), "loading");
+
+    client.run(ModelInput::HistoryLoaded(HistoryLoaded {
+        account: id(),
+        conversation: new.clone(),
+        messages: Vec::new(),
+        before_id: None,
+        found_oldest: true,
+        found_newest: true,
+    }));
+    let window = &client.acct().messages;
+    assert_eq!(window.conversation.as_ref(), Some(&new));
+    assert!(window.is_empty() && window.found_oldest(), "loaded");
+
+    // The next Conversation starts out loading again.
+    client.open(&alice());
+    assert!(!client.acct().messages.found_oldest());
+}

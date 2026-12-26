@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Render the Piluz 6B-0 Signal Overlap mark to PNG files and a Windows .ico using only stdlib.
 
-The geometry matches io.piluz.client.svg on a 512x512 grid. Coverage is exact horizontally
+The geometry matches app.piluz.client.svg on a 512x512 grid. Coverage is exact horizontally
 and sampled on 16 sub-scanlines vertically, so the pixels are the same on every run.
 """
 
@@ -18,7 +18,7 @@ DEFAULT_SIZES = (128, 256, 512)
 ICO_BITMAP_SIZES = (16, 32, 48, 64, 128)
 ICO_PNG_SIZE = 256
 
-# Colors matching io.piluz.client.svg (6B-0 Signal Overlap).
+# Colors matching app.piluz.client.svg (6B-0 Signal Overlap).
 RIM = (0x23, 0x2A, 0x38)
 BG = (0x0D, 0x10, 0x17)
 PILLAR = (0x5C, 0x7C, 0xFA)
@@ -199,10 +199,10 @@ def main():
     for size in (int(s) for s in args.sizes.split(",")):
         if not 1 <= size <= 2048:
             parser.error(f"size {size} is outside 1..2048")
-        path = args.out_dir / f"io.piluz.client-{size}.png"
+        path = args.out_dir / f"app.piluz.client-{size}.png"
         path.write_bytes(png(size))
         print(path)
-    path = args.out_dir / "io.piluz.client.ico"
+    path = args.out_dir / "app.piluz.client.ico"
     path.write_bytes(ico())
     print(path)
 

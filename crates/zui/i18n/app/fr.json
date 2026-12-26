@@ -83,6 +83,7 @@
 
   "empty.no_messages": "Aucun message pour l’instant",
   "empty.no_messages_body": "Les messages s’affichent ici une fois chargés depuis le serveur ou la copie locale.",
+  "empty.no_messages_loaded_body": "Envoyez un message ci-dessous pour démarrer la conversation.",
   "empty.pick_body": "Choisissez un sujet ou un message direct dans la barre latérale.",
   "empty.nothing": "Rien ici pour l’instant",
   "empty.nothing_body": "Ajoutez une organisation pour commencer à lire. Piluz conserve une copie locale : les messages enregistrés restent lisibles hors ligne.",

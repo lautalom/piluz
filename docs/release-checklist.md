@@ -43,10 +43,10 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
 ## Linux
 
 - [ ] AppImage: package on a machine with `appimagetool` installed (the hosted runner does not have it), then start the image on Wayland and on X11.
-- [ ] Flatpak: build `packaging/linux/io.piluz.client.yml`, then check login, the Secret Service and notifications inside the sandbox.
-- [x] `desktop-file-validate packaging/linux/io.piluz.client.desktop` passes, and `appstreamcli validate --no-net packaging/linux/io.piluz.client.metainfo.xml` reports nothing except `url-homepage-missing` (2026-12-24). That warning makes `appstreamcli` exit with status 3 until the next item is done.
+- [ ] Flatpak: build `packaging/linux/app.piluz.client.yml`, then check login, the Secret Service and notifications inside the sandbox.
+- [x] `desktop-file-validate packaging/linux/app.piluz.client.desktop` passes, and `appstreamcli validate --no-net packaging/linux/app.piluz.client.metainfo.xml` exits with status 0 (2026-12-26).
 - [x] Opt in to `zulip://`, sign in through the browser, and restore the previous handler (2026-12-25, in an isolated Sway session with `gnome-keyring-daemon`). Piluz claimed the scheme with the OS, the browser SSO round trip ended signed in, the callback reached the running instance, and the earlier handler came back.
-- [ ] The metainfo has no homepage URL yet, so `appstreamcli` warns `url-homepage-missing`. Once the public repository URL is published, add it as `<url type="homepage">`, before running `appimagetool`.
+- [x] The metainfo has a homepage URL, `https://piluz.app`, and a bug tracker URL, `https://github.com/lautalom/piluz/issues`, so `appstreamcli` no longer warns `url-homepage-missing` (2026-12-26).
 
 ## Windows, on a real machine
 

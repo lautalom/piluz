@@ -567,14 +567,16 @@ fn sso_rejects_wrong_otp_cross_realm_and_unsolicited_or_cancelled_callbacks() {
     );
     bench.assert_nothing_persisted(&server);
 
-    // Another server answers with the right pad.
+    // Another server answers with the right pad. The form still says what it was opened for.
     let otp = bench.start_sso_for_otp(&realm);
+    bench.host.view.login.reauth = true;
     assert!(
         bench
             .host
             .handle_incoming_url(&other.sso_callback_url(&otp))
     );
     assert!(bench.host.view.login.sso_error.is_some());
+    assert!(bench.host.view.login.open && bench.host.view.login.reauth);
     bench.assert_nothing_persisted(&server);
 
     // Cancelled, then the callback arrives: after a poll, and before one.
@@ -1648,7 +1650,7 @@ fn m5_ship_logs_redact_sso_otp_callbacks_keys_and_restore_tokens() -> TestResult
         bench.host.view.pending_open_update = true;
         bench.host.poll_once();
     }
-    tracing::info!(host = ?bench.host, login = ?bench.host.view.login, "state");
+    tracing::info!(target: "piluz", host = ?bench.host, login = ?bench.host.view.login, "state");
     drop(bench);
 
     let ciphertext = |url: &str| {

@@ -424,6 +424,11 @@ pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) ->
     let tr = view.tr();
     let login = &view.login;
     let can_cancel = !view.organizations.is_empty();
+    let title = if login.reauth {
+        t!(tr, "login.sign_in")
+    } else {
+        t!(tr, "login.title")
+    };
     let error = login
         .error
         .as_deref()
@@ -482,7 +487,7 @@ pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) ->
     let card = col()
         .key("login-card")
         .role("dialog")
-        .label(t!(tr, "login.title"))
+        .label(title)
         .w_full()
         .max_w(if has_sso { 480.0 } else { 400.0 })
         .gap(if has_sso { 8.0 } else { 14.0 })
@@ -495,7 +500,7 @@ pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) ->
                 .key("intro")
                 .gap(4.0)
                 .child(
-                    text(t!(tr, "login.title"))
+                    text(title)
                         .key("title")
                         .role("heading")
                         .font(TITLE)

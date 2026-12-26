@@ -83,6 +83,7 @@
 
   "empty.no_messages": "Chưa có tin nhắn",
   "empty.no_messages_body": "Tin nhắn sẽ hiện ở đây sau khi được tải từ máy chủ hoặc bản sao cục bộ.",
+  "empty.no_messages_loaded_body": "Gửi tin nhắn bên dưới để bắt đầu cuộc trò chuyện.",
   "empty.pick_body": "Chọn một chủ đề hoặc tin nhắn trực tiếp trong thanh bên.",
   "empty.nothing": "Chưa có gì ở đây",
   "empty.nothing_body": "Thêm một tổ chức để bắt đầu đọc. Piluz giữ một bản sao cục bộ, nên tin nhắn đã lưu vẫn đọc được khi ngoại tuyến.",

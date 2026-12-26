@@ -345,7 +345,7 @@ fn neither_the_query_nor_a_result_reaches_the_log() {
             },
         );
         act(&mut o.host, UiAction::RemoveAccount(id("bravo")));
-        tracing::info!(state = ?o.host.app_state, view = ?o.host.view, "state");
+        tracing::info!(target: "piluz", state = ?o.host.app_state, view = ?o.host.view, "state");
     });
     let out = String::from_utf8_lossy(&buf.0.lock().expect("lock")).into_owned();
     assert!(out.contains("query_len"), "{out}");

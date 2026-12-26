@@ -14,7 +14,7 @@ use std::process::{Command, ExitCode};
 mod update_channel;
 
 fn main() -> ExitCode {
-    println!("cargo:rerun-if-changed=../../packaging/icons/io.piluz.client.ico");
+    println!("cargo:rerun-if-changed=../../packaging/icons/app.piluz.client.ico");
     println!("cargo:rerun-if-env-changed=WindowsSdkDir");
     println!("cargo:rerun-if-env-changed=PILUZ_REQUIRE_WIN_ICON");
     println!("cargo:rerun-if-env-changed=PILUZ_UPDATE_CHANNEL");
@@ -109,7 +109,7 @@ fn compile_icon(rc: &Path) -> Result<PathBuf, String> {
         .ok_or("the workspace root was not found")?
         .join("packaging")
         .join("icons")
-        .join("io.piluz.client.ico");
+        .join("app.piluz.client.ico");
     let icon = icon
         .to_str()
         .ok_or_else(|| format!("the icon path is not valid Unicode: {}", icon.display()))?;

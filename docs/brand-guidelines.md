@@ -4,7 +4,7 @@
 
 Piluz uses the `6B-0` Signal Overlap mark: a rounded-square dark tile holding a vertical cobalt pillar overlapped by a mint-teal speech bubble with an aqua-ice intersection.
 
-Master file: [packaging/icons/io.piluz.client.svg](../packaging/icons/io.piluz.client.svg) (`512x512` viewBox).
+Master file: [packaging/icons/app.piluz.client.svg](../packaging/icons/app.piluz.client.svg) (`512x512` viewBox).
 
 Geometry on the `512x512` grid:
 - Outer rim: `x=32, y=32, width=448, height=448, rx=100` (`#232A38`)
@@ -31,8 +31,8 @@ Write the name as `Piluz` (title case) in app chrome, README headers, social car
 
 ## Assets
 
-- `packaging/icons/io.piluz.client.svg`: master vector icon.
-- `packaging/icons/generate_icons.py`: pure-stdlib renderer producing `io.piluz.client-{128,256,512}.png` and `io.piluz.client.ico` (used by `scripts/package-macos.sh` for `.icns` as well).
+- `packaging/icons/app.piluz.client.svg`: master vector icon.
+- `packaging/icons/generate_icons.py`: pure-stdlib renderer producing `app.piluz.client-{128,256,512}.png` and `app.piluz.client.ico` (used by `scripts/package-macos.sh` for `.icns` as well).
 - `crates/zui/src/brand.rs`: `PILUZ_MARK` (rail icon, cropped to `32 32 448 448`) and `PILUZ_TRAY_MARK`.
 - `docs/media/readme-hero-dark.svg` and `docs/media/readme-hero-light.svg`: `1280x320` README headers swapped via `<picture>`.
 - `docs/media/github-og.svg` and `docs/media/github-og.png`: `1280x640` GitHub social preview.

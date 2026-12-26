@@ -83,6 +83,7 @@
 
   "empty.no_messages": "Nie ma jeszcze wiadomości",
   "empty.no_messages_body": "Wiadomości pojawią się tutaj po wczytaniu z serwera lub z kopii lokalnej.",
+  "empty.no_messages_loaded_body": "Wyślij wiadomość poniżej, aby rozpocząć rozmowę.",
   "empty.pick_body": "Wybierz wątek lub wiadomość prywatną na pasku bocznym.",
   "empty.nothing": "Nic tu jeszcze nie ma",
   "empty.nothing_body": "Dodaj organizację, aby zacząć czytać. Piluz przechowuje kopię lokalną, więc zapisane wiadomości można czytać offline.",

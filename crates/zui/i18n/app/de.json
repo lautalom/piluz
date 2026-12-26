@@ -83,6 +83,7 @@
 
   "empty.no_messages": "Noch keine Nachrichten",
   "empty.no_messages_body": "Nachrichten erscheinen hier, sobald sie vom Server oder aus der lokalen Kopie geladen sind.",
+  "empty.no_messages_loaded_body": "Sende unten eine Nachricht, um die Unterhaltung zu beginnen.",
   "empty.pick_body": "Wähle in der Seitenleiste ein Thema oder eine Direktnachricht.",
   "empty.nothing": "Hier ist noch nichts",
   "empty.nothing_body": "Füge eine Organisation hinzu, um mit dem Lesen zu beginnen. Piluz behält eine lokale Kopie, damit gespeicherte Nachrichten auch offline lesbar bleiben.",

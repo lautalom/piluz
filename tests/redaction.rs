@@ -3,7 +3,9 @@
 
 #![allow(clippy::expect_used)]
 
+use std::fmt;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tracing::level_filters::LevelFilter;
@@ -63,13 +65,20 @@ impl<'a> MakeWriter<'a> for SharedBuf {
 }
 
 fn capture(f: impl FnOnce()) -> String {
+    capture_at(LevelFilter::TRACE, f)
+}
+
+fn capture_at(level: LevelFilter, f: impl FnOnce()) -> String {
     let buf = SharedBuf::default();
-    let subscriber = build_redacting_subscriber(buf.clone(), LevelFilter::TRACE);
+    let subscriber = build_redacting_subscriber(buf.clone(), level);
     tracing::subscriber::with_default(subscriber, f);
     buf.contents()
 }
 
+/// Asserts that `out` holds none of `forbidden`. An empty `out` fails too: the lines were filtered
+/// out, so they show nothing about redaction.
 fn assert_clean(out: &str, forbidden: &[&str]) {
+    assert!(!out.is_empty(), "nothing was logged");
     for f in forbidden {
         assert!(!out.contains(f), "{f:?} leaked in:\n{out}");
     }
@@ -159,20 +168,20 @@ fn secret_and_message_types_never_reach_the_log() {
     let draft = DraftText("draft swordfish".to_owned());
 
     let out = capture(|| {
-        tracing::info!(secret = ?SecretString::new(API_KEY), "secret {:?} {}", SecretString::new(API_KEY), SecretString::new(API_KEY));
-        tracing::info!("credentials {credentials:?} {credentials}");
-        tracing::info!("api key response {key_response:?}");
-        tracing::info!("dto {dto:?}");
-        tracing::info!("view {view:?}");
-        tracing::info!("stored {stored:?}");
-        tracing::info!("send {send:?}");
-        tracing::info!("update {update:?}");
-        tracing::info!("event {update_event:?}");
-        tracing::info!("event {sub_event:?}");
-        tracing::info!("event {raw_event:?}");
-        tracing::info!("raw {raw:?}");
-        tracing::error!("error {http:?} / {http}");
-        tracing::info!("draft {draft:?}");
+        tracing::info!(target: "piluz", secret = ?SecretString::new(API_KEY), "secret {:?} {}", SecretString::new(API_KEY), SecretString::new(API_KEY));
+        tracing::info!(target: "piluz", "credentials {credentials:?} {credentials}");
+        tracing::info!(target: "piluz", "api key response {key_response:?}");
+        tracing::info!(target: "piluz", "dto {dto:?}");
+        tracing::info!(target: "piluz", "view {view:?}");
+        tracing::info!(target: "piluz", "stored {stored:?}");
+        tracing::info!(target: "piluz", "send {send:?}");
+        tracing::info!(target: "piluz", "update {update:?}");
+        tracing::info!(target: "piluz", "event {update_event:?}");
+        tracing::info!(target: "piluz", "event {sub_event:?}");
+        tracing::info!(target: "piluz", "event {raw_event:?}");
+        tracing::info!(target: "piluz", "raw {raw:?}");
+        tracing::error!(target: "piluz", "error {http:?} / {http}");
+        tracing::info!(target: "piluz", "draft {draft:?}");
     });
 
     assert_clean(
@@ -262,13 +271,13 @@ fn m2_events_and_views_never_reach_the_log() {
     assert_eq!(view.reactions.len(), 1);
 
     let out = capture(|| {
-        tracing::info!("event {typing_channel:?}");
-        tracing::info!("event {typing_dm:?}");
-        tracing::info!("event {submessage:?}");
-        tracing::info!("event {flags:?}");
-        tracing::info!("event {subscription:?}");
-        tracing::info!("local {local:?}");
-        tracing::info!("view {view:?}");
+        tracing::info!(target: "piluz", "event {typing_channel:?}");
+        tracing::info!(target: "piluz", "event {typing_dm:?}");
+        tracing::info!(target: "piluz", "event {submessage:?}");
+        tracing::info!(target: "piluz", "event {flags:?}");
+        tracing::info!(target: "piluz", "event {subscription:?}");
+        tracing::info!(target: "piluz", "local {local:?}");
+        tracing::info!(target: "piluz", "view {view:?}");
     });
     assert_clean(
         &out,
@@ -329,12 +338,12 @@ fn m3_edits_and_uploads_never_reach_the_log() {
     };
 
     let out = capture(|| {
-        tracing::info!("raw {raw:?}");
-        tracing::info!("upload {upload:?}");
-        tracing::info!("editing {editing:?}");
-        tracing::info!("input {loaded:?}");
-        tracing::info!("input {uploaded:?}");
-        tracing::info!("effect {edit:?}");
+        tracing::info!(target: "piluz", "raw {raw:?}");
+        tracing::info!(target: "piluz", "upload {upload:?}");
+        tracing::info!(target: "piluz", "editing {editing:?}");
+        tracing::info!(target: "piluz", "input {loaded:?}");
+        tracing::info!(target: "piluz", "input {uploaded:?}");
+        tracing::info!(target: "piluz", "effect {edit:?}");
     });
     assert_clean(
         &out,
@@ -370,9 +379,9 @@ fn the_text_of_a_running_send_never_reaches_the_log() {
     assert_clean(&format!("{acct:?}"), &forbidden);
 
     let out = capture(|| {
-        tracing::info!("sending {send_state:?}");
-        tracing::info!(state = ?send_state, "sending");
-        tracing::info!("account {acct:?}");
+        tracing::info!(target: "piluz", "sending {send_state:?}");
+        tracing::info!(target: "piluz", state = ?send_state, "sending");
+        tracing::info!(target: "piluz", "account {acct:?}");
     });
     assert_clean(&out, &forbidden);
     assert!(out.contains("body_len"), "{out}");
@@ -517,15 +526,15 @@ fn m4_searches_and_widget_writes_never_reach_the_log() {
     }
 
     let out = capture(|| {
-        tracing::info!("parsed {parsed:?}");
-        tracing::info!("terms {:?}", parsed.terms);
-        tracing::info!("effects {search_fx:?} {local_fx:?}");
-        tracing::info!("state {:?}", state.accounts);
+        tracing::info!(target: "piluz", "parsed {parsed:?}");
+        tracing::info!(target: "piluz", "terms {:?}", parsed.terms);
+        tracing::info!(target: "piluz", "effects {search_fx:?} {local_fx:?}");
+        tracing::info!(target: "piluz", "state {:?}", state.accounts);
         for input in &inputs {
-            tracing::info!("input {input:?}");
+            tracing::info!(target: "piluz", "input {input:?}");
         }
         for effect in &effects {
-            tracing::info!("effect {effect:?}");
+            tracing::info!(target: "piluz", "effect {effect:?}");
         }
     });
     assert_clean(&out, &forbidden);
@@ -567,18 +576,18 @@ fn m5_sso_otp_and_callbacks_never_reach_the_log() {
     let rejected = parse_sso_callback(&raw_callback, &realm, &wrong).expect_err("wrong pad");
 
     let out = capture(|| {
-        tracing::info!(?otp, "generated SSO pad");
-        tracing::info!("pad {otp:?} / {otp:#?}");
-        tracing::info!(?callback, "SSO callback accepted");
-        tracing::info!("callback {callback:?} / {callback:#?}");
-        tracing::info!("opening {login_url}");
-        tracing::info!(url = %login_url, "opening browser");
-        tracing::info!(url = ?login_url, "opening browser (debug)");
-        tracing::info!("deep link {raw_callback}");
-        tracing::info!(link = %raw_callback, "deep link received");
-        tracing::info!(link = ?raw_callback, "deep link received (debug)");
-        tracing::warn!(error = %rejected, "SSO callback rejected");
-        tracing::warn!("SSO callback rejected: {rejected:?}");
+        tracing::info!(target: "piluz", ?otp, "generated SSO pad");
+        tracing::info!(target: "piluz", "pad {otp:?} / {otp:#?}");
+        tracing::info!(target: "piluz", ?callback, "SSO callback accepted");
+        tracing::info!(target: "piluz", "callback {callback:?} / {callback:#?}");
+        tracing::info!(target: "piluz", "opening {login_url}");
+        tracing::info!(target: "piluz", url = %login_url, "opening browser");
+        tracing::info!(target: "piluz", url = ?login_url, "opening browser (debug)");
+        tracing::info!(target: "piluz", "deep link {raw_callback}");
+        tracing::info!(target: "piluz", link = %raw_callback, "deep link received");
+        tracing::info!(target: "piluz", link = ?raw_callback, "deep link received (debug)");
+        tracing::warn!(target: "piluz", error = %rejected, "SSO callback rejected");
+        tracing::warn!(target: "piluz", "SSO callback rejected: {rejected:?}");
     });
     assert_clean(
         &out,
@@ -598,13 +607,13 @@ fn m5_sso_otp_and_callbacks_never_reach_the_log() {
 fn structured_fields_are_redacted_by_name() {
     let text = BODY.to_owned();
     let out = capture(|| {
-        tracing::info!(body = %text, "sending");
-        tracing::debug!(content = %text, "editing");
-        tracing::error!(email = ?OWNER, "login failed");
-        tracing::info!(api_key = ?API_KEY, "key stored");
-        tracing::info!(authorization = ?format!("Basic {BASIC}"), "request");
-        tracing::info!(draft = %text, "saving draft");
-        tracing::info!(Body = %text, queue_id = "1517975029:0", "mixed case name");
+        tracing::info!(target: "piluz", body = %text, "sending");
+        tracing::debug!(target: "piluz", content = %text, "editing");
+        tracing::error!(target: "piluz", email = ?OWNER, "login failed");
+        tracing::info!(target: "piluz", api_key = ?API_KEY, "key stored");
+        tracing::info!(target: "piluz", authorization = ?format!("Basic {BASIC}"), "request");
+        tracing::info!(target: "piluz", draft = %text, "saving draft");
+        tracing::info!(target: "piluz", Body = %text, queue_id = "1517975029:0", "mixed case name");
     });
     assert_clean(
         &out,
@@ -617,17 +626,18 @@ fn structured_fields_are_redacted_by_name() {
 #[test]
 fn raw_log_messages_are_scrubbed() {
     let out = capture(|| {
-        tracing::info!("Authorization: Basic {BASIC}");
-        tracing::info!("header was Basic {BASIC} for the request");
-        tracing::info!("header was Bearer {BEARER} for the request");
-        tracing::info!("GET /user_uploads/1/a.png?api_key={API_KEY}&size=2");
+        tracing::info!(target: "piluz", "Authorization: Basic {BASIC}");
+        tracing::info!(target: "piluz", "header was Basic {BASIC} for the request");
+        tracing::info!(target: "piluz", "header was Bearer {BEARER} for the request");
+        tracing::info!(target: "piluz", "GET /user_uploads/1/a.png?api_key={API_KEY}&size=2");
         tracing::info!(
+            target: "piluz",
             "opened zulip://login?otp_encrypted_api_key={OTP_HEX}&email=owner%40zune.test&user_id=1&realm=https%3A%2F%2Fzune.test"
         );
-        tracing::info!("mail from alice.smith+tag@company.co.uk today");
-        tracing::info!("mail from josé@exämple.com and josé@büro.de today");
-        tracing::info!("bare key {API_KEY} here");
-        tracing::info!("bare otp {OTP_HEX} here");
+        tracing::info!(target: "piluz", "mail from alice.smith+tag@company.co.uk today");
+        tracing::info!(target: "piluz", "mail from josé@exämple.com and josé@büro.de today");
+        tracing::info!(target: "piluz", "bare key {API_KEY} here");
+        tracing::info!(target: "piluz", "bare otp {OTP_HEX} here");
     });
     assert_clean(
         &out,
@@ -654,9 +664,9 @@ fn raw_log_messages_are_scrubbed() {
 fn bare_keys_without_digits_or_next_to_other_text_are_redacted() {
     let letters = "abcdefghijklmnopqrstuvwxyzABCDEF";
     let out = capture(|| {
-        tracing::info!("bare key {letters} here");
-        tracing::info!(note = letters, "field");
-        tracing::info!("joined id7{API_KEY} here");
+        tracing::info!(target: "piluz", "bare key {letters} here");
+        tracing::info!(target: "piluz", note = letters, "field");
+        tracing::info!(target: "piluz", "joined id7{API_KEY} here");
     });
     assert_clean(&out, &[letters, API_KEY]);
     assert_eq!(out.matches("[REDACTED]").count(), 3, "{out}");
@@ -681,9 +691,9 @@ fn a_body_split_at_the_64_kib_cap_never_reaches_the_log() -> io::Result<()> {
 #[test]
 fn operational_logs_stay_readable() {
     let out = capture(|| {
-        tracing::info!(feature_level = 277, queue_id = "1517975029:0", "registered");
-        tracing::info!("response content-type: application/json");
-        tracing::info!("ping @mention and a@b");
+        tracing::info!(target: "piluz", feature_level = 277, queue_id = "1517975029:0", "registered");
+        tracing::info!(target: "piluz", "response content-type: application/json");
+        tracing::info!(target: "piluz", "ping @mention and a@b");
     });
     for readable in [
         "feature_level=277",
@@ -703,20 +713,20 @@ fn audit_bypasses_are_redacted() {
         format!("{{\"api_key\": \"{API_KEY}\", \"note\": \"ok\"}}")
     );
     let out = capture(|| {
-        tracing::info!("GET https://zune.test/user_uploads/temporary/TMPTOKEN42abc/a.png");
-        tracing::info!("GET /user_uploads/1/a.png?sig=SIGVALUE1&x=1");
-        tracing::info!("redirect signature=SIGVALUE2 access_token=ACCESSTOK3");
-        tracing::info!("payload {escaped_json}");
-        tracing::info!("Cookie: session=COOKIEONE; csrftoken=COOKIETWO");
-        tracing::info!("Authorization: Digest username=\"u\", response=\"DIGESTRESP\"");
-        tracing::info!("authorization: Token TOKENAUTH9");
-        tracing::info!(sender_email = "alice.smith@company.co.uk", "structured");
-        tracing::info!(user_api_key = API_KEY, "structured");
-        tracing::info!("raw sender_email=SENDERMAIL user_api_key=USERKEY7");
-        tracing::info!("edit content={BODY}");
-        tracing::info!("mail to owner@example.xn--p1ai today");
-        tracing::info!("cache prefix_{API_KEY}");
-        tracing::info!(note = %format!("content={BODY}"), "field");
+        tracing::info!(target: "piluz", "GET https://zune.test/user_uploads/temporary/TMPTOKEN42abc/a.png");
+        tracing::info!(target: "piluz", "GET /user_uploads/1/a.png?sig=SIGVALUE1&x=1");
+        tracing::info!(target: "piluz", "redirect signature=SIGVALUE2 access_token=ACCESSTOK3");
+        tracing::info!(target: "piluz", "payload {escaped_json}");
+        tracing::info!(target: "piluz", "Cookie: session=COOKIEONE; csrftoken=COOKIETWO");
+        tracing::info!(target: "piluz", "Authorization: Digest username=\"u\", response=\"DIGESTRESP\"");
+        tracing::info!(target: "piluz", "authorization: Token TOKENAUTH9");
+        tracing::info!(target: "piluz", sender_email = "alice.smith@company.co.uk", "structured");
+        tracing::info!(target: "piluz", user_api_key = API_KEY, "structured");
+        tracing::info!(target: "piluz", "raw sender_email=SENDERMAIL user_api_key=USERKEY7");
+        tracing::info!(target: "piluz", "edit content={BODY}");
+        tracing::info!(target: "piluz", "mail to owner@example.xn--p1ai today");
+        tracing::info!(target: "piluz", "cache prefix_{API_KEY}");
+        tracing::info!(target: "piluz", note = %format!("content={BODY}"), "field");
     });
     assert_clean(
         &out,
@@ -753,7 +763,7 @@ fn audit_bypasses_are_redacted() {
 #[test]
 fn escaped_quote_in_debug_json_does_not_end_the_value() {
     let escaped = format!("{:?}", r#"{"password": "abc\"TAIL", "note": "ok"}"#);
-    let out = capture(|| tracing::info!("request {escaped}"));
+    let out = capture(|| tracing::info!(target: "piluz", "request {escaped}"));
     assert_clean(&out, &["abc", "TAIL"]);
     assert!(out.contains(r#"\"note\": \"ok\""#), "{out}");
 }
@@ -775,7 +785,7 @@ fn fetched_history_never_names_its_topic() -> Result<(), serde_json::Error> {
     // Checked before the log pipeline too, so its scrubbing cannot hide a leak.
     for signal in [loaded, failed] {
         let direct = format!("{signal:?}");
-        let out = capture(|| tracing::info!("signal {signal:?}"));
+        let out = capture(|| tracing::info!(target: "piluz", "signal {signal:?}"));
         for shown in [&direct, &out] {
             assert_clean(shown, &["swordfish"]);
             assert!(shown.contains("topic_len: 15"), "{shown}");
@@ -799,8 +809,8 @@ fn public_media_urls_never_reach_the_log() {
     let forbidden = ["cdn.zune.test", "swordfish", "SIGVALUE1", "https://"];
     assert_clean(&format!("{command:?} {signal:?}"), &forbidden);
     let out = capture(|| {
-        tracing::info!("command {command:?}");
-        tracing::info!("signal {signal:?}");
+        tracing::info!(target: "piluz", "command {command:?}");
+        tracing::info!(target: "piluz", "signal {signal:?}");
     });
     assert_clean(&out, &forbidden);
     assert!(out.contains("FetchPublicMedia"), "{out}");
@@ -809,7 +819,7 @@ fn public_media_urls_never_reach_the_log() {
 /// Checks `Debug` before the log pipeline too, so its scrubbing cannot hide a leak.
 fn assert_debug_and_log_clean(value: &dyn std::fmt::Debug, forbidden: &[&str], shown: &str) {
     let direct = format!("{value:?}");
-    let out = capture(|| tracing::info!("value {value:?}"));
+    let out = capture(|| tracing::info!(target: "piluz", "value {value:?}"));
     for text in [&direct, &out] {
         assert_clean(text, forbidden);
         assert!(text.contains(shown), "{shown:?} missing: {text}");
@@ -1216,4 +1226,95 @@ fn channel_filters_and_the_channel_browser_never_reach_the_log() {
     view.sidebar_channel_filter.replace_text("wolfsbane");
     assert_debug_and_log_clean(&view, &forbidden, "sidebar_channel_filter_len: 9");
     assert_debug_and_log_clean(&view, &forbidden, "search_len: 8");
+}
+
+/// Counts how many times it is formatted.
+struct Formatted<'a>(&'a AtomicUsize);
+
+impl fmt::Display for Formatted<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        f.write_str("famaf.zulipchat.com")
+    }
+}
+
+/// `hyper_util` logs the host it connects to at `debug`, and no redaction rule can tell a hostname
+/// from any other word.
+#[test]
+fn http_libraries_do_not_log_the_server_they_connect_to() {
+    for level in [LevelFilter::DEBUG, LevelFilter::TRACE] {
+        let formatted = AtomicUsize::new(0);
+        let out = capture_at(level, || {
+            let host = "famaf.zulipchat.com";
+            tracing::debug!(
+                target: "hyper_util::client::legacy::connect::http",
+                "connecting to {host}:443"
+            );
+            tracing::trace!(target: "hyper_util::client::legacy::pool", ?host, "checkout");
+            tracing::info!(target: "reqwest::connect", "starting new connection: https://{host}/");
+            tracing::info!(target: "reqwest", host, "one crate name alone");
+            tracing::debug!(target: "rustls::client::hs", server = %Formatted(&formatted), "hello");
+            // The span's fields would come before every Piluz line logged inside it.
+            let span = tracing::info_span!(target: "h2::client", "connection", host);
+            span.in_scope(
+                || tracing::debug!(target: "h2::proto", "send {}", Formatted(&formatted)),
+            );
+            // A name that only starts with a Piluz crate's is another crate's.
+            tracing::info!(target: "zapier", "{host}");
+            tracing::info!(target: "app_core::net", "{host}");
+        });
+        assert_eq!(out, "", "at {level}");
+        assert_eq!(formatted.load(Ordering::Relaxed), 0, "formatted at {level}");
+    }
+}
+
+#[test]
+fn warnings_of_other_crates_are_still_logged_and_redacted() {
+    let warn = |level| {
+        capture_at(level, || {
+            tracing::warn!(
+                target: "hyper_util::client::legacy::connect::http",
+                "refused, api_key={API_KEY}"
+            );
+            tracing::warn!(target: "reqwest::retry", email = OWNER, "gave up");
+        })
+    };
+    for level in [LevelFilter::WARN, LevelFilter::INFO, LevelFilter::DEBUG] {
+        let out = warn(level);
+        assert_clean(&out, &[API_KEY, OWNER]);
+        assert!(out.contains("refused, api_key=[REDACTED]"), "{out}");
+        assert!(out.contains("gave up"), "{out}");
+    }
+    for level in [LevelFilter::ERROR, LevelFilter::OFF] {
+        assert_eq!(warn(level), "", "at {level}");
+    }
+
+    let error = |level| capture_at(level, || tracing::error!(target: "rustls::conn", "broken"));
+    assert!(error(LevelFilter::ERROR).contains("broken"));
+    assert_eq!(error(LevelFilter::OFF), "");
+}
+
+#[test]
+fn piluz_crates_log_up_to_the_requested_level() {
+    let lines = |level| {
+        capture_at(level, || {
+            tracing::debug!(target: "zsync::events", "debug from zsync");
+            tracing::info!(target: "zsync::events", "info from zsync");
+            tracing::debug!(target: "app::host", "debug from app");
+            tracing::info!(target: "app::host", "info from app");
+            tracing::debug!(target: "zapi", "debug from zapi");
+            tracing::info!(target: "zapi", "info from zapi");
+            tracing::debug!(target: "piluz", "debug from piluz");
+            tracing::info!(target: "piluz", "info from piluz");
+        })
+    };
+    let (debug, info) = (lines(LevelFilter::DEBUG), lines(LevelFilter::INFO));
+    for krate in ["zsync", "app", "zapi", "piluz"] {
+        for line in [format!("debug from {krate}"), format!("info from {krate}")] {
+            assert!(debug.contains(&line), "{line:?} missing from:\n{debug}");
+        }
+        assert!(info.contains(&format!("info from {krate}")), "{info}");
+        assert!(!info.contains(&format!("debug from {krate}")), "{info}");
+    }
+    assert_eq!(lines(LevelFilter::WARN), "");
 }

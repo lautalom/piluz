@@ -470,14 +470,10 @@ fn bots_and_namesakes_in_the_people_lists() {
     add(31, "Sam Smith", false);
     add(32, "Weather Bot", true);
     let mut v = view_of(&app);
-    let listed: Vec<&str> = v
-        .sidebar
-        .people
-        .iter()
-        .map(|p| p.full_name.as_str())
-        .collect();
-    assert!(listed.contains(&"Sam Smith (#30)") && listed.contains(&"Sam Smith (#31)"));
-    assert!(!listed.contains(&"Weather Bot"));
+    let listed: Vec<String> = v.sidebar.people.iter().map(|p| p.label()).collect();
+    let lists = |name: &str| listed.iter().any(|label| label == name);
+    assert!(lists("Sam Smith (#30)") && lists("Sam Smith (#31)"));
+    assert!(!lists("Weather Bot"));
     assert_eq!(v.sidebar.total_people, 14, "bots do not count");
     v.dm_inbox_search = TextEdit::new("weather");
     v.refresh_dm_inbox();

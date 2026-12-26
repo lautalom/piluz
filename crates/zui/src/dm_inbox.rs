@@ -7,8 +7,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 use rune::{
-    Align, Color, Direction, El, GrowthSpec, Pixels, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el,
-    row, text, text_input,
+    Align, Color, Direction, El, GrowthSpec, Pixels, ScrollSpec, SurfaceFit, TextEdit, TextStyle,
+    Tx, col, el, row, text, text_input,
 };
 use rune_i18n::{DateSkeleton, TimeZone};
 use zmodel::{AccountState, ActiveView, ConversationKey, PresenceStatus, UiAction, UserId};
@@ -214,11 +214,10 @@ impl PiluzViewState {
                 };
                 PersonRow {
                     id: user.id,
-                    full_name: if shared.contains(user.full_name.as_str()) {
-                        format!("{name} (#{})", user.id.0)
-                    } else {
-                        name
-                    },
+                    full_name: name,
+                    disambiguator: shared
+                        .contains(user.full_name.as_str())
+                        .then(|| format!("(#{})", user.id.0)),
                     initials: initials(&user.full_name),
                     avatar_url: user.avatar_url.clone(),
                     presence: user.presence,
@@ -446,6 +445,42 @@ fn name_match(name: &str, query: &str) -> Option<bool> {
     name.contains(query).then(|| !name.starts_with(query))
 }
 
+/// A person's name, cut short when it does not fit, and after it the `disambiguator`, which never
+/// is. The row that holds it carries the accessible name.
+pub(crate) fn person_name(
+    p: &Palette,
+    name: &str,
+    disambiguator: Option<&str>,
+    font: TextStyle,
+) -> El {
+    row()
+        .key("full-name")
+        .min_w(0.0)
+        .gap(4.0)
+        .center_y()
+        .a11y_hidden()
+        .child(
+            text(name.to_owned())
+                .key("name")
+                .font(font)
+                .color(p.text)
+                .dir(Direction::Auto)
+                .shrink()
+                .min_w(0.0)
+                .truncate()
+                .a11y_hidden(),
+        )
+        .children(disambiguator.map(|id| {
+            text(id.to_owned())
+                .key("disambiguator")
+                .font(font)
+                .color(p.text_muted)
+                .dir(Direction::Ltr)
+                .shrink_by(0.0)
+                .a11y_hidden()
+        }))
+}
+
 /// A dot in the colour of `status`. Offline is a ring, so it differs from the others without the
 /// colour, too.
 pub(crate) fn presence_dot(p: &Palette, status: PresenceStatus) -> El {
@@ -659,7 +694,7 @@ fn person_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, person: &PersonR
     let presence = (!v.sidebar.presence_disabled).then_some(person.presence);
     let label = with_unread(
         tr,
-        &with_presence(tr, &person.full_name, presence),
+        &with_presence(tr, &person.label(), presence),
         person.unread,
     );
     let pixels = person.avatar_url.as_ref().and_then(|url| v.media.get(url));
@@ -695,13 +730,7 @@ fn person_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, person: &PersonR
             .min_w(0.0)
             .gap(2.0)
             .child(
-                text(person.full_name.clone())
-                    .key("name")
-                    .font(BODY)
-                    .color(p.text)
-                    .dir(Direction::Auto)
-                    .truncate()
-                    .a11y_hidden(),
+                person_name(p, &person.full_name, person.disambiguator.as_deref(), BODY).w_full(),
             )
             .children(status),
     )

@@ -24,7 +24,7 @@ To sign in without the browser, enter your email address and your API key. The k
 
 ## Verify a release
 
-Download Piluz only from this project's official GitHub Releases page. Put `SHA256SUMS.txt` in the same directory as the files you downloaded and check them:
+Download Piluz only from <https://github.com/lautalom/piluz/releases> or from the links on <https://piluz.app>. Put `SHA256SUMS.txt` in the same directory as the files you downloaded and check them:
 
 ```sh
 sha256sum -c SHA256SUMS.txt        # Linux
@@ -82,7 +82,7 @@ Extract `piluz-<version>-windows-x86_64.zip` to a directory you can write to and
 
 `piluz.exe` prints nothing to the PowerShell prompt it was started from. To read the output of `--version` or `--help`, pipe it: `.\piluz.exe --version | Out-String`.
 
-Piluz writes its log and any panic message to stderr. To keep them, redirect stderr to a file in PowerShell 7. `PILUZ_LOG` sets the level (`error`, `warn`, `info`, `debug`, `trace` or `off`) and defaults to `info`:
+Piluz writes its log and any panic message to stderr. To keep them, redirect stderr to a file in PowerShell 7. `PILUZ_LOG` sets the level (`error`, `warn`, `info`, `debug`, `trace` or `off`) and defaults to `info`. The libraries Piluz uses log warnings and errors only, whatever the level:
 
 ```powershell
 $env:PILUZ_LOG = 'debug'

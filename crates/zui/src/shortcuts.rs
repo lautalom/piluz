@@ -115,11 +115,11 @@ fn select_account(v: &mut PiluzViewState, index: usize) -> bool {
 }
 
 /// Escape closes the innermost open thing: the shortcuts help, Settings, the question about leaving
-/// a private Channel, the "Browse channels" dialog it is in, the Direct Message picker, the
-/// question about removing an Organization, a sidebar that covers the Conversation, the emoji
-/// picker, the autocomplete popup, a Delete confirmation, the message edit box, then the Inbox's
-/// search, the sidebar's Channel filter, and the search of the pane header (each cleared, or
-/// unfocused when already empty). Returns false when none of those is open, so Escape keeps its
+/// a private Channel, the "Browse channels" dialog it is in, the Direct Message picker, the login
+/// form, the question about removing an Organization, a sidebar that covers the Conversation, the
+/// emoji picker, the autocomplete popup, a Delete confirmation, the message edit box, then the
+/// Inbox's search, the sidebar's Channel filter, and the search of the pane header (each cleared,
+/// or unfocused when already empty). Returns false when none of those is open, so Escape keeps its
 /// default meaning.
 fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
     if v.show_shortcuts_help {
@@ -140,6 +140,14 @@ fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
         v.dm_picker = None;
         return true;
     }
+    if v.login.open {
+        // As Cancel does. Without an Organization there is nothing to go back to.
+        let can_cancel = !v.organizations.is_empty();
+        if can_cancel {
+            v.close_login();
+        }
+        return can_cancel;
+    }
     if v.remove_question_shown() {
         cancel_remove(v, tx);
         return true;
@@ -156,9 +164,6 @@ fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
     if v.composer.autocomplete.is_some() {
         v.dismiss_autocomplete();
         return true;
-    }
-    if v.login.open {
-        return false;
     }
     if v.confirm_delete.is_some() {
         v.cancel_delete();

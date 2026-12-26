@@ -501,7 +501,10 @@ impl AppHost {
             tracing::info!("ignored a sign-in callback nobody was waiting for");
             return false;
         };
+        // The form keeps saying whether it adds an Organization or signs in to a listed one.
+        let reauth = self.view.login.reauth;
         self.view.open_login();
+        self.view.login.reauth = reauth;
         let callback = match parse_sso_callback(raw_url, &attempt.expected_realm, &attempt.otp) {
             Ok(callback) => callback,
             Err(err) => {

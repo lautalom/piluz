@@ -594,7 +594,7 @@ fn installs_a_signed_release(mocks: &Mocks) {
     assert_eq!(bench.recorded_sequence(), Some(7));
     // The new version was started, and the archive's other files came along.
     bench.wait_started(NEW);
-    let desktop = "share/applications/io.piluz.client.desktop";
+    let desktop = "share/applications/app.piluz.client.desktop";
     assert!(bench.root.join(desktop).is_file());
     // The next update needs the receipt, which the archive does not have.
     let kept: Value =
@@ -908,7 +908,7 @@ fn never_replaces_other_installs(mocks: &Mocks) {
     bench.publish(mocks, "new", 7);
     let exe = bench.root.join("bin/piluz");
     // A sandbox updates its own apps.
-    bench.env = vec![("FLATPAK_ID", "io.piluz.client".to_owned())];
+    bench.env = vec![("FLATPAK_ID", "app.piluz.client".to_owned())];
     assert_not_replaceable(&bench, &exe);
     bench.env.clear();
     // Installed for another channel, or not by the installer.

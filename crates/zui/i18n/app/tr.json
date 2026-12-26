@@ -83,6 +83,7 @@
 
   "empty.no_messages": "Henüz mesaj yok",
   "empty.no_messages_body": "Mesajlar sunucudan veya yerel kopyadan yüklendiğinde burada görünür.",
+  "empty.no_messages_loaded_body": "Konuşmayı başlatmak için aşağıdan bir mesaj gönderin.",
   "empty.pick_body": "Kenar çubuğundan bir konu veya doğrudan mesaj seçin.",
   "empty.nothing": "Burada henüz bir şey yok",
   "empty.nothing_body": "Okumaya başlamak için bir kuruluş ekleyin. Piluz yerel bir kopya tutar, böylece kayıtlı mesajlar çevrimdışıyken de okunabilir.",

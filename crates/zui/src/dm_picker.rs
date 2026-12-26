@@ -7,21 +7,28 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use rune::{Align, Color, Direction, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
+use rune::{
+    Align, Color, Direction, El, Icon, ScrollSpec, TextEdit, Tx, col, el, icon, row, text,
+    text_input,
+};
 use zmodel::{ConversationKey, PresenceStatus, UserId};
 
 use crate::composer::action_button;
+use crate::dm_inbox::person_name;
 use crate::fold::SearchQuery;
 use crate::i18n::{Tr, t};
 use crate::shortcuts::layer_key;
-use crate::state::{HasViewState, PiluzViewState};
-use crate::theme::{BODY, HEADING, MONO, Palette, SMALL};
+use crate::state::{HasViewState, PiluzViewState, label_with_id};
+use crate::theme::{BODY, HEADING, Palette, SMALL};
 use crate::view::go_to_conversation;
 
 /// How many people the picker lists at once.
 pub const DM_PICKER_LIMIT: usize = 24;
 
 const SEARCH: &str = "dm-picker-search";
+
+/// How tall the list of people is while the window has room for it.
+const LIST_HEIGHT: f32 = 280.0;
 
 /// A person the picker can start a Direct Message with. `Debug` omits the name and the avatar's
 /// URL.
@@ -84,9 +91,28 @@ fn matching<'a>(users: &'a [DmPickerUser], query: &str) -> Vec<&'a DmPickerUser>
     found.into_iter().map(|(_, user)| user).collect()
 }
 
-/// What each of `users` is called in the picker: "(you)" after the current user's name, and
-/// the user id after names that more than one person has.
-fn labels(tr: Tr, users: &[DmPickerUser], me: Option<UserId>) -> BTreeMap<UserId, String> {
+/// What someone is called in the picker.
+#[derive(Default)]
+struct PickerName {
+    /// With "(you)" after the current user's.
+    name: String,
+    /// The user ID, as in `(#123)`, when more than one person has this name.
+    disambiguator: Option<String>,
+}
+
+impl PickerName {
+    /// The name and the disambiguator, for accessible names.
+    fn label(&self) -> String {
+        label_with_id(&self.name, self.disambiguator.as_deref())
+    }
+}
+
+/// What each of `users` is called in the picker.
+fn picker_names(
+    tr: Tr,
+    users: &[DmPickerUser],
+    me: Option<UserId>,
+) -> BTreeMap<UserId, PickerName> {
     let name = |u: &DmPickerUser| {
         if Some(u.id) == me {
             t!(tr, "people.you_suffix", name = u.full_name)
@@ -106,12 +132,12 @@ fn labels(tr: Tr, users: &[DmPickerUser], me: Option<UserId>) -> BTreeMap<UserId
         .iter()
         .map(|u| {
             let name = name(u);
-            let label = if shared.contains(&name) {
-                format!("{name} (#{})", u.id.0)
-            } else {
-                name
+            let disambiguator = shared.contains(&name).then(|| format!("(#{})", u.id.0));
+            let name = PickerName {
+                name,
+                disambiguator,
             };
-            (u.id, label)
+            (u.id, name)
         })
         .collect()
 }
@@ -206,11 +232,11 @@ pub(crate) fn new_dm_button<S: HasViewState>(p: &Palette, tr: Tr) -> El {
 }
 
 /// A selected person. Pressing the chip takes them out of the selection.
-fn chip<S: HasViewState>(p: &Palette, tr: Tr, id: UserId, label: &str) -> El {
+fn chip<S: HasViewState>(p: &Palette, tr: Tr, id: UserId, name: &PickerName) -> El {
     row()
         .key(format!("dm-chip-{}", id.0))
         .role("button")
-        .label(t!(tr, "dm_picker.remove", name = label))
+        .label(t!(tr, "dm_picker.remove", name = name.label()))
         .h(26.0)
         .max_w(200.0)
         .px(8.0)
@@ -221,16 +247,7 @@ fn chip<S: HasViewState>(p: &Palette, tr: Tr, id: UserId, label: &str) -> El {
         .border(1.0, p.accent)
         .hover(p.raised)
         .on_press(toggle::<S>(id))
-        .child(
-            text(label.to_owned())
-                .key("name")
-                .font(SMALL)
-                .color(p.text)
-                .dir(Direction::Auto)
-                .min_w(0.0)
-                .truncate()
-                .a11y_hidden(),
-        )
+        .child(person_name(p, &name.name, name.disambiguator.as_deref(), SMALL).shrink())
         .child(
             text("×")
                 .key("remove")
@@ -240,11 +257,34 @@ fn chip<S: HasViewState>(p: &Palette, tr: Tr, id: UserId, label: &str) -> El {
         )
 }
 
-fn person<S: HasViewState>(p: &Palette, id: UserId, label: &str, selected: bool) -> El {
+static CHECK: Icon = Icon {
+    name: "piluz-check",
+    view: 16.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M3.5 8.5l3 3 6-6.5"/>"#,
+};
+
+/// The box in front of a person's name. The row that holds it is the checkbox.
+fn check_box(p: &Palette, selected: bool) -> El {
+    let square = el()
+        .key("box")
+        .size(16.0, 16.0)
+        .shrink_by(0.0)
+        .radius(4.0)
+        .center()
+        .a11y_hidden();
+    if selected {
+        let mark = icon(&CHECK, 12.0).key("check").color(p.accent_text);
+        square.fill(p.accent).child(mark.a11y_hidden())
+    } else {
+        square.border(1.5, p.text_faint)
+    }
+}
+
+fn person<S: HasViewState>(p: &Palette, id: UserId, name: &PickerName, selected: bool) -> El {
     row()
         .key(format!("dm-user-{}", id.0))
         .role("checkbox")
-        .label(label.to_owned())
+        .label(name.label())
         .checked(selected)
         .w_full()
         .h(28.0)
@@ -259,32 +299,17 @@ fn person<S: HasViewState>(p: &Palette, id: UserId, label: &str, selected: bool)
         })
         .hover(p.raised)
         .on_press(toggle::<S>(id))
-        .child(
-            text(if selected { "[x]" } else { "[ ]" })
-                .key("box")
-                .font(MONO)
-                .color(p.text)
-                .dir(Direction::Ltr)
-                .a11y_hidden(),
-        )
-        .child(
-            text(label.to_owned())
-                .key("name")
-                .font(BODY)
-                .color(p.text)
-                .dir(Direction::Auto)
-                .shrink()
-                .truncate()
-                .a11y_hidden(),
-        )
+        .child(check_box(p, selected))
+        .child(person_name(p, &name.name, name.disambiguator.as_deref(), BODY).shrink())
 }
 
 /// The open picker over the window, or nothing.
 pub(crate) fn dm_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
     let picker = v.dm_picker.as_ref()?;
     let tr = v.tr();
-    let labels = labels(tr, &v.active_users, v.current_user);
-    let label = |id: UserId| labels.get(&id).map_or("", String::as_str);
+    let names = picker_names(tr, &v.active_users, v.current_user);
+    let nobody = PickerName::default();
+    let name = |id: UserId| names.get(&id).unwrap_or(&nobody);
     let close = |s: &mut S| s.view_state_mut().dm_picker = None;
     let chips = (!picker.selected.is_empty()).then(|| {
         row()
@@ -301,33 +326,33 @@ pub(crate) fn dm_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Opt
                 picker
                     .selected
                     .iter()
-                    .map(|&id| chip::<S>(p, tr, id, label(id))),
+                    .map(|&id| chip::<S>(p, tr, id, name(id))),
             )
     });
     let people = matching(&v.active_users, &picker.search.text);
+    // As tall without matches as with a full list, or the dialog would change its height while the
+    // user types.
+    let region = |key: &'static str| col().key(key).w_full().h(LIST_HEIGHT).shrink().min_h(0.0);
     let list = if people.is_empty() {
-        text(t!(tr, "dm_picker.empty"))
-            .key("dm-picker-empty")
-            .role("status")
-            .font(BODY)
-            .color(p.text_muted)
-            .w_full()
-            .wrap()
+        region("dm-picker-empty").child(
+            text(t!(tr, "dm_picker.empty"))
+                .key("text")
+                .role("status")
+                .font(BODY)
+                .color(p.text_muted)
+                .w_full()
+                .wrap(),
+        )
     } else {
-        col()
-            .key("dm-picker-list")
+        region("dm-picker-list")
             .role("group")
             .label(t!(tr, "dm_picker.list"))
-            .w_full()
             .gap(2.0)
-            .shrink()
-            .min_h(0.0)
-            .max_h(280.0)
             .scroll(ScrollSpec::default())
             .children(
                 people
                     .iter()
-                    .map(|u| person::<S>(p, u.id, label(u.id), picker.selected.contains(&u.id))),
+                    .map(|u| person::<S>(p, u.id, name(u.id), picker.selected.contains(&u.id))),
             )
     };
     let search = text_input(&picker.search, BODY)
@@ -379,12 +404,18 @@ pub(crate) fn dm_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Opt
                 .a11y_hidden(),
         );
     Some(
-        el().key("dm-picker-backdrop")
+        // Hangs from a fixed line below the window's top, so chips and a shorter list move only the
+        // dialog's lower edge.
+        col()
+            .key("dm-picker-backdrop")
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
             .px(16.0)
-            .center()
+            .pt(48.0)
+            .pb(16.0)
+            .items_center()
+            .justify_start()
             .fill(Color::BLACK.alpha(0.4))
             .child(
                 col()

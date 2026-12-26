@@ -83,6 +83,7 @@
 
   "empty.no_messages": "メッセージはまだありません",
   "empty.no_messages_body": "サーバーまたはローカルコピーから読み込まれると、ここにメッセージが表示されます。",
+  "empty.no_messages_loaded_body": "下の欄からメッセージを送信して、会話を始めましょう。",
   "empty.pick_body": "サイドバーからトピックまたはダイレクトメッセージを選んでください。",
   "empty.nothing": "まだ何もありません",
   "empty.nothing_body": "組織を追加すると読み始められます。Piluz はローカルコピーを保持するので、保存済みのメッセージはオフラインでも読めます。",

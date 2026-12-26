@@ -83,6 +83,7 @@
 
   "empty.no_messages": "Ancora nessun messaggio",
   "empty.no_messages_body": "I messaggi compaiono qui quando vengono caricati dal server o dalla copia locale.",
+  "empty.no_messages_loaded_body": "Invia un messaggio qui sotto per avviare la conversazione.",
   "empty.pick_body": "Scegli un argomento o un messaggio diretto dalla barra laterale.",
   "empty.nothing": "Ancora niente qui",
   "empty.nothing_body": "Aggiungi un’organizzazione per iniziare a leggere. Piluz conserva una copia locale, quindi i messaggi salvati restano leggibili offline.",

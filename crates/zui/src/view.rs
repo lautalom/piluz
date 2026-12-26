@@ -14,7 +14,9 @@ use crate::brand;
 use crate::channel_browser::channel_browser;
 use crate::channel_list::channels_section;
 use crate::composer::{self, ComposerMode, EmojiPickerTarget, action_button, focus_body};
-use crate::dm_inbox::{beside_width, dm_inbox, header_button, presence_dot, with_presence};
+use crate::dm_inbox::{
+    beside_width, dm_inbox, header_button, person_name, presence_dot, with_presence,
+};
 use crate::dm_picker;
 use crate::i18n::{Tr, t};
 
@@ -58,7 +60,11 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
         .min_h(0.0)
         .child(org_rail::<S>(&p, v, sidebar_shown, narrow));
     let panes = if v.login.open {
-        panes.child(login_view::<S>(&p, v))
+        panes
+            // Out of sight, reach, and the accessibility tree, but still mounted: Rune forgets how
+            // far a list was scrolled once it is gone, and Cancel goes back to this one.
+            .children(sidebar_shown.then(|| sidebar::<S>(&p, v).hidden(true)))
+            .child(login_view::<S>(&p, v))
     } else if narrow && sidebar_shown {
         panes.child(sidebar::<S>(&p, v).w(SIDEBAR_WIDTH).grow(1.0))
     } else {
@@ -233,7 +239,7 @@ fn org_rail<S: HasViewState>(
         .key("add-org")
         .role("button")
         .label(t!(tr, "rail.add_org"))
-        .checked(v.login.open)
+        .checked(v.login.open && !v.login.reauth)
         .size(40.0, 40.0)
         .radius(12.0)
         .center()
@@ -251,7 +257,12 @@ fn org_rail<S: HasViewState>(
                 .color(p.text_muted)
                 .a11y_hidden(),
         );
-    let toggle_sidebar = (!v.login.open).then(|| {
+    let toggle_sidebar = if v.login.open {
+        // Keeps the button's place, so the tiles below it do not move.
+        el().key("toggle-sidebar-spacer")
+            .size(40.0, 40.0)
+            .a11y_hidden()
+    } else {
         let bar = |key: &'static str| el().key(key).w(16.0).h(2.0).radius(1.0).fill(p.text_muted);
         col()
             .key("toggle-sidebar")
@@ -275,7 +286,7 @@ fn org_rail<S: HasViewState>(
             .child(bar("top"))
             .child(bar("middle"))
             .child(bar("bottom"))
-    });
+    };
     col()
         .key("org-rail")
         .role("navigation")
@@ -288,7 +299,7 @@ fn org_rail<S: HasViewState>(
         .fill(p.rail)
         .border_sides([0.0, 1.0, 0.0, 0.0], p.hairline)
         .child(monogram)
-        .children(toggle_sidebar)
+        .child(toggle_sidebar)
         .child(el().key("rail-divider").w(24.0).h(1.0).fill(p.hairline))
         // As tall as its tiles until the rail runs out of height. Only the tiles scroll, so the
         // buttons above and below stay in the window.
@@ -444,7 +455,7 @@ pub(crate) fn unread_badge(p: &Palette, count: usize) -> Option<El> {
 fn person_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, person: &PersonRow) -> El {
     let tr = v.tr();
     let presence = (!v.sidebar.presence_disabled).then_some(person.presence);
-    let name = with_presence(tr, &person.full_name, presence);
+    let name = with_presence(tr, &person.label(), presence);
     row()
         .key(format!("person-{}", person.id.0))
         .role("button")
@@ -458,16 +469,7 @@ fn person_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, person: &PersonR
         .hover(p.raised)
         .on_press(open_dm::<S>(person.dm_key.clone()))
         .children(presence.map(|status| presence_dot(p, status)))
-        .child(
-            text(person.full_name.clone())
-                .key("name")
-                .font(BODY)
-                .color(p.text)
-                .dir(Direction::Auto)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
+        .child(person_name(p, &person.full_name, person.disambiguator.as_deref(), BODY).grow(1.0))
         .children(unread_badge(p, person.unread))
 }
 
@@ -1256,10 +1258,12 @@ fn jump_to_latest_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
 pub(crate) fn empty_state(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
     let (title, body) = if v.conversation.key.is_some() {
-        (
-            t!(tr, "empty.no_messages"),
-            t!(tr, "empty.no_messages_body"),
-        )
+        let body = if v.conversation.found_oldest {
+            t!(tr, "empty.no_messages_loaded_body")
+        } else {
+            t!(tr, "empty.no_messages_body")
+        };
+        (t!(tr, "empty.no_messages"), body)
     } else if v.status.has_accounts {
         (t!(tr, "header.no_conversation"), t!(tr, "empty.pick_body"))
     } else {

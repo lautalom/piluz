@@ -22,7 +22,7 @@ pub struct RuneTrayController {
 }
 
 impl RuneTrayController {
-    /// The platform badge. Points Linux launcher updates at the `io.piluz.client.desktop`
+    /// The platform badge. Points Linux launcher updates at the `app.piluz.client.desktop`
     /// entry. On macOS, call [`TrayController::set_badge_count`] on the main thread after the
     /// application starts; earlier or off-thread calls are skipped and retried on the next
     /// change.
