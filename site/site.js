@@ -158,7 +158,7 @@
       }
       if (focus) tab.focus();
     };
-    show(tabs[0]);
+    show(tabs.find((t) => t.getAttribute('aria-selected') === 'true') || tabs[0]);
     tabs.forEach((tab, i) => {
       tab.addEventListener('click', () => show(tab));
       tab.addEventListener('keydown', (e) => {

@@ -1,6 +1,6 @@
 /* Hallmark · shape: Map / Diagram · genre: modern-minimal · theme: Cobalt (deal 3/3, seed piluz-native-rust-desktop-ece9·ecce0d2f·2026-12-26·r0) · job: try · draw: 07d828
- * hero: Settled · nav: banner over a retracting bar · footer: mast · imagery: screenshots 4 (piluz --snap) · signature: a field of Zulip event types flowing into the running client
- * axes: light/grotesk-sans/cool · posture: restrained · contrast: pass · fold: pass · hero-check: in-thread, 0 FAIL 0 REFLEX, 3 fixed (gutter fragments, clipped last row, phone crop) · v2.0.0 */
+ * hero: Settled · nav: banner over a retracting bar · footer: mast · imagery: screenshots 4 (piluz --snap) · signature: a character field around the running client, with Zulip event type names on its lanes
+ * axes: light/grotesk-sans/cool · posture: restrained · contrast: pass · fold: pass · hero-check: in-thread, 0 FAIL 0 REFLEX, 3 fixed (gutter fragments, clipped last row, phone crop) · finish-review: subagent · 8 findings · 8 resolved · v2.0.0 */
 /* Hallmark · pre-emit critique: P4 H5 E4 S5 R4 V4 · weakest: E, the 1024px map notes and tab tray collided with their neighbours; both now stack below 79rem */
 /* Hallmark · dismissed 46a · every ratio divides two rows of the Footprint table in README.md, such as 316.6 ms by 36.8 ms for 8.6 */
 @import url("./tokens.css");
@@ -85,6 +85,7 @@ a { text-decoration-color: var(--color-rule-2); text-underline-offset: 0.2em; }
 .chart text { fill: var(--color-ink); font-size: var(--text-md); font-variant-numeric: tabular-nums; }
 .chart__name { font-family: var(--font-display); font-weight: 500; }
 .chart__value { font-family: var(--font-outlier); font-size: var(--text-sm); }
+.chart .chart__until { fill: var(--color-ink-2); font-size: var(--text-sm); }
 .chart__own { fill: var(--color-accent); }
 .chart__other { fill: var(--color-muted); }
 .chart__other + .chart__own:not(.chart__swatch) { stroke: var(--color-paper-2); stroke-width: 2px; paint-order: stroke; }
@@ -134,11 +135,12 @@ html:not(.js) .stage { row-gap: var(--space-xl); }
 .install { padding-block: var(--section-gap); }
 .install__grid { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: var(--space-2xl); align-items: center; }
 .install .lead { margin-top: var(--space-md); color: var(--color-ink-2); overflow-wrap: break-word; }
-.cmd { display: flex; align-items: center; justify-content: space-between; gap: var(--space-md); margin-block: var(--space-xl) var(--space-lg); padding: var(--space-xs) var(--space-xs) var(--space-sm) var(--space-md); background: var(--color-paper-2); }
-.cmd code { min-width: 0; overflow-x: auto; white-space: nowrap; }
+.cmd__os { margin-top: var(--space-xl); color: var(--color-ink-2); font: 500 var(--text-sm)/1.4 var(--font-display); }
+.cmd { display: flex; align-items: center; justify-content: space-between; gap: var(--space-md); margin-block: var(--space-xs) var(--space-lg); padding: var(--space-xs) var(--space-xs) var(--space-sm) var(--space-md); background: var(--color-paper-2); }
+.cmd code { min-width: 0; }
+.cmd__keep { white-space: nowrap; }
 .cmd .key { min-width: 5.5rem; }
-.shot--wide { aspect-ratio: 16 / 9; }
-.shot--wide[data-slot] > img { object-position: 50% 0; }
+[data-demo] .shot:has(> video) { aspect-ratio: 16 / 9; }
 .demo__pause { margin: var(--space-sm) 0 var(--space-3xs); }
 
 /* Mast */
@@ -158,7 +160,7 @@ html:not(.js) .stage { row-gap: var(--space-xl); }
   .screen { grid-template-columns: minmax(0, 1fr); gap: var(--space-md); }
   .screen__note { padding: 0 var(--space-2xs) var(--space-sm); }
   .map__notes { position: static; margin-top: var(--space-lg); }
-  .cmd code { font-size: var(--text-xs); }
+  .map__tag { display: none; }
 }
 @media (max-width: 60rem) {
   .js .bar__toggle { display: inline-flex; }
@@ -196,14 +198,15 @@ html:not(.js) .stage { row-gap: var(--space-xl); }
   .notice__link { min-height: 24px; }
   .shot { aspect-ratio: 4 / 5; }
   .shot[data-slot] > img { object-position: 66% 50%; }
-  .shot--unread { aspect-ratio: 1416 / 1360; }
-  .shot--unread[data-slot] > img { object-position: 100% 50%; }
+  .shot--channels { aspect-ratio: 1510 / 1360; }
+  .shot--channels[data-slot] > img { object-position: 0 50%; }
+  .shot--inbox, .shot--unread { aspect-ratio: 1416 / 1360; }
+  .shot--inbox[data-slot] > img, .shot--unread[data-slot] > img { object-position: 100% 50%; }
   .shot--browse[data-slot] > img { object-position: 50% 50%; }
-  .shot--wide { aspect-ratio: 1 / 1; }
-  .shot--wide[data-slot] > img { object-position: 92% 0; }
   .bench__size + .bench__size .chart { margin-top: calc(-1 * var(--space-2xl)); }
   .specs td { padding-left: 9.5rem; }
-  .specs__server code, .cmd code { white-space: normal; font-size: var(--text-xs); }
+  .specs__server code { white-space: normal; }
+  .specs__server code, .cmd code { font-size: var(--text-xs); }
   .cmd { gap: var(--space-xs); padding-left: var(--space-sm); }
   .bench { grid-template-columns: minmax(0, 1fr); gap: var(--space-xl); }
   .method { grid-template-columns: minmax(0, 1fr); gap: var(--space-md); }

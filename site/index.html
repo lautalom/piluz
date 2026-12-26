@@ -56,7 +56,7 @@
     <div class="container hero__grid">
       <div class="hero__text" data-field-clear>
         <h1 id="hero-title">Zulip without Electron.</h1>
-        <p class="lead">Native Rust desktop client. Starts in 36.8&nbsp;ms and holds 82&nbsp;MiB.</p>
+        <p class="lead">Native Rust client. Starts in 36.8&nbsp;ms, holds 82&nbsp;MiB on Linux.</p>
         <div class="actions">
           <a class="key key--primary" href="https://github.com/lautalom/piluz/releases/latest">Download latest</a>
           <a class="key" href="https://github.com/lautalom/piluz">View source</a>
@@ -74,7 +74,7 @@
 
   <section class="platforms" id="platforms" aria-labelledby="platforms-title">
     <div class="container">
-      <h2 id="platforms-title">Three desktops, one binary</h2>
+      <h2 id="platforms-title">Three desktops, one codebase</h2>
       <table class="specs">
         <thead>
           <tr><th scope="col">Platform</th><th scope="col">Package</th><th scope="col">.tar.zst size</th><th scope="col">Works with</th><th scope="col">Signing and updates</th></tr>
@@ -117,17 +117,19 @@
       <h2 id="footprint-title">Measured against Zulip Desktop</h2>
       <div class="bench">
         <figure class="bench__launch">
-          <figcaption class="claim"><b>8.6×</b> faster</figcaption>
-          <svg class="chart" height="176" role="img" aria-label="Launch to window on a ruler from 0 to 320 milliseconds: Piluz 36.8 ms, Zulip Desktop 316.6 ms">
+          <figcaption class="claim"><b>8.6×</b> faster to first window</figcaption>
+          <svg class="chart" height="218" role="img" aria-label="Launch to first window on a ruler from 0 to 320 milliseconds: Piluz 36.8 ms to its login window, Zulip Desktop 316.6 ms to its signed-in window">
             <text x="0" y="16"><tspan class="chart__name">Piluz</tspan><tspan class="chart__value" dx="10">36.8 ms</tspan></text>
             <rect class="chart__own" x="0" y="26" width="11.5%" height="20"/>
-            <text x="0" y="80"><tspan class="chart__name">Zulip Desktop</tspan><tspan class="chart__value" dx="10">316.6 ms</tspan></text>
-            <rect class="chart__other" x="0" y="90" width="98.94%" height="20"/>
-            <line class="chart__axis" x1="0" y1="134" x2="100%" y2="134"/>
+            <text class="chart__until" x="0" y="64">to login window</text>
+            <text x="0" y="104"><tspan class="chart__name">Zulip Desktop</tspan><tspan class="chart__value" dx="10">316.6 ms</tspan></text>
+            <rect class="chart__other" x="0" y="114" width="98.94%" height="20"/>
+            <text class="chart__until" x="0" y="152">to signed-in window</text>
+            <line class="chart__axis" x1="0" y1="176" x2="100%" y2="176"/>
             <g class="chart__ticks">
-              <line x1="0" y1="134" x2="0" y2="146"/><line x1="6.25%" y1="134" x2="6.25%" y2="140"/><line x1="12.5%" y1="134" x2="12.5%" y2="140"/><line x1="18.75%" y1="134" x2="18.75%" y2="140"/><line x1="25%" y1="134" x2="25%" y2="146"/><line x1="31.25%" y1="134" x2="31.25%" y2="140"/><line x1="37.5%" y1="134" x2="37.5%" y2="140"/><line x1="43.75%" y1="134" x2="43.75%" y2="140"/><line x1="50%" y1="134" x2="50%" y2="146"/><line x1="56.25%" y1="134" x2="56.25%" y2="140"/><line x1="62.5%" y1="134" x2="62.5%" y2="140"/><line x1="68.75%" y1="134" x2="68.75%" y2="140"/><line x1="75%" y1="134" x2="75%" y2="146"/><line x1="81.25%" y1="134" x2="81.25%" y2="140"/><line x1="87.5%" y1="134" x2="87.5%" y2="140"/><line x1="93.75%" y1="134" x2="93.75%" y2="140"/><line x1="100%" y1="134" x2="100%" y2="146"/>
+              <line x1="0" y1="176" x2="0" y2="188"/><line x1="6.25%" y1="176" x2="6.25%" y2="182"/><line x1="12.5%" y1="176" x2="12.5%" y2="182"/><line x1="18.75%" y1="176" x2="18.75%" y2="182"/><line x1="25%" y1="176" x2="25%" y2="188"/><line x1="31.25%" y1="176" x2="31.25%" y2="182"/><line x1="37.5%" y1="176" x2="37.5%" y2="182"/><line x1="43.75%" y1="176" x2="43.75%" y2="182"/><line x1="50%" y1="176" x2="50%" y2="188"/><line x1="56.25%" y1="176" x2="56.25%" y2="182"/><line x1="62.5%" y1="176" x2="62.5%" y2="182"/><line x1="68.75%" y1="176" x2="68.75%" y2="182"/><line x1="75%" y1="176" x2="75%" y2="188"/><line x1="81.25%" y1="176" x2="81.25%" y2="182"/><line x1="87.5%" y1="176" x2="87.5%" y2="182"/><line x1="93.75%" y1="176" x2="93.75%" y2="182"/><line x1="100%" y1="176" x2="100%" y2="188"/>
             </g>
-            <g class="chart__scale"><text x="0" y="166">0</text><text x="25%" y="166" text-anchor="middle">80</text><text x="50%" y="166" text-anchor="middle">160</text><text x="75%" y="166" text-anchor="middle">240</text><text x="100%" y="166" text-anchor="end">320 ms</text></g>
+            <g class="chart__scale"><text x="0" y="208">0</text><text x="25%" y="208" text-anchor="middle">80</text><text x="50%" y="208" text-anchor="middle">160</text><text x="75%" y="208" text-anchor="middle">240</text><text x="100%" y="208" text-anchor="end">320 ms</text></g>
           </svg>
         </figure>
 
@@ -166,7 +168,7 @@
       </div>
       <div class="method">
         <p>One run each, 2026-12-25. Linux x86_64, Ryzen AI 9 HX 370, Radeon 890M, headless Sway with GPU rendering, Docker Zulip <code>13.5-0</code>, 210 messages. Zulip Desktop 5.14.3 on <code>electron45-bin</code> 45.8.2.</p>
-        <p>Piluz launched to its login window on a new profile, Zulip Desktop to its signed-in window. Piluz had a 2-message Conversation open, Zulip Desktop its Inbox. Source: <a href="https://github.com/lautalom/piluz#footprint">README.md</a>.</p>
+        <p>Piluz launched on a new profile. Once connected, it had a 2-message Conversation open, Zulip Desktop its Inbox. Source: <a href="https://github.com/lautalom/piluz#footprint">README.md</a>.</p>
       </div>
     </div>
   </section>
@@ -178,7 +180,7 @@
         <p class="lead">Network, sync, SQLite storage, and GPU rendering stay behind checked crate boundaries.</p>
       </div>
       <figure class="map cut graphite" data-map>
-        <svg class="map__svg" viewBox="0 -4 1250 496" role="group" aria-label="Crate map. Each arrow runs from a crate to a crate that imports it.">
+        <svg class="map__svg" viewBox="0 -4 1250 544" role="group" aria-label="Crate map. Each arrow runs from a crate to a crate that imports it.">
           <g class="map__edges" aria-hidden="true">
             <path data-edge="zapi zsync" d="M200 64H640M632 59l8 5l-8 5"/>
             <path data-edge="zapi zmodel" d="M200 84H238l8 8V180l8 8H292M284 183l8 5l-8 5"/>
@@ -193,7 +195,7 @@
             <path data-edge="zmodel app" d="M392 232V256l8 8H1028M1020 259l8 5l-8 5"/>
             <path data-edge="zui app" d="M860 328H1028M1020 323l8 5l-8 5"/>
             <path data-edge="zrender app" d="M100 360V384l8 8H1028M1020 387l8 5l-8 5"/>
-            <path data-edge="zplatform app" d="M860 456H1028M1020 451l8 5l-8 5"/>
+            <path data-edge="zplatform app" d="M860 504H1028M1020 499l8 5l-8 5"/>
           </g>
           <a class="map__node" data-crate="zapi" href="https://github.com/lautalom/piluz/tree/main/crates/zapi" aria-label="zapi, imported by zsync, zmodel and app"><path d="M12 40H200V92l-12 12H0V52Z"/><text x="18" y="79">zapi</text><text class="map__tag" x="182" y="78" text-anchor="end">HTTP</text></a>
           <a class="map__node" data-crate="zrender" href="https://github.com/lautalom/piluz/tree/main/crates/zrender" aria-label="zrender, imported by zmodel, zui and app"><path d="M12 296H200V348l-12 12H0V308Z"/><text x="18" y="335">zrender</text><text class="map__tag" x="182" y="334" text-anchor="end">HTML</text></a>
@@ -201,10 +203,11 @@
           <a class="map__node" data-crate="zsync" href="https://github.com/lautalom/piluz/tree/main/crates/zsync" aria-label="zsync, imports zapi and zmodel, imported by app"><path d="M652 40H860V92l-12 12H640V52Z"/><text x="658" y="79">zsync</text><text class="map__tag" x="842" y="78" text-anchor="end">Events</text></a>
           <a class="map__node" data-crate="zstore" href="https://github.com/lautalom/piluz/tree/main/crates/zstore" aria-label="zstore, imports zmodel, imported by app"><path d="M652 168H860V220l-12 12H640V180Z"/><text x="658" y="207">zstore</text><text class="map__tag" x="842" y="206" text-anchor="end">SQLite</text></a>
           <a class="map__node" data-crate="zui" href="https://github.com/lautalom/piluz/tree/main/crates/zui" aria-label="zui, imports zmodel and zrender, imported by app"><path d="M652 296H860V348l-12 12H640V308Z"/><text x="658" y="335">zui</text><text class="map__tag" x="842" y="334" text-anchor="end">Rune</text></a>
-          <a class="map__node" data-crate="zplatform" href="https://github.com/lautalom/piluz/tree/main/crates/zplatform" aria-label="zplatform, imported by app"><path d="M652 424H860V476l-12 12H640V436Z"/><text x="658" y="463">zplatform</text><text class="map__tag" x="842" y="462" text-anchor="end">Keychain</text></a>
-          <a class="map__node" data-crate="app" href="https://github.com/lautalom/piluz/tree/main/crates/app" aria-label="app, imports the other seven crates"><path d="M1040 40H1248V476l-12 12H1028V52Z"/><text x="1138" y="260" text-anchor="middle">app</text><text class="map__tag" x="1138" y="286" text-anchor="middle">Binary</text></a>
+          <a class="map__node" data-crate="zplatform" href="https://github.com/lautalom/piluz/tree/main/crates/zplatform" aria-label="zplatform, imported by app"><path d="M652 472H860V524l-12 12H640V484Z"/><text x="658" y="511">zplatform</text><text class="map__tag" x="842" y="510" text-anchor="end">Keychain</text></a>
+          <a class="map__node" data-crate="app" href="https://github.com/lautalom/piluz/tree/main/crates/app" aria-label="app, imports the other seven crates"><path d="M1040 40H1248V524l-12 12H1028V52Z"/><text x="1138" y="284" text-anchor="middle">app</text><text class="map__tag" x="1138" y="310" text-anchor="middle">Binary</text></a>
         </svg>
         <figcaption class="map__notes">
+          <p>Arrows point to the crate that imports.</p>
           <p><code>unsafe_code = "forbid"</code> everywhere</p>
           <p><code>zapi</code> without Rune or SQLite</p>
           <p><code>zui</code> without network or SQLite</p>
@@ -225,21 +228,21 @@
 
   <section class="screens" id="screens" aria-labelledby="screens-title" data-switch>
     <div class="container">
-      <h2 id="screens-title">Built for daily threads</h2>
+      <h2 id="screens-title">Channels, direct messages and unreads</h2>
       <div class="stage">
         <div class="tray" role="tablist" aria-label="Screens">
-          <button class="key" type="button" role="tab" id="tab-channels" aria-controls="panel-channels" aria-selected="true">Channels</button>
-          <button class="key" type="button" role="tab" id="tab-inbox" aria-controls="panel-inbox" aria-selected="false" tabindex="-1">Direct messages</button>
+          <button class="key" type="button" role="tab" id="tab-channels" aria-controls="panel-channels" aria-selected="false" tabindex="-1">Channels</button>
+          <button class="key" type="button" role="tab" id="tab-inbox" aria-controls="panel-inbox" aria-selected="true">Direct messages</button>
           <button class="key" type="button" role="tab" id="tab-unread" aria-controls="panel-unread" aria-selected="false" tabindex="-1">Unread</button>
           <button class="key" type="button" role="tab" id="tab-browse" aria-controls="panel-browse" aria-selected="false" tabindex="-1">Browse channels</button>
         </div>
       <figure class="screen frame cut graphite" id="panel-channels" role="tabpanel" aria-labelledby="tab-channels">
-        <div class="shot" data-slot="screen-channels" data-kind="product" data-alt="A channel open in Piluz"><img src="assets/screen-daily.png" width="2048" height="1360" loading="lazy" alt="Channel view: organization rail, folded topics under #general and #design, and a message with display math"></div>
-        <figcaption class="screen__note"><h3>Channels</h3><p>Organizations in one rail, folded topics, unread counts, display math.</p></figcaption>
+        <div class="shot shot--channels" data-slot="screen-channels" data-kind="product" data-alt="A channel open in Piluz"><img src="assets/screen-daily.png" width="2048" height="1360" loading="lazy" alt="Channel view: organization rail, topics with unread counts under #general and #design, and a message with display math"></div>
+        <figcaption class="screen__note"><h3>Channels</h3><p>Organizations in one rail, unread counts, display math.</p></figcaption>
       </figure>
       <figure class="screen frame cut graphite" id="panel-inbox" role="tabpanel" aria-labelledby="tab-inbox">
-        <div class="shot" data-slot="screen-inbox" data-kind="product" data-alt="The direct message inbox in Piluz"><img src="assets/screen-inbox.png" width="2048" height="1360" loading="lazy" alt="Inbox view: a list of direct messages with avatars and presence beside an open conversation"></div>
-        <figcaption class="screen__note"><h3>Direct messages</h3><p>Split inbox, round avatars, live presence, cached previews.</p></figcaption>
+        <div class="shot shot--inbox" data-slot="screen-inbox" data-kind="product" data-alt="The direct message inbox in Piluz"><img src="assets/screen-inbox.png" width="2048" height="1360" loading="lazy" alt="Inbox view: a list of direct messages with avatars and presence beside an open conversation"></div>
+        <figcaption class="screen__note"><h3>Direct messages</h3><p>Split inbox, live presence, cached previews.</p></figcaption>
       </figure>
       <figure class="screen frame cut graphite" id="panel-unread" role="tabpanel" aria-labelledby="tab-unread">
         <div class="shot shot--unread" data-slot="screen-unread" data-kind="product" data-alt="The unread view in Piluz"><img src="assets/screen-unread.png" width="2048" height="1360" loading="lazy" alt="Unread view: five conversations with their unread counts and a Mark read button on each"></div>
@@ -247,7 +250,7 @@
       </figure>
       <figure class="screen frame cut graphite" id="panel-browse" role="tabpanel" aria-labelledby="tab-browse">
         <div class="shot shot--browse" data-slot="screen-browse" data-kind="product" data-alt="The channel browser in Piluz"><img src="assets/screen-channels.png" width="2048" height="1360" loading="lazy" alt="Browse channels dialog: channels with Join, Mute and Leave buttons and a confirmation before leaving a private one"></div>
-        <figcaption class="screen__note"><h3>Browse channels</h3><p>Search, join, mute and leave inside the app.</p></figcaption>
+        <figcaption class="screen__note"><h3>Browse channels</h3><p>Search, join, mute and leave.</p></figcaption>
       </figure>
       </div>
     </div>
@@ -256,18 +259,19 @@
   <section class="install" id="install" aria-labelledby="install-title">
     <div class="container install__grid">
       <div class="install__text">
-        <h2 id="install-title">Install and verify</h2>
-        <p class="lead">Official downloads: github.com/<wbr>lautalom/<wbr>piluz/<wbr>releases, linked from piluz.app. Verify with SHA-256.</p>
-        <div class="cmd cut" data-copy>
-          <code data-copy-text>sha256sum -c SHA256SUMS.txt</code>
+        <h2 id="install-title">Download and verify</h2>
+        <p class="lead">Official downloads: github.com/<wbr>lautalom/<wbr>piluz/<wbr>releases, linked from piluz.app.</p>
+        <p class="cmd__os" id="cmd-os">Linux</p>
+        <div class="cmd cut" role="group" aria-labelledby="cmd-os" data-copy>
+          <code data-copy-text>sha256sum <span class="cmd__keep">--ignore-missing</span> <span class="cmd__keep">-c SHA256SUMS.txt</span></code>
           <button class="key key--compact" type="button" data-copy-key>Copy</button>
           <span class="visually-hidden" role="status" data-copy-status></span>
         </div>
-        <a class="key" href="https://github.com/lautalom/piluz/releases">See all releases</a>
+        <a class="key" href="https://github.com/lautalom/piluz/releases">All releases</a>
       </div>
       <figure class="frame cut graphite" data-demo>
-        <div class="shot shot--wide" data-slot="demo-video" data-kind="product" data-alt="Piluz and Zulip Desktop launching side by side">
-          <img src="assets/screen-inbox.png" width="2048" height="1360" loading="lazy" alt="Piluz inbox with a direct message open and presence beside each name">
+        <div class="shot shot--browse" data-slot="demo-video" data-kind="product" data-alt="Piluz and Zulip Desktop launching side by side">
+          <img src="assets/screen-channels.png" width="2048" height="1360" loading="lazy" alt="Piluz with the Browse channels dialog open over a conversation">
         </div>
         <button class="key key--compact demo__pause" type="button" data-slot-toggle="demo-video" hidden>Pause</button>
       </figure>
