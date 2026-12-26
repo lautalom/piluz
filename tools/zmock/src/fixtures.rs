@@ -33,7 +33,8 @@ pub struct RegisterOverrides {
     pub cross_realm_bots: Option<Vec<Value>>,
     /// Channels the user left.
     pub unsubscribed: Option<Vec<Value>>,
-    /// Channels the user can see but never joined.
+    /// Channels the user can see but never joined. One without `"invite_only": true` can be
+    /// subscribed to.
     pub never_subscribed: Option<Vec<Value>>,
     /// Custom emoji objects, active or deactivated, each with an `id`.
     pub realm_emoji: Option<Vec<Value>>,

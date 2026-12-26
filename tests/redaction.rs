@@ -17,11 +17,11 @@ use zapi::{
 use zmodel::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionState, ConversationKey,
     CrossOrgHit, DmPreview, DraftKey, DraftText, EditMessageState, Effect, LocalMessageUpdate,
-    MessageId, MessageView, ModelInput, SendState, UiAction, UserId, UserPresence, UserSummary,
-    parse_search_query, reduce,
+    MessageId, MessageView, ModelInput, QueueReset, SendState, SidebarChange, UiAction, UserId,
+    UserPresence, UserSummary, parse_search_query, reduce,
 };
 use zplatform::logging::{TRUNCATED, build_redacting_subscriber, make_redacting_writer};
-use zstore::StoredMessage;
+use zstore::{AccountIndexEntry, StoredMessage};
 
 const API_KEY: &str = "abcdEFGH1234ijklMNOP5678qrstUVWX";
 const OTP_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -935,8 +935,181 @@ fn presence_names_nobody_in_the_log() -> Result<(), serde_json::Error> {
     let input = ModelInput::PresenceUpdated {
         account: AccountId("acct-1".to_owned()),
         presences: [(UserId(7), seen)].into(),
-        server_timestamp: Some(1_700_000_200),
+        server_timestamp: Some(1_700_000_200.5),
     };
     assert_debug_and_log_clean(&input, &forbidden, "presences_len: 1");
     Ok(())
+}
+
+#[test]
+fn organization_icon_urls_never_reach_the_log() -> Result<(), serde_json::Error> {
+    const ICON: &str = "https://icons.zune.test/user_avatars/2/realm/a1b2c3.png?sig=SIGVALUE1";
+    let forbidden = ["icons.zune.test", "a1b2c3", "SIGVALUE1", "user_avatars"];
+    let settings: zapi::ServerSettings = serde_json::from_value(serde_json::json!({
+        "realm_url": "https://zune.test", "realm_icon": ICON
+    }))?;
+    assert_debug_and_log_clean(&settings, &forbidden, "has_realm_icon: true");
+    let register: zapi::RegisterResponse = serde_json::from_value(serde_json::json!({
+        "last_event_id": -1, "realm_icon_url": ICON, "realm_icon_source": "U"
+    }))?;
+    assert_debug_and_log_clean(&register, &forbidden, "has_realm_icon: true");
+
+    let mut acct = AccountState::new(AccountId("acct-1".to_owned()), "https://zune.test");
+    acct.apply_register(&register);
+    assert_eq!(acct.realm_icon_url.as_deref(), Some(ICON));
+    assert_debug_and_log_clean(&acct, &forbidden, "has_realm_icon: true");
+    let reset = ModelInput::QueueReset(QueueReset {
+        account: acct.id.clone(),
+        register: Box::new(register.clone()),
+        planned_replacement: false,
+    });
+    assert_debug_and_log_clean(&reset, &forbidden, "QueueReset");
+    let registered = zsync::SyncSignal::Registered {
+        response: Box::new(register),
+        planned_replacement: false,
+    };
+    assert_debug_and_log_clean(&registered, &forbidden, "Registered");
+
+    let event: ZulipEvent = serde_json::from_value(serde_json::json!({
+        "type": "realm", "op": "update_dict", "property": "icon",
+        "data": {"icon_url": ICON, "icon_source": "U"}
+    }))?;
+    assert_debug_and_log_clean(&event, &forbidden, "Realm");
+    let ZulipEvent::Realm(raw) = event else {
+        panic!("not a realm event");
+    };
+    let update = raw.parse_realm_icon().expect("the update parses");
+    assert_debug_and_log_clean(&update, &forbidden, "has_url: true");
+
+    let entry = AccountIndexEntry {
+        account_id: AccountId("acct-1".to_owned()),
+        realm_url: "https://zune.test/".to_owned(),
+        display_name: "Owner".to_owned(),
+        user_id: UserId(7),
+        realm_icon_url: Some(ICON.to_owned()),
+    };
+    assert_debug_and_log_clean(&entry, &forbidden, "has_realm_icon: true");
+    Ok(())
+}
+
+#[test]
+fn channel_descriptions_never_reach_the_log() -> Result<(), serde_json::Error> {
+    let forbidden = ["swordfish", "launch"];
+    let raw = serde_json::json!({
+        "stream_id": 5, "name": "ops", "description": "launch codes: swordfish"
+    });
+    let dto: zapi::SubscriptionDto = serde_json::from_value(raw.clone())?;
+    assert_debug_and_log_clean(&dto, &forbidden, "description_len: 23");
+    let register: zapi::RegisterResponse = serde_json::from_value(serde_json::json!({
+        "last_event_id": -1, "subscriptions": [raw]
+    }))?;
+    assert_debug_and_log_clean(&register, &forbidden, "description_len: 23");
+    let mut acct = AccountState::new(AccountId("acct-1".to_owned()), "https://zune.test");
+    acct.apply_register(&register);
+    let channel = &acct.channels[&ChannelId(5)];
+    assert_eq!(channel.description, "launch codes: swordfish");
+    assert_debug_and_log_clean(channel, &forbidden, "description_len: 23");
+    assert_debug_and_log_clean(&acct, &forbidden, "description_len: 23");
+    let persist = Effect::PersistSidebarChange {
+        account: acct.id.clone(),
+        change: SidebarChange::UpsertChannel(channel.clone()),
+    };
+    assert_debug_and_log_clean(&persist, &forbidden, "UpsertChannel");
+
+    for body in [
+        serde_json::json!({"op": "create", "streams": [raw]}),
+        serde_json::json!({"op": "update", "stream_id": 5, "name": "ops",
+            "property": "description", "value": "launch codes: swordfish"}),
+    ] {
+        let mut body = body;
+        body["type"] = serde_json::json!("stream");
+        let event: ZulipEvent = serde_json::from_value(body)?;
+        assert_debug_and_log_clean(&event, &forbidden, "Stream");
+        let ZulipEvent::Stream(raw) = event else {
+            panic!("not a stream event");
+        };
+        let parsed = raw.parse_stream().expect("both events parse");
+        assert_debug_and_log_clean(&parsed, &forbidden, "description_len: 23");
+    }
+    Ok(())
+}
+
+/// Private Channels have names that say what they are about.
+#[test]
+fn channel_changes_never_name_the_channel_in_the_log() {
+    use zsync::{SyncCommand, SyncSignal};
+
+    let account = || AccountId("acct-1".to_owned());
+    let name = || "swordfish-merger".to_owned();
+    let channel_id = ChannelId(5);
+    let failed = || Err::<(), _>("HTTP 400".to_owned());
+    let with_name: [&dyn std::fmt::Debug; 4] = [
+        &SyncCommand::SubscribeChannel {
+            channel_id,
+            name: name(),
+        },
+        &SyncCommand::UnsubscribeChannel {
+            channel_id,
+            name: name(),
+        },
+        &Effect::SubscribeChannel {
+            account: account(),
+            channel_id,
+            name: name(),
+        },
+        &Effect::UnsubscribeChannel {
+            account: account(),
+            channel_id,
+            name: name(),
+        },
+    ];
+    for value in with_name {
+        assert_debug_and_log_clean(value, &["swordfish", "merger"], "name_len: 16");
+    }
+    let without_name: [&dyn std::fmt::Debug; 9] = [
+        &SyncCommand::SetChannelMuted {
+            channel_id,
+            muted: true,
+            previous_muted: false,
+        },
+        &SyncSignal::ChannelSubscriptionFinished {
+            channel_id,
+            subscribed: true,
+            result: failed(),
+        },
+        &SyncSignal::ChannelMuteUpdated {
+            channel_id,
+            previous_muted: false,
+            result: failed(),
+        },
+        &Effect::SetChannelMuted {
+            account: account(),
+            channel_id,
+            muted: true,
+            previous_muted: false,
+        },
+        &UiAction::SubscribeChannel(channel_id),
+        &UiAction::UnsubscribeChannel(channel_id),
+        &UiAction::SetChannelMuted {
+            channel_id,
+            muted: true,
+        },
+        &ModelInput::ChannelSubscriptionFinished {
+            account: account(),
+            channel_id,
+            subscribed: false,
+            result: failed(),
+        },
+        &ModelInput::ChannelMuteUpdated {
+            account: account(),
+            channel_id,
+            previous_muted: true,
+            result: failed(),
+        },
+    ];
+    for value in without_name {
+        assert_debug_and_log_clean(value, &["swordfish"], "ChannelId(5)");
+    }
+    let dms = ModelInput::RecentDmsFailed { account: account() };
+    assert_debug_and_log_clean(&dms, &["swordfish"], "acct-1");
 }

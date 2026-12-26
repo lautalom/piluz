@@ -2,7 +2,8 @@
 //!
 //! Each Account gets `<data_dir>/accounts/<account_id>.sqlite3` in WAL mode and a media cache
 //! under `<data_dir>/media/<account_id>/`. A small non-secret `<data_dir>/accounts.json` lists
-//! the Accounts. API keys and passwords are never written here; they live in the OS keychain.
+//! the Accounts, and `<data_dir>/settings.json` holds the settings that belong to no Account. API
+//! keys and passwords are never written here; they live in the OS keychain.
 //!
 //! On Unix `accounts/` and `media/` are 0700 and every file Piluz writes is 0600. Opening or
 //! saving also tightens the ones an older version left readable. A data directory that Piluz
@@ -12,6 +13,7 @@
 mod index;
 mod media;
 mod private;
+mod settings;
 mod sha256;
 mod sidebar;
 mod store;
@@ -28,6 +30,7 @@ use zmodel::{
 
 pub use index::{AccountIndex, AccountIndexEntry};
 pub use media::{DEFAULT_MEDIA_CAPACITY_BYTES, MediaCache};
+pub use settings::AppSettings;
 pub use sha256::{sha256, sha256_hex};
 pub use store::{
     AccountStore, CACHE_SIZE_KIB, DEFAULT_MAX_CACHED_MESSAGES, DRAFT_DEBOUNCE, SCHEMA_VERSION,

@@ -93,6 +93,12 @@ pub struct MockConfig {
     /// Makes `POST /register` report that presence is disabled. False keeps the fixture's value,
     /// or false. The presence endpoint answers either way.
     pub realm_presence_disabled: bool,
+    /// The Organization's logo, in `POST /register` as `realm_icon_url` and in
+    /// `GET /server_settings` as `realm_icon`. `None` keeps the fixture's, or leaves both out.
+    pub realm_icon_url: Option<String>,
+    /// `realm_icon_source` in the `POST /register` body: `U` for an upload, `G` for Gravatar.
+    /// `None` keeps the fixture's, or leaves it out.
+    pub realm_icon_source: Option<String>,
     /// Replaces the value in the `POST /register` body. `None` keeps the fixture's, or 200.
     pub server_presence_offline_threshold_seconds: Option<u64>,
     /// Replaces the value in the `POST /register` body. `None` keeps the fixture's, or 60.
@@ -114,6 +120,8 @@ impl MockConfig {
             poll_wait: Duration::from_secs(2),
             external_authentication_methods: Vec::new(),
             realm_presence_disabled: false,
+            realm_icon_url: None,
+            realm_icon_source: None,
             server_presence_offline_threshold_seconds: None,
             server_presence_ping_interval_seconds: None,
             fixtures: Fixtures::default(),
@@ -417,6 +425,28 @@ impl MockServer {
         self.broadcast_event(json!({"type": "realm_user", "op": op, "person": person}));
     }
 
+    /// Adds a Channel that the mock user can see and is not subscribed to, and queues `stream` with
+    /// `op: "create"`. Later registrations list it under `never_subscribed`, and
+    /// `POST /users/me/subscriptions` accepts it unless it is `invite_only`.
+    pub fn add_channel(&self, channel_id: u64, name: &str, description: &str, invite_only: bool) {
+        self.mutate(|st| st.add_channel(channel_id, name, description, invite_only));
+    }
+
+    /// Changes the Organization's logo and queues the `realm` event for it. Later registrations
+    /// report it.
+    pub fn set_realm_icon(&self, icon_url: &str, icon_source: &str) {
+        self.mutate(|st| {
+            st.config.realm_icon_url = Some(icon_url.to_owned());
+            st.config.realm_icon_source = Some(icon_source.to_owned());
+            st.broadcast(&json!({
+                "type": "realm",
+                "op": "update_dict",
+                "property": "icon",
+                "data": {"icon_url": icon_url, "icon_source": icon_source},
+            }));
+        });
+    }
+
     /// Queues `stream` with `op: "create"` for one Channel.
     pub fn create_channel(&self, channel_id: u64, name: &str) {
         self.broadcast_event(json!({
@@ -589,6 +619,12 @@ impl MockServer {
             st.broadcast_presence(user_id, presence);
             update_id
         })
+    }
+
+    /// Forgets when everybody was seen and starts `presence_last_update_id` over, as a server with
+    /// a new database would.
+    pub fn forget_presence(&self) {
+        self.shared.lock().forget_presence();
     }
 
     /// Every `POST /users/me/presence` that was answered, oldest first. Faulted ones are not

@@ -6,14 +6,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use app::{AppHost, derive_account_id};
 use rune::{Env, Runtime};
 use zmock::{FEATURE_LEVEL_13_5, Fault, MockConfig, MockServer};
 use zmodel::{
     AccountId, AccountState, ActiveView, ChannelId, ConnectionState, ConversationKey, DraftKey,
-    DraftText, MESSAGE_WINDOW_CAPACITY, MessageId, UiAction, UserId, UserSummary, VisibilityPolicy,
+    DraftText, MESSAGE_WINDOW_CAPACITY, MessageId, PresenceStatus, UiAction, UserId, UserSummary,
+    VisibilityPolicy,
 };
 use zplatform::{MemorySecretStore, PlatformError, SecretStore};
 use zstore::{
@@ -507,6 +508,15 @@ fn refused_flag_and_visibility_changes_are_undone() {
     );
     refused(
         &mut host,
+        "/api/v1/users/me/subscriptions/properties",
+        UiAction::SetChannelMuted {
+            channel_id: CHANNEL,
+            muted: true,
+        },
+        |h| active(h).channels[&CHANNEL].muted && active(h).unread.is_channel_muted(CHANNEL),
+    );
+    refused(
+        &mut host,
         "/api/v1/messages/flags/narrow",
         UiAction::MarkChannelRead(CHANNEL),
         |h| h.view.sidebar.channels[0].unread == 0,
@@ -520,6 +530,79 @@ fn refused_flag_and_visibility_changes_are_undone() {
     assert_eq!(active(&host).write_error, None);
     assert_eq!(host.view.sidebar.channels[0].unread, 0);
     assert!(host.view.conversation.messages[0].starred);
+}
+
+#[test]
+fn channels_are_muted_joined_and_left() {
+    const DESIGN: ChannelId = ChannelId(30);
+    let (bench, _) = Bench::new(2);
+    bench
+        .server
+        .add_channel(DESIGN.0, "design", "Pixels", false);
+    let (mut host, id) = bench.connect();
+    let is_subscribed = |h: &AppHost| active(h).channels[&DESIGN].subscribed;
+    assert_eq!(active(&host).channels[&DESIGN].description, "Pixels");
+    assert!(!is_subscribed(&host));
+    act(&mut host, UiAction::SubscribeChannel(DESIGN));
+    wait(&mut host, "the subscription", is_subscribed);
+
+    let mute = |channel_id, muted| UiAction::SetChannelMuted { channel_id, muted };
+    act(&mut host, mute(DESIGN, true));
+    act(&mut host, mute(CHANNEL, true));
+    act(&mut host, mute(CHANNEL, false));
+    poll_for(&mut host, Duration::from_millis(300));
+    assert!(active(&host).channels[&DESIGN].muted);
+    assert!(!active(&host).channels[&CHANNEL].muted);
+
+    act(&mut host, UiAction::UnsubscribeChannel(DESIGN));
+    wait(&mut host, "leaving", |h| !is_subscribed(h));
+    assert_eq!(active(&host).write_error, None);
+
+    bench
+        .server
+        .push_fault_for("/api/v1/users/me/subscriptions", Fault::Status(400));
+    act(&mut host, UiAction::SubscribeChannel(DESIGN));
+    wait(&mut host, "the refusal", |h| {
+        active(h).write_error.is_some()
+    });
+    assert!(!is_subscribed(&host));
+    drop(host);
+    let snap = bench.store(&id).load_sidebar_snapshot().expect("snapshot");
+    let muted = |id: ChannelId| snap.channels.iter().find(|c| c.id == id).map(|c| c.muted);
+    assert_eq!((muted(DESIGN), muted(CHANNEL)), (Some(true), Some(false)));
+}
+
+/// The host's clock counts from its start, while the server names times since the epoch.
+#[test]
+fn presence_compares_the_clocks_of_the_host_and_the_server() {
+    let (bench, _) = Bench::new(1);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs() as i64;
+    let seen = |active: i64, idle: i64| zapi::UserPresenceDto {
+        active_timestamp: Some(active),
+        idle_timestamp: Some(idle),
+    };
+    bench.server.set_presence(FRIEND, seen(now - 3, now - 3));
+    bench.server.set_presence(12, seen(now - 900, now - 3));
+    bench.server.set_presence(13, seen(now - 900, now - 900));
+    let (host, _) = bench.connect();
+    let now_ms = host.app_state.now_ms;
+    assert!((1..TIMEOUT.as_millis() as u64).contains(&now_ms));
+    for (user, status) in [
+        (FRIEND, PresenceStatus::Online),
+        (12, PresenceStatus::Idle),
+        (13, PresenceStatus::Offline),
+        (ME, PresenceStatus::Online),
+    ] {
+        assert_eq!(
+            active(&host).presence_status(UserId(user), now_ms),
+            status,
+            "user {user}, offset {:?}",
+            active(&host).server_clock_offset_secs
+        );
+    }
 }
 
 #[test]
@@ -598,6 +681,7 @@ fn entry(id: &AccountId, realm_url: &str, user_id: u64) -> AccountIndexEntry {
         realm_url: realm_url.to_owned(),
         display_name: "Owner".to_owned(),
         user_id: UserId(user_id),
+        realm_icon_url: None,
     }
 }
 

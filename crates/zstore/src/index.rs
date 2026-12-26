@@ -1,5 +1,6 @@
 //! The non-secret Account list, `<data_dir>/accounts.json`.
 
+use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -9,14 +10,31 @@ use zmodel::{AccountId, UserId};
 
 use crate::{StoreError, private, validate_account_id};
 
-/// One Account as recorded on disk. Holds no API key, password, or email address.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One Account as recorded on disk. Holds no API key, password, or email address. `Debug` says
+/// whether there is a `realm_icon_url` and leaves out the URL.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountIndexEntry {
     pub account_id: AccountId,
     /// Canonical Organization URL.
     pub realm_url: String,
     pub display_name: String,
     pub user_id: UserId,
+    /// The Organization's logo as in [`zmodel::AccountState::realm_icon_url`], to show before the
+    /// first connection. Left out of the file while there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realm_icon_url: Option<String>,
+}
+
+impl fmt::Debug for AccountIndexEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountIndexEntry")
+            .field("account_id", &self.account_id)
+            .field("realm_url", &self.realm_url)
+            .field("display_name", &self.display_name)
+            .field("user_id", &self.user_id)
+            .field("has_realm_icon", &self.realm_icon_url.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -162,6 +180,7 @@ mod tests {
             realm_url: "https://chat.zune.test/".to_owned(),
             display_name: "Owner One".to_owned(),
             user_id: UserId(8),
+            realm_icon_url: None,
         })?;
         index.save()?;
         let loaded = AccountIndex::load(dir.path())?;
@@ -173,6 +192,7 @@ mod tests {
                     realm_url: String::new(),
                     display_name: String::new(),
                     user_id: UserId(1),
+                    realm_icon_url: None,
                 })
                 .is_err()
         );
@@ -185,6 +205,7 @@ mod tests {
             realm_url: realm_url.to_owned(),
             display_name: display_name.to_owned(),
             user_id: UserId(user_id),
+            realm_icon_url: None,
         }
     }
 
@@ -303,6 +324,24 @@ mod tests {
         assert!(index.pending_removals().is_empty());
         index.save()?;
         assert_eq!(fs::read_to_string(&file)?, old);
+        Ok(())
+    }
+
+    #[test]
+    fn an_organization_icon_round_trips_and_stays_out_of_debug() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let with_icon = AccountIndexEntry {
+            realm_icon_url: Some("/user_avatars/2/realm/icon.png?version=3".to_owned()),
+            ..entry("a1", "https://a.test/", 7, "Owner")
+        };
+        let mut index = AccountIndex::load(dir.path())?;
+        index.upsert(with_icon.clone())?;
+        index.save()?;
+        let loaded = AccountIndex::load(dir.path())?;
+        assert_eq!(loaded.entries(), std::slice::from_ref(&with_icon));
+        let debug = format!("{loaded:?}");
+        assert!(debug.contains("has_realm_icon: true"), "{debug}");
+        assert!(!debug.contains("icon.png"), "{debug}");
         Ok(())
     }
 

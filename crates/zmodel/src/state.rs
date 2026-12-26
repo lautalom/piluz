@@ -109,6 +109,23 @@ pub(crate) fn server_time_secs(timestamp: f64) -> Option<i64> {
         .then_some(timestamp as i64)
 }
 
+/// [`AppState::now_ms`] in whole seconds.
+fn whole_secs(now_ms: u64) -> i64 {
+    i64::try_from(now_ms / 1000).unwrap_or(i64::MAX)
+}
+
+/// The Organization's icon URL if somebody uploaded that icon, from the `url` and `source` the
+/// server sent. `source` is `U` for an upload and `G` for a Gravatar image generated from the
+/// Organization's email address. Without a `source`, a URL on gravatar.com counts as generated.
+pub fn custom_realm_icon(url: Option<&str>, source: Option<&str>) -> Option<String> {
+    let url = url.map(str::trim).filter(|url| !url.is_empty())?;
+    let uploaded = match source.map(str::trim).filter(|source| !source.is_empty()) {
+        Some(source) => source == "U",
+        None => !zapi::is_gravatar_url(url),
+    };
+    uploaded.then(|| url.to_owned())
+}
+
 /// `Debug` says whether there is an avatar, never its URL.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserSummary {
@@ -154,7 +171,8 @@ impl UserSummary {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A Channel the user can see. `Debug` prints the length of the description.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelSummary {
     pub id: ChannelId,
     pub name: String,
@@ -164,6 +182,27 @@ pub struct ChannelSummary {
     pub muted: bool,
     pub pinned: bool,
     pub color: Option<String>,
+    /// The Markdown source. The cache does not hold it, so it is empty until `/register`.
+    #[serde(default)]
+    pub description: String,
+    /// The Channel is private. Like `description`, not in the cache.
+    #[serde(default)]
+    pub invite_only: bool,
+}
+
+impl fmt::Debug for ChannelSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChannelSummary")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("subscribed", &self.subscribed)
+            .field("muted", &self.muted)
+            .field("pinned", &self.pinned)
+            .field("color", &self.color)
+            .field("description_len", &self.description.len())
+            .field("invite_only", &self.invite_only)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -790,13 +829,18 @@ pub struct CrossOrgHit {
     pub message: MessageView,
 }
 
-/// Everything the client knows about one Account.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Everything the client knows about one Account. `Debug` says whether there is a
+/// `realm_icon_url` and leaves out the URL.
+#[derive(Clone, PartialEq, Eq)]
 pub struct AccountState {
     pub id: AccountId,
     /// Canonical Organization URL.
     pub realm_url: String,
     pub realm_name: String,
+    /// The logo the Organization uploaded, as sent by the server, so usually relative to
+    /// `realm_url`; see [`AccountState::resolved_realm_icon_url`]. `None` while the Organization
+    /// has the generated Gravatar image, per [`custom_realm_icon`].
+    pub realm_icon_url: Option<String>,
     pub user_id: Option<UserId>,
     pub feature_level: u32,
     pub connection: ConnectionState,
@@ -853,6 +897,11 @@ pub struct AccountState {
     /// Channels whose Topic list is being fetched. The supervisor drops these fetches when it
     /// replaces its queue.
     pub(crate) topics_pending: BTreeSet<ChannelId>,
+    /// The newest Direct Messages were asked for and have not arrived. When that fetch failed or
+    /// was dropped, they are asked for again on the next change to
+    /// [`ConnectionState::Connected`], by [`crate::UiAction::RetryFailedFetches`], or on the next
+    /// queue.
+    pub recent_dms_stale: bool,
     /// Pages on their way and the events to replay over them.
     pub(crate) page_fetches: PageFetches,
     /// `feed_messages` holds offline search results from the local cache.
@@ -868,6 +917,9 @@ pub struct AccountState {
     /// Topic visibility changes the server has not confirmed yet, by Channel and lowercased
     /// Topic.
     pub(crate) policy_writes: BTreeMap<(ChannelId, String), PendingWrites<VisibilityPolicy>>,
+    /// Channel mute changes the server has not confirmed yet. The value is whether the Channel
+    /// was muted.
+    pub(crate) channel_mute_writes: BTreeMap<ChannelId, PendingWrites<bool>>,
     /// Mark messages read as they are shown. Persisted per Account.
     pub auto_mark_read: bool,
     pub drafts: BTreeMap<DraftKey, DraftText>,
@@ -907,9 +959,138 @@ pub struct AccountState {
     pub presence_offline_threshold_secs: u64,
     /// The Organization turned presence off.
     pub presence_disabled: bool,
-    /// The server's clock minus the local one, in seconds, as of the last presence data that
-    /// named the server's time.
-    pub server_clock_offset_secs: i64,
+    /// The server's clock, in seconds since the epoch, minus `AppState::now_ms / 1000`, as of the
+    /// last presence data that named the server's time. [`AppState::now_ms`] counts from the start
+    /// of the app, so this is about the epoch time of that start. `None` until the server has
+    /// named its time.
+    pub server_clock_offset_secs: Option<i64>,
+}
+
+impl fmt::Debug for AccountState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Destructured so that a new field cannot be forgotten here.
+        let Self {
+            id,
+            realm_url,
+            realm_name,
+            realm_icon_url,
+            user_id,
+            feature_level,
+            connection,
+            last_event_id,
+            users,
+            channels,
+            archived_channels,
+            topics,
+            dm_conversations,
+            unread,
+            active_conversation,
+            active_view,
+            messages,
+            detached_from_live,
+            history_error,
+            history_retry,
+            older_asked,
+            feed_messages,
+            all_org_hits,
+            all_org_search_stale,
+            all_org_skipped,
+            feed_loading,
+            feed_generation,
+            feed_error,
+            topics_errors,
+            topics_pending,
+            recent_dms_stale,
+            page_fetches,
+            search_is_local,
+            feed_dropped,
+            starred_ids,
+            star_writes,
+            policy_writes,
+            channel_mute_writes,
+            auto_mark_read,
+            drafts,
+            send_state,
+            typing_expiry_ms,
+            typing,
+            custom_emoji,
+            max_file_upload_size_mib,
+            typing_started_wait_ms,
+            typing_stopped_wait_ms,
+            new_topic_names,
+            draft_revision,
+            editing,
+            upload_state,
+            write_error,
+            outgoing_typing,
+            presence,
+            presence_offline_threshold_secs,
+            presence_disabled,
+            server_clock_offset_secs,
+        } = self;
+        f.debug_struct("AccountState")
+            .field("id", id)
+            .field("realm_url", realm_url)
+            .field("realm_name", realm_name)
+            .field("has_realm_icon", &realm_icon_url.is_some())
+            .field("user_id", user_id)
+            .field("feature_level", feature_level)
+            .field("connection", connection)
+            .field("last_event_id", last_event_id)
+            .field("users", users)
+            .field("channels", channels)
+            .field("archived_channels", archived_channels)
+            .field("topics", topics)
+            .field("dm_conversations", dm_conversations)
+            .field("unread", unread)
+            .field("active_conversation", active_conversation)
+            .field("active_view", active_view)
+            .field("messages", messages)
+            .field("detached_from_live", detached_from_live)
+            .field("history_error", history_error)
+            .field("history_retry", history_retry)
+            .field("older_asked", older_asked)
+            .field("feed_messages", feed_messages)
+            .field("all_org_hits", all_org_hits)
+            .field("all_org_search_stale", all_org_search_stale)
+            .field("all_org_skipped", all_org_skipped)
+            .field("feed_loading", feed_loading)
+            .field("feed_generation", feed_generation)
+            .field("feed_error", feed_error)
+            .field("topics_errors", topics_errors)
+            .field("topics_pending", topics_pending)
+            .field("recent_dms_stale", recent_dms_stale)
+            .field("page_fetches", page_fetches)
+            .field("search_is_local", search_is_local)
+            .field("feed_dropped", feed_dropped)
+            .field("starred_ids", starred_ids)
+            .field("star_writes", star_writes)
+            .field("policy_writes", policy_writes)
+            .field("channel_mute_writes", channel_mute_writes)
+            .field("auto_mark_read", auto_mark_read)
+            .field("drafts", drafts)
+            .field("send_state", send_state)
+            .field("typing_expiry_ms", typing_expiry_ms)
+            .field("typing", typing)
+            .field("custom_emoji", custom_emoji)
+            .field("max_file_upload_size_mib", max_file_upload_size_mib)
+            .field("typing_started_wait_ms", typing_started_wait_ms)
+            .field("typing_stopped_wait_ms", typing_stopped_wait_ms)
+            .field("new_topic_names", new_topic_names)
+            .field("draft_revision", draft_revision)
+            .field("editing", editing)
+            .field("upload_state", upload_state)
+            .field("write_error", write_error)
+            .field("outgoing_typing", outgoing_typing)
+            .field("presence", presence)
+            .field(
+                "presence_offline_threshold_secs",
+                presence_offline_threshold_secs,
+            )
+            .field("presence_disabled", presence_disabled)
+            .field("server_clock_offset_secs", server_clock_offset_secs)
+            .finish()
+    }
 }
 
 impl AccountState {
@@ -918,6 +1099,7 @@ impl AccountState {
             id,
             realm_url: realm_url.into(),
             realm_name: String::new(),
+            realm_icon_url: None,
             user_id: None,
             feature_level: 0,
             connection: ConnectionState::Offline,
@@ -944,12 +1126,14 @@ impl AccountState {
             feed_error: None,
             topics_errors: BTreeMap::new(),
             topics_pending: BTreeSet::new(),
+            recent_dms_stale: false,
             page_fetches: PageFetches::default(),
             search_is_local: false,
             feed_dropped: BTreeSet::new(),
             starred_ids: BTreeSet::new(),
             star_writes: BTreeMap::new(),
             policy_writes: BTreeMap::new(),
+            channel_mute_writes: BTreeMap::new(),
             auto_mark_read: true,
             drafts: BTreeMap::new(),
             send_state: SendState::Idle,
@@ -968,7 +1152,7 @@ impl AccountState {
             presence: BTreeMap::new(),
             presence_offline_threshold_secs: DEFAULT_PRESENCE_OFFLINE_THRESHOLD_SECS,
             presence_disabled: false,
-            server_clock_offset_secs: 0,
+            server_clock_offset_secs: None,
         }
     }
 
@@ -1107,24 +1291,28 @@ impl AccountState {
             .unwrap_or_default()
     }
 
-    /// Whether `user_id` is around at `now_secs`, seconds since the epoch by the local clock.
+    /// Whether `user_id` is around at `now_ms`, which has to be [`AppState::now_ms`]: the server's
+    /// time is that clock plus `server_clock_offset_secs`.
     ///
     /// Everyone is offline while presence is disabled or the Account is not connected. The current
-    /// user is online until the server has said when they were last seen. A timestamp counts while
-    /// it is within `presence_offline_threshold_secs` of the server's time, on either side: one
-    /// from further in the future is as wrong as an old one.
-    pub fn presence_status(&self, user_id: UserId, now_secs: i64) -> PresenceStatus {
+    /// user is online until the server has said when they were last seen, and everyone else is
+    /// offline until it has named its time. A timestamp counts while it is within
+    /// `presence_offline_threshold_secs` of the server's time, on either side: one from further in
+    /// the future is as wrong as an old one.
+    pub fn presence_status(&self, user_id: UserId, now_ms: u64) -> PresenceStatus {
         if self.presence_disabled || self.connection != ConnectionState::Connected {
             return PresenceStatus::Offline;
         }
-        let Some(presence) = self.presence.get(&user_id) else {
+        let (Some(presence), Some(offset)) =
+            (self.presence.get(&user_id), self.server_clock_offset_secs)
+        else {
             return if self.user_id == Some(user_id) {
                 PresenceStatus::Online
             } else {
                 PresenceStatus::Offline
             };
         };
-        let server_now = now_secs.saturating_add(self.server_clock_offset_secs);
+        let server_now = whole_secs(now_ms).saturating_add(offset);
         let is_fresh = |timestamp: Option<i64>| {
             timestamp
                 .is_some_and(|t| server_now.abs_diff(t) <= self.presence_offline_threshold_secs)
@@ -1148,15 +1336,18 @@ impl AccountState {
         }
     }
 
-    /// Learns how far the server's clock is from the local one, unless either time is unknown.
-    /// `now_ms` is [`AppState::now_ms`], which is 0 before the first tick.
-    pub(crate) fn note_server_time(&mut self, server_secs: Option<i64>, now_ms: u64) {
-        if let Some(server_secs) = server_secs
-            && now_ms > 0
-        {
-            let now_secs = i64::try_from(now_ms / 1000).unwrap_or(i64::MAX);
-            self.server_clock_offset_secs = server_secs.saturating_sub(now_secs);
+    /// Learns how far the server's clock is from [`AppState::now_ms`], passed as `now_ms`. A
+    /// missing time and one that cannot be right change nothing.
+    pub(crate) fn note_server_time(&mut self, server_timestamp: Option<f64>, now_ms: u64) {
+        if let Some(server_secs) = server_timestamp.and_then(server_time_secs) {
+            self.server_clock_offset_secs = Some(server_secs.saturating_sub(whole_secs(now_ms)));
         }
+    }
+
+    /// The absolute URL of the Organization's logo. `None` without a logo and for a URL that
+    /// [`zapi::resolve_realm_url`] refuses.
+    pub fn resolved_realm_icon_url(&self) -> Option<String> {
+        zapi::resolve_realm_url(&self.realm_url, self.realm_icon_url.as_deref()?)
     }
 
     /// The absolute URL of a user's avatar. `None` for unknown users, users without one, and URLs
@@ -1183,6 +1374,10 @@ impl AccountState {
         self.last_event_id = Some(reg.last_event_id);
         if let Some(name) = &reg.realm_name {
             self.realm_name = name.clone();
+        }
+        let (icon, source) = (&reg.realm_icon_url, &reg.realm_icon_source);
+        if icon.is_some() || source.is_some() {
+            self.realm_icon_url = custom_realm_icon(icon.as_deref(), source.as_deref());
         }
         if let Some(id) = reg.user_id {
             self.user_id = Some(UserId(id));
@@ -1245,6 +1440,7 @@ impl AccountState {
         self.unread = unread;
         self.star_writes.clear();
         self.policy_writes.clear();
+        self.channel_mute_writes.clear();
         if let Some(starred) = &reg.starred_messages {
             self.starred_ids = starred.iter().copied().map(MessageId).collect();
         }
@@ -1329,6 +1525,8 @@ impl AccountState {
                 muted,
                 pinned: subscribed && dto.pin_to_top,
                 color: dto.color.clone(),
+                description: dto.description.clone(),
+                invite_only: dto.invite_only,
             },
         );
     }
@@ -1414,6 +1612,8 @@ impl AccountState {
                         muted: false,
                         pinned: false,
                         color: None,
+                        description: String::new(),
+                        invite_only: false,
                     });
                 }
             }

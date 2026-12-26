@@ -340,6 +340,8 @@ impl ReferenceServer {
             presences: None,
             presence_last_update_id: None,
             server_timestamp: None,
+            realm_icon_url: None,
+            realm_icon_source: None,
             subscriptions: Some(
                 self.channels
                     .iter()
@@ -400,6 +402,8 @@ impl ReferenceServer {
             pin_to_top: c.pinned,
             color: Some(c.color.clone()),
             is_archived: false,
+            description: String::new(),
+            invite_only: false,
         }
     }
 
@@ -1682,6 +1686,8 @@ impl Trial {
             pin_to_top: false,
             color: None,
             is_archived: false,
+            description: String::new(),
+            invite_only: false,
         };
         let by_list = self.rng.chance(70);
         if by_list {

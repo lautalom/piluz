@@ -795,6 +795,7 @@ fn seed_offline_account(data_dir: &Path) -> AccountId {
             realm_url: realm.to_owned(),
             display_name: "Crash Org".to_owned(),
             user_id: UserId(ME),
+            realm_icon_url: None,
         })
         .expect("entry");
     index.save().expect("save index");
@@ -813,6 +814,8 @@ fn seed_offline_account(data_dir: &Path) -> AccountId {
                 muted: false,
                 pinned: false,
                 color: None,
+                description: String::new(),
+                invite_only: false,
             }],
             topics: vec![(
                 CHANNEL,

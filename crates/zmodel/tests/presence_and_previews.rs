@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value, json};
 use zapi::{Anchor, MessageDto, NarrowTerm, RegisterResponse, ZulipEventEnvelope};
 use zmodel::{
-    AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionState, ConversationKey,
-    DmPreview, Effect, HistoryLoaded, MessageId, ModelInput, PresenceStatus, QueueReset, UiAction,
-    UserId, UserPresence, dm_preview_snippet, reduce,
+    AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionChanged, ConnectionState,
+    ConversationKey, DmPreview, Effect, HistoryLoaded, MessageId, ModelInput, PresenceStatus,
+    QueueReset, UiAction, UserId, UserPresence, dm_preview_snippet, reduce,
 };
 
 const REGISTER: &str = include_str!("../../../fixtures/zulip-13.5/register.json");
@@ -19,8 +19,12 @@ const ME: UserId = UserId(9);
 const ALICE: UserId = UserId(8);
 /// Known only from the unread Direct Message 14 in the fixture.
 const BOT: UserId = UserId(7);
-/// The local clock, in seconds.
+/// The server's clock, in seconds since the epoch.
 const NOW: i64 = 1_800_000_000;
+/// The model's clock, which counts from the start of the app.
+const UPTIME_MS: u64 = 5_000;
+/// The model's clock in seconds.
+const UPTIME: i64 = 5;
 
 struct Client {
     app: AppState,
@@ -38,7 +42,7 @@ impl Client {
             app: AppState {
                 accounts: vec![AccountState::new(id(), "https://chat.zune.test")],
                 active_account: Some(id()),
-                now_ms: NOW as u64 * 1000,
+                now_ms: UPTIME_MS,
             },
             next_event: 0,
         };
@@ -61,6 +65,7 @@ impl Client {
 
     fn register(&mut self, planned: bool, edit: impl FnOnce(&mut Value)) -> Vec<Effect> {
         let mut raw: Value = serde_json::from_str(REGISTER).expect("fixture");
+        raw["server_timestamp"] = json!(NOW);
         edit(&mut raw);
         let register: RegisterResponse = serde_json::from_value(raw).expect("register");
         self.run(ModelInput::QueueReset(QueueReset {
@@ -111,8 +116,35 @@ impl Client {
         })
     }
 
+    fn recent_dms_failed(&mut self) -> Vec<Effect> {
+        self.run(ModelInput::RecentDmsFailed { account: id() })
+    }
+
+    /// Opens the Conversation with Alice at message 1049 and pages back until the window has
+    /// dropped the newest messages. Returns the first message loaded.
+    fn scroll_back(&mut self) -> u64 {
+        let page = |ids: std::ops::Range<u64>| ids.map(|n| dm(n, &format!("m{n}"))).collect();
+        self.open(&alice());
+        self.history(page(1000..1050), None, true);
+        assert_eq!(self.preview(&alice()), Some((1049, "m1049")));
+        let mut first = 1000;
+        while !self.acct().detached_from_live {
+            self.history(page(first - 100..first), Some(first), false);
+            first -= 100;
+        }
+        first
+    }
+
+    fn connection(&mut self, state: ConnectionState) -> Vec<Effect> {
+        self.run(ModelInput::ConnectionChanged(ConnectionChanged {
+            account: id(),
+            state,
+        }))
+    }
+
+    /// The status of `user` as the UI asks for it.
     fn status(&self, user: UserId) -> PresenceStatus {
-        self.acct().presence_status(user, NOW)
+        self.acct().presence_status(user, self.app.now_ms)
     }
 
     fn see(&mut self, user: UserId, active: Option<i64>, idle: Option<i64>) {
@@ -265,13 +297,12 @@ fn everyone_is_offline_while_disconnected_or_with_presence_disabled() {
 
 #[test]
 fn the_age_of_a_report_is_measured_by_the_clock_of_the_server() {
-    // The local clock is an hour behind.
-    let server_now = NOW + 3600;
     let mut client = Client::registered(|reg| {
-        reg["server_timestamp"] = json!(server_now as f64 + 0.75);
-        reg["presences"] = json!({"8": {"active_timestamp": server_now - 30}});
+        reg["server_timestamp"] = json!(NOW as f64 + 0.75);
+        reg["presences"] = json!({"8": {"active_timestamp": NOW - 30}});
     });
-    assert_eq!(client.acct().server_clock_offset_secs, 3600);
+    let offset = Some(NOW - UPTIME);
+    assert_eq!(client.acct().server_clock_offset_secs, offset);
     assert_eq!(client.status(ALICE), PresenceStatus::Online);
 
     // Neither a time that cannot be right nor a missing one changes it.
@@ -279,8 +310,73 @@ fn the_age_of_a_report_is_measured_by_the_clock_of_the_server() {
         client.event(json!({
             "type": "presence", "user_id": 8, "server_timestamp": wrong, "presence": {}
         }));
-        assert_eq!(client.acct().server_clock_offset_secs, 3600);
+        assert_eq!(client.acct().server_clock_offset_secs, offset);
     }
+    for wrong in [
+        1e300,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -1.0,
+        -1e300,
+    ] {
+        client.run(ModelInput::PresenceUpdated {
+            account: id(),
+            presences: BTreeMap::new(),
+            server_timestamp: Some(wrong),
+        });
+        assert_eq!(client.acct().server_clock_offset_secs, offset, "{wrong}");
+        assert_eq!(client.status(ALICE), PresenceStatus::Online, "{wrong}");
+    }
+
+    // The report grows old as the model's clock goes on.
+    client.run(ModelInput::Tick {
+        now_ms: UPTIME_MS + 170_000,
+    });
+    assert_eq!(client.status(ALICE), PresenceStatus::Online);
+    client.run(ModelInput::Tick {
+        now_ms: UPTIME_MS + 171_000,
+    });
+    assert_eq!(client.status(ALICE), PresenceStatus::Offline);
+}
+
+#[test]
+fn nobody_else_is_online_until_the_server_has_named_its_time() {
+    let mut client = Client::registered(|reg| reg["server_timestamp"] = json!(null));
+    assert_eq!(client.acct().server_clock_offset_secs, None);
+    for timestamp in [NOW, UPTIME] {
+        client.see(ALICE, Some(timestamp), Some(timestamp));
+        assert_eq!(client.status(ALICE), PresenceStatus::Offline);
+    }
+    client.see(ME, Some(NOW), None);
+    assert_eq!(client.status(ME), PresenceStatus::Online);
+    client.acct_mut().presence_disabled = true;
+    assert_eq!(client.status(ME), PresenceStatus::Offline);
+    client.acct_mut().presence_disabled = false;
+
+    client.run(ModelInput::PresenceUpdated {
+        account: id(),
+        presences: BTreeMap::from([(ALICE, seen(Some(NOW - 1), None))]),
+        server_timestamp: Some(NOW as f64 + 0.5),
+    });
+    assert_eq!(client.acct().server_clock_offset_secs, Some(NOW - UPTIME));
+    assert_eq!(client.status(ALICE), PresenceStatus::Online);
+}
+
+#[test]
+fn a_deactivated_user_is_forgotten_at_once() {
+    let mut client = Client::new();
+    client.see(ALICE, Some(NOW), Some(NOW));
+    let update = |active: bool| {
+        json!({
+            "type": "realm_user", "op": "update", "person": {"user_id": 8, "is_active": active}
+        })
+    };
+    client.event(update(true));
+    assert_eq!(client.status(ALICE), PresenceStatus::Online);
+    client.event(update(false));
+    assert!(client.acct().presence.is_empty());
+    assert_eq!(client.status(ALICE), PresenceStatus::Offline);
 }
 
 #[test]
@@ -311,15 +407,21 @@ fn presence_comes_from_register_events_and_reports() {
         "presence": {"website": {"client": "website", "status": "active", "timestamp": 140}}
     }));
     assert_eq!(client.acct().presence[&BOT].active_timestamp, Some(140));
-    assert_eq!(client.acct().server_clock_offset_secs, 10);
+    assert_eq!(
+        client.acct().server_clock_offset_secs,
+        Some(NOW + 10 - UPTIME)
+    );
 
     client.run(ModelInput::PresenceUpdated {
         account: id(),
         presences: BTreeMap::from([(ALICE, seen(Some(150), Some(90)))]),
-        server_timestamp: Some(NOW - 7),
+        server_timestamp: Some(NOW as f64 - 6.5),
     });
     assert_eq!(client.acct().presence[&ALICE], seen(Some(150), Some(120)));
-    assert_eq!(client.acct().server_clock_offset_secs, -7);
+    assert_eq!(
+        client.acct().server_clock_offset_secs,
+        Some(NOW - 7 - UPTIME)
+    );
 }
 
 #[test]
@@ -408,6 +510,9 @@ fn a_new_queue_asks_for_recent_dms_unless_the_previews_are_current() {
     let mut client = Client::new();
     // No text is known of 27 and 14, the newest messages of the two Conversations.
     assert!(asks_for_dms(&client.register(true, |_| {})));
+    client.recent_dms(Vec::new());
+    assert!(asks_for_dms(&client.register(true, |_| {})));
+    client.recent_dms(Vec::new());
 
     client
         .acct_mut()
@@ -435,6 +540,93 @@ fn a_new_queue_asks_for_recent_dms_unless_the_previews_are_current() {
         serde_json::to_value(&query.narrow).expect("narrow"),
         serde_json::to_value([NarrowTerm::is("dm")]).expect("narrow")
     );
+}
+
+/// A client whose previews are all current, so that a planned replacement needs no fetch.
+fn with_current_previews() -> Client {
+    let mut client = Client::new();
+    client.recent_dms(vec![dm(27, "newest")]);
+    client
+        .acct_mut()
+        .apply_cached_dm_previews(vec![(bot(), cached(14, "ho"))]);
+    assert!(!client.acct().recent_dms_stale);
+    client
+}
+
+#[test]
+fn recent_dms_that_failed_are_asked_for_again() {
+    let mut client = with_current_previews();
+    let retry = || ModelInput::Ui(UiAction::RetryFailedFetches);
+    assert!(!asks_for_dms(&client.run(retry())));
+
+    assert!(asks_for_dms(&client.register(false, |_| {})));
+    assert!(client.acct().recent_dms_stale);
+    assert!(!asks_for_dms(&client.run(retry())), "still on their way");
+    assert!(!asks_for_dms(&client.recent_dms_failed()));
+    assert!(client.acct().recent_dms_stale);
+
+    // By the user, once per failure.
+    assert!(asks_for_dms(&client.run(retry())));
+    assert!(!asks_for_dms(&client.run(retry())));
+    client.recent_dms_failed();
+
+    // By a reconnect of the same queue.
+    client.connection(ConnectionState::Backoff {
+        attempt: 1,
+        retry_in_ms: 1,
+    });
+    assert!(!asks_for_dms(&client.run(retry())), "not while offline");
+    assert!(asks_for_dms(&client.connection(ConnectionState::Connected)));
+    client.recent_dms_failed();
+
+    // By a queue that takes over, though every preview has the newest message.
+    assert!(asks_for_dms(&client.register(true, |_| {})));
+    client.recent_dms(vec![dm(27, "edited")]);
+    assert_eq!(client.preview(&alice()), Some((27, "edited")));
+    assert!(!client.acct().recent_dms_stale);
+    assert!(!asks_for_dms(&client.register(true, |_| {})));
+    assert!(!asks_for_dms(&client.run(retry())));
+}
+
+#[test]
+fn recent_dms_dropped_by_a_planned_replacement_are_asked_for_again() {
+    let mut client = with_current_previews();
+    assert!(asks_for_dms(&client.register(false, |_| {})));
+    // The supervisor drops its fetches with the old queue, so no answer comes.
+    assert!(asks_for_dms(&client.register(true, |_| {})));
+    assert!(asks_for_dms(&client.register(true, |_| {})));
+    client.recent_dms(vec![dm(27, "edited while away")]);
+    assert_eq!(client.preview(&alice()), Some((27, "edited while away")));
+    assert!(!asks_for_dms(&client.register(true, |_| {})));
+}
+
+#[test]
+fn an_older_page_never_fills_a_preview() {
+    let mut client = Client::new();
+    let first = client.scroll_back();
+    client.delete(1049);
+    assert_eq!(client.preview(&alice()), None);
+    client.history(vec![dm(first - 1, "ancient")], Some(first), false);
+    assert_eq!(client.preview(&alice()), None);
+    // Nor does an older page that says it is the newest.
+    client.history(vec![dm(first - 2, "ancient")], Some(first - 1), true);
+    assert_eq!(client.preview(&alice()), None);
+}
+
+#[test]
+fn a_deletion_during_a_resync_does_not_fall_back_to_the_old_window() {
+    let mut client = Client::new();
+    client.scroll_back();
+    client.register(false, |reg| {
+        reg["recent_private_conversations"] = json!([{"user_ids": [8], "max_message_id": 1049}]);
+    });
+    assert!(!client.acct().detached_from_live);
+    assert!(client.acct().messages.is_awaiting_resync());
+    assert_eq!(client.preview(&alice()), Some((1049, "m1049")));
+    client.delete(1049);
+    assert_eq!(client.preview(&alice()), None);
+    client.history(vec![dm(1047, "m1047"), dm(1048, "m1048")], None, true);
+    assert_eq!(client.preview(&alice()), Some((1048, "m1048")));
 }
 
 #[test]

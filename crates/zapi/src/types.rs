@@ -18,8 +18,9 @@ const REDACTED: &str = "[REDACTED]";
 /// Longest event type written to the log.
 const MAX_LOGGED_EVENT_TYPE_LEN: usize = 64;
 
-/// `GET /api/v1/server_settings`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `GET /api/v1/server_settings`. `Debug` says whether there is a `realm_icon` and leaves out its
+/// URL.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerSettings {
     /// Missing on very old servers, which means 0.
     #[serde(default)]
@@ -35,6 +36,87 @@ pub struct ServerSettings {
     pub email_auth_enabled: bool,
     #[serde(default)]
     pub external_authentication_methods: Vec<ExternalAuthMethod>,
+    /// The Organization's logo, as an absolute URL or one relative to `realm_url`. A Gravatar
+    /// image when no logo was uploaded.
+    #[serde(default, deserialize_with = "lenient")]
+    pub realm_icon: Option<String>,
+}
+
+impl fmt::Debug for ServerSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Destructured so that a new field cannot be forgotten here.
+        let Self {
+            zulip_feature_level,
+            zulip_version,
+            realm_url,
+            realm_name,
+            require_email_format_usernames,
+            email_auth_enabled,
+            external_authentication_methods,
+            realm_icon,
+        } = self;
+        f.debug_struct("ServerSettings")
+            .field("zulip_feature_level", zulip_feature_level)
+            .field("zulip_version", zulip_version)
+            .field("realm_url", realm_url)
+            .field("realm_name", realm_name)
+            .field(
+                "require_email_format_usernames",
+                require_email_format_usernames,
+            )
+            .field("email_auth_enabled", email_auth_enabled)
+            .field(
+                "external_authentication_methods",
+                external_authentication_methods,
+            )
+            .field("has_realm_icon", &realm_icon.is_some())
+            .finish()
+    }
+}
+
+/// Reads an optional field, with `None` for `null` and for a value of the wrong type or range.
+/// For fields that Piluz can do without, so that a bad one does not fail the whole response.
+fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    Ok(T::deserialize(Value::deserialize(deserializer)?).ok())
+}
+
+/// [`lenient`] for a field with a default in place of `None`.
+fn lenient_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    lenient(deserializer).map(Option::unwrap_or_default)
+}
+
+/// Reads an object and keeps the entries whose values parse. `None` when it is not an object.
+fn lenient_map<'de, D, T>(deserializer: D) -> Result<Option<BTreeMap<String, T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let Value::Object(entries) = Value::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        entries
+            .into_iter()
+            .filter_map(|(key, value)| Some((key, T::deserialize(value).ok()?)))
+            .collect(),
+    ))
+}
+
+/// [`lenient_map`] with an empty map in place of `None`.
+fn lenient_map_or_empty<'de, D, T>(deserializer: D) -> Result<BTreeMap<String, T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    lenient_map(deserializer).map(Option::unwrap_or_default)
 }
 
 /// One browser SSO option from `external_authentication_methods`.
@@ -169,7 +251,7 @@ fn default_longpoll_timeout() -> u64 {
 
 /// `POST /api/v1/register` response, limited to the fields Piluz reads. `Debug` prints how many
 /// `presences` there are, without their keys: a server that ignores `slim_presence` keys them by
-/// email.
+/// email. It leaves out the URL of the Organization's icon.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct RegisterResponse {
     #[serde(default)]
@@ -234,22 +316,29 @@ pub struct RegisterResponse {
     #[serde(default)]
     pub starred_messages: Option<Vec<u64>>,
     /// How old a presence timestamp may be before the user counts as offline (FL 164).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub server_presence_offline_threshold_seconds: Option<u64>,
     /// How often clients should call `POST /users/me/presence` (FL 164).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub server_presence_ping_interval_seconds: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub realm_presence_disabled: Option<bool>,
-    /// Keyed by user ID as a decimal string. Sent with the `presence` event type.
-    #[serde(default)]
+    /// Keyed by user ID as a decimal string. Sent with the `presence` event type. Entries that
+    /// do not parse are left out.
+    #[serde(default, deserialize_with = "lenient_map")]
     pub presences: Option<BTreeMap<String, UserPresenceDto>>,
     /// Where to continue with [`UpdatePresenceRequest::last_update_id`] (FL 263).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub presence_last_update_id: Option<i64>,
     /// The server's clock when it read `presences`, in seconds since the epoch.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub server_timestamp: Option<f64>,
+    /// The Organization's logo, as an absolute URL or one relative to the Organization's.
+    #[serde(default, deserialize_with = "lenient")]
+    pub realm_icon_url: Option<String>,
+    /// `U` for an uploaded logo, `G` for a Gravatar image.
+    #[serde(default, deserialize_with = "lenient")]
+    pub realm_icon_source: Option<String>,
 }
 
 impl fmt::Debug for RegisterResponse {
@@ -286,6 +375,8 @@ impl fmt::Debug for RegisterResponse {
             presences,
             presence_last_update_id,
             server_timestamp,
+            realm_icon_url,
+            realm_icon_source,
         } = self;
         f.debug_struct("RegisterResponse")
             .field("queue_id", queue_id)
@@ -336,6 +427,8 @@ impl fmt::Debug for RegisterResponse {
             .field("presences_len", &presences.as_ref().map(BTreeMap::len))
             .field("presence_last_update_id", presence_last_update_id)
             .field("server_timestamp", server_timestamp)
+            .field("has_realm_icon", &realm_icon_url.is_some())
+            .field("realm_icon_source", realm_icon_source)
             .finish()
     }
 }
@@ -409,7 +502,8 @@ pub struct UnreadGroupDmDto {
     pub unread_message_ids: Vec<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A Channel as the server describes it. `Debug` prints the length of the description.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionDto {
     pub stream_id: u64,
     pub name: String,
@@ -422,6 +516,27 @@ pub struct SubscriptionDto {
     /// Sent because Piluz registers with the `archived_channels` client capability.
     #[serde(default)]
     pub is_archived: bool,
+    /// The Markdown source, empty when nobody wrote one.
+    #[serde(default, deserialize_with = "lenient_or_default")]
+    pub description: String,
+    /// Whether the Channel is private.
+    #[serde(default, deserialize_with = "lenient_or_default")]
+    pub invite_only: bool,
+}
+
+impl fmt::Debug for SubscriptionDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubscriptionDto")
+            .field("stream_id", &self.stream_id)
+            .field("name", &self.name)
+            .field("is_muted", &self.is_muted)
+            .field("pin_to_top", &self.pin_to_top)
+            .field("color", &self.color)
+            .field("is_archived", &self.is_archived)
+            .field("description_len", &self.description.len())
+            .field("invite_only", &self.invite_only)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1088,13 +1203,14 @@ impl UpdatePresenceRequest {
 /// without their keys, which could be emails.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UpdatePresenceResponse {
-    /// Keyed by user ID as a decimal string. Empty after a `ping_only` request.
-    #[serde(default)]
+    /// Keyed by user ID as a decimal string. Empty after a `ping_only` request. Entries that do
+    /// not parse are left out.
+    #[serde(default, deserialize_with = "lenient_map_or_empty")]
     pub presences: BTreeMap<String, UserPresenceDto>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub presence_last_update_id: Option<i64>,
     /// The server's clock, in seconds since the epoch.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub server_timestamp: Option<f64>,
 }
 
@@ -1193,9 +1309,9 @@ fn loggable_event_type(event_type: Option<&str>) -> String {
 
 /// Generic body for event types Piluz does not model field by field yet.
 ///
-/// [`RawEvent::parse_realm_user`], [`RawEvent::parse_stream`], and [`RawEvent::parse_presence`]
-/// read the bodies of [`ZulipEvent::RealmUser`], [`ZulipEvent::Stream`], and
-/// [`ZulipEvent::Presence`].
+/// [`RawEvent::parse_realm_user`], [`RawEvent::parse_stream`], [`RawEvent::parse_presence`], and
+/// [`RawEvent::parse_realm_icon`] read the bodies of [`ZulipEvent::RealmUser`],
+/// [`ZulipEvent::Stream`], [`ZulipEvent::Presence`], and [`ZulipEvent::Realm`].
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RawEvent {
     #[serde(default)]
@@ -1276,14 +1392,51 @@ pub enum StreamEvent {
     Delete(Vec<u64>),
 }
 
-/// The property changed by a `stream` event with `op: "update"`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The property changed by a `stream` event with `op: "update"`. `Debug` prints the length of a
+/// description.
+#[derive(Clone, PartialEq, Eq)]
 pub enum StreamChange {
     /// The new name.
     Name(String),
     Archived(bool),
-    /// A property Piluz does not show, such as the description.
+    /// The new Markdown source of the description.
+    Description(String),
+    /// Whether the Channel is now private.
+    InviteOnly(bool),
+    /// A property Piluz does not show, such as the message retention.
     Other,
+}
+
+impl fmt::Debug for StreamChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Name(name) => f.debug_tuple("Name").field(name).finish(),
+            Self::Archived(archived) => f.debug_tuple("Archived").field(archived).finish(),
+            Self::Description(text) => f
+                .debug_struct("Description")
+                .field("description_len", &text.len())
+                .finish(),
+            Self::InviteOnly(private) => f.debug_tuple("InviteOnly").field(private).finish(),
+            Self::Other => f.write_str("Other"),
+        }
+    }
+}
+
+/// The Organization's new icon, from [`RawEvent::parse_realm_icon`]. `Debug` leaves out the URL.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RealmIconUpdate {
+    pub icon_url: String,
+    /// `U` for an uploaded logo, `G` for a Gravatar image. Empty when the server left it out.
+    pub icon_source: String,
+}
+
+impl fmt::Debug for RealmIconUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RealmIconUpdate")
+            .field("icon_source", &self.icon_source)
+            .field("has_url", &!self.icon_url.is_empty())
+            .finish()
+    }
 }
 
 /// The body of a `presence` event, from [`RawEvent::parse_presence`].
@@ -1377,6 +1530,19 @@ impl RawEvent {
         }
     }
 
+    /// Reads this as the body of a `realm` event that changes the Organization's icon. `None` for
+    /// every other `realm` event and when there is no `icon_url`.
+    pub fn parse_realm_icon(&self) -> Option<RealmIconUpdate> {
+        let is_icon = self.op.as_deref() == Some("update_dict")
+            && self.fields.get("property").and_then(Value::as_str) == Some("icon");
+        let data = self.fields.get("data").filter(|_| is_icon)?;
+        let text = |key: &str| data.get(key).and_then(Value::as_str).map(str::to_owned);
+        Some(RealmIconUpdate {
+            icon_url: text("icon_url")?,
+            icon_source: text("icon_source").unwrap_or_default(),
+        })
+    }
+
     /// Reads this as the body of a `stream` event. `None` for an unknown `op` or missing fields.
     /// A malformed entry in a `create` or `delete` list is skipped and the others are kept.
     pub fn parse_stream(&self) -> Option<StreamEvent> {
@@ -1395,6 +1561,8 @@ impl RawEvent {
                 let change = match self.fields.get("property")?.as_str()? {
                     "name" => StreamChange::Name(value?.as_str()?.to_owned()),
                     "is_archived" => StreamChange::Archived(value?.as_bool()?),
+                    "description" => StreamChange::Description(value?.as_str()?.to_owned()),
+                    "invite_only" => StreamChange::InviteOnly(value?.as_bool()?),
                     _ => StreamChange::Other,
                 };
                 Some(StreamEvent::Update {
@@ -2163,6 +2331,8 @@ mod tests {
                 pin_to_top: false,
                 color: Some("#c2c2c2".to_owned()),
                 is_archived: false,
+                description: "Design talk".to_owned(),
+                invite_only: false,
             }]
         );
         let shown = format!("{event:?}");
@@ -2310,6 +2480,8 @@ mod tests {
                 pin_to_top: false,
                 color: None,
                 is_archived: false,
+                description: String::new(),
+                invite_only: false,
             }])
         );
 
@@ -2482,13 +2654,24 @@ mod tests {
                 true.into(),
                 Some(StreamChange::Archived(true)),
             ),
-            ("description", "text".into(), Some(StreamChange::Other)),
+            (
+                "description",
+                "Secret plans".into(),
+                Some(StreamChange::Description("Secret plans".to_owned())),
+            ),
+            (
+                "invite_only",
+                true.into(),
+                Some(StreamChange::InviteOnly(true)),
+            ),
             (
                 "message_retention_days",
                 Value::Null,
                 Some(StreamChange::Other),
             ),
             ("name", 5.into(), None),
+            ("description", Value::Null, None),
+            ("invite_only", "yes".into(), None),
         ] {
             let update = raw_stream(serde_json::json!({
                 "id": 2, "type": "stream", "op": "update", "stream_id": 21, "name": "design",
@@ -2498,7 +2681,10 @@ mod tests {
                 stream_id: 21,
                 change,
             });
-            assert_eq!(update.parse_stream(), want, "{property}");
+            let parsed = update.parse_stream();
+            assert_eq!(parsed, want, "{property}");
+            let debug = format!("{parsed:?}");
+            assert!(!debug.contains("Secret plans"), "{debug}");
         }
 
         for body in [
@@ -2740,5 +2926,134 @@ mod tests {
         let debug = format!("{:?}", RealmUserEvent::Update(update));
         assert!(debug.contains("has_avatar: Some(true)"), "{debug}");
         assert!(!debug.contains("secret"), "{debug}");
+    }
+
+    #[test]
+    fn malformed_presence_values_do_not_fail_the_response() -> Result<(), serde_json::Error> {
+        let register = |presence: Value| {
+            let mut raw = serde_json::json!({"last_event_id": -1, "queue_id": "q"});
+            if let (Some(raw), Value::Object(presence)) = (raw.as_object_mut(), presence) {
+                raw.extend(presence);
+            }
+            serde_json::from_value::<RegisterResponse>(raw)
+        };
+        let presences = serde_json::json!({
+            "8": {"active_timestamp": 1.5},
+            "9": null,
+            "10": {"active_timestamp": 5, "idle_timestamp": 6},
+        });
+        let kept = BTreeMap::from([("10".to_owned(), seen(Some(5), Some(6)))]);
+        let reg = register(serde_json::json!({"presences": presences.clone()}))?;
+        assert_eq!(
+            (reg.queue_id.as_str(), reg.presences),
+            ("q", Some(kept.clone()))
+        );
+        for not_a_map in [Value::Null, 7.into(), serde_json::json!([])] {
+            let reg = register(serde_json::json!({"presences": not_a_map.clone()}))?;
+            assert_eq!(reg.presences, None, "{not_a_map}");
+            let resp: UpdatePresenceResponse =
+                serde_json::from_value(serde_json::json!({"presences": not_a_map}))?;
+            assert_eq!(resp, UpdatePresenceResponse::default());
+        }
+        let resp: UpdatePresenceResponse = serde_json::from_value(serde_json::json!({
+            "presences": presences, "presence_last_update_id": 1.5, "server_timestamp": "now",
+        }))?;
+        assert_eq!(resp.presences, kept);
+        assert_eq!(resp.presence_last_update_id, None);
+        assert_eq!(resp.server_timestamp, None);
+
+        let reg = register(serde_json::json!({
+            "server_presence_offline_threshold_seconds": -1,
+            "server_presence_ping_interval_seconds": 1.5,
+            "realm_presence_disabled": "no",
+            "presence_last_update_id": null,
+            "server_timestamp": [],
+        }))?;
+        assert_eq!(reg, register(serde_json::json!({}))?);
+        Ok(())
+    }
+
+    const ICON: &str = "/user_avatars/2/realm/icon.png?version=3";
+
+    #[test]
+    fn the_organization_icon_parses_and_its_url_stays_out_of_debug() -> Result<(), serde_json::Error>
+    {
+        let register = |icon: Value, source: Value| {
+            serde_json::from_value::<RegisterResponse>(serde_json::json!({
+                "last_event_id": -1, "realm_icon_url": icon, "realm_icon_source": source,
+            }))
+        };
+        let reg = register(ICON.into(), "U".into())?;
+        assert_eq!(reg.realm_icon_url.as_deref(), Some(ICON));
+        assert_eq!(reg.realm_icon_source.as_deref(), Some("U"));
+        let debug = format!("{reg:?}");
+        assert!(debug.contains("has_realm_icon: true"), "{debug}");
+        assert!(!debug.contains("icon.png"), "{debug}");
+        let bad = register(5.into(), Value::Null)?;
+        assert_eq!((bad.realm_icon_url, bad.realm_icon_source), (None, None));
+
+        let settings = |icon: Value| {
+            serde_json::from_value::<ServerSettings>(serde_json::json!({
+                "realm_url": "https://chat.zune.test", "realm_icon": icon,
+            }))
+        };
+        let with_icon = settings(ICON.into())?;
+        assert_eq!(with_icon.realm_icon.as_deref(), Some(ICON));
+        let debug = format!("{with_icon:?}");
+        assert!(debug.contains("has_realm_icon: true"), "{debug}");
+        assert!(!debug.contains("icon.png"), "{debug}");
+        assert_eq!(settings(false.into())?.realm_icon, None);
+        Ok(())
+    }
+
+    #[test]
+    fn realm_events_give_the_icon_only_for_an_icon_change() -> Result<(), serde_json::Error> {
+        let parse = |body: Value| {
+            serde_json::from_value::<RawEvent>(body).map(|raw| raw.parse_realm_icon())
+        };
+        let update = parse(serde_json::json!({
+            "type": "realm", "op": "update_dict", "property": "icon",
+            "data": {"icon_url": ICON, "icon_source": "U"},
+        }))?;
+        assert_eq!(
+            update,
+            Some(RealmIconUpdate {
+                icon_url: ICON.to_owned(),
+                icon_source: "U".to_owned(),
+            })
+        );
+        let debug = format!("{update:?}");
+        assert!(debug.contains("has_url: true"), "{debug}");
+        assert!(debug.contains(r#"icon_source: "U""#), "{debug}");
+        assert!(!debug.contains("icon.png"), "{debug}");
+        for other in [
+            serde_json::json!({"op": "update_dict", "property": "logo",
+                "data": {"icon_url": ICON, "icon_source": "U"}}),
+            serde_json::json!({"op": "update", "property": "icon",
+                "data": {"icon_url": ICON, "icon_source": "U"}}),
+            serde_json::json!({"op": "update_dict", "property": "icon", "data": {}}),
+            serde_json::json!({"op": "update_dict", "property": "icon"}),
+            serde_json::json!({"op": "update", "property": "name", "value": "Zune"}),
+        ] {
+            assert_eq!(parse(other.clone())?, None, "{other}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn channel_descriptions_stay_out_of_debug() -> Result<(), serde_json::Error> {
+        let channel: SubscriptionDto = serde_json::from_value(serde_json::json!({
+            "stream_id": 5, "name": "ops", "description": "Secret plans", "invite_only": true,
+        }))?;
+        assert_eq!(channel.description, "Secret plans");
+        assert!(channel.invite_only);
+        let debug = format!("{channel:?}");
+        assert!(debug.contains("description_len: 12"), "{debug}");
+        assert!(!debug.contains("Secret plans"), "{debug}");
+        let odd: SubscriptionDto = serde_json::from_value(serde_json::json!({
+            "stream_id": 5, "name": "ops", "description": null, "invite_only": "no",
+        }))?;
+        assert_eq!((odd.description.as_str(), odd.invite_only), ("", false));
+        Ok(())
     }
 }

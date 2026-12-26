@@ -17,7 +17,7 @@ mod types;
 #[cfg(feature = "client")]
 pub use client::{MAX_PUBLIC_MEDIA_RESPONSE_BYTES, ZulipClient};
 pub use error::ApiError;
-pub use realm_url::resolve_realm_url;
+pub use realm_url::{is_gravatar_url, resolve_realm_url};
 pub use secret::{Credentials, SecretString};
 pub use sso::{
     SSO_OTP_BYTES, SsoCallback, SsoOtp, build_sso_login_url, encrypt_sso_api_key,

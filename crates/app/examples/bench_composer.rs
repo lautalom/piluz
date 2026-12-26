@@ -103,6 +103,7 @@ fn seed(data_dir: &Path) {
             realm_url: REALM.to_owned(),
             display_name: "Ada Lovelace".to_owned(),
             user_id: UserId(ME),
+            realm_icon_url: None,
         })
         .expect("index entry");
     index.save().expect("save index");
@@ -134,6 +135,8 @@ fn seed(data_dir: &Path) {
                     muted: false,
                     pinned: false,
                     color: None,
+                    description: String::new(),
+                    invite_only: false,
                 })
                 .collect(),
             topics: vec![(

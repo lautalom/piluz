@@ -61,6 +61,7 @@ fn orgs(of: &[(&str, Vec<StoredMessage>)]) -> Orgs {
                 realm_url: format!("https://{name}.zune.test/"),
                 display_name: format!("Org {name}"),
                 user_id: UserId(10),
+                realm_icon_url: None,
             })
             .expect("entry");
         let path = account_db_path(data.path(), &id(name)).expect("path");

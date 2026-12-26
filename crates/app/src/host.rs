@@ -818,6 +818,7 @@ async fn login(
             realm_url: realm,
             display_name,
             user_id: UserId(user_id),
+            realm_icon_url: None,
         },
         register,
         client,
@@ -2011,6 +2012,30 @@ impl AppHost {
                     result,
                 });
             }
+            SyncSignal::ChannelSubscriptionFinished {
+                channel_id,
+                subscribed,
+                result,
+            } => {
+                self.reduce_and_run(ModelInput::ChannelSubscriptionFinished {
+                    account: id,
+                    channel_id,
+                    subscribed,
+                    result,
+                });
+            }
+            SyncSignal::ChannelMuteUpdated {
+                channel_id,
+                previous_muted,
+                result,
+            } => {
+                self.reduce_and_run(ModelInput::ChannelMuteUpdated {
+                    account: id,
+                    channel_id,
+                    previous_muted,
+                    result,
+                });
+            }
             // Nothing asks for the newest Direct Messages or shows presence yet.
             SyncSignal::RecentDmsLoaded { .. }
             | SyncSignal::RecentDmsFailed { .. }
@@ -2366,13 +2391,10 @@ impl AppHost {
                         });
                     }
                 }
-                // Not sent to the supervisor yet. Without messages the answer only ends the wait,
-                // so the model stops keeping events to replay over a page that never comes.
+                // Not sent to the supervisor yet. The failure ends the wait, so the model stops
+                // keeping events to replay over a page that never comes.
                 Effect::FetchRecentDms { account, query: _ } => {
-                    self.reduce_and_run(ModelInput::RecentDmsLoaded {
-                        account,
-                        messages: Vec::new(),
-                    });
+                    self.reduce_and_run(ModelInput::RecentDmsFailed { account });
                 }
                 Effect::FetchMedia { account, url } => {
                     self.send_command(&account, SyncCommand::FetchMedia { url });
@@ -2604,6 +2626,56 @@ impl AppHost {
                             channel_id,
                             topic,
                             previous_policy,
+                            result: Err(OFFLINE_WRITE.to_owned()),
+                        });
+                    }
+                }
+                Effect::SubscribeChannel {
+                    account,
+                    channel_id,
+                    name,
+                } => {
+                    let command = SyncCommand::SubscribeChannel { channel_id, name };
+                    if !self.send_command(&account, command) {
+                        self.reduce_and_run(ModelInput::ChannelSubscriptionFinished {
+                            account,
+                            channel_id,
+                            subscribed: true,
+                            result: Err(OFFLINE_WRITE.to_owned()),
+                        });
+                    }
+                }
+                Effect::UnsubscribeChannel {
+                    account,
+                    channel_id,
+                    name,
+                } => {
+                    let command = SyncCommand::UnsubscribeChannel { channel_id, name };
+                    if !self.send_command(&account, command) {
+                        self.reduce_and_run(ModelInput::ChannelSubscriptionFinished {
+                            account,
+                            channel_id,
+                            subscribed: false,
+                            result: Err(OFFLINE_WRITE.to_owned()),
+                        });
+                    }
+                }
+                Effect::SetChannelMuted {
+                    account,
+                    channel_id,
+                    muted,
+                    previous_muted,
+                } => {
+                    let command = SyncCommand::SetChannelMuted {
+                        channel_id,
+                        muted,
+                        previous_muted,
+                    };
+                    if !self.send_command(&account, command) {
+                        self.reduce_and_run(ModelInput::ChannelMuteUpdated {
+                            account,
+                            channel_id,
+                            previous_muted,
                             result: Err(OFFLINE_WRITE.to_owned()),
                         });
                     }
@@ -4241,6 +4313,8 @@ mod tests {
                 muted: false,
                 pinned: false,
                 color: None,
+                description: String::new(),
+                invite_only: false,
             },
         );
         host.app_state.accounts.push(acct);
@@ -4453,6 +4527,7 @@ mod tests {
                         realm_url: m.realm.to_string(),
                         display_name: "Owner".to_owned(),
                         user_id: UserId(1),
+                        realm_icon_url: None,
                     },
                     register: serde_json::from_str(register)?,
                     client: ZulipClient::new(Credentials {
@@ -4480,6 +4555,7 @@ mod tests {
             realm_url: realm_url.to_owned(),
             display_name: "Zune Chat".to_owned(),
             user_id: UserId(1),
+            realm_icon_url: None,
         }
     }
 
@@ -4856,6 +4932,8 @@ mod tests {
                     muted: true,
                     pinned: false,
                     color: None,
+                    description: String::new(),
+                    invite_only: false,
                 },
             );
         }
@@ -5501,6 +5579,7 @@ mod tests {
             realm_url: m.realm.to_string(),
             display_name: "Owner".to_owned(),
             user_id: UserId(8),
+            realm_icon_url: None,
         };
         index.upsert(owner.clone())?;
         index.save()?;

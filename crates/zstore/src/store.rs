@@ -1036,6 +1036,9 @@ impl AccountStore {
                     muted: r.get(3)?,
                     pinned: r.get(4)?,
                     color: r.get(5)?,
+                    // Not cached. `/register` brings both.
+                    description: String::new(),
+                    invite_only: false,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1794,6 +1797,8 @@ mod tests {
             muted: id == 2,
             pinned: id == 1,
             color: (id == 1).then(|| "#ff0000".to_owned()),
+            description: String::new(),
+            invite_only: false,
         };
         let topic = |name: &str, max: u64| TopicSummary {
             name: name.to_owned(),
@@ -2734,6 +2739,8 @@ mod tests {
             muted: false,
             pinned: false,
             color: None,
+            description: String::new(),
+            invite_only: false,
         }
     }
 

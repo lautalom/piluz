@@ -142,7 +142,8 @@ impl Default for SyncConfig {
 /// `Debug` never prints message bodies, filenames, file bytes, media URLs (they can carry signed
 /// tokens), search queries, emails in narrows, or submessage content. `FetchFeed`,
 /// `FetchRecentDms`, `MarkFlagsForNarrow`, and `UpdateUserTopic` also leave out narrow operands and
-/// Topic names, printing lengths instead. Other commands print their `ConversationKey` or
+/// Topic names, printing lengths instead, as `SubscribeChannel` and `UnsubscribeChannel` do for the
+/// Channel name. Other commands print their `ConversationKey` or
 /// `DraftKey`, which name the Topic, and `FetchHistory` prints its query.
 #[derive(Clone, PartialEq)]
 pub enum SyncCommand {
@@ -224,6 +225,19 @@ pub enum SyncCommand {
         topic: String,
         policy: VisibilityPolicy,
         previous_policy: VisibilityPolicy,
+    },
+    /// `POST /users/me/subscriptions` for the Channel called `name`. Reports
+    /// [`SyncSignal::ChannelSubscriptionFinished`] with `subscribed: true`.
+    SubscribeChannel { channel_id: ChannelId, name: String },
+    /// `DELETE /users/me/subscriptions` for the Channel called `name`. Reports
+    /// [`SyncSignal::ChannelSubscriptionFinished`] with `subscribed: false`.
+    UnsubscribeChannel { channel_id: ChannelId, name: String },
+    /// `POST /users/me/subscriptions/properties`. Reports [`SyncSignal::ChannelMuteUpdated`] with
+    /// the same `previous_muted`, which is what the caller goes back to when the server refuses.
+    SetChannelMuted {
+        channel_id: ChannelId,
+        muted: bool,
+        previous_muted: bool,
     },
     /// `POST /submessage` for a poll or todo widget; `content` is a JSON string. Reports
     /// [`SyncSignal::SubmessagePosted`].
@@ -361,6 +375,26 @@ impl fmt::Debug for SyncCommand {
                 .field("topic_len", &topic.len())
                 .field("policy", policy)
                 .field("previous_policy", previous_policy)
+                .finish(),
+            Self::SubscribeChannel { channel_id, name } => f
+                .debug_struct("SubscribeChannel")
+                .field("channel_id", channel_id)
+                .field("name_len", &name.len())
+                .finish(),
+            Self::UnsubscribeChannel { channel_id, name } => f
+                .debug_struct("UnsubscribeChannel")
+                .field("channel_id", channel_id)
+                .field("name_len", &name.len())
+                .finish(),
+            Self::SetChannelMuted {
+                channel_id,
+                muted,
+                previous_muted,
+            } => f
+                .debug_struct("SetChannelMuted")
+                .field("channel_id", channel_id)
+                .field("muted", muted)
+                .field("previous_muted", previous_muted)
                 .finish(),
             Self::PostSubmessage {
                 message_id,
@@ -571,6 +605,19 @@ pub enum SyncSignal {
         previous_policy: VisibilityPolicy,
         result: Result<(), String>,
     },
+    /// The result of [`SyncCommand::SubscribeChannel`] or [`SyncCommand::UnsubscribeChannel`];
+    /// `subscribed` tells which. The change itself arrives as a `subscription` event.
+    ChannelSubscriptionFinished {
+        channel_id: ChannelId,
+        subscribed: bool,
+        result: Result<(), String>,
+    },
+    /// The result of [`SyncCommand::SetChannelMuted`].
+    ChannelMuteUpdated {
+        channel_id: ChannelId,
+        previous_muted: bool,
+        result: Result<(), String>,
+    },
     /// The result of [`SyncCommand::PostSubmessage`].
     SubmessagePosted {
         message_id: MessageId,
@@ -755,6 +802,26 @@ impl fmt::Debug for SyncSignal {
                 .field("channel_id", channel_id)
                 .field("topic_len", &topic.len())
                 .field("previous_policy", previous_policy)
+                .field("result", result)
+                .finish(),
+            Self::ChannelSubscriptionFinished {
+                channel_id,
+                subscribed,
+                result,
+            } => f
+                .debug_struct("ChannelSubscriptionFinished")
+                .field("channel_id", channel_id)
+                .field("subscribed", subscribed)
+                .field("result", result)
+                .finish(),
+            Self::ChannelMuteUpdated {
+                channel_id,
+                previous_muted,
+                result,
+            } => f
+                .debug_struct("ChannelMuteUpdated")
+                .field("channel_id", channel_id)
+                .field("previous_muted", previous_muted)
                 .field("result", result)
                 .finish(),
             Self::SubmessagePosted { message_id, result } => f
@@ -1055,14 +1122,21 @@ struct Presence {
     /// Holds at most one request. Dropping the set aborts it.
     in_flight: JoinSet<Result<UpdatePresenceResponse, ApiError>>,
     sent_at: Option<Instant>,
+    /// A queue was registered before. Only the first registration counts as activity.
+    registered_once: bool,
     last_activity: Option<Instant>,
     activity_since_ping: bool,
 }
 
 impl Presence {
     /// Starts reporting for a newly registered queue. A planned replacement goes on where the old
-    /// queue was. Any other queue starts with a report at once, saying that the user is active.
+    /// queue was. Any other queue starts with a report at once. The first one of the supervisor
+    /// says that the user is active, because somebody has just started the app or signed in. Later
+    /// ones follow a lost connection or an expired queue, which nobody has to be there for.
     fn begin(&mut self, reg: &RegisterResponse, planned_replacement: bool, config: &SyncConfig) {
+        if !std::mem::replace(&mut self.registered_once, true) {
+            self.activity_since_ping = true;
+        }
         self.disabled = reg.realm_presence_disabled.unwrap_or(false);
         self.interval = presence_interval(
             reg.server_presence_ping_interval_seconds,
@@ -1085,7 +1159,6 @@ impl Presence {
             }
         } else {
             self.last_update_id = registered_at;
-            self.activity_since_ping = true;
             self.due = Some(now);
         }
     }
@@ -1115,13 +1188,17 @@ impl Presence {
         self.due.filter(|_| !self.paused)
     }
 
-    /// Whether the report sent at `now` says `active`: there was activity since the previous
-    /// report, or within [`ACTIVE_AFTER_INPUT`].
+    /// Whether the report sent at `now` says `active`: there was activity within
+    /// [`ACTIVE_AFTER_INPUT`], or since the previous report and within one interval. Without that
+    /// limit, input from before a long outage would count when the connection is back.
     fn take_active(&mut self, now: Instant) -> bool {
-        std::mem::take(&mut self.activity_since_ping)
-            || self
-                .last_activity
-                .is_some_and(|at| now.duration_since(at) < ACTIVE_AFTER_INPUT)
+        let since_ping = std::mem::take(&mut self.activity_since_ping);
+        let Some(at) = self.last_activity else {
+            // The start of the app, if anything.
+            return since_ping;
+        };
+        let age = now.duration_since(at);
+        age < ACTIVE_AFTER_INPUT || (since_ping && age <= ACTIVE_AFTER_INPUT.max(self.interval))
     }
 
     fn send(&mut self, client: ZulipClient) {
@@ -1298,6 +1375,29 @@ fn failure(command: &SyncCommand, error: &str) -> Option<SyncSignal> {
             channel_id: *channel_id,
             topic: topic.clone(),
             previous_policy: *previous_policy,
+            result: Err(err()),
+        },
+        SyncCommand::SubscribeChannel { channel_id, .. } => {
+            SyncSignal::ChannelSubscriptionFinished {
+                channel_id: *channel_id,
+                subscribed: true,
+                result: Err(err()),
+            }
+        }
+        SyncCommand::UnsubscribeChannel { channel_id, .. } => {
+            SyncSignal::ChannelSubscriptionFinished {
+                channel_id: *channel_id,
+                subscribed: false,
+                result: Err(err()),
+            }
+        }
+        SyncCommand::SetChannelMuted {
+            channel_id,
+            previous_muted,
+            ..
+        } => SyncSignal::ChannelMuteUpdated {
+            channel_id: *channel_id,
+            previous_muted: *previous_muted,
             result: Err(err()),
         },
         SyncCommand::PostSubmessage { message_id, .. } => SyncSignal::SubmessagePosted {
@@ -1583,6 +1683,34 @@ async fn run_write(
                 result,
             }
         }
+        SyncCommand::SubscribeChannel { channel_id, name } => {
+            let result = client.subscribe_channel(&name).await;
+            SyncSignal::ChannelSubscriptionFinished {
+                channel_id,
+                subscribed: true,
+                result: result.map_err(|err| safe_write_error(&err)),
+            }
+        }
+        SyncCommand::UnsubscribeChannel { channel_id, name } => {
+            let result = client.unsubscribe_channel(&name).await;
+            SyncSignal::ChannelSubscriptionFinished {
+                channel_id,
+                subscribed: false,
+                result: result.map_err(|err| safe_write_error(&err)),
+            }
+        }
+        SyncCommand::SetChannelMuted {
+            channel_id,
+            muted,
+            previous_muted,
+        } => {
+            let result = client.set_channel_muted(channel_id.0, muted).await;
+            SyncSignal::ChannelMuteUpdated {
+                channel_id,
+                previous_muted,
+                result: result.map_err(|err| safe_write_error(&err)),
+            }
+        }
         SyncCommand::PostSubmessage {
             message_id,
             msg_type,
@@ -1758,6 +1886,9 @@ impl Loop {
             | SyncCommand::MarkFlags { .. }
             | SyncCommand::MarkFlagsForNarrow { .. }
             | SyncCommand::UpdateUserTopic { .. }
+            | SyncCommand::SubscribeChannel { .. }
+            | SyncCommand::UnsubscribeChannel { .. }
+            | SyncCommand::SetChannelMuted { .. }
             | SyncCommand::PostSubmessage { .. } => &mut self.writes,
         };
         if lane.is_full() {
@@ -2271,10 +2402,30 @@ mod tests {
         assert!(!presence.take_active(now));
         presence.note_activity();
         let input = presence.last_activity.unwrap_or(now);
-        assert!(presence.take_active(input + Duration::from_secs(600)));
-        // That report used the activity up, so from here on its age decides.
-        assert!(presence.take_active(input + Duration::from_secs(179)));
-        assert!(!presence.take_active(input + Duration::from_secs(180)));
+        let after = |secs| input + Duration::from_secs(secs);
+        assert!(presence.take_active(after(179)));
+        assert!(!presence.take_active(after(180)));
+        assert!(!presence.take_active(after(600)));
+    }
+
+    #[test]
+    fn activity_since_the_last_report_counts_for_one_interval() {
+        // An interval below three minutes makes no difference.
+        for (interval, limit) in [(60, 180), (600, 600)] {
+            let mut presence = Presence {
+                interval: Duration::from_secs(interval),
+                ..Presence::default()
+            };
+            presence.note_activity();
+            let input = presence.last_activity.unwrap_or_else(Instant::now);
+            let after = |secs| input + Duration::from_secs(secs);
+            assert!(presence.take_active(after(limit)), "{interval}");
+            assert!(!presence.take_active(after(limit)), "{interval}: used up");
+            // Input from early in a long outage says nothing about now.
+            presence.activity_since_ping = true;
+            assert!(!presence.take_active(after(limit + 1)), "{interval}");
+            assert!(!presence.activity_since_ping);
+        }
     }
 
     #[test]

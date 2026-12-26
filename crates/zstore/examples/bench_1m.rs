@@ -66,6 +66,8 @@ fn snapshot(account: u64) -> SidebarSnapshot {
             muted: id % 7 == 0,
             pinned: id <= 2,
             color: (id % 3 == 0).then(|| "#76ce90".to_owned()),
+            description: String::new(),
+            invite_only: false,
         })
         .collect();
     let per_channel = MESSAGES_PER_ACCOUNT / CHANNELS;

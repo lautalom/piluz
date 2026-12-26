@@ -6,6 +6,7 @@ use std::time::Duration;
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde_json::json;
 use url::Url;
 
 use crate::error::safe_server_message;
@@ -560,6 +561,50 @@ impl ZulipClient {
         ];
         let _: Ignored = self
             .send(self.authed(Method::POST, "user_topics")?.form(&form))
+            .await?;
+        Ok(())
+    }
+
+    /// `POST /users/me/subscriptions`: subscribes the user to the Channel called `name`. The
+    /// server creates a Channel that does not exist, if the user may do that.
+    pub async fn subscribe_channel(&self, name: &str) -> Result<(), ApiError> {
+        let form = [
+            ("subscriptions", json!([{"name": name}]).to_string()),
+            // Without this a refusal comes back as a success that lists the Channel under
+            // `unauthorized`.
+            ("authorization_errors_fatal", "true".to_owned()),
+        ];
+        let _: Ignored = self
+            .send(
+                self.authed(Method::POST, "users/me/subscriptions")?
+                    .form(&form),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// `DELETE /users/me/subscriptions`: unsubscribes the user from the Channel called `name`.
+    pub async fn unsubscribe_channel(&self, name: &str) -> Result<(), ApiError> {
+        let form = [("subscriptions", json!([name]).to_string())];
+        let _: Ignored = self
+            .send(
+                self.authed(Method::DELETE, "users/me/subscriptions")?
+                    .form(&form),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// `POST /users/me/subscriptions/properties`: mutes or unmutes a Channel the user is
+    /// subscribed to.
+    pub async fn set_channel_muted(&self, channel_id: u64, muted: bool) -> Result<(), ApiError> {
+        let data = json!([{"stream_id": channel_id, "property": "is_muted", "value": muted}]);
+        let form = [("subscription_data", data.to_string())];
+        let _: Ignored = self
+            .send(
+                self.authed(Method::POST, "users/me/subscriptions/properties")?
+                    .form(&form),
+            )
             .await?;
         Ok(())
     }

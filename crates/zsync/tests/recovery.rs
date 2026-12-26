@@ -25,6 +25,8 @@ const WAIT: Duration = Duration::from_secs(20);
 const CHANNEL: u64 = 5;
 /// A feature level after the one the servers here start at.
 const UPGRADED: u32 = FEATURE_LEVEL_13_5 + 1;
+/// Also the start of the path for a Channel's properties.
+const SUBSCRIPTIONS: &str = "/api/v1/users/me/subscriptions";
 const EVENTS: &str = "/api/v1/events";
 const REGISTER: &str = "/api/v1/register";
 const MESSAGES: &str = "/api/v1/messages";
@@ -641,13 +643,16 @@ async fn a_401_from_a_proxy_stops_the_supervisor_only_when_it_repeats() -> TestR
 #[tokio::test]
 async fn a_zulip_401_reports_every_unfinished_command_before_stopping() -> TestResult {
     let mut s = Session::connected(fast()).await?;
-    // Six requests hang on the server: these four writes and two of the fetches below.
+    // Nine requests hang on the server: these seven writes and two of the fetches below.
     const HANG: Fault = Fault::Delay(Duration::from_secs(30));
     for path in [
         "/api/v1/messages/100",
         "/api/v1/messages/flags",
         "/api/v1/user_uploads",
         "/api/v1/user_topics",
+        SUBSCRIPTIONS,
+        SUBSCRIPTIONS,
+        SUBSCRIPTIONS,
         &topics_path(CHANNEL),
         "/user_uploads/",
     ] {
@@ -672,6 +677,19 @@ async fn a_zulip_401_reports_every_unfinished_command_before_stopping() -> TestR
         policy: VisibilityPolicy::Muted,
         previous_policy: VisibilityPolicy::Followed,
     })?;
+    s.sup.send(SyncCommand::SubscribeChannel {
+        channel_id: ChannelId(30),
+        name: "design".to_owned(),
+    })?;
+    s.sup.send(SyncCommand::UnsubscribeChannel {
+        channel_id: ChannelId(CHANNEL),
+        name: "general".to_owned(),
+    })?;
+    s.sup.send(SyncCommand::SetChannelMuted {
+        channel_id: ChannelId(CHANNEL),
+        muted: false,
+        previous_muted: true,
+    })?;
     s.sup.send(fetch_topics(CHANNEL))?;
     s.sup.send(SyncCommand::FetchMedia {
         url: "/user_uploads/1/a.png".to_owned(),
@@ -692,8 +710,8 @@ async fn a_zulip_401_reports_every_unfinished_command_before_stopping() -> TestR
         },
     })?;
     let deadline = Instant::now() + WAIT;
-    while s.server.pending_faults() > 12 {
-        assert!(Instant::now() < deadline, "28 sends did not start");
+    while s.server.pending_faults() > 15 {
+        assert!(Instant::now() < deadline, "25 sends did not start");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
@@ -730,6 +748,21 @@ async fn a_zulip_401_reports_every_unfinished_command_before_stopping() -> TestR
             channel_id: ChannelId(CHANNEL),
             topic: "t".to_owned(),
             previous_policy: VisibilityPolicy::Followed,
+            result: cut_off(),
+        },
+        SyncSignal::ChannelSubscriptionFinished {
+            channel_id: ChannelId(30),
+            subscribed: true,
+            result: cut_off(),
+        },
+        SyncSignal::ChannelSubscriptionFinished {
+            channel_id: ChannelId(CHANNEL),
+            subscribed: false,
+            result: cut_off(),
+        },
+        SyncSignal::ChannelMuteUpdated {
+            channel_id: ChannelId(CHANNEL),
+            previous_muted: true,
             result: cut_off(),
         },
         SyncSignal::TopicsFailed {

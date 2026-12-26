@@ -29,7 +29,7 @@ pub use state::{
     DEFAULT_TYPING_EXPIRY_MS, DEFAULT_TYPING_STARTED_WAIT_MS, DEFAULT_TYPING_STOPPED_WAIT_MS,
     DmPreview, DmSummary, EditMessageState, MESSAGE_WINDOW_CAPACITY, MessageView, MessageWindow,
     OutgoingTypingState, PresenceStatus, ReactionView, TopicSummary, TypingEntry, UploadState,
-    UserPresence, UserSummary, conversation_of, dm_preview_snippet,
+    UserPresence, UserSummary, conversation_of, custom_realm_icon, dm_preview_snippet,
 };
 pub use unread::{InboxEntry, UnreadTracker};
 pub use widget::{

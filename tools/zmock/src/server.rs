@@ -75,6 +75,7 @@ pub(crate) struct State {
     /// `(stream_id, lower-cased topic) -> policy`. Topic names match case-insensitively, as
     /// in Zulip; policy 0 is not stored.
     user_topics: BTreeMap<(u64, String), UserTopic>,
+    channels: Channels,
     next_submessage_id: u64,
     /// When each user was last seen, with the `presence_last_update_id` of that report.
     presence: BTreeMap<u64, (zapi::UserPresenceDto, i64)>,
@@ -106,6 +107,84 @@ pub struct PublicEmojiRequest {
     pub path: String,
     /// Whether the request carried an `Authorization` header. Its value is not kept.
     pub had_authorization: bool,
+}
+
+/// The Channels of the mock user, as `/register` lists them.
+#[derive(Default)]
+struct Channels {
+    subscribed: Vec<Value>,
+    left: Vec<Value>,
+    never_subscribed: Vec<Value>,
+    /// Whether a request or a helper changed the lists. Until then `/register` sends the ones it
+    /// was configured with.
+    changed: bool,
+}
+
+impl Channels {
+    fn of_register(register: &Value) -> Self {
+        let list = |key: &str| {
+            let list = register.get(key).and_then(Value::as_array);
+            list.cloned().unwrap_or_default()
+        };
+        Self {
+            subscribed: list("subscriptions"),
+            left: list("unsubscribed"),
+            never_subscribed: list("never_subscribed"),
+            changed: false,
+        }
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Value> {
+        let others = self.left.iter().chain(&self.never_subscribed);
+        self.subscribed.iter().chain(others)
+    }
+
+    /// Finds a Channel by name. Zulip ignores case here.
+    fn by_name(&self, name: &str) -> Option<&Value> {
+        let name = name.to_lowercase();
+        self.all()
+            .find(|c| channel_field(c, "name").to_lowercase() == name)
+    }
+
+    fn is_subscribed(&self, id: u64) -> bool {
+        self.subscribed.iter().any(|c| channel_id(c) == id)
+    }
+
+    fn is_muted(&self, id: u64) -> bool {
+        self.subscribed
+            .iter()
+            .any(|c| channel_id(c) == id && channel_flag(c, "is_muted"))
+    }
+
+    /// Takes a Channel out of the lists.
+    fn take(&mut self, id: u64) -> Option<Value> {
+        self.changed = true;
+        [
+            &mut self.subscribed,
+            &mut self.left,
+            &mut self.never_subscribed,
+        ]
+        .into_iter()
+        .find_map(|list| {
+            let at = list.iter().position(|c| channel_id(c) == id)?;
+            Some(list.remove(at))
+        })
+    }
+}
+
+fn channel_id(channel: &Value) -> u64 {
+    channel
+        .get("stream_id")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+fn channel_field<'a>(channel: &'a Value, key: &str) -> &'a str {
+    channel.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+fn channel_flag(channel: &Value, key: &str) -> bool {
+    channel.get(key).and_then(Value::as_bool) == Some(true)
 }
 
 struct UserTopic {
@@ -140,6 +219,12 @@ impl State {
             register_overrides: fixtures.register_overrides,
             ..crate::Fixtures::default()
         };
+        let mut register =
+            config.fixtures.register.clone().unwrap_or_else(|| {
+                fixtures::canned_register(config.feature_level, &config.version)
+            });
+        config.fixtures.register_overrides.apply(&mut register);
+        let channels = Channels::of_register(&register);
         Self {
             config,
             realm_url,
@@ -162,6 +247,7 @@ impl State {
             blackout: None,
             long_poll_fault: None,
             user_topics: BTreeMap::new(),
+            channels,
             next_submessage_id,
             presence: BTreeMap::new(),
             presence_last_update_id: 0,
@@ -200,6 +286,100 @@ impl State {
         self.presence
             .insert(user_id, (presence, self.presence_last_update_id));
         self.presence_last_update_id
+    }
+
+    pub fn forget_presence(&mut self) {
+        self.presence.clear();
+        self.presence_last_update_id = 0;
+    }
+
+    pub fn add_channel(&mut self, id: u64, name: &str, description: &str, invite_only: bool) {
+        let channel = json!({
+            "stream_id": id,
+            "name": name,
+            "description": description,
+            "invite_only": invite_only,
+        });
+        self.channels.take(id);
+        self.channels.never_subscribed.push(channel.clone());
+        self.broadcast(&json!({"type": "stream", "op": "create", "streams": [channel]}));
+    }
+
+    /// Subscribes the mock user and queues `subscription` with `op: "add"`. Returns false when
+    /// they already were.
+    fn subscribe(&mut self, id: u64) -> bool {
+        if self.channels.is_subscribed(id) {
+            return false;
+        }
+        let Some(mut channel) = self.channels.take(id) else {
+            return false;
+        };
+        if let Some(obj) = channel.as_object_mut() {
+            for (key, value) in [
+                ("is_muted", json!(false)),
+                ("pin_to_top", json!(false)),
+                ("color", json!("#76ce90")),
+            ] {
+                obj.entry(key).or_insert(value);
+            }
+        }
+        self.channels.subscribed.push(channel.clone());
+        let event = json!({"type": "subscription", "op": "add", "subscriptions": [channel]});
+        self.broadcast(&event);
+        true
+    }
+
+    /// Unsubscribes the mock user and queues `subscription` with `op: "remove"`. Returns false
+    /// when they were not subscribed.
+    fn unsubscribe(&mut self, id: u64) -> bool {
+        if !self.channels.is_subscribed(id) {
+            return false;
+        }
+        let Some(channel) = self.channels.take(id) else {
+            return false;
+        };
+        let event = json!({
+            "type": "subscription",
+            "op": "remove",
+            "subscriptions": [{"stream_id": id, "name": channel_field(&channel, "name")}],
+        });
+        self.channels.left.push(channel);
+        self.broadcast(&event);
+        true
+    }
+
+    /// Mutes or unmutes a Channel and queues the two `subscription` events Zulip sends for that:
+    /// `is_muted`, and `in_home_view` with the opposite value for older clients. Returns false
+    /// when the mock user is not subscribed.
+    fn set_channel_muted(&mut self, id: u64, muted: bool) -> bool {
+        let mut subscribed = self.channels.subscribed.iter_mut();
+        let Some(channel) = subscribed.find(|c| channel_id(c) == id) else {
+            return false;
+        };
+        channel["is_muted"] = json!(muted);
+        self.channels.changed = true;
+        for (property, value) in [("is_muted", muted), ("in_home_view", !muted)] {
+            self.broadcast(&json!({
+                "type": "subscription",
+                "op": "update",
+                "stream_id": id,
+                "property": property,
+                "value": value,
+            }));
+        }
+        true
+    }
+
+    /// Adds the configured logo to a `POST /register` body.
+    fn add_realm_icon(&self, register: &mut serde_json::Map<String, Value>) {
+        for (key, value) in [
+            ("realm_icon_url", &self.config.realm_icon_url),
+            ("realm_icon_source", &self.config.realm_icon_source),
+        ] {
+            if let Some(value) = value {
+                register.insert(key.to_owned(), json!(value));
+            }
+        }
     }
 
     pub fn broadcast_presence(&mut self, user_id: u64, presence: zapi::UserPresenceDto) {
@@ -347,7 +527,8 @@ impl State {
         self.messages.iter_mut().find(|m| message_id(m) == id)
     }
 
-    /// The `display_recipient` of a Channel, taken from any stored message in it.
+    /// The `display_recipient` of a Channel, taken from any stored message in it, else from the
+    /// Channel lists.
     fn channel_name(&self, stream_id: u64) -> String {
         self.messages
             .iter()
@@ -355,6 +536,10 @@ impl State {
                 !is_direct(m) && m.get("stream_id").and_then(Value::as_u64) == Some(stream_id)
             })
             .and_then(|m| m.get("display_recipient").and_then(Value::as_str))
+            .or_else(|| {
+                let channel = self.channels.all().find(|c| channel_id(c) == stream_id)?;
+                channel.get("name")?.as_str()
+            })
             .map_or_else(|| format!("channel-{stream_id}"), str::to_owned)
     }
 
@@ -616,12 +801,15 @@ impl State {
         json!(ids)
     }
 
-    /// Whether the mock user muted this Topic. The mock has no Channel muting, so of
-    /// Zulip's rules (docs/ground-truth.md section 2.6) only "topic policy muted (1)" applies.
+    /// Whether this Topic counts as muted by Zulip's rules (docs/ground-truth.md section 2.6): the
+    /// mock user muted it (1), or muted its Channel and did not unmute (2) or follow (3) the Topic.
     fn topic_muted(&self, stream_id: u64, topic: &str) -> bool {
-        self.user_topics
-            .get(&(stream_id, topic.to_lowercase()))
-            .is_some_and(|t| t.policy == 1)
+        let policy = self.user_topics.get(&(stream_id, topic.to_lowercase()));
+        match policy.map(|t| t.policy) {
+            Some(1) => true,
+            Some(2 | 3) => false,
+            _ => self.channels.is_muted(stream_id),
+        }
     }
 
     /// `unread_msgs` built from the stored messages: every message without the `read` flag.
@@ -888,6 +1076,11 @@ fn bad_queue(queue_id: &str) -> Response {
     )
 }
 
+/// A request parameter that holds a JSON array.
+fn json_list(req: &Request, name: &str) -> Option<Vec<Value>> {
+    serde_json::from_str(&req.param(name)?).ok()
+}
+
 /// Whether a `GET /events` asks to be answered at once.
 fn dont_block(req: &Request) -> bool {
     req.param("dont_block").as_deref() == Some("true")
@@ -975,6 +1168,11 @@ impl Shared {
                     ("POST", "/api/v1/typing") => self.typing(req),
                     ("POST", "/api/v1/users/me/presence") => self.update_presence(req),
                     ("POST", "/api/v1/user_topics") => self.user_topic(req),
+                    ("POST", "/api/v1/users/me/subscriptions") => self.subscribe(req),
+                    ("DELETE", "/api/v1/users/me/subscriptions") => self.unsubscribe(req),
+                    ("POST", "/api/v1/users/me/subscriptions/properties") => {
+                        self.subscription_properties(req)
+                    }
                     ("POST", "/api/v1/submessage") => self.submessage(req),
                     ("GET", p) if topics_stream_id(p).is_some() => {
                         self.channel_topics(req, topics_stream_id(p).unwrap_or_default())
@@ -1014,6 +1212,9 @@ impl Shared {
             );
             obj.insert("zulip_version".to_owned(), json!(st.config.version));
             obj.insert("realm_url".to_owned(), json!(st.realm_url));
+            if let Some(icon) = &st.config.realm_icon_url {
+                obj.insert("realm_icon".to_owned(), json!(icon));
+            }
         }
         apply_auth_methods(&mut body, &st.config.external_authentication_methods);
         ok_json(body)
@@ -1057,6 +1258,11 @@ impl Shared {
             }
         };
         st.config.fixtures.register_overrides.apply(&mut body);
+        if st.channels.changed {
+            body["subscriptions"] = json!(st.channels.subscribed);
+            body["unsubscribed"] = json!(st.channels.left);
+            body["never_subscribed"] = json!(st.channels.never_subscribed);
+        }
         let queue_id = format!("mock-queue-{}", st.next_queue);
         st.next_queue += 1;
         let last_event_id = body
@@ -1074,6 +1280,7 @@ impl Shared {
         let user_id = st.config.user_id;
         if let Some(obj) = body.as_object_mut() {
             st.add_presence(obj);
+            st.add_realm_icon(obj);
         }
         drop(st);
         if let Some(obj) = body.as_object_mut() {
@@ -1669,6 +1876,117 @@ impl Shared {
             return error_json(400, "BAD_REQUEST", "Invalid 'visibility_policy'");
         };
         self.lock().set_user_topic(stream_id, &topic, policy);
+        self.notify();
+        ok_json(json!({}))
+    }
+
+    /// `POST /users/me/subscriptions`. Subscribes the mock user to Channels that exist. Zulip
+    /// creates the others, which the mock does not model: it answers 400. A private Channel the
+    /// user is not in is refused with `authorization_errors_fatal`, else listed under
+    /// `unauthorized`.
+    fn subscribe(&self, req: &Request) -> Response {
+        let entries = json_list(req, "subscriptions");
+        let names = entries.iter().flatten().map(|e| e.get("name")?.as_str());
+        let Some(names) = names.collect::<Option<Vec<_>>>().filter(|n| !n.is_empty()) else {
+            return error_json(400, "BAD_REQUEST", "Missing or invalid 'subscriptions'");
+        };
+        // Zulip's default is true.
+        let fatal = req.param("authorization_errors_fatal").as_deref() != Some("false");
+        let mut st = self.lock();
+        let (mut allowed, mut refused) = (Vec::new(), Vec::new());
+        for name in names {
+            let Some(channel) = st.channels.by_name(name) else {
+                return error_json(400, "BAD_REQUEST", "Channel does not exist");
+            };
+            let id = channel_id(channel);
+            let name = channel_field(channel, "name").to_owned();
+            if channel_flag(channel, "invite_only") && !st.channels.is_subscribed(id) {
+                refused.push(name);
+            } else {
+                allowed.push((id, name));
+            }
+        }
+        if fatal && !refused.is_empty() {
+            return error_json(400, "BAD_REQUEST", "Unable to access channel");
+        }
+        let (mut added, mut already) = (Vec::new(), Vec::new());
+        for (id, name) in allowed {
+            if st.subscribe(id) {
+                added.push(name);
+            } else {
+                already.push(name);
+            }
+        }
+        let me = st.config.user_id.to_string();
+        drop(st);
+        self.notify();
+        let of_me = |names: Vec<String>| match names.is_empty() {
+            true => json!({}),
+            false => json!({ me.clone(): names }),
+        };
+        ok_json(json!({
+            "subscribed": of_me(added),
+            "already_subscribed": of_me(already),
+            "unauthorized": refused,
+        }))
+    }
+
+    /// `DELETE /users/me/subscriptions`.
+    fn unsubscribe(&self, req: &Request) -> Response {
+        let names = json_list(req, "subscriptions");
+        let names = names.iter().flatten().map(Value::as_str);
+        let Some(names) = names.collect::<Option<Vec<_>>>().filter(|n| !n.is_empty()) else {
+            return error_json(400, "BAD_REQUEST", "Missing or invalid 'subscriptions'");
+        };
+        let mut st = self.lock();
+        let found = names.into_iter().map(|name| {
+            let channel = st.channels.by_name(name)?;
+            Some((
+                channel_id(channel),
+                channel_field(channel, "name").to_owned(),
+            ))
+        });
+        let Some(found) = found.collect::<Option<Vec<_>>>() else {
+            return error_json(400, "BAD_REQUEST", "Channel does not exist");
+        };
+        let (mut removed, mut not_removed) = (Vec::new(), Vec::new());
+        for (id, name) in found {
+            if st.unsubscribe(id) {
+                removed.push(name);
+            } else {
+                not_removed.push(name);
+            }
+        }
+        drop(st);
+        self.notify();
+        ok_json(json!({"removed": removed, "not_removed": not_removed}))
+    }
+
+    /// `POST /users/me/subscriptions/properties`, for `is_muted` only.
+    fn subscription_properties(&self, req: &Request) -> Response {
+        let entries = json_list(req, "subscription_data");
+        let changes = entries.iter().flatten().map(|e| {
+            let is_muted = e.get("property")?.as_str()? == "is_muted";
+            let change = (e.get("stream_id")?.as_u64()?, e.get("value")?.as_bool()?);
+            is_muted.then_some(change)
+        });
+        let Some(changes) = changes
+            .collect::<Option<Vec<_>>>()
+            .filter(|c| !c.is_empty())
+        else {
+            return error_json(400, "BAD_REQUEST", "Missing or invalid 'subscription_data'");
+        };
+        let mut st = self.lock();
+        for (id, _) in &changes {
+            if !st.channels.is_subscribed(*id) {
+                let msg = format!("Not subscribed to channel ID {id}");
+                return error_json(400, "BAD_REQUEST", &msg);
+            }
+        }
+        for (id, muted) in changes {
+            st.set_channel_muted(id, muted);
+        }
+        drop(st);
         self.notify();
         ok_json(json!({}))
     }

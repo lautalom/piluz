@@ -2286,6 +2286,8 @@ mod tests {
                 muted: false,
                 pinned: false,
                 color: None,
+                description: String::new(),
+                invite_only: false,
             },
         );
         let app = AppState {

@@ -323,7 +323,100 @@ async fn a_new_queue_reports_at_once_and_asks_for_everyone_again() -> TestResult
         .map(|r| r.last_update_id)
         .collect();
     assert_eq!(ids, [Some(-1), Some(1)]);
-    assert_eq!(s.statuses(), ["active", "active"]);
+    // Nobody touched the app since it started.
+    assert_eq!(s.statuses(), ["active", "idle"]);
+    assert!(!s.server.presence_requests()[1].new_user_input);
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_reconnect_does_not_make_an_idle_user_active() -> TestResult {
+    let mut s = Session::start(often(), |_| {}).await?;
+    s.wait_for(3, is_answer).await?;
+    s.server.expire_all_queues();
+    s.wait_for(2, is_registered).await?;
+    let reports = s.server.presence_requests().len();
+    s.wait_for(reports + 2, is_answer).await?;
+    let requests = s.server.presence_requests();
+    assert_eq!(requests[0].status, "active", "the start of the app");
+    for request in &requests[1..] {
+        assert_eq!(request.status, "idle");
+        assert!(!request.new_user_input);
+    }
+
+    // Input from a moment ago still counts after another reconnect.
+    s.sup.send(SyncCommand::ReportActivity)?;
+    s.server.expire_all_queues();
+    s.wait_for(3, is_registered).await?;
+    let reports = s.server.presence_requests().len();
+    s.wait_for(reports + 1, is_answer).await?;
+    let requests = s.server.presence_requests();
+    assert_eq!(requests[reports].status, "active");
+    assert!(requests[reports].new_user_input);
+    s.stop().await
+}
+
+/// A Session with a planned replacement done while a report was on its way. `during` runs on the
+/// server between the two. Returns how many reports were answered before.
+async fn replaced_during_a_report(
+    during: impl FnOnce(&MockServer),
+) -> Result<(Session, usize), Box<dyn Error>> {
+    let config = SyncConfig {
+        restart_reregister_delay: Duration::from_millis(20),
+        ..often()
+    };
+    let mut s = Session::start(config, |_| {}).await?;
+    s.wait_for(3, is_answer).await?;
+    s.server
+        .push_fault_for(PRESENCE, Fault::Delay(Duration::from_secs(60)));
+    s.faults_taken().await?;
+    let answered = s.server.presence_requests().len();
+    during(&s.server);
+    s.server.inject_upgrade(FEATURE_LEVEL_13_5 + 1);
+    s.wait_for(2, is_registered).await?;
+    let planned = |s: &SyncSignal| matches!(s, SyncSignal::Registered { planned_replacement, .. } if *planned_replacement);
+    assert_eq!(s.count(planned), 1);
+    // Sent again at once, long before the delay is over.
+    s.wait_for(answered + 1, is_answer).await?;
+    Ok((s, answered))
+}
+
+fn registered_update_id(s: &Session) -> Option<i64> {
+    s.seen.iter().rev().find_map(|s| match s {
+        SyncSignal::Registered { response, .. } => response.presence_last_update_id,
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn a_planned_replacement_goes_on_from_the_last_answer() -> TestResult {
+    let (s, answered) = replaced_during_a_report(|server| {
+        server.set_presence(FRIEND, seen_at(1_700_000_000));
+    })
+    .await?;
+    let reached = s.answers()[answered - 1].presence_last_update_id;
+    assert!(reached >= Some(3), "{reached:?}");
+    assert!(registered_update_id(&s) > reached);
+    let request = &s.server.presence_requests()[answered];
+    assert_eq!(request.last_update_id, reached);
+    // So what changed during the cut-off report arrives with the next one.
+    let answers = s.answers();
+    let friend = FRIEND.to_string();
+    assert!(answers[answered].presences.contains_key(&friend));
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_planned_replacement_with_a_lower_id_starts_over_from_it() -> TestResult {
+    let (s, answered) = replaced_during_a_report(|server| {
+        server.forget_presence();
+        server.set_presence(FRIEND, seen_at(1_700_000_000));
+    })
+    .await?;
+    assert_eq!(registered_update_id(&s), Some(1));
+    let request = &s.server.presence_requests()[answered];
+    assert_eq!(request.last_update_id, Some(1));
+    assert!(s.answers()[answered].presence_last_update_id >= Some(2));
     s.stop().await
 }
 

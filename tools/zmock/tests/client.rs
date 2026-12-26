@@ -3348,3 +3348,158 @@ async fn presence_events_take_the_form_of_the_feature_level() -> TestResult {
     }
     Ok(())
 }
+
+fn subscription_events(events: &[zapi::ZulipEventEnvelope]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match &e.event {
+            ZulipEvent::Subscription {
+                op,
+                stream_id,
+                property,
+                value,
+                subscriptions,
+                ..
+            } => Some(match (stream_id, property, value) {
+                (Some(id), Some(property), Some(value)) => format!("{op} {id} {property}={value}"),
+                _ => {
+                    let ids: Vec<u64> = subscriptions.iter().map(|s| s.stream_id).collect();
+                    format!("{op} {ids:?}")
+                }
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The IDs in the three Channel lists of a new registration.
+async fn channel_lists(c: &ZulipClient) -> Result<[Vec<u64>; 3], ApiError> {
+    let reg = c.register(&RegisterRequest::default()).await?;
+    Ok([reg.subscriptions, reg.unsubscribed, reg.never_subscribed]
+        .map(|list| list.iter().flatten().map(|s| s.stream_id).collect()))
+}
+
+#[tokio::test]
+async fn subscribing_and_unsubscribing_move_the_channel_and_queue_events() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let (queue, last) = register_queue(&c).await?;
+    s.add_channel(30, "design", "Pixels", false);
+    s.add_channel(31, "secret", "", true);
+    assert_eq!(channel_lists(&c).await?, [vec![5], vec![], vec![30, 31]]);
+
+    c.subscribe_channel("design").await?;
+    c.subscribe_channel("Design").await?;
+    assert_eq!(channel_lists(&c).await?, [vec![5, 30], vec![], vec![31]]);
+    c.unsubscribe_channel("design").await?;
+    c.unsubscribe_channel("design").await?;
+    assert_eq!(channel_lists(&c).await?, [vec![5], vec![30], vec![31]]);
+    c.subscribe_channel("design").await?;
+    let reg = c.register(&RegisterRequest::default()).await?;
+    let subscriptions = reg.subscriptions.unwrap_or_default();
+    let design = subscriptions
+        .iter()
+        .find(|c| c.stream_id == 30)
+        .ok_or("not subscribed")?;
+    assert_eq!(design.description, "Pixels");
+    assert!(!design.invite_only && !design.is_muted);
+
+    for refused in [
+        c.subscribe_channel("secret").await,
+        c.subscribe_channel("nowhere").await,
+        c.unsubscribe_channel("nowhere").await,
+    ] {
+        assert!(
+            matches!(refused, Err(ApiError::Http { status: 400, .. })),
+            "{refused:?}"
+        );
+    }
+    let events = c.get_events(&queue, last, POLL).await?.events;
+    assert_eq!(
+        subscription_events(&events),
+        ["add [30]", "remove [30]", "add [30]"],
+        "a repeated request queues nothing"
+    );
+    let err = wrong_key_client(&s)?.subscribe_channel("design").await;
+    assert!(matches!(err, Err(ApiError::Unauthorized)), "{err:?}");
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn muting_a_channel_queues_both_events_and_lasts() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let (queue, last) = register_queue(&c).await?;
+    let muted = |reg: zapi::RegisterResponse| {
+        let count = reg.unread_msgs.map(|u| u.count);
+        (reg.subscriptions.is_some_and(|c| c[0].is_muted), count)
+    };
+    let reg = c.register(&RegisterRequest::default()).await?;
+    assert_eq!(muted(reg), (false, Some(1)));
+
+    c.set_channel_muted(5, true).await?;
+    let reg = c.register(&RegisterRequest::default()).await?;
+    assert_eq!(muted(reg), (true, Some(0)));
+    c.set_channel_muted(5, false).await?;
+    let reg = c.register(&RegisterRequest::default()).await?;
+    assert_eq!(muted(reg), (false, Some(1)));
+
+    let err = c.set_channel_muted(404, true).await;
+    assert!(
+        matches!(err, Err(ApiError::Http { status: 400, .. })),
+        "{err:?}"
+    );
+    let events = c.get_events(&queue, last, POLL).await?.events;
+    assert_eq!(
+        subscription_events(&events),
+        [
+            "update 5 is_muted=true",
+            "update 5 in_home_view=false",
+            "update 5 is_muted=false",
+            "update 5 in_home_view=true",
+        ]
+    );
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_organization_icon_is_reported_and_changes_with_an_event() -> TestResult {
+    let mut config = MockConfig::new(FEATURE_LEVEL_13_5);
+    config.realm_icon_url = Some("/user_avatars/2/realm/icon.png".to_owned());
+    config.realm_icon_source = Some("U".to_owned());
+    let s = MockServer::spawn(config).await?;
+    let c = client(&s)?;
+    let icon = |reg: zapi::RegisterResponse| (reg.realm_icon_url, reg.realm_icon_source);
+    let some = |url: &str, source: &str| (Some(url.to_owned()), Some(source.to_owned()));
+    let reg = c.register(&RegisterRequest::default()).await?;
+    let (queue, last) = (reg.queue_id.clone(), reg.last_event_id);
+    assert_eq!(icon(reg), some("/user_avatars/2/realm/icon.png", "U"));
+    let settings = ZulipClient::fetch_server_settings(&s.url()).await?;
+    assert_eq!(
+        settings.realm_icon.as_deref(),
+        Some("/user_avatars/2/realm/icon.png")
+    );
+
+    s.set_realm_icon("https://secure.gravatar.com/avatar/ab", "G");
+    let events = c.get_events(&queue, last, POLL).await?.events;
+    let [ZulipEvent::Realm(raw)] = &events.iter().map(|e| &e.event).collect::<Vec<_>>()[..] else {
+        return Err(format!("{events:?}").into());
+    };
+    let update = raw.parse_realm_icon().ok_or("did not parse")?;
+    assert_eq!(update.icon_url, "https://secure.gravatar.com/avatar/ab");
+    assert_eq!(update.icon_source, "G");
+    let reg = c.register(&RegisterRequest::default()).await?;
+    assert_eq!(
+        icon(reg),
+        some("https://secure.gravatar.com/avatar/ab", "G")
+    );
+    s.shutdown().await;
+
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let reg = client(&s)?.register(&RegisterRequest::default()).await?;
+    assert_eq!(icon(reg), (None, None));
+    s.shutdown().await;
+    Ok(())
+}

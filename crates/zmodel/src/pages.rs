@@ -155,6 +155,15 @@ impl PageFetches {
         self.finish(&Target::RecentDms)
     }
 
+    /// Ends the failed fetch of the newest Direct Messages.
+    pub fn fail_recent_dms(&mut self) {
+        self.forget_last(&Target::RecentDms);
+    }
+
+    pub fn is_fetching_recent_dms(&self) -> bool {
+        self.in_flight.iter().any(|(t, _)| *t == Target::RecentDms)
+    }
+
     /// Ends the failed fetch of `page`. Other pages of the Conversation stay in flight.
     pub fn fail_history(&mut self, conversation: &ConversationKey, page: HistoryPage) {
         self.forget_last(&Target::History(conversation.clone(), page));

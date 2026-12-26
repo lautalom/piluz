@@ -221,6 +221,8 @@ fn with_inactive_names() -> AppState {
                 muted: false,
                 pinned: false,
                 color: None,
+                description: String::new(),
+                invite_only: false,
             },
         );
     }

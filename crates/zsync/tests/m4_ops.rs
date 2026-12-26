@@ -1,5 +1,6 @@
 //! M4 commands against `zmock`: feed fetches (`FetchFeed`), flag writes (`MarkFlags`,
-//! `MarkFlagsForNarrow`), Topic visibility (`UpdateUserTopic`), and widget submessages
+//! `MarkFlagsForNarrow`), Topic visibility (`UpdateUserTopic`), Channel subscriptions and muting
+//! (`SubscribeChannel`, `UnsubscribeChannel`, `SetChannelMuted`), and widget submessages
 //! (`PostSubmessage`). Also covers how a queue expiry treats each kind and the `Debug`
 //! redaction of the new commands and signals.
 
@@ -621,6 +622,68 @@ async fn update_user_topic_reports_and_echoes_each_policy() -> TestResult {
             _ => None,
         })
         .await?;
+    }
+    h.finish().await
+}
+
+#[tokio::test]
+async fn channel_changes_report_and_echo() -> TestResult {
+    const DESIGN: ChannelId = ChannelId(30);
+    let h = Harness::connected().await?;
+    h.server.add_channel(DESIGN.0, "design", "", false);
+    let subscribe = |name: &str| SyncCommand::SubscribeChannel {
+        channel_id: DESIGN,
+        name: name.to_owned(),
+    };
+    let unsubscribe = |name: &str| SyncCommand::UnsubscribeChannel {
+        channel_id: DESIGN,
+        name: name.to_owned(),
+    };
+    let mute = |muted: bool| SyncCommand::SetChannelMuted {
+        channel_id: DESIGN,
+        muted,
+        previous_muted: !muted,
+    };
+    let refused = || Err("HTTP 400 (BAD_REQUEST)".to_owned());
+    // Each command with its result and the `op` of the event it causes.
+    for (command, subscribed, result, op) in [
+        (subscribe("design"), Some(true), Ok(()), Some("add")),
+        (mute(true), None, Ok(()), Some("update")),
+        (unsubscribe("design"), Some(false), Ok(()), Some("remove")),
+        // The name went to another Channel, or to none.
+        (subscribe("SECRETNAME"), Some(true), refused(), None),
+        (unsubscribe("SECRETNAME"), Some(false), refused(), None),
+        (mute(false), None, refused(), None),
+    ] {
+        let start = h.rec.snapshot().len();
+        let expected = match (subscribed, &command) {
+            (Some(subscribed), _) => SyncSignal::ChannelSubscriptionFinished {
+                channel_id: DESIGN,
+                subscribed,
+                result,
+            },
+            (None, SyncCommand::SetChannelMuted { previous_muted, .. }) => {
+                SyncSignal::ChannelMuteUpdated {
+                    channel_id: DESIGN,
+                    previous_muted: *previous_muted,
+                    result,
+                }
+            }
+            (None, other) => return Err(format!("{other:?}").into()),
+        };
+        let what = format!("{expected:?}");
+        h.send(command)?;
+        h.rec
+            .wait_until(&what, |s| {
+                let echoed = op.is_none_or(|op| {
+                    s[start..].iter().any(|s| {
+                        matches!(s, SyncSignal::Event(e)
+                            if matches!(&e.event, ZulipEvent::Subscription { op: o, .. } if o == op))
+                    })
+                });
+                (echoed && s[start..].contains(&expected)).then_some(())
+            })
+            .await?;
     }
     h.finish().await
 }

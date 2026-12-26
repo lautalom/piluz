@@ -68,9 +68,45 @@ pub fn resolve_realm_url(realm: &str, url: &str) -> Option<String> {
     Some(target.into())
 }
 
+/// Whether `url` names `gravatar.com` or a host below it. A URL relative to the Organization, and
+/// text that is no URL, does not.
+pub fn is_gravatar_url(url: &str) -> bool {
+    // The base gives a URL that starts with `//` its scheme. Its host cannot match.
+    let host = Url::parse("https://realm.invalid/")
+        .and_then(|base| base.join(url))
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned));
+    host.is_some_and(|host| {
+        let host = host.trim_end_matches('.');
+        host == "gravatar.com" || host.ends_with(".gravatar.com")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gravatar_is_told_by_host() {
+        for yes in [
+            "https://secure.gravatar.com/avatar/ab?d=identicon",
+            "https://gravatar.com/avatar/ab",
+            "//www.Gravatar.com/avatar/ab",
+            "HTTPS://user@secure.GRAVATAR.com.:443/avatar",
+        ] {
+            assert!(is_gravatar_url(yes), "{yes}");
+        }
+        for no in [
+            "/user_avatars/2/realm/icon.png",
+            "https://notgravatar.com/a.png",
+            "https://gravatar.com.zune.test/a.png",
+            "https://chat.zune.test/?u=https://gravatar.com/a",
+            "gravatar.com/a.png",
+            "",
+        ] {
+            assert!(!is_gravatar_url(no), "{no}");
+        }
+    }
 
     #[test]
     fn resolves_relative_and_absolute_urls() {

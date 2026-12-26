@@ -13,7 +13,7 @@ use zapi::{
 };
 
 use crate::pages::{HistoryPage, LiveChange, arrivals, replay};
-use crate::state::{conversation_of, normalize_flags, server_time_secs};
+use crate::state::{conversation_of, custom_realm_icon, normalize_flags};
 use crate::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ChannelSummary, ConnectionState,
     ConversationKey, CrossOrgHit, CustomEmoji, DmPreview, DraftKey, DraftText, EditMessageState,
@@ -62,14 +62,24 @@ pub enum UiAction {
     /// Return to the newest messages of the open Conversation after paging back detached it
     /// from them.
     JumpToLatest,
-    /// Fetch again whatever failed: pages of the open Conversation, the active feed view, and
-    /// Topic lists. Ignored unless connected, as the next change to
+    /// Fetch again whatever failed: pages of the open Conversation, the active feed view, Topic
+    /// lists, and the newest Direct Messages. Ignored unless connected, as the next change to
     /// [`ConnectionState::Connected`] does the same.
     RetryFailedFetches,
     SetTopicVisibility {
         channel_id: ChannelId,
         topic: String,
         policy: VisibilityPolicy,
+    },
+    /// Subscribe to a Channel by its current name. Ignored for an unknown or archived one.
+    SubscribeChannel(ChannelId),
+    /// Unsubscribe from a Channel. Ignored for an unknown or archived one.
+    UnsubscribeChannel(ChannelId),
+    /// Mute or unmute a Channel. Ignored unless the user is subscribed to it, as the server
+    /// refuses it for any other.
+    SetChannelMuted {
+        channel_id: ChannelId,
+        muted: bool,
     },
     /// The Topic name typed for the Channel's [`DraftKey::NewTopic`] Draft.
     SetNewTopicName {
@@ -173,6 +183,15 @@ impl fmt::Debug for UiAction {
                 .field("channel_id", channel_id)
                 .field("topic", topic)
                 .field("policy", policy)
+                .finish(),
+            UiAction::SubscribeChannel(id) => f.debug_tuple("SubscribeChannel").field(id).finish(),
+            UiAction::UnsubscribeChannel(id) => {
+                f.debug_tuple("UnsubscribeChannel").field(id).finish()
+            }
+            UiAction::SetChannelMuted { channel_id, muted } => f
+                .debug_struct("SetChannelMuted")
+                .field("channel_id", channel_id)
+                .field("muted", muted)
                 .finish(),
             UiAction::SetNewTopicName { channel_id, topic } => f
                 .debug_struct("SetNewTopicName")
@@ -400,18 +419,23 @@ pub enum ModelInput {
         channel_id: ChannelId,
         error: String,
     },
-    /// The result of an [`Effect::FetchRecentDms`]. Without messages it only ends the wait for the
-    /// page, which is what to send when the fetch failed.
+    /// The result of an [`Effect::FetchRecentDms`].
     RecentDmsLoaded {
         account: AccountId,
         messages: Vec<MessageDto>,
     },
+    /// An [`Effect::FetchRecentDms`] failed. It is asked for again on the next change to
+    /// [`ConnectionState::Connected`], by [`UiAction::RetryFailedFetches`], or on the next queue.
+    RecentDmsFailed {
+        account: AccountId,
+    },
     /// Who was seen when, from a presence report. It is added to what is known. `server_timestamp`
-    /// is the server's clock in seconds since the epoch.
+    /// is the server's clock in seconds since the epoch, as the server sent it; one that cannot be
+    /// right is ignored.
     PresenceUpdated {
         account: AccountId,
         presences: BTreeMap<UserId, UserPresence>,
-        server_timestamp: Option<i64>,
+        server_timestamp: Option<f64>,
     },
     /// Offline search results from the local cache. Ignored unless a search for `query` is
     /// still the active view.
@@ -455,6 +479,22 @@ pub enum ModelInput {
         channel_id: ChannelId,
         topic: String,
         previous_policy: VisibilityPolicy,
+        result: Result<(), String>,
+    },
+    /// The result of an [`Effect::SubscribeChannel`] (`subscribed: true`) or an
+    /// [`Effect::UnsubscribeChannel`]. A `subscription` event makes the change itself.
+    ChannelSubscriptionFinished {
+        account: AccountId,
+        channel_id: ChannelId,
+        subscribed: bool,
+        result: Result<(), String>,
+    },
+    /// The result of an [`Effect::SetChannelMuted`], with that effect's `previous_muted`. A
+    /// failure restores the previous value.
+    ChannelMuteUpdated {
+        account: AccountId,
+        channel_id: ChannelId,
+        previous_muted: bool,
         result: Result<(), String>,
     },
 }
@@ -627,6 +667,10 @@ impl fmt::Debug for ModelInput {
                 .field("account", account)
                 .field("messages_len", &messages.len())
                 .finish(),
+            ModelInput::RecentDmsFailed { account } => f
+                .debug_struct("RecentDmsFailed")
+                .field("account", account)
+                .finish(),
             ModelInput::PresenceUpdated {
                 account,
                 presences,
@@ -700,6 +744,30 @@ impl fmt::Debug for ModelInput {
                 .field("channel_id", channel_id)
                 .field("topic_len", &topic.len())
                 .field("previous_policy", previous_policy)
+                .field("result", result)
+                .finish(),
+            ModelInput::ChannelSubscriptionFinished {
+                account,
+                channel_id,
+                subscribed,
+                result,
+            } => f
+                .debug_struct("ChannelSubscriptionFinished")
+                .field("account", account)
+                .field("channel_id", channel_id)
+                .field("subscribed", subscribed)
+                .field("result", result)
+                .finish(),
+            ModelInput::ChannelMuteUpdated {
+                account,
+                channel_id,
+                previous_muted,
+                result,
+            } => f
+                .debug_struct("ChannelMuteUpdated")
+                .field("account", account)
+                .field("channel_id", channel_id)
+                .field("previous_muted", previous_muted)
                 .field("result", result)
                 .finish(),
         }
@@ -813,6 +881,28 @@ pub enum Effect {
         topic: String,
         policy: VisibilityPolicy,
         previous_policy: VisibilityPolicy,
+    },
+    /// `POST /users/me/subscriptions`; the result comes back as
+    /// [`ModelInput::ChannelSubscriptionFinished`]. `Debug` prints the length of `name`.
+    SubscribeChannel {
+        account: AccountId,
+        channel_id: ChannelId,
+        name: String,
+    },
+    /// `DELETE /users/me/subscriptions`, with the result and `Debug` of
+    /// [`Effect::SubscribeChannel`].
+    UnsubscribeChannel {
+        account: AccountId,
+        channel_id: ChannelId,
+        name: String,
+    },
+    /// `POST /users/me/subscriptions/properties`; the result comes back as
+    /// [`ModelInput::ChannelMuteUpdated`] with the same `previous_muted`.
+    SetChannelMuted {
+        account: AccountId,
+        channel_id: ChannelId,
+        muted: bool,
+        previous_muted: bool,
     },
     FetchMedia {
         account: AccountId,
@@ -932,7 +1022,8 @@ pub enum Effect {
         query: GetMessagesQuery,
     },
     /// Fetch the newest Direct Messages of every Conversation, for the previews of the Direct
-    /// Message list; the result comes back as [`ModelInput::RecentDmsLoaded`].
+    /// Message list; the result comes back as [`ModelInput::RecentDmsLoaded`] or
+    /// [`ModelInput::RecentDmsFailed`].
     FetchRecentDms {
         account: AccountId,
         query: GetMessagesQuery,
@@ -1051,6 +1142,38 @@ impl fmt::Debug for Effect {
                 .field("topic", topic)
                 .field("policy", policy)
                 .field("previous_policy", previous_policy)
+                .finish(),
+            Effect::SubscribeChannel {
+                account,
+                channel_id,
+                name,
+            } => f
+                .debug_struct("SubscribeChannel")
+                .field("account", account)
+                .field("channel_id", channel_id)
+                .field("name_len", &name.len())
+                .finish(),
+            Effect::UnsubscribeChannel {
+                account,
+                channel_id,
+                name,
+            } => f
+                .debug_struct("UnsubscribeChannel")
+                .field("account", account)
+                .field("channel_id", channel_id)
+                .field("name_len", &name.len())
+                .finish(),
+            Effect::SetChannelMuted {
+                account,
+                channel_id,
+                muted,
+                previous_muted,
+            } => f
+                .debug_struct("SetChannelMuted")
+                .field("account", account)
+                .field("channel_id", channel_id)
+                .field("muted", muted)
+                .field("previous_muted", previous_muted)
                 .finish(),
             Effect::FetchMedia { account, url } => f
                 .debug_struct("FetchMedia")
@@ -1565,6 +1688,11 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
                 recent_dms_loaded(acct, messages, &mut fx);
             }
         }
+        ModelInput::RecentDmsFailed { account } => {
+            if let Some(acct) = state.account_mut(&account) {
+                acct.page_fetches.fail_recent_dms();
+            }
+        }
         ModelInput::PresenceUpdated {
             account,
             presences,
@@ -1658,6 +1786,34 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
                 }
             }
         }
+        ModelInput::ChannelSubscriptionFinished {
+            account, result, ..
+        } => {
+            if let (Some(acct), Err(e)) = (state.account_mut(&account), result) {
+                acct.write_error = Some(e);
+            }
+        }
+        ModelInput::ChannelMuteUpdated {
+            account,
+            channel_id,
+            previous_muted,
+            result,
+        } => {
+            if let Some(acct) = state.account_mut(&account) {
+                if let Some(writes) = acct.channel_mute_writes.get_mut(&channel_id) {
+                    let restore = writes.finish(previous_muted, result.is_ok());
+                    if writes.is_empty() {
+                        acct.channel_mute_writes.remove(&channel_id);
+                    }
+                    if let Some(muted) = restore {
+                        set_channel_muted(acct, channel_id, muted, &mut fx);
+                    }
+                }
+                if let Err(e) = result {
+                    acct.write_error = Some(e);
+                }
+            }
+        }
     }
     let unread_after = state.total_unread();
     if unread_after != unread_before || state.accounts.len() != accounts_before {
@@ -1679,10 +1835,7 @@ fn queue_reset(acct: &mut AccountState, now_ms: u64, q: &QueueReset, fx: &mut Ve
         acct.presence.clear();
     }
     acct.apply_register(&q.register);
-    acct.note_server_time(
-        q.register.server_timestamp.and_then(server_time_secs),
-        now_ms,
-    );
+    acct.note_server_time(q.register.server_timestamp, now_ms);
     // The supervisor drops its fetches before it registers again.
     let mut stale_topics = std::mem::take(&mut acct.topics_pending);
     stale_topics.extend(std::mem::take(&mut acct.topics_errors).into_keys());
@@ -1711,7 +1864,9 @@ fn queue_reset(acct: &mut AccountState, now_ms: u64, q: &QueueReset, fx: &mut Ve
             .as_ref()
             .is_some_and(|p| p.message_id >= dm.max_message_id)
     });
-    if !(q.planned_replacement && previews_are_current) {
+    // A stale fetch was dropped with the old queue or had failed. The previews can all have the
+    // newest message then and still miss an edit made while this client was away.
+    if !q.planned_replacement || acct.recent_dms_stale || !previews_are_current {
         fx.push(fetch_recent_dms(acct));
     }
     let channels: Vec<ChannelId> = acct
@@ -1732,6 +1887,7 @@ fn fetch_recent_dms(acct: &mut AccountState) -> Effect {
     let mut query = GetMessagesQuery::newest(vec![NarrowTerm::is("dm")], RECENT_DMS_PAGE);
     query.allow_empty_topic_name = acct.feature_level >= 334;
     acct.page_fetches.begin_recent_dms();
+    acct.recent_dms_stale = true;
     Effect::FetchRecentDms {
         account: acct.id.clone(),
         query,
@@ -1741,6 +1897,7 @@ fn fetch_recent_dms(acct: &mut AccountState) -> Effect {
 /// Fills the previews of the Direct Message list and caches the messages.
 fn recent_dms_loaded(acct: &mut AccountState, mut messages: Vec<MessageDto>, fx: &mut Vec<Effect>) {
     let changes = acct.page_fetches.finish_recent_dms();
+    acct.recent_dms_stale = false;
     replay_over(acct, &changes, &mut messages);
     messages.retain(|dto| {
         matches!(conversation_of(dto), Some(ConversationKey::DirectMessage(users)) if !users.is_empty())
@@ -1759,9 +1916,10 @@ fn recent_dms_loaded(acct: &mut AccountState, mut messages: Vec<MessageDto>, fx:
     }
 }
 
-/// Updates the preview of a Direct Message Conversation from a history page. `complete` says that
-/// the page holds the newest messages. A shown message that is newer than all of them, and did not
-/// arrive while the page was in flight (`live`), was then deleted while this client was away.
+/// Updates the preview of a Direct Message Conversation from the page fetched for its newest
+/// messages. `complete` says that the server had no newer ones. A shown message that is newer than
+/// all of them, and did not arrive while the page was in flight (`live`), was then deleted while
+/// this client was away.
 fn preview_from_page(
     acct: &mut AccountState,
     conversation: &ConversationKey,
@@ -1787,9 +1945,11 @@ fn preview_from_page(
 }
 
 /// Replaces the previews that show a deleted message: with the newest message left if the
-/// Conversation is open at its newest messages, else with nothing.
+/// Conversation is open at its newest messages, else with nothing. During a resync the window can
+/// still be the one from before it, which was scrolled back or misses what arrived since.
 fn drop_deleted_previews(acct: &mut AccountState, deleted: &[MessageId]) {
-    let window = (!acct.detached_from_live).then_some(&acct.messages);
+    let window =
+        (!acct.detached_from_live && !acct.messages.is_awaiting_resync()).then_some(&acct.messages);
     for dm in &mut acct.dm_conversations {
         if dm
             .preview
@@ -1817,6 +1977,9 @@ fn refetch_failed(acct: &mut AccountState, fx: &mut Vec<Effect>) {
     }
     let channels = std::mem::take(&mut acct.topics_errors);
     fx.extend(channels.into_keys().filter_map(|c| fetch_topics(acct, c)));
+    if acct.recent_dms_stale && !acct.page_fetches.is_fetching_recent_dms() {
+        fx.push(fetch_recent_dms(acct));
+    }
 }
 
 /// Fetches pages of the open Conversation that failed or were dropped, each one once. The window
@@ -1900,9 +2063,9 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
     let kept_ids = sorted_ids(messages.iter().map(|m| m.id));
     let live = arrivals(&changes, &h.conversation);
     let newest = page == HistoryPage::Newest;
-    if matches!(h.conversation, ConversationKey::DirectMessage(_)) {
-        let complete = newest && h.found_newest;
-        preview_from_page(acct, &h.conversation, &views, complete, &live);
+    // An older page could only bring back an old message after the shown one was deleted.
+    if newest && matches!(h.conversation, ConversationKey::DirectMessage(_)) {
+        preview_from_page(acct, &h.conversation, &views, h.found_newest, &live);
     }
     // Not `page_min`, which can have been deleted or moved away while the page was in flight. When
     // nothing is left before the anchor, the anchor is the first message.
@@ -2406,7 +2569,7 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
                         flag: value.as_bool(),
                         text: value.as_str().map(str::to_owned),
                     };
-                    update_subscription(acct, ChannelId(id), &property, update);
+                    update_subscription(acct, ChannelId(id), &property, update, fx);
                 }
             }
             _ => {}
@@ -2459,7 +2622,13 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
             if let Some(event) = raw.parse_presence() {
                 let entries = event.entries.into_iter();
                 acct.merge_presence(entries.map(|(id, dto)| (UserId(id), dto.into())));
-                acct.note_server_time(event.server_timestamp.and_then(server_time_secs), now_ms);
+                acct.note_server_time(event.server_timestamp, now_ms);
+            }
+        }
+        ZulipEvent::Realm(raw) => {
+            if let Some(icon) = raw.parse_realm_icon() {
+                acct.realm_icon_url =
+                    custom_realm_icon(Some(&icon.icon_url), Some(&icon.icon_source));
             }
         }
         // `Restart` included: the supervisor owns the connection state, and it replaces the
@@ -2478,6 +2647,9 @@ fn realm_user_event(acct: &mut AccountState, raw: &RawEvent, fx: &mut Vec<Effect
         }
         Some(RealmUserEvent::Update(update)) => {
             let id = UserId(update.user_id);
+            if update.is_active == Some(false) {
+                acct.presence.remove(&id);
+            }
             let Some(user) = acct.users.get_mut(&id) else {
                 return;
             };
@@ -2532,6 +2704,8 @@ fn stream_event(acct: &mut AccountState, raw: &RawEvent, fx: &mut Vec<Effect>) {
                 match acct.channels.get_mut(&id) {
                     Some(channel) => {
                         channel.name.clone_from(&dto.name);
+                        channel.description.clone_from(&dto.description);
+                        channel.invite_only = dto.invite_only;
                         channel_archived(acct, id, dto.is_archived, fx);
                     }
                     None => acct.put_channel(&dto, false, false),
@@ -2553,6 +2727,19 @@ fn stream_event(acct: &mut AccountState, raw: &RawEvent, fx: &mut Vec<Effect>) {
                         return;
                     }
                 }
+                // The cache holds neither of these two, so there is no row to save.
+                StreamChange::Description(description) => {
+                    if let Some(channel) = acct.channels.get_mut(&id) {
+                        channel.description = description;
+                    }
+                    return;
+                }
+                StreamChange::InviteOnly(invite_only) => {
+                    if let Some(channel) = acct.channels.get_mut(&id) {
+                        channel.invite_only = invite_only;
+                    }
+                    return;
+                }
                 StreamChange::Other => return,
             }
             persist_channel(acct, id, fx);
@@ -2562,6 +2749,7 @@ fn stream_event(acct: &mut AccountState, raw: &RawEvent, fx: &mut Vec<Effect>) {
                 acct.topics.remove(&id);
                 acct.topics_errors.remove(&id);
                 acct.archived_channels.remove(&id);
+                acct.channel_mute_writes.remove(&id);
                 acct.unread.remove_channel(id);
                 acct.unread.set_channel_archived(id, false);
                 if acct.channels.remove(&id).is_some() {
@@ -2962,6 +3150,7 @@ fn typing_conversation(
 fn subscribe(acct: &mut AccountState, subs: Vec<SubscriptionDto>, fx: &mut Vec<Effect>) {
     for s in subs {
         let id = ChannelId(s.stream_id);
+        acct.channel_mute_writes.remove(&id);
         acct.unread.set_channel_muted(id, s.is_muted);
         acct.put_channel(&s, true, s.is_muted);
         fx.extend(fetch_topics(acct, id));
@@ -2974,27 +3163,37 @@ struct SubscriptionUpdate {
     text: Option<String>,
 }
 
+/// Shows a known Channel as muted or not and saves the change.
+fn set_channel_muted(acct: &mut AccountState, id: ChannelId, muted: bool, fx: &mut Vec<Effect>) {
+    let Some(channel) = acct.channels.get_mut(&id) else {
+        return;
+    };
+    let changed = std::mem::replace(&mut channel.muted, muted) != muted;
+    if channel.subscribed {
+        acct.unread.set_channel_muted(id, muted);
+    }
+    if changed {
+        persist_channel(acct, id, fx);
+    }
+}
+
 fn update_subscription(
     acct: &mut AccountState,
     id: ChannelId,
     property: &str,
     value: SubscriptionUpdate,
+    fx: &mut Vec<Effect>,
 ) {
+    // The server sends both of these for one change, with opposite values.
+    if let ("is_muted" | "in_home_view", Some(flag)) = (property, value.flag) {
+        acct.channel_mute_writes.remove(&id);
+        set_channel_muted(acct, id, flag == (property == "is_muted"), fx);
+        return;
+    }
     let Some(ch) = acct.channels.get_mut(&id) else {
         return;
     };
     match (property, value.flag, value.text) {
-        ("is_muted" | "in_home_view", Some(muted), _) => {
-            let muted = if property == "is_muted" {
-                muted
-            } else {
-                !muted
-            };
-            ch.muted = muted;
-            if ch.subscribed {
-                acct.unread.set_channel_muted(id, muted);
-            }
-        }
         ("pin_to_top", Some(pinned), _) if ch.subscribed => ch.pinned = pinned,
         ("color", _, Some(color)) => ch.color = Some(color),
         ("name", _, Some(name)) => ch.name = name,
@@ -3277,6 +3476,15 @@ fn require_online(acct: &mut AccountState, offline: &str) -> bool {
         acct.write_error = Some(offline.to_owned());
     }
     online
+}
+
+/// The name of a known Channel that is not archived. The server finds a Channel to subscribe to or
+/// unsubscribe from by name.
+fn channel_to_change(acct: &AccountState, id: ChannelId) -> Option<String> {
+    let channel = acct.channels.get(&id);
+    channel
+        .filter(|_| !acct.archived_channels.contains_key(&id))
+        .map(|channel| channel.name.clone())
 }
 
 /// Clears per-view state before the main pane switches to `next`. The send state stays: it names
@@ -3860,6 +4068,45 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
                 topic,
                 policy,
                 previous_policy,
+            });
+        }
+        UiAction::SubscribeChannel(channel_id) => {
+            if let Some(name) = channel_to_change(acct, channel_id)
+                && require_online(acct, "Offline. Connect to subscribe to Channels.")
+            {
+                fx.push(Effect::SubscribeChannel {
+                    account: acct.id.clone(),
+                    channel_id,
+                    name,
+                });
+            }
+        }
+        UiAction::UnsubscribeChannel(channel_id) => {
+            if let Some(name) = channel_to_change(acct, channel_id)
+                && require_online(acct, "Offline. Connect to unsubscribe from Channels.")
+            {
+                fx.push(Effect::UnsubscribeChannel {
+                    account: acct.id.clone(),
+                    channel_id,
+                    name,
+                });
+            }
+        }
+        UiAction::SetChannelMuted { channel_id, muted } => {
+            let channel = acct.channels.get(&channel_id).filter(|c| c.subscribed);
+            let Some(previous_muted) = channel.map(|c| c.muted).filter(|m| *m != muted) else {
+                return;
+            };
+            acct.channel_mute_writes
+                .entry(channel_id)
+                .or_default()
+                .begin(previous_muted);
+            set_channel_muted(acct, channel_id, muted, fx);
+            fx.push(Effect::SetChannelMuted {
+                account: acct.id.clone(),
+                channel_id,
+                muted,
+                previous_muted,
             });
         }
         UiAction::SetNewTopicName { channel_id, topic } => {
@@ -4662,6 +4909,8 @@ mod tests {
                     muted: false,
                     pinned: false,
                     color: None,
+                    description: String::new(),
+                    invite_only: false,
                 },
             );
         }
@@ -5094,6 +5343,8 @@ mod tests {
                 muted: false,
                 pinned: true,
                 color: Some("#000".to_owned()),
+                description: String::new(),
+                invite_only: false,
             })
         );
         reduce(
@@ -5117,6 +5368,8 @@ mod tests {
             muted: false,
             pinned: false,
             color: Some("#000".to_owned()),
+            description: String::new(),
+            invite_only: false,
         };
         assert_eq!(channel(&state), Some(left), "the name is kept");
         assert!(

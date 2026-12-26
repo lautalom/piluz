@@ -120,6 +120,8 @@ fn channel(id: ChannelId, name: &str, color: &str, pinned: bool) -> (ChannelId, 
             muted: false,
             pinned,
             color: Some(color.to_owned()),
+            description: String::new(),
+            invite_only: false,
         },
     )
 }
