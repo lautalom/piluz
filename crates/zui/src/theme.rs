@@ -94,7 +94,6 @@ pub(crate) const BODY: TextStyle = TextStyle::new(13.0, 400.0);
 pub(crate) const BODY_STRONG: TextStyle = TextStyle::new(13.0, 600.0);
 pub(crate) const SMALL: TextStyle = TextStyle::new(12.0, 400.0);
 pub(crate) const SECTION: TextStyle = TextStyle::new(11.0, 600.0);
-pub(crate) const MONOGRAM: TextStyle = TextStyle::new(16.0, 700.0);
 pub(crate) const MONO: TextStyle = TextStyle::new(12.5, 400.0).mono();
 pub(crate) const MONO_SMALL: TextStyle = TextStyle::new(11.0, 500.0).mono();
 

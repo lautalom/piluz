@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the Piluz P monogram to PNG files and a Windows .ico using only the standard library.
+"""Render the Piluz 6B-0 Signal Overlap mark to PNG files and a Windows .ico using only stdlib.
 
 The geometry matches io.piluz.client.svg on a 512x512 grid. Coverage is exact horizontally
 and sampled on 16 sub-scanlines vertically, so the pixels are the same on every run.
@@ -12,44 +12,73 @@ import zlib
 from pathlib import Path
 
 GRID = 512.0
-BLUE = (0x6C, 0x8C, 0xFF)
-DARK = (0x0B, 0x0C, 0x0F)
 SUBSAMPLES = 16
 DEFAULT_SIZES = (128, 256, 512)
 # Bitmaps up to 128 px, which LoadImageW reads without a PNG decoder, then one PNG at 256 px.
 ICO_BITMAP_SIZES = (16, 32, 48, 64, 128)
 ICO_PNG_SIZE = 256
 
-# Rounded square: x0 and x1 (also y0 and y1) and corner radius.
-SQUARE_LO, SQUARE_HI, SQUARE_R = 32.0, 480.0, 100.0
+# Colors matching io.piluz.client.svg (6B-0 Signal Overlap).
+RIM = (0x23, 0x2A, 0x38)
+BG = (0x0D, 0x10, 0x17)
+PILLAR = (0x5C, 0x7C, 0xFA)
+BUBBLE = (0x38, 0xD9, 0xA9)
+OVERLAP = (0xA5, 0xF3, 0xFC)
 
 
-def square_span(y):
-    if not SQUARE_LO <= y <= SQUARE_HI:
+def rounded_rect_span(y, lo, hi, r):
+    if not lo <= y <= hi:
         return None
-    dy = max(SQUARE_LO + SQUARE_R - y, y - (SQUARE_HI - SQUARE_R), 0.0)
-    inset = SQUARE_R - math.sqrt(SQUARE_R * SQUARE_R - dy * dy)
-    return SQUARE_LO + inset, SQUARE_HI - inset
+    dy = max(lo + r - y, y - (hi - r), 0.0)
+    inset = r - math.sqrt(max(r * r - dy * dy, 0.0))
+    return lo + inset, hi - inset
 
 
-def bowl_edge(y, radius):
-    """Right edge of a semicircle centred at (268, 210)."""
-    dy = y - 210.0
-    return 268.0 + math.sqrt(max(radius * radius - dy * dy, 0.0))
+def outer_square_span(y):
+    return rounded_rect_span(y, 32.0, 480.0, 100.0)
 
 
-def outer_span(y):
-    if 120.0 <= y <= 300.0:
-        return (160.0, bowl_edge(y, 90.0))
-    if 300.0 < y <= 392.0:
-        return (160.0, 228.0)
-    return None
+def inner_square_span(y):
+    return rounded_rect_span(y, 38.0, 474.0, 94.0)
 
 
-def counter_span(y):
-    if 182.0 <= y <= 238.0:
-        return (228.0, bowl_edge(y, 28.0))
-    return None
+def pillar_span(y):
+    """Vertical capsule: x in [130, 235], y in [116, 396], r = 52.5."""
+    if not 116.0 <= y <= 396.0:
+        return None
+    dy = max(168.5 - y, y - 343.5, 0.0)
+    half = math.sqrt(max(52.5 * 52.5 - dy * dy, 0.0))
+    return 182.5 - half, 182.5 + half
+
+
+def bubble_body_span(y):
+    """Horizontal capsule: x in [172, 382], y in [123, 291], r = 84."""
+    if not 123.0 <= y <= 291.0:
+        return None
+    dy = y - 207.0
+    half = math.sqrt(max(84.0 * 84.0 - dy * dy, 0.0))
+    return 256.0 - half, 298.0 + half
+
+
+def bubble_tail_span(y):
+    """Triangle tail from (235, 288.3327)-(276, 291) down to tip (235, 326)."""
+    if not 288.3327 <= y <= 326.0:
+        return None
+    if y <= 291.0:
+        t = (y - 288.3327) / (291.0 - 288.3327)
+        right = 235.0 + (276.0 - 235.0) * t
+        return 235.0, right
+    t = (y - 291.0) / (326.0 - 291.0)
+    right = 276.0 + (235.0 - 276.0) * t
+    return 235.0, right
+
+
+def span_intersect(a, b):
+    if a is None or b is None:
+        return None
+    lo = max(a[0], b[0])
+    hi = min(a[1], b[1])
+    return (lo, hi) if hi > lo else None
 
 
 def add_span(row, span, scale, weight):
@@ -63,27 +92,47 @@ def add_span(row, span, scale, weight):
             row[px] += overlap * weight
 
 
+def blend(dst, color, cov, alpha):
+    if cov <= 0.0 or alpha <= 0.0:
+        return dst
+    t = min(max(cov / alpha, 0.0), 1.0)
+    return tuple(d + (c - d) * t for d, c in zip(dst, color))
+
+
 def render(size):
     """PNG scanlines from the top row down: a filter byte, then straight-alpha RGBA pixels."""
     scale = size / GRID
     weight = 1.0 / SUBSAMPLES
     raw = bytearray()
     for py in range(size):
-        square = [0.0] * size
-        letter = [0.0] * size
+        outer = [0.0] * size
+        inner = [0.0] * size
+        pillar = [0.0] * size
+        bubble = [0.0] * size
+        overlap = [0.0] * size
         for s in range(SUBSAMPLES):
             y = (py + (s + 0.5) / SUBSAMPLES) / scale
-            add_span(square, square_span(y), scale, weight)
-            add_span(letter, outer_span(y), scale, weight)
-            add_span(letter, counter_span(y), scale, -weight)
+            p_sp = pillar_span(y)
+            b_sp = bubble_body_span(y)
+            t_sp = bubble_tail_span(y)
+            add_span(outer, outer_square_span(y), scale, weight)
+            add_span(inner, inner_square_span(y), scale, weight)
+            add_span(pillar, p_sp, scale, weight)
+            add_span(bubble, b_sp, scale, weight)
+            add_span(bubble, t_sp, scale, weight)
+            add_span(overlap, span_intersect(p_sp, b_sp), scale, weight)
         raw.append(0)  # PNG filter type: none
         for px in range(size):
-            alpha = min(max(square[px], 0.0), 1.0)
+            alpha = min(max(outer[px], 0.0), 1.0)
             if alpha == 0.0:
                 raw.extend((0, 0, 0, 0))
                 continue
-            mix = min(max(letter[px] / alpha, 0.0), 1.0)
-            raw.extend(int(b + (d - b) * mix + 0.5) for b, d in zip(BLUE, DARK))
+            rgb = (float(RIM[0]), float(RIM[1]), float(RIM[2]))
+            rgb = blend(rgb, BG, inner[px], alpha)
+            rgb = blend(rgb, PILLAR, pillar[px], alpha)
+            rgb = blend(rgb, BUBBLE, min(bubble[px], 1.0), alpha)
+            rgb = blend(rgb, OVERLAP, overlap[px], alpha)
+            raw.extend(int(min(max(c, 0.0), 255.0) + 0.5) for c in rgb)
             raw.append(int(alpha * 255.0 + 0.5))
     return bytes(raw)
 

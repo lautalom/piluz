@@ -9,6 +9,7 @@
 //! or on a host type that owns one.
 
 mod autocomplete;
+mod brand;
 mod channel_browser;
 mod channel_list;
 mod composer;

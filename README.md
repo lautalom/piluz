@@ -1,3 +1,9 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme-hero-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/readme-hero-light.svg">
+  <img alt="Piluz" src="docs/media/readme-hero-dark.svg" width="100%">
+</picture>
+
 # Piluz
 
 Piluz is a native desktop client for [Zulip](https://zulip.com), written in Rust with Anomaly's Rune UI framework. It does not use Electron. It runs on Linux (x86_64) and macOS (Apple silicon) and connects to servers with `zulip_feature_level >= 277` (Zulip 9.0 and later).
@@ -135,6 +141,11 @@ On Windows, package a release build with `scripts/package-windows.ps1`, which ne
 - [Release checklist](docs/release-checklist.md)
 - [Crate contracts](docs/contracts.md)
 - [Gaps found in Rune](docs/rune-gaps.md)
+- [Brand guidelines](docs/brand-guidelines.md)
 - [Third-party notices](THIRD_PARTY_NOTICES.md)
+
+## Feedback and issues
+
+Report bugs in [Issues](https://github.com/lautalom/piluz/issues) and post feature ideas in [Discussions](https://github.com/lautalom/piluz/discussions). Code contributions are not accepted; do not open pull requests (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 Piluz is licensed under the [Apache License 2.0](LICENSE).

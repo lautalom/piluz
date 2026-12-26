@@ -5,11 +5,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::{
     Align, Color, Cx, Direction, El, GrowthSpec, LocalTime, ScrollSpec, SurfaceFit, TextEdit, Tx,
-    VisibleRows, col, el, row, text, text_input,
+    VisibleRows, col, el, icon, row, text, text_input,
 };
 use rune_i18n::{DateSkeleton, TimeZone};
 use zmodel::{ActiveView, ConversationKey, UiAction};
 
+use crate::brand;
 use crate::channel_browser::channel_browser;
 use crate::channel_list::channels_section;
 use crate::composer::{self, ComposerMode, EmojiPickerTarget, action_button, focus_body};
@@ -26,8 +27,8 @@ use crate::state::{
     SIDEBAR_PEOPLE_PREVIEW, UpdateInstall, UpdateNotice, view_title,
 };
 use crate::theme::{
-    self, BODY, COMPACT_HEADER, HEADER_HEIGHT, HEADING, MONOGRAM, NARROW_WINDOW, Palette,
-    RAIL_WIDTH, SECTION, SIDEBAR_WIDTH, SMALL, STATUS_HEIGHT, TITLE,
+    self, BODY, COMPACT_HEADER, HEADER_HEIGHT, HEADING, NARROW_WINDOW, Palette, RAIL_WIDTH,
+    SECTION, SIDEBAR_WIDTH, SMALL, STATUS_HEIGHT, TITLE,
 };
 use crate::virtual_views::{
     composer_hint, conversation_badge, feed_empty, local_search_badge, local_search_notes,
@@ -226,14 +227,7 @@ fn org_rail<S: HasViewState>(
         .size(40.0, 40.0)
         .radius(12.0)
         .center()
-        .fill(p.accent)
-        .child(
-            text("P")
-                .key("letter")
-                .font(MONOGRAM)
-                .color(p.accent_text)
-                .a11y_hidden(),
-        );
+        .child(icon(&brand::PILUZ_MARK, 40.0).key("mark").a11y_hidden());
     let tiles = v.organizations.iter().map(|o| org_tile::<S>(p, v, o));
     let add = el()
         .key("add-org")

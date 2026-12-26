@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 320" width="1280" height="320">
+  <defs>
+    <radialGradient id="glowLL" cx="14%" cy="50%" r="44%">
+      <stop offset="0%" stop-color="#5C7CFA" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#F5F7FB" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowLR" cx="88%" cy="22%" r="36%">
+      <stop offset="0%" stop-color="#38D9A9" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#F5F7FB" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1280" height="320" rx="20" fill="#F5F7FB"/>
+  <rect width="1280" height="320" rx="20" fill="url(#glowLL)"/>
+  <rect width="1280" height="320" rx="20" fill="url(#glowLR)"/>
+  <rect x="0.75" y="0.75" width="1278.5" height="318.5" rx="19.25" fill="none" stroke="#D7DCE7" stroke-width="1.5"/>
+
+  <g transform="translate(54.2, 72.2) scale(0.343)">
+    <rect x="32" y="32" width="448" height="448" rx="100" fill="#232A38"/>
+    <rect x="38" y="38" width="436" height="436" rx="94" fill="#0D1017"/>
+    <rect x="130" y="116" width="105" height="280" rx="52.5" fill="#5C7CFA"/>
+    <path fill="#38D9A9" d="M256 123H298A84 84 0 0 1 298 291H276L235 326L235 288.3327A84 84 0 0 1 256 123Z"/>
+    <path fill="#A5F3FC" d="M219.5612 131.3151A52.5 52.5 0 0 1 235 168.5L235 288.3327A84 84 0 0 1 219.5612 131.3151Z"/>
+  </g>
+
+  <text x="252" y="158" font-family="Inter, 'Liberation Sans', 'DejaVu Sans', sans-serif" font-size="72" font-weight="700" letter-spacing="-2" fill="#10141D">Piluz</text>
+  <text x="254" y="198" font-family="Inter, 'Liberation Sans', 'DejaVu Sans', sans-serif" font-size="22" font-weight="400" fill="#4B5568">Unofficial native desktop client for Zulip, built in Rust with Rune.</text>
+
+  <g transform="translate(254, 224)" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="14" font-weight="600" fill="#1E2534">
+    <rect x="0" y="0" width="118" height="32" rx="16" fill="#FFFFFF" stroke="#CFD6E4"/>
+    <text x="59" y="21" text-anchor="middle">46.66 MiB</text>
+    <rect x="130" y="0" width="150" height="32" rx="16" fill="#FFFFFF" stroke="#CFD6E4"/>
+    <text x="205" y="21" text-anchor="middle">82.12 MiB RAM</text>
+    <rect x="292" y="0" width="146" height="32" rx="16" fill="#FFFFFF" stroke="#CFD6E4"/>
+    <text x="365" y="21" text-anchor="middle">36.8 ms launch</text>
+    <rect x="450" y="0" width="116" height="32" rx="16" fill="#FFFFFF" stroke="#CFD6E4"/>
+    <text x="508" y="21" text-anchor="middle">1 process</text>
+  </g>
+
+  <text x="1216" y="268" text-anchor="end" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="14" font-weight="500" fill="#5A6478">Linux · macOS · Windows</text>
+</svg>

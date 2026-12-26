@@ -93,9 +93,9 @@ Each milestone ends with a runnable demo, full local test results, binary size r
 
 Missing any budget fails the milestone until the owning crate delivers a profile, root cause, and fix.
 
-## Desired features and contributor ideas
+## Desired features
 
-Features intentionally left out of the initial milestones, tracked here for later work or contributors:
+Features intentionally left out of the initial milestones, tracked here for later work:
 
 - **Optimistic local echo and persistent offline send queue**: add a local outbox table in `zstore` behind `zmodel::SendState` ([ADR 0003](adr/0003-online-only-sends-for-m3.md)). Use `Idempotency-Key` (v4 UUID) on servers at `zulip_feature_level >= 529` (Zulip 14.0+) for server-side retry deduplication, and `queue_id` + `local_id` / `local_message_id` reconciliation on older servers.
 - **Native Linux notification inline reply**: implement a `zplatform` D-Bus / XDG portal backend bypassing `rune-notify` for inline reply text boxes on Linux desktops that support them.

@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640">
+  <defs>
+    <linearGradient id="ogBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B0D13"/>
+      <stop offset="60%" stop-color="#111520"/>
+      <stop offset="100%" stop-color="#172034"/>
+    </linearGradient>
+    <radialGradient id="ogGlow" cx="85%" cy="18%" r="45%">
+      <stop offset="0%" stop-color="#38D9A9" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#172034" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1280" height="640" fill="url(#ogBg)"/>
+  <rect width="1280" height="640" fill="url(#ogGlow)"/>
+
+  <!-- 6B-0 mark -->
+  <g transform="translate(76, 80) scale(0.32)">
+    <rect x="32" y="32" width="448" height="448" rx="100" fill="#232A38"/>
+    <rect x="38" y="38" width="436" height="436" rx="94" fill="#0D1017"/>
+    <rect x="130" y="116" width="105" height="280" rx="52.5" fill="#5C7CFA"/>
+    <path fill="#38D9A9" d="M256 123H298A84 84 0 0 1 298 291H276L235 326L235 288.3327A84 84 0 0 1 256 123Z"/>
+    <path fill="#A5F3FC" d="M219.5612 131.3151A52.5 52.5 0 0 1 235 168.5L235 288.3327A84 84 0 0 1 219.5612 131.3151Z"/>
+  </g>
+
+  <text x="260" y="160" font-family="Inter, 'Liberation Sans', 'DejaVu Sans', sans-serif" font-size="84" font-weight="700" letter-spacing="-2.5" fill="#EEF1F6">Piluz</text>
+  <text x="264" y="206" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="22" font-weight="500" fill="#8C95A6">lautalom/piluz · Rust + Rune</text>
+
+  <text x="86" y="330" font-family="Inter, 'Liberation Sans', 'DejaVu Sans', sans-serif" font-size="38" font-weight="600" letter-spacing="-0.6" fill="#E3E7F0">Native desktop client for Zulip.</text>
+  <text x="86" y="378" font-family="Inter, 'Liberation Sans', 'DejaVu Sans', sans-serif" font-size="24" font-weight="400" fill="#A2AAB9">Per-account SQLite cache, OS keychain auth, no Electron.</text>
+
+  <!-- Bottom stat row -->
+  <line x1="86" y1="452" x2="1194" y2="452" stroke="#252C3B" stroke-width="1.5"/>
+
+  <g transform="translate(86, 496)">
+    <text x="0" y="28" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="40" font-weight="700" fill="#5C7CFA">46.66 MiB</text>
+    <text x="0" y="62" font-family="Inter, 'Liberation Sans', 'DejaVu Sans', sans-serif" font-size="18" fill="#8C95A6">vs 306.26 MiB Zulip Desktop</text>
+  </g>
+  <g transform="translate(476, 496)">
+    <text x="0" y="28" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="40" font-weight="700" fill="#38D9A9">82.12 MiB</text>
+    <text x="0" y="62" font-family="Inter, 'Liberation Sans', 'DejaVu Sans', sans-serif" font-size="18" fill="#8C95A6">connected PSS vs 384.96 MiB</text>
+  </g>
+  <g transform="translate(866, 496)">
+    <text x="0" y="28" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="40" font-weight="700" fill="#A5F3FC">36.8 ms</text>
+    <text x="0" y="62" font-family="Inter, 'Liberation Sans', 'DejaVu Sans', sans-serif" font-size="18" fill="#8C95A6">launch · 1 process vs 10</text>
+  </g>
+</svg>
