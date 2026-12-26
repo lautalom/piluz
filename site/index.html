@@ -270,7 +270,7 @@
         <a class="key" href="https://github.com/lautalom/piluz/releases">All releases</a>
       </div>
       <figure class="frame cut graphite" data-demo>
-        <div class="shot shot--browse" data-slot="demo-video" data-kind="product" data-alt="Piluz and Zulip Desktop launching side by side">
+        <div class="shot shot--browse" data-slot="demo-video" data-kind="product" data-alt="Piluz benchmark animation: 8.6 times faster launch, 4.7 times less memory, 1 process versus 10, and the channels and direct messages views">
           <img src="assets/screen-channels.png" width="2048" height="1360" loading="lazy" alt="Piluz with the Browse channels dialog open over a conversation">
         </div>
         <button class="key key--compact demo__pause" type="button" data-slot-toggle="demo-video" hidden>Pause</button>
@@ -312,5 +312,13 @@ window.hallmarkSlots = (m) => { for (const [k, v] of Object.entries(m)) {
 document.querySelectorAll('[data-slot] img').forEach((i) => { if (i.complete && !i.naturalWidth) i.remove(); else i.addEventListener('error', () => i.remove(), { once: true }); });
 </script>
 <script src="site.js" defer></script>
+<script>
+addEventListener('DOMContentLoaded', () => hallmarkSlots({ 'demo-video': {
+  src: 'assets/benchmark-v1.mp4',
+  webm: 'assets/benchmark-v1.webm',
+  poster: 'assets/benchmark-v1-poster.png',
+  alt: 'Piluz benchmark animation: 8.6 times faster launch, 4.7 times less memory, 1 process versus 10, and the channels and direct messages views'
+} }));
+</script>
 </body>
 </html>
