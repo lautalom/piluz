@@ -63,11 +63,14 @@
         </div>
         <p class="hero__platforms">Linux x86_64, macOS Apple silicon, Windows x86_64.</p>
       </div>
-      <figure class="frame cut graphite" data-field-clear>
-        <div class="shot" data-slot="hero" data-kind="product" data-alt="The Piluz main window with a Zulip channel open">
+      <figure class="frame cut graphite" data-field-clear data-demo>
+        <div class="shot" data-slot="hero" data-kind="product" data-alt="Piluz benchmark animation: 8.6 times faster launch, 4.7 times less memory, 1 process versus 10, and the channels and direct messages views">
           <img src="assets/screen-daily.png" width="2048" height="1360" fetchpriority="high" alt="Piluz with two organizations in the rail, channels and topics in the sidebar, and #general open on a checklist, reactions and a rendered sum">
         </div>
-        <figcaption class="frame__foot">Built-in demo scene <code>m4-daily</code></figcaption>
+        <figcaption class="frame__foot frame__foot--bar">
+          <span>11s loop</span>
+          <button class="key key--compact demo__pause" type="button" data-slot-toggle="hero" hidden>Pause</button>
+        </figcaption>
       </figure>
     </div>
   </section>
@@ -269,11 +272,11 @@
         </div>
         <a class="key" href="https://github.com/lautalom/piluz/releases">All releases</a>
       </div>
-      <figure class="frame cut graphite" data-demo>
-        <div class="shot shot--browse" data-slot="demo-video" data-kind="product" data-alt="Piluz benchmark animation: 8.6 times faster launch, 4.7 times less memory, 1 process versus 10, and the channels and direct messages views">
-          <img src="assets/screen-channels.png" width="2048" height="1360" loading="lazy" alt="Piluz with the Browse channels dialog open over a conversation">
+      <figure class="frame cut graphite">
+        <div class="shot shot--channels" data-slot="install-screen" data-kind="product" data-alt="The Piluz main window with a Zulip channel open">
+          <img src="assets/screen-daily.png" width="2048" height="1360" loading="lazy" alt="Piluz with two organizations in the rail, channels and topics in the sidebar, and #general open on a checklist, reactions and a rendered sum">
         </div>
-        <button class="key key--compact demo__pause" type="button" data-slot-toggle="demo-video" hidden>Pause</button>
+        <figcaption class="frame__foot">Demo scene <code>m4-daily</code></figcaption>
       </figure>
     </div>
   </section>
@@ -313,7 +316,7 @@ document.querySelectorAll('[data-slot] img').forEach((i) => { if (i.complete && 
 </script>
 <script src="site.js" defer></script>
 <script>
-addEventListener('DOMContentLoaded', () => hallmarkSlots({ 'demo-video': {
+addEventListener('DOMContentLoaded', () => hallmarkSlots({ hero: {
   src: 'assets/benchmark-v2.mp4',
   webm: 'assets/benchmark-v2.webm',
   poster: 'assets/benchmark-v2-poster.png',
