@@ -11,7 +11,7 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
 ## Version and checks
 
 - [x] Set `version` under `[workspace.package]` in `Cargo.toml` to the release version (`0.1.0`, 2026-12-26). The release job fails if it differs from the `v*` tag.
-- [ ] Run `./scripts/ci-local.sh` with no warnings, and confirm CI passes on Linux, macOS and Windows.
+- [x] Run `./scripts/ci-local.sh` with no warnings, and confirm CI passes on Linux, macOS and Windows (2026-12-26, `955e7e6`, CI run `51990589541`).
 - [x] Check `THIRD_PARTY_NOTICES.md` against `cargo tree -p app -e normal --target all -f '{p} | {l}'` and include the license texts and copyright notices the shipped crates require (2026-12-24). Repeat after any `Cargo.lock` change.
 
 ## Signing and notarization
@@ -24,7 +24,7 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
 
 - [x] The seed was generated with `rune-update-sign keygen --out <file>` and stored in the `PILUZ_UPDATE_ED25519_KEY` secret (2026-12-25).
 - [x] The repository variables `PILUZ_UPDATE_MANIFEST_URL` and `PILUZ_UPDATE_PUBLIC_KEYS` are set (2026-12-25, on `lautalom/piluz`). Without both, the build never checks for updates.
-- [ ] `piluz --version` from the downloaded build prints `piluz <version> (<channel>)` with the channel in `latest.json`. An installed Piluz refuses the update otherwise.
+- [x] `piluz --version` from the downloaded build prints `piluz <version> (<channel>)` with the channel in `latest.json` (2026-12-26, `piluz 0.1.0 (stable)` from `piluz-0.1.0-linux-x86_64.tar.zst`). An installed Piluz refuses the update otherwise.
 - [x] The seed has an offline backup outside GitHub (2026-12-25). The local seed file was deleted with `shred -u`.
 - [x] The public key in `PILUZ_UPDATE_PUBLIC_KEYS`, which the release build embeds, matches the seed in `PILUZ_UPDATE_ED25519_KEY` (2026-12-25, checked by signing a test `schema: 1` manifest with the seed).
 - [ ] To rotate: generate a seed with `rune-update-sign keygen --out <file>`, ship one release that trusts both public keys, replace the secret, then remove the old public key in a later release. If the old seed leaked, remove its public key in the next build and tell users to reinstall by hand.
@@ -78,7 +78,7 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
   | Connected memory (PSS, all processes) | 82.12 MiB | 384.96 MiB |
 
   Both apps were signed in to the same Docker Zulip `13.5-0` server, in headless Sway with GPU rendering. Piluz showed a Conversation with 2 messages and Zulip desktop its Inbox. On macOS only the download sizes of Zulip desktop are recorded, in the first table; its installed size is not measured.
-- [ ] Download the artifacts and run `sha256sum -c SHA256SUMS.txt`.
+- [x] Download the artifacts and run `sha256sum -c SHA256SUMS.txt` (2026-12-26, `sha256sum --ignore-missing -c SHA256SUMS.txt` passed for `latest.json` and `piluz-0.1.0-linux-x86_64.tar.zst`).
 - [x] Add the repository URL to `README.md` (2026-12-26).
-- [ ] Confirm `https://piluz.app`, `https://github.com/lautalom/piluz/releases`, and `https://github.com/lautalom/piluz/issues` load signed out, and run `appstreamcli validate packaging/linux/app.piluz.client.metainfo.xml` without `--no-net`.
-- [ ] Publish the draft release.
+- [x] Confirm `https://piluz.app`, `https://github.com/lautalom/piluz/releases`, and `https://github.com/lautalom/piluz/issues` load signed out, and run `appstreamcli validate packaging/linux/app.piluz.client.metainfo.xml` without `--no-net` (2026-12-26, all returned HTTP 200 and `appstreamcli validate` exited 0).
+- [x] Publish the draft release (2026-12-26, `Piluz 0.1.0` published at `v0.1.0`).

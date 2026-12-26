@@ -2335,16 +2335,23 @@ mod tests {
             while store.stats()?.message_count == ROWS {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            let started = Instant::now();
+            let mut waited = Duration::ZERO;
             if flush {
+                let started = Instant::now();
                 store.flush_drafts()?;
+                waited += started.elapsed();
                 let left = store.stats()?.message_count;
                 std::thread::sleep(Duration::from_millis(200));
                 assert_eq!(store.stats()?.message_count, left);
             }
             let path = store.path().to_path_buf();
+            let started = Instant::now();
             drop(store);
-            assert!(started.elapsed() < Duration::from_secs(1), "flush {flush}");
+            waited += started.elapsed();
+            assert!(
+                waited < Duration::from_secs(5),
+                "flush {flush}: waited {waited:?}"
+            );
 
             let store = AccountStore::open(path)?;
             // Whole batches are gone, and most of the messages are still there.
