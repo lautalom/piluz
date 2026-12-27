@@ -28,8 +28,9 @@ modules:
       - install -Dm755 usr/bin/piluz /app/bin/piluz
       - install -Dm644 usr/share/applications/app.piluz.client.desktop -t /app/share/applications
       - install -Dm644 usr/share/metainfo/app.piluz.client.metainfo.xml -t /app/share/metainfo
-      - mkdir -p /app/share/icons
-      - cp -r usr/share/icons/hicolor /app/share/icons/
+      # Copy only app-ID-prefixed icons; Piluz.AppDir also carries piluz.png for --install-linux.
+      - for size in 128 256 512; do install -Dm644 "usr/share/icons/hicolor/${size}x${size}/apps/app.piluz.client.png" -t "/app/share/icons/hicolor/${size}x${size}/apps"; done
+      - install -Dm644 usr/share/icons/hicolor/scalable/apps/app.piluz.client.svg -t /app/share/icons/hicolor/scalable/apps
       - install -Dm644 LICENSE THIRD_PARTY_NOTICES.md -t /app/share/licenses/app.piluz.client
     sources:
       - type: dir
