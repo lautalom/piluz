@@ -25,14 +25,16 @@ jobs:
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.scope.outputs.rust }}
+      release_matrix: ${{ steps.scope.outputs.release_matrix }}
     steps:
-      - name: Determine whether Rust jobs are required
+      - name: Determine which Rust jobs are required
         id: scope
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           rust=true
+          release_all_os=true
           if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
             # A renamed file counts under both its old and its new path.
             if changed="$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.number }}/files" --jq '.[] | .filename, .previous_filename // empty')"; then
@@ -41,13 +43,23 @@ jobs:
                 if [[ -z "$non_doc_or_site" ]]; then
                   rust=false
                 fi
+                packaging="$(printf '%s\n' "$changed" | grep -E '^(packaging/|scripts/package-|crates/app/build\.rs$|crates/app/src/update_channel\.rs$|\.github/workflows/release\.yml$|Cargo\.toml$|Cargo\.lock$|LICENSE$|THIRD_PARTY_NOTICES\.md$)' || true)"
+                if [[ -z "$packaging" ]]; then
+                  release_all_os=false
+                fi
               fi
             else
               echo "could not list changed files; running the Rust jobs" >&2
             fi
           fi
+          release_matrix='["ubuntu-latest"]'
+          if [[ "$release_all_os" == true ]]; then
+            release_matrix='["ubuntu-latest","macos-latest","windows-latest"]'
+          fi
           echo "rust=$rust" >>"$GITHUB_OUTPUT"
+          echo "release_matrix=$release_matrix" >>"$GITHUB_OUTPUT"
           echo "rust jobs required: $rust"
+          echo "release matrix: $release_matrix"
 
   checks:
     name: checks
@@ -196,6 +208,8 @@ jobs:
           done
 
   # Apart from `test`, so neither waits for the other and each keeps a cache of its own profile.
+  # A pull request that leaves packaging, the app build script, Cargo manifests, notices and
+  # release.yml alone builds Linux only. Pushes to main build all three.
   release:
     name: release (${{ matrix.os }})
     runs-on: ${{ matrix.os == 'ubuntu-latest' && (vars.CI_LINUX_RUNNER || 'ubuntu-latest') || (matrix.os == 'macos-latest' && (vars.CI_MACOS_RUNNER || 'macos-latest') || (vars.CI_WINDOWS_RUNNER || 'windows-latest')) }}
@@ -205,7 +219,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.scope.outputs.release_matrix) }}
     defaults:
       run:
         shell: bash
