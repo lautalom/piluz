@@ -6,7 +6,7 @@ use zmodel::{AccountId, ChannelId, ConnectionState, MessageId, UiAction};
 
 use crate::all_org_search_tests::searched_view;
 use crate::i18n::Tr;
-use crate::layout_tests::{SHORT, TILED, element, press, resize, settle, sized, within};
+use crate::layout_tests::{SHORT, TILED, element, press, resize, settle, show, sized, within};
 use crate::shortcuts::modifier_name;
 use crate::tests::{frames, runtime, switcher_click};
 use crate::{
@@ -245,6 +245,7 @@ fn the_modifier_is_named_for_the_platform() {
 
 #[test]
 fn a_narrow_status_bar_keeps_the_connection_text_whole_beside_an_update() {
+    let mut rt = sized(PiluzViewState::demo_daily_driver(), TILED);
     for locale in supported_locales() {
         for install in [
             UpdateInstall::Manual,
@@ -271,7 +272,7 @@ fn a_narrow_status_bar_keeps_the_connection_text_whole_beside_an_update() {
                     notes_url: Some("https://example.com/notes".to_owned()),
                     install,
                 });
-                let rt = sized(v, TILED);
+                show(&mut rt, v);
                 let at = format!("{locale} {install:?} {connection:?}");
                 let label = element(&rt, "status-bar/connection/label");
                 assert!(!label.text_cut, "{at}");

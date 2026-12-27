@@ -28,8 +28,8 @@ const WAIT: Duration = Duration::from_secs(20);
 const INFLIGHT_CAP: usize = 32;
 /// `MAX_WAITING`.
 const WAITING_CAP: usize = 1024;
-/// Serializes the three 64-connection tests against every other test in this binary so the
-/// suite stays under macOS's default `ulimit -n 256` soft limit.
+/// Serializes the tests that open 32 or more sockets against every other test in this binary, so
+/// the suite stays under macOS's default `ulimit -n 256` soft limit.
 static SOCKET_GATE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 const EVENTS: &str = "/api/v1/events";
@@ -149,7 +149,8 @@ impl Drop for Server {
     }
 }
 
-async fn read_path(stream: &mut TcpStream) -> std::io::Result<String> {
+/// Reads one whole request and returns its method and its path without the query.
+async fn read_request_line(stream: &mut TcpStream) -> std::io::Result<(String, String)> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let head_end = loop {
@@ -176,12 +177,15 @@ async fn read_path(stream: &mut TcpStream) -> std::io::Result<String> {
         }
         buf.extend_from_slice(&chunk[..n]);
     }
-    let target = head.split(' ').nth(1).unwrap_or_default();
-    Ok(target.split('?').next().unwrap_or_default().to_owned())
+    let mut words = head.split(' ');
+    let method = words.next().unwrap_or_default().to_owned();
+    let target = words.next().unwrap_or_default();
+    let path = target.split('?').next().unwrap_or_default().to_owned();
+    Ok((method, path))
 }
 
 async fn serve(mut stream: TcpStream, stats: Arc<Mutex<Stats>>, handler: Handler) {
-    let Ok(path) = read_path(&mut stream).await else {
+    let Ok((method, path)) = read_request_line(&mut stream).await else {
         return;
     };
     let nth = {
@@ -196,11 +200,17 @@ async fn serve(mut stream: TcpStream, stats: Arc<Mutex<Stats>>, handler: Handler
         *most = running.max(*most);
         nth
     };
-    let (status, body) = handler(Request {
-        path: path.clone(),
-        nth,
-    })
-    .await;
+    // Deleting the queue on shutdown is answered at once. A handler that treats every
+    // `/events` request as a long-poll would hold it until the client gives up.
+    let (status, body) = if method == "DELETE" && path == EVENTS {
+        (200, OK.to_owned())
+    } else {
+        handler(Request {
+            path: path.clone(),
+            nth,
+        })
+        .await
+    };
     // Before the answer goes out, so a request it triggers is never counted as concurrent.
     if let Some(running) = lock(&stats).running.get_mut(&path) {
         *running -= 1;
@@ -755,7 +765,7 @@ async fn server_error_text_never_reaches_an_error_signal() -> TestResult {
 
 #[tokio::test]
 async fn topics_lane_caps_concurrency_at_four() -> TestResult {
-    let _gate = SOCKET_GATE.write().await;
+    let _gate = SOCKET_GATE.read().await;
     use std::sync::atomic::{AtomicUsize, Ordering};
     const TOPICS_REQ: &str = "/api/v1/users/me/1/topics";
     let barrier = Arc::new(tokio::sync::Barrier::new(4));
@@ -798,7 +808,7 @@ async fn topics_lane_caps_concurrency_at_four() -> TestResult {
 
 #[tokio::test]
 async fn channel_writes_overflow_emits_failure_signals() -> TestResult {
-    let _gate = SOCKET_GATE.write().await;
+    let _gate = SOCKET_GATE.read().await;
     let release = Arc::new(tokio::sync::Notify::new());
     let release_s = release.clone();
     let server = Server::spawn(move |req| {
@@ -921,7 +931,7 @@ async fn set_typing_drops_silently_when_writes_lane_is_full() -> TestResult {
 
 #[tokio::test]
 async fn star_writes_overflow_emits_flags_updated_error() -> TestResult {
-    let _gate = SOCKET_GATE.write().await;
+    let _gate = SOCKET_GATE.read().await;
     let release = Arc::new(tokio::sync::Notify::new());
     let release_s = release.clone();
     let server = Server::spawn(move |req| {
@@ -973,7 +983,7 @@ async fn star_writes_overflow_emits_flags_updated_error() -> TestResult {
 
 #[tokio::test]
 async fn fetch_rate_limit_pause_survives_queue_expiry() -> TestResult {
-    let _gate = SOCKET_GATE.write().await;
+    let _gate = SOCKET_GATE.read().await;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let expired = Arc::new(AtomicBool::new(false));
     let expire_now = Arc::new(tokio::sync::Notify::new());

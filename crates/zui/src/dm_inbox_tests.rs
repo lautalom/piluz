@@ -10,7 +10,7 @@ use zmodel::{
 use crate::dm_inbox::format_compact_time;
 use crate::i18n::Tr;
 use crate::layout_tests::{
-    SHORT, TILED, assert_apart, assert_audit_clean, element, press, resize, settle, sized,
+    SHORT, TILED, assert_apart, assert_audit_clean, element, press, resize, settle, show, sized,
     type_text,
 };
 use crate::{
@@ -818,6 +818,7 @@ fn each_organization_remembers_whether_its_people_are_unfolded() {
 
 #[test]
 fn the_unfolded_people_pass_the_audit_in_every_locale() {
+    let mut rt = sized(view_of(&large_organization()), TALL);
     for locale in supported_locales() {
         let app = large_organization();
         for unfolded in [false, true] {
@@ -825,7 +826,7 @@ fn the_unfolded_people_pass_the_audit_in_every_locale() {
             v.set_locale(locale);
             v.sync_from_app_state(&app);
             v.list_all_people(unfolded);
-            let rt = sized(v, TALL);
+            show(&mut rt, v);
             let key = if unfolded {
                 "show-fewer-people"
             } else {
