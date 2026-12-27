@@ -7,7 +7,7 @@ use zmodel::{
 };
 
 use crate::layout_tests::{
-    SHORT, TILED, assert_audit_clean, element, press, settle, sized, type_text,
+    SHORT, TILED, assert_audit_clean, element, press, settle, show, sized, type_text,
 };
 use crate::state::{display_realm_for_input, has_web_scheme};
 use crate::{
@@ -202,18 +202,22 @@ fn a_prompt_never_prints_more_of_the_url_than_its_origin() {
 
 #[test]
 fn the_status_and_the_banner_fit_in_every_locale() {
+    let mut windows = [SHORT, TILED].map(|size| {
+        let state = signed_out(ActiveView::CombinedFeed, REASONS[0].0);
+        (size, sized(state, size))
+    });
     for locale in supported_locales() {
-        for size in [SHORT, TILED] {
+        for (size, rt) in &mut windows {
             for (reason, _) in REASONS {
                 let mut v = signed_out(ActiveView::CombinedFeed, reason);
                 v.set_locale(locale);
                 v.sync_from_app_state(&offline_app(ActiveView::CombinedFeed));
-                let rt = sized(v, size);
+                show(rt, v);
                 assert!(
-                    !element(&rt, "signed-out/text").text_cut,
+                    !element(rt, "signed-out/text").text_cut,
                     "{locale} {size:?}"
                 );
-                let [x, _, w, _] = element(&rt, "signed-out/sign-in-again").rect;
+                let [x, _, w, _] = element(rt, "signed-out/sign-in-again").rect;
                 assert!(x >= 0.0 && x + w <= size.0, "{locale} {size:?}");
             }
         }

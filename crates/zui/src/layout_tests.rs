@@ -33,6 +33,13 @@ pub(crate) fn settle(rt: &mut Runtime<PiluzViewState>) {
     }
 }
 
+/// Puts `state` into a window that has already drawn. A window's first frame costs far more than
+/// the frames after it, so a loop over every locale shows all its cases in one window.
+pub(crate) fn show(rt: &mut Runtime<PiluzViewState>, state: PiluzViewState) {
+    rt.update(|s, _| *s = state);
+    settle(rt);
+}
+
 pub(crate) fn element(rt: &Runtime<PiluzViewState>, suffix: &str) -> ElementInfo {
     rt.elements()
         .into_iter()
@@ -52,8 +59,9 @@ fn busy_header(locale: &str) -> PiluzViewState {
 #[test]
 fn header_controls_fit_side_by_side_in_every_locale() {
     for size in [SHORT, NARROW] {
+        let mut rt = sized(busy_header("en"), size);
         for locale in supported_locales() {
-            let rt = sized(busy_header(locale), size);
+            show(&mut rt, busy_header(locale));
             let header = element(&rt, "conversation-header").rect;
             let mut parts: Vec<(&str, [f32; 4])> = [
                 "conversation-header/heading",
@@ -511,15 +519,22 @@ fn an_update_fits_in_a_small_window_in_every_locale() {
         ]);
     let states: Vec<(UpdateInstall, bool)> = states.collect();
     for size in [TILED, SHORT] {
+        let mut rt = sized(tiled("en"), size);
         for locale in supported_locales() {
             for (install, notes) in states.iter().copied() {
-                assert_update_fits(size, locale, install, notes);
+                assert_update_fits(&mut rt, size, locale, install, notes);
             }
         }
     }
 }
 
-fn assert_update_fits(size: (f32, f32), locale: &str, install: UpdateInstall, notes: bool) {
+fn assert_update_fits(
+    rt: &mut Runtime<PiluzViewState>,
+    size: (f32, f32),
+    locale: &str,
+    install: UpdateInstall,
+    notes: bool,
+) {
     let what = format!("{size:?} {locale} {install:?} notes {notes}");
     let mut v = tiled(locale);
     v.status.connection = ConnectionState::Backoff {
@@ -532,8 +547,8 @@ fn assert_update_fits(size: (f32, f32), locale: &str, install: UpdateInstall, no
         notes_url: notes.then(|| "https://piluz.zune.test/notes".to_owned()),
         install,
     });
-    let rt = sized(v, size);
-    let bar = element(&rt, "status-bar").rect;
+    show(rt, v);
+    let bar = element(rt, "status-bar").rect;
     assert!(within(bar, [0.0, 0.0, size.0, size.1]), "{what}: {bar:?}");
     let notes_button = notes && install != UpdateInstall::Manual;
     assert_eq!(
@@ -550,28 +565,28 @@ fn assert_update_fits(size: (f32, f32), locale: &str, install: UpdateInstall, no
         parts.push("status-right/update-notes");
     }
     assert_apart(
-        &rt,
+        rt,
         &what,
         [bar[0] + 12.0, bar[1], bar[2] - 24.0, bar[3]],
         &parts,
     );
-    let update = element(&rt, "update-available").rect;
-    let text = element(&rt, "update-available/text").rect;
+    let update = element(rt, "update-available").rect;
+    let text = element(rt, "update-available/text").rect;
     assert!(within(text, update), "{what}: {text:?} in {update:?}");
     if matches!(install, UpdateInstall::Failed | UpdateInstall::RolledBack) {
-        let row = element(&rt, "update-error-row").rect;
+        let row = element(rt, "update-error-row").rect;
         assert!(
             within(row, [0.0, 0.0, size.0, bar[1] + 0.5]),
             "{what}: {row:?}"
         );
         assert_apart(
-            &rt,
+            rt,
             &what,
             row,
             &["update-error/text", "update-error/dismiss"],
         );
     }
-    assert_audit_clean(&rt, &what);
+    assert_audit_clean(rt, &what);
 }
 
 #[test]
@@ -808,11 +823,12 @@ fn a_new_topic_fits_in_a_tiled_window_in_every_locale() {
         "a-channel-name-26-chars-xx",
         &"long-name-".repeat(6),
     ] {
+        let mut rt = sized(PiluzViewState::demo_daily_driver(), TILED);
         for locale in supported_locales() {
             let mut v = PiluzViewState::demo_daily_driver();
             v.set_locale(locale);
             v.enter_new_topic(ChannelId(3), channel.to_owned());
-            let rt = sized(v, TILED);
+            show(&mut rt, v);
             assert_apart(
                 &rt,
                 locale,
@@ -1067,6 +1083,7 @@ fn search_and_reply_keys_leave_a_covering_sidebar() {
 #[test]
 fn an_all_organizations_search_fits_in_every_locale() {
     for size in [TILED, SHORT] {
+        let mut rt = sized(searched_view(), size);
         for locale in supported_locales() {
             let what = format!("{size:?} {locale}");
             let mut v = searched_view();
@@ -1075,7 +1092,7 @@ fn an_all_organizations_search_fits_in_every_locale() {
                 m.conversation_label =
                     format!("{} · {}", "Long Name ".repeat(9), "topic ".repeat(9));
             }
-            let rt = sized(v, size);
+            show(&mut rt, v);
             let window = [0.0, 0.0, size.0, size.1];
             assert_apart(
                 &rt,
@@ -1126,6 +1143,7 @@ fn an_all_organizations_search_fits_in_every_locale() {
 #[test]
 fn the_notes_of_a_local_search_fit_in_every_locale() {
     for size in [TILED, SHORT] {
+        let mut rt = sized(PiluzViewState::demo_daily_driver(), size);
         for locale in supported_locales() {
             let what = format!("{size:?} {locale}");
             let window = [0.0, 0.0, size.0, size.1];
@@ -1133,7 +1151,7 @@ fn the_notes_of_a_local_search_fit_in_every_locale() {
             noted.set_locale(locale);
             no_words.set_locale(locale);
 
-            let rt = sized(noted, size);
+            show(&mut rt, noted);
             assert_apart(
                 &rt,
                 &what,
@@ -1162,7 +1180,7 @@ fn the_notes_of_a_local_search_fit_in_every_locale() {
             assert!(list[3] >= 120.0, "{what}: {list:?}");
             assert_audit_clean(&rt, &what);
 
-            let rt = sized(no_words, size);
+            show(&mut rt, no_words);
             let shown = ["search-skipped", "feed-empty/title", "feed-empty/body"];
             assert_apart(&rt, &what, window, &shown);
             let body = element(&rt, "feed-empty/body");
