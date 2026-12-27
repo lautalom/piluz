@@ -2434,7 +2434,9 @@ impl AppHost {
             // Only previews are missing then, so the user is not told.
             SyncSignal::RecentDmsFailed { error } => {
                 tracing::warn!(account = %id, error = %error, "recent DMs fetch failed");
-                self.reduce_and_run(ModelInput::RecentDmsFailed { account: id.clone() });
+                self.reduce_and_run(ModelInput::RecentDmsFailed {
+                    account: id.clone(),
+                });
                 rail_changed(self, &id)
             }
             SyncSignal::PresenceUpdated { response } => {
@@ -5890,12 +5892,12 @@ mod tests {
             // An image on its own has a placeholder. One in a line of text is only a label.
             Arc::make_mut(&mut m.host.view.conversation.messages[0].body).blocks =
                 vec![zrender::Block::Image {
-                src: upload.clone(),
-                href: None,
-                alt: String::new(),
-                dimensions: None,
-                placeholder: false,
-            }];
+                    src: upload.clone(),
+                    href: None,
+                    alt: String::new(),
+                    dimensions: None,
+                    placeholder: false,
+                }];
             let version = m.host.view.messages_version;
             let loaded = |m: &mut MediaHost, id: &AccountId| {
                 let signal = SyncSignal::MediaFetched {
@@ -6566,8 +6568,16 @@ mod tests {
         let a = m.a.clone();
         let big = bmp(42, 400, 400);
         for (url, slot, max_px) in [
-            ("https://chat.zune.test/avatar.bmp", zui::MediaSlot::Avatar, 72u32),
-            ("https://chat.zune.test/emoji.bmp", zui::MediaSlot::Emoji, 40u32),
+            (
+                "https://chat.zune.test/avatar.bmp",
+                zui::MediaSlot::Avatar,
+                72u32,
+            ),
+            (
+                "https://chat.zune.test/emoji.bmp",
+                zui::MediaSlot::Emoji,
+                40u32,
+            ),
         ] {
             m.host
                 .decode_media_for_slot(&a, url.to_owned(), slot, big.clone(), false);
@@ -6712,8 +6722,8 @@ mod tests {
     }
 
     #[test]
-    fn external_media_is_skipped_until_realm_emoji_updates() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn external_media_is_skipped_until_realm_emoji_updates()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut m = media_host()?;
         let a = m.a.clone();
         let foreign = m.foreign.clone();

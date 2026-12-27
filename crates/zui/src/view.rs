@@ -870,11 +870,11 @@ fn message_row<S: HasViewState>(
         )
         .child(
             text(format_message_time_at(tr, m.timestamp, now, v.timestamp_tz))
-            .key("time")
-            .dir(Direction::Auto)
-            .font(SMALL)
-            .color(p.text_faint)
-            .shrink_by(0.0),
+                .key("time")
+                .dir(Direction::Auto)
+                .font(SMALL)
+                .color(p.text_faint)
+                .shrink_by(0.0),
         )
         .children(m.last_edit_timestamp.is_some().then(|| {
             text(t!(tr, "message.edited"))

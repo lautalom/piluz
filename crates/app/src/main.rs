@@ -336,7 +336,10 @@ mod tests {
         };
         let views = (1..=60).map(|id| zmodel::MessageView {
             id: MessageId(id),
-            body: std::sync::Arc::new(zrender::parse_zulip_html(&html(id), "https://chat.zune.test")),
+            body: std::sync::Arc::new(zrender::parse_zulip_html(
+                &html(id),
+                "https://chat.zune.test",
+            )),
             widget: None,
             reactions: Vec::new(),
             ..template.clone()

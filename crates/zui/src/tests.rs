@@ -943,7 +943,10 @@ fn content_edits_rerender_and_mark_only_user_edits() {
 
     // `rendering_only: true`: the server re-rendered the body; the edit timestamp stays unset.
     live.message(106, |m| {
-        m.body = Arc::new(zrender::parse_zulip_html("<p>first draft, re-rendered</p>", DEMO_REALM));
+        m.body = Arc::new(zrender::parse_zulip_html(
+            "<p>first draft, re-rendered</p>",
+            DEMO_REALM,
+        ));
     });
     assert!(
         live.texts_under("m106/body")

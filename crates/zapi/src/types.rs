@@ -3181,7 +3181,10 @@ mod tests {
     #[test]
     fn piluz_register_request_filters_events_and_omits_subscribers() {
         let form: BTreeMap<_, _> = RegisterRequest::piluz().to_form().into_iter().collect();
-        assert_eq!(form.get("include_subscribers").map(String::as_str), Some("false"));
+        assert_eq!(
+            form.get("include_subscribers").map(String::as_str),
+            Some("false")
+        );
         let events: Vec<String> = serde_json::from_str(&form["event_types"]).unwrap_or_default();
         let fetch: Vec<String> =
             serde_json::from_str(&form["fetch_event_types"]).unwrap_or_default();

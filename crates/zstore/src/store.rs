@@ -37,7 +37,8 @@ pub const DEFAULT_MAX_CACHED_MESSAGES: usize = 100_000;
 
 /// Single-query preview fetch joining `dm_conversations` to the newest cached message per DM via
 /// `messages_by_conversation`.
-const DM_PREVIEWS_SQL: &str = "SELECT d.user_ids, m.id, m.sender_id, m.sender_name, m.timestamp, m.plain_text
+const DM_PREVIEWS_SQL: &str =
+    "SELECT d.user_ids, m.id, m.sender_id, m.sender_name, m.timestamp, m.plain_text
      FROM dm_conversations d
      JOIN messages m ON m.id = (
          SELECT m2.id FROM messages m2
@@ -424,7 +425,10 @@ pub(crate) fn configure(conn: &mut Connection) -> Result<(), StoreError> {
     configure_with_cache(conn, CACHE_SIZE_KIB)
 }
 
-pub(crate) fn configure_with_cache(conn: &mut Connection, cache_kib: i64) -> Result<(), StoreError> {
+pub(crate) fn configure_with_cache(
+    conn: &mut Connection,
+    cache_kib: i64,
+) -> Result<(), StoreError> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
     // Take the write lock at the start. A deferred transaction that reads first fails with
     // SQLITE_BUSY_SNAPSHOT, without waiting, when the other connection commits before it writes.
@@ -449,7 +453,10 @@ fn ensure_fts_update_trigger(conn: &mut Connection) -> Result<(), StoreError> {
             |r| r.get(0),
         )
         .optional()?;
-    if sql.as_deref().is_some_and(|s| !s.contains("AFTER UPDATE OF plain_text")) {
+    if sql
+        .as_deref()
+        .is_some_and(|s| !s.contains("AFTER UPDATE OF plain_text"))
+    {
         let tx = conn.transaction()?;
         tx.execute_batch("DROP TRIGGER IF EXISTS messages_fts_update;")?;
         tx.execute_batch(FTS_UPDATE_TRIGGER_SQL)?;
@@ -711,7 +718,12 @@ impl AccountStore {
                     last_edit_timestamp = COALESCE(?4, last_edit_timestamp)
                  WHERE id = ?1",
             )?
-            .execute(params![id.0 as i64, content_html, plain_text, last_edit_timestamp])?;
+            .execute(params![
+                id.0 as i64,
+                content_html,
+                plain_text,
+                last_edit_timestamp
+            ])?;
         }
         tx.commit()?;
         Ok(())
@@ -865,7 +877,10 @@ impl AccountStore {
         subs.push(sub.clone());
         subs.sort_by_key(|s| s.id);
         tx.prepare_cached("UPDATE messages SET submessages = ?2 WHERE id = ?1")?
-            .execute(params![sub.message_id as i64, serde_json::to_string(&subs)?])?;
+            .execute(params![
+                sub.message_id as i64,
+                serde_json::to_string(&subs)?
+            ])?;
         tx.commit()?;
         Ok(())
     }
@@ -1583,7 +1598,11 @@ mod tests {
         store.upsert_messages(std::slice::from_ref(&row))?;
         let before = store.conn.total_changes();
         store.upsert_messages(std::slice::from_ref(&row))?;
-        assert_eq!(store.conn.total_changes(), before, "unchanged upsert is skipped");
+        assert_eq!(
+            store.conn.total_changes(),
+            before,
+            "unchanged upsert is skipped"
+        );
 
         let before = store.conn.total_changes();
         store.update_message_flags(&[MessageId(1)], false, true, "starred")?;
@@ -1594,7 +1613,13 @@ mod tests {
         );
         assert_eq!(store.search_fts("needle", 10)?, [MessageId(1)]);
 
-        store.update_message_content(MessageId(1), "<p>beta target</p>", "beta target", Some(2), false)?;
+        store.update_message_content(
+            MessageId(1),
+            "<p>beta target</p>",
+            "beta target",
+            Some(2),
+            false,
+        )?;
         assert!(store.search_fts("needle", 10)?.is_empty());
         assert_eq!(store.search_fts("target", 10)?, [MessageId(1)]);
         Ok(())

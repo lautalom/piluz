@@ -61,9 +61,8 @@ pub fn resolve_realm_url_with_base(realm: &Url, url: &str) -> Option<String> {
     match target.scheme() {
         "https" => {}
         "http"
-            if realm.scheme() == "http"
-                && is_loopback_host(realm)
-                && is_loopback_host(&target) => {}
+            if realm.scheme() == "http" && is_loopback_host(realm) && is_loopback_host(&target) => {
+        }
         _ => return None,
     }
     Some(target.into())

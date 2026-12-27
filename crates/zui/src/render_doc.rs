@@ -543,7 +543,11 @@ impl<'a> DocCx<'a> {
                     .role("math")
                     .label(tex.clone())
                     .dir(Direction::Ltr)
-                    .child(rune_kit::Markdown::new(math_fence(tex)).render(style).key("tex"))
+                    .child(
+                        rune_kit::Markdown::new(math_fence(tex))
+                            .render(style)
+                            .key("tex"),
+                    )
             }
             Block::Rule => el()
                 .w_full()

@@ -1409,8 +1409,11 @@ mod tests {
                 Ok(())
             });
             let mut client = loopback_client(addr)?;
-            client.media_http =
-                build_media_http(is_loopback_host(&client.realm_url), read, Duration::from_secs(20))?;
+            client.media_http = build_media_http(
+                is_loopback_host(&client.realm_url),
+                read,
+                Duration::from_secs(20),
+            )?;
             let result = client.fetch_authorized_bytes("/user_uploads/1/a.png").await;
             // A client that gave up closes the socket, so the server may fail to write.
             let _ = server.join().map_err(|_| "server thread panicked")?;

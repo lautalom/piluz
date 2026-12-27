@@ -272,7 +272,11 @@ impl UnreadTracker {
         }
     }
 
-    fn topic_policy_normalized(&self, channel: ChannelId, normalized_topic: &str) -> VisibilityPolicy {
+    fn topic_policy_normalized(
+        &self,
+        channel: ChannelId,
+        normalized_topic: &str,
+    ) -> VisibilityPolicy {
         self.topic_policies
             .get(&channel)
             .and_then(|topics| topics.get(normalized_topic))
