@@ -154,39 +154,32 @@ impl UnreadTracker {
                 continue;
             }
             let users = self_id.into_iter().chain([UserId(pm.other_user_id)]);
-            let ConversationKey::DirectMessage(key) = ConversationKey::direct_message(users) else {
-                continue;
-            };
-            let slot = self.intern(Location::Direct(key.clone()));
-            let set = self.dm_unreads.entry(key).or_default();
-            for &raw_id in &pm.unread_message_ids {
-                let id = MessageId(raw_id);
-                set.insert(id);
-                self.locations.insert(id, slot);
-            }
+            self.insert_dm_unreads(users, &pm.unread_message_ids);
         }
         for group in &dto.huddles {
             if group.unread_message_ids.is_empty() {
                 continue;
             }
-            let users = group
-                .user_ids_string
-                .split(',')
-                .filter_map(|s| s.trim().parse().ok())
-                .map(UserId);
-            let ConversationKey::DirectMessage(key) = ConversationKey::direct_message(users) else {
+            let Some(users) = parse_huddle_user_ids(&group.user_ids_string) else {
                 continue;
             };
-            let slot = self.intern(Location::Direct(key.clone()));
-            let set = self.dm_unreads.entry(key).or_default();
-            for &raw_id in &group.unread_message_ids {
-                let id = MessageId(raw_id);
-                set.insert(id);
-                self.locations.insert(id, slot);
-            }
+            self.insert_dm_unreads(users.into_iter().chain(self_id), &group.unread_message_ids);
         }
         self.mentions
             .extend(dto.mentions.iter().copied().map(MessageId));
+    }
+
+    fn insert_dm_unreads(&mut self, users: impl IntoIterator<Item = UserId>, raw_ids: &[u64]) {
+        let ConversationKey::DirectMessage(key) = ConversationKey::direct_message(users) else {
+            return;
+        };
+        let slot = self.intern(Location::Direct(key.clone()));
+        let set = self.dm_unreads.entry(key).or_default();
+        for &raw_id in raw_ids {
+            let id = MessageId(raw_id);
+            set.insert(id);
+            self.locations.insert(id, slot);
+        }
     }
 
     pub fn set_channel_muted(&mut self, channel: ChannelId, muted: bool) {
@@ -232,12 +225,7 @@ impl UnreadTracker {
     /// Topic visibility policies are kept, as `/register` still reports them.
     pub fn remove_channel(&mut self, channel: ChannelId) {
         self.muted_channels.remove(&channel);
-        let ids: Vec<MessageId> = self
-            .channel_unreads
-            .range((channel, String::new())..)
-            .take_while(|((c, _), _)| *c == channel)
-            .flat_map(|(_, set)| set.iter().copied())
-            .collect();
+        let ids = self.channel_all_unread_ids(channel);
         self.mark_read(&ids);
         self.pending_reads.retain(|_, p| {
             !matches!(&p.conversation, ConversationKey::ChannelTopic { channel_id, .. } if *channel_id == channel)
@@ -668,15 +656,26 @@ impl UnreadTracker {
     /// All unread Direct Messages plus unread Channel messages that are neither muted nor in an
     /// archived Channel. Without archived Channels it matches the server's `unread_msgs.count`.
     pub fn total_unread_count(&self) -> usize {
-        let dms: usize = self.dm_unreads.values().map(BTreeSet::len).sum();
         let channels: usize = self
             .channel_unreads
             .iter()
             .filter(|((c, topic), _)| self.topic_counts(*c, topic))
             .map(|(_, set)| set.len())
             .sum();
-        dms + channels
+        self.dm_total_unread_count() + channels
     }
+}
+
+pub(crate) fn parse_huddle_user_ids(raw: &str) -> Option<Vec<UserId>> {
+    let mut users = Vec::new();
+    for segment in raw.split(',') {
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        users.push(UserId(trimmed.parse().ok()?));
+    }
+    (!users.is_empty()).then_some(users)
 }
 
 #[cfg(test)]
@@ -923,5 +922,39 @@ mod tests {
         assert_eq!(t.unread_message_ids(), vec![MessageId(3)]);
         assert!(t.mention_ids().is_empty());
         assert_eq!(t.topic_policy(CH, "a"), VisibilityPolicy::Followed);
+    }
+
+    #[test]
+    fn load_snapshot_huddles_includes_self_and_ignores_empty_user_ids() {
+        let mut t = UnreadTracker::new();
+        let dto = zapi::UnreadMsgsDto {
+            huddles: vec![
+                zapi::UnreadGroupDmDto {
+                    user_ids_string: "5,7".to_owned(),
+                    unread_message_ids: vec![10],
+                },
+                zapi::UnreadGroupDmDto {
+                    user_ids_string: String::new(),
+                    unread_message_ids: vec![11],
+                },
+                zapi::UnreadGroupDmDto {
+                    user_ids_string: "abc".to_owned(),
+                    unread_message_ids: vec![12],
+                },
+                zapi::UnreadGroupDmDto {
+                    user_ids_string: "5,abc,7".to_owned(),
+                    unread_message_ids: vec![13],
+                },
+            ],
+            ..zapi::UnreadMsgsDto::default()
+        };
+        t.load_snapshot(&dto, Some(UserId(1)));
+        assert_eq!(t.dm_unread_count(&[UserId(1), UserId(5), UserId(7)]), 1);
+        assert_eq!(t.total_unread_count(), 1);
+        assert!(
+            t.dm_unreads.keys().all(|k| !k.is_empty()),
+            "empty DM key inserted: {:?}",
+            t.dm_unreads.keys().collect::<Vec<_>>()
+        );
     }
 }

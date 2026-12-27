@@ -1,7 +1,5 @@
 //! Settings of the app as a whole, `<data_dir>/settings.json`.
 
-use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -25,30 +23,20 @@ impl AppSettings {
     /// Loads the settings from `data_dir`; a missing file gives the defaults. On Unix, makes an
     /// existing settings file owner-only, and `data_dir` too if Piluz has stored data there.
     pub fn load(data_dir: &Path) -> Result<Self, StoreError> {
-        let path = data_dir.join(Self::FILE_NAME);
-        private::restrict_data_dir(data_dir);
-        private::restrict(&path);
-        match fs::read(&path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e.into()),
-        }
+        private::read_json_or_default(data_dir, Self::FILE_NAME).map(|(_, v)| v)
     }
 
     /// Writes the settings atomically (temporary file, sync, then rename), owner-only on Unix.
     /// Creates `data_dir` if it is missing.
     pub fn save(&self, data_dir: &Path) -> Result<(), StoreError> {
-        private::create_dir_all(data_dir)?;
-        private::restrict_data_dir(data_dir);
-        let bytes = serde_json::to_vec_pretty(self)?;
-        private::write_atomic(&data_dir.join(Self::FILE_NAME), &bytes)?;
-        Ok(())
+        private::write_json_atomic(data_dir, &data_dir.join(Self::FILE_NAME), self)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn settings_round_trip() -> Result<(), StoreError> {

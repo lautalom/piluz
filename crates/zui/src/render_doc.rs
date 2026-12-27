@@ -427,10 +427,8 @@ fn count_spoilers(blocks: &[Block]) -> usize {
 }
 
 fn is_web_url(url: &str) -> bool {
-    ["http://", "https://"].iter().any(|scheme| {
-        url.get(..scheme.len())
-            .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
-    })
+    crate::state::strip_scheme(url, "http://").is_some()
+        || crate::state::strip_scheme(url, "https://").is_some()
 }
 
 /// Queues a pressed link for `app` to open. `app` resolves a relative URL against the active

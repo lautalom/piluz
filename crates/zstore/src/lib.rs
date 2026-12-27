@@ -167,12 +167,6 @@ pub struct StoreStats {
     pub page_size: u64,
 }
 
-impl StoreStats {
-    pub fn database_bytes(&self) -> u64 {
-        self.page_count.saturating_mul(self.page_size)
-    }
-}
-
 pub(crate) fn validate_account_id(id: &AccountId) -> Result<&str, StoreError> {
     let s = id.as_str();
     let ok = !s.is_empty()
@@ -362,6 +356,20 @@ mod tests {
                 format!("migration to schema version 4 failed: {shown}")
             );
             assert!(!format!("{migration:?}").contains("sekret"));
+        }
+    }
+
+    #[test]
+    fn validate_account_id_bounds_and_charset() {
+        assert!(validate_account_id(&AccountId("a".repeat(128))).is_ok());
+        for bad in ["a".repeat(129), "café".to_owned(), "a\0b".to_owned()] {
+            assert!(
+                matches!(
+                    validate_account_id(&AccountId(bad)),
+                    Err(StoreError::InvalidAccountId)
+                ),
+                "accepted invalid account ID"
+            );
         }
     }
 }

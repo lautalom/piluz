@@ -11,7 +11,7 @@
 //! [`RuneUpdater::check_verified`]: super::RuneUpdater::check_verified
 
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use rune_update::SigningKeySet;
@@ -370,7 +370,7 @@ mod os {
     use super::*;
 
     /// Nothing is ever installed here, so nothing was rolled back.
-    pub(super) fn last_apply_failure(_updates: &Path) -> Option<LastApplyFailure> {
+    pub(super) fn last_apply_failure(_updates: &std::path::Path) -> Option<LastApplyFailure> {
         None
     }
 
@@ -445,7 +445,8 @@ impl Installer<'_> {
         if !self.is_replaceable() {
             return Err(unavailable);
         }
-        create_private_dir(&updates)?;
+        crate::fsutil::create_private_dir(&updates)
+            .map_err(|e| super::io_error("creating the staging directory", &e))?;
         let store = Arc::new(SequenceStore {
             inner: FileUpdateStore::new(updates.join("updater-store.json")),
             state_path: self.config.state_path.clone(),
@@ -524,13 +525,36 @@ impl StagedInstall {
     }
 }
 
-/// Creates `dir` with access for its owner only, as the installer requires.
-fn create_private_dir(dir: &Path) -> Result<(), PlatformError> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder
-        .create(dir)
-        .map_err(|e| super::io_error("creating the staging directory", &e))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crashed_as_handles_missing_digest_case_insensitive_hex_and_other_kinds() {
+        let crash_no_digest = LastApplyFailure {
+            kind: ApplyFailureKind::ReplacementCrashed,
+            version: "1.2.0".to_owned(),
+            digest: None,
+            message: String::new(),
+        };
+        assert!(crashed_as(&crash_no_digest, "1.2.0", "deadbeef"));
+        assert!(!crashed_as(&crash_no_digest, "1.2.1", "deadbeef"));
+
+        let crash_digest = LastApplyFailure {
+            kind: ApplyFailureKind::ReplacementCrashed,
+            version: "1.2.0".to_owned(),
+            digest: Some("AABB".to_owned()),
+            message: String::new(),
+        };
+        assert!(crashed_as(&crash_digest, "1.2.0", "aabb"));
+        assert!(!crashed_as(&crash_digest, "1.2.0", "ccdd"));
+
+        let other = LastApplyFailure {
+            kind: ApplyFailureKind::VerificationFailed,
+            version: "1.2.0".to_owned(),
+            digest: None,
+            message: String::new(),
+        };
+        assert!(!crashed_as(&other, "1.2.0", "aabb"));
+    }
 }

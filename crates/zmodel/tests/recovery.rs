@@ -3,13 +3,16 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+mod common;
+
+use common::BaseClient;
 use serde_json::{Value, json};
-use zapi::{Anchor, MessageDestination, MessageDto, RegisterResponse, ZulipEventEnvelope};
+use zapi::{Anchor, MessageDestination, MessageDto};
 use zmodel::{
-    AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionChanged, ConnectionState,
-    ConversationKey, DraftKey, DraftText, Effect, HISTORY_PAGE, HistoryLoaded,
-    MESSAGE_WINDOW_CAPACITY, MessageId, ModelInput, QueueReset, SendFinished, SendState,
-    SidebarChange, UiAction, UserId, VisibilityPolicy, WidgetView, reduce,
+    AccountId, ActiveView, ChannelId, ConnectionChanged, ConnectionState, ConversationKey,
+    DraftKey, DraftText, Effect, HISTORY_PAGE, HistoryLoaded, MESSAGE_WINDOW_CAPACITY, MessageId,
+    ModelInput, SendFinished, SendState, SidebarChange, UiAction, UserId, VisibilityPolicy,
+    WidgetView,
 };
 
 const REGISTER: &str = include_str!("../../../fixtures/zulip-13.5/register.json");
@@ -17,21 +20,24 @@ const REGISTER: &str = include_str!("../../../fixtures/zulip-13.5/register.json"
 const ME: u64 = 9;
 const GENERAL: u64 = 3;
 
-struct Client {
-    app: AppState,
-    next_event: i64,
+struct Client(BaseClient);
+
+impl std::ops::Deref for Client {
+    type Target = BaseClient;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Client {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl Client {
     fn new() -> Self {
-        let mut client = Self {
-            app: AppState {
-                accounts: vec![AccountState::new(id(), "https://chat.zune.test")],
-                active_account: Some(id()),
-                now_ms: 0,
-            },
-            next_event: 0,
-        };
+        let mut client = Self(BaseClient::new(id(), "https://chat.zune.test", 0));
         client.register(false, |_| {});
         client
     }
@@ -44,34 +50,18 @@ impl Client {
         client
     }
 
-    fn acct(&self) -> &AccountState {
-        &self.app.accounts[0]
-    }
-
-    fn run(&mut self, input: ModelInput) -> Vec<Effect> {
-        reduce(&mut self.app, input)
-    }
-
     fn ui(&mut self, action: UiAction) -> Vec<Effect> {
         self.run(ModelInput::Ui(action))
     }
 
-    fn event(&mut self, mut event: Value) -> Vec<Effect> {
-        self.next_event += 1;
-        event["id"] = json!(self.next_event);
-        let envelope: ZulipEventEnvelope = serde_json::from_value(event).expect("event");
-        self.run(ModelInput::Server(id(), envelope))
+    fn event(&mut self, event: Value) -> Vec<Effect> {
+        self.0.event(id(), event)
     }
 
     fn register(&mut self, planned: bool, edit: impl FnOnce(&mut Value)) -> Vec<Effect> {
         let mut raw: Value = serde_json::from_str(REGISTER).expect("fixture");
         edit(&mut raw);
-        let register: RegisterResponse = serde_json::from_value(raw).expect("register");
-        self.run(ModelInput::QueueReset(QueueReset {
-            account: id(),
-            register: Box::new(register),
-            planned_replacement: planned,
-        }))
+        self.register_value(id(), raw, planned)
     }
 
     fn connection(&mut self, state: ConnectionState) -> Vec<Effect> {
@@ -2498,4 +2488,111 @@ fn a_page_built_before_an_older_message_moved_in_is_not_saved_as_the_first() {
     let page = (150..200).map(message).collect();
     let fx = client.older(&conv, 200, page, true);
     assert_eq!(saved_found_oldest(&fx), [(conv, None)]);
+}
+
+#[test]
+fn resync_clears_found_oldest_when_an_older_message_moved_in() {
+    let conv = topic("release");
+    let mut client = Client::with_open(&conv, 100..110);
+    client.register(false, |_| {});
+    assert!(client.acct().messages.is_awaiting_resync());
+    client.event(moved(&[50], "greetings", "release"));
+    let fx = client.run(ModelInput::HistoryLoaded(HistoryLoaded {
+        account: id(),
+        conversation: conv.clone(),
+        messages: (100..110).map(message).collect(),
+        before_id: None,
+        found_oldest: true,
+        found_newest: true,
+    }));
+    assert!(
+        !client.found_oldest(),
+        "found_oldest stayed true after resync"
+    );
+    assert_eq!(saved_found_oldest(&fx), [(conv.clone(), None)]);
+    let older_fx = client.ui(UiAction::LoadOlderMessages {
+        conversation: conv.clone(),
+        before_id: MessageId(100),
+    });
+    assert!(
+        older_fx.iter().any(|e| matches!(
+            e,
+            Effect::FetchHistory {
+                query,
+                ..
+            } if query.anchor == Anchor::Message(100)
+        )),
+        "LoadOlderMessages emitted no fetch: {older_fx:?}"
+    );
+}
+
+#[test]
+fn failed_read_does_not_restore_after_delete_mark_all_queue_reset_or_unsubscribed_move() {
+    let conv = topic("release");
+    // 1. DeleteMessage
+    let mut client = Client::with_open(&conv, 10..11);
+    client.event(message_event(10, &[]));
+    client.ui(UiAction::MarkMessagesRead(vec![MessageId(10)]));
+    client.event(json!({"type": "delete_message", "message_ids": [10]}));
+    client.run(ModelInput::FlagsUpdated {
+        account: id(),
+        ids: vec![MessageId(10)],
+        flag: "read".to_owned(),
+        op: zapi::FlagOp::Add,
+        result: Err("500".to_owned()),
+    });
+    assert!(!client.acct().unread.is_unread(MessageId(10)));
+
+    // 2. mark all read
+    let mut client = Client::with_open(&conv, 10..11);
+    client.event(message_event(10, &[]));
+    client.ui(UiAction::MarkMessagesRead(vec![MessageId(10)]));
+    client.event(json!({
+        "type": "update_message_flags", "op": "add", "flag": "read",
+        "all": true, "messages": []
+    }));
+    client.run(ModelInput::FlagsUpdated {
+        account: id(),
+        ids: vec![MessageId(10)],
+        flag: "read".to_owned(),
+        op: zapi::FlagOp::Add,
+        result: Err("500".to_owned()),
+    });
+    assert!(!client.acct().unread.is_unread(MessageId(10)));
+
+    // 3. QueueReset omitting the message
+    let mut client = Client::with_open(&conv, 10..11);
+    client.event(message_event(10, &[]));
+    client.ui(UiAction::MarkMessagesRead(vec![MessageId(10)]));
+    client.register(false, |raw| {
+        raw["unread_msgs"]["streams"] = json!([]);
+        raw["unread_msgs"]["pms"] = json!([]);
+        raw["unread_msgs"]["huddles"] = json!([]);
+    });
+    client.run(ModelInput::FlagsUpdated {
+        account: id(),
+        ids: vec![MessageId(10)],
+        flag: "read".to_owned(),
+        op: zapi::FlagOp::Add,
+        result: Err("500".to_owned()),
+    });
+    assert!(!client.acct().unread.is_unread(MessageId(10)));
+
+    // 4. Move to unsubscribed channel
+    let mut client = Client::with_open(&conv, 10..11);
+    client.event(message_event(10, &[]));
+    client.ui(UiAction::MarkMessagesRead(vec![MessageId(10)]));
+    client.event(json!({
+        "type": "update_message", "message_id": 10, "message_ids": [10],
+        "stream_id": GENERAL, "new_stream_id": 999,
+        "orig_subject": "release", "subject": "elsewhere"
+    }));
+    client.run(ModelInput::FlagsUpdated {
+        account: id(),
+        ids: vec![MessageId(10)],
+        flag: "read".to_owned(),
+        op: zapi::FlagOp::Add,
+        result: Err("500".to_owned()),
+    });
+    assert!(!client.acct().unread.is_unread(MessageId(10)));
 }

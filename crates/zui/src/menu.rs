@@ -1,8 +1,8 @@
 //! What the popover menus share: their rows and keyboard movement between them.
 
-use rune::{El, Key, KeyEvent, Tx, row};
+use rune::{Color, El, Key, KeyEvent, Tx, row, text};
 
-use crate::theme::Palette;
+use crate::theme::{BODY, Palette};
 
 /// A row of a popover menu. The caller adds its content and press handler.
 pub(crate) fn menu_item(p: &Palette, key: impl Into<String>) -> El {
@@ -20,6 +20,26 @@ pub(crate) fn menu_item(p: &Palette, key: impl Into<String>) -> El {
         .hover(p.raised)
         // Inside the row: a ring outside it is clipped at the popover's edge.
         .focus_ring(2.0, -2.0, p.accent)
+}
+
+/// A popover menu row whose body is a single truncated line of text.
+pub(crate) fn menu_text_item(
+    p: &Palette,
+    key: &'static str,
+    shown: &str,
+    label: String,
+    ink: Color,
+) -> El {
+    menu_item(p, key).label(label).child(
+        text(shown.to_owned())
+            .key("text")
+            .font(BODY)
+            .color(ink)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate()
+            .a11y_hidden(),
+    )
 }
 
 /// Which way `ev` moves through a menu: the arrows, or `j` and `k`.

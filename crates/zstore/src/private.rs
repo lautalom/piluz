@@ -161,6 +161,35 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], sync: bool) -> io::Result<()> {
     result
 }
 
+/// Reads a JSON file from `data_dir`, returning `T::default()` if it does not exist.
+/// On Unix, restricts an existing file to owner-only and `data_dir` when it holds Piluz data.
+pub(crate) fn read_json_or_default<T: serde::de::DeserializeOwned + Default>(
+    data_dir: &Path,
+    file_name: &str,
+) -> Result<(std::path::PathBuf, T), crate::StoreError> {
+    let path = data_dir.join(file_name);
+    restrict_data_dir(data_dir);
+    restrict(&path);
+    let value = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<T>(&bytes)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => T::default(),
+        Err(e) => return Err(e.into()),
+    };
+    Ok((path, value))
+}
+
+/// Writes `value` as pretty JSON to `path` atomically, creating `data_dir` if needed.
+pub(crate) fn write_json_atomic<T: serde::Serialize>(
+    data_dir: &Path,
+    path: &Path,
+    value: &T,
+) -> Result<(), crate::StoreError> {
+    create_dir_all(data_dir)?;
+    restrict_data_dir(data_dir);
+    write_atomic(path, &serde_json::to_vec_pretty(value)?)?;
+    Ok(())
+}
+
 /// A new temporary file in the directory of `path`. Skips names that a crashed run with the same
 /// process ID left behind.
 fn create_temp(path: &Path) -> io::Result<(PathBuf, File)> {

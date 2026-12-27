@@ -45,6 +45,19 @@ impl SearchQuery {
         let folded = tier(&fold_for_search(name), &self.folded).map(|t| (t, true));
         plain.into_iter().chain(folded).min()
     }
+
+    /// Whether `text` contains the query, ignoring case and accents.
+    pub(crate) fn contains(&self, text: &str) -> bool {
+        self.rank(text, |hay, needle| hay.contains(needle).then_some(()))
+            .is_some()
+    }
+
+    /// How well `text` matches: `(not_prefix, folded_only)`, lowest first.
+    pub(crate) fn prefix_or_contains(&self, text: &str) -> Option<(bool, bool)> {
+        self.rank(text, |hay, needle| {
+            hay.contains(needle).then(|| !hay.starts_with(needle))
+        })
+    }
 }
 
 fn is_combining_mark(c: char) -> bool {

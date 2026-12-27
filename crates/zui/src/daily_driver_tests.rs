@@ -1048,6 +1048,71 @@ fn escape_closes_the_dialogs_from_the_top() {
     }
 }
 
+#[test]
+fn expanded_topics_and_muted_channels_stay_per_organization() {
+    let mut app = demo_channels_app_state();
+    let mut second = app.accounts[0].clone();
+    second.id = AccountId("labs".to_owned());
+    second.realm_name = "Labs".to_owned();
+    app.accounts[1] = second;
+
+    let mut rt = sized(view_of(&app), TALL);
+    assert!(topics(&rt, GENERAL).len() == SIDEBAR_TOPIC_PREVIEW);
+    let show_all = format!("channel-{}/show-all-topics", GENERAL.0);
+    click(&mut rt, &show_all);
+    let expanded_count = topics(&rt, GENERAL).len();
+    assert!(expanded_count > SIDEBAR_TOPIC_PREVIEW);
+    click(&mut rt, "muted-channels-toggle");
+    assert!(has(&rt, &format!("channel-{}/header", RANDOM.0)));
+
+    app.active_account = Some(AccountId("labs".to_owned()));
+    sync(&mut rt, &app);
+    assert_eq!(topics(&rt, GENERAL).len(), SIDEBAR_TOPIC_PREVIEW);
+    assert!(has(&rt, &show_all));
+    assert!(!has(&rt, &format!("channel-{}/header", RANDOM.0)));
+
+    app.active_account = Some(AccountId("demo".to_owned()));
+    sync(&mut rt, &app);
+    assert_eq!(topics(&rt, GENERAL).len(), expanded_count);
+    assert!(has(&rt, &format!("channel-{}/header", RANDOM.0)));
+}
+
+#[test]
+fn quoting_handles_empty_spoilers_crlf_and_refuses_foreign_rows() {
+    assert_eq!(
+        quote_of(&spoiler("<p>Empty</p>", "")),
+        "````quote\n```spoiler Empty\n\n```\n````\n"
+    );
+    let crlf = format!(
+        "<pre><code>a\r\n```sh\r\n</code></pre>{}",
+        spoiler("<p>T</p>", "<p>s</p>")
+    );
+    let quoted = quote_of(&crlf);
+    assert!(
+        quoted.contains("\n ```sh\n") && quoted.contains("\n```spoiler T\ns\n```"),
+        "{quoted}"
+    );
+
+    let mut view = view_of(&demo_channels_app_state());
+    if let Some(row) = view
+        .conversation
+        .messages
+        .iter_mut()
+        .find(|m| m.id == MessageId(107))
+    {
+        row.id = MessageId(108);
+        row.origin = Some(crate::HitOrigin {
+            account: AccountId("other".to_owned()),
+            organization: "Other".to_owned(),
+            user: None,
+            foreign: true,
+        });
+    }
+    view.composer.body.replace_text("");
+    assert!(!view.quote_message(MessageId(108)));
+    assert_eq!(view.composer.body.text, "");
+}
+
 /// Fails if anything under `area` leaves it sideways, or if one of the texts ending in `whole` is
 /// cut.
 fn assert_inside(rt: &Window, what: &str, area: &str, whole: &[&str]) {

@@ -4,15 +4,15 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::io;
+mod common;
+
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use app::{AppHost, derive_account_id};
+use common::log_capture;
 use rune::{Env, Runtime, Waker};
-use tracing::level_filters::LevelFilter;
-use tracing_subscriber::fmt::MakeWriter;
 use zmock::{FEATURE_LEVEL_8_0, FEATURE_LEVEL_13_5, Fixtures, MockConfig, MockServer};
 use zmodel::{ChannelId, ConversationKey, MessageId, WidgetView};
 use zplatform::{MemorySecretStore, PlatformError, SecretStore};
@@ -51,51 +51,6 @@ const PNG: &[u8] = &[
     0x1f, 0x0c, 0x19, 0xfe, 0x83, 0x01, 0x03, 0xe9, 0x02, 0x00, 0x0f, 0x7b, 0x27, 0xd9, 0x49, 0x1c,
     0x34, 0x6f, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 ];
-
-#[derive(Clone, Default)]
-struct SharedBuf(Arc<Mutex<Vec<u8>>>);
-
-impl SharedBuf {
-    fn contents(&self) -> String {
-        let bytes = self.0.lock().map(|g| g.clone()).unwrap_or_default();
-        String::from_utf8_lossy(&bytes).into_owned()
-    }
-}
-
-impl io::Write for SharedBuf {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0
-            .lock()
-            .map_err(|_| io::Error::other("poisoned"))?
-            .extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for SharedBuf {
-    type Writer = SharedBuf;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
-/// Installs the redacting subscriber process-wide once, so logs from Tokio worker threads
-/// are captured too, and returns its buffer.
-fn log_capture() -> &'static SharedBuf {
-    static BUF: OnceLock<SharedBuf> = OnceLock::new();
-    BUF.get_or_init(|| {
-        let buf = SharedBuf::default();
-        let subscriber =
-            zplatform::logging::build_redacting_subscriber(buf.clone(), LevelFilter::TRACE);
-        tracing::subscriber::set_global_default(subscriber).expect("one global subscriber");
-        buf
-    })
-}
 
 /// Counts writes so a failed login can be shown to leave the store untouched.
 #[derive(Default)]

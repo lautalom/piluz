@@ -7,9 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use rune::{
-    Align, Color, Direction, El, ScrollSpec, TextEdit, Tx, col, el, icon, row, text, text_input,
-};
+use rune::{Color, El, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
 use zmodel::{ConversationKey, PresenceStatus, UserId};
 
 use crate::composer::action_button;
@@ -19,8 +17,10 @@ use crate::i18n::{Tr, t};
 use crate::icons::CHECK;
 use crate::shortcuts::layer_key;
 use crate::state::{HasViewState, PiluzViewState, label_with_id};
-use crate::theme::{BODY, HEADING, Palette, SMALL};
-use crate::view::go_to_conversation;
+use crate::theme::{BODY, Palette, SMALL};
+use crate::view::{
+    dialog_header, go_to_conversation, modal_card, modal_search_input, sidebar_action_row,
+};
 
 /// How many people the picker lists at once.
 pub const DM_PICKER_LIMIT: usize = 24;
@@ -81,10 +81,9 @@ impl DmPickerState {
 /// of `query` before the rest; within each group the order of `users` stays.
 fn matching<'a>(users: &'a [DmPickerUser], query: &str) -> Vec<&'a DmPickerUser> {
     let query = SearchQuery::new(query.trim());
-    let later = |name: &str, query: &str| name.contains(query).then(|| !name.starts_with(query));
     let mut found: Vec<_> = users
         .iter()
-        .filter_map(|user| Some((query.rank(&user.full_name, later)?, user)))
+        .filter_map(|user| Some((query.prefix_or_contains(&user.full_name)?, user)))
         .collect();
     found.sort_by_key(|(rank, _)| *rank);
     found.truncate(DM_PICKER_LIMIT);
@@ -209,26 +208,7 @@ pub(crate) fn open_picker<S: HasViewState>(s: &mut S, tx: &mut Tx) {
 
 /// The sidebar button that opens the picker.
 pub(crate) fn new_dm_button<S: HasViewState>(p: &Palette, tr: Tr) -> El {
-    row()
-        .key("new-dm")
-        .role("button")
-        .label(t!(tr, "sidebar.new_dm"))
-        .w_full()
-        .h(28.0)
-        .px(16.0)
-        .center_y()
-        .hover(p.raised)
-        .on_press(open_picker::<S>)
-        .child(
-            text(t!(tr, "sidebar.new_dm"))
-                .key("text")
-                .font(SMALL)
-                .color(p.text_muted)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate()
-                .a11y_hidden(),
-        )
+    sidebar_action_row(p, "new-dm", t!(tr, "sidebar.new_dm")).on_press(open_picker::<S>)
 }
 
 /// A selected person. Pressing the chip takes them out of the selection.
@@ -349,23 +329,7 @@ pub(crate) fn dm_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Opt
                     .map(|u| person::<S>(p, u.id, name(u.id), picker.selected.contains(&u.id))),
             )
     };
-    let search = text_input(&picker.search, BODY)
-        .key(SEARCH)
-        .single_line()
-        .label(t!(tr, "dm_picker.search"))
-        .placeholder(t!(tr, "dm_picker.search"), p.text_faint)
-        .dir(Direction::Auto)
-        .color(p.text)
-        .w_full()
-        .h(30.0)
-        // Only the list gives up height when the window is short.
-        .shrink_by(0.0)
-        .px(8.0)
-        .align_y(Align::Center)
-        .radius(6.0)
-        .fill(p.window)
-        .border(1.0, Color::TRANSPARENT)
-        .focus_border(p.accent)
+    let search = modal_search_input(p, &picker.search, SEARCH, t!(tr, "dm_picker.search"))
         .on_edit_opt(|s: &mut S| {
             s.view_state_mut()
                 .dm_picker
@@ -413,46 +377,28 @@ pub(crate) fn dm_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Opt
             .justify_start()
             .fill(Color::BLACK.alpha(0.4))
             .child(
-                col()
-                    .key("dm-picker")
-                    .role("dialog")
-                    .label(t!(tr, "dm_picker.title"))
-                    .modal(true, close)
-                    // The window's handlers do not run behind a modal.
-                    .key_layer(layer_key::<S>)
-                    .w_full()
-                    .max_w(440.0)
-                    .max_h_full()
-                    .padding(20.0)
-                    .gap(10.0)
-                    .radius(10.0)
-                    .fill(p.sidebar)
-                    .border(1.0, p.hairline)
-                    .child(
-                        row()
-                            .key("header")
-                            .w_full()
-                            .shrink_by(0.0)
-                            .gap(8.0)
-                            .center_y()
-                            .justify_between()
-                            .child(
-                                text(t!(tr, "dm_picker.title"))
-                                    .key("title")
-                                    .font(HEADING)
-                                    .color(p.text)
-                                    .min_w(0.0)
-                                    .truncate(),
-                            )
-                            .child(
-                                action_button(p, "dm-picker-close", "×", t!(tr, "dm_picker.close"))
-                                    .on_press(close),
-                            ),
-                    )
-                    .children(chips)
-                    .child(search)
-                    .child(list)
-                    .child(start_button),
+                modal_card(
+                    p,
+                    "dm-picker",
+                    t!(tr, "dm_picker.title"),
+                    10.0,
+                    close,
+                    layer_key::<S>,
+                )
+                .w_full()
+                .max_w(440.0)
+                .max_h_full()
+                .child(dialog_header(
+                    p,
+                    t!(tr, "dm_picker.title"),
+                    action_button(p, "dm-picker-close", "×", t!(tr, "dm_picker.close"))
+                        .on_press(close),
+                    false,
+                ))
+                .children(chips)
+                .child(search)
+                .child(list)
+                .child(start_button),
             ),
     )
 }

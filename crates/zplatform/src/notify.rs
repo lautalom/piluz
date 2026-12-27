@@ -777,4 +777,19 @@ mod tests {
         assert!(!shown.contains("111111"), "{shown}");
         assert!(shown.contains("user_count: 2"), "{shown}");
     }
+
+    #[test]
+    fn deep_link_enforces_exact_max_len_boundary_and_rejects_non_canonical_targets() {
+        let prefix = "piluz://conversation/a/channel/1/topic/";
+        let exact = format!("{prefix}{}", "a".repeat(MAX_LINK_LEN - prefix.len()));
+        assert_eq!(exact.len(), MAX_LINK_LEN);
+        assert!(
+            parse_deep_link(&exact).is_some(),
+            "MAX_LINK_LEN should parse"
+        );
+        let over = format!("{exact}a");
+        assert_eq!(over.len(), MAX_LINK_LEN + 1);
+        assert_eq!(parse_deep_link(&over), None);
+        assert_eq!(parse_deep_link(&format_deep_link(&dm("a", &[2, 2]))), None);
+    }
 }

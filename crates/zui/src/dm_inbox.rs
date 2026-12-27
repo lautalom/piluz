@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use rune::{
     Align, Color, Direction, El, GrowthSpec, Pixels, ScrollSpec, SurfaceFit, TextEdit, TextStyle,
-    Tx, col, el, row, text, text_input,
+    Tx, col, el, row, text,
 };
 use rune_i18n::{DateSkeleton, TimeZone};
 use zmodel::{AccountState, ActiveView, ConversationKey, PresenceStatus, UiAction, UserId};
@@ -28,7 +28,7 @@ use crate::theme::{
 };
 use crate::view::{
     badge_count, civil_time, current_unix_secs, empty_state, go_to_conversation, message_list,
-    name_for, open_dm, pane_overlays, push_action, sidebar_toggle, with_unread,
+    name_for, open_dm, pane_overlays, push_action, sidebar_toggle, single_line_input, with_unread,
 };
 use crate::virtual_views::toggle_button;
 
@@ -242,7 +242,7 @@ impl PiluzViewState {
             })
         } else {
             let query = SearchQuery::new(query);
-            self.ranked_people(me, dms, |user| query.rank(&user.full_name, name_match))
+            self.ranked_people(me, dms, |user| query.prefix_or_contains(&user.full_name))
         };
         people.truncate(DM_INBOX_PEOPLE_CAP);
         let people = self.person_rows(me, dms, &people, self.conversation.key.as_ref());
@@ -257,7 +257,6 @@ impl PiluzViewState {
     fn find_dms(&self) -> Vec<usize> {
         let text = self.dm_inbox_search.text.trim();
         let query = (!text.is_empty()).then(|| SearchQuery::new(text));
-        let contains = |text: &str, query: &str| text.contains(query).then_some(());
         self.sidebar
             .direct_messages
             .iter()
@@ -268,7 +267,7 @@ impl PiluzViewState {
                     [Some(dm.label.as_str()), dm.preview_snippet.as_deref()]
                         .into_iter()
                         .flatten()
-                        .any(|text| query.rank(text, contains).is_some())
+                        .any(|text| query.contains(text))
                 })
             })
             .map(|(i, _)| i)
@@ -438,11 +437,6 @@ fn dm_person(key: &ConversationKey, me: Option<UserId>) -> Option<UserId> {
         ConversationKey::DirectMessage(users) => only_person(users, me),
         ConversationKey::ChannelTopic { .. } => None,
     }
-}
-
-/// `Some` when `name` contains `query`, lowest when it starts with it.
-fn name_match(name: &str, query: &str) -> Option<bool> {
-    name.contains(query).then(|| !name.starts_with(query))
 }
 
 /// A person's name, cut short when it does not fit, and after it the `disambiguator`, which never
@@ -775,25 +769,23 @@ fn search_field<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .gap(6.0)
         .center_y()
         .child(
-            text_input(&v.dm_inbox_search, BODY)
-                .key(DM_INBOX_SEARCH)
-                .single_line()
-                .label(t!(tr, "dm_inbox.search"))
-                .placeholder(t!(tr, "dm_inbox.search"), p.text_faint)
-                .dir(Direction::Auto)
-                .color(p.text)
-                .grow(1.0)
-                .min_w(0.0)
-                .h(32.0)
-                .px(12.0)
-                .align_y(Align::Center)
-                .radius(16.0)
-                .fill(p.raised)
-                .border(1.0, Color::TRANSPARENT)
-                .focus_border(p.accent)
-                .on_edit(search_text::<S>)
-                .on_input_change(|s: &mut S, _tx: &mut Tx| s.view_state_mut().refresh_dm_inbox())
-                .on_submit(submit_search::<S>),
+            single_line_input(
+                p,
+                &v.dm_inbox_search,
+                BODY,
+                DM_INBOX_SEARCH,
+                t!(tr, "dm_inbox.search"),
+                t!(tr, "dm_inbox.search"),
+            )
+            .grow(1.0)
+            .min_w(0.0)
+            .h(32.0)
+            .px(12.0)
+            .radius(16.0)
+            .fill(p.raised)
+            .on_edit(search_text::<S>)
+            .on_input_change(|s: &mut S, _tx: &mut Tx| s.view_state_mut().refresh_dm_inbox())
+            .on_submit(submit_search::<S>),
         )
         .children(clear)
 }

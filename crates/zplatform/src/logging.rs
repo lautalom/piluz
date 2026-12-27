@@ -109,38 +109,6 @@ const HEADER_KEYS: &[&str] = &[
     "set_cookie",
 ];
 
-/// Structured `tracing` field names whose values are never formatted. Matched
-/// case-insensitively against the whole field name; [`SENSITIVE_SUFFIXES`] also apply.
-const SENSITIVE_FIELDS: &[&str] = &[
-    "api_key",
-    "password",
-    "pass",
-    "secret",
-    "token",
-    "access_token",
-    "refresh_token",
-    "key",
-    "otp",
-    "sig",
-    "signature",
-    "authorization",
-    "proxy_authorization",
-    "cookie",
-    "set_cookie",
-    "email",
-    "username",
-    "body",
-    "content",
-    "rendered_content",
-    "orig_content",
-    "prev_content",
-    "prev_rendered_content",
-    "message_body",
-    "draft",
-    "mobile_flow_otp",
-    "otp_encrypted_api_key",
-];
-
 /// Most bytes [`RedactingWriter`] buffers while waiting for a newline. A longer partial line
 /// is cut off.
 const MAX_PENDING_BYTES: usize = 64 * 1024;
@@ -325,10 +293,8 @@ fn has_sensitive_suffix(name: &str) -> bool {
 }
 
 fn is_sensitive_field(name: &str) -> bool {
-    SENSITIVE_FIELDS
-        .iter()
-        .any(|f| name.eq_ignore_ascii_case(f))
-        || has_sensitive_suffix(name)
+    let bytes = name.as_bytes();
+    word_in(bytes, SENSITIVE_KEYS) || word_in(bytes, HEADER_KEYS) || has_sensitive_suffix(name)
 }
 
 struct RedactingVisitor<'writer> {
@@ -651,7 +617,39 @@ fn already_redacted(bytes: &[u8], v: usize) -> Option<usize> {
         .then(|| start + REDACTED.len())
 }
 
-fn redact_headers(input: &str, keep_markers: bool) -> String {
+fn header_marker_boundary(bytes: &[u8], after: usize, v: usize, next: usize, end: usize) -> bool {
+    let tail = &bytes[next.min(end)..end];
+    if tail
+        .iter()
+        .all(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'}' | b','))
+    {
+        return true;
+    }
+    if &bytes[after..v] != b"=" {
+        return false;
+    }
+    match bytes.get(next) {
+        None | Some(b'}' | b',') => true,
+        Some(b' ') => {
+            let start = next + 1;
+            let mut k = start;
+            while k < bytes.len()
+                && (bytes[k].is_ascii_alphanumeric() || matches!(bytes[k], b'_' | b'.'))
+            {
+                k += 1;
+            }
+            k > start && bytes.get(k) == Some(&b'=')
+        }
+        _ => false,
+    }
+}
+
+fn redact_key_values(
+    input: &str,
+    keep_markers: bool,
+    whole_value_marker: bool,
+    span_for: impl Fn(&[u8], &[u8], usize) -> Option<(usize, usize)>,
+) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut copied = 0;
@@ -659,14 +657,16 @@ fn redact_headers(input: &str, keep_markers: bool) -> String {
     while i < bytes.len() {
         if let Some(word) = word_at(bytes, i) {
             let after = i + word.len();
-            if word_in(word, HEADER_KEYS)
-                && let Some(v) = skip_separator(bytes, after)
+            if let Some(v) = skip_separator(bytes, after)
+                && let Some((start, end)) = span_for(bytes, word, v)
             {
-                if keep_markers && let Some(next) = already_redacted(bytes, v) {
+                if keep_markers
+                    && let Some(next) = already_redacted(bytes, v)
+                    && (!whole_value_marker || header_marker_boundary(bytes, after, v, next, end))
+                {
                     i = next;
                     continue;
                 }
-                let (start, end) = quoted_span(bytes, v).unwrap_or_else(|| (v, line_end(bytes, v)));
                 if end > start {
                     out.extend_from_slice(&bytes[copied..start]);
                     out.extend_from_slice(REDACTED.as_bytes());
@@ -682,6 +682,13 @@ fn redact_headers(input: &str, keep_markers: bool) -> String {
     }
     out.extend_from_slice(&bytes[copied..]);
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn redact_headers(input: &str, keep_markers: bool) -> String {
+    redact_key_values(input, keep_markers, true, |bytes, word, v| {
+        word_in(word, HEADER_KEYS)
+            .then(|| quoted_span(bytes, v).unwrap_or_else(|| (v, line_end(bytes, v))))
+    })
 }
 
 /// Redacts the token segment of Zulip's temporary upload URLs,
@@ -721,42 +728,16 @@ fn redact_temporary_uploads(input: &str) -> String {
 }
 
 fn redact_sensitive_keys(input: &str, keep_markers: bool) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut copied = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        if let Some(word) = word_at(bytes, i) {
-            let after = i + word.len();
-            // Header values were handled in full by `redact_headers`.
-            if is_sensitive_key(word)
-                && !word_in(word, HEADER_KEYS)
-                && let Some(v) = skip_separator(bytes, after)
-            {
-                if keep_markers && let Some(next) = already_redacted(bytes, v) {
-                    i = next;
-                    continue;
-                }
-                let (start, end) = match quoted_span(bytes, v) {
-                    Some(span) => span,
-                    None if word_in(word, BODY_KEYS) => (v, text_end(bytes, v)),
-                    None => value_span(bytes, v),
-                };
-                if end > start {
-                    out.extend_from_slice(&bytes[copied..start]);
-                    out.extend_from_slice(REDACTED.as_bytes());
-                    copied = end;
-                }
-                i = end.max(after);
-                continue;
+    redact_key_values(input, keep_markers, false, |bytes, word, v| {
+        // Header values were handled in full by `redact_headers`.
+        (is_sensitive_key(word) && !word_in(word, HEADER_KEYS)).then(|| {
+            match quoted_span(bytes, v) {
+                Some(span) => span,
+                None if word_in(word, BODY_KEYS) => (v, text_end(bytes, v)),
+                None => value_span(bytes, v),
             }
-            i = after;
-            continue;
-        }
-        i += 1;
-    }
-    out.extend_from_slice(&bytes[copied..]);
-    String::from_utf8_lossy(&out).into_owned()
+        })
+    })
 }
 
 /// Bytes that end a URL embedded in free-form text: whitespace, quotes, angle brackets, a
@@ -805,14 +786,30 @@ fn redact_zulip_urls(input: &str) -> String {
                 out.extend_from_slice(REDACTED.as_bytes());
                 copied = end;
             }
-        } else if let Some(q) = bytes[start..end]
-            .iter()
-            .position(|&b| matches!(b, b'?' | b'#'))
-            .map(|p| start + p)
-        {
-            out.extend_from_slice(&bytes[copied..=q]);
-            out.extend_from_slice(redact_query(&bytes[q + 1..end]).as_bytes());
-            copied = end;
+        } else {
+            let auth_end = bytes[start..end]
+                .iter()
+                .position(|&b| matches!(b, b'/' | b'?' | b'#'))
+                .map_or(end, |p| start + p);
+            if let Some(at) = bytes[start..auth_end]
+                .iter()
+                .rposition(|&b| b == b'@')
+                .map(|p| start + p)
+            {
+                out.extend_from_slice(&bytes[copied..start]);
+                out.extend_from_slice(REDACTED.as_bytes());
+                out.push(b'@');
+                copied = at + 1;
+            }
+            if let Some(q) = bytes[start..end]
+                .iter()
+                .position(|&b| matches!(b, b'?' | b'#'))
+                .map(|p| start + p)
+            {
+                out.extend_from_slice(&bytes[copied..=q]);
+                out.extend_from_slice(redact_query(&bytes[q + 1..end]).as_bytes());
+                copied = end;
+            }
         }
         i = end.max(i + 1);
     }
@@ -911,12 +908,14 @@ fn is_email_domain_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '.' | '-')
 }
 
-/// Length of the `@` marker at the start of `s`: 1 for `@`, 3 for a percent-encoded `%40`.
+/// Length of the `@` marker at the start of `s`: 1 for `@`, 3 for `%40`, 5 for `%2540`.
 fn at_marker_len(s: &str) -> Option<usize> {
     if s.starts_with('@') {
         Some(1)
     } else if s.starts_with("%40") {
         Some(3)
+    } else if s.starts_with("%2540") {
+        Some(5)
     } else {
         None
     }
@@ -1537,5 +1536,59 @@ mod tests {
         ] {
             assert!(!is_piluz_target(target), "{target:?}");
         }
+    }
+
+    #[test]
+    fn redacts_zulip_url_userinfo_and_double_encoded_emails() {
+        for (input, forbidden) in [
+            ("zulip://alice:hunter2@login", &["alice", "hunter2"][..]),
+            (
+                "zulip://alice:hunter2@login?email=owner%40zune.test",
+                &["alice", "hunter2", "owner", "zune.test"],
+            ),
+            (
+                "redirect=https%3A%2F%2Fzune.test%2F%3Fwho%3Downer%2540zune.test",
+                &["owner", "zune.test"],
+            ),
+        ] {
+            let out = redact_str(input);
+            for secret in forbidden {
+                assert!(!out.contains(secret), "{secret} leaked in {out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn writer_drops_oversized_line_without_ascii_whitespace() -> io::Result<()> {
+        for sep in ["_", "\u{3000}"] {
+            let chunk = format!("secret_prefix{sep}{}", "a".repeat(70 * 1024));
+            let mut writer = make_redacting_writer(Vec::<u8>::new());
+            writer.write_all(chunk.as_bytes())?;
+            writer.write_all(b"\nnext=ok\n")?;
+            let out = String::from_utf8_lossy(&writer.into_inner()?).into_owned();
+            assert!(!out.contains("secret_prefix"), "{out}");
+            assert!(out.contains(&format!("{TRUNCATED}\nnext=ok\n")), "{out}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn redact_headers_requires_marker_to_cover_whole_value() {
+        assert_eq!(
+            redact_headers("Cookie: [REDACTED]; sid=supersecret", true),
+            "Cookie: [REDACTED]"
+        );
+        assert_eq!(
+            redact_headers("Cookie: [REDACTED]", true),
+            "Cookie: [REDACTED]"
+        );
+        assert_eq!(
+            redact_headers("authorization=[REDACTED] secret", true),
+            "authorization=[REDACTED]"
+        );
+        assert_eq!(
+            redact_headers("authorization=[REDACTED] queue_id=\"q1\"", true),
+            "authorization=[REDACTED] queue_id=\"q1\""
+        );
     }
 }

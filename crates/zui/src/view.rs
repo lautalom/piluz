@@ -32,7 +32,7 @@ use crate::state::{
 };
 use crate::theme::{
     self, BODY, COMPACT_HEADER, HEADER_HEIGHT, HEADING, NARROW_WINDOW, Palette, SECTION,
-    SIDEBAR_WIDTH, SMALL, STATUS_HEIGHT, TITLE,
+    SIDEBAR_WIDTH, SMALL, STATUS_HEIGHT,
 };
 use crate::virtual_views::{
     conversation_badge, feed_empty, local_search_badge, local_search_notes, search_bar,
@@ -385,9 +385,11 @@ fn people_rows<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
     // The Inbox's search finds everyone.
     if v.sidebar.total_people > people.len() {
         rows.push(
-            people_link(p, "more-people", t!(tr, "sidebar.more_people")).on_press(|s: &mut S| {
-                shortcuts::open_view(s.view_state_mut(), ActiveView::Inbox { selected: None });
-            }),
+            sidebar_action_row(p, "more-people", t!(tr, "sidebar.more_people")).on_press(
+                |s: &mut S| {
+                    shortcuts::open_view(s.view_state_mut(), ActiveView::Inbox { selected: None });
+                },
+            ),
         );
     }
     rows
@@ -403,14 +405,14 @@ fn fold_people_row<S: HasViewState>(p: &Palette, tr: Tr, expanded: bool) -> El {
     } else {
         (MORE, FEWER, t!(tr, "sidebar.show_more_people"))
     };
-    people_link(p, key, label).on_press(move |s: &mut S, tx: &mut Tx| {
+    sidebar_action_row(p, key, label).on_press(move |s: &mut S, tx: &mut Tx| {
         s.view_state_mut().list_all_people(!expanded);
         tx.focus(other, tx.focus_visible());
     })
 }
 
-/// A row under the people that changes what is listed.
-fn people_link(p: &Palette, key: &'static str, label: &'static str) -> El {
+/// A row under the people or sidebar lists that runs an action.
+pub(crate) fn sidebar_action_row(p: &Palette, key: &'static str, label: &'static str) -> El {
     row()
         .key(key)
         .role("button")
@@ -429,6 +431,151 @@ fn people_link(p: &Palette, key: &'static str, label: &'static str) -> El {
                 .min_w(0.0)
                 .truncate()
                 .a11y_hidden(),
+        )
+}
+
+/// Shared base for single-line text inputs.
+pub(crate) fn single_line_input(
+    p: &Palette,
+    edit: &TextEdit,
+    font: rune::TextStyle,
+    key: &'static str,
+    label: &'static str,
+    placeholder: &'static str,
+) -> El {
+    text_input(edit, font)
+        .key(key)
+        .single_line()
+        .label(label)
+        .placeholder(placeholder, p.text_faint)
+        .dir(Direction::Auto)
+        .color(p.text)
+        .align_y(Align::Center)
+        .border(1.0, Color::TRANSPARENT)
+        .focus_border(p.accent)
+}
+
+/// Single-line search field used inside modals and the emoji picker.
+pub(crate) fn modal_search_input(
+    p: &Palette,
+    edit: &TextEdit,
+    key: &'static str,
+    label: &'static str,
+) -> El {
+    single_line_input(p, edit, BODY, key, label, label)
+        .w_full()
+        .h(30.0)
+        .shrink_by(0.0)
+        .px(8.0)
+        .radius(6.0)
+        .fill(p.window)
+}
+
+/// The title of a dialog and the button that closes it.
+pub(crate) fn dialog_header(p: &Palette, title: &'static str, close: El, heading_role: bool) -> El {
+    let heading = text(title)
+        .key("title")
+        .font(HEADING)
+        .color(p.text)
+        .min_w(0.0)
+        .truncate();
+    let heading = if heading_role {
+        heading.role("heading")
+    } else {
+        heading
+    };
+    row()
+        .key("header")
+        .w_full()
+        .shrink_by(0.0)
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .child(heading)
+        .child(close)
+}
+
+/// The card of a modal dialog. Callers place it inside a backdrop and set its width and height
+/// rules.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn modal_card<S: HasViewState>(
+    p: &Palette,
+    key: &'static str,
+    title: &'static str,
+    gap: f32,
+    close: impl Fn(&mut S) + 'static,
+    key_layer: impl Fn(&mut S, &rune::KeyEvent, &mut Tx) -> bool + 'static,
+) -> El {
+    col()
+        .key(key)
+        .role("dialog")
+        .label(title)
+        .modal(true, close)
+        // The window's handlers do not run behind a modal.
+        .key_layer(key_layer)
+        .padding(20.0)
+        .gap(gap)
+        .radius(10.0)
+        .fill(p.sidebar)
+        .border(1.0, p.hairline)
+}
+
+/// Shared backdrop covering the window behind a centered modal.
+pub(crate) fn modal_backdrop(key: &'static str) -> El {
+    el().key(key)
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .px(16.0)
+        .center()
+        .fill(Color::BLACK.alpha(0.4))
+}
+
+/// Shared inline danger confirmation `alertdialog` box.
+pub(crate) fn danger_confirm_dialog(
+    p: &Palette,
+    key: &'static str,
+    question: String,
+    body: &'static str,
+    confirm: El,
+    cancel: El,
+) -> El {
+    col()
+        .key(key)
+        .role("alertdialog")
+        .label(question.clone())
+        .gap(6.0)
+        .px(10.0)
+        .py(8.0)
+        .radius(6.0)
+        .fill(p.danger.alpha(0.15))
+        .border(1.0, p.danger)
+        .child(
+            text(question)
+                .key("question")
+                .font(BODY)
+                .color(p.text)
+                .dir(Direction::Auto)
+                .w_full()
+                .wrap_anywhere()
+                .a11y_hidden(),
+        )
+        .child(
+            text(body)
+                .key("body")
+                .font(SMALL)
+                .color(p.text_muted)
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            row()
+                .key("buttons")
+                .w_full()
+                .flex_wrap()
+                .gap(8.0)
+                .child(confirm)
+                .child(cancel),
         )
 }
 
@@ -457,67 +604,35 @@ fn confirm_remove_panel<S: HasViewState>(p: &Palette, tr: Tr, org: &OrgRailItem)
     let question = t!(tr, "account.confirm_remove", name = org.name);
     let remove = t!(tr, "account.remove");
     let cancel = t!(tr, "message.cancel");
-    col()
-        .key(CONFIRM_REMOVE)
-        .role("alertdialog")
-        .label(question.clone())
-        .mx(8.0)
-        .my(8.0)
-        .gap(6.0)
-        .px(10.0)
-        .py(8.0)
-        .radius(6.0)
-        .fill(p.danger.alpha(0.15))
-        .border(1.0, p.danger)
-        .child(
-            text(question)
-                .key("question")
-                .font(BODY)
-                .color(p.text)
-                .w_full()
-                .wrap_anywhere()
-                .a11y_hidden(),
+    danger_confirm_dialog(
+        p,
+        CONFIRM_REMOVE,
+        question,
+        t!(tr, "account.confirm_remove_body"),
+        action_button(
+            p,
+            "confirm-remove-org",
+            remove,
+            &name_for(remove, &org.name),
         )
-        .child(
-            text(t!(tr, "account.confirm_remove_body"))
-                .key("body")
-                .font(SMALL)
-                .color(p.text_muted)
-                .w_full()
-                .wrap(),
+        .on_press(move |s: &mut S| {
+            let v = s.view_state_mut();
+            v.close_remove_question();
+            // Typed text names no Account, so it has to be queued before another
+            // one becomes active.
+            v.collect_composer_edits();
+            v.pending_actions.push(UiAction::RemoveAccount(id.clone()));
+        }),
+        action_button(
+            p,
+            "cancel-remove",
+            cancel,
+            &name_for(cancel, t!(tr, "account.remove_hint")),
         )
-        .child(
-            row()
-                .key("buttons")
-                .w_full()
-                .flex_wrap()
-                .gap(8.0)
-                .child(
-                    action_button(
-                        p,
-                        "confirm-remove-org",
-                        remove,
-                        &name_for(remove, &org.name),
-                    )
-                    .on_press(move |s: &mut S| {
-                        let v = s.view_state_mut();
-                        v.close_remove_question();
-                        // Typed text names no Account, so it has to be queued before another
-                        // one becomes active.
-                        v.collect_composer_edits();
-                        v.pending_actions.push(UiAction::RemoveAccount(id.clone()));
-                    }),
-                )
-                .child(
-                    action_button(
-                        p,
-                        "cancel-remove",
-                        cancel,
-                        &name_for(cancel, t!(tr, "account.remove_hint")),
-                    )
-                    .on_press(|s: &mut S, tx: &mut Tx| cancel_remove(s.view_state_mut(), tx)),
-                ),
-        )
+        .on_press(|s: &mut S, tx: &mut Tx| cancel_remove(s.view_state_mut(), tx)),
+    )
+    .mx(8.0)
+    .my(8.0)
 }
 
 fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState, touch: bool) -> El {
@@ -1132,25 +1247,7 @@ pub(crate) fn empty_state(p: &Palette, v: &PiluzViewState) -> El {
     } else {
         (t!(tr, "empty.nothing"), t!(tr, "empty.nothing_body"))
     };
-    col()
-        .key("empty-state")
-        .grow(1.0)
-        .min_h(0.0)
-        .w_full()
-        .px(16.0)
-        .center()
-        .gap(8.0)
-        .child(text(title).key("title").font(TITLE).color(p.text))
-        .child(
-            text(body)
-                .key("body")
-                .w_full()
-                .max_w(360.0)
-                .wrap()
-                .align(Align::Center)
-                .font(BODY)
-                .color(p.text_muted),
-        )
+    crate::virtual_views::pane_message(p, "empty-state", title, body)
 }
 
 /// Hands the visible rows to [`PiluzViewState::record_visible_rows`] and tells the host when
@@ -1214,17 +1311,7 @@ fn conversation_header<S: HasViewState>(
 ) -> El {
     let tr = v.tr();
     let conv = &v.conversation;
-    let in_view = v.active_view.is_some() && conv.key.is_none();
-    let title = if conv.key.is_some() || in_view {
-        // A virtual view's title follows the locale at once; a Conversation's comes from the
-        // projection.
-        match &v.active_view {
-            Some(view) if conv.key.is_none() => view_title(tr, view).to_owned(),
-            _ => conv.title.clone(),
-        }
-    } else {
-        t!(tr, "header.no_conversation").to_owned()
-    };
+    let title = conv_label(v);
     let mark_read = conv.key.clone().filter(|_| conv.unread > 0).map(|key| {
         let shown = t!(tr, "sidebar.mark_read");
         header_button(p, "mark-read", shown, &name_for(shown, &conv.title))

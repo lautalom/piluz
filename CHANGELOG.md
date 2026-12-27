@@ -4,6 +4,20 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Changed
+
+- Trimmed duplicated boilerplate and dead code across all workspace crates (`-842` net lines) and removed the unused `tokio` dependency from `tools/zfixture`.
+- Expanded invariant and regression test coverage across `zmodel`, `zstore`, `zapi`, `zsync`, `zplatform`, `zrender`, `zui`, `app`, and `tests/redaction.rs`.
+
+### Fixed
+
+- Run `MarkFlags` and `MarkFlagsForNarrow` for `"starred"` one at a time in FIFO order in a dedicated star-writes lane so rapid star toggles settle at the last choice without blocking channel operations; `"read"` flag writes remain concurrent.
+- Hold back presence pings across planned queue replacements and interrupts when a `Retry-After` window is active.
+- Match `user_topics` case-insensitively with Unicode folding in Rust instead of SQLite ASCII-only `lower()`, and sort/deduplicate `dm_conversations` user IDs for coalescing and preview joins.
+- Clear `found_oldest` when an older message moves into a resynced conversation, preserve the pre-filter minimum ID in `apply_cached_messages`, ignore no-op `SetTopicVisibility` updates, propagate `UpdateMessageFlags` across every account's `all_org_hits` (including `all: true` unstar), reject partially corrupt `huddles.user_ids_string` entries, filter stale unread-only DM previews by `message_id <= id`, and strip control characters before search operator parsing.
+- Reject whitespace and control characters in `is_authorized_media_url`, reject backslashes in external links on both Windows and Unix, redact `zulip://` userinfo and double-encoded (`%2540`) email addresses in logs, require header `[REDACTED]` markers to end at the value or structured field boundary, and redact URLs in `Debug` for `ServerSettings`, `ExternalAuthMethod`, `RealmEmojiDto`, and `CustomEmoji`.
+- Clean up `open_foreign_spoilers` in `PiluzViewState::forget_account` and cancel active tasks before re-arming `WakeupTimer`.
+
 ## [0.2.0] - 2026-12-27
 
 ### Changed

@@ -317,6 +317,8 @@ fn validate_sso_realm(url: &Url) -> Result<(), ApiError> {
     Ok(())
 }
 
+use crate::realm_url::has_userinfo;
+
 /// Same scheme, host (ignoring ASCII case), and port, counting a scheme's default port.
 fn same_origin(a: &Url, b: &Url) -> bool {
     let hosts_match = match (a.host_str(), b.host_str()) {
@@ -326,10 +328,6 @@ fn same_origin(a: &Url, b: &Url) -> bool {
     a.scheme().eq_ignore_ascii_case(b.scheme())
         && hosts_match
         && a.port_or_known_default() == b.port_or_known_default()
-}
-
-fn has_userinfo(url: &Url) -> bool {
-    !url.username().is_empty() || url.password().is_some()
 }
 
 /// True for `localhost` and the literal loopback addresses in `127.0.0.0/8` and `::1`.

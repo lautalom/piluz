@@ -9,8 +9,7 @@ publish.workspace = true
 [dependencies]
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
-zapi = { workspace = true, features = ["client"] }
+zapi.workspace = true
 
 [lints]
 workspace = true

@@ -7,7 +7,7 @@ use zmodel::AccountId;
 use crate::brand;
 use crate::i18n::t;
 use crate::icons::{CHECK, CHEVRON_DOWN};
-use crate::menu::{focus_step, menu_item, menu_step};
+use crate::menu::{focus_step, menu_item, menu_step, menu_text_item};
 use crate::shortcuts::{account_chord, is_switcher_chord, modifier_name, select_account};
 use crate::state::{HasViewState, OrgRailItem, PiluzViewState};
 use crate::theme::{BODY, HEADING, Palette, SMALL};
@@ -219,19 +219,6 @@ fn org_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, i: usize, org: &Org
     if org.active { row.autofocus() } else { row }
 }
 
-fn text_item(p: &Palette, key: &'static str, label: &str, ink: rune::Color) -> El {
-    menu_item(p, key).label(label.to_owned()).child(
-        text(label.to_owned())
-            .key("text")
-            .font(BODY)
-            .color(ink)
-            .grow(1.0)
-            .min_w(0.0)
-            .truncate()
-            .a11y_hidden(),
-    )
-}
-
 fn switcher_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let v = s.view_state_mut();
     if let Some(index) = account_chord(ev) {
@@ -276,7 +263,14 @@ pub(crate) fn org_switcher<S: HasViewState>(
         .iter()
         .enumerate()
         .map(|(i, org)| org_row::<S>(p, v, i, org));
-    let add = text_item(p, ADD, t!(tr, "orgs.add"), p.text).on_press(|s: &mut S| {
+    let add = menu_text_item(
+        p,
+        ADD,
+        t!(tr, "orgs.add"),
+        t!(tr, "orgs.add").to_owned(),
+        p.text,
+    )
+    .on_press(|s: &mut S| {
         let v = s.view_state_mut();
         v.open_login();
         v.login.error = None;
@@ -284,17 +278,19 @@ pub(crate) fn org_switcher<S: HasViewState>(
     let remove = v.organizations.iter().find(|o| o.active).map(|org| {
         let id = org.account_id.clone();
         let label = t!(tr, "orgs.remove", name = org.name);
-        text_item(p, REMOVE, &label, p.danger).on_press(move |s: &mut S, tx: &mut Tx| {
-            let v = s.view_state_mut();
-            v.show_org_switcher = false;
-            v.close_login();
-            // The question is under the sidebar's header, so the sidebar has to show.
-            v.sidebar_before_remove = Some(v.sidebar_open);
-            v.sidebar_open = v.narrow_window.then_some(true);
-            v.confirm_remove = Some(id.clone());
-            // A second press on Return cancels.
-            tx.focus_when_shown("cancel-remove", tx.focus_visible());
-        })
+        menu_text_item(p, REMOVE, &label, label.clone(), p.danger).on_press(
+            move |s: &mut S, tx: &mut Tx| {
+                let v = s.view_state_mut();
+                v.show_org_switcher = false;
+                v.close_login();
+                // The question is under the sidebar's header, so the sidebar has to show.
+                v.sidebar_before_remove = Some(v.sidebar_open);
+                v.sidebar_open = v.narrow_window.then_some(true);
+                v.confirm_remove = Some(id.clone());
+                // A second press on Return cancels.
+                tx.focus_when_shown("cancel-remove", tx.focus_visible());
+            },
+        )
     });
     let card = col()
         .key("org-switcher")

@@ -51,6 +51,21 @@ impl<T: Copy + PartialEq> PendingWrites<T> {
     }
 }
 
+/// Finishes a pending write inside `map`, removing the key once no writes remain for it.
+pub(crate) fn finish_in<K: Ord, T: Copy + PartialEq>(
+    map: &mut std::collections::BTreeMap<K, PendingWrites<T>>,
+    key: &K,
+    previous: T,
+    accepted: bool,
+) -> Option<T> {
+    let writes = map.get_mut(key)?;
+    let restore = writes.finish(previous, accepted);
+    if writes.is_empty() {
+        map.remove(key);
+    }
+    restore
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,5 +91,35 @@ mod tests {
         assert_eq!(run([(1, false), (0, false)]), 0);
         assert_eq!(run([(1, false), (0, true)]), 1);
         assert_eq!(PendingWrites::default().finish(0u8, false), None);
+    }
+
+    #[test]
+    fn three_bool_toggles_settle_in_fifo_order() {
+        // false -> true -> false -> true, finishing in FIFO order (previous: false, true, false).
+        for mask in 0u8..8 {
+            let answers = [
+                (false, (mask & 1) != 0),
+                (true, (mask & 2) != 0),
+                (false, (mask & 4) != 0),
+            ];
+            let mut writes = PendingWrites::default();
+            let mut value = false;
+            let targets = [true, false, true];
+            for target in targets {
+                writes.begin(value);
+                value = target;
+            }
+            let mut expected = false;
+            for ((_, accepted), target) in answers.iter().zip(targets) {
+                if *accepted {
+                    expected = target;
+                }
+            }
+            for (previous, accepted) in answers {
+                value = writes.finish(previous, accepted).unwrap_or(value);
+            }
+            assert!(writes.is_empty());
+            assert_eq!(value, expected, "mask={mask:#05b}");
+        }
     }
 }

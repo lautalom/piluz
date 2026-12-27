@@ -34,15 +34,11 @@ fn parse(args: &[String]) -> Result<MockConfig, MockError> {
                     .map_err(|_| MockError::Usage("--addr must be host:port".to_owned()))?;
             }
             "--feature-level" => {
-                config.feature_level = value()?
+                let level: u32 = value()?
                     .parse()
                     .map_err(|_| MockError::Usage("--feature-level must be a number".to_owned()))?;
-                config.version = match config.feature_level {
-                    ..=237 => "8.0",
-                    238..=277 => "9.0",
-                    _ => "13.5",
-                }
-                .to_owned();
+                config.feature_level = level;
+                config.version = MockConfig::new(level).version;
             }
             "--fixtures" => fixtures_dir = Some(PathBuf::from(value()?)),
             "--username" => config.username = value()?,

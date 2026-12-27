@@ -9,10 +9,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::rc::Rc;
 
-use rune::{
-    Align, Color, Direction, El, GrowthSpec, Icon, ScrollSpec, TextEdit, Tx, col, el, icon, row,
-    text, text_input,
-};
+use rune::{Direction, El, GrowthSpec, Icon, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
 use zmodel::{AccountState, ChannelId, ConnectionState, UiAction};
 
 use crate::channel_list::color_dot;
@@ -21,8 +18,11 @@ use crate::fold::SearchQuery;
 use crate::i18n::{Tr, t};
 use crate::shortcuts::layer_key;
 use crate::state::{HasViewState, PiluzViewState};
-use crate::theme::{BODY, BODY_STRONG, HEADING, Palette, SMALL};
-use crate::view::{go_to_conversation, name_for, push_action};
+use crate::theme::{BODY, BODY_STRONG, Palette, SMALL};
+use crate::view::{
+    danger_confirm_dialog, dialog_header, go_to_conversation, modal_backdrop, modal_card,
+    modal_search_input, name_for, push_action, sidebar_action_row,
+};
 
 const SEARCH: &str = "channel-browser-search";
 /// Height of a row whose buttons fit beside its name.
@@ -130,11 +130,6 @@ impl PiluzViewState {
     }
 }
 
-/// How well `name` matches, lowest first: from its start, or anywhere in it.
-fn tier(name: &str, query: &str) -> Option<bool> {
-    name.contains(query).then(|| !name.starts_with(query))
-}
-
 /// The Channels whose name, or else whose description, contains `query`, by index. Those whose name
 /// starts with it come first.
 fn matching(channels: &[BrowseChannelRow], query: &str) -> Vec<usize> {
@@ -147,11 +142,11 @@ fn matching(channels: &[BrowseChannelRow], query: &str) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter_map(|(i, c)| {
-            let by_name = query.rank(&c.name, tier).map(|rank| (false, rank));
+            let by_name = query.prefix_or_contains(&c.name).map(|rank| (false, rank));
             let by_text = || {
                 query
-                    .rank(&c.description, tier)
-                    .map(|_| (true, (true, true)))
+                    .contains(&c.description)
+                    .then_some((true, (true, true)))
             };
             Some((by_name.or_else(by_text)?, i))
         })
@@ -171,27 +166,8 @@ fn open_browser<S: HasViewState>(s: &mut S, tx: &mut Tx) {
 
 /// The sidebar button that opens the dialog.
 pub(crate) fn browse_button<S: HasViewState>(p: &Palette, tr: Tr) -> El {
-    let label = t!(tr, "sidebar.browse_channels");
-    row()
-        .key("browse-channels")
-        .role("button")
-        .label(label)
-        .w_full()
-        .h(28.0)
-        .px(16.0)
-        .center_y()
-        .hover(p.raised)
+    sidebar_action_row(p, "browse-channels", t!(tr, "sidebar.browse_channels"))
         .on_press(open_browser::<S>)
-        .child(
-            text(label)
-                .key("text")
-                .font(SMALL)
-                .color(p.text_muted)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate()
-                .a11y_hidden(),
-        )
 }
 
 fn row_key(id: ChannelId) -> String {
@@ -292,60 +268,27 @@ fn confirm_leave<S: HasViewState>(p: &Palette, tr: Tr, ch: &BrowseChannelRow) ->
     let target = format!("#{}", ch.name);
     let question = t!(tr, "channels.confirm_leave", name = ch.name);
     let (confirm, cancel) = (t!(tr, "channels.confirm"), t!(tr, "message.cancel"));
-    col()
-        .key("confirm-leave")
-        .role("alertdialog")
-        .label(question.clone())
-        .w_full()
-        .gap(6.0)
-        .px(10.0)
-        .py(8.0)
-        .radius(6.0)
-        .fill(p.danger.alpha(0.15))
-        .border(1.0, p.danger)
-        .child(
-            text(question)
-                .key("question")
-                .font(BODY)
-                .color(p.text)
-                .dir(Direction::Auto)
-                .w_full()
-                .wrap_anywhere()
-                .a11y_hidden(),
-        )
-        .child(
-            text(t!(tr, "channels.confirm_leave_body"))
-                .key("body")
-                .font(SMALL)
-                .color(p.text_muted)
-                .w_full()
-                .wrap(),
-        )
-        .child(
-            row()
-                .key("buttons")
-                .w_full()
-                .flex_wrap()
-                .gap(8.0)
-                .child(
-                    action_button(p, "confirm", confirm, &name_for(confirm, &target)).on_press(
-                        move |s: &mut S| {
-                            let v = s.view_state_mut();
-                            if let Some(browser) = &mut v.channel_browser {
-                                browser.confirm_leave = None;
-                            }
-                            v.pending_actions.push(UiAction::UnsubscribeChannel(id));
-                        },
-                    ),
-                )
-                .child(
-                    action_button(p, "cancel-leave", cancel, &name_for(cancel, &target)).on_press(
-                        |s: &mut S, tx: &mut Tx| {
-                            cancel_leave(s.view_state_mut(), tx);
-                        },
-                    ),
-                ),
-        )
+    danger_confirm_dialog(
+        p,
+        "confirm-leave",
+        question,
+        t!(tr, "channels.confirm_leave_body"),
+        action_button(p, "confirm", confirm, &name_for(confirm, &target)).on_press(
+            move |s: &mut S| {
+                let v = s.view_state_mut();
+                if let Some(browser) = &mut v.channel_browser {
+                    browser.confirm_leave = None;
+                }
+                v.pending_actions.push(UiAction::UnsubscribeChannel(id));
+            },
+        ),
+        action_button(p, "cancel-leave", cancel, &name_for(cancel, &target)).on_press(
+            |s: &mut S, tx: &mut Tx| {
+                cancel_leave(s.view_state_mut(), tx);
+            },
+        ),
+    )
+    .w_full()
 }
 
 /// A Channel's dot, name, and lock. For a joined one this is the button that shows it.
@@ -488,23 +431,7 @@ pub(crate) fn channel_browser<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
     let tr = v.tr();
     let title = t!(tr, "sidebar.browse_channels");
     let close = |s: &mut S| s.view_state_mut().channel_browser = None;
-    let search = text_input(&browser.search, BODY)
-        .key(SEARCH)
-        .single_line()
-        .label(t!(tr, "channels.search"))
-        .placeholder(t!(tr, "channels.search"), p.text_faint)
-        .dir(Direction::Auto)
-        .color(p.text)
-        .w_full()
-        .h(30.0)
-        // Only the list gives up height when the window is short.
-        .shrink_by(0.0)
-        .px(8.0)
-        .align_y(Align::Center)
-        .radius(6.0)
-        .fill(p.window)
-        .border(1.0, Color::TRANSPARENT)
-        .focus_border(p.accent)
+    let search = modal_search_input(p, &browser.search, SEARCH, t!(tr, "channels.search"))
         .on_edit_opt(|s: &mut S| {
             s.view_state_mut()
                 .channel_browser
@@ -518,60 +445,22 @@ pub(crate) fn channel_browser<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
             }
         });
     Some(
-        el().key("channel-browser-backdrop")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .px(16.0)
-            .center()
-            .fill(Color::BLACK.alpha(0.4))
-            .child(
-                col()
-                    .key("channel-browser")
-                    .role("dialog")
-                    .label(title)
-                    .modal(true, close)
-                    // The window's handlers do not run behind a modal.
-                    .key_layer(layer_key::<S>)
-                    .w_full()
-                    .max_w(500.0)
-                    .max_h_frac(0.92)
-                    .padding(20.0)
-                    .gap(10.0)
-                    .radius(10.0)
-                    .fill(p.sidebar)
-                    .border(1.0, p.hairline)
-                    .child(dialog_header(
-                        p,
-                        title,
-                        action_button(p, "channel-browser-close", "×", t!(tr, "channels.close"))
-                            .on_press(close),
-                    ))
-                    .child(search)
-                    // The same message as over the composer, which this dialog covers.
-                    .children(write_error_banner::<S>(p, v).map(|banner| banner.shrink_by(0.0)))
-                    .child(list::<S>(p, v, &browser.search.text)),
-            ),
+        modal_backdrop("channel-browser-backdrop").child(
+            modal_card(p, "channel-browser", title, 10.0, close, layer_key::<S>)
+                .w_full()
+                .max_w(500.0)
+                .max_h_frac(0.92)
+                .child(dialog_header(
+                    p,
+                    title,
+                    action_button(p, "channel-browser-close", "×", t!(tr, "channels.close"))
+                        .on_press(close),
+                    true,
+                ))
+                .child(search)
+                // The same message as over the composer, which this dialog covers.
+                .children(write_error_banner::<S>(p, v).map(|banner| banner.shrink_by(0.0)))
+                .child(list::<S>(p, v, &browser.search.text)),
+        ),
     )
-}
-
-/// The title of a dialog and the button that closes it.
-pub(crate) fn dialog_header(p: &Palette, title: &'static str, close: El) -> El {
-    row()
-        .key("header")
-        .w_full()
-        .shrink_by(0.0)
-        .gap(8.0)
-        .center_y()
-        .justify_between()
-        .child(
-            text(title)
-                .key("title")
-                .role("heading")
-                .font(HEADING)
-                .color(p.text)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(close)
 }

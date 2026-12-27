@@ -137,6 +137,18 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Creates `dir` (and any missing parents), owner-only (`0o700`) on Unix.
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
 /// Replaces `path` with `bytes`: writes an owner-only temporary file next to it, syncs it, and
 /// renames it over `path`. Creates the parent directory if it is missing, owner-only (`0o700`) on
 /// Unix. On failure the temporary file is removed and `path` is left as it was.
@@ -145,14 +157,7 @@ pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> 
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(dir)?;
+    create_private_dir(dir)?;
     let (temp, mut file) = create_private_temp(dir, "piluz-write", ".tmp")?;
     let guard = TempFileGuard::new(temp.clone());
     file.write_all(bytes)?;
@@ -264,6 +269,40 @@ mod tests {
         TempFileGuard::new(kept.clone()).keep();
         assert!(!dropped.exists());
         assert!(kept.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_read_refuses_fifo_without_blocking() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fifo = dir.path().join("pipe");
+        let status = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+        assert!(status.success(), "mkfifo failed: {status}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo_thread = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_private_bounded(&fifo_thread, MAX_PRIVATE_FILE_BYTES));
+        });
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "fifo read blocked"))?;
+        assert_eq!(
+            res.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_write_cleans_up_temp_file_when_rename_fails() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("target_dir");
+        fs::create_dir(&target)?;
+        assert!(write_private_atomic(&target, b"data").is_err());
+        assert!(target.is_dir());
+        assert_eq!(fs::read_dir(&target)?.count(), 0);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         Ok(())
     }
 }

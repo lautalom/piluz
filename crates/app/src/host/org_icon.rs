@@ -13,9 +13,9 @@ use zmodel::AccountId;
 use zsync::{MediaFetchErrorKind, SyncCommand};
 
 use super::image_size::is_large_image_source;
-use super::jpeg::sanitize_jpeg_empty_dht;
-use super::png::trim_png_trailing_bytes;
-use super::{AppHost, MEDIA_SCALE, decode_error, scaled_image_limits};
+use super::{
+    AppHost, MEDIA_SCALE, decode_error, read_media_cache, sanitize_image_bytes, scaled_image_limits,
+};
 
 /// Logos are decoded to fit a square of this many points at [`MEDIA_SCALE`]. The Organization
 /// switcher draws them 24 points wide and crops what is not square.
@@ -105,13 +105,9 @@ impl AppHost {
             if !matches!(res.icon.step, Step::Wanted) || self.image_cache.is_none() {
                 continue;
             }
-            match res.media.get(&url) {
-                Ok(Some(bytes)) => {
-                    changed |= self.decode_org_icon(&id, bytes);
-                    continue;
-                }
-                Ok(None) => {}
-                Err(err) => tracing::warn!(error = %err, "media cache read failed"),
+            if let Some(bytes) = read_media_cache(&res.media, &url) {
+                changed |= self.decode_org_icon(&id, bytes);
+                continue;
             }
             let command = res.realm.as_ref().and_then(|realm| {
                 if ZulipClient::is_authorized_media_url(realm, &url) {
@@ -166,7 +162,7 @@ impl AppHost {
             tracing::info!(account = %id, "refused a large organization logo");
             return self.org_icon_failed(id, MediaFetchErrorKind::Permanent);
         }
-        let bytes = trim_png_trailing_bytes(sanitize_jpeg_empty_dht(bytes));
+        let bytes = sanitize_image_bytes(bytes);
         let limits = scaled_image_limits();
         let image = cache.load_scaled_with_limits(bytes, ICON_SIDE_PT, MEDIA_SCALE, limits);
         self.set_org_icon_step(id, Step::Decoding(image));

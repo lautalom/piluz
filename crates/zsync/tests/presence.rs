@@ -1,32 +1,35 @@
 //! Presence reports and fetches of the newest Direct Messages by `AccountSupervisor`.
 
+mod common;
+
 use std::error::Error;
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
-use zapi::{
-    GetMessagesQuery, NarrowTerm, RegisterRequest, UpdatePresenceResponse, UserPresenceDto,
-    ZulipClient,
-};
-use zmock::{FEATURE_LEVEL_13_5, Fault, MockConfig, MockServer};
+use common::{MockSession, TestResult, WAIT, is_connected};
+use zapi::{GetMessagesQuery, NarrowTerm, UpdatePresenceResponse, UserPresenceDto};
+use zmock::{FEATURE_LEVEL_13_5, Fault, MockServer};
 use zmodel::AccountId;
-use zsync::{AccountSupervisor, ConnectionState, SyncCommand, SyncConfig, SyncSignal};
+use zsync::{ConnectionState, SyncCommand, SyncConfig, SyncSignal};
 
-type TestResult = Result<(), Box<dyn Error>>;
-
-/// Upper bound for any single wait.
-const WAIT: Duration = Duration::from_secs(20);
 const PRESENCE: &str = "/api/v1/users/me/presence";
 const MESSAGES: &str = "/api/v1/messages";
 const FRIEND: u64 = 11;
 /// The error text of a command cut off when the supervisor stops.
 const CUT_OFF: &str = "stopped before finishing";
 
-struct Session {
-    server: MockServer,
-    sup: AccountSupervisor,
-    rx: mpsc::UnboundedReceiver<(AccountId, SyncSignal)>,
-    seen: Vec<SyncSignal>,
+struct Session(MockSession);
+
+impl std::ops::Deref for Session {
+    type Target = MockSession;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Session {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 /// Reports every 60 ms.
@@ -52,51 +55,10 @@ impl Session {
         config: SyncConfig,
         prepare: impl FnOnce(&MockServer),
     ) -> Result<Self, Box<dyn Error>> {
-        let mut mock = MockConfig::new(FEATURE_LEVEL_13_5);
-        mock.poll_wait = Duration::from_secs(60);
-        let server = MockServer::spawn(mock).await?;
-        prepare(&server);
-        let client = ZulipClient::new(server.credentials())?;
-        let (tx, rx) = mpsc::unbounded_channel();
-        let sup = AccountSupervisor::spawn(
-            AccountId("acct-presence".to_owned()),
-            client,
-            RegisterRequest::default(),
-            config,
-            tx,
-        );
-        let mut session = Self {
-            server,
-            sup,
-            rx,
-            seen: Vec::new(),
-        };
+        let mut session =
+            Self(MockSession::start(AccountId("acct-presence".to_owned()), config, prepare).await?);
         session.wait_for(1, is_connected).await?;
         Ok(session)
-    }
-
-    /// Receives signals until `n` of them, counted from the start, match `pred`.
-    async fn wait_for(&mut self, n: usize, pred: impl Fn(&SyncSignal) -> bool) -> TestResult {
-        let deadline = tokio::time::Instant::now() + WAIT;
-        while self.count(&pred) < n {
-            let item = tokio::time::timeout_at(deadline, self.rx.recv())
-                .await
-                .map_err(|_| format!("timed out; seen {:?}", self.seen))?;
-            self.seen.push(item.ok_or("signal channel closed")?.1);
-        }
-        Ok(())
-    }
-
-    async fn collect_for(&mut self, time: Duration) -> TestResult {
-        let deadline = tokio::time::Instant::now() + time;
-        while let Ok(item) = tokio::time::timeout_at(deadline, self.rx.recv()).await {
-            self.seen.push(item.ok_or("signal channel closed")?.1);
-        }
-        Ok(())
-    }
-
-    fn count(&self, pred: impl Fn(&SyncSignal) -> bool) -> usize {
-        self.seen.iter().filter(|s| pred(s)).count()
     }
 
     fn answers(&self) -> Vec<&UpdatePresenceResponse> {
@@ -114,27 +76,9 @@ impl Session {
         requests.into_iter().map(|r| r.status).collect()
     }
 
-    /// Waits until the server has taken every queued fault, so faulted requests are in flight.
-    async fn faults_taken(&self) -> TestResult {
-        let deadline = Instant::now() + WAIT;
-        while self.server.pending_faults() > 0 {
-            if Instant::now() > deadline {
-                return Err("faults were not taken".into());
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        Ok(())
-    }
-
     async fn stop(self) -> TestResult {
-        tokio::time::timeout(WAIT, self.sup.shutdown()).await?;
-        self.server.shutdown().await;
-        Ok(())
+        self.0.stop().await
     }
-}
-
-fn is_connected(s: &SyncSignal) -> bool {
-    matches!(s, SyncSignal::ConnectionState(ConnectionState::Connected))
 }
 
 fn is_registered(s: &SyncSignal) -> bool {
@@ -185,7 +129,8 @@ async fn the_first_report_asks_for_everyone_and_later_ones_for_what_changed() ->
     let answer = answers.last().ok_or("no answer")?;
     assert_eq!(answer.presences[&friend], seen_at(1_700_000_000));
     assert!(answer.presence_last_update_id >= Some(update_id));
-    s.wait_for(s.answers().len() + 2, is_answer).await?;
+    let n = s.answers().len() + 2;
+    s.wait_for(n, is_answer).await?;
     assert_eq!(s.count(is_friend), 1, "nobody is reported twice");
 
     let requests = s.server.presence_requests();
@@ -452,12 +397,12 @@ async fn no_report_is_sent_or_answered_after_the_supervisor_stops() -> TestResul
         .push_fault_for(PRESENCE, Fault::Delay(Duration::from_secs(30)));
     s.faults_taken().await?;
     let stopping = Instant::now();
-    tokio::time::timeout(WAIT, s.sup.shutdown()).await?;
+    tokio::time::timeout(WAIT, s.0.sup.shutdown()).await?;
     assert!(stopping.elapsed() < Duration::from_secs(5));
-    let requests = s.server.request_count();
+    let requests = s.0.server.request_count();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(s.server.request_count(), requests);
-    s.server.shutdown().await;
+    assert_eq!(s.0.server.request_count(), requests);
+    s.0.server.shutdown().await;
     Ok(())
 }
 
@@ -610,5 +555,42 @@ async fn recent_dms_cut_off_by_a_rejected_key_are_reported_as_failed() -> TestRe
     let reports = s.server.presence_requests().len();
     s.collect_for(Duration::from_millis(50)).await.ok();
     assert_eq!(s.server.presence_requests().len(), reports);
+    s.stop().await
+}
+
+#[tokio::test]
+async fn planned_replacement_respects_presence_retry_after_holdback() -> TestResult {
+    let config = SyncConfig {
+        restart_reregister_delay: Duration::from_millis(20),
+        presence_poll_interval: Some(Duration::from_millis(50)),
+        ..often()
+    };
+    let mut s = Session::start(config, |server| {
+        server.push_fault_for(
+            PRESENCE,
+            Fault::RateLimit {
+                retry_after_secs: 1,
+            },
+        );
+    })
+    .await?;
+    s.faults_taken().await?;
+    let started = Instant::now();
+    // Trigger a planned replacement while the 1s holdback is still active.
+    s.server.inject_upgrade(FEATURE_LEVEL_13_5 + 1);
+    s.wait_for(2, is_registered).await?;
+    s.collect_for(Duration::from_millis(300)).await?;
+    assert!(
+        s.server.presence_requests().is_empty(),
+        "planned replacement fired presence during Retry-After holdback ({:?})",
+        started.elapsed()
+    );
+    assert_eq!(s.count(is_answer), 0);
+    s.wait_for(1, is_answer).await?;
+    assert!(
+        started.elapsed() >= Duration::from_millis(800),
+        "presence resumed before Retry-After elapsed ({:?})",
+        started.elapsed()
+    );
     s.stop().await
 }

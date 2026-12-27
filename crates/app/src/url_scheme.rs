@@ -226,4 +226,45 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn register_piluz_is_idempotent_and_flatten_strips_raw_errors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let network = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let data = tempfile::tempdir()?;
+        let dir = data.path().to_path_buf();
+        let size = (400.0, 300.0);
+        let app = App::new(AppSpec::new(
+            "Piluz",
+            size,
+            AppHost::new_from_env,
+            crate::view,
+        ));
+        let controller = RuneUrlSchemeController::new(app.handle());
+        let mut ui = app
+            .init(move || AppHost::new_offline(dir, Arc::new(MemorySecretStore::new())))
+            .headless_runtime(size, Env::default());
+
+        let c = controller.clone();
+        answered(&mut ui, &network, move || c.register_piluz())??;
+        assert_eq!(ui.take_url_scheme_restore_requests().len(), 0);
+        let c = controller.clone();
+        answered(&mut ui, &network, move || c.register_piluz())??;
+        assert_eq!(ui.take_url_scheme_restore_requests().len(), 0);
+
+        let failed = flatten::<()>(Ok(Err(UrlSchemeError::Failed(
+            "/home/alice/secret.desktop".to_owned(),
+        ))));
+        let unsupported = flatten::<()>(Ok(Err(UrlSchemeError::Unsupported(
+            "/secret/path".to_owned(),
+        ))));
+        let failed_msg = failed.err().map(|e| e.to_string()).unwrap_or_default();
+        let unsupported_msg = unsupported.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(!failed_msg.contains("alice") && !failed_msg.contains("secret"));
+        assert!(!unsupported_msg.contains("secret"));
+        Ok(())
+    }
 }

@@ -2,26 +2,22 @@
 //! restart or upgrade, from proxies that answer for Zulip, and from rate limits. Also what it reports for
 //! unfinished commands when it stops for good.
 
+mod common;
+
 use std::error::Error;
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
+use common::{MockSession, TestResult, WAIT, is_connected};
 use zapi::{
-    Anchor, FlagOp, GetMessagesQuery, MessageDestination, NarrowTerm, RegisterRequest,
-    SendMessageRequest, TypingOp, TypingRequest, ZulipClient, ZulipEvent,
+    Anchor, FlagOp, GetMessagesQuery, MessageDestination, NarrowTerm, SendMessageRequest, TypingOp,
+    TypingRequest, ZulipEvent,
 };
 use zmock::{FEATURE_LEVEL_13_5, Fault, MockConfig, MockServer};
 use zmodel::{
     AccountId, ActiveView, ChannelId, ConversationKey, DraftKey, MessageId, VisibilityPolicy,
 };
-use zsync::{
-    AccountSupervisor, ConnectionState, MediaFetchErrorKind, SyncCommand, SyncConfig, SyncSignal,
-};
+use zsync::{ConnectionState, MediaFetchErrorKind, SyncCommand, SyncConfig, SyncSignal};
 
-type TestResult = Result<(), Box<dyn Error>>;
-
-/// Upper bound for any single wait.
-const WAIT: Duration = Duration::from_secs(20);
 const CHANNEL: u64 = 5;
 /// A feature level after the one the servers here start at.
 const UPGRADED: u32 = FEATURE_LEVEL_13_5 + 1;
@@ -31,11 +27,19 @@ const MESSAGES: &str = "/api/v1/messages";
 /// The error text of a command cut off when the supervisor stops.
 const CUT_OFF: &str = "stopped before finishing";
 
-struct Session {
-    server: MockServer,
-    sup: AccountSupervisor,
-    rx: mpsc::UnboundedReceiver<(AccountId, SyncSignal)>,
-    seen: Vec<SyncSignal>,
+struct Session(MockSession);
+
+impl std::ops::Deref for Session {
+    type Target = MockSession;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Session {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 /// Backoffs of 20 to 100 ms.
@@ -50,42 +54,15 @@ fn fast() -> SyncConfig {
 impl Session {
     /// A supervisor on a server whose long-polls stay open for a minute without news.
     async fn start(config: SyncConfig) -> Result<Self, Box<dyn Error>> {
-        let mut mock = MockConfig::new(FEATURE_LEVEL_13_5);
-        mock.poll_wait = Duration::from_secs(60);
-        let server = MockServer::spawn(mock).await?;
-        let client = ZulipClient::new(server.credentials())?;
-        let (tx, rx) = mpsc::unbounded_channel();
-        let sup = AccountSupervisor::spawn(
-            AccountId("acct-recovery".to_owned()),
-            client,
-            RegisterRequest::default(),
-            config,
-            tx,
-        );
-        Ok(Self {
-            server,
-            sup,
-            rx,
-            seen: Vec::new(),
-        })
+        Ok(Self(
+            MockSession::start(AccountId("acct-recovery".to_owned()), config, |_| {}).await?,
+        ))
     }
 
     async fn connected(config: SyncConfig) -> Result<Self, Box<dyn Error>> {
         let mut s = Self::start(config).await?;
         s.wait_for(1, is_connected).await?;
         Ok(s)
-    }
-
-    /// Receives signals until `n` of them, counted from the start, match `pred`.
-    async fn wait_for(&mut self, n: usize, pred: impl Fn(&SyncSignal) -> bool) -> TestResult {
-        let deadline = tokio::time::Instant::now() + WAIT;
-        while self.count(&pred) < n {
-            let item = tokio::time::timeout_at(deadline, self.rx.recv())
-                .await
-                .map_err(|_| format!("timed out; seen {:?}", self.seen))?;
-            self.seen.push(item.ok_or("signal channel closed")?.1);
-        }
-        Ok(())
     }
 
     /// Receives signals until the supervisor ends and closes the channel.
@@ -95,18 +72,6 @@ impl Session {
             self.seen.push(signal);
         }
         Ok(())
-    }
-
-    async fn collect_for(&mut self, time: Duration) -> TestResult {
-        let deadline = tokio::time::Instant::now() + time;
-        while let Ok(item) = tokio::time::timeout_at(deadline, self.rx.recv()).await {
-            self.seen.push(item.ok_or("signal channel closed")?.1);
-        }
-        Ok(())
-    }
-
-    fn count(&self, pred: impl Fn(&SyncSignal) -> bool) -> usize {
-        self.seen.iter().filter(|s| pred(s)).count()
     }
 
     fn states(&self) -> Vec<ConnectionState> {
@@ -119,27 +84,9 @@ impl Session {
             .collect()
     }
 
-    /// Waits until the server has taken every queued fault, so faulted requests are in flight.
-    async fn faults_taken(&self) -> TestResult {
-        let deadline = Instant::now() + WAIT;
-        while self.server.pending_faults() > 0 {
-            if Instant::now() > deadline {
-                return Err("faults were not taken".into());
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        Ok(())
-    }
-
     async fn stop(self) -> TestResult {
-        tokio::time::timeout(WAIT, self.sup.shutdown()).await?;
-        self.server.shutdown().await;
-        Ok(())
+        self.0.stop().await
     }
-}
-
-fn is_connected(s: &SyncSignal) -> bool {
-    matches!(s, SyncSignal::ConnectionState(ConnectionState::Connected))
 }
 
 fn is_backoff(s: &SyncSignal) -> bool {
@@ -505,9 +452,9 @@ async fn shutdown_during_the_last_read_deletes_both_queues() -> TestResult {
         .push_fault_for(EVENTS, Fault::Delay(Duration::from_secs(30)));
     both_queues(&s).await?;
     s.faults_taken().await?;
-    tokio::time::timeout(WAIT, s.sup.shutdown()).await?;
-    assert_eq!(s.server.live_queues(), Vec::<String>::new());
-    s.server.shutdown().await;
+    tokio::time::timeout(WAIT, s.0.sup.shutdown()).await?;
+    assert_eq!(s.0.server.live_queues(), Vec::<String>::new());
+    s.0.server.shutdown().await;
     Ok(())
 }
 
@@ -1100,5 +1047,81 @@ async fn a_rate_limited_emoji_host_does_not_hold_back_the_realm() -> TestResult 
         started.elapsed()
     );
     cdn.shutdown().await;
+    s.stop().await
+}
+
+#[tokio::test]
+async fn supervisor_reports_is_stopped_before_auth_failed_and_after_shutdown() -> TestResult {
+    let mut s = Session::connected(fast()).await?;
+    assert!(!s.sup.is_stopped());
+    s.server.set_long_poll_fault(Some(Fault::Status(401)));
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let item = tokio::time::timeout_at(deadline, s.rx.recv())
+            .await?
+            .ok_or("signal channel closed")?;
+        if matches!(item.1, SyncSignal::AuthFailed(_)) {
+            assert!(
+                s.sup.is_stopped(),
+                "is_stopped must already be true when AuthFailed arrives"
+            );
+            assert!(matches!(
+                s.sup.send(fetch_topics(CHANNEL)),
+                Err(zsync::SyncError::Stopped)
+            ));
+            break;
+        }
+    }
+    s.wait_for_end().await?;
+    s.stop().await?;
+
+    let s2 = Session::connected(fast()).await?;
+    assert!(!s2.sup.is_stopped());
+    assert!(s2.sup.send(SyncCommand::Shutdown).is_ok());
+    let deadline = Instant::now() + WAIT;
+    while !s2.sup.is_stopped() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(s2.sup.is_stopped());
+    s2.stop().await
+}
+
+#[tokio::test]
+async fn fatal_error_during_planned_replacement_stops_and_deletes_old_queue() -> TestResult {
+    let config = SyncConfig {
+        restart_reregister_delay: Duration::from_millis(20),
+        ..fast()
+    };
+    let mut s = Session::connected(config).await?;
+    let old_queues = s.server.live_queues();
+    assert_eq!(old_queues.len(), 1);
+    s.server
+        .push_fault_for(MESSAGES, Fault::Delay(Duration::from_secs(30)));
+    s.sup.send(fetch_history("held"))?;
+    s.faults_taken().await?;
+    s.server.push_fault_for(REGISTER, Fault::Status(401));
+    s.server.inject_upgrade(UPGRADED);
+    s.wait_for_end().await?;
+    let auth_pos = s
+        .seen
+        .iter()
+        .position(|sig| matches!(sig, SyncSignal::AuthFailed(_)))
+        .ok_or("missing AuthFailed")?;
+    let offline_pos = s
+        .seen
+        .iter()
+        .position(|sig| matches!(sig, SyncSignal::ConnectionState(ConnectionState::Offline)))
+        .ok_or("missing Offline")?;
+    assert!(auth_pos < offline_pos, "{:?}", s.seen);
+    assert!(
+        s.seen
+            .iter()
+            .any(|sig| matches!(sig, SyncSignal::HistoryFailed { .. }))
+    );
+    assert!(
+        s.server.live_queues().is_empty(),
+        "{:?}",
+        s.server.live_queues()
+    );
     s.stop().await
 }

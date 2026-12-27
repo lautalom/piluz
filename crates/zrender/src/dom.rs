@@ -155,11 +155,6 @@ fn is_void(name: &str) -> bool {
     )
 }
 
-/// Elements that implicitly close an open element of the same name.
-fn closes_same(name: &str) -> bool {
-    matches!(name, "p" | "li" | "tr" | "td" | "th" | "option")
-}
-
 /// Start tags that close an open `<p>` (HTML "close a p element" rule).
 fn closes_p(name: &str) -> bool {
     matches!(
@@ -394,9 +389,12 @@ impl Builder {
         {
             self.pop_to(i);
         }
-        if closes_same(&name)
+        if name == "option"
             && self.stack.len() > 1
-            && self.stack.last().is_some_and(|open| open.el.name == name)
+            && self
+                .stack
+                .last()
+                .is_some_and(|open| open.el.name == "option")
         {
             self.pop();
         }
@@ -787,5 +785,20 @@ mod tests {
             panic!("expected p");
         };
         assert_eq!(p.text_content(), "a\u{fffd}b");
+    }
+
+    #[test]
+    fn dropped_wrappers_past_max_nodes_discard_their_subtrees() {
+        let filler = "<b>x</b>".repeat(MAX_NODES);
+        for snippet in [
+            "<script>LEAK</script>",
+            "<div class=\"message_inline_ref\">LEAK<b>LEAK</b></div>",
+            "<svg><a><text>LEAK</text></a></svg>",
+            "<p><template></p>LEAK</template></p>",
+        ] {
+            let visible = visible_text(&format!("{filler}{snippet}after"));
+            assert!(!visible.contains("LEAK"), "{snippet}: leaked");
+            assert!(visible.ends_with("after"), "{snippet}: lost tail");
+        }
     }
 }

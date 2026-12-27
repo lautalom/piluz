@@ -1,8 +1,6 @@
 //! The non-secret Account list, `<data_dir>/accounts.json`.
 
 use std::fmt;
-use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -60,14 +58,8 @@ impl AccountIndex {
     /// Loads the index from `data_dir`; a missing file is an empty index. On Unix, makes an
     /// existing index file owner-only, and `data_dir` too if Piluz has stored data there.
     pub fn load(data_dir: &Path) -> Result<Self, StoreError> {
-        let path = data_dir.join(Self::FILE_NAME);
-        private::restrict_data_dir(data_dir);
-        private::restrict(&path);
-        let file = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<IndexFile>(&bytes)?,
-            Err(e) if e.kind() == ErrorKind::NotFound => IndexFile::default(),
-            Err(e) => return Err(e.into()),
-        };
+        let (path, file): (_, IndexFile) =
+            private::read_json_or_default(data_dir, Self::FILE_NAME)?;
         Ok(Self {
             path,
             entries: file.accounts,
@@ -152,23 +144,24 @@ impl AccountIndex {
 
     /// Writes the index atomically (temporary file, sync, then rename), owner-only on Unix.
     pub fn save(&self) -> Result<(), StoreError> {
-        if let Some(data_dir) = self.path.parent() {
-            private::create_dir_all(data_dir)?;
-            private::restrict_data_dir(data_dir);
-        }
         let file = IndexFile {
             version: 1,
             accounts: self.entries.clone(),
             pending_removals: self.pending_removals.clone(),
         };
-        private::write_atomic(&self.path, &serde_json::to_vec_pretty(&file)?)?;
-        Ok(())
+        if let Some(data_dir) = self.path.parent() {
+            private::write_json_atomic(data_dir, &self.path, &file)
+        } else {
+            private::write_atomic(&self.path, &serde_json::to_vec_pretty(&file)?)?;
+            Ok(())
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn index_round_trips() -> Result<(), StoreError> {
@@ -392,6 +385,17 @@ mod tests {
             let file = fs::metadata(dir.path().join(AccountIndex::FILE_NAME))?;
             assert_eq!(file.permissions().mode() & 0o777, 0o600);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn load_returns_json_error_on_corrupt_index() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join(AccountIndex::FILE_NAME), "{not json")?;
+        assert!(matches!(
+            AccountIndex::load(dir.path()),
+            Err(StoreError::Json(_))
+        ));
         Ok(())
     }
 }

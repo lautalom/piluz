@@ -262,6 +262,34 @@ fn escape_keeps_the_login_form_without_an_organization_to_go_back_to() {
     assert!(rt.state.login.open);
 }
 
+#[test]
+fn escape_closes_settings_opened_from_login_without_closing_login() {
+    let mut rt = sized(demo(), WIDE);
+    add_org(&mut rt);
+    rt.click("server-url/input-box/input");
+    type_text(&mut rt, "chat.example.test");
+    rt.click("open-settings");
+    assert!(rt.state.show_settings && rt.state.login.open);
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.show_settings && rt.state.login.open);
+    assert_eq!(rt.state.login.realm_url.text, "chat.example.test");
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.login.open);
+
+    let mut empty = PiluzViewState::from_app_state(&AppState::default());
+    empty.open_login_if_empty();
+    let mut rt = sized(empty, WIDE);
+    rt.click("server-url/input-box/input");
+    type_text(&mut rt, "first.example.test");
+    rt.click("open-settings");
+    assert!(rt.state.show_settings && rt.state.login.open);
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.show_settings && rt.state.login.open);
+    assert_eq!(rt.state.login.realm_url.text, "first.example.test");
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.login.open);
+}
+
 // An empty Conversation
 
 /// A Direct Message with someone nobody has written to.

@@ -36,6 +36,14 @@ pub fn supported_locales() -> &'static [&'static str] {
     IDS.get_or_init(|| locales().iter().map(LocaleInfo::id).collect())
 }
 
+fn same_locale_tag(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes().zip(b.bytes()).all(|(x, y)| {
+            let y = if y == b'_' { b'-' } else { y };
+            x.eq_ignore_ascii_case(&y)
+        })
+}
+
 /// The index of the catalog locale whose ID or tag is `id`, ignoring ASCII case and treating
 /// `_` as `-`.
 fn find_exact(id: &str) -> Option<usize> {
@@ -43,14 +51,9 @@ fn find_exact(id: &str) -> Option<usize> {
     if id.is_empty() {
         return None;
     }
-    let same = |a: &str| {
-        a.len() == id.len()
-            && a.bytes().zip(id.bytes()).all(|(x, y)| {
-                let y = if y == b'_' { b'-' } else { y };
-                x.eq_ignore_ascii_case(&y)
-            })
-    };
-    locales().iter().position(|l| same(l.id()) || same(l.tag()))
+    locales()
+        .iter()
+        .position(|l| same_locale_tag(l.id(), id) || same_locale_tag(l.tag(), id))
 }
 
 /// The best catalog locale for `preferred` BCP 47 tags, most wanted first. Pseudo-locales
@@ -122,14 +125,7 @@ impl Tr {
         let Some(info) = locales().get(self.0) else {
             return false;
         };
-        let same = |a: &str| {
-            a.len() == locale.len()
-                && a.bytes().zip(locale.bytes()).all(|(x, y)| {
-                    let y = if y == b'_' { b'-' } else { y };
-                    x.eq_ignore_ascii_case(&y)
-                })
-        };
-        same(info.id()) || same(info.tag())
+        same_locale_tag(info.id(), locale) || same_locale_tag(info.tag(), locale)
     }
 
     pub(crate) fn text(self, key: Key) -> &'static str {

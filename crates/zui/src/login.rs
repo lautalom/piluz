@@ -42,17 +42,12 @@ pub(crate) fn submit<S: HasViewState>(s: &mut S) {
     }
 }
 
-/// Whether "Check server" can run now.
-fn can_check_server(login: &LoginFormState) -> bool {
-    !busy(login)
-}
-
 /// Queues a sign-in method check for the trimmed server URL, or explains that it is blank.
 fn check_server<S: HasViewState>(s: &mut S) {
     let v = s.view_state_mut();
     let tr = v.tr();
     let login = &mut v.login;
-    if !can_check_server(login) {
+    if busy(login) {
         return;
     }
     let realm_url = login.realm_url.text.trim().to_owned();
@@ -467,7 +462,7 @@ pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) ->
         t!(tr, "login.check_server")
     };
     let check = button(p, "check-server", check_label, check_label, false)
-        .disabled(!can_check_server(login))
+        .disabled(busy(login))
         .on_press(|s: &mut S| check_server(s));
     let sso = sso_section::<S>(p, tr, login);
     let has_sso = sso.is_some();

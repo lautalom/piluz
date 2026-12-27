@@ -42,35 +42,33 @@ pub struct ServerSettings {
     pub realm_icon: Option<String>,
 }
 
+macro_rules! zapi_dbg_exhaustive {
+    ($self:expr, $f:expr, $name:ident { $($field:ident $(=> $label:literal : $expr:expr)?),* $(,)? }) => {{
+        let Self { $($field),* } = $self;
+        let mut s = $f.debug_struct(stringify!($name));
+        $(zapi_dbg_exhaustive!(@field s, $field $(=> $label : $expr)?);)*
+        s.finish()
+    }};
+    (@field $s:expr, $field:ident) => {
+        $s.field(stringify!($field), $field);
+    };
+    (@field $s:expr, $field:ident => $label:literal : $expr:expr) => {
+        $s.field($label, &$expr);
+    };
+}
+
 impl fmt::Debug for ServerSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Destructured so that a new field cannot be forgotten here.
-        let Self {
+        zapi_dbg_exhaustive!(self, f, ServerSettings {
             zulip_feature_level,
             zulip_version,
-            realm_url,
+            realm_url => "realm_url": crate::secret::debug_url(realm_url),
             realm_name,
             require_email_format_usernames,
             email_auth_enabled,
             external_authentication_methods,
-            realm_icon,
-        } = self;
-        f.debug_struct("ServerSettings")
-            .field("zulip_feature_level", zulip_feature_level)
-            .field("zulip_version", zulip_version)
-            .field("realm_url", realm_url)
-            .field("realm_name", realm_name)
-            .field(
-                "require_email_format_usernames",
-                require_email_format_usernames,
-            )
-            .field("email_auth_enabled", email_auth_enabled)
-            .field(
-                "external_authentication_methods",
-                external_authentication_methods,
-            )
-            .field("has_realm_icon", &realm_icon.is_some())
-            .finish()
+            realm_icon => "has_realm_icon": realm_icon.is_some(),
+        })
     }
 }
 
@@ -119,8 +117,8 @@ where
     lenient_map(deserializer).map(Option::unwrap_or_default)
 }
 
-/// One browser SSO option from `external_authentication_methods`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One browser SSO option from `external_authentication_methods`. `Debug` omits the URLs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalAuthMethod {
     pub name: String,
     pub display_name: String,
@@ -128,6 +126,18 @@ pub struct ExternalAuthMethod {
     pub display_icon: Option<String>,
     pub login_url: String,
     pub signup_url: String,
+}
+
+impl fmt::Debug for ExternalAuthMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        zapi_dbg_exhaustive!(self, f, ExternalAuthMethod {
+            name,
+            display_name,
+            display_icon => "has_display_icon": display_icon.is_some(),
+            login_url => "has_login_url": !login_url.is_empty(),
+            signup_url => "has_signup_url": !signup_url.is_empty(),
+        })
+    }
 }
 
 /// `POST /api/v1/fetch_api_key` response. The server also returns the email, which is not
@@ -394,8 +404,7 @@ pub struct UserSettingsDto {
 
 impl fmt::Debug for RegisterResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Destructured so that a new field cannot be forgotten here.
-        let Self {
+        zapi_dbg_exhaustive!(self, f, RegisterResponse {
             queue_id,
             last_event_id,
             zulip_feature_level,
@@ -423,66 +432,13 @@ impl fmt::Debug for RegisterResponse {
             server_presence_offline_threshold_seconds,
             server_presence_ping_interval_seconds,
             realm_presence_disabled,
-            presences,
+            presences => "presences_len": presences.as_ref().map(BTreeMap::len),
             presence_last_update_id,
             server_timestamp,
-            realm_icon_url,
+            realm_icon_url => "has_realm_icon": realm_icon_url.is_some(),
             realm_icon_source,
             user_settings,
-        } = self;
-        f.debug_struct("RegisterResponse")
-            .field("queue_id", queue_id)
-            .field("last_event_id", last_event_id)
-            .field("zulip_feature_level", zulip_feature_level)
-            .field("zulip_version", zulip_version)
-            .field(
-                "event_queue_longpoll_timeout_secs",
-                event_queue_longpoll_timeout_secs,
-            )
-            .field("idle_queue_timeout_secs", idle_queue_timeout_secs)
-            .field("unread_msgs", unread_msgs)
-            .field("subscriptions", subscriptions)
-            .field("user_topics", user_topics)
-            .field("unsubscribed", unsubscribed)
-            .field("never_subscribed", never_subscribed)
-            .field("realm_users", realm_users)
-            .field("realm_non_active_users", realm_non_active_users)
-            .field("cross_realm_bots", cross_realm_bots)
-            .field("realm_name", realm_name)
-            .field("user_id", user_id)
-            .field("max_file_upload_size_mib", max_file_upload_size_mib)
-            .field("recent_private_conversations", recent_private_conversations)
-            .field(
-                "server_typing_started_expiry_period_milliseconds",
-                server_typing_started_expiry_period_milliseconds,
-            )
-            .field(
-                "server_typing_stopped_wait_period_milliseconds",
-                server_typing_stopped_wait_period_milliseconds,
-            )
-            .field(
-                "server_typing_started_wait_period_milliseconds",
-                server_typing_started_wait_period_milliseconds,
-            )
-            .field("realm_emoji", realm_emoji)
-            .field("realm_allow_message_editing", realm_allow_message_editing)
-            .field("starred_messages", starred_messages)
-            .field(
-                "server_presence_offline_threshold_seconds",
-                server_presence_offline_threshold_seconds,
-            )
-            .field(
-                "server_presence_ping_interval_seconds",
-                server_presence_ping_interval_seconds,
-            )
-            .field("realm_presence_disabled", realm_presence_disabled)
-            .field("presences_len", &presences.as_ref().map(BTreeMap::len))
-            .field("presence_last_update_id", presence_last_update_id)
-            .field("server_timestamp", server_timestamp)
-            .field("has_realm_icon", &realm_icon_url.is_some())
-            .field("realm_icon_source", realm_icon_source)
-            .field("user_settings", user_settings)
-            .finish()
+        })
     }
 }
 
@@ -498,14 +454,25 @@ pub struct UserPresenceDto {
     pub idle_timestamp: Option<i64>,
 }
 
-/// One custom emoji from `realm_emoji` in `/register`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One custom emoji from `realm_emoji` in `/register`. `Debug` omits `source_url`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RealmEmojiDto {
     pub id: String,
     pub name: String,
     pub source_url: String,
     #[serde(default)]
     pub deactivated: bool,
+}
+
+impl fmt::Debug for RealmEmojiDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        zapi_dbg_exhaustive!(self, f, RealmEmojiDto {
+            id,
+            name,
+            source_url => "has_source_url": !source_url.is_empty(),
+            deactivated,
+        })
+    }
 }
 
 /// One entry of `recent_private_conversations` from `/register`.

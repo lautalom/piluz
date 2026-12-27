@@ -4,26 +4,22 @@
 //! (`PostSubmessage`). Also covers how a queue expiry treats each kind and the `Debug`
 //! redaction of the new commands and signals.
 
-use std::error::Error;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+mod common;
 
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use std::error::Error;
+use std::time::Duration;
+
+use common::{MockHarness, TestResult};
 use zapi::{
     Anchor, DisplayRecipient, FlagOp, FlagsForNarrowRequest, GetMessagesQuery, GetMessagesResponse,
-    MessageDto, NarrowTerm, RegisterRequest, ZulipClient, ZulipEvent,
+    MessageDto, NarrowTerm, RegisterRequest, ZulipEvent,
 };
-use zmock::{FEATURE_LEVEL_13_5, Fault, MockConfig, MockServer};
+use zmock::Fault;
 use zmodel::{AccountId, ActiveView, ChannelId, MessageId, VisibilityPolicy};
-use zsync::{AccountSupervisor, ConnectionState, SyncCommand, SyncConfig, SyncSignal};
-
-type TestResult = Result<(), Box<dyn Error>>;
+use zsync::{SyncCommand, SyncSignal};
 
 const CHANNEL: u64 = 5;
 const FRIEND: u64 = 11;
-/// Upper bound for any single wait.
-const WAIT: Duration = Duration::from_secs(20);
 /// How long a delayed request is held by the mock in the queue-expiry tests.
 const HOLD: Duration = Duration::from_millis(1500);
 
@@ -31,91 +27,19 @@ fn account() -> AccountId {
     AccountId("acct-m4".to_owned())
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
+struct Harness(MockHarness);
 
-/// Drains the signal channel in the background so tests can inspect the full history.
-struct Recorder {
-    signals: Arc<Mutex<Vec<SyncSignal>>>,
-    task: JoinHandle<()>,
-}
-
-impl Recorder {
-    fn spawn(mut rx: mpsc::UnboundedReceiver<(AccountId, SyncSignal)>) -> Self {
-        let signals = Arc::new(Mutex::new(Vec::new()));
-        let sink = signals.clone();
-        let task = tokio::spawn(async move {
-            while let Some((acct, signal)) = rx.recv().await {
-                assert_eq!(acct, account(), "signal tagged with another account");
-                lock(&sink).push(signal);
-            }
-        });
-        Self { signals, task }
+impl std::ops::Deref for Harness {
+    type Target = MockHarness;
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
-
-    fn snapshot(&self) -> Vec<SyncSignal> {
-        lock(&self.signals).clone()
-    }
-
-    /// Polls the history until `pick` returns `Some`, failing after [`WAIT`].
-    async fn wait_until<T>(
-        &self,
-        what: &str,
-        mut pick: impl FnMut(&[SyncSignal]) -> Option<T>,
-    ) -> Result<T, Box<dyn Error>> {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            if let Some(found) = pick(&self.snapshot()) {
-                return Ok(found);
-            }
-            if Instant::now() >= deadline {
-                return Err(format!("timed out waiting for {what}").into());
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }
-}
-
-struct Harness {
-    server: MockServer,
-    /// A client of its own for checking server state directly.
-    client: ZulipClient,
-    sup: AccountSupervisor,
-    rec: Recorder,
 }
 
 impl Harness {
     /// Starts a mock server and a supervisor, and waits until the queue is connected.
     async fn connected() -> Result<Self, Box<dyn Error>> {
-        let server = MockServer::spawn(MockConfig::new(FEATURE_LEVEL_13_5)).await?;
-        let client = ZulipClient::new(server.credentials())?;
-        let (tx, rx) = mpsc::unbounded_channel();
-        let sync = SyncConfig {
-            min_backoff: Duration::from_millis(20),
-            max_backoff: Duration::from_millis(200),
-            ..SyncConfig::default()
-        };
-        let sup = AccountSupervisor::spawn(
-            account(),
-            client.clone(),
-            RegisterRequest::default(),
-            sync,
-            tx,
-        );
-        let rec = Recorder::spawn(rx);
-        rec.wait_until("connected", |s| {
-            s.iter()
-                .any(|sig| matches!(sig, SyncSignal::ConnectionState(ConnectionState::Connected)))
-                .then_some(())
-        })
-        .await?;
-        Ok(Self {
-            server,
-            client,
-            sup,
-            rec,
-        })
+        Ok(Self(MockHarness::connected(account()).await?))
     }
 
     fn send(&self, command: SyncCommand) -> TestResult {
@@ -125,24 +49,7 @@ impl Harness {
 
     /// Stops the supervisor, drains every signal, and asserts that none was an error.
     async fn finish(self) -> TestResult {
-        let Self {
-            server,
-            client: _,
-            sup,
-            rec,
-        } = self;
-        tokio::time::timeout(WAIT, sup.shutdown()).await?;
-        tokio::time::timeout(WAIT, rec.task).await??;
-        let errors: Vec<String> = lock(&rec.signals)
-            .iter()
-            .filter_map(|s| match s {
-                SyncSignal::Error(e) => Some(e.clone()),
-                _ => None,
-            })
-            .collect();
-        assert!(errors.is_empty(), "unexpected sync errors: {errors:?}");
-        server.shutdown().await;
-        Ok(())
+        self.0.finish().await
     }
 
     /// Waits for the first signal `pick` accepts.
@@ -1000,4 +907,182 @@ fn debug_omits_queries_emails_topics_and_widget_text() {
     assert!(texts[7].contains("topic_len: 19"), "{}", texts[7]);
     assert!(texts[7].contains("Followed"), "{}", texts[7]);
     assert!(texts[8].contains("MessageId(42)"), "{}", texts[8]);
+}
+
+#[tokio::test]
+async fn rapid_three_toggle_star_reaches_server_in_fifo_order() -> TestResult {
+    let h = Harness::connected().await?;
+    let id = h.post("star-fifo", "<p>seed</p>", &[]);
+    h.server.push_fault_for(
+        "/api/v1/messages/flags",
+        Fault::Delay(Duration::from_millis(120)),
+    );
+    for op in [FlagOp::Add, FlagOp::Remove, FlagOp::Add] {
+        h.send(SyncCommand::MarkFlags {
+            message_ids: vec![id],
+            op,
+            flag: "starred".to_owned(),
+        })?;
+    }
+    let mut ops = Vec::new();
+    for n in 1..=3 {
+        let (_, op) = h
+            .wait_nth("FlagsUpdated", n, |s| match s {
+                SyncSignal::FlagsUpdated {
+                    op,
+                    flag,
+                    result: Ok(()),
+                    ..
+                } if flag == "starred" => Some(*op),
+                _ => None,
+            })
+            .await?;
+        ops.push(op);
+    }
+    assert_eq!(ops, [FlagOp::Add, FlagOp::Remove, FlagOp::Add]);
+    h.rec
+        .wait_until("3 starred events", |s| {
+            let evs: Vec<FlagOp> = flag_events(s)
+                .into_iter()
+                .filter(|(_, flag, _)| flag == "starred")
+                .map(|(op, _, _)| op)
+                .collect();
+            (evs.len() == 3).then_some(evs)
+        })
+        .await
+        .map(|evs| assert_eq!(evs, [FlagOp::Add, FlagOp::Remove, FlagOp::Add]))?;
+    h.finish().await
+}
+
+#[tokio::test]
+async fn mark_flags_for_narrow_terminates_on_zero_num_after_stalled_cursor_and_page_cap()
+-> TestResult {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mode = Arc::new(AtomicUsize::new(0));
+    let count = Arc::new(AtomicUsize::new(0));
+    let (mode_s, count_s) = (mode.clone(), count.clone());
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (mode_c, count_c) = (mode_s.clone(), count_s.clone());
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    let Ok(n) = stream.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                let content_len = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, val) = line.split_once(':')?;
+                        name.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| val.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let Ok(n) = stream.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                let first = head.lines().next().unwrap_or("");
+                let body = if first.contains("/api/v1/register") {
+                    r#"{"result":"success","msg":"","queue_id":"q1","last_event_id":-1,"zulip_feature_level":277,"zulip_version":"9.0","event_queue_longpoll_timeout_secs":90}"#.to_owned()
+                } else if first.contains("/api/v1/events") {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    r#"{"result":"success","msg":"","events":[]}"#.to_owned()
+                } else if first.contains("/api/v1/messages/flags/narrow") {
+                    let seq = count_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    let last = match mode_c.load(Ordering::SeqCst) {
+                        0 | 2 => "10".to_owned(),
+                        1 => "null".to_owned(),
+                        _ => seq.to_string(),
+                    };
+                    format!(
+                        r#"{{"result":"success","msg":"","processed_count":1,"updated_count":1,"first_processed_id":1,"last_processed_id":{last},"found_oldest":true,"found_newest":false}}"#
+                    )
+                } else {
+                    r#"{"result":"success","msg":""}"#.to_owned()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let client = zapi::ZulipClient::new(zapi::Credentials {
+        realm_url: format!("http://{addr}/").parse()?,
+        username: "tester@zune.test".to_owned(),
+        api_key: zapi::SecretString::new("key"),
+    })?;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let sup = zsync::AccountSupervisor::spawn(
+        account(),
+        client,
+        RegisterRequest::default(),
+        zsync::SyncConfig::default(),
+        tx,
+    );
+    let rec = common::Recorder::spawn(account(), rx, true);
+    rec.wait_until("connected", |s| {
+        s.iter().any(common::is_connected).then_some(())
+    })
+    .await?;
+
+    let req = |num_after| FlagsForNarrowRequest {
+        anchor: Anchor::Oldest,
+        include_anchor: true,
+        num_before: 0,
+        num_after,
+        narrow: vec![NarrowTerm::channel(CHANNEL)],
+        op: FlagOp::Add,
+        flag: "read".to_owned(),
+    };
+    for (m, num_after, expected_reqs, nth) in [
+        (0, 0, 1, 1),
+        (1, 100, 1, 2),
+        (2, 100, 2, 3),
+        (3, 100, 20, 4),
+    ] {
+        mode.store(m, Ordering::SeqCst);
+        count.store(0, Ordering::SeqCst);
+        sup.send(SyncCommand::MarkFlagsForNarrow {
+            request: req(num_after),
+        })?;
+        rec.wait_until(&format!("FlagsUpdated {nth}"), |s| {
+            let ok = s
+                .iter()
+                .filter(|sig| matches!(sig, SyncSignal::FlagsUpdated { result: Ok(()), .. }))
+                .count();
+            (ok >= nth).then_some(())
+        })
+        .await?;
+        assert_eq!(count.load(Ordering::SeqCst), expected_reqs, "mode={m}");
+    }
+    sup.shutdown().await;
+    server.abort();
+    Ok(())
 }

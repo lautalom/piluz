@@ -102,8 +102,8 @@ fn parse_dimensions(value: Option<&str>) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
-/// CSS whitespace: space, tab, and the newlines LF, CR, and FF.
-fn is_css_space(c: char) -> bool {
+/// HTML and CSS whitespace: space, tab, and the newlines LF, CR, and FF.
+fn is_html_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{c}')
 }
 
@@ -144,7 +144,7 @@ impl CssScanner {
     }
 
     fn skip_spaces(&mut self) {
-        while self.peek().is_some_and(is_css_space) {
+        while self.peek().is_some_and(is_html_space) {
             self.pos += 1;
         }
     }
@@ -172,7 +172,7 @@ impl CssScanner {
             self.pos += 1;
         }
         if digits > 0 {
-            if self.peek().is_some_and(is_css_space) {
+            if self.peek().is_some_and(is_html_space) {
                 self.skip_newline();
             }
             let decoded = char::from_u32(hex)
@@ -235,7 +235,7 @@ impl CssScanner {
             self.pos += 1;
             match c {
                 ')' => return Some(out),
-                c if is_css_space(c) => {
+                c if is_html_space(c) => {
                     self.skip_spaces();
                     return (self.peek() == Some(')')).then(|| {
                         self.pos += 1;
@@ -292,10 +292,10 @@ impl CssScanner {
 
     /// True if `url(` (any case) starts at the cursor and is not the tail of a longer name.
     fn at_url_function(&self) -> bool {
-        let starts = self
-            .chars
-            .get(self.pos..self.pos + 4)
-            .is_some_and(|w| w.iter().collect::<String>().eq_ignore_ascii_case("url("));
+        let starts = matches!(
+            self.chars.get(self.pos..self.pos + 4),
+            Some(['u' | 'U', 'r' | 'R', 'l' | 'L', '('])
+        );
         let after_name_char = self.pos > 0
             && self
                 .chars
@@ -402,7 +402,7 @@ fn style_background_url(style: &str) -> Option<String> {
         let Some(name) = scanner.property() else {
             continue;
         };
-        let name = name.trim_matches(is_css_space);
+        let name = name.trim_matches(is_html_space);
         let wanted = name.eq_ignore_ascii_case("background-image")
             || name.eq_ignore_ascii_case("background");
         if let Some(url) = scanner.value(wanted) {
@@ -466,7 +466,7 @@ fn collapse_whitespace(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_space = false;
     for c in text.chars() {
-        if matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{c}') {
+        if is_html_space(c) {
             if !in_space {
                 out.push(' ');
             }
@@ -477,10 +477,6 @@ fn collapse_whitespace(text: &str) -> String {
         }
     }
     out
-}
-
-fn is_html_space(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{c}')
 }
 
 /// Trims source-formatting whitespace at the edges of a line of inlines: at the start and end
@@ -1113,14 +1109,16 @@ fn code_spans(pre: &Element) -> Vec<CodeSpan> {
         for node in nodes {
             match node {
                 Node::Text(t) if !t.is_empty() => {
-                    let class = class.map(str::to_owned);
                     let text = token(t);
                     if text.is_empty() {
                         continue;
                     }
                     match out.last_mut() {
-                        Some(last) if last.class == class => last.text.push_str(&text),
-                        _ => out.push(CodeSpan { text, class }),
+                        Some(last) if last.class.as_deref() == class => last.text.push_str(&text),
+                        _ => out.push(CodeSpan {
+                            text,
+                            class: class.map(str::to_owned),
+                        }),
                     }
                 }
                 Node::Text(_) => {}
@@ -1639,6 +1637,83 @@ mod tests {
         assert_eq!(
             ctx.resolve("https://ok.test/").as_deref(),
             Some("https://ok.test/")
+        );
+    }
+
+    #[test]
+    fn media_targets_reject_mailto() {
+        let html = concat!(
+            r#"<img src="mailto:a@b.test" alt="img">"#,
+            r#"<img class="inline-image" src="mailto:a@b.test" data-original-src="mailto:a@b.test" alt="in">"#,
+            r#"<img class="emoji" title="e" src="mailto:a@b.test">"#,
+            r#"<video src="mailto:a@b.test"></video>"#,
+            r#"<audio src="mailto:a@b.test" data-original-url="mailto:a@b.test"></audio>"#,
+            r#"<div class="youtube-video"><a href="https://ok.test"><img src="mailto:a@b.test"></a></div>"#,
+            r#"<div class="message_embed"><a class="message_embed_image" href="https://ok.test" style="background-image: url(mailto:a@b.test)"></a><div class="message_embed_title"><a href="https://ok.test">T</a></div></div>"#,
+        );
+        for realm in [REALM, "not a url"] {
+            let doc = parse_zulip_html(html, realm);
+            for block in &doc.blocks {
+                assert!(
+                    !matches!(block, Block::Image { src, .. } if src.starts_with("mailto:")),
+                    "{block:?}"
+                );
+                assert!(
+                    !matches!(block, Block::Video { src, .. } if src.starts_with("mailto:")),
+                    "{block:?}"
+                );
+                assert!(
+                    !matches!(block, Block::Audio { src, .. } if src.starts_with("mailto:")),
+                    "{block:?}"
+                );
+                assert!(
+                    !matches!(block, Block::LinkEmbed { image_url: Some(u), .. } if u.starts_with("mailto:")),
+                    "{block:?}"
+                );
+                if let Block::Paragraph(inlines) = block {
+                    for inline in inlines {
+                        assert!(
+                            !matches!(inline, Inline::CustomEmoji { src, .. } | Inline::InlineImage { src, .. } if src.starts_with("mailto:")),
+                            "{inline:?}"
+                        );
+                    }
+                }
+            }
+            let plain = doc.plain_text();
+            assert!(plain.contains(":e:"), "{realm}: {plain:?}");
+        }
+    }
+
+    #[test]
+    fn code_span_classes_are_bounded_and_coalesced() {
+        let html = concat!(
+            r#"<pre><code>"#,
+            r#"<span class="0123456789abcdef">ok</span>"#,
+            r#"<span class="0123456789abcdefg">long</span>"#,
+            r#"<span class="bad$char">sym</span>"#,
+            r#"<span class="k"><span class="too_long_class_name">inner</span></span>"#,
+            r#"</code></pre>"#,
+        );
+        let doc = parse_zulip_html(html, REALM);
+        assert_eq!(
+            doc.blocks,
+            vec![Block::CodeBlock {
+                language: None,
+                spans: vec![
+                    CodeSpan {
+                        text: "ok".to_owned(),
+                        class: Some("0123456789abcdef".to_owned()),
+                    },
+                    CodeSpan {
+                        text: "longsym".to_owned(),
+                        class: None,
+                    },
+                    CodeSpan {
+                        text: "inner".to_owned(),
+                        class: Some("k".to_owned()),
+                    },
+                ],
+            }]
         );
     }
 }
