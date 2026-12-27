@@ -109,7 +109,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     needs: [scope]
     if: needs.scope.outputs.rust == 'true'
-    timeout-minutes: 25
+    # A Windows run with an empty cache takes about 25 minutes.
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -125,11 +126,26 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install Linux libraries
+      - name: Install Linux libraries and mold
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -o Acquire::Languages=none
-          sudo apt-get install -y --no-install-recommends libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers
+          sudo apt-get install -y --no-install-recommends libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers mold
+          # Set before rust-cache, which keys on RUSTFLAGS. Linux only: on Windows, RUSTFLAGS would
+          # replace the crt-static flag in .cargo/config.toml.
+          echo 'RUSTFLAGS=-C link-arg=-fuse-ld=mold' >>"$GITHUB_ENV"
+
+      # The linker variable leaves the rustflags in .cargo/config.toml in effect.
+      - name: Use lld-link (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          lld='C:/Program Files/LLVM/bin/lld-link.exe'
+          if [[ -x "$lld" ]]; then
+            "$lld" --version
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" >>"$GITHUB_ENV"
+          else
+            echo "::warning::$lld not found, linking with link.exe"
+          fi
 
       - name: Install Rust 1.99.1
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -195,14 +211,33 @@ jobs:
         shell: bash
     env:
       CARGO_INCREMENTAL: 0
+      # Faster than the fat LTO and single codegen unit of [profile.release], which release.yml
+      # keeps for tagged builds. Set for pushes to main too, so they fill the cache PRs restore.
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install Linux libraries
+      - name: Install Linux libraries and mold
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -o Acquire::Languages=none
-          sudo apt-get install -y --no-install-recommends libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers
+          sudo apt-get install -y --no-install-recommends libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers mold
+          # Set before rust-cache, which keys on RUSTFLAGS. Linux only: on Windows, RUSTFLAGS would
+          # replace the crt-static flag in .cargo/config.toml.
+          echo 'RUSTFLAGS=-C link-arg=-fuse-ld=mold' >>"$GITHUB_ENV"
+
+      # The linker variable leaves the rustflags in .cargo/config.toml in effect.
+      - name: Use lld-link (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          lld='C:/Program Files/LLVM/bin/lld-link.exe'
+          if [[ -x "$lld" ]]; then
+            "$lld" --version
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" >>"$GITHUB_ENV"
+          else
+            echo "::warning::$lld not found, linking with link.exe"
+          fi
 
       - name: Install Rust 1.99.1
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -221,6 +256,8 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then bin+=.exe; fi
           size="$(wc -c <"$bin" | tr -d '[:space:]')"
           echo "release binary: $size bytes"
+          # mold names itself in .comment; this fails if another linker was used.
+          if [[ "$RUNNER_OS" == Linux ]]; then readelf -p .comment "$bin" | grep -F mold; fi
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
