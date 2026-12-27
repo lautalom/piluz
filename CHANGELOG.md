@@ -4,6 +4,8 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-27
+
 ### Changed
 
 - Trimmed duplicated boilerplate and dead code across all workspace crates (`-842` net lines) and removed the unused `tokio` dependency from `tools/zfixture`.
