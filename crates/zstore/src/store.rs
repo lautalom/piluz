@@ -594,23 +594,33 @@ impl AccountStore {
         Ok(())
     }
 
-    /// The newest `limit` messages of a Conversation, oldest first.
-    pub fn load_recent_messages(
+    fn load_messages(
         &self,
         conversation: &ConversationKey,
-        limit: usize,
+        sql: &str,
+        params: impl rusqlite::Params,
     ) -> Result<Vec<StoredMessage>, StoreError> {
-        let mut stmt = self.conn.prepare_cached(LOAD_RECENT_SQL)?;
-        let rows = stmt.query_map(
-            params![encode_key(conversation)?, limit as i64],
-            read_message_row,
-        )?;
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let rows = stmt.query_map(params, read_message_row)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(stored_from_row(conversation, row?));
         }
         out.reverse();
         Ok(out)
+    }
+
+    /// The newest `limit` messages of a Conversation, oldest first.
+    pub fn load_recent_messages(
+        &self,
+        conversation: &ConversationKey,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>, StoreError> {
+        self.load_messages(
+            conversation,
+            LOAD_RECENT_SQL,
+            params![encode_key(conversation)?, limit as i64],
+        )
     }
 
     /// Up to `limit` messages of a Conversation with an ID strictly below `before_id`, oldest
@@ -621,17 +631,11 @@ impl AccountStore {
         before_id: MessageId,
         limit: usize,
     ) -> Result<Vec<StoredMessage>, StoreError> {
-        let mut stmt = self.conn.prepare_cached(LOAD_BEFORE_SQL)?;
-        let rows = stmt.query_map(
+        self.load_messages(
+            conversation,
+            LOAD_BEFORE_SQL,
             params![encode_key(conversation)?, before_id.0 as i64, limit as i64],
-            read_message_row,
-        )?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(stored_from_row(conversation, row?));
-        }
-        out.reverse();
-        Ok(out)
+        )
     }
 
     /// Deletes messages by ID in one transaction. Unknown IDs are ignored.
@@ -707,24 +711,17 @@ impl AccountStore {
         rendering_only: bool,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
-        if rendering_only {
-            tx.prepare_cached(
-                "UPDATE messages SET content_html = ?2, plain_text = ?3 WHERE id = ?1",
-            )?
-            .execute(params![id.0 as i64, content_html, plain_text])?;
-        } else {
-            tx.prepare_cached(
-                "UPDATE messages SET content_html = ?2, plain_text = ?3,
-                    last_edit_timestamp = COALESCE(?4, last_edit_timestamp)
-                 WHERE id = ?1",
-            )?
-            .execute(params![
-                id.0 as i64,
-                content_html,
-                plain_text,
-                last_edit_timestamp
-            ])?;
-        }
+        tx.prepare_cached(
+            "UPDATE messages SET content_html = ?2, plain_text = ?3,
+                last_edit_timestamp = COALESCE(?4, last_edit_timestamp)
+             WHERE id = ?1",
+        )?
+        .execute(params![
+            id.0 as i64,
+            content_html,
+            plain_text,
+            (!rendering_only).then_some(last_edit_timestamp).flatten()
+        ])?;
         tx.commit()?;
         Ok(())
     }
@@ -764,25 +761,23 @@ impl AccountStore {
         flag: &str,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
-        let targets: Vec<(i64, String)> = {
+        let targets: Vec<(i64, String)> = if all {
+            let mut all_stmt = tx.prepare_cached("SELECT id, flags FROM messages")?;
+            all_stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?
+        } else {
             let mut stmt = tx.prepare_cached("SELECT id, flags FROM messages WHERE id = ?1")?;
-            if all {
-                let mut all_stmt = tx.prepare_cached("SELECT id, flags FROM messages")?;
-                all_stmt
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<Result<_, _>>()?
-            } else {
-                let mut out = Vec::new();
-                for id in ids {
-                    if let Some(row) = stmt
-                        .query_row(params![id.0 as i64], |r| Ok((r.get(0)?, r.get(1)?)))
-                        .optional()?
-                    {
-                        out.push(row);
-                    }
+            let mut out = Vec::new();
+            for id in ids {
+                if let Some(row) = stmt
+                    .query_row(params![id.0 as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()?
+                {
+                    out.push(row);
                 }
-                out
             }
+            out
         };
         {
             let mut update = tx.prepare_cached("UPDATE messages SET flags = ?2 WHERE id = ?1")?;

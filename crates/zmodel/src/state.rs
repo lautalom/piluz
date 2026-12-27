@@ -1004,14 +1004,28 @@ pub struct AccountState {
     pub server_clock_offset_secs: Option<i64>,
 }
 
+macro_rules! debug_struct_exhaustive {
+    ($self:expr, $f:expr, $name:ident { $($field:ident $(=> $label:literal : $expr:expr)?),* $(,)? }) => {{
+        let Self { $($field),* } = $self;
+        let mut s = $f.debug_struct(stringify!($name));
+        $(debug_struct_exhaustive!(@field s, $field $(=> $label : $expr)?);)*
+        s.finish()
+    }};
+    (@field $s:expr, $field:ident) => {
+        $s.field(stringify!($field), $field);
+    };
+    (@field $s:expr, $field:ident => $label:literal : $expr:expr) => {
+        $s.field($label, &$expr);
+    };
+}
+
 impl fmt::Debug for AccountState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Destructured so that a new field cannot be forgotten here.
-        let Self {
+        debug_struct_exhaustive!(self, f, AccountState {
             id,
             realm_url,
             realm_name,
-            realm_icon_url,
+            realm_icon_url => "has_realm_icon": realm_icon_url.is_some(),
             user_id,
             feature_level,
             connection,
@@ -1066,70 +1080,7 @@ impl fmt::Debug for AccountState {
             presence_disabled,
             user_presence_enabled,
             server_clock_offset_secs,
-        } = self;
-        f.debug_struct("AccountState")
-            .field("id", id)
-            .field("realm_url", realm_url)
-            .field("realm_name", realm_name)
-            .field("has_realm_icon", &realm_icon_url.is_some())
-            .field("user_id", user_id)
-            .field("feature_level", feature_level)
-            .field("connection", connection)
-            .field("last_event_id", last_event_id)
-            .field("users", users)
-            .field("channels", channels)
-            .field("archived_channels", archived_channels)
-            .field("topics", topics)
-            .field("dm_conversations", dm_conversations)
-            .field("unread", unread)
-            .field("active_conversation", active_conversation)
-            .field("active_view", active_view)
-            .field("messages", messages)
-            .field("detached_from_live", detached_from_live)
-            .field("history_error", history_error)
-            .field("history_retry", history_retry)
-            .field("older_asked", older_asked)
-            .field("feed_messages", feed_messages)
-            .field("all_org_hits", all_org_hits)
-            .field("all_org_search_stale", all_org_search_stale)
-            .field("all_org_skipped", all_org_skipped)
-            .field("feed_loading", feed_loading)
-            .field("feed_generation", feed_generation)
-            .field("feed_error", feed_error)
-            .field("topics_errors", topics_errors)
-            .field("topics_pending", topics_pending)
-            .field("recent_dms_stale", recent_dms_stale)
-            .field("page_fetches", page_fetches)
-            .field("search_is_local", search_is_local)
-            .field("feed_dropped", feed_dropped)
-            .field("starred_ids", starred_ids)
-            .field("star_writes", star_writes)
-            .field("policy_writes", policy_writes)
-            .field("channel_mute_writes", channel_mute_writes)
-            .field("auto_mark_read", auto_mark_read)
-            .field("drafts", drafts)
-            .field("send_state", send_state)
-            .field("typing_expiry_ms", typing_expiry_ms)
-            .field("typing", typing)
-            .field("custom_emoji", custom_emoji)
-            .field("max_file_upload_size_mib", max_file_upload_size_mib)
-            .field("typing_started_wait_ms", typing_started_wait_ms)
-            .field("typing_stopped_wait_ms", typing_stopped_wait_ms)
-            .field("new_topic_names", new_topic_names)
-            .field("draft_revision", draft_revision)
-            .field("editing", editing)
-            .field("upload_state", upload_state)
-            .field("write_error", write_error)
-            .field("outgoing_typing", outgoing_typing)
-            .field("presence", presence)
-            .field(
-                "presence_offline_threshold_secs",
-                presence_offline_threshold_secs,
-            )
-            .field("presence_disabled", presence_disabled)
-            .field("user_presence_enabled", user_presence_enabled)
-            .field("server_clock_offset_secs", server_clock_offset_secs)
-            .finish()
+        })
     }
 }
 

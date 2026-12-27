@@ -3,11 +3,13 @@
 
 #![allow(clippy::expect_used)]
 
+mod common;
+
+use common::BaseClient;
 use serde_json::{Value, json};
-use zapi::{RegisterResponse, ZulipEventEnvelope};
 use zmodel::{
-    AccountId, AccountState, AppState, ChannelId, ChannelSummary, ConnectionState, Effect,
-    ModelInput, QueueReset, SidebarChange, UiAction, custom_realm_icon, reduce,
+    AccountId, ChannelId, ChannelSummary, ConnectionState, Effect, ModelInput, SidebarChange,
+    UiAction, custom_realm_icon,
 };
 
 /// Subscribed.
@@ -20,27 +22,26 @@ const UNKNOWN: ChannelId = ChannelId(404);
 const ICON: &str = "/user_avatars/2/realm/icon.png?version=3";
 const GRAVATAR: &str = "https://secure.gravatar.com/avatar/ab?d=identicon";
 
-struct Client {
-    app: AppState,
-    next_event: i64,
+struct Client(BaseClient);
+
+impl std::ops::Deref for Client {
+    type Target = BaseClient;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Client {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl Client {
     fn new() -> Self {
-        let mut client = Self {
-            app: AppState {
-                accounts: vec![AccountState::new(id(), "https://chat.zune.test")],
-                active_account: Some(id()),
-                now_ms: 5_000,
-            },
-            next_event: 0,
-        };
+        let mut client = Self(BaseClient::new(id(), "https://chat.zune.test", 5_000));
         client.register(json!({}));
         client
-    }
-
-    fn acct(&self) -> &AccountState {
-        &self.app.accounts[0]
     }
 
     fn channel(&self, id: ChannelId) -> &ChannelSummary {
@@ -52,10 +53,6 @@ impl Client {
         let muted = self.channel(id).muted;
         assert_eq!(self.acct().unread.is_channel_muted(id), muted);
         muted
-    }
-
-    fn run(&mut self, input: ModelInput) -> Vec<Effect> {
-        reduce(&mut self.app, input)
     }
 
     /// Registers a queue in place of the current one, with the fields of `extra` added.
@@ -73,19 +70,11 @@ impl Client {
         if let (Some(raw), Value::Object(extra)) = (raw.as_object_mut(), extra) {
             raw.extend(extra);
         }
-        let register: RegisterResponse = serde_json::from_value(raw).expect("register");
-        self.run(ModelInput::QueueReset(QueueReset {
-            account: id(),
-            register: Box::new(register),
-            planned_replacement: false,
-        }));
+        self.register_value(id(), raw, false);
     }
 
-    fn event(&mut self, mut event: Value) -> Vec<Effect> {
-        self.next_event += 1;
-        event["id"] = json!(self.next_event);
-        let envelope: ZulipEventEnvelope = serde_json::from_value(event).expect("event");
-        self.run(ModelInput::Server(id(), envelope))
+    fn event(&mut self, event: Value) -> Vec<Effect> {
+        self.0.event(id(), event)
     }
 
     fn subscription_update(&mut self, property: &str, value: Value) -> Vec<Effect> {

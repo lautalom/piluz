@@ -109,38 +109,6 @@ const HEADER_KEYS: &[&str] = &[
     "set_cookie",
 ];
 
-/// Structured `tracing` field names whose values are never formatted. Matched
-/// case-insensitively against the whole field name; [`SENSITIVE_SUFFIXES`] also apply.
-const SENSITIVE_FIELDS: &[&str] = &[
-    "api_key",
-    "password",
-    "pass",
-    "secret",
-    "token",
-    "access_token",
-    "refresh_token",
-    "key",
-    "otp",
-    "sig",
-    "signature",
-    "authorization",
-    "proxy_authorization",
-    "cookie",
-    "set_cookie",
-    "email",
-    "username",
-    "body",
-    "content",
-    "rendered_content",
-    "orig_content",
-    "prev_content",
-    "prev_rendered_content",
-    "message_body",
-    "draft",
-    "mobile_flow_otp",
-    "otp_encrypted_api_key",
-];
-
 /// Most bytes [`RedactingWriter`] buffers while waiting for a newline. A longer partial line
 /// is cut off.
 const MAX_PENDING_BYTES: usize = 64 * 1024;
@@ -325,10 +293,8 @@ fn has_sensitive_suffix(name: &str) -> bool {
 }
 
 fn is_sensitive_field(name: &str) -> bool {
-    SENSITIVE_FIELDS
-        .iter()
-        .any(|f| name.eq_ignore_ascii_case(f))
-        || has_sensitive_suffix(name)
+    let bytes = name.as_bytes();
+    word_in(bytes, SENSITIVE_KEYS) || word_in(bytes, HEADER_KEYS) || has_sensitive_suffix(name)
 }
 
 struct RedactingVisitor<'writer> {
@@ -651,7 +617,11 @@ fn already_redacted(bytes: &[u8], v: usize) -> Option<usize> {
         .then(|| start + REDACTED.len())
 }
 
-fn redact_headers(input: &str, keep_markers: bool) -> String {
+fn redact_key_values(
+    input: &str,
+    keep_markers: bool,
+    span_for: impl Fn(&[u8], &[u8], usize) -> Option<(usize, usize)>,
+) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut copied = 0;
@@ -659,14 +629,13 @@ fn redact_headers(input: &str, keep_markers: bool) -> String {
     while i < bytes.len() {
         if let Some(word) = word_at(bytes, i) {
             let after = i + word.len();
-            if word_in(word, HEADER_KEYS)
-                && let Some(v) = skip_separator(bytes, after)
+            if let Some(v) = skip_separator(bytes, after)
+                && let Some((start, end)) = span_for(bytes, word, v)
             {
                 if keep_markers && let Some(next) = already_redacted(bytes, v) {
                     i = next;
                     continue;
                 }
-                let (start, end) = quoted_span(bytes, v).unwrap_or_else(|| (v, line_end(bytes, v)));
                 if end > start {
                     out.extend_from_slice(&bytes[copied..start]);
                     out.extend_from_slice(REDACTED.as_bytes());
@@ -682,6 +651,13 @@ fn redact_headers(input: &str, keep_markers: bool) -> String {
     }
     out.extend_from_slice(&bytes[copied..]);
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn redact_headers(input: &str, keep_markers: bool) -> String {
+    redact_key_values(input, keep_markers, |bytes, word, v| {
+        word_in(word, HEADER_KEYS)
+            .then(|| quoted_span(bytes, v).unwrap_or_else(|| (v, line_end(bytes, v))))
+    })
 }
 
 /// Redacts the token segment of Zulip's temporary upload URLs,
@@ -721,42 +697,16 @@ fn redact_temporary_uploads(input: &str) -> String {
 }
 
 fn redact_sensitive_keys(input: &str, keep_markers: bool) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut copied = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        if let Some(word) = word_at(bytes, i) {
-            let after = i + word.len();
-            // Header values were handled in full by `redact_headers`.
-            if is_sensitive_key(word)
-                && !word_in(word, HEADER_KEYS)
-                && let Some(v) = skip_separator(bytes, after)
-            {
-                if keep_markers && let Some(next) = already_redacted(bytes, v) {
-                    i = next;
-                    continue;
-                }
-                let (start, end) = match quoted_span(bytes, v) {
-                    Some(span) => span,
-                    None if word_in(word, BODY_KEYS) => (v, text_end(bytes, v)),
-                    None => value_span(bytes, v),
-                };
-                if end > start {
-                    out.extend_from_slice(&bytes[copied..start]);
-                    out.extend_from_slice(REDACTED.as_bytes());
-                    copied = end;
-                }
-                i = end.max(after);
-                continue;
+    redact_key_values(input, keep_markers, |bytes, word, v| {
+        // Header values were handled in full by `redact_headers`.
+        (is_sensitive_key(word) && !word_in(word, HEADER_KEYS)).then(|| {
+            match quoted_span(bytes, v) {
+                Some(span) => span,
+                None if word_in(word, BODY_KEYS) => (v, text_end(bytes, v)),
+                None => value_span(bytes, v),
             }
-            i = after;
-            continue;
-        }
-        i += 1;
-    }
-    out.extend_from_slice(&bytes[copied..]);
-    String::from_utf8_lossy(&out).into_owned()
+        })
+    })
 }
 
 /// Bytes that end a URL embedded in free-form text: whitespace, quotes, angle brackets, a

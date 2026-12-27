@@ -155,11 +155,6 @@ fn is_void(name: &str) -> bool {
     )
 }
 
-/// Elements that implicitly close an open element of the same name.
-fn closes_same(name: &str) -> bool {
-    matches!(name, "p" | "li" | "tr" | "td" | "th" | "option")
-}
-
 /// Start tags that close an open `<p>` (HTML "close a p element" rule).
 fn closes_p(name: &str) -> bool {
     matches!(
@@ -394,9 +389,12 @@ impl Builder {
         {
             self.pop_to(i);
         }
-        if closes_same(&name)
+        if name == "option"
             && self.stack.len() > 1
-            && self.stack.last().is_some_and(|open| open.el.name == name)
+            && self
+                .stack
+                .last()
+                .is_some_and(|open| open.el.name == "option")
         {
             self.pop();
         }

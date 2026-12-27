@@ -758,7 +758,7 @@ pub fn check(config: &MockConfig) -> Result<Vec<String>, MockError> {
         .clone()
         .unwrap_or_else(fixtures::canned_messages);
     let events = if config.fixtures.events.is_empty() {
-        fixtures::canned_events()
+        Vec::new()
     } else {
         config.fixtures.events.clone()
     };

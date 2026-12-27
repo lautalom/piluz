@@ -258,158 +258,146 @@ pub enum SyncCommand {
     Shutdown,
 }
 
+macro_rules! zsync_dbg_fields {
+    ($s:expr;) => {};
+    ($s:expr; $field:ident => $label:literal : $val:expr $(, $($rest:tt)*)?) => {
+        $s.field($label, &$val);
+        zsync_dbg_fields!($s; $($($rest)*)?);
+    };
+    ($s:expr; $field:ident => $val:expr $(, $($rest:tt)*)?) => {
+        $s.field(stringify!($field), &$val);
+        zsync_dbg_fields!($s; $($($rest)*)?);
+    };
+    ($s:expr; $field:ident $(, $($rest:tt)*)?) => {
+        $s.field(stringify!($field), $field);
+        zsync_dbg_fields!($s; $($($rest)*)?);
+    };
+}
+
+macro_rules! zsync_dbg_struct {
+    ($f:expr, $name:ident, non_exhaustive, $($fields:tt)*) => {{
+        let mut s = $f.debug_struct(stringify!($name));
+        zsync_dbg_fields!(s; $($fields)*);
+        s.finish_non_exhaustive()
+    }};
+    ($f:expr, $name:ident, exhaustive, $($fields:tt)*) => {{
+        let mut s = $f.debug_struct(stringify!($name));
+        zsync_dbg_fields!(s; $($fields)*);
+        s.finish()
+    }};
+}
+
+fn redacted_len_result(result: &Result<String, String>) -> Result<usize, &str> {
+    match result {
+        Ok(s) => Ok(s.len()),
+        Err(err) => Err(err.as_str()),
+    }
+}
+
 impl fmt::Debug for SyncCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::FetchHistory {
                 conversation,
                 query,
-            } => f
-                .debug_struct("FetchHistory")
-                .field("conversation", conversation)
-                .field("query", query)
-                .finish(),
+            } => zsync_dbg_struct!(f, FetchHistory, exhaustive, conversation, query),
             Self::FetchFeed {
                 view,
                 generation,
                 query,
-            } => f
-                .debug_struct("FetchFeed")
-                .field("view", view)
-                .field("generation", generation)
-                .field("anchor", &query.anchor)
-                .field("num_before", &query.num_before)
-                .field("num_after", &query.num_after)
-                .field("narrow_len", &query.narrow.len())
-                .finish_non_exhaustive(),
-            Self::FetchRecentDms { query } => f
-                .debug_struct("FetchRecentDms")
-                .field("anchor", &query.anchor)
-                .field("num_before", &query.num_before)
-                .field("num_after", &query.num_after)
-                .field("narrow_len", &query.narrow.len())
-                .finish_non_exhaustive(),
+            } => {
+                zsync_dbg_struct!(f, FetchFeed, non_exhaustive, view, generation, query => "anchor": &query.anchor, query => "num_before": &query.num_before, query => "num_after": &query.num_after, query => "narrow_len": query.narrow.len())
+            }
+            Self::FetchRecentDms { query } => {
+                zsync_dbg_struct!(f, FetchRecentDms, non_exhaustive, query => "anchor": &query.anchor, query => "num_before": &query.num_before, query => "num_after": &query.num_after, query => "narrow_len": query.narrow.len())
+            }
             Self::FetchChannelTopics {
                 channel_id,
                 allow_empty_topic_name,
-            } => f
-                .debug_struct("FetchChannelTopics")
-                .field("channel_id", channel_id)
-                .field("allow_empty_topic_name", allow_empty_topic_name)
-                .finish(),
-            Self::FetchMedia { url } => f
-                .debug_struct("FetchMedia")
-                .field("url_len", &url.len())
-                .finish_non_exhaustive(),
+            } => zsync_dbg_struct!(
+                f,
+                FetchChannelTopics,
+                exhaustive,
+                channel_id,
+                allow_empty_topic_name
+            ),
+            Self::FetchMedia { url } => {
+                zsync_dbg_struct!(f, FetchMedia, non_exhaustive, url => "url_len": url.len())
+            }
             Self::FetchPublicMedia { .. } => {
                 f.debug_struct("FetchPublicMedia").finish_non_exhaustive()
             }
-            Self::Send { key, request } => f
-                .debug_struct("Send")
-                .field("key", key)
-                .field("request", request)
-                .finish(),
-            Self::FetchRawMessage { message_id } => f
-                .debug_struct("FetchRawMessage")
-                .field("message_id", message_id)
-                .finish(),
+            Self::Send { key, request } => zsync_dbg_struct!(f, Send, exhaustive, key, request),
+            Self::FetchRawMessage { message_id } => {
+                zsync_dbg_struct!(f, FetchRawMessage, exhaustive, message_id)
+            }
             Self::EditMessage {
                 message_id,
                 request,
-            } => f
-                .debug_struct("EditMessage")
-                .field("message_id", message_id)
-                .field("request", request)
-                .finish(),
-            Self::DeleteMessage { message_id } => f
-                .debug_struct("DeleteMessage")
-                .field("message_id", message_id)
-                .finish(),
+            } => zsync_dbg_struct!(f, EditMessage, exhaustive, message_id, request),
+            Self::DeleteMessage { message_id } => {
+                zsync_dbg_struct!(f, DeleteMessage, exhaustive, message_id)
+            }
             Self::ToggleReaction {
                 message_id,
                 add,
                 request,
-            } => f
-                .debug_struct("ToggleReaction")
-                .field("message_id", message_id)
-                .field("add", add)
-                .field("emoji_name", &request.emoji_name)
-                .finish_non_exhaustive(),
+            } => {
+                zsync_dbg_struct!(f, ToggleReaction, non_exhaustive, message_id, add, request => "emoji_name": &request.emoji_name)
+            }
             Self::UploadFile {
                 key,
                 filename,
                 bytes,
-            } => f
-                .debug_struct("UploadFile")
-                .field("key", key)
-                .field("filename_len", &filename.len())
-                .field("bytes_len", &bytes.len())
-                .finish(),
-            Self::SetTyping { request } => f
-                .debug_struct("SetTyping")
-                .field("op", &request.op)
-                .finish_non_exhaustive(),
+            } => {
+                zsync_dbg_struct!(f, UploadFile, exhaustive, key, filename => "filename_len": filename.len(), bytes => "bytes_len": bytes.len())
+            }
+            Self::SetTyping { request } => {
+                zsync_dbg_struct!(f, SetTyping, non_exhaustive, request => "op": &request.op)
+            }
             Self::MarkFlags {
                 message_ids,
                 op,
                 flag,
-            } => f
-                .debug_struct("MarkFlags")
-                .field("messages", &message_ids.len())
-                .field("op", op)
-                .field("flag", flag)
-                .finish(),
-            Self::MarkFlagsForNarrow { request } => f
-                .debug_struct("MarkFlagsForNarrow")
-                .field("anchor", &request.anchor)
-                .field("num_before", &request.num_before)
-                .field("num_after", &request.num_after)
-                .field("narrow_len", &request.narrow.len())
-                .field("op", &request.op)
-                .field("flag", &request.flag)
-                .finish_non_exhaustive(),
+            } => {
+                zsync_dbg_struct!(f, MarkFlags, exhaustive, message_ids => "messages": message_ids.len(), op, flag)
+            }
+            Self::MarkFlagsForNarrow { request } => {
+                zsync_dbg_struct!(f, MarkFlagsForNarrow, non_exhaustive, request => "anchor": &request.anchor, request => "num_before": &request.num_before, request => "num_after": &request.num_after, request => "narrow_len": request.narrow.len(), request => "op": &request.op, request => "flag": &request.flag)
+            }
             Self::UpdateUserTopic {
                 channel_id,
                 topic,
                 policy,
                 previous_policy,
-            } => f
-                .debug_struct("UpdateUserTopic")
-                .field("channel_id", channel_id)
-                .field("topic_len", &topic.len())
-                .field("policy", policy)
-                .field("previous_policy", previous_policy)
-                .finish(),
-            Self::SubscribeChannel { channel_id, name } => f
-                .debug_struct("SubscribeChannel")
-                .field("channel_id", channel_id)
-                .field("name_len", &name.len())
-                .finish(),
-            Self::UnsubscribeChannel { channel_id, name } => f
-                .debug_struct("UnsubscribeChannel")
-                .field("channel_id", channel_id)
-                .field("name_len", &name.len())
-                .finish(),
+            } => {
+                zsync_dbg_struct!(f, UpdateUserTopic, exhaustive, channel_id, topic => "topic_len": topic.len(), policy, previous_policy)
+            }
+            Self::SubscribeChannel { channel_id, name } => {
+                zsync_dbg_struct!(f, SubscribeChannel, exhaustive, channel_id, name => "name_len": name.len())
+            }
+            Self::UnsubscribeChannel { channel_id, name } => {
+                zsync_dbg_struct!(f, UnsubscribeChannel, exhaustive, channel_id, name => "name_len": name.len())
+            }
             Self::SetChannelMuted {
                 channel_id,
                 muted,
                 previous_muted,
-            } => f
-                .debug_struct("SetChannelMuted")
-                .field("channel_id", channel_id)
-                .field("muted", muted)
-                .field("previous_muted", previous_muted)
-                .finish(),
+            } => zsync_dbg_struct!(
+                f,
+                SetChannelMuted,
+                exhaustive,
+                channel_id,
+                muted,
+                previous_muted
+            ),
             Self::PostSubmessage {
                 message_id,
                 msg_type,
                 content,
-            } => f
-                .debug_struct("PostSubmessage")
-                .field("message_id", message_id)
-                .field("msg_type", msg_type)
-                .field("content_len", &content.len())
-                .finish(),
+            } => {
+                zsync_dbg_struct!(f, PostSubmessage, exhaustive, message_id, msg_type, content => "content_len": content.len())
+            }
             Self::ReportActivity => f.write_str("ReportActivity"),
             Self::Shutdown => f.write_str("Shutdown"),
         }
@@ -650,35 +638,24 @@ impl fmt::Debug for SyncSignal {
             Self::Registered {
                 response,
                 planned_replacement,
-            } => f
-                .debug_struct("Registered")
-                .field("zulip_feature_level", &response.zulip_feature_level)
-                .field("last_event_id", &response.last_event_id)
-                .field("planned_replacement", planned_replacement)
-                .finish_non_exhaustive(),
-            Self::Event(envelope) => f.debug_tuple("Event").field(envelope).finish(),
+            } => {
+                zsync_dbg_struct!(f, Registered, non_exhaustive, response => "zulip_feature_level": &response.zulip_feature_level, response => "last_event_id": &response.last_event_id, planned_replacement)
+            }
+            Self::Event(e) => f.debug_tuple("Event").field(e).finish(),
             Self::HistoryLoaded {
                 conversation,
                 before_id,
                 response,
-            } => f
-                .debug_struct("HistoryLoaded")
-                .field("conversation", &ConversationIds(conversation))
-                .field("before_id", before_id)
-                .field("messages", &response.messages.len())
-                .field("found_oldest", &response.found_oldest)
-                .field("found_newest", &response.found_newest)
-                .finish(),
+            } => {
+                zsync_dbg_struct!(f, HistoryLoaded, exhaustive, conversation => ConversationIds(conversation), before_id, response => "messages": response.messages.len(), response => "found_oldest": &response.found_oldest, response => "found_newest": &response.found_newest)
+            }
             Self::HistoryFailed {
                 conversation,
                 before_id,
                 error,
-            } => f
-                .debug_struct("HistoryFailed")
-                .field("conversation", &ConversationIds(conversation))
-                .field("before_id", before_id)
-                .field("error", error)
-                .finish(),
+            } => {
+                zsync_dbg_struct!(f, HistoryFailed, exhaustive, conversation => ConversationIds(conversation), before_id, error)
+            }
             Self::FeedFailed {
                 view,
                 generation,
@@ -687,152 +664,102 @@ impl fmt::Debug for SyncSignal {
                 let mut out = f.debug_struct("FeedFailed");
                 match view {
                     ActiveView::Conversation(conv) => out.field("view", &ConversationIds(conv)),
-                    // `ActiveView` prints only the length of a search query.
                     other => out.field("view", other),
                 };
                 out.field("generation", generation)
                     .field("error", error)
                     .finish()
             }
-            Self::TopicsFailed { channel_id, error } => f
-                .debug_struct("TopicsFailed")
-                .field("channel_id", channel_id)
-                .field("error", error)
-                .finish(),
+            Self::TopicsFailed { channel_id, error } => {
+                zsync_dbg_struct!(f, TopicsFailed, exhaustive, channel_id, error)
+            }
             Self::FeedLoaded {
                 view,
                 generation,
                 response,
-            } => f
-                .debug_struct("FeedLoaded")
-                .field("view", view)
-                .field("generation", generation)
-                .field("messages", &response.messages.len())
-                .field("found_oldest", &response.found_oldest)
-                .field("found_newest", &response.found_newest)
-                .finish(),
-            Self::RecentDmsLoaded { response } => f
-                .debug_struct("RecentDmsLoaded")
-                .field("messages", &response.messages.len())
-                .field("found_oldest", &response.found_oldest)
-                .field("found_newest", &response.found_newest)
-                .finish(),
-            Self::RecentDmsFailed { error } => f
-                .debug_struct("RecentDmsFailed")
-                .field("error", error)
-                .finish(),
-            Self::PresenceUpdated { response } => f
-                .debug_struct("PresenceUpdated")
-                .field("presences", &response.presences.len())
-                .field("presence_last_update_id", &response.presence_last_update_id)
-                .field("server_timestamp", &response.server_timestamp)
-                .finish(),
-            Self::TopicsLoaded { channel_id, topics } => f
-                .debug_struct("TopicsLoaded")
-                .field("channel_id", channel_id)
-                .field("topics", &topics.len())
-                .finish(),
+            } => {
+                zsync_dbg_struct!(f, FeedLoaded, exhaustive, view, generation, response => "messages": response.messages.len(), response => "found_oldest": &response.found_oldest, response => "found_newest": &response.found_newest)
+            }
+            Self::RecentDmsLoaded { response } => {
+                zsync_dbg_struct!(f, RecentDmsLoaded, exhaustive, response => "messages": response.messages.len(), response => "found_oldest": &response.found_oldest, response => "found_newest": &response.found_newest)
+            }
+            Self::RecentDmsFailed { error } => {
+                zsync_dbg_struct!(f, RecentDmsFailed, exhaustive, error)
+            }
+            Self::PresenceUpdated { response } => {
+                zsync_dbg_struct!(f, PresenceUpdated, exhaustive, response => "presences": response.presences.len(), response => "presence_last_update_id": &response.presence_last_update_id, response => "server_timestamp": &response.server_timestamp)
+            }
+            Self::TopicsLoaded { channel_id, topics } => {
+                zsync_dbg_struct!(f, TopicsLoaded, exhaustive, channel_id, topics => "topics": topics.len())
+            }
             Self::MediaFetched { url, result } => {
-                let result = result.as_ref().map(Vec::len);
-                f.debug_struct("MediaFetched")
-                    .field("url_len", &url.len())
-                    .field("result_bytes", &result)
-                    .finish()
+                zsync_dbg_struct!(f, MediaFetched, exhaustive, url => "url_len": url.len(), result => "result_bytes": result.as_ref().map(Vec::len))
             }
-            Self::SendFinished { key, result } => f
-                .debug_struct("SendFinished")
-                .field("key", key)
-                .field("result", result)
-                .finish(),
+            Self::SendFinished { key, result } => {
+                zsync_dbg_struct!(f, SendFinished, exhaustive, key, result)
+            }
             Self::RawMessageLoaded { message_id, result } => {
-                let result: Result<usize, &str> = match result {
-                    Ok(raw) => Ok(raw.len()),
-                    Err(err) => Err(err.as_str()),
-                };
-                f.debug_struct("RawMessageLoaded")
-                    .field("message_id", message_id)
-                    .field("raw_content_len", &result)
-                    .finish()
+                zsync_dbg_struct!(f, RawMessageLoaded, exhaustive, message_id, result => "raw_content_len": redacted_len_result(result))
             }
-            Self::EditMessageFinished { message_id, result } => f
-                .debug_struct("EditMessageFinished")
-                .field("message_id", message_id)
-                .field("result", result)
-                .finish(),
-            Self::DeleteMessageFinished { message_id, result } => f
-                .debug_struct("DeleteMessageFinished")
-                .field("message_id", message_id)
-                .field("result", result)
-                .finish(),
-            Self::ReactionFinished { message_id, result } => f
-                .debug_struct("ReactionFinished")
-                .field("message_id", message_id)
-                .field("result", result)
-                .finish(),
+            Self::EditMessageFinished { message_id, result } => {
+                zsync_dbg_struct!(f, EditMessageFinished, exhaustive, message_id, result)
+            }
+            Self::DeleteMessageFinished { message_id, result } => {
+                zsync_dbg_struct!(f, DeleteMessageFinished, exhaustive, message_id, result)
+            }
+            Self::ReactionFinished { message_id, result } => {
+                zsync_dbg_struct!(f, ReactionFinished, exhaustive, message_id, result)
+            }
             Self::FileUploaded {
                 key,
                 filename,
                 result,
             } => {
-                let result: Result<usize, &str> = match result {
-                    Ok(url) => Ok(url.len()),
-                    Err(err) => Err(err.as_str()),
-                };
-                f.debug_struct("FileUploaded")
-                    .field("key", key)
-                    .field("filename_len", &filename.len())
-                    .field("url_len", &result)
-                    .finish()
+                zsync_dbg_struct!(f, FileUploaded, exhaustive, key, filename => "filename_len": filename.len(), result => "url_len": redacted_len_result(result))
             }
             Self::FlagsUpdated {
                 message_ids,
                 op,
                 flag,
                 result,
-            } => f
-                .debug_struct("FlagsUpdated")
-                .field("messages", &message_ids.len())
-                .field("op", op)
-                .field("flag", flag)
-                .field("result", result)
-                .finish(),
+            } => {
+                zsync_dbg_struct!(f, FlagsUpdated, exhaustive, message_ids => "messages": message_ids.len(), op, flag, result)
+            }
             Self::UserTopicUpdated {
                 channel_id,
                 topic,
                 previous_policy,
                 result,
-            } => f
-                .debug_struct("UserTopicUpdated")
-                .field("channel_id", channel_id)
-                .field("topic_len", &topic.len())
-                .field("previous_policy", previous_policy)
-                .field("result", result)
-                .finish(),
+            } => {
+                zsync_dbg_struct!(f, UserTopicUpdated, exhaustive, channel_id, topic => "topic_len": topic.len(), previous_policy, result)
+            }
             Self::ChannelSubscriptionFinished {
                 channel_id,
                 subscribed,
                 result,
-            } => f
-                .debug_struct("ChannelSubscriptionFinished")
-                .field("channel_id", channel_id)
-                .field("subscribed", subscribed)
-                .field("result", result)
-                .finish(),
+            } => zsync_dbg_struct!(
+                f,
+                ChannelSubscriptionFinished,
+                exhaustive,
+                channel_id,
+                subscribed,
+                result
+            ),
             Self::ChannelMuteUpdated {
                 channel_id,
                 previous_muted,
                 result,
-            } => f
-                .debug_struct("ChannelMuteUpdated")
-                .field("channel_id", channel_id)
-                .field("previous_muted", previous_muted)
-                .field("result", result)
-                .finish(),
-            Self::SubmessagePosted { message_id, result } => f
-                .debug_struct("SubmessagePosted")
-                .field("message_id", message_id)
-                .field("result", result)
-                .finish(),
+            } => zsync_dbg_struct!(
+                f,
+                ChannelMuteUpdated,
+                exhaustive,
+                channel_id,
+                previous_muted,
+                result
+            ),
+            Self::SubmessagePosted { message_id, result } => {
+                zsync_dbg_struct!(f, SubmessagePosted, exhaustive, message_id, result)
+            }
             Self::QueueExpired => f.write_str("QueueExpired"),
             Self::Error(err) => f.debug_tuple("Error").field(err).finish(),
             Self::AuthFailed(err) => f.debug_tuple("AuthFailed").field(err).finish(),
@@ -924,7 +851,6 @@ impl Jitter {
 /// Handle to one Account's supervisor task.
 #[derive(Debug)]
 pub struct AccountSupervisor {
-    account: AccountId,
     commands: mpsc::UnboundedSender<SyncCommand>,
     task: JoinHandle<()>,
 }
@@ -942,7 +868,7 @@ impl AccountSupervisor {
         let task = tokio::spawn(
             Loop {
                 jitter: Jitter::seeded(account.as_str()),
-                account: account.clone(),
+                account,
                 client,
                 register,
                 config,
@@ -959,15 +885,7 @@ impl AccountSupervisor {
             }
             .run(),
         );
-        Self {
-            account,
-            commands: tx,
-            task,
-        }
-    }
-
-    pub fn account(&self) -> &AccountId {
-        &self.account
+        Self { commands: tx, task }
     }
 
     pub fn send(&self, command: SyncCommand) -> Result<(), SyncError> {
@@ -1595,13 +1513,14 @@ async fn run_write(
     signals: SignalSender,
     command: SyncCommand,
 ) -> Option<RateLimit> {
+    let write_err = |err: ApiError| safe_write_error(&err);
     let signal = match command {
         SyncCommand::Send { key, request } => {
             let result = client
                 .send_message(&request)
                 .await
                 .map(|resp| MessageId(resp.id))
-                .map_err(|err| safe_write_error(&err));
+                .map_err(write_err);
             SyncSignal::SendFinished { key, result }
         }
         SyncCommand::FetchRawMessage { message_id } => {
@@ -1609,7 +1528,7 @@ async fn run_write(
                 .get_raw_message(message_id.0)
                 .await
                 .map(|resp| resp.raw_content)
-                .map_err(|err| safe_write_error(&err));
+                .map_err(write_err);
             SyncSignal::RawMessageLoaded { message_id, result }
         }
         SyncCommand::EditMessage {
@@ -1619,14 +1538,11 @@ async fn run_write(
             let result = client
                 .update_message(message_id.0, &request)
                 .await
-                .map_err(|err| safe_write_error(&err));
+                .map_err(write_err);
             SyncSignal::EditMessageFinished { message_id, result }
         }
         SyncCommand::DeleteMessage { message_id } => {
-            let result = client
-                .delete_message(message_id.0)
-                .await
-                .map_err(|err| safe_write_error(&err));
+            let result = client.delete_message(message_id.0).await.map_err(write_err);
             SyncSignal::DeleteMessageFinished { message_id, result }
         }
         SyncCommand::ToggleReaction {
@@ -1638,8 +1554,8 @@ async fn run_write(
                 client.add_reaction(message_id.0, &request).await
             } else {
                 client.remove_reaction(message_id.0, &request).await
-            };
-            let result = result.map_err(|err| safe_write_error(&err));
+            }
+            .map_err(write_err);
             SyncSignal::ReactionFinished { message_id, result }
         }
         SyncCommand::UploadFile {
@@ -1651,7 +1567,7 @@ async fn run_write(
                 .upload_file(&filename, bytes)
                 .await
                 .map(|resp| resp.url)
-                .map_err(|err| safe_write_error(&err));
+                .map_err(write_err);
             SyncSignal::FileUploaded {
                 key,
                 filename,
@@ -1660,7 +1576,7 @@ async fn run_write(
         }
         SyncCommand::SetTyping { request } => {
             if let Err(err) = client.set_typing(&request).await {
-                tracing::debug!(error = %safe_write_error(&err), "typing notification failed");
+                tracing::debug!(error = %write_err(err), "typing notification failed");
             }
             return None;
         }
@@ -1673,7 +1589,7 @@ async fn run_write(
             let result = client
                 .update_message_flags(&ids, op, &flag)
                 .await
-                .map_err(|err| safe_write_error(&err));
+                .map_err(write_err);
             SyncSignal::FlagsUpdated {
                 message_ids,
                 op,
@@ -1686,7 +1602,7 @@ async fn run_write(
             let flag = request.flag.clone();
             let result = mark_flags_for_narrow(&client, request)
                 .await
-                .map_err(|err| safe_write_error(&err));
+                .map_err(write_err);
             SyncSignal::FlagsUpdated {
                 message_ids: Vec::new(),
                 op,
@@ -1703,7 +1619,7 @@ async fn run_write(
             let result = client
                 .update_user_topic(channel_id.0, &topic, policy.as_api())
                 .await
-                .map_err(|err| safe_write_error(&err));
+                .map_err(write_err);
             SyncSignal::UserTopicUpdated {
                 channel_id,
                 topic,
@@ -1711,20 +1627,22 @@ async fn run_write(
                 result,
             }
         }
-        SyncCommand::SubscribeChannel { channel_id, name } => {
-            let result = client.subscribe_channel(&name).await;
-            SyncSignal::ChannelSubscriptionFinished {
-                channel_id,
-                subscribed: true,
-                result: result.map_err(|err| safe_write_error(&err)),
+        cmd @ (SyncCommand::SubscribeChannel { .. } | SyncCommand::UnsubscribeChannel { .. }) => {
+            let (channel_id, name, subscribed) = match cmd {
+                SyncCommand::SubscribeChannel { channel_id, name } => (channel_id, name, true),
+                SyncCommand::UnsubscribeChannel { channel_id, name } => (channel_id, name, false),
+                _ => return None,
+            };
+            let result = if subscribed {
+                client.subscribe_channel(&name).await
+            } else {
+                client.unsubscribe_channel(&name).await
             }
-        }
-        SyncCommand::UnsubscribeChannel { channel_id, name } => {
-            let result = client.unsubscribe_channel(&name).await;
+            .map_err(write_err);
             SyncSignal::ChannelSubscriptionFinished {
                 channel_id,
-                subscribed: false,
-                result: result.map_err(|err| safe_write_error(&err)),
+                subscribed,
+                result,
             }
         }
         SyncCommand::SetChannelMuted {
@@ -1732,11 +1650,14 @@ async fn run_write(
             muted,
             previous_muted,
         } => {
-            let result = client.set_channel_muted(channel_id.0, muted).await;
+            let result = client
+                .set_channel_muted(channel_id.0, muted)
+                .await
+                .map_err(write_err);
             SyncSignal::ChannelMuteUpdated {
                 channel_id,
                 previous_muted,
-                result: result.map_err(|err| safe_write_error(&err)),
+                result,
             }
         }
         SyncCommand::PostSubmessage {
@@ -1747,7 +1668,7 @@ async fn run_write(
             let result = client
                 .post_submessage(message_id.0, &msg_type, &content)
                 .await
-                .map_err(|err| safe_write_error(&err));
+                .map_err(write_err);
             SyncSignal::SubmessagePosted { message_id, result }
         }
         _ => return None,

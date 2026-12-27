@@ -51,6 +51,21 @@ impl<T: Copy + PartialEq> PendingWrites<T> {
     }
 }
 
+/// Finishes a pending write inside `map`, removing the key once no writes remain for it.
+pub(crate) fn finish_in<K: Ord, T: Copy + PartialEq>(
+    map: &mut std::collections::BTreeMap<K, PendingWrites<T>>,
+    key: &K,
+    previous: T,
+    accepted: bool,
+) -> Option<T> {
+    let writes = map.get_mut(key)?;
+    let restore = writes.finish(previous, accepted);
+    if writes.is_empty() {
+        map.remove(key);
+    }
+    restore
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

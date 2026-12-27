@@ -568,7 +568,7 @@ pub fn normalize_server_url(url: &str) -> String {
 }
 
 /// `text` without `scheme` in front of it, in any letter case.
-fn strip_scheme<'a>(text: &'a str, scheme: &str) -> Option<&'a str> {
+pub(crate) fn strip_scheme<'a>(text: &'a str, scheme: &str) -> Option<&'a str> {
     let (start, rest) = text.split_at_checked(scheme.len())?;
     start.eq_ignore_ascii_case(scheme).then_some(rest)
 }
@@ -2240,7 +2240,11 @@ impl PiluzViewState {
         {
             return;
         }
-        let referenced: BTreeSet<String> = self.all_media_urls().into_iter().collect();
+        let referenced: BTreeSet<String> = self
+            .all_media_slots()
+            .into_iter()
+            .map(|(url, _)| url)
+            .collect();
         self.media.retain(|url, _| referenced.contains(url));
         self.media_used.retain(|url, _| referenced.contains(url));
         self.media_sizes.retain(|url, _| referenced.contains(url));
@@ -2249,6 +2253,18 @@ impl PiluzViewState {
         self.media_wanted.retain(|url| referenced.contains(url));
         self.media_placeholders
             .retain(|url, _| referenced.contains(url));
+    }
+
+    /// Drops every piece of per-Account UI state kept outside `AppState`.
+    pub fn forget_account(&mut self, id: &AccountId) {
+        self.sign_in_required.remove(id);
+        self.org_icons.remove(id);
+        self.collapsed_channels.remove(id);
+        self.expanded_all_topics.remove(id);
+        self.muted_channels_expanded.remove(id);
+        self.sidebar_people_expanded.remove(id);
+        self.pending_uploads.retain(|u| u.account != *id);
+        self.open_foreign_spoilers.retain(|(acct, _, _)| acct != id);
     }
 
     /// Forgets every decoded image, the sizes of images, and why others do not load. Returns
@@ -2366,26 +2382,15 @@ impl PiluzViewState {
             .collect()
     }
 
-    fn picker_media(&self) -> BTreeSet<String> {
-        self.picker_media_urls().into_iter().collect()
-    }
-
     /// The images drawn beside the messages: those in the open emoji picker and the avatars of the
     /// Inbox's list. They are small, and no message on screen should push them out.
     fn media_outside_messages(&self) -> BTreeSet<String> {
-        let mut urls = self.picker_media();
+        let mut urls: BTreeSet<String> = self.picker_media_urls().into_iter().collect();
         urls.extend(self.dm_inbox_avatar_urls());
         urls
     }
 
     /// [`PiluzViewState::referenced_media_urls`], including the images dropped for the cap.
-    fn all_media_urls(&self) -> Vec<String> {
-        self.all_media_slots()
-            .into_iter()
-            .map(|(url, _)| url)
-            .collect()
-    }
-
     fn all_media_slots(&self) -> Vec<(String, MediaSlot)> {
         let mut out: Vec<(String, MediaSlot)> = Vec::new();
         let mut index: HashMap<String, usize> = HashMap::new();
@@ -3046,7 +3051,7 @@ mod tests {
         if let Some(picker) = &mut view.emoji_picker {
             picker.search.replace_text("shipit");
         }
-        let listed = view.picker_media();
+        let listed: BTreeSet<String> = view.picker_media_urls().into_iter().collect();
         assert_eq!(listed, BTreeSet::from([emoji(0), emoji(1)]));
 
         view.insert_media(emoji(0), square(2048), 0);

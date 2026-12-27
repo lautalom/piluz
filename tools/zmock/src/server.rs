@@ -241,7 +241,7 @@ impl State {
             messages,
             next_message_id: next_message_id.max(1000),
             seed_events: if fixtures.events.is_empty() {
-                fixtures::canned_events()
+                Vec::new()
             } else {
                 fixtures.events
             },
@@ -524,7 +524,7 @@ impl State {
 
     /// The fault every request like this one gets at the moment, if any.
     fn standing_fault(&self, req: &Request) -> Option<Fault> {
-        let long_poll = || req.method == "GET" && req.path == events_path() && !dont_block(req);
+        let long_poll = || req.method == "GET" && req.path == EVENTS_PATH && !dont_block(req);
         self.blackout
             .clone()
             .or_else(|| self.long_poll_fault.clone().filter(|_| long_poll()))
@@ -540,7 +540,7 @@ impl State {
                 .is_none_or(|prefix| path.starts_with(prefix));
             let kind_ok = match rule.fault {
                 Fault::OutOfOrderEvents => false,
-                Fault::BadEventQueueId => method == "GET" && path == events_path(),
+                Fault::BadEventQueueId => method == "GET" && path == EVENTS_PATH,
                 _ => true,
             };
             path_ok && kind_ok
@@ -1013,9 +1013,7 @@ impl Queue {
     }
 }
 
-fn events_path() -> &'static str {
-    "/api/v1/events"
-}
+const EVENTS_PATH: &str = "/api/v1/events";
 
 fn message_id(message: &Value) -> u64 {
     message.get("id").and_then(Value::as_u64).unwrap_or(0)
@@ -1183,7 +1181,7 @@ impl Shared {
         let resp = match (method, path) {
             ("GET", "/api/v1/server_settings") => self.server_settings(),
             ("POST", "/api/v1/fetch_api_key") => self.fetch_api_key(req),
-            ("GET", "/api/v1/events") => return self.get_events(req).await,
+            ("GET", EVENTS_PATH) => return self.get_events(req).await,
             (_, p) if p.starts_with("/user_uploads/") || p.starts_with("/user_avatars/") => {
                 if method == "GET" {
                     self.download(req)
@@ -1208,7 +1206,7 @@ impl Shared {
                 }
                 match (method, path) {
                     ("POST", "/api/v1/register") => self.register(),
-                    ("DELETE", "/api/v1/events") => self.delete_queue(req),
+                    ("DELETE", EVENTS_PATH) => self.delete_queue(req),
                     ("GET", "/api/v1/messages") => self.get_messages(req),
                     ("POST", "/api/v1/messages") => self.send_message(req),
                     ("POST", "/api/v1/user_uploads") => self.upload_file(req),
@@ -1458,34 +1456,56 @@ impl Shared {
         }
     }
 
-    fn get_messages(&self, req: &Request) -> Response {
+    fn parse_narrow_window(
+        req: &Request,
+    ) -> Result<(Vec<Value>, String, bool, usize, usize), Response> {
         let num = |name: &str| -> usize {
             req.param(name)
                 .and_then(|v| v.parse().ok())
                 .unwrap_or_default()
         };
-        let (num_before, num_after) = (num("num_before"), num("num_after"));
-        let include_anchor = req.param("include_anchor").as_deref() != Some("false");
-        let narrow = match parse_narrow(req) {
-            Ok(narrow) => narrow,
-            Err(resp) => return resp,
-        };
+        let narrow = parse_narrow(req)?;
         let anchor = req.param("anchor").unwrap_or_else(|| "newest".to_owned());
-        let st = self.lock();
+        let include_anchor = req.param("include_anchor").as_deref() != Some("false");
+        Ok((
+            narrow,
+            anchor,
+            include_anchor,
+            num("num_before"),
+            num("num_after"),
+        ))
+    }
+
+    fn narrow_window<'a>(
+        st: &'a State,
+        narrow: &[Value],
+        anchor: &str,
+        include_anchor: bool,
+        num_before: usize,
+        num_after: usize,
+    ) -> Window<'a> {
         let me = st.config.user_id;
         let matching: Vec<&Value> = st
             .messages
             .iter()
             .filter(|m| narrow.iter().all(|term| matches_term(m, term, me)))
             .collect();
-        let win = window(&matching, &anchor, include_anchor, num_before, num_after);
-        let (out, anchor_msg, found_oldest, found_newest) =
-            (win.out, win.anchor_msg, win.found_oldest, win.found_newest);
+        window(&matching, anchor, include_anchor, num_before, num_after)
+    }
+
+    fn get_messages(&self, req: &Request) -> Response {
+        let (narrow, anchor, include_anchor, num_before, num_after) =
+            match Self::parse_narrow_window(req) {
+                Ok(parsed) => parsed,
+                Err(resp) => return resp,
+            };
+        let st = self.lock();
+        let win = Self::narrow_window(&st, &narrow, &anchor, include_anchor, num_before, num_after);
         ok_json(json!({
-            "messages": out,
-            "found_anchor": anchor_msg.is_some(),
-            "found_oldest": found_oldest,
-            "found_newest": found_newest,
+            "messages": win.out,
+            "found_anchor": win.anchor_msg.is_some(),
+            "found_oldest": win.found_oldest,
+            "found_newest": win.found_newest,
             "history_limited": false,
         }))
     }
@@ -1502,9 +1522,7 @@ impl Shared {
         let st = self.lock();
         let mut topics: Vec<(String, u64)> = Vec::new();
         for m in &st.messages {
-            if m.get("type").and_then(Value::as_str) == Some("private")
-                || m.get("stream_id").and_then(Value::as_u64) != Some(stream_id)
-            {
+            if is_direct(m) || m.get("stream_id").and_then(Value::as_u64) != Some(stream_id) {
                 continue;
             }
             let mut name = m
@@ -1606,38 +1624,21 @@ impl Shared {
     /// `POST /messages/flags/narrow`: applies `op` for `flag` to the window of matching
     /// messages around `anchor`.
     fn update_flags_for_narrow(&self, req: &Request) -> Response {
-        let num = |name: &str| -> usize {
-            req.param(name)
-                .and_then(|v| v.parse().ok())
-                .unwrap_or_default()
-        };
         let op = req.param("op").unwrap_or_default();
         let flag = req.param("flag").unwrap_or_default();
         if !matches!(op.as_str(), "add" | "remove") || flag.is_empty() {
             return error_json(400, "BAD_REQUEST", "Invalid flag operation");
         }
-        let include_anchor = req.param("include_anchor").as_deref() != Some("false");
-        let narrow = match parse_narrow(req) {
-            Ok(narrow) => narrow,
-            Err(resp) => return resp,
-        };
-        let anchor = req.param("anchor").unwrap_or_else(|| "newest".to_owned());
+        let (narrow, anchor, include_anchor, num_before, num_after) =
+            match Self::parse_narrow_window(req) {
+                Ok(parsed) => parsed,
+                Err(resp) => return resp,
+            };
         let add = op == "add";
         let mut st = self.lock();
-        let me = st.config.user_id;
         let (processed, found_oldest, found_newest) = {
-            let matching: Vec<&Value> = st
-                .messages
-                .iter()
-                .filter(|m| narrow.iter().all(|term| matches_term(m, term, me)))
-                .collect();
-            let win = window(
-                &matching,
-                &anchor,
-                include_anchor,
-                num("num_before"),
-                num("num_after"),
-            );
+            let win =
+                Self::narrow_window(&st, &narrow, &anchor, include_anchor, num_before, num_after);
             let ids: Vec<u64> = win.out.iter().map(|m| message_id(m)).collect();
             (ids, win.found_oldest, win.found_newest)
         };
@@ -2377,7 +2378,7 @@ fn matches_term(message: &Value, term: &Value, me: u64) -> bool {
         }
         _ => return false,
     };
-    let is_private = message.get("type").and_then(Value::as_str) == Some("private");
+    let is_private = is_direct(message);
     let str_field = |name: &str| message.get(name).and_then(Value::as_str).unwrap_or("");
     let content = str_field("content");
     let stream_id = message.get("stream_id").and_then(Value::as_u64);

@@ -137,6 +137,18 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Creates `dir` (and any missing parents), owner-only (`0o700`) on Unix.
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
 /// Replaces `path` with `bytes`: writes an owner-only temporary file next to it, syncs it, and
 /// renames it over `path`. Creates the parent directory if it is missing, owner-only (`0o700`) on
 /// Unix. On failure the temporary file is removed and `path` is left as it was.
@@ -145,14 +157,7 @@ pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> 
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(dir)?;
+    create_private_dir(dir)?;
     let (temp, mut file) = create_private_temp(dir, "piluz-write", ".tmp")?;
     let guard = TempFileGuard::new(temp.clone());
     file.write_all(bytes)?;

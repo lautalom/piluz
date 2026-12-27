@@ -23,10 +23,6 @@ impl SecretString {
     pub fn expose_secret(&self) -> &str {
         &self.0
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
 }
 
 impl From<String> for SecretString {
@@ -64,10 +60,8 @@ impl<'de> Deserialize<'de> for SecretString {
 /// `url` for `Debug` output: `[REDACTED]` when it carries userinfo, a query, or a fragment, any
 /// of which can hold a secret, and the URL itself otherwise.
 pub(crate) fn debug_url(url: &Url) -> &str {
-    let has_secret_part = !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some();
+    let has_secret_part =
+        crate::realm_url::has_userinfo(url) || url.query().is_some() || url.fragment().is_some();
     if has_secret_part {
         REDACTED
     } else {

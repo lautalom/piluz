@@ -3,20 +3,20 @@
 
 use rune::{
     Align, Color, Direction, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text,
-    text_input,
 };
 use zmodel::{ActiveView, UiAction};
 
 use crate::composer::action_button;
 use crate::i18n::{Tr, t};
-use crate::org_switcher::toggle_org_switcher;
 use crate::shortcuts::{
-    self, ArrowKey, SEARCH_INPUT, SHORTCUTS, ShortcutAction, ShortcutKeys, account_chord,
-    is_switcher_chord, modifier_name, select_account,
+    self, ArrowKey, SEARCH_INPUT, SHORTCUTS, ShortcutKeys, handle_global_chord, modifier_name,
 };
 use crate::state::{HasViewState, MessageRow, PiluzViewState, UnreadRow};
-use crate::theme::{BODY, HEADING, MONO, Palette, SMALL, TITLE};
-use crate::view::{leave_for, open_conversation, push_action, unread_badge, with_unread};
+use crate::theme::{BODY, MONO, Palette, SMALL, TITLE};
+use crate::view::{
+    dialog_header, leave_for, modal_backdrop, modal_card, open_conversation, push_action,
+    single_line_input, unread_badge, with_unread,
+};
 
 /// One of the view rows. `a11y` is its accessible name: `label`, then what `badge`
 /// counts.
@@ -246,6 +246,8 @@ pub(crate) fn pane_message(p: &Palette, key: &'static str, title: &str, body: &s
         .key(key)
         .grow(1.0)
         .min_h(0.0)
+        .w_full()
+        .px(16.0)
         .center()
         .gap(8.0)
         .child(
@@ -257,7 +259,8 @@ pub(crate) fn pane_message(p: &Palette, key: &'static str, title: &str, body: &s
         .child(
             text(body.to_owned())
                 .key("body")
-                .w(360.0)
+                .w_full()
+                .max_w(360.0)
                 .wrap()
                 .align(Align::Center)
                 .font(BODY)
@@ -494,25 +497,23 @@ pub(crate) fn search_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El
         .gap(4.0)
         .center_y()
         .child(
-            text_input(&v.search, BODY)
-                .key(SEARCH_INPUT)
-                .single_line()
-                .label(t!(tr, "search.label"))
-                .placeholder(t!(tr, "search.placeholder"), p.text_faint)
-                .help(t!(tr, "search.help"))
-                .dir(Direction::Auto)
-                .color(p.text)
-                .grow(1.0)
-                .min_w(0.0)
-                .h(30.0)
-                .px(8.0)
-                .align_y(Align::Center)
-                .radius(6.0)
-                .fill(p.raised)
-                .border(1.0, Color::TRANSPARENT)
-                .focus_border(p.accent)
-                .on_edit(search_text::<S>)
-                .on_submit(submit_search::<S>),
+            single_line_input(
+                p,
+                &v.search,
+                BODY,
+                SEARCH_INPUT,
+                t!(tr, "search.label"),
+                t!(tr, "search.placeholder"),
+            )
+            .help(t!(tr, "search.help"))
+            .grow(1.0)
+            .min_w(0.0)
+            .h(30.0)
+            .px(8.0)
+            .radius(6.0)
+            .fill(p.raised)
+            .on_edit(search_text::<S>)
+            .on_submit(submit_search::<S>),
         )
         .children(clear)
 }
@@ -551,12 +552,8 @@ pub(crate) fn toggle_button(p: &Palette, key: &'static str, label: &str, on: boo
 
 /// Escape and `?` close the help overlay. It is the topmost key layer while open.
 fn help_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if let Some(index) = account_chord(ev) {
-        return select_account(s.view_state_mut(), index);
-    }
-    if is_switcher_chord(ev) {
-        toggle_org_switcher(s.view_state_mut(), tx, true);
-        return true;
+    if let Some(handled) = handle_global_chord(s.view_state_mut(), ev, tx) {
+        return handled;
     }
     let close = match &ev.key {
         Key::Escape => true,
@@ -597,26 +594,6 @@ fn shortcut_keys(tr: Tr, keys: ShortcutKeys) -> String {
     }
 }
 
-fn shortcut_action(tr: Tr, action: ShortcutAction) -> &'static str {
-    match action {
-        ShortcutAction::SwitchOrg => t!(tr, "shortcut.switch_org"),
-        ShortcutAction::OrgSwitcher => t!(tr, "shortcut.org_switcher"),
-        ShortcutAction::Inbox => t!(tr, "shortcut.inbox"),
-        ShortcutAction::Unread => t!(tr, "shortcut.unread"),
-        ShortcutAction::Feed => t!(tr, "shortcut.feed"),
-        ShortcutAction::Starred => t!(tr, "shortcut.starred"),
-        ShortcutAction::Mentions => t!(tr, "shortcut.mentions"),
-        ShortcutAction::Search => t!(tr, "shortcut.search"),
-        ShortcutAction::Next => t!(tr, "shortcut.next"),
-        ShortcutAction::Previous => t!(tr, "shortcut.previous"),
-        ShortcutAction::Reply => t!(tr, "shortcut.reply"),
-        ShortcutAction::NewTopic => t!(tr, "shortcut.new_topic"),
-        ShortcutAction::Mute => t!(tr, "shortcut.mute"),
-        ShortcutAction::Help => t!(tr, "shortcut.help"),
-        ShortcutAction::Escape => t!(tr, "shortcut.escape"),
-    }
-}
-
 /// The keyboard shortcuts overlay.
 pub(crate) fn shortcuts_help<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
@@ -635,7 +612,7 @@ pub(crate) fn shortcuts_help<S: HasViewState>(p: &Palette, v: &PiluzViewState) -
                     .w(150.0),
             )
             .child(
-                text(shortcut_action(tr, *what))
+                text(tr.text(*what))
                     .key("what")
                     .font(BODY)
                     .color(p.text_muted)
@@ -645,47 +622,23 @@ pub(crate) fn shortcuts_help<S: HasViewState>(p: &Palette, v: &PiluzViewState) -
             )
     });
     let close = |s: &mut S| s.view_state_mut().show_shortcuts_help = false;
-    el().key("shortcuts-backdrop")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .center()
-        .fill(Color::BLACK.alpha(0.4))
-        .child(
-            col()
-                .key("shortcuts-help")
-                .role("dialog")
-                .label(t!(tr, "help.title"))
-                .modal(true, close)
-                .key_layer(help_key::<S>)
-                .w(440.0)
-                .padding(20.0)
-                .gap(8.0)
-                .radius(10.0)
-                .fill(p.sidebar)
-                .border(1.0, p.hairline)
-                .child(
-                    row()
-                        .key("header")
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .child(
-                            text(t!(tr, "help.title"))
-                                .key("title")
-                                .font(HEADING)
-                                .color(p.text),
-                        )
-                        .child(
-                            action_button(
-                                p,
-                                "close",
-                                t!(tr, "help.close"),
-                                t!(tr, "help.close_label"),
-                            )
-                            .on_press(close),
-                        ),
-                )
-                .children(rows),
+    modal_backdrop("shortcuts-backdrop").child(
+        modal_card(
+            p,
+            "shortcuts-help",
+            t!(tr, "help.title"),
+            8.0,
+            close,
+            help_key::<S>,
         )
+        .w(440.0)
+        .child(dialog_header(
+            p,
+            t!(tr, "help.title"),
+            action_button(p, "close", t!(tr, "help.close"), t!(tr, "help.close_label"))
+                .on_press(close),
+            false,
+        ))
+        .children(rows),
+    )
 }

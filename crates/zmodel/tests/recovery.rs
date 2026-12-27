@@ -3,13 +3,16 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+mod common;
+
+use common::BaseClient;
 use serde_json::{Value, json};
-use zapi::{Anchor, MessageDestination, MessageDto, RegisterResponse, ZulipEventEnvelope};
+use zapi::{Anchor, MessageDestination, MessageDto};
 use zmodel::{
-    AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionChanged, ConnectionState,
-    ConversationKey, DraftKey, DraftText, Effect, HISTORY_PAGE, HistoryLoaded,
-    MESSAGE_WINDOW_CAPACITY, MessageId, ModelInput, QueueReset, SendFinished, SendState,
-    SidebarChange, UiAction, UserId, VisibilityPolicy, WidgetView, reduce,
+    AccountId, ActiveView, ChannelId, ConnectionChanged, ConnectionState, ConversationKey,
+    DraftKey, DraftText, Effect, HISTORY_PAGE, HistoryLoaded, MESSAGE_WINDOW_CAPACITY, MessageId,
+    ModelInput, SendFinished, SendState, SidebarChange, UiAction, UserId, VisibilityPolicy,
+    WidgetView,
 };
 
 const REGISTER: &str = include_str!("../../../fixtures/zulip-13.5/register.json");
@@ -17,21 +20,24 @@ const REGISTER: &str = include_str!("../../../fixtures/zulip-13.5/register.json"
 const ME: u64 = 9;
 const GENERAL: u64 = 3;
 
-struct Client {
-    app: AppState,
-    next_event: i64,
+struct Client(BaseClient);
+
+impl std::ops::Deref for Client {
+    type Target = BaseClient;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Client {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl Client {
     fn new() -> Self {
-        let mut client = Self {
-            app: AppState {
-                accounts: vec![AccountState::new(id(), "https://chat.zune.test")],
-                active_account: Some(id()),
-                now_ms: 0,
-            },
-            next_event: 0,
-        };
+        let mut client = Self(BaseClient::new(id(), "https://chat.zune.test", 0));
         client.register(false, |_| {});
         client
     }
@@ -44,34 +50,18 @@ impl Client {
         client
     }
 
-    fn acct(&self) -> &AccountState {
-        &self.app.accounts[0]
-    }
-
-    fn run(&mut self, input: ModelInput) -> Vec<Effect> {
-        reduce(&mut self.app, input)
-    }
-
     fn ui(&mut self, action: UiAction) -> Vec<Effect> {
         self.run(ModelInput::Ui(action))
     }
 
-    fn event(&mut self, mut event: Value) -> Vec<Effect> {
-        self.next_event += 1;
-        event["id"] = json!(self.next_event);
-        let envelope: ZulipEventEnvelope = serde_json::from_value(event).expect("event");
-        self.run(ModelInput::Server(id(), envelope))
+    fn event(&mut self, event: Value) -> Vec<Effect> {
+        self.0.event(id(), event)
     }
 
     fn register(&mut self, planned: bool, edit: impl FnOnce(&mut Value)) -> Vec<Effect> {
         let mut raw: Value = serde_json::from_str(REGISTER).expect("fixture");
         edit(&mut raw);
-        let register: RegisterResponse = serde_json::from_value(raw).expect("register");
-        self.run(ModelInput::QueueReset(QueueReset {
-            account: id(),
-            register: Box::new(register),
-            planned_replacement: planned,
-        }))
+        self.register_value(id(), raw, planned)
     }
 
     fn connection(&mut self, state: ConnectionState) -> Vec<Effect> {

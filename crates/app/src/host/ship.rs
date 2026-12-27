@@ -19,7 +19,7 @@ use zplatform::{
 };
 use zui::{SsoMethodItem, UpdateInstall, UpdateNotice, UrlSchemeAction, normalize_server_url};
 
-use super::{AppHost, HostEvent, login_error, open_external, wake};
+use super::{AppHost, HostEvent, login_error, open_external, send_event};
 use crate::update_transport::{ReqwestUpdateTransport, github_release_redirect_hosts};
 use crate::url_scheme::{SchemeOwner, UrlSchemeController};
 use crate::{UPDATE_CHANNEL, resolve_update_notes_url, validate_realm_url};
@@ -367,13 +367,16 @@ impl AppHost {
                     .await
                     .map(|settings| settings.external_authentication_methods)
                     .map_err(|err| check_error(&err));
-                let _ = events.send(HostEvent::SsoChecked(SsoChecked {
-                    generation,
-                    requested,
-                    realm,
-                    result,
-                }));
-                wake(&waker);
+                send_event(
+                    &events,
+                    &waker,
+                    HostEvent::SsoChecked(SsoChecked {
+                        generation,
+                        requested,
+                        realm,
+                        result,
+                    }),
+                );
             });
         }
         true
@@ -557,8 +560,7 @@ impl AppHost {
                 owner: None,
                 message: Some(SCHEME_INTERRUPTED.to_owned()),
             });
-            let _ = events.send(HostEvent::SchemeUpdated(update));
-            wake(&waker);
+            send_event(&events, &waker, HostEvent::SchemeUpdated(update));
         });
         true
     }
@@ -642,8 +644,7 @@ impl AppHost {
             })
             .await;
             let result = done.unwrap_or_else(|_| Err("the check was interrupted".to_owned()));
-            let _ = events.send(HostEvent::UpdateChecked(result));
-            wake(&waker);
+            send_event(&events, &waker, HostEvent::UpdateChecked(result));
         });
     }
 
@@ -720,8 +721,7 @@ impl AppHost {
                 let done = tokio::task::spawn_blocking(move || updater.stage_update());
                 HostEvent::UpdateStaged(done.await.unwrap_or_else(|_| Err(interrupted())))
             };
-            let _ = events.send(event);
-            wake(&waker);
+            send_event(&events, &waker, event);
         });
         true
     }

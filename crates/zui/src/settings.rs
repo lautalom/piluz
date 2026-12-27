@@ -7,13 +7,14 @@
 use rune::{Color, Direction, El, Icon, ScrollSpec, col, el, icon, row, text};
 use zmodel::UiAction;
 
-use crate::channel_browser::dialog_header;
 use crate::composer::{action_button, small_button};
 use crate::i18n::{Tr, t};
 use crate::shortcuts::layer_key;
 use crate::state::{HasViewState, PiluzViewState, UrlSchemeAction};
 use crate::theme::{BODY, Palette, SECTION, SMALL};
-use crate::view::{push_action, update_button, update_notes_button};
+use crate::view::{
+    dialog_header, modal_backdrop, modal_card, push_action, update_button, update_notes_button,
+};
 
 /// A change to the settings Piluz keeps on this computer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -436,49 +437,32 @@ pub(crate) fn settings_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
     );
     let reading = v.active_account().map(|_| reading::<S>(p, v, tr));
     Some(
-        el().key("settings-backdrop")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .px(16.0)
-            .center()
-            .fill(Color::BLACK.alpha(0.4))
-            .child(
-                col()
-                    .key("settings")
-                    .role("dialog")
-                    .label(title)
-                    .modal(true, close)
-                    // The window's handlers do not run behind a modal.
-                    .key_layer(layer_key::<S>)
-                    .w_full()
-                    .max_w(460.0)
-                    .max_h_frac(0.92)
-                    .padding(20.0)
-                    .gap(12.0)
-                    .radius(10.0)
-                    .fill(p.sidebar)
-                    .border(1.0, p.hairline)
-                    .child(dialog_header(
-                        p,
-                        title,
-                        action_button(p, "settings-close", "×", t!(tr, "settings.close"))
-                            .on_press(close),
-                    ))
-                    .child(
-                        col()
-                            .key("settings-body")
-                            .w_full()
-                            .shrink()
-                            .min_h(0.0)
-                            .gap(16.0)
-                            .scroll(ScrollSpec::default())
-                            .child(notifications)
-                            .children(reading)
-                            .child(languages)
-                            .child(links::<S>(p, v))
-                            .child(about::<S>(p, v)),
-                    ),
-            ),
+        modal_backdrop("settings-backdrop").child(
+            modal_card(p, "settings", title, 12.0, close, layer_key::<S>)
+                .w_full()
+                .max_w(460.0)
+                .max_h_frac(0.92)
+                .child(dialog_header(
+                    p,
+                    title,
+                    action_button(p, "settings-close", "×", t!(tr, "settings.close"))
+                        .on_press(close),
+                    true,
+                ))
+                .child(
+                    col()
+                        .key("settings-body")
+                        .w_full()
+                        .shrink()
+                        .min_h(0.0)
+                        .gap(16.0)
+                        .scroll(ScrollSpec::default())
+                        .child(notifications)
+                        .children(reading)
+                        .child(languages)
+                        .child(links::<S>(p, v))
+                        .child(about::<S>(p, v)),
+                ),
+        ),
     )
 }

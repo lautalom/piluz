@@ -269,10 +269,6 @@ pub(crate) fn canned_messages() -> Vec<Value> {
     ]
 }
 
-pub(crate) fn canned_events() -> Vec<Value> {
-    Vec::new()
-}
-
 /// Deserializes each response into its `zapi` DTO. Returns one line per checked response.
 pub(crate) fn validate(
     server_settings: &Value,

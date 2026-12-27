@@ -11,7 +11,7 @@
 //! [`RuneUpdater::check_verified`]: super::RuneUpdater::check_verified
 
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use rune_update::SigningKeySet;
@@ -445,7 +445,8 @@ impl Installer<'_> {
         if !self.is_replaceable() {
             return Err(unavailable);
         }
-        create_private_dir(&updates)?;
+        crate::fsutil::create_private_dir(&updates)
+            .map_err(|e| super::io_error("creating the staging directory", &e))?;
         let store = Arc::new(SequenceStore {
             inner: FileUpdateStore::new(updates.join("updater-store.json")),
             state_path: self.config.state_path.clone(),
@@ -522,15 +523,4 @@ impl StagedInstall {
     pub fn is_ready(&self) -> bool {
         self.platform.has_staged()
     }
-}
-
-/// Creates `dir` with access for its owner only, as the installer requires.
-fn create_private_dir(dir: &Path) -> Result<(), PlatformError> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder
-        .create(dir)
-        .map_err(|e| super::io_error("creating the staging directory", &e))
 }

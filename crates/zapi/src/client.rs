@@ -101,32 +101,32 @@ static SHARED_MEDIA_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
 static LOOPBACK_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
 static LOOPBACK_MEDIA_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
 
-fn shared_http(realm: &Url) -> Result<reqwest::Client, ApiError> {
+fn cached_http(
+    realm: &Url,
+    loopback_slot: &OnceLock<reqwest::Client>,
+    shared_slot: &OnceLock<reqwest::Client>,
+    build: impl FnOnce(bool) -> Result<reqwest::Client, ApiError>,
+) -> Result<reqwest::Client, ApiError> {
     let loopback = is_loopback_host(realm);
-    let slot = if loopback {
-        &LOOPBACK_HTTP
-    } else {
-        &SHARED_HTTP
-    };
+    let slot = if loopback { loopback_slot } else { shared_slot };
     if let Some(client) = slot.get() {
         return Ok(client.clone());
     }
-    let built = build_http(loopback)?;
+    let built = build(loopback)?;
     Ok(slot.get_or_init(|| built).clone())
 }
 
+fn shared_http(realm: &Url) -> Result<reqwest::Client, ApiError> {
+    cached_http(realm, &LOOPBACK_HTTP, &SHARED_HTTP, build_http)
+}
+
 fn shared_media_http(realm: &Url) -> Result<reqwest::Client, ApiError> {
-    let loopback = is_loopback_host(realm);
-    let slot = if loopback {
-        &LOOPBACK_MEDIA_HTTP
-    } else {
-        &SHARED_MEDIA_HTTP
-    };
-    if let Some(client) = slot.get() {
-        return Ok(client.clone());
-    }
-    let built = build_media_http(loopback, MEDIA_READ_TIMEOUT, MEDIA_TRANSFER_TIMEOUT)?;
-    Ok(slot.get_or_init(|| built).clone())
+    cached_http(
+        realm,
+        &LOOPBACK_MEDIA_HTTP,
+        &SHARED_MEDIA_HTTP,
+        |loopback| build_media_http(loopback, MEDIA_READ_TIMEOUT, MEDIA_TRANSFER_TIMEOUT),
+    )
 }
 
 impl ZulipClient {
@@ -293,15 +293,29 @@ impl ZulipClient {
             .await
     }
 
+    async fn send_ok(&self, rb: RequestBuilder) -> Result<(), ApiError> {
+        let _: Ignored = self.send(rb).await?;
+        Ok(())
+    }
+
+    async fn set_reaction(
+        &self,
+        method: Method,
+        message_id: u64,
+        reaction: &ReactionRequest,
+    ) -> Result<(), ApiError> {
+        let path = format!("messages/{message_id}/reactions");
+        self.send_ok(self.authed(method, &path)?.form(&reaction.to_form()))
+            .await
+    }
+
     /// `DELETE /events`.
     pub async fn delete_queue(&self, queue_id: &str) -> Result<(), ApiError> {
-        let _: Ignored = self
-            .send(
-                self.authed(Method::DELETE, "events")?
-                    .form(&[("queue_id", queue_id)]),
-            )
-            .await?;
-        Ok(())
+        self.send_ok(
+            self.authed(Method::DELETE, "events")?
+                .form(&[("queue_id", queue_id)]),
+        )
+        .await
     }
 
     /// `GET /messages`.
@@ -353,17 +367,14 @@ impl ZulipClient {
         req: &UpdateMessageRequest,
     ) -> Result<(), ApiError> {
         let path = format!("messages/{message_id}");
-        let _: Ignored = self
-            .send(self.authed(Method::PATCH, &path)?.form(&req.to_form()))
-            .await?;
-        Ok(())
+        self.send_ok(self.authed(Method::PATCH, &path)?.form(&req.to_form()))
+            .await
     }
 
     /// `DELETE /messages/{id}`.
     pub async fn delete_message(&self, message_id: u64) -> Result<(), ApiError> {
         let path = format!("messages/{message_id}");
-        let _: Ignored = self.send(self.authed(Method::DELETE, &path)?).await?;
-        Ok(())
+        self.send_ok(self.authed(Method::DELETE, &path)?).await
     }
 
     /// `POST /messages/{id}/reactions`.
@@ -372,11 +383,7 @@ impl ZulipClient {
         message_id: u64,
         reaction: &ReactionRequest,
     ) -> Result<(), ApiError> {
-        let path = format!("messages/{message_id}/reactions");
-        let _: Ignored = self
-            .send(self.authed(Method::POST, &path)?.form(&reaction.to_form()))
-            .await?;
-        Ok(())
+        self.set_reaction(Method::POST, message_id, reaction).await
     }
 
     /// `DELETE /messages/{id}/reactions`.
@@ -385,14 +392,8 @@ impl ZulipClient {
         message_id: u64,
         reaction: &ReactionRequest,
     ) -> Result<(), ApiError> {
-        let path = format!("messages/{message_id}/reactions");
-        let _: Ignored = self
-            .send(
-                self.authed(Method::DELETE, &path)?
-                    .form(&reaction.to_form()),
-            )
-            .await?;
-        Ok(())
+        self.set_reaction(Method::DELETE, message_id, reaction)
+            .await
     }
 
     /// `POST /user_uploads` as multipart. The timeout grows with the size of `bytes`, so large
@@ -433,10 +434,7 @@ impl ZulipClient {
         let Ok(target) = realm.join(url) else {
             return false;
         };
-        if target.origin() != realm.origin()
-            || !target.username().is_empty()
-            || target.password().is_some()
-        {
+        if target.origin() != realm.origin() || crate::realm_url::has_userinfo(&target) {
             return false;
         }
         let path = target.path();
@@ -501,10 +499,7 @@ impl ZulipClient {
         let Ok(target) = Url::parse(url) else {
             return false;
         };
-        if !target.username().is_empty()
-            || target.password().is_some()
-            || target.host_str().is_none_or(str::is_empty)
-        {
+        if crate::realm_url::has_userinfo(&target) || target.host_str().is_none_or(str::is_empty) {
             return false;
         }
         match target.scheme() {
@@ -537,10 +532,8 @@ impl ZulipClient {
 
     /// `POST /typing`.
     pub async fn set_typing(&self, req: &TypingRequest) -> Result<(), ApiError> {
-        let _: Ignored = self
-            .send(self.authed(Method::POST, "typing")?.form(&req.to_form()))
-            .await?;
-        Ok(())
+        self.send_ok(self.authed(Method::POST, "typing")?.form(&req.to_form()))
+            .await
     }
 
     /// `POST /users/me/presence`. Only for human users: the server answers bots with an error.
@@ -567,10 +560,8 @@ impl ZulipClient {
             ("op", op.as_str().to_owned()),
             ("flag", flag.to_owned()),
         ];
-        let _: Ignored = self
-            .send(self.authed(Method::POST, "messages/flags")?.form(&form))
-            .await?;
-        Ok(())
+        self.send_ok(self.authed(Method::POST, "messages/flags")?.form(&form))
+            .await
     }
 
     /// `POST /messages/flags/narrow`.
@@ -597,10 +588,8 @@ impl ZulipClient {
             ("topic", topic.to_owned()),
             ("visibility_policy", visibility_policy.to_string()),
         ];
-        let _: Ignored = self
-            .send(self.authed(Method::POST, "user_topics")?.form(&form))
-            .await?;
-        Ok(())
+        self.send_ok(self.authed(Method::POST, "user_topics")?.form(&form))
+            .await
     }
 
     /// `POST /users/me/subscriptions`: subscribes the user to the Channel called `name`. The
@@ -612,25 +601,21 @@ impl ZulipClient {
             // Channel under `unauthorized`.
             ("authorization_errors_fatal", "true".to_owned()),
         ];
-        let _: Ignored = self
-            .send(
-                self.authed(Method::POST, "users/me/subscriptions")?
-                    .form(&form),
-            )
-            .await?;
-        Ok(())
+        self.send_ok(
+            self.authed(Method::POST, "users/me/subscriptions")?
+                .form(&form),
+        )
+        .await
     }
 
     /// `DELETE /users/me/subscriptions`: unsubscribes the user from the Channel called `name`.
     pub async fn unsubscribe_channel(&self, name: &str) -> Result<(), ApiError> {
         let form = [("subscriptions", json!([name]).to_string())];
-        let _: Ignored = self
-            .send(
-                self.authed(Method::DELETE, "users/me/subscriptions")?
-                    .form(&form),
-            )
-            .await?;
-        Ok(())
+        self.send_ok(
+            self.authed(Method::DELETE, "users/me/subscriptions")?
+                .form(&form),
+        )
+        .await
     }
 
     /// `POST /users/me/subscriptions/properties`: mutes or unmutes a Channel the user is
@@ -638,13 +623,11 @@ impl ZulipClient {
     pub async fn set_channel_muted(&self, channel_id: u64, muted: bool) -> Result<(), ApiError> {
         let data = json!([{"stream_id": channel_id, "property": "is_muted", "value": muted}]);
         let form = [("subscription_data", data.to_string())];
-        let _: Ignored = self
-            .send(
-                self.authed(Method::POST, "users/me/subscriptions/properties")?
-                    .form(&form),
-            )
-            .await?;
-        Ok(())
+        self.send_ok(
+            self.authed(Method::POST, "users/me/subscriptions/properties")?
+                .form(&form),
+        )
+        .await
     }
 
     /// `POST /submessage` for poll and todo widgets. `content` is a JSON string.
@@ -659,10 +642,8 @@ impl ZulipClient {
             ("msg_type", msg_type.to_owned()),
             ("content", content.to_owned()),
         ];
-        let _: Ignored = self
-            .send(self.authed(Method::POST, "submessage")?.form(&form))
-            .await?;
-        Ok(())
+        self.send_ok(self.authed(Method::POST, "submessage")?.form(&form))
+            .await
     }
 }
 

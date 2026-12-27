@@ -357,6 +357,64 @@ enum HostEvent {
     UpdateApplied(Result<(), PlatformError>),
 }
 
+struct WakeupTimer<T> {
+    scheduled: Option<(T, tokio::task::AbortHandle)>,
+}
+
+impl<T: PartialEq> WakeupTimer<T> {
+    fn new() -> Self {
+        Self { scheduled: None }
+    }
+
+    fn cancel(&mut self) {
+        if let Some((_, handle)) = self.scheduled.take() {
+            handle.abort();
+        }
+    }
+
+    fn is_armed(&self, deadline: &T) -> bool {
+        self.scheduled
+            .as_ref()
+            .is_some_and(|(scheduled, handle)| scheduled == deadline && !handle.is_finished())
+    }
+
+    fn arm_after(
+        &mut self,
+        key: T,
+        delay: Duration,
+        runtime: Option<&tokio::runtime::Runtime>,
+        waker: &Option<Waker>,
+    ) {
+        let (Some(runtime), Some(waker)) = (runtime, waker) else {
+            return;
+        };
+        let waker = Some(waker.clone());
+        let task = runtime.spawn(async move {
+            tokio::time::sleep(delay).await;
+            wake(&waker);
+        });
+        self.scheduled = Some((key, task.abort_handle()));
+    }
+
+    fn arm_until(
+        &mut self,
+        key: T,
+        at: tokio::time::Instant,
+        runtime: Option<&tokio::runtime::Runtime>,
+        waker: &Option<Waker>,
+    ) {
+        let (Some(runtime), Some(waker)) = (runtime, waker) else {
+            return;
+        };
+        let waker = Some(waker.clone());
+        let task = runtime.spawn(async move {
+            tokio::time::sleep_until(at).await;
+            wake(&waker);
+        });
+        self.scheduled = Some((key, task.abort_handle()));
+    }
+}
+
 /// The state Rune runs: model, view projection, stores, and background work.
 ///
 /// Network and keychain work happen on a Tokio runtime started by [`AppHost::start_runtime`];
@@ -407,11 +465,11 @@ pub struct AppHost {
     started_at: Instant,
     /// The typing deadline (model time) the pending wakeup timer is set for, and the handle
     /// that cancels it.
-    typing_wakeup: Option<(u64, tokio::task::AbortHandle)>,
+    typing_wakeup: WakeupTimer<u64>,
     /// When to check next whether somebody on screen went idle or offline and how old the messages
     /// in the Inbox's list are, and the handle that cancels the timer for it. `None` while no
     /// connected Organization has presence and the Inbox is closed.
-    presence_wakeup: Option<(Instant, tokio::task::AbortHandle)>,
+    presence_wakeup: WakeupTimer<Instant>,
     presence_check_interval: Duration,
     /// How long after a passing failure an Organization's logo is asked for again.
     org_icon_retry_delay: Duration,
@@ -430,7 +488,7 @@ pub struct AppHost {
     pending_seen: Option<(AccountId, Vec<MessageId>, Instant)>,
     /// The debounce deadline the pending wakeup timer is set for, and the handle that
     /// cancels it.
-    seen_wakeup: Option<(Instant, tokio::task::AbortHandle)>,
+    seen_wakeup: WakeupTimer<Instant>,
     /// Replaces the OS opener for browser URLs.
     url_opener: Option<UrlOpener>,
     url_schemes: Option<Arc<dyn UrlSchemeController>>,
@@ -541,6 +599,111 @@ fn wake(waker: &Option<Waker>) {
     if let Some(w) = waker {
         w();
     }
+}
+
+pub(super) fn send_event<E>(tx: &mpsc::UnboundedSender<E>, waker: &Option<Waker>, event: E) {
+    if tx.send(event).is_ok() {
+        wake(waker);
+    }
+}
+
+pub(super) fn sanitize_image_bytes(bytes: Vec<u8>) -> Vec<u8> {
+    trim_png_trailing_bytes(sanitize_jpeg_empty_dht(bytes))
+}
+
+pub(super) fn read_media_cache(media: &MediaCache, url: &str) -> Option<Vec<u8>> {
+    match media.get(url) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!(error = %err, "media cache read failed");
+            None
+        }
+    }
+}
+
+fn open_account_stores(
+    data_dir: &Path,
+    id: &AccountId,
+) -> Result<(AccountStore, MediaCache), StoreError> {
+    let store = AccountStore::open(account_db_path(data_dir, id)?)?;
+    let media = MediaCache::open(data_dir, id)?;
+    Ok((store, media))
+}
+
+enum SimpleSignal {
+    Input(ModelInput),
+    Other(SyncSignal),
+}
+
+fn simple_signal_input(id: AccountId, signal: SyncSignal) -> SimpleSignal {
+    let input = match signal {
+        SyncSignal::SendFinished { key, result } => ModelInput::SendFinished(SendFinished {
+            account: id,
+            key,
+            result,
+        }),
+        SyncSignal::RawMessageLoaded { message_id, result } => ModelInput::RawMessageLoaded {
+            account: id,
+            message_id,
+            result,
+        },
+        SyncSignal::EditMessageFinished { message_id, result } => ModelInput::EditMessageFinished {
+            account: id,
+            message_id,
+            result,
+        },
+        SyncSignal::DeleteMessageFinished { message_id, result } => {
+            ModelInput::DeleteMessageFinished {
+                account: id,
+                message_id,
+                result,
+            }
+        }
+        SyncSignal::ReactionFinished { message_id, result } => ModelInput::ReactionFinished {
+            account: id,
+            message_id,
+            result,
+        },
+        SyncSignal::FileUploaded {
+            key,
+            filename,
+            result,
+        } => ModelInput::FileUploaded {
+            account: id,
+            key,
+            filename,
+            result,
+        },
+        SyncSignal::UserTopicUpdated {
+            channel_id,
+            topic,
+            previous_policy,
+            result,
+        } => ModelInput::TopicVisibilityUpdated {
+            account: id,
+            channel_id,
+            topic,
+            previous_policy,
+            result,
+        },
+        SyncSignal::ChannelMuteUpdated {
+            channel_id,
+            previous_muted,
+            result,
+        } => ModelInput::ChannelMuteUpdated {
+            account: id,
+            channel_id,
+            previous_muted,
+            result,
+        },
+        SyncSignal::SubmessagePosted { message_id, result } => ModelInput::SubmessagePosted {
+            account: id,
+            message_id,
+            result,
+        },
+        other => return SimpleSignal::Other(other),
+    };
+    SimpleSignal::Input(input)
 }
 
 /// The current time in milliseconds since the Unix epoch.
@@ -815,8 +978,7 @@ fn login_error(err: &ApiError) -> String {
             "This server is too old: feature level {found}. Piluz needs Zulip 9.0 or later \
              (feature level {minimum})."
         ),
-        ApiError::Unauthorized => "The server did not accept this email and API key.".to_owned(),
-        ApiError::Http { status: 401, .. } => {
+        ApiError::Unauthorized | ApiError::Http { status: 401, .. } => {
             "The server did not accept this email and API key.".to_owned()
         }
         // Transport errors can quote server text, so the message goes through the log
@@ -1031,8 +1193,8 @@ impl AppHost {
             picker_search: None,
             typed: TypedInput::default(),
             started_at: Instant::now(),
-            typing_wakeup: None,
-            presence_wakeup: None,
+            typing_wakeup: WakeupTimer::new(),
+            presence_wakeup: WakeupTimer::new(),
             presence_check_interval: DEFAULT_PRESENCE_CHECK_INTERVAL,
             org_icon_retry_delay: org_icon::RETRY_AFTER,
             notifier: Arc::new(MemoryNotifier::new()),
@@ -1042,7 +1204,7 @@ impl AppHost {
             window_focused: false,
             seen_debounce: DEFAULT_SEEN_DEBOUNCE,
             pending_seen: None,
-            seen_wakeup: None,
+            seen_wakeup: WakeupTimer::new(),
             url_opener: None,
             url_schemes: None,
             scheme_job_running: false,
@@ -1181,9 +1343,7 @@ impl AppHost {
         let events = self.events_tx.clone();
         let waker = self.waker.clone();
         zplatform::install_click_handler(move |link| {
-            if events.send(HostEvent::NotificationClicked(link)).is_ok() {
-                wake(&waker);
-            }
+            send_event(&events, &waker, HostEvent::NotificationClicked(link));
         });
     }
 
@@ -1243,9 +1403,7 @@ impl AppHost {
             return 0;
         };
         let id = entry.account_id.clone();
-        let opened = account_db_path(data_dir, &id)
-            .and_then(AccountStore::open)
-            .and_then(|store| Ok((store, MediaCache::open(data_dir, &id)?)));
+        let opened = open_account_stores(data_dir, &id);
         let mut acct = AccountState::new(id.clone(), entry.realm_url.clone());
         acct.user_id = Some(entry.user_id);
         acct.realm_icon_url = entry.realm_icon_url.clone();
@@ -1418,91 +1576,14 @@ impl AppHost {
         self.deferred_large_images.clear();
     }
 
-    /// The `m1-rich` scene: the rich-content demo Organization.
+    /// Loads one offline demo scene into the host.
     #[cfg(any(debug_assertions, test, feature = "scenes"))]
-    pub fn show_demo_rich(&mut self) {
+    pub fn load_demo_scene(&mut self, app_state: Option<AppState>, view: PiluzViewState) {
         self.reset_offline_scene();
-        self.app_state = zui::demo_app_state();
-        self.view = PiluzViewState::demo_rich();
-    }
-
-    /// The `m2-live` scene: the demo Organization with edits, reactions, and a typing user.
-    #[cfg(any(debug_assertions, test, feature = "scenes"))]
-    pub fn show_demo_live(&mut self) {
-        self.reset_offline_scene();
-        self.app_state = zui::demo_live_app_state();
-        self.view = PiluzViewState::demo_live();
-    }
-
-    /// The `m3-write` scene: the demo Organization with a multi-line Draft, custom emoji,
-    /// and the write controls.
-    #[cfg(any(debug_assertions, test, feature = "scenes"))]
-    pub fn show_demo_write(&mut self) {
-        self.reset_offline_scene();
-        self.app_state = zui::demo_write_app_state();
-        self.view = PiluzViewState::demo_write();
-    }
-
-    /// The `m4-daily` scene: two Organizations, virtual views, a starred message with display
-    /// math, and an unread mention.
-    #[cfg(any(debug_assertions, test, feature = "scenes"))]
-    pub fn show_demo_daily_driver(&mut self) {
-        self.reset_offline_scene();
-        self.app_state = zui::demo_daily_driver_app_state();
-        self.view = PiluzViewState::demo_daily_driver();
-    }
-
-    /// The `dm-inbox` scene: the Inbox with a Direct Message open, avatars, and logos.
-    #[cfg(any(debug_assertions, test, feature = "scenes"))]
-    pub fn show_demo_dm_inbox(&mut self) {
-        self.reset_offline_scene();
-        self.app_state = zui::demo_dm_inbox_app_state();
-        self.view = PiluzViewState::demo_dm_inbox();
-    }
-
-    /// The `signed-out` scene: saved messages of an Organization whose sign-in is gone.
-    #[cfg(any(debug_assertions, test, feature = "scenes"))]
-    pub fn show_demo_signed_out(&mut self) {
-        self.reset_offline_scene();
-        self.view = PiluzViewState::demo_signed_out();
-    }
-
-    /// The `dm-inbox-empty` scene: the Inbox with no Direct Message open.
-    #[cfg(any(debug_assertions, test, feature = "scenes"))]
-    pub fn show_demo_dm_inbox_empty(&mut self) {
-        self.reset_offline_scene();
-        self.view = PiluzViewState::demo_dm_inbox_empty();
-    }
-
-    /// The `sidebar-channels` scene: a Topic open beside Channels with many Topics, some muted.
-    #[cfg(any(debug_assertions, test, feature = "scenes"))]
-    pub fn show_demo_channels(&mut self) {
-        self.reset_offline_scene();
-        self.app_state = zui::demo_channels_app_state();
-        self.view = PiluzViewState::demo_channels();
-    }
-
-    /// The `channel-browser` scene: "Browse channels", asking about a private Channel.
-    #[cfg(any(debug_assertions, test, feature = "scenes"))]
-    pub fn show_demo_channel_browser(&mut self) {
-        self.reset_offline_scene();
-        self.app_state = zui::demo_channels_app_state();
-        self.view = PiluzViewState::demo_channel_browser();
-    }
-
-    /// The `settings` scene: the Settings dialog.
-    #[cfg(any(debug_assertions, test, feature = "scenes"))]
-    pub fn show_demo_settings(&mut self) {
-        self.reset_offline_scene();
-        self.app_state = zui::demo_channels_app_state();
-        self.view = PiluzViewState::demo_settings();
-    }
-
-    /// The `unread` scene: the Unread view.
-    #[cfg(any(debug_assertions, test, feature = "scenes"))]
-    pub fn show_demo_unread(&mut self) {
-        self.reset_offline_scene();
-        self.view = PiluzViewState::demo_unread();
+        if let Some(state) = app_state {
+            self.app_state = state;
+        }
+        self.view = view;
     }
 
     /// The `login` scene: no Organization, login form open.
@@ -1516,16 +1597,13 @@ impl AppHost {
     /// methods, and an update notice.
     #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_login_sso(&mut self) {
-        self.reset_offline_scene();
-        self.view = PiluzViewState::demo_login_sso();
+        self.load_demo_scene(None, PiluzViewState::demo_login_sso());
     }
 
     /// The `m5-rtl` scene: a demo Organization drawn in Arabic, right to left.
     #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_rtl(&mut self) {
-        self.reset_offline_scene();
-        self.app_state = zui::demo_rtl_app_state();
-        self.view = PiluzViewState::demo_rtl();
+        self.load_demo_scene(Some(zui::demo_rtl_app_state()), PiluzViewState::demo_rtl());
     }
 
     /// Starts background work: the Tokio runtime, image decoding (when `waker` is given),
@@ -1577,8 +1655,7 @@ impl AppHost {
             let waker = self.waker.clone();
             runtime.spawn(async move {
                 let unavailable = |account: AccountId, reason: SignInReason| {
-                    let _ = events.send(HostEvent::CredentialsUnavailable { account, reason });
-                    wake(&waker);
+                    send_event(&events, &waker, HostEvent::CredentialsUnavailable { account, reason });
                 };
                 let key = account.0.clone();
                 let loaded = tokio::task::spawn_blocking(move || {
@@ -1615,10 +1692,7 @@ impl AppHost {
                         })
                     });
                 match client {
-                    Ok(client) => {
-                        let _ = events.send(HostEvent::ClientReady { account, client });
-                        wake(&waker);
-                    }
+                    Ok(client) => send_event(&events, &waker, HostEvent::ClientReady { account, client }),
                     // The keychain answered. A new sign-in replaces what cannot be used, such as
                     // a damaged URL.
                     Err(err) => {
@@ -1696,8 +1770,7 @@ impl AppHost {
     fn tick(&mut self, now_ms: u64) -> bool {
         let now_ms = now_ms.max(self.app_state.now_ms);
         let before = typing_entries(&self.app_state);
-        let fx = reduce(&mut self.app_state, ModelInput::Tick { now_ms });
-        self.run_effects(fx);
+        self.reduce_and_run(ModelInput::Tick { now_ms });
         typing_entries(&self.app_state) != before
     }
 
@@ -1709,15 +1782,13 @@ impl AppHost {
     fn schedule_typing_wakeup(&mut self) {
         let deadline = earliest_typing_expiry(&self.app_state);
         // A finished timer for the same deadline was capped short of it, so it is re-armed.
-        if let (Some(deadline), Some((scheduled, handle))) = (deadline, &self.typing_wakeup)
-            && deadline == *scheduled
-            && !handle.is_finished()
+        if let Some(deadline) = deadline
+            && self.typing_wakeup.is_armed(&deadline)
         {
             return;
         }
-        self.cancel_typing_wakeup();
-        let (Some(deadline), Some(runtime), Some(waker)) = (deadline, &self.runtime, &self.waker)
-        else {
+        self.typing_wakeup.cancel();
+        let Some(deadline) = deadline else {
             return;
         };
         // Measured against the real clock, plus 1 ms so the tick after the wakeup is past
@@ -1727,18 +1798,12 @@ impl AppHost {
             .saturating_sub(elapsed_ms(self.started_at))
             .saturating_add(1)
             .min(MAX_TYPING_WAKEUP_MS);
-        let waker = Some(waker.clone());
-        let task = runtime.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
-            wake(&waker);
-        });
-        self.typing_wakeup = Some((deadline, task.abort_handle()));
-    }
-
-    fn cancel_typing_wakeup(&mut self) {
-        if let Some((_, handle)) = self.typing_wakeup.take() {
-            handle.abort();
-        }
+        self.typing_wakeup.arm_after(
+            deadline,
+            Duration::from_millis(delay),
+            self.runtime.as_ref(),
+            &self.waker,
+        );
     }
 
     /// Records the local calendar day. Returns whether it changed since the last poll, in which
@@ -1862,7 +1927,7 @@ impl AppHost {
     /// caller has advanced the model clock.
     fn presence_went_stale(&mut self) -> bool {
         let due = |(at, _): &mut (Instant, tokio::task::AbortHandle)| Instant::now() >= *at;
-        self.presence_wakeup.take_if(due).is_some()
+        self.presence_wakeup.scheduled.take_if(due).is_some()
             && (self.inbox_is_open() || self.view.presence_status_changed(&self.app_state))
     }
 
@@ -1892,29 +1957,19 @@ impl AppHost {
         let shows_presence =
             |a: &AccountState| a.connection == ConnectionState::Connected && !a.presence_disabled;
         if !self.inbox_is_open() && !self.app_state.accounts.iter().any(shows_presence) {
-            self.cancel_presence_wakeup();
+            self.presence_wakeup.cancel();
             return;
         }
-        if self.presence_wakeup.is_some() {
+        if self.presence_wakeup.scheduled.is_some() {
             return;
         }
-        let (Some(runtime), Some(waker)) = (&self.runtime, &self.waker) else {
-            return;
-        };
         let interval = self.presence_check_interval;
-        let due = Instant::now() + interval;
-        let waker = Some(waker.clone());
-        let task = runtime.spawn(async move {
-            tokio::time::sleep(interval).await;
-            wake(&waker);
-        });
-        self.presence_wakeup = Some((due, task.abort_handle()));
-    }
-
-    fn cancel_presence_wakeup(&mut self) {
-        if let Some((_, handle)) = self.presence_wakeup.take() {
-            handle.abort();
-        }
+        self.presence_wakeup.arm_after(
+            Instant::now() + interval,
+            interval,
+            self.runtime.as_ref(),
+            &self.waker,
+        );
     }
 
     fn handle_event(&mut self, event: HostEvent) -> bool {
@@ -2070,13 +2125,16 @@ impl AppHost {
             let task_key = key.clone();
             runtime.spawn_blocking(move || {
                 let result = read_upload(&path, max_bytes, limit_mib);
-                let _ = events.send(HostEvent::FileRead {
-                    account,
-                    key: task_key,
-                    filename,
-                    result,
-                });
-                wake(&waker);
+                send_event(
+                    &events,
+                    &waker,
+                    HostEvent::FileRead {
+                        account,
+                        key: task_key,
+                        filename,
+                        result,
+                    },
+                );
             });
             self.reduce_and_run(ModelInput::UploadStarted {
                 account: id.clone(),
@@ -2107,6 +2165,13 @@ impl AppHost {
                     .account(id)
                     .map(|a| (a.unread.total_unread_count(), a.realm_name.clone()))
                     != rail_before.as_ref().and_then(Clone::clone)
+        };
+        let signal = match simple_signal_input(id.clone(), signal) {
+            SimpleSignal::Input(input) => {
+                self.reduce_and_run(input);
+                return true;
+            }
+            SimpleSignal::Other(signal) => signal,
         };
         match signal {
             SyncSignal::Registered {
@@ -2312,59 +2377,6 @@ impl AppHost {
                 tracing::warn!(account = %id, error = %summary, "sync error");
                 false
             }
-            SyncSignal::SendFinished { key, result } => {
-                self.reduce_and_run(ModelInput::SendFinished(SendFinished {
-                    account: id,
-                    key,
-                    result,
-                }));
-                true
-            }
-            SyncSignal::RawMessageLoaded { message_id, result } => {
-                self.reduce_and_run(ModelInput::RawMessageLoaded {
-                    account: id,
-                    message_id,
-                    result,
-                });
-                true
-            }
-            SyncSignal::EditMessageFinished { message_id, result } => {
-                self.reduce_and_run(ModelInput::EditMessageFinished {
-                    account: id,
-                    message_id,
-                    result,
-                });
-                true
-            }
-            SyncSignal::DeleteMessageFinished { message_id, result } => {
-                self.reduce_and_run(ModelInput::DeleteMessageFinished {
-                    account: id,
-                    message_id,
-                    result,
-                });
-                true
-            }
-            SyncSignal::ReactionFinished { message_id, result } => {
-                self.reduce_and_run(ModelInput::ReactionFinished {
-                    account: id,
-                    message_id,
-                    result,
-                });
-                true
-            }
-            SyncSignal::FileUploaded {
-                key,
-                filename,
-                result,
-            } => {
-                self.reduce_and_run(ModelInput::FileUploaded {
-                    account: id,
-                    key,
-                    filename,
-                    result,
-                });
-                true
-            }
             SyncSignal::FeedLoaded {
                 view,
                 generation,
@@ -2410,21 +2422,6 @@ impl AppHost {
                 }
                 true
             }
-            SyncSignal::UserTopicUpdated {
-                channel_id,
-                topic,
-                previous_policy,
-                result,
-            } => {
-                self.reduce_and_run(ModelInput::TopicVisibilityUpdated {
-                    account: id,
-                    channel_id,
-                    topic,
-                    previous_policy,
-                    result,
-                });
-                true
-            }
             SyncSignal::ChannelSubscriptionFinished {
                 channel_id,
                 subscribed,
@@ -2435,19 +2432,6 @@ impl AppHost {
                     account: id,
                     channel_id,
                     subscribed,
-                    result,
-                });
-                true
-            }
-            SyncSignal::ChannelMuteUpdated {
-                channel_id,
-                previous_muted,
-                result,
-            } => {
-                self.reduce_and_run(ModelInput::ChannelMuteUpdated {
-                    account: id,
-                    channel_id,
-                    previous_muted,
                     result,
                 });
                 true
@@ -2505,14 +2489,7 @@ impl AppHost {
                     });
                 is_active && (any_presence_diff || offset_changed)
             }
-            SyncSignal::SubmessagePosted { message_id, result } => {
-                self.reduce_and_run(ModelInput::SubmessagePosted {
-                    account: id,
-                    message_id,
-                    result,
-                });
-                true
-            }
+            _ => unreachable!("handled by simple_signal_input"),
         }
     }
 
@@ -2736,15 +2713,11 @@ impl AppHost {
             .iter()
             .max_by_key(|t| t.max_message_id)
             .map(|t| ConversationKey::channel_topic(channel_id, t.name.clone()));
-        let fx = reduce(
-            &mut self.app_state,
-            ModelInput::TopicsLoaded(TopicsLoaded {
-                account: id.clone(),
-                channel_id,
-                topics,
-            }),
-        );
-        self.run_effects(fx);
+        self.reduce_and_run(ModelInput::TopicsLoaded(TopicsLoaded {
+            account: id.clone(),
+            channel_id,
+            topics,
+        }));
         if let (Some(acct), Some(res)) = (self.app_state.account(id), self.accounts.get(id)) {
             let list = acct.topics.get(&channel_id).cloned().unwrap_or_default();
             if let Err(err) = res.store.queue_replace_channel_topics(channel_id, list) {
@@ -2792,25 +2765,27 @@ impl AppHost {
                         key: key.clone(),
                         request,
                     };
-                    if !self.send_command(&account, command) {
-                        self.reduce_and_run(ModelInput::SendFinished(SendFinished {
+                    self.send_or_fail(account, command, |account| {
+                        ModelInput::SendFinished(SendFinished {
                             account,
                             key,
                             result: Err(OFFLINE_WRITE.to_owned()),
-                        }));
-                    }
+                        })
+                    });
                 }
                 Effect::FetchRawMessage {
                     account,
                     message_id,
                 } => {
-                    if !self.send_command(&account, SyncCommand::FetchRawMessage { message_id }) {
-                        self.reduce_and_run(ModelInput::RawMessageLoaded {
+                    self.send_or_fail(
+                        account,
+                        SyncCommand::FetchRawMessage { message_id },
+                        |account| ModelInput::RawMessageLoaded {
                             account,
                             message_id,
                             result: Err(OFFLINE_WRITE.to_owned()),
-                        });
-                    }
+                        },
+                    );
                 }
                 Effect::EditMessage {
                     account,
@@ -2821,25 +2796,27 @@ impl AppHost {
                         message_id,
                         request,
                     };
-                    if !self.send_command(&account, command) {
-                        self.reduce_and_run(ModelInput::EditMessageFinished {
+                    self.send_or_fail(account, command, |account| {
+                        ModelInput::EditMessageFinished {
                             account,
                             message_id,
                             result: Err(OFFLINE_WRITE.to_owned()),
-                        });
-                    }
+                        }
+                    });
                 }
                 Effect::DeleteMessage {
                     account,
                     message_id,
                 } => {
-                    if !self.send_command(&account, SyncCommand::DeleteMessage { message_id }) {
-                        self.reduce_and_run(ModelInput::DeleteMessageFinished {
+                    self.send_or_fail(
+                        account,
+                        SyncCommand::DeleteMessage { message_id },
+                        |account| ModelInput::DeleteMessageFinished {
                             account,
                             message_id,
                             result: Err(OFFLINE_WRITE.to_owned()),
-                        });
-                    }
+                        },
+                    );
                 }
                 Effect::ToggleReaction {
                     account,
@@ -2852,13 +2829,11 @@ impl AppHost {
                         add,
                         request,
                     };
-                    if !self.send_command(&account, command) {
-                        self.reduce_and_run(ModelInput::ReactionFinished {
-                            account,
-                            message_id,
-                            result: Err(OFFLINE_WRITE.to_owned()),
-                        });
-                    }
+                    self.send_or_fail(account, command, |account| ModelInput::ReactionFinished {
+                        account,
+                        message_id,
+                        result: Err(OFFLINE_WRITE.to_owned()),
+                    });
                 }
                 Effect::SetTyping { account, request } => {
                     self.send_command(&account, SyncCommand::SetTyping { request });
@@ -2897,20 +2872,18 @@ impl AppHost {
                         channel_id,
                         allow_empty_topic_name,
                     };
-                    if !self.send_command(&account, command) {
-                        self.reduce_and_run(ModelInput::TopicsFailed {
-                            account,
-                            channel_id,
-                            error: OFFLINE_FETCH.to_owned(),
-                        });
-                    }
+                    self.send_or_fail(account, command, |account| ModelInput::TopicsFailed {
+                        account,
+                        channel_id,
+                        error: OFFLINE_FETCH.to_owned(),
+                    });
                 }
                 Effect::FetchRecentDms { account, query } => {
                     // The failure ends the wait, so the model stops keeping events to replay over
                     // a page that never comes.
-                    if !self.send_command(&account, SyncCommand::FetchRecentDms { query }) {
-                        self.reduce_and_run(ModelInput::RecentDmsFailed { account });
-                    }
+                    self.send_or_fail(account, SyncCommand::FetchRecentDms { query }, |account| {
+                        ModelInput::RecentDmsFailed { account }
+                    });
                 }
                 Effect::FetchMedia { account, url } => {
                     self.send_command(&account, SyncCommand::FetchMedia { url });
@@ -3051,14 +3024,12 @@ impl AppHost {
                         generation,
                         query,
                     };
-                    if !self.send_command(&account, command) {
-                        self.reduce_and_run(ModelInput::FeedFailed {
-                            account,
-                            view,
-                            generation,
-                            error: OFFLINE_FETCH.to_owned(),
-                        });
-                    }
+                    self.send_or_fail(account, command, |account| ModelInput::FeedFailed {
+                        account,
+                        view,
+                        generation,
+                        error: OFFLINE_FETCH.to_owned(),
+                    });
                 }
                 Effect::SearchLocal {
                     account,
@@ -3098,15 +3069,13 @@ impl AppHost {
                         op,
                         flag: flag.clone(),
                     };
-                    if !self.send_command(&account, command) {
-                        self.reduce_and_run(ModelInput::FlagsUpdated {
-                            account,
-                            ids: message_ids,
-                            flag,
-                            op,
-                            result: Err(OFFLINE_WRITE.to_owned()),
-                        });
-                    }
+                    self.send_or_fail(account, command, |account| ModelInput::FlagsUpdated {
+                        account,
+                        ids: message_ids,
+                        flag,
+                        op,
+                        result: Err(OFFLINE_WRITE.to_owned()),
+                    });
                 }
                 Effect::MarkFlagsForNarrow {
                     account,
@@ -3141,15 +3110,15 @@ impl AppHost {
                         policy,
                         previous_policy,
                     };
-                    if !self.send_command(&account, command) {
-                        self.reduce_and_run(ModelInput::TopicVisibilityUpdated {
+                    self.send_or_fail(account, command, |account| {
+                        ModelInput::TopicVisibilityUpdated {
                             account,
                             channel_id,
                             topic,
                             previous_policy,
                             result: Err(OFFLINE_WRITE.to_owned()),
-                        });
-                    }
+                        }
+                    });
                 }
                 Effect::SubscribeChannel {
                     account,
@@ -3174,14 +3143,14 @@ impl AppHost {
                     name,
                 } => {
                     let command = SyncCommand::UnsubscribeChannel { channel_id, name };
-                    if !self.send_command(&account, command) {
-                        self.reduce_and_run(ModelInput::ChannelSubscriptionFinished {
+                    self.send_or_fail(account, command, |account| {
+                        ModelInput::ChannelSubscriptionFinished {
                             account,
                             channel_id,
                             subscribed: false,
                             result: Err(OFFLINE_WRITE.to_owned()),
-                        });
-                    }
+                        }
+                    });
                 }
                 Effect::SetChannelMuted {
                     account,
@@ -3194,14 +3163,12 @@ impl AppHost {
                         muted,
                         previous_muted,
                     };
-                    if !self.send_command(&account, command) {
-                        self.reduce_and_run(ModelInput::ChannelMuteUpdated {
-                            account,
-                            channel_id,
-                            previous_muted,
-                            result: Err(OFFLINE_WRITE.to_owned()),
-                        });
-                    }
+                    self.send_or_fail(account, command, |account| ModelInput::ChannelMuteUpdated {
+                        account,
+                        channel_id,
+                        previous_muted,
+                        result: Err(OFFLINE_WRITE.to_owned()),
+                    });
                 }
                 Effect::PostSubmessage {
                     account,
@@ -3214,13 +3181,11 @@ impl AppHost {
                         msg_type,
                         content,
                     };
-                    if !self.send_command(&account, command) {
-                        self.reduce_and_run(ModelInput::SubmessagePosted {
-                            account,
-                            message_id,
-                            result: Err(OFFLINE_WRITE.to_owned()),
-                        });
-                    }
+                    self.send_or_fail(account, command, |account| ModelInput::SubmessagePosted {
+                        account,
+                        message_id,
+                        result: Err(OFFLINE_WRITE.to_owned()),
+                    });
                 }
                 Effect::PersistAutoMarkRead { account, enabled } => {
                     let value = if enabled { "1" } else { "0" };
@@ -3310,6 +3275,19 @@ impl AppHost {
         };
         if let Err(err) = write(&mut res.store) {
             tracing::warn!(account = %id, error = %err, "could not {what}");
+        }
+    }
+
+    /// Runs one command on `account`'s supervisor, or feeds `on_fail()` into the model when
+    /// offline so it never waits on a result that cannot come.
+    fn send_or_fail(
+        &mut self,
+        account: AccountId,
+        command: SyncCommand,
+        on_fail: impl FnOnce(AccountId) -> ModelInput,
+    ) {
+        if !self.send_command(&account, command) {
+            self.reduce_and_run(on_fail(account));
         }
     }
 
@@ -3533,7 +3511,7 @@ impl AppHost {
     /// timer. Run before the active Account changes, on blur, and on shutdown.
     fn clear_pending_seen(&mut self) {
         self.pending_seen = None;
-        self.cancel_seen_wakeup();
+        self.seen_wakeup.cancel();
         self.view.pending_seen_messages.clear();
     }
 
@@ -3595,30 +3573,21 @@ impl AppHost {
     /// Keeps one timer that wakes the UI thread just after the pending seen messages are due.
     fn schedule_seen_wakeup(&mut self) {
         let deadline = self.pending_seen.as_ref().map(|p| p.2);
-        if let (Some(deadline), Some((scheduled, handle))) = (deadline, &self.seen_wakeup)
-            && deadline == *scheduled
-            && !handle.is_finished()
+        if let Some(deadline) = deadline
+            && self.seen_wakeup.is_armed(&deadline)
         {
             return;
         }
-        self.cancel_seen_wakeup();
-        let (Some(deadline), Some(runtime), Some(waker)) = (deadline, &self.runtime, &self.waker)
-        else {
+        self.seen_wakeup.cancel();
+        let Some(deadline) = deadline else {
             return;
         };
-        let at = tokio::time::Instant::from_std(deadline + Duration::from_millis(1));
-        let waker = Some(waker.clone());
-        let task = runtime.spawn(async move {
-            tokio::time::sleep_until(at).await;
-            wake(&waker);
-        });
-        self.seen_wakeup = Some((deadline, task.abort_handle()));
-    }
-
-    fn cancel_seen_wakeup(&mut self) {
-        if let Some((_, handle)) = self.seen_wakeup.take() {
-            handle.abort();
-        }
+        self.seen_wakeup.arm_until(
+            deadline,
+            tokio::time::Instant::from_std(deadline + Duration::from_millis(1)),
+            self.runtime.as_ref(),
+            &self.waker,
+        );
     }
 
     fn mark_snapshot_dirty(&mut self, id: AccountId) {
@@ -3707,14 +3676,10 @@ impl AppHost {
                     {
                         self.load_older_cached(&id, &conversation, before_id);
                     }
-                    let fx = reduce(
-                        &mut self.app_state,
-                        ModelInput::Ui(UiAction::LoadOlderMessages {
-                            conversation,
-                            before_id,
-                        }),
-                    );
-                    self.run_effects(fx);
+                    self.reduce_and_run(ModelInput::Ui(UiAction::LoadOlderMessages {
+                        conversation,
+                        before_id,
+                    }));
                 }
                 UiAction::RetryFailedFetches => {
                     if let Some(id) = self.app_state.active_account.clone() {
@@ -3788,13 +3753,7 @@ impl AppHost {
         self.pending_images.retain(|p| p.large || p.account != id);
         self.deferred_large_images.retain(|d| d.account != id);
         self.dirty_snapshots.remove(&id);
-        self.view.sign_in_required.remove(&id);
-        self.view.org_icons.remove(&id);
-        self.view.collapsed_channels.remove(&id);
-        self.view.expanded_all_topics.remove(&id);
-        self.view.muted_channels_expanded.remove(&id);
-        self.view.sidebar_people_expanded.remove(&id);
-        self.view.pending_uploads.retain(|u| u.account != id);
+        self.view.forget_account(&id);
         // The projection that follows drops the decoded images and the open spoilers, as it does
         // whenever the active Account changes, and redraws the rows that showed them.
         self.reduce_and_run(ModelInput::Ui(UiAction::RemoveAccount(id.clone())));
@@ -3904,8 +3863,11 @@ impl AppHost {
                 }
                 let completed = delete_credentials(store.as_ref(), &account) && files_deleted;
                 // Under the lock, so that it arrives before the result of any later sign-in.
-                let _ = events.send(HostEvent::RemovalFinished { account, completed });
-                wake(&waker);
+                send_event(
+                    &events,
+                    &waker,
+                    HostEvent::RemovalFinished { account, completed },
+                );
                 completed
             })
             .await
@@ -4015,8 +3977,7 @@ impl AppHost {
                 Ok(success) => HostEvent::LoginSucceeded(Box::new(success)),
                 Err(reason) => HostEvent::LoginFailed(reason),
             };
-            let _ = events.send(event);
-            wake(&waker);
+            send_event(&events, &waker, event);
         });
     }
 
@@ -4083,9 +4044,7 @@ impl AppHost {
                 }
                 Ok((old.store, old.media))
             }
-            None => account_db_path(&data_dir, &id)
-                .and_then(AccountStore::open)
-                .and_then(|store| Ok((store, MediaCache::open(&data_dir, &id)?))),
+            None => open_account_stores(&data_dir, &id),
         };
         let (store, media) = match opened {
             Ok(pair) => pair,
@@ -4247,7 +4206,7 @@ impl AppHost {
         large: bool,
     ) {
         if let Some(cache) = &self.image_cache {
-            let bytes = trim_png_trailing_bytes(sanitize_jpeg_empty_dht(bytes));
+            let bytes = sanitize_image_bytes(bytes);
             let image = cache.load_resized_with_limits(
                 bytes,
                 slot.max_pt(),
@@ -4361,14 +4320,10 @@ impl AppHost {
             if command.is_some() && self.image_cache.is_none() {
                 continue;
             }
-            match res.media.get(&url) {
-                Ok(Some(bytes)) => {
-                    self.view.clear_media_placeholder(&url);
-                    self.decode_media_for_slot(&id, url, slot, bytes, true);
-                    continue;
-                }
-                Ok(None) => {}
-                Err(err) => tracing::warn!(error = %err, "media cache read failed"),
+            if let Some(bytes) = read_media_cache(&res.media, &url) {
+                self.view.clear_media_placeholder(&url);
+                self.decode_media_for_slot(&id, url, slot, bytes, true);
+                continue;
             }
             let Some(command) = command else {
                 self.view
@@ -4439,8 +4394,8 @@ impl AppHost {
         if std::mem::replace(&mut self.shut_down, true) && self.runtime.is_none() {
             return;
         }
-        self.cancel_typing_wakeup();
-        self.cancel_presence_wakeup();
+        self.typing_wakeup.cancel();
+        self.presence_wakeup.cancel();
         self.clear_pending_seen();
         self.pending_sso = None;
         self.scheme_job_running = false;
@@ -4571,12 +4526,15 @@ mod tests {
         for _ in 0..5 {
             assert!(!host.poll_once(), "typing expired early");
         }
-        assert_eq!(host.typing_wakeup.as_ref().map(|w| w.0), Some(deadline));
+        assert_eq!(
+            host.typing_wakeup.scheduled.as_ref().map(|w| w.0),
+            Some(deadline)
+        );
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(wakes.load(Ordering::SeqCst), 1, "one timer per deadline");
         assert!(host.poll_once(), "expiry is a change");
         assert!(host.app_state.accounts[0].typing.is_empty());
-        assert!(host.typing_wakeup.is_none());
+        assert!(host.typing_wakeup.scheduled.is_none());
 
         assert!(!host.poll_once());
         std::thread::sleep(Duration::from_millis(100));
@@ -4612,19 +4570,25 @@ mod tests {
             .typing
             .insert(conv.clone(), vec![entry(2, soon), entry(3, later)]);
         host.poll_once();
-        assert_eq!(host.typing_wakeup.as_ref().map(|w| w.0), Some(soon));
+        assert_eq!(
+            host.typing_wakeup.scheduled.as_ref().map(|w| w.0),
+            Some(soon)
+        );
 
         // The earlier typer goes away: its timer is replaced by one for the later typer.
         host.app_state.accounts[0]
             .typing
             .insert(conv.clone(), vec![entry(3, later)]);
         host.poll_once();
-        assert_eq!(host.typing_wakeup.as_ref().map(|w| w.0), Some(later));
+        assert_eq!(
+            host.typing_wakeup.scheduled.as_ref().map(|w| w.0),
+            Some(later)
+        );
 
         // Typing stops: no timer is left.
         host.app_state.accounts[0].typing.clear();
         host.poll_once();
-        assert!(host.typing_wakeup.is_none());
+        assert!(host.typing_wakeup.scheduled.is_none());
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(wakes.load(Ordering::SeqCst), 0, "a cancelled timer fired");
 
@@ -4632,9 +4596,9 @@ mod tests {
         let deadline = elapsed_ms(host.started_at) + 150;
         set_typing(&mut host, deadline);
         host.poll_once();
-        assert!(host.typing_wakeup.is_some());
+        assert!(host.typing_wakeup.scheduled.is_some());
         host.shutdown();
-        assert!(host.typing_wakeup.is_none());
+        assert!(host.typing_wakeup.scheduled.is_none());
     }
 
     #[test]
@@ -4642,13 +4606,14 @@ mod tests {
         let (mut host, wakes) = typing_host();
         set_typing(&mut host, u64::MAX - 1);
         host.poll_once();
-        let pending = host.typing_wakeup.as_ref().map(|w| w.0);
+        let pending = host.typing_wakeup.scheduled.as_ref().map(|w| w.0);
         assert_eq!(pending, Some(u64::MAX - 1), "extreme expiry scheduled");
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(wakes.load(Ordering::SeqCst), 0);
         // A timer task that panicked on its deadline would already be finished.
         assert!(
             host.typing_wakeup
+                .scheduled
                 .as_ref()
                 .is_some_and(|w| !w.1.is_finished()),
             "timer task ended early"
@@ -4688,7 +4653,7 @@ mod tests {
             panic!("typing did not start");
         };
         assert_eq!(
-            host.typing_wakeup.as_ref().map(|w| w.0),
+            host.typing_wakeup.scheduled.as_ref().map(|w| w.0),
             Some(edited + 150),
             "idle deadline armed"
         );
@@ -4709,7 +4674,7 @@ mod tests {
         );
         assert!(host.app_state.accounts[0].outgoing_typing.is_none());
         assert!(
-            host.typing_wakeup.is_none(),
+            host.typing_wakeup.scheduled.is_none(),
             "cancelled once typing stopped"
         );
     }
@@ -4725,13 +4690,16 @@ mod tests {
             text: zmodel::DraftText("h".to_owned()),
         });
         host.poll_once();
-        let Some(deadline) = host.typing_wakeup.as_ref().map(|w| w.0) else {
+        let Some(deadline) = host.typing_wakeup.scheduled.as_ref().map(|w| w.0) else {
             panic!("no wakeup armed");
         };
         // Only the outgoing typing state changes, which `tick_now` does not report.
         assert!(!host.tick_now(deadline));
         assert!(host.app_state.accounts[0].outgoing_typing.is_none());
-        assert!(host.typing_wakeup.is_none(), "stale wakeup left armed");
+        assert!(
+            host.typing_wakeup.scheduled.is_none(),
+            "stale wakeup left armed"
+        );
         assert_eq!(
             typing_ops(&host),
             vec![zapi::TypingOp::Start, zapi::TypingOp::Stop]
@@ -7013,12 +6981,12 @@ mod tests {
         );
         host.presence_check_interval = Duration::from_millis(100);
         host.poll_once();
-        assert!(host.presence_wakeup.is_none(), "offline");
+        assert!(host.presence_wakeup.scheduled.is_none(), "offline");
 
         host.app_state.accounts[0].connection = ConnectionState::Connected;
         host.app_state.accounts[0].presence_disabled = true;
         host.poll_once();
-        assert!(host.presence_wakeup.is_none(), "presence is off");
+        assert!(host.presence_wakeup.scheduled.is_none(), "presence is off");
 
         // Fresh for as long as the model clock stands before the threshold.
         host.app_state.accounts[0].presence_disabled = false;
@@ -7030,17 +6998,21 @@ mod tests {
         };
         assert_eq!(shown(&host), Some(zmodel::PresenceStatus::Online));
         host.poll_once();
-        let first = host.presence_wakeup.as_ref().map(|w| w.0);
+        let first = host.presence_wakeup.scheduled.as_ref().map(|w| w.0);
         assert!(first.is_some());
         host.poll_once();
-        assert_eq!(host.presence_wakeup.as_ref().map(|w| w.0), first);
+        assert_eq!(host.presence_wakeup.scheduled.as_ref().map(|w| w.0), first);
         assert_eq!(wakes.load(Ordering::SeqCst), 0);
 
         // Nobody changed: one wakeup, and nothing to draw.
         std::thread::sleep(Duration::from_millis(250));
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
         assert!(!host.poll_once());
-        assert_ne!(host.presence_wakeup.as_ref().map(|w| w.0), first, "again");
+        assert_ne!(
+            host.presence_wakeup.scheduled.as_ref().map(|w| w.0),
+            first,
+            "again"
+        );
 
         // The report is old by the next one.
         let threshold = host.app_state.accounts[0].presence_offline_threshold_secs * 1000;
@@ -7051,15 +7023,15 @@ mod tests {
         assert!(host.poll_once());
         assert_eq!(shown(&host), Some(zmodel::PresenceStatus::Offline));
 
-        assert!(host.presence_wakeup.is_some());
+        assert!(host.presence_wakeup.scheduled.is_some());
         host.app_state.accounts[0].connection = ConnectionState::Connecting;
         host.poll_once();
-        assert!(host.presence_wakeup.is_none(), "disconnected");
+        assert!(host.presence_wakeup.scheduled.is_none(), "disconnected");
         host.app_state.accounts[0].connection = ConnectionState::Connected;
         host.poll_once();
-        assert!(host.presence_wakeup.is_some());
+        assert!(host.presence_wakeup.scheduled.is_some());
         host.shutdown();
-        assert!(host.presence_wakeup.is_none());
+        assert!(host.presence_wakeup.scheduled.is_none());
     }
 
     #[test]
@@ -7068,25 +7040,31 @@ mod tests {
         host.app_state.active_account = Some(host.app_state.accounts[0].id.clone());
         host.presence_check_interval = Duration::from_millis(100);
         host.poll_once();
-        assert!(host.presence_wakeup.is_none(), "offline, and no Inbox");
+        assert!(
+            host.presence_wakeup.scheduled.is_none(),
+            "offline, and no Inbox"
+        );
 
         let open = |host: &mut AppHost, view: ActiveView| {
             host.view.pending_actions.push(UiAction::OpenView(view));
             host.poll_once();
         };
         open(&mut host, ActiveView::Inbox { selected: None });
-        assert!(host.presence_wakeup.is_some());
+        assert!(host.presence_wakeup.scheduled.is_some());
         assert!(!host.poll_once(), "not due yet");
         std::thread::sleep(Duration::from_millis(250));
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
         assert!(host.poll_once(), "drawn again");
-        assert!(host.presence_wakeup.is_some());
+        assert!(host.presence_wakeup.scheduled.is_some());
 
         open(&mut host, ActiveView::Starred);
-        assert!(host.presence_wakeup.is_none(), "the Inbox is closed");
+        assert!(
+            host.presence_wakeup.scheduled.is_none(),
+            "the Inbox is closed"
+        );
         open(&mut host, ActiveView::Inbox { selected: None });
         host.shutdown();
-        assert!(host.presence_wakeup.is_none());
+        assert!(host.presence_wakeup.scheduled.is_none());
     }
 
     #[test]

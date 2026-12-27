@@ -1,10 +1,7 @@
 //! The sidebar's Channels section: the filter, each Channel with its newest Topics, the muted
 //! Channels folded at the end, and the way into the "Browse channels" dialog.
 
-use rune::{
-    Align, Color, Direction, El, Icon, Key, KeyEvent, Side, TextEdit, Tx, col, el, icon, row, text,
-    text_input,
-};
+use rune::{Align, El, Icon, Key, KeyEvent, Side, TextEdit, Tx, col, el, icon, row, text};
 use zmodel::{ChannelId, ConversationKey, UiAction};
 
 use crate::channel_browser;
@@ -12,16 +9,15 @@ use crate::composer::{self, action_button};
 use crate::fold::SearchQuery;
 use crate::i18n::{Tr, t};
 use crate::icons::{CHEVRON_DOWN, DOTS};
-use crate::menu::{focus_step, menu_item, menu_step};
-use crate::org_switcher::toggle_org_switcher;
-use crate::shortcuts::{account_chord, is_switcher_chord, select_account};
+use crate::menu::{focus_step, menu_step, menu_text_item};
+use crate::shortcuts::handle_global_chord;
 use crate::state::{
     ChannelRow, HasViewState, PiluzViewState, SIDEBAR_TOPIC_PREVIEW, TopicRow, display_topic,
 };
 use crate::theme::{BODY, Palette, SMALL};
 use crate::view::{
-    empty_label, name_for, open_conversation, parse_hex_color, section_label, skeleton_rows,
-    unread_badge, with_unread,
+    empty_label, name_for, open_conversation, parse_hex_color, section_label, single_line_input,
+    skeleton_rows, unread_badge, with_unread,
 };
 
 /// Keys of the rows of a Channel's menu.
@@ -61,10 +57,6 @@ struct Shown<'a> {
     more: Option<More>,
     /// The user has the Channel expanded. The filter lists the Topics it finds either way.
     expanded: bool,
-}
-
-fn contains(text: &str, query: &str) -> Option<()> {
-    text.contains(query).then_some(())
 }
 
 impl PiluzViewState {
@@ -150,9 +142,9 @@ impl PiluzViewState {
         let mut topics: Vec<usize> = Vec::new();
         if let Some(query) = filter {
             let tr = self.tr();
-            let found = |t: &TopicRow| query.rank(display_topic(tr, &t.name), contains).is_some();
+            let found = |t: &TopicRow| query.contains(display_topic(tr, &t.name));
             topics.extend(all.clone().filter(|&i| found(&channel.topics[i])));
-            if topics.is_empty() && query.rank(&channel.name, contains).is_none() {
+            if topics.is_empty() && !query.contains(&channel.name) {
                 return None;
             }
         }
@@ -394,12 +386,8 @@ fn close_channel_menu(v: &mut PiluzViewState, tx: &mut Tx) {
 
 fn channel_menu_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let v = s.view_state_mut();
-    if let Some(index) = account_chord(ev) {
-        return select_account(v, index);
-    }
-    if is_switcher_chord(ev) {
-        toggle_org_switcher(v, tx, true);
-        return true;
+    if let Some(handled) = handle_global_chord(v, ev, tx) {
+        return handled;
     }
     if ev.key == Key::Escape {
         close_channel_menu(v, tx);
@@ -423,16 +411,7 @@ fn channel_menu_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> b
 }
 
 fn channel_menu_item(p: &Palette, key: &'static str, shown: &str, hashed: &str) -> El {
-    menu_item(p, key).label(name_for(shown, hashed)).child(
-        text(shown.to_owned())
-            .key("text")
-            .font(BODY)
-            .color(p.text)
-            .grow(1.0)
-            .min_w(0.0)
-            .truncate()
-            .a11y_hidden(),
-    )
+    menu_text_item(p, key, shown, name_for(shown, hashed), p.text)
 }
 
 /// The open Channel menu, under that Channel's button.
@@ -545,23 +524,21 @@ fn filter_field<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .gap(6.0)
         .center_y()
         .child(
-            text_input(&v.sidebar_channel_filter, SMALL)
-                .key(CHANNEL_FILTER)
-                .single_line()
-                .label(label)
-                .placeholder(label, p.text_faint)
-                .dir(Direction::Auto)
-                .color(p.text)
-                .grow(1.0)
-                .min_w(0.0)
-                .h(28.0)
-                .px(10.0)
-                .align_y(Align::Center)
-                .radius(14.0)
-                .fill(p.window)
-                .border(1.0, Color::TRANSPARENT)
-                .focus_border(p.accent)
-                .on_edit(filter_text::<S>),
+            single_line_input(
+                p,
+                &v.sidebar_channel_filter,
+                SMALL,
+                CHANNEL_FILTER,
+                label,
+                label,
+            )
+            .grow(1.0)
+            .min_w(0.0)
+            .h(28.0)
+            .px(10.0)
+            .radius(14.0)
+            .fill(p.window)
+            .on_edit(filter_text::<S>),
         )
         .children(clear)
 }

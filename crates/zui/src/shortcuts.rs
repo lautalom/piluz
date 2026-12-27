@@ -24,7 +24,7 @@ use crate::channel_browser::cancel_leave;
 use crate::channel_list::escape_channel_filter;
 use crate::composer::{ComposerMode, autocomplete_key, close_emoji_picker};
 use crate::dm_inbox::DM_INBOX_SEARCH;
-use crate::i18n::{Tr, t};
+use crate::i18n::{KEYS, Tr, t};
 use crate::org_switcher::toggle_org_switcher;
 use crate::state::{HasViewState, PiluzViewState};
 use crate::view::cancel_remove;
@@ -56,49 +56,68 @@ pub(crate) enum ArrowKey {
     Up,
 }
 
-/// What a shortcut does, as a catalog key looked up when the overlay draws.
-#[derive(Clone, Copy)]
-pub(crate) enum ShortcutAction {
-    SwitchOrg,
-    OrgSwitcher,
-    Inbox,
-    Unread,
-    Feed,
-    Starred,
-    Mentions,
-    Search,
-    Next,
-    Previous,
-    Reply,
-    NewTopic,
-    Mute,
-    Help,
-    Escape,
-}
-
 /// Every shortcut with its description, for the help overlay.
-pub(crate) const SHORTCUTS: &[(ShortcutKeys, ShortcutAction)] = &[
-    (ShortcutKeys::OrgChord, ShortcutAction::SwitchOrg),
-    (ShortcutKeys::Switcher, ShortcutAction::OrgSwitcher),
-    (ShortcutKeys::Literal("i"), ShortcutAction::Inbox),
-    (ShortcutKeys::Literal("u"), ShortcutAction::Unread),
-    (ShortcutKeys::Literal("a"), ShortcutAction::Feed),
-    (ShortcutKeys::Literal("*"), ShortcutAction::Starred),
-    (ShortcutKeys::Literal("@"), ShortcutAction::Mentions),
-    (ShortcutKeys::Literal("/"), ShortcutAction::Search),
+pub(crate) const SHORTCUTS: &[(ShortcutKeys, rune_i18n::Key)] = &[
+    (
+        ShortcutKeys::OrgChord,
+        rune_i18n::Key::named(KEYS, "shortcut.switch_org"),
+    ),
+    (
+        ShortcutKeys::Switcher,
+        rune_i18n::Key::named(KEYS, "shortcut.org_switcher"),
+    ),
+    (
+        ShortcutKeys::Literal("i"),
+        rune_i18n::Key::named(KEYS, "shortcut.inbox"),
+    ),
+    (
+        ShortcutKeys::Literal("u"),
+        rune_i18n::Key::named(KEYS, "shortcut.unread"),
+    ),
+    (
+        ShortcutKeys::Literal("a"),
+        rune_i18n::Key::named(KEYS, "shortcut.feed"),
+    ),
+    (
+        ShortcutKeys::Literal("*"),
+        rune_i18n::Key::named(KEYS, "shortcut.starred"),
+    ),
+    (
+        ShortcutKeys::Literal("@"),
+        rune_i18n::Key::named(KEYS, "shortcut.mentions"),
+    ),
+    (
+        ShortcutKeys::Literal("/"),
+        rune_i18n::Key::named(KEYS, "shortcut.search"),
+    ),
     (
         ShortcutKeys::LetterOr("j", ArrowKey::Down),
-        ShortcutAction::Next,
+        rune_i18n::Key::named(KEYS, "shortcut.next"),
     ),
     (
         ShortcutKeys::LetterOr("k", ArrowKey::Up),
-        ShortcutAction::Previous,
+        rune_i18n::Key::named(KEYS, "shortcut.previous"),
     ),
-    (ShortcutKeys::Literal("r"), ShortcutAction::Reply),
-    (ShortcutKeys::Literal("c"), ShortcutAction::NewTopic),
-    (ShortcutKeys::ShiftM, ShortcutAction::Mute),
-    (ShortcutKeys::Literal("?"), ShortcutAction::Help),
-    (ShortcutKeys::Escape, ShortcutAction::Escape),
+    (
+        ShortcutKeys::Literal("r"),
+        rune_i18n::Key::named(KEYS, "shortcut.reply"),
+    ),
+    (
+        ShortcutKeys::Literal("c"),
+        rune_i18n::Key::named(KEYS, "shortcut.new_topic"),
+    ),
+    (
+        ShortcutKeys::ShiftM,
+        rune_i18n::Key::named(KEYS, "shortcut.mute"),
+    ),
+    (
+        ShortcutKeys::Literal("?"),
+        rune_i18n::Key::named(KEYS, "shortcut.help"),
+    ),
+    (
+        ShortcutKeys::Escape,
+        rune_i18n::Key::named(KEYS, "shortcut.escape"),
+    ),
 ];
 
 /// What the primary shortcut modifier is called: Cmd on macOS, Ctrl elsewhere.
@@ -236,15 +255,27 @@ fn escape_dm_inbox_search(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
     focused
 }
 
-/// The root's `on_key_preview`: chords that work while a text field has focus.
-pub(crate) fn preview_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let v = s.view_state_mut();
+/// Handles the chords that work everywhere (`Cmd/Ctrl+1..9` and `Cmd/Ctrl+Shift+O`).
+pub(crate) fn handle_global_chord(
+    v: &mut PiluzViewState,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+) -> Option<bool> {
     if let Some(index) = account_chord(ev) {
-        return select_account(v, index);
+        return Some(select_account(v, index));
     }
     if is_switcher_chord(ev) {
         toggle_org_switcher(v, tx, true);
-        return true;
+        return Some(true);
+    }
+    None
+}
+
+/// The root's `on_key_preview`: chords that work while a text field has focus.
+pub(crate) fn preview_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let v = s.view_state_mut();
+    if let Some(handled) = handle_global_chord(v, ev, tx) {
+        return handled;
     }
     if ev.key == Key::Escape && !has_command_mods(ev) && escape(v, tx) {
         return true;
@@ -260,12 +291,8 @@ fn has_command_mods(ev: &KeyEvent) -> bool {
 /// The root's `key_layer`: every shortcut, single keys only while no text field has focus.
 pub(crate) fn layer_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let v = s.view_state_mut();
-    if let Some(index) = account_chord(ev) {
-        return select_account(v, index);
-    }
-    if is_switcher_chord(ev) {
-        toggle_org_switcher(v, tx, true);
-        return true;
+    if let Some(handled) = handle_global_chord(v, ev, tx) {
+        return handled;
     }
     if has_command_mods(ev) {
         return false;

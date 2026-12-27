@@ -5,12 +5,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+mod common;
+
+use common::BaseClient;
 use serde_json::{Value, json};
-use zapi::{Anchor, MessageDto, NarrowTerm, RegisterResponse, ZulipEventEnvelope};
+use zapi::{Anchor, MessageDto, NarrowTerm};
 use zmodel::{
-    AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionChanged, ConnectionState,
-    ConversationKey, DmPreview, Effect, HistoryLoaded, MessageId, ModelInput, PresenceStatus,
-    QueueReset, UiAction, UserId, UserPresence, dm_preview_snippet, reduce,
+    AccountId, ActiveView, ChannelId, ConnectionChanged, ConnectionState, ConversationKey,
+    DmPreview, Effect, HistoryLoaded, MessageId, ModelInput, PresenceStatus, UiAction, UserId,
+    UserPresence, dm_preview_snippet,
 };
 
 const REGISTER: &str = include_str!("../../../fixtures/zulip-13.5/register.json");
@@ -26,9 +29,19 @@ const UPTIME_MS: u64 = 5_000;
 /// The model's clock in seconds.
 const UPTIME: i64 = 5;
 
-struct Client {
-    app: AppState,
-    next_event: i64,
+struct Client(BaseClient);
+
+impl std::ops::Deref for Client {
+    type Target = BaseClient;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Client {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl Client {
@@ -38,48 +51,21 @@ impl Client {
 
     /// A connected client whose fixture went through `edit`.
     fn registered(edit: impl FnOnce(&mut Value)) -> Self {
-        let mut client = Self {
-            app: AppState {
-                accounts: vec![AccountState::new(id(), "https://chat.zune.test")],
-                active_account: Some(id()),
-                now_ms: UPTIME_MS,
-            },
-            next_event: 0,
-        };
+        let mut client = Self(BaseClient::new(id(), "https://chat.zune.test", UPTIME_MS));
         client.register(false, edit);
         assert_eq!(client.acct().connection, ConnectionState::Connected);
         client
-    }
-
-    fn acct(&self) -> &AccountState {
-        &self.app.accounts[0]
-    }
-
-    fn acct_mut(&mut self) -> &mut AccountState {
-        &mut self.app.accounts[0]
-    }
-
-    fn run(&mut self, input: ModelInput) -> Vec<Effect> {
-        reduce(&mut self.app, input)
     }
 
     fn register(&mut self, planned: bool, edit: impl FnOnce(&mut Value)) -> Vec<Effect> {
         let mut raw: Value = serde_json::from_str(REGISTER).expect("fixture");
         raw["server_timestamp"] = json!(NOW);
         edit(&mut raw);
-        let register: RegisterResponse = serde_json::from_value(raw).expect("register");
-        self.run(ModelInput::QueueReset(QueueReset {
-            account: id(),
-            register: Box::new(register),
-            planned_replacement: planned,
-        }))
+        self.register_value(id(), raw, planned)
     }
 
-    fn event(&mut self, mut event: Value) -> Vec<Effect> {
-        self.next_event += 1;
-        event["id"] = json!(self.next_event);
-        let envelope: ZulipEventEnvelope = serde_json::from_value(event).expect("event");
-        self.run(ModelInput::Server(id(), envelope))
+    fn event(&mut self, event: Value) -> Vec<Effect> {
+        self.0.event(id(), event)
     }
 
     fn receive(&mut self, id: u64, text: &str) {

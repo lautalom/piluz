@@ -60,10 +60,6 @@ impl MediaCache {
         })
     }
 
-    pub fn capacity_bytes(&self) -> u64 {
-        self.capacity_bytes
-    }
-
     fn path_for(&self, url: &str) -> PathBuf {
         self.root
             .join(format!("{}.bin", sha256_hex(url.as_bytes())))

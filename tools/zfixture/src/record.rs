@@ -115,8 +115,7 @@ impl Session<'_> {
     }
 }
 
-fn channel_messages(channel_id: u64) -> Vec<(&'static str, String)> {
-    let ch = |t: &str| t.replace("{ch}", &channel_id.to_string());
+fn channel_messages() -> Vec<(&'static str, String)> {
     vec![
         (
             "prose",
@@ -140,7 +139,7 @@ fn channel_messages(channel_id: u64) -> Vec<(&'static str, String)> {
         ),
         (
             "mentions",
-            ch("Hello @**Bob Example**, silent @_**Bob Example**, @**all**, @**channel**, @**topic**. Links: #**zune-fixtures** and #**zune-fixtures>rich-content**."),
+            "Hello @**Bob Example**, silent @_**Bob Example**, @**all**, @**channel**, @**topic**. Links: #**zune-fixtures** and #**zune-fixtures>rich-content**.".to_owned(),
         ),
         (
             "emoji",
@@ -166,8 +165,7 @@ fn write_fixture(
     scrub(&mut value);
     let mut text = serde_json::to_string_pretty(&value)?;
     text.push('\n');
-    if let Some(s) = secrets.iter().find(|s| !s.is_empty() && text.contains(**s)) {
-        let _ = s;
+    if secrets.iter().any(|s| !s.is_empty() && text.contains(*s)) {
         return Err(FixtureError::Refused(format!(
             "{name} still contains a credential after scrubbing; nothing was written"
         )));
@@ -260,7 +258,7 @@ pub fn record(args: &RecordArgs) -> Result<(), FixtureError> {
         topic: TOPIC.to_owned(),
     };
     let mut ids = Vec::new();
-    for (label, content) in channel_messages(channel_id) {
+    for (label, content) in channel_messages() {
         let id = s.post(&alice, dest(), &content)?;
         println!("posted {label}");
         ids.push((label, id));

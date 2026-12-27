@@ -167,12 +167,6 @@ pub struct StoreStats {
     pub page_size: u64,
 }
 
-impl StoreStats {
-    pub fn database_bytes(&self) -> u64 {
-        self.page_count.saturating_mul(self.page_size)
-    }
-}
-
 pub(crate) fn validate_account_id(id: &AccountId) -> Result<&str, StoreError> {
     let s = id.as_str();
     let ok = !s.is_empty()

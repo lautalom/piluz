@@ -313,7 +313,7 @@ fn build_sources(acct: &AccountState, tr: Tr) -> AutocompleteSources {
 /// `body`, so nothing in it ends the block.
 fn fenced(info: &str, body: &str) -> String {
     let body = body.trim_end();
-    let longest = body.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let longest = crate::render_doc::max_backtick_run(body);
     let fence = "`".repeat(longest.saturating_add(1).max(3));
     format!("{fence}{info}\n{body}\n{fence}\n")
 }
@@ -1179,34 +1179,25 @@ pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
             .on_press(move |s: &mut S, tx: &mut Tx| pick_emoji(s.view_state_mut(), &entry, tx))
             .child(shown.a11y_hidden())
     });
-    let search = text_input(&picker.search, BODY)
-        .key("emoji-search")
-        .single_line()
-        .label(t!(tr, "composer.search_emoji"))
-        .placeholder(t!(tr, "composer.search_emoji"), p.text_faint)
-        .color(p.text)
-        // Emoji names are ASCII shortcodes (`tada`, `thumbs_up`) in every locale.
-        .dir(Direction::Ltr)
-        .w_full()
-        .h(30.0)
-        .shrink_by(0.0)
-        .px(8.0)
-        .align_y(Align::Center)
-        .radius(6.0)
-        .fill(p.window)
-        .border(1.0, Color::TRANSPARENT)
-        .focus_border(p.accent)
-        .on_edit_opt(picker_search::<S>)
-        .on_submit(|s: &mut S, tx: &mut Tx| {
-            let v = s.view_state_mut();
-            let Some(picker) = v.emoji_picker.as_ref() else {
-                return;
-            };
-            let top = search_emoji(&picker.search.text, &v.composer.sources.custom_emoji, 1);
-            if let Some(entry) = top.first() {
-                pick_emoji(v, entry, tx);
-            }
-        });
+    let search = crate::view::modal_search_input(
+        p,
+        &picker.search,
+        "emoji-search",
+        t!(tr, "composer.search_emoji"),
+    )
+    // Emoji names are ASCII shortcodes (`tada`, `thumbs_up`) in every locale.
+    .dir(Direction::Ltr)
+    .on_edit_opt(picker_search::<S>)
+    .on_submit(|s: &mut S, tx: &mut Tx| {
+        let v = s.view_state_mut();
+        let Some(picker) = v.emoji_picker.as_ref() else {
+            return;
+        };
+        let top = search_emoji(&picker.search.text, &v.composer.sources.custom_emoji, 1);
+        if let Some(entry) = top.first() {
+            pick_emoji(v, entry, tx);
+        }
+    });
     Some(
         col()
             .key("emoji-picker")

@@ -138,136 +138,136 @@ pub enum UiAction {
     },
 }
 
+macro_rules! dbg_fields {
+    ($s:expr;) => {};
+    ($s:expr; $field:ident => _ $(, $($rest:tt)*)?) => {
+        dbg_fields!($s; $($($rest)*)?);
+    };
+    ($s:expr; $field:ident => $label:literal : $val:expr $(, $($rest:tt)*)?) => {
+        $s.field($label, &$val);
+        dbg_fields!($s; $($($rest)*)?);
+    };
+    ($s:expr; $field:ident => $val:expr $(, $($rest:tt)*)?) => {
+        $s.field(stringify!($field), &$val);
+        dbg_fields!($s; $($($rest)*)?);
+    };
+    ($s:expr; $field:ident $(, $($rest:tt)*)?) => {
+        $s.field(stringify!($field), $field);
+        dbg_fields!($s; $($($rest)*)?);
+    };
+}
+
+macro_rules! dbg_struct_arm {
+    ($f:expr, $name:ident, non_exhaustive, $($fields:tt)*) => {{
+        let mut s = $f.debug_struct(stringify!($name));
+        dbg_fields!(s; $($fields)*);
+        s.finish_non_exhaustive()
+    }};
+    ($f:expr, $name:ident, exhaustive, $($fields:tt)*) => {{
+        let mut s = $f.debug_struct(stringify!($name));
+        dbg_fields!(s; $($fields)*);
+        s.finish()
+    }};
+}
+
 impl fmt::Debug for UiAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            UiAction::SelectAccount(id) => f.debug_tuple("SelectAccount").field(id).finish(),
-            UiAction::RemoveAccount(id) => f.debug_tuple("RemoveAccount").field(id).finish(),
-            UiAction::OpenConversation(conv) => {
-                f.debug_tuple("OpenConversation").field(conv).finish()
-            }
-            UiAction::OpenCrossOrgConversation {
+            Self::SelectAccount(id) => f.debug_tuple("SelectAccount").field(id).finish(),
+            Self::RemoveAccount(id) => f.debug_tuple("RemoveAccount").field(id).finish(),
+            Self::OpenConversation(c) => f.debug_tuple("OpenConversation").field(c).finish(),
+            Self::OpenCrossOrgConversation {
                 account,
                 conversation,
-            } => f
-                .debug_struct("OpenCrossOrgConversation")
-                .field("account", account)
-                .field("conversation", conversation)
-                .finish(),
-            UiAction::EditDraft { key, text } => f
-                .debug_struct("EditDraft")
-                .field("key", key)
-                .field("text", text)
-                .finish(),
-            UiAction::SendDraft(key) => f.debug_tuple("SendDraft").field(key).finish(),
-            UiAction::RetrySend(key) => f.debug_tuple("RetrySend").field(key).finish(),
-            UiAction::MarkConversationRead(conv) => {
-                f.debug_tuple("MarkConversationRead").field(conv).finish()
+            } => dbg_struct_arm!(
+                f,
+                OpenCrossOrgConversation,
+                exhaustive,
+                account,
+                conversation
+            ),
+            Self::EditDraft { key, text } => dbg_struct_arm!(f, EditDraft, exhaustive, key, text),
+            Self::SendDraft(k) => f.debug_tuple("SendDraft").field(k).finish(),
+            Self::RetrySend(k) => f.debug_tuple("RetrySend").field(k).finish(),
+            Self::MarkConversationRead(c) => {
+                f.debug_tuple("MarkConversationRead").field(c).finish()
             }
-            UiAction::LoadOlderMessages {
+            Self::LoadOlderMessages {
                 conversation,
                 before_id,
-            } => f
-                .debug_struct("LoadOlderMessages")
-                .field("conversation", conversation)
-                .field("before_id", before_id)
-                .finish(),
-            UiAction::JumpToLatest => f.write_str("JumpToLatest"),
-            UiAction::RetryFailedFetches => f.write_str("RetryFailedFetches"),
-            UiAction::SetTopicVisibility {
+            } => dbg_struct_arm!(f, LoadOlderMessages, exhaustive, conversation, before_id),
+            Self::JumpToLatest => f.write_str("JumpToLatest"),
+            Self::RetryFailedFetches => f.write_str("RetryFailedFetches"),
+            Self::SetTopicVisibility {
                 channel_id,
                 topic,
                 policy,
-            } => f
-                .debug_struct("SetTopicVisibility")
-                .field("channel_id", channel_id)
-                .field("topic", topic)
-                .field("policy", policy)
-                .finish(),
-            UiAction::SubscribeChannel(id) => f.debug_tuple("SubscribeChannel").field(id).finish(),
-            UiAction::UnsubscribeChannel(id) => {
-                f.debug_tuple("UnsubscribeChannel").field(id).finish()
+            } => dbg_struct_arm!(f, SetTopicVisibility, exhaustive, channel_id, topic, policy),
+            Self::SubscribeChannel(id) => f.debug_tuple("SubscribeChannel").field(id).finish(),
+            Self::UnsubscribeChannel(id) => f.debug_tuple("UnsubscribeChannel").field(id).finish(),
+            Self::SetChannelMuted { channel_id, muted } => {
+                dbg_struct_arm!(f, SetChannelMuted, exhaustive, channel_id, muted)
             }
-            UiAction::SetChannelMuted { channel_id, muted } => f
-                .debug_struct("SetChannelMuted")
-                .field("channel_id", channel_id)
-                .field("muted", muted)
-                .finish(),
-            UiAction::SetNewTopicName { channel_id, topic } => f
-                .debug_struct("SetNewTopicName")
-                .field("channel_id", channel_id)
-                .field("topic", topic)
-                .finish(),
-            UiAction::BeginEditMessage(id) => f.debug_tuple("BeginEditMessage").field(id).finish(),
-            UiAction::UpdateEditContent(text) => {
-                f.debug_tuple("UpdateEditContent").field(text).finish()
+            Self::SetNewTopicName { channel_id, topic } => {
+                dbg_struct_arm!(f, SetNewTopicName, exhaustive, channel_id, topic)
             }
-            UiAction::SaveEditMessage => f.write_str("SaveEditMessage"),
-            UiAction::CancelEditMessage => f.write_str("CancelEditMessage"),
-            UiAction::DeleteMessage(id) => f.debug_tuple("DeleteMessage").field(id).finish(),
-            UiAction::ToggleReaction {
+            Self::BeginEditMessage(id) => f.debug_tuple("BeginEditMessage").field(id).finish(),
+            Self::UpdateEditContent(t) => f.debug_tuple("UpdateEditContent").field(t).finish(),
+            Self::SaveEditMessage => f.write_str("SaveEditMessage"),
+            Self::CancelEditMessage => f.write_str("CancelEditMessage"),
+            Self::DeleteMessage(id) => f.debug_tuple("DeleteMessage").field(id).finish(),
+            Self::ToggleReaction {
                 message_id,
                 emoji_name,
                 emoji_code,
                 reaction_type,
-            } => f
-                .debug_struct("ToggleReaction")
-                .field("message_id", message_id)
-                .field("emoji_name", emoji_name)
-                .field("emoji_code", emoji_code)
-                .field("reaction_type", reaction_type)
-                .finish(),
-            UiAction::DismissWriteError => f.write_str("DismissWriteError"),
-            UiAction::OpenView(view) => f.debug_tuple("OpenView").field(view).finish(),
-            UiAction::Search(query) => f
-                .debug_struct("Search")
-                .field("query_len", &query.len())
-                .finish(),
-            UiAction::SearchAllOrganizations(query) => f
-                .debug_struct("SearchAllOrganizations")
-                .field("query_len", &query.len())
-                .finish(),
-            UiAction::ClearSearch => f.write_str("ClearSearch"),
-            UiAction::ToggleStar(id) => f.debug_tuple("ToggleStar").field(id).finish(),
-            UiAction::MarkMessagesRead(ids) => {
-                f.debug_tuple("MarkMessagesRead").field(ids).finish()
+            } => dbg_struct_arm!(
+                f,
+                ToggleReaction,
+                exhaustive,
+                message_id,
+                emoji_name,
+                emoji_code,
+                reaction_type
+            ),
+            Self::DismissWriteError => f.write_str("DismissWriteError"),
+            Self::OpenView(v) => f.debug_tuple("OpenView").field(v).finish(),
+            Self::Search(query) => {
+                dbg_struct_arm!(f, Search, exhaustive, query => "query_len": query.len())
             }
-            UiAction::MarkChannelRead(id) => f.debug_tuple("MarkChannelRead").field(id).finish(),
-            UiAction::SetAutoMarkRead(on) => f.debug_tuple("SetAutoMarkRead").field(on).finish(),
-            UiAction::PollVote {
+            Self::SearchAllOrganizations(query) => {
+                dbg_struct_arm!(f, SearchAllOrganizations, exhaustive, query => "query_len": query.len())
+            }
+            Self::ClearSearch => f.write_str("ClearSearch"),
+            Self::ToggleStar(id) => f.debug_tuple("ToggleStar").field(id).finish(),
+            Self::MarkMessagesRead(ids) => f.debug_tuple("MarkMessagesRead").field(ids).finish(),
+            Self::MarkChannelRead(id) => f.debug_tuple("MarkChannelRead").field(id).finish(),
+            Self::SetAutoMarkRead(on) => f.debug_tuple("SetAutoMarkRead").field(on).finish(),
+            Self::PollVote {
                 message_id,
                 option_key,
-            } => f
-                .debug_struct("PollVote")
-                .field("message_id", message_id)
-                .field("option_key_len", &option_key.len())
-                .finish(),
-            UiAction::PollAddOption {
+            } => {
+                dbg_struct_arm!(f, PollVote, exhaustive, message_id, option_key => "option_key_len": option_key.len())
+            }
+            Self::PollAddOption {
                 message_id,
                 option_text,
-            } => f
-                .debug_struct("PollAddOption")
-                .field("message_id", message_id)
-                .field("option_text_len", &option_text.len())
-                .finish(),
-            UiAction::TodoToggleTask {
+            } => {
+                dbg_struct_arm!(f, PollAddOption, exhaustive, message_id, option_text => "option_text_len": option_text.len())
+            }
+            Self::TodoToggleTask {
                 message_id,
                 task_key,
-            } => f
-                .debug_struct("TodoToggleTask")
-                .field("message_id", message_id)
-                .field("task_key_len", &task_key.len())
-                .finish(),
-            UiAction::TodoAddTask {
+            } => {
+                dbg_struct_arm!(f, TodoToggleTask, exhaustive, message_id, task_key => "task_key_len": task_key.len())
+            }
+            Self::TodoAddTask {
                 message_id,
                 task,
                 desc,
-            } => f
-                .debug_struct("TodoAddTask")
-                .field("message_id", message_id)
-                .field("task_len", &task.len())
-                .field("desc_len", &desc.len())
-                .finish(),
+            } => {
+                dbg_struct_arm!(f, TodoAddTask, exhaustive, message_id, task => "task_len": task.len(), desc => "desc_len": desc.len())
+            }
         }
     }
 }
@@ -532,94 +532,74 @@ impl fmt::Debug for RedactedResult<'_> {
 impl fmt::Debug for ModelInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ModelInput::Server(account, envelope) => f
-                .debug_tuple("Server")
-                .field(account)
-                .field(envelope)
-                .finish(),
-            ModelInput::HistoryLoaded(h) => f.debug_tuple("HistoryLoaded").field(h).finish(),
-            ModelInput::QueueReset(q) => f.debug_tuple("QueueReset").field(q).finish(),
-            ModelInput::TopicsLoaded(t) => f.debug_tuple("TopicsLoaded").field(t).finish(),
-            ModelInput::CachedMessagesLoaded(c) => {
+            Self::Server(a, e) => f.debug_tuple("Server").field(a).field(e).finish(),
+            Self::HistoryLoaded(h) => f.debug_tuple("HistoryLoaded").field(h).finish(),
+            Self::QueueReset(q) => f.debug_tuple("QueueReset").field(q).finish(),
+            Self::TopicsLoaded(t) => f.debug_tuple("TopicsLoaded").field(t).finish(),
+            Self::CachedMessagesLoaded(c) => {
                 f.debug_tuple("CachedMessagesLoaded").field(c).finish()
             }
-            ModelInput::ConnectionChanged(c) => {
-                f.debug_tuple("ConnectionChanged").field(c).finish()
+            Self::ConnectionChanged(c) => f.debug_tuple("ConnectionChanged").field(c).finish(),
+            Self::Ui(a) => f.debug_tuple("Ui").field(a).finish(),
+            Self::DraftLoaded(d) => f.debug_tuple("DraftLoaded").field(d).finish(),
+            Self::SendFinished(s) => f.debug_tuple("SendFinished").field(s).finish(),
+            Self::Tick { now_ms } => dbg_struct_arm!(f, Tick, exhaustive, now_ms),
+            Self::RawMessageLoaded {
+                account,
+                message_id,
+                result,
+            } => {
+                dbg_struct_arm!(f, RawMessageLoaded, exhaustive, account, message_id, result => RedactedResult(result, "raw_content_len"))
             }
-            ModelInput::Ui(action) => f.debug_tuple("Ui").field(action).finish(),
-            ModelInput::DraftLoaded(d) => f.debug_tuple("DraftLoaded").field(d).finish(),
-            ModelInput::SendFinished(s) => f.debug_tuple("SendFinished").field(s).finish(),
-            ModelInput::Tick { now_ms } => f.debug_struct("Tick").field("now_ms", now_ms).finish(),
-            ModelInput::RawMessageLoaded {
+            Self::EditMessageFinished {
                 account,
                 message_id,
                 result,
-            } => f
-                .debug_struct("RawMessageLoaded")
-                .field("account", account)
-                .field("message_id", message_id)
-                .field("result", &RedactedResult(result, "raw_content_len"))
-                .finish(),
-            ModelInput::EditMessageFinished {
+            } => dbg_struct_arm!(
+                f,
+                EditMessageFinished,
+                exhaustive,
+                account,
+                message_id,
+                result
+            ),
+            Self::DeleteMessageFinished {
                 account,
                 message_id,
                 result,
-            } => f
-                .debug_struct("EditMessageFinished")
-                .field("account", account)
-                .field("message_id", message_id)
-                .field("result", result)
-                .finish(),
-            ModelInput::DeleteMessageFinished {
+            } => dbg_struct_arm!(
+                f,
+                DeleteMessageFinished,
+                exhaustive,
+                account,
+                message_id,
+                result
+            ),
+            Self::ReactionFinished {
                 account,
                 message_id,
                 result,
-            } => f
-                .debug_struct("DeleteMessageFinished")
-                .field("account", account)
-                .field("message_id", message_id)
-                .field("result", result)
-                .finish(),
-            ModelInput::ReactionFinished {
-                account,
-                message_id,
-                result,
-            } => f
-                .debug_struct("ReactionFinished")
-                .field("account", account)
-                .field("message_id", message_id)
-                .field("result", result)
-                .finish(),
-            ModelInput::UploadStarted { account, key } => f
-                .debug_struct("UploadStarted")
-                .field("account", account)
-                .field("key", key)
-                .finish(),
-            ModelInput::FileUploaded {
+            } => dbg_struct_arm!(f, ReactionFinished, exhaustive, account, message_id, result),
+            Self::UploadStarted { account, key } => {
+                dbg_struct_arm!(f, UploadStarted, exhaustive, account, key)
+            }
+            Self::FileUploaded {
                 account,
                 key,
                 filename,
                 result,
-            } => f
-                .debug_struct("FileUploaded")
-                .field("account", account)
-                .field("key", key)
-                .field("filename_len", &filename.len())
-                .field("result", &RedactedResult(result, "url_len"))
-                .finish(),
-            ModelInput::HistoryFailed {
+            } => {
+                dbg_struct_arm!(f, FileUploaded, exhaustive, account, key, filename => "filename_len": filename.len(), result => RedactedResult(result, "url_len"))
+            }
+            Self::HistoryFailed {
                 account,
                 conversation,
                 before_id,
                 error,
-            } => f
-                .debug_struct("HistoryFailed")
-                .field("account", account)
-                .field("conversation", &ConversationIds(conversation))
-                .field("before_id", before_id)
-                .field("error", error)
-                .finish(),
-            ModelInput::FeedFailed {
+            } => {
+                dbg_struct_arm!(f, HistoryFailed, exhaustive, account, conversation => ConversationIds(conversation), before_id, error)
+            }
+            Self::FeedFailed {
                 account,
                 view,
                 generation,
@@ -629,147 +609,107 @@ impl fmt::Debug for ModelInput {
                 out.field("account", account);
                 match view {
                     ActiveView::Conversation(conv) => out.field("view", &ConversationIds(conv)),
-                    // `ActiveView` prints only the length of a search query.
                     other => out.field("view", other),
                 };
                 out.field("generation", generation)
                     .field("error", error)
                     .finish()
             }
-            ModelInput::TopicsFailed {
+            Self::TopicsFailed {
                 account,
                 channel_id,
                 error,
-            } => f
-                .debug_struct("TopicsFailed")
-                .field("account", account)
-                .field("channel_id", channel_id)
-                .field("error", error)
-                .finish(),
-            ModelInput::FeedLoaded {
+            } => dbg_struct_arm!(f, TopicsFailed, exhaustive, account, channel_id, error),
+            Self::FeedLoaded {
                 account,
                 view,
                 generation,
                 messages,
                 found_oldest,
                 found_newest,
-            } => f
-                .debug_struct("FeedLoaded")
-                .field("account", account)
-                .field("view", view)
-                .field("generation", generation)
-                .field("messages_len", &messages.len())
-                .field("found_oldest", found_oldest)
-                .field("found_newest", found_newest)
-                .finish(),
-            ModelInput::RecentDmsLoaded { account, messages } => f
-                .debug_struct("RecentDmsLoaded")
-                .field("account", account)
-                .field("messages_len", &messages.len())
-                .finish(),
-            ModelInput::RecentDmsFailed { account } => f
-                .debug_struct("RecentDmsFailed")
-                .field("account", account)
-                .finish(),
-            ModelInput::PresenceUpdated {
+            } => {
+                dbg_struct_arm!(f, FeedLoaded, exhaustive, account, view, generation, messages => "messages_len": messages.len(), found_oldest, found_newest)
+            }
+            Self::RecentDmsLoaded { account, messages } => {
+                dbg_struct_arm!(f, RecentDmsLoaded, exhaustive, account, messages => "messages_len": messages.len())
+            }
+            Self::RecentDmsFailed { account } => {
+                dbg_struct_arm!(f, RecentDmsFailed, exhaustive, account)
+            }
+            Self::PresenceUpdated {
                 account,
                 presences,
                 server_timestamp,
-            } => f
-                .debug_struct("PresenceUpdated")
-                .field("account", account)
-                .field("presences_len", &presences.len())
-                .field("server_timestamp", server_timestamp)
-                .finish(),
-            ModelInput::LocalSearchLoaded {
+            } => {
+                dbg_struct_arm!(f, PresenceUpdated, exhaustive, account, presences => "presences_len": presences.len(), server_timestamp)
+            }
+            Self::LocalSearchLoaded {
                 account,
                 query,
                 messages,
-            } => f
-                .debug_struct("LocalSearchLoaded")
-                .field("account", account)
-                .field("query_len", &query.len())
-                .field("messages_len", &messages.len())
-                .finish(),
-            ModelInput::AllOrganizationsSearchLoaded {
+            } => {
+                dbg_struct_arm!(f, LocalSearchLoaded, exhaustive, account, query => "query_len": query.len(), messages => "messages_len": messages.len())
+            }
+            Self::AllOrganizationsSearchLoaded {
                 account,
                 query,
                 hits,
                 skipped_accounts,
-            } => f
-                .debug_struct("AllOrganizationsSearchLoaded")
-                .field("account", account)
-                .field("query_len", &query.len())
-                .field("hits_len", &hits.len())
-                .field("skipped_accounts_len", &skipped_accounts.len())
-                .finish(),
-            ModelInput::AutoMarkReadLoaded { account, enabled } => f
-                .debug_struct("AutoMarkReadLoaded")
-                .field("account", account)
-                .field("enabled", enabled)
-                .finish(),
-            ModelInput::SubmessagePosted {
+            } => {
+                dbg_struct_arm!(f, AllOrganizationsSearchLoaded, exhaustive, account, query => "query_len": query.len(), hits => "hits_len": hits.len(), skipped_accounts => "skipped_accounts_len": skipped_accounts.len())
+            }
+            Self::AutoMarkReadLoaded { account, enabled } => {
+                dbg_struct_arm!(f, AutoMarkReadLoaded, exhaustive, account, enabled)
+            }
+            Self::SubmessagePosted {
                 account,
                 message_id,
                 result,
-            } => f
-                .debug_struct("SubmessagePosted")
-                .field("account", account)
-                .field("message_id", message_id)
-                .field("result", result)
-                .finish(),
-            ModelInput::FlagsUpdated {
+            } => dbg_struct_arm!(f, SubmessagePosted, exhaustive, account, message_id, result),
+            Self::FlagsUpdated {
                 account,
                 ids,
                 flag,
                 op,
                 result,
-            } => f
-                .debug_struct("FlagsUpdated")
-                .field("account", account)
-                .field("ids", ids)
-                .field("flag", flag)
-                .field("op", op)
-                .field("result", result)
-                .finish(),
-            ModelInput::TopicVisibilityUpdated {
+            } => dbg_struct_arm!(f, FlagsUpdated, exhaustive, account, ids, flag, op, result),
+            Self::TopicVisibilityUpdated {
                 account,
                 channel_id,
                 topic,
                 previous_policy,
                 result,
-            } => f
-                .debug_struct("TopicVisibilityUpdated")
-                .field("account", account)
-                .field("channel_id", channel_id)
-                .field("topic_len", &topic.len())
-                .field("previous_policy", previous_policy)
-                .field("result", result)
-                .finish(),
-            ModelInput::ChannelSubscriptionFinished {
+            } => {
+                dbg_struct_arm!(f, TopicVisibilityUpdated, exhaustive, account, channel_id, topic => "topic_len": topic.len(), previous_policy, result)
+            }
+            Self::ChannelSubscriptionFinished {
                 account,
                 channel_id,
                 subscribed,
                 result,
-            } => f
-                .debug_struct("ChannelSubscriptionFinished")
-                .field("account", account)
-                .field("channel_id", channel_id)
-                .field("subscribed", subscribed)
-                .field("result", result)
-                .finish(),
-            ModelInput::ChannelMuteUpdated {
+            } => dbg_struct_arm!(
+                f,
+                ChannelSubscriptionFinished,
+                exhaustive,
+                account,
+                channel_id,
+                subscribed,
+                result
+            ),
+            Self::ChannelMuteUpdated {
                 account,
                 channel_id,
                 previous_muted,
                 result,
-            } => f
-                .debug_struct("ChannelMuteUpdated")
-                .field("account", account)
-                .field("channel_id", channel_id)
-                .field("previous_muted", previous_muted)
-                .field("result", result)
-                .finish(),
+            } => dbg_struct_arm!(
+                f,
+                ChannelMuteUpdated,
+                exhaustive,
+                account,
+                channel_id,
+                previous_muted,
+                result
+            ),
         }
     }
 }
@@ -1068,176 +1008,137 @@ pub enum Effect {
 impl fmt::Debug for Effect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Effect::FetchHistory {
+            Self::FetchHistory {
                 account,
                 conversation,
                 query,
-            } => f
-                .debug_struct("FetchHistory")
-                .field("account", account)
-                .field("conversation", conversation)
-                .field("query", query)
-                .finish(),
-            Effect::FetchChannelTopics {
+            } => dbg_struct_arm!(f, FetchHistory, exhaustive, account, conversation, query),
+            Self::FetchChannelTopics {
                 account,
                 channel_id,
                 allow_empty_topic_name,
-            } => f
-                .debug_struct("FetchChannelTopics")
-                .field("account", account)
-                .field("channel_id", channel_id)
-                .field("allow_empty_topic_name", allow_empty_topic_name)
-                .finish(),
-            Effect::SendMessage {
+            } => dbg_struct_arm!(
+                f,
+                FetchChannelTopics,
+                exhaustive,
+                account,
+                channel_id,
+                allow_empty_topic_name
+            ),
+            Self::SendMessage {
                 account,
                 key,
                 request,
-            } => f
-                .debug_struct("SendMessage")
-                .field("account", account)
-                .field("key", key)
-                .field("request", request)
-                .finish(),
-            Effect::PersistDraft { account, key, text } => f
-                .debug_struct("PersistDraft")
-                .field("account", account)
-                .field("key", key)
-                .field("text", text)
-                .finish(),
-            Effect::ClearDraft { account, key } => f
-                .debug_struct("ClearDraft")
-                .field("account", account)
-                .field("key", key)
-                .finish(),
-            Effect::PersistMessages {
+            } => dbg_struct_arm!(f, SendMessage, exhaustive, account, key, request),
+            Self::PersistDraft { account, key, text } => {
+                dbg_struct_arm!(f, PersistDraft, exhaustive, account, key, text)
+            }
+            Self::ClearDraft { account, key } => {
+                dbg_struct_arm!(f, ClearDraft, exhaustive, account, key)
+            }
+            Self::PersistMessages {
                 account,
                 messages,
                 views: _,
-            } => f
-                .debug_struct("PersistMessages")
-                .field("account", account)
-                .field("messages", messages)
-                .finish(),
-            Effect::PersistSidebarChange { account, change } => f
-                .debug_struct("PersistSidebarChange")
-                .field("account", account)
-                .field("change", change)
-                .finish(),
-            Effect::MarkFlags {
+            } => dbg_struct_arm!(f, PersistMessages, exhaustive, account, messages),
+            Self::PersistSidebarChange { account, change } => {
+                dbg_struct_arm!(f, PersistSidebarChange, exhaustive, account, change)
+            }
+            Self::MarkFlags {
                 account,
                 message_ids,
                 op,
                 flag,
-            } => f
-                .debug_struct("MarkFlags")
-                .field("account", account)
-                .field("message_ids", message_ids)
-                .field("op", op)
-                .field("flag", flag)
-                .finish(),
-            Effect::UpdateUserTopic {
+            } => dbg_struct_arm!(f, MarkFlags, exhaustive, account, message_ids, op, flag),
+            Self::UpdateUserTopic {
                 account,
                 channel_id,
                 topic,
                 policy,
                 previous_policy,
-            } => f
-                .debug_struct("UpdateUserTopic")
-                .field("account", account)
-                .field("channel_id", channel_id)
-                .field("topic", topic)
-                .field("policy", policy)
-                .field("previous_policy", previous_policy)
-                .finish(),
-            Effect::SubscribeChannel {
+            } => dbg_struct_arm!(
+                f,
+                UpdateUserTopic,
+                exhaustive,
+                account,
+                channel_id,
+                topic,
+                policy,
+                previous_policy
+            ),
+            Self::SubscribeChannel {
                 account,
                 channel_id,
                 name,
-            } => f
-                .debug_struct("SubscribeChannel")
-                .field("account", account)
-                .field("channel_id", channel_id)
-                .field("name_len", &name.len())
-                .finish(),
-            Effect::UnsubscribeChannel {
+            } => {
+                dbg_struct_arm!(f, SubscribeChannel, exhaustive, account, channel_id, name => "name_len": name.len())
+            }
+            Self::UnsubscribeChannel {
                 account,
                 channel_id,
                 name,
-            } => f
-                .debug_struct("UnsubscribeChannel")
-                .field("account", account)
-                .field("channel_id", channel_id)
-                .field("name_len", &name.len())
-                .finish(),
-            Effect::SetChannelMuted {
+            } => {
+                dbg_struct_arm!(f, UnsubscribeChannel, exhaustive, account, channel_id, name => "name_len": name.len())
+            }
+            Self::SetChannelMuted {
                 account,
                 channel_id,
                 muted,
                 previous_muted,
-            } => f
-                .debug_struct("SetChannelMuted")
-                .field("account", account)
-                .field("channel_id", channel_id)
-                .field("muted", muted)
-                .field("previous_muted", previous_muted)
-                .finish(),
-            Effect::FetchMedia { account, url } => f
-                .debug_struct("FetchMedia")
-                .field("account", account)
-                .field("url_len", &url.len())
-                .finish(),
-            Effect::Notify {
+            } => dbg_struct_arm!(
+                f,
+                SetChannelMuted,
+                exhaustive,
+                account,
+                channel_id,
+                muted,
+                previous_muted
+            ),
+            Self::FetchMedia { account, url } => {
+                dbg_struct_arm!(f, FetchMedia, exhaustive, account, url => "url_len": url.len())
+            }
+            Self::Notify {
                 account,
                 conversation,
                 message_id,
-            } => f
-                .debug_struct("Notify")
-                .field("account", account)
-                .field("conversation", conversation)
-                .field("message_id", message_id)
-                .finish(),
-            Effect::SetTrayBadge { count } => f
-                .debug_struct("SetTrayBadge")
-                .field("count", count)
-                .finish(),
-            Effect::DeleteMessagesLocal {
+            } => dbg_struct_arm!(f, Notify, exhaustive, account, conversation, message_id),
+            Self::SetTrayBadge { count } => dbg_struct_arm!(f, SetTrayBadge, exhaustive, count),
+            Self::DeleteMessagesLocal {
                 account,
                 message_ids,
-            } => f
-                .debug_struct("DeleteMessagesLocal")
-                .field("account", account)
-                .field("message_ids", message_ids)
-                .finish(),
-            Effect::UpdateMessageLocal { account, update } => f
-                .debug_struct("UpdateMessageLocal")
-                .field("account", account)
-                .field("update", update)
-                .finish(),
-            Effect::MoveMessagesLocal {
+            } => dbg_struct_arm!(f, DeleteMessagesLocal, exhaustive, account, message_ids),
+            Self::UpdateMessageLocal { account, update } => {
+                dbg_struct_arm!(f, UpdateMessageLocal, exhaustive, account, update)
+            }
+            Self::MoveMessagesLocal {
                 account,
                 message_ids,
                 conversation,
-            } => f
-                .debug_struct("MoveMessagesLocal")
-                .field("account", account)
-                .field("message_ids", message_ids)
-                .field("conversation", conversation)
-                .finish(),
-            Effect::UpdateMessageFlagsLocal {
+            } => dbg_struct_arm!(
+                f,
+                MoveMessagesLocal,
+                exhaustive,
+                account,
+                message_ids,
+                conversation
+            ),
+            Self::UpdateMessageFlagsLocal {
                 account,
                 message_ids,
                 all,
                 op,
                 flag,
-            } => f
-                .debug_struct("UpdateMessageFlagsLocal")
-                .field("account", account)
-                .field("message_ids", message_ids)
-                .field("all", all)
-                .field("op", op)
-                .field("flag", flag)
-                .finish(),
-            Effect::UpdateReactionLocal {
+            } => dbg_struct_arm!(
+                f,
+                UpdateMessageFlagsLocal,
+                exhaustive,
+                account,
+                message_ids,
+                all,
+                op,
+                flag
+            ),
+            Self::UpdateReactionLocal {
                 account,
                 message_id,
                 add,
@@ -1245,25 +1146,23 @@ impl fmt::Debug for Effect {
                 emoji_name,
                 emoji_code,
                 reaction_type,
-            } => f
-                .debug_struct("UpdateReactionLocal")
-                .field("account", account)
-                .field("message_id", message_id)
-                .field("add", add)
-                .field("user_id", user_id)
-                .field("emoji_name", emoji_name)
-                .field("emoji_code", emoji_code)
-                .field("reaction_type", reaction_type)
-                .finish(),
-            Effect::AppendSubmessageLocal {
+            } => dbg_struct_arm!(
+                f,
+                UpdateReactionLocal,
+                exhaustive,
+                account,
+                message_id,
+                add,
+                user_id,
+                emoji_name,
+                emoji_code,
+                reaction_type
+            ),
+            Self::AppendSubmessageLocal {
                 account,
                 submessage,
-            } => f
-                .debug_struct("AppendSubmessageLocal")
-                .field("account", account)
-                .field("submessage", submessage)
-                .finish(),
-            Effect::ReconcileCachedMessages {
+            } => dbg_struct_arm!(f, AppendSubmessageLocal, exhaustive, account, submessage),
+            Self::ReconcileCachedMessages {
                 account,
                 conversation,
                 messages,
@@ -1271,16 +1170,18 @@ impl fmt::Debug for Effect {
                 found_oldest,
                 found_newest,
                 keep_live_ids,
-            } => f
-                .debug_struct("ReconcileCachedMessages")
-                .field("account", account)
-                .field("conversation", conversation)
-                .field("messages", messages)
-                .field("found_oldest", found_oldest)
-                .field("found_newest", found_newest)
-                .field("keep_live_ids", keep_live_ids)
-                .finish(),
-            Effect::ReconcileConversationRange {
+            } => dbg_struct_arm!(
+                f,
+                ReconcileCachedMessages,
+                exhaustive,
+                account,
+                conversation,
+                messages,
+                found_oldest,
+                found_newest,
+                keep_live_ids
+            ),
+            Self::ReconcileConversationRange {
                 account,
                 conversation,
                 kept_ids,
@@ -1288,144 +1189,89 @@ impl fmt::Debug for Effect {
                 before_id,
                 found_oldest,
                 live_ids,
-            } => f
-                .debug_struct("ReconcileConversationRange")
-                .field("account", account)
-                .field("conversation", &ConversationIds(conversation))
-                .field("kept_ids", kept_ids)
-                .field("min_id", min_id)
-                .field("before_id", before_id)
-                .field("found_oldest", found_oldest)
-                .field("live_ids", live_ids)
-                .finish(),
-            Effect::SetConversationFoundOldest {
+            } => {
+                dbg_struct_arm!(f, ReconcileConversationRange, exhaustive, account, conversation => ConversationIds(conversation), kept_ids, min_id, before_id, found_oldest, live_ids)
+            }
+            Self::SetConversationFoundOldest {
                 account,
                 conversation,
                 oldest_message_id,
-            } => f
-                .debug_struct("SetConversationFoundOldest")
-                .field("account", account)
-                .field("conversation", &ConversationIds(conversation))
-                .field("oldest_message_id", oldest_message_id)
-                .finish(),
-            Effect::FetchRawMessage {
+            } => {
+                dbg_struct_arm!(f, SetConversationFoundOldest, exhaustive, account, conversation => ConversationIds(conversation), oldest_message_id)
+            }
+            Self::FetchRawMessage {
                 account,
                 message_id,
-            } => f
-                .debug_struct("FetchRawMessage")
-                .field("account", account)
-                .field("message_id", message_id)
-                .finish(),
-            Effect::EditMessage {
+            } => dbg_struct_arm!(f, FetchRawMessage, exhaustive, account, message_id),
+            Self::EditMessage {
                 account,
                 message_id,
                 request,
-            } => f
-                .debug_struct("EditMessage")
-                .field("account", account)
-                .field("message_id", message_id)
-                .field("request", request)
-                .finish(),
-            Effect::DeleteMessage {
+            } => dbg_struct_arm!(f, EditMessage, exhaustive, account, message_id, request),
+            Self::DeleteMessage {
                 account,
                 message_id,
-            } => f
-                .debug_struct("DeleteMessage")
-                .field("account", account)
-                .field("message_id", message_id)
-                .finish(),
-            Effect::ToggleReaction {
+            } => dbg_struct_arm!(f, DeleteMessage, exhaustive, account, message_id),
+            Self::ToggleReaction {
                 account,
                 message_id,
                 add,
                 request,
-            } => f
-                .debug_struct("ToggleReaction")
-                .field("account", account)
-                .field("message_id", message_id)
-                .field("add", add)
-                .field("request", request)
-                .finish(),
-            Effect::SetTyping { account, request } => f
-                .debug_struct("SetTyping")
-                .field("account", account)
-                .field("request", request)
-                .finish(),
-            Effect::FetchFeed {
+            } => dbg_struct_arm!(
+                f,
+                ToggleReaction,
+                exhaustive,
+                account,
+                message_id,
+                add,
+                request
+            ),
+            Self::SetTyping { account, request } => {
+                dbg_struct_arm!(f, SetTyping, exhaustive, account, request)
+            }
+            Self::FetchFeed {
                 account,
                 view,
                 generation,
                 query,
-            } => f
-                .debug_struct("FetchFeed")
-                .field("account", account)
-                .field("view", view)
-                .field("generation", generation)
-                .field("anchor", &query.anchor)
-                .field("num_before", &query.num_before)
-                .field("num_after", &query.num_after)
-                .field("narrow_len", &query.narrow.len())
-                .finish_non_exhaustive(),
-            Effect::FetchRecentDms { account, query } => f
-                .debug_struct("FetchRecentDms")
-                .field("account", account)
-                .field("anchor", &query.anchor)
-                .field("num_before", &query.num_before)
-                .field("num_after", &query.num_after)
-                .field("narrow_len", &query.narrow.len())
-                .finish_non_exhaustive(),
-            Effect::SearchLocal {
+            } => {
+                dbg_struct_arm!(f, FetchFeed, non_exhaustive, account, view, generation, query => "anchor": &query.anchor, query => "num_before": &query.num_before, query => "num_after": &query.num_after, query => "narrow_len": query.narrow.len())
+            }
+            Self::FetchRecentDms { account, query } => {
+                dbg_struct_arm!(f, FetchRecentDms, non_exhaustive, account, query => "anchor": &query.anchor, query => "num_before": &query.num_before, query => "num_after": &query.num_after, query => "narrow_len": query.narrow.len())
+            }
+            Self::SearchLocal {
                 account,
                 query,
                 fts_query,
-            } => f
-                .debug_struct("SearchLocal")
-                .field("account", account)
-                .field("query_len", &query.len())
-                .field("fts_query_len", &fts_query.len())
-                .finish(),
-            Effect::SearchAllOrganizations {
+            } => {
+                dbg_struct_arm!(f, SearchLocal, exhaustive, account, query => "query_len": query.len(), fts_query => "fts_query_len": fts_query.len())
+            }
+            Self::SearchAllOrganizations {
                 account,
                 query,
                 fts_query,
-            } => f
-                .debug_struct("SearchAllOrganizations")
-                .field("account", account)
-                .field("query_len", &query.len())
-                .field("fts_query_len", &fts_query.len())
-                .finish(),
-            Effect::MarkFlagsForNarrow {
+            } => {
+                dbg_struct_arm!(f, SearchAllOrganizations, exhaustive, account, query => "query_len": query.len(), fts_query => "fts_query_len": fts_query.len())
+            }
+            Self::MarkFlagsForNarrow {
                 account,
                 message_ids,
                 request,
-            } => f
-                .debug_struct("MarkFlagsForNarrow")
-                .field("account", account)
-                .field("message_ids", message_ids)
-                .field("anchor", &request.anchor)
-                .field("num_before", &request.num_before)
-                .field("num_after", &request.num_after)
-                .field("narrow_len", &request.narrow.len())
-                .field("op", &request.op)
-                .field("flag", &request.flag)
-                .finish_non_exhaustive(),
-            Effect::PostSubmessage {
+            } => {
+                dbg_struct_arm!(f, MarkFlagsForNarrow, non_exhaustive, account, message_ids, request => "anchor": &request.anchor, request => "num_before": &request.num_before, request => "num_after": &request.num_after, request => "narrow_len": request.narrow.len(), request => "op": &request.op, request => "flag": &request.flag)
+            }
+            Self::PostSubmessage {
                 account,
                 message_id,
                 msg_type,
                 content,
-            } => f
-                .debug_struct("PostSubmessage")
-                .field("account", account)
-                .field("message_id", message_id)
-                .field("msg_type", msg_type)
-                .field("content_len", &content.len())
-                .finish(),
-            Effect::PersistAutoMarkRead { account, enabled } => f
-                .debug_struct("PersistAutoMarkRead")
-                .field("account", account)
-                .field("enabled", enabled)
-                .finish(),
+            } => {
+                dbg_struct_arm!(f, PostSubmessage, exhaustive, account, message_id, msg_type, content => "content_len": content.len())
+            }
+            Self::PersistAutoMarkRead { account, enabled } => {
+                dbg_struct_arm!(f, PersistAutoMarkRead, exhaustive, account, enabled)
+            }
         }
     }
 }
@@ -1585,6 +1431,12 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
             }
         }
         ModelInput::ReactionFinished {
+            account, result, ..
+        }
+        | ModelInput::SubmessagePosted {
+            account, result, ..
+        }
+        | ModelInput::ChannelSubscriptionFinished {
             account, result, ..
         } => {
             if let (Some(acct), Err(e)) = (state.account_mut(&account), result) {
@@ -1763,13 +1615,6 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
                 acct.auto_mark_read = enabled;
             }
         }
-        ModelInput::SubmessagePosted {
-            account, result, ..
-        } => {
-            if let (Some(acct), Err(e)) = (state.account_mut(&account), result) {
-                acct.write_error = Some(e);
-            }
-        }
         ModelInput::FlagsUpdated {
             account,
             ids,
@@ -1793,25 +1638,17 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
         } => {
             if let Some(acct) = state.account_mut(&account) {
                 let key = (channel_id, topic.to_lowercase());
-                if let Some(writes) = acct.policy_writes.get_mut(&key) {
-                    let restore = writes.finish(previous_policy, result.is_ok());
-                    if writes.is_empty() {
-                        acct.policy_writes.remove(&key);
-                    }
-                    if let Some(policy) = restore {
-                        acct.unread.set_topic_policy(channel_id, &topic, policy);
-                    }
+                if let Some(policy) = crate::pending::finish_in(
+                    &mut acct.policy_writes,
+                    &key,
+                    previous_policy,
+                    result.is_ok(),
+                ) {
+                    acct.unread.set_topic_policy(channel_id, &topic, policy);
                 }
                 if let Err(e) = result {
                     acct.write_error = Some(e);
                 }
-            }
-        }
-        ModelInput::ChannelSubscriptionFinished {
-            account, result, ..
-        } => {
-            if let (Some(acct), Err(e)) = (state.account_mut(&account), result) {
-                acct.write_error = Some(e);
             }
         }
         ModelInput::ChannelMuteUpdated {
@@ -1821,14 +1658,13 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
             result,
         } => {
             if let Some(acct) = state.account_mut(&account) {
-                if let Some(writes) = acct.channel_mute_writes.get_mut(&channel_id) {
-                    let restore = writes.finish(previous_muted, result.is_ok());
-                    if writes.is_empty() {
-                        acct.channel_mute_writes.remove(&channel_id);
-                    }
-                    if let Some(muted) = restore {
-                        set_channel_muted(acct, channel_id, muted, &mut fx);
-                    }
+                if let Some(muted) = crate::pending::finish_in(
+                    &mut acct.channel_mute_writes,
+                    &channel_id,
+                    previous_muted,
+                    result.is_ok(),
+                ) {
+                    set_channel_muted(acct, channel_id, muted, &mut fx);
                 }
                 if let Err(e) = result {
                     acct.write_error = Some(e);
@@ -3779,14 +3615,9 @@ fn settle_flags(acct: &mut AccountState, ids: &[MessageId], flag: &str, op: Flag
                 }
             }
             ("starred", _) => {
-                let Some(writes) = acct.star_writes.get_mut(&id) else {
-                    continue;
-                };
-                let restore = writes.finish(op == FlagOp::Remove, ok);
-                if writes.is_empty() {
-                    acct.star_writes.remove(&id);
-                }
-                if let Some(starred) = restore {
+                if let Some(starred) =
+                    crate::pending::finish_in(&mut acct.star_writes, &id, op == FlagOp::Remove, ok)
+                {
                     set_star(acct, id, starred);
                 }
             }

@@ -2,104 +2,41 @@
 //! `ToggleReaction`, `UploadFile`, `SetTyping`) against `zmock`, the queue-expiry race that
 //! must not abort an in-flight write, and `Debug` redaction of write commands and results.
 
+mod common;
+
+use common::{MockHarness, TestResult};
 use std::error::Error;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 use zapi::{
-    GetMessagesQuery, MessageDestination, NarrowTerm, ReactionRequest, RegisterRequest,
-    SendMessageRequest, TypingOp, TypingRequest, UpdateMessageRequest, ZulipClient, ZulipEvent,
+    GetMessagesQuery, MessageDestination, NarrowTerm, ReactionRequest, SendMessageRequest,
+    TypingOp, TypingRequest, UpdateMessageRequest, ZulipEvent,
 };
-use zmock::{FEATURE_LEVEL_13_5, Fault, MockConfig, MockServer};
+use zmock::Fault;
 use zmodel::{AccountId, ChannelId, ConversationKey, DraftKey, MessageId};
-use zsync::{AccountSupervisor, ConnectionState, SyncCommand, SyncConfig, SyncSignal};
-
-type TestResult = Result<(), Box<dyn Error>>;
+use zsync::{SyncCommand, SyncSignal};
 
 const CHANNEL: u64 = 5;
 const FRIEND: u64 = 11;
 const TOPIC: &str = "writes";
-/// Upper bound for any single wait.
-const WAIT: Duration = Duration::from_secs(20);
 
 fn account() -> AccountId {
     AccountId("acct-writes".to_owned())
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
+struct Harness(MockHarness);
 
-/// Drains the signal channel in the background so tests can inspect the full history.
-struct Recorder {
-    signals: Arc<Mutex<Vec<SyncSignal>>>,
-    task: JoinHandle<()>,
-}
-
-impl Recorder {
-    fn spawn(mut rx: mpsc::UnboundedReceiver<(AccountId, SyncSignal)>) -> Self {
-        let signals = Arc::new(Mutex::new(Vec::new()));
-        let sink = signals.clone();
-        let task = tokio::spawn(async move {
-            while let Some((acct, signal)) = rx.recv().await {
-                assert_eq!(acct, account(), "signal tagged with another account");
-                lock(&sink).push(signal);
-            }
-        });
-        Self { signals, task }
+impl std::ops::Deref for Harness {
+    type Target = MockHarness;
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
-
-    fn snapshot(&self) -> Vec<SyncSignal> {
-        lock(&self.signals).clone()
-    }
-
-    /// Polls the history until `pick` returns `Some`, failing after [`WAIT`].
-    async fn wait_until<T>(
-        &self,
-        what: &str,
-        mut pick: impl FnMut(&[SyncSignal]) -> Option<T>,
-    ) -> Result<T, Box<dyn Error>> {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            if let Some(found) = pick(&self.snapshot()) {
-                return Ok(found);
-            }
-            if Instant::now() >= deadline {
-                return Err(format!("timed out waiting for {what}").into());
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }
-}
-
-struct Harness {
-    server: MockServer,
-    sup: AccountSupervisor,
-    rec: Recorder,
 }
 
 impl Harness {
     /// Starts a mock server and a supervisor, and waits until the queue is connected.
     async fn connected() -> Result<Self, Box<dyn Error>> {
-        let server = MockServer::spawn(MockConfig::new(FEATURE_LEVEL_13_5)).await?;
-        let client = ZulipClient::new(server.credentials())?;
-        let (tx, rx) = mpsc::unbounded_channel();
-        let sync = SyncConfig {
-            min_backoff: Duration::from_millis(20),
-            max_backoff: Duration::from_millis(200),
-            ..SyncConfig::default()
-        };
-        let sup = AccountSupervisor::spawn(account(), client, RegisterRequest::default(), sync, tx);
-        let rec = Recorder::spawn(rx);
-        rec.wait_until("connected", |s| {
-            s.iter()
-                .any(|sig| matches!(sig, SyncSignal::ConnectionState(ConnectionState::Connected)))
-                .then_some(())
-        })
-        .await?;
-        Ok(Self { server, sup, rec })
+        Ok(Self(MockHarness::connected(account()).await?))
     }
 
     fn send(&self, command: SyncCommand) -> TestResult {
@@ -109,19 +46,7 @@ impl Harness {
 
     /// Stops the supervisor, drains every signal, and asserts that none was an error.
     async fn finish(self) -> TestResult {
-        let Self { server, sup, rec } = self;
-        tokio::time::timeout(WAIT, sup.shutdown()).await?;
-        tokio::time::timeout(WAIT, rec.task).await??;
-        let errors: Vec<String> = lock(&rec.signals)
-            .iter()
-            .filter_map(|s| match s {
-                SyncSignal::Error(e) => Some(e.clone()),
-                _ => None,
-            })
-            .collect();
-        assert!(errors.is_empty(), "unexpected sync errors: {errors:?}");
-        server.shutdown().await;
-        Ok(())
+        self.0.finish().await
     }
 
     /// Sends a channel message through the supervisor and returns its ID.

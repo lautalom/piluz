@@ -109,10 +109,10 @@ fn version_banner() -> String {
 
 /// Whether `args` asks Rune to render to a file or show a scripted scene.
 fn has_scripted_flag(args: impl IntoIterator<Item = OsString>) -> bool {
-    let args: Vec<OsString> = args.into_iter().collect();
-    ["--snap", "--scene"]
-        .iter()
-        .any(|name| has_flag(args.iter().cloned(), name))
+    args.into_iter().any(|arg| {
+        arg.to_str()
+            .is_some_and(|arg| matches!(arg.split('=').next(), Some("--snap" | "--scene")))
+    })
 }
 
 /// Whether this launch renders or shows a scripted scene. Such a run must neither hand itself
@@ -220,17 +220,63 @@ fn main() {
     #[cfg(any(debug_assertions, feature = "scenes"))]
     let scenes: &[Scene] = &[
         ("skeleton", AppHost::reset_offline_scene),
-        ("m1-rich", AppHost::show_demo_rich),
-        ("m2-live", AppHost::show_demo_live),
-        ("m3-write", AppHost::show_demo_write),
-        ("m4-daily", AppHost::show_demo_daily_driver),
-        ("dm-inbox", AppHost::show_demo_dm_inbox),
-        ("dm-inbox-empty", AppHost::show_demo_dm_inbox_empty),
-        ("unread", AppHost::show_demo_unread),
-        ("signed-out", AppHost::show_demo_signed_out),
-        ("sidebar-channels", AppHost::show_demo_channels),
-        ("channel-browser", AppHost::show_demo_channel_browser),
-        ("settings", AppHost::show_demo_settings),
+        ("m1-rich", |h| {
+            h.load_demo_scene(
+                Some(zui::demo_app_state()),
+                zui::PiluzViewState::demo_rich(),
+            );
+        }),
+        ("m2-live", |h| {
+            h.load_demo_scene(
+                Some(zui::demo_live_app_state()),
+                zui::PiluzViewState::demo_live(),
+            );
+        }),
+        ("m3-write", |h| {
+            h.load_demo_scene(
+                Some(zui::demo_write_app_state()),
+                zui::PiluzViewState::demo_write(),
+            );
+        }),
+        ("m4-daily", |h| {
+            h.load_demo_scene(
+                Some(zui::demo_daily_driver_app_state()),
+                zui::PiluzViewState::demo_daily_driver(),
+            );
+        }),
+        ("dm-inbox", |h| {
+            h.load_demo_scene(
+                Some(zui::demo_dm_inbox_app_state()),
+                zui::PiluzViewState::demo_dm_inbox(),
+            );
+        }),
+        ("dm-inbox-empty", |h| {
+            h.load_demo_scene(None, zui::PiluzViewState::demo_dm_inbox_empty());
+        }),
+        ("unread", |h| {
+            h.load_demo_scene(None, zui::PiluzViewState::demo_unread());
+        }),
+        ("signed-out", |h| {
+            h.load_demo_scene(None, zui::PiluzViewState::demo_signed_out());
+        }),
+        ("sidebar-channels", |h| {
+            h.load_demo_scene(
+                Some(zui::demo_channels_app_state()),
+                zui::PiluzViewState::demo_channels(),
+            );
+        }),
+        ("channel-browser", |h| {
+            h.load_demo_scene(
+                Some(zui::demo_channels_app_state()),
+                zui::PiluzViewState::demo_channel_browser(),
+            );
+        }),
+        ("settings", |h| {
+            h.load_demo_scene(
+                Some(zui::demo_channels_app_state()),
+                zui::PiluzViewState::demo_settings(),
+            );
+        }),
         ("login", AppHost::show_login),
         ("login-sso", AppHost::show_demo_login_sso),
         ("m5-rtl", AppHost::show_demo_rtl),

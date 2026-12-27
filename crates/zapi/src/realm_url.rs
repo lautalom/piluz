@@ -7,6 +7,10 @@ use url::Url;
 use crate::ApiError;
 use crate::sso::is_loopback_host;
 
+pub(crate) fn has_userinfo(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
 /// Requires `https`, or `http` for a loopback host (a local development server), drops query
 /// and fragment, and ensures a trailing slash so `join` keeps any path prefix the Organization
 /// is served under.
@@ -21,7 +25,7 @@ pub(crate) fn normalize_realm_url(mut url: Url) -> Result<Url, ApiError> {
             "realm URL must use https unless the host is loopback".to_owned(),
         ));
     }
-    if !url.username().is_empty() || url.password().is_some() {
+    if has_userinfo(&url) {
         return Err(ApiError::InvalidUrl(
             "realm URL must not embed credentials".to_owned(),
         ));
@@ -55,7 +59,7 @@ pub fn resolve_realm_url_with_base(realm: &Url, url: &str) -> Option<String> {
         return None;
     }
     let target = realm.join(url).ok()?;
-    if !target.username().is_empty() || target.password().is_some() {
+    if has_userinfo(&target) {
         return None;
     }
     match target.scheme() {

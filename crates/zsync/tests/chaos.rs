@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::error::Error;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -33,40 +33,23 @@ fn account() -> AccountId {
     AccountId("acct-chaos".to_owned())
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
+mod common;
+
+use common::lock;
 
 /// Drains the signal channel in the background so tests can inspect the full history.
-struct Recorder {
-    signals: Arc<Mutex<Vec<SyncSignal>>>,
-    foreign: Arc<Mutex<usize>>,
-    task: JoinHandle<()>,
+struct Recorder(common::Recorder);
+
+impl std::ops::Deref for Recorder {
+    type Target = common::Recorder;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl Recorder {
-    fn spawn(mut rx: mpsc::UnboundedReceiver<(AccountId, SyncSignal)>) -> Self {
-        let signals = Arc::new(Mutex::new(Vec::new()));
-        let foreign = Arc::new(Mutex::new(0));
-        let (sink, foreign_sink) = (signals.clone(), foreign.clone());
-        let task = tokio::spawn(async move {
-            while let Some((acct, signal)) = rx.recv().await {
-                if acct == account() {
-                    lock(&sink).push(signal);
-                } else {
-                    *lock(&foreign_sink) += 1;
-                }
-            }
-        });
-        Self {
-            signals,
-            foreign,
-            task,
-        }
-    }
-
-    fn snapshot(&self) -> Vec<SyncSignal> {
-        lock(&self.signals).clone()
+    fn spawn(rx: mpsc::UnboundedReceiver<(AccountId, SyncSignal)>) -> Self {
+        Self(common::Recorder::spawn(account(), rx, false))
     }
 
     /// Polls the history until `pick` returns `Some`, failing after `timeout`.
@@ -74,25 +57,17 @@ impl Recorder {
         &self,
         what: &str,
         timeout: Duration,
-        mut pick: impl FnMut(&[SyncSignal]) -> Option<T>,
+        pick: impl FnMut(&[SyncSignal]) -> Option<T>,
     ) -> Result<T, Box<dyn Error>> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(found) = pick(&self.snapshot()) {
-                return Ok(found);
-            }
-            if Instant::now() >= deadline {
-                return Err(format!("timed out waiting for {what}").into());
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        self.0.wait_until_within(what, timeout, pick).await
     }
 
     async fn finish(self) -> TestResult {
+        let inner = self.0;
         // The supervisor has stopped, so its sender is gone and the drain task ends.
-        tokio::time::timeout(Duration::from_secs(5), self.task).await??;
+        tokio::time::timeout(Duration::from_secs(5), inner.task).await??;
         assert_eq!(
-            *lock(&self.foreign),
+            *lock(&inner.foreign),
             0,
             "signals tagged with another account"
         );

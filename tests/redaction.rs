@@ -6,10 +6,10 @@
 use std::fmt;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-
 use tracing::level_filters::LevelFilter;
-use tracing_subscriber::fmt::MakeWriter;
+mod common;
+
+use common::SharedBuf;
 use zapi::{
     Anchor, ApiError, ApiKeyResponse, Credentials, ExternalAuthMethod, FlagOp,
     FlagsForNarrowRequest, GetMessagesQuery, MessageDto, NarrowTerm, RawEvent, RawMessageResponse,
@@ -31,38 +31,6 @@ const BASIC: &str = "dXNlckBleGFtcGxlLmNvbTpzZWNyZXQ=";
 const BEARER: &str = "tok_9f8e7d6c5b4a.payload-xyz";
 const OWNER: &str = "owner@zune.test";
 const BODY: &str = "hello secret plan\nline two of the body";
-
-#[derive(Clone, Default)]
-struct SharedBuf(Arc<Mutex<Vec<u8>>>);
-
-impl SharedBuf {
-    fn contents(&self) -> String {
-        let bytes = self.0.lock().map(|g| g.clone()).unwrap_or_default();
-        String::from_utf8_lossy(&bytes).into_owned()
-    }
-}
-
-impl io::Write for SharedBuf {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0
-            .lock()
-            .map_err(|_| io::Error::other("poisoned"))?
-            .extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for SharedBuf {
-    type Writer = SharedBuf;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
 
 fn capture(f: impl FnOnce()) -> String {
     capture_at(LevelFilter::TRACE, f)
