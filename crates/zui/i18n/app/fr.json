@@ -240,9 +240,10 @@
   "key.down": "Bas",
   "key.up": "Haut",
   "key.escape": "Échap",
-  "key.org_chord": "Ctrl+1 … Ctrl+9",
-  "key.ctrl_n": "Ctrl+{n}",
-  "key.switcher": "Ctrl+Maj+O",
+  "key.ctrl": "Ctrl",
+  "key.org_chord": "{modifier}+1 … {modifier}+9",
+  "key.ctrl_n": "{modifier}+{n}",
+  "key.switcher": "{modifier}+Maj+O",
   "key.shift_m": "Maj+M",
 
   "poll.default": "Sondage",

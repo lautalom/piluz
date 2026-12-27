@@ -8,7 +8,7 @@ use crate::brand;
 use crate::i18n::t;
 use crate::icons::{CHECK, CHEVRON_DOWN};
 use crate::menu::{focus_step, menu_item, menu_step};
-use crate::shortcuts::{account_chord, is_switcher_chord, select_account};
+use crate::shortcuts::{account_chord, is_switcher_chord, modifier_name, select_account};
 use crate::state::{HasViewState, OrgRailItem, PiluzViewState};
 use crate::theme::{BODY, HEADING, Palette, SMALL};
 use crate::view::{badge_count, with_unread};
@@ -32,10 +32,11 @@ pub(crate) fn toggle_org_switcher(v: &mut PiluzViewState, tx: &mut Tx, ring: boo
     v.close_dialogs();
     v.emoji_picker = None;
     v.show_shortcuts_help = false;
-    v.confirm_remove = None;
+    v.close_remove_question();
     v.show_org_switcher = true;
     let first = v.organizations.iter().find(|o| o.active);
     let first = first.map_or_else(|| ADD.to_owned(), |o| row_key(&o.account_id));
+    tx.scroll_into_view_in("orgs", first.clone());
     tx.focus_when_shown(first, ring);
 }
 
@@ -88,7 +89,15 @@ pub(crate) fn switcher_trigger<S: HasViewState>(p: &Palette, v: &PiluzViewState)
     } else {
         name.clone()
     };
-    let help = format!("{} ({})", t!(tr, "orgs.switch"), t!(tr, "key.switcher"));
+    let help = format!(
+        "{} ({})",
+        t!(tr, "orgs.switch"),
+        t!(
+            tr,
+            "key.switcher",
+            modifier = modifier_name(tr, cfg!(target_os = "macos"))
+        )
+    );
     let face = match active {
         Some(org) => face(p, v, org),
         None => icon(&brand::PILUZ_MARK, 24.0)
@@ -169,12 +178,17 @@ fn org_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, i: usize, org: &Org
             .a11y_hidden()
     });
     let hint = (i < 9).then(|| {
-        text(t!(tr, "key.ctrl_n", n = i + 1))
-            .key("chord")
-            .font(SMALL)
-            .color(p.text_faint)
-            .shrink_by(0.0)
-            .a11y_hidden()
+        text(t!(
+            tr,
+            "key.ctrl_n",
+            modifier = modifier_name(tr, cfg!(target_os = "macos")),
+            n = i + 1
+        ))
+        .key("chord")
+        .font(SMALL)
+        .color(p.text_faint)
+        .shrink_by(0.0)
+        .a11y_hidden()
     });
     let row = menu_item(p, row_key(&org.account_id))
         .role("menuitemradio")
@@ -275,6 +289,7 @@ pub(crate) fn org_switcher<S: HasViewState>(
             v.show_org_switcher = false;
             v.close_login();
             // The question is under the sidebar's header, so the sidebar has to show.
+            v.sidebar_before_remove = Some(v.sidebar_open);
             v.sidebar_open = v.narrow_window.then_some(true);
             v.confirm_remove = Some(id.clone());
             // A second press on Return cancels.

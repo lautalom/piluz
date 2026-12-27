@@ -24,6 +24,7 @@ use crate::channel_browser::cancel_leave;
 use crate::channel_list::escape_channel_filter;
 use crate::composer::{ComposerMode, autocomplete_key, close_emoji_picker};
 use crate::dm_inbox::DM_INBOX_SEARCH;
+use crate::i18n::{Tr, t};
 use crate::org_switcher::toggle_org_switcher;
 use crate::state::{HasViewState, PiluzViewState};
 use crate::view::cancel_remove;
@@ -100,6 +101,11 @@ pub(crate) const SHORTCUTS: &[(ShortcutKeys, ShortcutAction)] = &[
     (ShortcutKeys::Escape, ShortcutAction::Escape),
 ];
 
+/// What the primary shortcut modifier is called: Cmd on macOS, Ctrl elsewhere.
+pub(crate) fn modifier_name(tr: Tr, is_macos: bool) -> &'static str {
+    if is_macos { "Cmd" } else { t!(tr, "key.ctrl") }
+}
+
 /// The Organization index (0-based) for `Cmd/Ctrl+1` to `Cmd/Ctrl+9`.
 pub(crate) fn account_chord(ev: &KeyEvent) -> Option<usize> {
     ('1'..='9')
@@ -119,7 +125,7 @@ pub(crate) fn select_account(v: &mut PiluzViewState, index: usize) -> bool {
     let id = org.account_id.clone();
     v.close_login();
     v.close_dialogs();
-    v.confirm_remove = None;
+    v.close_remove_question();
     v.pending_actions.push(UiAction::SelectAccount(id));
     true
 }
@@ -271,6 +277,12 @@ pub(crate) fn layer_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) 
     // loaded, and it is read-only while a save is in flight, when `Tx::text_focused` is false.
     let in_dialog = v.dm_picker.is_some() || v.channel_browser.is_some() || v.show_settings;
     if tx.text_focused() || v.login.open || in_dialog || v.edit_box_shown() {
+        return false;
+    }
+    // `o` would discard an open picker or question. The chord still opens the switcher over them.
+    let asking =
+        v.emoji_picker.is_some() || v.confirm_delete.is_some() || v.remove_question_shown();
+    if asking && matches!(&ev.key, Key::Text(t) if t == "o") {
         return false;
     }
     match &ev.key {

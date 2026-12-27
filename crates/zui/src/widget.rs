@@ -123,7 +123,16 @@ fn add_row<S: HasViewState>(p: &Palette, tr: Tr, cx: &CardCx, kind: AddKind) -> 
                 })
                 .on_submit(move |s: &mut S, _tx: &mut Tx| submit(s)),
         )
-        .child(action_button(p, "submit", t!(tr, "widget.add"), button_label).on_press(submit))
+        .child(
+            action_button(p, "submit", t!(tr, "widget.add"), button_label)
+                // The button's usual fill is the card's own, unless the row is selected.
+                .fill(if cx.surface == p.raised {
+                    p.sidebar
+                } else {
+                    p.raised
+                })
+                .on_press(submit),
+        )
 }
 
 fn card(surface: Color) -> El {

@@ -17,8 +17,8 @@ use super::jpeg::sanitize_jpeg_empty_dht;
 use super::png::trim_png_trailing_bytes;
 use super::{AppHost, MEDIA_SCALE, decode_error, scaled_image_limits};
 
-/// Logos are decoded to fit a square of this many points at [`MEDIA_SCALE`]. The Org Switcher draws them
-/// 40 points wide and crops what is not square.
+/// Logos are decoded to fit a square of this many points at [`MEDIA_SCALE`]. The Organization
+/// switcher draws them 24 points wide and crops what is not square.
 const ICON_SIDE_PT: f32 = 64.0;
 
 /// How long after a passing failure a logo is asked for again without a new connection.

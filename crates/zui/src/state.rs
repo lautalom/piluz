@@ -968,6 +968,8 @@ pub struct PiluzViewState {
     /// Whether the user opened or closed the sidebar. `None` shows it when the window is wide
     /// enough.
     pub sidebar_open: Option<bool>,
+    /// `sidebar_open` from before the switcher showed the sidebar for its remove question.
+    pub(crate) sidebar_before_remove: Option<Option<bool>>,
     /// The window was narrow at its last layout. Handlers read this; views read the width itself.
     pub(crate) narrow_window: bool,
     /// The window's width at its last layout, for handlers.
@@ -1084,6 +1086,7 @@ impl Default for PiluzViewState {
             selected_message_index: None,
             show_shortcuts_help: false,
             sidebar_open: None,
+            sidebar_before_remove: None,
             narrow_window: false,
             window_width: 0.0,
             pending_seen_messages: Vec::new(),
@@ -1209,6 +1212,7 @@ impl fmt::Debug for PiluzViewState {
             .field("selected_message_index", &self.selected_message_index)
             .field("show_shortcuts_help", &self.show_shortcuts_help)
             .field("sidebar_open", &self.sidebar_open)
+            .field("sidebar_before_remove", &self.sidebar_before_remove)
             .field("narrow_window", &self.narrow_window)
             .field("pending_seen_messages", &self.pending_seen_messages.len())
             .field("widget_drafts", &self.widget_drafts.len())
@@ -1341,7 +1345,7 @@ impl PiluzViewState {
         self.login.open = true;
         self.login.reauth = false;
         self.close_dialogs();
-        self.confirm_remove = None;
+        self.close_remove_question();
     }
 
     /// Opens the login form to sign in again to the Organization at `realm_url`. What the form
@@ -1466,9 +1470,10 @@ impl PiluzViewState {
             total_unread: app.total_unread(),
         };
         self.sync_channel_browser();
-        if self.confirm_remove != app.active_account {
-            self.confirm_remove = None;
+        if self.confirm_remove.is_some() && self.confirm_remove != app.active_account {
+            self.close_remove_question();
         }
+        self.drop_hidden_channel_menu();
 
         let acct = app.active();
         self.active_users = acct
@@ -1666,6 +1671,33 @@ impl PiluzViewState {
     pub fn leave_sidebar(&mut self) {
         if self.sidebar_open == Some(true) {
             self.sidebar_open = None;
+        }
+        // Closing the remove question must not bring the sidebar back.
+        if self.sidebar_before_remove == Some(Some(true)) {
+            self.sidebar_before_remove = Some(None);
+        }
+        self.drop_hidden_channel_menu();
+    }
+
+    /// Forgets an open Channel menu once its Channel or the sidebar is gone, so that the menu does
+    /// not come back with them and take focus.
+    pub(crate) fn drop_hidden_channel_menu(&mut self) {
+        let Some(id) = self.channel_menu else {
+            return;
+        };
+        if !self.sidebar_open.unwrap_or(!self.narrow_window)
+            || !self.sidebar.channels.iter().any(|c| c.id == id)
+        {
+            self.channel_menu = None;
+        }
+    }
+
+    /// Takes back the question about removing an Organization, and puts the sidebar back as it was
+    /// before the switcher showed the question.
+    pub(crate) fn close_remove_question(&mut self) {
+        self.confirm_remove = None;
+        if let Some(prior) = self.sidebar_before_remove.take() {
+            self.sidebar_open = prior;
         }
     }
 

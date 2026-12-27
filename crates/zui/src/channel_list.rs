@@ -101,6 +101,22 @@ impl PiluzViewState {
         }
     }
 
+    /// Whether muting `channel` moves it into the folded muted section, out of sight.
+    fn folds_when_muted(&self, channel: ChannelId) -> bool {
+        let unfolded = self
+            .active_account()
+            .and_then(|account| self.muted_channels_expanded.get(account))
+            .is_some_and(|unfolded| *unfolded);
+        // An open muted Channel holds the section open.
+        let held = matches!(
+            &self.conversation.key,
+            Some(ConversationKey::ChannelTopic { channel_id, .. })
+                if *channel_id == channel
+                    || self.sidebar.channels.iter().any(|c| c.muted && c.id == *channel_id)
+        );
+        !unfolded && !held && self.channel_filter_query().is_none()
+    }
+
     /// Expands `channel` and shows it, whatever the filter or the fold of the muted Channels hid.
     /// Returns its newest Topic.
     pub(crate) fn reveal_channel(&mut self, channel: ChannelId) -> Option<ConversationKey> {
@@ -452,7 +468,12 @@ pub(crate) fn channel_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
     let mute =
         channel_menu_item(p, MUTE, shown, &hashed).on_press(move |s: &mut S, tx: &mut Tx| {
             let v = s.view_state_mut();
-            close_channel_menu(v, tx);
+            if !muted && v.folds_when_muted(id) {
+                v.channel_menu = None;
+                tx.focus_when_shown("muted-channels-toggle", tx.focus_visible());
+            } else {
+                close_channel_menu(v, tx);
+            }
             v.pending_actions.push(UiAction::SetChannelMuted {
                 channel_id: id,
                 muted: !muted,

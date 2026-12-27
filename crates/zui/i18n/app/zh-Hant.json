@@ -240,9 +240,10 @@
   "key.down": "下方向鍵",
   "key.up": "上方向鍵",
   "key.escape": "Esc",
-  "key.org_chord": "Ctrl+1 … Ctrl+9",
-  "key.ctrl_n": "Ctrl+{n}",
-  "key.switcher": "Ctrl+Shift+O",
+  "key.ctrl": "Ctrl",
+  "key.org_chord": "{modifier}+1 … {modifier}+9",
+  "key.ctrl_n": "{modifier}+{n}",
+  "key.switcher": "{modifier}+Shift+O",
   "key.shift_m": "Shift+M",
 
   "poll.default": "投票",

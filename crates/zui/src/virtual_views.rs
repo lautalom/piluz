@@ -11,7 +11,8 @@ use crate::composer::action_button;
 use crate::i18n::{Tr, t};
 use crate::org_switcher::toggle_org_switcher;
 use crate::shortcuts::{
-    self, ArrowKey, SEARCH_INPUT, SHORTCUTS, ShortcutAction, ShortcutKeys, is_switcher_chord,
+    self, ArrowKey, SEARCH_INPUT, SHORTCUTS, ShortcutAction, ShortcutKeys, account_chord,
+    is_switcher_chord, modifier_name, select_account,
 };
 use crate::state::{HasViewState, MessageRow, PiluzViewState, UnreadRow};
 use crate::theme::{BODY, HEADING, MONO, Palette, SMALL, TITLE};
@@ -396,7 +397,12 @@ pub(crate) fn search_scope<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
 /// The clickable [`MessageRow::conversation_label`] above a feed message. It opens the
 /// Conversation in the Organization the message belongs to. On another Organization's row, which is
 /// read-only, its tooltip says so.
-pub(crate) fn conversation_badge<S: HasViewState>(p: &Palette, tr: Tr, m: &MessageRow) -> El {
+pub(crate) fn conversation_badge<S: HasViewState>(
+    p: &Palette,
+    tr: Tr,
+    m: &MessageRow,
+    surface: Color,
+) -> El {
     let open = m.open_action();
     let foreign = m.origin.as_ref().filter(|o| o.foreign);
     let help = foreign.map(|o| t!(tr, "feed.open_in_org", org = o.organization));
@@ -438,7 +444,7 @@ pub(crate) fn conversation_badge<S: HasViewState>(p: &Palette, tr: Tr, m: &Messa
             .gap(8.0)
             .radius(12.0)
             .center()
-            .fill(p.raised)
+            .fill(surface)
             .hover(p.hairline)
             .on_press(move |s: &mut S| leave_for(s.view_state_mut(), open.clone()))
             .children(organization)
@@ -545,6 +551,9 @@ pub(crate) fn toggle_button(p: &Palette, key: &'static str, label: &str, on: boo
 
 /// Escape and `?` close the help overlay. It is the topmost key layer while open.
 fn help_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if let Some(index) = account_chord(ev) {
+        return select_account(s.view_state_mut(), index);
+    }
     if is_switcher_chord(ev) {
         toggle_org_switcher(s.view_state_mut(), tx, true);
         return true;
@@ -563,8 +572,19 @@ fn help_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
 fn shortcut_keys(tr: Tr, keys: ShortcutKeys) -> String {
     match keys {
         ShortcutKeys::Literal(s) => s.to_owned(),
-        ShortcutKeys::OrgChord => t!(tr, "key.org_chord").to_owned(),
-        ShortcutKeys::Switcher => format!("{} / o", t!(tr, "key.switcher")),
+        ShortcutKeys::OrgChord => t!(
+            tr,
+            "key.org_chord",
+            modifier = modifier_name(tr, cfg!(target_os = "macos"))
+        ),
+        ShortcutKeys::Switcher => format!(
+            "{} / o",
+            t!(
+                tr,
+                "key.switcher",
+                modifier = modifier_name(tr, cfg!(target_os = "macos"))
+            )
+        ),
         ShortcutKeys::ShiftM => t!(tr, "key.shift_m").to_owned(),
         ShortcutKeys::LetterOr(letter, arrow) => {
             let arrow = match arrow {

@@ -111,6 +111,7 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
             let v = s.view_state_mut();
             v.narrow_window = width < NARROW_WINDOW;
             v.window_width = width;
+            v.drop_hidden_channel_menu();
             tx.live_only();
         })
         .on_key_preview(shortcuts::preview_key::<S>)
@@ -247,6 +248,8 @@ pub(crate) fn sidebar_toggle<S: HasViewState>(p: &Palette, tr: Tr, shown: bool) 
         // Going back to what this width shows anyway is no choice to keep, or it would
         // stick at the other width.
         v.sidebar_open = (show == v.narrow_window).then_some(show);
+        // The user's choice, which closing the remove question keeps.
+        v.sidebar_before_remove = None;
         v.confirm_remove = None;
         // The button moves to the header of what is shown now.
         tx.focus_when_shown("toggle-sidebar", tx.focus_visible());
@@ -425,9 +428,16 @@ const CONFIRM_REMOVE: &str = "confirm-remove";
 /// Takes back the question about removing an Organization. Focus inside it goes back to the
 /// switcher's button.
 pub(crate) fn cancel_remove(v: &mut PiluzViewState, tx: &mut Tx) {
-    v.confirm_remove = None;
-    if tx.focus_within(CONFIRM_REMOVE) {
+    let focused = tx.focus_within(CONFIRM_REMOVE);
+    v.close_remove_question();
+    if !focused {
+        return;
+    }
+    if v.sidebar_open.unwrap_or(!v.narrow_window) {
         tx.return_focus(TRIGGER, tx.focus_visible());
+    } else {
+        // The switcher's button went away with the sidebar.
+        tx.focus_when_shown("toggle-sidebar", tx.focus_visible());
     }
 }
 
@@ -481,7 +491,7 @@ fn confirm_remove_panel<S: HasViewState>(p: &Palette, tr: Tr, org: &OrgRailItem)
                     )
                     .on_press(move |s: &mut S| {
                         let v = s.view_state_mut();
-                        v.confirm_remove = None;
+                        v.close_remove_question();
                         // Typed text names no Account, so it has to be queued before another
                         // one becomes active.
                         v.collect_composer_edits();
@@ -719,7 +729,8 @@ fn edit_box_text<S: HasViewState>(s: &mut S) -> &mut TextEdit {
     &mut s.view_state_mut().edit_box.text
 }
 
-fn edit_area<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+/// `surface` differs from the fill of the row, so Save and Cancel show on it.
+fn edit_area<S: HasViewState>(p: &Palette, v: &PiluzViewState, surface: Color) -> El {
     let tr = v.tr();
     let eb = &v.edit_box;
     if eb.loading {
@@ -752,6 +763,7 @@ fn edit_area<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         t!(tr, "message.cancel"),
         t!(tr, "message.cancel_edit"),
     )
+    .fill(surface)
     .on_press(push_action::<S>(UiAction::CancelEditMessage));
     // The message's text never arrived. A field here would start empty, and saving it would
     // replace the message.
@@ -809,6 +821,7 @@ fn edit_area<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                             t!(tr, "message.save_edit")
                         },
                     )
+                    .fill(surface)
                     .disabled(eb.saving)
                     .on_press(save),
                 )
@@ -880,7 +893,7 @@ fn message_row<S: HasViewState>(
     });
     let editing = v.edit_box.message_id.is_some_and(|id| m.is_own(id));
     let body = if editing {
-        edit_area::<S>(p, v)
+        edit_area::<S>(p, v, surface)
     } else {
         render_doc::<S>(v, p, m)
     };
@@ -888,7 +901,9 @@ fn message_row<S: HasViewState>(
         .confirm_delete
         .filter(|id| m.is_own(*id))
         .map(|id| confirm_delete_row::<S>(p, tr, id));
-    let badge = v.is_feed_view().then(|| conversation_badge::<S>(p, tr, m));
+    let badge = v
+        .is_feed_view()
+        .then(|| conversation_badge::<S>(p, tr, m, surface));
     let article = col()
         .key(format!("msg-{}", m.id.0))
         .role("article")
@@ -1501,6 +1516,7 @@ fn status_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
         };
         row()
             .key("connection")
+            .max_w_full()
             .shrink()
             .min_w(0.0)
             .gap(8.0)
@@ -1521,18 +1537,24 @@ fn status_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
             .role("status")
             .label(label)
             .w_full()
-            .h(STATUS_HEIGHT)
+            // A narrow window puts the update's buttons under a lost connection's text.
+            .min_h(STATUS_HEIGHT)
+            .flex_wrap()
             .shrink_by(0.0)
             .px(12.0)
+            .py(2.0)
             .gap(10.0)
             .center_y()
             .fill(p.sidebar)
             .border_sides([1.0, 0.0, 0.0, 0.0], p.hairline)
             .children(connection)
-            .child(el().key("spacer").grow(1.0))
             .child(
                 row()
                     .key("status-right")
+                    .grow(1.0)
+                    .justify_end()
+                    .flex_wrap()
+                    .max_w_full()
                     .gap(10.0)
                     .center_y()
                     .children(notes)

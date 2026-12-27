@@ -26,6 +26,8 @@ mod login;
 mod menu;
 mod org_switcher;
 mod render_doc;
+#[cfg(test)]
+mod review_fix_tests;
 mod settings;
 mod shortcuts;
 mod sso_icons;

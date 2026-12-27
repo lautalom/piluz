@@ -341,6 +341,12 @@ fn daily_view(view: ActiveView) -> PiluzViewState {
     PiluzViewState::from_app_state(&app)
 }
 
+fn channel_menu_open() -> PiluzViewState {
+    let mut v = PiluzViewState::demo_daily_driver();
+    v.channel_menu = v.sidebar.channels.first().map(|c| c.id);
+    v
+}
+
 #[test]
 fn daily_driver_views_pass_the_audit() {
     assert_clean("demo_daily_driver", PiluzViewState::demo_daily_driver());
@@ -368,6 +374,8 @@ fn daily_driver_views_pass_the_audit() {
         "demo_daily_driver loading feed",
         PiluzViewState::from_app_state(&empty),
     );
+
+    assert_clean("demo_daily_driver channel menu", channel_menu_open());
 
     let mut help = PiluzViewState::demo_daily_driver();
     help.show_shortcuts_help = true;
@@ -520,6 +528,7 @@ fn translated_states_pass_the_audit() {
             }),
             ("demo_rich open spoiler, images decoded", rich_decoded()),
             ("demo_write autocomplete", PiluzViewState::demo_write()),
+            ("demo_daily_driver channel menu", channel_menu_open()),
             ("demo_write emoji picker", {
                 let mut v = PiluzViewState::demo_write();
                 v.open_emoji_picker(EmojiPickerTarget::Composer);

@@ -240,9 +240,10 @@
   "key.down": "Abajo",
   "key.up": "Arriba",
   "key.escape": "Esc",
-  "key.org_chord": "Ctrl+1 … Ctrl+9",
-  "key.ctrl_n": "Ctrl+{n}",
-  "key.switcher": "Ctrl+Mayús+O",
+  "key.ctrl": "Ctrl",
+  "key.org_chord": "{modifier}+1 … {modifier}+9",
+  "key.ctrl_n": "{modifier}+{n}",
+  "key.switcher": "{modifier}+Mayús+O",
   "key.shift_m": "Mayús+M",
 
   "poll.default": "Encuesta",

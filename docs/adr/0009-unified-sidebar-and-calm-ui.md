@@ -12,7 +12,7 @@ The status bar is drawn only for a lost connection or an available update. A con
 
 ## Options not taken
 
-1. Option A, a quieter rail: keep the 64 pt column and remove borders and labels around it. Switching Organizations would stay one click. The column would still take 64 pt from a 461 pt or 941 pt window to show one or two logos for most users. Revisit if people with several Organizations say the popover slows them down.
+1. Option A, a quieter rail: keep the 64 pt column and remove borders and labels around it. Switching Organizations would stay one click. The column would still take 64 pt from a 461 pt or 941 pt window to show one or two logos. Revisit if people with several Organizations say the popover slows them down.
 2. Option C, a mode-switched sidebar: show one section at a time (channels, Direct Messages or Organizations) behind tabs. It frees height for each list, but unread counts in the hidden sections would need their own markers and reaching a channel from a Direct Message would take two steps. Revisit if the sidebar's sections no longer fit together.
 3. Keep the message actions always visible. They need no hover and are easier to discover, but they repeat six controls on every message. Revisit if users do not find them.
 4. Keep the status bar with "Connected" and the unread total. The sidebar already shows unread counts.
