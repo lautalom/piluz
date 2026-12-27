@@ -2,19 +2,100 @@ name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  checks:
+    name: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      rust: ${{ steps.scope.outputs.rust }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine whether Rust matrix is required
+        id: scope
+        run: |
+          set -euo pipefail
+          rust=true
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            changed="$(git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD")"
+            if [[ -n "$changed" ]]; then
+              non_doc_or_site="$(grep -vE '^(site/|docs/|[^/]+\.md$)' <<<"$changed" || true)"
+              if [[ -z "$non_doc_or_site" ]]; then
+                rust=false
+              fi
+            fi
+          fi
+          echo "rust=$rust" >>"$GITHUB_OUTPUT"
+          echo "rust matrix required: $rust"
+
+      - name: Install validation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y appstream python3-yaml
+
+      - name: Static checks
+        run: |
+          set -euo pipefail
+          python3 scripts/check_rune_pins.py
+          python3 scripts/check_i18n.py
+          python3 scripts/check_site.py
+          bash -n scripts/*.sh
+          python3 -c '
+          import glob, yaml
+          for path in sorted(glob.glob(".github/workflows/*.yml")):
+              with open(path, encoding="utf-8") as fh:
+                  yaml.safe_load(fh)
+              print(f"yaml ok: {path}")
+          '
+          appstreamcli validate --no-net packaging/linux/app.piluz.client.metainfo.xml
+
+      - name: Install Rust 1.99.1
+        if: steps.scope.outputs.rust == 'true'
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.99.1
+          components: rustfmt
+
+      - name: Lockfile, format, and dependency DAG
+        if: steps.scope.outputs.rust == 'true'
+        run: |
+          set -euo pipefail
+          cargo metadata --locked --format-version 1 >/dev/null
+          cargo fmt --all -- --check
+          zui_tree="$(cargo tree --locked -p zui --edges normal)"
+          if grep -E '\b(reqwest|tokio|rusqlite|zsync|zstore) v' <<<"$zui_tree"; then
+            echo "zui depends on a crate it must not reach" >&2
+            exit 1
+          fi
+          zapi_tree="$(cargo tree --locked -p zapi --edges normal)"
+          if grep -E '\b(rune(-[a-z0-9]+)*|rusqlite) v' <<<"$zapi_tree"; then
+            echo "zapi depends on a crate it must not reach" >&2
+            exit 1
+          fi
+
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    needs: [checks]
+    if: needs.checks.outputs.rust == 'true'
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -38,52 +119,41 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
-          components: rustfmt, clippy
+          components: clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: "test"
           cache-on-failure: true
 
-      - name: Rune pins
-        run: python3 scripts/check_rune_pins.py
-
-      - name: Format
-        run: cargo fmt --all -- --check
-
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Test
         run: |
-          cargo test --workspace --no-fail-fast
-          cargo test -p app --test redaction
-
-      - name: Dependency DAG
-        run: |
-          zui_tree="$(cargo tree -p zui --edges normal)"
-          if grep -E '\b(reqwest|tokio|rusqlite|zsync|zstore) v' <<<"$zui_tree"; then
-            echo "zui depends on a crate it must not reach" >&2
-            exit 1
-          fi
-          zapi_tree="$(cargo tree -p zapi --edges normal)"
-          if grep -E '\b(rune(-[a-z0-9]+)*|rusqlite) v' <<<"$zapi_tree"; then
-            echo "zapi depends on a crate it must not reach" >&2
-            exit 1
-          fi
+          cargo test --locked --workspace --no-fail-fast
+          cargo test --locked -p app --test redaction
 
       - name: Headless snapshot
         if: runner.os == 'Linux'
         run: |
+          set -euo pipefail
           tmp_dir="$(mktemp -d)"
-          PILUZ_DATA_DIR="$tmp_dir/data" cargo run -p app -- --snap "$tmp_dir/piluz-snap.png" --scene skeleton
-          test -s "$tmp_dir/piluz-snap.png"
-          rm -rf "$tmp_dir"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          for scene in skeleton m4-daily; do
+            out="$tmp_dir/piluz-${scene}.png"
+            PILUZ_DATA_DIR="$tmp_dir/data-${scene}" cargo run --locked -p app -- --snap "$out" --scene "$scene"
+            test -s "$out"
+            head -c 8 "$out" | od -An -tx1 | tr -s '[:space:]' ' ' | grep -q '89 50 4e 47 0d 0a 1a 0a'
+          done
 
   # Apart from `test`, so neither waits for the other and each keeps a cache of its own profile.
   release:
     name: release (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    needs: [checks]
+    if: needs.checks.outputs.rust == 'true'
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -114,7 +184,7 @@ jobs:
 
       - name: Release build and binary size
         run: |
-          cargo build --release -p app
+          cargo build --locked --release -p app
           bin=target/release/piluz
           if [[ "$RUNNER_OS" == Windows ]]; then bin+=.exe; fi
           size="$(wc -c <"$bin" | tr -d '[:space:]')"
@@ -132,3 +202,38 @@ jobs:
           retention-days: 3
           if-no-files-found: error
           path: dist/windows/*
+
+  ci-pass:
+    name: ci-pass
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [checks, test, release]
+    if: always()
+    steps:
+      - name: Check aggregated CI result
+        run: |
+          set -euo pipefail
+          checks="${{ needs.checks.result }}"
+          rust="${{ needs.checks.outputs.rust }}"
+          test_res="${{ needs.test.result }}"
+          rel_res="${{ needs.release.result }}"
+          echo "checks=$checks rust=$rust test=$test_res release=$rel_res"
+          if [[ "$checks" != "success" ]]; then
+            echo "checks job did not succeed ($checks)" >&2
+            exit 1
+          fi
+          if [[ "$rust" == "true" ]]; then
+            if [[ "$test_res" != "success" || "$rel_res" != "success" ]]; then
+              echo "Rust matrix failed (test=$test_res release=$rel_res)" >&2
+              exit 1
+            fi
+          else
+            if [[ "$test_res" != "skipped" && "$test_res" != "success" ]]; then
+              echo "Unexpected test result ($test_res)" >&2
+              exit 1
+            fi
+            if [[ "$rel_res" != "skipped" && "$rel_res" != "success" ]]; then
+              echo "Unexpected release result ($rel_res)" >&2
+              exit 1
+            fi
+          fi

@@ -2166,7 +2166,7 @@ fn signing_in_again_around_a_removal_keeps_the_new_key() {
         host.poll_once();
         bench.sign_in(&mut host);
         if in_flight {
-            let delay = Fault::Delay(Duration::from_millis(300));
+            let delay = Fault::Delay(Duration::from_secs(2));
             bench.server.push_fault_for("/api/v1/register", delay);
             host.poll_once();
         }
