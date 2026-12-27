@@ -263,7 +263,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use rune::{Env, Key, KeyEvent, Runtime};
-    use zmock::{FEATURE_LEVEL_13_5, MockConfig, MockServer};
+    use zmock::{FEATURE_LEVEL_13_5, Fault, MockConfig, MockServer};
     use zmodel::{ActiveView, ConnectionState, MessageId};
 
     use super::*;
@@ -502,9 +502,13 @@ mod tests {
             online && ui.find(&edit).is_some()
         });
         ui.settle_all();
+        server.push_fault_for(
+            &format!("/api/v1/messages/{}", own.0),
+            Fault::Delay(Duration::from_millis(300)),
+        );
         ui.click(&edit);
         turn(&mut ui);
-        // The server may have answered already, but only a later poll can apply the answer.
+        // The raw-message fetch is delayed so `turn` finishes before the answer arrives.
         assert!(ui.state.view.edit_box.loading);
         assert_eq!(ui.state.view.edit_box.message_id, Some(own));
         Ok((server, ui, own))
