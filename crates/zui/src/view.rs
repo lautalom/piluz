@@ -1,40 +1,42 @@
-//! The window layout: Organization rail, sidebar, Conversation pane, and status bar.
+//! The window layout: sidebar, Conversation pane, and the status bar while something is wrong.
 
 use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::{
-    Align, Color, Cx, Direction, El, GrowthSpec, LocalTime, ScrollSpec, SurfaceFit, TextEdit, Tx,
-    VisibleRows, col, el, icon, row, text, text_input,
+    Align, Color, Cx, Direction, El, GrowthSpec, Icon, LocalTime, ScrollSpec, SurfaceFit, TextEdit,
+    Tx, VisibleRows, col, el, row, text, text_input,
 };
 use rune_i18n::{DateSkeleton, TimeZone};
 use zmodel::{ActiveView, ConversationKey, UiAction};
 
-use crate::brand;
 use crate::channel_browser::channel_browser;
-use crate::channel_list::channels_section;
+use crate::channel_list::{channel_menu, channels_section};
 use crate::composer::{self, ComposerMode, EmojiPickerTarget, action_button, focus_body};
 use crate::dm_inbox::{
     beside_width, dm_inbox, header_button, person_name, presence_dot, with_presence,
 };
 use crate::dm_picker;
 use crate::i18n::{Tr, t};
-
+use crate::icons::{COPY, PANEL, PENCIL, QUOTE, REACT, STAR, STAR_FILLED, TRASH};
 use crate::login::login_view;
+use crate::org_switcher::{TRIGGER, org_switcher, switcher_trigger};
 use crate::render_doc::{decode_unicode_emoji, render_doc};
-use crate::settings::{mute_button, rail_buttons, settings_dialog};
+use crate::settings::{
+    HEADER_BUTTON, icon_button, mute_button, notifications_button, settings_button, settings_dialog,
+};
 use crate::shortcuts;
 use crate::state::{
     HasViewState, MessageRow, OrgRailItem, PersonRow, PiluzViewState, ReactionPill,
     SIDEBAR_PEOPLE_PREVIEW, UpdateInstall, UpdateNotice, view_title,
 };
 use crate::theme::{
-    self, BODY, COMPACT_HEADER, HEADER_HEIGHT, HEADING, NARROW_WINDOW, Palette, RAIL_WIDTH,
-    SECTION, SIDEBAR_WIDTH, SMALL, STATUS_HEIGHT, TITLE,
+    self, BODY, COMPACT_HEADER, HEADER_HEIGHT, HEADING, NARROW_WINDOW, Palette, SECTION,
+    SIDEBAR_WIDTH, SMALL, STATUS_HEIGHT, TITLE,
 };
 use crate::virtual_views::{
-    composer_hint, conversation_badge, feed_empty, local_search_badge, local_search_notes,
-    search_bar, search_scope, shortcuts_help, toggle_button, unread_view, views_section,
+    conversation_badge, feed_empty, local_search_badge, local_search_notes, search_bar,
+    search_scope, shortcuts_help, unread_view, views_section,
 };
 use crate::widget::widget_card;
 
@@ -53,24 +55,21 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
     let width = cx.window_width();
     let narrow = width < NARROW_WINDOW;
     let sidebar_shown = v.sidebar_open.unwrap_or(!narrow);
-    let panes = row()
-        .key("panes")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(org_rail::<S>(&p, v, sidebar_shown, narrow));
+    // Without hover, what hover would reveal is always drawn.
+    let touch = cx.hover_none();
+    let panes = row().key("panes").w_full().grow(1.0).min_h(0.0);
     let panes = if v.login.open {
         panes
             // Out of sight, reach, and the accessibility tree, but still mounted: Rune forgets how
             // far a list was scrolled once it is gone, and Cancel goes back to this one.
-            .children(sidebar_shown.then(|| sidebar::<S>(&p, v).hidden(true)))
+            .children(sidebar_shown.then(|| sidebar::<S>(&p, v, touch).hidden(true)))
             .child(login_view::<S>(&p, v))
     } else if narrow && sidebar_shown {
-        panes.child(sidebar::<S>(&p, v).w(SIDEBAR_WIDTH).grow(1.0))
+        panes.child(sidebar::<S>(&p, v, touch).w(SIDEBAR_WIDTH).grow(1.0))
     } else {
         let main_width = width - beside_width(sidebar_shown);
         panes
-            .children(sidebar_shown.then(|| sidebar::<S>(&p, v).w(SIDEBAR_WIDTH - 1.0)))
+            .children(sidebar_shown.then(|| sidebar::<S>(&p, v, touch).w(SIDEBAR_WIDTH - 1.0)))
             // Not a border of the sidebar, whose rows would paint over it.
             .children(sidebar_shown.then(|| {
                 el().key("sidebar-divider")
@@ -80,10 +79,16 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
                     .fill(p.hairline)
             }))
             .child(match &v.active_view {
-                Some(ActiveView::Inbox { .. }) => dm_inbox::<S>(&p, v, main_width),
-                _ => conversation::<S>(&p, v, main_width < COMPACT_HEADER),
+                Some(ActiveView::Inbox { .. }) => {
+                    dm_inbox::<S>(&p, v, main_width, sidebar_shown, touch)
+                }
+                _ => conversation::<S>(&p, v, main_width < COMPACT_HEADER, sidebar_shown, touch),
             })
     };
+    let menu = (sidebar_shown && !v.login.open)
+        .then(|| channel_menu::<S>(&p, v))
+        .flatten();
+    let switcher = org_switcher::<S>(&p, v, sidebar_shown);
     let help = v.show_shortcuts_help.then(|| shortcuts_help::<S>(&p, v));
     let picker = dm_picker::dm_picker::<S>(&p, v);
     let browser = channel_browser::<S>(&p, v);
@@ -112,7 +117,9 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
         .key_layer(shortcuts::layer_key::<S>)
         .child(panes)
         .children(update_error::<S>(&p, v))
-        .child(status_bar::<S>(&p, v))
+        .children(status_bar::<S>(&p, v))
+        .children(menu)
+        .children(switcher)
         .children(picker)
         .children(browser)
         .children(settings)
@@ -219,163 +226,31 @@ pub(crate) fn format_message_time(
     tr.date_time(sent_ms, skeleton, tz)
 }
 
-fn org_rail<S: HasViewState>(
-    p: &Palette,
-    v: &PiluzViewState,
-    sidebar_shown: bool,
-    narrow: bool,
-) -> El {
-    let tr = v.tr();
-    let monogram = el()
-        .key("monogram")
-        .role("img")
-        .label(t!(tr, "app.name"))
-        .size(40.0, 40.0)
-        .radius(12.0)
-        .center()
-        .child(icon(&brand::PILUZ_MARK, 40.0).key("mark").a11y_hidden());
-    let tiles = v.organizations.iter().map(|o| org_tile::<S>(p, v, o));
-    let add = el()
-        .key("add-org")
-        .role("button")
-        .label(t!(tr, "rail.add_org"))
-        .checked(v.login.open && !v.login.reauth)
-        .size(40.0, 40.0)
-        .radius(12.0)
-        .center()
-        .border(1.0, p.hairline)
-        .hover(p.raised)
-        .on_press(|s: &mut S| {
-            let v = s.view_state_mut();
-            v.open_login();
-            v.login.error = None;
-        })
-        .child(
-            text("+")
-                .key("plus")
-                .font(TITLE)
-                .color(p.text_muted)
-                .a11y_hidden(),
-        );
-    let toggle_sidebar = if v.login.open {
-        // Keeps the button's place, so the tiles below it do not move.
-        el().key("toggle-sidebar-spacer")
-            .size(40.0, 40.0)
-            .a11y_hidden()
-    } else {
-        let bar = |key: &'static str| el().key(key).w(16.0).h(2.0).radius(1.0).fill(p.text_muted);
-        col()
-            .key("toggle-sidebar")
-            .role("button")
-            .label(t!(tr, "sidebar.label"))
-            .help(t!(tr, "sidebar.label"))
-            .expanded(sidebar_shown)
-            .size(40.0, 40.0)
-            .radius(12.0)
-            .gap(3.0)
-            .center()
-            .hover(p.raised)
-            .on_press(move |s: &mut S| {
-                let v = s.view_state_mut();
-                let show = !sidebar_shown;
-                // Going back to what this width shows anyway is no choice to keep, or it would
-                // stick at the other width.
-                v.sidebar_open = (show == narrow).then_some(show);
-                v.confirm_remove = None;
-            })
-            .child(bar("top"))
-            .child(bar("middle"))
-            .child(bar("bottom"))
-    };
-    col()
-        .key("org-rail")
-        .role("navigation")
-        .label(t!(tr, "rail.label"))
-        .w(RAIL_WIDTH)
-        .h_full()
-        .py(12.0)
-        .gap(10.0)
-        .items_center()
-        .fill(p.rail)
-        .border_sides([0.0, 1.0, 0.0, 0.0], p.hairline)
-        .child(monogram)
-        .child(toggle_sidebar)
-        .child(el().key("rail-divider").w(24.0).h(1.0).fill(p.hairline))
-        // As tall as its tiles until the rail runs out of height. Only the tiles scroll, so the
-        // buttons above and below stay in the window.
-        .children((!v.organizations.is_empty()).then(|| {
-            col()
-                .key("org-tiles")
-                .w_full()
-                .shrink()
-                .min_h(0.0)
-                // Room for the unread badge, which rises above its tile.
-                .py(4.0)
-                .gap(10.0)
-                .items_center()
-                .scroll(ScrollSpec::default())
-                .children(tiles)
-        }))
-        .child(add)
-        .child(el().key("rail-spacer").grow(1.0))
-        .children(rail_buttons::<S>(p, v))
-}
-
-/// An Organization's tile: its logo once decoded, else its initials.
-fn org_tile<S: HasViewState>(p: &Palette, v: &PiluzViewState, org: &OrgRailItem) -> El {
-    let tr = v.tr();
-    let id = org.account_id.clone();
-    let radius = if org.active { 12.0 } else { 20.0 };
-    let face = match v.org_icons.get(&org.account_id) {
-        // Its own element, so that rounding the logo does not cut off the badge.
-        Some(pixels) => el()
-            .key("icon")
-            .size(40.0, 40.0)
-            .radius(radius)
-            .pixels_fit(pixels, SurfaceFit::Fill)
-            .a11y_hidden(),
-        None => text(org.initials.clone())
-            .key("initials")
-            .font(HEADING)
-            .color(p.text)
-            .a11y_hidden(),
-    };
-    el().key(format!("org-{}", org.account_id))
-        .role("button")
-        .label(with_unread(tr, &org.name, org.unread))
-        .help(org.name.clone())
-        .checked(org.active)
-        .size(40.0, 40.0)
-        .radius(radius)
-        .center()
-        .fill(if org.active { p.raised } else { p.sidebar })
-        .hover(p.hairline)
-        .on_press(move |s: &mut S| {
-            let v = s.view_state_mut();
-            v.close_login();
-            v.close_dialogs();
-            v.confirm_remove = None;
-            v.pending_actions.push(UiAction::SelectAccount(id.clone()));
-        })
-        .child(face)
-        .children((org.unread > 0).then(|| {
-            el().key("unread")
-                .absolute(24.0, -4.0)
-                .h(16.0)
-                .min_w(16.0)
-                .px(4.0)
-                .radius(8.0)
-                .center()
-                .fill(p.accent)
-                .a11y_hidden()
-                .child(
-                    text(badge_count(org.unread))
-                        .key("count")
-                        .font(SMALL)
-                        .color(p.accent_text)
-                        .a11y_hidden(),
-                )
-        }))
+/// Shows or hides the sidebar, which `shown` says it is now.
+pub(crate) fn sidebar_toggle<S: HasViewState>(p: &Palette, tr: Tr, shown: bool) -> El {
+    let label = t!(tr, "sidebar.label");
+    let ink = p.text_muted;
+    icon_button(
+        p,
+        "toggle-sidebar",
+        label,
+        label,
+        &PANEL,
+        ink,
+        HEADER_BUTTON,
+    )
+    .expanded(shown)
+    .radius(6.0)
+    .on_press(move |s: &mut S, tx: &mut Tx| {
+        let v = s.view_state_mut();
+        let show = !shown;
+        // Going back to what this width shows anyway is no choice to keep, or it would
+        // stick at the other width.
+        v.sidebar_open = (show == v.narrow_window).then_some(show);
+        v.confirm_remove = None;
+        // The button moves to the header of what is shown now.
+        tx.focus_when_shown("toggle-sidebar", tx.focus_visible());
+    })
 }
 
 /// A badge count, capped at `99+`.
@@ -394,7 +269,7 @@ pub(crate) fn section_label(p: &Palette, key: &'static str, label: &'static str)
         .font(SECTION)
         .color(p.text_faint)
         .pl(16.0)
-        .pt(14.0)
+        .pt(18.0)
         .pb(4.0)
 }
 
@@ -451,7 +326,7 @@ pub(crate) fn unread_badge(p: &Palette, count: usize) -> Option<El> {
     })
 }
 
-/// A person in the PEOPLE section. Pressing the row opens the Direct Message with them.
+/// A person in the People section. Pressing the row opens the Direct Message with them.
 fn person_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, person: &PersonRow) -> El {
     let tr = v.tr();
     let presence = (!v.sidebar.presence_disabled).then_some(person.presence);
@@ -473,7 +348,7 @@ fn person_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, person: &PersonR
         .children(unread_badge(p, person.unread))
 }
 
-/// The PEOPLE section's rows: the first [`SIDEBAR_PEOPLE_PREVIEW`] and the person whose Direct
+/// The People section's rows: the first [`SIDEBAR_PEOPLE_PREVIEW`] and the person whose Direct
 /// Message is open, or everyone in [`crate::SidebarView::people`] once the user asks for more, and
 /// then the rows that switch between the two when they differ.
 fn people_rows<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
@@ -544,46 +419,16 @@ fn people_link(p: &Palette, key: &'static str, label: &'static str) -> El {
         )
 }
 
-/// Key of the button that asks whether to remove the Organization on screen.
-const REMOVE_ORG: &str = "remove-org";
-/// Key of the question it asks.
+/// Key of the question about removing the Organization on screen.
 const CONFIRM_REMOVE: &str = "confirm-remove";
 
 /// Takes back the question about removing an Organization. Focus inside it goes back to the
-/// button that asked.
+/// switcher's button.
 pub(crate) fn cancel_remove(v: &mut PiluzViewState, tx: &mut Tx) {
     v.confirm_remove = None;
     if tx.focus_within(CONFIRM_REMOVE) {
-        tx.return_focus(REMOVE_ORG, tx.focus_visible());
+        tx.return_focus(TRIGGER, tx.focus_visible());
     }
-}
-
-/// The Remove button at the end of the Organization's name.
-fn remove_org_button<S: HasViewState>(p: &Palette, tr: Tr, org: &OrgRailItem) -> El {
-    let id = org.account_id.clone();
-    let remove = t!(tr, "account.remove");
-    el().key(REMOVE_ORG)
-        .role("button")
-        .label(name_for(remove, &org.name))
-        .help(t!(tr, "account.remove_hint"))
-        .h(24.0)
-        .min_w(24.0)
-        .px(8.0)
-        .radius(6.0)
-        .center()
-        .hover(p.raised)
-        .on_press(move |s: &mut S, tx: &mut Tx| {
-            s.view_state_mut().confirm_remove = Some(id.clone());
-            // This button makes way for the question. A second press on Return cancels.
-            tx.focus("cancel-remove", tx.focus_visible());
-        })
-        .child(
-            text(remove)
-                .key("text")
-                .font(SMALL)
-                .color(p.text_faint)
-                .a11y_hidden(),
-        )
 }
 
 /// Asks whether to remove `org`, under the sidebar's header.
@@ -655,50 +500,32 @@ fn confirm_remove_panel<S: HasViewState>(p: &Palette, tr: Tr, org: &OrgRailItem)
         )
 }
 
-fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState, touch: bool) -> El {
     let tr = v.tr();
     let s = &v.sidebar;
     let org = v.organizations.iter().find(|o| o.active);
     let asking = org.filter(|o| v.confirm_remove.as_ref() == Some(&o.account_id));
-    let org_name = if s.organization_name.is_empty() {
-        t!(tr, "sidebar.no_org").to_owned()
-    } else {
-        s.organization_name.clone()
-    };
-    let header = col()
+    let mut header = row()
         .key("sidebar-header")
         .h(HEADER_HEIGHT)
-        .px(16.0)
-        .justify_center()
+        .shrink_by(0.0)
+        .px(6.0)
+        .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
         .child(
-            text(t!(tr, "app.name"))
-                .key("app-name")
-                .font(TITLE)
-                .color(p.text),
-        )
-        .child(
             row()
-                .key("org")
-                .w_full()
-                .h(24.0)
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text(org_name)
-                        .key("org-name")
-                        .font(SMALL)
-                        .color(p.text_muted)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .children(
-                    org.filter(|_| asking.is_none())
-                        // Its text, not its padding, ends where the header's content does.
-                        .map(|o| remove_org_button::<S>(p, tr, o).mr(-8.0)),
-                ),
+                .key("switcher")
+                .grow(1.0)
+                .min_w(0.0)
+                .child(switcher_trigger::<S>(p, v).shrink().min_w(0.0)),
         );
+    // The login view has its own Settings button and no sidebar to hide.
+    if !v.login.open {
+        header = header
+            .child(notifications_button::<S>(p, v))
+            .child(settings_button::<S>(p, v))
+            .child(sidebar_toggle::<S>(p, tr, true));
+    }
 
     // Skeleton bars only stand in before any Organization exists; a connected Organization
     // with nothing to list says so.
@@ -729,9 +556,10 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 })
                 .grow(1.0)
                 .min_h(0.0)
+                .pt(8.0)
                 .pb(12.0)
                 .children(views_section::<S>(p, v))
-                .children(channels_section::<S>(p, v))
+                .children(channels_section::<S>(p, v, touch))
                 .child(section_label(p, "people-label", t!(tr, "sidebar.people")))
                 .children(
                     v.status
@@ -742,6 +570,19 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         )
 }
 
+/// A button of a message, drawn as a picture.
+fn message_button(
+    p: &Palette,
+    key: &'static str,
+    label: &str,
+    picture: &'static Icon,
+    ink: Color,
+) -> El {
+    icon_button(p, key, label, label, picture, ink, (24.0, 24.0))
+        .radius(6.0)
+        .hover(p.hairline)
+}
+
 /// The buttons of a message. Another Account's can only be copied: the others name a message of
 /// the active one.
 fn message_actions<S: HasViewState>(p: &Palette, v: &PiluzViewState, m: &MessageRow) -> El {
@@ -750,56 +591,43 @@ fn message_actions<S: HasViewState>(p: &Palette, v: &PiluzViewState, m: &Message
         .key("actions")
         .role("group")
         .label(t!(tr, "message.actions"))
-        .max_w_full()
-        .flex_wrap()
-        .gap(4.0)
+        .shrink_by(0.0)
+        .gap(2.0)
         .center_y();
     let origin = m.origin.as_ref().map(|o| o.account.clone());
     let id = m.id;
-    let copy = action_button(
-        p,
-        "copy",
-        t!(tr, "message.copy"),
-        t!(tr, "message.copy_label"),
-    )
-    .on_press(move |s: &mut S, tx: &mut Tx| {
-        let messages = &s.view_state().conversation.messages;
-        let is_this = |m: &&MessageRow| {
-            m.id == id && m.origin.as_ref().map(|o| &o.account) == origin.as_ref()
-        };
-        if let Some(m) = messages.iter().find(is_this) {
-            tx.copy(m.body.plain_text());
-        }
-    });
+    let ink = p.text_muted;
+    let copy = message_button(p, "copy", t!(tr, "message.copy_label"), &COPY, ink).on_press(
+        move |s: &mut S, tx: &mut Tx| {
+            let messages = &s.view_state().conversation.messages;
+            let is_this = |m: &&MessageRow| {
+                m.id == id && m.origin.as_ref().map(|o| &o.account) == origin.as_ref()
+            };
+            if let Some(m) = messages.iter().find(is_this) {
+                tx.copy(m.body.plain_text());
+            }
+        },
+    );
     if m.is_foreign() {
         return actions.child(copy);
     }
     let quote = v.can_quote().then(|| {
-        action_button(
-            p,
-            "quote",
-            t!(tr, "message.quote"),
-            t!(tr, "message.quote_label"),
+        message_button(p, "quote", t!(tr, "message.quote_label"), &QUOTE, ink).on_press(
+            move |s: &mut S, tx: &mut Tx| {
+                if s.view_state_mut().quote_message(id) {
+                    focus_body(tx);
+                }
+            },
         )
-        .on_press(move |s: &mut S, tx: &mut Tx| {
-            if s.view_state_mut().quote_message(id) {
-                focus_body(tx);
-            }
-        })
     });
-    let star = action_button(
-        p,
-        "star",
-        if m.starred { "★" } else { "☆" },
-        if m.starred {
-            t!(tr, "message.unstar")
-        } else {
-            t!(tr, "message.star")
-        },
-    )
+    let star = if m.starred {
+        message_button(p, "star", t!(tr, "message.unstar"), &STAR_FILLED, p.warning)
+    } else {
+        message_button(p, "star", t!(tr, "message.star"), &STAR, ink)
+    }
     .checked(m.starred)
     .on_press(push_action::<S>(UiAction::ToggleStar(id)));
-    let react = action_button(p, "react", "+", t!(tr, "message.react")).on_press(
+    let react = message_button(p, "react", t!(tr, "message.react"), &REACT, ink).on_press(
         move |s: &mut S, tx: &mut Tx| {
             s.view_state_mut()
                 .open_emoji_picker(EmojiPickerTarget::Reaction(id));
@@ -809,33 +637,25 @@ fn message_actions<S: HasViewState>(p: &Palette, v: &PiluzViewState, m: &Message
     // `AccountState` has no realm message-editing policy yet, so Edit shows on every own
     // message and the server rejects edits it does not allow.
     let edit = m.is_mine.then(|| {
-        action_button(
-            p,
-            "edit",
-            t!(tr, "message.edit"),
-            t!(tr, "message.edit_label"),
+        message_button(p, "edit", t!(tr, "message.edit_label"), &PENCIL, ink).on_press(
+            move |s: &mut S, tx: &mut Tx| {
+                s.view_state_mut()
+                    .pending_actions
+                    .push(UiAction::BeginEditMessage(id));
+                // Any key pressed while the text loads drops this request, so `app` asks again when
+                // `take_focus_edit_input` says the box has opened.
+                tx.focus_when_shown(shortcuts::EDIT_INPUT, false);
+            },
         )
-        .on_press(move |s: &mut S, tx: &mut Tx| {
-            s.view_state_mut()
-                .pending_actions
-                .push(UiAction::BeginEditMessage(id));
-            // Any key pressed while the text loads drops this request, so `app` asks again when
-            // `take_focus_edit_input` says the box has opened.
-            tx.focus_when_shown(shortcuts::EDIT_INPUT, false);
-        })
     });
     let delete = m.is_mine.then(|| {
-        action_button(
-            p,
-            "delete",
-            t!(tr, "message.delete"),
-            t!(tr, "message.delete_label"),
+        message_button(p, "delete", t!(tr, "message.delete_label"), &TRASH, ink).on_press(
+            move |s: &mut S| {
+                let v = s.view_state_mut();
+                v.confirm_delete = Some(id);
+                v.messages_version = v.messages_version.wrapping_add(1);
+            },
         )
-        .on_press(move |s: &mut S| {
-            let v = s.view_state_mut();
-            v.confirm_delete = Some(id);
-            v.messages_version = v.messages_version.wrapping_add(1);
-        })
     });
     actions
         .child(star)
@@ -1001,12 +821,18 @@ fn message_row<S: HasViewState>(
     v: &PiluzViewState,
     m: &MessageRow,
     now_secs: i64,
+    touch: bool,
 ) -> El {
     let tr = v.tr();
+    let selected = v
+        .selected_message_index
+        .and_then(|i| v.conversation.messages.get(i))
+        .is_some_and(|s| s.id == m.id && s.origin == m.origin);
+    // What sits on the row differs from it, selected or not.
+    let surface = if selected { p.window } else { p.raised };
     let header = row()
         .key("meta")
         .w_full()
-        .flex_wrap()
         .gap(8.0)
         .center_y()
         .child(
@@ -1015,6 +841,8 @@ fn message_row<S: HasViewState>(
                 .font(HEADING)
                 .color(p.text)
                 .dir(Direction::Auto)
+                .shrink()
+                .min_w(0.0)
                 .truncate(),
         )
         .child(
@@ -1027,22 +855,27 @@ fn message_row<S: HasViewState>(
             .key("time")
             .dir(Direction::Auto)
             .font(SMALL)
-            .color(p.text_faint),
+            .color(p.text_faint)
+            .shrink_by(0.0),
         )
         .children(m.last_edit_timestamp.is_some().then(|| {
             text(t!(tr, "message.edited"))
                 .key("edited")
                 .font(SMALL)
                 .color(p.text_faint)
+                .shrink_by(0.0)
         }))
         .child(el().key("spacer").grow(1.0))
-        .child(message_actions::<S>(p, v, m));
+        .child(
+            message_actions::<S>(p, v, m)
+                .group_opacity(if selected || touch { 1.0 } else { 0.0 }, 1.0),
+        );
     let reactions = (!m.reactions.is_empty()).then(|| {
         row().key("reactions").flex_wrap().gap(6.0).children(
             m.reactions
                 .iter()
                 .enumerate()
-                .map(|(i, r)| reaction_pill::<S>(p, v, m, i, r)),
+                .map(|(i, r)| reaction_pill::<S>(p, v, m, i, r, surface)),
         )
     });
     let editing = v.edit_box.message_id.is_some_and(|id| m.is_own(id));
@@ -1056,11 +889,7 @@ fn message_row<S: HasViewState>(
         .filter(|id| m.is_own(*id))
         .map(|id| confirm_delete_row::<S>(p, tr, id));
     let badge = v.is_feed_view().then(|| conversation_badge::<S>(p, tr, m));
-    let selected = v
-        .selected_message_index
-        .and_then(|i| v.conversation.messages.get(i))
-        .is_some_and(|s| s.id == m.id && s.origin == m.origin);
-    col()
+    let article = col()
         .key(format!("msg-{}", m.id.0))
         .role("article")
         .label(m.sender.clone())
@@ -1069,13 +898,27 @@ fn message_row<S: HasViewState>(
         .gap(4.0)
         .px(20.0)
         .py(6.0)
-        .border_sides([0.0, 0.0, 0.0, if selected { 3.0 } else { 0.0 }], p.accent)
+        .hover_group()
+        .fill(if selected {
+            p.raised
+        } else {
+            Color::TRANSPARENT
+        })
         .children(badge)
         .child(header)
         .children(confirm)
         .child(body)
-        .children(m.widget.as_ref().map(|w| widget_card::<S>(p, v, m, w)))
-        .children(reactions)
+        .children(
+            m.widget
+                .as_ref()
+                .map(|w| widget_card::<S>(p, v, m, w, surface)),
+        )
+        .children(reactions);
+    if selected {
+        article
+    } else {
+        article.hover(p.raised.alpha(0.35))
+    }
 }
 
 /// The text a reaction pill shows for its emoji: the Unicode character, or `:name:` for
@@ -1114,12 +957,13 @@ fn reaction_pill<S: HasViewState>(
     m: &MessageRow,
     i: usize,
     r: &ReactionPill,
+    surface: Color,
 ) -> El {
     let tr = v.tr();
-    let (border, fill) = if r.reacted_by_me {
-        (p.accent, p.raised)
+    let fill = if r.reacted_by_me {
+        p.accent.alpha(0.2)
     } else {
-        (p.hairline, p.sidebar)
+        surface
     };
     let label = if r.reacted_by_me {
         t!(
@@ -1156,7 +1000,6 @@ fn reaction_pill<S: HasViewState>(
         .gap(4.0)
         .radius(12.0)
         .center_y()
-        .border(1.0, border)
         .fill(fill)
         .child(reaction_glyph(p, v, m, r))
         .child(
@@ -1186,8 +1029,8 @@ fn load_older_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
                 .px(12.0)
                 .radius(14.0)
                 .center()
-                .border(1.0, p.hairline)
-                .hover(p.raised)
+                .fill(p.raised)
+                .hover(p.hairline)
                 .on_press(|s: &mut S| {
                     let v = s.view_state_mut();
                     let (Some(conversation), Some(first)) =
@@ -1222,7 +1065,7 @@ fn message_list_key<S: HasViewState>(s: &S, i: usize) -> Cow<'_, str> {
     }
 }
 
-fn message_list_row<S: HasViewState>(s: &S, i: usize, now_secs: i64) -> El {
+fn message_list_row<S: HasViewState>(s: &S, i: usize, now_secs: i64, touch: bool) -> El {
     let v = s.view_state();
     let p = theme::dark();
     if i == 0 {
@@ -1235,7 +1078,7 @@ fn message_list_row<S: HasViewState>(s: &S, i: usize, now_secs: i64) -> El {
         };
     }
     match v.conversation.messages.get(i - 1) {
-        Some(m) => message_row::<S>(&p, v, m, now_secs),
+        Some(m) => message_row::<S>(&p, v, m, now_secs, touch),
         None => el().h(0.0),
     }
 }
@@ -1304,7 +1147,7 @@ fn note_visible_rows<S: HasViewState>(s: &mut S, rows: VisibleRows) -> bool {
     false
 }
 
-pub(crate) fn message_list<S: HasViewState>(v: &PiluzViewState) -> El {
+pub(crate) fn message_list<S: HasViewState>(v: &PiluzViewState, touch: bool) -> El {
     // One clock reading for the whole list, so its rows agree on what "today" is.
     let now_secs = v.timestamp_now_secs.unwrap_or_else(current_unix_secs);
     let list = col()
@@ -1325,7 +1168,7 @@ pub(crate) fn message_list<S: HasViewState>(v: &PiluzViewState) -> El {
                     v.conversation.messages.len() + 1,
                     ESTIMATED_ROW,
                     message_list_key::<S>,
-                    move |s: &S, i| message_list_row::<S>(s, i, now_secs),
+                    move |s: &S, i| message_list_row::<S>(s, i, now_secs, touch),
                 )
                 .virtual_rows_version(v.messages_version)
                 .on_visible_rows_detail::<S>(note_visible_rows::<S>),
@@ -1342,29 +1185,24 @@ pub(crate) fn message_list<S: HasViewState>(v: &PiluzViewState) -> El {
 }
 
 /// The pane's title and controls. In a `compact` pane the search field has a line of its own.
-fn conversation_header<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact: bool) -> El {
+fn conversation_header<S: HasViewState>(
+    p: &Palette,
+    v: &PiluzViewState,
+    compact: bool,
+    sidebar_shown: bool,
+) -> El {
     let tr = v.tr();
     let conv = &v.conversation;
     let in_view = v.active_view.is_some() && conv.key.is_none();
-    let (title, subtitle) = if conv.key.is_some() || in_view {
-        let subtitle = match (&v.active_view, conv.messages.len()) {
-            (Some(ActiveView::Unread), _) => {
-                t!(tr, "header.inbox_count", count = v.unread_rows.len())
-            }
-            (_, n) => t!(tr, "header.loaded", count = n),
-        };
+    let title = if conv.key.is_some() || in_view {
         // A virtual view's title follows the locale at once; a Conversation's comes from the
         // projection.
-        let title = match &v.active_view {
+        match &v.active_view {
             Some(view) if conv.key.is_none() => view_title(tr, view).to_owned(),
             _ => conv.title.clone(),
-        };
-        (title, subtitle)
+        }
     } else {
-        (
-            t!(tr, "header.no_conversation").to_owned(),
-            t!(tr, "header.no_conversation_hint").to_owned(),
-        )
+        t!(tr, "header.no_conversation").to_owned()
     };
     let mark_read = conv.key.clone().filter(|_| conv.unread > 0).map(|key| {
         let shown = t!(tr, "sidebar.mark_read");
@@ -1385,20 +1223,11 @@ fn conversation_header<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact
             .radius(6.0)
             .on_press(push_action::<S>(action))
     });
-    let auto_mark = v.status.has_accounts.then(|| {
-        let on = v.auto_mark_read;
-        toggle_button(p, "auto-mark-read", t!(tr, "header.auto_mark"), on)
-            .help(if on {
-                t!(tr, "header.auto_mark_on")
-            } else {
-                t!(tr, "header.auto_mark_off")
-            })
-            .on_press(push_action::<S>(UiAction::SetAutoMarkRead(!on)))
-    });
     let search = v.status.has_accounts.then(|| search_bar::<S>(p, v));
     let controls = row()
         .gap(8.0)
         .center_y()
+        .children((!sidebar_shown).then(|| sidebar_toggle::<S>(p, tr, false)))
         .child(
             col()
                 .key("heading")
@@ -1406,7 +1235,6 @@ fn conversation_header<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact
                 .label(title.clone())
                 .grow(1.0)
                 .min_w(if compact { 96.0 } else { 160.0 })
-                .gap(2.0)
                 .child(
                     text(title)
                         .key("title")
@@ -1414,18 +1242,10 @@ fn conversation_header<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact
                         .color(p.text)
                         .dir(Direction::Auto)
                         .truncate(),
-                )
-                .child(
-                    text(subtitle)
-                        .key("subtitle")
-                        .font(SMALL)
-                        .color(p.text_muted)
-                        .truncate(),
                 ),
         )
         .children(mark_read)
-        .children(mute)
-        .children(auto_mark);
+        .children(mute);
     let header = if compact {
         col()
             .py(8.0)
@@ -1489,13 +1309,19 @@ pub(crate) fn pane_overlays<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
         .collect()
 }
 
-fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact: bool) -> El {
+fn conversation<S: HasViewState>(
+    p: &Palette,
+    v: &PiluzViewState,
+    compact: bool,
+    sidebar_shown: bool,
+    touch: bool,
+) -> El {
     let conv = &v.conversation;
     let body = match &v.active_view {
         Some(ActiveView::Unread) => unread_view::<S>(p, v),
         _ if v.is_feed_view() && conv.messages.is_empty() => feed_empty(p, v),
         _ if conv.messages.is_empty() => empty_state(p, v),
-        _ => message_list::<S>(v),
+        _ => message_list::<S>(v, touch),
     };
     let local_badge = v.is_feed_view().then(|| local_search_badge(p, v)).flatten();
     let notes = if local_badge.is_some() {
@@ -1505,11 +1331,7 @@ fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact: bool)
     };
     let scope = search_scope::<S>(p, v);
 
-    let composer = if v.hides_composer() {
-        composer_hint(p, v.tr())
-    } else {
-        composer::composer::<S>(p, v)
-    };
+    let composer = (!v.hides_composer()).then(|| composer::composer::<S>(p, v));
     col()
         .key("conversation")
         .role("main")
@@ -1519,13 +1341,13 @@ fn conversation<S: HasViewState>(p: &Palette, v: &PiluzViewState, compact: bool)
         .h_full()
         .fill(p.content)
         .on_drop_files(composer::drop_files::<S>)
-        .child(conversation_header::<S>(p, v, compact))
+        .child(conversation_header::<S>(p, v, compact, sidebar_shown))
         .children(scope)
         .children(local_badge)
         .children(notes)
         .child(body)
         .children(pane_overlays::<S>(p, v))
-        .child(composer)
+        .children(composer)
 }
 
 /// The Conversation pane's accessible name: the open Conversation or view, else the pane's
@@ -1655,71 +1477,68 @@ fn update_error<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> 
     )
 }
 
-fn status_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+/// Drawn only while there is something to say: the connection is lost, or an update waits. A
+/// refused sign-in has its own banner, over the composer.
+fn status_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
     use zmodel::ConnectionState;
     let tr = v.tr();
     let status = &v.status;
-    let signed_out = composer::sign_in_prompt(v).is_some();
-    let dot = match (status.has_accounts, status.connection) {
-        _ if signed_out => p.danger,
-        (true, ConnectionState::Connected) => p.online,
-        (true, ConnectionState::Connecting | ConnectionState::Backoff { .. }) => p.warning,
-        _ => p.offline,
-    };
-    let right = if status.total_unread > 0 {
-        t!(tr, "count.unread", count = status.total_unread)
-    } else {
-        t!(tr, "status.version", version = env!("CARGO_PKG_VERSION"))
-    };
-    let label = if signed_out {
-        t!(tr, "status.sign_in_required").to_owned()
-    } else {
-        status.label_tr(tr)
-    };
+    let lost = status.has_accounts
+        && status.connection != ConnectionState::Connected
+        && composer::sign_in_prompt(v).is_none();
     let update = v.available_update.as_ref();
+    let label = match update {
+        _ if lost => status.label_tr(tr),
+        Some(update) => t!(tr, "status.update", version = update.version),
+        None => return None,
+    };
     let notes = update.and_then(|u| update_notes_button::<S>(p, tr, u));
-    // A narrow window has no room for both buttons and the count.
-    let right = (notes.is_none() || !v.narrow_window)
-        .then(|| text(right).key("right").font(SMALL).color(p.text_faint));
     let update = update.map(|u| update_button::<S>(p, tr, u));
-    row()
-        .key("status-bar")
-        .role("status")
-        .label(label.clone())
-        .w_full()
-        .h(STATUS_HEIGHT)
-        .px(12.0)
-        .gap(10.0)
-        .center_y()
-        .justify_between()
-        .fill(p.rail)
-        .border_sides([1.0, 0.0, 0.0, 0.0], p.hairline)
-        .child(
-            row()
-                .key("connection")
-                .shrink()
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .child(el().key("dot").size(8.0, 8.0).radius(4.0).fill(dot))
-                .child(
-                    text(label)
-                        .key("label")
-                        .font(SMALL)
-                        .color(p.text_muted)
-                        .truncate()
-                        .a11y_hidden(),
-                ),
-        )
-        .child(
-            row()
-                .key("status-right")
-                .gap(10.0)
-                .center_y()
-                .children(notes)
-                .children(update)
-                .children(right),
-        )
+    let connection = lost.then(|| {
+        let dot = match status.connection {
+            ConnectionState::Connecting | ConnectionState::Backoff { .. } => p.warning,
+            _ => p.offline,
+        };
+        row()
+            .key("connection")
+            .shrink()
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .child(el().key("dot").size(8.0, 8.0).radius(4.0).fill(dot))
+            .child(
+                text(label.clone())
+                    .key("label")
+                    .font(SMALL)
+                    .color(p.text_muted)
+                    .truncate()
+                    .a11y_hidden(),
+            )
+    });
+    Some(
+        row()
+            .key("status-bar")
+            .role("status")
+            .label(label)
+            .w_full()
+            .h(STATUS_HEIGHT)
+            .shrink_by(0.0)
+            .px(12.0)
+            .gap(10.0)
+            .center_y()
+            .fill(p.sidebar)
+            .border_sides([1.0, 0.0, 0.0, 0.0], p.hairline)
+            .children(connection)
+            .child(el().key("spacer").grow(1.0))
+            .child(
+                row()
+                    .key("status-right")
+                    .gap(10.0)
+                    .center_y()
+                    .children(notes)
+                    .children(update),
+            ),
+    )
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! The Organizations' logos in the rail: loading each from its Account's image cache or server,
+//! The Organizations' logos in the Org Switcher: loading each from its Account's image cache or server,
 //! and saving their URLs in the Account list.
 //!
 //! Unlike the images in messages, they load for every Account, not only the active one. Each
@@ -17,7 +17,7 @@ use super::jpeg::sanitize_jpeg_empty_dht;
 use super::png::trim_png_trailing_bytes;
 use super::{AppHost, MEDIA_SCALE, decode_error, scaled_image_limits};
 
-/// Logos are decoded to fit a square of this many points at [`MEDIA_SCALE`]. The rail draws them
+/// Logos are decoded to fit a square of this many points at [`MEDIA_SCALE`]. The Org Switcher draws them
 /// 40 points wide and crops what is not square.
 const ICON_SIDE_PT: f32 = 64.0;
 

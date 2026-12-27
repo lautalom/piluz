@@ -1,4 +1,4 @@
-//! The virtual views: the sidebar's VIEWS section, the Unread list, the feed views' status
+//! The virtual views: the sidebar's view rows, the Unread list, the feed views' status
 //! and Conversation badges, the search field, and the shortcuts help overlay.
 
 use rune::{
@@ -9,14 +9,15 @@ use zmodel::{ActiveView, UiAction};
 
 use crate::composer::action_button;
 use crate::i18n::{Tr, t};
-use crate::shortcuts::{self, ArrowKey, SEARCH_INPUT, SHORTCUTS, ShortcutAction, ShortcutKeys};
+use crate::org_switcher::toggle_org_switcher;
+use crate::shortcuts::{
+    self, ArrowKey, SEARCH_INPUT, SHORTCUTS, ShortcutAction, ShortcutKeys, is_switcher_chord,
+};
 use crate::state::{HasViewState, MessageRow, PiluzViewState, UnreadRow};
 use crate::theme::{BODY, HEADING, MONO, Palette, SMALL, TITLE};
-use crate::view::{
-    leave_for, open_conversation, push_action, section_label, unread_badge, with_unread,
-};
+use crate::view::{leave_for, open_conversation, push_action, unread_badge, with_unread};
 
-/// One row of the VIEWS section. `a11y` is its accessible name: `label`, then what `badge`
+/// One of the view rows. `a11y` is its accessible name: `label`, then what `badge`
 /// counts.
 fn view_row<S: HasViewState>(
     p: &Palette,
@@ -65,7 +66,7 @@ fn with_messages(tr: Tr, name: &str, count: usize) -> String {
     }
 }
 
-/// The VIEWS label and rows, shown above CHANNELS once an Organization exists.
+/// The view rows, at the top of the sidebar once an Organization exists.
 pub(crate) fn views_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
     if !v.status.has_accounts {
         return Vec::new();
@@ -76,7 +77,6 @@ pub(crate) fn views_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
     let feed = t!(tr, "view.feed");
     let (mentions, starred) = (t!(tr, "view.mentions"), t!(tr, "view.starred"));
     vec![
-        section_label(p, "views-label", t!(tr, "sidebar.views")),
         view_row::<S>(
             p,
             v,
@@ -321,7 +321,6 @@ pub(crate) fn local_search_badge(p: &Palette, v: &PiluzViewState) -> Option<El> 
             .center_y()
             .radius(12.0)
             .fill(p.warning.alpha(0.15))
-            .border(1.0, p.warning)
             .child(
                 text(label)
                     .key("text")
@@ -401,50 +400,59 @@ pub(crate) fn conversation_badge<S: HasViewState>(p: &Palette, tr: Tr, m: &Messa
     let open = m.open_action();
     let foreign = m.origin.as_ref().filter(|o| o.foreign);
     let help = foreign.map(|o| t!(tr, "feed.open_in_org", org = o.organization));
+    // Another Organization's label starts with its name, which is drawn on its own.
+    let split = foreign.and_then(|o| {
+        let rest = m.conversation_label.strip_prefix(&o.organization)?;
+        Some((o.organization.clone(), rest.strip_prefix(" · ")?.to_owned()))
+    });
+    let (organization, shown) = match split {
+        Some((organization, shown)) => (Some(organization), shown),
+        None => (None, m.conversation_label.clone()),
+    };
+    let label = match &organization {
+        Some(organization) => format!("{organization}, {shown}"),
+        None => shown.clone(),
+    };
+    let organization = organization.map(|organization| {
+        text(organization)
+            .key("organization")
+            .font(SMALL)
+            .color(p.text)
+            .shrink()
+            .min_w(0.0)
+            .truncate()
+            .a11y_hidden()
+    });
     row().key("conversation-badge").child(
         // An empty help text draws no tooltip.
-        el().key("open")
+        row()
+            .key("open")
             .help(help.unwrap_or_default())
             .role("link")
-            .label(m.conversation_label.clone())
+            .label(label)
             .h(24.0)
             .min_w(24.0)
             .shrink()
             .max_w_full()
             .px(8.0)
+            .gap(8.0)
             .radius(12.0)
             .center()
             .fill(p.raised)
             .hover(p.hairline)
             .on_press(move |s: &mut S| leave_for(s.view_state_mut(), open.clone()))
+            .children(organization)
             .child(
-                text(m.conversation_label.clone())
+                text(shown)
                     .key("text")
                     .font(SMALL)
                     .color(p.text_muted)
+                    .shrink()
+                    .min_w(0.0)
                     .truncate()
                     .a11y_hidden(),
             ),
     )
-}
-
-/// What replaces the composer where there is nothing to reply to.
-pub(crate) fn composer_hint(p: &Palette, tr: Tr) -> El {
-    row()
-        .key("composer")
-        .role("note")
-        .label(t!(tr, "composer.reply_hint"))
-        .h(32.0)
-        .mx(20.0)
-        .mb(12.0)
-        .center_y()
-        .child(
-            text(t!(tr, "composer.reply_hint"))
-                .key("hint")
-                .font(SMALL)
-                .color(p.text_faint)
-                .a11y_hidden(),
-        )
 }
 
 fn search_text<S: HasViewState>(s: &mut S) -> &mut TextEdit {
@@ -495,7 +503,8 @@ pub(crate) fn search_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El
                 .align_y(Align::Center)
                 .radius(6.0)
                 .fill(p.raised)
-                .border(1.0, p.hairline)
+                .border(1.0, Color::TRANSPARENT)
+                .focus_border(p.accent)
                 .on_edit(search_text::<S>)
                 .on_submit(submit_search::<S>),
         )
@@ -508,7 +517,7 @@ pub(crate) fn toggle_button(p: &Palette, key: &'static str, label: &str, on: boo
     let (fill, ink) = if on {
         (p.accent.alpha(0.2), p.text)
     } else {
-        (Color::TRANSPARENT, p.text_muted)
+        (p.raised, p.text_muted)
     };
     el().key(key)
         .role("button")
@@ -521,8 +530,7 @@ pub(crate) fn toggle_button(p: &Palette, key: &'static str, label: &str, on: boo
         .radius(6.0)
         .center()
         .fill(fill)
-        .border(1.0, if on { p.accent } else { p.hairline })
-        .hover(p.raised)
+        .hover(p.hairline)
         .child(
             text(label.to_owned())
                 .key("text")
@@ -536,7 +544,11 @@ pub(crate) fn toggle_button(p: &Palette, key: &'static str, label: &str, on: boo
 }
 
 /// Escape and `?` close the help overlay. It is the topmost key layer while open.
-fn help_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+fn help_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if is_switcher_chord(ev) {
+        toggle_org_switcher(s.view_state_mut(), tx, true);
+        return true;
+    }
     let close = match &ev.key {
         Key::Escape => true,
         Key::Text(t) => t == "?",
@@ -552,6 +564,7 @@ fn shortcut_keys(tr: Tr, keys: ShortcutKeys) -> String {
     match keys {
         ShortcutKeys::Literal(s) => s.to_owned(),
         ShortcutKeys::OrgChord => t!(tr, "key.org_chord").to_owned(),
+        ShortcutKeys::Switcher => format!("{} / o", t!(tr, "key.switcher")),
         ShortcutKeys::ShiftM => t!(tr, "key.shift_m").to_owned(),
         ShortcutKeys::LetterOr(letter, arrow) => {
             let arrow = match arrow {
@@ -567,6 +580,7 @@ fn shortcut_keys(tr: Tr, keys: ShortcutKeys) -> String {
 fn shortcut_action(tr: Tr, action: ShortcutAction) -> &'static str {
     match action {
         ShortcutAction::SwitchOrg => t!(tr, "shortcut.switch_org"),
+        ShortcutAction::OrgSwitcher => t!(tr, "shortcut.org_switcher"),
         ShortcutAction::Inbox => t!(tr, "shortcut.inbox"),
         ShortcutAction::Unread => t!(tr, "shortcut.unread"),
         ShortcutAction::Feed => t!(tr, "shortcut.feed"),
@@ -598,7 +612,7 @@ pub(crate) fn shortcuts_help<S: HasViewState>(p: &Palette, v: &PiluzViewState) -
                     .font(MONO)
                     .color(p.text)
                     .dir(Direction::Ltr)
-                    .w(140.0),
+                    .w(150.0),
             )
             .child(
                 text(shortcut_action(tr, *what))

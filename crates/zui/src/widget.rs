@@ -4,13 +4,14 @@
 //! [`PiluzViewState::widget_drafts`] by message, so a draft survives the row scrolling out of
 //! the virtual list.
 
-use rune::{Align, Direction, El, TextEdit, Tx, col, el, row, text, text_input};
+use rune::{Align, Color, Direction, El, TextEdit, Tx, col, el, row, text, text_input};
 use zmodel::{MessageId, PollView, TodoView, UiAction, UserId, WidgetView};
 
 use crate::composer::action_button;
+use crate::dm_picker::check_box;
 use crate::i18n::{Tr, t};
 use crate::state::{HasViewState, MessageRow, PiluzViewState};
-use crate::theme::{BODY, HEADING, MONO, Palette, SMALL};
+use crate::theme::{BODY, HEADING, Palette, SMALL};
 
 /// What a card needs to know about its message.
 struct CardCx<'a> {
@@ -20,6 +21,8 @@ struct CardCx<'a> {
     draft: Option<&'a TextEdit>,
     /// The message is another Account's, so its card only shows the state.
     read_only: bool,
+    /// The card's surface, which differs from the row's.
+    surface: Color,
 }
 
 /// The poll or todo card of `m`.
@@ -28,6 +31,7 @@ pub(crate) fn widget_card<S: HasViewState>(
     v: &PiluzViewState,
     m: &MessageRow,
     widget: &WidgetView,
+    surface: Color,
 ) -> El {
     let read_only = m.is_foreign();
     let cx = CardCx {
@@ -35,6 +39,7 @@ pub(crate) fn widget_card<S: HasViewState>(
         me: m.origin.as_ref().map_or(v.current_user, |o| o.user),
         draft: v.widget_drafts.get(&m.id).filter(|_| !read_only),
         read_only,
+        surface,
     };
     let tr = v.tr();
     match widget {
@@ -107,8 +112,9 @@ fn add_row<S: HasViewState>(p: &Palette, tr: Tr, cx: &CardCx, kind: AddKind) -> 
                 .px(8.0)
                 .align_y(Align::Center)
                 .radius(6.0)
-                .fill(p.window)
-                .border(1.0, p.hairline)
+                .fill(p.sidebar)
+                .border(1.0, Color::TRANSPARENT)
+                .focus_border(p.accent)
                 .on_edit(move |s: &mut S| {
                     s.view_state_mut()
                         .widget_drafts
@@ -120,15 +126,14 @@ fn add_row<S: HasViewState>(p: &Palette, tr: Tr, cx: &CardCx, kind: AddKind) -> 
         .child(action_button(p, "submit", t!(tr, "widget.add"), button_label).on_press(submit))
 }
 
-fn card(p: &Palette) -> El {
+fn card(surface: Color) -> El {
     col()
         .key("widget")
         .max_w(480.0)
         .gap(10.0)
         .padding(12.0)
         .radius(8.0)
-        .fill(p.raised)
-        .border(1.0, p.hairline)
+        .fill(surface)
 }
 
 fn poll_card<S: HasViewState>(p: &Palette, tr: Tr, cx: &CardCx, poll: &PollView) -> El {
@@ -178,7 +183,11 @@ fn poll_card<S: HasViewState>(p: &Palette, tr: Tr, cx: &CardCx, poll: &PollView)
             .padding(6.0)
             .radius(6.0)
             .label(label)
-            .border(1.0, if voted_by_me { p.accent } else { p.raised });
+            .fill(if voted_by_me {
+                p.accent.alpha(0.2)
+            } else {
+                Color::TRANSPARENT
+            });
         let option = if cx.read_only {
             option.role("group")
         } else {
@@ -225,7 +234,7 @@ fn poll_card<S: HasViewState>(p: &Palette, tr: Tr, cx: &CardCx, poll: &PollView)
             )
             .child(bar)
     });
-    card(p)
+    card(cx.surface)
         .role("group")
         .label(t!(tr, "poll.label", question = question))
         .child(
@@ -307,14 +316,7 @@ fn todo_card<S: HasViewState>(p: &Palette, tr: Tr, cx: &CardCx, todo: &TodoView)
             task.hover(p.hairline)
                 .on_press(move |s: &mut S| s.view_state_mut().pending_actions.push(toggle.clone()))
         };
-        task.child(
-            text(if t.completed { "[x]" } else { "[ ]" })
-                .key("box")
-                .font(MONO)
-                .color(if t.completed { p.online } else { p.text_muted })
-                .a11y_hidden(),
-        )
-        .child(
+        task.child(check_box(p, t.completed)).child(
             col()
                 .key("text")
                 .grow(1.0)
@@ -324,7 +326,7 @@ fn todo_card<S: HasViewState>(p: &Palette, tr: Tr, cx: &CardCx, todo: &TodoView)
                 .children(desc),
         )
     });
-    card(p)
+    card(cx.surface)
         .role("group")
         .label(t!(tr, "todo.label", title = title))
         .child(

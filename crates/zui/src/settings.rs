@@ -1,4 +1,4 @@
-//! The Settings dialog, and the two buttons at the foot of the rail: one mutes notifications, the
+//! The Settings dialog, and the two buttons of the sidebar's header: one mutes notifications, the
 //! other opens the dialog.
 //!
 //! What Piluz itself keeps, `app` saves in `settings.json`. A change is queued in
@@ -85,7 +85,7 @@ impl PiluzViewState {
 }
 
 /// A button with only a picture, which keeps its `size` however little room there is.
-fn icon_button(
+pub(crate) fn icon_button(
     p: &Palette,
     key: &'static str,
     label: &str,
@@ -126,40 +126,50 @@ pub(crate) fn mute_button(
     };
     let button = icon_button(p, key, label, help, picture, ink, size).checked(muted);
     if muted {
-        button.fill(p.danger.alpha(0.2)).border(1.0, p.danger)
+        button.fill(p.danger.alpha(0.2))
     } else {
-        button.border(1.0, p.hairline)
+        button
     }
 }
 
-/// The buttons at the foot of the rail.
-pub(crate) fn rail_buttons<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> [El; 2] {
-    const SIZE: (f32, f32) = (40.0, 40.0);
+/// Size of the buttons of the sidebar's header.
+pub(crate) const HEADER_BUTTON: (f32, f32) = (28.0, 28.0);
+
+/// Turns desktop notifications off and on.
+pub(crate) fn notifications_button<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
     let muted = v.notifications_muted;
     let shown = if muted {
-        t!(tr, "rail.unmute_notifications")
+        t!(tr, "header.unmute_notifications")
     } else {
-        t!(tr, "rail.mute_notifications")
+        t!(tr, "header.mute_notifications")
     };
-    let mute = mute_button(p, "mute-notifications", shown, shown, muted, SIZE);
-    let shown = t!(tr, "rail.settings");
+    mute_button(p, "mute-notifications", shown, shown, muted, HEADER_BUTTON)
+        .radius(6.0)
+        .on_press(move |s: &mut S| s.view_state_mut().mute_notifications(!muted))
+}
+
+/// Opens Settings.
+pub(crate) fn settings_button<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let shown = t!(v.tr(), "settings.title");
     let ink = p.text_muted;
-    let settings = icon_button(p, "open-settings", shown, shown, &SLIDERS, ink, SIZE);
-    [
-        mute.radius(12.0)
-            .on_press(move |s: &mut S| s.view_state_mut().mute_notifications(!muted)),
-        settings
-            .radius(12.0)
-            .border(1.0, p.hairline)
-            .checked(v.show_settings)
-            .on_press(|s: &mut S| {
-                let v = s.view_state_mut();
-                v.emoji_picker = None;
-                v.close_dialogs();
-                v.show_settings = true;
-            }),
-    ]
+    icon_button(
+        p,
+        "open-settings",
+        shown,
+        shown,
+        &SLIDERS,
+        ink,
+        HEADER_BUTTON,
+    )
+    .radius(6.0)
+    .checked(v.show_settings)
+    .on_press(|s: &mut S| {
+        let v = s.view_state_mut();
+        v.emoji_picker = None;
+        v.close_dialogs();
+        v.show_settings = true;
+    })
 }
 
 /// A titled part of the dialog.
@@ -199,6 +209,7 @@ fn switch_row(p: &Palette, key: &'static str, label: &'static str, hint: &str, o
         .center_y()
         .a11y_hidden()
         .fill(if on { p.accent } else { p.raised })
+        // The outline is what shows the switch's edge while it is off (WCAG 1.4.11).
         .border(1.0, if on { p.accent } else { p.offline });
     row()
         .key(key)
@@ -214,29 +225,14 @@ fn switch_row(p: &Palette, key: &'static str, label: &'static str, hint: &str, o
         .center_y()
         .hover(p.raised)
         .child(
-            col()
-                .key("about")
+            text(label)
+                .key("label")
+                .font(BODY)
+                .color(p.text)
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text(label)
-                        .key("label")
-                        .font(BODY)
-                        .color(p.text)
-                        .w_full()
-                        .wrap()
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(hint.to_owned())
-                        .key("hint")
-                        .font(SMALL)
-                        .color(p.text_muted)
-                        .w_full()
-                        .wrap()
-                        .a11y_hidden(),
-                ),
+                .wrap()
+                .a11y_hidden(),
         )
         .child(if on {
             track.justify_end().child(knob)
@@ -253,11 +249,7 @@ fn language<S: HasViewState>(
     name: &'static str,
 ) -> El {
     let on = v.locale_choice.as_deref() == locale;
-    let (fill, border) = if on {
-        (p.accent.alpha(0.2), p.accent)
-    } else {
-        (Color::TRANSPARENT, p.hairline)
-    };
+    let fill = if on { p.accent.alpha(0.2) } else { p.raised };
     el().key(match locale {
         Some(id) => format!("language-{id}"),
         None => "language-system".to_owned(),
@@ -272,8 +264,7 @@ fn language<S: HasViewState>(
     .radius(13.0)
     .center()
     .fill(fill)
-    .border(1.0, border)
-    .hover(p.raised)
+    .hover(p.hairline)
     .on_press(move |s: &mut S| s.view_state_mut().choose_locale(locale))
     .child(
         text(name)
@@ -410,7 +401,7 @@ pub(crate) fn settings_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
         return None;
     }
     let tr = v.tr();
-    let title = t!(tr, "rail.settings");
+    let title = t!(tr, "settings.title");
     let close = |s: &mut S| s.view_state_mut().show_settings = false;
     let muted = v.notifications_muted;
     let notifications = section(

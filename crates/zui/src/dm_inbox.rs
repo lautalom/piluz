@@ -24,11 +24,11 @@ use crate::state::{
 };
 use crate::theme::{
     self, BODY, BODY_STRONG, DM_LIST_WIDTH, DM_SPLIT_MIN_WIDTH, HEADER_HEIGHT, HEADING, Palette,
-    RAIL_WIDTH, SECTION, SIDEBAR_WIDTH, SMALL, TITLE,
+    SECTION, SIDEBAR_WIDTH, SMALL, TITLE,
 };
 use crate::view::{
     badge_count, civil_time, current_unix_secs, empty_state, go_to_conversation, message_list,
-    name_for, open_dm, pane_overlays, push_action, with_unread,
+    name_for, open_dm, pane_overlays, push_action, sidebar_toggle, with_unread,
 };
 use crate::virtual_views::toggle_button;
 
@@ -423,9 +423,9 @@ enum ListItem<'a> {
     Person(&'a PersonRow),
 }
 
-/// What the rail and the sidebar take from the window's width.
+/// What the sidebar takes from the window's width.
 pub(crate) fn beside_width(sidebar_shown: bool) -> f32 {
-    RAIL_WIDTH + if sidebar_shown { SIDEBAR_WIDTH } else { 0.0 }
+    if sidebar_shown { SIDEBAR_WIDTH } else { 0.0 }
 }
 
 fn is_split(main_width: f32) -> bool {
@@ -734,26 +734,6 @@ fn person_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, person: &PersonR
             )
             .children(status),
     )
-    // Says what the row does. The row is the button.
-    .child(
-        el().key("chat")
-            .h(24.0)
-            .shrink_by(0.0)
-            .max_w(88.0)
-            .px(10.0)
-            .radius(12.0)
-            .center()
-            .border(1.0, p.hairline)
-            .a11y_hidden()
-            .child(
-                text(t!(tr, "dm_inbox.chat"))
-                    .key("text")
-                    .font(SMALL)
-                    .color(p.text_muted)
-                    .truncate()
-                    .a11y_hidden(),
-            ),
-    )
 }
 
 fn search_text<S: HasViewState>(s: &mut S) -> &mut TextEdit {
@@ -809,7 +789,8 @@ fn search_field<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 .align_y(Align::Center)
                 .radius(16.0)
                 .fill(p.raised)
-                .border(1.0, p.hairline)
+                .border(1.0, Color::TRANSPARENT)
+                .focus_border(p.accent)
                 .on_edit(search_text::<S>)
                 .on_input_change(|s: &mut S, _tx: &mut Tx| s.view_state_mut().refresh_dm_inbox())
                 .on_submit(submit_search::<S>),
@@ -817,7 +798,7 @@ fn search_field<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .children(clear)
 }
 
-fn list_header<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+fn list_header<S: HasViewState>(p: &Palette, v: &PiluzViewState, sidebar_shown: bool) -> El {
     let tr = v.tr();
     let unread_only = v.dm_inbox_unread_only;
     let new = el()
@@ -829,8 +810,8 @@ fn list_header<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .shrink_by(0.0)
         .radius(14.0)
         .center()
-        .border(1.0, p.hairline)
-        .hover(p.raised)
+        .fill(p.raised)
+        .hover(p.hairline)
         .on_press(dm_picker::open_picker::<S>)
         .child(
             text("+")
@@ -861,6 +842,7 @@ fn list_header<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .gap(10.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
+        .children((!sidebar_shown).then(|| sidebar_toggle::<S>(p, tr, false)))
         .child(new)
         .child(
             text(t!(tr, "view.inbox"))
@@ -932,7 +914,7 @@ fn list_item<S: HasViewState>(s: &S, i: usize, now_secs: i64) -> El {
 
 /// The list of Direct Messages, then people to start one with. Only the rows near the ones on
 /// screen are built.
-fn dm_list_pane<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+fn dm_list_pane<S: HasViewState>(p: &Palette, v: &PiluzViewState, sidebar_shown: bool) -> El {
     let tr = v.tr();
     let now_secs = v.timestamp_now_secs.unwrap_or_else(current_unix_secs);
     col()
@@ -942,7 +924,7 @@ fn dm_list_pane<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .h_full()
         .min_w(0.0)
         .fill(p.content)
-        .child(list_header::<S>(p, v))
+        .child(list_header::<S>(p, v, sidebar_shown))
         .child(search_field::<S>(p, v))
         .child(
             col()
@@ -1069,8 +1051,8 @@ pub(crate) fn header_button(p: &Palette, key: &'static str, label: &str, a11y: &
         .px(8.0)
         .radius(6.0)
         .center()
-        .border(1.0, p.hairline)
-        .hover(p.raised)
+        .fill(p.raised)
+        .hover(p.hairline)
         .child(
             text(label.to_owned())
                 .key("text")
@@ -1088,6 +1070,7 @@ fn dm_thread_header<S: HasViewState>(
     v: &PiluzViewState,
     dm: &DmRow,
     split: bool,
+    sidebar_shown: bool,
 ) -> El {
     let tr = v.tr();
     let conv = &v.conversation;
@@ -1113,10 +1096,13 @@ fn dm_thread_header<S: HasViewState>(
                     .a11y_hidden(),
             )
     });
-    let subtitle = match dm.presence {
-        Some(status) => presence_label(tr, status).to_owned(),
-        None => t!(tr, "header.loaded", count = conv.messages.len()),
-    };
+    let subtitle = dm.presence.map(|status| {
+        text(presence_label(tr, status))
+            .key("subtitle")
+            .font(SMALL)
+            .color(p.text_muted)
+            .truncate()
+    });
     let pixels = dm.avatar_url.as_ref().and_then(|url| v.media.get(url));
     let mark_read = (conv.unread > 0).then(|| {
         let shown = t!(tr, "sidebar.mark_read");
@@ -1124,14 +1110,6 @@ fn dm_thread_header<S: HasViewState>(
             push_action::<S>(UiAction::MarkConversationRead(dm.key.clone())),
         )
     });
-    let on = v.auto_mark_read;
-    let auto_mark = toggle_button(p, "auto-mark-read", t!(tr, "header.auto_mark"), on)
-        .help(if on {
-            t!(tr, "header.auto_mark_on")
-        } else {
-            t!(tr, "header.auto_mark_off")
-        })
-        .on_press(push_action::<S>(UiAction::SetAutoMarkRead(!on)));
     row()
         .key("dm-thread-header")
         .w_full()
@@ -1141,6 +1119,8 @@ fn dm_thread_header<S: HasViewState>(
         .gap(8.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
+        // With the list beside it, the list's header has the button.
+        .children((!sidebar_shown && !split).then(|| sidebar_toggle::<S>(p, tr, false)))
         .children(back)
         .child(avatar_circle(
             p,
@@ -1167,20 +1147,19 @@ fn dm_thread_header<S: HasViewState>(
                         .dir(Direction::Auto)
                         .truncate(),
                 )
-                .child(
-                    text(subtitle)
-                        .key("subtitle")
-                        .font(SMALL)
-                        .color(p.text_muted)
-                        .truncate(),
-                ),
+                .children(subtitle),
         )
         .children(mark_read)
-        .child(auto_mark)
 }
 
 /// The open Direct Message, or what to do while none is.
-fn dm_thread_pane<S: HasViewState>(p: &Palette, v: &PiluzViewState, split: bool) -> El {
+fn dm_thread_pane<S: HasViewState>(
+    p: &Palette,
+    v: &PiluzViewState,
+    split: bool,
+    sidebar_shown: bool,
+    touch: bool,
+) -> El {
     let tr = v.tr();
     let dm = v.open_dm();
     let pane = col()
@@ -1199,11 +1178,11 @@ fn dm_thread_pane<S: HasViewState>(p: &Palette, v: &PiluzViewState, split: bool)
     let pane = match &dm {
         Some(dm) => pane
             .on_drop_files(composer::drop_files::<S>)
-            .child(dm_thread_header::<S>(p, v, dm, split))
+            .child(dm_thread_header::<S>(p, v, dm, split, sidebar_shown))
             .child(if v.conversation.messages.is_empty() {
                 empty_state(p, v)
             } else {
-                message_list::<S>(v)
+                message_list::<S>(v, touch)
             }),
         None => pane.child(start_conversation::<S>(p, tr)),
     };
@@ -1211,14 +1190,20 @@ fn dm_thread_pane<S: HasViewState>(p: &Palette, v: &PiluzViewState, split: bool)
 }
 
 /// The Inbox in a pane `main_width` wide.
-pub(crate) fn dm_inbox<S: HasViewState>(p: &Palette, v: &PiluzViewState, main_width: f32) -> El {
+pub(crate) fn dm_inbox<S: HasViewState>(
+    p: &Palette,
+    v: &PiluzViewState,
+    main_width: f32,
+    sidebar_shown: bool,
+    touch: bool,
+) -> El {
     let split = is_split(main_width);
     // A new Topic started from the sidebar has its composer in the thread pane.
     let new_topic = matches!(v.composer.mode, Some(ComposerMode::NewTopic { .. }));
     let show_thread = split || new_topic || v.conversation.key.is_some();
     let list = if split {
         Some(
-            dm_list_pane::<S>(p, v)
+            dm_list_pane::<S>(p, v, sidebar_shown)
                 .w(DM_LIST_WIDTH - 1.0)
                 .shrink_by(0.0),
         )
@@ -1227,7 +1212,7 @@ pub(crate) fn dm_inbox<S: HasViewState>(p: &Palette, v: &PiluzViewState, main_wi
     } else {
         // Failures show under the list when there is no thread pane for them.
         Some(
-            dm_list_pane::<S>(p, v)
+            dm_list_pane::<S>(p, v, sidebar_shown)
                 .grow(1.0)
                 .children(pane_overlays::<S>(p, v)),
         )
@@ -1249,5 +1234,5 @@ pub(crate) fn dm_inbox<S: HasViewState>(p: &Palette, v: &PiluzViewState, main_wi
                 .shrink_by(0.0)
                 .fill(p.hairline)
         }))
-        .children(show_thread.then(|| dm_thread_pane::<S>(p, v, split)))
+        .children(show_thread.then(|| dm_thread_pane::<S>(p, v, split, sidebar_shown, touch)))
 }

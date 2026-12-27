@@ -190,10 +190,7 @@ fn status_label_has_a_localized_variant() {
         has_accounts: true,
         total_unread: 0,
     };
-    assert_eq!(
-        status.label(),
-        "Reconnecting in 5 s · showing saved messages"
-    );
+    assert_eq!(status.label(), "Reconnecting in 5 s");
     assert_eq!(status.label_in("en"), status.label());
     assert_eq!(status.label_in("unknown"), status.label());
     assert_ne!(status.label_in("de"), status.label());
@@ -229,8 +226,10 @@ fn translated_strings_appear_in_the_window() {
         in_script(&channels, '\u{0600}'..='\u{06ff}'),
         "{channels:?}"
     );
+    let mut offline = PiluzViewState::demo_rtl();
+    offline.status.connection = ConnectionState::Offline;
     assert!(in_script(
-        &text_of(&rt, "status-bar/connection/label"),
+        &text_of(&runtime(offline), "status-bar/connection/label"),
         '\u{0600}'..='\u{06ff}'
     ));
 
@@ -257,11 +256,10 @@ fn translated_strings_appear_in_the_window() {
     assert!(in_script(&title, '\u{4e00}'..='\u{9fff}'), "{title:?}");
 }
 
-/// The left edges of the rail, sidebar, and Conversation pane.
-fn pane_xs(state: PiluzViewState) -> (f32, f32, f32) {
+/// The left edges of the sidebar and the Conversation pane.
+fn pane_xs(state: PiluzViewState) -> (f32, f32) {
     let rt = runtime(state);
     (
-        rect_of(&rt, "org-rail")[0],
         rect_of(&rt, "panes/sidebar")[0],
         rect_of(&rt, "conversation")[0],
     )
@@ -269,24 +267,21 @@ fn pane_xs(state: PiluzViewState) -> (f32, f32, f32) {
 
 #[test]
 fn rtl_locales_mirror_the_window() {
-    let (rail, sidebar, conversation) = pane_xs(PiluzViewState::demo_rich());
-    assert!(
-        rail < sidebar && sidebar < conversation,
-        "LTR: {rail} {sidebar} {conversation}"
-    );
+    let (sidebar, conversation) = pane_xs(PiluzViewState::demo_rich());
+    assert!(sidebar < conversation, "LTR: {sidebar} {conversation}");
     let mut english = PiluzViewState::demo_rtl();
     english.set_locale("en");
-    let (rail, sidebar, conversation) = pane_xs(english);
-    assert!(rail < sidebar && sidebar < conversation, "en");
+    let (sidebar, conversation) = pane_xs(english);
+    assert!(sidebar < conversation, "en");
 
     for locale in ["ar", "he"] {
         let mut v = PiluzViewState::demo_rtl();
         v.set_locale(locale);
         assert!(v.is_rtl());
-        let (rail, sidebar, conversation) = pane_xs(v);
+        let (sidebar, conversation) = pane_xs(v);
         assert!(
-            rail > sidebar && sidebar > conversation,
-            "{locale}: rail {rail}, sidebar {sidebar}, conversation {conversation}"
+            sidebar > conversation,
+            "{locale}: sidebar {sidebar}, conversation {conversation}"
         );
     }
 }

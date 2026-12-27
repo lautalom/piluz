@@ -79,8 +79,24 @@ fn login_title(rt: &Window) -> String {
     shown
 }
 
-fn add_org_is_checked(rt: &Window) -> bool {
-    checked(rt, "Add Organization")
+/// Chooses "Add organization" in the switcher, opened by its shortcut: the login view has no
+/// sidebar to click it in.
+fn add_org(rt: &mut Window) {
+    switcher(rt);
+    rt.click("add-org");
+    settle(rt);
+}
+
+fn switcher(rt: &mut Window) {
+    rt.key(rune::KeyEvent {
+        key: Key::Command('o'),
+        mods: rune::Mods {
+            ctrl: true,
+            shift: true,
+            ..rune::Mods::default()
+        },
+    });
+    settle(rt);
 }
 
 #[test]
@@ -90,14 +106,11 @@ fn signing_in_again_does_not_offer_to_add_an_organization() {
     settle(&mut rt);
     assert!(rt.state.login.open && rt.state.login.reauth);
     assert_eq!(login_title(&rt), "Sign in");
-    assert!(!add_org_is_checked(&rt));
     assert_audit_clean(&rt, "signing in again");
 
-    // The rail's button turns the open form into the one that adds an Organization.
-    rt.click("add-org");
-    settle(&mut rt);
+    // The switcher turns the open form into the one that adds an Organization.
+    add_org(&mut rt);
     assert_eq!(login_title(&rt), "Add an Organization");
-    assert!(add_org_is_checked(&rt));
 
     rt.click("cancel");
     settle(&mut rt);
@@ -110,8 +123,7 @@ fn signing_in_again_does_not_offer_to_add_an_organization() {
         "Cancel forgets what the form was for"
     );
     settle(&mut rt);
-    rt.click("add-org");
-    settle(&mut rt);
+    add_org(&mut rt);
     assert_eq!(login_title(&rt), "Add an Organization");
 }
 
@@ -130,28 +142,17 @@ fn the_login_title_is_translated_for_both_uses() {
 }
 
 #[test]
-fn opening_the_login_form_moves_nothing_in_the_rail() {
+fn the_login_view_keeps_settings_in_reach_and_has_no_sidebar_to_toggle() {
     for size in [WIDE, SHORT, TILED] {
         let mut rt = sized(demo(), size);
-        let parts = [
-            "org-rail/monogram",
-            "org-rail/rail-divider",
-            "org-rail/org-tiles",
-            "org-tiles/org-demo",
-            "org-tiles/org-labs",
-            "org-rail/add-org",
-        ];
-        let places = |rt: &Window| parts.map(|key| element(rt, key).rect);
-        let before = places(&rt);
-        rt.click("add-org");
-        settle(&mut rt);
+        add_org(&mut rt);
         assert!(rt.state.login.open);
-        assert!(!has(&rt, "org-rail/toggle-sidebar"), "nothing to toggle");
-        assert_eq!(places(&rt), before, "{size:?}, open");
-        rt.click("cancel");
-        settle(&mut rt);
-        assert!(has(&rt, "org-rail/toggle-sidebar"));
-        assert_eq!(places(&rt), before, "{size:?}, closed");
+        assert!(!has(&rt, "toggle-sidebar"), "nothing to toggle");
+        let [x, y, w, h] = element(&rt, "open-settings").rect;
+        assert_eq!((w, h), (28.0, 28.0));
+        assert!(x + w <= size.0 && x > size.0 - 64.0 && y < 32.0, "{x} {y}");
+        rt.click("open-settings");
+        assert!(rt.state.show_settings);
     }
 }
 
@@ -191,8 +192,7 @@ fn leaving_the_login_form_goes_back_to_where_the_sidebar_was_scrolled() {
     for (how, leave) in ways {
         let (mut rt, before) = scrolled_sidebar();
         let row = element(&rt, "sidebar-lists/new-dm").rect;
-        rt.click("add-org");
-        settle(&mut rt);
+        add_org(&mut rt);
         assert!(rt.state.login.open, "{how}");
         leave(&mut rt);
         settle(&mut rt);
@@ -212,18 +212,19 @@ fn the_sidebar_is_out_of_reach_while_the_login_form_is_open() {
         settle(&mut rt);
         let new_dm = "+ New direct message";
         assert_eq!(rt.find_all_by_role("button", new_dm).len(), 1);
-        rt.click("add-org");
-        settle(&mut rt);
+        add_org(&mut rt);
         assert_eq!(rt.find_all_by_role("button", new_dm).len(), 0);
         assert_eq!(
             rt.find_all_by_role("navigation", "Channels and Direct Messages")
                 .len(),
             0
         );
-        let rail = element(&rt, "org-rail").rect;
         let login = element(&rt, "panes/login").rect;
-        assert_eq!(login[0], rail[0] + rail[2], "the form starts at the rail");
-        assert_eq!(login[2], size.0 - rail[2], "and takes the rest");
+        assert_eq!(
+            (login[0], login[2]),
+            (0.0, size.0),
+            "the form has the window"
+        );
         for e in rt.elements() {
             if e.path.contains("/sidebar/") || e.path.ends_with("/sidebar") {
                 assert_eq!(e.rect[2..], [0.0, 0.0], "{}", e.path);
@@ -238,12 +239,13 @@ fn the_sidebar_is_out_of_reach_while_the_login_form_is_open() {
                 seen += 1;
             }
         }
-        assert!(seen > 20, "Tab walks the form and the rail");
+        assert!(seen > 20, "Tab walks the form");
         assert_audit_clean(&rt, "login over a sidebar");
 
-        rt.click("org-labs");
+        switcher(&mut rt);
+        rt.click("org-switcher-org-labs");
         settle(&mut rt);
-        assert!(!rt.state.login.open, "a tile closes the form");
+        assert!(!rt.state.login.open, "a switcher row closes the form");
         assert!(matches!(
             rt.state.pending_actions.last(),
             Some(UiAction::SelectAccount(id)) if id.0 == "labs"

@@ -10,6 +10,8 @@
 
 mod autocomplete;
 mod brand;
+#[cfg(test)]
+mod calm_ui_tests;
 mod channel_browser;
 mod channel_list;
 mod composer;
@@ -19,7 +21,10 @@ mod dm_picker;
 mod emoji;
 mod fold;
 mod i18n;
+mod icons;
 mod login;
+mod menu;
+mod org_switcher;
 mod render_doc;
 mod settings;
 mod shortcuts;

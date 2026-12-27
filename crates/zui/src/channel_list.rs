@@ -1,30 +1,36 @@
-//! The sidebar's CHANNELS section: the filter, each Channel with its newest Topics, the muted
+//! The sidebar's Channels section: the filter, each Channel with its newest Topics, the muted
 //! Channels folded at the end, and the way into the "Browse channels" dialog.
 
-use rune::{Align, Direction, El, Icon, TextEdit, Tx, col, el, icon, row, text, text_input};
+use rune::{
+    Align, Color, Direction, El, Icon, Key, KeyEvent, Side, TextEdit, Tx, col, el, icon, row, text,
+    text_input,
+};
 use zmodel::{ChannelId, ConversationKey, UiAction};
 
 use crate::channel_browser;
 use crate::composer::{self, action_button};
 use crate::fold::SearchQuery;
 use crate::i18n::{Tr, t};
+use crate::icons::{CHEVRON_DOWN, DOTS};
+use crate::menu::{focus_step, menu_item, menu_step};
+use crate::org_switcher::toggle_org_switcher;
+use crate::shortcuts::{account_chord, is_switcher_chord, select_account};
 use crate::state::{
     ChannelRow, HasViewState, PiluzViewState, SIDEBAR_TOPIC_PREVIEW, TopicRow, display_topic,
 };
 use crate::theme::{BODY, Palette, SMALL};
 use crate::view::{
-    empty_label, name_for, open_conversation, parse_hex_color, push_action, section_label,
-    skeleton_rows, unread_badge, with_unread,
+    empty_label, name_for, open_conversation, parse_hex_color, section_label, skeleton_rows,
+    unread_badge, with_unread,
 };
+
+/// Keys of the rows of a Channel's menu.
+const NEW_TOPIC: &str = "new-topic";
+const MARK_READ: &str = "mark-read";
+const MUTE: &str = "toggle-channel-mute";
 
 /// Key of the field that filters the Channels.
 pub(crate) const CHANNEL_FILTER: &str = "sidebar-channel-filter";
-
-static CHEVRON_DOWN: Icon = Icon {
-    name: "piluz-chevron-down",
-    view: 16.0,
-    body: r#"<path d="M4.5 6.25L8 9.75L11.5 6.25" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
 
 static CHEVRON_RIGHT: Icon = Icon {
     name: "piluz-chevron-right",
@@ -263,8 +269,14 @@ fn more_row<S: HasViewState>(p: &Palette, tr: Tr, ch: &ChannelRow, count: usize,
     })
 }
 
-/// A Channel with its header, its Topics, and what can be done with it.
-fn channel_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, shown: &Shown<'_>) -> El {
+/// A Channel with its header and its Topics. What can be done with it is in a menu that the
+/// header's button opens, shown while the pointer or keyboard focus is on the header.
+fn channel_row<S: HasViewState>(
+    p: &Palette,
+    v: &PiluzViewState,
+    shown: &Shown<'_>,
+    touch: bool,
+) -> El {
     let tr = v.tr();
     let ch = shown.channel;
     let id = ch.id;
@@ -276,33 +288,34 @@ fn channel_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, shown: &Shown<'
     let more = shown
         .more
         .map(|more| more_row::<S>(p, tr, ch, shown.count, more));
-    let new_topic = shown.expanded.then(|| {
-        let shown = t!(tr, "sidebar.new_topic");
-        let name = ch.name.clone();
-        small_row(p, "new-topic", shown, name_for(shown, &hashed)).on_press(move |s: &mut S| {
-            s.view_state_mut().enter_new_topic(id, name.clone());
+    let open = v.channel_menu == Some(id);
+    let actions_label = t!(tr, "sidebar.channel_actions");
+    // Each Channel's button has its own key, which the menu anchors to.
+    let actions = el()
+        .key(actions_key(id))
+        .role("button")
+        .label(name_for(actions_label, &hashed))
+        .help(actions_label)
+        .expanded(open)
+        .size(24.0, 24.0)
+        .shrink_by(0.0)
+        .radius(6.0)
+        .center()
+        .hover(p.hairline)
+        .group_opacity(if open || touch { 1.0 } else { 0.0 }, 1.0)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            let v = s.view_state_mut();
+            v.emoji_picker = None;
+            v.channel_menu = Some(id);
+            tx.focus_when_shown(NEW_TOPIC, tx.focus_visible());
         })
-    });
-    let mute = shown.expanded.then(|| {
-        let shown = if ch.muted {
-            t!(tr, "sidebar.unmute_channel")
-        } else {
-            t!(tr, "sidebar.mute_channel")
-        };
-        small_row(p, "toggle-channel-mute", shown, name_for(shown, &hashed)).on_press(
-            push_action::<S>(UiAction::SetChannelMuted {
-                channel_id: id,
-                muted: !ch.muted,
-            }),
-        )
-    });
-    let mark_read = (ch.unread > 0).then(|| {
-        let shown = t!(tr, "sidebar.mark_read");
-        action_button(p, "mark-read", shown, &name_for(shown, &hashed))
-            .on_press(push_action::<S>(UiAction::MarkChannelRead(id)))
-            .mr(8.0)
-    });
-    // The expand toggle and "Mark read" sit side by side in a plain row: a button inside
+        .child(
+            icon(&DOTS, 16.0)
+                .key("icon")
+                .color(p.text_muted)
+                .a11y_hidden(),
+        );
+    // The expand toggle and the menu button sit side by side in a plain row: a button inside
     // another button is not reachable on its own by assistive technology.
     let toggle = row()
         .key("toggle")
@@ -313,7 +326,6 @@ fn channel_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, shown: &Shown<'
         .grow(1.0)
         .min_w(0.0)
         .pl(16.0)
-        .pr(if mark_read.is_some() { 0.0 } else { 16.0 })
         .gap(8.0)
         .center_y()
         .on_press(move |s: &mut S| s.view_state_mut().toggle_channel(id))
@@ -326,8 +338,7 @@ fn channel_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, shown: &Shown<'
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate(),
-        )
-        .children(unread_badge(p, ch.unread));
+        );
     col()
         .key(format!("channel-{}", id.0))
         .child(
@@ -335,16 +346,139 @@ fn channel_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, shown: &Shown<'
                 .key("header")
                 .w_full()
                 .h(28.0)
-                .gap(8.0)
+                .pr(12.0)
+                .gap(4.0)
                 .center_y()
                 .hover(p.raised)
+                .hover_group()
                 .child(toggle)
-                .children(mark_read),
+                .child(actions)
+                // Last, so it lines up with the Topics' counts.
+                .children(unread_badge(p, ch.unread)),
         )
         .children(topics)
         .children(more)
-        .children(new_topic)
-        .children(mute)
+}
+
+/// Key of the button that opens a Channel's menu.
+fn actions_key(id: ChannelId) -> String {
+    format!("channel-actions-{}", id.0)
+}
+
+/// Closes a Channel's menu and hands focus back to the button that opened it.
+fn close_channel_menu(v: &mut PiluzViewState, tx: &mut Tx) {
+    if let Some(id) = v.channel_menu.take() {
+        tx.focus_in(
+            format!("channel-{}", id.0),
+            actions_key(id),
+            tx.focus_visible(),
+        );
+    }
+}
+
+fn channel_menu_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let v = s.view_state_mut();
+    if let Some(index) = account_chord(ev) {
+        return select_account(v, index);
+    }
+    if is_switcher_chord(ev) {
+        toggle_org_switcher(v, tx, true);
+        return true;
+    }
+    if ev.key == Key::Escape {
+        close_channel_menu(v, tx);
+        return true;
+    }
+    let Some(delta) = menu_step(ev) else {
+        return false;
+    };
+    let unread = v
+        .sidebar
+        .channels
+        .iter()
+        .any(|c| Some(c.id) == v.channel_menu && c.unread > 0);
+    let keys: Vec<String> = [Some(NEW_TOPIC), unread.then_some(MARK_READ), Some(MUTE)]
+        .into_iter()
+        .flatten()
+        .map(str::to_owned)
+        .collect();
+    focus_step(tx, &keys, delta);
+    true
+}
+
+fn channel_menu_item(p: &Palette, key: &'static str, shown: &str, hashed: &str) -> El {
+    menu_item(p, key).label(name_for(shown, hashed)).child(
+        text(shown.to_owned())
+            .key("text")
+            .font(BODY)
+            .color(p.text)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate()
+            .a11y_hidden(),
+    )
+}
+
+/// The open Channel menu, under that Channel's button.
+pub(crate) fn channel_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
+    let id = v.channel_menu?;
+    let ch = v.sidebar.channels.iter().find(|c| c.id == id)?;
+    let tr = v.tr();
+    let hashed = format!("#{}", ch.name);
+    let name = ch.name.clone();
+    let new_topic = channel_menu_item(p, NEW_TOPIC, t!(tr, "sidebar.new_topic"), &hashed)
+        .autofocus()
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            let v = s.view_state_mut();
+            v.channel_menu = None;
+            v.enter_new_topic(id, name.clone());
+            tx.focus_when_shown("topic-name", true);
+        });
+    let mark_read = (ch.unread > 0).then(|| {
+        channel_menu_item(p, MARK_READ, t!(tr, "sidebar.mark_read"), &hashed).on_press(
+            move |s: &mut S, tx: &mut Tx| {
+                let v = s.view_state_mut();
+                close_channel_menu(v, tx);
+                v.pending_actions.push(UiAction::MarkChannelRead(id));
+            },
+        )
+    });
+    let muted = ch.muted;
+    let shown = if muted {
+        t!(tr, "sidebar.unmute_channel")
+    } else {
+        t!(tr, "sidebar.mute_channel")
+    };
+    let mute =
+        channel_menu_item(p, MUTE, shown, &hashed).on_press(move |s: &mut S, tx: &mut Tx| {
+            let v = s.view_state_mut();
+            close_channel_menu(v, tx);
+            v.pending_actions.push(UiAction::SetChannelMuted {
+                channel_id: id,
+                muted: !muted,
+            });
+        });
+    Some(
+        col()
+            .key("channel-menu")
+            .role("menu")
+            .label(name_for(t!(tr, "sidebar.channel_actions"), &hashed))
+            .modal_tx(true, |s: &mut S, tx: &mut Tx| {
+                close_channel_menu(s.view_state_mut(), tx);
+            })
+            // The window's handlers do not run behind a modal.
+            .key_layer(channel_menu_key::<S>)
+            .w(200.0)
+            .padding(6.0)
+            .gap(2.0)
+            .radius(8.0)
+            .fill(p.sidebar)
+            .border(1.0, p.hairline)
+            .child(new_topic)
+            .children(mark_read)
+            .child(mute)
+            .anchored_fit(actions_key(id), Side::Bottom, Align::Start, 4.0),
+    )
 }
 
 /// A dot in a Channel's colour, if it has one that can be drawn.
@@ -403,8 +537,9 @@ fn filter_field<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 .px(10.0)
                 .align_y(Align::Center)
                 .radius(14.0)
-                .fill(p.raised)
-                .border(1.0, p.hairline)
+                .fill(p.window)
+                .border(1.0, Color::TRANSPARENT)
+                .focus_border(p.accent)
                 .on_edit(filter_text::<S>),
         )
         .children(clear)
@@ -462,8 +597,12 @@ fn muted_toggle<S: HasViewState>(
         )
 }
 
-/// The CHANNELS label and everything under it.
-pub(crate) fn channels_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
+/// The Channels label and everything under it.
+pub(crate) fn channels_section<S: HasViewState>(
+    p: &Palette,
+    v: &PiluzViewState,
+    touch: bool,
+) -> Vec<El> {
     let tr = v.tr();
     let mut out = vec![section_label(
         p,
@@ -506,7 +645,11 @@ pub(crate) fn channels_section<S: HasViewState>(p: &Palette, v: &PiluzViewState)
                 .wrap(),
         );
     }
-    out.extend(listed.iter().map(|shown| channel_row::<S>(p, v, shown)));
+    out.extend(
+        listed
+            .iter()
+            .map(|shown| channel_row::<S>(p, v, shown, touch)),
+    );
     if !muted.is_empty() {
         let open = v.conversation.key.as_ref();
         let has_open = |shown: &Shown<'_>| matches!(open, Some(ConversationKey::ChannelTopic { channel_id, .. }) if *channel_id == shown.channel.id);
@@ -517,7 +660,11 @@ pub(crate) fn channels_section<S: HasViewState>(p: &Palette, v: &PiluzViewState)
                 .is_some_and(|unfolded| *unfolded);
         out.push(muted_toggle::<S>(p, v, muted.len(), unfolded, held));
         if unfolded {
-            out.extend(muted.iter().map(|shown| channel_row::<S>(p, v, shown)));
+            out.extend(
+                muted
+                    .iter()
+                    .map(|shown| channel_row::<S>(p, v, shown, touch)),
+            );
         }
     }
     out.push(channel_browser::browse_button::<S>(p, tr));

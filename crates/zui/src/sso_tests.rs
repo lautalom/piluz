@@ -551,14 +551,23 @@ fn closing_the_login_form_cancels_browser_sign_in() {
     assert_closed_and_cancelled(&rt.state, "Cancel");
 
     let mut rt = runtime(login_over_orgs());
-    let tile = rt
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Command('o'),
+        mods: rune::Mods {
+            ctrl: true,
+            shift: true,
+            ..rune::Mods::default()
+        },
+    });
+    frames(&mut rt, 2);
+    let row = rt
         .elements()
         .into_iter()
-        .find(|e| e.path.contains("org-rail/org-") && e.role == "button")
+        .find(|e| e.role == "menuitemradio")
         .and_then(|e| e.key)
-        .unwrap_or_else(|| panic!("an Organization tile"));
-    rt.click(&tile);
-    assert_closed_and_cancelled(&rt.state, "Organization tile");
+        .unwrap_or_else(|| panic!("an Organization row"));
+    rt.click(&row);
+    assert_closed_and_cancelled(&rt.state, "Organization row");
 
     let mut rt = runtime(login_over_orgs());
     tap(&mut rt, "server-url/input-box/input");

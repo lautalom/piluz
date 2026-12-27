@@ -41,7 +41,7 @@ impl AppHost {
         }
     }
 
-    /// Applies what the user changed in Settings or the rail, and saves it. Returns whether there
+    /// Applies what the user changed in Settings or the sidebar's header, and saves it. Returns whether there
     /// was anything, so that the caller projects the view again.
     pub(super) fn drain_settings(&mut self) -> bool {
         let changes = std::mem::take(&mut self.view.pending_settings);

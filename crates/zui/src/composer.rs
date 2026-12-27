@@ -11,8 +11,8 @@ use std::fmt;
 use std::path::PathBuf;
 
 use rune::{
-    Align, Direction, El, FileDialogOptions, Key, KeyEvent, ScrollSpec, SurfaceFit, TextEdit, Tx,
-    col, el, row, text, text_input,
+    Align, Color, Direction, El, FileDialogOptions, Key, KeyEvent, ScrollSpec, SurfaceFit,
+    TextEdit, Tx, col, el, row, text, text_input,
 };
 use zmodel::{
     AccountId, AccountState, AppState, ChannelId, ConnectionState, ConversationKey, DraftKey,
@@ -699,6 +699,7 @@ impl PiluzViewState {
     /// can use the same message IDs. Images go because each Organization decides which URLs may
     /// load, so one must never show what another one downloaded.
     fn clear_account_ui(&mut self) {
+        self.channel_menu = None;
         self.list_epoch = self.list_epoch.wrapping_add(1);
         self.emoji_picker = None;
         self.composer.attach_error = None;
@@ -774,8 +775,7 @@ pub(crate) fn small_button(
         .radius(6.0)
         .center()
         .fill(if primary { p.accent } else { p.raised })
-        .border(1.0, if primary { p.accent } else { p.hairline })
-        .hover(p.hairline)
+        .hover(if primary { p.mention_text } else { p.hairline })
         .child(
             text(label.to_owned())
                 .key("text")
@@ -794,8 +794,8 @@ pub(crate) fn action_button(p: &Palette, key: &'static str, label: &str, a11y: &
         .px(8.0)
         .radius(6.0)
         .center()
-        .border(1.0, p.hairline)
-        .hover(p.raised)
+        .fill(p.raised)
+        .hover(p.hairline)
         .child(
             text(label.to_owned())
                 .key("text")
@@ -812,10 +812,11 @@ pub(crate) fn banner(
     message: &str,
     danger: bool,
 ) -> El {
+    // Only an error is outlined.
     let (fill, border) = if danger {
         (p.danger.alpha(0.15), p.danger)
     } else {
-        (p.raised, p.hairline)
+        (p.raised, Color::TRANSPARENT)
     };
     row()
         .key(key)
@@ -848,19 +849,6 @@ fn banners<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
     let tr = v.tr();
     let c = &v.composer;
     let mut out = Vec::new();
-    // The signed-out banner explains the lost connection itself.
-    let offline = v.status.has_accounts
-        && v.status.connection != ConnectionState::Connected
-        && sign_in_prompt(v).is_none();
-    if offline {
-        out.push(banner(
-            p,
-            "offline",
-            "status",
-            t!(tr, "composer.offline"),
-            false,
-        ));
-    }
     let retry = t!(tr, "composer.retry");
     let dismiss = t!(tr, "composer.dismiss");
     match c.send_state.for_composer(v.active_draft_key().as_ref()) {
@@ -1183,7 +1171,8 @@ pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
         .align_y(Align::Center)
         .radius(6.0)
         .fill(p.window)
-        .border(1.0, p.hairline)
+        .border(1.0, Color::TRANSPARENT)
+        .focus_border(p.accent)
         .on_edit_opt(picker_search::<S>)
         .on_submit(|s: &mut S, tx: &mut Tx| {
             let v = s.view_state_mut();
@@ -1326,7 +1315,6 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
             .center_y()
             .radius(10.0)
             .fill(p.raised)
-            .border(1.0, p.hairline)
             .child(
                 text(t!(tr, "composer.pick_conversation"))
                     .key("placeholder")
@@ -1377,7 +1365,8 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                         .align_y(Align::Center)
                         .radius(6.0)
                         .fill(p.raised)
-                        .border(1.0, p.hairline)
+                        .border(1.0, Color::TRANSPARENT)
+                        .focus_border(p.accent)
                         .on_edit(composer_topic::<S>)
                         .on_input_change(|s: &mut S, _tx: &mut Tx| {
                             s.view_state_mut().collect_composer_edits();
@@ -1411,8 +1400,10 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .px(12.0)
         .py(10.0)
         .radius(8.0)
+        .help(t!(tr, "composer.newline_hint"))
         .fill(p.raised)
-        .border(1.0, p.hairline)
+        .border(1.0, Color::TRANSPARENT)
+        .focus_border(p.accent)
         .active_descendant(
             c.autocomplete
                 .as_ref()
@@ -1472,17 +1463,7 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 }
             }),
         )
-        // Takes the space between the buttons, and gives it up first.
-        .child(
-            text(t!(tr, "composer.newline_hint"))
-                .key("hint")
-                .font(SMALL)
-                .color(p.text_faint)
-                .align(Align::End)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
+        .child(el().key("spacer").grow(1.0))
         .child(
             small_button(
                 p,
@@ -1499,6 +1480,7 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 },
                 true,
             )
+            .help(t!(tr, "composer.newline_hint"))
             .disabled(sending)
             .on_press(|s: &mut S, tx: &mut Tx| {
                 s.view_state_mut().submit_draft();

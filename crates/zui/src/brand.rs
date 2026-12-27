@@ -5,7 +5,7 @@
 use rune::Icon;
 
 /// Full-color 6B-0 mark cropped to the rounded tile (`viewBox="32 32 448 448"`) so it fills a
-/// 40x40 rail slot without extra margin.
+/// small square without extra margin.
 pub(crate) static PILUZ_MARK: Icon = Icon::svg(
     "piluz-mark",
     concat!(

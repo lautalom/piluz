@@ -503,7 +503,8 @@ pub(crate) fn channel_browser<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
         .align_y(Align::Center)
         .radius(6.0)
         .fill(p.window)
-        .border(1.0, p.hairline)
+        .border(1.0, Color::TRANSPARENT)
+        .focus_border(p.accent)
         .on_edit_opt(|s: &mut S| {
             s.view_state_mut()
                 .channel_browser

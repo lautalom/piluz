@@ -24,6 +24,7 @@ use crate::channel_browser::cancel_leave;
 use crate::channel_list::escape_channel_filter;
 use crate::composer::{ComposerMode, autocomplete_key, close_emoji_picker};
 use crate::dm_inbox::DM_INBOX_SEARCH;
+use crate::org_switcher::toggle_org_switcher;
 use crate::state::{HasViewState, PiluzViewState};
 use crate::view::cancel_remove;
 
@@ -39,6 +40,8 @@ pub(crate) enum ShortcutKeys {
     Literal(&'static str),
     /// `Ctrl+1 … Ctrl+9`, with the localized name of Ctrl.
     OrgChord,
+    /// `Ctrl+Shift+O / o`, with the localized names of Ctrl and Shift.
+    Switcher,
     /// `Shift+M`, with the localized name of Shift.
     ShiftM,
     /// A letter, then the localized name of an arrow key.
@@ -56,6 +59,7 @@ pub(crate) enum ArrowKey {
 #[derive(Clone, Copy)]
 pub(crate) enum ShortcutAction {
     SwitchOrg,
+    OrgSwitcher,
     Inbox,
     Unread,
     Feed,
@@ -74,6 +78,7 @@ pub(crate) enum ShortcutAction {
 /// Every shortcut with its description, for the help overlay.
 pub(crate) const SHORTCUTS: &[(ShortcutKeys, ShortcutAction)] = &[
     (ShortcutKeys::OrgChord, ShortcutAction::SwitchOrg),
+    (ShortcutKeys::Switcher, ShortcutAction::OrgSwitcher),
     (ShortcutKeys::Literal("i"), ShortcutAction::Inbox),
     (ShortcutKeys::Literal("u"), ShortcutAction::Unread),
     (ShortcutKeys::Literal("a"), ShortcutAction::Feed),
@@ -96,13 +101,18 @@ pub(crate) const SHORTCUTS: &[(ShortcutKeys, ShortcutAction)] = &[
 ];
 
 /// The Organization index (0-based) for `Cmd/Ctrl+1` to `Cmd/Ctrl+9`.
-fn account_chord(ev: &KeyEvent) -> Option<usize> {
+pub(crate) fn account_chord(ev: &KeyEvent) -> Option<usize> {
     ('1'..='9')
         .position(|c| ev.is_command(c))
         .filter(|_| !(ev.mods.alt || ev.mods.shift))
 }
 
-fn select_account(v: &mut PiluzViewState, index: usize) -> bool {
+/// `Cmd/Ctrl+Shift+O`, which shows or hides the Organization switcher.
+pub(crate) fn is_switcher_chord(ev: &KeyEvent) -> bool {
+    ev.is_command('o') && ev.mods.shift && !ev.mods.alt
+}
+
+pub(crate) fn select_account(v: &mut PiluzViewState, index: usize) -> bool {
     let Some(org) = v.organizations.get(index) else {
         return false;
     };
@@ -114,7 +124,8 @@ fn select_account(v: &mut PiluzViewState, index: usize) -> bool {
     true
 }
 
-/// Escape closes the innermost open thing: the shortcuts help, Settings, the question about leaving
+/// Escape closes the innermost open thing: the Organization switcher and a Channel's menu, which
+/// are modals with their own key layers, then the shortcuts help, Settings, the question about leaving
 /// a private Channel, the "Browse channels" dialog it is in, the Direct Message picker, the login
 /// form, the question about removing an Organization, a sidebar that covers the Conversation, the
 /// emoji picker, the autocomplete popup, a Delete confirmation, the message edit box, then the
@@ -225,6 +236,10 @@ pub(crate) fn preview_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx
     if let Some(index) = account_chord(ev) {
         return select_account(v, index);
     }
+    if is_switcher_chord(ev) {
+        toggle_org_switcher(v, tx, true);
+        return true;
+    }
     if ev.key == Key::Escape && !has_command_mods(ev) && escape(v, tx) {
         return true;
     }
@@ -241,6 +256,10 @@ pub(crate) fn layer_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) 
     let v = s.view_state_mut();
     if let Some(index) = account_chord(ev) {
         return select_account(v, index);
+    }
+    if is_switcher_chord(ev) {
+        toggle_org_switcher(v, tx, true);
+        return true;
     }
     if has_command_mods(ev) {
         return false;
@@ -285,6 +304,7 @@ fn single_key(v: &mut PiluzViewState, key: &str, shift: bool, tx: &mut Tx) -> bo
             v.pending_actions.push(action);
         }
         "?" => v.show_shortcuts_help = !v.show_shortcuts_help,
+        "o" => toggle_org_switcher(v, tx, true),
         _ => return false,
     }
     true

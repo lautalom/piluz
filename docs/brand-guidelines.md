@@ -33,7 +33,7 @@ Write the name as `Piluz` (title case) in app chrome, README headers, social car
 
 - `packaging/icons/app.piluz.client.svg`: master vector icon.
 - `packaging/icons/generate_icons.py`: pure-stdlib renderer producing `app.piluz.client-{128,256,512}.png` and `app.piluz.client.ico` (used by `scripts/package-macos.sh` for `.icns` as well).
-- `crates/zui/src/brand.rs`: `PILUZ_MARK` (rail icon, cropped to `32 32 448 448`) and `PILUZ_TRAY_MARK`.
+- `crates/zui/src/brand.rs`: `PILUZ_MARK` (login card, and the sidebar header when no Organization is signed in, cropped to `32 32 448 448`) and `PILUZ_TRAY_MARK`.
 - `docs/media/readme-hero-dark.svg` and `docs/media/readme-hero-light.svg`: `1280x320` README headers swapped via `<picture>`.
 - `docs/media/github-og.svg` and `docs/media/github-og.png`: `1280x640` GitHub social preview.
 - `docs/media/launch-card.svg` and `docs/media/launch-card.png`: `1200x675` release graphic.

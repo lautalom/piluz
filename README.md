@@ -137,6 +137,7 @@ On Windows, package a release build with `scripts/package-windows.ps1`, which ne
 
 ## Documentation
 
+- [Changelog](CHANGELOG.md)
 - [Roadmap](docs/roadmap.md)
 - [Release checklist](docs/release-checklist.md)
 - [Crate contracts](docs/contracts.md)

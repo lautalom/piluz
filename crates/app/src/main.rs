@@ -170,7 +170,7 @@ fn configure(app: App<AppHost>) -> App<AppHost> {
 }
 
 /// A standard titled window. By default Rune draws the app under a transparent macOS titlebar,
-/// where the close, minimize, and zoom buttons would cover the first button of the rail. Linux
+/// where the close, minimize, and zoom buttons would cover the start of the sidebar's header. Linux
 /// and Windows keep their native frame either way.
 fn window_chrome() -> Chrome {
     Chrome {

@@ -63,7 +63,7 @@ Each milestone ends with a runnable demo, full local test results, binary size r
 - Search using Zulip Narrow syntax (and local `zstore` FTS5).
 - Native notifications through `rune-notify` (click-to-focus on Linux; bundled `.app` on macOS).
 - Tray/menubar badge via `rune-shell`.
-- Multi-Organization support in a single window with a left Organization rail (Cmd/Ctrl+1 through 9).
+- Multi-Organization support in a single window with a left Organization rail (Cmd/Ctrl+1 through 9). [ADR 0009](adr/0009-unified-sidebar-and-calm-ui.md) later replaced the rail with the Organization switcher.
 
 ### M5: Ship (engineering complete; pre-release human items pending)
 
@@ -99,6 +99,6 @@ Features intentionally left out of the initial milestones, tracked here for late
 
 - **Optimistic local echo and persistent offline send queue**: add a local outbox table in `zstore` behind `zmodel::SendState` ([ADR 0003](adr/0003-online-only-sends-for-m3.md)). Use `Idempotency-Key` (v4 UUID) on servers at `zulip_feature_level >= 529` (Zulip 14.0+) for server-side retry deduplication, and `queue_id` + `local_id` / `local_message_id` reconciliation on older servers.
 - **Native Linux notification inline reply**: implement a `zplatform` D-Bus / XDG portal backend bypassing `rune-notify` for inline reply text boxes on Linux desktops that support them.
-- **Simultaneous multi-window support**: allow opening different Organizations in separate OS windows instead of only switching via the left rail.
+- **Simultaneous multi-window support**: allow opening different Organizations in separate OS windows instead of only switching in one window.
 - **Inline KaTeX math typesetting**: render inline `<span class="katex">` formulas graphically in addition to display math blocks.
 - **Windows runtime validation, signing, and TSF IME**: the portable ZIP and `.tar.zst` are packaged in CI, and the Windows 11 checks listed under [Platform order](#platform-order) passed, including login, Credential Manager, external links and notifications. Still open are file upload to a live server, IMM32 input and an Authenticode certificate (the last two are in [docs/release-checklist.md](release-checklist.md)), and TSF input, since Rune has IMM32 only.

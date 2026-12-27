@@ -138,13 +138,18 @@ fn rows_say_their_organization_and_run_from_oldest_to_newest() {
         ]
     );
     assert_eq!(
+        live.text("m107@labs/conversation-badge/open/organization")
+            .as_deref(),
+        Some("Zune Labs")
+    );
+    assert_eq!(
         live.text("m107@labs/conversation-badge/open/text")
             .as_deref(),
-        Some("Zune Labs · #research › papers")
+        Some("#research › papers")
     );
     assert_eq!(
         live.text("search-local/text").as_deref(),
-        Some("All organizations (local cache)")
+        Some("All organizations (saved messages)")
     );
 }
 
@@ -185,11 +190,11 @@ fn the_scope_toggle_runs_the_search_again_and_return_keeps_the_scope() {
         query: QUERY.to_owned(),
     }));
     let mut live = Live::new(app);
-    // Rune's element list has no pressed state; the border says the same to the eye.
+    // Rune's element list has no pressed state; the fill says the same to the eye.
     let checked = |live: &Live| {
         let all = live.rt.elements();
         let toggle = all.iter().find(|e| e.path.ends_with("search-all-orgs"));
-        toggle.map(|e| e.border_color == Some(crate::theme::dark().accent))
+        toggle.map(|e| e.fill == crate::theme::dark().accent.alpha(0.2))
     };
     assert_eq!(checked(&live), Some(false));
     live.rt.click("search-all-orgs");
@@ -689,9 +694,9 @@ fn renaming_an_organization_renames_its_rows() {
     assert_eq!(organizations(&live, 107), ["Piluz Demo", "Zune Research"]);
     assert_ne!(live.rt.state.messages_version, version);
     assert_eq!(
-        live.text("m107@labs/conversation-badge/open/text")
+        live.text("m107@labs/conversation-badge/open/organization")
             .as_deref(),
-        Some("Zune Research · #research › papers")
+        Some("Zune Research")
     );
 }
 

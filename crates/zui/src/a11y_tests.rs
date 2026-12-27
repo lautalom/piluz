@@ -47,17 +47,12 @@ fn words(s: &str) -> String {
         .to_lowercase()
 }
 
-/// The `[x]` / `[ ]` box a task checkbox draws, after trimming its brackets.
-fn is_checkbox_glyph(t: &str) -> bool {
-    t.eq_ignore_ascii_case("x")
-}
-
 /// WCAG 2.5.3 for controls whose visible text is hidden from the accessibility tree.
 ///
 /// Rune's `LabelInNameMismatch` compares a control's label with its *exposed* descendant text,
 /// so a button that draws "Edit" through an `a11y_hidden` text child is never checked. Here the
-/// first drawn word inside each labelled control must start its label. Counts, emoji glyphs,
-/// avatar initials and the task checkbox box are not text labels and are skipped; punctuation
+/// first drawn word inside each labelled control must start its label. Counts, emoji glyphs and
+/// avatar initials are not text labels and are skipped; punctuation
 /// around a word (`+ New topic`, `:shipit:`) is trimmed.
 fn hidden_label_in_name(rt: &Runtime<PiluzViewState>) -> Vec<String> {
     let elements = rt.elements();
@@ -76,7 +71,7 @@ fn hidden_label_in_name(rt: &Runtime<PiluzViewState>) -> Vec<String> {
             .filter(|e| e.key.as_deref() != Some("initials"))
             .filter_map(|e| e.text.as_deref())
             .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric()))
-            .find(|t| t.chars().any(char::is_alphabetic) && !is_checkbox_glyph(t));
+            .find(|t| t.chars().any(char::is_alphabetic));
         if let Some(shown) = shown
             && !words(label.trim_start_matches(|c: char| !c.is_alphanumeric()))
                 .starts_with(&words(shown))
@@ -453,6 +448,11 @@ fn removing_an_organization_passes_the_audit() {
         ] {
             let v = in_locale(v, locale);
             let rt = runtime(v.clone());
+            let mut rt = rt;
+            if name == "Remove button" {
+                rt.click("org-switcher-trigger");
+                frames(&mut rt, 2);
+            }
             let shown: Vec<&str> = ["remove-org", "confirm-remove-org", "cancel-remove"]
                 .into_iter()
                 .filter(|key| rt.find(key).is_some())
@@ -692,16 +692,29 @@ fn keyboard_operates_the_sso_buttons() {
 }
 
 #[test]
-fn keyboard_operates_the_rail_and_sidebar() {
+fn keyboard_operates_the_switcher_and_sidebar() {
     let mut rt = runtime(PiluzViewState::demo_daily_driver());
-    assert!(tab_to(&mut rt, "org-labs"), "{}", focused(&rt));
+    assert!(tab_to(&mut rt, "org-switcher-trigger"), "{}", focused(&rt));
+    press(&mut rt, Key::Enter);
+    frames(&mut rt, 2);
+    assert!(
+        focused(&rt).ends_with("org-switcher-org-demo"),
+        "{}",
+        focused(&rt)
+    );
+    press(&mut rt, Key::Down);
     press(&mut rt, Key::Enter);
     assert!(matches!(
         rt.state.pending_actions.pop(),
         Some(zmodel::UiAction::SelectAccount(id)) if id.0 == "labs"
     ));
-    press_shift_tab(&mut rt);
-    assert!(focused(&rt).ends_with("org-demo"), "{}", focused(&rt));
+    assert!(!rt.state.show_org_switcher);
+    frames(&mut rt, 2);
+    assert!(
+        focused(&rt).ends_with("org-switcher-trigger"),
+        "{}",
+        focused(&rt)
+    );
 
     assert!(tab_to(&mut rt, "view-inbox"), "{}", focused(&rt));
     press(&mut rt, Key::Text(" ".to_owned()));

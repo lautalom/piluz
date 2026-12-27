@@ -5492,7 +5492,7 @@ mod tests {
             }
         }
 
-        /// Switches Organization as a click on the rail does, in one poll.
+        /// Switches Organization as a click in the Org Switcher does, in one poll.
         fn select(&mut self, id: &AccountId) {
             self.host
                 .view

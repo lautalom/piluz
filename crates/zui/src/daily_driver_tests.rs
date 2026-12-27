@@ -9,7 +9,7 @@ use zmodel::{
 
 use crate::demo::DEMO_REALM;
 use crate::layout_tests::{
-    SHORT, TILED, assert_apart, assert_audit_clean, element, press, resize, settle, sized,
+    NARROW, SHORT, TILED, assert_apart, assert_audit_clean, element, press, resize, settle, sized,
     type_text, within,
 };
 use crate::settings::LANGUAGES;
@@ -78,7 +78,7 @@ fn taken(rt: &mut Window) -> Vec<UiAction> {
 }
 
 fn picked(rt: &Window, language: &str) -> bool {
-    element(rt, language).border_color == Some(dark().accent)
+    element(rt, language).fill == dark().accent.alpha(0.2)
 }
 
 fn copied(board: &rune::clipboard::MemoryClipboard) -> Option<String> {
@@ -362,12 +362,14 @@ fn muted_channels_fold_at_the_end() {
     assert_eq!(channels(&rt), [3, 9, 23, 22, 21]);
     sync(&mut rt, &app);
     assert_eq!(channels(&rt).len(), 5, "a poll keeps them");
+    click(&mut rt, "channel-actions-21");
     assert_eq!(
-        text_of(&rt, "channel-21/toggle-channel-mute/text"),
+        text_of(&rt, "channel-menu/toggle-channel-mute/text"),
         "Unmute channel"
     );
-    click(&mut rt, "channel-21/toggle-channel-mute");
-    click(&mut rt, "channel-3/toggle-channel-mute");
+    click(&mut rt, "channel-menu/toggle-channel-mute");
+    click(&mut rt, "channel-actions-3");
+    click(&mut rt, "channel-menu/toggle-channel-mute");
     let mute = |channel_id, muted| UiAction::SetChannelMuted { channel_id, muted };
     assert_eq!(taken(&mut rt), [mute(RANDOM, false), mute(GENERAL, true)]);
     click(&mut rt, "muted-channels-toggle");
@@ -685,7 +687,7 @@ fn the_header_mutes_the_open_topic_like_the_shortcut() {
     };
     let named = |label: &str, help: &str| (label.to_owned(), help.to_owned());
     assert_eq!(drawn(&rt), named("Mute, #general › M1 demo", "Mute"));
-    assert_eq!(element(&rt, button).border_color, Some(dark().hairline));
+    assert_eq!(element(&rt, button).border_color, None);
     rt.click(button);
     assert_eq!(taken(&mut rt), policy(VisibilityPolicy::Muted));
     assert_eq!(by_key(&mut rt), policy(VisibilityPolicy::Muted));
@@ -695,7 +697,7 @@ fn the_header_mutes_the_open_topic_like_the_shortcut() {
         .set_topic_policy(GENERAL, "M1 demo", VisibilityPolicy::Muted);
     sync(&mut rt, &app);
     assert_eq!(drawn(&rt), named("Unmute, #general › M1 demo", "Unmute"));
-    assert_eq!(element(&rt, button).border_color, Some(dark().danger));
+    assert_eq!(element(&rt, button).fill, dark().danger.alpha(0.2));
     rt.click(button);
     assert_eq!(taken(&mut rt), policy(VisibilityPolicy::None));
 
@@ -914,20 +916,17 @@ fn copy_puts_the_plain_text_on_the_clipboard() {
 }
 
 #[test]
-fn the_rail_mutes_notifications_and_opens_settings() {
+fn the_sidebar_header_mutes_notifications_and_opens_settings() {
     let mut rt = sized(view_of(&demo_channels_app_state()), SHORT);
-    let mute = element(&rt, "org-rail/mute-notifications");
+    let mute = element(&rt, "sidebar-header/mute-notifications");
     assert_eq!(mute.label.as_deref(), Some("Mute notifications"));
-    assert_eq!(
-        (mute.role, mute.border_color),
-        ("button", Some(dark().hairline))
-    );
-    assert_eq!(mute.rect[2..], [40.0, 40.0]);
+    assert_eq!((mute.role, mute.border_color), ("button", None));
+    assert_eq!(mute.rect[2..], [28.0, 28.0]);
     click(&mut rt, "mute-notifications");
     assert!(rt.state.notifications_muted);
-    let mute = element(&rt, "org-rail/mute-notifications");
+    let mute = element(&rt, "sidebar-header/mute-notifications");
     assert_eq!(mute.label.as_deref(), Some("Unmute notifications"));
-    assert_eq!(mute.border_color, Some(dark().danger));
+    assert_eq!(mute.fill, dark().danger.alpha(0.2));
     assert_audit_clean(&rt, "muted");
 
     click(&mut rt, "open-settings");
@@ -1001,7 +1000,7 @@ fn settings_offer_every_translated_language_once() {
         .copied()
         .filter(|id| {
             let tr = crate::i18n::Tr::new(id);
-            *id == "en" || crate::i18n::t!(tr, "rail.settings") != "Settings"
+            *id == "en" || crate::i18n::t!(tr, "settings.title") != "Settings"
         })
         .collect();
     translated.sort_unstable();
@@ -1099,8 +1098,6 @@ fn the_sidebar_channels_fit_in_every_locale() {
                     &[
                         "show-all-topics/text",
                         "show-fewer-topics/text",
-                        "new-topic/text",
-                        "toggle-channel-mute/text",
                         "muted-channels-toggle/text",
                         "browse-channels/text",
                         "channels-no-matches",
@@ -1108,8 +1105,13 @@ fn the_sidebar_channels_fit_in_every_locale() {
                 );
                 assert_audit_clean(&rt, &what);
                 let window = [0.0, 0.0, size.0, size.1];
-                let rail = ["add-org", "mute-notifications", "open-settings"];
-                assert_apart(&rt, &what, window, &rail);
+                let header = [
+                    "org-switcher-trigger",
+                    "sidebar-header/mute-notifications",
+                    "sidebar-header/open-settings",
+                    "sidebar-header/toggle-sidebar",
+                ];
+                assert_apart(&rt, &what, window, &header);
             }
         }
     });
@@ -1194,20 +1196,37 @@ fn the_channel_browser_fits_in_every_locale() {
 }
 
 #[test]
-fn message_actions_wrap_inside_their_row_in_every_locale() {
+fn message_actions_stay_on_the_senders_line_in_every_locale() {
     let app = demo_channels_app_state();
     let inbox = crate::demo_dm_inbox_app_state();
     in_every_locale(|locale| {
-        for size in [SHORT, TILED] {
+        for size in [SHORT, NARROW, TILED, (840.0, 600.0), (940.0, 600.0)] {
             for (app, pane) in [(&app, "panes/conversation"), (&inbox, "dm-inbox/dm-thread")] {
                 let what = format!("{size:?} {locale} {pane}");
                 let rt = sized(in_locale(app, locale), size);
-                let quotes = rt
-                    .elements()
-                    .iter()
-                    .any(|e| e.path.ends_with("/quote/text"));
-                assert!(quotes, "{what}");
-                assert_inside(&rt, &what, pane, &["/quote/text", "/copy/text"]);
+                let mut rows = 0;
+                for meta in rt.elements() {
+                    if meta.exiting || !meta.path.ends_with("/meta") {
+                        continue;
+                    }
+                    let within_row = |end: &str| element(&rt, &format!("{}/{end}", meta.path));
+                    let sender = within_row("sender").rect;
+                    let actions = within_row("actions").rect;
+                    let [x, _, w, _] = meta.rect;
+                    assert!(
+                        actions[0] >= x - 0.5 && actions[0] + actions[2] <= x + w + 0.5,
+                        "{what}: {actions:?} leaves {:?}",
+                        meta.rect
+                    );
+                    assert!(sender[2] >= 24.0, "{what}: {sender:?} is squeezed out");
+                    let middle = |[_, y, _, h]: [f32; 4]| y + h / 2.0;
+                    assert!(
+                        (middle(sender) - middle(actions)).abs() < 2.0,
+                        "{what}: {sender:?} {actions:?}"
+                    );
+                    rows += 1;
+                }
+                assert!(rows > 0, "{what}");
                 assert_audit_clean(&rt, &what);
             }
         }

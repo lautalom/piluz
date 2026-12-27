@@ -162,9 +162,9 @@ fn assert_inbox_fits(size: (f32, f32), locales: &[&'static str]) {
                     "dm-thread-header/avatar",
                     "dm-thread-header/heading",
                     "dm-thread-header/mark-read",
-                    "dm-thread-header/auto-mark-read",
                 ];
                 keys.extend((!split).then_some("dm-inbox-back"));
+                keys.extend((size == TILED).then_some("dm-thread-header/toggle-sidebar"));
                 assert_apart(&rt, &what, header, &keys);
                 let heading = element(&rt, "dm-thread-header/heading").rect;
                 assert!(heading[2] >= 95.5, "{what}: {heading:?}");
@@ -254,18 +254,18 @@ fn the_list_and_the_thread_take_turns_in_a_narrow_pane() {
     let list = element(&rt, "dm-inbox/dm-list").rect;
     let thread = element(&rt, "dm-inbox/dm-thread").rect;
     // The divider has the last of the list's 260 points.
-    assert_eq!((list[2], thread[2]), (259.0, 365.0));
+    assert_eq!((list[2], thread[2]), (259.0, 429.0));
     assert!(rt.find("dm-inbox-back").is_none());
 
     resize(&mut rt, TILED);
     assert!(rt.find("dm-list").is_none());
-    assert_eq!(element(&rt, "dm-inbox/dm-thread").rect[2], 397.0);
+    assert_eq!(element(&rt, "dm-inbox/dm-thread").rect[2], 461.0);
     rt.click("dm-inbox-back");
     assert_eq!(rt.state.pending_actions, [UiAction::OpenView(INBOX)]);
 
     let mut rt = sized(view_of(&demo_in(INBOX)), TILED);
     assert!(rt.find("dm-thread").is_none());
-    assert_eq!(element(&rt, "dm-inbox/dm-list").rect[2], 397.0);
+    assert_eq!(element(&rt, "dm-inbox/dm-list").rect[2], 461.0);
     rt.click("dm-inbox-row-0");
     assert_eq!(
         rt.state.pending_actions,
@@ -972,12 +972,8 @@ fn nobody_has_a_status_while_the_organization_has_presence_off() {
     assert!(rt.find("person-8/dot").is_none());
     assert!(rt.find("dm-inbox-row-0/avatar/presence").is_none());
     assert!(rt.find("dm-inbox-person-14/text/status").is_none());
-    assert_eq!(
-        element(&rt, "dm-thread-header/heading/subtitle")
-            .text
-            .as_deref(),
-        Some("5 messages loaded")
-    );
+    assert!(rt.find("dm-thread-header/heading/title").is_some());
+    assert!(rt.find("dm-thread-header/heading/subtitle").is_none());
 }
 
 #[test]
@@ -1182,13 +1178,22 @@ fn logos_replace_initials_and_leave_the_badge_whole() {
     assert_eq!(v.org_icons.len(), 1);
     assert_eq!(v.media_bytes(), 0);
     let rt = sized(v, (1024.0, 680.0));
-    assert!(rt.find("org-labs/icon").is_some());
-    assert!(rt.find("org-labs/initials").is_none());
-    assert!(rt.find("org-demo/initials").is_some());
-    let tile = element(&rt, "org-tiles/org-labs").rect;
-    let badge = element(&rt, "org-labs/unread").rect;
-    assert!(badge[1] < tile[1], "the badge rises above the tile");
-    assert_eq!(label_of(&rt, "org-labs"), "Zune Labs, 4 unread");
+    let mut rt = rt;
+    rt.click("org-switcher-trigger");
+    settle(&mut rt);
+    assert!(rt.find("org-switcher-org-labs/icon").is_some());
+    assert!(rt.find("org-switcher-org-labs/initials").is_none());
+    assert!(rt.find("org-switcher-org-demo/face/initials").is_some());
+    let row = element(&rt, "org-switcher-org-labs").rect;
+    let badge = element(&rt, "org-switcher-org-labs/unread").rect;
+    assert!(
+        crate::layout_tests::within(badge, row),
+        "{badge:?} in {row:?}"
+    );
+    assert_eq!(
+        label_of(&rt, "org-switcher-org-labs"),
+        "Zune Labs, 4 unread"
+    );
 }
 
 #[test]

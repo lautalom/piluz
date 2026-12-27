@@ -344,6 +344,22 @@ pub(crate) fn frames(rt: &mut Runtime<PiluzViewState>, n: usize) {
     }
 }
 
+/// Opens the Organization switcher and clicks `key` in it.
+pub(crate) fn switcher_click(rt: &mut Runtime<PiluzViewState>, key: &str) {
+    rt.click("org-switcher-trigger");
+    frames(rt, 2);
+    rt.click(key);
+    frames(rt, 1);
+}
+
+/// Opens a Channel's menu and clicks `item` in it.
+pub(crate) fn channel_menu_click(rt: &mut Runtime<PiluzViewState>, channel: u64, item: &str) {
+    rt.click(&format!("channel-actions-{channel}"));
+    frames(rt, 2);
+    rt.click(&format!("channel-menu/{item}"));
+    frames(rt, 1);
+}
+
 /// Wheels the message list until the element `key` sits inside the viewport. `Runtime::click`
 /// settles animations first, which re-sticks the list to its bottom, so clicks after a scroll
 /// go through [`tap`].
@@ -425,13 +441,13 @@ fn view_renders_demo_headlessly_and_routes_clicks() {
         "expand shows Topics again"
     );
 
-    rt.click("org-demo");
+    switcher_click(&mut rt, "org-switcher-org-demo");
     assert!(matches!(
         rt.state.pending_actions.pop(),
         Some(UiAction::SelectAccount(_))
     ));
 
-    rt.click("add-org");
+    switcher_click(&mut rt, "add-org");
     assert!(rt.state.login.open);
     assert!(rt.find("login-card").is_some());
     rt.click("cancel");
@@ -1131,7 +1147,7 @@ fn topic_badge(live: &Live, channel: usize, topic: usize) -> Option<String> {
 }
 
 fn channel_badge(live: &Live, channel: usize) -> Option<String> {
-    live.text(&format!("channel-{channel}/header/toggle/unread/count"))
+    live.text(&format!("channel-{channel}/header/unread/count"))
 }
 
 #[test]
@@ -1344,7 +1360,7 @@ mod write {
         reduce,
     };
 
-    use super::{GENERAL, Live, frames, runtime};
+    use super::{GENERAL, Live, channel_menu_click, frames, runtime, switcher_click};
     use crate::{
         ComposerMode, DEMO_WRITE_DRAFT, EmojiPickerTarget, PendingUpload, PiluzViewState,
         demo_app_state, demo_live_app_state, demo_write_app_state,
@@ -1653,7 +1669,7 @@ mod write {
     /// A new Topic named "plans" with "ship it" typed as its message.
     fn started_topic() -> Runtime<PiluzViewState> {
         let mut rt = runtime(PiluzViewState::demo_rich());
-        rt.click("channel-9/new-topic");
+        channel_menu_click(&mut rt, 9, "new-topic");
         rt.click("topic-name");
         type_text(&mut rt, "plans");
         rt.click("composer/body");
@@ -2300,7 +2316,7 @@ mod write {
     #[test]
     fn sidebar_rows_leave_new_topic_mode() {
         let mut rt = runtime(PiluzViewState::demo_rich());
-        rt.click("channel-9/new-topic");
+        channel_menu_click(&mut rt, 9, "new-topic");
         assert!(matches!(
             rt.state.composer.mode,
             Some(ComposerMode::NewTopic { .. })
@@ -2314,7 +2330,7 @@ mod write {
         );
         assert!(rt.find("composer/new-topic-row").is_none());
 
-        rt.click("channel-9/new-topic");
+        channel_menu_click(&mut rt, 9, "new-topic");
         rt.click("person-8");
         assert_eq!(rt.state.composer.mode, Some(ComposerMode::Reply(open())));
         assert_eq!(
@@ -2353,7 +2369,7 @@ mod write {
     #[test]
     fn new_topic_composer_names_the_topic_and_sends() {
         let mut live = Live::new(demo_app_state());
-        live.rt.click("channel-9/new-topic");
+        channel_menu_click(&mut live.rt, 9, "new-topic");
         assert_eq!(
             live.rt.state.composer.mode,
             Some(ComposerMode::NewTopic {
@@ -2413,7 +2429,7 @@ mod write {
             live.rt.state.composer.mode,
             Some(ComposerMode::Reply(open()))
         );
-        live.rt.click("channel-9/new-topic");
+        channel_menu_click(&mut live.rt, 9, "new-topic");
         let dm = ConversationKey::direct_message([super::ME, super::IAGO]);
         live.change(|acct| acct.active_conversation = Some(dm.clone()));
         assert_eq!(live.rt.state.composer.mode, Some(ComposerMode::Reply(dm)));
@@ -2498,7 +2514,7 @@ mod write {
     }
 
     fn switch_to_labs(live: &mut Live) {
-        live.rt.click(&format!("org-{}", labs()));
+        switcher_click(&mut live.rt, &format!("org-switcher-org-{}", labs()));
         assert_eq!(live.apply_actions(), [UiAction::SelectAccount(labs())]);
         assert_ne!(live.rt.state.active_draft_key(), Some(open_key()));
     }
@@ -2616,7 +2632,7 @@ mod write {
     #[test]
     fn status_banners_show_and_act() {
         let mut live = Live::new(demo_app_state());
-        assert!(live.rt.find("offline").is_none());
+        assert!(live.rt.find("status-bar").is_none());
         live.change(|acct| {
             acct.send_state = SendState::Failed {
                 key: open_key(),
@@ -2625,7 +2641,7 @@ mod write {
             acct.write_error = Some("Could not add the reaction.".to_owned());
             acct.connection = ConnectionState::Offline;
         });
-        assert!(live.rt.find("offline").is_some());
+        assert!(live.rt.find("status-bar/connection/label").is_some());
         assert_eq!(
             live.text("send-error/text").as_deref(),
             Some("Message too long")
@@ -2646,7 +2662,7 @@ mod write {
         live.change(|acct| acct.upload_state = UploadState::Uploading);
         assert!(live.rt.find("upload-status").is_some());
         live.change(|acct| acct.connection = ConnectionState::Connected);
-        assert!(live.rt.find("offline").is_none());
+        assert!(live.rt.find("status-bar").is_none());
     }
 
     #[test]
@@ -2661,7 +2677,7 @@ mod write {
         assert!(live.rt.find("send-error/retry").is_some());
 
         // Starting a new Topic queues no action, so no model sync follows.
-        live.rt.click("channel-9/new-topic");
+        channel_menu_click(&mut live.rt, 9, "new-topic");
         frames(&mut live.rt, 2);
         assert!(live.rt.find("send-error").is_none());
         assert!(live.rt.state.pending_actions.is_empty());
@@ -2679,7 +2695,7 @@ mod write {
         let new_topic = DraftKey::NewTopic {
             channel_id: ChannelId(9),
         };
-        live.rt.click("channel-9/new-topic");
+        channel_menu_click(&mut live.rt, 9, "new-topic");
         live.change(|acct| {
             acct.send_state = SendState::Failed {
                 key: new_topic.clone(),
@@ -2764,7 +2780,7 @@ mod write {
             "m107/meta/actions/delete",
             "m107/meta/actions/react",
             "m107/reactions/rx-0",
-            "channel-3/new-topic",
+            "channel-actions-3",
         ] {
             assert!(rt.find(key).is_some(), "{key} not shown");
         }
@@ -2844,7 +2860,10 @@ mod daily_driver {
     };
     use zrender::{Block, RenderDoc};
 
-    use super::{DESIGN, GENERAL, Live, frames, open_topic, runtime, scroll_into_view, tap};
+    use super::{
+        DESIGN, GENERAL, Live, channel_menu_click, frames, open_topic, runtime, scroll_into_view,
+        tap,
+    };
     use crate::{
         ComposerMode, PiluzViewState, SignInPrompt, SignInReason, demo_daily_driver_app_state,
     };
@@ -2954,14 +2973,12 @@ mod daily_driver {
 
         let mut rt = runtime(view);
         for key in [
-            "org-demo/unread",
-            "org-labs/unread",
+            "org-switcher-trigger/other-unread",
             "view-inbox/unread",
             "view-unread/unread",
             "view-mentions/unread",
             "view-starred/unread",
             "search-input",
-            "auto-mark-read",
             "m107/meta/actions/star",
             "m105/widget/task-0",
             "m105/widget/add-task/input",
@@ -2985,7 +3002,7 @@ mod daily_driver {
         live.rt.click("view-unread");
         assert_eq!(apply(&mut live), [UiAction::OpenView(ActiveView::Unread)]);
         assert!(live.rt.find("unread-0/open").is_some());
-        assert!(live.rt.find("composer/hint").is_some(), "no reply composer");
+        assert!(live.rt.find("composer").is_none(), "no reply composer");
         assert!(live.rt.find("composer/body").is_none());
         let first = live.rt.state.unread_rows[0].conversation.clone();
         live.rt.click("unread-0/mark-read");
@@ -3043,7 +3060,7 @@ mod daily_driver {
             acct.search_is_local = true;
         });
         assert!(live.rt.find("search-local").is_some());
-        assert!(live.rt.find("composer/hint").is_some());
+        assert!(live.rt.find("composer").is_none());
 
         live.change(|acct| acct.clear_feed(false));
         assert_eq!(
@@ -3399,13 +3416,19 @@ mod daily_driver {
             type_text(&mut live.rt, "j");
         }
         assert_eq!(live.rt.state.selected_message_index, Some(n - 1));
+        live.rt.settle_all();
+        frames(&mut live.rt, 2);
         let selected = live
             .rt
             .elements()
             .into_iter()
             .find(|e| !e.exiting && e.path.ends_with("m107"))
-            .and_then(|e| e.border_color);
-        assert!(selected.is_some(), "accent bar on the selected row");
+            .map(|e| (e.fill, e.border_color));
+        assert_eq!(
+            selected,
+            Some((crate::theme::dark().raised, None)),
+            "a tonal fill on the selected row"
+        );
 
         press_with(&mut live.rt, Key::Text("M".to_owned()), shift());
         let mute = UiAction::SetTopicVisibility {
@@ -3466,7 +3489,7 @@ mod daily_driver {
     }
 
     #[test]
-    fn star_mark_read_and_auto_mark_controls_queue_actions() {
+    fn star_and_mark_read_controls_queue_actions() {
         let mut live = Live::new(with_unread_tail(&[107]));
         assert_eq!(live.rt.state.conversation.unread, 1);
         live.rt.click("m107/meta/actions/star");
@@ -3474,7 +3497,7 @@ mod daily_driver {
         live.rt.click("m106/meta/actions/star");
         assert_eq!(take(&mut live.rt), [UiAction::ToggleStar(MessageId(106))]);
 
-        live.rt.click("channel-9/header/mark-read");
+        channel_menu_click(&mut live.rt, 9, "mark-read");
         assert_eq!(take(&mut live.rt), [UiAction::MarkChannelRead(DESIGN)]);
         assert!(
             !live.rt.state.is_channel_collapsed(&demo(), DESIGN),
@@ -3487,16 +3510,13 @@ mod daily_driver {
             [UiAction::MarkConversationRead(open_topic())]
         );
 
-        live.rt.click("auto-mark-read");
-        assert_eq!(apply(&mut live), [UiAction::SetAutoMarkRead(false)]);
-        assert!(!live.rt.state.auto_mark_read);
-        live.rt.click("auto-mark-read");
-        assert_eq!(apply(&mut live), [UiAction::SetAutoMarkRead(true)]);
-
-        // Marking read hides the header button and the Channel's.
+        // Marking read hides the header button and the Channel's menu item.
         live.change(|acct| acct.unread.mark_all_read());
         assert!(live.rt.find("conversation-header/mark-read").is_none());
-        assert!(live.rt.find("channel-9/header/mark-read").is_none());
+        live.rt.click("channel-actions-9");
+        frames(&mut live.rt, 2);
+        assert!(live.rt.find("channel-menu/new-topic").is_some());
+        assert!(live.rt.find("channel-menu/mark-read").is_none());
     }
 
     #[test]
@@ -3726,7 +3746,7 @@ mod daily_driver {
             .cloned()
             .collect();
         live.change(|acct| acct.apply_feed_page(page, false));
-        assert!(live.rt.find("composer/hint").is_some());
+        assert!(live.rt.find("composer").is_none());
         assert!(
             live.rt.find("emoji-overlay").is_none()
                 && live.rt.find("write-error-overlay").is_none(),
@@ -3873,11 +3893,11 @@ mod daily_driver {
         let mut live = Live::new(demo_daily_driver_app_state());
         live.rt.click("view-unread");
         apply(&mut live);
-        assert!(live.rt.find("composer/hint").is_some());
-        live.rt.click("channel-3/new-topic");
+        assert!(live.rt.find("composer").is_none());
+        channel_menu_click(&mut live.rt, 3, "new-topic");
         assert!(live.rt.find("composer/new-topic-row/topic-name").is_some());
         live.rt.click("composer/new-topic-row/leave-new-topic");
-        assert!(live.rt.find("composer/hint").is_some());
+        assert!(live.rt.find("composer").is_none());
         assert!(live.rt.find("composer/new-topic-row").is_none());
     }
 

@@ -86,7 +86,7 @@ impl HasViewState for PiluzViewState {
     }
 }
 
-/// One Organization tile in the left rail.
+/// One Organization in the Org Switcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrgRailItem {
     pub account_id: AccountId,
@@ -887,6 +887,10 @@ pub struct PiluzViewState {
     pub confirm_delete: Option<MessageId>,
     /// The Organization whose Remove button asked for confirmation: always the one on screen.
     pub confirm_remove: Option<AccountId>,
+    /// The Organization switcher is open.
+    pub show_org_switcher: bool,
+    /// The Channel whose actions menu is open.
+    pub channel_menu: Option<ChannelId>,
     /// Files attached since `app` last called [`PiluzViewState::drain_uploads`].
     pub pending_uploads: Vec<PendingUpload>,
     /// What the main pane shows, as the model last said.
@@ -1045,6 +1049,8 @@ impl Default for PiluzViewState {
             emoji_picker: None,
             confirm_delete: None,
             confirm_remove: None,
+            show_org_switcher: false,
+            channel_menu: None,
             pending_uploads: Vec::new(),
             active_view: None,
             unread_rows: Vec::new(),
@@ -1165,6 +1171,8 @@ impl fmt::Debug for PiluzViewState {
             .field("emoji_picker", &self.emoji_picker)
             .field("confirm_delete", &self.confirm_delete)
             .field("confirm_remove", &self.confirm_remove)
+            .field("show_org_switcher", &self.show_org_switcher)
+            .field("channel_menu", &self.channel_menu)
             .field("pending_uploads", &self.pending_uploads)
             .field(
                 "active_view",
@@ -1374,8 +1382,11 @@ impl PiluzViewState {
         }
     }
 
-    /// Closes the Direct Message picker, the "Browse channels" dialog, and Settings.
+    /// Closes the Direct Message picker, the "Browse channels" dialog, Settings, the Organization
+    /// switcher, and a Channel's menu.
     pub fn close_dialogs(&mut self) {
+        self.show_org_switcher = false;
+        self.channel_menu = None;
         self.dm_picker = None;
         self.channel_browser = None;
         self.show_settings = false;
@@ -2639,7 +2650,7 @@ mod tests {
         assert!(view.organizations.is_empty());
         assert!(!view.status.has_accounts);
         assert!(!view.login.open);
-        assert_eq!(view.status.label(), "Offline · no Organization added");
+        assert_eq!(view.status.label(), "No Organization added");
     }
 
     #[test]
@@ -2680,7 +2691,7 @@ mod tests {
         assert!(view.organizations[0].active);
         assert_eq!(view.sidebar.channels[0].name, "general");
         assert!(view.sidebar.channels[0].expanded);
-        assert_eq!(view.status.label(), "Offline · showing saved messages");
+        assert_eq!(view.status.label(), "Offline");
     }
 
     /// An image of `side` by `side` pixels.

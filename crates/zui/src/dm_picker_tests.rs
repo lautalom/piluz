@@ -320,7 +320,7 @@ fn return_opens_the_name_spelled_as_typed() {
 #[test]
 fn starting_a_conversation_leaves_a_new_topic_and_focuses_the_composer() {
     let mut live = Live::new(app());
-    live.rt.click("channel-3/new-topic");
+    crate::tests::channel_menu_click(&mut live.rt, 3, "new-topic");
     assert!(matches!(
         live.rt.state.composer.mode,
         Some(ComposerMode::NewTopic { .. })

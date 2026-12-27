@@ -3,7 +3,7 @@
 use rune::{Key, KeyEvent, Mods, Runtime};
 use zmodel::{AccountId, AppState, ModelInput, UiAction, reduce};
 
-use crate::tests::{frames, runtime, tap};
+use crate::tests::{frames, runtime, switcher_click};
 use crate::{PiluzViewState, demo_daily_driver_app_state};
 
 fn id(name: &str) -> AccountId {
@@ -13,11 +13,11 @@ fn id(name: &str) -> AccountId {
 /// The daily driver, with `demo` on screen and `labs` below it, and the question asked.
 fn asked() -> Runtime<PiluzViewState> {
     let mut rt = runtime(PiluzViewState::demo_daily_driver());
-    rt.click("remove-org");
+    switcher_click(&mut rt, "remove-org");
     frames(&mut rt, 2);
     assert_eq!(rt.state.confirm_remove, Some(id("demo")));
     assert!(rt.find("confirm-remove").is_some());
-    assert!(rt.find("remove-org").is_none(), "the question replaces it");
+    assert!(!rt.state.show_org_switcher, "the question replaces it");
     assert!(rt.state.pending_actions.is_empty(), "nothing removed yet");
     rt
 }
@@ -97,7 +97,8 @@ fn cancel_and_escape_withdraw_the_question() {
     let mut rt = asked();
     rt.click("cancel-remove");
     assert_withdrawn(&mut rt);
-    assert!(rt.find("remove-org").is_some(), "it can be asked again");
+    switcher_click(&mut rt, "remove-org");
+    assert!(rt.state.confirm_remove.is_some(), "it can be asked again");
 
     let mut rt = asked();
     press(&mut rt, Key::Escape);
@@ -120,29 +121,41 @@ fn cancel_and_escape_withdraw_the_question() {
 fn a_second_return_cancels_and_focus_goes_back() {
     let mut rt = runtime(PiluzViewState::demo_daily_driver());
     for _ in 0..50 {
-        if focused(&rt).ends_with("remove-org") {
+        if focused(&rt).ends_with("org-switcher-trigger") {
             break;
         }
         press(&mut rt, Key::Tab);
     }
-    press(&mut rt, Key::Enter);
+    let ask = |rt: &mut Runtime<PiluzViewState>| {
+        press(rt, Key::Enter);
+        for _ in 0..5 {
+            if focused(rt).ends_with("remove-org") {
+                break;
+            }
+            press(rt, Key::Down);
+        }
+        press(rt, Key::Enter);
+    };
+    ask(&mut rt);
     assert!(rt.find("confirm-remove").is_some(), "{}", focused(&rt));
     assert!(focused(&rt).ends_with("cancel-remove"), "{}", focused(&rt));
     press(&mut rt, Key::Enter);
     assert_withdrawn(&mut rt);
-    assert!(focused(&rt).ends_with("remove-org"), "{}", focused(&rt));
+    let at = focused(&rt);
+    assert!(at.ends_with("org-switcher-trigger"), "{at}");
 
-    press(&mut rt, Key::Enter);
+    ask(&mut rt);
     press(&mut rt, Key::Escape);
     assert_withdrawn(&mut rt);
-    assert!(focused(&rt).ends_with("remove-org"), "{}", focused(&rt));
+    let at = focused(&rt);
+    assert!(at.ends_with("org-switcher-trigger"), "{at}");
 }
 
 #[test]
 fn leaving_the_organization_withdraws_the_question() {
-    for tile in ["org-labs", "org-demo"] {
+    for row in ["org-switcher-org-labs", "org-switcher-org-demo"] {
         let mut rt = asked();
-        tap(&mut rt, tile);
+        switcher_click(&mut rt, row);
         assert_withdrawn(&mut rt);
     }
 
@@ -170,7 +183,7 @@ fn leaving_the_organization_withdraws_the_question() {
     assert_withdrawn(&mut rt);
 
     let mut rt = asked();
-    tap(&mut rt, "add-org");
+    switcher_click(&mut rt, "add-org");
     assert!(rt.state.login.open);
     assert_withdrawn(&mut rt);
 }
@@ -205,9 +218,8 @@ fn after_a_removal_the_next_organization_shows_and_then_the_empty_window() {
         frames(&mut rt, 2);
         assert_eq!(rt.state.organizations.len(), left);
         assert_eq!(rt.state.active_account().map(AccountId::as_str), active);
-        assert_eq!(rt.find("remove-org").is_some(), left > 0);
         if left > 0 {
-            rt.click("remove-org");
+            switcher_click(&mut rt, "remove-org");
             assert_eq!(rt.state.confirm_remove, Some(id("labs")));
             rt.click("confirm-remove-org");
         }

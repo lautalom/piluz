@@ -7,7 +7,6 @@ use rune::{Color, TextStyle};
 
 pub(crate) struct Palette {
     pub window: Color,
-    pub rail: Color,
     pub sidebar: Color,
     pub content: Color,
     pub raised: Color,
@@ -40,7 +39,6 @@ pub(crate) struct Palette {
 pub(crate) fn dark() -> Palette {
     Palette {
         window: Color::srgb(0x101216),
-        rail: Color::srgb(0x0b0c0f),
         sidebar: Color::srgb(0x15171c),
         content: Color::srgb(0x1a1d23),
         raised: Color::srgb(0x22262e),
@@ -72,18 +70,17 @@ pub(crate) fn dark() -> Palette {
     }
 }
 
-pub(crate) const RAIL_WIDTH: f32 = 64.0;
 pub(crate) const SIDEBAR_WIDTH: f32 = 252.0;
 pub(crate) const HEADER_HEIGHT: f32 = 52.0;
 /// Width of the Inbox's list beside the open Direct Message.
 pub(crate) const DM_LIST_WIDTH: f32 = 260.0;
 /// From this pane width on, the Inbox shows its list and the open Direct Message side by side.
-pub(crate) const DM_SPLIT_MIN_WIDTH: f32 = 580.0;
+pub(crate) const DM_SPLIT_MIN_WIDTH: f32 = 680.0;
 /// Below this window width the sidebar and the Conversation take turns.
 pub(crate) const NARROW_WINDOW: f32 = 700.0;
 /// Below this pane width the Conversation header puts the search field on a second line.
 pub(crate) const COMPACT_HEADER: f32 = 600.0;
-pub(crate) const STATUS_HEIGHT: f32 = 26.0;
+pub(crate) const STATUS_HEIGHT: f32 = 28.0;
 
 /// Message images are scaled down to fit this box, in points.
 pub(crate) const IMAGE_MAX: (f32, f32) = (480.0, 320.0);
@@ -111,7 +108,6 @@ mod tests {
         let p = dark();
         let surfaces = [
             ("window", p.window),
-            ("rail", p.rail),
             ("sidebar", p.sidebar),
             ("content", p.content),
             ("raised", p.raised),
@@ -133,7 +129,7 @@ mod tests {
         }
         // Error text and links are drawn on panes and raised cards, never on hover fills.
         for (fg_name, fg) in [("danger", p.danger), ("accent", p.accent)] {
-            for (bg_name, bg) in &surfaces[..5] {
+            for (bg_name, bg) in &surfaces[..4] {
                 pairs.push((fg_name, fg, bg_name, *bg));
             }
         }

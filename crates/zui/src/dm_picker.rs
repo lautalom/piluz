@@ -8,8 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use rune::{
-    Align, Color, Direction, El, Icon, ScrollSpec, TextEdit, Tx, col, el, icon, row, text,
-    text_input,
+    Align, Color, Direction, El, ScrollSpec, TextEdit, Tx, col, el, icon, row, text, text_input,
 };
 use zmodel::{ConversationKey, PresenceStatus, UserId};
 
@@ -17,6 +16,7 @@ use crate::composer::action_button;
 use crate::dm_inbox::person_name;
 use crate::fold::SearchQuery;
 use crate::i18n::{Tr, t};
+use crate::icons::CHECK;
 use crate::shortcuts::layer_key;
 use crate::state::{HasViewState, PiluzViewState, label_with_id};
 use crate::theme::{BODY, HEADING, Palette, SMALL};
@@ -257,14 +257,8 @@ fn chip<S: HasViewState>(p: &Palette, tr: Tr, id: UserId, name: &PickerName) -> 
         )
 }
 
-static CHECK: Icon = Icon {
-    name: "piluz-check",
-    view: 16.0,
-    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M3.5 8.5l3 3 6-6.5"/>"#,
-};
-
 /// The box in front of a person's name. The row that holds it is the checkbox.
-fn check_box(p: &Palette, selected: bool) -> El {
+pub(crate) fn check_box(p: &Palette, selected: bool) -> El {
     let square = el()
         .key("box")
         .size(16.0, 16.0)
@@ -370,7 +364,8 @@ pub(crate) fn dm_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Opt
         .align_y(Align::Center)
         .radius(6.0)
         .fill(p.window)
-        .border(1.0, p.hairline)
+        .border(1.0, Color::TRANSPARENT)
+        .focus_border(p.accent)
         .on_edit_opt(|s: &mut S| {
             s.view_state_mut()
                 .dm_picker

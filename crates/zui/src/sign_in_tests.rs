@@ -128,18 +128,11 @@ fn every_view_asks_for_the_missing_sign_in_once_at_every_width() {
 }
 
 #[test]
-fn the_status_bar_says_that_a_sign_in_is_missing() {
+fn a_missing_sign_in_is_said_once_and_without_a_status_bar() {
     let view = || ActiveView::CombinedFeed;
     let mut rt = sized(signed_out(view(), SignInReason::MissingCredentials), WIDE);
-    assert_eq!(
-        text_of(&rt, "status-bar/connection/label"),
-        "Sign in required · showing saved messages"
-    );
-    assert!(
-        element(&rt, "status-bar")
-            .label
-            .is_some_and(|label| label.contains("Sign in required"))
-    );
+    assert!(has(&rt, "signed-out"));
+    assert!(!has(&rt, "status-bar"), "the banner says it");
     let dot = |rt: &mut Window| {
         let paint = rt.frame_snapshot(1.0 / 60.0).snapshot.commands;
         let elements = rt.elements();
@@ -155,12 +148,16 @@ fn the_status_bar_says_that_a_sign_in_is_missing() {
             _ => None,
         })
     };
-    assert_eq!(dot(&mut rt), Some(crate::theme::dark().danger));
 
     // Without a prompt the same window is offline, and grey.
     rt.state.sign_in_required.clear();
     settle(&mut rt);
-    assert!(text_of(&rt, "status-bar/connection/label").starts_with("Offline"));
+    assert_eq!(text_of(&rt, "status-bar/connection/label"), "Offline");
+    assert!(
+        element(&rt, "status-bar")
+            .label
+            .is_some_and(|label| label == "Offline")
+    );
     assert_eq!(dot(&mut rt), Some(crate::theme::dark().offline));
     assert!(!has(&rt, "signed-out"));
 }

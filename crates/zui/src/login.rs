@@ -6,7 +6,9 @@
 
 use rune::{Align, Autofill, Direction, El, TextEdit, Tx, col, el, icon, row, text, text_input};
 
+use crate::brand;
 use crate::i18n::{Tr, t};
+use crate::settings::settings_button;
 use crate::sso_icons::sso_icon;
 use crate::state::{
     HasViewState, LoginFormState, PendingSsoCheck, PendingSsoStart, PiluzViewState,
@@ -143,12 +145,7 @@ fn field_input<S: HasViewState>(
 
 /// The box a field's text sits in.
 fn field_box(p: &Palette, inner: El) -> El {
-    inner
-        .w_full()
-        .h(34.0)
-        .radius(6.0)
-        .fill(p.window)
-        .border(1.0, p.hairline)
+    inner.w_full().h(34.0).radius(6.0).fill(p.window)
 }
 
 /// `input` under its label.
@@ -247,7 +244,7 @@ fn icon_button(
         .center()
         .gap(8.0)
         .fill(if primary { p.accent } else { p.raised })
-        .border(1.0, if primary { p.accent } else { p.hairline })
+        .hover(if primary { p.mention_text } else { p.hairline })
         .children(leading)
         .child(
             text(label.to_owned())
@@ -263,7 +260,7 @@ fn message_box(p: &Palette, key: &'static str, msg: &str, alert: bool) -> El {
     let (fill, border) = if alert {
         (p.danger.alpha(0.15), p.danger)
     } else {
-        (p.raised, p.hairline)
+        (p.raised, rune::Color::TRANSPARENT)
     };
     row()
         .key(key)
@@ -419,7 +416,7 @@ fn sso_section<S: HasViewState>(p: &Palette, tr: Tr, login: &LoginFormState) -> 
     )
 }
 
-/// The login panel, centred in the area right of the Organization rail.
+/// The login panel, centred in the window, with Settings at its top corner.
 pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) -> El {
     let tr = view.tr();
     let login = &view.login;
@@ -496,22 +493,23 @@ pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) ->
         .fill(p.sidebar)
         .border(1.0, p.hairline)
         .child(
-            col()
+            row()
                 .key("intro")
-                .gap(4.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    icon(&brand::PILUZ_MARK, 24.0)
+                        .key("mark")
+                        .shrink_by(0.0)
+                        .a11y_hidden(),
+                )
                 .child(
                     text(title)
                         .key("title")
                         .role("heading")
                         .font(TITLE)
-                        .color(p.text),
-                )
-                .child(
-                    text(t!(tr, "login.hint"))
-                        .key("hint")
-                        .font(SMALL)
-                        .color(p.text_muted)
-                        .w_full()
+                        .color(p.text)
+                        .min_w(0.0)
                         .wrap(),
                 ),
         )
@@ -552,19 +550,40 @@ pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) ->
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .center()
+        .items_center()
         .fill(p.content)
+        // Settings stays in reach before the first Organization is added.
         .child(
-            col()
-                .key("login-scroll")
-                .scroll(rune::ScrollSpec {
-                    stick_bottom: false,
-                })
+            row()
+                .key("login-bar")
                 .w_full()
-                .max_h_full()
-                .items_center()
-                .px(16.0)
-                .py(if has_sso { 10.0 } else { 16.0 })
-                .child(card),
+                .shrink_by(0.0)
+                .px(12.0)
+                .pt(12.0)
+                .justify_end()
+                .child(settings_button::<S>(p, view)),
+        )
+        .child(
+            // The box centres the card. A scroll container that centred it would clip the top of
+            // a card taller than itself.
+            col()
+                .key("login-area")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .center()
+                .child(
+                    col()
+                        .key("login-scroll")
+                        .scroll(rune::ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .w_full()
+                        .max_h_full()
+                        .items_center()
+                        .px(16.0)
+                        .py(if has_sso { 10.0 } else { 16.0 })
+                        .child(card),
+                ),
         )
 }

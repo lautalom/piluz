@@ -17,7 +17,7 @@ use crate::{
 };
 
 pub(crate) const SHORT: (f32, f32) = (941.0, 508.0);
-const NARROW: (f32, f32) = (1024.0, 680.0);
+pub(crate) const NARROW: (f32, f32) = (1024.0, 680.0);
 pub(crate) const TILED: (f32, f32) = (461.0, 508.0);
 
 pub(crate) fn sized(state: PiluzViewState, size: (f32, f32)) -> Runtime<PiluzViewState> {
@@ -59,7 +59,6 @@ fn header_controls_fit_side_by_side_in_every_locale() {
                 "conversation-header/heading",
                 "conversation-header/mark-read",
                 "conversation-header/toggle-topic-mute",
-                "auto-mark-read",
                 "search/search-input",
                 "search-clear",
             ]
@@ -153,6 +152,7 @@ fn a_short_window_scrolls_the_login_card_to_the_sign_in_button() {
         !in_view(&rt, "sign-in"),
         "the card is taller than the window"
     );
+    assert!(in_view(&rt, "intro/title"), "the card starts at its top");
     let issues = rt.a11y_audit_with(&A11yAuditOptions::all());
     assert!(issues.is_empty(), "{issues:?}");
 
@@ -313,11 +313,10 @@ fn everything_fits_in_a_tiled_window_in_every_locale() {
             locale,
             window,
             &[
-                "org-rail",
+                "conversation-header/controls/toggle-sidebar",
                 "conversation-header/controls/heading",
                 "conversation-header/controls/mark-read",
                 "conversation-header/controls/toggle-topic-mute",
-                "auto-mark-read",
                 "search/search-input",
                 "search-clear",
                 "attach-error/text",
@@ -325,9 +324,7 @@ fn everything_fits_in_a_tiled_window_in_every_locale() {
                 "composer/body",
                 "controls/attach",
                 "controls/emoji",
-                "controls/hint",
                 "controls/send",
-                "status-bar",
             ],
         );
         let banner = element(&rt, "attach-error").rect;
@@ -400,7 +397,6 @@ fn failures_and_the_way_back_to_the_newest_fit_in_a_tiled_window_in_every_locale
             locale,
             window,
             &[
-                "org-rail",
                 "conversation-header/controls/heading",
                 "search/search-input",
                 "messages",
@@ -413,7 +409,6 @@ fn failures_and_the_way_back_to_the_newest_fit_in_a_tiled_window_in_every_locale
                 "attach-error/dismiss",
                 "composer/body",
                 "controls/send",
-                "status-bar",
             ],
         );
         for (banner, parts) in [
@@ -471,7 +466,6 @@ fn reconnecting_feed_fits(locale: &str) {
             "connection/dot",
             "connection/label",
             "status-right/update-available",
-            "status-right/right",
         ],
     );
     let label = element(&rt, "connection/label").rect;
@@ -536,15 +530,12 @@ fn assert_update_fits(size: (f32, f32), locale: &str, install: UpdateInstall, no
     let rt = sized(v, size);
     let bar = element(&rt, "status-bar").rect;
     assert!(within(bar, [0.0, 0.0, size.0, size.1]), "{what}: {bar:?}");
-    // A tiled window has no room for the unread count next to the release notes button.
     let notes_button = notes && install != UpdateInstall::Manual;
-    let count = !notes_button || size != TILED;
     assert_eq!(
         rt.find("status-right/update-notes").is_some(),
         notes_button,
         "{what}"
     );
-    assert_eq!(rt.find("status-right/right").is_some(), count, "{what}");
     let mut parts = vec![
         "connection/dot",
         "connection/label",
@@ -552,9 +543,6 @@ fn assert_update_fits(size: (f32, f32), locale: &str, install: UpdateInstall, no
     ];
     if notes_button {
         parts.push("status-right/update-notes");
-    }
-    if count {
-        parts.push("status-right/right");
     }
     assert_apart(
         &rt,
@@ -602,7 +590,7 @@ fn a_window_with_nothing_open_fits_in_every_locale() {
                 rt.click("toggle-sidebar");
             }
             let header = element(&rt, "sidebar-header").rect;
-            let name = element(&rt, "sidebar-header/org/org-name");
+            let name = element(&rt, "org-switcher-trigger/org-name");
             assert!(
                 within(name.rect, header) && name.text_cut,
                 "{locale}: {:?} in {header:?}",
@@ -686,7 +674,6 @@ fn the_question_about_removing_an_organization_fits_in_every_locale() {
             v.set_locale(locale);
             // The Conversation's own header has no part of this.
             let mut rt = sized(v, TILED);
-            assert!(rt.find("remove-org").is_none(), "{locale}");
             rt.click("toggle-sidebar");
             settle(&mut rt);
             for size in [TILED, SHORT] {
@@ -697,12 +684,27 @@ fn the_question_about_removing_an_organization_fits_in_every_locale() {
                     &rt,
                     locale,
                     header,
-                    &["sidebar-header/app-name", "org/org-name", "remove-org"],
+                    &[
+                        "org-switcher-trigger",
+                        "sidebar-header/mute-notifications",
+                        "sidebar-header/open-settings",
+                        "sidebar-header/toggle-sidebar",
+                    ],
                 );
-                let [_, _, w, h] = element(&rt, "remove-org").rect;
-                assert!(w >= 24.0 && h >= 24.0, "{locale}: {w} x {h}");
-                let org = element(&rt, "org/org-name").rect;
-                assert!(org[2] >= 90.0, "{locale}: {org:?} for the name");
+                let org = element(&rt, "org-switcher-trigger/org-name").rect;
+                assert!(org[2] >= 60.0, "{locale}: {org:?} for the name");
+                assert_audit_clean(&rt, locale);
+
+                rt.click("org-switcher-trigger");
+                settle(&mut rt);
+                let card = element(&rt, "org-switcher").rect;
+                assert!(within(card, [0.0, 0.0, size.0, size.1]), "{locale}");
+                for key in ["add-org", "remove-org"] {
+                    let row = element(&rt, key).rect;
+                    let text = element(&rt, &format!("{key}/text")).rect;
+                    assert!(within(row, card) && within(text, row), "{locale}");
+                    assert!(row[3] >= 24.0, "{locale}: {row:?}");
+                }
                 assert_audit_clean(&rt, locale);
 
                 rt.click("remove-org");
@@ -742,7 +744,6 @@ fn the_question_about_removing_an_organization_fits_in_every_locale() {
 fn the_login_card_fits_in_small_windows_in_every_locale() {
     let parts = [
         "intro/title",
-        "intro/hint",
         "login-card/server-url",
         "check-server",
         "login-card/email",
@@ -794,21 +795,6 @@ fn the_login_card_fits_in_small_windows_in_every_locale() {
     assert_eq!(element(&rt, "login-card").rect[2], 480.0);
 }
 
-/// Browser sign-in only shows after "Check server", so the hint has to name that button as it is
-/// labeled.
-#[test]
-fn the_login_hint_names_the_check_server_button_in_every_locale() {
-    for locale in supported_locales() {
-        let mut v = PiluzViewState::default();
-        v.set_locale(locale);
-        let hint = crate::i18n::t!(v.tr(), "login.hint");
-        let button = crate::i18n::t!(v.tr(), "login.check_server");
-        for part in [button, "Google", "GitHub", "SSO", "API"] {
-            assert!(hint.contains(part), "{locale}: no {part:?} in {hint:?}");
-        }
-    }
-}
-
 #[test]
 fn a_new_topic_fits_in_a_tiled_window_in_every_locale() {
     let window = [0.0, 0.0, TILED.0, TILED.1];
@@ -832,7 +818,6 @@ fn a_new_topic_fits_in_a_tiled_window_in_every_locale() {
                     "leave-new-topic",
                     "composer/body",
                     "controls/send",
-                    "status-bar",
                 ],
             );
             let field = element(&rt, "topic-name").rect;
@@ -876,7 +861,6 @@ fn a_long_draft_shrinks_the_emoji_picker_before_it_hides_send() {
                 "controls/attach",
                 "controls/emoji",
                 "controls/send",
-                "status-bar",
             ],
         );
         assert_apart(
@@ -893,82 +877,44 @@ fn a_long_draft_shrinks_the_emoji_picker_before_it_hides_send() {
 }
 
 #[test]
-fn many_organizations_leave_the_sidebar_button_in_reach() {
-    let mut v = busy_header("en");
-    let tile = v.organizations[1].clone();
-    for i in 0..14 {
-        let mut org = tile.clone();
-        org.account_id = zmodel::AccountId(format!("extra-{i}"));
-        v.organizations.push(org);
-    }
-    let mut rt = sized(v, TILED);
-    assert_apart(
-        &rt,
-        "rail",
-        [0.0, 0.0, TILED.0, TILED.1],
-        &["toggle-sidebar", "org-demo", "status-bar"],
-    );
-    let [_, _, w, h] = element(&rt, "toggle-sidebar").rect;
-    assert_eq!((w, h), (40.0, 40.0));
-    rt.click("toggle-sidebar");
-    assert!(rt.find("panes/sidebar").is_some());
-}
-
-#[test]
-fn ten_organizations_scroll_and_leave_the_add_button_in_the_window() {
+fn many_organizations_scroll_in_the_switcher_and_leave_its_actions_in_the_window() {
     let window = [0.0, 0.0, TILED.0, TILED.1];
     let mut v = busy_header("en");
     let tile = v.organizations[1].clone();
     v.organizations.truncate(1);
-    for i in 2..=10 {
+    for i in 2..=16 {
         let mut org = tile.clone();
         org.account_id = zmodel::AccountId(format!("extra-{i}"));
         v.organizations.push(org);
     }
     let mut rt = sized(v, TILED);
-    let rail = [
-        "toggle-sidebar",
-        "org-rail/org-tiles",
-        "add-org",
-        "mute-notifications",
-        "open-settings",
-        "status-bar",
-    ];
-    assert_apart(&rt, "rail", window, &rail);
-    let tiles = element(&rt, "org-rail/org-tiles").rect;
-    let last = "org-tiles/org-extra-10";
-    let badge = element(&rt, "org-demo/unread").rect;
-    assert!(within(badge, tiles), "{badge:?} in {tiles:?}");
-    assert!(!within(element(&rt, last).rect, tiles), "too many to show");
+    rt.click("toggle-sidebar");
+    settle(&mut rt);
+    rt.click("org-switcher-trigger");
+    settle(&mut rt);
+    let card = element(&rt, "org-switcher").rect;
+    assert!(within(card, window), "{card:?}");
+    assert_apart(&rt, "switcher", card, &["orgs", "add-org", "remove-org"]);
+    let list = element(&rt, "org-switcher/orgs").rect;
+    let last = "org-switcher-org-extra-16";
+    assert!(!within(element(&rt, last).rect, list), "too many to show");
+    // Only the first nine have a number to press.
+    assert!(rt.find("org-switcher-org-extra-9/chord").is_some());
+    assert!(rt.find("org-switcher-org-extra-10/chord").is_none());
 
-    let (x, y) = (tiles[0] + tiles[2] / 2.0, tiles[1] + tiles[3] / 2.0);
+    let (x, y) = (list[0] + list[2] / 2.0, list[1] + list[3] / 2.0);
     rt.pointer_move(x, y);
-    for _ in 0..10 {
+    for _ in 0..20 {
         rt.wheel(x, y, -60.0);
         frames(&mut rt, 2);
     }
-    assert!(within(element(&rt, last).rect, tiles), "the rail scrolls");
-    assert_apart(&rt, "scrolled rail", window, &rail);
-    assert_audit_clean(&rt, "rail");
+    assert!(within(element(&rt, last).rect, list), "the list scrolls");
+    assert_audit_clean(&rt, "switcher");
     tap(&mut rt, last);
     assert!(matches!(
         rt.state.pending_actions.last(),
-        Some(UiAction::SelectAccount(id)) if id.0 == "extra-10"
+        Some(UiAction::SelectAccount(id)) if id.0 == "extra-16"
     ));
-    tap(&mut rt, "mute-notifications");
-    assert!(rt.state.notifications_muted);
-    tap(&mut rt, "open-settings");
-    assert!(rt.state.show_settings);
-    rt.state.show_settings = false;
-    settle(&mut rt);
-    tap(&mut rt, "add-org");
-    assert!(rt.state.login.open);
-
-    // With room to spare, the add button follows the last tile.
-    let rt = sized(busy_header("en"), TILED);
-    let labs = element(&rt, "org-tiles/org-labs").rect;
-    let add = element(&rt, "add-org").rect;
-    assert!(add[1] - (labs[1] + labs[3]) < 20.0, "{labs:?} {add:?}");
 }
 
 #[test]
@@ -1131,13 +1077,10 @@ fn an_all_organizations_search_fits_in_every_locale() {
                 &what,
                 window,
                 &[
-                    "org-rail",
                     "conversation-header",
                     "search-all-orgs",
                     "search-local",
                     "messages",
-                    "composer/hint",
-                    "status-bar",
                 ],
             );
             let toggle = element(&rt, "search-all-orgs");
@@ -1191,15 +1134,12 @@ fn the_notes_of_a_local_search_fit_in_every_locale() {
                 &what,
                 window,
                 &[
-                    "org-rail",
                     "conversation-header",
                     "search-all-orgs",
                     "search-local",
                     "search-filters-ignored",
                     "search-skipped",
                     "messages",
-                    "composer/hint",
-                    "status-bar",
                 ],
             );
             let pane = element(&rt, "panes/conversation").rect;
