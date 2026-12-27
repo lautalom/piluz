@@ -81,8 +81,12 @@ for prefix in "$unpacked" "$appdir/usr"; do
     install -Dm644 "$linux/app.piluz.client.desktop" "$prefix/share/applications/app.piluz.client.desktop"
     install -Dm644 "$linux/app.piluz.client.metainfo.xml" "$prefix/share/metainfo/app.piluz.client.metainfo.xml"
     for size in 128 256 512; do
-        install -Dm644 "$icons/app.piluz.client-$size.png" \
-            "$prefix/share/icons/hicolor/${size}x${size}/apps/app.piluz.client.png"
+        # The packaged desktop entry names app.piluz.client. The one that
+        # `piluz --install-linux` writes comes from rune-update and says Icon=piluz.
+        for name in app.piluz.client piluz; do
+            install -Dm644 "$icons/app.piluz.client-$size.png" \
+                "$prefix/share/icons/hicolor/${size}x${size}/apps/$name.png"
+        done
     done
     install -Dm644 "$icons/app.piluz.client.svg" "$prefix/share/icons/hicolor/scalable/apps/app.piluz.client.svg"
 done

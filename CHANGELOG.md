@@ -26,6 +26,10 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 - The auto-mark-read switch in conversation headers. It remains in Settings.
 
+### Fixed
+
+- The Linux archive now includes the 128, 256 and 512 px PNG icons under `piluz` as well as `app.piluz.client`, so the launcher entry created by `piluz --install-linux` shows an icon.
+
 ## [0.1.0] - 2026-12-26
 
 First public release.
