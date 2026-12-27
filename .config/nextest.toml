@@ -1,0 +1,5 @@
+# This test fails if closing the store takes 5 s or more. Next to other SQLite tests on a
+# Windows runner it took 5.1 s, so it runs with no other test beside it.
+[[profile.default.overrides]]
+filter = 'package(zstore) & test(=store::tests::dropping_or_flushing_the_store_gives_up_a_queued_prune)'
+threads-required = "num-test-threads"

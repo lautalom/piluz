@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -17,33 +18,46 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  checks:
-    name: checks
+  # No checkout: the Rust jobs wait only for this, not for `checks`.
+  scope:
+    name: scope
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     outputs:
       rust: ${{ steps.scope.outputs.rust }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-
-      - name: Determine whether Rust matrix is required
+      - name: Determine whether Rust jobs are required
         id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           rust=true
           if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
-            changed="$(git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD")"
-            if [[ -n "$changed" ]]; then
-              non_doc_or_site="$(grep -vE '^(site/|docs/|[^/]+\.md$)' <<<"$changed" || true)"
-              if [[ -z "$non_doc_or_site" ]]; then
-                rust=false
+            # A renamed file counts under both its old and its new path.
+            if changed="$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.number }}/files" --jq '.[] | .filename, .previous_filename // empty')"; then
+              if [[ -n "$changed" ]]; then
+                non_doc_or_site="$(printf '%s\n' "$changed" | grep -vE '^(site/|docs/|[^/]+\.md$)' || true)"
+                if [[ -z "$non_doc_or_site" ]]; then
+                  rust=false
+                fi
               fi
+            else
+              echo "could not list changed files; running the Rust jobs" >&2
             fi
           fi
           echo "rust=$rust" >>"$GITHUB_OUTPUT"
-          echo "rust matrix required: $rust"
+          echo "rust jobs required: $rust"
+
+  checks:
+    name: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [scope]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
 
       - name: Install validation tools
         run: |
@@ -67,14 +81,14 @@ jobs:
           appstreamcli validate --no-net packaging/linux/app.piluz.client.metainfo.xml
 
       - name: Install Rust 1.99.1
-        if: steps.scope.outputs.rust == 'true'
+        if: needs.scope.outputs.rust == 'true'
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
           components: rustfmt
 
       - name: Lockfile, format, and dependency DAG
-        if: steps.scope.outputs.rust == 'true'
+        if: needs.scope.outputs.rust == 'true'
         run: |
           set -euo pipefail
           cargo metadata --locked --format-version 1 >/dev/null
@@ -91,15 +105,17 @@ jobs:
           fi
 
   test:
-    name: test (${{ matrix.os }})
+    name: test (${{ matrix.os }}, ${{ matrix.shard }})
     runs-on: ${{ matrix.os }}
-    needs: [checks]
-    if: needs.checks.outputs.rust == 'true'
+    needs: [scope]
+    if: needs.scope.outputs.rust == 'true'
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        # Split at the DAG boundary: `zui` never builds SQLite, tokio, reqwest, zsync or app.
+        shard: [ui, core]
     # On Windows the default is pwsh, which only reports the exit code of a step's last command.
     defaults:
       run:
@@ -121,21 +137,37 @@ jobs:
           toolchain: 1.99.1
           components: clippy
 
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: nextest
+
+      # Both shards restore one cache, the key `main` already has; only `core`, which builds
+      # nearly every dependency, saves it.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: "test"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 'core' }}
 
+      # Run Clippy in `core`, which shares the main `test` cache and finishes faster than `ui`.
       - name: Clippy
+        if: matrix.shard == 'core'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Test
-        run: |
-          cargo test --locked --workspace --no-fail-fast
-          cargo test --locked -p app --test redaction
+      - name: Test (zui)
+        if: matrix.shard == 'ui'
+        run: cargo nextest run --locked -p zui --no-fail-fast
+
+      - name: Test (workspace without zui)
+        if: matrix.shard == 'core'
+        run: cargo nextest run --locked --workspace --exclude zui -E 'not binary(=self_update)' --no-fail-fast
+
+      # `self_update` has its own `main`, which nextest cannot list. Only Linux x86_64 runs cases.
+      - name: Self-update test
+        if: runner.os == 'Linux' && matrix.shard == 'core'
+        run: cargo test --locked --workspace --exclude zui --test self_update
 
       - name: Headless snapshot
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.shard == 'core'
         run: |
           set -euo pipefail
           tmp_dir="$(mktemp -d)"
@@ -151,8 +183,8 @@ jobs:
   release:
     name: release (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    needs: [checks]
-    if: needs.checks.outputs.rust == 'true'
+    needs: [scope]
+    if: needs.scope.outputs.rust == 'true'
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -207,33 +239,25 @@ jobs:
     name: ci-pass
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [checks, test, release]
+    needs: [scope, checks, test, release]
     if: always()
     steps:
       - name: Check aggregated CI result
         run: |
           set -euo pipefail
+          scope="${{ needs.scope.result }}"
+          rust="${{ needs.scope.outputs.rust }}"
           checks="${{ needs.checks.result }}"
-          rust="${{ needs.checks.outputs.rust }}"
           test_res="${{ needs.test.result }}"
           rel_res="${{ needs.release.result }}"
-          echo "checks=$checks rust=$rust test=$test_res release=$rel_res"
-          if [[ "$checks" != "success" ]]; then
-            echo "checks job did not succeed ($checks)" >&2
+          echo "scope=$scope rust=$rust checks=$checks test=$test_res release=$rel_res"
+          if [[ "$scope" != "success" || "$checks" != "success" ]]; then
+            echo "scope or checks did not succeed (scope=$scope checks=$checks)" >&2
             exit 1
           fi
-          if [[ "$rust" == "true" ]]; then
-            if [[ "$test_res" != "success" || "$rel_res" != "success" ]]; then
-              echo "Rust matrix failed (test=$test_res release=$rel_res)" >&2
+          for res in "$test_res" "$rel_res"; do
+            if [[ "$res" != "success" ]] && [[ "$rust" == "true" || "$res" != "skipped" ]]; then
+              echo "Rust jobs failed (test=$test_res release=$rel_res)" >&2
               exit 1
             fi
-          else
-            if [[ "$test_res" != "skipped" && "$test_res" != "success" ]]; then
-              echo "Unexpected test result ($test_res)" >&2
-              exit 1
-            fi
-            if [[ "$rel_res" != "skipped" && "$rel_res" != "success" ]]; then
-              echo "Unexpected release result ($rel_res)" >&2
-              exit 1
-            fi
-          fi
+          done
