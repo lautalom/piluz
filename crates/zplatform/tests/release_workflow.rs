@@ -194,12 +194,12 @@ fn the_release_notes_are_written_for_both_kinds_of_build() -> Result<(), Box<dyn
         Ok(std::fs::read_to_string(temp.path().join("notes.md"))?)
     };
     let signed = notes("true", "true")?;
-    let unnotarized_runs = [
-        notes("true", "false")?,
-        notes("false", "true")?,
-        notes("false", "false")?,
-    ];
-    for text in std::iter::once(&signed).chain(unnotarized_runs.iter()) {
+    let cert_only = notes("true", "false")?;
+    let adhoc_runs = [notes("false", "true")?, notes("false", "false")?];
+    for text in std::iter::once(&signed)
+        .chain(std::iter::once(&cert_only))
+        .chain(adhoc_runs.iter())
+    {
         for part in [
             "\nsha256sum -c SHA256SUMS.txt\n",
             "\nshasum -a 256 -c SHA256SUMS.txt\n",
@@ -215,14 +215,34 @@ fn the_release_notes_are_written_for_both_kinds_of_build() -> Result<(), Box<dyn
         "\n```sh\nspctl --assess --type execute --verbose=2 /Applications/Piluz.app\n```\n";
     let unblock = "\n```sh\nxattr -dr com.apple.quarantine /Applications/Piluz.app\n```\n";
     assert!(signed.ends_with(assess), "{signed}");
-    assert!(!signed.contains("xattr") && !signed.contains("not notarized"));
-    for unnotarized in &unnotarized_runs {
-        assert!(unnotarized.ends_with(unblock), "{unnotarized}");
+    assert!(
+        !signed.contains("xattr")
+            && !signed.contains("not notarized")
+            && !signed.contains("Keychain")
+    );
+    assert!(cert_only.ends_with(unblock), "{cert_only}");
+    assert!(
+        !cert_only.contains("spctl")
+            && !cert_only.contains("Keychain")
+            && !cert_only.contains("ad-hoc signed")
+    );
+    for part in [
+        "not notarized with an Apple Developer ID",
+        "System Settings -> Privacy & Security",
+        "Open Anyway",
+    ] {
+        assert!(cert_only.contains(part), "no {part:?} in {cert_only}");
+    }
+    for unnotarized in &adhoc_runs {
+        assert!(unnotarized.contains(unblock), "{unnotarized}");
         assert!(!unnotarized.contains("spctl"), "{unnotarized}");
         for part in [
             "not notarized with an Apple Developer ID",
             "System Settings -> Privacy & Security",
             "Open Anyway",
+            "ad-hoc signed",
+            "Keychain",
+            "Always Allow",
         ] {
             assert!(unnotarized.contains(part), "no {part:?} in {unnotarized}");
         }
