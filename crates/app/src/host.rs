@@ -850,7 +850,7 @@ async fn login(
         .map_err(|e| login_error(&e))?;
     zapi::check_feature_level(settings.zulip_feature_level).map_err(|e| login_error(&e))?;
     let register = client
-        .register(&RegisterRequest::default())
+        .register(&RegisterRequest::piluz())
         .await
         .map_err(|e| login_error(&e))?;
     if let Err(err) = client.delete_queue(&register.queue_id).await {
@@ -1516,7 +1516,8 @@ impl AppHost {
             return;
         }
         let runtime = match tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(1)
+            .max_blocking_threads(4)
             .thread_name("piluz-net")
             .enable_all()
             .build()
@@ -1637,7 +1638,7 @@ impl AppHost {
         let supervisor = AccountSupervisor::spawn(
             id.clone(),
             client,
-            RegisterRequest::default(),
+            RegisterRequest::piluz(),
             SyncConfig::default(),
             signals.clone(),
         );
