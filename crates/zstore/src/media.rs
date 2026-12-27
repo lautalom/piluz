@@ -296,7 +296,10 @@ mod tests {
                 })
                 .collect();
             for h in handles {
-                h.join().expect("put thread panicked")?;
+                match h.join() {
+                    Ok(res) => res?,
+                    Err(_) => panic!("put thread panicked"),
+                }
             }
             Ok(())
         })?;
