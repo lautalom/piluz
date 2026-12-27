@@ -93,10 +93,11 @@ pub use settings::SettingsChange;
 pub use state::{
     ChannelRow, ConversationView, DM_INBOX_PEOPLE_CAP, DM_INBOX_RECENT_AVATAR_CAP, DmRow,
     HasViewState, HitOrigin, LoginFormState, LoginSubmission, MEDIA_BYTE_CAP, MEDIA_DIMENSIONS_CAP,
-    MediaPlaceholder, MessageRow, OrgRailItem, PendingSsoCheck, PendingSsoStart, PersonRow,
-    PiluzViewState, ReactionPill, SIDEBAR_PEOPLE_CAP, SIDEBAR_PEOPLE_PREVIEW, SIDEBAR_TOPIC_CAP,
-    SIDEBAR_TOPIC_PREVIEW, SidebarView, SignInPrompt, SignInReason, SsoMethodItem, StatusView,
-    TopicRow, UnreadRow, UpdateInstall, UpdateNotice, UrlSchemeAction, normalize_server_url,
+    MediaPlaceholder, MediaSlot, MessageRow, OrgRailItem, PendingSsoCheck, PendingSsoStart,
+    PersonRow, PiluzViewState, ReactionPill, SIDEBAR_PEOPLE_CAP, SIDEBAR_PEOPLE_PREVIEW,
+    SIDEBAR_TOPIC_CAP, SIDEBAR_TOPIC_PREVIEW, SidebarView, SignInPrompt, SignInReason,
+    SsoMethodItem, StatusView, TopicRow, UnreadRow, UpdateInstall, UpdateNotice, UrlSchemeAction,
+    normalize_server_url,
 };
 pub use view::view;
 pub use zmodel::UiAction;

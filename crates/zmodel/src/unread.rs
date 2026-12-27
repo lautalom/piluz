@@ -26,7 +26,7 @@ pub struct InboxEntry {
     pub latest_unread_id: MessageId,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Location {
     Channel(ChannelId, String),
     Direct(Vec<UserId>),
@@ -53,18 +53,20 @@ struct PendingRead {
 ///
 /// Direct Messages are never muted here; the server never marks messages from muted users
 /// unread.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct UnreadTracker {
     muted_channels: BTreeSet<ChannelId>,
     /// Channels whose unread messages are kept but left out of every count, mention list, and
     /// Inbox entry until they are unarchived.
     archived_channels: BTreeSet<ChannelId>,
-    topic_policies: BTreeMap<(ChannelId, String), VisibilityPolicy>,
+    topic_policies: BTreeMap<ChannelId, BTreeMap<String, VisibilityPolicy>>,
     channel_unreads: BTreeMap<(ChannelId, String), BTreeSet<MessageId>>,
     dm_unreads: BTreeMap<Vec<UserId>, BTreeSet<MessageId>>,
     mentions: BTreeSet<MessageId>,
     wildcard_mentions: BTreeSet<MessageId>,
-    locations: BTreeMap<MessageId, Location>,
+    interned: Vec<Location>,
+    loc_ids: BTreeMap<Location, u32>,
+    locations: BTreeMap<MessageId, u32>,
     /// Each Topic's name as spelled on its highest unread message ID seen so far, keyed like
     /// `channel_unreads`. Kept only while the Topic has unread messages.
     topic_names: BTreeMap<(ChannelId, String), (MessageId, String)>,
@@ -72,36 +74,99 @@ pub struct UnreadTracker {
     pending_reads: BTreeMap<MessageId, PendingRead>,
 }
 
+impl PartialEq for UnreadTracker {
+    fn eq(&self, other: &Self) -> bool {
+        self.muted_channels == other.muted_channels
+            && self.archived_channels == other.archived_channels
+            && self.topic_policies == other.topic_policies
+            && self.channel_unreads == other.channel_unreads
+            && self.dm_unreads == other.dm_unreads
+            && self.mentions == other.mentions
+            && self.wildcard_mentions == other.wildcard_mentions
+            && self.topic_names == other.topic_names
+            && self.pending_reads == other.pending_reads
+    }
+}
+
+impl Eq for UnreadTracker {}
+
 impl UnreadTracker {
     pub fn new() -> Self {
         Self::default()
     }
 
+    fn intern(&mut self, loc: Location) -> u32 {
+        if let Some(&slot) = self.loc_ids.get(&loc) {
+            return slot;
+        }
+        let slot = u32::try_from(self.interned.len()).unwrap_or(u32::MAX);
+        self.interned.push(loc.clone());
+        self.loc_ids.insert(loc, slot);
+        slot
+    }
+
+    fn location_entry(&self, id: MessageId) -> Option<&Location> {
+        let &slot = self.locations.get(&id)?;
+        self.interned.get(slot as usize)
+    }
+
     /// Replaces all unread state with the `/register` snapshot. `self_id` completes
     /// one-to-one Direct Message keys, which the server reports by the other user only.
     pub fn load_snapshot(&mut self, dto: &UnreadMsgsDto, self_id: Option<UserId>) {
-        self.channel_unreads.clear();
-        self.dm_unreads.clear();
-        self.mentions.clear();
-        self.wildcard_mentions.clear();
-        self.locations.clear();
-        self.topic_names.clear();
-        self.pending_reads.clear();
+        self.mark_all_read();
         for s in &dto.streams {
-            for id in &s.unread_message_ids {
-                self.add_channel_message(MessageId(*id), ChannelId(s.stream_id), &s.topic);
+            if s.unread_message_ids.is_empty() {
+                continue;
+            }
+            let channel = ChannelId(s.stream_id);
+            let key = topic_key(&s.topic);
+            let slot = self.intern(Location::Channel(channel, key.clone()));
+            let set = self
+                .channel_unreads
+                .entry((channel, key.clone()))
+                .or_default();
+            let mut max_id = self
+                .topic_names
+                .get(&(channel, key.clone()))
+                .map(|(id, _)| *id);
+            for &raw_id in &s.unread_message_ids {
+                let id = MessageId(raw_id);
+                set.insert(id);
+                self.locations.insert(id, slot);
+                if max_id.is_none_or(|m| id >= m) {
+                    max_id = Some(id);
+                }
+            }
+            if let Some(id) = max_id {
+                let entry = self
+                    .topic_names
+                    .entry((channel, key))
+                    .or_insert_with(|| (id, s.topic.clone()));
+                if id >= entry.0 {
+                    *entry = (id, s.topic.clone());
+                }
             }
         }
         for pm in &dto.pms {
+            if pm.unread_message_ids.is_empty() {
+                continue;
+            }
             let users = self_id.into_iter().chain([UserId(pm.other_user_id)]);
             let ConversationKey::DirectMessage(key) = ConversationKey::direct_message(users) else {
                 continue;
             };
-            for id in &pm.unread_message_ids {
-                self.add_dm_message(MessageId(*id), &key);
+            let slot = self.intern(Location::Direct(key.clone()));
+            let set = self.dm_unreads.entry(key).or_default();
+            for &raw_id in &pm.unread_message_ids {
+                let id = MessageId(raw_id);
+                set.insert(id);
+                self.locations.insert(id, slot);
             }
         }
         for group in &dto.huddles {
+            if group.unread_message_ids.is_empty() {
+                continue;
+            }
             let users = group
                 .user_ids_string
                 .split(',')
@@ -110,8 +175,12 @@ impl UnreadTracker {
             let ConversationKey::DirectMessage(key) = ConversationKey::direct_message(users) else {
                 continue;
             };
-            for id in &group.unread_message_ids {
-                self.add_dm_message(MessageId(*id), &key);
+            let slot = self.intern(Location::Direct(key.clone()));
+            let set = self.dm_unreads.entry(key).or_default();
+            for &raw_id in &group.unread_message_ids {
+                let id = MessageId(raw_id);
+                set.insert(id);
+                self.locations.insert(id, slot);
             }
         }
         self.mentions
@@ -141,14 +210,15 @@ impl UnreadTracker {
     }
 
     /// Whether unread messages of this Topic count: it is not muted and its Channel is not
-    /// archived.
-    fn topic_counts(&self, channel: ChannelId, topic: &str) -> bool {
-        !self.archived_channels.contains(&channel) && !self.is_topic_muted(channel, topic)
+    /// archived. `normalized_topic` must already be lowercased.
+    fn topic_counts(&self, channel: ChannelId, normalized_topic: &str) -> bool {
+        !self.archived_channels.contains(&channel)
+            && !self.is_topic_muted_normalized(channel, normalized_topic)
     }
 
     /// Whether `id` is unread and outside every archived Channel.
     fn is_active(&self, id: MessageId) -> bool {
-        match self.locations.get(&id) {
+        match self.location_entry(id) {
             Some(Location::Channel(channel, _)) => !self.archived_channels.contains(channel),
             Some(Location::Direct(_)) => true,
             None => false,
@@ -181,29 +251,41 @@ impl UnreadTracker {
     pub fn topic_policies(&self) -> Vec<(ChannelId, String, VisibilityPolicy)> {
         self.topic_policies
             .iter()
-            .map(|((c, t), p)| (*c, t.clone(), *p))
+            .flat_map(|(c, topics)| topics.iter().map(move |(t, p)| (*c, t.clone(), *p)))
             .collect()
     }
 
     pub fn set_topic_policy(&mut self, channel: ChannelId, topic: &str, policy: VisibilityPolicy) {
-        let key = (channel, topic_key(topic));
+        let key = topic_key(topic);
         if policy == VisibilityPolicy::None {
-            self.topic_policies.remove(&key);
+            if let Some(topics) = self.topic_policies.get_mut(&channel) {
+                topics.remove(&key);
+                if topics.is_empty() {
+                    self.topic_policies.remove(&channel);
+                }
+            }
         } else {
-            self.topic_policies.insert(key, policy);
+            self.topic_policies
+                .entry(channel)
+                .or_default()
+                .insert(key, policy);
         }
     }
 
-    pub fn topic_policy(&self, channel: ChannelId, topic: &str) -> VisibilityPolicy {
+    fn topic_policy_normalized(&self, channel: ChannelId, normalized_topic: &str) -> VisibilityPolicy {
         self.topic_policies
-            .get(&(channel, topic_key(topic)))
+            .get(&channel)
+            .and_then(|topics| topics.get(normalized_topic))
             .copied()
             .unwrap_or_default()
     }
 
-    /// Whether messages in this Topic are muted, by the four rules on [`UnreadTracker`].
-    pub fn is_topic_muted(&self, channel: ChannelId, topic: &str) -> bool {
-        let policy = self.topic_policy(channel, topic);
+    pub fn topic_policy(&self, channel: ChannelId, topic: &str) -> VisibilityPolicy {
+        self.topic_policy_normalized(channel, &topic_key(topic))
+    }
+
+    fn is_topic_muted_normalized(&self, channel: ChannelId, normalized_topic: &str) -> bool {
+        let policy = self.topic_policy_normalized(channel, normalized_topic);
         if self.is_channel_muted(channel) {
             !matches!(
                 policy,
@@ -212,6 +294,11 @@ impl UnreadTracker {
         } else {
             policy == VisibilityPolicy::Muted
         }
+    }
+
+    /// Whether messages in this Topic are muted, by the four rules on [`UnreadTracker`].
+    pub fn is_topic_muted(&self, channel: ChannelId, topic: &str) -> bool {
+        self.is_topic_muted_normalized(channel, &topic_key(topic))
     }
 
     pub fn add_channel_message(&mut self, id: MessageId, channel: ChannelId, topic: &str) {
@@ -228,7 +315,8 @@ impl UnreadTracker {
         if id >= name.0 {
             *name = (id, topic.to_owned());
         }
-        self.locations.insert(id, Location::Channel(channel, key));
+        let slot = self.intern(Location::Channel(channel, key));
+        self.locations.insert(id, slot);
     }
 
     /// `users` must be a sorted, deduplicated participant list.
@@ -238,7 +326,8 @@ impl UnreadTracker {
             .entry(users.to_vec())
             .or_default()
             .insert(id);
-        self.locations.insert(id, Location::Direct(users.to_vec()));
+        let slot = self.intern(Location::Direct(users.to_vec()));
+        self.locations.insert(id, slot);
     }
 
     pub fn add_message(&mut self, id: MessageId, conversation: &ConversationKey) {
@@ -349,7 +438,7 @@ impl UnreadTracker {
 
     /// The Conversation of an unread message, with the Topic as last spelled.
     fn location(&self, id: MessageId) -> Option<ConversationKey> {
-        Some(match self.locations.get(&id)? {
+        Some(match self.location_entry(id)? {
             Location::Channel(channel, key) => {
                 let name = self.topic_names.get(&(*channel, key.clone()));
                 ConversationKey::channel_topic(*channel, name.map_or(key, |(_, n)| n).clone())
@@ -363,6 +452,8 @@ impl UnreadTracker {
         self.dm_unreads.clear();
         self.mentions.clear();
         self.wildcard_mentions.clear();
+        self.interned.clear();
+        self.loc_ids.clear();
         self.locations.clear();
         self.topic_names.clear();
         self.pending_reads.clear();
@@ -372,9 +463,15 @@ impl UnreadTracker {
         self.pending_reads.remove(&id);
         self.mentions.remove(&id);
         self.wildcard_mentions.remove(&id);
-        match self.locations.remove(&id) {
-            Some(Location::Channel(channel, topic)) => {
-                let key = (channel, topic);
+        let Some(slot) = self.locations.remove(&id) else {
+            return;
+        };
+        let Some(loc) = self.interned.get(slot as usize) else {
+            return;
+        };
+        match loc {
+            Location::Channel(channel, topic) => {
+                let key = (*channel, topic.clone());
                 if let Some(set) = self.channel_unreads.get_mut(&key) {
                     set.remove(&id);
                     if set.is_empty() {
@@ -383,15 +480,14 @@ impl UnreadTracker {
                     }
                 }
             }
-            Some(Location::Direct(users)) => {
-                if let Some(set) = self.dm_unreads.get_mut(&users) {
+            Location::Direct(users) => {
+                if let Some(set) = self.dm_unreads.get_mut(users) {
                     set.remove(&id);
                     if set.is_empty() {
-                        self.dm_unreads.remove(&users);
+                        self.dm_unreads.remove(users);
                     }
                 }
             }
-            None => {}
         }
     }
 
@@ -401,7 +497,7 @@ impl UnreadTracker {
 
     /// The Conversation of an unread message. Channel Topics come back lowercased.
     pub fn conversation_of(&self, id: MessageId) -> Option<ConversationKey> {
-        Some(match self.locations.get(&id)? {
+        Some(match self.location_entry(id)? {
             Location::Channel(c, t) => ConversationKey::channel_topic(*c, t.clone()),
             Location::Direct(users) => ConversationKey::DirectMessage(users.clone()),
         })
@@ -553,7 +649,7 @@ impl UnreadTracker {
             .wildcard_mentions
             .iter()
             .filter(|id| !self.mentions.contains(id))
-            .filter(|id| match self.locations.get(id) {
+            .filter(|id| match self.location_entry(**id) {
                 Some(Location::Channel(c, t)) => self.topic_counts(*c, t),
                 Some(Location::Direct(_)) => true,
                 None => false,
@@ -589,6 +685,30 @@ mod tests {
         t.set_topic_policy(CH, "Release", policy);
         t.add_channel_message(MessageId(1), CH, "release");
         t
+    }
+
+    #[test]
+    fn fifty_thousand_unreads_load_and_count_with_interned_locations() {
+        let streams = (0..500_u64)
+            .map(|t| zapi::UnreadChannelDto {
+                stream_id: (t % 20) + 1,
+                topic: format!("Topic-{t}"),
+                unread_message_ids: (0..100_u64).map(|i| t * 100 + i + 1).collect(),
+            })
+            .collect();
+        let dto = UnreadMsgsDto {
+            streams,
+            ..UnreadMsgsDto::default()
+        };
+        let mut tracker = UnreadTracker::new();
+        tracker.set_channel_muted(ChannelId(1), true);
+        tracker.set_topic_policy(ChannelId(1), "topic-0", VisibilityPolicy::Unmuted);
+        tracker.load_snapshot(&dto, None);
+        assert_eq!(tracker.interned.len(), 500);
+        assert_eq!(tracker.locations.len(), 50_000);
+        // 19 unmuted channels (25 topics each = 475) + 1 unmuted topic in muted channel 1 = 476.
+        assert_eq!(tracker.total_unread_count(), 47_600);
+        assert_eq!(tracker.channel_unread_count(ChannelId(1)), 100);
     }
 
     #[test]

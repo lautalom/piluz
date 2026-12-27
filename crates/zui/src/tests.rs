@@ -1,6 +1,7 @@
 //! Crate-level tests: the demo projection, re-projection, redaction, and headless rendering.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use rune::{Env, Pixels, Runtime, TextEdit};
 use zmodel::{
@@ -248,7 +249,7 @@ fn sync_preserves_ui_state_and_bumps_version_only_on_message_changes() {
 
     // An edited message body bumps it too.
     if let Some(m) = app.accounts[0].messages.get_mut(MessageId(102)) {
-        m.body = zrender::parse_zulip_html("<p>edited</p>", DEMO_REALM);
+        m.body = Arc::new(zrender::parse_zulip_html("<p>edited</p>", DEMO_REALM));
     }
     view.sync_from_app_state(&app);
     assert_eq!(view.messages_version, v0 + 2);
@@ -628,7 +629,7 @@ fn with_body(html: &str) -> AppState {
     let Some(m) = app.accounts[0].messages.get_mut(MessageId(105)) else {
         panic!("demo message 105");
     };
-    m.body = zrender::parse_zulip_html(html, DEMO_REALM);
+    m.body = Arc::new(zrender::parse_zulip_html(html, DEMO_REALM));
     m.widget = None;
     app
 }
@@ -848,7 +849,7 @@ fn live_message(id: u64, sender: (UserId, &str), html: &str) -> MessageView {
         sender_name: sender.1.to_owned(),
         timestamp: 1_797_765_000,
         conversation: open_topic(),
-        body: zrender::parse_zulip_html(html, DEMO_REALM),
+        body: Arc::new(zrender::parse_zulip_html(html, DEMO_REALM)),
         flags: Vec::new(),
         widget: None,
         last_edit_timestamp: None,
@@ -942,7 +943,7 @@ fn content_edits_rerender_and_mark_only_user_edits() {
 
     // `rendering_only: true`: the server re-rendered the body; the edit timestamp stays unset.
     live.message(106, |m| {
-        m.body = zrender::parse_zulip_html("<p>first draft, re-rendered</p>", DEMO_REALM);
+        m.body = Arc::new(zrender::parse_zulip_html("<p>first draft, re-rendered</p>", DEMO_REALM));
     });
     assert!(
         live.texts_under("m106/body")
@@ -955,7 +956,7 @@ fn content_edits_rerender_and_mark_only_user_edits() {
 
     // A user edit sets `last_edit_timestamp`.
     live.message(106, |m| {
-        m.body = zrender::parse_zulip_html("<p>second draft</p>", DEMO_REALM);
+        m.body = Arc::new(zrender::parse_zulip_html("<p>second draft</p>", DEMO_REALM));
         m.last_edit_timestamp = Some(1_797_765_060);
     });
     let body = live.texts_under("m106/body");
@@ -3635,11 +3636,11 @@ mod daily_driver {
         let tex = "x^2\n```\n# Injected heading\n````\n\\frac12";
         let mut live = Live::new(demo_daily_driver_app_state());
         live.message(107, |m| {
-            m.body = RenderDoc {
+            m.body = std::sync::Arc::new(RenderDoc {
                 blocks: vec![Block::MathDisplay {
                     tex: tex.to_owned(),
                 }],
-            };
+            });
         });
         let elements = live.rt.elements();
         let math = elements

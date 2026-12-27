@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use zapi::{
@@ -357,16 +358,32 @@ pub struct OutgoingTypingState {
     pub last_edited_ms: u64,
 }
 
+mod arc_render_doc {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use zrender::RenderDoc;
+
+    pub fn serialize<S: Serializer>(doc: &Arc<RenderDoc>, s: S) -> Result<S::Ok, S::Error> {
+        doc.as_ref().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<RenderDoc>, D::Error> {
+        RenderDoc::deserialize(d).map(Arc::new)
+    }
+}
+
 /// A message prepared for display. `Debug` omits the body, sender name, flags, reaction
 /// emoji, and submessage content.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct MessageView {
     pub id: MessageId,
     pub sender_id: UserId,
     pub sender_name: String,
     pub timestamp: i64,
     pub conversation: ConversationKey,
-    pub body: RenderDoc,
+    #[serde(with = "arc_render_doc")]
+    pub body: Arc<RenderDoc>,
     /// Sorted and deduplicated.
     pub flags: Vec<String>,
     /// Poll or todo state replayed from `submessages`.
@@ -378,6 +395,24 @@ pub struct MessageView {
     /// Sorted by `id` and deduplicated.
     pub submessages: Vec<SubmessageDto>,
 }
+
+impl PartialEq for MessageView {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.sender_id == other.sender_id
+            && self.sender_name == other.sender_name
+            && self.timestamp == other.timestamp
+            && self.conversation == other.conversation
+            && (Arc::ptr_eq(&self.body, &other.body) || self.body == other.body)
+            && self.flags == other.flags
+            && self.widget == other.widget
+            && self.last_edit_timestamp == other.last_edit_timestamp
+            && self.reactions == other.reactions
+            && self.submessages == other.submessages
+    }
+}
+
+impl Eq for MessageView {}
 
 impl fmt::Debug for MessageView {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -407,7 +442,7 @@ impl MessageView {
             sender_name: dto.sender_full_name.clone(),
             timestamp: dto.timestamp,
             conversation: conversation_of(dto)?,
-            body: zrender::parse_zulip_html(&dto.content, realm_url),
+            body: Arc::new(zrender::parse_zulip_html(&dto.content, realm_url)),
             flags: normalize_flags(dto.flags.clone()),
             widget: replay_submessages(&submessages),
             last_edit_timestamp: dto.last_edit_timestamp,

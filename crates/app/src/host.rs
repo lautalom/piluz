@@ -86,8 +86,6 @@ const ID_TAKEN: &str = "This Organization cannot be added: its local ID is alrea
 const OFFLINE_WRITE: &str = "Offline. Connect and try again.";
 /// The reason recorded for a fetch that could not be handed to the Account's supervisor.
 const OFFLINE_FETCH: &str = "Offline.";
-/// Images are decoded to fit a square of this many points at [`MEDIA_SCALE`].
-const MEDIA_SIDE_PT: f32 = 640.0;
 const MEDIA_SCALE: f32 = 2.0;
 /// How many bytes of images waiting to be decoded are held because they are not on disk.
 const DEFERRED_BYTES_CAP: usize = 32 * 1024 * 1024;
@@ -114,6 +112,8 @@ struct AccountRes {
     last_queue_id: Option<String>,
     /// Image URLs handed to `supervisor` that have not come back yet.
     media_inflight: BTreeSet<String>,
+    /// Display slot requested for each in-flight image URL.
+    media_slots: BTreeMap<String, zui::MediaSlot>,
     /// Image URLs the server refused or whose bytes do not decode. They are not tried again.
     media_failed: BTreeSet<String>,
     /// Image URLs that failed for a passing reason, such as a lost connection. They are tried
@@ -139,6 +139,7 @@ impl AccountRes {
             supervisor: None,
             last_queue_id: None,
             media_inflight: BTreeSet::new(),
+            media_slots: BTreeMap::new(),
             media_failed: BTreeSet::new(),
             media_retry: BTreeSet::new(),
             narrow_flags: VecDeque::new(),
@@ -150,6 +151,7 @@ impl AccountRes {
     /// Forgets the image requests of a supervisor that will not answer them any more.
     fn forget_media_requests(&mut self) {
         self.media_inflight.clear();
+        self.media_slots.clear();
         self.icon.forget_request();
     }
 }
@@ -240,6 +242,7 @@ fn scaled_image_limits() -> ImageLimits {
         .with_max_source_side(8192)
         .with_max_source_pixels(50_000_000)
         .with_max_source_alloc(256 * 1024 * 1024)
+        .with_gpu_only(!rune::is_headless())
 }
 
 /// What a failed decode may log. Rune's messages for an image given as bytes name a format, a size,
@@ -284,6 +287,7 @@ struct PendingImage {
 struct DeferredImage {
     account: AccountId,
     url: String,
+    slot: zui::MediaSlot,
     /// The file, unless it can be read from the image cache again.
     fallback_bytes: Option<Vec<u8>>,
 }
@@ -415,6 +419,8 @@ pub struct AppHost {
     tray: Box<dyn TrayController>,
     /// Display math renders for this window.
     math: zui::MathClient,
+    /// Whether the view held any display math block at the last poll.
+    had_math: bool,
     /// Whether the main window is focused, as reported by the window system.
     window_focused: bool,
     /// How long seen messages wait before they are marked read.
@@ -574,7 +580,7 @@ fn stored_to_view(m: &StoredMessage, realm_url: &str) -> MessageView {
         sender_name: m.sender_name.clone(),
         timestamp: m.timestamp,
         conversation: m.conversation.clone(),
-        body: zrender::parse_zulip_html(&m.content_html, realm_url),
+        body: Arc::new(zrender::parse_zulip_html(&m.content_html, realm_url)),
         flags,
         widget: zmodel::replay_submessages(&submessages),
         last_edit_timestamp: m.last_edit_timestamp,
@@ -593,12 +599,24 @@ fn stored_submessage(s: SubmessageDto) -> StoredSubmessage {
     }
 }
 
-/// Server messages as cache rows. Messages the model cannot place in a Conversation are
-/// skipped.
-fn stored_rows(messages: &[MessageDto], realm_url: &str) -> Vec<StoredMessage> {
+/// Server messages as cache rows, reusing pre-parsed `views` matched by ID when present.
+/// Messages the model cannot place in a Conversation are skipped.
+fn stored_rows(
+    messages: &[MessageDto],
+    views: &[MessageView],
+    realm_url: &str,
+) -> Vec<StoredMessage> {
+    let mut view_at = 0;
     messages
         .iter()
         .filter_map(|dto| {
+            let id = MessageId(dto.id);
+            if let Some(offset) = views[view_at..].iter().position(|v| v.id == id) {
+                view_at += offset;
+                let view = &views[view_at];
+                view_at += 1;
+                return Some(StoredMessage::from_view(view, dto.content.clone()));
+            }
             MessageView::from_dto(dto, realm_url)
                 .map(|view| StoredMessage::from_view(&view, dto.content.clone()))
         })
@@ -967,7 +985,9 @@ fn notification_senders(fx: &[Effect]) -> BTreeMap<(AccountId, MessageId), Strin
     }
     fx.iter()
         .filter_map(|e| match e {
-            Effect::PersistMessages { account, messages } => Some((account, messages)),
+            Effect::PersistMessages {
+                account, messages, ..
+            } => Some((account, messages)),
             _ => None,
         })
         .flat_map(|(account, messages)| {
@@ -1018,6 +1038,7 @@ impl AppHost {
             notifier: Arc::new(MemoryNotifier::new()),
             tray: Box::new(MemoryTrayController::new()),
             math: zui::MathClient::default(),
+            had_math: false,
             window_focused: false,
             seen_debounce: DEFAULT_SEEN_DEBOUNCE,
             pending_seen: None,
@@ -1774,6 +1795,11 @@ impl AppHost {
         } else if acted {
             self.view.sync_composer_from_app_state(&self.app_state);
         }
+        let has_math = self.view.has_display_math();
+        if self.had_math && !has_math {
+            self.math.rest();
+        }
+        self.had_math = has_math;
         if std::mem::take(&mut self.recheck_seen) {
             self.view.recheck_visible_rows();
         }
@@ -2127,6 +2153,10 @@ impl AppHost {
                     return;
                 };
                 let for_view = res.media_inflight.remove(&url);
+                let slot = res
+                    .media_slots
+                    .remove(&url)
+                    .unwrap_or(zui::MediaSlot::BlockImage);
                 let for_icon = res.icon.is_requested(&url);
                 match result {
                     Ok(bytes) => {
@@ -2152,7 +2182,7 @@ impl AppHost {
                         }
                         // The view has no use for a logo that no message shows.
                         if for_view || !for_icon {
-                            self.decode_media(&id, url, bytes, cached_on_disk);
+                            self.decode_media_for_slot(&id, url, slot, bytes, cached_on_disk);
                         }
                     }
                     Err(err) => {
@@ -2748,13 +2778,18 @@ impl AppHost {
                 Effect::FetchMedia { account, url } => {
                     self.send_command(&account, SyncCommand::FetchMedia { url });
                 }
-                Effect::PersistMessages { account, messages } => {
-                    self.persist_messages(&account, &messages);
+                Effect::PersistMessages {
+                    account,
+                    messages,
+                    views,
+                } => {
+                    self.persist_messages(&account, &messages, &views);
                 }
                 Effect::ReconcileCachedMessages {
                     account,
                     conversation,
                     messages,
+                    views,
                     found_oldest,
                     found_newest,
                     keep_live_ids,
@@ -2766,7 +2801,7 @@ impl AppHost {
                     else {
                         continue;
                     };
-                    let rows = stored_rows(&messages, &realm_url);
+                    let rows = stored_rows(&messages, &views, &realm_url);
                     self.with_store(&account, "reconcile cached messages", |store| {
                         store.reconcile_conversation_messages(
                             &conversation,
@@ -3167,11 +3202,11 @@ impl AppHost {
         }
     }
 
-    fn persist_messages(&mut self, id: &AccountId, messages: &[MessageDto]) {
+    fn persist_messages(&mut self, id: &AccountId, messages: &[MessageDto], views: &[MessageView]) {
         let Some(realm_url) = self.app_state.account(id).map(|a| a.realm_url.clone()) else {
             return;
         };
-        let rows = stored_rows(messages, &realm_url);
+        let rows = stored_rows(messages, views, &realm_url);
         self.with_store(id, "cache messages", |store| store.upsert_messages(&rows));
     }
 
@@ -4004,7 +4039,19 @@ impl AppHost {
     /// Large images go one at a time, because each can take hundreds of megabytes while it is
     /// decoded. The others wait in `deferred_large_images`, as their URL alone when `cached_on_disk`
     /// says that the file can be read again.
+    #[cfg(test)]
     fn decode_media(&mut self, id: &AccountId, url: String, bytes: Vec<u8>, cached_on_disk: bool) {
+        self.decode_media_for_slot(id, url, zui::MediaSlot::BlockImage, bytes, cached_on_disk);
+    }
+
+    fn decode_media_for_slot(
+        &mut self,
+        id: &AccountId,
+        url: String,
+        slot: zui::MediaSlot,
+        bytes: Vec<u8>,
+        cached_on_disk: bool,
+    ) {
         if self.app_state.active_account.as_ref() != Some(id) {
             return;
         }
@@ -4015,7 +4062,7 @@ impl AppHost {
         }
         let large = is_large_image_source(&bytes);
         if !large || !self.is_decoding_large_image() {
-            self.start_decode(id.clone(), url, bytes, large);
+            self.start_decode(id.clone(), url, slot, bytes, large);
             return;
         }
         if self.is_deferred(id, &url) {
@@ -4038,6 +4085,7 @@ impl AppHost {
         self.deferred_large_images.push_back(DeferredImage {
             account: id.clone(),
             url,
+            slot,
             fallback_bytes,
         });
     }
@@ -4052,13 +4100,21 @@ impl AppHost {
             .any(|d| d.account == *id && d.url == url)
     }
 
-    fn start_decode(&mut self, account: AccountId, url: String, bytes: Vec<u8>, large: bool) {
+    fn start_decode(
+        &mut self,
+        account: AccountId,
+        url: String,
+        slot: zui::MediaSlot,
+        bytes: Vec<u8>,
+        large: bool,
+    ) {
         if let Some(cache) = &self.image_cache {
             let bytes = trim_png_trailing_bytes(sanitize_jpeg_empty_dht(bytes));
-            let image = cache.load_scaled_with_limits(
+            let image = cache.load_resized_with_limits(
                 bytes,
-                MEDIA_SIDE_PT,
+                slot.max_pt(),
                 MEDIA_SCALE,
+                rune::SurfaceFit::Fit,
                 scaled_image_limits(),
             );
             self.pending_images.push(PendingImage {
@@ -4085,7 +4141,7 @@ impl AppHost {
             });
             match bytes {
                 Some(bytes) => {
-                    self.start_decode(next.account, next.url, bytes, true);
+                    self.start_decode(next.account, next.url, next.slot, bytes, true);
                     // A decode that is over at once wakes nobody.
                     let done = |p: &PendingImage| p.image.is_ready() || p.image.error().is_some();
                     if self.pending_images.last().is_some_and(done) {
@@ -4114,7 +4170,7 @@ impl AppHost {
         let mut allowed_avatars = None;
         let shown_avatars: BTreeSet<String> =
             self.view.dm_inbox_avatar_urls().into_iter().collect();
-        for url in self.view.referenced_media_urls() {
+        for (url, slot) in self.view.referenced_media_slots() {
             let Some(res) = self.accounts.get(&id) else {
                 return;
             };
@@ -4168,7 +4224,7 @@ impl AppHost {
             match res.media.get(&url) {
                 Ok(Some(bytes)) => {
                     self.view.clear_media_placeholder(&url);
-                    self.decode_media(&id, url, bytes, true);
+                    self.decode_media_for_slot(&id, url, slot, bytes, true);
                     continue;
                 }
                 Ok(None) => {}
@@ -4182,14 +4238,15 @@ impl AppHost {
             // It may have had another caption, before its emoji was added or a new sign-in.
             self.view.clear_media_placeholder(&url);
             if res.supervisor.is_some() {
-                fetches.push((url, command));
+                fetches.push((url, slot, command));
             }
         }
-        for (url, command) in fetches {
+        for (url, slot, command) in fetches {
             // A command that was not sent never reports back, so it must not count as in flight.
             if self.send_command(&id, command)
                 && let Some(res) = self.accounts.get_mut(&id)
             {
+                res.media_slots.insert(url.clone(), slot);
                 res.media_inflight.insert(url);
             }
         }
@@ -4769,6 +4826,7 @@ mod tests {
             Effect::PersistMessages {
                 account: id.clone(),
                 messages: vec![dto(9, "Mock Friend")],
+                views: Vec::new(),
             },
         ]);
         let dm = ConversationKey::direct_message([UserId(10), UserId(11)]);
@@ -5515,7 +5573,7 @@ mod tests {
                 sender_name: "Mock Friend".to_owned(),
                 timestamp: 1_797_758_100,
                 conversation: conv.clone(),
-                body: zrender::parse_zulip_html(&html, realm.as_str()),
+                body: Arc::new(zrender::parse_zulip_html(&html, realm.as_str())),
                 flags: vec!["read".to_owned()],
                 widget: None,
                 last_edit_timestamp: None,
@@ -5723,7 +5781,8 @@ mod tests {
             let mut m = media_host()?;
             let (a, b, upload) = (m.a.clone(), m.b.clone(), m.upload.clone());
             // An image on its own has a placeholder. One in a line of text is only a label.
-            m.host.view.conversation.messages[0].body.blocks = vec![zrender::Block::Image {
+            Arc::make_mut(&mut m.host.view.conversation.messages[0].body).blocks =
+                vec![zrender::Block::Image {
                 src: upload.clone(),
                 href: None,
                 alt: String::new(),
@@ -5856,7 +5915,7 @@ mod tests {
         );
         let mut m = media_host()?;
         let a = m.a.clone();
-        let body = zrender::parse_zulip_html(&html, m.realm.as_str());
+        let body = Arc::new(zrender::parse_zulip_html(&html, m.realm.as_str()));
         for acct in &mut m.host.app_state.accounts {
             if let Some(message) = acct.messages.get_mut(MessageId(1)) {
                 message.body = body.clone();
@@ -6390,6 +6449,33 @@ mod tests {
         assert!(m.host.view.media.contains_key(&foreign));
         assert_eq!(m.res(&a).media_failed.len(), 2);
         assert!(m.host.media_dirty, "the next poll requests it again");
+        Ok(())
+    }
+
+    #[test]
+    fn decode_media_for_slot_bounds_avatar_and_emoji_pixels()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        let big = bmp(42, 400, 400);
+        for (url, slot, max_px) in [
+            ("https://chat.zune.test/avatar.bmp", zui::MediaSlot::Avatar, 72u32),
+            ("https://chat.zune.test/emoji.bmp", zui::MediaSlot::Emoji, 40u32),
+        ] {
+            m.host
+                .decode_media_for_slot(&a, url.to_owned(), slot, big.clone(), false);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !m.host.view.media.contains_key(url) {
+                assert!(Instant::now() < deadline, "{url} did not decode");
+                m.host.poll_once();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let size = m.host.view.media[url].size();
+            assert!(
+                size.0 <= max_px && size.1 <= max_px,
+                "{slot:?} decoded to {size:?}, expected <= {max_px}"
+            );
+        }
         Ok(())
     }
 

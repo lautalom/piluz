@@ -102,9 +102,9 @@ fn reactions(n: u64) -> Vec<ReactionPill> {
 /// The demo window with its open Topic replaced by [`MESSAGES`] rows.
 fn state() -> PiluzViewState {
     let mut view = PiluzViewState::demo_daily_driver();
-    let docs: Vec<RenderDoc> = BODIES
+    let docs: Vec<std::sync::Arc<RenderDoc>> = BODIES
         .iter()
-        .map(|html| zrender::parse_zulip_html(html, REALM))
+        .map(|html| std::sync::Arc::new(zrender::parse_zulip_html(html, REALM)))
         .collect();
     let conv = ConversationKey::channel_topic(CHANNEL, TOPIC);
     let label = format!("#general › {TOPIC}");

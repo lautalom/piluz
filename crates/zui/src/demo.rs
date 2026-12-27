@@ -4,6 +4,8 @@
 //! Organizations, starred messages, mentions, and display math. The Inbox variants add presence,
 //! Direct Message previews, avatars, and Organization logos.
 
+use std::sync::Arc;
+
 use rune::Pixels;
 use rune_i18n::TimeZone;
 use zmodel::{
@@ -152,7 +154,7 @@ fn message(
         sender_name: sender.1.to_owned(),
         timestamp,
         conversation: conversation.clone(),
-        body: zrender::parse_zulip_html(html, DEMO_REALM),
+        body: Arc::new(zrender::parse_zulip_html(html, DEMO_REALM)),
         flags: Vec::new(),
         widget,
         last_edit_timestamp: None,

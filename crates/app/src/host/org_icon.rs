@@ -19,7 +19,7 @@ use super::{AppHost, MEDIA_SCALE, decode_error, scaled_image_limits};
 
 /// Logos are decoded to fit a square of this many points at [`MEDIA_SCALE`]. The Organization
 /// switcher draws them 24 points wide and crops what is not square.
-const ICON_SIDE_PT: f32 = 64.0;
+const ICON_SIDE_PT: f32 = 32.0;
 
 /// How long after a passing failure a logo is asked for again without a new connection.
 pub(super) const RETRY_AFTER: Duration = Duration::from_mins(5);

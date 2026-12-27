@@ -1323,6 +1323,16 @@ fn image_row(n: u64) -> StoredMessage {
     }
 }
 
+fn block_image_row(n: u64) -> StoredMessage {
+    let u = upload_url(n);
+    StoredMessage {
+        content_html: format!(
+            "<div class=\"message_inline_image\"><a href=\"{u}\"><img src=\"{u}\"></a></div>"
+        ),
+        ..cached_row(n, "image")
+    }
+}
+
 #[test]
 fn an_animation_counts_what_it_really_holds() {
     let data = tempfile::tempdir().expect("tempdir");
@@ -1355,13 +1365,14 @@ fn an_animation_counts_what_it_really_holds() {
 
 #[test]
 fn scrolling_back_to_a_dropped_image_wakes_the_host_to_decode_it() {
-    // 1280 px squares take at least 6.5 MB each, so they do not all fit under the cap.
-    const N: u64 = 14;
+    // 640 px squares fit the BlockImage 2x slot and take at least 1.56 MiB each, so 45 exceed
+    // the 64 MiB cap.
+    const N: u64 = 45;
     let data = tempfile::tempdir().expect("tempdir");
-    let rows: Vec<_> = (1..=N).map(image_row).collect();
+    let rows: Vec<_> = (1..=N).map(block_image_row).collect();
     let id = offline_account(data.path(), &rows);
     let media = MediaCache::open(data.path(), &id).expect("media cache");
-    let image = gif(1280, 1);
+    let image = gif(640, 1);
     for n in 1..=N {
         media.put(&upload_url(n), &image).expect("cached");
     }
@@ -1414,7 +1425,7 @@ fn scrolling_back_to_a_dropped_image_wakes_the_host_to_decode_it() {
     // Scroll to the top. Nothing else happens: no event, no message, no input to the host.
     let (x, y) = ui.find("messages").expect("the message list");
     ui.pointer_move(x, y);
-    for _ in 0..60 {
+    for _ in 0..80 {
         ui.wheel(x, y, 400.0);
         ui.frame(1.0 / 60.0);
     }
@@ -1697,7 +1708,7 @@ fn jpeg_photo(width: u32, height: u32) -> Vec<u8> {
 fn a_24_megapixel_photo_is_scaled_down_and_shown() {
     for (kind, photo) in [("PNG", png_photo()), ("JPEG", jpeg_photo(WIDTH, HEIGHT))] {
         let data = tempfile::tempdir().expect("tempdir");
-        let id = offline_account(data.path(), &[image_row(1)]);
+        let id = offline_account(data.path(), &[block_image_row(1)]);
         let media = MediaCache::open(data.path(), &id).expect("media cache");
         media.put(&upload_url(1), &photo).expect("cached");
 
