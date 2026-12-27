@@ -4,6 +4,8 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-27
+
 ### Added
 
 - An Organization switcher at the top of the sidebar. It lists every signed-in Organization with its unread count and has "Add organization" and "Remove". `Cmd/Ctrl+Shift+O`, or `o` outside a text field, opens it. `Cmd/Ctrl+1` to `9` still switch directly.
