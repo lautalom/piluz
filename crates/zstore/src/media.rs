@@ -72,15 +72,15 @@ impl MediaCache {
     /// Cached bytes for `url`, marking the entry as recently used if its mtime is stale.
     pub fn get(&self, url: &str) -> Result<Option<Vec<u8>>, StoreError> {
         let path = self.path_for(url);
-        let stale = fs::metadata(&path)
-            .and_then(|meta| meta.modified())
-            .is_ok_and(|modified| {
-                SystemTime::now()
-                    .duration_since(modified)
-                    .is_ok_and(|age| age >= MTIME_REFRESH_INTERVAL)
-            });
         match fs::read(&path) {
             Ok(bytes) => {
+                let stale = fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .is_ok_and(|modified| {
+                        SystemTime::now()
+                            .duration_since(modified)
+                            .is_ok_and(|age| age >= MTIME_REFRESH_INTERVAL)
+                    });
                 if stale && let Ok(file) = fs::File::options().append(true).open(&path) {
                     let _ = file.set_modified(SystemTime::now());
                 }
@@ -94,24 +94,21 @@ impl MediaCache {
     /// Stores `bytes` for `url`, evicting old entries only when the tracked total exceeds the budget.
     pub fn put(&self, url: &str, bytes: &[u8]) -> Result<(), StoreError> {
         let path = self.path_for(url);
+        let mut guard = self
+            .total_bytes
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         let prev_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         private::write_atomic_no_sync(&path, bytes)?;
-        let should_evict = {
-            let mut guard = self
-                .total_bytes
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            let total = match *guard {
-                Some(current) => current
-                    .saturating_sub(prev_len)
-                    .saturating_add(bytes.len() as u64),
-                None => self.size_bytes()?,
-            };
-            *guard = Some(total);
-            total > self.capacity_bytes
+        let total = match *guard {
+            Some(current) => current
+                .saturating_sub(prev_len)
+                .saturating_add(bytes.len() as u64),
+            None => self.size_bytes()?,
         };
-        if should_evict {
-            self.evict()?;
+        *guard = Some(total);
+        if total > self.capacity_bytes {
+            self.evict_locked(&mut guard)?;
         }
         Ok(())
     }
@@ -139,6 +136,14 @@ impl MediaCache {
 
     /// Removes least-recently-used files until the cache fits its budget.
     pub fn evict(&self) -> Result<(), StoreError> {
+        let mut guard = self
+            .total_bytes
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        self.evict_locked(&mut guard)
+    }
+
+    fn evict_locked(&self, tracked_total: &mut Option<u64>) -> Result<(), StoreError> {
         let mut entries = self.entries()?;
         let mut total: u64 = entries.iter().map(|(_, len, _)| len).sum();
         if total > self.capacity_bytes {
@@ -152,9 +157,7 @@ impl MediaCache {
             }
             tracing::debug!(total_bytes = total, "media cache evicted");
         }
-        if let Ok(mut guard) = self.total_bytes.lock() {
-            *guard = Some(total);
-        }
+        *tracked_total = Some(total);
         Ok(())
     }
 
@@ -273,6 +276,36 @@ mod tests {
         assert!(!dir.path().join("media").join("a1").exists());
         assert!(dir.path().join("media").join("a2").exists());
         assert_eq!(other.get("/a")?.as_deref(), Some(&b"keep"[..]));
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_puts_to_same_key_keep_tracked_total_accurate() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let cache = MediaCache::with_capacity(dir.path(), &AccountId("a1".to_owned()), 16)?;
+        std::thread::scope(|s| -> Result<(), StoreError> {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let c = cache.clone();
+                    s.spawn(move || -> Result<(), StoreError> {
+                        for _ in 0..25 {
+                            c.put("/same", b"12345678")?;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().expect("put thread panicked")?;
+            }
+            Ok(())
+        })?;
+        let tracked = *cache
+            .total_bytes
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        assert_eq!(tracked, Some(8));
+        assert_eq!(cache.size_bytes()?, 8);
         Ok(())
     }
 }

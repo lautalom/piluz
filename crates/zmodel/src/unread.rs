@@ -99,7 +99,8 @@ impl UnreadTracker {
         if let Some(&slot) = self.loc_ids.get(&loc) {
             return slot;
         }
-        let slot = u32::try_from(self.interned.len()).unwrap_or(u32::MAX);
+        let slot =
+            u32::try_from(self.interned.len()).expect("unread location interner overflowed u32");
         self.interned.push(loc.clone());
         self.loc_ids.insert(loc, slot);
         slot
