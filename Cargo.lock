@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "reqwest",
  "rune",
@@ -2633,7 +2633,7 @@ dependencies = [
 
 [[package]]
 name = "zapi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "getrandom 0.4.4",
  "reqwest",
@@ -2708,7 +2708,7 @@ dependencies = [
 
 [[package]]
 name = "zfixture"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "thiserror",
@@ -2724,7 +2724,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zmock"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2737,7 +2737,7 @@ dependencies = [
 
 [[package]]
 name = "zmodel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2748,7 +2748,7 @@ dependencies = [
 
 [[package]]
 name = "zplatform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rune-notify",
  "rune-shell",
@@ -2765,7 +2765,7 @@ dependencies = [
 
 [[package]]
 name = "zrender"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "html5gum",
  "serde",
@@ -2774,7 +2774,7 @@ dependencies = [
 
 [[package]]
 name = "zstore"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rusqlite",
  "serde",
@@ -2787,7 +2787,7 @@ dependencies = [
 
 [[package]]
 name = "zsync"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "thiserror",
  "tokio",
@@ -2799,7 +2799,7 @@ dependencies = [
 
 [[package]]
 name = "zui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rune",
  "rune-i18n",
