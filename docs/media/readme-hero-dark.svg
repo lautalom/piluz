@@ -29,11 +29,11 @@
   <!-- Measured badges (README.md, Linux x86_64) -->
   <g transform="translate(254, 224)" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="14" font-weight="600" fill="#D5DCE8">
     <rect x="0" y="0" width="118" height="32" rx="16" fill="#161B26" stroke="#2B3345"/>
-    <text x="59" y="21" text-anchor="middle">46.66 MiB</text>
+    <text x="59" y="21" text-anchor="middle">37.46 MiB</text>
     <rect x="130" y="0" width="150" height="32" rx="16" fill="#161B26" stroke="#2B3345"/>
-    <text x="205" y="21" text-anchor="middle">82.12 MiB RAM</text>
+    <text x="205" y="21" text-anchor="middle">76.88 MiB RAM</text>
     <rect x="292" y="0" width="146" height="32" rx="16" fill="#161B26" stroke="#2B3345"/>
-    <text x="365" y="21" text-anchor="middle">36.8 ms launch</text>
+    <text x="365" y="21" text-anchor="middle">26.7 ms launch</text>
     <rect x="450" y="0" width="116" height="32" rx="16" fill="#161B26" stroke="#2B3345"/>
     <text x="508" y="21" text-anchor="middle">1 process</text>
   </g>

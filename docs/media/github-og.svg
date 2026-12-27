@@ -32,15 +32,15 @@
   <line x1="86" y1="452" x2="1194" y2="452" stroke="#252C3B" stroke-width="1.5"/>
 
   <g transform="translate(86, 496)">
-    <text x="0" y="28" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="40" font-weight="700" fill="#5C7CFA">46.66 MiB</text>
+    <text x="0" y="28" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="40" font-weight="700" fill="#5C7CFA">37.46 MiB</text>
     <text x="0" y="62" font-family="Inter, 'Liberation Sans', 'DejaVu Sans', sans-serif" font-size="18" fill="#8C95A6">vs 306.26 MiB Zulip Desktop</text>
   </g>
   <g transform="translate(476, 496)">
-    <text x="0" y="28" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="40" font-weight="700" fill="#38D9A9">82.12 MiB</text>
+    <text x="0" y="28" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="40" font-weight="700" fill="#38D9A9">76.88 MiB</text>
     <text x="0" y="62" font-family="Inter, 'Liberation Sans', 'DejaVu Sans', sans-serif" font-size="18" fill="#8C95A6">connected PSS vs 384.96 MiB</text>
   </g>
   <g transform="translate(866, 496)">
-    <text x="0" y="28" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="40" font-weight="700" fill="#A5F3FC">36.8 ms</text>
+    <text x="0" y="28" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="40" font-weight="700" fill="#A5F3FC">26.7 ms</text>
     <text x="0" y="62" font-family="Inter, 'Liberation Sans', 'DejaVu Sans', sans-serif" font-size="18" fill="#8C95A6">launch · 1 process vs 10</text>
   </g>
 </svg>

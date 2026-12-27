@@ -26,8 +26,8 @@
   <text x="72" y="294" font-family="Inter, 'Liberation Sans', 'DejaVu Sans', sans-serif" font-size="52" font-weight="700" letter-spacing="-1.4" fill="#EEF1F6">Zulip desktop,</text>
   <text x="72" y="354" font-family="Inter, 'Liberation Sans', 'DejaVu Sans', sans-serif" font-size="52" font-weight="700" letter-spacing="-1.4" fill="#A5F3FC">minus Electron.</text>
 
-  <text x="72" y="414" font-family="Inter, 'Liberation Sans', 'DejaVu Sans', sans-serif" font-size="20" fill="#A2AAB9">46.66 MiB binary · 16.38 MiB download</text>
-  <text x="72" y="446" font-family="Inter, 'Liberation Sans', 'DejaVu Sans', sans-serif" font-size="20" fill="#A2AAB9">82.12 MiB RAM · 36.8 ms launch · 1 process</text>
+  <text x="72" y="414" font-family="Inter, 'Liberation Sans', 'DejaVu Sans', sans-serif" font-size="20" fill="#A2AAB9">37.46 MiB installed · 14.58 MiB download</text>
+  <text x="72" y="446" font-family="Inter, 'Liberation Sans', 'DejaVu Sans', sans-serif" font-size="20" fill="#A2AAB9">76.88 MiB RAM · 26.7 ms launch · 1 process</text>
 
   <g transform="translate(72, 490)" font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="15" font-weight="600" fill="#D5DCE8">
     <rect x="0" y="0" width="144" height="36" rx="18" fill="#161B26" stroke="#2D3547"/>

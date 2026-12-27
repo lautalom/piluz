@@ -6810,9 +6810,10 @@ mod tests {
                     message: "HTTP 404".to_owned(),
                 })
             };
-            m.host
-                .events_tx
-                .send(HostEvent::Sync(a.clone(), SyncSignal::MediaFetched { url, result }))?;
+            m.host.events_tx.send(HostEvent::Sync(
+                a.clone(),
+                SyncSignal::MediaFetched { url, result },
+            ))?;
             assert!(m.host.poll_once());
             assert!(!m.host.view.org_icons.contains_key(&a));
         }

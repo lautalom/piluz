@@ -178,7 +178,9 @@ impl AppHost {
     /// the view.
     pub(super) fn org_icon_failed(&mut self, id: &AccountId, kind: MediaFetchErrorKind) -> bool {
         let (step, removed) = match kind {
-            MediaFetchErrorKind::Permanent => (Step::Failed, self.view.org_icons.remove(id).is_some()),
+            MediaFetchErrorKind::Permanent => {
+                (Step::Failed, self.view.org_icons.remove(id).is_some())
+            }
             MediaFetchErrorKind::Transient => (Step::Waiting(Instant::now()), false),
         };
         self.set_org_icon_step(id, step);

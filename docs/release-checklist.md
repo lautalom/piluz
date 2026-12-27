@@ -69,15 +69,15 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
   | Windows x86_64 (`80fcdeb`, unsigned) | 47,499,264 | `.zip` 21,066,702, `.tar.zst` 16,296,481 | not recorded |
 
   The Linux files were built locally with Rust 1.100.1. CI built `80fcdeb` with 1.99.1: 48,379,136 for the Linux binary and 43,579,952 for the macOS one. The Windows files are from CI.
-- [x] Record the installed size and connected memory next to Zulip desktop on Linux x86_64 (2026-12-25). Piluz is `fc72292`; Zulip desktop is the AUR package `zulip-desktop 5.14.3-1` with the `electron45-bin 45.8.2-1` it runs on:
+- [x] Record the installed size and connected memory next to Zulip desktop on Linux x86_64 (updated 2026-12-27). Piluz is `5f672ce` (with Rune `cpu-boot` enabled); Zulip desktop is the 2026-12-25 baseline from the AUR package `zulip-desktop 5.14.3-1` running on `electron45-bin 45.8.2-1`:
 
-  | | Piluz `fc72292` | Zulip desktop `v5.14.3` |
+  | | Piluz `5f672ce` | Zulip desktop `v5.14.3` |
   |---|---|---|
-  | Installed | 46.66 MiB unpacked, of which the binary is 46.58 MiB | 306.26 MiB: `zulip-desktop` 12.12 MiB and `electron45-bin` 294.14 MiB (284.89 MiB in total without `chromedriver`) |
-  | Archive | `.tar.zst` 16.38 MiB | see the table above |
-  | Connected memory (PSS, all processes) | 82.12 MiB | 384.96 MiB |
+  | Installed | 37.46 MiB unpacked, of which the binary is 37.37 MiB | 306.26 MiB: `zulip-desktop` 12.12 MiB and `electron45-bin` 294.14 MiB (284.89 MiB in total without `chromedriver`) |
+  | Archive | `.tar.zst` 14.58 MiB | see the table above |
+  | Connected memory (PSS, all processes) | 76.88 MiB | 384.96 MiB |
 
-  Both apps were signed in to the same Docker Zulip `13.5-0` server, in headless Sway with GPU rendering. Piluz showed a Conversation with 2 messages and Zulip desktop its Inbox. On macOS only the download sizes of Zulip desktop are recorded, in the first table; its installed size is not measured.
+  Both apps were signed in to the same Docker Zulip `13.5-0` server, in headless Sway with GPU rendering. Piluz showed a Conversation with 18 messages and Zulip desktop its Inbox. On macOS only the download sizes of Zulip desktop are recorded, in the first table; its installed size is not measured.
 - [x] Download the artifacts and run `sha256sum -c SHA256SUMS.txt` (2026-12-26, `sha256sum --ignore-missing -c SHA256SUMS.txt` passed for `latest.json` and `piluz-0.1.0-linux-x86_64.tar.zst`).
 - [x] Add the repository URL to `README.md` (2026-12-26).
 - [x] Confirm `https://piluz.app`, `https://github.com/lautalom/piluz/releases`, and `https://github.com/lautalom/piluz/issues` load signed out, and run `appstreamcli validate packaging/linux/app.piluz.client.metainfo.xml` without `--no-net` (2026-12-26, all returned HTTP 200 and `appstreamcli validate` exited 0).
