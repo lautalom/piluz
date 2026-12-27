@@ -1036,6 +1036,7 @@ pub struct PiluzViewState {
     /// The catalog locale the views draw in, `"en"` by default. Set it with
     /// [`PiluzViewState::set_locale`]; an unknown value draws in English.
     pub locale: String,
+    tr_cached: Tr,
     /// A "Check server" click waiting for `app` to fetch the server's sign-in methods.
     pub pending_sso_check: Option<PendingSsoCheck>,
     /// A browser sign-in waiting for `app` to open its login URL.
@@ -1140,6 +1141,7 @@ impl Default for PiluzViewState {
             visible_rows_moved: false,
             pending_scroll_anchor: None,
             locale: DEFAULT_LOCALE.to_owned(),
+            tr_cached: Tr::new(DEFAULT_LOCALE),
             pending_sso_check: None,
             pending_sso_start: None,
             pending_sso_cancel: false,
@@ -1462,6 +1464,7 @@ impl PiluzViewState {
         let id = i18n::resolve_locale(locale);
         if self.locale != id {
             self.locale = id.to_owned();
+            self.tr_cached = Tr::new(id);
             self.messages_version = self.messages_version.wrapping_add(1);
         }
     }
@@ -1478,7 +1481,11 @@ impl PiluzViewState {
     }
 
     pub(crate) fn tr(&self) -> Tr {
-        Tr::new(&self.locale)
+        if self.tr_cached.matches(&self.locale) {
+            self.tr_cached
+        } else {
+            Tr::new(&self.locale)
+        }
     }
 
     /// Re-projects `app` into the model-derived fields. UI-local state (spoilers, collapsed
@@ -1613,7 +1620,7 @@ impl PiluzViewState {
         {
             self.confirm_delete = None;
         }
-        self.sync_composer_inner(app, true);
+        self.sync_composer_inner(app, false);
         // After the composer, which clears the search when the Organization changed.
         self.refresh_dm_inbox();
         self.prune_media();
@@ -1864,29 +1871,14 @@ impl PiluzViewState {
         } else {
             full
         };
-        let ids: Vec<_> = range
-            .filter_map(|i| self.conversation.messages.get(i - 1))
-            .filter(|m| !m.is_foreign())
-            .map(|m| m.id)
-            .collect();
-        self.note_seen(ids)
-    }
-
-    /// Queues unread messages among `ids` for [`PiluzViewState::drain_seen_messages`], each
-    /// once, when auto-mark-read is on. Returns whether any was newly queued.
-    pub(crate) fn note_seen(&mut self, ids: impl IntoIterator<Item = MessageId>) -> bool {
-        if !self.auto_mark_read {
-            return false;
-        }
         let before = self.pending_seen_messages.len();
-        for id in ids {
-            let unread = self
-                .conversation
-                .messages
-                .iter()
-                .any(|m| m.is_own(id) && m.unread);
-            if unread && !self.pending_seen_messages.contains(&id) {
-                self.pending_seen_messages.push(id);
+        for i in range {
+            if let Some(m) = self.conversation.messages.get(i - 1)
+                && !m.is_foreign()
+                && m.unread
+                && !self.pending_seen_messages.contains(&m.id)
+            {
+                self.pending_seen_messages.push(m.id);
             }
         }
         self.pending_seen_messages.len() > before
@@ -2151,6 +2143,22 @@ impl PiluzViewState {
             }
         }
         true
+    }
+
+    /// The placeholder reason recorded for `url`, if any.
+    pub fn media_placeholder(&self, url: &str) -> Option<MediaPlaceholder> {
+        self.media_placeholders.get(url).copied()
+    }
+
+    /// Clears all [`MediaPlaceholder::External`] entries so newly authorized emoji or avatar URLs
+    /// are checked again on the next media pass.
+    pub fn clear_external_media_placeholders(&mut self) {
+        let before = self.media_placeholders.len();
+        self.media_placeholders
+            .retain(|_, kind| *kind != MediaPlaceholder::External);
+        if self.media_placeholders.len() != before {
+            self.messages_version = self.messages_version.wrapping_add(1);
+        }
     }
 
     /// Has the placeholder of the image at `url` say why it does not load. Bumps

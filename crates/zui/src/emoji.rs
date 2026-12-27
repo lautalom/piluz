@@ -239,26 +239,39 @@ fn match_rank(name: &str, query: &str) -> Option<u8> {
 /// then the built-in table order. An empty query lists custom emoji, then the table.
 pub fn search_emoji(query: &str, custom: &[CustomEmojiEntry], limit: usize) -> Vec<EmojiEntry> {
     let query = query.trim().to_lowercase();
-    let mut ranked: Vec<(u8, usize, EmojiEntry)> = Vec::new();
-    let candidates = custom
-        .iter()
-        .map(|c| EmojiEntry::Custom(c.clone()))
-        .chain(UNICODE_EMOJI.iter().map(|u| EmojiEntry::Unicode(*u)));
-    for (order, entry) in candidates.enumerate() {
+    let mut ranked: Vec<(u8, usize, bool, usize)> = Vec::new();
+    for (idx, c) in custom.iter().enumerate() {
         let rank = if query.is_empty() {
             Some(0)
         } else {
-            match_rank(entry.name(), &query)
+            match_rank(&c.name, &query)
         };
         if let Some(rank) = rank {
-            ranked.push((rank, order, entry));
+            ranked.push((rank, idx, true, idx));
         }
     }
-    ranked.sort_by_key(|(rank, order, _)| (*rank, *order));
+    let offset = custom.len();
+    for (idx, u) in UNICODE_EMOJI.iter().enumerate() {
+        let rank = if query.is_empty() {
+            Some(0)
+        } else {
+            match_rank(u.name, &query)
+        };
+        if let Some(rank) = rank {
+            ranked.push((rank, offset + idx, false, idx));
+        }
+    }
+    ranked.sort_by_key(|(rank, order, _, _)| (*rank, *order));
     ranked
         .into_iter()
         .take(limit)
-        .map(|(_, _, entry)| entry)
+        .map(|(_, _, is_custom, idx)| {
+            if is_custom {
+                EmojiEntry::Custom(custom[idx].clone())
+            } else {
+                EmojiEntry::Unicode(UNICODE_EMOJI[idx])
+            }
+        })
         .collect()
 }
 

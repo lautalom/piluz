@@ -1403,9 +1403,12 @@ impl AccountState {
 
     /// The absolute avatar URLs of every known user.
     pub fn allowed_avatar_urls(&self) -> BTreeSet<String> {
+        let Some(base) = zapi::parse_realm_url(&self.realm_url) else {
+            return BTreeSet::new();
+        };
         self.users
             .values()
-            .filter_map(|u| zapi::resolve_realm_url(&self.realm_url, u.avatar_url.as_deref()?))
+            .filter_map(|u| zapi::resolve_realm_url_with_base(&base, u.avatar_url.as_deref()?))
             .collect()
     }
 
@@ -1635,11 +1638,27 @@ impl AccountState {
         zapi::resolve_realm_url(&self.realm_url, &emoji.source_url)
     }
 
+    /// Active custom emoji paired with their resolved image URLs, parsing `realm_url` once.
+    pub fn active_custom_emoji_with_urls(
+        &self,
+    ) -> impl Iterator<Item = (&CustomEmoji, Option<String>)> {
+        let base = zapi::parse_realm_url(&self.realm_url);
+        self.active_custom_emoji().map(move |e| {
+            let url = base
+                .as_ref()
+                .and_then(|b| zapi::resolve_realm_url_with_base(b, &e.source_url));
+            (e, url)
+        })
+    }
+
     /// The absolute image URLs of every custom emoji, including deactivated ones.
     pub fn allowed_custom_emoji_urls(&self) -> BTreeSet<String> {
+        let Some(base) = zapi::parse_realm_url(&self.realm_url) else {
+            return BTreeSet::new();
+        };
         self.custom_emoji
             .iter()
-            .filter_map(|e| zapi::resolve_realm_url(&self.realm_url, &e.source_url))
+            .filter_map(|e| zapi::resolve_realm_url_with_base(&base, &e.source_url))
             .collect()
     }
 
@@ -1702,7 +1721,7 @@ impl AccountState {
             }
             for dm in recent {
                 let users = dm.user_ids.iter().copied().map(UserId).chain(me);
-                self.note_dm(
+                self.note_dm_unsorted(
                     ConversationKey::direct_message(users),
                     MessageId(dm.max_message_id),
                 );
@@ -1714,6 +1733,7 @@ impl AccountState {
             }
         }
         let Some(snapshot) = &reg.unread_msgs else {
+            self.sort_dm_conversations();
             return;
         };
         let max_id = |ids: &[u64]| ids.iter().copied().max().map(MessageId);
@@ -1738,18 +1758,24 @@ impl AccountState {
         for (key, id) in unread {
             if !self.dm_conversations.iter().any(|d| d.key == key) {
                 let preview = previews.remove(&key);
-                self.note_dm(key.clone(), id);
+                self.note_dm_unsorted(key.clone(), id);
                 if let Some(preview) = preview {
-                    self.apply_dm_preview(&key, preview);
+                    self.apply_dm_preview_unsorted(&key, preview);
                 }
             }
         }
+        self.sort_dm_conversations();
     }
 
     /// Shows `preview` for the Direct Message Conversation `key`, adding the Conversation when the
     /// list lacks it, unless a newer message is shown already. Ignored for a Channel Topic.
     pub fn apply_dm_preview(&mut self, key: &ConversationKey, preview: DmPreview) {
-        self.note_dm(key.clone(), preview.message_id);
+        self.apply_dm_preview_unsorted(key, preview);
+        self.sort_dm_conversations();
+    }
+
+    fn apply_dm_preview_unsorted(&mut self, key: &ConversationKey, preview: DmPreview) {
+        self.note_dm_unsorted(key.clone(), preview.message_id);
         if let Some(dm) = self.dm_conversations.iter_mut().find(|d| &d.key == key)
             && dm
                 .preview
@@ -1763,13 +1789,19 @@ impl AccountState {
     /// Applies previews read from the local cache, as [`AccountState::apply_dm_preview`] does.
     pub fn apply_cached_dm_previews(&mut self, previews: Vec<(ConversationKey, DmPreview)>) {
         for (key, preview) in previews {
-            self.apply_dm_preview(&key, preview);
+            self.apply_dm_preview_unsorted(&key, preview);
         }
+        self.sort_dm_conversations();
     }
 
     /// Records that the Direct Message Conversation `key` saw message `max_message_id`,
     /// keeping the list sorted most recent first.
     pub fn note_dm(&mut self, key: ConversationKey, max_message_id: MessageId) {
+        self.note_dm_unsorted(key, max_message_id);
+        self.sort_dm_conversations();
+    }
+
+    fn note_dm_unsorted(&mut self, key: ConversationKey, max_message_id: MessageId) {
         if !matches!(&key, ConversationKey::DirectMessage(users) if !users.is_empty()) {
             return;
         }
@@ -1781,6 +1813,9 @@ impl AccountState {
                 preview: None,
             }),
         }
+    }
+
+    fn sort_dm_conversations(&mut self) {
         self.dm_conversations
             .sort_by_key(|d| std::cmp::Reverse(d.max_message_id));
     }

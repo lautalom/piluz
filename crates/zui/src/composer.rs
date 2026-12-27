@@ -7,7 +7,9 @@
 //! changes or the model bumps `draft_revision`.
 
 use std::collections::BTreeMap;
+use std::collections::hash_map::DefaultHasher;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
 use rune::{
@@ -182,7 +184,7 @@ pub struct ComposerState {
     /// The model's Drafts as of `draft_revision`, kept current with the edits sent since.
     drafts: BTreeMap<DraftKey, String>,
     topic_names: BTreeMap<ChannelId, String>,
-    sources_signature: (usize, usize, usize, usize),
+    sources_signature: u64,
     /// Start byte of a trigger the user dismissed with Escape; it stays closed until the
     /// caret leaves it.
     dismissed_trigger: Option<usize>,
@@ -246,13 +248,34 @@ impl fmt::Debug for EditBoxState {
     }
 }
 
-fn sources_signature(acct: &AccountState) -> (usize, usize, usize, usize) {
-    (
-        acct.users.values().filter(|u| u.is_active).count(),
-        acct.channels.values().filter(|c| c.subscribed).count(),
-        acct.topics.values().map(Vec::len).sum(),
-        acct.active_custom_emoji().count(),
-    )
+fn sources_signature(acct: &AccountState, tr: Tr) -> u64 {
+    let mut h = DefaultHasher::new();
+    acct.id.as_str().hash(&mut h);
+    tr.id().hash(&mut h);
+    for u in acct.users.values().filter(|u| u.is_active) {
+        u.id.0.hash(&mut h);
+        u.full_name.hash(&mut h);
+    }
+    0x_feed_u16.hash(&mut h);
+    for c in acct.channels.values().filter(|c| c.subscribed) {
+        c.id.0.hash(&mut h);
+        c.name.hash(&mut h);
+    }
+    0x_cafe_u16.hash(&mut h);
+    for (id, topics) in &acct.topics {
+        id.0.hash(&mut h);
+        topics.len().hash(&mut h);
+        for t in topics {
+            t.name.hash(&mut h);
+        }
+    }
+    0x_babe_u16.hash(&mut h);
+    for e in acct.active_custom_emoji() {
+        e.id.hash(&mut h);
+        e.name.hash(&mut h);
+        e.source_url.hash(&mut h);
+    }
+    h.finish()
 }
 
 fn build_sources(acct: &AccountState, tr: Tr) -> AutocompleteSources {
@@ -276,11 +299,11 @@ fn build_sources(acct: &AccountState, tr: Tr) -> AutocompleteSources {
             .collect(),
         empty_topic: display_topic(tr, "").to_owned(),
         custom_emoji: acct
-            .active_custom_emoji()
-            .map(|e| CustomEmojiEntry {
+            .active_custom_emoji_with_urls()
+            .map(|(e, image_url)| CustomEmojiEntry {
                 id: e.id.clone(),
                 name: e.name.clone(),
-                image_url: acct.resolve_custom_emoji_url("realm_emoji", &e.id, &e.name),
+                image_url,
             })
             .collect(),
     }
@@ -677,7 +700,7 @@ impl PiluzViewState {
         if c.write_error != acct.write_error {
             c.write_error.clone_from(&acct.write_error);
         }
-        let signature = sources_signature(acct);
+        let signature = sources_signature(acct, tr);
         if rebuild_sources || account_changed || c.sources_signature != signature {
             let sources = build_sources(acct, tr);
             if c.sources != sources {
@@ -1500,4 +1523,43 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .children(topic_row)
         .child(body)
         .child(controls)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sources_signature_detects_renames_and_locale_changes() {
+        let app = crate::demo_app_state();
+        let acct = &app.accounts[0];
+        let en = Tr::new("en");
+        let es = Tr::new("es");
+        let base = sources_signature(acct, en);
+        assert_ne!(base, sources_signature(acct, es));
+
+        let mut renamed_user = acct.clone();
+        if let Some(u) = renamed_user.users.values_mut().next() {
+            u.full_name.push('!');
+        }
+        assert_ne!(base, sources_signature(&renamed_user, en));
+
+        let mut renamed_channel = acct.clone();
+        if let Some(c) = renamed_channel.channels.values_mut().next() {
+            c.name.push('!');
+        }
+        assert_ne!(base, sources_signature(&renamed_channel, en));
+
+        let mut renamed_emoji = acct.clone();
+        renamed_emoji.custom_emoji.push(zmodel::CustomEmoji {
+            id: "99".to_owned(),
+            name: "shipit".to_owned(),
+            source_url: "/user_avatars/2/emoji/99.png".to_owned(),
+            deactivated: false,
+        });
+        let with_emoji = sources_signature(&renamed_emoji, en);
+        assert_ne!(base, with_emoji);
+        renamed_emoji.custom_emoji[0].name = "shipit2".to_owned();
+        assert_ne!(with_emoji, sources_signature(&renamed_emoji, en));
+    }
 }

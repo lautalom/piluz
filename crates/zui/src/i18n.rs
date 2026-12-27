@@ -110,6 +110,28 @@ impl Tr {
         Self(resolve_index(locale))
     }
 
+    pub(crate) fn id(self) -> &'static str {
+        locales().get(self.0).map_or(DEFAULT_LOCALE, LocaleInfo::id)
+    }
+
+    pub(crate) fn matches(self, locale: &str) -> bool {
+        let locale = locale.trim();
+        if locale.is_empty() {
+            return self.0 == 0;
+        }
+        let Some(info) = locales().get(self.0) else {
+            return false;
+        };
+        let same = |a: &str| {
+            a.len() == locale.len()
+                && a.bytes().zip(locale.bytes()).all(|(x, y)| {
+                    let y = if y == b'_' { b'-' } else { y };
+                    x.eq_ignore_ascii_case(&y)
+                })
+        };
+        same(info.id()) || same(info.tag())
+    }
+
     pub(crate) fn text(self, key: Key) -> &'static str {
         I18N.text_in(self.0, key)
     }

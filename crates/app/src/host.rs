@@ -1773,10 +1773,11 @@ impl AppHost {
         }
         let (acted, text_only) = self.drain_actions();
         full |= acted && !text_only;
+        let version_before_events = self.view.messages_version;
         while let Ok(event) = self.events_rx.try_recv() {
-            self.handle_event(event);
-            full = true;
+            full |= self.handle_event(event);
         }
+        let events_touched_view = self.view.messages_version != version_before_events;
         full |= self.drain_login();
         full |= self.drain_sso();
         full |= self.drain_uploads();
@@ -1789,7 +1790,7 @@ impl AppHost {
         self.drain_open_urls();
         self.drain_open_update();
         full |= self.drain_install_update();
-        let mut changed = new_day || full || acted;
+        let mut changed = new_day || full || acted || events_touched_view;
         if full {
             self.view.sync_from_app_state(&self.app_state);
         } else if acted {
@@ -1916,32 +1917,57 @@ impl AppHost {
         }
     }
 
-    fn handle_event(&mut self, event: HostEvent) {
+    fn handle_event(&mut self, event: HostEvent) -> bool {
         match event {
             HostEvent::Sync(account, signal) => self.on_signal(account, signal),
-            HostEvent::ClientReady { account, client } => self.on_client_ready(&account, client),
+            HostEvent::ClientReady { account, client } => {
+                self.on_client_ready(&account, client);
+                true
+            }
             HostEvent::CredentialsUnavailable { account, reason } => {
                 self.on_credentials_unavailable(&account, reason);
+                true
             }
-            HostEvent::LoginSucceeded(success) => self.finish_login(*success),
+            HostEvent::LoginSucceeded(success) => {
+                self.finish_login(*success);
+                true
+            }
             HostEvent::NotificationClicked(link) => {
                 if self.handle_deep_link(&link) && self.allow_external_open && !self.offline_scene {
                     zplatform::bring_to_front();
                 }
+                true
             }
             HostEvent::RemovalFinished { account, completed } => {
                 if completed {
                     self.forget_removals(&[account]);
                 }
+                true
             }
-            HostEvent::SsoChecked(checked) => self.on_sso_checked(checked),
-            HostEvent::SchemeUpdated(update) => self.on_scheme_updated(update),
-            HostEvent::UpdateChecked(result) => self.on_update_checked(result),
-            HostEvent::UpdateStaged(result) => self.on_update_staged(result),
-            HostEvent::UpdateApplied(result) => self.on_update_applied(result),
+            HostEvent::SsoChecked(checked) => {
+                self.on_sso_checked(checked);
+                true
+            }
+            HostEvent::SchemeUpdated(update) => {
+                self.on_scheme_updated(update);
+                true
+            }
+            HostEvent::UpdateChecked(result) => {
+                self.on_update_checked(result);
+                true
+            }
+            HostEvent::UpdateStaged(result) => {
+                self.on_update_staged(result);
+                true
+            }
+            HostEvent::UpdateApplied(result) => {
+                self.on_update_applied(result);
+                true
+            }
             HostEvent::LoginFailed(reason) => {
                 tracing::info!("sign-in failed");
                 self.fail_login(reason);
+                true
             }
             HostEvent::FileRead {
                 account,
@@ -1963,7 +1989,7 @@ impl AppHost {
                             bytes,
                         };
                         if self.send_command(&account, command) {
-                            return;
+                            return true;
                         }
                         Err(OFFLINE_UPLOAD.to_owned())
                     }
@@ -1978,6 +2004,7 @@ impl AppHost {
                     filename,
                     result,
                 });
+                true
             }
         }
     }
@@ -2059,7 +2086,21 @@ impl AppHost {
         true
     }
 
-    fn on_signal(&mut self, id: AccountId, signal: SyncSignal) {
+    fn on_signal(&mut self, id: AccountId, signal: SyncSignal) -> bool {
+        let is_active = self.app_state.active_account.as_ref() == Some(&id);
+        let rail_before = (!is_active).then(|| {
+            self.app_state
+                .account(&id)
+                .map(|a| (a.unread.total_unread_count(), a.realm_name.clone()))
+        });
+        let rail_changed = |host: &Self, id: &AccountId| {
+            is_active
+                || host
+                    .app_state
+                    .account(id)
+                    .map(|a| (a.unread.total_unread_count(), a.realm_name.clone()))
+                    != rail_before.as_ref().and_then(Clone::clone)
+        };
         match signal {
             SyncSignal::Registered {
                 response,
@@ -2070,6 +2111,9 @@ impl AppHost {
                     res.last_queue_id = Some(response.queue_id.clone());
                 }
                 self.view.sign_in_required.remove(&id);
+                if is_active {
+                    self.view.clear_external_media_placeholders();
+                }
                 self.retry_media(&id);
                 let fx = reduce(
                     &mut self.app_state,
@@ -2087,9 +2131,11 @@ impl AppHost {
                     let open = acct.and_then(|a| a.active_conversation.as_ref());
                     prune_cache(&id, &res.store, open);
                 }
+                true
             }
             SyncSignal::TopicsLoaded { channel_id, topics } => {
                 self.on_topics(&id, channel_id, topics);
+                rail_changed(self, &id)
             }
             SyncSignal::HistoryLoaded {
                 conversation,
@@ -2105,6 +2151,7 @@ impl AppHost {
                     found_newest: response.found_newest,
                 });
                 self.reduce_and_save_names(&id, input);
+                rail_changed(self, &id)
             }
             SyncSignal::HistoryFailed {
                 conversation,
@@ -2112,7 +2159,8 @@ impl AppHost {
                 error,
             } => {
                 tracing::debug!(account = %id, error = %error, "history fetch failed");
-                self.history_failed(id, conversation, before_id, error);
+                self.history_failed(id.clone(), conversation, before_id, error);
+                rail_changed(self, &id)
             }
             SyncSignal::FeedFailed {
                 view,
@@ -2126,31 +2174,40 @@ impl AppHost {
                     generation,
                     error,
                 });
+                true
             }
             SyncSignal::TopicsFailed { channel_id, error } => {
                 tracing::debug!(account = %id, error = %error, "topics fetch failed");
                 self.reduce_and_run(ModelInput::TopicsFailed {
-                    account: id,
+                    account: id.clone(),
                     channel_id,
                     error,
                 });
+                rail_changed(self, &id)
             }
-            SyncSignal::Event(envelope) => self.on_event(id, envelope),
+            SyncSignal::Event(envelope) => {
+                self.on_event(id, envelope);
+                true
+            }
             SyncSignal::ConnectionState(state) => {
                 if state == ConnectionState::Connected {
                     self.retry_media(&id);
-                    self.recheck_seen |= self.app_state.active_account.as_ref() == Some(&id);
+                    self.recheck_seen |= is_active;
                 }
                 // Connecting fetches again what failed before.
                 self.reduce_and_run(ModelInput::ConnectionChanged(ConnectionChanged {
                     account: id,
                     state,
                 }));
+                true
             }
-            SyncSignal::AuthFailed(error) => self.on_auth_failed(&id, &error),
+            SyncSignal::AuthFailed(error) => {
+                self.on_auth_failed(&id, &error);
+                true
+            }
             SyncSignal::MediaFetched { url, result } => {
                 let Some(res) = self.accounts.get_mut(&id) else {
-                    return;
+                    return false;
                 };
                 let for_view = res.media_inflight.remove(&url);
                 let slot = res
@@ -2190,16 +2247,16 @@ impl AppHost {
                         if for_icon {
                             self.org_icon_failed(&id, err.kind);
                             if !for_view {
-                                return;
+                                return false;
                             }
                         }
                         let Some(res) = self.accounts.get_mut(&id) else {
-                            return;
+                            return false;
                         };
                         match err.kind {
                             MediaFetchErrorKind::Permanent => {
                                 res.media_failed.insert(url.clone());
-                                if self.app_state.active_account.as_ref() == Some(&id) {
+                                if is_active {
                                     self.view
                                         .set_media_placeholder(url, MediaPlaceholder::Unavailable);
                                 }
@@ -2210,6 +2267,7 @@ impl AppHost {
                         }
                     }
                 }
+                false
             }
             SyncSignal::QueueExpired => {
                 tracing::info!(account = %id, "event queue expired; re-registering");
@@ -2217,9 +2275,11 @@ impl AppHost {
                 if let Some(res) = self.accounts.get_mut(&id) {
                     res.forget_media_requests();
                 }
+                false
             }
             SyncSignal::Error(summary) => {
                 tracing::warn!(account = %id, error = %summary, "sync error");
+                false
             }
             SyncSignal::SendFinished { key, result } => {
                 self.reduce_and_run(ModelInput::SendFinished(SendFinished {
@@ -2227,6 +2287,7 @@ impl AppHost {
                     key,
                     result,
                 }));
+                true
             }
             SyncSignal::RawMessageLoaded { message_id, result } => {
                 self.reduce_and_run(ModelInput::RawMessageLoaded {
@@ -2234,6 +2295,7 @@ impl AppHost {
                     message_id,
                     result,
                 });
+                true
             }
             SyncSignal::EditMessageFinished { message_id, result } => {
                 self.reduce_and_run(ModelInput::EditMessageFinished {
@@ -2241,6 +2303,7 @@ impl AppHost {
                     message_id,
                     result,
                 });
+                true
             }
             SyncSignal::DeleteMessageFinished { message_id, result } => {
                 self.reduce_and_run(ModelInput::DeleteMessageFinished {
@@ -2248,6 +2311,7 @@ impl AppHost {
                     message_id,
                     result,
                 });
+                true
             }
             SyncSignal::ReactionFinished { message_id, result } => {
                 self.reduce_and_run(ModelInput::ReactionFinished {
@@ -2255,6 +2319,7 @@ impl AppHost {
                     message_id,
                     result,
                 });
+                true
             }
             SyncSignal::FileUploaded {
                 key,
@@ -2267,6 +2332,7 @@ impl AppHost {
                     filename,
                     result,
                 });
+                true
             }
             SyncSignal::FeedLoaded {
                 view,
@@ -2282,6 +2348,7 @@ impl AppHost {
                     found_newest: response.found_newest,
                 };
                 self.reduce_and_save_names(&id, input);
+                true
             }
             SyncSignal::FlagsUpdated {
                 message_ids,
@@ -2310,6 +2377,7 @@ impl AppHost {
                 if narrow {
                     self.send_next_narrow_flags(&id);
                 }
+                true
             }
             SyncSignal::UserTopicUpdated {
                 channel_id,
@@ -2324,6 +2392,7 @@ impl AppHost {
                     previous_policy,
                     result,
                 });
+                true
             }
             SyncSignal::ChannelSubscriptionFinished {
                 channel_id,
@@ -2337,6 +2406,7 @@ impl AppHost {
                     subscribed,
                     result,
                 });
+                true
             }
             SyncSignal::ChannelMuteUpdated {
                 channel_id,
@@ -2349,6 +2419,7 @@ impl AppHost {
                     previous_muted,
                     result,
                 });
+                true
             }
             SyncSignal::RecentDmsLoaded { response } => {
                 let input = ModelInput::RecentDmsLoaded {
@@ -2357,12 +2428,14 @@ impl AppHost {
                 };
                 self.reduce_and_save_names(&id, input);
                 // Conversations nobody has opened yet are in the snapshot only.
-                self.mark_snapshot_dirty(id);
+                self.mark_snapshot_dirty(id.clone());
+                rail_changed(self, &id)
             }
             // Only previews are missing then, so the user is not told.
             SyncSignal::RecentDmsFailed { error } => {
                 tracing::warn!(account = %id, error = %error, "recent DMs fetch failed");
-                self.reduce_and_run(ModelInput::RecentDmsFailed { account: id });
+                self.reduce_and_run(ModelInput::RecentDmsFailed { account: id.clone() });
+                rail_changed(self, &id)
             }
             SyncSignal::PresenceUpdated { response } => {
                 // Servers that ignore `slim_presence` key them by email address.
@@ -2371,11 +2444,33 @@ impl AppHost {
                     .into_iter()
                     .filter_map(|(key, dto)| Some((UserId(key.parse().ok()?), dto.into())))
                     .collect();
+                let (offset_before, any_presence_diff) = if is_active {
+                    match self.app_state.account(&id) {
+                        Some(acct) => (
+                            acct.server_clock_offset_secs,
+                            presences
+                                .iter()
+                                .any(|(uid, p)| acct.presence.get(uid) != Some(p)),
+                        ),
+                        None => (None, true),
+                    }
+                } else {
+                    (None, false)
+                };
                 self.reduce_and_run(ModelInput::PresenceUpdated {
-                    account: id,
+                    account: id.clone(),
                     presences,
                     server_timestamp: response.server_timestamp,
                 });
+                let offset_changed = is_active
+                    && self.app_state.account(&id).is_some_and(|acct| {
+                        match (offset_before, acct.server_clock_offset_secs) {
+                            (None, Some(_)) => true,
+                            (Some(a), Some(b)) => a.abs_diff(b) >= 1,
+                            _ => false,
+                        }
+                    });
+                is_active && (any_presence_diff || offset_changed)
             }
             SyncSignal::SubmessagePosted { message_id, result } => {
                 self.reduce_and_run(ModelInput::SubmessagePosted {
@@ -2383,6 +2478,7 @@ impl AppHost {
                     message_id,
                     result,
                 });
+                true
             }
         }
     }
@@ -2403,6 +2499,11 @@ impl AppHost {
             }
         }
         let is_realm_event = matches!(envelope.event, ZulipEvent::Realm(_));
+        let clears_external_media = self.app_state.active_account.as_ref() == Some(&id)
+            && matches!(
+                envelope.event,
+                ZulipEvent::RealmEmoji(_) | ZulipEvent::RealmUser(_)
+            );
         let fx = reduce(
             &mut self.app_state,
             ModelInput::Server(id.clone(), envelope),
@@ -2410,6 +2511,9 @@ impl AppHost {
         self.run_effects(fx);
         if is_realm_event {
             self.save_realm_icon(&id);
+        }
+        if clears_external_media {
+            self.view.clear_external_media_placeholders();
         }
         if let Some(save) = save {
             self.save_sidebar(&id, save);
@@ -3973,6 +4077,7 @@ impl AppHost {
         res.user_topics = user_topics_of(&register);
         self.accounts.insert(id.clone(), res);
         self.view.sign_in_required.remove(&id);
+        self.view.clear_external_media_placeholders();
         self.clear_pending_seen();
         reduce(
             &mut self.app_state,
@@ -4174,7 +4279,9 @@ impl AppHost {
             let Some(res) = self.accounts.get(&id) else {
                 return;
             };
-            if self.view.media.contains_key(&url) {
+            if self.view.media.contains_key(&url)
+                || self.view.media_placeholder(&url) == Some(MediaPlaceholder::External)
+            {
                 continue;
             }
             if res.media_failed.contains(&url) {
@@ -6556,6 +6663,86 @@ mod tests {
         m.res(&a).media_inflight.insert(upload);
         m.host.on_signal(a.clone(), SyncSignal::QueueExpired);
         assert!(m.res(&a).media_inflight.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn handle_event_skips_full_projection_for_media_and_unchanged_presence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        let b = m.b.clone();
+        let media_event = HostEvent::Sync(
+            a.clone(),
+            SyncSignal::MediaFetched {
+                url: m.upload.clone(),
+                result: Ok(PNG.to_vec()),
+            },
+        );
+        assert!(!m.host.handle_event(media_event));
+
+        let response = zapi::UpdatePresenceResponse {
+            presences: BTreeMap::from([(
+                "11".to_owned(),
+                zapi::UserPresenceDto {
+                    active_timestamp: Some(1_700_000_000),
+                    idle_timestamp: None,
+                },
+            )]),
+            presence_last_update_id: Some(1),
+            server_timestamp: Some(1_700_000_000.0),
+        };
+        let first = HostEvent::Sync(
+            a.clone(),
+            SyncSignal::PresenceUpdated {
+                response: response.clone(),
+            },
+        );
+        assert!(m.host.handle_event(first));
+        let unchanged = HostEvent::Sync(
+            a.clone(),
+            SyncSignal::PresenceUpdated {
+                response: response.clone(),
+            },
+        );
+        assert!(!m.host.handle_event(unchanged));
+        let inactive = HostEvent::Sync(b, SyncSignal::PresenceUpdated { response });
+        assert!(!m.host.handle_event(inactive));
+        Ok(())
+    }
+
+    #[test]
+    fn external_media_is_skipped_until_realm_emoji_updates() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        let foreign = m.foreign.clone();
+        m.host.request_media();
+        assert_eq!(
+            m.host.view.media_placeholder(&foreign),
+            Some(MediaPlaceholder::External)
+        );
+        let version = m.host.view.messages_version;
+        // Repeated request_media skips the already-marked External URL.
+        m.host.request_media();
+        assert_eq!(m.host.view.messages_version, version);
+        assert_eq!(
+            m.host.view.media_placeholder(&foreign),
+            Some(MediaPlaceholder::External)
+        );
+        // A RealmEmoji event clears External placeholders so newly added emoji are re-checked.
+        let mut fields = serde_json::Map::new();
+        fields.insert("realm_emoji".to_owned(), serde_json::json!({}));
+        let envelope = ZulipEventEnvelope {
+            id: 1,
+            event: ZulipEvent::RealmEmoji(zapi::RawEvent {
+                op: Some("update".to_owned()),
+                fields,
+            }),
+        };
+        m.host.on_event(a, envelope);
+        assert_eq!(m.host.view.media_placeholder(&foreign), None);
+        assert!(m.host.view.messages_version > version);
         Ok(())
     }
 
