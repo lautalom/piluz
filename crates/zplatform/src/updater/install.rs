@@ -370,7 +370,7 @@ mod os {
     use super::*;
 
     /// Nothing is ever installed here, so nothing was rolled back.
-    pub(super) fn last_apply_failure(_updates: &Path) -> Option<LastApplyFailure> {
+    pub(super) fn last_apply_failure(_updates: &std::path::Path) -> Option<LastApplyFailure> {
         None
     }
 
