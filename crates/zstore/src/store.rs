@@ -3175,4 +3175,319 @@ mod tests {
         assert_eq!(mode, 0o755);
         Ok(())
     }
+
+    #[test]
+    fn user_topic_policy_updates_and_deletes_match_topic_case_insensitively()
+    -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let mut snap = store.load_sidebar_snapshot()?;
+        snap.user_topics
+            .push((ChannelId(1), "release".to_owned(), VisibilityPolicy::Muted));
+        store.save_sidebar_snapshot(&snap)?;
+
+        store.upsert_user_topic_policy(ChannelId(1), "Release", VisibilityPolicy::Followed)?;
+        store.flush_drafts()?;
+        let after_update = store.load_sidebar_snapshot()?;
+        assert_eq!(
+            after_update.user_topics.len(),
+            1,
+            "{:?}",
+            after_update.user_topics
+        );
+        assert_eq!(after_update.user_topics[0].2, VisibilityPolicy::Followed);
+
+        store.upsert_user_topic_policy(ChannelId(1), "RELEASE", VisibilityPolicy::None)?;
+        store.flush_drafts()?;
+        let after_delete = store.load_sidebar_snapshot()?;
+        assert!(
+            after_delete.user_topics.is_empty(),
+            "{:?}",
+            after_delete.user_topics
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dm_meta_deduplicates_user_ids_for_coalescing_and_preview_join() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let dm_conv = ConversationKey::direct_message([UserId(1), UserId(2)]);
+        store.upsert_messages(&[text_row(10, &dm_conv, "hello dm")])?;
+        store.upsert_dm_meta(&dm(&[2, 1, 2], 10))?;
+        store.upsert_dm_meta(&dm(&[1, 2], 10))?;
+        store.flush_drafts()?;
+        let snap = store.load_sidebar_snapshot()?;
+        assert_eq!(
+            snap.dm_conversations.len(),
+            1,
+            "{:?}",
+            snap.dm_conversations
+        );
+        assert_eq!(
+            snap.dm_conversations[0].user_ids,
+            vec![UserId(1), UserId(2)]
+        );
+        let previews = store.load_dm_previews()?;
+        assert_eq!(previews.len(), 1, "{previews:?}");
+        assert_eq!(previews[0].1.message_id, MessageId(10));
+        Ok(())
+    }
+
+    #[test]
+    fn queue_replace_channel_topics_replaces_one_channel_and_coalesces_ordering()
+    -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let mut snap = store.load_sidebar_snapshot()?;
+        snap.topics.push((
+            ChannelId(1),
+            vec![TopicSummary {
+                name: "old".to_owned(),
+                max_message_id: MessageId(1),
+            }],
+        ));
+        snap.topics.push((
+            ChannelId(2),
+            vec![TopicSummary {
+                name: "keep".to_owned(),
+                max_message_id: MessageId(2),
+            }],
+        ));
+        snap.users.push(UserSummary {
+            id: UserId(1),
+            full_name: "Ada".to_owned(),
+            is_bot: false,
+            is_active: true,
+            avatar_url: None,
+        });
+        store.save_sidebar_snapshot(&snap)?;
+
+        store.upsert_topic_meta(
+            ChannelId(1),
+            &TopicSummary {
+                name: "stale".to_owned(),
+                max_message_id: MessageId(3),
+            },
+        )?;
+        store.queue_replace_channel_topics(
+            ChannelId(1),
+            vec![TopicSummary {
+                name: "t1".to_owned(),
+                max_message_id: MessageId(4),
+            }],
+        )?;
+        store.upsert_topic_meta(
+            ChannelId(1),
+            &TopicSummary {
+                name: "newer".to_owned(),
+                max_message_id: MessageId(5),
+            },
+        )?;
+        store.flush_drafts()?;
+        let loaded = store.load_sidebar_snapshot()?;
+        let ch1: Vec<&str> = loaded
+            .topics
+            .iter()
+            .find(|(c, _)| *c == ChannelId(1))
+            .map(|(_, v)| v.iter().map(|t| t.name.as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(ch1, ["newer", "t1"]);
+        assert_eq!(
+            loaded
+                .topics
+                .iter()
+                .find(|(c, _)| *c == ChannelId(2))
+                .map(|(_, v)| v.len()),
+            Some(1)
+        );
+        assert_eq!(loaded.users.len(), 1);
+
+        store.queue_replace_channel_topics(
+            ChannelId(1),
+            vec![TopicSummary {
+                name: "t2".to_owned(),
+                max_message_id: MessageId(6),
+            }],
+        )?;
+        store.remove_channel(ChannelId(1))?;
+        store.flush_drafts()?;
+        let after_remove = store.load_sidebar_snapshot()?;
+        assert!(after_remove.topics.iter().all(|(c, _)| *c != ChannelId(1)));
+        Ok(())
+    }
+
+    #[test]
+    fn fts5_stays_consistent_across_upsert_delete_reconcile_and_skips_unchanged_text()
+    -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let conv = ConversationKey::channel_topic(ChannelId(3), "fts");
+        let mut m1 = text_row(1, &conv, "alpha unique");
+        let m2 = text_row(2, &conv, "beta unique");
+        let m3 = text_row(3, &conv, "gamma unique");
+        let m4 = text_row(4, &conv, "delta unique");
+        store.upsert_messages(&[m1.clone(), m2, m3, m4])?;
+
+        let before = store.conn.total_changes();
+        m1.flags = vec!["starred".to_owned()];
+        store.upsert_messages(&[m1.clone()])?;
+        assert_eq!(store.conn.total_changes() - before, 1);
+
+        m1.plain_text = "alpha rewritten".to_owned();
+        store.upsert_messages(&[m1])?;
+        assert!(store.search_fts("unique alpha", 10)?.is_empty());
+        assert_eq!(store.search_fts("rewritten", 10)?, vec![MessageId(1)]);
+
+        store.delete_messages(&[MessageId(2)])?;
+        assert!(store.search_fts("beta", 10)?.is_empty());
+
+        store.reconcile_conversation_messages(
+            &conv,
+            &[
+                text_row(1, &conv, "alpha rewritten"),
+                text_row(4, &conv, "delta unique"),
+            ],
+            true,
+            true,
+            &[],
+        )?;
+        assert!(store.search_fts("gamma", 10)?.is_empty());
+
+        store.reconcile_conversation_range(
+            &conv,
+            &[],
+            Some(MessageId(4)),
+            Some(MessageId(5)),
+            false,
+            &[],
+        )?;
+        assert!(store.search_fts("delta", 10)?.is_empty());
+
+        store.conn.execute(
+            "INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')",
+            [],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn found_oldest_turns_false_after_delete_move_out_and_reconcile() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let other = ConversationKey::channel_topic(ChannelId(3), "other");
+        let cases = [
+            ConversationKey::channel_topic(ChannelId(3), "c1"),
+            ConversationKey::channel_topic(ChannelId(3), "c2"),
+            ConversationKey::channel_topic(ChannelId(3), "c3"),
+            ConversationKey::channel_topic(ChannelId(3), "c4"),
+        ];
+        for (i, conv) in cases.iter().enumerate() {
+            let base = (i as u64 + 1) * 100;
+            store.upsert_messages(&[
+                text_row(base + 10, conv, "first"),
+                text_row(base + 20, conv, "second"),
+            ])?;
+            store.set_conversation_found_oldest(conv, Some(MessageId(base + 10)))?;
+            assert!(store.conversation_found_oldest(conv)?);
+        }
+        store.delete_messages(&[MessageId(110)])?;
+        store.move_messages(&[MessageId(210)], &other)?;
+        store.reconcile_conversation_messages(
+            &cases[2],
+            &[text_row(320, &cases[2], "second")],
+            true,
+            true,
+            &[],
+        )?;
+        store.reconcile_conversation_range(
+            &cases[3],
+            &[],
+            None,
+            Some(MessageId(415)),
+            true,
+            &[],
+        )?;
+        for conv in &cases {
+            assert!(!store.conversation_found_oldest(conv)?, "{conv:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_queued_prune_updates_keep_conversation() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let conv_a = ConversationKey::channel_topic(ChannelId(3), "a");
+        let conv_b = ConversationKey::channel_topic(ChannelId(3), "b");
+        let mut batch = Vec::new();
+        for i in 1..=6 {
+            batch.push(text_row(i, &conv_a, "a"));
+            batch.push(text_row(10 + i, &conv_b, "b"));
+        }
+        store.upsert_messages(&batch)?;
+        store.queue_prune_old_messages(6, Some(&conv_a))?;
+        store.queue_prune_old_messages(6, Some(&conv_b))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while store.load_recent_messages(&conv_a, 20)?.len() == 6
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(store.load_recent_messages(&conv_b, 20)?.len(), 6);
+        assert!(store.load_recent_messages(&conv_a, 20)?.len() < 6);
+        Ok(())
+    }
+
+    #[test]
+    fn load_drafts_and_sidebar_snapshot_cancel_queued_prune() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let conv = ConversationKey::channel_topic(ChannelId(3), "keep");
+        let batch: Vec<_> = (1..=6).map(|i| text_row(i, &conv, "m")).collect();
+        store.upsert_messages(&batch)?;
+        store.queue_prune_old_messages(2, None)?;
+        let _ = store.load_drafts()?;
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert_eq!(store.load_recent_messages(&conv, 10)?.len(), 6);
+
+        store.upsert_user(&UserSummary {
+            id: UserId(1),
+            full_name: "Ada".to_owned(),
+            is_bot: false,
+            is_active: true,
+            avatar_url: None,
+        })?;
+        store.queue_prune_old_messages(2, None)?;
+        let _ = store.load_sidebar_snapshot()?;
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert_eq!(store.load_recent_messages(&conv, 10)?.len(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn read_paths_skip_corrupt_rows() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let conv = ConversationKey::channel_topic(ChannelId(3), "valid");
+        store.upsert_messages(&[text_row(1, &conv, "needle")])?;
+        store.save_draft_debounced(
+            &DraftKey::Conversation(conv.clone()),
+            &DraftText("ok".to_owned()),
+        )?;
+        store.flush_drafts()?;
+        store.conn.execute_batch(
+            "INSERT INTO drafts (key, text, updated_at) VALUES ('not-json', 'bad', 1);
+             INSERT INTO messages (id, conversation, sender_id, sender_name, timestamp, content_html, plain_text, flags, last_edit_timestamp)
+               VALUES (2, 'bad', 1, 'X', 2, '<p>needle</p>', 'needle', '[]', NULL);
+             INSERT INTO user_topics (channel_id, topic_name, visibility_policy) VALUES (3, 'good', 1), (3, 'bad', 99);
+             INSERT INTO dm_conversations (user_ids, max_message_id) VALUES ('[1,2]', 10), ('bad', 11);",
+        )?;
+        let drafts = store.load_drafts()?;
+        assert_eq!(drafts.len(), 1);
+        let hits = store.search_messages_fts("needle", 10)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, MessageId(1));
+        let snap = store.load_sidebar_snapshot()?;
+        assert_eq!(snap.user_topics.len(), 1);
+        assert_eq!(snap.user_topics[0].1, "good");
+        assert_eq!(snap.dm_conversations.len(), 1);
+        assert_eq!(
+            snap.dm_conversations[0].user_ids,
+            vec![UserId(1), UserId(2)]
+        );
+        Ok(())
+    }
 }

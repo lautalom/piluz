@@ -1947,6 +1947,7 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
         keep_live_ids.extend(live.iter().filter(|id| kept_ids.binary_search(id).is_err()));
         keep_live_ids.sort_unstable();
         keep_live_ids.dedup();
+        clear_found_oldest_if_missed(&mut acct.messages, &live);
         acct.detached_from_live = false;
         fx.push(Effect::ReconcileCachedMessages {
             account: h.account,
@@ -2055,13 +2056,7 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
         }
         // A message moved in after the server built the page is missing from it, and the window
         // may start later than that message.
-        let front = acct.messages.id_range().map(|(oldest, _)| oldest);
-        if live
-            .iter()
-            .any(|id| !acct.messages.contains(*id) && front.is_none_or(|front| *id < front))
-        {
-            acct.messages.set_found_oldest(false);
-        }
+        clear_found_oldest_if_missed(&mut acct.messages, &live);
         attach_if_empty(acct, fx);
     }
     if let Some(views) = persist_views {
@@ -2072,6 +2067,18 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
         });
     }
     fx.extend(save_found_oldest);
+}
+
+/// Clears `found_oldest` if `live` contains a message absent from `messages` that is older than
+/// the window's oldest message (or if the window is empty).
+fn clear_found_oldest_if_missed(messages: &mut crate::MessageWindow, live: &BTreeSet<MessageId>) {
+    let front = messages.id_range().map(|(oldest, _)| oldest);
+    if live
+        .iter()
+        .any(|id| !messages.contains(*id) && front.is_none_or(|front| *id < front))
+    {
+        messages.set_found_oldest(false);
+    }
 }
 
 /// Whether the cache has the first message of a Conversation once a page is in it, or `None` when
@@ -2902,6 +2909,11 @@ fn flags_event(
         }
         for view in &mut acct.feed_messages {
             view.set_flag(flag, true);
+        }
+        for hit in &mut acct.all_org_hits {
+            if hit.account_id == acct.id {
+                hit.message.set_flag(flag, true);
+            }
         }
     } else {
         for id in ids {
@@ -3926,6 +3938,9 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
             policy,
         } => {
             let previous_policy = acct.unread.topic_policy(channel_id, &topic);
+            if policy == previous_policy {
+                return;
+            }
             acct.policy_writes
                 .entry((channel_id, topic.to_lowercase()))
                 .or_default()
@@ -4891,6 +4906,61 @@ mod tests {
             state
                 .active()
                 .is_some_and(|a| !a.messages.is_awaiting_resync())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cached_messages_do_not_resurrect_messages_deleted_or_moved_during_resync()
+    -> Result<(), serde_json::Error> {
+        let (mut state, id) = app();
+        let conv = ConversationKey::channel_topic(ChannelId(9), "release");
+        reduce(
+            &mut state,
+            ModelInput::Ui(UiAction::OpenConversation(conv.clone())),
+        );
+        assert!(
+            state
+                .active()
+                .is_some_and(|a| a.messages.is_awaiting_resync())
+        );
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({
+                "id": 1, "type": "delete_message", "message_ids": [10],
+                "message_type": "stream", "stream_id": 9, "topic": "release"
+            }),
+        );
+        server(
+            &mut state,
+            &id,
+            serde_json::json!({
+                "id": 2, "type": "update_message", "message_id": 11, "message_ids": [11],
+                "stream_id": 9, "orig_subject": "release", "subject": "other"
+            }),
+        );
+        let cached: Vec<MessageView> = [10, 11, 12]
+            .into_iter()
+            .filter_map(|mid| {
+                let dto: MessageDto = serde_json::from_value(channel_msg(mid, "release")).ok()?;
+                MessageView::from_dto(&dto, "https://chat.zune.test/")
+            })
+            .collect();
+        reduce(
+            &mut state,
+            ModelInput::CachedMessagesLoaded(CachedMessagesLoaded {
+                account: id,
+                conversation: conv,
+                messages: cached,
+                found_oldest: true,
+            }),
+        );
+        let ids: Vec<u64> = window(&state).iter().map(|m| m.id.0).collect();
+        assert_eq!(ids, [12]);
+        assert!(
+            state.active().is_some_and(|a| !a.messages.found_oldest()),
+            "deleted message 10 must not flip found_oldest true"
         );
         Ok(())
     }

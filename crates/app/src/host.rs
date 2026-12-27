@@ -7484,4 +7484,220 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn oversized_or_unreadable_org_logos_are_refused_permanently()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for unreadable in [false, true] {
+            let mut m = media_host()?;
+            let a = m.a.clone();
+            m.supervise(&a)?;
+            let url = m.realm.join("/user_avatars/2/realm/icon.png")?.to_string();
+            if let Some(acct) = m.host.app_state.account_mut(&a) {
+                acct.realm_icon_url = Some(url.clone());
+            }
+            m.host.request_org_icons();
+            let dummy = rune::Pixels::from_rgba(1, 1, vec![0, 0, 0, 255]);
+            m.host.view.org_icons.insert(a.clone(), dummy);
+            let bytes = if unreadable {
+                b"not an image".to_vec()
+            } else {
+                large_bmp(7)
+            };
+            m.host.decode_org_icon(&a, bytes);
+            if unreadable {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while m.host.view.org_icons.contains_key(&a) && Instant::now() < deadline {
+                    m.host.poll_org_icons();
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            assert!(
+                !m.host.view.org_icons.contains_key(&a),
+                "unreadable={unreadable}"
+            );
+            assert!(m.host.pending_images.is_empty());
+            let before = m.host.sent_commands.len();
+            m.host.org_icon_retry_delay = Duration::ZERO;
+            m.host.retry_due_org_icons();
+            m.host.request_org_icons();
+            assert_eq!(
+                m.host.sent_commands.len(),
+                before,
+                "unreadable={unreadable}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn remove_account_cleans_all_per_account_ui_state_and_keeps_active_login()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let (a, b) = (m.a.clone(), m.b.clone());
+        let key = DraftKey::Conversation(ConversationKey::channel_topic(ChannelId(5), "images"));
+        for id in [&a, &b] {
+            m.host
+                .view
+                .expanded_all_topics
+                .insert(id.clone(), BTreeSet::from([ChannelId(5)]));
+            m.host.view.muted_channels_expanded.insert(id.clone(), true);
+            m.host.view.pending_uploads.push(PendingUpload {
+                account: id.clone(),
+                key: key.clone(),
+                path: PathBuf::from("a.png"),
+            });
+        }
+
+        m.host.remove_account(a.clone());
+        assert!(!m.host.view.expanded_all_topics.contains_key(&a));
+        assert!(!m.host.view.muted_channels_expanded.contains_key(&a));
+        assert!(m.host.view.pending_uploads.iter().all(|u| u.account != a));
+        assert!(m.host.view.expanded_all_topics.contains_key(&b));
+        assert!(m.host.view.muted_channels_expanded.contains_key(&b));
+        assert!(m.host.view.pending_uploads.iter().any(|u| u.account == b));
+
+        m.host.view.login.submitting = true;
+        m.host.view.login.realm_url.replace_text("chat.new.test");
+        m.host.remove_account(b);
+        assert!(m.host.view.login.open);
+        assert!(m.host.view.login.submitting);
+        assert_eq!(m.host.view.login.realm_url.text, "chat.new.test");
+        Ok(())
+    }
+
+    #[test]
+    fn presence_clock_offset_and_realm_user_media_invalidation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        let make_presence = |ts: f64| {
+            HostEvent::Sync(
+                a.clone(),
+                SyncSignal::PresenceUpdated {
+                    response: zapi::UpdatePresenceResponse {
+                        presences: BTreeMap::from([(
+                            "11".to_owned(),
+                            zapi::UserPresenceDto {
+                                active_timestamp: Some(1_700_000_000),
+                                idle_timestamp: None,
+                            },
+                        )]),
+                        presence_last_update_id: Some(1),
+                        server_timestamp: Some(ts),
+                    },
+                },
+            )
+        };
+        assert!(m.host.handle_event(make_presence(1_700_000_000.0)));
+        assert!(!m.host.handle_event(make_presence(1_700_000_000.4)));
+        assert!(m.host.handle_event(make_presence(1_700_000_005.0)));
+
+        let foreign = m.foreign.clone();
+        let upload = m.upload.clone();
+        m.host
+            .view
+            .set_media_placeholder(foreign.clone(), MediaPlaceholder::External);
+        m.host
+            .view
+            .set_media_placeholder(upload.clone(), MediaPlaceholder::Unavailable);
+        let envelope = ZulipEventEnvelope {
+            id: 2,
+            event: ZulipEvent::RealmUser(zapi::RawEvent {
+                op: Some("update".to_owned()),
+                fields: serde_json::Map::new(),
+            }),
+        };
+        m.host.on_event(a, envelope);
+        assert_eq!(m.host.view.media_placeholder(&foreign), None);
+        assert_eq!(
+            m.host.view.media_placeholder(&upload),
+            Some(MediaPlaceholder::Unavailable)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn drain_actions_after_removal_handles_stale_select_and_surviving_cross_org_open()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let (a, b) = (m.a.clone(), m.b.clone());
+        let key = m
+            .host
+            .view
+            .active_draft_key()
+            .unwrap_or_else(|| panic!("no Draft to write in"));
+        m.host.view.pending_actions = vec![
+            UiAction::RemoveAccount(a.clone()),
+            UiAction::SelectAccount(a),
+            UiAction::EditDraft {
+                key,
+                text: zmodel::DraftText("stale".to_owned()),
+            },
+        ];
+        m.host.poll_once();
+        assert!(
+            m.host
+                .app_state
+                .account(&b)
+                .is_some_and(|acct| acct.drafts.is_empty())
+        );
+
+        let mut m2 = media_host()?;
+        let (a2, b2) = (m2.a.clone(), m2.b.clone());
+        let conv = ConversationKey::channel_topic(ChannelId(5), "images");
+        m2.host.view.pending_actions = vec![
+            UiAction::RemoveAccount(a2),
+            UiAction::OpenCrossOrgConversation {
+                account: b2.clone(),
+                conversation: conv.clone(),
+            },
+        ];
+        m2.host.poll_once();
+        assert_eq!(m2.host.app_state.active_account, Some(b2.clone()));
+        assert_eq!(
+            m2.host
+                .app_state
+                .account(&b2)
+                .and_then(|acct| acct.active_conversation.as_ref()),
+            Some(&conv)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn queued_narrow_marks_roll_back_if_supervisor_drops_mid_queue()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        m.connect(&a)?;
+        for (id, channel) in [(11, 5), (12, 6), (13, 7)] {
+            m.host.app_state.accounts[0].unread.add_channel_message(
+                MessageId(id),
+                ChannelId(channel),
+                "t",
+            );
+        }
+        for channel in [5, 6, 7] {
+            let action = UiAction::MarkChannelRead(ChannelId(channel));
+            m.host.reduce_and_run(ModelInput::Ui(action));
+        }
+        assert_eq!(m.res(&a).narrow_flags.len(), 3);
+        m.res(&a).supervisor = None;
+        m.host.on_signal(
+            a.clone(),
+            SyncSignal::FlagsUpdated {
+                message_ids: Vec::new(),
+                op: FlagOp::Add,
+                flag: "read".to_owned(),
+                result: Ok(()),
+            },
+        );
+        assert!(m.res(&a).narrow_flags.is_empty());
+        assert_eq!(
+            m.host.app_state.accounts[0].unread.unread_message_ids(),
+            [MessageId(12), MessageId(13)]
+        );
+        Ok(())
+    }
 }

@@ -941,4 +941,152 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn stale_closed_or_changed_sso_checks_are_discarded() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let data = tempfile::tempdir()?;
+        let mut host = AppHost::new_offline(
+            data.path().to_path_buf(),
+            Arc::new(zplatform::MemorySecretStore::new()),
+        );
+        host.view.login.open = true;
+        host.view
+            .login
+            .realm_url
+            .replace_text("https://b.example.com");
+        host.view.login.sso_checking = true;
+        host.sso_check_generation = 2;
+
+        let methods = vec![ExternalAuthMethod {
+            name: "github".to_owned(),
+            display_name: "GitHub".to_owned(),
+            display_icon: None,
+            login_url: "/accounts/login/social/github".to_owned(),
+            signup_url: String::new(),
+        }];
+        host.on_sso_checked(SsoChecked {
+            generation: 1,
+            requested: normalize_server_url("https://b.example.com"),
+            realm: Url::parse("https://b.example.com/")?,
+            result: Ok(methods.clone()),
+        });
+        assert!(host.view.login.sso_checking);
+        assert!(host.view.login.sso_methods.is_empty());
+        assert!(host.checked_sso.is_none());
+
+        host.on_sso_checked(SsoChecked {
+            generation: 2,
+            requested: normalize_server_url("https://a.example.com"),
+            realm: Url::parse("https://a.example.com/")?,
+            result: Ok(methods.clone()),
+        });
+        assert!(!host.view.login.sso_checking);
+        assert!(host.view.login.sso_methods.is_empty());
+        assert!(host.view.login.sso_error.is_none());
+        assert!(host.checked_sso.is_none());
+
+        host.view.login.open = false;
+        host.on_sso_checked(SsoChecked {
+            generation: 2,
+            requested: normalize_server_url("https://b.example.com"),
+            realm: Url::parse("https://b.example.com/")?,
+            result: Ok(methods),
+        });
+        assert!(host.view.login.sso_methods.is_empty());
+        assert!(host.view.login.sso_error.is_none());
+        assert!(host.checked_sso.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn losing_zulip_scheme_cancels_in_flight_sso() -> Result<(), Box<dyn std::error::Error>> {
+        let data = tempfile::tempdir()?;
+        let mut host = AppHost::new_offline(
+            data.path().to_path_buf(),
+            Arc::new(zplatform::MemorySecretStore::new()),
+        );
+        host.pending_sso = Some(ActiveSsoAttempt {
+            expected_realm: Url::parse("https://chat.example.com/")?,
+            otp: SsoOtp::from_bytes([0x11; 32]),
+            method_name: "github".to_owned(),
+        });
+        host.view.login.sso_in_progress = Some("GitHub".to_owned());
+
+        host.on_scheme_updated(SchemeUpdate {
+            opted_in: false,
+            owner: Some(SchemeOwner::OtherApp),
+            message: None,
+        });
+        assert!(!host.sso_pending());
+        assert!(host.view.login.sso_in_progress.is_none());
+        assert!(!host.view.login.zulip_scheme_opted_in);
+        assert!(host.view.login.zulip_scheme_owned_by_other);
+        assert!(!host.handle_incoming_url("zulip://login?otp_encrypted_api_key=00&email=a@b.test"));
+        Ok(())
+    }
+
+    #[test]
+    fn update_check_does_not_overwrite_in_progress_install()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let data = tempfile::tempdir()?;
+        let mut host = AppHost::new_offline(
+            data.path().to_path_buf(),
+            Arc::new(zplatform::MemorySecretStore::new()),
+        );
+        let offer = |version: &str| OfferedUpdate {
+            info: UpdateInfo {
+                version: version.to_owned(),
+                notes_url: None,
+                blocked_after_rollback: false,
+            },
+            can_install: true,
+        };
+        for state in [
+            UpdateInstall::Downloading,
+            UpdateInstall::Ready,
+            UpdateInstall::Restarting,
+        ] {
+            host.view.available_update = Some(UpdateNotice {
+                version: "1.2.0".to_owned(),
+                notes_url: None,
+                install: state,
+            });
+            host.update_check_running = true;
+            host.on_update_checked(Ok(None));
+            assert!(!host.update_check_running);
+            assert_eq!(
+                host.view
+                    .available_update
+                    .as_ref()
+                    .map(|u| (u.version.as_str(), u.install)),
+                Some(("1.2.0", state))
+            );
+            host.update_check_running = true;
+            host.on_update_checked(Ok(Some(offer("2.0.0"))));
+            assert!(!host.update_check_running);
+            assert_eq!(
+                host.view
+                    .available_update
+                    .as_ref()
+                    .map(|u| (u.version.as_str(), u.install)),
+                Some(("1.2.0", state))
+            );
+        }
+
+        host.view.available_update = Some(UpdateNotice {
+            version: "1.2.0".to_owned(),
+            notes_url: None,
+            install: UpdateInstall::Available,
+        });
+        host.on_update_checked(Ok(Some(offer("2.0.0"))));
+        assert_eq!(
+            host.view
+                .available_update
+                .as_ref()
+                .map(|u| (u.version.as_str(), u.install)),
+            Some(("2.0.0", UpdateInstall::Available))
+        );
+        Ok(())
+    }
 }

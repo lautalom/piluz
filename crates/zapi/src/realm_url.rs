@@ -189,4 +189,25 @@ mod tests {
             assert_eq!(resolve_realm_url(bad_realm, "/1.png"), None, "{bad_realm}");
         }
     }
+
+    #[test]
+    fn loopback_http_realm_refuses_non_loopback_http_and_scheme_relative_hosts() {
+        let realm = "http://127.0.0.1:9991";
+        for bad in [
+            "http://evil.test/1.png",
+            "http://foo.localhost/1.png",
+            "//evil.test/1.png",
+            "http://user:pass@127.0.0.1:9991/1.png",
+        ] {
+            assert_eq!(resolve_realm_url(realm, bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            resolve_realm_url(realm, "https://cdn.zune.test/1.png").as_deref(),
+            Some("https://cdn.zune.test/1.png")
+        );
+        assert_eq!(
+            resolve_realm_url(realm, "/user_uploads/1/a.png").as_deref(),
+            Some("http://127.0.0.1:9991/user_uploads/1/a.png")
+        );
+    }
 }

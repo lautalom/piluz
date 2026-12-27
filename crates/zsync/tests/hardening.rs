@@ -752,3 +752,226 @@ async fn server_error_text_never_reaches_an_error_signal() -> TestResult {
     }
     s.stop().await
 }
+
+#[tokio::test]
+async fn topics_lane_caps_concurrency_at_four() -> TestResult {
+    let _gate = SOCKET_GATE.write().await;
+    const TOPICS_REQ: &str = "/api/v1/users/me/1/topics";
+    let server = Server::spawn(|req| async move {
+        if req.path == REGISTER {
+            (200, register_json(90))
+        } else if req.path == EVENTS {
+            idle_poll().await
+        } else if req.path.contains("/topics") {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            (
+                200,
+                r#"{"result":"success","msg":"","topics":[]}"#.to_owned(),
+            )
+        } else {
+            (200, OK.to_owned())
+        }
+    })
+    .await?;
+    let mut s = Session::start(server, 20, 100)?;
+    s.wait_for(1, is_connected).await?;
+    for _ in 0..10 {
+        s.sup.send(SyncCommand::FetchChannelTopics {
+            channel_id: zmodel::ChannelId(1),
+            allow_empty_topic_name: true,
+        })?;
+    }
+    s.wait_for(10, |sig| matches!(sig, SyncSignal::TopicsLoaded { .. }))
+        .await?;
+    let peak = s.server.most_running(TOPICS_REQ);
+    assert!(peak <= 4 && peak > 1, "peak={peak}");
+    s.stop().await
+}
+
+#[tokio::test]
+async fn channel_writes_overflow_emits_failure_signals() -> TestResult {
+    let _gate = SOCKET_GATE.write().await;
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_s = release.clone();
+    let server = Server::spawn(move |req| {
+        let release_c = release_s.clone();
+        async move {
+            if req.path == REGISTER {
+                (200, register_json(90))
+            } else if req.path == EVENTS {
+                idle_poll().await
+            } else if req.path.contains("/subscriptions") {
+                release_c.notified().await;
+                (200, OK.to_owned())
+            } else {
+                (200, OK.to_owned())
+            }
+        }
+    })
+    .await?;
+    let mut s = Session::start(server, 20, 100)?;
+    s.wait_for(1, is_connected).await?;
+    // 1 in flight + 1024 waiting fills channel_writes.
+    for _ in 0..=WAITING_CAP {
+        s.sup.send(SyncCommand::SetChannelMuted {
+            channel_id: zmodel::ChannelId(5),
+            muted: true,
+            previous_muted: false,
+        })?;
+    }
+    s.sup.send(SyncCommand::SetChannelMuted {
+        channel_id: zmodel::ChannelId(6),
+        muted: true,
+        previous_muted: false,
+    })?;
+    s.sup.send(SyncCommand::SubscribeChannel {
+        channel_id: zmodel::ChannelId(7),
+        name: "seven".to_owned(),
+    })?;
+    s.sup.send(SyncCommand::UpdateUserTopic {
+        channel_id: zmodel::ChannelId(8),
+        topic: "t".to_owned(),
+        policy: zmodel::VisibilityPolicy::Muted,
+        previous_policy: zmodel::VisibilityPolicy::None,
+    })?;
+    s.wait_for(1, |sig| {
+        matches!(sig, SyncSignal::ChannelMuteUpdated { channel_id, result: Err(_), .. } if *channel_id == zmodel::ChannelId(6))
+    })
+    .await?;
+    s.wait_for(1, |sig| {
+        matches!(sig, SyncSignal::ChannelSubscriptionFinished { channel_id, result: Err(_), .. } if *channel_id == zmodel::ChannelId(7))
+    })
+    .await?;
+    s.wait_for(1, |sig| {
+        matches!(sig, SyncSignal::UserTopicUpdated { channel_id, result: Err(_), .. } if *channel_id == zmodel::ChannelId(8))
+    })
+    .await?;
+    release.notify_waiters();
+    s.sup.send(SyncCommand::Shutdown)?;
+    while tokio::time::timeout(WAIT, s.rx.recv()).await?.is_some() {}
+    s.server.stop();
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_typing_drops_silently_when_writes_lane_is_full() -> TestResult {
+    let _gate = SOCKET_GATE.write().await;
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_s = release.clone();
+    let server = Server::spawn(move |req| {
+        let release_c = release_s.clone();
+        async move {
+            if req.path == REGISTER {
+                (200, register_json(90))
+            } else if req.path == EVENTS {
+                idle_poll().await
+            } else {
+                release_c.notified().await;
+                (200, OK.to_owned())
+            }
+        }
+    })
+    .await?;
+    let mut s = Session::start(server, 20, 100)?;
+    s.wait_for(1, is_connected).await?;
+    for n in 0..INFLIGHT_CAP + WAITING_CAP {
+        s.sup.send(mark_flags(n as u64))?;
+    }
+    s.sup.send(SyncCommand::SetTyping {
+        request: zapi::TypingRequest {
+            op: zapi::TypingOp::Start,
+            to: zapi::MessageDestination::Channel {
+                channel_id: 5,
+                topic: "t".to_owned(),
+            },
+        },
+    })?;
+    s.collect_for(Duration::from_millis(80)).await?;
+    assert_eq!(s.count(|sig| matches!(sig, SyncSignal::Error(_))), 0);
+    assert_eq!(
+        s.count(|sig| matches!(sig, SyncSignal::FlagsUpdated { result: Err(_), .. })),
+        0
+    );
+    release.notify_waiters();
+    s.sup.send(SyncCommand::Shutdown)?;
+    while tokio::time::timeout(WAIT, s.rx.recv()).await?.is_some() {}
+    s.server.stop();
+    Ok(())
+}
+
+#[tokio::test]
+async fn fetch_rate_limit_pause_survives_queue_expiry() -> TestResult {
+    let _gate = SOCKET_GATE.write().await;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let expired = Arc::new(AtomicBool::new(false));
+    let expire_now = Arc::new(tokio::sync::Notify::new());
+    let msg_hits = Arc::new(AtomicUsize::new(0));
+    let hit_times: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
+    let (expired_s, expire_s, msg_hits_s, times_s) = (
+        expired.clone(),
+        expire_now.clone(),
+        msg_hits.clone(),
+        hit_times.clone(),
+    );
+    let server = Server::spawn(move |req| {
+        let (expired_c, expire_c, msg_hits_c, times_c) = (
+            expired_s.clone(),
+            expire_s.clone(),
+            msg_hits_s.clone(),
+            times_s.clone(),
+        );
+        async move {
+            match req.path.as_str() {
+                REGISTER => (200, register_json(90)),
+                EVENTS => {
+                    if !expired_c.swap(true, Ordering::SeqCst) {
+                        expire_c.notified().await;
+                        (
+                            400,
+                            r#"{"result":"error","msg":"bad queue","code":"BAD_EVENT_QUEUE_ID"}"#
+                                .to_owned(),
+                        )
+                    } else {
+                        idle_poll().await
+                    }
+                }
+                MESSAGES => {
+                    let n = msg_hits_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    lock(&times_c).push(Instant::now());
+                    if n == 1 {
+                        (
+                            429,
+                            r#"{"result":"error","msg":"slow down","code":"RATE_LIMIT_HIT","retry-after":1}"#
+                                .to_owned(),
+                        )
+                    } else {
+                        (200, NO_MESSAGES.to_owned())
+                    }
+                }
+                _ => (200, OK.to_owned()),
+            }
+        }
+    })
+    .await?;
+    let mut s = Session::start(server, 20, 1_000)?;
+    s.wait_for(1, is_connected).await?;
+    s.sup.send(fetch_history())?;
+    s.wait_for(1, |sig| matches!(sig, SyncSignal::HistoryFailed { .. }))
+        .await?;
+    expire_now.notify_one();
+    s.wait_for(1, |sig| matches!(sig, SyncSignal::QueueExpired))
+        .await?;
+    s.wait_for(2, |sig| matches!(sig, SyncSignal::Registered { .. }))
+        .await?;
+    s.sup.send(fetch_history())?;
+    s.wait_for(1, |sig| matches!(sig, SyncSignal::HistoryLoaded { .. }))
+        .await?;
+    let times = lock(&hit_times).clone();
+    assert!(times.len() >= 2, "{times:?}");
+    assert!(
+        times[1].duration_since(times[0]) >= Duration::from_millis(400),
+        "pause did not survive QueueExpired: {:?}",
+        times[1].duration_since(times[0])
+    );
+    s.stop().await
+}

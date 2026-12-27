@@ -288,14 +288,25 @@ pub struct TypingEntry {
 }
 
 /// A custom emoji of the Organization. Deactivated ones are kept because old messages and
-/// reactions still show them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// reactions still show them. `Debug` omits `source_url`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomEmoji {
     pub id: String,
     pub name: String,
     pub source_url: String,
     #[serde(default)]
     pub deactivated: bool,
+}
+
+impl fmt::Debug for CustomEmoji {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CustomEmoji")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("has_source_url", &!self.source_url.is_empty())
+            .field("deactivated", &self.deactivated)
+            .finish()
+    }
 }
 
 impl From<RealmEmojiDto> for CustomEmoji {
@@ -1696,19 +1707,25 @@ impl AccountState {
             }
         }
         for group in &snapshot.huddles {
-            let users = group
+            let parsed: Vec<UserId> = group
                 .user_ids_string
                 .split(',')
                 .filter_map(|s| s.trim().parse().ok())
                 .map(UserId)
-                .chain(me);
+                .collect();
+            if parsed.is_empty() {
+                continue;
+            }
             if let Some(id) = max_id(&group.unread_message_ids) {
-                unread.push((ConversationKey::direct_message(users), id));
+                unread.push((
+                    ConversationKey::direct_message(parsed.into_iter().chain(me)),
+                    id,
+                ));
             }
         }
         for (key, id) in unread {
             if !self.dm_conversations.iter().any(|d| d.key == key) {
-                let preview = previews.remove(&key);
+                let preview = previews.remove(&key).filter(|p| p.message_id <= id);
                 self.note_dm_unsorted(key.clone(), id);
                 if let Some(preview) = preview {
                     self.apply_dm_preview_unsorted(&key, preview);
@@ -1802,14 +1819,23 @@ impl AccountState {
         messages: Vec<MessageView>,
         found_oldest: bool,
     ) {
-        let ids = messages
+        let same_conv = self.messages.conversation.as_ref() == Some(conversation);
+        let orig_min_id = messages
             .iter()
             .filter(|m| &m.conversation == conversation)
-            .map(|m| m.id);
-        let Some((min_id, max_id)) = ids.clone().min().zip(ids.max()) else {
+            .map(|m| m.id)
+            .min();
+        let messages: Vec<MessageView> = messages
+            .into_iter()
+            .filter(|m| {
+                &m.conversation == conversation
+                    && !(same_conv && self.messages.is_deleted_since_resync(m.id))
+            })
+            .collect();
+        let Some(max_id) = messages.iter().map(|m| m.id).max() else {
             return;
         };
-        if self.messages.conversation.as_ref() == Some(conversation) {
+        if same_conv {
             let new: Vec<MessageView> = messages
                 .into_iter()
                 .filter(|m| !self.messages.contains(m.id))
@@ -1826,7 +1852,7 @@ impl AccountState {
                 }
             }
             let front = self.messages.id_range().map(|(oldest, _)| oldest);
-            if found_oldest && front == Some(min_id) {
+            if found_oldest && orig_min_id.is_some() && front == orig_min_id {
                 self.messages.set_found_oldest(true);
             }
         }

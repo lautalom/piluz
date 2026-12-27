@@ -557,3 +557,40 @@ async fn recent_dms_cut_off_by_a_rejected_key_are_reported_as_failed() -> TestRe
     assert_eq!(s.server.presence_requests().len(), reports);
     s.stop().await
 }
+
+#[tokio::test]
+async fn planned_replacement_respects_presence_retry_after_holdback() -> TestResult {
+    let config = SyncConfig {
+        restart_reregister_delay: Duration::from_millis(20),
+        presence_poll_interval: Some(Duration::from_millis(50)),
+        ..often()
+    };
+    let started = Instant::now();
+    let mut s = Session::start(config, |server| {
+        server.push_fault_for(
+            PRESENCE,
+            Fault::RateLimit {
+                retry_after_secs: 1,
+            },
+        );
+    })
+    .await?;
+    s.faults_taken().await?;
+    // Trigger a planned replacement while the 1s holdback is still active.
+    s.server.inject_upgrade(FEATURE_LEVEL_13_5 + 1);
+    s.wait_for(2, is_registered).await?;
+    s.collect_for(Duration::from_millis(300)).await?;
+    assert!(
+        s.server.presence_requests().is_empty(),
+        "planned replacement fired presence during Retry-After holdback ({:?})",
+        started.elapsed()
+    );
+    assert_eq!(s.count(is_answer), 0);
+    s.wait_for(1, is_answer).await?;
+    assert!(
+        started.elapsed() >= Duration::from_millis(800),
+        "presence resumed before Retry-After elapsed ({:?})",
+        started.elapsed()
+    );
+    s.stop().await
+}

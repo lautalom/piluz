@@ -428,7 +428,7 @@ impl ZulipClient {
         let Ok(realm) = normalize_realm_url(realm.clone()) else {
             return false;
         };
-        if url.contains('\\') {
+        if !is_clean_url_text(url) || url.contains('\\') {
             return false;
         }
         let Ok(target) = realm.join(url) else {
@@ -1474,5 +1474,79 @@ mod tests {
             other => panic!("the proxy was contacted: {other:?}"),
         }
         Ok(())
+    }
+
+    #[test]
+    fn authorized_media_url_rejects_whitespace_and_control_characters()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let realm: Url = "https://chat.zune.test/".parse()?;
+        for bad in [
+            "/user_uploads/1\n/a.png",
+            "/user_uploads/1\r\n/a.png",
+            "/user_uploads/1\t/a.png",
+            " /user_uploads/1/a.png",
+            "/user_uploads/1/a.png ",
+            "/user_uploads/1/a\0.png",
+            "/user_uploads/1/a\x7f.png",
+        ] {
+            assert!(
+                !ZulipClient::is_authorized_media_url(&realm, bad),
+                "{bad:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn anonymous_client_rejects_fetch_authorized_bytes_without_request()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let realm: Url = format!("http://{}/", listener.local_addr()?).parse()?;
+        let client = ZulipClient::anonymous(realm)?;
+        let res = client.fetch_authorized_bytes("/user_uploads/1/a.png").await;
+        assert!(matches!(res, Err(ApiError::Unauthorized)), "{res:?}");
+        assert!(matches!(
+            listener.accept(),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn map_error_429_handles_edge_retry_after_values() {
+        let parse = |retry: serde_json::Value| {
+            let body: Option<ErrorBody> = serde_json::from_value(serde_json::json!({
+                "result": "error",
+                "msg": "rate limited",
+                "retry-after": retry
+            }))
+            .ok();
+            map_error(reqwest::StatusCode::TOO_MANY_REQUESTS, body, None)
+        };
+        assert!(matches!(
+            parse(serde_json::json!(-5.0)),
+            ApiError::RateLimited {
+                retry_after_secs: Some(0)
+            }
+        ));
+        assert!(matches!(
+            parse(serde_json::json!(1e30)),
+            ApiError::RateLimited {
+                retry_after_secs: Some(u64::MAX)
+            }
+        ));
+        assert!(matches!(
+            parse(serde_json::Value::Null),
+            ApiError::RateLimited {
+                retry_after_secs: None
+            }
+        ));
+        assert!(matches!(
+            map_error(reqwest::StatusCode::TOO_MANY_REQUESTS, None, None),
+            ApiError::RateLimited {
+                retry_after_secs: None
+            }
+        ));
     }
 }

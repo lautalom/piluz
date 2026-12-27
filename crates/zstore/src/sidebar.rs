@@ -58,7 +58,7 @@ impl SidebarWrite {
             Self::UpsertDm(dm) => put_dms(conn, std::slice::from_ref(dm)),
             Self::SetTopicPolicy(channel, topic, VisibilityPolicy::None) => {
                 conn.prepare_cached(
-                    "DELETE FROM user_topics WHERE channel_id = ?1 AND topic_name = ?2",
+                    "DELETE FROM user_topics WHERE channel_id = ?1 AND lower(topic_name) = lower(?2)",
                 )?
                 .execute(params![channel.0 as i64, topic])?;
                 Ok(())
@@ -157,10 +157,18 @@ fn put_topic_policy(
     policy: VisibilityPolicy,
 ) -> Result<(), StoreError> {
     conn.prepare_cached(
+        "DELETE FROM user_topics WHERE channel_id = ?1 AND lower(topic_name) = lower(?2)",
+    )?
+    .execute(params![channel.0 as i64, topic])?;
+    conn.prepare_cached(
         "INSERT OR REPLACE INTO user_topics (channel_id, topic_name, visibility_policy)
          VALUES (?1, ?2, ?3)",
     )?
-    .execute(params![channel.0 as i64, topic, policy.as_api()])?;
+    .execute(params![
+        channel.0 as i64,
+        topic.to_lowercase(),
+        policy.as_api()
+    ])?;
     Ok(())
 }
 
@@ -169,9 +177,10 @@ fn put_dms(conn: &Connection, dms: &[CachedDmConversation]) -> Result<(), StoreE
         "INSERT OR REPLACE INTO dm_conversations (user_ids, max_message_id) VALUES (?1, ?2)",
     )?;
     for dm in dms {
-        // The sorted list is the row's key.
+        // The sorted, deduplicated list is the row's key.
         let mut ids = dm.user_ids.clone();
         ids.sort();
+        ids.dedup();
         stmt.execute(params![
             serde_json::to_string(&ids)?,
             dm.max_message_id.0 as i64

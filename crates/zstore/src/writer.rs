@@ -191,11 +191,12 @@ impl SidebarQueue {
                 RowKey::Topic(*channel, topic.name.clone())
             }
             SidebarWrite::SetTopicPolicy(channel, topic, _) => {
-                RowKey::TopicPolicy(*channel, topic.clone())
+                RowKey::TopicPolicy(*channel, topic.to_lowercase())
             }
             SidebarWrite::UpsertDm(dm) => {
                 let mut ids = dm.user_ids.clone();
                 ids.sort();
+                ids.dedup();
                 RowKey::Dm(ids)
             }
             SidebarWrite::UpsertCustomEmoji(emoji) => RowKey::CustomEmoji(emoji.id.clone()),

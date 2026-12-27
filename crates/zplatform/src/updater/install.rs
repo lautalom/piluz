@@ -524,3 +524,37 @@ impl StagedInstall {
         self.platform.has_staged()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crashed_as_handles_missing_digest_case_insensitive_hex_and_other_kinds() {
+        let crash_no_digest = LastApplyFailure {
+            kind: ApplyFailureKind::ReplacementCrashed,
+            version: "1.2.0".to_owned(),
+            digest: None,
+            message: String::new(),
+        };
+        assert!(crashed_as(&crash_no_digest, "1.2.0", "deadbeef"));
+        assert!(!crashed_as(&crash_no_digest, "1.2.1", "deadbeef"));
+
+        let crash_digest = LastApplyFailure {
+            kind: ApplyFailureKind::ReplacementCrashed,
+            version: "1.2.0".to_owned(),
+            digest: Some("AABB".to_owned()),
+            message: String::new(),
+        };
+        assert!(crashed_as(&crash_digest, "1.2.0", "aabb"));
+        assert!(!crashed_as(&crash_digest, "1.2.0", "ccdd"));
+
+        let other = LastApplyFailure {
+            kind: ApplyFailureKind::VerificationFailed,
+            version: "1.2.0".to_owned(),
+            digest: None,
+            message: String::new(),
+        };
+        assert!(!crashed_as(&other, "1.2.0", "aabb"));
+    }
+}

@@ -356,3 +356,70 @@ fn shortcut_keys_and_autocomplete_details_are_translated() {
         "{texts:?}"
     );
 }
+
+fn icu_placeholders(pattern: &str) -> std::collections::BTreeSet<String> {
+    let mut names = std::collections::BTreeSet::new();
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut in_quote = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' {
+            if chars.get(i + 1) == Some(&'\'') {
+                i += 2;
+                continue;
+            }
+            if in_quote {
+                in_quote = false;
+            } else if matches!(chars.get(i + 1), Some('{' | '}')) {
+                in_quote = true;
+            }
+            i += 1;
+            continue;
+        }
+        if in_quote {
+            i += 1;
+            continue;
+        }
+        if c == '{' {
+            depth += 1;
+            if depth == 1 {
+                let mut j = i + 1;
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                let start = j;
+                while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                    j += 1;
+                }
+                if j > start {
+                    names.insert(chars[start..j].iter().collect());
+                }
+            }
+        } else if c == '}' {
+            depth = depth.saturating_sub(1);
+        }
+        i += 1;
+    }
+    names
+}
+
+#[test]
+fn translated_locales_preserve_english_icu_placeholders() {
+    let en = Tr::new("en");
+    let mut mismatches = Vec::new();
+    for (id, _) in TRANSLATED {
+        let tr = Tr::new(id);
+        for name in KEYS {
+            let expected = icu_placeholders(en.text(key(name)));
+            let actual = icu_placeholders(tr.text(key(name)));
+            if actual != expected {
+                mismatches.push(format!(
+                    "{id}.{name}: expected {expected:?}, got {actual:?}"
+                ));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}

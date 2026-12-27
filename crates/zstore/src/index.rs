@@ -387,4 +387,15 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn load_returns_json_error_on_corrupt_index() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join(AccountIndex::FILE_NAME), "{not json")?;
+        assert!(matches!(
+            AccountIndex::load(dir.path()),
+            Err(StoreError::Json(_))
+        ));
+        Ok(())
+    }
 }

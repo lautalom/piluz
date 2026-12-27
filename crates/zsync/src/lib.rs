@@ -1081,7 +1081,7 @@ impl Presence {
                 self.last_update_id = registered_at;
             }
             if self.in_flight.is_empty() {
-                self.due = Some(self.due.unwrap_or(now).min(now + self.interval));
+                self.due = Some(self.earliest(self.due.unwrap_or(now).min(now + self.interval)));
             }
         } else {
             self.last_update_id = registered_at;
@@ -1108,7 +1108,7 @@ impl Presence {
     fn interrupt(&mut self) {
         if !self.in_flight.is_empty() {
             self.in_flight = JoinSet::new();
-            self.due = Some(Instant::now());
+            self.due = Some(self.earliest(Instant::now()));
         }
     }
 
@@ -1828,6 +1828,7 @@ impl Loop {
                 &mut self.media
             }
             SyncCommand::FetchChannelTopics { .. } => &mut self.topics,
+            SyncCommand::MarkFlags { flag, .. } if flag == "starred" => &mut self.channel_writes,
             SyncCommand::Send { .. }
             | SyncCommand::FetchRawMessage { .. }
             | SyncCommand::EditMessage { .. }

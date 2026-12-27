@@ -937,3 +937,59 @@ fn a_new_direct_message_finds_its_oldest_message_only_when_its_page_arrives() {
     client.open(&alice());
     assert!(!client.acct().messages.found_oldest());
 }
+
+#[test]
+fn register_drops_stale_preview_for_unread_only_dm_when_latest_message_was_deleted() {
+    let mut client = Client::new();
+    let dm = ConversationKey::direct_message([ME, UserId(42)]);
+    client.acct_mut().apply_dm_preview(
+        &dm,
+        DmPreview {
+            message_id: MessageId(200),
+            sender_id: UserId(42),
+            sender_name: "Someone".to_owned(),
+            timestamp: NOW,
+            preview_text: "deleted newest".to_owned(),
+        },
+    );
+    client.register(false, |raw| {
+        raw["recent_private_conversations"] = json!([]);
+        raw["unread_msgs"]["pms"] = json!([
+            {"other_user_id": 42, "unread_message_ids": [100]}
+        ]);
+        raw["unread_msgs"]["huddles"] = json!([]);
+    });
+    let entry = client.acct().dm_conversations.iter().find(|d| d.key == dm);
+    let Some(entry) = entry else {
+        panic!("unread-only DM missing after register");
+    };
+    assert_eq!(entry.max_message_id, MessageId(100));
+    assert_eq!(entry.preview, None);
+}
+
+#[test]
+fn presence_threshold_clamps_to_bounds_and_caps_server_timestamp() {
+    let mut client = Client::new();
+    for (raw_val, expected) in [(0, 30), (10, 30), (10_000, 3600)] {
+        client.register(false, |raw| {
+            raw["server_presence_offline_threshold_seconds"] = json!(raw_val);
+        });
+        assert_eq!(
+            client.acct().presence_offline_threshold_secs,
+            expected,
+            "raw={raw_val}"
+        );
+    }
+    let before = client.acct().server_clock_offset_secs;
+    client.register(false, |raw| {
+        raw["server_timestamp"] = json!(253_402_300_799.0);
+    });
+    assert_ne!(client.acct().server_clock_offset_secs, before);
+    let at_cap = client.acct().server_clock_offset_secs;
+    for bad in [json!(253_402_300_800.0), json!(f64::INFINITY)] {
+        client.register(false, |raw| {
+            raw["server_timestamp"] = bad;
+        });
+        assert_eq!(client.acct().server_clock_offset_secs, at_cap);
+    }
+}

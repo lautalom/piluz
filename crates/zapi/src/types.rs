@@ -62,7 +62,7 @@ impl fmt::Debug for ServerSettings {
         zapi_dbg_exhaustive!(self, f, ServerSettings {
             zulip_feature_level,
             zulip_version,
-            realm_url,
+            realm_url => "realm_url": crate::secret::debug_url(realm_url),
             realm_name,
             require_email_format_usernames,
             email_auth_enabled,
@@ -117,8 +117,8 @@ where
     lenient_map(deserializer).map(Option::unwrap_or_default)
 }
 
-/// One browser SSO option from `external_authentication_methods`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One browser SSO option from `external_authentication_methods`. `Debug` omits the URLs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalAuthMethod {
     pub name: String,
     pub display_name: String,
@@ -126,6 +126,18 @@ pub struct ExternalAuthMethod {
     pub display_icon: Option<String>,
     pub login_url: String,
     pub signup_url: String,
+}
+
+impl fmt::Debug for ExternalAuthMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        zapi_dbg_exhaustive!(self, f, ExternalAuthMethod {
+            name,
+            display_name,
+            display_icon => "has_display_icon": display_icon.is_some(),
+            login_url => "has_login_url": !login_url.is_empty(),
+            signup_url => "has_signup_url": !signup_url.is_empty(),
+        })
+    }
 }
 
 /// `POST /api/v1/fetch_api_key` response. The server also returns the email, which is not
@@ -442,14 +454,25 @@ pub struct UserPresenceDto {
     pub idle_timestamp: Option<i64>,
 }
 
-/// One custom emoji from `realm_emoji` in `/register`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One custom emoji from `realm_emoji` in `/register`. `Debug` omits `source_url`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RealmEmojiDto {
     pub id: String,
     pub name: String,
     pub source_url: String,
     #[serde(default)]
     pub deactivated: bool,
+}
+
+impl fmt::Debug for RealmEmojiDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        zapi_dbg_exhaustive!(self, f, RealmEmojiDto {
+            id,
+            name,
+            source_url => "has_source_url": !source_url.is_empty(),
+            deactivated,
+        })
+    }
 }
 
 /// One entry of `recent_private_conversations` from `/register`.

@@ -786,4 +786,19 @@ mod tests {
         };
         assert_eq!(p.text_content(), "a\u{fffd}b");
     }
+
+    #[test]
+    fn dropped_wrappers_past_max_nodes_discard_their_subtrees() {
+        let filler = "<b>x</b>".repeat(MAX_NODES);
+        for snippet in [
+            "<script>LEAK</script>",
+            "<div class=\"message_inline_ref\">LEAK<b>LEAK</b></div>",
+            "<svg><a><text>LEAK</text></a></svg>",
+            "<p><template></p>LEAK</template></p>",
+        ] {
+            let visible = visible_text(&format!("{filler}{snippet}after"));
+            assert!(!visible.contains("LEAK"), "{snippet}: leaked");
+            assert!(visible.ends_with("after"), "{snippet}: lost tail");
+        }
+    }
 }

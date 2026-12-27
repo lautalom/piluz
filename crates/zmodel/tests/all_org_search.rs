@@ -638,3 +638,72 @@ fn debug_output_has_no_query_or_message_text() {
         assert!(!text.contains("swordfish"), "{text}");
     }
 }
+
+#[test]
+fn all_org_hits_stay_consistent_across_mark_all_flags_submessages_and_moves() {
+    let mut state = searched(&["a", "b"]);
+    event(
+        &mut state,
+        "a",
+        json!({
+            "id": 1, "type": "update_message_flags", "op": "add", "flag": "read",
+            "all": true, "messages": []
+        }),
+    );
+    let a_hit = acct(&state, "a")
+        .all_org_hits
+        .iter()
+        .find(|h| h.account_id == id("a"));
+    let b_hit = acct(&state, "a")
+        .all_org_hits
+        .iter()
+        .find(|h| h.account_id == id("b"));
+    assert!(
+        a_hit.is_some_and(|h| h.message.flags.iter().any(|f| f == "read")),
+        "account a hit missing read flag"
+    );
+    assert!(
+        b_hit.is_some_and(|h| h.message.flags.iter().all(|f| f != "read")),
+        "account b hit should stay untouched"
+    );
+
+    let sub_fx = event(
+        &mut state,
+        "b",
+        json!({
+            "id": 2, "type": "submessage", "message_id": 7, "submessage_id": 1,
+            "msg_type": "widget", "sender_id": 2, "content": "{}"
+        }),
+    );
+    assert!(
+        sub_fx.contains(&runs("a")),
+        "submessage should refresh: {sub_fx:?}"
+    );
+
+    let move_fx = event(
+        &mut state,
+        "b",
+        json!({
+            "id": 3, "type": "update_message", "message_id": 7,
+            "subject": "renamed", "orig_subject": "ship it", "stream_id": 9,
+            "message_ids": [7]
+        }),
+    );
+    assert!(
+        move_fx.contains(&runs("a")),
+        "move should refresh: {move_fx:?}"
+    );
+
+    // When account a is inactive, a submessage marks its search stale instead of running now.
+    ui(&mut state, UiAction::SelectAccount(id("b")));
+    let stale_fx = event(
+        &mut state,
+        "b",
+        json!({
+            "id": 4, "type": "submessage", "message_id": 7, "submessage_id": 2,
+            "msg_type": "widget", "sender_id": 2, "content": "{}"
+        }),
+    );
+    assert!(!stale_fx.contains(&runs("a")), "{stale_fx:?}");
+    assert!(acct(&state, "a").all_org_search_stale);
+}

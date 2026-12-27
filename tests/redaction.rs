@@ -1309,3 +1309,124 @@ fn http_libraries_stay_filtered_when_another_dispatcher_wants_debug() {
     assert_clean(&out, &["famaf.zulipchat.com"]);
     assert!(out.contains("marker"), "{out}");
 }
+
+#[test]
+fn server_settings_external_auth_and_realm_emoji_debug_redact_urls()
+-> Result<(), Box<dyn std::error::Error>> {
+    let settings = zapi::ServerSettings {
+        zulip_feature_level: 300,
+        zulip_version: "10.0".to_owned(),
+        realm_url: "https://user:pass@chat.zune.test?tok=secret#frag".parse()?,
+        realm_name: "Acme".to_owned(),
+        require_email_format_usernames: false,
+        email_auth_enabled: true,
+        external_authentication_methods: vec![zapi::ExternalAuthMethod {
+            name: "github".to_owned(),
+            display_name: "GitHub".to_owned(),
+            display_icon: Some("https://cdn.zune.test/icon.png?sig=secret#frag".to_owned()),
+            login_url: "https://chat.zune.test/login?sig=secret#frag".to_owned(),
+            signup_url: "https://chat.zune.test/signup?sig=secret#frag".to_owned(),
+        }],
+        realm_icon: Some("https://cdn.zune.test/realm.png?sig=secret".to_owned()),
+    };
+    let mut emoji_map = std::collections::BTreeMap::new();
+    let emoji = zapi::RealmEmojiDto {
+        id: "1".to_owned(),
+        name: "party".to_owned(),
+        source_url: "https://cdn.zune.test/emoji.png?sig=secret#frag".to_owned(),
+        deactivated: false,
+    };
+    let custom_emoji = zmodel::CustomEmoji::from(emoji.clone());
+    emoji_map.insert("1".to_owned(), emoji);
+    let register = zapi::RegisterResponse {
+        queue_id: "q".to_owned(),
+        last_event_id: 0,
+        zulip_feature_level: 300,
+        zulip_version: Some("10.0".to_owned()),
+        event_queue_longpoll_timeout_secs: 90,
+        idle_queue_timeout_secs: None,
+        unread_msgs: None,
+        subscriptions: None,
+        user_topics: None,
+        unsubscribed: None,
+        never_subscribed: None,
+        realm_users: None,
+        realm_non_active_users: None,
+        cross_realm_bots: None,
+        realm_name: None,
+        user_id: None,
+        max_file_upload_size_mib: None,
+        recent_private_conversations: None,
+        server_typing_started_expiry_period_milliseconds: None,
+        server_typing_stopped_wait_period_milliseconds: None,
+        server_typing_started_wait_period_milliseconds: None,
+        realm_emoji: Some(emoji_map),
+        realm_allow_message_editing: None,
+        starred_messages: None,
+        server_presence_offline_threshold_seconds: None,
+        server_presence_ping_interval_seconds: None,
+        realm_presence_disabled: None,
+        presences: None,
+        presence_last_update_id: None,
+        server_timestamp: None,
+        realm_icon_url: None,
+        realm_icon_source: None,
+        user_settings: None,
+    };
+    let direct = format!(
+        "{settings:?} {settings:#?} {register:?} {register:#?} {custom_emoji:?} {custom_emoji:#?}"
+    );
+    let logged = capture(|| {
+        tracing::info!(target: "piluz", "{direct}");
+    });
+    for forbidden in ["pass", "tok=secret", "sig=secret", "#frag"] {
+        assert!(!direct.contains(forbidden), "{forbidden} leaked: {direct}");
+        assert!(!logged.contains(forbidden), "{forbidden} leaked: {logged}");
+    }
+    Ok(())
+}
+
+#[test]
+fn span_fields_subscriber_spoofing_header_markers_and_all_piluz_targets() {
+    let out = capture(|| {
+        let span = tracing::info_span!(
+            target: "piluz",
+            "req",
+            api_key = API_KEY,
+            body = BODY,
+            email = OWNER
+        );
+        let _guard = span.enter();
+        tracing::info!(target: "piluz", "inside span");
+        tracing::info!(target: "piluz", "content=[REDACTED] secret plan");
+        tracing::info!(
+            target: "piluz",
+            note = "Cookie: [REDACTED]; sid=supersecret"
+        );
+        tracing::info!(
+            target: "piluz",
+            authorization = %format!("Basic {BASIC}"),
+            queue_id = "q1",
+            "req"
+        );
+        tracing::debug!(target: "zmodel", "dbg-zmodel");
+        tracing::debug!(target: "zstore", "dbg-zstore");
+        tracing::debug!(target: "zplatform", "dbg-zplatform");
+        tracing::debug!(target: "zrender", "dbg-zrender");
+        tracing::debug!(target: "zui", "dbg-zui");
+    });
+    assert_clean(
+        &out,
+        &[API_KEY, BODY, OWNER, "secret plan", "supersecret", BASIC],
+    );
+    assert!(out.contains("queue_id=\"q1\""), "{out}");
+    for marker in [
+        "dbg-zmodel",
+        "dbg-zstore",
+        "dbg-zplatform",
+        "dbg-zrender",
+        "dbg-zui",
+    ] {
+        assert!(out.contains(marker), "missing {marker}:\n{out}");
+    }
+}

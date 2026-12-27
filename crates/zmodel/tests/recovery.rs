@@ -2489,3 +2489,110 @@ fn a_page_built_before_an_older_message_moved_in_is_not_saved_as_the_first() {
     let fx = client.older(&conv, 200, page, true);
     assert_eq!(saved_found_oldest(&fx), [(conv, None)]);
 }
+
+#[test]
+fn resync_clears_found_oldest_when_an_older_message_moved_in() {
+    let conv = topic("release");
+    let mut client = Client::with_open(&conv, 100..110);
+    client.register(false, |_| {});
+    assert!(client.acct().messages.is_awaiting_resync());
+    client.event(moved(&[50], "greetings", "release"));
+    let fx = client.run(ModelInput::HistoryLoaded(HistoryLoaded {
+        account: id(),
+        conversation: conv.clone(),
+        messages: (100..110).map(message).collect(),
+        before_id: None,
+        found_oldest: true,
+        found_newest: true,
+    }));
+    assert!(
+        !client.found_oldest(),
+        "found_oldest stayed true after resync"
+    );
+    assert_eq!(saved_found_oldest(&fx), [(conv.clone(), None)]);
+    let older_fx = client.ui(UiAction::LoadOlderMessages {
+        conversation: conv.clone(),
+        before_id: MessageId(100),
+    });
+    assert!(
+        older_fx.iter().any(|e| matches!(
+            e,
+            Effect::FetchHistory {
+                query,
+                ..
+            } if query.anchor == Anchor::Message(100)
+        )),
+        "LoadOlderMessages emitted no fetch: {older_fx:?}"
+    );
+}
+
+#[test]
+fn failed_read_does_not_restore_after_delete_mark_all_queue_reset_or_unsubscribed_move() {
+    let conv = topic("release");
+    // 1. DeleteMessage
+    let mut client = Client::with_open(&conv, 10..11);
+    client.event(message_event(10, &[]));
+    client.ui(UiAction::MarkMessagesRead(vec![MessageId(10)]));
+    client.event(json!({"type": "delete_message", "message_ids": [10]}));
+    client.run(ModelInput::FlagsUpdated {
+        account: id(),
+        ids: vec![MessageId(10)],
+        flag: "read".to_owned(),
+        op: zapi::FlagOp::Add,
+        result: Err("500".to_owned()),
+    });
+    assert!(!client.acct().unread.is_unread(MessageId(10)));
+
+    // 2. mark all read
+    let mut client = Client::with_open(&conv, 10..11);
+    client.event(message_event(10, &[]));
+    client.ui(UiAction::MarkMessagesRead(vec![MessageId(10)]));
+    client.event(json!({
+        "type": "update_message_flags", "op": "add", "flag": "read",
+        "all": true, "messages": []
+    }));
+    client.run(ModelInput::FlagsUpdated {
+        account: id(),
+        ids: vec![MessageId(10)],
+        flag: "read".to_owned(),
+        op: zapi::FlagOp::Add,
+        result: Err("500".to_owned()),
+    });
+    assert!(!client.acct().unread.is_unread(MessageId(10)));
+
+    // 3. QueueReset omitting the message
+    let mut client = Client::with_open(&conv, 10..11);
+    client.event(message_event(10, &[]));
+    client.ui(UiAction::MarkMessagesRead(vec![MessageId(10)]));
+    client.register(false, |raw| {
+        raw["unread_msgs"]["streams"] = json!([]);
+        raw["unread_msgs"]["pms"] = json!([]);
+        raw["unread_msgs"]["huddles"] = json!([]);
+    });
+    client.run(ModelInput::FlagsUpdated {
+        account: id(),
+        ids: vec![MessageId(10)],
+        flag: "read".to_owned(),
+        op: zapi::FlagOp::Add,
+        result: Err("500".to_owned()),
+    });
+    assert!(!client.acct().unread.is_unread(MessageId(10)));
+
+    // 4. Move to unsubscribed channel
+    let mut client = Client::with_open(&conv, 10..11);
+    client.event(message_event(10, &[]));
+    client.ui(UiAction::MarkMessagesRead(vec![MessageId(10)]));
+    client.event(json!({
+        "type": "update_message", "message_id": 10, "message_ids": [10],
+        "stream_id": GENERAL, "new_stream_id": 999,
+        "orig_subject": "release", "subject": "elsewhere"
+    }));
+    client.run(ModelInput::FlagsUpdated {
+        account: id(),
+        ids: vec![MessageId(10)],
+        flag: "read".to_owned(),
+        op: zapi::FlagOp::Add,
+        result: Err("500".to_owned()),
+    });
+    assert!(!client.acct().unread.is_unread(MessageId(10)));
+}

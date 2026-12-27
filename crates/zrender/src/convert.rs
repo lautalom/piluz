@@ -1639,4 +1639,81 @@ mod tests {
             Some("https://ok.test/")
         );
     }
+
+    #[test]
+    fn media_targets_reject_mailto() {
+        let html = concat!(
+            r#"<img src="mailto:a@b.test" alt="img">"#,
+            r#"<img class="inline-image" src="mailto:a@b.test" data-original-src="mailto:a@b.test" alt="in">"#,
+            r#"<img class="emoji" title="e" src="mailto:a@b.test">"#,
+            r#"<video src="mailto:a@b.test"></video>"#,
+            r#"<audio src="mailto:a@b.test" data-original-url="mailto:a@b.test"></audio>"#,
+            r#"<div class="youtube-video"><a href="https://ok.test"><img src="mailto:a@b.test"></a></div>"#,
+            r#"<div class="message_embed"><a class="message_embed_image" href="https://ok.test" style="background-image: url(mailto:a@b.test)"></a><div class="message_embed_title"><a href="https://ok.test">T</a></div></div>"#,
+        );
+        for realm in [REALM, "not a url"] {
+            let doc = parse_zulip_html(html, realm);
+            for block in &doc.blocks {
+                assert!(
+                    !matches!(block, Block::Image { src, .. } if src.starts_with("mailto:")),
+                    "{block:?}"
+                );
+                assert!(
+                    !matches!(block, Block::Video { src, .. } if src.starts_with("mailto:")),
+                    "{block:?}"
+                );
+                assert!(
+                    !matches!(block, Block::Audio { src, .. } if src.starts_with("mailto:")),
+                    "{block:?}"
+                );
+                assert!(
+                    !matches!(block, Block::LinkEmbed { image_url: Some(u), .. } if u.starts_with("mailto:")),
+                    "{block:?}"
+                );
+                if let Block::Paragraph(inlines) = block {
+                    for inline in inlines {
+                        assert!(
+                            !matches!(inline, Inline::CustomEmoji { src, .. } | Inline::InlineImage { src, .. } if src.starts_with("mailto:")),
+                            "{inline:?}"
+                        );
+                    }
+                }
+            }
+            let plain = doc.plain_text();
+            assert!(plain.contains(":e:"), "{realm}: {plain:?}");
+        }
+    }
+
+    #[test]
+    fn code_span_classes_are_bounded_and_coalesced() {
+        let html = concat!(
+            r#"<pre><code>"#,
+            r#"<span class="0123456789abcdef">ok</span>"#,
+            r#"<span class="0123456789abcdefg">long</span>"#,
+            r#"<span class="bad$char">sym</span>"#,
+            r#"<span class="k"><span class="too_long_class_name">inner</span></span>"#,
+            r#"</code></pre>"#,
+        );
+        let doc = parse_zulip_html(html, REALM);
+        assert_eq!(
+            doc.blocks,
+            vec![Block::CodeBlock {
+                language: None,
+                spans: vec![
+                    CodeSpan {
+                        text: "ok".to_owned(),
+                        class: Some("0123456789abcdef".to_owned()),
+                    },
+                    CodeSpan {
+                        text: "longsym".to_owned(),
+                        class: None,
+                    },
+                    CodeSpan {
+                        text: "inner".to_owned(),
+                        class: Some("k".to_owned()),
+                    },
+                ],
+            }]
+        );
+    }
 }

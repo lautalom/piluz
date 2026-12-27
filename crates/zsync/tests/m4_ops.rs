@@ -908,3 +908,155 @@ fn debug_omits_queries_emails_topics_and_widget_text() {
     assert!(texts[7].contains("Followed"), "{}", texts[7]);
     assert!(texts[8].contains("MessageId(42)"), "{}", texts[8]);
 }
+
+#[tokio::test]
+async fn rapid_three_toggle_star_reaches_server_in_fifo_order() -> TestResult {
+    let h = Harness::connected().await?;
+    let id = h.post("star-fifo", "<p>seed</p>", &[]);
+    h.server.push_fault_for(
+        "/api/v1/messages/flags",
+        Fault::Delay(Duration::from_millis(120)),
+    );
+    for op in [FlagOp::Add, FlagOp::Remove, FlagOp::Add] {
+        h.send(SyncCommand::MarkFlags {
+            message_ids: vec![id],
+            op,
+            flag: "starred".to_owned(),
+        })?;
+    }
+    let mut ops = Vec::new();
+    for n in 1..=3 {
+        let (_, op) = h
+            .wait_nth("FlagsUpdated", n, |s| match s {
+                SyncSignal::FlagsUpdated {
+                    op,
+                    flag,
+                    result: Ok(()),
+                    ..
+                } if flag == "starred" => Some(*op),
+                _ => None,
+            })
+            .await?;
+        ops.push(op);
+    }
+    assert_eq!(ops, [FlagOp::Add, FlagOp::Remove, FlagOp::Add]);
+    h.rec
+        .wait_until("3 starred events", |s| {
+            let evs: Vec<FlagOp> = flag_events(s)
+                .into_iter()
+                .filter(|(_, flag, _)| flag == "starred")
+                .map(|(op, _, _)| op)
+                .collect();
+            (evs.len() == 3).then_some(evs)
+        })
+        .await
+        .map(|evs| assert_eq!(evs, [FlagOp::Add, FlagOp::Remove, FlagOp::Add]))?;
+    h.finish().await
+}
+
+#[tokio::test]
+async fn mark_flags_for_narrow_terminates_on_zero_num_after_stalled_cursor_and_page_cap()
+-> TestResult {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mode = Arc::new(AtomicUsize::new(0));
+    let count = Arc::new(AtomicUsize::new(0));
+    let (mode_s, count_s) = (mode.clone(), count.clone());
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (mode_c, count_c) = (mode_s.clone(), count_s.clone());
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let first = head.lines().next().unwrap_or("");
+                let body = if first.contains("/api/v1/register") {
+                    r#"{"result":"success","msg":"","queue_id":"q1","last_event_id":-1,"zulip_feature_level":277,"zulip_version":"9.0","event_queue_longpoll_timeout_secs":90}"#.to_owned()
+                } else if first.contains("/api/v1/events") {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    r#"{"result":"success","msg":"","events":[]}"#.to_owned()
+                } else if first.contains("/api/v1/messages/flags/narrow") {
+                    let seq = count_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    let last = match mode_c.load(Ordering::SeqCst) {
+                        0 | 2 => "10".to_owned(),
+                        1 => "null".to_owned(),
+                        _ => seq.to_string(),
+                    };
+                    format!(
+                        r#"{{"result":"success","msg":"","processed_count":1,"updated_count":1,"first_processed_id":1,"last_processed_id":{last},"found_oldest":true,"found_newest":false}}"#
+                    )
+                } else {
+                    r#"{"result":"success","msg":""}"#.to_owned()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let client = zapi::ZulipClient::new(zapi::Credentials {
+        realm_url: format!("http://{addr}/").parse()?,
+        username: "tester@zune.test".to_owned(),
+        api_key: zapi::SecretString::new("key"),
+    })?;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let sup = zsync::AccountSupervisor::spawn(
+        account(),
+        client,
+        RegisterRequest::default(),
+        zsync::SyncConfig::default(),
+        tx,
+    );
+    let rec = common::Recorder::spawn(account(), rx, true);
+    rec.wait_until("connected", |s| {
+        s.iter().any(common::is_connected).then_some(())
+    })
+    .await?;
+
+    let req = |num_after| FlagsForNarrowRequest {
+        anchor: Anchor::Oldest,
+        include_anchor: true,
+        num_before: 0,
+        num_after,
+        narrow: vec![NarrowTerm::channel(CHANNEL)],
+        op: FlagOp::Add,
+        flag: "read".to_owned(),
+    };
+    for (m, num_after, expected_reqs, nth) in [
+        (0, 0, 1, 1),
+        (1, 100, 1, 2),
+        (2, 100, 2, 3),
+        (3, 100, 20, 4),
+    ] {
+        mode.store(m, Ordering::SeqCst);
+        count.store(0, Ordering::SeqCst);
+        sup.send(SyncCommand::MarkFlagsForNarrow {
+            request: req(num_after),
+        })?;
+        rec.wait_until(&format!("FlagsUpdated {nth}"), |s| {
+            let ok = s
+                .iter()
+                .filter(|sig| matches!(sig, SyncSignal::FlagsUpdated { result: Ok(()), .. }))
+                .count();
+            (ok >= nth).then_some(())
+        })
+        .await?;
+        assert_eq!(count.load(Ordering::SeqCst), expected_reqs, "mode={m}");
+    }
+    sup.shutdown().await;
+    server.abort();
+    Ok(())
+}

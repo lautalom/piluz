@@ -410,3 +410,31 @@ fn a_failed_subscription_change_is_reported() {
         assert!(error.starts_with("Offline."), "{error}");
     }
 }
+
+#[test]
+fn rapid_three_toggle_channel_mute_and_idempotent_topic_policy() {
+    let mut client = Client::new();
+    assert!(!client.muted(GENERAL));
+    // false -> true -> false -> true, finishing in FIFO order with #3 rejected.
+    client.set_muted(GENERAL, true);
+    client.set_muted(GENERAL, false);
+    client.set_muted(GENERAL, true);
+    client.mute_finished(false, Ok(()));
+    client.mute_finished(true, Ok(()));
+    client.mute_finished(false, refused());
+    assert!(!client.muted(GENERAL));
+
+    // Setting the same topic visibility policy twice emits no second effect.
+    let first = client.act(UiAction::SetTopicVisibility {
+        channel_id: GENERAL,
+        topic: "News".to_owned(),
+        policy: zmodel::VisibilityPolicy::Muted,
+    });
+    assert_eq!(first.len(), 1);
+    let second = client.act(UiAction::SetTopicVisibility {
+        channel_id: GENERAL,
+        topic: "news".to_owned(),
+        policy: zmodel::VisibilityPolicy::Muted,
+    });
+    assert!(second.is_empty(), "duplicate policy emitted {second:?}");
+}

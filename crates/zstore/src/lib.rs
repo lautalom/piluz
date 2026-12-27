@@ -358,4 +358,18 @@ mod tests {
             assert!(!format!("{migration:?}").contains("sekret"));
         }
     }
+
+    #[test]
+    fn validate_account_id_bounds_and_charset() {
+        assert!(validate_account_id(&AccountId("a".repeat(128))).is_ok());
+        for bad in ["a".repeat(129), "café".to_owned(), "a\0b".to_owned()] {
+            assert!(
+                matches!(
+                    validate_account_id(&AccountId(bad)),
+                    Err(StoreError::InvalidAccountId)
+                ),
+                "accepted invalid account ID"
+            );
+        }
+    }
 }

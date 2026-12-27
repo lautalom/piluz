@@ -755,14 +755,30 @@ fn redact_zulip_urls(input: &str) -> String {
                 out.extend_from_slice(REDACTED.as_bytes());
                 copied = end;
             }
-        } else if let Some(q) = bytes[start..end]
-            .iter()
-            .position(|&b| matches!(b, b'?' | b'#'))
-            .map(|p| start + p)
-        {
-            out.extend_from_slice(&bytes[copied..=q]);
-            out.extend_from_slice(redact_query(&bytes[q + 1..end]).as_bytes());
-            copied = end;
+        } else {
+            let auth_end = bytes[start..end]
+                .iter()
+                .position(|&b| matches!(b, b'/' | b'?' | b'#'))
+                .map_or(end, |p| start + p);
+            if let Some(at) = bytes[start..auth_end]
+                .iter()
+                .rposition(|&b| b == b'@')
+                .map(|p| start + p)
+            {
+                out.extend_from_slice(&bytes[copied..start]);
+                out.extend_from_slice(REDACTED.as_bytes());
+                out.push(b'@');
+                copied = at + 1;
+            }
+            if let Some(q) = bytes[start..end]
+                .iter()
+                .position(|&b| matches!(b, b'?' | b'#'))
+                .map(|p| start + p)
+            {
+                out.extend_from_slice(&bytes[copied..=q]);
+                out.extend_from_slice(redact_query(&bytes[q + 1..end]).as_bytes());
+                copied = end;
+            }
         }
         i = end.max(i + 1);
     }
@@ -861,12 +877,14 @@ fn is_email_domain_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '.' | '-')
 }
 
-/// Length of the `@` marker at the start of `s`: 1 for `@`, 3 for a percent-encoded `%40`.
+/// Length of the `@` marker at the start of `s`: 1 for `@`, 3 for `%40`, 5 for `%2540`.
 fn at_marker_len(s: &str) -> Option<usize> {
     if s.starts_with('@') {
         Some(1)
     } else if s.starts_with("%40") {
         Some(3)
+    } else if s.starts_with("%2540") {
+        Some(5)
     } else {
         None
     }
@@ -1487,5 +1505,39 @@ mod tests {
         ] {
             assert!(!is_piluz_target(target), "{target:?}");
         }
+    }
+
+    #[test]
+    fn redacts_zulip_url_userinfo_and_double_encoded_emails() {
+        for (input, forbidden) in [
+            ("zulip://alice:hunter2@login", &["alice", "hunter2"][..]),
+            (
+                "zulip://alice:hunter2@login?email=owner%40zune.test",
+                &["alice", "hunter2", "owner", "zune.test"],
+            ),
+            (
+                "redirect=https%3A%2F%2Fzune.test%2F%3Fwho%3Downer%2540zune.test",
+                &["owner", "zune.test"],
+            ),
+        ] {
+            let out = redact_str(input);
+            for secret in forbidden {
+                assert!(!out.contains(secret), "{secret} leaked in {out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn writer_drops_oversized_line_without_ascii_whitespace() -> io::Result<()> {
+        for sep in ["_", "\u{3000}"] {
+            let chunk = format!("secret_prefix{sep}{}", "a".repeat(70 * 1024));
+            let mut writer = make_redacting_writer(Vec::<u8>::new());
+            writer.write_all(chunk.as_bytes())?;
+            writer.write_all(b"\nnext=ok\n")?;
+            let out = String::from_utf8_lossy(&writer.into_inner()?).into_owned();
+            assert!(!out.contains("secret_prefix"), "{out}");
+            assert!(out.contains(&format!("{TRUNCATED}\nnext=ok\n")), "{out}");
+        }
+        Ok(())
     }
 }

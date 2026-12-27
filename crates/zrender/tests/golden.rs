@@ -10,8 +10,8 @@ use std::collections::BTreeSet;
 use std::fs;
 
 use support::{
-    DEFAULT_REALM, check_golden, fixtures, fuzz_corpus_dir, is_safe_url, render_snapshot,
-    snapshots_dir, update_mode, urls,
+    DEFAULT_REALM, assert_doc_invariants, check_golden, fixtures, fuzz_corpus_dir, render_snapshot,
+    snapshots_dir, update_mode,
 };
 use zrender::{Block, Inline, RenderDoc, parse_zulip_html};
 
@@ -113,21 +113,16 @@ fn every_fixture_yields_only_safe_urls() {
     let mut errors = Vec::new();
     for fixture in &fixtures {
         let doc = parse_zulip_html(&fixture.html, &fixture.realm);
-        for url in urls(&doc) {
-            if !is_safe_url(&url) {
-                errors.push(format!("{}: unsafe URL {url:?}", fixture.name));
-            }
+        if let Err(errs) = assert_doc_invariants(&doc, &fixture.name) {
+            errors.extend(errs);
         }
         // Alternate realms must not change what is considered safe.
         for realm in ["", "not a url", "javascript:alert(1)//", "file:///etc/"] {
             let doc = parse_zulip_html(&fixture.html, realm);
-            for url in urls(&doc) {
-                if !is_safe_url(&url) {
-                    errors.push(format!(
-                        "{} (realm {realm:?}): unsafe URL {url:?}",
-                        fixture.name
-                    ));
-                }
+            if let Err(errs) =
+                assert_doc_invariants(&doc, &format!("{} (realm {realm:?})", fixture.name))
+            {
+                errors.extend(errs);
             }
         }
     }
@@ -313,8 +308,8 @@ fn arbitrary_bytes_never_panic() {
         }
         let doc = parse_zulip_html(&html, DEFAULT_REALM);
         let _ = doc.plain_text();
-        for url in urls(&doc) {
-            assert!(is_safe_url(&url), "unsafe URL {url:?} from {html:?}");
+        if let Err(errs) = assert_doc_invariants(&doc, &format!("random {html:?}")) {
+            panic!("{}", errs.join("\n"));
         }
     }
 }
@@ -361,4 +356,53 @@ fn inline_math_and_mentions_survive_inside_links_and_cells() {
             ..
         })
     ));
+}
+
+#[test]
+fn bidi_controls_are_stripped_across_all_block_and_inline_fields() {
+    let ov = "\u{202e}\u{2066}";
+    let mk = "\u{200f}\u{061c}";
+    let dirty = format!("{ov}{mk}");
+    let html = format!(
+        concat!(
+            "<h1>h{d}</h1>",
+            "<p><a href=\"https://ok.test/x\" title=\"t{d}\">l{d}</a> ",
+            "<a class=\"stream\" data-stream-id=\"1\" href=\"/#narrow/channel/1-a\">#a{d}</a> ",
+            "<a class=\"stream-topic\" data-stream-id=\"1\" href=\"/#narrow/channel/1-a/topic/b\">#a &gt; b{d}</a> ",
+            "<a class=\"message-link\" href=\"/#narrow/near/1\">msg{d}</a> ",
+            "<span class=\"user-group-mention\" data-user-group-id=\"2\">@grp{d}</span> ",
+            "<span class=\"user-mention\" data-user-id=\"*\">@all{d}</span> ",
+            "<span class=\"user-mention\" data-user-id=\"#\">@topic{d}</span> ",
+            "<span class=\"emoji\" title=\"ok{d}\" role=\"img\">:ok{d}:</span> ",
+            "<img class=\"emoji\" alt=\":ce{d}:\" title=\"ce{d}\" src=\"/e.png\"> ",
+            "<img class=\"inline-image\" alt=\"ii{d}\" src=\"/i.png\"> ",
+            "<time datetime=\"2026-01-01T00:00:00Z{d}\">tm{d}</time> ",
+            "<span class=\"katex\"><span class=\"katex-mathml\"><math><semantics>",
+            "<annotation encoding=\"application/x-tex\">x{d}</annotation></semantics></math></span></span> ",
+            "<code>c{d}</code></p>",
+            "<div class=\"codehilite\" data-code-language=\"rs{d}\"><pre><code><span>fn{d}</span></code></pre></div>",
+            "<div class=\"spoiler-block\"><div class=\"spoiler-header\"><p>sh{d}</p></div>",
+            "<div class=\"spoiler-content\"><p>sc{d}</p></div></div>",
+            "<table><thead><tr><th>th{d}</th></tr></thead><tbody><tr><td>td{d}</td></tr></tbody></table>",
+            "<div class=\"message_embed\"><a class=\"message_embed_image\" href=\"https://ok.test\" ",
+            "style=\"background-image: url(https://ok.test/a.png)\"></a>",
+            "<div class=\"message_embed_title\"><a href=\"https://ok.test\">et{d}</a></div>",
+            "<div class=\"message_embed_description\">ed{d}</div></div>",
+            "<div class=\"message_inline_image\"><a href=\"https://ok.test\" title=\"ia{d}\">",
+            "<img src=\"/pic.png\" alt=\"alt{d}\"></a></div>",
+            "<audio src=\"/a.mp3\" data-original-url=\"https://ok.test/a.mp3\"></audio>",
+            "<video src=\"/v.mp4\"></video>",
+            "<span class=\"katex-display\"><span class=\"katex\"><span class=\"katex-mathml\"><math><semantics>",
+            "<annotation encoding=\"application/x-tex\">y{d}</annotation></semantics></math></span></span></span>"
+        ),
+        d = dirty
+    );
+    let doc = parse_zulip_html(&html, DEFAULT_REALM);
+    if let Err(errs) = assert_doc_invariants(&doc, "bidi") {
+        panic!("{}", errs.join("\n"));
+    }
+    let debug = format!("{doc:?}");
+    for bad in ['\u{202e}', '\u{2066}'] {
+        assert!(!debug.contains(bad), "override {bad:?} survived: {debug}");
+    }
 }

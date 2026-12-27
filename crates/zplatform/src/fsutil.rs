@@ -271,4 +271,38 @@ mod tests {
         assert!(kept.exists());
         Ok(())
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_read_refuses_fifo_without_blocking() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fifo = dir.path().join("pipe");
+        let status = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+        assert!(status.success(), "mkfifo failed: {status}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo_thread = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_private_bounded(&fifo_thread, MAX_PRIVATE_FILE_BYTES));
+        });
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "fifo read blocked"))?;
+        assert_eq!(
+            res.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_write_cleans_up_temp_file_when_rename_fails() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("target_dir");
+        fs::create_dir(&target)?;
+        assert!(write_private_atomic(&target, b"data").is_err());
+        assert!(target.is_dir());
+        assert_eq!(fs::read_dir(&target)?.count(), 0);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
 }

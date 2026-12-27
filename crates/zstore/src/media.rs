@@ -307,4 +307,54 @@ mod tests {
         assert_eq!(cache.size_bytes()?, 8);
         Ok(())
     }
+
+    #[test]
+    fn rejects_invalid_account_id() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        assert!(matches!(
+            MediaCache::open(dir.path(), &AccountId("../evil".to_owned())),
+            Err(StoreError::InvalidAccountId)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn overwrite_does_not_double_count_budget() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let cache = MediaCache::with_capacity(dir.path(), &AccountId("a1".to_owned()), 10)?;
+        cache.put("/a", b"12345")?;
+        cache.put("/b", b"67890")?;
+        cache.put("/a", b"abcde")?;
+        assert_eq!(cache.get("/a")?.as_deref(), Some(&b"abcde"[..]));
+        assert_eq!(cache.get("/b")?.as_deref(), Some(&b"67890"[..]));
+        assert_eq!(cache.size_bytes()?, 10);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_entry_and_legacy_files_respect_capacity() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let cache = MediaCache::with_capacity(dir.path(), &AccountId("a1".to_owned()), 10)?;
+        let legacy = cache.root.join("12345678.bin");
+        fs::write(&legacy, b"legacy")?;
+        // Reopen so `total_bytes` scans the pre-existing legacy file on disk.
+        let cache = MediaCache::with_capacity(dir.path(), &AccountId("a1".to_owned()), 10)?;
+        cache.put("/a", b"123456")?;
+        assert!(
+            !legacy.exists(),
+            "legacy file should be evicted on overflow"
+        );
+        cache.put("/big", &[b'x'; 20])?;
+        assert!(cache.size_bytes()? <= 10, "size={}", cache.size_bytes()?);
+        Ok(())
+    }
+
+    #[test]
+    fn remove_all_succeeds_when_directory_is_missing() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let cache = MediaCache::with_capacity(dir.path(), &AccountId("a1".to_owned()), 10)?;
+        fs::remove_dir_all(&cache.root)?;
+        cache.remove_all()?;
+        Ok(())
+    }
 }

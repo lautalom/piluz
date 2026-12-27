@@ -3077,6 +3077,132 @@ mod tests {
     }
 
     #[test]
+    fn full_viewport_does_not_thrash_and_byte_accounting_stays_exact() {
+        let mut view = view_with_images(5);
+        for i in 1..=5 {
+            view.insert_media(format!("u{i}"), square(2048), 0);
+        }
+        assert_eq!(view.media_bytes(), MEDIA_BYTE_CAP);
+        assert!(!view.media.contains_key("u1"));
+        assert!(view.media_over_cap.contains_key("u1"));
+
+        let all_five = VisibleRows {
+            overlapping: 1..6,
+            fully_visible: 1..6,
+        };
+        let noted = view.record_visible_rows(all_five);
+        assert!(!noted.media_needed);
+        assert!(!view.wants_dropped_media());
+        assert!(!view.referenced_media_urls().contains(&"u1".to_owned()));
+
+        // Halving u2 leaves 8 MiB free, still less than u1's 16 MiB.
+        view.insert_media("u2".to_owned(), square(1024), 8 * 1024 * 1024);
+        assert_eq!(view.media_bytes(), 56 * 1024 * 1024);
+        assert_eq!(view.media_sizes.len(), view.media.len());
+        assert_eq!(view.media_used.len(), view.media.len());
+        assert!(!view.wants_dropped_media());
+
+        // Halving u3 frees another 8 MiB (16 MiB total), so u1 now fits without evicting.
+        view.insert_media("u3".to_owned(), square(1024), 8 * 1024 * 1024);
+        assert_eq!(view.media_bytes(), 48 * 1024 * 1024);
+        assert_eq!(view.media_sizes.len(), view.media.len());
+        assert_eq!(view.media_used.len(), view.media.len());
+        assert!(view.wants_dropped_media());
+        assert!(view.referenced_media_urls().contains(&"u1".to_owned()));
+    }
+
+    #[test]
+    fn media_placeholders_bump_version_only_on_real_changes() {
+        let mut view = view_with_images(2);
+        let v0 = view.messages_version;
+
+        view.set_media_placeholder("u1".to_owned(), MediaPlaceholder::External);
+        assert_eq!(view.messages_version, v0.wrapping_add(1));
+        view.set_media_placeholder("u1".to_owned(), MediaPlaceholder::External);
+        assert_eq!(view.messages_version, v0.wrapping_add(1));
+        view.set_media_placeholder("u1".to_owned(), MediaPlaceholder::Unavailable);
+        assert_eq!(view.messages_version, v0.wrapping_add(2));
+        view.set_media_placeholder("u2".to_owned(), MediaPlaceholder::External);
+        assert_eq!(view.messages_version, v0.wrapping_add(3));
+
+        view.clear_external_media_placeholders();
+        assert_eq!(view.messages_version, v0.wrapping_add(4));
+        assert_eq!(view.media_placeholder("u2"), None);
+        assert_eq!(
+            view.media_placeholder("u1"),
+            Some(MediaPlaceholder::Unavailable)
+        );
+        view.clear_external_media_placeholders();
+        assert_eq!(view.messages_version, v0.wrapping_add(4));
+
+        view.clear_media_placeholder("missing");
+        assert_eq!(view.messages_version, v0.wrapping_add(4));
+        view.clear_media_placeholder("u1");
+        assert_eq!(view.messages_version, v0.wrapping_add(5));
+        view.clear_media_placeholder("u1");
+        assert_eq!(view.messages_version, v0.wrapping_add(5));
+    }
+
+    #[test]
+    fn forget_account_prunes_open_foreign_spoilers_and_per_account_maps() {
+        let mut view = PiluzViewState::default();
+        let a = AccountId("a".to_owned());
+        let b = AccountId("b".to_owned());
+        let key = zmodel::DraftKey::Conversation(ConversationKey::channel_topic(ChannelId(5), "t"));
+        for id in [&a, &b] {
+            view.sign_in_required.insert(
+                id.clone(),
+                SignInPrompt {
+                    realm_url: "https://chat.zune.test".to_owned(),
+                    reason: SignInReason::AuthRejected,
+                },
+            );
+            view.org_icons
+                .insert(id.clone(), Pixels::from_rgba(1, 1, vec![0, 0, 0, 255]));
+            view.collapsed_channels
+                .insert(id.clone(), BTreeSet::from([ChannelId(5)]));
+            view.expanded_all_topics
+                .insert(id.clone(), BTreeSet::from([ChannelId(5)]));
+            view.muted_channels_expanded.insert(id.clone(), true);
+            view.sidebar_people_expanded.insert(id.clone(), true);
+            view.pending_uploads.push(PendingUpload {
+                account: id.clone(),
+                key: key.clone(),
+                path: std::path::PathBuf::from("a.png"),
+            });
+            view.open_foreign_spoilers
+                .insert((id.clone(), MessageId(1), 0));
+        }
+
+        view.forget_account(&a);
+        assert!(!view.sign_in_required.contains_key(&a));
+        assert!(!view.org_icons.contains_key(&a));
+        assert!(!view.collapsed_channels.contains_key(&a));
+        assert!(!view.expanded_all_topics.contains_key(&a));
+        assert!(!view.muted_channels_expanded.contains_key(&a));
+        assert!(!view.sidebar_people_expanded.contains_key(&a));
+        assert!(view.pending_uploads.iter().all(|u| u.account != a));
+        assert!(
+            view.open_foreign_spoilers
+                .iter()
+                .all(|(acct, _, _)| acct != &a)
+        );
+
+        assert!(view.sign_in_required.contains_key(&b));
+        assert!(view.org_icons.contains_key(&b));
+        assert!(view.collapsed_channels.contains_key(&b));
+        assert!(view.expanded_all_topics.contains_key(&b));
+        assert!(view.muted_channels_expanded.contains_key(&b));
+        assert!(view.sidebar_people_expanded.contains_key(&b));
+        assert!(view.pending_uploads.iter().any(|u| u.account == b));
+        assert!(
+            view.open_foreign_spoilers
+                .iter()
+                .any(|(acct, _, _)| acct == &b)
+        );
+    }
+
+    #[test]
     fn login_submission_trims_and_requires_every_field() {
         let mut form = LoginFormState {
             realm_url: TextEdit::new("  https://chat.zune.test/ "),

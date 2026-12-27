@@ -1882,4 +1882,25 @@ mod tests {
         assert_eq!(clone.check_count(), 3);
         Ok(())
     }
+
+    #[test]
+    fn loopback_http_manifest_still_drops_http_notes_and_rejects_uppercase_scheme() -> TestResult {
+        if !cfg!(debug_assertions) {
+            return Ok(());
+        }
+        let key = generate_keypair()?;
+        let manifest = "http://127.0.0.1:8080/stable/latest.json";
+        let asset = "http://127.0.0.1:8080/stable/piluz-1.2.0.tar.zst";
+        let h = harness_with(&key, manifest, true)?;
+        let body = payload();
+        let mut rel = release(5, "1.2.0", asset, &body);
+        rel.notes = Some("http://127.0.0.1:8080/notes".to_owned());
+        h.transport.serve(manifest, signed(&rel, &key)?);
+        let found = h.updater.check_verified()?;
+        assert_eq!(found.and_then(|u| u.info.notes_url), None);
+        assert!(
+            validate_update_url("HTTPS://updates.piluz.test/a.json", false, "manifest").is_err()
+        );
+        Ok(())
+    }
 }

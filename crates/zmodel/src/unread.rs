@@ -160,12 +160,16 @@ impl UnreadTracker {
             if group.unread_message_ids.is_empty() {
                 continue;
             }
-            let users = group
+            let users: Vec<UserId> = group
                 .user_ids_string
                 .split(',')
                 .filter_map(|s| s.trim().parse().ok())
-                .map(UserId);
-            self.insert_dm_unreads(users, &group.unread_message_ids);
+                .map(UserId)
+                .collect();
+            if users.is_empty() {
+                continue;
+            }
+            self.insert_dm_unreads(users.into_iter().chain(self_id), &group.unread_message_ids);
         }
         self.mentions
             .extend(dto.mentions.iter().copied().map(MessageId));
@@ -912,5 +916,35 @@ mod tests {
         assert_eq!(t.unread_message_ids(), vec![MessageId(3)]);
         assert!(t.mention_ids().is_empty());
         assert_eq!(t.topic_policy(CH, "a"), VisibilityPolicy::Followed);
+    }
+
+    #[test]
+    fn load_snapshot_huddles_includes_self_and_ignores_empty_user_ids() {
+        let mut t = UnreadTracker::new();
+        let dto = zapi::UnreadMsgsDto {
+            huddles: vec![
+                zapi::UnreadGroupDmDto {
+                    user_ids_string: "5,7".to_owned(),
+                    unread_message_ids: vec![10],
+                },
+                zapi::UnreadGroupDmDto {
+                    user_ids_string: String::new(),
+                    unread_message_ids: vec![11],
+                },
+                zapi::UnreadGroupDmDto {
+                    user_ids_string: "abc".to_owned(),
+                    unread_message_ids: vec![12],
+                },
+            ],
+            ..zapi::UnreadMsgsDto::default()
+        };
+        t.load_snapshot(&dto, Some(UserId(1)));
+        assert_eq!(t.dm_unread_count(&[UserId(1), UserId(5), UserId(7)]), 1);
+        assert_eq!(t.total_unread_count(), 1);
+        assert!(
+            t.dm_unreads.keys().all(|k| !k.is_empty()),
+            "empty DM key inserted: {:?}",
+            t.dm_unreads.keys().collect::<Vec<_>>()
+        );
     }
 }

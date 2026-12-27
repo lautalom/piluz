@@ -1049,3 +1049,79 @@ async fn a_rate_limited_emoji_host_does_not_hold_back_the_realm() -> TestResult 
     cdn.shutdown().await;
     s.stop().await
 }
+
+#[tokio::test]
+async fn supervisor_reports_is_stopped_before_auth_failed_and_after_shutdown() -> TestResult {
+    let mut s = Session::connected(fast()).await?;
+    assert!(!s.sup.is_stopped());
+    s.server.set_long_poll_fault(Some(Fault::Status(401)));
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let item = tokio::time::timeout_at(deadline, s.rx.recv())
+            .await?
+            .ok_or("signal channel closed")?;
+        if matches!(item.1, SyncSignal::AuthFailed(_)) {
+            assert!(
+                s.sup.is_stopped(),
+                "is_stopped must already be true when AuthFailed arrives"
+            );
+            assert!(matches!(
+                s.sup.send(fetch_topics(CHANNEL)),
+                Err(zsync::SyncError::Stopped)
+            ));
+            break;
+        }
+    }
+    s.wait_for_end().await?;
+    s.stop().await?;
+
+    let s2 = Session::connected(fast()).await?;
+    assert!(!s2.sup.is_stopped());
+    assert!(s2.sup.send(SyncCommand::Shutdown).is_ok());
+    let deadline = Instant::now() + WAIT;
+    while !s2.sup.is_stopped() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(s2.sup.is_stopped());
+    s2.stop().await
+}
+
+#[tokio::test]
+async fn fatal_error_during_planned_replacement_stops_and_deletes_old_queue() -> TestResult {
+    let config = SyncConfig {
+        restart_reregister_delay: Duration::from_millis(20),
+        ..fast()
+    };
+    let mut s = Session::connected(config).await?;
+    let old_queues = s.server.live_queues();
+    assert_eq!(old_queues.len(), 1);
+    s.server
+        .push_fault_for(MESSAGES, Fault::Delay(Duration::from_secs(30)));
+    s.sup.send(fetch_history("held"))?;
+    s.faults_taken().await?;
+    s.server.push_fault_for(REGISTER, Fault::Status(401));
+    s.server.inject_upgrade(UPGRADED);
+    s.wait_for_end().await?;
+    let auth_pos = s
+        .seen
+        .iter()
+        .position(|sig| matches!(sig, SyncSignal::AuthFailed(_)))
+        .ok_or("missing AuthFailed")?;
+    let offline_pos = s
+        .seen
+        .iter()
+        .position(|sig| matches!(sig, SyncSignal::ConnectionState(ConnectionState::Offline)))
+        .ok_or("missing Offline")?;
+    assert!(auth_pos < offline_pos, "{:?}", s.seen);
+    assert!(
+        s.seen
+            .iter()
+            .any(|sig| matches!(sig, SyncSignal::HistoryFailed { .. }))
+    );
+    assert!(
+        s.server.live_queues().is_empty(),
+        "{:?}",
+        s.server.live_queues()
+    );
+    s.stop().await
+}

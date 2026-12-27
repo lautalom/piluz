@@ -244,10 +244,11 @@ pub fn parse_search_query(input: &str, acct: &AccountState) -> ParsedSearch {
     let mut has_operators = false;
     for token in tokenize(input) {
         if let Some(operator) = &token.operator {
-            if token.value.trim().is_empty() {
+            let value = strip_control(&token.value);
+            if value.trim().is_empty() {
                 continue;
             }
-            if let Some(term) = operator_term(acct, operator, &token.value) {
+            if let Some(term) = operator_term(acct, operator, &value) {
                 has_operators = true;
                 terms.push(if token.negated { term.negated() } else { term });
                 continue;
@@ -427,6 +428,39 @@ mod tests {
         assert_eq!(
             parse("sender:bob").terms,
             vec![NarrowTerm::sender_email("bob")]
+        );
+    }
+
+    #[test]
+    fn operator_values_strip_control_chars_and_dm_normalizes_duplicates() {
+        let mut a = acct();
+        a.user_id = Some(UserId(1));
+        for input in ["topic:\"a\nb\"", "channel:\"eng\0\""] {
+            let parsed = parse_search_query(input, &a);
+            for term in &parsed.terms {
+                if let Some(s) = term.operand.as_str() {
+                    assert!(
+                        !s.chars().any(char::is_control),
+                        "{input:?} leaked control char in {term:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            parse_search_query("dm:me,me", &a).terms,
+            vec![NarrowTerm::dm(&[1])]
+        );
+        assert_eq!(
+            parse_search_query("dm:1", &a).terms,
+            vec![NarrowTerm::dm(&[1])]
+        );
+        assert_eq!(
+            parse_search_query("dm:5,5", &a).terms,
+            vec![NarrowTerm::dm(&[5])]
+        );
+        assert_eq!(
+            parse_search_query("dm:5,", &a).terms,
+            vec![NarrowTerm::dm(&[5])]
         );
         assert_eq!(
             parse("sender:x@y.test").terms,

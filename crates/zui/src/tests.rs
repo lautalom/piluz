@@ -2759,6 +2759,55 @@ mod write {
     }
 
     #[test]
+    fn composer_sync_preserves_new_topic_mode_file_dialog_and_edit_box_version() {
+        let mut app = demo_live_app_state();
+        let mut view = PiluzViewState::from_app_state(&app);
+        view.enter_new_topic(ChannelId(3), "general".to_owned());
+        let key = DraftKey::NewTopic {
+            channel_id: ChannelId(3),
+        };
+        let v0 = view.messages_version;
+        app.accounts[0]
+            .drafts
+            .insert(key, DraftText("uploaded body".to_owned()));
+        app.accounts[0]
+            .new_topic_names
+            .insert(ChannelId(3), "Fresh topic".to_owned());
+        app.accounts[0].draft_revision += 1;
+        view.sync_composer_from_app_state(&app);
+        assert!(matches!(
+            view.composer.mode,
+            Some(ComposerMode::NewTopic {
+                channel_id: ChannelId(3),
+                ..
+            })
+        ));
+        assert_eq!(view.composer.body.text, "uploaded body");
+        assert_eq!(view.composer.new_topic.text, "Fresh topic");
+        assert_eq!(view.messages_version, v0);
+
+        let edit = zmodel::EditMessageState {
+            message_id: MessageId(101),
+            loading: false,
+            loaded: true,
+            saving: false,
+            content: DraftText("new".to_owned()),
+            error: None,
+        };
+        app.accounts[0].editing = Some(edit);
+        view.sync_composer_from_app_state(&app);
+        let v1 = view.messages_version;
+        assert_eq!(v1, v0.wrapping_add(1));
+        view.sync_composer_from_app_state(&app);
+        assert_eq!(view.messages_version, v1);
+
+        view.composer.file_dialog_open = true;
+        view.sync_composer_from_app_state(&AppState::default());
+        assert!(view.composer.file_dialog_open);
+        assert!(view.composer.mode.is_none());
+    }
+
+    #[test]
     fn demo_write_shows_controls_and_the_open_mention_popup() {
         let view = PiluzViewState::demo_write();
         assert_eq!(view.composer.body.text, DEMO_WRITE_DRAFT);

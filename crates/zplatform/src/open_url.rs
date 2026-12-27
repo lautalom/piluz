@@ -27,6 +27,9 @@ fn check(url: &str) -> Result<Url, PlatformError> {
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(refused("it has whitespace or control characters"));
     }
+    if url.contains('\\') {
+        return Err(refused("it has a backslash"));
+    }
     let parsed = Url::parse(url).map_err(|_| refused("it is not a valid URL"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(refused("only http and https links open"));
@@ -112,6 +115,19 @@ mod tests {
         ] {
             assert_eq!(check(url)?.as_str(), url);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn password_only_userinfo_backslash_and_ipv6_cases() -> Result<(), PlatformError> {
+        for bad in ["https://:sekret@zulip.test/", "https://zulip.test\\sekret"] {
+            let Err(err) = open_external_url(bad) else {
+                panic!("{bad:?} was not refused");
+            };
+            assert!(matches!(err, PlatformError::Backend(_)), "{bad:?}: {err:?}");
+            assert!(!format!("{err} {err:?}").contains("sekret"), "{err:?}");
+        }
+        assert_eq!(check("http://[::1]:8080/")?.as_str(), "http://[::1]:8080/");
         Ok(())
     }
 
