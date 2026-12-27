@@ -20,8 +20,12 @@ use crate::{CachedDmConversation, SidebarSnapshot, StoreError, StoreStats, priva
 
 /// Current schema version, stored in `PRAGMA user_version`.
 pub const SCHEMA_VERSION: u32 = 4;
-/// Page cache bound per database, in KiB (`PRAGMA cache_size = -8192`).
-pub const CACHE_SIZE_KIB: i64 = 8 * 1024;
+/// Page cache bound per database on the UI connection, in KiB (`PRAGMA cache_size = -2048`).
+pub const CACHE_SIZE_KIB: i64 = 2 * 1024;
+/// Page cache bound for the background writer connection, in KiB.
+pub(crate) const WRITER_CACHE_SIZE_KIB: i64 = 512;
+/// WAL size cap after checkpoint, in bytes (4 MiB).
+const JOURNAL_SIZE_LIMIT_BYTES: i64 = 4 * 1024 * 1024;
 /// Drafts are written at most this often per key.
 pub const DRAFT_DEBOUNCE: Duration = Duration::from_millis(50);
 /// Queued sidebar writes are committed together at most this long after the first one.
@@ -31,10 +35,22 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// [`AccountStore::queue_prune_old_messages`].
 pub const DEFAULT_MAX_CACHED_MESSAGES: usize = 100_000;
 
-/// The newest cached message of one Conversation. `messages_by_conversation` finds it without a
-/// sort, whatever the number of messages.
-const NEWEST_MESSAGE_SQL: &str = "SELECT id, sender_id, sender_name, timestamp, plain_text
-     FROM messages WHERE conversation = ?1 ORDER BY id DESC LIMIT 1";
+/// Single-query preview fetch joining `dm_conversations` to the newest cached message per DM via
+/// `messages_by_conversation`.
+const DM_PREVIEWS_SQL: &str = "SELECT d.user_ids, m.id, m.sender_id, m.sender_name, m.timestamp, m.plain_text
+     FROM dm_conversations d
+     JOIN messages m ON m.id = (
+         SELECT m2.id FROM messages m2
+         WHERE m2.conversation = '{\"DirectMessage\":' || d.user_ids || '}'
+         ORDER BY m2.id DESC LIMIT 1
+     )
+     ORDER BY d.max_message_id DESC, d.user_ids";
+
+const FTS_UPDATE_TRIGGER_SQL: &str = "CREATE TRIGGER messages_fts_update AFTER UPDATE OF plain_text ON messages \
+WHEN old.plain_text IS NOT new.plain_text BEGIN \
+INSERT INTO messages_fts (messages_fts, rowid, plain_text) VALUES ('delete', old.id, old.plain_text); \
+INSERT INTO messages_fts (rowid, plain_text) VALUES (new.id, new.plain_text); \
+END";
 
 /// Schema migrations, applied in order. Entry `i` upgrades version `i` to `i + 1`.
 const MIGRATIONS: &[&str] = &[
@@ -62,7 +78,8 @@ END;
 CREATE TRIGGER messages_fts_delete AFTER DELETE ON messages BEGIN
     INSERT INTO messages_fts (messages_fts, rowid, plain_text) VALUES ('delete', old.id, old.plain_text);
 END;
-CREATE TRIGGER messages_fts_update AFTER UPDATE ON messages BEGIN
+CREATE TRIGGER messages_fts_update AFTER UPDATE OF plain_text ON messages
+WHEN old.plain_text IS NOT new.plain_text BEGIN
     INSERT INTO messages_fts (messages_fts, rowid, plain_text) VALUES ('delete', old.id, old.plain_text);
     INSERT INTO messages_fts (rowid, plain_text) VALUES (new.id, new.plain_text);
 END;
@@ -186,8 +203,35 @@ impl fmt::Debug for StoredSubmessage {
     }
 }
 
-const MESSAGE_COLUMNS: &str = "id, sender_id, sender_name, timestamp, content_html, plain_text, \
-     flags, last_edit_timestamp, reactions, submessages";
+macro_rules! message_columns {
+    () => {
+        "id, sender_id, sender_name, timestamp, content_html, plain_text, flags, last_edit_timestamp, reactions, submessages"
+    };
+}
+
+macro_rules! joined_message_columns {
+    () => {
+        "m.id, m.sender_id, m.sender_name, m.timestamp, m.content_html, m.plain_text, m.flags, m.last_edit_timestamp, m.reactions, m.submessages"
+    };
+}
+
+const LOAD_RECENT_SQL: &str = concat!(
+    "SELECT ",
+    message_columns!(),
+    " FROM messages WHERE conversation = ?1 ORDER BY id DESC LIMIT ?2"
+);
+const LOAD_BEFORE_SQL: &str = concat!(
+    "SELECT ",
+    message_columns!(),
+    " FROM messages WHERE conversation = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3"
+);
+/// The query of [`AccountStore::search_messages_fts`]. It sorts by `f.rowid`, which FTS5 walks
+/// newest first, so it stops at the limit. Sorting by the equal `m.id` reads and sorts every match.
+const SEARCH_MESSAGES_SQL: &str = concat!(
+    "SELECT m.conversation, ",
+    joined_message_columns!(),
+    " FROM messages_fts f JOIN messages m ON m.id = f.rowid WHERE messages_fts MATCH ?1 ORDER BY f.rowid DESC LIMIT ?2"
+);
 
 type MessageRow = (
     i64,
@@ -201,20 +245,6 @@ type MessageRow = (
     String,
     String,
 );
-
-/// [`MESSAGE_COLUMNS`] qualified with the `m` alias of `messages`, for joins.
-const JOINED_MESSAGE_COLUMNS: &str = "m.id, m.sender_id, m.sender_name, m.timestamp, \
-     m.content_html, m.plain_text, m.flags, m.last_edit_timestamp, m.reactions, m.submessages";
-
-/// The query of [`AccountStore::search_messages_fts`]. It sorts by `f.rowid`, which FTS5 walks
-/// newest first, so it stops at the limit. Sorting by the equal `m.id` reads and sorts every match.
-fn search_messages_sql() -> String {
-    format!(
-        "SELECT m.conversation, {JOINED_MESSAGE_COLUMNS}
-         FROM messages_fts f JOIN messages m ON m.id = f.rowid
-         WHERE messages_fts MATCH ?1 ORDER BY f.rowid DESC LIMIT ?2"
-    )
-}
 
 fn read_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
     read_message_row_at(r, 0)
@@ -293,7 +323,17 @@ fn upsert_in(tx: &rusqlite::Transaction<'_>, messages: &[StoredMessage]) -> Resu
             sender_name = excluded.sender_name, timestamp = excluded.timestamp,
             content_html = excluded.content_html, plain_text = excluded.plain_text,
             flags = excluded.flags, last_edit_timestamp = excluded.last_edit_timestamp,
-            reactions = excluded.reactions, submessages = excluded.submessages",
+            reactions = excluded.reactions, submessages = excluded.submessages
+         WHERE messages.conversation IS NOT excluded.conversation
+            OR messages.sender_id IS NOT excluded.sender_id
+            OR messages.sender_name IS NOT excluded.sender_name
+            OR messages.timestamp IS NOT excluded.timestamp
+            OR messages.content_html IS NOT excluded.content_html
+            OR messages.plain_text IS NOT excluded.plain_text
+            OR messages.flags IS NOT excluded.flags
+            OR messages.last_edit_timestamp IS NOT excluded.last_edit_timestamp
+            OR messages.reactions IS NOT excluded.reactions
+            OR messages.submessages IS NOT excluded.submessages",
     )?;
     for m in messages {
         stmt.execute(params![
@@ -381,6 +421,10 @@ fn check_schema(conn: &Connection) -> Result<u32, StoreError> {
 }
 
 pub(crate) fn configure(conn: &mut Connection) -> Result<(), StoreError> {
+    configure_with_cache(conn, CACHE_SIZE_KIB)
+}
+
+pub(crate) fn configure_with_cache(conn: &mut Connection, cache_kib: i64) -> Result<(), StoreError> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
     // Take the write lock at the start. A deferred transaction that reads first fails with
     // SQLITE_BUSY_SNAPSHOT, without waiting, when the other connection commits before it writes.
@@ -390,8 +434,27 @@ pub(crate) fn configure(conn: &mut Connection) -> Result<(), StoreError> {
         return Err(StoreError::WalUnavailable(mode));
     }
     conn.execute_batch(&format!(
-        "PRAGMA synchronous = NORMAL; PRAGMA cache_size = -{CACHE_SIZE_KIB}; PRAGMA foreign_keys = ON;"
+        "PRAGMA synchronous = NORMAL; PRAGMA cache_size = -{cache_kib}; PRAGMA journal_size_limit = {JOURNAL_SIZE_LIMIT_BYTES}; PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON;"
     ))?;
+    Ok(())
+}
+
+/// Replaces the legacy `AFTER UPDATE ON messages` trigger with the column-scoped variant without
+/// bumping `PRAGMA user_version`, so older v4 releases can still open the database after rollback.
+fn ensure_fts_update_trigger(conn: &mut Connection) -> Result<(), StoreError> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'messages_fts_update'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if sql.as_deref().is_some_and(|s| !s.contains("AFTER UPDATE OF plain_text")) {
+        let tx = conn.transaction()?;
+        tx.execute_batch("DROP TRIGGER IF EXISTS messages_fts_update;")?;
+        tx.execute_batch(FTS_UPDATE_TRIGGER_SQL)?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -411,6 +474,7 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
         })?;
         tracing::info!(version, "store schema migrated");
     }
+    ensure_fts_update_trigger(conn)?;
     Ok(())
 }
 
@@ -499,6 +563,11 @@ impl AccountStore {
         &self.path
     }
 
+    /// Releases unused SQLite page-cache memory on the UI connection.
+    pub fn shrink_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+    }
+
     pub fn schema_version(&self) -> Result<u32, StoreError> {
         Ok(self
             .conn
@@ -524,10 +593,7 @@ impl AccountStore {
         conversation: &ConversationKey,
         limit: usize,
     ) -> Result<Vec<StoredMessage>, StoreError> {
-        let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE conversation = ?1
-             ORDER BY id DESC LIMIT ?2"
-        ))?;
+        let mut stmt = self.conn.prepare_cached(LOAD_RECENT_SQL)?;
         let rows = stmt.query_map(
             params![encode_key(conversation)?, limit as i64],
             read_message_row,
@@ -548,10 +614,7 @@ impl AccountStore {
         before_id: MessageId,
         limit: usize,
     ) -> Result<Vec<StoredMessage>, StoreError> {
-        let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE conversation = ?1 AND id < ?2
-             ORDER BY id DESC LIMIT ?3"
-        ))?;
+        let mut stmt = self.conn.prepare_cached(LOAD_BEFORE_SQL)?;
         let rows = stmt.query_map(
             params![encode_key(conversation)?, before_id.0 as i64, limit as i64],
             read_message_row,
@@ -638,17 +701,17 @@ impl AccountStore {
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         if rendering_only {
-            tx.execute(
+            tx.prepare_cached(
                 "UPDATE messages SET content_html = ?2, plain_text = ?3 WHERE id = ?1",
-                params![id.0 as i64, content_html, plain_text],
-            )?;
+            )?
+            .execute(params![id.0 as i64, content_html, plain_text])?;
         } else {
-            tx.execute(
+            tx.prepare_cached(
                 "UPDATE messages SET content_html = ?2, plain_text = ?3,
                     last_edit_timestamp = COALESCE(?4, last_edit_timestamp)
                  WHERE id = ?1",
-                params![id.0 as i64, content_html, plain_text, last_edit_timestamp],
-            )?;
+            )?
+            .execute(params![id.0 as i64, content_html, plain_text, last_edit_timestamp])?;
         }
         tx.commit()?;
         Ok(())
@@ -743,11 +806,8 @@ impl AccountStore {
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         let raw: Option<String> = tx
-            .query_row(
-                "SELECT reactions FROM messages WHERE id = ?1",
-                params![id.0 as i64],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT reactions FROM messages WHERE id = ?1")?
+            .query_row(params![id.0 as i64], |r| r.get(0))
             .optional()?;
         let Some(raw) = raw else {
             return Ok(());
@@ -782,10 +842,8 @@ impl AccountStore {
         reactions.sort_by(|a, b| {
             (&a.reaction_type, &a.emoji_code).cmp(&(&b.reaction_type, &b.emoji_code))
         });
-        tx.execute(
-            "UPDATE messages SET reactions = ?2 WHERE id = ?1",
-            params![id.0 as i64, serde_json::to_string(&reactions)?],
-        )?;
+        tx.prepare_cached("UPDATE messages SET reactions = ?2 WHERE id = ?1")?
+            .execute(params![id.0 as i64, serde_json::to_string(&reactions)?])?;
         tx.commit()?;
         Ok(())
     }
@@ -794,11 +852,8 @@ impl AccountStore {
     pub fn append_submessage(&mut self, sub: &StoredSubmessage) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         let raw: Option<String> = tx
-            .query_row(
-                "SELECT submessages FROM messages WHERE id = ?1",
-                params![sub.message_id as i64],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT submessages FROM messages WHERE id = ?1")?
+            .query_row(params![sub.message_id as i64], |r| r.get(0))
             .optional()?;
         let Some(raw) = raw else {
             return Ok(());
@@ -809,10 +864,8 @@ impl AccountStore {
         }
         subs.push(sub.clone());
         subs.sort_by_key(|s| s.id);
-        tx.execute(
-            "UPDATE messages SET submessages = ?2 WHERE id = ?1",
-            params![sub.message_id as i64, serde_json::to_string(&subs)?],
-        )?;
+        tx.prepare_cached("UPDATE messages SET submessages = ?2 WHERE id = ?1")?
+            .execute(params![sub.message_id as i64, serde_json::to_string(&subs)?])?;
         tx.commit()?;
         Ok(())
     }
@@ -942,6 +995,15 @@ impl AccountStore {
     /// stay.
     pub fn remove_channel(&self, id: ChannelId) -> Result<(), StoreError> {
         self.queue_sidebar(SidebarWrite::RemoveChannel(id))
+    }
+
+    /// Queues replacing one Channel's Topic list without touching any other sidebar table.
+    pub fn queue_replace_channel_topics(
+        &self,
+        channel: ChannelId,
+        topics: Vec<TopicSummary>,
+    ) -> Result<(), StoreError> {
+        self.queue_sidebar(SidebarWrite::ReplaceChannelTopics(channel, topics))
     }
 
     /// Queues one Topic's row, replacing the stored `max_message_id` even with a lower one.
@@ -1144,29 +1206,35 @@ impl AccountStore {
         if self.sidebar_queued.get() {
             self.flush_drafts()?;
         }
-        let mut conversations = self.conn.prepare_cached(
-            "SELECT user_ids FROM dm_conversations ORDER BY max_message_id DESC, user_ids",
-        )?;
-        let mut newest = self.conn.prepare_cached(NEWEST_MESSAGE_SQL)?;
+        let mut stmt = self.conn.prepare_cached(DM_PREVIEWS_SQL)?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
         let mut out = Vec::new();
-        for ids in conversations.query_map([], |r| r.get::<_, String>(0))? {
-            let Ok(user_ids) = serde_json::from_str::<Vec<UserId>>(&ids?) else {
+        for row in rows {
+            let (ids, msg_id, sender_id, sender_name, timestamp, plain_text) = row?;
+            let Ok(user_ids) = serde_json::from_str::<Vec<UserId>>(&ids) else {
                 tracing::warn!("skipping DM conversation with unreadable key");
                 continue;
             };
             let key = ConversationKey::direct_message(user_ids);
-            let preview = newest
-                .query_row(params![encode_key(&key)?], |r| {
-                    Ok(DmPreview {
-                        message_id: MessageId(r.get::<_, i64>(0)? as u64),
-                        sender_id: UserId(r.get::<_, i64>(1)? as u64),
-                        sender_name: r.get(2)?,
-                        timestamp: r.get(3)?,
-                        preview_text: dm_preview_snippet(&r.get::<_, String>(4)?),
-                    })
-                })
-                .optional()?;
-            out.extend(preview.map(|preview| (key, preview)));
+            out.push((
+                key,
+                DmPreview {
+                    message_id: MessageId(msg_id as u64),
+                    sender_id: UserId(sender_id as u64),
+                    sender_name,
+                    timestamp,
+                    preview_text: dm_preview_snippet(&plain_text),
+                },
+            ));
         }
         Ok(out)
     }
@@ -1245,7 +1313,7 @@ impl AccountStore {
         if fts_expr.trim().is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let mut stmt = self.conn.prepare_cached(&search_messages_sql())?;
+        let mut stmt = self.conn.prepare_cached(SEARCH_MESSAGES_SQL)?;
         let rows = stmt.query_map(params![fts_expr, limit as i64], |r| {
             Ok((r.get::<_, String>(0)?, read_message_row_at(r, 1)?))
         })?;
@@ -1265,20 +1333,18 @@ impl AccountStore {
     pub fn sync_value(&self, key: &str) -> Result<Option<String>, StoreError> {
         Ok(self
             .conn
-            .query_row(
-                "SELECT value FROM sync_state WHERE key = ?1",
-                params![key],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT value FROM sync_state WHERE key = ?1")?
+            .query_row(params![key], |r| r.get(0))
             .optional()?)
     }
 
     pub fn set_sync_value(&self, key: &str, value: &str) -> Result<(), StoreError> {
-        self.conn.execute(
-            "INSERT INTO sync_state (key, value) VALUES (?1, ?2)
-             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            params![key, value],
-        )?;
+        self.conn
+            .prepare_cached(
+                "INSERT INTO sync_state (key, value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            )?
+            .execute(params![key, value])?;
         Ok(())
     }
 
@@ -1462,7 +1528,7 @@ mod tests {
         store.upsert_messages(&rows)?;
         let plan: Vec<String> = store
             .conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {}", search_messages_sql()))?
+            .prepare(&format!("EXPLAIN QUERY PLAN {SEARCH_MESSAGES_SQL}"))?
             .query_map(params!["\"common\"", 3_i64], |r| r.get("detail"))?
             .collect::<Result<_, _>>()?;
         assert!(!plan.is_empty());
@@ -1485,6 +1551,53 @@ mod tests {
             dm_conversations: dms,
             ..sidebar("Realm", &[1, 2])
         })
+    }
+
+    #[test]
+    fn fts_update_trigger_upgrades_in_place_and_skips_non_text_updates() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("legacy.sqlite3");
+        {
+            let mut conn = Connection::open(&path)?;
+            configure(&mut conn)?;
+            migrate(&mut conn)?;
+            conn.execute_batch(
+                "DROP TRIGGER messages_fts_update;
+                 CREATE TRIGGER messages_fts_update AFTER UPDATE ON messages BEGIN
+                     INSERT INTO messages_fts (messages_fts, rowid, plain_text) VALUES ('delete', old.id, old.plain_text);
+                     INSERT INTO messages_fts (rowid, plain_text) VALUES (new.id, new.plain_text);
+                 END;",
+            )?;
+        }
+        let mut store = AccountStore::open(&path)?;
+        assert_eq!(store.schema_version()?, SCHEMA_VERSION);
+        let trigger_sql: String = store.conn.query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'messages_fts_update'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert!(trigger_sql.contains("AFTER UPDATE OF plain_text"));
+
+        let conv = ConversationKey::channel_topic(ChannelId(1), "perf");
+        let row = text_row(1, &conv, "alpha needle");
+        store.upsert_messages(std::slice::from_ref(&row))?;
+        let before = store.conn.total_changes();
+        store.upsert_messages(std::slice::from_ref(&row))?;
+        assert_eq!(store.conn.total_changes(), before, "unchanged upsert is skipped");
+
+        let before = store.conn.total_changes();
+        store.update_message_flags(&[MessageId(1)], false, true, "starred")?;
+        assert_eq!(
+            store.conn.total_changes() - before,
+            1,
+            "flag update must not fire FTS delete+insert"
+        );
+        assert_eq!(store.search_fts("needle", 10)?, [MessageId(1)]);
+
+        store.update_message_content(MessageId(1), "<p>beta target</p>", "beta target", Some(2), false)?;
+        assert!(store.search_fts("needle", 10)?.is_empty());
+        assert_eq!(store.search_fts("target", 10)?, [MessageId(1)]);
+        Ok(())
     }
 
     #[test]
@@ -1550,7 +1663,7 @@ mod tests {
         Ok(())
     }
 
-    /// The query runs once per Direct Message at startup, so it must neither scan nor sort.
+    /// The single query joins every Direct Message to its newest message through the index.
     #[test]
     fn dm_previews_read_one_message_through_the_index() -> Result<(), StoreError> {
         let (_dir, mut store) = open_temp()?;
@@ -1559,13 +1672,12 @@ mod tests {
         store.upsert_messages(&rows)?;
         let plan: Vec<String> = store
             .conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {NEWEST_MESSAGE_SQL}"))?
-            .query_map(params![encode_key(&conv)?], |r| r.get("detail"))?
+            .prepare(&format!("EXPLAIN QUERY PLAN {DM_PREVIEWS_SQL}"))?
+            .query_map([], |r| r.get("detail"))?
             .collect::<Result<_, _>>()?;
-        println!("{plan:?}");
-        assert_eq!(plan.len(), 1, "{plan:?}");
         assert!(
-            plan[0].starts_with("SEARCH") && plan[0].contains("messages_by_conversation"),
+            plan.iter()
+                .any(|step| step.contains("SEARCH") && step.contains("messages_by_conversation")),
             "{plan:?}"
         );
         Ok(())

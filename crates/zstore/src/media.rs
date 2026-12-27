@@ -4,7 +4,8 @@ use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use zmodel::AccountId;
 
@@ -12,15 +13,19 @@ use crate::{StoreError, private, sha256_hex, validate_account_id};
 
 /// Default per-Account cache budget: 256 MiB.
 pub const DEFAULT_MEDIA_CAPACITY_BYTES: u64 = 256 * 1024 * 1024;
+/// Cache hits skip updating mtime when it is already fresher than this.
+const MTIME_REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// Files under `<data_dir>/media/<account_id>/`, named by the SHA-256 of their source URL and
 /// evicted least-recently-used first. `Debug` and errors never include URLs.
 ///
 /// Files that older versions named by a 64-bit hash are never read again. They count towards the
 /// budget until they are evicted.
+#[derive(Clone)]
 pub struct MediaCache {
     root: PathBuf,
     capacity_bytes: u64,
+    total_bytes: Arc<Mutex<Option<u64>>>,
 }
 
 impl fmt::Debug for MediaCache {
@@ -51,6 +56,7 @@ impl MediaCache {
         Ok(Self {
             root,
             capacity_bytes,
+            total_bytes: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -63,12 +69,19 @@ impl MediaCache {
             .join(format!("{}.bin", sha256_hex(url.as_bytes())))
     }
 
-    /// Cached bytes for `url`, marking the entry as recently used.
+    /// Cached bytes for `url`, marking the entry as recently used if its mtime is stale.
     pub fn get(&self, url: &str) -> Result<Option<Vec<u8>>, StoreError> {
         let path = self.path_for(url);
+        let stale = fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| {
+                SystemTime::now()
+                    .duration_since(modified)
+                    .is_ok_and(|age| age >= MTIME_REFRESH_INTERVAL)
+            });
         match fs::read(&path) {
             Ok(bytes) => {
-                if let Ok(file) = fs::File::options().append(true).open(&path) {
+                if stale && let Ok(file) = fs::File::options().append(true).open(&path) {
                     let _ = file.set_modified(SystemTime::now());
                 }
                 Ok(Some(bytes))
@@ -78,10 +91,29 @@ impl MediaCache {
         }
     }
 
-    /// Stores `bytes` for `url`, then evicts old entries past the budget.
+    /// Stores `bytes` for `url`, evicting old entries only when the tracked total exceeds the budget.
     pub fn put(&self, url: &str, bytes: &[u8]) -> Result<(), StoreError> {
-        private::write_atomic(&self.path_for(url), bytes)?;
-        self.evict()
+        let path = self.path_for(url);
+        let prev_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        private::write_atomic_no_sync(&path, bytes)?;
+        let should_evict = {
+            let mut guard = self
+                .total_bytes
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let total = match *guard {
+                Some(current) => current
+                    .saturating_sub(prev_len)
+                    .saturating_add(bytes.len() as u64),
+                None => self.size_bytes()?,
+            };
+            *guard = Some(total);
+            total > self.capacity_bytes
+        };
+        if should_evict {
+            self.evict()?;
+        }
+        Ok(())
     }
 
     /// Total bytes currently cached.
@@ -109,18 +141,20 @@ impl MediaCache {
     pub fn evict(&self) -> Result<(), StoreError> {
         let mut entries = self.entries()?;
         let mut total: u64 = entries.iter().map(|(_, len, _)| len).sum();
-        if total <= self.capacity_bytes {
-            return Ok(());
-        }
-        entries.sort_by_key(|(_, _, modified)| *modified);
-        for (path, len, _) in entries {
-            if total <= self.capacity_bytes {
-                break;
+        if total > self.capacity_bytes {
+            entries.sort_by_key(|(_, _, modified)| *modified);
+            for (path, len, _) in entries {
+                if total <= self.capacity_bytes {
+                    break;
+                }
+                fs::remove_file(&path)?;
+                total = total.saturating_sub(len);
             }
-            fs::remove_file(&path)?;
-            total = total.saturating_sub(len);
+            tracing::debug!(total_bytes = total, "media cache evicted");
         }
-        tracing::debug!(total_bytes = total, "media cache evicted");
+        if let Ok(mut guard) = self.total_bytes.lock() {
+            *guard = Some(total);
+        }
         Ok(())
     }
 

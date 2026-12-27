@@ -10,7 +10,9 @@ use rusqlite::{Connection, params};
 use zmodel::{ChannelId, UserId};
 
 use crate::sidebar::{SidebarWrite, write_snapshot};
-use crate::store::{DRAFT_DEBOUNCE, SNAPSHOT_DEBOUNCE, configure, delete_oldest};
+use crate::store::{
+    DRAFT_DEBOUNCE, SNAPSHOT_DEBOUNCE, WRITER_CACHE_SIZE_KIB, configure_with_cache, delete_oldest,
+};
 use crate::{SidebarSnapshot, StoreError};
 
 /// How long the first failed write waits before the next attempt. The wait doubles with each
@@ -58,7 +60,7 @@ pub(crate) struct Writer {
 impl Writer {
     pub(crate) fn spawn(path: &Path) -> Result<Self, StoreError> {
         let mut conn = Connection::open(path)?;
-        configure(&mut conn)?;
+        configure_with_cache(&mut conn, WRITER_CACHE_SIZE_KIB)?;
         let (tx, rx) = mpsc::channel::<WriteOp>();
         let handle = thread::Builder::new()
             .name("zstore-writer".to_owned())
@@ -176,6 +178,12 @@ impl SidebarQueue {
                 RowKey::Channel(id)
             }
             SidebarWrite::RemoveTopics(id) => RowKey::ChannelTopics(*id),
+            SidebarWrite::ReplaceChannelTopics(id, _) => {
+                let id = *id;
+                self.rows
+                    .retain(|key, _| !matches!(key, RowKey::Topic(channel, _) if *channel == id));
+                RowKey::ChannelTopics(id)
+            }
             SidebarWrite::UpsertUser(user) => RowKey::User(user.id),
             SidebarWrite::RemoveUser(id) => RowKey::User(*id),
             SidebarWrite::UpsertChannel(channel) => RowKey::Channel(channel.id),
@@ -359,14 +367,15 @@ impl Pending {
             return Ok(());
         }
         let result = in_transaction(conn, |tx| {
+            let mut upsert = tx.prepare_cached(
+                "INSERT INTO drafts (key, text) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET text = excluded.text, updated_at = unixepoch()",
+            )?;
+            let mut delete = tx.prepare_cached("DELETE FROM drafts WHERE key = ?1")?;
             for (key, text) in &self.drafts {
                 match text {
-                    Some(text) => tx.execute(
-                        "INSERT INTO drafts (key, text) VALUES (?1, ?2)
-                         ON CONFLICT (key) DO UPDATE SET text = excluded.text, updated_at = unixepoch()",
-                        params![key, text],
-                    )?,
-                    None => tx.execute("DELETE FROM drafts WHERE key = ?1", params![key])?,
+                    Some(text) => upsert.execute(params![key, text])?,
+                    None => delete.execute(params![key])?,
                 };
             }
             Ok(())

@@ -383,9 +383,9 @@ pub struct AppHost {
     /// Large images of the active Account waiting for that one, each once.
     deferred_large_images: VecDeque<DeferredImage>,
     media_dirty: bool,
-    /// Accounts whose sidebar changed in ways only a full snapshot can save. Saved at the end of
-    /// the poll, once for everything that happened in it.
-    dirty_snapshots: BTreeSet<AccountId>,
+    /// Accounts whose sidebar changed in ways only a full snapshot can save, mapped to when the
+    /// change was first queued so `snapshot_of` runs at most once per `SNAPSHOT_DEBOUNCE`.
+    dirty_snapshots: BTreeMap<AccountId, Instant>,
     /// Removed Accounts whose supervisor is still stopping or whose API key is still there.
     removals: Vec<Removal>,
     /// Held to delete the API key of a removed Account, and by a sign-in from writing its key
@@ -1004,7 +1004,7 @@ impl AppHost {
             pending_images: Vec::new(),
             deferred_large_images: VecDeque::new(),
             media_dirty: true,
-            dirty_snapshots: BTreeSet::new(),
+            dirty_snapshots: BTreeMap::new(),
             removals: Vec::new(),
             key_writes: Arc::default(),
             recheck_seen: false,
@@ -1968,7 +1968,7 @@ impl AppHost {
         let before = known(&self.app_state);
         let fx = reduce(&mut self.app_state, input);
         if known(&self.app_state) > before {
-            self.dirty_snapshots.insert(id.clone());
+            self.mark_snapshot_dirty(id.clone());
         }
         self.run_effects(fx);
     }
@@ -2053,7 +2053,7 @@ impl AppHost {
                         planned_replacement,
                     }),
                 );
-                self.dirty_snapshots.insert(id.clone());
+                self.mark_snapshot_dirty(id.clone());
                 self.save_realm_icon(&id);
                 self.run_effects(fx);
                 if !planned_replacement && let Some(res) = self.accounts.get(&id) {
@@ -2130,16 +2130,29 @@ impl AppHost {
                 let for_icon = res.icon.is_requested(&url);
                 match result {
                     Ok(bytes) => {
-                        let cached = res.media.put(&url, &bytes);
-                        if let Err(err) = &cached {
-                            tracing::warn!(error = %err, "media cache write failed");
-                        }
+                        let cached_on_disk = if let Some(runtime) = &self.runtime {
+                            let cache = res.media.clone();
+                            let key = url.clone();
+                            let data = bytes.clone();
+                            runtime.spawn_blocking(move || {
+                                if let Err(err) = cache.put(&key, &data) {
+                                    tracing::warn!(error = %err, "media cache write failed");
+                                }
+                            });
+                            false
+                        } else {
+                            let cached = res.media.put(&url, &bytes);
+                            if let Err(err) = &cached {
+                                tracing::warn!(error = %err, "media cache write failed");
+                            }
+                            cached.is_ok()
+                        };
                         if for_icon {
                             self.decode_org_icon(&id, bytes.clone());
                         }
                         // The view has no use for a logo that no message shows.
                         if for_view || !for_icon {
-                            self.decode_media(&id, url, bytes, cached.is_ok());
+                            self.decode_media(&id, url, bytes, cached_on_disk);
                         }
                     }
                     Err(err) => {
@@ -2314,7 +2327,7 @@ impl AppHost {
                 };
                 self.reduce_and_save_names(&id, input);
                 // Conversations nobody has opened yet are in the snapshot only.
-                self.dirty_snapshots.insert(id);
+                self.mark_snapshot_dirty(id);
             }
             // Only previews are missing then, so the user is not told.
             SyncSignal::RecentDmsFailed { error } => {
@@ -2421,7 +2434,7 @@ impl AppHost {
                     .iter()
                     .any(|b| !acct.custom_emoji.iter().any(|e| e.id == b.id)) =>
             {
-                self.dirty_snapshots.insert(id.clone());
+                self.mark_snapshot_dirty(id.clone());
                 Ok(())
             }
             SidebarSave::Emoji(before) => acct
@@ -2430,7 +2443,7 @@ impl AppHost {
                 .filter(|e| !before.contains(e))
                 .try_for_each(|e| store.upsert_custom_emoji(e)),
             SidebarSave::Snapshot => {
-                self.dirty_snapshots.insert(id.clone());
+                self.mark_snapshot_dirty(id.clone());
                 Ok(())
             }
         };
@@ -2565,7 +2578,12 @@ impl AppHost {
             }),
         );
         self.run_effects(fx);
-        self.dirty_snapshots.insert(id.clone());
+        if let (Some(acct), Some(res)) = (self.app_state.account(id), self.accounts.get(id)) {
+            let list = acct.topics.get(&channel_id).cloned().unwrap_or_default();
+            if let Err(err) = res.store.queue_replace_channel_topics(channel_id, list) {
+                tracing::warn!(account = %id, error = %err, "could not cache channel topics");
+            }
+        }
         // A fresh Account has nothing open yet: open its newest Topic so its last page of
         // messages loads without a click. A virtual view opened meanwhile is left alone.
         let is_active = self.app_state.active_account.as_ref() == Some(id);
@@ -3431,18 +3449,42 @@ impl AppHost {
         }
     }
 
-    /// Queues a full sidebar snapshot of each Account in `dirty_snapshots` for its store's writer
-    /// thread.
+    fn mark_snapshot_dirty(&mut self, id: AccountId) {
+        self.dirty_snapshots.entry(id).or_insert_with(Instant::now);
+    }
+
+    /// Queues a full sidebar snapshot for Accounts whose debounce window has elapsed.
     fn save_dirty_snapshots(&mut self) {
-        for id in std::mem::take(&mut self.dirty_snapshots) {
-            let (Some(acct), Some(res)) = (self.app_state.account(&id), self.accounts.get(&id))
-            else {
-                continue;
-            };
-            let snapshot = snapshot_of(acct, &res.user_topics);
-            if let Err(err) = res.store.save_snapshot_async(snapshot) {
-                tracing::warn!(account = %id, error = %err, "could not cache the sidebar");
-            }
+        let now = Instant::now();
+        let due: Vec<AccountId> = self
+            .dirty_snapshots
+            .iter()
+            .filter(|(_, since)| now.duration_since(**since) >= zstore::SNAPSHOT_DEBOUNCE)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            self.dirty_snapshots.remove(&id);
+            self.queue_snapshot_for(&id);
+        }
+    }
+
+    /// Queues all dirty sidebar snapshots immediately without waiting for `SNAPSHOT_DEBOUNCE`.
+    fn flush_dirty_snapshots(&mut self) {
+        let pending: Vec<AccountId> = std::mem::take(&mut self.dirty_snapshots)
+            .into_keys()
+            .collect();
+        for id in pending {
+            self.queue_snapshot_for(&id);
+        }
+    }
+
+    fn queue_snapshot_for(&mut self, id: &AccountId) {
+        let (Some(acct), Some(res)) = (self.app_state.account(id), self.accounts.get(id)) else {
+            return;
+        };
+        let snapshot = snapshot_of(acct, &res.user_topics);
+        if let Err(err) = res.store.save_snapshot_async(snapshot) {
+            tracing::warn!(account = %id, error = %err, "could not cache the sidebar");
         }
     }
 
@@ -3517,6 +3559,11 @@ impl AppHost {
     /// Makes `id` the active Account. Messages seen in another one are not marked read any more.
     fn select_account(&mut self, id: AccountId) {
         if self.app_state.active_account.as_ref() != Some(&id) {
+            if let Some(prev) = self.app_state.active_account.clone()
+                && let Some(res) = self.accounts.get(&prev)
+            {
+                res.store.shrink_memory();
+            }
             self.clear_pending_seen();
         }
         self.reduce_and_run(ModelInput::Ui(UiAction::SelectAccount(id)));
@@ -3916,7 +3963,7 @@ impl AppHost {
                     | Effect::FetchRecentDms { .. }
             )
         });
-        self.dirty_snapshots.insert(id.clone());
+        self.mark_snapshot_dirty(id.clone());
         self.save_realm_icon(&id);
         self.pending_sso = None;
         self.checked_sso = None;
@@ -4201,7 +4248,7 @@ impl AppHost {
         self.pending_sso = None;
         self.scheme_job_running = false;
         self.update_check_running = false;
-        self.save_dirty_snapshots();
+        self.flush_dirty_snapshots();
         // A clean exit commits debounced Drafts and sidebar changes now rather than leaving them
         // to the writer thread's timer.
         for (id, res) in &self.accounts {
@@ -5192,7 +5239,7 @@ mod tests {
         tracing::subscriber::with_default(subscriber(&log), || {
             m.host.shutdown();
             // A second pass over the stores would take this out.
-            m.host.dirty_snapshots.insert(m.a.clone());
+            m.host.mark_snapshot_dirty(m.a.clone());
             m.host.shutdown();
             assert_eq!(m.host.dirty_snapshots.len(), 1);
             drop(m);
