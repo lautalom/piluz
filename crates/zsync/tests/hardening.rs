@@ -766,22 +766,17 @@ async fn server_error_text_never_reaches_an_error_signal() -> TestResult {
 #[tokio::test]
 async fn topics_lane_caps_concurrency_at_four() -> TestResult {
     let _gate = SOCKET_GATE.read().await;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     const TOPICS_REQ: &str = "/api/v1/users/me/1/topics";
-    let barrier = Arc::new(tokio::sync::Barrier::new(4));
-    let entered = Arc::new(AtomicUsize::new(0));
-    let (barrier_s, entered_s) = (barrier.clone(), entered.clone());
+    let (release, released) = watch::channel(false);
     let server = Server::spawn(move |req| {
-        let (barrier_c, entered_c) = (barrier_s.clone(), entered_s.clone());
+        let mut released_c = released.clone();
         async move {
             if req.path == REGISTER {
                 (200, register_json(90))
             } else if req.path == EVENTS {
                 idle_poll().await
             } else if req.path.contains("/topics") {
-                if entered_c.fetch_add(1, Ordering::SeqCst) < 4 {
-                    let _ = tokio::time::timeout(Duration::from_secs(5), barrier_c.wait()).await;
-                }
+                let _ = released_c.wait_for(|go| *go).await;
                 (
                     200,
                     r#"{"result":"success","msg":"","topics":[]}"#.to_owned(),
@@ -800,8 +795,18 @@ async fn topics_lane_caps_concurrency_at_four() -> TestResult {
             allow_empty_topic_name: true,
         })?;
     }
+    let deadline = Instant::now() + WAIT;
+    while s.server.count(TOPICS_REQ) < 4 {
+        assert!(Instant::now() < deadline, "the first 4 did not start");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    s.collect_for(Duration::from_millis(80)).await?;
+    assert_eq!(s.server.count(TOPICS_REQ), 4);
+    assert_eq!(s.server.most_running(TOPICS_REQ), 4);
+    release.send(true)?;
     s.wait_for(10, |sig| matches!(sig, SyncSignal::TopicsLoaded { .. }))
         .await?;
+    assert_eq!(s.server.count(TOPICS_REQ), 10);
     assert_eq!(s.server.most_running(TOPICS_REQ), 4);
     s.stop().await
 }
