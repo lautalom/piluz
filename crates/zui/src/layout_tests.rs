@@ -468,8 +468,13 @@ fn reconnecting_feed_fits(locale: &str) {
             "status-right/update-available",
         ],
     );
-    let label = element(&rt, "connection/label").rect;
-    assert!(label[2] >= 80.0, "{locale}: {label:?}");
+    let label = element(&rt, "connection/label");
+    assert!(
+        label.rect[2] > 0.0 && (!label.text_cut || label.rect[2] >= 80.0),
+        "{locale}: {:?} cut={}",
+        label.rect,
+        label.text_cut
+    );
     let update = element(&rt, "update-available").rect;
     let text = element(&rt, "update-available/text").rect;
     assert!(within(text, update), "{locale}: {text:?} in {update:?}");

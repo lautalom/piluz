@@ -327,7 +327,12 @@ fn shortcut_keys_and_autocomplete_details_are_translated() {
     v.set_locale("de");
     v.show_shortcuts_help = true;
     let texts = all_texts(&runtime(v));
-    for want in ["Strg+1 … Strg+9", "Umschalt+M"] {
+    let org_chord = if cfg!(target_os = "macos") {
+        "Cmd+1 … Cmd+9"
+    } else {
+        "Strg+1 … Strg+9"
+    };
+    for want in [org_chord, "Umschalt+M"] {
         assert!(texts.iter().any(|t| t == want), "{want:?} in {texts:?}");
     }
     assert!(!texts.iter().any(|t| t.contains("Ctrl+1")), "{texts:?}");
