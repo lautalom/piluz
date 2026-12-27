@@ -251,9 +251,20 @@ fn m1_login_sync_media_and_offline_cold_start() {
         "msg 24 image preview"
     );
 
-    // Media: cached on disk and decoded into the view.
+    // Media: cached on disk (written off the UI thread) and decoded into the view.
     let media = MediaCache::open(&data_dir, &account).expect("media cache");
-    assert_eq!(media.get(&img).expect("media read").as_deref(), Some(PNG));
+    let cache_deadline = Instant::now() + Duration::from_secs(5);
+    let cached = loop {
+        match media.get(&img) {
+            Ok(Some(bytes)) => break Some(bytes),
+            Ok(None) if Instant::now() < cache_deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(None) => break None,
+            Err(err) => panic!("media read: {err}"),
+        }
+    };
+    assert_eq!(cached.as_deref(), Some(PNG));
     assert!(
         host.view.media.contains_key(&img),
         "decoded image in the view"

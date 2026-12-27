@@ -355,6 +355,10 @@ enum HostEvent {
     UpdateStaged(Result<UpdateInfo, PlatformError>),
     /// Whether the update helper took over, so Piluz has to quit.
     UpdateApplied(Result<(), PlatformError>),
+    /// A background disk-cache write finished for `account`.
+    MediaCached {
+        account: AccountId,
+    },
 }
 
 struct WakeupTimer<T> {
@@ -2034,6 +2038,12 @@ impl AppHost {
                 self.on_update_applied(result);
                 true
             }
+            HostEvent::MediaCached { account } => {
+                if self.app_state.active_account.as_ref() == Some(&account) {
+                    self.media_dirty = true;
+                }
+                false
+            }
             HostEvent::LoginFailed(reason) => {
                 tracing::info!("sign-in failed");
                 self.fail_login(reason);
@@ -2308,8 +2318,14 @@ impl AppHost {
                             let cache = res.media.clone();
                             let key = url.clone();
                             let data = bytes.clone();
-                            runtime.spawn_blocking(move || {
-                                if let Err(err) = cache.put(&key, &data) {
+                            let events = self.events_tx.clone();
+                            let waker = self.waker.clone();
+                            let account = id.clone();
+                            runtime.spawn_blocking(move || match cache.put(&key, &data) {
+                                Ok(()) => {
+                                    send_event(&events, &waker, HostEvent::MediaCached { account });
+                                }
+                                Err(err) => {
                                     tracing::warn!(error = %err, "media cache write failed");
                                 }
                             });
@@ -6427,6 +6443,25 @@ mod tests {
         // Account A gets both back from its disk cache.
         m.select(&a);
         assert!(m.shows(&foreign) && m.shows(&upload));
+        Ok(())
+    }
+
+    #[test]
+    fn media_cached_event_loads_image_for_active_account_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let (a, b, upload) = (m.a.clone(), m.b.clone(), m.upload.clone());
+        m.host.poll_once();
+        m.host.media_dirty = false;
+        m.res(&a).media.put(&upload, PNG)?;
+
+        assert!(!m.host.handle_event(HostEvent::MediaCached { account: b }));
+        assert!(!m.host.media_dirty);
+        assert!(!m.host.view.media.contains_key(&upload));
+
+        assert!(!m.host.handle_event(HostEvent::MediaCached { account: a }));
+        assert!(m.host.media_dirty);
+        assert!(m.shows(&upload));
         Ok(())
     }
 
