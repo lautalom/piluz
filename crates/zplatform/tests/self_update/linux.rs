@@ -37,7 +37,7 @@ pub fn main() {
         run_old_version(&settings);
         return;
     }
-    let cases: [Case; 17] = [
+    let cases: [Case; 19] = [
         ("installs_a_signed_release", installs_a_signed_release),
         (
             "refuses_an_untrusted_signature",
@@ -76,6 +76,14 @@ pub fn main() {
         (
             "updates_an_install_made_by_install_linux",
             updates_an_install_linux_install,
+        ),
+        (
+            "install_linux_registers_menu_icons_and_uninstalls_them",
+            install_linux_registers_menu_icons_and_uninstalls_them,
+        ),
+        (
+            "updates_xdg_icons_on_self_update",
+            updates_xdg_icons_on_self_update,
         ),
         (
             "refuses_a_release_that_changes_between_checks",
@@ -765,6 +773,161 @@ fn updates_an_install_linux_install(mocks: &Mocks) {
     assert!(bench.helper_result());
     assert_eq!(bench.installed_banner(), NEW);
     assert!(link.exists());
+}
+
+fn install_linux_registers_menu_icons_and_uninstalls_them(mocks: &Mocks) {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("archive.tar.zst");
+    fs::write(&archive, mocks.archive("new")).unwrap();
+    let extracted = dir.path().join("extracted");
+    fs::create_dir_all(&extracted).unwrap();
+    let output = Command::new("tar")
+        .args(["--zstd", "-xf"])
+        .arg(&archive)
+        .arg("-C")
+        .arg(&extracted)
+        .output()
+        .unwrap();
+    assert_ok(&output, "tar");
+
+    assert!(
+        fs::symlink_metadata(extracted.join("share/applications/app.piluz.client.desktop"))
+            .is_ok_and(|m| m.is_file())
+    );
+    assert!(
+        fs::symlink_metadata(
+            extracted.join("share/icons/hicolor/scalable/apps/app.piluz.client.svg")
+        )
+        .is_ok_and(|m| m.is_file())
+    );
+    for size in [128, 256, 512] {
+        for name in ["app.piluz.client", "piluz"] {
+            let icon = extracted.join(format!("share/icons/hicolor/{size}x{size}/apps/{name}.png"));
+            assert!(
+                fs::symlink_metadata(&icon).is_ok_and(|m| m.is_file()),
+                "missing regular icon {}",
+                icon.display()
+            );
+        }
+    }
+
+    let installer = extracted.join("bin/piluz");
+    fs::copy(std::env::current_exe().unwrap(), &installer).unwrap();
+    fs::set_permissions(&installer, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = Command::new(&installer)
+        .args(["--install-linux"])
+        .env_clear()
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert_ok(&output, "--install-linux");
+
+    let prefix = home.join(".local/lib/piluz");
+    let desktop_path = home.join(".local/share/applications/app.piluz.client.desktop");
+    let desktop = fs::read_to_string(&desktop_path).unwrap();
+    assert!(desktop.contains("\nIcon=piluz\n"), "{desktop}");
+
+    let mut expected_icons = Vec::new();
+    for size in [128, 256, 512] {
+        let staged_icon = prefix.join(format!("share/icons/hicolor/{size}x{size}/apps/piluz.png"));
+        assert!(
+            fs::symlink_metadata(&staged_icon).is_ok_and(|m| m.is_file()),
+            "missing {}",
+            staged_icon.display()
+        );
+        let xdg_icon = home.join(format!(
+            ".local/share/icons/hicolor/{size}x{size}/apps/piluz.png"
+        ));
+        assert!(
+            fs::symlink_metadata(&xdg_icon).is_ok_and(|m| m.is_file()),
+            "missing {}",
+            xdg_icon.display()
+        );
+        expected_icons.push(xdg_icon.to_string_lossy().into_owned());
+    }
+    expected_icons.sort();
+
+    let receipt: Value =
+        serde_json::from_slice(&fs::read(prefix.join("install.json")).unwrap()).unwrap();
+    assert_eq!(receipt["xdg_registered"], true, "{receipt}");
+    let mut recorded_icons: Vec<String> = receipt["installed_icons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    recorded_icons.sort();
+    assert_eq!(recorded_icons, expected_icons, "{receipt}");
+
+    let output = Command::new(&installer)
+        .args(["--uninstall-linux"])
+        .env_clear()
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert_ok(&output, "--uninstall-linux");
+
+    assert!(!prefix.exists());
+    assert!(fs::symlink_metadata(home.join(".local/bin/piluz")).is_err());
+    assert!(!desktop_path.exists());
+    for size in [128, 256, 512] {
+        let xdg_icon = home.join(format!(
+            ".local/share/icons/hicolor/{size}x{size}/apps/piluz.png"
+        ));
+        assert!(fs::symlink_metadata(&xdg_icon).is_err());
+    }
+}
+
+fn updates_xdg_icons_on_self_update(mocks: &Mocks) {
+    let bench = Bench::new(mocks);
+    fs::write(
+        bench.root.join("install.json"),
+        r#"{"schema":1,"channel":"stable","installed_at":1,"xdg_registered":true,"installed_icons":[]}"#,
+    )
+    .unwrap();
+    bench.publish(mocks, "new", 7);
+
+    let result = bench.run_old_version();
+    assert_eq!(result["applied"], true, "{result}");
+    assert!(bench.helper_result());
+    bench.wait_started(NEW);
+
+    let home = bench.dir.path().join("home");
+    let desktop =
+        fs::read_to_string(home.join(".local/share/applications/app.piluz.client.desktop"))
+            .unwrap();
+    assert!(desktop.contains("\nIcon=piluz\n"), "{desktop}");
+
+    let mut expected_icons = Vec::new();
+    for size in [128, 256, 512] {
+        let icon = home.join(format!(
+            ".local/share/icons/hicolor/{size}x{size}/apps/piluz.png"
+        ));
+        assert!(
+            fs::symlink_metadata(&icon).is_ok_and(|m| m.is_file()),
+            "missing {}",
+            icon.display()
+        );
+        expected_icons.push(icon.to_string_lossy().into_owned());
+    }
+    expected_icons.sort();
+
+    let receipt: Value =
+        serde_json::from_slice(&fs::read(bench.root.join("install.json")).unwrap()).unwrap();
+    assert_eq!(receipt["xdg_registered"], true, "{receipt}");
+    let mut recorded_icons: Vec<String> = receipt["installed_icons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    recorded_icons.sort();
+    assert_eq!(recorded_icons, expected_icons, "{receipt}");
 }
 
 fn restores_after_early_exit(mocks: &Mocks) {
