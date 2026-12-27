@@ -307,6 +307,12 @@ jobs:
           ```
           NOTES
           fi
+          if [[ "$HAS_MAC_CERT" != true ]]; then
+            cat >>"$RUNNER_TEMP/notes.md" <<'NOTES'
+
+          Because this macOS build is ad-hoc signed without an Apple Developer ID, updating to a newer release changes the app's signature. After an update, macOS Keychain asks for your login password (up to twice in a row, once for item access and once for partition access) to let the new build read your saved sign-in. Click Always Allow on each prompt so later launches of that version do not ask again.
+          NOTES
+          fi
           tag="$GITHUB_REF_NAME"
           title="Piluz ${tag#v}"
           prerelease=false

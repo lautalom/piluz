@@ -28,10 +28,14 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
 - [x] The seed has an offline backup outside GitHub (2026-12-25). The local seed file was deleted with `shred -u`.
 - [x] The public key in `PILUZ_UPDATE_PUBLIC_KEYS`, which the release build embeds, matches the seed in `PILUZ_UPDATE_ED25519_KEY` (2026-12-25, checked by signing a test `schema: 1` manifest with the seed).
 - [ ] To rotate: generate a seed with `rune-update-sign keygen --out <file>`, ship one release that trusts both public keys, replace the secret, then remove the old public key in a later release. If the old seed leaked, remove its public key in the next build and tell users to reinstall by hand.
-- [ ] `latest.json` has a higher `sequence` than the previous release.
+- [x] `latest.json` has a higher `sequence` than the previous release (2026-12-27: `1798375015` in `0.2.0`, `1798380696` in `0.3.0`, `1798401801` in `0.3.1`).
 - [x] The Linux `.tar.zst` has the `bin/piluz` layout `rune-update` unpacks, and the release job signs it under `linux-x86_64`, `linux-x86_64-zst` and `linux-x64-zst`.
 - [x] `latest.json` lists the Windows `.tar.zst` under `windows-x86_64` and `windows-x64-zst` (2026-12-25: the signing step in `release.yml` passes both targets).
-- [ ] An installed previous version updates to this one on Linux and macOS (ADR 0007 lists the open items).
+- [x] An installed previous version updates to this one on Linux (2026-12-27: the released 0.2.0, installed with `--install-linux` in a container with headless Sway, updated to 0.3.0 from the published `latest.json`. The installed files match the 0.3.0 archive, and the Account, cached messages and Draft were kept).
+- [x] An installed previous version updates to this one on macOS (2026-12-27, on `macm6`: the released 0.2.0 in `/Applications`, signed out, updated to 0.3.1 from the published `latest.json`. The installed app matches the 0.3.1 archive and passes `codesign --verify`. Both builds are ad hoc signed).
+- [x] An update on macOS keeps the Account, its Keychain entry, cached messages and Drafts (2026-12-27, on `macm6`: 0.2.0 signed in to `zmock`, updated to 0.3.1, and reconnected once Keychain access was allowed).
+- [ ] A signed-in update on macOS needs no Keychain prompt. It fails between ad hoc signed builds: on 2026-12-27, 0.3.1 asked for the login password to read the API key that 0.2.0 stored, and in one logged launch (`PID 59826`) a single `SecItemCopyMatching` call prompted twice in a row because macOS `securityd` evaluates two separate `cdhash`-keyed ACLs on ad hoc builds (`action:24` decrypt and `action:65538` XARA partition). Retest with Developer ID builds.
+- [ ] An update on macOS works between two builds signed with the Developer ID certificate (ADR 0007).
 
 ## macOS, on a real machine
 
