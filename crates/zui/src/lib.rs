@@ -15,6 +15,7 @@ mod calm_ui_tests;
 mod channel_browser;
 mod channel_list;
 mod composer;
+#[cfg(any(debug_assertions, test, feature = "scenes"))]
 mod demo;
 mod dm_inbox;
 mod dm_picker;
@@ -75,6 +76,7 @@ pub use composer::{
     AUTOCOMPLETE_LIMIT, AutocompleteState, ComposerMode, ComposerState, EMOJI_PICKER_LIMIT,
     EditBoxState, EmojiPickerState, EmojiPickerTarget, PendingUpload,
 };
+#[cfg(any(debug_assertions, test, feature = "scenes"))]
 pub use demo::{
     DEMO_REALM, DEMO_WRITE_DRAFT, demo_app_state, demo_channels_app_state,
     demo_daily_driver_app_state, demo_dm_inbox_app_state, demo_live_app_state, demo_rtl_app_state,
@@ -91,10 +93,11 @@ pub use settings::SettingsChange;
 pub use state::{
     ChannelRow, ConversationView, DM_INBOX_PEOPLE_CAP, DM_INBOX_RECENT_AVATAR_CAP, DmRow,
     HasViewState, HitOrigin, LoginFormState, LoginSubmission, MEDIA_BYTE_CAP, MEDIA_DIMENSIONS_CAP,
-    MediaPlaceholder, MessageRow, OrgRailItem, PendingSsoCheck, PendingSsoStart, PersonRow,
-    PiluzViewState, ReactionPill, SIDEBAR_PEOPLE_CAP, SIDEBAR_PEOPLE_PREVIEW, SIDEBAR_TOPIC_CAP,
-    SIDEBAR_TOPIC_PREVIEW, SidebarView, SignInPrompt, SignInReason, SsoMethodItem, StatusView,
-    TopicRow, UnreadRow, UpdateInstall, UpdateNotice, UrlSchemeAction, normalize_server_url,
+    MediaPlaceholder, MediaSlot, MessageRow, OrgRailItem, PendingSsoCheck, PendingSsoStart,
+    PersonRow, PiluzViewState, ReactionPill, SIDEBAR_PEOPLE_CAP, SIDEBAR_PEOPLE_PREVIEW,
+    SIDEBAR_TOPIC_CAP, SIDEBAR_TOPIC_PREVIEW, SidebarView, SignInPrompt, SignInReason,
+    SsoMethodItem, StatusView, TopicRow, UnreadRow, UpdateInstall, UpdateNotice, UrlSchemeAction,
+    normalize_server_url,
 };
 pub use view::view;
 pub use zmodel::UiAction;

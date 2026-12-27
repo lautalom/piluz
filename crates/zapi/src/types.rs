@@ -212,6 +212,46 @@ impl Default for RegisterRequest {
 }
 
 impl RegisterRequest {
+    /// Registers only the initial state fields and live event types Piluz handles, and omits
+    /// per-channel subscriber lists (which Piluz discards).
+    pub fn piluz() -> Self {
+        let owned = |names: &[&str]| Some(names.iter().map(|&s| s.to_owned()).collect());
+        Self {
+            event_types: owned(&[
+                "message",
+                "update_message",
+                "delete_message",
+                "reaction",
+                "submessage",
+                "update_message_flags",
+                "user_topic",
+                "subscription",
+                "typing",
+                "realm_emoji",
+                "realm_user",
+                "stream",
+                "presence",
+                "realm",
+                "user_settings",
+            ]),
+            fetch_event_types: owned(&[
+                "message",
+                "realm",
+                "realm_user",
+                "realm_emoji",
+                "subscription",
+                "user_topic",
+                "user_settings",
+                "presence",
+                "update_message_flags",
+                "starred_messages",
+                "recent_private_conversations",
+            ]),
+            include_subscribers: Some(Value::Bool(false)),
+            ..Self::default()
+        }
+    }
+
     /// Form fields; structured values are JSON-encoded as the API expects.
     pub fn to_form(&self) -> Vec<(&'static str, String)> {
         let mut form = vec![
@@ -3136,6 +3176,28 @@ mod tests {
             assert_eq!(parse(other.clone())?, None, "{other}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn piluz_register_request_filters_events_and_omits_subscribers() {
+        let form: BTreeMap<_, _> = RegisterRequest::piluz().to_form().into_iter().collect();
+        assert_eq!(
+            form.get("include_subscribers").map(String::as_str),
+            Some("false")
+        );
+        let events: Vec<String> = serde_json::from_str(&form["event_types"]).unwrap_or_default();
+        let fetch: Vec<String> =
+            serde_json::from_str(&form["fetch_event_types"]).unwrap_or_default();
+        assert!(events.contains(&"message".to_owned()));
+        assert!(events.contains(&"presence".to_owned()));
+        assert!(events.contains(&"user_settings".to_owned()));
+        assert!(!events.contains(&"alert_words".to_owned()));
+        assert!(!events.contains(&"drafts".to_owned()));
+        assert!(fetch.contains(&"message".to_owned()));
+        assert!(fetch.contains(&"subscription".to_owned()));
+        assert!(fetch.contains(&"recent_private_conversations".to_owned()));
+        assert!(fetch.contains(&"starred_messages".to_owned()));
+        assert!(!fetch.contains(&"realm_domains".to_owned()));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use rune::Runtime;
 use zmodel::{ActiveView, AppState, ConversationKey, MessageId, MessageView};
@@ -25,13 +26,13 @@ fn messages(
         .map(|id| MessageView {
             id: MessageId(id),
             conversation: conversation.clone(),
-            body: zrender::parse_zulip_html(
+            body: Arc::new(zrender::parse_zulip_html(
                 &format!(
                     "<p>message {id}</p>{}",
                     "<p>more</p>".repeat(id as usize % 3)
                 ),
                 crate::DEMO_REALM,
-            ),
+            )),
             widget: None,
             reactions: Vec::new(),
             ..template.clone()
@@ -263,7 +264,7 @@ fn image_body() -> RenderDoc {
 
 /// A Conversation of 60 messages whose message 30 is [`IMAGE`], without a size from the server.
 fn with_an_image() -> Runtime<PiluzViewState> {
-    with_bodies(|views| views[29].body = image_body()).1
+    with_bodies(|views| views[29].body = Arc::new(image_body())).1
 }
 
 /// A Conversation of 60 messages as `edit` leaves them.
@@ -438,9 +439,9 @@ fn only_an_image_across_the_top_edge_asks_for_a_hold() {
 #[test]
 fn a_message_taller_than_the_view_is_held_too() {
     let (_, mut rt) = with_bodies(|views| {
-        views[29].body = image_body();
+        views[29].body = Arc::new(image_body());
         let long = "<p>more</p>".repeat(60);
-        views[30].body = zrender::parse_zulip_html(&long, crate::DEMO_REALM);
+        views[30].body = Arc::new(zrender::parse_zulip_html(&long, crate::DEMO_REALM));
     });
     scroll_to_the_image(&mut rt, 100.0);
     let before = top_of(&rt, "m31");
@@ -467,9 +468,9 @@ fn other_images_across_the_top_edge_are_covered_too() {
     }]);
     for (what, block) in [("card", card), ("line", line)] {
         let (_, mut rt) = with_bodies(|views| {
-            views[29].body = RenderDoc {
+            views[29].body = Arc::new(RenderDoc {
                 blocks: vec![block],
-            };
+            });
         });
         scroll_to_the_image(&mut rt, 30.0);
         let row = image_row(&rt);
@@ -489,7 +490,7 @@ fn other_images_across_the_top_edge_are_covered_too() {
 #[test]
 fn a_hold_at_the_bottom_keeps_the_list_there() {
     let found = (30..60).find_map(|id: usize| {
-        let (app, rt) = with_bodies(|views| views[id - 1].body = image_body());
+        let (app, rt) = with_bodies(|views| views[id - 1].body = Arc::new(image_body()));
         let across = |y: f32| (-200.0..-20.0).contains(&y);
         let top = top_of(&rt, &format!("m{id}"));
         top.is_some_and(across).then_some((app, rt))
@@ -537,7 +538,7 @@ fn a_hold_is_not_taken_from_rows_measured_before_older_messages_came_in() {
     // had before.
     let across = below - 1 - 101;
     let mut older = messages(&conv, 1..=100);
-    older[across as usize].body = image_body();
+    older[across as usize].body = Arc::new(image_body());
     app.accounts[0].messages.insert_older(older);
     let app = app.clone();
     let held = poll(&mut rt, move |s| {

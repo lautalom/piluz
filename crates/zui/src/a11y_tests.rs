@@ -842,7 +842,7 @@ fn blank_spoiler_header() -> PiluzViewState {
     let Some(m) = app.accounts[0].messages.get_mut(MessageId(103)) else {
         panic!("demo message 103");
     };
-    m.body = zrender::parse_zulip_html(html, crate::DEMO_REALM);
+    m.body = std::sync::Arc::new(zrender::parse_zulip_html(html, crate::DEMO_REALM));
     PiluzViewState::from_app_state(&app)
 }
 

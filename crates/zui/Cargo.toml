@@ -6,12 +6,18 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+scenes = []
+
 [dependencies]
 rune.workspace = true
 rune-kit.workspace = true
 rune-i18n = { workspace = true, features = ["runtime"] }
 zmodel.workspace = true
 zrender.workspace = true
+
+[dev-dependencies]
+rune = { workspace = true, features = ["headless"] }
 
 [build-dependencies]
 rune-i18n = { workspace = true, features = ["codegen"] }

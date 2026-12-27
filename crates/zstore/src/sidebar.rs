@@ -18,6 +18,8 @@ pub(crate) enum SidebarWrite {
     RemoveChannel(ChannelId),
     /// Removes a Channel's Topic list.
     RemoveTopics(ChannelId),
+    /// Replaces a Channel's Topic list without rewriting other sidebar tables.
+    ReplaceChannelTopics(ChannelId, Vec<TopicSummary>),
     UpsertTopic(ChannelId, TopicSummary),
     UpsertDm(CachedDmConversation),
     SetTopicPolicy(ChannelId, String, VisibilityPolicy),
@@ -44,6 +46,11 @@ impl SidebarWrite {
                 conn.prepare_cached("DELETE FROM topics WHERE channel_id = ?1")?
                     .execute(params![id.0 as i64])?;
                 Ok(())
+            }
+            Self::ReplaceChannelTopics(channel, topics) => {
+                conn.prepare_cached("DELETE FROM topics WHERE channel_id = ?1")?
+                    .execute(params![channel.0 as i64])?;
+                put_topics(conn, *channel, topics)
             }
             Self::UpsertTopic(channel, topic) => {
                 put_topics(conn, *channel, std::slice::from_ref(topic))

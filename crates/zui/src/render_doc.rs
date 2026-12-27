@@ -1,6 +1,7 @@
 //! Draws a [`RenderDoc`](zrender::RenderDoc) with native Rune elements.
 
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use rune::{
     Align, Color, Direction, El, InlineImage, Link, Pixels, Span, SurfaceFit, TextStyle, Tx, col,
@@ -534,16 +535,20 @@ impl<'a> DocCx<'a> {
                 description,
                 image_url,
             } => self.link_embed::<S>(href, title, description, image_url.as_deref()),
-            Block::MathDisplay { tex } => col()
-                .w_full()
-                .role("math")
-                .label(tex.clone())
-                .dir(Direction::Ltr)
-                .child(
-                    rune_kit::Markdown::new(math_fence(tex))
-                        .build(&rune_kit::Kit::neutral(true))
-                        .key("tex"),
-                ),
+            Block::MathDisplay { tex } => {
+                static MATH_STYLE: OnceLock<rune_kit::MarkdownStyle> = OnceLock::new();
+                let style = MATH_STYLE.get_or_init(|| rune_kit::MarkdownStyle::neutral(true));
+                col()
+                    .w_full()
+                    .role("math")
+                    .label(tex.clone())
+                    .dir(Direction::Ltr)
+                    .child(
+                        rune_kit::Markdown::new(math_fence(tex))
+                            .render(style)
+                            .key("tex"),
+                    )
+            }
             Block::Rule => el()
                 .w_full()
                 .h(1.0)

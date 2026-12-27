@@ -86,8 +86,6 @@ const ID_TAKEN: &str = "This Organization cannot be added: its local ID is alrea
 const OFFLINE_WRITE: &str = "Offline. Connect and try again.";
 /// The reason recorded for a fetch that could not be handed to the Account's supervisor.
 const OFFLINE_FETCH: &str = "Offline.";
-/// Images are decoded to fit a square of this many points at [`MEDIA_SCALE`].
-const MEDIA_SIDE_PT: f32 = 640.0;
 const MEDIA_SCALE: f32 = 2.0;
 /// How many bytes of images waiting to be decoded are held because they are not on disk.
 const DEFERRED_BYTES_CAP: usize = 32 * 1024 * 1024;
@@ -114,6 +112,8 @@ struct AccountRes {
     last_queue_id: Option<String>,
     /// Image URLs handed to `supervisor` that have not come back yet.
     media_inflight: BTreeSet<String>,
+    /// Display slot requested for each in-flight image URL.
+    media_slots: BTreeMap<String, zui::MediaSlot>,
     /// Image URLs the server refused or whose bytes do not decode. They are not tried again.
     media_failed: BTreeSet<String>,
     /// Image URLs that failed for a passing reason, such as a lost connection. They are tried
@@ -139,6 +139,7 @@ impl AccountRes {
             supervisor: None,
             last_queue_id: None,
             media_inflight: BTreeSet::new(),
+            media_slots: BTreeMap::new(),
             media_failed: BTreeSet::new(),
             media_retry: BTreeSet::new(),
             narrow_flags: VecDeque::new(),
@@ -150,6 +151,7 @@ impl AccountRes {
     /// Forgets the image requests of a supervisor that will not answer them any more.
     fn forget_media_requests(&mut self) {
         self.media_inflight.clear();
+        self.media_slots.clear();
         self.icon.forget_request();
     }
 }
@@ -240,6 +242,7 @@ fn scaled_image_limits() -> ImageLimits {
         .with_max_source_side(8192)
         .with_max_source_pixels(50_000_000)
         .with_max_source_alloc(256 * 1024 * 1024)
+        .with_gpu_only(!rune::is_headless())
 }
 
 /// What a failed decode may log. Rune's messages for an image given as bytes name a format, a size,
@@ -284,6 +287,7 @@ struct PendingImage {
 struct DeferredImage {
     account: AccountId,
     url: String,
+    slot: zui::MediaSlot,
     /// The file, unless it can be read from the image cache again.
     fallback_bytes: Option<Vec<u8>>,
 }
@@ -383,9 +387,9 @@ pub struct AppHost {
     /// Large images of the active Account waiting for that one, each once.
     deferred_large_images: VecDeque<DeferredImage>,
     media_dirty: bool,
-    /// Accounts whose sidebar changed in ways only a full snapshot can save. Saved at the end of
-    /// the poll, once for everything that happened in it.
-    dirty_snapshots: BTreeSet<AccountId>,
+    /// Accounts whose sidebar changed in ways only a full snapshot can save, mapped to when the
+    /// change was first queued so `snapshot_of` runs at most once per `SNAPSHOT_DEBOUNCE`.
+    dirty_snapshots: BTreeMap<AccountId, Instant>,
     /// Removed Accounts whose supervisor is still stopping or whose API key is still there.
     removals: Vec<Removal>,
     /// Held to delete the API key of a removed Account, and by a sign-in from writing its key
@@ -415,6 +419,8 @@ pub struct AppHost {
     tray: Box<dyn TrayController>,
     /// Display math renders for this window.
     math: zui::MathClient,
+    /// Whether the view held any display math block at the last poll.
+    had_math: bool,
     /// Whether the main window is focused, as reported by the window system.
     window_focused: bool,
     /// How long seen messages wait before they are marked read.
@@ -574,7 +580,7 @@ fn stored_to_view(m: &StoredMessage, realm_url: &str) -> MessageView {
         sender_name: m.sender_name.clone(),
         timestamp: m.timestamp,
         conversation: m.conversation.clone(),
-        body: zrender::parse_zulip_html(&m.content_html, realm_url),
+        body: Arc::new(zrender::parse_zulip_html(&m.content_html, realm_url)),
         flags,
         widget: zmodel::replay_submessages(&submessages),
         last_edit_timestamp: m.last_edit_timestamp,
@@ -593,12 +599,24 @@ fn stored_submessage(s: SubmessageDto) -> StoredSubmessage {
     }
 }
 
-/// Server messages as cache rows. Messages the model cannot place in a Conversation are
-/// skipped.
-fn stored_rows(messages: &[MessageDto], realm_url: &str) -> Vec<StoredMessage> {
+/// Server messages as cache rows, reusing pre-parsed `views` matched by ID when present.
+/// Messages the model cannot place in a Conversation are skipped.
+fn stored_rows(
+    messages: &[MessageDto],
+    views: &[MessageView],
+    realm_url: &str,
+) -> Vec<StoredMessage> {
+    let mut view_at = 0;
     messages
         .iter()
         .filter_map(|dto| {
+            let id = MessageId(dto.id);
+            if let Some(offset) = views[view_at..].iter().position(|v| v.id == id) {
+                view_at += offset;
+                let view = &views[view_at];
+                view_at += 1;
+                return Some(StoredMessage::from_view(view, dto.content.clone()));
+            }
             MessageView::from_dto(dto, realm_url)
                 .map(|view| StoredMessage::from_view(&view, dto.content.clone()))
         })
@@ -850,7 +868,7 @@ async fn login(
         .map_err(|e| login_error(&e))?;
     zapi::check_feature_level(settings.zulip_feature_level).map_err(|e| login_error(&e))?;
     let register = client
-        .register(&RegisterRequest::default())
+        .register(&RegisterRequest::piluz())
         .await
         .map_err(|e| login_error(&e))?;
     if let Err(err) = client.delete_queue(&register.queue_id).await {
@@ -967,7 +985,9 @@ fn notification_senders(fx: &[Effect]) -> BTreeMap<(AccountId, MessageId), Strin
     }
     fx.iter()
         .filter_map(|e| match e {
-            Effect::PersistMessages { account, messages } => Some((account, messages)),
+            Effect::PersistMessages {
+                account, messages, ..
+            } => Some((account, messages)),
             _ => None,
         })
         .flat_map(|(account, messages)| {
@@ -1004,7 +1024,7 @@ impl AppHost {
             pending_images: Vec::new(),
             deferred_large_images: VecDeque::new(),
             media_dirty: true,
-            dirty_snapshots: BTreeSet::new(),
+            dirty_snapshots: BTreeMap::new(),
             removals: Vec::new(),
             key_writes: Arc::default(),
             recheck_seen: false,
@@ -1018,6 +1038,7 @@ impl AppHost {
             notifier: Arc::new(MemoryNotifier::new()),
             tray: Box::new(MemoryTrayController::new()),
             math: zui::MathClient::default(),
+            had_math: false,
             window_focused: false,
             seen_debounce: DEFAULT_SEEN_DEBOUNCE,
             pending_seen: None,
@@ -1398,6 +1419,7 @@ impl AppHost {
     }
 
     /// The `m1-rich` scene: the rich-content demo Organization.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_rich(&mut self) {
         self.reset_offline_scene();
         self.app_state = zui::demo_app_state();
@@ -1405,6 +1427,7 @@ impl AppHost {
     }
 
     /// The `m2-live` scene: the demo Organization with edits, reactions, and a typing user.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_live(&mut self) {
         self.reset_offline_scene();
         self.app_state = zui::demo_live_app_state();
@@ -1413,6 +1436,7 @@ impl AppHost {
 
     /// The `m3-write` scene: the demo Organization with a multi-line Draft, custom emoji,
     /// and the write controls.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_write(&mut self) {
         self.reset_offline_scene();
         self.app_state = zui::demo_write_app_state();
@@ -1421,6 +1445,7 @@ impl AppHost {
 
     /// The `m4-daily` scene: two Organizations, virtual views, a starred message with display
     /// math, and an unread mention.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_daily_driver(&mut self) {
         self.reset_offline_scene();
         self.app_state = zui::demo_daily_driver_app_state();
@@ -1428,6 +1453,7 @@ impl AppHost {
     }
 
     /// The `dm-inbox` scene: the Inbox with a Direct Message open, avatars, and logos.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_dm_inbox(&mut self) {
         self.reset_offline_scene();
         self.app_state = zui::demo_dm_inbox_app_state();
@@ -1435,18 +1461,21 @@ impl AppHost {
     }
 
     /// The `signed-out` scene: saved messages of an Organization whose sign-in is gone.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_signed_out(&mut self) {
         self.reset_offline_scene();
         self.view = PiluzViewState::demo_signed_out();
     }
 
     /// The `dm-inbox-empty` scene: the Inbox with no Direct Message open.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_dm_inbox_empty(&mut self) {
         self.reset_offline_scene();
         self.view = PiluzViewState::demo_dm_inbox_empty();
     }
 
     /// The `sidebar-channels` scene: a Topic open beside Channels with many Topics, some muted.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_channels(&mut self) {
         self.reset_offline_scene();
         self.app_state = zui::demo_channels_app_state();
@@ -1454,6 +1483,7 @@ impl AppHost {
     }
 
     /// The `channel-browser` scene: "Browse channels", asking about a private Channel.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_channel_browser(&mut self) {
         self.reset_offline_scene();
         self.app_state = zui::demo_channels_app_state();
@@ -1461,6 +1491,7 @@ impl AppHost {
     }
 
     /// The `settings` scene: the Settings dialog.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_settings(&mut self) {
         self.reset_offline_scene();
         self.app_state = zui::demo_channels_app_state();
@@ -1468,12 +1499,14 @@ impl AppHost {
     }
 
     /// The `unread` scene: the Unread view.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_unread(&mut self) {
         self.reset_offline_scene();
         self.view = PiluzViewState::demo_unread();
     }
 
     /// The `login` scene: no Organization, login form open.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_login(&mut self) {
         self.reset_offline_scene();
         self.view.login.open = true;
@@ -1481,12 +1514,14 @@ impl AppHost {
 
     /// The `login-sso` scene: the login form after "Check server" found browser sign-in
     /// methods, and an update notice.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_login_sso(&mut self) {
         self.reset_offline_scene();
         self.view = PiluzViewState::demo_login_sso();
     }
 
     /// The `m5-rtl` scene: a demo Organization drawn in Arabic, right to left.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_rtl(&mut self) {
         self.reset_offline_scene();
         self.app_state = zui::demo_rtl_app_state();
@@ -1502,7 +1537,8 @@ impl AppHost {
             return;
         }
         let runtime = match tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(1)
+            .max_blocking_threads(4)
             .thread_name("piluz-net")
             .enable_all()
             .build()
@@ -1623,7 +1659,7 @@ impl AppHost {
         let supervisor = AccountSupervisor::spawn(
             id.clone(),
             client,
-            RegisterRequest::default(),
+            RegisterRequest::piluz(),
             SyncConfig::default(),
             signals.clone(),
         );
@@ -1737,10 +1773,11 @@ impl AppHost {
         }
         let (acted, text_only) = self.drain_actions();
         full |= acted && !text_only;
+        let version_before_events = self.view.messages_version;
         while let Ok(event) = self.events_rx.try_recv() {
-            self.handle_event(event);
-            full = true;
+            full |= self.handle_event(event);
         }
+        let events_touched_view = self.view.messages_version != version_before_events;
         full |= self.drain_login();
         full |= self.drain_sso();
         full |= self.drain_uploads();
@@ -1753,12 +1790,17 @@ impl AppHost {
         self.drain_open_urls();
         self.drain_open_update();
         full |= self.drain_install_update();
-        let mut changed = new_day || full || acted;
+        let mut changed = new_day || full || acted || events_touched_view;
         if full {
             self.view.sync_from_app_state(&self.app_state);
         } else if acted {
             self.view.sync_composer_from_app_state(&self.app_state);
         }
+        let has_math = self.view.has_display_math();
+        if self.had_math && !has_math {
+            self.math.rest();
+        }
+        self.had_math = has_math;
         if std::mem::take(&mut self.recheck_seen) {
             self.view.recheck_visible_rows();
         }
@@ -1875,32 +1917,57 @@ impl AppHost {
         }
     }
 
-    fn handle_event(&mut self, event: HostEvent) {
+    fn handle_event(&mut self, event: HostEvent) -> bool {
         match event {
             HostEvent::Sync(account, signal) => self.on_signal(account, signal),
-            HostEvent::ClientReady { account, client } => self.on_client_ready(&account, client),
+            HostEvent::ClientReady { account, client } => {
+                self.on_client_ready(&account, client);
+                true
+            }
             HostEvent::CredentialsUnavailable { account, reason } => {
                 self.on_credentials_unavailable(&account, reason);
+                true
             }
-            HostEvent::LoginSucceeded(success) => self.finish_login(*success),
+            HostEvent::LoginSucceeded(success) => {
+                self.finish_login(*success);
+                true
+            }
             HostEvent::NotificationClicked(link) => {
                 if self.handle_deep_link(&link) && self.allow_external_open && !self.offline_scene {
                     zplatform::bring_to_front();
                 }
+                true
             }
             HostEvent::RemovalFinished { account, completed } => {
                 if completed {
                     self.forget_removals(&[account]);
                 }
+                true
             }
-            HostEvent::SsoChecked(checked) => self.on_sso_checked(checked),
-            HostEvent::SchemeUpdated(update) => self.on_scheme_updated(update),
-            HostEvent::UpdateChecked(result) => self.on_update_checked(result),
-            HostEvent::UpdateStaged(result) => self.on_update_staged(result),
-            HostEvent::UpdateApplied(result) => self.on_update_applied(result),
+            HostEvent::SsoChecked(checked) => {
+                self.on_sso_checked(checked);
+                true
+            }
+            HostEvent::SchemeUpdated(update) => {
+                self.on_scheme_updated(update);
+                true
+            }
+            HostEvent::UpdateChecked(result) => {
+                self.on_update_checked(result);
+                true
+            }
+            HostEvent::UpdateStaged(result) => {
+                self.on_update_staged(result);
+                true
+            }
+            HostEvent::UpdateApplied(result) => {
+                self.on_update_applied(result);
+                true
+            }
             HostEvent::LoginFailed(reason) => {
                 tracing::info!("sign-in failed");
                 self.fail_login(reason);
+                true
             }
             HostEvent::FileRead {
                 account,
@@ -1922,7 +1989,7 @@ impl AppHost {
                             bytes,
                         };
                         if self.send_command(&account, command) {
-                            return;
+                            return true;
                         }
                         Err(OFFLINE_UPLOAD.to_owned())
                     }
@@ -1937,6 +2004,7 @@ impl AppHost {
                     filename,
                     result,
                 });
+                true
             }
         }
     }
@@ -1953,7 +2021,7 @@ impl AppHost {
         let before = known(&self.app_state);
         let fx = reduce(&mut self.app_state, input);
         if known(&self.app_state) > before {
-            self.dirty_snapshots.insert(id.clone());
+            self.mark_snapshot_dirty(id.clone());
         }
         self.run_effects(fx);
     }
@@ -2018,7 +2086,28 @@ impl AppHost {
         true
     }
 
-    fn on_signal(&mut self, id: AccountId, signal: SyncSignal) {
+    fn on_signal(&mut self, id: AccountId, signal: SyncSignal) -> bool {
+        let is_active = self.app_state.active_account.as_ref() == Some(&id);
+        let active_shows_all_orgs = self.app_state.active().is_some_and(|a| {
+            matches!(
+                a.active_view,
+                Some(ActiveView::AllOrganizationsSearch { .. })
+            )
+        });
+        let rail_before = (!is_active && !active_shows_all_orgs).then(|| {
+            self.app_state
+                .account(&id)
+                .map(|a| (a.unread.total_unread_count(), a.realm_name.clone()))
+        });
+        let rail_changed = |host: &Self, id: &AccountId| {
+            is_active
+                || active_shows_all_orgs
+                || host
+                    .app_state
+                    .account(id)
+                    .map(|a| (a.unread.total_unread_count(), a.realm_name.clone()))
+                    != rail_before.as_ref().and_then(Clone::clone)
+        };
         match signal {
             SyncSignal::Registered {
                 response,
@@ -2029,6 +2118,9 @@ impl AppHost {
                     res.last_queue_id = Some(response.queue_id.clone());
                 }
                 self.view.sign_in_required.remove(&id);
+                if is_active {
+                    self.view.clear_external_media_placeholders();
+                }
                 self.retry_media(&id);
                 let fx = reduce(
                     &mut self.app_state,
@@ -2038,7 +2130,7 @@ impl AppHost {
                         planned_replacement,
                     }),
                 );
-                self.dirty_snapshots.insert(id.clone());
+                self.mark_snapshot_dirty(id.clone());
                 self.save_realm_icon(&id);
                 self.run_effects(fx);
                 if !planned_replacement && let Some(res) = self.accounts.get(&id) {
@@ -2046,9 +2138,11 @@ impl AppHost {
                     let open = acct.and_then(|a| a.active_conversation.as_ref());
                     prune_cache(&id, &res.store, open);
                 }
+                true
             }
             SyncSignal::TopicsLoaded { channel_id, topics } => {
                 self.on_topics(&id, channel_id, topics);
+                rail_changed(self, &id)
             }
             SyncSignal::HistoryLoaded {
                 conversation,
@@ -2064,6 +2158,7 @@ impl AppHost {
                     found_newest: response.found_newest,
                 });
                 self.reduce_and_save_names(&id, input);
+                rail_changed(self, &id)
             }
             SyncSignal::HistoryFailed {
                 conversation,
@@ -2071,7 +2166,8 @@ impl AppHost {
                 error,
             } => {
                 tracing::debug!(account = %id, error = %error, "history fetch failed");
-                self.history_failed(id, conversation, before_id, error);
+                self.history_failed(id.clone(), conversation, before_id, error);
+                rail_changed(self, &id)
             }
             SyncSignal::FeedFailed {
                 view,
@@ -2085,63 +2181,113 @@ impl AppHost {
                     generation,
                     error,
                 });
+                true
             }
             SyncSignal::TopicsFailed { channel_id, error } => {
                 tracing::debug!(account = %id, error = %error, "topics fetch failed");
                 self.reduce_and_run(ModelInput::TopicsFailed {
-                    account: id,
+                    account: id.clone(),
                     channel_id,
                     error,
                 });
+                rail_changed(self, &id)
             }
-            SyncSignal::Event(envelope) => self.on_event(id, envelope),
+            SyncSignal::Event(envelope) => {
+                self.on_event(id, envelope);
+                true
+            }
             SyncSignal::ConnectionState(state) => {
                 if state == ConnectionState::Connected {
                     self.retry_media(&id);
-                    self.recheck_seen |= self.app_state.active_account.as_ref() == Some(&id);
+                    self.recheck_seen |= is_active;
                 }
                 // Connecting fetches again what failed before.
                 self.reduce_and_run(ModelInput::ConnectionChanged(ConnectionChanged {
                     account: id,
                     state,
                 }));
+                true
             }
-            SyncSignal::AuthFailed(error) => self.on_auth_failed(&id, &error),
+            SyncSignal::AuthFailed(error) => {
+                self.on_auth_failed(&id, &error);
+                true
+            }
             SyncSignal::MediaFetched { url, result } => {
                 let Some(res) = self.accounts.get_mut(&id) else {
-                    return;
+                    return false;
                 };
                 let for_view = res.media_inflight.remove(&url);
+                let slot = res
+                    .media_slots
+                    .remove(&url)
+                    .unwrap_or(zui::MediaSlot::BlockImage);
                 let for_icon = res.icon.is_requested(&url);
                 match result {
                     Ok(bytes) => {
-                        let cached = res.media.put(&url, &bytes);
-                        if let Err(err) = &cached {
-                            tracing::warn!(error = %err, "media cache write failed");
-                        }
+                        let cached_on_disk = if let Some(runtime) = &self.runtime {
+                            let cache = res.media.clone();
+                            let key = url.clone();
+                            let data = bytes.clone();
+                            runtime.spawn_blocking(move || {
+                                if let Err(err) = cache.put(&key, &data) {
+                                    tracing::warn!(error = %err, "media cache write failed");
+                                }
+                            });
+                            false
+                        } else {
+                            let cached = res.media.put(&url, &bytes);
+                            if let Err(err) = &cached {
+                                tracing::warn!(error = %err, "media cache write failed");
+                            }
+                            cached.is_ok()
+                        };
+                        let mut icon_removed = false;
                         if for_icon {
-                            self.decode_org_icon(&id, bytes.clone());
+                            icon_removed = self.decode_org_icon(&id, bytes.clone());
                         }
                         // The view has no use for a logo that no message shows.
                         if for_view || !for_icon {
-                            self.decode_media(&id, url, bytes, cached.is_ok());
+                            self.decode_media_for_slot(&id, url, slot, bytes, cached_on_disk);
+                        }
+                        if icon_removed {
+                            return true;
                         }
                     }
                     Err(err) => {
                         tracing::debug!(account = %id, error = %err.message, "media fetch failed");
                         if for_icon {
-                            self.org_icon_failed(&id, err.kind);
+                            let icon_removed = self.org_icon_failed(&id, err.kind);
                             if !for_view {
-                                return;
+                                return icon_removed;
+                            }
+                            if icon_removed {
+                                let Some(res) = self.accounts.get_mut(&id) else {
+                                    return true;
+                                };
+                                match err.kind {
+                                    MediaFetchErrorKind::Permanent => {
+                                        res.media_failed.insert(url.clone());
+                                        if is_active {
+                                            self.view.set_media_placeholder(
+                                                url,
+                                                MediaPlaceholder::Unavailable,
+                                            );
+                                        }
+                                    }
+                                    MediaFetchErrorKind::Transient => {
+                                        res.media_retry.insert(url);
+                                    }
+                                }
+                                return true;
                             }
                         }
                         let Some(res) = self.accounts.get_mut(&id) else {
-                            return;
+                            return false;
                         };
                         match err.kind {
                             MediaFetchErrorKind::Permanent => {
                                 res.media_failed.insert(url.clone());
-                                if self.app_state.active_account.as_ref() == Some(&id) {
+                                if is_active {
                                     self.view
                                         .set_media_placeholder(url, MediaPlaceholder::Unavailable);
                                 }
@@ -2152,6 +2298,7 @@ impl AppHost {
                         }
                     }
                 }
+                false
             }
             SyncSignal::QueueExpired => {
                 tracing::info!(account = %id, "event queue expired; re-registering");
@@ -2159,9 +2306,11 @@ impl AppHost {
                 if let Some(res) = self.accounts.get_mut(&id) {
                     res.forget_media_requests();
                 }
+                false
             }
             SyncSignal::Error(summary) => {
                 tracing::warn!(account = %id, error = %summary, "sync error");
+                false
             }
             SyncSignal::SendFinished { key, result } => {
                 self.reduce_and_run(ModelInput::SendFinished(SendFinished {
@@ -2169,6 +2318,7 @@ impl AppHost {
                     key,
                     result,
                 }));
+                true
             }
             SyncSignal::RawMessageLoaded { message_id, result } => {
                 self.reduce_and_run(ModelInput::RawMessageLoaded {
@@ -2176,6 +2326,7 @@ impl AppHost {
                     message_id,
                     result,
                 });
+                true
             }
             SyncSignal::EditMessageFinished { message_id, result } => {
                 self.reduce_and_run(ModelInput::EditMessageFinished {
@@ -2183,6 +2334,7 @@ impl AppHost {
                     message_id,
                     result,
                 });
+                true
             }
             SyncSignal::DeleteMessageFinished { message_id, result } => {
                 self.reduce_and_run(ModelInput::DeleteMessageFinished {
@@ -2190,6 +2342,7 @@ impl AppHost {
                     message_id,
                     result,
                 });
+                true
             }
             SyncSignal::ReactionFinished { message_id, result } => {
                 self.reduce_and_run(ModelInput::ReactionFinished {
@@ -2197,6 +2350,7 @@ impl AppHost {
                     message_id,
                     result,
                 });
+                true
             }
             SyncSignal::FileUploaded {
                 key,
@@ -2209,6 +2363,7 @@ impl AppHost {
                     filename,
                     result,
                 });
+                true
             }
             SyncSignal::FeedLoaded {
                 view,
@@ -2224,6 +2379,7 @@ impl AppHost {
                     found_newest: response.found_newest,
                 };
                 self.reduce_and_save_names(&id, input);
+                true
             }
             SyncSignal::FlagsUpdated {
                 message_ids,
@@ -2252,6 +2408,7 @@ impl AppHost {
                 if narrow {
                     self.send_next_narrow_flags(&id);
                 }
+                true
             }
             SyncSignal::UserTopicUpdated {
                 channel_id,
@@ -2266,6 +2423,7 @@ impl AppHost {
                     previous_policy,
                     result,
                 });
+                true
             }
             SyncSignal::ChannelSubscriptionFinished {
                 channel_id,
@@ -2279,6 +2437,7 @@ impl AppHost {
                     subscribed,
                     result,
                 });
+                true
             }
             SyncSignal::ChannelMuteUpdated {
                 channel_id,
@@ -2291,6 +2450,7 @@ impl AppHost {
                     previous_muted,
                     result,
                 });
+                true
             }
             SyncSignal::RecentDmsLoaded { response } => {
                 let input = ModelInput::RecentDmsLoaded {
@@ -2299,12 +2459,16 @@ impl AppHost {
                 };
                 self.reduce_and_save_names(&id, input);
                 // Conversations nobody has opened yet are in the snapshot only.
-                self.dirty_snapshots.insert(id);
+                self.mark_snapshot_dirty(id.clone());
+                rail_changed(self, &id)
             }
             // Only previews are missing then, so the user is not told.
             SyncSignal::RecentDmsFailed { error } => {
                 tracing::warn!(account = %id, error = %error, "recent DMs fetch failed");
-                self.reduce_and_run(ModelInput::RecentDmsFailed { account: id });
+                self.reduce_and_run(ModelInput::RecentDmsFailed {
+                    account: id.clone(),
+                });
+                rail_changed(self, &id)
             }
             SyncSignal::PresenceUpdated { response } => {
                 // Servers that ignore `slim_presence` key them by email address.
@@ -2313,11 +2477,33 @@ impl AppHost {
                     .into_iter()
                     .filter_map(|(key, dto)| Some((UserId(key.parse().ok()?), dto.into())))
                     .collect();
+                let (offset_before, any_presence_diff) = if is_active {
+                    match self.app_state.account(&id) {
+                        Some(acct) => (
+                            acct.server_clock_offset_secs,
+                            presences
+                                .iter()
+                                .any(|(uid, p)| acct.presence.get(uid) != Some(p)),
+                        ),
+                        None => (None, true),
+                    }
+                } else {
+                    (None, false)
+                };
                 self.reduce_and_run(ModelInput::PresenceUpdated {
-                    account: id,
+                    account: id.clone(),
                     presences,
                     server_timestamp: response.server_timestamp,
                 });
+                let offset_changed = is_active
+                    && self.app_state.account(&id).is_some_and(|acct| {
+                        match (offset_before, acct.server_clock_offset_secs) {
+                            (None, Some(_)) => true,
+                            (Some(a), Some(b)) => a.abs_diff(b) >= 1,
+                            _ => false,
+                        }
+                    });
+                is_active && (any_presence_diff || offset_changed)
             }
             SyncSignal::SubmessagePosted { message_id, result } => {
                 self.reduce_and_run(ModelInput::SubmessagePosted {
@@ -2325,6 +2511,7 @@ impl AppHost {
                     message_id,
                     result,
                 });
+                true
             }
         }
     }
@@ -2345,6 +2532,11 @@ impl AppHost {
             }
         }
         let is_realm_event = matches!(envelope.event, ZulipEvent::Realm(_));
+        let clears_external_media = self.app_state.active_account.as_ref() == Some(&id)
+            && matches!(
+                envelope.event,
+                ZulipEvent::RealmEmoji(_) | ZulipEvent::RealmUser(_)
+            );
         let fx = reduce(
             &mut self.app_state,
             ModelInput::Server(id.clone(), envelope),
@@ -2352,6 +2544,9 @@ impl AppHost {
         self.run_effects(fx);
         if is_realm_event {
             self.save_realm_icon(&id);
+        }
+        if clears_external_media {
+            self.view.clear_external_media_placeholders();
         }
         if let Some(save) = save {
             self.save_sidebar(&id, save);
@@ -2406,7 +2601,7 @@ impl AppHost {
                     .iter()
                     .any(|b| !acct.custom_emoji.iter().any(|e| e.id == b.id)) =>
             {
-                self.dirty_snapshots.insert(id.clone());
+                self.mark_snapshot_dirty(id.clone());
                 Ok(())
             }
             SidebarSave::Emoji(before) => acct
@@ -2415,7 +2610,7 @@ impl AppHost {
                 .filter(|e| !before.contains(e))
                 .try_for_each(|e| store.upsert_custom_emoji(e)),
             SidebarSave::Snapshot => {
-                self.dirty_snapshots.insert(id.clone());
+                self.mark_snapshot_dirty(id.clone());
                 Ok(())
             }
         };
@@ -2550,7 +2745,12 @@ impl AppHost {
             }),
         );
         self.run_effects(fx);
-        self.dirty_snapshots.insert(id.clone());
+        if let (Some(acct), Some(res)) = (self.app_state.account(id), self.accounts.get(id)) {
+            let list = acct.topics.get(&channel_id).cloned().unwrap_or_default();
+            if let Err(err) = res.store.queue_replace_channel_topics(channel_id, list) {
+                tracing::warn!(account = %id, error = %err, "could not cache channel topics");
+            }
+        }
         // A fresh Account has nothing open yet: open its newest Topic so its last page of
         // messages loads without a click. A virtual view opened meanwhile is left alone.
         let is_active = self.app_state.active_account.as_ref() == Some(id);
@@ -2715,13 +2915,18 @@ impl AppHost {
                 Effect::FetchMedia { account, url } => {
                     self.send_command(&account, SyncCommand::FetchMedia { url });
                 }
-                Effect::PersistMessages { account, messages } => {
-                    self.persist_messages(&account, &messages);
+                Effect::PersistMessages {
+                    account,
+                    messages,
+                    views,
+                } => {
+                    self.persist_messages(&account, &messages, &views);
                 }
                 Effect::ReconcileCachedMessages {
                     account,
                     conversation,
                     messages,
+                    views,
                     found_oldest,
                     found_newest,
                     keep_live_ids,
@@ -2733,7 +2938,7 @@ impl AppHost {
                     else {
                         continue;
                     };
-                    let rows = stored_rows(&messages, &realm_url);
+                    let rows = stored_rows(&messages, &views, &realm_url);
                     self.with_store(&account, "reconcile cached messages", |store| {
                         store.reconcile_conversation_messages(
                             &conversation,
@@ -3134,11 +3339,11 @@ impl AppHost {
         }
     }
 
-    fn persist_messages(&mut self, id: &AccountId, messages: &[MessageDto]) {
+    fn persist_messages(&mut self, id: &AccountId, messages: &[MessageDto], views: &[MessageView]) {
         let Some(realm_url) = self.app_state.account(id).map(|a| a.realm_url.clone()) else {
             return;
         };
-        let rows = stored_rows(messages, &realm_url);
+        let rows = stored_rows(messages, views, &realm_url);
         self.with_store(id, "cache messages", |store| store.upsert_messages(&rows));
     }
 
@@ -3416,18 +3621,42 @@ impl AppHost {
         }
     }
 
-    /// Queues a full sidebar snapshot of each Account in `dirty_snapshots` for its store's writer
-    /// thread.
+    fn mark_snapshot_dirty(&mut self, id: AccountId) {
+        self.dirty_snapshots.entry(id).or_insert_with(Instant::now);
+    }
+
+    /// Queues a full sidebar snapshot for Accounts whose debounce window has elapsed.
     fn save_dirty_snapshots(&mut self) {
-        for id in std::mem::take(&mut self.dirty_snapshots) {
-            let (Some(acct), Some(res)) = (self.app_state.account(&id), self.accounts.get(&id))
-            else {
-                continue;
-            };
-            let snapshot = snapshot_of(acct, &res.user_topics);
-            if let Err(err) = res.store.save_snapshot_async(snapshot) {
-                tracing::warn!(account = %id, error = %err, "could not cache the sidebar");
-            }
+        let now = Instant::now();
+        let due: Vec<AccountId> = self
+            .dirty_snapshots
+            .iter()
+            .filter(|(_, since)| now.duration_since(**since) >= zstore::SNAPSHOT_DEBOUNCE)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            self.dirty_snapshots.remove(&id);
+            self.queue_snapshot_for(&id);
+        }
+    }
+
+    /// Queues all dirty sidebar snapshots immediately without waiting for `SNAPSHOT_DEBOUNCE`.
+    fn flush_dirty_snapshots(&mut self) {
+        let pending: Vec<AccountId> = std::mem::take(&mut self.dirty_snapshots)
+            .into_keys()
+            .collect();
+        for id in pending {
+            self.queue_snapshot_for(&id);
+        }
+    }
+
+    fn queue_snapshot_for(&mut self, id: &AccountId) {
+        let (Some(acct), Some(res)) = (self.app_state.account(id), self.accounts.get(id)) else {
+            return;
+        };
+        let snapshot = snapshot_of(acct, &res.user_topics);
+        if let Err(err) = res.store.save_snapshot_async(snapshot) {
+            tracing::warn!(account = %id, error = %err, "could not cache the sidebar");
         }
     }
 
@@ -3502,6 +3731,11 @@ impl AppHost {
     /// Makes `id` the active Account. Messages seen in another one are not marked read any more.
     fn select_account(&mut self, id: AccountId) {
         if self.app_state.active_account.as_ref() != Some(&id) {
+            if let Some(prev) = self.app_state.active_account.clone()
+                && let Some(res) = self.accounts.get(&prev)
+            {
+                res.store.shrink_memory();
+            }
             self.clear_pending_seen();
         }
         self.reduce_and_run(ModelInput::Ui(UiAction::SelectAccount(id)));
@@ -3876,6 +4110,7 @@ impl AppHost {
         res.user_topics = user_topics_of(&register);
         self.accounts.insert(id.clone(), res);
         self.view.sign_in_required.remove(&id);
+        self.view.clear_external_media_placeholders();
         self.clear_pending_seen();
         reduce(
             &mut self.app_state,
@@ -3901,7 +4136,7 @@ impl AppHost {
                     | Effect::FetchRecentDms { .. }
             )
         });
-        self.dirty_snapshots.insert(id.clone());
+        self.mark_snapshot_dirty(id.clone());
         self.save_realm_icon(&id);
         self.pending_sso = None;
         self.checked_sso = None;
@@ -3942,7 +4177,19 @@ impl AppHost {
     /// Large images go one at a time, because each can take hundreds of megabytes while it is
     /// decoded. The others wait in `deferred_large_images`, as their URL alone when `cached_on_disk`
     /// says that the file can be read again.
+    #[cfg(test)]
     fn decode_media(&mut self, id: &AccountId, url: String, bytes: Vec<u8>, cached_on_disk: bool) {
+        self.decode_media_for_slot(id, url, zui::MediaSlot::BlockImage, bytes, cached_on_disk);
+    }
+
+    fn decode_media_for_slot(
+        &mut self,
+        id: &AccountId,
+        url: String,
+        slot: zui::MediaSlot,
+        bytes: Vec<u8>,
+        cached_on_disk: bool,
+    ) {
         if self.app_state.active_account.as_ref() != Some(id) {
             return;
         }
@@ -3953,7 +4200,7 @@ impl AppHost {
         }
         let large = is_large_image_source(&bytes);
         if !large || !self.is_decoding_large_image() {
-            self.start_decode(id.clone(), url, bytes, large);
+            self.start_decode(id.clone(), url, slot, bytes, large);
             return;
         }
         if self.is_deferred(id, &url) {
@@ -3976,6 +4223,7 @@ impl AppHost {
         self.deferred_large_images.push_back(DeferredImage {
             account: id.clone(),
             url,
+            slot,
             fallback_bytes,
         });
     }
@@ -3990,13 +4238,21 @@ impl AppHost {
             .any(|d| d.account == *id && d.url == url)
     }
 
-    fn start_decode(&mut self, account: AccountId, url: String, bytes: Vec<u8>, large: bool) {
+    fn start_decode(
+        &mut self,
+        account: AccountId,
+        url: String,
+        slot: zui::MediaSlot,
+        bytes: Vec<u8>,
+        large: bool,
+    ) {
         if let Some(cache) = &self.image_cache {
             let bytes = trim_png_trailing_bytes(sanitize_jpeg_empty_dht(bytes));
-            let image = cache.load_scaled_with_limits(
+            let image = cache.load_resized_with_limits(
                 bytes,
-                MEDIA_SIDE_PT,
+                slot.max_pt(),
                 MEDIA_SCALE,
+                rune::SurfaceFit::Fit,
                 scaled_image_limits(),
             );
             self.pending_images.push(PendingImage {
@@ -4023,7 +4279,7 @@ impl AppHost {
             });
             match bytes {
                 Some(bytes) => {
-                    self.start_decode(next.account, next.url, bytes, true);
+                    self.start_decode(next.account, next.url, next.slot, bytes, true);
                     // A decode that is over at once wakes nobody.
                     let done = |p: &PendingImage| p.image.is_ready() || p.image.error().is_some();
                     if self.pending_images.last().is_some_and(done) {
@@ -4052,11 +4308,13 @@ impl AppHost {
         let mut allowed_avatars = None;
         let shown_avatars: BTreeSet<String> =
             self.view.dm_inbox_avatar_urls().into_iter().collect();
-        for url in self.view.referenced_media_urls() {
+        for (url, slot) in self.view.referenced_media_slots() {
             let Some(res) = self.accounts.get(&id) else {
                 return;
             };
-            if self.view.media.contains_key(&url) {
+            if self.view.media.contains_key(&url)
+                || self.view.media_placeholder(&url) == Some(MediaPlaceholder::External)
+            {
                 continue;
             }
             if res.media_failed.contains(&url) {
@@ -4106,7 +4364,7 @@ impl AppHost {
             match res.media.get(&url) {
                 Ok(Some(bytes)) => {
                     self.view.clear_media_placeholder(&url);
-                    self.decode_media(&id, url, bytes, true);
+                    self.decode_media_for_slot(&id, url, slot, bytes, true);
                     continue;
                 }
                 Ok(None) => {}
@@ -4120,14 +4378,15 @@ impl AppHost {
             // It may have had another caption, before its emoji was added or a new sign-in.
             self.view.clear_media_placeholder(&url);
             if res.supervisor.is_some() {
-                fetches.push((url, command));
+                fetches.push((url, slot, command));
             }
         }
-        for (url, command) in fetches {
+        for (url, slot, command) in fetches {
             // A command that was not sent never reports back, so it must not count as in flight.
             if self.send_command(&id, command)
                 && let Some(res) = self.accounts.get_mut(&id)
             {
+                res.media_slots.insert(url.clone(), slot);
                 res.media_inflight.insert(url);
             }
         }
@@ -4186,7 +4445,7 @@ impl AppHost {
         self.pending_sso = None;
         self.scheme_job_running = false;
         self.update_check_running = false;
-        self.save_dirty_snapshots();
+        self.flush_dirty_snapshots();
         // A clean exit commits debounced Drafts and sidebar changes now rather than leaving them
         // to the writer thread's timer.
         for (id, res) in &self.accounts {
@@ -4707,6 +4966,7 @@ mod tests {
             Effect::PersistMessages {
                 account: id.clone(),
                 messages: vec![dto(9, "Mock Friend")],
+                views: Vec::new(),
             },
         ]);
         let dm = ConversationKey::direct_message([UserId(10), UserId(11)]);
@@ -5177,7 +5437,7 @@ mod tests {
         tracing::subscriber::with_default(subscriber(&log), || {
             m.host.shutdown();
             // A second pass over the stores would take this out.
-            m.host.dirty_snapshots.insert(m.a.clone());
+            m.host.mark_snapshot_dirty(m.a.clone());
             m.host.shutdown();
             assert_eq!(m.host.dirty_snapshots.len(), 1);
             drop(m);
@@ -5453,7 +5713,7 @@ mod tests {
                 sender_name: "Mock Friend".to_owned(),
                 timestamp: 1_797_758_100,
                 conversation: conv.clone(),
-                body: zrender::parse_zulip_html(&html, realm.as_str()),
+                body: Arc::new(zrender::parse_zulip_html(&html, realm.as_str())),
                 flags: vec!["read".to_owned()],
                 widget: None,
                 last_edit_timestamp: None,
@@ -5661,13 +5921,14 @@ mod tests {
             let mut m = media_host()?;
             let (a, b, upload) = (m.a.clone(), m.b.clone(), m.upload.clone());
             // An image on its own has a placeholder. One in a line of text is only a label.
-            m.host.view.conversation.messages[0].body.blocks = vec![zrender::Block::Image {
-                src: upload.clone(),
-                href: None,
-                alt: String::new(),
-                dimensions: None,
-                placeholder: false,
-            }];
+            Arc::make_mut(&mut m.host.view.conversation.messages[0].body).blocks =
+                vec![zrender::Block::Image {
+                    src: upload.clone(),
+                    href: None,
+                    alt: String::new(),
+                    dimensions: None,
+                    placeholder: false,
+                }];
             let version = m.host.view.messages_version;
             let loaded = |m: &mut MediaHost, id: &AccountId| {
                 let signal = SyncSignal::MediaFetched {
@@ -5794,7 +6055,7 @@ mod tests {
         );
         let mut m = media_host()?;
         let a = m.a.clone();
-        let body = zrender::parse_zulip_html(&html, m.realm.as_str());
+        let body = Arc::new(zrender::parse_zulip_html(&html, m.realm.as_str()));
         for acct in &mut m.host.app_state.accounts {
             if let Some(message) = acct.messages.get_mut(MessageId(1)) {
                 message.body = body.clone();
@@ -6332,6 +6593,41 @@ mod tests {
     }
 
     #[test]
+    fn decode_media_for_slot_bounds_avatar_and_emoji_pixels()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        let big = bmp(42, 400, 400);
+        for (url, slot, max_px) in [
+            (
+                "https://chat.zune.test/avatar.bmp",
+                zui::MediaSlot::Avatar,
+                72u32,
+            ),
+            (
+                "https://chat.zune.test/emoji.bmp",
+                zui::MediaSlot::Emoji,
+                40u32,
+            ),
+        ] {
+            m.host
+                .decode_media_for_slot(&a, url.to_owned(), slot, big.clone(), false);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !m.host.view.media.contains_key(url) {
+                assert!(Instant::now() < deadline, "{url} did not decode");
+                m.host.poll_once();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let size = m.host.view.media[url].size();
+            assert!(
+                size.0 <= max_px && size.1 <= max_px,
+                "{slot:?} decoded to {size:?}, expected <= {max_px}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn the_emoji_picker_requests_only_the_images_it_lists() -> Result<(), Box<dyn std::error::Error>>
     {
         let mut m = media_host()?;
@@ -6408,6 +6704,195 @@ mod tests {
         m.res(&a).media_inflight.insert(upload);
         m.host.on_signal(a.clone(), SyncSignal::QueueExpired);
         assert!(m.res(&a).media_inflight.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn handle_event_skips_full_projection_for_media_and_unchanged_presence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        let b = m.b.clone();
+        let media_event = HostEvent::Sync(
+            a.clone(),
+            SyncSignal::MediaFetched {
+                url: m.upload.clone(),
+                result: Ok(PNG.to_vec()),
+            },
+        );
+        assert!(!m.host.handle_event(media_event));
+
+        let response = zapi::UpdatePresenceResponse {
+            presences: BTreeMap::from([(
+                "11".to_owned(),
+                zapi::UserPresenceDto {
+                    active_timestamp: Some(1_700_000_000),
+                    idle_timestamp: None,
+                },
+            )]),
+            presence_last_update_id: Some(1),
+            server_timestamp: Some(1_700_000_000.0),
+        };
+        let first = HostEvent::Sync(
+            a.clone(),
+            SyncSignal::PresenceUpdated {
+                response: response.clone(),
+            },
+        );
+        assert!(m.host.handle_event(first));
+        let unchanged = HostEvent::Sync(
+            a.clone(),
+            SyncSignal::PresenceUpdated {
+                response: response.clone(),
+            },
+        );
+        assert!(!m.host.handle_event(unchanged));
+        let inactive = HostEvent::Sync(b, SyncSignal::PresenceUpdated { response });
+        assert!(!m.host.handle_event(inactive));
+        Ok(())
+    }
+
+    #[test]
+    fn external_media_is_skipped_until_realm_emoji_updates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        let foreign = m.foreign.clone();
+        m.host.request_media();
+        assert_eq!(
+            m.host.view.media_placeholder(&foreign),
+            Some(MediaPlaceholder::External)
+        );
+        let version = m.host.view.messages_version;
+        // Repeated request_media skips the already-marked External URL.
+        m.host.request_media();
+        assert_eq!(m.host.view.messages_version, version);
+        assert_eq!(
+            m.host.view.media_placeholder(&foreign),
+            Some(MediaPlaceholder::External)
+        );
+        // A RealmEmoji event clears External placeholders so newly added emoji are re-checked.
+        let mut fields = serde_json::Map::new();
+        fields.insert("realm_emoji".to_owned(), serde_json::json!({}));
+        let envelope = ZulipEventEnvelope {
+            id: 1,
+            event: ZulipEvent::RealmEmoji(zapi::RawEvent {
+                op: Some("update".to_owned()),
+                fields,
+            }),
+        };
+        m.host.on_event(a, envelope);
+        assert_eq!(m.host.view.media_placeholder(&foreign), None);
+        assert!(m.host.view.messages_version > version);
+        Ok(())
+    }
+
+    #[test]
+    fn poll_once_reports_change_when_org_icon_fetch_removes_existing_logo()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for oversized in [false, true] {
+            let mut m = media_host()?;
+            let a = m.a.clone();
+            m.supervise(&a)?;
+            let url = m.realm.join("/user_avatars/2/realm/icon.png")?.to_string();
+            let dummy = rune::Pixels::from_rgba(1, 1, vec![0, 0, 0, 255]);
+            m.host.view.org_icons.insert(a.clone(), dummy);
+            if let Some(acct) = m.host.app_state.account_mut(&a) {
+                acct.realm_icon_url = Some(url.clone());
+            }
+            m.host.request_org_icons();
+            assert!(m.res(&a).icon.is_requested(&url));
+            let result = if oversized {
+                Ok(large_bmp(1))
+            } else {
+                Err(zsync::MediaFetchError {
+                    kind: MediaFetchErrorKind::Permanent,
+                    message: "HTTP 404".to_owned(),
+                })
+            };
+            m.host.events_tx.send(HostEvent::Sync(
+                a.clone(),
+                SyncSignal::MediaFetched { url, result },
+            ))?;
+            assert!(m.host.poll_once());
+            assert!(!m.host.view.org_icons.contains_key(&a));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inactive_account_metadata_updates_reproject_all_org_search()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        let b = m.b.clone();
+        let conv = ConversationKey::channel_topic(ChannelId(77), "ops");
+        let hit_msg = MessageView {
+            id: MessageId(42),
+            sender_id: UserId(99),
+            sender_name: "Old Name".to_owned(),
+            timestamp: 1_797_758_200,
+            conversation: conv.clone(),
+            body: Arc::new(zrender::parse_zulip_html("<p>needle</p>", m.realm.as_str())),
+            flags: vec!["read".to_owned()],
+            widget: None,
+            last_edit_timestamp: None,
+            reactions: Vec::new(),
+            submessages: Vec::new(),
+        };
+        if let Some(acct) = m.host.app_state.account_mut(&a) {
+            acct.set_active_view(Some(ActiveView::AllOrganizationsSearch {
+                query: "needle".to_owned(),
+            }));
+            acct.all_org_hits = vec![zmodel::CrossOrgHit {
+                account_id: b.clone(),
+                message: hit_msg,
+            }];
+        }
+        m.host.view.sync_from_app_state(&m.host.app_state);
+        assert!(
+            !m.host.view.conversation.messages[0]
+                .conversation_label
+                .contains("#renamed-ops")
+        );
+
+        let dto = zapi::MessageDto {
+            id: 42,
+            sender_id: 99,
+            sender_full_name: "New Name".to_owned(),
+            sender_email: "new@example.test".to_owned(),
+            timestamp: 1_797_758_200,
+            content: "<p>needle</p>".to_owned(),
+            message_type: "stream".to_owned(),
+            display_recipient: zapi::DisplayRecipient::Channel("renamed-ops".to_owned()),
+            stream_id: Some(77),
+            subject: "ops".to_owned(),
+            flags: vec!["read".to_owned()],
+            last_edit_timestamp: None,
+            reactions: Vec::new(),
+            submessages: Vec::new(),
+            avatar_url: None,
+        };
+        let response = zapi::GetMessagesResponse {
+            messages: vec![dto],
+            found_anchor: true,
+            found_oldest: true,
+            found_newest: true,
+        };
+        m.host.events_tx.send(HostEvent::Sync(
+            b,
+            SyncSignal::HistoryLoaded {
+                conversation: conv,
+                before_id: None,
+                response,
+            },
+        ))?;
+        assert!(m.host.poll_once());
+        assert!(
+            m.host.view.conversation.messages[0]
+                .conversation_label
+                .contains("#renamed-ops")
+        );
         Ok(())
     }
 

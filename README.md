@@ -98,17 +98,17 @@ Start-Process .\piluz.exe -RedirectStandardError piluz.log
 
 ## Footprint
 
-Measured on 2026-12-25 on Linux x86_64 (Ryzen AI 9 HX 370, Radeon 890M): Piluz `fc72292` next to Zulip Desktop 5.14.3 from the AUR, which runs on the `electron45-bin` 45.8.2 package.
+Measured on Linux x86_64 (Ryzen AI 9 HX 370, Radeon 890M): Piluz `5f672ce` (2026-12-27) next to the Zulip Desktop 5.14.3 baseline (2026-12-25, from the AUR package running on `electron45-bin` 45.8.2).
 
 | | Piluz | Zulip Desktop 5.14.3 |
 |---|---:|---:|
-| Installed size | 46.66 MiB | 306.26 MiB (284.89 MiB without `chromedriver`) |
-| Download | 16.38 MiB (`.tar.zst`) | 114.95 MiB (official AppImage) |
-| Memory when connected (PSS) | 82.12 MiB | 384.96 MiB |
-| Launch to window | 36.8 ms | 316.6 ms |
+| Installed size | 37.46 MiB | 306.26 MiB (284.89 MiB without `chromedriver`) |
+| Download | 14.58 MiB (`.tar.zst`) | 114.95 MiB (official AppImage) |
+| Memory when connected (PSS) | 76.88 MiB | 384.96 MiB |
+| Launch to window | 26.7 ms | 316.6 ms |
 | Processes | 1 | 10 |
 
-Memory, launch time and processes are from one run of each app, signed in to the same Docker Zulip `13.5-0` server with 210 messages, 194 of them unread. Both ran in a headless Sway session with GPU rendering. Piluz opened on a Conversation with 2 messages and Zulip Desktop on its Inbox, so they did not have the same content on screen. The launch times are to the login window for Piluz, which had a new profile, and to the signed-in window for Zulip Desktop.
+Memory, launch time and processes are from one run of each app, signed in to the same Docker Zulip `13.5-0` server with 210 messages (210 unread for Piluz, 194 for Zulip Desktop). Both ran in a headless Sway session with GPU rendering. Piluz opened on a Conversation with 18 messages and Zulip Desktop on its Inbox, so they did not have the same content on screen. The launch times are to the login window for Piluz, which had a new profile, and to the signed-in window for Zulip Desktop.
 
 ## Build from source
 

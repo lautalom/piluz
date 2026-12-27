@@ -19,7 +19,7 @@ use super::{AppHost, MEDIA_SCALE, decode_error, scaled_image_limits};
 
 /// Logos are decoded to fit a square of this many points at [`MEDIA_SCALE`]. The Organization
 /// switcher draws them 24 points wide and crops what is not square.
-const ICON_SIDE_PT: f32 = 64.0;
+const ICON_SIDE_PT: f32 = 32.0;
 
 /// How long after a passing failure a logo is asked for again without a new connection.
 pub(super) const RETRY_AFTER: Duration = Duration::from_mins(5);
@@ -107,7 +107,7 @@ impl AppHost {
             }
             match res.media.get(&url) {
                 Ok(Some(bytes)) => {
-                    self.decode_org_icon(&id, bytes);
+                    changed |= self.decode_org_icon(&id, bytes);
                     continue;
                 }
                 Ok(None) => {}
@@ -157,32 +157,34 @@ impl AppHost {
 
     /// Decodes the logo of Account `id`, active or not. One so large that it would have to wait
     /// its turn, as photos in messages do, is refused: Zulip scales logos down to 100 pixels.
-    pub(super) fn decode_org_icon(&mut self, id: &AccountId, bytes: Vec<u8>) {
+    /// Returns whether an existing logo was removed from the view.
+    pub(super) fn decode_org_icon(&mut self, id: &AccountId, bytes: Vec<u8>) -> bool {
         let Some(cache) = &self.image_cache else {
-            return;
+            return false;
         };
         if is_large_image_source(&bytes) {
             tracing::info!(account = %id, "refused a large organization logo");
-            self.org_icon_failed(id, MediaFetchErrorKind::Permanent);
-            return;
+            return self.org_icon_failed(id, MediaFetchErrorKind::Permanent);
         }
         let bytes = trim_png_trailing_bytes(sanitize_jpeg_empty_dht(bytes));
         let limits = scaled_image_limits();
         let image = cache.load_scaled_with_limits(bytes, ICON_SIDE_PT, MEDIA_SCALE, limits);
         self.set_org_icon_step(id, Step::Decoding(image));
+        false
     }
 
     /// Records that the logo of Account `id` did not load. After a passing failure the logo from
-    /// before stays until a new one is there.
-    pub(super) fn org_icon_failed(&mut self, id: &AccountId, kind: MediaFetchErrorKind) {
-        let step = match kind {
+    /// before stays until a new one is there. Returns whether an existing logo was removed from
+    /// the view.
+    pub(super) fn org_icon_failed(&mut self, id: &AccountId, kind: MediaFetchErrorKind) -> bool {
+        let (step, removed) = match kind {
             MediaFetchErrorKind::Permanent => {
-                self.view.org_icons.remove(id);
-                Step::Failed
+                (Step::Failed, self.view.org_icons.remove(id).is_some())
             }
-            MediaFetchErrorKind::Transient => Step::Waiting(Instant::now()),
+            MediaFetchErrorKind::Transient => (Step::Waiting(Instant::now()), false),
         };
         self.set_org_icon_step(id, step);
+        removed
     }
 
     /// Moves decoded logos into the view. Returns whether it changed.

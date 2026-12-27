@@ -43,16 +43,17 @@ pub(crate) fn is_clean_url_text(url: &str) -> bool {
         && !url.contains(|c: char| c == '\\' || c.is_control())
 }
 
-/// Resolves `url`, as sent by the server, against the Organization URL `realm`.
-///
-/// Returns `None` if `url` is empty, has whitespace around it, or holds `\` or a control
-/// character, if either URL does not parse, or if the result carries a username or password. The
-/// result is `https`, or `http` when both the realm and the result are `http` on loopback hosts.
-pub fn resolve_realm_url(realm: &str, url: &str) -> Option<String> {
+/// Parses and normalizes an Organization base URL once so many relative URLs can be resolved
+/// against it via [`resolve_realm_url_with_base`].
+pub fn parse_realm_url(realm: &str) -> Option<Url> {
+    normalize_realm_url(Url::parse(realm).ok()?).ok()
+}
+
+/// Resolves `url`, as sent by the server, against an already-normalized Organization base `realm`.
+pub fn resolve_realm_url_with_base(realm: &Url, url: &str) -> Option<String> {
     if !is_clean_url_text(url) {
         return None;
     }
-    let realm = normalize_realm_url(Url::parse(realm).ok()?).ok()?;
     let target = realm.join(url).ok()?;
     if !target.username().is_empty() || target.password().is_some() {
         return None;
@@ -60,12 +61,21 @@ pub fn resolve_realm_url(realm: &str, url: &str) -> Option<String> {
     match target.scheme() {
         "https" => {}
         "http"
-            if realm.scheme() == "http"
-                && is_loopback_host(&realm)
-                && is_loopback_host(&target) => {}
+            if realm.scheme() == "http" && is_loopback_host(realm) && is_loopback_host(&target) => {
+        }
         _ => return None,
     }
     Some(target.into())
+}
+
+/// Resolves `url`, as sent by the server, against the Organization URL `realm`.
+///
+/// Returns `None` if `url` is empty, has whitespace around it, or holds `\` or a control
+/// character, if either URL does not parse, or if the result carries a username or password. The
+/// result is `https`, or `http` when both the realm and the result are `http` on loopback hosts.
+pub fn resolve_realm_url(realm: &str, url: &str) -> Option<String> {
+    let base = parse_realm_url(realm)?;
+    resolve_realm_url_with_base(&base, url)
 }
 
 /// Whether `url` names `gravatar.com` or a host below it. A URL relative to the Organization, and

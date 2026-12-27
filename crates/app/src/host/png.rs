@@ -46,7 +46,7 @@ mod tests {
 
     use super::*;
     use crate::host::tests::PNG;
-    use crate::host::{MEDIA_SCALE, MEDIA_SIDE_PT, scaled_image_limits};
+    use crate::host::{MEDIA_SCALE, scaled_image_limits};
 
     /// What followed the image in an upload on a real server.
     const TRAILING: usize = 55_250;
@@ -142,7 +142,13 @@ mod tests {
     fn decode(bytes: Vec<u8>) -> Result<(u32, u32), String> {
         let cache = ImageCache::new(Arc::new(|| {}));
         let limits = scaled_image_limits();
-        let image = cache.load_scaled_with_limits(bytes, MEDIA_SIDE_PT, MEDIA_SCALE, limits);
+        let image = cache.load_resized_with_limits(
+            bytes,
+            zui::MediaSlot::BlockImage.max_pt(),
+            MEDIA_SCALE,
+            rune::SurfaceFit::Fit,
+            limits,
+        );
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Some(err) = image.error() {

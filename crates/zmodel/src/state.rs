@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use zapi::{
@@ -357,16 +358,32 @@ pub struct OutgoingTypingState {
     pub last_edited_ms: u64,
 }
 
+mod arc_render_doc {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use zrender::RenderDoc;
+
+    pub fn serialize<S: Serializer>(doc: &Arc<RenderDoc>, s: S) -> Result<S::Ok, S::Error> {
+        doc.as_ref().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<RenderDoc>, D::Error> {
+        RenderDoc::deserialize(d).map(Arc::new)
+    }
+}
+
 /// A message prepared for display. `Debug` omits the body, sender name, flags, reaction
 /// emoji, and submessage content.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct MessageView {
     pub id: MessageId,
     pub sender_id: UserId,
     pub sender_name: String,
     pub timestamp: i64,
     pub conversation: ConversationKey,
-    pub body: RenderDoc,
+    #[serde(with = "arc_render_doc")]
+    pub body: Arc<RenderDoc>,
     /// Sorted and deduplicated.
     pub flags: Vec<String>,
     /// Poll or todo state replayed from `submessages`.
@@ -378,6 +395,24 @@ pub struct MessageView {
     /// Sorted by `id` and deduplicated.
     pub submessages: Vec<SubmessageDto>,
 }
+
+impl PartialEq for MessageView {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.sender_id == other.sender_id
+            && self.sender_name == other.sender_name
+            && self.timestamp == other.timestamp
+            && self.conversation == other.conversation
+            && (Arc::ptr_eq(&self.body, &other.body) || self.body == other.body)
+            && self.flags == other.flags
+            && self.widget == other.widget
+            && self.last_edit_timestamp == other.last_edit_timestamp
+            && self.reactions == other.reactions
+            && self.submessages == other.submessages
+    }
+}
+
+impl Eq for MessageView {}
 
 impl fmt::Debug for MessageView {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -407,7 +442,7 @@ impl MessageView {
             sender_name: dto.sender_full_name.clone(),
             timestamp: dto.timestamp,
             conversation: conversation_of(dto)?,
-            body: zrender::parse_zulip_html(&dto.content, realm_url),
+            body: Arc::new(zrender::parse_zulip_html(&dto.content, realm_url)),
             flags: normalize_flags(dto.flags.clone()),
             widget: replay_submessages(&submessages),
             last_edit_timestamp: dto.last_edit_timestamp,
@@ -1368,9 +1403,12 @@ impl AccountState {
 
     /// The absolute avatar URLs of every known user.
     pub fn allowed_avatar_urls(&self) -> BTreeSet<String> {
+        let Some(base) = zapi::parse_realm_url(&self.realm_url) else {
+            return BTreeSet::new();
+        };
         self.users
             .values()
-            .filter_map(|u| zapi::resolve_realm_url(&self.realm_url, u.avatar_url.as_deref()?))
+            .filter_map(|u| zapi::resolve_realm_url_with_base(&base, u.avatar_url.as_deref()?))
             .collect()
     }
 
@@ -1600,11 +1638,27 @@ impl AccountState {
         zapi::resolve_realm_url(&self.realm_url, &emoji.source_url)
     }
 
+    /// Active custom emoji paired with their resolved image URLs, parsing `realm_url` once.
+    pub fn active_custom_emoji_with_urls(
+        &self,
+    ) -> impl Iterator<Item = (&CustomEmoji, Option<String>)> {
+        let base = zapi::parse_realm_url(&self.realm_url);
+        self.active_custom_emoji().map(move |e| {
+            let url = base
+                .as_ref()
+                .and_then(|b| zapi::resolve_realm_url_with_base(b, &e.source_url));
+            (e, url)
+        })
+    }
+
     /// The absolute image URLs of every custom emoji, including deactivated ones.
     pub fn allowed_custom_emoji_urls(&self) -> BTreeSet<String> {
+        let Some(base) = zapi::parse_realm_url(&self.realm_url) else {
+            return BTreeSet::new();
+        };
         self.custom_emoji
             .iter()
-            .filter_map(|e| zapi::resolve_realm_url(&self.realm_url, &e.source_url))
+            .filter_map(|e| zapi::resolve_realm_url_with_base(&base, &e.source_url))
             .collect()
     }
 
@@ -1667,7 +1721,7 @@ impl AccountState {
             }
             for dm in recent {
                 let users = dm.user_ids.iter().copied().map(UserId).chain(me);
-                self.note_dm(
+                self.note_dm_unsorted(
                     ConversationKey::direct_message(users),
                     MessageId(dm.max_message_id),
                 );
@@ -1679,6 +1733,7 @@ impl AccountState {
             }
         }
         let Some(snapshot) = &reg.unread_msgs else {
+            self.sort_dm_conversations();
             return;
         };
         let max_id = |ids: &[u64]| ids.iter().copied().max().map(MessageId);
@@ -1703,18 +1758,24 @@ impl AccountState {
         for (key, id) in unread {
             if !self.dm_conversations.iter().any(|d| d.key == key) {
                 let preview = previews.remove(&key);
-                self.note_dm(key.clone(), id);
+                self.note_dm_unsorted(key.clone(), id);
                 if let Some(preview) = preview {
-                    self.apply_dm_preview(&key, preview);
+                    self.apply_dm_preview_unsorted(&key, preview);
                 }
             }
         }
+        self.sort_dm_conversations();
     }
 
     /// Shows `preview` for the Direct Message Conversation `key`, adding the Conversation when the
     /// list lacks it, unless a newer message is shown already. Ignored for a Channel Topic.
     pub fn apply_dm_preview(&mut self, key: &ConversationKey, preview: DmPreview) {
-        self.note_dm(key.clone(), preview.message_id);
+        self.apply_dm_preview_unsorted(key, preview);
+        self.sort_dm_conversations();
+    }
+
+    fn apply_dm_preview_unsorted(&mut self, key: &ConversationKey, preview: DmPreview) {
+        self.note_dm_unsorted(key.clone(), preview.message_id);
         if let Some(dm) = self.dm_conversations.iter_mut().find(|d| &d.key == key)
             && dm
                 .preview
@@ -1728,13 +1789,19 @@ impl AccountState {
     /// Applies previews read from the local cache, as [`AccountState::apply_dm_preview`] does.
     pub fn apply_cached_dm_previews(&mut self, previews: Vec<(ConversationKey, DmPreview)>) {
         for (key, preview) in previews {
-            self.apply_dm_preview(&key, preview);
+            self.apply_dm_preview_unsorted(&key, preview);
         }
+        self.sort_dm_conversations();
     }
 
     /// Records that the Direct Message Conversation `key` saw message `max_message_id`,
     /// keeping the list sorted most recent first.
     pub fn note_dm(&mut self, key: ConversationKey, max_message_id: MessageId) {
+        self.note_dm_unsorted(key, max_message_id);
+        self.sort_dm_conversations();
+    }
+
+    fn note_dm_unsorted(&mut self, key: ConversationKey, max_message_id: MessageId) {
         if !matches!(&key, ConversationKey::DirectMessage(users) if !users.is_empty()) {
             return;
         }
@@ -1746,6 +1813,9 @@ impl AccountState {
                 preview: None,
             }),
         }
+    }
+
+    fn sort_dm_conversations(&mut self) {
         self.dm_conversations
             .sort_by_key(|d| std::cmp::Reverse(d.max_message_id));
     }

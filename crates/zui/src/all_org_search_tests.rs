@@ -499,9 +499,9 @@ fn with_body(blocks: &[Block]) -> AppState {
     hits.retain(|h| h.message.id == MessageId(105));
     for hit in hits {
         hit.message.widget = None;
-        hit.message.body = RenderDoc {
+        hit.message.body = std::sync::Arc::new(RenderDoc {
             blocks: blocks.to_vec(),
-        };
+        });
     }
     app
 }

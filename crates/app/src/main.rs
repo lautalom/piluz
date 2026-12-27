@@ -84,10 +84,10 @@ Options:
 ",
         );
     }
-    if cfg!(debug_assertions) {
+    if cfg!(feature = "scenes") {
         text.push_str(
-            "  --snap <FILE>      Render one frame to a PNG without a window (debug builds)
-  --scene <NAME>     Show a demo screen, such as skeleton (debug builds)
+            "  --snap <FILE>      Render one frame to a PNG without a window (scenes builds)
+  --scene <NAME>     Show a demo screen, such as skeleton (scenes builds)
 ",
         );
     }
@@ -118,14 +118,14 @@ fn has_scripted_flag(args: impl IntoIterator<Item = OsString>) -> bool {
 /// Whether this launch renders or shows a scripted scene. Such a run must neither hand itself
 /// to a running Piluz nor take its links. `main` refuses the flags in release builds.
 fn is_scripted_run() -> bool {
-    (cfg!(debug_assertions) && has_scripted_flag(std::env::args_os().skip(1)))
+    (cfg!(feature = "scenes") && has_scripted_flag(std::env::args_os().skip(1)))
         || rune::is_headless()
 }
 
 /// The state a launch starts from: an empty offline host for a `--scene` run, which replaces
 /// it anyway, else the user's cached Accounts.
 fn initial_host() -> AppHost {
-    if cfg!(debug_assertions) && launched_with("--scene") {
+    if cfg!(feature = "scenes") && launched_with("--scene") {
         AppHost::new_scene()
     } else {
         AppHost::new_from_env()
@@ -196,8 +196,8 @@ fn main() {
     }
     // Rune ignores these flags in a release build, which would open the user's Accounts instead
     // of the scene that was asked for.
-    if !cfg!(debug_assertions) && has_scripted_flag(std::env::args_os().skip(1)) {
-        eprintln!("piluz: --snap and --scene are only available in debug builds");
+    if !cfg!(feature = "scenes") && has_scripted_flag(std::env::args_os().skip(1)) {
+        eprintln!("piluz: --snap and --scene are only available in builds with the scenes feature");
         std::process::exit(2);
     }
     if let Err(err) = zplatform::logging::init_redacting_tracing() {
@@ -216,24 +216,29 @@ fn main() {
         store_schema = zstore::SCHEMA_VERSION,
         "starting Piluz"
     );
+    type Scene = (&'static str, fn(&mut AppHost));
+    #[cfg(any(debug_assertions, feature = "scenes"))]
+    let scenes: &[Scene] = &[
+        ("skeleton", AppHost::reset_offline_scene),
+        ("m1-rich", AppHost::show_demo_rich),
+        ("m2-live", AppHost::show_demo_live),
+        ("m3-write", AppHost::show_demo_write),
+        ("m4-daily", AppHost::show_demo_daily_driver),
+        ("dm-inbox", AppHost::show_demo_dm_inbox),
+        ("dm-inbox-empty", AppHost::show_demo_dm_inbox_empty),
+        ("unread", AppHost::show_demo_unread),
+        ("signed-out", AppHost::show_demo_signed_out),
+        ("sidebar-channels", AppHost::show_demo_channels),
+        ("channel-browser", AppHost::show_demo_channel_browser),
+        ("settings", AppHost::show_demo_settings),
+        ("login", AppHost::show_login),
+        ("login-sso", AppHost::show_demo_login_sso),
+        ("m5-rtl", AppHost::show_demo_rtl),
+    ];
+    #[cfg(not(any(debug_assertions, feature = "scenes")))]
+    let scenes: &[Scene] = &[];
     let spec = AppSpec {
-        scenes: &[
-            ("skeleton", AppHost::reset_offline_scene),
-            ("m1-rich", AppHost::show_demo_rich),
-            ("m2-live", AppHost::show_demo_live),
-            ("m3-write", AppHost::show_demo_write),
-            ("m4-daily", AppHost::show_demo_daily_driver),
-            ("dm-inbox", AppHost::show_demo_dm_inbox),
-            ("dm-inbox-empty", AppHost::show_demo_dm_inbox_empty),
-            ("unread", AppHost::show_demo_unread),
-            ("signed-out", AppHost::show_demo_signed_out),
-            ("sidebar-channels", AppHost::show_demo_channels),
-            ("channel-browser", AppHost::show_demo_channel_browser),
-            ("settings", AppHost::show_demo_settings),
-            ("login", AppHost::show_login),
-            ("login-sso", AppHost::show_demo_login_sso),
-            ("m5-rtl", AppHost::show_demo_rtl),
-        ],
+        scenes,
         setup: Some(setup),
         poll: Some(poll),
         ..AppSpec::new("Piluz", (1024.0, 680.0), initial_host, app::view)
@@ -331,7 +336,10 @@ mod tests {
         };
         let views = (1..=60).map(|id| zmodel::MessageView {
             id: MessageId(id),
-            body: zrender::parse_zulip_html(&html(id), "https://chat.zune.test"),
+            body: std::sync::Arc::new(zrender::parse_zulip_html(
+                &html(id),
+                "https://chat.zune.test",
+            )),
             widget: None,
             reactions: Vec::new(),
             ..template.clone()
@@ -778,7 +786,7 @@ mod tests {
                 ["--install-linux", "--uninstall-linux"],
                 cfg!(target_os = "linux"),
             ),
-            (["--snap", "--scene"], cfg!(debug_assertions)),
+            (["--snap", "--scene"], cfg!(feature = "scenes")),
         ] {
             for name in names {
                 assert_eq!(usage.contains(name), listed, "{name}: {usage}");

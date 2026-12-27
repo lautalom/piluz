@@ -208,15 +208,25 @@ pub(crate) fn civil_time(epoch_ms: i64, tz: TimeZone) -> LocalTime {
 /// When a message was sent, for a reader at `now_secs` in `tz`: the time alone for a message
 /// from today, with the weekday, month, and day for another day of this year, and with the year
 /// for any other year.
+#[cfg(test)]
 pub(crate) fn format_message_time(
     tr: Tr,
     timestamp_secs: i64,
     now_secs: i64,
     tz: TimeZone,
 ) -> String {
+    let now = civil_time(now_secs.saturating_mul(1000), tz);
+    format_message_time_at(tr, timestamp_secs, now, tz)
+}
+
+pub(crate) fn format_message_time_at(
+    tr: Tr,
+    timestamp_secs: i64,
+    now: LocalTime,
+    tz: TimeZone,
+) -> String {
     let sent_ms = timestamp_secs.saturating_mul(1000);
     let sent = civil_time(sent_ms, tz);
-    let now = civil_time(now_secs.saturating_mul(1000), tz);
     let skeleton = if sent.year != now.year {
         DateSkeleton::YMMMdJm
     } else if (sent.month, sent.day) != (now.month, now.day) {
@@ -833,7 +843,7 @@ fn message_row<S: HasViewState>(
     p: &Palette,
     v: &PiluzViewState,
     m: &MessageRow,
-    now_secs: i64,
+    now: LocalTime,
     touch: bool,
 ) -> El {
     let tr = v.tr();
@@ -859,17 +869,12 @@ fn message_row<S: HasViewState>(
                 .truncate(),
         )
         .child(
-            text(format_message_time(
-                tr,
-                m.timestamp,
-                now_secs,
-                v.timestamp_tz,
-            ))
-            .key("time")
-            .dir(Direction::Auto)
-            .font(SMALL)
-            .color(p.text_faint)
-            .shrink_by(0.0),
+            text(format_message_time_at(tr, m.timestamp, now, v.timestamp_tz))
+                .key("time")
+                .dir(Direction::Auto)
+                .font(SMALL)
+                .color(p.text_faint)
+                .shrink_by(0.0),
         )
         .children(m.last_edit_timestamp.is_some().then(|| {
             text(t!(tr, "message.edited"))
@@ -1080,7 +1085,7 @@ fn message_list_key<S: HasViewState>(s: &S, i: usize) -> Cow<'_, str> {
     }
 }
 
-fn message_list_row<S: HasViewState>(s: &S, i: usize, now_secs: i64, touch: bool) -> El {
+fn message_list_row<S: HasViewState>(s: &S, i: usize, now: LocalTime, touch: bool) -> El {
     let v = s.view_state();
     let p = theme::dark();
     if i == 0 {
@@ -1093,7 +1098,7 @@ fn message_list_row<S: HasViewState>(s: &S, i: usize, now_secs: i64, touch: bool
         };
     }
     match v.conversation.messages.get(i - 1) {
-        Some(m) => message_row::<S>(&p, v, m, now_secs, touch),
+        Some(m) => message_row::<S>(&p, v, m, now, touch),
         None => el().h(0.0),
     }
 }
@@ -1165,6 +1170,7 @@ fn note_visible_rows<S: HasViewState>(s: &mut S, rows: VisibleRows) -> bool {
 pub(crate) fn message_list<S: HasViewState>(v: &PiluzViewState, touch: bool) -> El {
     // One clock reading for the whole list, so its rows agree on what "today" is.
     let now_secs = v.timestamp_now_secs.unwrap_or_else(current_unix_secs);
+    let now = civil_time(now_secs.saturating_mul(1000), v.timestamp_tz);
     let list = col()
         .key("messages")
         .role("log")
@@ -1183,7 +1189,7 @@ pub(crate) fn message_list<S: HasViewState>(v: &PiluzViewState, touch: bool) -> 
                     v.conversation.messages.len() + 1,
                     ESTIMATED_ROW,
                     message_list_key::<S>,
-                    move |s: &S, i| message_list_row::<S>(s, i, now_secs, touch),
+                    move |s: &S, i| message_list_row::<S>(s, i, now, touch),
                 )
                 .virtual_rows_version(v.messages_version)
                 .on_visible_rows_detail::<S>(note_visible_rows::<S>),

@@ -756,10 +756,10 @@ fn a_quote_goes_to_the_end_of_the_draft() {
     let mut code = app.accounts[0].messages.iter().last().cloned();
     if let Some(m) = &mut code {
         m.id = MessageId(108);
-        m.body = zrender::parse_zulip_html(
+        m.body = std::sync::Arc::new(zrender::parse_zulip_html(
             "<p>Write it as</p><pre><code>```quote\nx\n```\n</code></pre>",
             DEMO_REALM,
-        );
+        ));
         app.accounts[0].messages.upsert(m.clone());
     }
     let mut rt = sized(view_of(&app), TALL);
@@ -804,7 +804,7 @@ fn quote_of(html: &str) -> String {
         panic!("no messages");
     };
     m.id = MessageId(108);
-    m.body = zrender::parse_zulip_html(html, DEMO_REALM);
+    m.body = std::sync::Arc::new(zrender::parse_zulip_html(html, DEMO_REALM));
     app.accounts[0].messages.upsert(m);
     let mut rt = sized(view_of(&app), TALL);
     assert!(rt.state.open_spoilers.is_empty(), "collapsed");
@@ -906,7 +906,8 @@ fn copy_puts_the_plain_text_on_the_clipboard() {
     let labs = AccountId("labs".to_owned());
     for hit in &mut app.accounts[0].all_org_hits {
         if hit.account_id == labs && hit.message.id == MessageId(107) {
-            hit.message.body = zrender::parse_zulip_html("<p>From labs</p>", DEMO_REALM);
+            hit.message.body =
+                std::sync::Arc::new(zrender::parse_zulip_html("<p>From labs</p>", DEMO_REALM));
         }
     }
     let mut rt = sized(view_of(&app), TALL);

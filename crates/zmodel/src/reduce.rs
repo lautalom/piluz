@@ -859,6 +859,7 @@ pub enum Effect {
     PersistMessages {
         account: AccountId,
         messages: Vec<MessageDto>,
+        views: Vec<MessageView>,
     },
     /// Update one row of the cached sidebar.
     PersistSidebarChange {
@@ -960,6 +961,7 @@ pub enum Effect {
         account: AccountId,
         conversation: ConversationKey,
         messages: Vec<MessageDto>,
+        views: Vec<MessageView>,
         found_oldest: bool,
         found_newest: bool,
         keep_live_ids: Vec<MessageId>,
@@ -1107,7 +1109,11 @@ impl fmt::Debug for Effect {
                 .field("account", account)
                 .field("key", key)
                 .finish(),
-            Effect::PersistMessages { account, messages } => f
+            Effect::PersistMessages {
+                account,
+                messages,
+                views: _,
+            } => f
                 .debug_struct("PersistMessages")
                 .field("account", account)
                 .field("messages", messages)
@@ -1261,6 +1267,7 @@ impl fmt::Debug for Effect {
                 account,
                 conversation,
                 messages,
+                views: _,
                 found_oldest,
                 found_newest,
                 keep_live_ids,
@@ -1425,7 +1432,16 @@ impl fmt::Debug for Effect {
 
 /// Applies `input` to `state` and returns the effects to run.
 pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
-    let unread_before = state.total_unread();
+    let may_change_unread = !matches!(
+        &input,
+        ModelInput::Tick { .. }
+            | ModelInput::Ui(
+                UiAction::EditDraft { .. }
+                    | UiAction::SetNewTopicName { .. }
+                    | UiAction::UpdateEditContent(_)
+            )
+    );
+    let unread_before = may_change_unread.then(|| state.total_unread());
     let accounts_before = state.accounts.len();
     let mut fx = Vec::new();
     match input {
@@ -1628,13 +1644,18 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
                     .iter()
                     .filter_map(|dto| MessageView::from_dto(dto, &acct.realm_url))
                     .collect();
+                let persist_views = (!messages.is_empty()).then(|| views.clone());
                 // Server feeds hold only live arrivals while loading; local search results
                 // are not live and are replaced.
                 let merge_live = !acct.search_is_local;
                 acct.apply_feed_page(views, merge_live);
                 acct.search_is_local = false;
-                if !messages.is_empty() {
-                    fx.push(Effect::PersistMessages { account, messages });
+                if let Some(views) = persist_views {
+                    fx.push(Effect::PersistMessages {
+                        account,
+                        messages,
+                        views,
+                    });
                 }
             }
         }
@@ -1815,11 +1836,13 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
             }
         }
     }
-    let unread_after = state.total_unread();
-    if unread_after != unread_before || state.accounts.len() != accounts_before {
-        fx.push(Effect::SetTrayBadge {
-            count: u32::try_from(unread_after).unwrap_or(u32::MAX),
-        });
+    if let Some(unread_before) = unread_before {
+        let unread_after = state.total_unread();
+        if unread_after != unread_before || state.accounts.len() != accounts_before {
+            fx.push(Effect::SetTrayBadge {
+                count: u32::try_from(unread_after).unwrap_or(u32::MAX),
+            });
+        }
     }
     fx
 }
@@ -1902,16 +1925,19 @@ fn recent_dms_loaded(acct: &mut AccountState, mut messages: Vec<MessageDto>, fx:
     messages.retain(|dto| {
         matches!(conversation_of(dto), Some(ConversationKey::DirectMessage(users)) if !users.is_empty())
     });
+    let mut views = Vec::with_capacity(messages.len());
     for dto in &messages {
         acct.learn_names_from_message(dto);
         if let Some(view) = MessageView::from_dto(dto, &acct.realm_url) {
             acct.apply_dm_preview(&view.conversation, DmPreview::from(&view));
+            views.push(view);
         }
     }
     if !messages.is_empty() {
         fx.push(Effect::PersistMessages {
             account: acct.id.clone(),
             messages,
+            views,
         });
     }
 }
@@ -2080,6 +2106,7 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
     if resync && h.found_newest && page == HistoryPage::Newest {
         // The window knows only what arrived since it was opened. When the page was requested on
         // an earlier visit, `live` has the rest.
+        let persist_views = views.clone();
         let mut keep_live_ids = acct.messages.finish_resync(views, h.found_oldest);
         keep_live_ids.extend(live.iter().filter(|id| kept_ids.binary_search(id).is_err()));
         keep_live_ids.sort_unstable();
@@ -2089,6 +2116,7 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
             account: h.account,
             conversation: h.conversation,
             messages,
+            views: persist_views,
             found_oldest: h.found_oldest,
             found_newest: h.found_newest,
             keep_live_ids,
@@ -2120,6 +2148,7 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
                 .collect(),
         });
     }
+    let persist_views = (!messages.is_empty()).then(|| views.clone());
     if same_conv {
         if h.found_newest && page == HistoryPage::Newest {
             // A detached window takes the newest page only if the two meet. Otherwise the
@@ -2199,10 +2228,11 @@ fn history_loaded(acct: &mut AccountState, h: HistoryLoaded, fx: &mut Vec<Effect
         }
         attach_if_empty(acct, fx);
     }
-    if !messages.is_empty() {
+    if let Some(views) = persist_views {
         fx.push(Effect::PersistMessages {
             account: h.account,
             messages,
+            views,
         });
     }
     fx.extend(save_found_oldest);
@@ -2876,7 +2906,9 @@ fn message_event(
     if has_flag(&message.flags, "starred") {
         acct.starred_ids.insert(id);
     }
+    let mut persist_views = Vec::new();
     if let Some(view) = MessageView::from_dto(&message, &acct.realm_url) {
+        persist_views.push(view.clone());
         if matches!(conv, ConversationKey::DirectMessage(_)) {
             acct.apply_dm_preview(&conv, DmPreview::from(&view));
         }
@@ -2898,6 +2930,7 @@ fn message_event(
     fx.push(Effect::PersistMessages {
         account: acct.id.clone(),
         messages: vec![message],
+        views: persist_views,
     });
 }
 
@@ -2926,7 +2959,7 @@ fn content_edit(
         rendering_only,
         edit_timestamp,
     });
-    let body = zrender::parse_zulip_html(&html, &acct.realm_url);
+    let body = std::sync::Arc::new(zrender::parse_zulip_html(&html, &acct.realm_url));
     let plain_text = body.plain_text();
     let existing = acct.open_message(id).and_then(|v| v.last_edit_timestamp);
     let last_edit_timestamp = if rendering_only {
@@ -4719,7 +4752,7 @@ mod tests {
             sender_name: "Two".to_owned(),
             timestamp: 1,
             conversation: conv.clone(),
-            body: zrender::parse_zulip_html(html, "https://chat.zune.test"),
+            body: std::sync::Arc::new(zrender::parse_zulip_html(html, "https://chat.zune.test")),
             flags: Vec::new(),
             widget: None,
             last_edit_timestamp: None,

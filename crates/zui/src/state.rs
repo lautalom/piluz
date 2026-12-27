@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
+use std::sync::Arc;
 
 use rune::{Pixels, TextEdit, VisibleRows};
 use rune_i18n::TimeZone;
@@ -312,9 +313,32 @@ impl fmt::Debug for HitOrigin {
     }
 }
 
+/// Display slot bounding the decoded pixel dimensions of a fetched image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MediaSlot {
+    Emoji,
+    Avatar,
+    LinkThumb,
+    InlineImage,
+    BlockImage,
+}
+
+impl MediaSlot {
+    /// Maximum logical width and height in points for this display slot.
+    pub const fn max_pt(self) -> [f32; 2] {
+        match self {
+            Self::Emoji => [20.0, 20.0],
+            Self::Avatar => [36.0, 36.0],
+            Self::LinkThumb => [64.0, 64.0],
+            Self::InlineImage => [200.0, 150.0],
+            Self::BlockImage => [480.0, 320.0],
+        }
+    }
+}
+
 /// One message in the Conversation pane. `Debug` omits the sender name, body, widget text,
 /// and reaction emoji.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct MessageRow {
     pub id: MessageId,
     pub sender_id: UserId,
@@ -322,7 +346,7 @@ pub struct MessageRow {
     pub is_mine: bool,
     pub sender: String,
     pub timestamp: i64,
-    pub body: RenderDoc,
+    pub body: Arc<RenderDoc>,
     pub widget: Option<WidgetView>,
     /// Seconds since the epoch of the last content edit; `None` if never edited.
     pub last_edit_timestamp: Option<i64>,
@@ -338,6 +362,27 @@ pub struct MessageRow {
     /// Set in an all-Organizations search only.
     pub origin: Option<HitOrigin>,
 }
+
+impl PartialEq for MessageRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.sender_id == other.sender_id
+            && self.is_mine == other.is_mine
+            && self.sender == other.sender
+            && self.timestamp == other.timestamp
+            && (Arc::ptr_eq(&self.body, &other.body) || self.body == other.body)
+            && self.widget == other.widget
+            && self.last_edit_timestamp == other.last_edit_timestamp
+            && self.reactions == other.reactions
+            && self.starred == other.starred
+            && self.unread == other.unread
+            && self.conversation == other.conversation
+            && self.conversation_label == other.conversation_label
+            && self.origin == other.origin
+    }
+}
+
+impl Eq for MessageRow {}
 
 impl MessageRow {
     /// Whether the message belongs to another Account than the active one.
@@ -991,6 +1036,7 @@ pub struct PiluzViewState {
     /// The catalog locale the views draw in, `"en"` by default. Set it with
     /// [`PiluzViewState::set_locale`]; an unknown value draws in English.
     pub locale: String,
+    tr_cached: Tr,
     /// A "Check server" click waiting for `app` to fetch the server's sign-in methods.
     pub pending_sso_check: Option<PendingSsoCheck>,
     /// A browser sign-in waiting for `app` to open its login URL.
@@ -1095,6 +1141,7 @@ impl Default for PiluzViewState {
             visible_rows_moved: false,
             pending_scroll_anchor: None,
             locale: DEFAULT_LOCALE.to_owned(),
+            tr_cached: Tr::new(DEFAULT_LOCALE),
             pending_sso_check: None,
             pending_sso_start: None,
             pending_sso_cancel: false,
@@ -1417,6 +1464,7 @@ impl PiluzViewState {
         let id = i18n::resolve_locale(locale);
         if self.locale != id {
             self.locale = id.to_owned();
+            self.tr_cached = Tr::new(id);
             self.messages_version = self.messages_version.wrapping_add(1);
         }
     }
@@ -1433,7 +1481,11 @@ impl PiluzViewState {
     }
 
     pub(crate) fn tr(&self) -> Tr {
-        Tr::new(&self.locale)
+        if self.tr_cached.matches(&self.locale) {
+            self.tr_cached
+        } else {
+            Tr::new(&self.locale)
+        }
     }
 
     /// Re-projects `app` into the model-derived fields. UI-local state (spoilers, collapsed
@@ -1568,7 +1620,7 @@ impl PiluzViewState {
         {
             self.confirm_delete = None;
         }
-        self.sync_composer_inner(app, true);
+        self.sync_composer_inner(app, false);
         // After the composer, which clears the search when the Organization changed.
         self.refresh_dm_inbox();
         self.prune_media();
@@ -1819,29 +1871,14 @@ impl PiluzViewState {
         } else {
             full
         };
-        let ids: Vec<_> = range
-            .filter_map(|i| self.conversation.messages.get(i - 1))
-            .filter(|m| !m.is_foreign())
-            .map(|m| m.id)
-            .collect();
-        self.note_seen(ids)
-    }
-
-    /// Queues unread messages among `ids` for [`PiluzViewState::drain_seen_messages`], each
-    /// once, when auto-mark-read is on. Returns whether any was newly queued.
-    pub(crate) fn note_seen(&mut self, ids: impl IntoIterator<Item = MessageId>) -> bool {
-        if !self.auto_mark_read {
-            return false;
-        }
         let before = self.pending_seen_messages.len();
-        for id in ids {
-            let unread = self
-                .conversation
-                .messages
-                .iter()
-                .any(|m| m.is_own(id) && m.unread);
-            if unread && !self.pending_seen_messages.contains(&id) {
-                self.pending_seen_messages.push(id);
+        for i in range {
+            if let Some(m) = self.conversation.messages.get(i - 1)
+                && !m.is_foreign()
+                && m.unread
+                && !self.pending_seen_messages.contains(&m.id)
+            {
+                self.pending_seen_messages.push(m.id);
             }
         }
         self.pending_seen_messages.len() > before
@@ -2108,6 +2145,22 @@ impl PiluzViewState {
         true
     }
 
+    /// The placeholder reason recorded for `url`, if any.
+    pub fn media_placeholder(&self, url: &str) -> Option<MediaPlaceholder> {
+        self.media_placeholders.get(url).copied()
+    }
+
+    /// Clears all [`MediaPlaceholder::External`] entries so newly authorized emoji or avatar URLs
+    /// are checked again on the next media pass.
+    pub fn clear_external_media_placeholders(&mut self) {
+        let before = self.media_placeholders.len();
+        self.media_placeholders
+            .retain(|_, kind| *kind != MediaPlaceholder::External);
+        if self.media_placeholders.len() != before {
+            self.messages_version = self.messages_version.wrapping_add(1);
+        }
+    }
+
     /// Has the placeholder of the image at `url` say why it does not load. Bumps
     /// `messages_version` when that is a change.
     pub fn set_media_placeholder(&mut self, url: String, kind: MediaPlaceholder) {
@@ -2223,7 +2276,7 @@ impl PiluzViewState {
             .overlapping
             .clone()
             .filter_map(|i| self.conversation.messages.get(i.checked_sub(1)?))
-            .flat_map(message_media)
+            .flat_map(|m| message_media_slots(m).into_iter().map(|(url, _)| url))
             .collect();
         self.media_clock += 1;
         for url in &urls {
@@ -2281,11 +2334,27 @@ impl PiluzViewState {
     /// Images dropped for [`MEDIA_BYTE_CAP`] are left out until their message is on screen or
     /// the picker lists them, or `app` would decode them again on every event. Even then, one
     /// that would not fit beside the others on screen stays out.
+    /// Whether any visible message contains a display math block.
+    pub fn has_display_math(&self) -> bool {
+        self.conversation
+            .messages
+            .iter()
+            .any(|m| blocks_have_math(&m.body.blocks))
+    }
+
     pub fn referenced_media_urls(&self) -> Vec<String> {
+        self.referenced_media_slots()
+            .into_iter()
+            .map(|(url, _)| url)
+            .collect()
+    }
+
+    /// Referenced image URLs paired with the largest [`MediaSlot`] each URL needs.
+    pub fn referenced_media_slots(&self) -> Vec<(String, MediaSlot)> {
         let wanted = self.wanted_over_cap();
-        let mut urls = self.all_media_urls();
-        urls.retain(|url| !self.media_over_cap.contains_key(url) || wanted.contains(url));
-        urls
+        let mut slots = self.all_media_slots();
+        slots.retain(|(url, _)| !self.media_over_cap.contains_key(url) || wanted.contains(url));
+        slots
     }
 
     /// The images of the emoji the open picker lists, in the picker's order.
@@ -2311,44 +2380,79 @@ impl PiluzViewState {
 
     /// [`PiluzViewState::referenced_media_urls`], including the images dropped for the cap.
     fn all_media_urls(&self) -> Vec<String> {
-        let mut seen = BTreeSet::new();
-        self.dm_inbox_avatar_urls()
+        self.all_media_slots()
             .into_iter()
-            .chain(self.conversation.messages.iter().flat_map(message_media))
-            .chain(self.picker_media_urls())
-            .filter(|url| seen.insert(url.clone()))
+            .map(|(url, _)| url)
             .collect()
+    }
+
+    fn all_media_slots(&self) -> Vec<(String, MediaSlot)> {
+        let mut out: Vec<(String, MediaSlot)> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut push = |url: String, slot: MediaSlot| {
+            if let Some(&at) = index.get(&url) {
+                if slot > out[at].1 {
+                    out[at].1 = slot;
+                }
+            } else {
+                index.insert(url.clone(), out.len());
+                out.push((url, slot));
+            }
+        };
+        for url in self.dm_inbox_avatar_urls() {
+            push(url, MediaSlot::Avatar);
+        }
+        for msg in &self.conversation.messages {
+            for (url, slot) in message_media_slots(msg) {
+                push(url, slot);
+            }
+        }
+        for url in self.picker_media_urls() {
+            push(url, MediaSlot::Emoji);
+        }
+        out
     }
 }
 
-/// The image URLs in one message: its body's, then its reactions'. None for another Account's
+/// The image URLs in one message paired with their display slots. None for another Account's
 /// message: each Organization decides which URLs may load.
-fn message_media(m: &MessageRow) -> Vec<String> {
+fn message_media_slots(m: &MessageRow) -> Vec<(String, MediaSlot)> {
     let mut out = Vec::new();
     if m.is_foreign() {
         return out;
     }
-    let mut add = |url: &str| {
+    let mut add = |url: &str, slot: MediaSlot| {
         if !url.is_empty() {
-            out.push(url.to_owned());
+            out.push((url.to_owned(), slot));
         }
     };
     for_each_image(&m.body.blocks, &mut |url, image| {
-        // The spinner is not worth fetching.
-        if !matches!(
-            image,
+        let slot = match image {
+            // The spinner is not worth fetching.
             ImageUse::Block {
-                placeholder: true,
-                ..
-            }
-        ) {
-            add(url);
-        }
+                placeholder: true, ..
+            } => return,
+            ImageUse::Block { .. } => MediaSlot::BlockImage,
+            ImageUse::LinkThumb => MediaSlot::LinkThumb,
+            ImageUse::Inline => MediaSlot::InlineImage,
+            ImageUse::Emoji => MediaSlot::Emoji,
+        };
+        add(url, slot);
     });
     for url in m.reactions.iter().filter_map(|r| r.image_url.as_deref()) {
-        add(url);
+        add(url, MediaSlot::Emoji);
     }
     out
+}
+
+fn blocks_have_math(blocks: &[Block]) -> bool {
+    blocks.iter().any(|block| match block {
+        Block::MathDisplay { .. } => true,
+        Block::Quote(inner) => blocks_have_math(inner),
+        Block::List { items, .. } => items.iter().any(|item| blocks_have_math(item)),
+        Block::Spoiler { content, .. } => blocks_have_math(content),
+        _ => false,
+    })
 }
 
 /// The one other person in a Direct Message with `users`, or the current user in a self-DM. `None`
@@ -2738,7 +2842,7 @@ mod tests {
         view.conversation.messages = (1..=n)
             .map(|i| MessageRow {
                 id: MessageId(i),
-                body: RenderDoc {
+                body: Arc::new(RenderDoc {
                     blocks: vec![Block::Image {
                         src: format!("u{i}"),
                         href: None,
@@ -2746,7 +2850,7 @@ mod tests {
                         dimensions: None,
                         placeholder: false,
                     }],
-                },
+                }),
                 ..template.clone()
             })
             .collect();
@@ -3022,7 +3126,9 @@ mod tests {
         assert_eq!(placeholder_size(&view), (300.0, 320.0));
 
         // What the server says about the size comes first.
-        if let Block::Image { dimensions, .. } = &mut view.conversation.messages[0].body.blocks[0] {
+        if let Block::Image { dimensions, .. } =
+            &mut Arc::make_mut(&mut view.conversation.messages[0].body).blocks[0]
+        {
             *dimensions = Some((200, 100));
         }
         assert_eq!(placeholder_size(&view), (200.0, 100.0));
@@ -3054,7 +3160,7 @@ mod tests {
         for row in &mut view.conversation.messages {
             if let Block::Image {
                 src, dimensions, ..
-            } = &mut row.body.blocks[0]
+            } = &mut Arc::make_mut(&mut row.body).blocks[0]
             {
                 *src = "u".to_owned();
                 *dimensions = Some((600, 400));
@@ -3067,10 +3173,11 @@ mod tests {
 
         // One image without a size is enough, also inside other blocks.
         let row = &mut view.conversation.messages[1];
-        if let Block::Image { dimensions, .. } = &mut row.body.blocks[0] {
+        let blocks = &mut Arc::make_mut(&mut row.body).blocks;
+        if let Block::Image { dimensions, .. } = &mut blocks[0] {
             *dimensions = None;
         }
-        row.body.blocks = vec![Block::Quote(std::mem::take(&mut row.body.blocks))];
+        *blocks = vec![Block::Quote(std::mem::take(blocks))];
         view.note_media_dimensions("u", (4000, 6000));
         assert_eq!(view.messages_version, version + 1);
     }
@@ -3104,5 +3211,79 @@ mod tests {
         view.sync_from_app_state(&AppState::default());
         assert!(view.media_dimensions.is_empty(), "signed out");
         assert!(view.media_dimensions_order.is_empty());
+    }
+
+    #[test]
+    fn referenced_media_slots_classify_and_upgrade_duplicates() {
+        let mut view = view_with_images(1);
+        let shared = "https://chat.zune.test/shared.png".to_owned();
+        let emoji = "https://chat.zune.test/emoji.png".to_owned();
+        let thumb = "https://chat.zune.test/thumb.png".to_owned();
+        let inline = "https://chat.zune.test/inline.png".to_owned();
+        let block = "https://chat.zune.test/block.png".to_owned();
+        let avatar = "https://chat.zune.test/avatar.png".to_owned();
+        let blocks = vec![
+            Block::Paragraph(vec![
+                Inline::CustomEmoji {
+                    name: "e".to_owned(),
+                    src: emoji.clone(),
+                },
+                Inline::CustomEmoji {
+                    name: "s".to_owned(),
+                    src: shared.clone(),
+                },
+                Inline::InlineImage {
+                    src: inline.clone(),
+                    alt: String::new(),
+                },
+            ]),
+            Block::LinkEmbed {
+                href: "https://example.com".to_owned(),
+                title: String::new(),
+                description: String::new(),
+                image_url: Some(thumb.clone()),
+            },
+            Block::Image {
+                src: shared.clone(),
+                href: None,
+                alt: String::new(),
+                dimensions: None,
+                placeholder: false,
+            },
+            Block::Image {
+                src: block.clone(),
+                href: None,
+                alt: String::new(),
+                dimensions: None,
+                placeholder: false,
+            },
+        ];
+        view.conversation.messages[0].body = Arc::new(RenderDoc { blocks });
+        view.active_view = Some(ActiveView::Inbox { selected: None });
+        view.sidebar.direct_messages.push(DmRow {
+            key: ConversationKey::direct_message([UserId(1), UserId(2)]),
+            label: "Alice".to_owned(),
+            unread: 0,
+            active: false,
+            initials: "A".to_owned(),
+            avatar_url: Some(avatar.clone()),
+            is_group: false,
+            presence: None,
+            preview_text: None,
+            preview_snippet: None,
+            last_timestamp: None,
+        });
+        view.refresh_dm_inbox();
+        assert_eq!(
+            view.referenced_media_slots(),
+            vec![
+                (avatar, MediaSlot::Avatar),
+                (emoji, MediaSlot::Emoji),
+                (shared, MediaSlot::BlockImage),
+                (inline, MediaSlot::InlineImage),
+                (thumb, MediaSlot::LinkThumb),
+                (block, MediaSlot::BlockImage),
+            ]
+        );
     }
 }

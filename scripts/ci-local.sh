@@ -47,7 +47,7 @@ tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
 for scene in skeleton m4-daily; do
     tmp_png="$tmp_dir/piluz-${scene}.png"
-    PILUZ_DATA_DIR="$tmp_dir/data-${scene}" cargo run --locked -p app -- --snap "$tmp_png" --scene "$scene"
+    PILUZ_DATA_DIR="$tmp_dir/data-${scene}" cargo run --locked -p app --features scenes -- --snap "$tmp_png" --scene "$scene"
     if [[ ! -s "$tmp_png" ]]; then
         echo "--snap ($scene) produced no PNG" >&2
         exit 1

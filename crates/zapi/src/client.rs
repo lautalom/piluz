@@ -1,6 +1,7 @@
 //! Async HTTP client for one Zulip Organization.
 
 use std::fmt;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
@@ -91,6 +92,43 @@ struct ErrorBody {
 #[derive(Deserialize)]
 struct Ignored {}
 
+const POOL_MAX_IDLE_PER_HOST: usize = 4;
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_BODY_PREALLOC_BYTES: usize = 4 * 1024 * 1024;
+
+static SHARED_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+static SHARED_MEDIA_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+static LOOPBACK_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+static LOOPBACK_MEDIA_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn shared_http(realm: &Url) -> Result<reqwest::Client, ApiError> {
+    let loopback = is_loopback_host(realm);
+    let slot = if loopback {
+        &LOOPBACK_HTTP
+    } else {
+        &SHARED_HTTP
+    };
+    if let Some(client) = slot.get() {
+        return Ok(client.clone());
+    }
+    let built = build_http(loopback)?;
+    Ok(slot.get_or_init(|| built).clone())
+}
+
+fn shared_media_http(realm: &Url) -> Result<reqwest::Client, ApiError> {
+    let loopback = is_loopback_host(realm);
+    let slot = if loopback {
+        &LOOPBACK_MEDIA_HTTP
+    } else {
+        &SHARED_MEDIA_HTTP
+    };
+    if let Some(client) = slot.get() {
+        return Ok(client.clone());
+    }
+    let built = build_media_http(loopback, MEDIA_READ_TIMEOUT, MEDIA_TRANSFER_TIMEOUT)?;
+    Ok(slot.get_or_init(|| built).clone())
+}
+
 impl ZulipClient {
     /// An authenticated client for the Account in `credentials`.
     ///
@@ -104,8 +142,8 @@ impl ZulipClient {
         }
         let realm_url = normalize_realm_url(credentials.realm_url.clone())?;
         Ok(Self {
-            http: build_http(&realm_url)?,
-            media_http: build_media_http(&realm_url, MEDIA_READ_TIMEOUT, MEDIA_TRANSFER_TIMEOUT)?,
+            http: shared_http(&realm_url)?,
+            media_http: shared_media_http(&realm_url)?,
             realm_url,
             credentials: Some(credentials),
         })
@@ -115,8 +153,8 @@ impl ZulipClient {
     pub fn anonymous(realm_url: Url) -> Result<Self, ApiError> {
         let realm_url = normalize_realm_url(realm_url)?;
         Ok(Self {
-            http: build_http(&realm_url)?,
-            media_http: build_media_http(&realm_url, MEDIA_READ_TIMEOUT, MEDIA_TRANSFER_TIMEOUT)?,
+            http: shared_http(&realm_url)?,
+            media_http: shared_media_http(&realm_url)?,
             realm_url,
             credentials: None,
         })
@@ -628,23 +666,25 @@ impl ZulipClient {
     }
 }
 
-/// The settings both HTTP clients share. No redirects, and no proxy for a loopback `realm`:
-/// reqwest would otherwise send `http://localhost` requests through `http_proxy`.
-fn http_builder(realm: &Url) -> reqwest::ClientBuilder {
+/// The settings both HTTP clients share. No redirects, bounded idle pool, and no proxy for a
+/// loopback `realm`: reqwest would otherwise send `http://localhost` requests through `http_proxy`.
+fn http_builder(loopback: bool) -> reqwest::ClientBuilder {
     let builder = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(CONNECT_TIMEOUT)
+        .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .https_only(false)
         .redirect(reqwest::redirect::Policy::none());
-    if is_loopback_host(realm) {
+    if loopback {
         builder.no_proxy()
     } else {
         builder
     }
 }
 
-fn build_http(realm: &Url) -> Result<reqwest::Client, ApiError> {
-    http_builder(realm)
+fn build_http(loopback: bool) -> Result<reqwest::Client, ApiError> {
+    http_builder(loopback)
         .timeout(REQUEST_TIMEOUT)
         .build()
         .map_err(ApiError::from)
@@ -652,11 +692,11 @@ fn build_http(realm: &Url) -> Result<reqwest::Client, ApiError> {
 
 /// `read` limits the wait for each piece of a response, and `transfer` the whole request.
 fn build_media_http(
-    realm: &Url,
+    loopback: bool,
     read: Duration,
     transfer: Duration,
 ) -> Result<reqwest::Client, ApiError> {
-    http_builder(realm)
+    http_builder(loopback)
         .read_timeout(read)
         .timeout(transfer)
         .build()
@@ -707,7 +747,11 @@ async fn read_body_limited(mut resp: Response, limit: usize) -> Result<Vec<u8>, 
     if resp.content_length().is_some_and(|len| len > limit as u64) {
         return Err(too_large());
     }
-    let mut body = Vec::new();
+    let initial = resp
+        .content_length()
+        .map(|len| (len as usize).min(limit).min(MAX_BODY_PREALLOC_BYTES))
+        .unwrap_or(0);
+    let mut body = Vec::with_capacity(initial);
     while let Some(chunk) = resp.chunk().await? {
         if body.len() + chunk.len() > limit {
             return Err(too_large());
@@ -1365,7 +1409,11 @@ mod tests {
                 Ok(())
             });
             let mut client = loopback_client(addr)?;
-            client.media_http = build_media_http(&client.realm_url, read, Duration::from_secs(20))?;
+            client.media_http = build_media_http(
+                is_loopback_host(&client.realm_url),
+                read,
+                Duration::from_secs(20),
+            )?;
             let result = client.fetch_authorized_bytes("/user_uploads/1/a.png").await;
             // A client that gave up closes the socket, so the server may fail to write.
             let _ = server.join().map_err(|_| "server thread panicked")?;
