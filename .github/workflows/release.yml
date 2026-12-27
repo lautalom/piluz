@@ -33,6 +33,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
       # Only the Windows build reads this: crates/app/build.rs fails when it cannot embed the icon.
       PILUZ_REQUIRE_WIN_ICON: "1"
+      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -60,8 +61,8 @@ jobs:
       - name: Install Linux libraries
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers zstd
+          sudo apt-get update -o Acquire::Languages=none
+          sudo apt-get install -y --no-install-recommends libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers zstd
 
       - name: Install zstd
         if: runner.os == 'macOS'
