@@ -4,6 +4,16 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-27
+
+### Fixed
+
+- Wake the host after a background `MediaCache::put` finishes so switching back to an Account before a disk write completes still loads the cached image without a full view re-projection.
+
+### Changed
+
+- Faster CI workflows and test suites (`zsync` hardening, `zui` layout and status tests, sharded `cargo-nextest`, thin LTO with fast linkers in CI, `main`-only cache saves, configurable runner variables, and Linux-only PR release builds when packaging is unchanged).
+
 ## [0.3.0] - 2026-12-27
 
 ### Changed
