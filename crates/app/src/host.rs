@@ -2088,13 +2088,20 @@ impl AppHost {
 
     fn on_signal(&mut self, id: AccountId, signal: SyncSignal) -> bool {
         let is_active = self.app_state.active_account.as_ref() == Some(&id);
-        let rail_before = (!is_active).then(|| {
+        let active_shows_all_orgs = self.app_state.active().is_some_and(|a| {
+            matches!(
+                a.active_view,
+                Some(ActiveView::AllOrganizationsSearch { .. })
+            )
+        });
+        let rail_before = (!is_active && !active_shows_all_orgs).then(|| {
             self.app_state
                 .account(&id)
                 .map(|a| (a.unread.total_unread_count(), a.realm_name.clone()))
         });
         let rail_changed = |host: &Self, id: &AccountId| {
             is_active
+                || active_shows_all_orgs
                 || host
                     .app_state
                     .account(id)
@@ -2234,20 +2241,44 @@ impl AppHost {
                             }
                             cached.is_ok()
                         };
+                        let mut icon_removed = false;
                         if for_icon {
-                            self.decode_org_icon(&id, bytes.clone());
+                            icon_removed = self.decode_org_icon(&id, bytes.clone());
                         }
                         // The view has no use for a logo that no message shows.
                         if for_view || !for_icon {
                             self.decode_media_for_slot(&id, url, slot, bytes, cached_on_disk);
                         }
+                        if icon_removed {
+                            return true;
+                        }
                     }
                     Err(err) => {
                         tracing::debug!(account = %id, error = %err.message, "media fetch failed");
                         if for_icon {
-                            self.org_icon_failed(&id, err.kind);
+                            let icon_removed = self.org_icon_failed(&id, err.kind);
                             if !for_view {
-                                return false;
+                                return icon_removed;
+                            }
+                            if icon_removed {
+                                let Some(res) = self.accounts.get_mut(&id) else {
+                                    return true;
+                                };
+                                match err.kind {
+                                    MediaFetchErrorKind::Permanent => {
+                                        res.media_failed.insert(url.clone());
+                                        if is_active {
+                                            self.view.set_media_placeholder(
+                                                url,
+                                                MediaPlaceholder::Unavailable,
+                                            );
+                                        }
+                                    }
+                                    MediaFetchErrorKind::Transient => {
+                                        res.media_retry.insert(url);
+                                    }
+                                }
+                                return true;
                             }
                         }
                         let Some(res) = self.accounts.get_mut(&id) else {
@@ -6753,6 +6784,114 @@ mod tests {
         m.host.on_event(a, envelope);
         assert_eq!(m.host.view.media_placeholder(&foreign), None);
         assert!(m.host.view.messages_version > version);
+        Ok(())
+    }
+
+    #[test]
+    fn poll_once_reports_change_when_org_icon_fetch_removes_existing_logo()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for oversized in [false, true] {
+            let mut m = media_host()?;
+            let a = m.a.clone();
+            m.supervise(&a)?;
+            let url = m.realm.join("/user_avatars/2/realm/icon.png")?.to_string();
+            let dummy = rune::Pixels::from_rgba(1, 1, vec![0, 0, 0, 255]);
+            m.host.view.org_icons.insert(a.clone(), dummy);
+            if let Some(acct) = m.host.app_state.account_mut(&a) {
+                acct.realm_icon_url = Some(url.clone());
+            }
+            m.host.request_org_icons();
+            assert!(m.res(&a).icon.is_requested(&url));
+            let result = if oversized {
+                Ok(large_bmp(1))
+            } else {
+                Err(zsync::MediaFetchError {
+                    kind: MediaFetchErrorKind::Permanent,
+                    message: "HTTP 404".to_owned(),
+                })
+            };
+            m.host
+                .events_tx
+                .send(HostEvent::Sync(a.clone(), SyncSignal::MediaFetched { url, result }))?;
+            assert!(m.host.poll_once());
+            assert!(!m.host.view.org_icons.contains_key(&a));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inactive_account_metadata_updates_reproject_all_org_search()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        let b = m.b.clone();
+        let conv = ConversationKey::channel_topic(ChannelId(77), "ops");
+        let hit_msg = MessageView {
+            id: MessageId(42),
+            sender_id: UserId(99),
+            sender_name: "Old Name".to_owned(),
+            timestamp: 1_797_758_200,
+            conversation: conv.clone(),
+            body: Arc::new(zrender::parse_zulip_html("<p>needle</p>", m.realm.as_str())),
+            flags: vec!["read".to_owned()],
+            widget: None,
+            last_edit_timestamp: None,
+            reactions: Vec::new(),
+            submessages: Vec::new(),
+        };
+        if let Some(acct) = m.host.app_state.account_mut(&a) {
+            acct.set_active_view(Some(ActiveView::AllOrganizationsSearch {
+                query: "needle".to_owned(),
+            }));
+            acct.all_org_hits = vec![zmodel::CrossOrgHit {
+                account_id: b.clone(),
+                message: hit_msg,
+            }];
+        }
+        m.host.view.sync_from_app_state(&m.host.app_state);
+        assert!(
+            !m.host.view.conversation.messages[0]
+                .conversation_label
+                .contains("#renamed-ops")
+        );
+
+        let dto = zapi::MessageDto {
+            id: 42,
+            sender_id: 99,
+            sender_full_name: "New Name".to_owned(),
+            sender_email: "new@example.test".to_owned(),
+            timestamp: 1_797_758_200,
+            content: "<p>needle</p>".to_owned(),
+            message_type: "stream".to_owned(),
+            display_recipient: zapi::DisplayRecipient::Channel("renamed-ops".to_owned()),
+            stream_id: Some(77),
+            subject: "ops".to_owned(),
+            flags: vec!["read".to_owned()],
+            last_edit_timestamp: None,
+            reactions: Vec::new(),
+            submessages: Vec::new(),
+            avatar_url: None,
+        };
+        let response = zapi::GetMessagesResponse {
+            messages: vec![dto],
+            found_anchor: true,
+            found_oldest: true,
+            found_newest: true,
+        };
+        m.host.events_tx.send(HostEvent::Sync(
+            b,
+            SyncSignal::HistoryLoaded {
+                conversation: conv,
+                before_id: None,
+                response,
+            },
+        ))?;
+        assert!(m.host.poll_once());
+        assert!(
+            m.host.view.conversation.messages[0]
+                .conversation_label
+                .contains("#renamed-ops")
+        );
         Ok(())
     }
 
