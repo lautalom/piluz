@@ -1398,6 +1398,7 @@ impl AppHost {
     }
 
     /// The `m1-rich` scene: the rich-content demo Organization.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_rich(&mut self) {
         self.reset_offline_scene();
         self.app_state = zui::demo_app_state();
@@ -1405,6 +1406,7 @@ impl AppHost {
     }
 
     /// The `m2-live` scene: the demo Organization with edits, reactions, and a typing user.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_live(&mut self) {
         self.reset_offline_scene();
         self.app_state = zui::demo_live_app_state();
@@ -1413,6 +1415,7 @@ impl AppHost {
 
     /// The `m3-write` scene: the demo Organization with a multi-line Draft, custom emoji,
     /// and the write controls.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_write(&mut self) {
         self.reset_offline_scene();
         self.app_state = zui::demo_write_app_state();
@@ -1421,6 +1424,7 @@ impl AppHost {
 
     /// The `m4-daily` scene: two Organizations, virtual views, a starred message with display
     /// math, and an unread mention.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_daily_driver(&mut self) {
         self.reset_offline_scene();
         self.app_state = zui::demo_daily_driver_app_state();
@@ -1428,6 +1432,7 @@ impl AppHost {
     }
 
     /// The `dm-inbox` scene: the Inbox with a Direct Message open, avatars, and logos.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_dm_inbox(&mut self) {
         self.reset_offline_scene();
         self.app_state = zui::demo_dm_inbox_app_state();
@@ -1435,18 +1440,21 @@ impl AppHost {
     }
 
     /// The `signed-out` scene: saved messages of an Organization whose sign-in is gone.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_signed_out(&mut self) {
         self.reset_offline_scene();
         self.view = PiluzViewState::demo_signed_out();
     }
 
     /// The `dm-inbox-empty` scene: the Inbox with no Direct Message open.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_dm_inbox_empty(&mut self) {
         self.reset_offline_scene();
         self.view = PiluzViewState::demo_dm_inbox_empty();
     }
 
     /// The `sidebar-channels` scene: a Topic open beside Channels with many Topics, some muted.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_channels(&mut self) {
         self.reset_offline_scene();
         self.app_state = zui::demo_channels_app_state();
@@ -1454,6 +1462,7 @@ impl AppHost {
     }
 
     /// The `channel-browser` scene: "Browse channels", asking about a private Channel.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_channel_browser(&mut self) {
         self.reset_offline_scene();
         self.app_state = zui::demo_channels_app_state();
@@ -1461,6 +1470,7 @@ impl AppHost {
     }
 
     /// The `settings` scene: the Settings dialog.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_settings(&mut self) {
         self.reset_offline_scene();
         self.app_state = zui::demo_channels_app_state();
@@ -1468,12 +1478,14 @@ impl AppHost {
     }
 
     /// The `unread` scene: the Unread view.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_unread(&mut self) {
         self.reset_offline_scene();
         self.view = PiluzViewState::demo_unread();
     }
 
     /// The `login` scene: no Organization, login form open.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_login(&mut self) {
         self.reset_offline_scene();
         self.view.login.open = true;
@@ -1481,12 +1493,14 @@ impl AppHost {
 
     /// The `login-sso` scene: the login form after "Check server" found browser sign-in
     /// methods, and an update notice.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_login_sso(&mut self) {
         self.reset_offline_scene();
         self.view = PiluzViewState::demo_login_sso();
     }
 
     /// The `m5-rtl` scene: a demo Organization drawn in Arabic, right to left.
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_rtl(&mut self) {
         self.reset_offline_scene();
         self.app_state = zui::demo_rtl_app_state();

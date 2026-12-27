@@ -142,7 +142,7 @@ jobs:
           trap 'rm -rf "$tmp_dir"' EXIT
           for scene in skeleton m4-daily; do
             out="$tmp_dir/piluz-${scene}.png"
-            PILUZ_DATA_DIR="$tmp_dir/data-${scene}" cargo run --locked -p app -- --snap "$out" --scene "$scene"
+            PILUZ_DATA_DIR="$tmp_dir/data-${scene}" cargo run --locked -p app --features scenes -- --snap "$out" --scene "$scene"
             test -s "$out"
             head -c 8 "$out" | od -An -tx1 | tr -s '[:space:]' ' ' | grep -q '89 50 4e 47 0d 0a 1a 0a'
           done

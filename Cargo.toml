@@ -30,7 +30,7 @@ zplatform = { path = "crates/zplatform" }
 zui = { path = "crates/zui" }
 
 # Rune: every Rune crate uses this exact git URL and rev (ADR 0004), with no crates.io patch section.
-rune = { git = "https://github.com/anomalyco/rune", rev = "f89a243c4c26616d73d5c2773ac441ced71c4ae3", features = ["native-file-dialog"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "f89a243c4c26616d73d5c2773ac441ced71c4ae3", default-features = false, features = ["desktop-shell", "native-file-dialog", "x11", "wayland-csd-frame", "wayland-csd-title", "macos-standard-menus", "metal-backend", "accessibility", "a11y-tree", "retained-paint", "partial-damage", "virtual-list", "text-full", "text-edit", "text-selection", "aat", "autohint", "tt-hinting", "embedded-fonts", "png", "jpeg", "gif", "webp", "bmp", "animated", "icc", "svg", "svg-raster"] }
 rune-shell = { git = "https://github.com/anomalyco/rune", rev = "f89a243c4c26616d73d5c2773ac441ced71c4ae3", default-features = false, features = ["dbus", "desktop-shell"] }
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "f89a243c4c26616d73d5c2773ac441ced71c4ae3" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "f89a243c4c26616d73d5c2773ac441ced71c4ae3", default-features = false, features = ["markdown", "math"] }
@@ -76,7 +76,7 @@ codegen-units = 16
 
 [profile.release]
 opt-level = "s"
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
 
