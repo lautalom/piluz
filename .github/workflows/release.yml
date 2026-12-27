@@ -18,12 +18,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # An older hosted Ubuntu image keeps the required glibc low.
-          - os: ubuntu-22.04
+          # An older Ubuntu image keeps the required glibc low. Keep any override on 22.04.
+          - os: ${{ vars.RELEASE_LINUX_RUNNER || 'ubuntu-22.04' }}
             platform: linux
-          - os: macos-15
+          - os: ${{ vars.RELEASE_MACOS_RUNNER || 'macos-15' }}
             platform: macos
-          - os: windows-2022
+          - os: ${{ vars.RELEASE_WINDOWS_RUNNER || 'windows-2022' }}
             platform: windows
     env:
       HAS_MAC_CERT: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}
@@ -173,7 +173,7 @@ jobs:
   publish:
     name: checksums, update manifest, draft release
     needs: build
-    runs-on: ubuntu-22.04
+    runs-on: ${{ vars.RELEASE_PUBLISH_RUNNER || 'ubuntu-22.04' }}
     permissions:
       contents: write
     env:
