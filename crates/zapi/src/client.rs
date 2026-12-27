@@ -428,7 +428,7 @@ impl ZulipClient {
         let Ok(realm) = normalize_realm_url(realm.clone()) else {
             return false;
         };
-        if !is_clean_url_text(url) || url.contains('\\') {
+        if !is_clean_url_text(url) {
             return false;
         }
         let Ok(target) = realm.join(url) else {
@@ -1514,30 +1514,33 @@ mod tests {
     }
 
     #[test]
-    fn map_error_429_handles_edge_retry_after_values() {
-        let parse = |retry: serde_json::Value| {
-            let body: Option<ErrorBody> = serde_json::from_value(serde_json::json!({
+    fn map_error_429_handles_edge_retry_after_values() -> Result<(), Box<dyn Error>> {
+        let parse = |retry: serde_json::Value| -> Result<ApiError, Box<dyn Error>> {
+            let body: ErrorBody = serde_json::from_value(serde_json::json!({
                 "result": "error",
                 "msg": "rate limited",
                 "retry-after": retry
-            }))
-            .ok();
-            map_error(reqwest::StatusCode::TOO_MANY_REQUESTS, body, None)
+            }))?;
+            Ok(map_error(
+                reqwest::StatusCode::TOO_MANY_REQUESTS,
+                Some(body),
+                None,
+            ))
         };
         assert!(matches!(
-            parse(serde_json::json!(-5.0)),
+            parse(serde_json::json!(-5.0))?,
             ApiError::RateLimited {
                 retry_after_secs: Some(0)
             }
         ));
         assert!(matches!(
-            parse(serde_json::json!(1e30)),
+            parse(serde_json::json!(1e30))?,
             ApiError::RateLimited {
                 retry_after_secs: Some(u64::MAX)
             }
         ));
         assert!(matches!(
-            parse(serde_json::Value::Null),
+            parse(serde_json::Value::Null)?,
             ApiError::RateLimited {
                 retry_after_secs: None
             }
@@ -1548,5 +1551,6 @@ mod tests {
                 retry_after_secs: None
             }
         ));
+        Ok(())
     }
 }

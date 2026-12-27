@@ -617,9 +617,37 @@ fn already_redacted(bytes: &[u8], v: usize) -> Option<usize> {
         .then(|| start + REDACTED.len())
 }
 
+fn header_marker_boundary(bytes: &[u8], after: usize, v: usize, next: usize, end: usize) -> bool {
+    let tail = &bytes[next.min(end)..end];
+    if tail
+        .iter()
+        .all(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'}' | b','))
+    {
+        return true;
+    }
+    if &bytes[after..v] != b"=" {
+        return false;
+    }
+    match bytes.get(next) {
+        None | Some(b'}' | b',') => true,
+        Some(b' ') => {
+            let start = next + 1;
+            let mut k = start;
+            while k < bytes.len()
+                && (bytes[k].is_ascii_alphanumeric() || matches!(bytes[k], b'_' | b'.'))
+            {
+                k += 1;
+            }
+            k > start && bytes.get(k) == Some(&b'=')
+        }
+        _ => false,
+    }
+}
+
 fn redact_key_values(
     input: &str,
     keep_markers: bool,
+    whole_value_marker: bool,
     span_for: impl Fn(&[u8], &[u8], usize) -> Option<(usize, usize)>,
 ) -> String {
     let bytes = input.as_bytes();
@@ -632,7 +660,10 @@ fn redact_key_values(
             if let Some(v) = skip_separator(bytes, after)
                 && let Some((start, end)) = span_for(bytes, word, v)
             {
-                if keep_markers && let Some(next) = already_redacted(bytes, v) {
+                if keep_markers
+                    && let Some(next) = already_redacted(bytes, v)
+                    && (!whole_value_marker || header_marker_boundary(bytes, after, v, next, end))
+                {
                     i = next;
                     continue;
                 }
@@ -654,7 +685,7 @@ fn redact_key_values(
 }
 
 fn redact_headers(input: &str, keep_markers: bool) -> String {
-    redact_key_values(input, keep_markers, |bytes, word, v| {
+    redact_key_values(input, keep_markers, true, |bytes, word, v| {
         word_in(word, HEADER_KEYS)
             .then(|| quoted_span(bytes, v).unwrap_or_else(|| (v, line_end(bytes, v))))
     })
@@ -697,7 +728,7 @@ fn redact_temporary_uploads(input: &str) -> String {
 }
 
 fn redact_sensitive_keys(input: &str, keep_markers: bool) -> String {
-    redact_key_values(input, keep_markers, |bytes, word, v| {
+    redact_key_values(input, keep_markers, false, |bytes, word, v| {
         // Header values were handled in full by `redact_headers`.
         (is_sensitive_key(word) && !word_in(word, HEADER_KEYS)).then(|| {
             match quoted_span(bytes, v) {
@@ -1539,5 +1570,25 @@ mod tests {
             assert!(out.contains(&format!("{TRUNCATED}\nnext=ok\n")), "{out}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn redact_headers_requires_marker_to_cover_whole_value() {
+        assert_eq!(
+            redact_headers("Cookie: [REDACTED]; sid=supersecret", true),
+            "Cookie: [REDACTED]"
+        );
+        assert_eq!(
+            redact_headers("Cookie: [REDACTED]", true),
+            "Cookie: [REDACTED]"
+        );
+        assert_eq!(
+            redact_headers("authorization=[REDACTED] secret", true),
+            "authorization=[REDACTED]"
+        );
+        assert_eq!(
+            redact_headers("authorization=[REDACTED] queue_id=\"q1\"", true),
+            "authorization=[REDACTED] queue_id=\"q1\""
+        );
     }
 }

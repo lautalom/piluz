@@ -300,11 +300,17 @@ pub struct CustomEmoji {
 
 impl fmt::Debug for CustomEmoji {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            id,
+            name,
+            source_url,
+            deactivated,
+        } = self;
         f.debug_struct("CustomEmoji")
-            .field("id", &self.id)
-            .field("name", &self.name)
-            .field("has_source_url", &!self.source_url.is_empty())
-            .field("deactivated", &self.deactivated)
+            .field("id", id)
+            .field("name", name)
+            .field("has_source_url", &!source_url.is_empty())
+            .field("deactivated", deactivated)
             .finish()
     }
 }
@@ -1707,15 +1713,9 @@ impl AccountState {
             }
         }
         for group in &snapshot.huddles {
-            let parsed: Vec<UserId> = group
-                .user_ids_string
-                .split(',')
-                .filter_map(|s| s.trim().parse().ok())
-                .map(UserId)
-                .collect();
-            if parsed.is_empty() {
+            let Some(parsed) = crate::unread::parse_huddle_user_ids(&group.user_ids_string) else {
                 continue;
-            }
+            };
             if let Some(id) = max_id(&group.unread_message_ids) {
                 unread.push((
                     ConversationKey::direct_message(parsed.into_iter().chain(me)),
@@ -1725,6 +1725,7 @@ impl AccountState {
         }
         for (key, id) in unread {
             if !self.dm_conversations.iter().any(|d| d.key == key) {
+                // Tradeoff: drops newer read previews if `/register` omitted the DM from `recent_private_conversations`.
                 let preview = previews.remove(&key).filter(|p| p.message_id <= id);
                 self.note_dm_unsorted(key.clone(), id);
                 if let Some(preview) = preview {

@@ -565,7 +565,6 @@ async fn planned_replacement_respects_presence_retry_after_holdback() -> TestRes
         presence_poll_interval: Some(Duration::from_millis(50)),
         ..often()
     };
-    let started = Instant::now();
     let mut s = Session::start(config, |server| {
         server.push_fault_for(
             PRESENCE,
@@ -576,6 +575,7 @@ async fn planned_replacement_respects_presence_retry_after_holdback() -> TestRes
     })
     .await?;
     s.faults_taken().await?;
+    let started = Instant::now();
     // Trigger a planned replacement while the 1s holdback is still active.
     s.server.inject_upgrade(FEATURE_LEVEL_13_5 + 1);
     s.wait_for(2, is_registered).await?;

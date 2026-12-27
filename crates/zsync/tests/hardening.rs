@@ -756,20 +756,29 @@ async fn server_error_text_never_reaches_an_error_signal() -> TestResult {
 #[tokio::test]
 async fn topics_lane_caps_concurrency_at_four() -> TestResult {
     let _gate = SOCKET_GATE.write().await;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     const TOPICS_REQ: &str = "/api/v1/users/me/1/topics";
-    let server = Server::spawn(|req| async move {
-        if req.path == REGISTER {
-            (200, register_json(90))
-        } else if req.path == EVENTS {
-            idle_poll().await
-        } else if req.path.contains("/topics") {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            (
-                200,
-                r#"{"result":"success","msg":"","topics":[]}"#.to_owned(),
-            )
-        } else {
-            (200, OK.to_owned())
+    let barrier = Arc::new(tokio::sync::Barrier::new(4));
+    let entered = Arc::new(AtomicUsize::new(0));
+    let (barrier_s, entered_s) = (barrier.clone(), entered.clone());
+    let server = Server::spawn(move |req| {
+        let (barrier_c, entered_c) = (barrier_s.clone(), entered_s.clone());
+        async move {
+            if req.path == REGISTER {
+                (200, register_json(90))
+            } else if req.path == EVENTS {
+                idle_poll().await
+            } else if req.path.contains("/topics") {
+                if entered_c.fetch_add(1, Ordering::SeqCst) < 4 {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), barrier_c.wait()).await;
+                }
+                (
+                    200,
+                    r#"{"result":"success","msg":"","topics":[]}"#.to_owned(),
+                )
+            } else {
+                (200, OK.to_owned())
+            }
         }
     })
     .await?;
@@ -783,8 +792,7 @@ async fn topics_lane_caps_concurrency_at_four() -> TestResult {
     }
     s.wait_for(10, |sig| matches!(sig, SyncSignal::TopicsLoaded { .. }))
         .await?;
-    let peak = s.server.most_running(TOPICS_REQ);
-    assert!(peak <= 4 && peak > 1, "peak={peak}");
+    assert_eq!(s.server.most_running(TOPICS_REQ), 4);
     s.stop().await
 }
 
@@ -886,12 +894,76 @@ async fn set_typing_drops_silently_when_writes_lane_is_full() -> TestResult {
             },
         },
     })?;
-    s.collect_for(Duration::from_millis(80)).await?;
+    let sentinel = MessageId(999_999);
+    s.sup.send(mark_flags(sentinel.0))?;
+    s.wait_for(1, |sig| {
+        matches!(
+            sig,
+            SyncSignal::FlagsUpdated {
+                message_ids,
+                result: Err(_),
+                ..
+            } if message_ids.as_slice() == [sentinel]
+        )
+    })
+    .await?;
     assert_eq!(s.count(|sig| matches!(sig, SyncSignal::Error(_))), 0);
     assert_eq!(
         s.count(|sig| matches!(sig, SyncSignal::FlagsUpdated { result: Err(_), .. })),
-        0
+        1
     );
+    release.notify_waiters();
+    s.sup.send(SyncCommand::Shutdown)?;
+    while tokio::time::timeout(WAIT, s.rx.recv()).await?.is_some() {}
+    s.server.stop();
+    Ok(())
+}
+
+#[tokio::test]
+async fn star_writes_overflow_emits_flags_updated_error() -> TestResult {
+    let _gate = SOCKET_GATE.write().await;
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_s = release.clone();
+    let server = Server::spawn(move |req| {
+        let release_c = release_s.clone();
+        async move {
+            if req.path == REGISTER {
+                (200, register_json(90))
+            } else if req.path == EVENTS {
+                idle_poll().await
+            } else if req.path.contains("/messages/flags") {
+                release_c.notified().await;
+                (200, OK.to_owned())
+            } else {
+                (200, OK.to_owned())
+            }
+        }
+    })
+    .await?;
+    let mut s = Session::start(server, 20, 100)?;
+    s.wait_for(1, is_connected).await?;
+    let star = |id: u64| SyncCommand::MarkFlags {
+        message_ids: vec![MessageId(id)],
+        op: zapi::FlagOp::Add,
+        flag: "starred".to_owned(),
+    };
+    for n in 0..=WAITING_CAP {
+        s.sup.send(star(n as u64))?;
+    }
+    let overflow = MessageId(999_999);
+    s.sup.send(star(overflow.0))?;
+    s.wait_for(1, |sig| {
+        matches!(
+            sig,
+            SyncSignal::FlagsUpdated {
+                message_ids,
+                flag,
+                result: Err(_),
+                ..
+            } if flag == "starred" && message_ids.as_slice() == [overflow]
+        )
+    })
+    .await?;
     release.notify_waiters();
     s.sup.send(SyncCommand::Shutdown)?;
     while tokio::time::timeout(WAIT, s.rx.recv()).await?.is_some() {}

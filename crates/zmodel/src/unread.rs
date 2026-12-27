@@ -160,15 +160,9 @@ impl UnreadTracker {
             if group.unread_message_ids.is_empty() {
                 continue;
             }
-            let users: Vec<UserId> = group
-                .user_ids_string
-                .split(',')
-                .filter_map(|s| s.trim().parse().ok())
-                .map(UserId)
-                .collect();
-            if users.is_empty() {
+            let Some(users) = parse_huddle_user_ids(&group.user_ids_string) else {
                 continue;
-            }
+            };
             self.insert_dm_unreads(users.into_iter().chain(self_id), &group.unread_message_ids);
         }
         self.mentions
@@ -672,6 +666,18 @@ impl UnreadTracker {
     }
 }
 
+pub(crate) fn parse_huddle_user_ids(raw: &str) -> Option<Vec<UserId>> {
+    let mut users = Vec::new();
+    for segment in raw.split(',') {
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        users.push(UserId(trimmed.parse().ok()?));
+    }
+    (!users.is_empty()).then_some(users)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -934,6 +940,10 @@ mod tests {
                 zapi::UnreadGroupDmDto {
                     user_ids_string: "abc".to_owned(),
                     unread_message_ids: vec![12],
+                },
+                zapi::UnreadGroupDmDto {
+                    user_ids_string: "5,abc,7".to_owned(),
+                    unread_message_ids: vec![13],
                 },
             ],
             ..zapi::UnreadMsgsDto::default()

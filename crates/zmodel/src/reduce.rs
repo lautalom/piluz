@@ -1295,12 +1295,16 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
             let now_ms = state.now_ms;
             let changed = changed_messages(&envelope.event);
             let renamed = renamed_user(&envelope.event);
+            let flag_change = flag_event_change(&envelope.event);
             if let Some(acct) = state.account_mut(&account) {
                 acct.last_event_id = Some(envelope.id);
                 apply_event(acct, now_ms, envelope.event, &mut fx);
             }
             if let Some(user) = renamed {
                 rename_in_all_org_hits(state, &account, user);
+            }
+            if let Some((ids, all, add, flag)) = flag_change {
+                update_flags_in_all_org_hits(state, &account, &ids, all, add, &flag);
             }
             // Last, so that the searches read the cache after the change reached it.
             let showing = searches_showing(state, |h| {
@@ -2903,17 +2907,12 @@ fn flags_event(
     details: &BTreeMap<String, FlagMessageDetail>,
 ) {
     let add = op == FlagOp::Add;
-    if all && add {
+    if all {
         for view in acct.messages.iter_mut() {
-            view.set_flag(flag, true);
+            view.set_flag(flag, add);
         }
         for view in &mut acct.feed_messages {
-            view.set_flag(flag, true);
-        }
-        for hit in &mut acct.all_org_hits {
-            if hit.account_id == acct.id {
-                hit.message.set_flag(flag, true);
-            }
+            view.set_flag(flag, add);
         }
     } else {
         for id in ids {
@@ -3431,6 +3430,40 @@ fn renamed_user(event: &ZulipEvent) -> Option<UserId> {
             Some(UserId(update.user_id))
         }
         _ => None,
+    }
+}
+
+fn flag_event_change(event: &ZulipEvent) -> Option<(Vec<MessageId>, bool, bool, String)> {
+    let ZulipEvent::UpdateMessageFlags {
+        op,
+        flag,
+        messages,
+        all,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    Some((
+        messages.iter().copied().map(MessageId).collect(),
+        *all,
+        *op == FlagOp::Add,
+        flag.clone(),
+    ))
+}
+
+fn update_flags_in_all_org_hits(
+    state: &mut AppState,
+    account: &AccountId,
+    ids: &[MessageId],
+    all: bool,
+    add: bool,
+    flag: &str,
+) {
+    for hit in state.accounts.iter_mut().flat_map(|a| &mut a.all_org_hits) {
+        if &hit.account_id == account && (all || ids.contains(&hit.message.id)) {
+            hit.message.set_flag(flag, add);
+        }
     }
 }
 

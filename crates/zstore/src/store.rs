@@ -3204,6 +3204,32 @@ mod tests {
             "{:?}",
             after_delete.user_topics
         );
+
+        // Non-ASCII uppercase rows written by an older release or snapshot fold with Unicode.
+        store.conn.execute(
+            "INSERT INTO user_topics (channel_id, topic_name, visibility_policy) VALUES (?1, ?2, ?3)",
+            params![2_i64, "Équipe", VisibilityPolicy::Muted.as_api()],
+        )?;
+        store.upsert_user_topic_policy(ChannelId(2), "équipe", VisibilityPolicy::Followed)?;
+        store.flush_drafts()?;
+        let unicode_update = store.load_sidebar_snapshot()?;
+        assert_eq!(
+            unicode_update.user_topics.len(),
+            1,
+            "{:?}",
+            unicode_update.user_topics
+        );
+        assert_eq!(unicode_update.user_topics[0].1, "équipe");
+        assert_eq!(unicode_update.user_topics[0].2, VisibilityPolicy::Followed);
+
+        store.upsert_user_topic_policy(ChannelId(2), "ÉQUIPE", VisibilityPolicy::None)?;
+        store.flush_drafts()?;
+        let unicode_delete = store.load_sidebar_snapshot()?;
+        assert!(
+            unicode_delete.user_topics.is_empty(),
+            "{:?}",
+            unicode_delete.user_topics
+        );
         Ok(())
     }
 
@@ -3423,13 +3449,13 @@ mod tests {
         store.queue_prune_old_messages(6, Some(&conv_a))?;
         store.queue_prune_old_messages(6, Some(&conv_b))?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while store.load_recent_messages(&conv_a, 20)?.len() == 6
+        while !store.load_recent_messages(&conv_a, 20)?.is_empty()
             && std::time::Instant::now() < deadline
         {
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
+        assert!(store.load_recent_messages(&conv_a, 20)?.is_empty());
         assert_eq!(store.load_recent_messages(&conv_b, 20)?.len(), 6);
-        assert!(store.load_recent_messages(&conv_a, 20)?.len() < 6);
         Ok(())
     }
 
@@ -3455,6 +3481,16 @@ mod tests {
         let _ = store.load_sidebar_snapshot()?;
         std::thread::sleep(std::time::Duration::from_millis(120));
         assert_eq!(store.load_recent_messages(&conv, 10)?.len(), 6);
+
+        // Positive control: an uncancelled prune runs on the writer thread.
+        store.queue_prune_old_messages(2, None)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while store.load_recent_messages(&conv, 10)?.len() > 2
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(store.load_recent_messages(&conv, 10)?.len(), 2);
         Ok(())
     }
 

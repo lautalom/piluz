@@ -378,6 +378,10 @@ impl<T: PartialEq> WakeupTimer<T> {
             .is_some_and(|(scheduled, handle)| scheduled == deadline && !handle.is_finished())
     }
 
+    fn has_pending(&self) -> bool {
+        self.scheduled.is_some()
+    }
+
     fn arm_after(
         &mut self,
         key: T,
@@ -385,6 +389,7 @@ impl<T: PartialEq> WakeupTimer<T> {
         runtime: Option<&tokio::runtime::Runtime>,
         waker: &Option<Waker>,
     ) {
+        self.cancel();
         let (Some(runtime), Some(waker)) = (runtime, waker) else {
             return;
         };
@@ -403,6 +408,7 @@ impl<T: PartialEq> WakeupTimer<T> {
         runtime: Option<&tokio::runtime::Runtime>,
         waker: &Option<Waker>,
     ) {
+        self.cancel();
         let (Some(runtime), Some(waker)) = (runtime, waker) else {
             return;
         };
@@ -412,6 +418,12 @@ impl<T: PartialEq> WakeupTimer<T> {
             wake(&waker);
         });
         self.scheduled = Some((key, task.abort_handle()));
+    }
+}
+
+impl WakeupTimer<Instant> {
+    fn take_if_due(&mut self, now: Instant) -> bool {
+        self.scheduled.take_if(|(at, _)| now >= *at).is_some()
     }
 }
 
@@ -635,32 +647,32 @@ enum SimpleSignal {
     Other(SyncSignal),
 }
 
-fn simple_signal_input(id: AccountId, signal: SyncSignal) -> SimpleSignal {
+fn simple_signal_input(id: &AccountId, signal: SyncSignal) -> SimpleSignal {
     let input = match signal {
         SyncSignal::SendFinished { key, result } => ModelInput::SendFinished(SendFinished {
-            account: id,
+            account: id.clone(),
             key,
             result,
         }),
         SyncSignal::RawMessageLoaded { message_id, result } => ModelInput::RawMessageLoaded {
-            account: id,
+            account: id.clone(),
             message_id,
             result,
         },
         SyncSignal::EditMessageFinished { message_id, result } => ModelInput::EditMessageFinished {
-            account: id,
+            account: id.clone(),
             message_id,
             result,
         },
         SyncSignal::DeleteMessageFinished { message_id, result } => {
             ModelInput::DeleteMessageFinished {
-                account: id,
+                account: id.clone(),
                 message_id,
                 result,
             }
         }
         SyncSignal::ReactionFinished { message_id, result } => ModelInput::ReactionFinished {
-            account: id,
+            account: id.clone(),
             message_id,
             result,
         },
@@ -669,7 +681,7 @@ fn simple_signal_input(id: AccountId, signal: SyncSignal) -> SimpleSignal {
             filename,
             result,
         } => ModelInput::FileUploaded {
-            account: id,
+            account: id.clone(),
             key,
             filename,
             result,
@@ -680,7 +692,7 @@ fn simple_signal_input(id: AccountId, signal: SyncSignal) -> SimpleSignal {
             previous_policy,
             result,
         } => ModelInput::TopicVisibilityUpdated {
-            account: id,
+            account: id.clone(),
             channel_id,
             topic,
             previous_policy,
@@ -691,13 +703,13 @@ fn simple_signal_input(id: AccountId, signal: SyncSignal) -> SimpleSignal {
             previous_muted,
             result,
         } => ModelInput::ChannelMuteUpdated {
-            account: id,
+            account: id.clone(),
             channel_id,
             previous_muted,
             result,
         },
         SyncSignal::SubmessagePosted { message_id, result } => ModelInput::SubmessagePosted {
-            account: id,
+            account: id.clone(),
             message_id,
             result,
         },
@@ -1103,6 +1115,10 @@ fn scrub_update_handoff_env(cmd: &mut std::process::Command) {
 fn open_external(url: &Url) -> bool {
     if !matches!(url.scheme(), "http" | "https") {
         tracing::info!("refused to open a link with an unsupported scheme");
+        return false;
+    }
+    if url.as_str().contains('\\') {
+        tracing::info!("refused to open a link with a backslash");
         return false;
     }
     #[cfg(target_os = "windows")]
@@ -1926,8 +1942,7 @@ impl AppHost {
     /// somebody went idle or offline, or the Inbox says how long ago messages were sent. The
     /// caller has advanced the model clock.
     fn presence_went_stale(&mut self) -> bool {
-        let due = |(at, _): &mut (Instant, tokio::task::AbortHandle)| Instant::now() >= *at;
-        self.presence_wakeup.scheduled.take_if(due).is_some()
+        self.presence_wakeup.take_if_due(Instant::now())
             && (self.inbox_is_open() || self.view.presence_status_changed(&self.app_state))
     }
 
@@ -1960,7 +1975,7 @@ impl AppHost {
             self.presence_wakeup.cancel();
             return;
         }
-        if self.presence_wakeup.scheduled.is_some() {
+        if self.presence_wakeup.has_pending() {
             return;
         }
         let interval = self.presence_check_interval;
@@ -2166,7 +2181,7 @@ impl AppHost {
                     .map(|a| (a.unread.total_unread_count(), a.realm_name.clone()))
                     != rail_before.as_ref().and_then(Clone::clone)
         };
-        let signal = match simple_signal_input(id.clone(), signal) {
+        let signal = match simple_signal_input(&id, signal) {
             SimpleSignal::Input(input) => {
                 self.reduce_and_run(input);
                 return true;

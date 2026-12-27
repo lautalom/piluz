@@ -57,11 +57,7 @@ impl SidebarWrite {
             }
             Self::UpsertDm(dm) => put_dms(conn, std::slice::from_ref(dm)),
             Self::SetTopicPolicy(channel, topic, VisibilityPolicy::None) => {
-                conn.prepare_cached(
-                    "DELETE FROM user_topics WHERE channel_id = ?1 AND lower(topic_name) = lower(?2)",
-                )?
-                .execute(params![channel.0 as i64, topic])?;
-                Ok(())
+                delete_topic_policies_matching(conn, *channel, &topic.to_lowercase())
             }
             Self::SetTopicPolicy(channel, topic, policy) => {
                 put_topic_policy(conn, *channel, topic, *policy)
@@ -150,25 +146,46 @@ fn put_topics(
     Ok(())
 }
 
+fn delete_topic_policies_matching(
+    conn: &Connection,
+    channel: ChannelId,
+    topic_lower: &str,
+) -> Result<(), StoreError> {
+    let mut existing = Vec::new();
+    {
+        let mut stmt =
+            conn.prepare_cached("SELECT topic_name FROM user_topics WHERE channel_id = ?1")?;
+        let rows = stmt.query_map(params![channel.0 as i64], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let name = row?;
+            if name.to_lowercase() == topic_lower {
+                existing.push(name);
+            }
+        }
+    }
+    if !existing.is_empty() {
+        let mut del = conn
+            .prepare_cached("DELETE FROM user_topics WHERE channel_id = ?1 AND topic_name = ?2")?;
+        for name in existing {
+            del.execute(params![channel.0 as i64, name])?;
+        }
+    }
+    Ok(())
+}
+
 fn put_topic_policy(
     conn: &Connection,
     channel: ChannelId,
     topic: &str,
     policy: VisibilityPolicy,
 ) -> Result<(), StoreError> {
-    conn.prepare_cached(
-        "DELETE FROM user_topics WHERE channel_id = ?1 AND lower(topic_name) = lower(?2)",
-    )?
-    .execute(params![channel.0 as i64, topic])?;
+    let lower = topic.to_lowercase();
+    delete_topic_policies_matching(conn, channel, &lower)?;
     conn.prepare_cached(
         "INSERT OR REPLACE INTO user_topics (channel_id, topic_name, visibility_policy)
          VALUES (?1, ?2, ?3)",
     )?
-    .execute(params![
-        channel.0 as i64,
-        topic.to_lowercase(),
-        policy.as_api()
-    ])?;
+    .execute(params![channel.0 as i64, lower, policy.as_api()])?;
     Ok(())
 }
 

@@ -971,14 +971,40 @@ async fn mark_flags_for_narrow_terminates_on_zero_num_after_stalled_cursor_and_p
         while let Ok((mut stream, _)) = listener.accept().await {
             let (mode_c, count_c) = (mode_s.clone(), count_s.clone());
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let Ok(n) = stream.read(&mut buf).await else {
-                    return;
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    let Ok(n) = stream.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
                 };
-                if n == 0 {
-                    return;
+                let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                let content_len = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, val) = line.split_once(':')?;
+                        name.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| val.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let Ok(n) = stream.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
                 }
-                let head = String::from_utf8_lossy(&buf[..n]);
                 let first = head.lines().next().unwrap_or("");
                 let body = if first.contains("/api/v1/register") {
                     r#"{"result":"success","msg":"","queue_id":"q1","last_event_id":-1,"zulip_feature_level":277,"zulip_version":"9.0","event_queue_longpoll_timeout_secs":90}"#.to_owned()

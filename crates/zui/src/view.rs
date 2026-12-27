@@ -385,7 +385,7 @@ fn people_rows<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
     // The Inbox's search finds everyone.
     if v.sidebar.total_people > people.len() {
         rows.push(
-            people_link_row(p, "more-people", t!(tr, "sidebar.more_people")).on_press(
+            sidebar_action_row(p, "more-people", t!(tr, "sidebar.more_people")).on_press(
                 |s: &mut S| {
                     shortcuts::open_view(s.view_state_mut(), ActiveView::Inbox { selected: None });
                 },
@@ -405,7 +405,7 @@ fn fold_people_row<S: HasViewState>(p: &Palette, tr: Tr, expanded: bool) -> El {
     } else {
         (MORE, FEWER, t!(tr, "sidebar.show_more_people"))
     };
-    people_link_row(p, key, label).on_press(move |s: &mut S, tx: &mut Tx| {
+    sidebar_action_row(p, key, label).on_press(move |s: &mut S, tx: &mut Tx| {
         s.view_state_mut().list_all_people(!expanded);
         tx.focus(other, tx.focus_visible());
     })
@@ -432,10 +432,6 @@ pub(crate) fn sidebar_action_row(p: &Palette, key: &'static str, label: &'static
                 .truncate()
                 .a11y_hidden(),
         )
-}
-
-fn people_link_row(p: &Palette, key: &'static str, label: &'static str) -> El {
-    sidebar_action_row(p, key, label)
 }
 
 /// Shared base for single-line text inputs.

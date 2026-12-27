@@ -61,6 +61,7 @@ const MAX_INFLIGHT_MEDIA: usize = 32;
 const MAX_INFLIGHT_TOPICS: usize = 4;
 const MAX_INFLIGHT_WRITES: usize = 32;
 const MAX_INFLIGHT_CHANNEL_WRITES: usize = 1;
+const MAX_INFLIGHT_STAR_WRITES: usize = 1;
 
 /// Most commands waiting behind each limit. A command that does not fit fails at once with
 /// [`QUEUE_FULL`] instead of growing memory. Topic lists get more room because registering asks
@@ -879,6 +880,7 @@ impl AccountSupervisor {
                 topics: Lane::new(MAX_INFLIGHT_TOPICS, MAX_WAITING_TOPICS),
                 writes: Lane::new(MAX_INFLIGHT_WRITES, MAX_WAITING),
                 channel_writes: Lane::new(MAX_INFLIGHT_CHANNEL_WRITES, MAX_WAITING),
+                star_writes: Lane::new(MAX_INFLIGHT_STAR_WRITES, MAX_WAITING),
                 presence: Presence::default(),
                 fetches_paused_until: None,
                 unconfirmed_401s: 0,
@@ -1224,6 +1226,10 @@ struct Loop {
     /// `SubscribeChannel`, `UnsubscribeChannel`, `SetChannelMuted`, and `UpdateUserTopic`, one at
     /// a time. A queue expiry leaves this lane alone too.
     channel_writes: Lane,
+    /// `MarkFlags` and `MarkFlagsForNarrow` for `"starred"`, one at a time in FIFO order so rapid
+    /// star toggles settle at the last choice without blocking channel writes. A queue expiry
+    /// leaves this lane alone too.
+    star_writes: Lane,
     presence: Presence,
     /// Set after a fetch from the realm got a 429. No fetch starts before this time.
     fetches_paused_until: Option<Instant>,
@@ -1732,6 +1738,7 @@ impl Loop {
         self.abort_fetches();
         self.writes.abort();
         self.channel_writes.abort();
+        self.star_writes.abort();
         self.presence.stop();
     }
 
@@ -1744,6 +1751,7 @@ impl Loop {
         for lane in [
             &mut self.writes,
             &mut self.channel_writes,
+            &mut self.star_writes,
             &mut self.pages,
             &mut self.topics,
             &mut self.media,
@@ -1775,6 +1783,7 @@ impl Loop {
         };
         self.writes.start(write);
         self.channel_writes.start(write);
+        self.star_writes.start(write);
         if self.fetches_paused_until.is_some() {
             return;
         }
@@ -1828,7 +1837,10 @@ impl Loop {
                 &mut self.media
             }
             SyncCommand::FetchChannelTopics { .. } => &mut self.topics,
-            SyncCommand::MarkFlags { flag, .. } if flag == "starred" => &mut self.channel_writes,
+            SyncCommand::MarkFlags { flag, .. } if flag == "starred" => &mut self.star_writes,
+            SyncCommand::MarkFlagsForNarrow { request } if request.flag == "starred" => {
+                &mut self.star_writes
+            }
             SyncCommand::Send { .. }
             | SyncCommand::FetchRawMessage { .. }
             | SyncCommand::EditMessage { .. }
@@ -1895,6 +1907,7 @@ impl Loop {
                 Some(ended) = self.topics.next_ended() => ended,
                 Some(ended) = self.writes.next_ended() => ended,
                 Some(ended) = self.channel_writes.next_ended() => ended,
+                Some(ended) = self.star_writes.next_ended() => ended,
             };
             self.on_ended(ended);
         }

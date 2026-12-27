@@ -707,3 +707,45 @@ fn all_org_hits_stay_consistent_across_mark_all_flags_submessages_and_moves() {
     assert!(!stale_fx.contains(&runs("a")), "{stale_fx:?}");
     assert!(acct(&state, "a").all_org_search_stale);
 }
+
+#[test]
+fn all_flag_events_propagate_to_other_accounts_all_org_hits_and_clear_unstar() {
+    let mut state = searched(&["a", "b"]);
+    if let Some(a_acct) = state.account_mut(&id("a")) {
+        let mut msg = message(7, "a hit");
+        msg.set_flag("starred", true);
+        a_acct.messages.reset(Some(msg.conversation.clone()));
+        a_acct.messages.upsert(msg);
+    }
+    let mut a_hit = hit("a", 7);
+    a_hit.message.set_flag("starred", true);
+    if let Some(b_acct) = state.account_mut(&id("b")) {
+        b_acct.set_active_view(Some(all_orgs("ship")));
+        b_acct.all_org_hits = vec![a_hit];
+    }
+    ui(&mut state, UiAction::SelectAccount(id("b")));
+
+    event(
+        &mut state,
+        "a",
+        json!({
+            "id": 10, "type": "update_message_flags", "op": "add", "flag": "read",
+            "all": true, "messages": []
+        }),
+    );
+    event(
+        &mut state,
+        "a",
+        json!({
+            "id": 11, "type": "update_message_flags", "op": "remove", "flag": "starred",
+            "all": true, "messages": []
+        }),
+    );
+
+    let a_msg = acct(&state, "a").messages.get(MessageId(7));
+    assert!(a_msg.is_some_and(|m| m.flags.iter().any(|f| f == "read")));
+    assert!(a_msg.is_some_and(|m| m.flags.iter().all(|f| f != "starred")));
+    let b_hit = &acct(&state, "b").all_org_hits[0];
+    assert!(b_hit.message.flags.iter().any(|f| f == "read"));
+    assert!(b_hit.message.flags.iter().all(|f| f != "starred"));
+}
