@@ -24,6 +24,7 @@ mod emoji;
 mod fold;
 mod i18n;
 mod icons;
+mod inline_math;
 mod login;
 mod menu;
 mod org_switcher;
@@ -53,6 +54,8 @@ mod dm_inbox_tests;
 mod dm_picker_tests;
 #[cfg(test)]
 mod i18n_tests;
+#[cfg(test)]
+mod inline_math_tests;
 #[cfg(test)]
 mod layout_tests;
 #[cfg(test)]

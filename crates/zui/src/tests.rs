@@ -332,7 +332,7 @@ pub(crate) fn runtime(state: PiluzViewState) -> Runtime<PiluzViewState> {
 }
 
 /// Runs frames until the virtual list has mounted its window around the viewport.
-fn settle(rt: &mut Runtime<PiluzViewState>) {
+pub(crate) fn settle(rt: &mut Runtime<PiluzViewState>) {
     for _ in 0..12 {
         rt.settle_all();
         rt.frame(1.0 / 60.0);
@@ -624,7 +624,7 @@ fn an_image_that_will_not_load_says_why() {
 }
 
 /// The demo with `html` as message 105.
-fn with_body(html: &str) -> AppState {
+pub(crate) fn with_body(html: &str) -> AppState {
     let mut app = demo_app_state();
     let Some(m) = app.accounts[0].messages.get_mut(MessageId(105)) else {
         panic!("demo message 105");

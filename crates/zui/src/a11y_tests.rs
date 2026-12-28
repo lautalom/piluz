@@ -47,8 +47,11 @@ const CONTROL_ROLES: &[&str] = &[
     "button", "link", "checkbox", "switch", "tab", "menuitem", "radio", "option",
 ];
 
+/// `s` in lower case with single spaces, without the invisible direction isolates that Rune's
+/// own audit ignores too.
 fn words(s: &str) -> String {
-    s.split_whitespace()
+    s.replace(|c| matches!(c, '\u{2066}'..='\u{2069}'), "")
+        .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()

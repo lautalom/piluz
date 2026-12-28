@@ -10,12 +10,12 @@ use std::sync::Arc;
 use app::{AppHost, RuneUrlSchemeController, UPDATE_CHANNEL};
 use rune::{App, AppSpec, Chrome, ColorScheme, Tx, Waker};
 
-/// Wires display math to the window, then starts sync, image decoding, notification clicks,
+/// Wires math to the window, then starts sync, image decoding, notification clicks,
 /// `piluz://` registration, and the update checks, except in scripted scenes and headless runs
 /// (`--snap`), which stay off the network, out of the keychain, and away from the OS's link
 /// handlers.
 fn setup(host: &mut AppHost, waker: Waker) {
-    // Before the early return, so an offline `--scene m4-daily` still renders display math.
+    // Before the early return, so an offline `--scene m4-daily` still renders math.
     host.set_math_waker(waker.clone());
     if host.offline_scene || rune::is_headless() {
         return;
