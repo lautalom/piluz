@@ -636,6 +636,7 @@ pub(crate) fn shortcuts_help<S: HasViewState>(p: &Palette, v: &PiluzViewState) -
             help_key::<S>,
         )
         .w(440.0)
+        .max_h_frac(0.92)
         .child(dialog_header(
             p,
             t!(tr, "help.title"),
@@ -643,6 +644,15 @@ pub(crate) fn shortcuts_help<S: HasViewState>(p: &Palette, v: &PiluzViewState) -
                 .on_press(close),
             false,
         ))
-        .children(rows),
+        .child(
+            col()
+                .key("shortcuts-body")
+                .w_full()
+                .shrink()
+                .min_h(0.0)
+                .gap(8.0)
+                .scroll(ScrollSpec::default())
+                .children(rows),
+        ),
     )
 }
