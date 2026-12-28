@@ -1404,6 +1404,20 @@ mod write {
         frames(rt, 1);
     }
 
+    /// Cmd+Enter on macOS, Ctrl+Enter elsewhere, as a window reports the chord.
+    fn press_send(rt: &mut Runtime<PiluzViewState>) {
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                cmd: true,
+                ctrl: !cfg!(target_os = "macos"),
+                logo: cfg!(target_os = "macos"),
+                ..Mods::default()
+            },
+        });
+        frames(rt, 1);
+    }
+
     fn type_text(rt: &mut Runtime<PiluzViewState>, s: &str) {
         for c in s.chars() {
             rt.key(KeyEvent::from(Key::Text(c.to_string())));
@@ -1472,18 +1486,20 @@ mod write {
     }
 
     #[test]
-    fn shift_return_inserts_a_newline_and_return_sends() {
+    fn return_inserts_a_newline_and_the_send_chord_sends() {
         let mut rt = runtime(PiluzViewState::demo_rich());
         rt.click("composer/body");
         type_text(&mut rt, "a");
-        press_shift(&mut rt, Key::Enter);
-        type_text(&mut rt, "b");
-        assert_eq!(body(&rt), "a\nb");
-        assert_eq!(sends(&take_actions(&mut rt)), 0);
         press(&mut rt, Key::Enter);
+        type_text(&mut rt, "b");
+        press_shift(&mut rt, Key::Enter);
+        type_text(&mut rt, "c");
+        assert_eq!(body(&rt), "a\nb\nc");
+        assert_eq!(sends(&take_actions(&mut rt)), 0);
+        press_send(&mut rt);
         let actions = take_actions(&mut rt);
-        assert_eq!(actions.last(), Some(&UiAction::SendDraft(open_key())));
-        assert_eq!(body(&rt), "a\nb", "the model clears it, not the view");
+        assert_eq!(actions, [UiAction::SendDraft(open_key())]);
+        assert_eq!(body(&rt), "a\nb\nc", "no newline, and the model clears it");
 
         // The Send button does the same; a blank Draft sends nothing.
         rt.click("composer/controls/send");
@@ -1498,7 +1514,7 @@ mod write {
         let mut live = Live::new(demo_app_state());
         live.rt.click("composer/body");
         type_text(&mut live.rt, "hello");
-        press(&mut live.rt, Key::Enter);
+        press_send(&mut live.rt);
         live.apply_actions();
         assert!(live.app.accounts[0].send_state.is_sending());
         assert_eq!(live.text("send-status/text").as_deref(), Some("Sending..."));
@@ -1618,11 +1634,85 @@ mod write {
             "stays closed for the dismissed trigger"
         );
         assert_eq!(sends(&take_actions(&mut rt)), 0);
+        let before = body(&rt).to_owned();
         press(&mut rt, Key::Enter);
+        assert_eq!(body(&rt), format!("{before}\n"), "closed popup: newline");
+        assert_eq!(sends(&take_actions(&mut rt)), 0);
+    }
+
+    #[test]
+    fn the_send_chord_sends_while_autocomplete_is_open() {
+        let mut rt = runtime(PiluzViewState::demo_rich());
+        rt.click("composer/body");
+        type_text(&mut rt, "hi @ia");
+        assert!(rt.find("composer/autocomplete").is_some());
+        take_actions(&mut rt);
+        press_send(&mut rt);
+        assert_eq!(take_actions(&mut rt), [UiAction::SendDraft(open_key())]);
+        assert_eq!(body(&rt), "hi @ia", "no suggestion and no newline");
+        assert!(rt.find("composer/autocomplete").is_none());
+    }
+
+    #[test]
+    fn the_send_chord_outside_the_composer_does_not_send_the_draft() {
+        for field in ["search-input", "topic-name", "emoji-search"] {
+            let mut rt = runtime(PiluzViewState::demo_rich());
+            rt.state.composer.body.replace_text("unsent");
+            match field {
+                "search-input" => rt.click("search-input"),
+                "topic-name" => {
+                    channel_menu_click(&mut rt, 9, "new-topic");
+                    rt.state.composer.body.replace_text("unsent");
+                    rt.click("composer/new-topic-row/topic-name");
+                }
+                _ => {
+                    rt.click("composer/controls/emoji");
+                    rt.click("emoji-picker/emoji-search");
+                }
+            }
+            frames(&mut rt, 1);
+            take_actions(&mut rt);
+            press_send(&mut rt);
+            assert_eq!(sends(&take_actions(&mut rt)), 0, "{field}");
+        }
+    }
+
+    #[test]
+    fn the_send_chord_in_the_edit_box_does_not_send_the_draft() {
+        let mut live = Live::new(demo_app_state());
+        live.rt.click("composer/body");
+        type_text(&mut live.rt, "unsent");
+        live.rt.click("m105/meta/actions/edit");
+        live.apply_actions();
+        live.input(ModelInput::RawMessageLoaded {
+            account: account(),
+            message_id: MessageId(105),
+            result: Ok("draft one".to_owned()),
+        });
+        live.rt.click("m105/edit/edit-input");
+        take_actions(&mut live.rt);
+        press_send(&mut live.rt);
+        assert_eq!(sends(&take_actions(&mut live.rt)), 0);
+    }
+
+    #[test]
+    fn the_send_button_and_message_field_name_the_keys() {
+        let rt = runtime(PiluzViewState::demo_rich());
+        let help = |key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.path.ends_with(key))
+                .and_then(|e| e.help)
+        };
+        let chord = if cfg!(target_os = "macos") {
+            "Cmd+Enter"
+        } else {
+            "Ctrl+Enter"
+        };
+        assert_eq!(help("composer/controls/send").as_deref(), Some(chord));
         assert_eq!(
-            sends(&take_actions(&mut rt)),
-            1,
-            "closed popup: Return sends"
+            help("composer/body"),
+            Some(format!("Enter for a new line, {chord} to send"))
         );
     }
 
@@ -2393,7 +2483,7 @@ mod write {
         );
         live.rt.click("composer/body");
         type_text(&mut live.rt, "kickoff");
-        press(&mut live.rt, Key::Enter);
+        press_send(&mut live.rt);
         let key = DraftKey::NewTopic {
             channel_id: ChannelId(9),
         };
