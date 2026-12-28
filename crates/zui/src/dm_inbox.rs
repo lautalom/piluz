@@ -799,19 +799,19 @@ fn search_text<S: HasViewState>(s: &mut S) -> &mut TextEdit {
 }
 
 /// Return in the search opens the first row below it. Somebody whose name has the search in it goes
-/// before a Direct Message that is only close to it, or the text that follows would go to the wrong
-/// person.
+/// before a Direct Message whose name is only close to it, or that only has it in its newest
+/// message, or the text that follows would go to the wrong person.
 fn submit_search<S: HasViewState>(s: &mut S, tx: &mut Tx) {
     let v = s.view_state_mut();
     if v.dm_inbox_search.text.trim().is_empty() {
         return;
     }
     let query = SearchQuery::new(v.dm_inbox_search.text.trim());
-    let is_close = |name: &str| query.match_name(name).is_some_and(NameMatch::has_typos);
+    let is_named = |name: &str| query.match_name(name).is_some_and(|m| !m.has_typos());
     let dm = v.dm_inbox_rows().next();
     let person = v.dm_inbox_people.first();
-    let person_first = dm.is_some_and(|dm| is_close(&dm.label))
-        && person.is_some_and(|person| !is_close(&person.full_name));
+    let person_first = dm.is_some_and(|dm| !is_named(&dm.label))
+        && person.is_some_and(|person| is_named(&person.full_name));
     let dm = dm.filter(|_| !person_first).map(|dm| &dm.key);
     if let Some(key) = dm.or(person.map(|p| &p.dm_key)).cloned() {
         go_to_conversation(v, key);
