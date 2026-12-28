@@ -21,6 +21,20 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 - A start reads message previews from the cache only for the rows the Inbox lists, and the first search in the Inbox reads the rest. The cache format is unchanged.
 - Text in the sidebar and the Inbox's list that does not fit ends in an ellipsis instead of wrapping. The question about removing an Organization still wraps.
 
+### Fixed
+
+- Piluz notices when the server was upgraded and registers again to pick up the change. Before, it kept the old server's capabilities until the next start.
+- Links with a backslash in the query or fragment, such as regex101 links, open again on macOS and Linux.
+- Clearing a Topic's Visibility Policy no longer comes undone in the local cache when the Topic name differs in case.
+- Direct Message previews that could not be read from the cache are tried again instead of staying empty.
+- One invalid value for a pane width or the language in `settings.json` no longer resets every other setting. Only that setting goes back to its default, and the log says which one.
+- An image downloaded just before a power loss no longer stays "Image unavailable" after a restart.
+- The keyboard shortcuts help fits in short windows and scrolls.
+- `q` closes the keyboard shortcuts help with Caps Lock on.
+- Settings no longer keeps showing a file picker error after a later change of the profile picture.
+- Searching for a person by a Korean, Chinese or Japanese name no longer finds people whose name differs by a character.
+- Return in the Direct Message search opens the person whose name matches, not a Direct Message that only mentions the text.
+
 ## [0.3.1] - 2026-12-27
 
 ### Fixed
