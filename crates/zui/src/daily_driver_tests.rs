@@ -1333,3 +1333,99 @@ fn debug_output_quotes_no_filter_channel_or_search() {
     assert!(out.contains("sidebar_channel_filter_len: 13"), "{out}");
     assert!(out.contains("search_len: 13"), "{out}");
 }
+
+fn key(rt: &mut Window, text: &str, mods: Mods) {
+    rt.key(KeyEvent {
+        key: Key::Text(text.to_owned()),
+        mods,
+    });
+    settle(rt);
+}
+
+#[test]
+fn question_mark_opens_the_shortcuts_help_and_q_or_escape_closes_it() {
+    let mut rt = sized(view_of(&demo_channels_app_state()), TALL);
+    let shift = Mods {
+        shift: true,
+        ..Mods::default()
+    };
+    // Layouts report `?` with or without Shift.
+    for mods in [Mods::default(), shift] {
+        for close in [Key::Text("q".to_owned()), Key::Escape] {
+            key(&mut rt, "?", mods);
+            assert!(rt.state.show_shortcuts_help, "{mods:?}");
+            assert!(has(&rt, "shortcuts-help"));
+            press(&mut rt, close.clone());
+            assert!(!rt.state.show_shortcuts_help, "{close:?}");
+            settle(&mut rt);
+        }
+    }
+    // `q` closes it even before the overlay has been drawn.
+    rt.key(KeyEvent::from(Key::Text("?".to_owned())));
+    rt.key(KeyEvent::from(Key::Text("q".to_owned())));
+    assert!(!rt.state.show_shortcuts_help);
+    assert!(rt.state.pending_actions.is_empty());
+}
+
+#[test]
+fn only_a_plain_q_closes_the_shortcuts_help_and_other_single_keys_stay_off() {
+    let mut rt = sized(view_of(&demo_channels_app_state()), TALL);
+    key(&mut rt, "?", Mods::default());
+    let drawn = rt.elements();
+    assert!(
+        drawn
+            .iter()
+            .any(|e| e.text.as_deref() == Some("q / Escape"))
+    );
+    for text in ["i", "u", "a", "*", "@", "/", "j", "k", "r", "c", "o"] {
+        key(&mut rt, text, Mods::default());
+    }
+    key(
+        &mut rt,
+        "M",
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    key(
+        &mut rt,
+        "Q",
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    key(
+        &mut rt,
+        "q",
+        Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    );
+    assert!(rt.state.show_shortcuts_help);
+    assert!(!rt.state.show_org_switcher);
+    assert!(rt.state.pending_actions.is_empty());
+}
+
+#[test]
+fn q_does_nothing_without_the_shortcuts_help_and_question_mark_types_in_a_field() {
+    let mut rt = sized(view_of(&demo_channels_app_state()), TALL);
+    rt.state.show_settings = true;
+    settle(&mut rt);
+    key(&mut rt, "q", Mods::default());
+    assert!(rt.state.show_settings && !rt.state.show_shortcuts_help);
+    press(&mut rt, Key::Escape);
+    settle(&mut rt);
+    key(&mut rt, "q", Mods::default());
+    assert!(!rt.state.show_shortcuts_help);
+    assert!(rt.state.pending_actions.is_empty());
+
+    key(&mut rt, "/", Mods::default());
+    assert!(rt.state.search.focused);
+    key(&mut rt, "?", Mods::default());
+    key(&mut rt, "q", Mods::default());
+    assert!(!rt.state.show_shortcuts_help);
+    assert_eq!(rt.state.search.text, "?q");
+}
