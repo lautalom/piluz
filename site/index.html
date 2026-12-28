@@ -145,11 +145,14 @@
       <div class="tab-panel" id="panel-os-linux" role="tabpanel" aria-labelledby="tab-os-linux">
         <div class="dl-grid">
           <dl class="dl-meta">
-            <dt>Package</dt><dd><code>.tar.zst</code> (14.58 MiB)</dd>
+            <dt>Package</dt><dd><code>.tar.zst</code> (<span data-size-os="linux">14.58 MiB</span>)</dd>
             <dt>Requirements</dt><dd>Vulkan, Wayland or X11, Secret Service</dd>
             <dt>Updates</dt><dd>Signed in-app updates with <code>--install-linux</code></dd>
           </dl>
-          <a class="btn btn--quiet" href="https://github.com/lautalom/piluz/releases/latest">Download .tar.zst</a>
+          <div class="dl-actions">
+            <a class="btn btn--quiet" href="https://github.com/lautalom/piluz/releases/latest" data-download-os="linux">Download .tar.zst</a>
+            <a class="text-link dl-actions__sub" href="https://github.com/lautalom/piluz/releases/latest/download/SHA256SUMS.txt" data-sums-link>SHA256SUMS.txt</a>
+          </div>
         </div>
         <div class="cmd" data-copy>
           <code data-copy-text>sha256sum --ignore-missing -c SHA256SUMS.txt</code>
@@ -161,11 +164,14 @@
       <div class="tab-panel" id="panel-os-macos" role="tabpanel" aria-labelledby="tab-os-macos">
         <div class="dl-grid">
           <dl class="dl-meta">
-            <dt>Package</dt><dd><code>.dmg</code>, <code>.app.tar.zst</code></dd>
+            <dt>Package</dt><dd><code>.dmg</code>, <code>.app.tar.zst</code><span data-size-os="macos"></span></dd>
             <dt>Requirements</dt><dd>Keychain, Apple silicon</dd>
             <dt>Signing</dt><dd>Ad-hoc signed; Gatekeeper steps in README</dd>
           </dl>
-          <a class="btn btn--quiet" href="https://github.com/lautalom/piluz/releases/latest">Download .dmg</a>
+          <div class="dl-actions">
+            <a class="btn btn--quiet" href="https://github.com/lautalom/piluz/releases/latest" data-download-os="macos">Download .dmg</a>
+            <a class="text-link dl-actions__sub" href="https://github.com/lautalom/piluz/releases/latest/download/SHA256SUMS.txt" data-sums-link>SHA256SUMS.txt</a>
+          </div>
         </div>
         <div class="cmd" data-copy>
           <code data-copy-text>shasum -a 256 --ignore-missing -c SHA256SUMS.txt</code>
@@ -177,11 +183,14 @@
       <div class="tab-panel" id="panel-os-windows" role="tabpanel" aria-labelledby="tab-os-windows">
         <div class="dl-grid">
           <dl class="dl-meta">
-            <dt>Package</dt><dd>Portable <code>.zip</code>, <code>.tar.zst</code></dd>
+            <dt>Package</dt><dd>Portable <code>.zip</code>, <code>.tar.zst</code><span data-size-os="windows"></span></dd>
             <dt>Requirements</dt><dd>Credential Manager, no VC++ redistributable</dd>
             <dt>Signing</dt><dd>Unsigned executable</dd>
           </dl>
-          <a class="btn btn--quiet" href="https://github.com/lautalom/piluz/releases/latest">Download .zip</a>
+          <div class="dl-actions">
+            <a class="btn btn--quiet" href="https://github.com/lautalom/piluz/releases/latest" data-download-os="windows">Download .zip</a>
+            <a class="text-link dl-actions__sub" href="https://github.com/lautalom/piluz/releases/latest/download/SHA256SUMS.txt" data-sums-link>SHA256SUMS.txt</a>
+          </div>
         </div>
         <div class="cmd" data-copy>
           <code data-copy-text>Get-FileHash -Algorithm SHA256 piluz-*.zip</code>
@@ -189,6 +198,40 @@
           <span class="visually-hidden" role="status" data-copy-status></span>
         </div>
       </div>
+
+      <div class="verify" data-verify hidden>
+        <div class="verify__bar" data-verify-drop>
+          <label class="verify__label" for="verify-file" title="Computes SHA-256 locally in your browser and compares it against official GitHub release digests. Your file is never uploaded.">Verify a downloaded file</label>
+          <input class="visually-hidden" id="verify-file" type="file" data-verify-input>
+          <button class="btn btn--quiet btn--sm" type="button" data-verify-btn>Choose file</button>
+        </div>
+        <div class="verify__result" role="status" aria-live="polite" data-verify-result hidden>
+          <p class="verify__verdict" data-verify-verdict></p>
+          <div class="verify__hash-row" data-verify-hash-row hidden>
+            <code class="verify__hash" data-verify-hash></code>
+            <button class="btn btn--quiet btn--sm" type="button" data-verify-copy>Copy</button>
+            <span class="visually-hidden" role="status" data-verify-copy-status></span>
+          </div>
+          <p class="verify__expected" data-verify-expected hidden></p>
+        </div>
+      </div>
+
+      <details class="details details--verify">
+        <summary>Checksums and signing key</summary>
+        <div class="details__body">
+          <p>Browser verification hashes the selected file locally with Web Crypto and compares it with official GitHub release digests. Your file is never uploaded. Raw release metadata: <a href="https://github.com/lautalom/piluz/releases/latest/download/SHA256SUMS.txt" data-sums-link>SHA256SUMS.txt</a> and signed <a href="https://github.com/lautalom/piluz/releases/latest/download/latest.json" data-manifest-link>latest.json</a>.</p>
+          <div class="sums" data-sums-wrap hidden>
+            <p class="sums__title" data-sums-title></p>
+            <dl class="sums__list" data-sums-list></dl>
+          </div>
+          <p class="key-label">Ed25519 update-signing public key</p>
+          <div class="cmd cmd--compact" data-copy>
+            <code data-copy-text>4jXoXbAeGPtbpBBjLK1t1C6VvZavuH+Kay1dxhQR4ks=</code>
+            <button class="btn btn--quiet btn--sm" type="button" data-copy-btn hidden>Copy</button>
+            <span class="visually-hidden" role="status" data-copy-status></span>
+          </div>
+        </div>
+      </details>
     </section>
   </main>
 
