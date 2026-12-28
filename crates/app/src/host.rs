@@ -1966,6 +1966,7 @@ impl AppHost {
             Ok(previews) => acct.fill_dm_previews(previews),
             Err(err) => {
                 tracing::warn!(account = %id, error = %err, "could not read the cached DM previews");
+                acct.put_back_deferred_dm_previews(dms);
                 return false;
             }
         }

@@ -661,6 +661,21 @@ fn deferred_previews_are_read_once_and_yield_to_what_is_known() {
     assert_eq!(order(&client), before);
 }
 
+#[test]
+fn deferred_previews_that_could_not_be_read_are_returned_again() {
+    let mut client = Client::new();
+    client.acct_mut().defer_dm_previews();
+    let wanted = [&alice(), &bot()];
+    let taken = client.acct_mut().take_deferred_dm_previews(&wanted);
+    assert_eq!(taken.len(), 2);
+    assert_eq!(client.acct_mut().take_deferred_dm_previews(&wanted), []);
+
+    client
+        .acct_mut()
+        .put_back_deferred_dm_previews(taken.clone());
+    assert_eq!(client.acct_mut().take_deferred_dm_previews(&wanted), taken);
+}
+
 /// The previews that no view needed yet are no reason to ask the server again.
 #[test]
 fn a_planned_replacement_ignores_deferred_previews() {
