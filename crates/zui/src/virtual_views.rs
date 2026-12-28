@@ -9,7 +9,8 @@ use zmodel::{ActiveView, UiAction};
 use crate::composer::action_button;
 use crate::i18n::{Tr, t};
 use crate::shortcuts::{
-    self, ArrowKey, SEARCH_INPUT, SHORTCUTS, ShortcutKeys, handle_global_chord, modifier_name,
+    self, ArrowKey, SEARCH_INPUT, SHORTCUTS, ShortcutKeys, handle_global_chord, has_command_mods,
+    modifier_name,
 };
 use crate::state::{HasViewState, MessageRow, PiluzViewState, UnreadRow};
 use crate::theme::{BODY, MONO, Palette, SMALL, TITLE};
@@ -550,14 +551,14 @@ pub(crate) fn toggle_button(p: &Palette, key: &'static str, label: &str, on: boo
         )
 }
 
-/// Escape and `?` close the help overlay. It is the topmost key layer while open.
+/// Escape, `q`, and `?` close the help overlay. It is the topmost key layer while open.
 fn help_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if let Some(handled) = handle_global_chord(s.view_state_mut(), ev, tx) {
         return handled;
     }
     let close = match &ev.key {
         Key::Escape => true,
-        Key::Text(t) => t == "?",
+        Key::Text(t) => t == "?" || (t == "q" && !has_command_mods(ev)),
         _ => false,
     };
     if close {
@@ -590,6 +591,7 @@ fn shortcut_keys(tr: Tr, keys: ShortcutKeys) -> String {
             };
             format!("{letter} / {arrow}")
         }
+        ShortcutKeys::CloseHelp => format!("q / {}", t!(tr, "key.escape")),
         ShortcutKeys::Escape => t!(tr, "key.escape").to_owned(),
     }
 }

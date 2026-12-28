@@ -45,6 +45,8 @@ pub(crate) enum ShortcutKeys {
     Switcher,
     /// `Shift+M`, with the localized name of Shift.
     ShiftM,
+    /// `q / Escape`, with the localized name of Escape. Closes the help overlay.
+    CloseHelp,
     /// A letter, then the localized name of an arrow key.
     LetterOr(&'static str, ArrowKey),
     Escape,
@@ -113,6 +115,10 @@ pub(crate) const SHORTCUTS: &[(ShortcutKeys, rune_i18n::Key)] = &[
     (
         ShortcutKeys::Literal("?"),
         rune_i18n::Key::named(KEYS, "shortcut.help"),
+    ),
+    (
+        ShortcutKeys::CloseHelp,
+        rune_i18n::Key::named(KEYS, "help.close_label"),
     ),
     (
         ShortcutKeys::Escape,
@@ -283,7 +289,7 @@ pub(crate) fn preview_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx
     autocomplete_key(v, ev)
 }
 
-fn has_command_mods(ev: &KeyEvent) -> bool {
+pub(crate) fn has_command_mods(ev: &KeyEvent) -> bool {
     let m = ev.mods;
     m.cmd || m.ctrl || m.alt || m.logo
 }
