@@ -629,6 +629,50 @@ fn a_new_queue_asks_for_recent_dms_unless_the_previews_are_current() {
     );
 }
 
+#[test]
+fn deferred_previews_are_read_once_and_yield_to_what_is_known() {
+    let mut client = Client::new();
+    client.acct_mut().defer_dm_previews();
+    client.receive(50, "live");
+    let take = |client: &mut Client, wanted: &[&ConversationKey]| {
+        client.acct_mut().take_deferred_dm_previews(wanted)
+    };
+    let stranger = ConversationKey::direct_message([UserId(10), UserId(99)]);
+    assert_eq!(
+        take(&mut client, &[&stranger, &alice()]),
+        [],
+        "Alice's is known"
+    );
+    assert_eq!(take(&mut client, &[&bot()]), [(bot(), MessageId(14))]);
+    assert_eq!(take(&mut client, &[&bot()]), [], "asked for already");
+
+    let order = |client: &Client| -> Vec<ConversationKey> {
+        let dms = client.acct().dm_conversations.iter();
+        dms.map(|d| d.key.clone()).collect()
+    };
+    let before = order(&client);
+    client.acct_mut().fill_dm_previews(vec![
+        (alice(), cached(27, "stale")),
+        (bot(), cached(14, "ho")),
+        (stranger, cached(60, "gone")),
+    ]);
+    assert_eq!(client.preview(&alice()), Some((50, "live")));
+    assert_eq!(client.preview(&bot()), Some((14, "ho")));
+    assert_eq!(order(&client), before);
+}
+
+/// The previews that no view needed yet are no reason to ask the server again.
+#[test]
+fn a_planned_replacement_ignores_deferred_previews() {
+    let mut client = Client::new();
+    client.recent_dms(vec![dm(27, "newest")]);
+    client.acct_mut().defer_dm_previews();
+    assert!(!asks_for_dms(&client.register(true, |_| {})));
+    // The cache had none.
+    client.acct_mut().take_deferred_dm_previews(&[&bot()]);
+    assert!(asks_for_dms(&client.register(true, |_| {})));
+}
+
 /// A client whose previews are all current, so that a planned replacement needs no fetch.
 fn with_current_previews() -> Client {
     let mut client = Client::new();

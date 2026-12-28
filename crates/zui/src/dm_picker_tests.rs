@@ -282,6 +282,74 @@ fn search_ignores_accents() {
     }
 }
 
+/// The picker's rows for `query`, from the top, in an Organization of only `people`.
+fn found(people: &[(u64, &str)], query: &str) -> Vec<String> {
+    let mut app = app();
+    let users = &mut app.accounts[0].users;
+    users.retain(|id, _| *id == ME);
+    for (id, name) in people {
+        let id = UserId(*id);
+        let user = UserSummary {
+            id,
+            full_name: (*name).to_owned(),
+            is_bot: false,
+            is_active: true,
+            avatar_url: None,
+        };
+        users.insert(id, user);
+    }
+    let mut v = PiluzViewState::from_app_state(&app);
+    v.dm_picker = Some(DmPickerState {
+        search: TextEdit::new(query),
+        selected: Vec::new(),
+    });
+    names(&runtime(v))
+}
+
+#[test]
+fn close_matches_come_after_the_names_with_the_search_in_them() {
+    // Each would come first by name.
+    let people = [
+        (60, "Karcis Two"),
+        (61, "Gacria Swapped"),
+        (62, "Mia García"),
+        (63, "Garcia Plain"),
+        (64, "García Accented"),
+        (65, "Unrelated Person"),
+    ];
+    assert_eq!(
+        found(&people, "garcía"),
+        [
+            "García Accented",
+            "Garcia Plain",
+            "Mia García",
+            "Gacria Swapped",
+            "Karcis Two",
+        ]
+    );
+    assert_eq!(found(&people, "acn"), Vec::<String>::new());
+    assert_eq!(found(&people, "xq"), Vec::<String>::new());
+    assert_eq!(found(&people, "qwertyui"), Vec::<String>::new());
+}
+
+#[test]
+fn a_typo_finds_namesakes_apart_and_return_opens_the_closest() {
+    let people = [(70, "Sam Smith"), (71, "Sam Smith"), (72, "Sam Smythe")];
+    for query in ["sam smiht", "smith sam"] {
+        assert_eq!(
+            found(&people, query),
+            ["Sam Smith (#70)", "Sam Smith (#71)", "Sam Smythe"],
+            "{query}"
+        );
+    }
+
+    let mut rt = opened();
+    type_text(&mut rt, "crodelia");
+    assert_eq!(names(&rt), ["Cordelia Lear"]);
+    press(&mut rt, Key::Enter);
+    assert_eq!(opened_conversation(&mut rt), [vec![CORDELIA, ME]]);
+}
+
 #[test]
 fn return_opens_the_name_spelled_as_typed() {
     const IVAN_PLAIN: UserId = UserId(50);

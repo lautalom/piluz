@@ -1319,6 +1319,7 @@ impl AppHost {
         host.settings = settings::load(&data_dir);
         host.apply_settings();
         host.view.sync_from_app_state(&host.app_state);
+        host.load_wanted_dm_previews();
         host.view.open_login_if_empty();
         // The first frame already says which images are external.
         host.request_media();
@@ -1444,12 +1445,7 @@ impl AppHost {
                 Vec::new()
             }
         };
-        match store.load_dm_previews() {
-            Ok(previews) => acct.apply_cached_dm_previews(previews),
-            Err(err) => {
-                tracing::warn!(account = %id, error = %err, "could not read the cached DM previews");
-            }
-        }
+        acct.defer_dm_previews();
         let active = store
             .sync_value(ACTIVE_CONVERSATION_KEY)
             .ok()
@@ -1881,6 +1877,7 @@ impl AppHost {
         } else if acted {
             self.view.sync_composer_from_app_state(&self.app_state);
         }
+        changed |= self.load_wanted_dm_previews();
         let has_math = self.view.has_display_math();
         if self.had_math && !has_math {
             self.math.rest();
@@ -1919,6 +1916,35 @@ impl AppHost {
         self.schedule_seen_wakeup();
         self.schedule_presence_wakeup();
         changed
+    }
+
+    /// Reads the previews the Inbox shows or searches that are still only in the cache, and projects
+    /// the view again if it found any. Returns whether it did.
+    fn load_wanted_dm_previews(&mut self) -> bool {
+        let Some(id) = &self.app_state.active_account else {
+            return false;
+        };
+        let Some(store) = self.accounts.get(id).map(|res| &res.store) else {
+            return false;
+        };
+        let account = self.app_state.accounts.iter_mut().find(|a| a.id == *id);
+        let Some(acct) = account else {
+            return false;
+        };
+        let dms = acct.take_deferred_dm_previews(&self.view.dm_previews_wanted());
+        if dms.is_empty() {
+            return false;
+        }
+        match store.load_dm_previews_of(&dms) {
+            Ok(previews) if previews.is_empty() => return false,
+            Ok(previews) => acct.fill_dm_previews(previews),
+            Err(err) => {
+                tracing::warn!(account = %id, error = %err, "could not read the cached DM previews");
+                return false;
+            }
+        }
+        self.view.sync_from_app_state(&self.app_state);
+        true
     }
 
     /// Tells the active Account's supervisor that the user is at the keyboard, at most once every
@@ -5243,6 +5269,77 @@ mod tests {
             user_id: UserId(1),
             realm_icon_url: None,
         }
+    }
+
+    /// Only the rows the Inbox lists read their preview from the cache, until a search needs all.
+    #[test]
+    fn a_start_reads_the_previews_of_one_page() -> Result<(), Box<dyn std::error::Error>> {
+        let data = tempfile::tempdir()?;
+        let id = AccountId("acct-many".to_owned());
+        let with = |user| ConversationKey::direct_message([UserId(1), UserId(user)]);
+        let mut index = AccountIndex::load(data.path())?;
+        index.upsert(index_entry(&id, "https://chat.zune.test/"))?;
+        index.save()?;
+        {
+            let mut store = AccountStore::open(account_db_path(data.path(), &id)?)?;
+            let mut acct = AccountState::new(id.clone(), "https://chat.zune.test/");
+            acct.user_id = Some(UserId(1));
+            let mut messages = Vec::new();
+            // Person 200 wrote last.
+            for user in 101..=200 {
+                acct.note_dm(with(user), MessageId(user));
+                messages.push(StoredMessage {
+                    id: MessageId(user),
+                    conversation: with(user),
+                    sender_id: UserId(user),
+                    sender_name: format!("Person {user}"),
+                    timestamp: 1_797_758_100,
+                    content_html: String::new(),
+                    plain_text: format!("hello from {user}"),
+                    flags: vec!["read".to_owned()],
+                    last_edit_timestamp: None,
+                    reactions: Vec::new(),
+                    submessages: Vec::new(),
+                });
+            }
+            store.upsert_messages(&messages)?;
+            store.save_sidebar_snapshot(&snapshot_of(&acct, &Vec::new()))?;
+            // An old one is open.
+            let open = serde_json::to_string(&with(103))?;
+            store.set_sync_value(ACTIVE_CONVERSATION_KEY, &open)?;
+        }
+        let mut host = AppHost::new_offline(
+            data.path().to_path_buf(),
+            Arc::new(MemorySecretStore::new()),
+        );
+        let read = |host: &AppHost| -> Vec<u64> {
+            let dms = host.app_state.accounts[0].dm_conversations.iter();
+            let read = dms.filter_map(|d| d.preview.as_ref());
+            read.map(|p| p.message_id.0).collect()
+        };
+        assert_eq!(host.app_state.accounts[0].dm_conversations.len(), 100);
+        let mut expected: Vec<u64> = (161..=200).rev().collect();
+        expected.push(103);
+        assert_eq!(read(&host), expected);
+        let shown = |host: &AppHost, user| {
+            let mut rows = host.view.sidebar.direct_messages.iter();
+            let row = rows.find(|r| r.key == with(user))?;
+            row.preview_snippet.clone()
+        };
+        assert_eq!(shown(&host, 200).as_deref(), Some("hello from 200"));
+        assert_eq!(shown(&host, 103).as_deref(), Some("hello from 103"));
+        assert_eq!(shown(&host, 150), None);
+        host.poll_once();
+        assert!(!host.poll_once(), "nothing is left to read");
+        assert_eq!(read(&host).len(), 41);
+
+        // The next poll reads the rest, and the search finds the message.
+        host.view.dm_inbox_search.replace_text("from 150");
+        host.view.refresh_dm_inbox();
+        assert!(host.poll_once(), "drawn again");
+        assert_eq!(read(&host).len(), 100);
+        assert_eq!(shown(&host, 150).as_deref(), Some("hello from 150"));
+        Ok(())
     }
 
     #[test]

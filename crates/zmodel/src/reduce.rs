@@ -1722,10 +1722,10 @@ fn queue_reset(acct: &mut AccountState, now_ms: u64, q: &QueueReset, fx: &mut Ve
     {
         start_feed(acct, view, fx);
     }
-    let previews_are_current = acct.dm_conversations.iter().all(|dm| {
-        dm.preview
-            .as_ref()
-            .is_some_and(|p| p.message_id >= dm.max_message_id)
+    // A preview still to be read from the cache is not on screen, and says nothing here.
+    let previews_are_current = acct.dm_conversations.iter().all(|dm| match &dm.preview {
+        Some(p) => p.message_id >= dm.max_message_id,
+        None => acct.deferred_dm_previews.contains(&dm.key),
     });
     // A stale fetch was dropped with the old queue or had failed. The previews can all have the
     // newest message then and still miss an edit made while this client was away.
