@@ -2252,6 +2252,10 @@ impl AppHost {
                     != rail_before.as_ref().and_then(Clone::clone)
         };
         let signal = match simple_signal_input(&id, signal) {
+            SimpleSignal::Input(ModelInput::SendFinished(sent)) => {
+                self.finish_send(sent);
+                return true;
+            }
             SimpleSignal::Input(input) => {
                 self.reduce_and_run(input);
                 return true;
@@ -3354,6 +3358,9 @@ impl AppHost {
                 store.upsert_channel(channel)
             }
             SidebarChange::RemoveChannel(id) => store.remove_channel(*id),
+            SidebarChange::UpsertTopicMeta(channel, topic) => {
+                store.upsert_topic_meta(*channel, topic)
+            }
         });
     }
 
@@ -4003,8 +4010,34 @@ impl AppHost {
             &mut self.app_state,
             ModelInput::Ui(UiAction::OpenConversation(conv.clone())),
         );
-        if let Some(res) = self.accounts.get(&id) {
-            let saved = serde_json::to_string(&conv)
+        self.remember_open(&id, &conv);
+        self.load_cached_messages(&id, &conv, None);
+        self.run_effects(fx);
+        self.media_dirty = true;
+    }
+
+    /// Applies the result of a send. The first message of a new Topic makes the model open that
+    /// Topic, in the Account that sent it, active or not. Running the fetch of its newest page
+    /// shows the cached messages.
+    fn finish_send(&mut self, sent: SendFinished) {
+        let id = sent.account.clone();
+        let new_topic = matches!(sent.key, DraftKey::NewTopic { .. });
+        let fx = reduce(&mut self.app_state, ModelInput::SendFinished(sent));
+        let opened = fx.iter().find_map(|effect| match effect {
+            Effect::FetchHistory { conversation, .. } if new_topic => Some(conversation.clone()),
+            _ => None,
+        });
+        if let Some(conv) = opened {
+            self.remember_open(&id, &conv);
+            self.media_dirty = true;
+        }
+        self.run_effects(fx);
+    }
+
+    /// Saves `conv` as the Conversation that Account `id` opens with at the next start.
+    fn remember_open(&mut self, id: &AccountId, conv: &ConversationKey) {
+        if let Some(res) = self.accounts.get(id) {
+            let saved = serde_json::to_string(conv)
                 .map_err(|e| e.to_string())
                 .and_then(|json| {
                     res.store
@@ -4015,9 +4048,6 @@ impl AppHost {
                 tracing::warn!(account = %id, error = %err, "could not save the open conversation");
             }
         }
-        self.load_cached_messages(&id, &conv, None);
-        self.run_effects(fx);
-        self.media_dirty = true;
     }
 
     fn fail_login(&mut self, reason: String) {
@@ -6317,6 +6347,138 @@ mod tests {
             failed.for_composer(shown.as_ref()),
             &zmodel::SendState::Idle
         );
+        Ok(())
+    }
+
+    /// The first message of a new Topic comes back twice, as an event and as the result of the
+    /// send, in either order. The Topic opens with the message once, from the cache or live, before
+    /// the server's page is there. The Account need not be on screen any more.
+    #[test]
+    fn a_new_topic_opens_with_its_message_whatever_comes_first()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let launch = ConversationKey::channel_topic(ChannelId(5), "launch");
+        let message = serde_json::json!({
+            "id": 50, "sender_id": 10, "sender_full_name": "Mock User", "type": "stream",
+            "stream_id": 5, "subject": "launch", "display_recipient": "general",
+            "content": "<p>first post</p>", "timestamp": 1_797_758_200, "flags": ["read"]
+        });
+        for (event_first, switched) in [(true, false), (false, false), (true, true), (false, true)]
+        {
+            let mut m = media_host()?;
+            let (a, b) = (m.a.clone(), m.b.clone());
+            m.connect(&a)?;
+            let before = m.host.app_state.accounts[0].active_conversation.clone();
+            m.host
+                .view
+                .enter_new_topic(ChannelId(5), "general".to_owned());
+            m.host.view.composer.new_topic.replace_text("launch");
+            m.host.view.composer.body.replace_text("first post");
+            m.host.view.submit_draft();
+            m.host.poll_once();
+            assert!(m.host.app_state.accounts[0].send_state.is_sending());
+            if switched {
+                m.select(&b);
+            }
+
+            let key = DraftKey::NewTopic {
+                channel_id: ChannelId(5),
+            };
+            let event = SyncSignal::Event(serde_json::from_value(serde_json::json!({
+                "id": 1, "type": "message", "flags": ["read"], "message": message
+            }))?);
+            let finished = SyncSignal::SendFinished {
+                key,
+                result: Ok(MessageId(50)),
+            };
+            let page = SyncSignal::HistoryLoaded {
+                conversation: launch.clone(),
+                before_id: None,
+                response: serde_json::from_value(serde_json::json!({
+                    "messages": [message], "found_oldest": true, "found_newest": true
+                }))?,
+            };
+            let deliver = |m: &mut MediaHost, signal| {
+                let sent = m.host.events_tx.send(HostEvent::Sync(a.clone(), signal));
+                assert!(sent.is_ok());
+                m.host.poll_once();
+            };
+            let window = |m: &MediaHost| -> Vec<u64> {
+                let messages = &m.host.app_state.accounts[0].messages;
+                messages.iter().map(|m| m.id.0).collect()
+            };
+            if event_first {
+                deliver(&mut m, event);
+                let open = &m.host.app_state.accounts[0].active_conversation;
+                assert_eq!(*open, before);
+                deliver(&mut m, finished);
+            } else {
+                deliver(&mut m, finished);
+                assert_eq!(window(&m), [] as [u64; 0]);
+                deliver(&mut m, event);
+            }
+            let acct = &m.host.app_state.accounts[0];
+            assert_eq!(acct.active_conversation.as_ref(), Some(&launch));
+            assert!(acct.messages.is_awaiting_resync(), "the page is not there");
+            assert_eq!(window(&m), [50], "event first: {event_first}");
+            deliver(&mut m, page);
+            assert_eq!(window(&m), [50], "event first: {event_first}");
+
+            let saved = m.res(&a).store.sync_value(ACTIVE_CONVERSATION_KEY)?;
+            assert_eq!(saved, Some(serde_json::to_string(&launch)?));
+            let on_screen = m.host.app_state.active_account.clone();
+            assert_eq!(on_screen.as_ref(), Some(if switched { &b } else { &a }));
+            if switched {
+                assert_eq!(m.host.view.conversation.key, before);
+                m.select(&a);
+            }
+            assert_eq!(m.host.view.conversation.key.as_ref(), Some(&launch));
+            assert_eq!(m.host.view.conversation.messages.len(), 1);
+
+            m.host.shutdown();
+            let topics = m.res(&a).store.load_sidebar_snapshot()?.topics;
+            let listed = topics.iter().flat_map(|(_, topics)| topics);
+            let listed: Vec<_> = listed
+                .map(|t| (t.name.as_str(), t.max_message_id.0))
+                .collect();
+            assert_eq!(listed, [("launch", 50)]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_topic_that_cannot_be_sent_leaves_the_open_conversation_alone()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        m.connect(&a)?;
+        let before = m.host.app_state.accounts[0].active_conversation.clone();
+        m.host
+            .view
+            .enter_new_topic(ChannelId(5), "general".to_owned());
+        m.host.view.composer.new_topic.replace_text("launch");
+        m.host.view.composer.body.replace_text("first post");
+        m.host.view.submit_draft();
+        m.host.poll_once();
+        m.host.events_tx.send(HostEvent::Sync(
+            a.clone(),
+            SyncSignal::SendFinished {
+                key: DraftKey::NewTopic {
+                    channel_id: ChannelId(5),
+                },
+                result: Err("HTTP 400".to_owned()),
+            },
+        ))?;
+        m.host.poll_once();
+        assert_eq!(m.host.view.conversation.key, before);
+        assert_eq!(m.host.view.conversation.messages.len(), 1);
+        assert!(matches!(
+            m.host.view.composer.mode,
+            Some(zui::ComposerMode::NewTopic { .. })
+        ));
+        assert_eq!(m.host.view.composer.body.text, "first post");
+        assert_eq!(m.host.view.composer.new_topic.text, "launch");
+        let saved = m.res(&a).store.sync_value(ACTIVE_CONVERSATION_KEY)?;
+        assert_eq!(saved, None);
         Ok(())
     }
 

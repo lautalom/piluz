@@ -1034,6 +1034,9 @@ pub struct AccountState {
     /// loaded Draft, a finished send, an uploaded file), so the composer knows to reload
     /// its text. Edits typed by the user never bump it.
     pub draft_revision: u64,
+    /// Counts the new Topics opened once their first message was sent, so that the view leaves
+    /// the new-Topic composer even when the Topic was the open Conversation already.
+    pub new_topics_opened: u64,
     pub editing: Option<EditMessageState>,
     pub upload_state: UploadState,
     /// Only administrators may change profile pictures: `realm_avatar_changes_disabled`, false
@@ -1129,6 +1132,7 @@ impl fmt::Debug for AccountState {
             typing_stopped_wait_ms,
             new_topic_names,
             draft_revision,
+            new_topics_opened,
             editing,
             upload_state,
             avatar_changes_disabled,
@@ -1197,6 +1201,7 @@ impl AccountState {
             typing_stopped_wait_ms: DEFAULT_TYPING_STOPPED_WAIT_MS,
             new_topic_names: BTreeMap::new(),
             draft_revision: 0,
+            new_topics_opened: 0,
             editing: None,
             upload_state: UploadState::Idle,
             avatar_changes_disabled: false,
@@ -1966,6 +1971,17 @@ impl AccountState {
             }
         }
         self.note_conversation(conversation, max_id);
+    }
+
+    /// The listed Topic of `channel` with this name, or else the newest that differs from it in
+    /// case only: a server takes both for the same Topic.
+    pub(crate) fn listed_topic(&self, channel: ChannelId, topic: &str) -> Option<&TopicSummary> {
+        let topics = self.topics.get(&channel)?;
+        let lower = topic.to_lowercase();
+        topics
+            .iter()
+            .find(|t| t.name == topic)
+            .or_else(|| topics.iter().find(|t| t.name.to_lowercase() == lower))
     }
 
     /// Records that `topic` in `channel` saw message `id`.

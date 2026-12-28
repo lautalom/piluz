@@ -919,6 +919,8 @@ pub struct PiluzViewState {
     /// Channels whose Topic list is collapsed in the sidebar, by Account: two servers can give
     /// different Channels the same ID.
     pub collapsed_channels: BTreeMap<AccountId, BTreeSet<ChannelId>>,
+    /// `AccountState::new_topics_opened` of each Account as of the last sync.
+    pub(crate) new_topics_seen: BTreeMap<AccountId, u64>,
     pub login: LoginFormState,
     /// Intents raised by handlers since `app` last drained them.
     pub pending_actions: Vec<UiAction>,
@@ -1108,6 +1110,7 @@ impl Default for PiluzViewState {
             open_spoilers: BTreeSet::new(),
             open_foreign_spoilers: BTreeSet::new(),
             collapsed_channels: BTreeMap::new(),
+            new_topics_seen: BTreeMap::new(),
             login: LoginFormState::default(),
             pending_actions: Vec::new(),
             pending_login: None,
@@ -1240,6 +1243,7 @@ impl fmt::Debug for PiluzViewState {
             .field("open_spoilers", &self.open_spoilers.len())
             .field("open_foreign_spoilers", &self.open_foreign_spoilers.len())
             .field("collapsed_channels", &self.collapsed_channels)
+            .field("new_topics_seen", &self.new_topics_seen)
             .field("login", &self.login)
             .field("pending_actions", &self.pending_actions.len())
             .field("pending_login", &self.pending_login)
@@ -1562,6 +1566,8 @@ impl PiluzViewState {
             self.close_remove_question();
         }
         self.drop_hidden_channel_menu();
+        // Before the sidebar, whose rows say which Channels are expanded.
+        self.follow_new_topics(app);
 
         let acct = app.active();
         self.active_users = acct
@@ -2298,6 +2304,7 @@ impl PiluzViewState {
         self.sign_in_required.remove(id);
         self.org_icons.remove(id);
         self.collapsed_channels.remove(id);
+        self.new_topics_seen.remove(id);
         self.expanded_all_topics.remove(id);
         self.muted_channels_expanded.remove(id);
         self.sidebar_people_expanded.remove(id);

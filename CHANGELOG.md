@@ -13,6 +13,8 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ### Changed
 
+- Sending the first message of a new Topic opens that Topic with the message in it, expands its Channel in the sidebar, and leaves the composer ready for a reply. Before, the previous Conversation stayed open. If the send fails, the previous Conversation and the text stay, as before.
+- A new Topic whose name differs from an existing one in case only goes to the existing Topic, under its name.
 - The Inbox lists the 40 newest Direct Messages at first, and the older ones that are open or have unread messages. A search and the "Unread" filter still go through all of them.
 - A start reads message previews from the cache only for the rows the Inbox lists, and the first search in the Inbox reads the rest. The cache format is unchanged.
 - Text in the sidebar and the Inbox's list that does not fit ends in an ellipsis instead of wrapping. The question about removing an Organization still wraps.
