@@ -106,5 +106,6 @@ pub use state::{
     SignInReason, SsoMethodItem, StatusView, TopicRow, UnreadRow, UpdateInstall, UpdateNotice,
     UrlSchemeAction, normalize_server_url,
 };
+pub use theme::{PANE_MAX_WIDTH, PANE_MIN_WIDTH};
 pub use view::view;
 pub use zmodel::UiAction;

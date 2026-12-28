@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
 use crate::{StoreError, private};
 
@@ -13,15 +13,51 @@ pub struct AppSettings {
     #[serde(default)]
     pub notifications_muted: bool,
     /// The language of the interface. `None` follows the system.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "locale_or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub locale: Option<String>,
     /// The sidebar's width in points. `None` is the default width.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "sidebar_width_or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub sidebar_width: Option<u16>,
     /// The width in points of the Inbox's list beside the open Direct Message. `None` is the
     /// default width.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "dm_list_width_or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub dm_list_width: Option<u16>,
+}
+
+fn locale_or_default<'de, D: Deserializer<'de>>(json: D) -> Result<Option<String>, D::Error> {
+    valid_or_default("locale", "system language", json)
+}
+
+fn sidebar_width_or_default<'de, D: Deserializer<'de>>(json: D) -> Result<Option<u16>, D::Error> {
+    valid_or_default("sidebar_width", "default width", json)
+}
+
+fn dm_list_width_or_default<'de, D: Deserializer<'de>>(json: D) -> Result<Option<u16>, D::Error> {
+    valid_or_default("dm_list_width", "default width", json)
+}
+
+fn valid_or_default<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    setting: &str,
+    default: &str,
+    json: D,
+) -> Result<Option<T>, D::Error> {
+    let value = serde_json::Value::deserialize(json)?;
+    Ok(Option::deserialize(&value).unwrap_or_else(|_| {
+        tracing::warn!(setting, %value, used = default, "a saved setting is not valid");
+        None
+    }))
 }
 
 impl AppSettings {
@@ -116,6 +152,67 @@ mod tests {
         assert_eq!(back, defaults);
         // Without a chosen width the file is what 0.3.1 writes, byte for byte.
         assert_eq!(serde_json::to_string(&back)?, serde_json::to_string(&old)?);
+        Ok(())
+    }
+
+    #[test]
+    fn an_invalid_setting_leaves_the_others_alone() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join(AppSettings::FILE_NAME);
+        let saved = AppSettings {
+            notifications_muted: true,
+            locale: Some("es".to_owned()),
+            sidebar_width: Some(311),
+            dm_list_width: Some(205),
+        };
+        let load_with = |key: &str, invalid: &str| -> Result<AppSettings, StoreError> {
+            let mut json = serde_json::to_value(&saved)?;
+            json[key] = serde_json::from_str(invalid)?;
+            fs::write(&file, serde_json::to_vec(&json)?)?;
+            AppSettings::load(dir.path())
+        };
+        for invalid in ["300.5", "-1", "\"300\"", "70000", "[300]", "null"] {
+            let expected = AppSettings {
+                sidebar_width: None,
+                ..saved.clone()
+            };
+            assert_eq!(load_with("sidebar_width", invalid)?, expected, "{invalid}");
+            let expected = AppSettings {
+                dm_list_width: None,
+                ..saved.clone()
+            };
+            assert_eq!(load_with("dm_list_width", invalid)?, expected, "{invalid}");
+        }
+        let expected = AppSettings {
+            locale: None,
+            ..saved.clone()
+        };
+        assert_eq!(load_with("locale", "5")?, expected);
+        for (valid, width) in [("0", 0), ("65535", u16::MAX)] {
+            assert_eq!(
+                load_with("sidebar_width", valid)?.sidebar_width,
+                Some(width)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_from_0_3_1_loads() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let old = SettingsV0_3_1 {
+            notifications_muted: true,
+            locale: Some("es".to_owned()),
+        };
+        let file = dir.path().join(AppSettings::FILE_NAME);
+        fs::write(file, serde_json::to_vec_pretty(&old)?)?;
+        let expected = AppSettings {
+            notifications_muted: true,
+            locale: Some("es".to_owned()),
+            sidebar_width: None,
+            dm_list_width: None,
+        };
+        assert_eq!(AppSettings::load(dir.path())?, expected);
         Ok(())
     }
 

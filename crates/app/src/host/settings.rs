@@ -18,6 +18,16 @@ pub(super) fn load(data_dir: &Path) -> AppSettings {
     if settings.locale.take_if(|id| !known(id)).is_some() {
         tracing::warn!("the saved language is not one of this version's, following the system");
     }
+    for (setting, width) in [
+        ("sidebar_width", settings.sidebar_width),
+        ("dm_list_width", settings.dm_list_width),
+    ] {
+        let Some(value) = width else { continue };
+        let used = f32::from(value).clamp(zui::PANE_MIN_WIDTH, zui::PANE_MAX_WIDTH);
+        if used != f32::from(value) {
+            tracing::warn!(setting, value, used, "a saved pane width is out of range");
+        }
+    }
     settings
 }
 
@@ -184,6 +194,64 @@ mod tests {
         assert_eq!(later.view.locale_choice, None);
         later.set_languages(&french());
         assert_eq!(later.view.effective_locale(), "fr");
+        Ok(())
+    }
+
+    #[test]
+    fn an_unusable_width_is_logged_and_the_other_settings_stay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let load_logged =
+            |sidebar: &str, dm_list: &str| -> std::io::Result<(AppSettings, String)> {
+                fs::write(
+                    dir.path().join(AppSettings::FILE_NAME),
+                    format!(
+                        r#"{{"notifications_muted": true, "locale": "es",
+                        "sidebar_width": {sidebar}, "dm_list_width": {dm_list}}}"#
+                    ),
+                )?;
+                let log = dir.path().join("log");
+                let subscriber = zplatform::logging::build_redacting_subscriber(
+                    fs::File::create(&log)?,
+                    tracing::level_filters::LevelFilter::WARN,
+                );
+                let settings = tracing::subscriber::with_default(subscriber, || load(dir.path()));
+                assert!(settings.notifications_muted);
+                assert_eq!(settings.locale.as_deref(), Some("es"));
+                Ok((settings, fs::read_to_string(log)?))
+            };
+
+        let (settings, log) = load_logged("180", "480")?;
+        assert_eq!(
+            (settings.sidebar_width, settings.dm_list_width),
+            (Some(180), Some(480))
+        );
+        assert_eq!(log, "");
+
+        for (sidebar, dm_list, warned) in [
+            ("179", "480", "setting=\"sidebar_width\" value=179 used=180"),
+            ("180", "179", "setting=\"dm_list_width\" value=179 used=180"),
+            ("481", "480", "setting=\"sidebar_width\" value=481 used=480"),
+            ("180", "481", "setting=\"dm_list_width\" value=481 used=480"),
+        ] {
+            let (settings, log) = load_logged(sidebar, dm_list)?;
+            assert_eq!(settings.sidebar_width, sidebar.parse().ok());
+            assert_eq!(settings.dm_list_width, dm_list.parse().ok());
+            assert_eq!(log.lines().count(), 1, "{log}");
+            assert!(log.contains(warned), "{log}");
+        }
+
+        for invalid in ["300.5", "-1", "\"300\"", "70000"] {
+            let (settings, log) = load_logged(invalid, "205")?;
+            assert_eq!(
+                (settings.sidebar_width, settings.dm_list_width),
+                (None, Some(205))
+            );
+            assert_eq!(log.lines().count(), 1, "{log}");
+            let warned =
+                format!("setting=\"sidebar_width\" value={invalid} used=\"default width\"");
+            assert!(log.contains(&warned), "{log}");
+        }
         Ok(())
     }
 }
