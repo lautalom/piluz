@@ -23,6 +23,10 @@ EMAIL = "alice@example.com"
 API_KEY = "verifykey0123456789abcdef01234567"
 ORGANIZATION = "Piluz Mock"
 SELECTORS = ("role", "label", "text", "key", "within")
+COMPOSER = {"role": "textbox", "label": "Message"}
+TOPIC_NAME = {"role": "textbox", "label": "Topic name"}
+HELP = {"role": "dialog", "label": "Keyboard shortcuts"}
+SUPPORTED_SMALL_WINDOWS = ((941, 508), (461, 508))
 
 
 class InspectError(Exception):
@@ -167,7 +171,7 @@ def newest_source_mtime():
     return newest
 
 
-def cmd_up(args):
+def start(settings=None):
     if STATE.exists():
         fail("an instance is already recorded; run `piluzctl.py down` first")
     for binary in (PILUZ, ZMOCK):
@@ -178,6 +182,9 @@ def cmd_up(args):
     evidence = HOME / "evidence" / run_id
     evidence.mkdir(parents=True)
     port = free_port()
+    if settings is not None:
+        (run_dir / "data").mkdir()
+        (run_dir / "data" / "settings.json").write_text(json.dumps(settings))
     zmock = subprocess.Popen(
         [str(ZMOCK), "serve", "--addr", f"127.0.0.1:{port}", "--username", EMAIL,
          "--password", "unused-by-api-key-sign-in", "--api-key", API_KEY],
@@ -198,20 +205,24 @@ def cmd_up(args):
     while time.monotonic() < deadline:
         if piluz.poll() is not None:
             log = (run_dir / "piluz.log").read_text()[-800:]
-            cmd_down(args)
+            stop_instance()
             fail("piluz exited at once; another unbundled Piluz may hold the single-instance "
                  f"socket. Log tail:\n{log}")
         if Path(state["socket"]).exists():
             try:
-                wait_for(state, {"role": "textbox", "label": "Server URL"}, 10)
+                wait_for(state, {"key": "login-card"}, 10)
                 break
             except (OSError, InspectError):
                 time.sleep(0.3)
         time.sleep(0.2)
     else:
-        cmd_down(args)
+        stop_instance()
         fail("the sign-in screen did not appear within 30s")
-    print(json.dumps(state, indent=2))
+    return state
+
+
+def cmd_up(args):
+    print(json.dumps(start(), indent=2))
     print("ready: the sign-in screen is showing")
 
 
@@ -247,14 +258,17 @@ def cmd_doctor(args):
     print("ok: this instance is worth driving")
 
 
-def cmd_signin(args):
-    state = load_state()
+def sign_in(state):
     fill(state, {"role": "textbox", "label": "Server URL"}, f"http://127.0.0.1:{state['port']}")
     fill(state, {"role": "textbox", "label": "Email"}, EMAIL)
     fill(state, {"key": "input", "within": "api-key"}, API_KEY)
     tap(state, {"role": "button", "label": "Sign in"})
     wait_for(state, {"key": "org-name", "text": ORGANIZATION}, 20)
     wait_for(state, {"role": "textbox", "label": "Message"}, 20)
+
+
+def cmd_signin(args):
+    sign_in(load_state())
     print(f"signed in to {ORGANIZATION} as {EMAIL}")
 
 
@@ -287,10 +301,12 @@ def cmd_wait(args):
     print(match["path"])
 
 
+def snap(state, name):
+    return rpc(state, "snap", {"path": evidence_path(state, name, ".png")})["path"]
+
+
 def cmd_snap(args):
-    state = load_state()
-    result = rpc(state, "snap", {"path": evidence_path(state, args.name, ".png")})
-    print(result["path"])
+    print(snap(load_state(), args.name))
 
 
 def cmd_tree(args):
@@ -306,14 +322,18 @@ def cmd_tree(args):
     print(path)
 
 
-def cmd_server_messages(args):
-    state = load_state()
+def server_messages(state, name):
     answer = server_get(
         state, "/api/v1/messages?anchor=newest&num_before=20&num_after=0&narrow=%5B%5D")
-    rows = [{"id": m["id"], "topic": m.get("subject"), "sender": m.get("sender_email"),
-             "content": m["content"]} for m in answer["messages"]]
-    path = evidence_path(state, args.name, ".server.json")
+    rows = [{"id": m["id"], "topic": m.get("subject"), "content": m["content"]}
+            for m in answer["messages"]]
+    path = evidence_path(state, name, ".server.json")
     Path(path).write_text(json.dumps(rows, indent=2) + "\n")
+    return rows, path
+
+
+def cmd_server_messages(args):
+    rows, path = server_messages(load_state(), args.name)
     print(json.dumps(rows, indent=2))
     print(path)
 
@@ -333,7 +353,7 @@ def stop(pid, marker):
     os.kill(pid, signal.SIGKILL)
 
 
-def cmd_down(args):
+def stop_instance():
     state = load_state()
     if alive(state["piluz_pid"]) and state["socket"] in command_of(state["piluz_pid"]):
         try:
@@ -349,7 +369,187 @@ def cmd_down(args):
             shutil.copy(run_dir / log, Path(state["evidence"]) / log)
     shutil.rmtree(run_dir, ignore_errors=True)
     STATE.unlink()
-    print(f"down; evidence kept in {state['evidence']}")
+    return state
+
+
+def cmd_down(args):
+    print(f"down; evidence kept in {stop_instance()['evidence']}")
+
+
+def expect(condition, message):
+    if not condition:
+        raise InspectError(message)
+
+
+def press(state, name, **modifiers):
+    rpc(state, "input", {"events": [{"type": "key", "name": name, **modifiers}]})
+
+
+def wait_gone(state, query, timeout=5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not find(state, query).get("matched"):
+            return
+        time.sleep(0.2)
+    raise InspectError(f"{query} is still showing after {timeout}s")
+
+
+def open_topic(state):
+    label = must_find(state, {"key": "heading", "within": "conversation-header"})["label"]
+    return label.split(" › ", 1)[1]
+
+
+def composer_text(state):
+    return must_find(state, COMPOSER)["text"]
+
+
+def check_signin(state):
+    sign_in(state)
+    wait_for(state, {"key": "heading", "within": "conversation-header", "label": "#general"}, 10)
+    wait_for(state, {"role": "button", "label": "Mock Friend"}, 10)
+    snap(state, "check-signin")
+    return f"signed in to {ORGANIZATION}; #general and Mock Friend are listed"
+
+
+def check_send(state):
+    topic = open_topic(state)
+    text = f"verify send {time.strftime('%H%M%S')}"
+    fill(state, COMPOSER, text)
+    snap(state, "check-send-before")
+    press(state, "Enter", cmd=True)
+    wait_for(state, {"within": "messages", "text": text}, 10)
+    expect(composer_text(state) == "", "the composer still holds text after the send chord")
+    rows, _ = server_messages(state, "check-send-chord")
+    expect(rows[-1]["content"] == f"<p>{text}</p>" and rows[-1]["topic"] == topic,
+           f"the server's newest message is {rows[-1]}, expected {text!r} in {topic!r}")
+    fill(state, COMPOSER, "line one")
+    press(state, "Enter")
+    type_text(state, "line two")
+    expect(composer_text(state) == "line one\nline two",
+           f"Enter did not add a line: the composer holds {composer_text(state)!r}")
+    unsent, _ = server_messages(state, "check-send-enter")
+    expect(len(unsent) == len(rows), "Enter alone sent a message")
+    tap(state, {"role": "button", "label": "Send"})
+    wait_for(state, {"within": "messages", "text": "line two"}, 10)
+    sent, _ = server_messages(state, "check-send-button")
+    expect(len(sent) == len(rows) + 1, "the Send button did not send exactly one message")
+    snap(state, "check-send-after")
+    return "send chord, Send button, and Enter adding a line; the server holds both messages"
+
+
+def check_new_topic(state):
+    topic = f"verify topic {time.strftime('%H%M%S')}"
+    text = f"first message of {topic}"
+    tap(state, {"role": "button", "label": "Channel actions, #general"})
+    wait_for(state, {"role": "menuitem", "label": "New topic, #general"}, 5)
+    tap(state, {"role": "menuitem", "label": "New topic, #general"})
+    wait_for(state, TOPIC_NAME, 5)
+    fill(state, TOPIC_NAME, topic)
+    fill(state, COMPOSER, text)
+    snap(state, "check-new-topic-before")
+    tap(state, {"role": "button", "label": "Send"})
+    wait_for(state, {"key": "heading", "within": "conversation-header", "label": topic}, 10)
+    wait_for(state, {"within": "messages", "text": text}, 10)
+    wait_for(state, {"within": "sidebar-lists", "role": "button", "label": topic}, 10)
+    wait_gone(state, TOPIC_NAME)
+    rows, _ = server_messages(state, "check-new-topic")
+    expect(rows[-1]["topic"] == topic, f"the server's newest message is in {rows[-1]['topic']!r}")
+    snap(state, "check-new-topic-after")
+    return f"{topic!r} opened with its message, is in the sidebar and on the server"
+
+
+def open_help(state):
+    press(state, "?")
+    return wait_for(state, HELP, 5)
+
+
+def check_help(state):
+    tap(state, {"key": "heading", "within": "conversation-header"})
+    closers = {
+        "q": lambda: press(state, "q"),
+        "Q without Shift (Caps Lock)": lambda: press(state, "Q"),
+        "Escape": lambda: press(state, "Escape"),
+        "the Close button": lambda: tap(state, {"role": "button", "label": "Close shortcuts"}),
+    }
+    for name, close in closers.items():
+        open_help(state)
+        close()
+        try:
+            wait_gone(state, HELP)
+        except InspectError:
+            press(state, "Escape")
+            raise InspectError(f"{name} did not close the shortcuts help")
+    open_help(state)
+    press(state, "Q", shift=True)
+    time.sleep(0.5)
+    expect(find(state, HELP).get("matched"), "Shift+Q closed the shortcuts help")
+    press(state, "Escape")
+    wait_gone(state, HELP)
+    try:
+        for width, height in SUPPORTED_SMALL_WINDOWS:
+            rpc(state, "window.resize", {"width": width, "height": height})
+            x, y, card_width, card_height = open_help(state)["rect"]
+            snap(state, f"check-help-{width}x{height}")
+            press(state, "Escape")
+            wait_gone(state, HELP)
+            expect(x >= 0 and y >= 0 and x + card_width <= width and y + card_height <= height,
+                   f"the shortcuts help is cut in a {width}x{height} window: "
+                   f"rect {[x, y, card_width, card_height]}")
+    finally:
+        rpc(state, "window.resize", {"width": 1024, "height": 680})
+    return "opens with ?, closes four ways, Shift+Q keeps it, fits 941x508 and 461x508"
+
+
+def check_settings(_state):
+    catalogs = REPO / "crates" / "zui" / "i18n" / "app"
+    english = json.loads((catalogs / "en.json").read_text())
+    spanish = json.loads((catalogs / "es.json").read_text())
+    title_key = next(key for key, value in english.items() if value == "Add an Organization")
+    state = start({"notifications_muted": True, "locale": "es", "sidebar_width": 300.5,
+                   "dm_list_width": 205})
+    try:
+        title = must_find(state, {"key": "title", "within": "login-card"})["text"]
+        snap(state, "check-settings")
+        log = (Path(state["run_dir"]) / "piluz.log").read_text()
+    finally:
+        stop_instance()
+    expect(title == spanish[title_key],
+           f"the saved language was lost: the sign-in title is {title!r}")
+    warned = [line for line in log.splitlines()
+              if "a saved setting is not valid" in line and "sidebar_width" in line]
+    expect(warned, "no warn names sidebar_width as the invalid setting")
+    expect("300.5" in warned[0], f"the warn does not show the value received: {warned[0]}")
+    return "an invalid sidebar_width kept the saved language and logged a warn with the value"
+
+
+CHECKS = {"settings": check_settings, "signin": check_signin, "send": check_send,
+          "new-topic": check_new_topic, "help": check_help}
+
+
+def run_check(name, state):
+    try:
+        print(f"PASS {name}: {CHECKS[name](state)}")
+        return True
+    except InspectError as err:
+        print(f"FAIL {name}: {err}")
+        return False
+
+
+def cmd_check(args):
+    if args.name != "all":
+        state = None if args.name == "settings" else load_state()
+        sys.exit(0 if run_check(args.name, state) else 1)
+    results = [run_check("settings", None)]
+    state = start()
+    try:
+        signed_in = run_check("signin", state)
+        results.append(signed_in)
+        for name in ("send", "new-topic", "help"):
+            results.append(signed_in and run_check(name, state))
+    finally:
+        evidence = stop_instance()["evidence"]
+    print(f"{results.count(True)} of {len(results)} checks passed; evidence in {evidence}")
+    sys.exit(0 if all(results) else 1)
 
 
 def add_selector(parser):
@@ -387,6 +587,9 @@ def main():
     call_parser.add_argument("method")
     call_parser.add_argument("params", nargs="?", default="{}")
     commands.add_parser("down", help="stop what `up` started and keep the evidence")
+    commands.add_parser(
+        "check", help="run a scripted pass/fail check; `all` starts and stops its own instance"
+    ).add_argument("name", choices=[*CHECKS, "all"])
     args = parser.parse_args()
     try:
         globals()[f"cmd_{args.command.replace('-', '_')}"](args)

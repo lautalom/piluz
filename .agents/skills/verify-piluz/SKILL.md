@@ -35,7 +35,7 @@ Everything goes through one helper. Run it from the repository root:
    - `RUNE_CREDENTIALS=memory`, so the API key goes to an in-memory store, not the OS keychain, and no keychain prompt appears.
    - `PILUZ_LOG=debug`.
 
-   Ready means `up` printed `ready: the sign-in screen is showing`. It waits for the `Server URL` field, not just for the process.
+   Ready means `up` printed `ready: the sign-in screen is showing`. It waits for the sign-in card, not just for the process.
 
 3. Sign in the way a user does, through the form:
 
@@ -56,6 +56,25 @@ Run this first whenever anything looks off. It changes nothing:
 ```
 
 It checks that both processes `up` started are alive and still ours, that the inspect socket answers `hello`, that zmock answers `/api/v1/server_settings`, and that `target/debug/piluz` is not older than the Rust sources. It ends with `ok: this instance is worth driving`, or lists what is wrong and exits non-zero. A stale binary means: rebuild, `down`, `up`.
+
+## Checks
+
+Two kinds of verification, and each feature file says which applies to each sub-feature:
+
+- **check**: a scripted journey with a pass or fail result and an exit code. Use it wherever the expected result is a fact: an element exists, a rect is inside the window, the server holds the message, the log has the warn.
+- **judge**: you drive the steps, save a screenshot or tree, and decide against the criterion the feature file states. Use it for what a script cannot decide: whether a screen looks right, reads well, or matches a design.
+
+Run every check from nothing. It starts and stops its own instances:
+
+```sh
+.agents/skills/verify-piluz/piluzctl.py check all
+```
+
+It prints one `PASS <name>: ...` or `FAIL <name>: <reason>` line per check and exits non-zero if any failed. The checks are `settings`, `signin`, `send`, `new-topic` and `help`. Run one alone with `piluzctl.py check <name>`: `settings` needs no instance up, `signin` needs `up`, the others need `up` and `signin`.
+
+A change to a feature needs its check to pass and its judge items looked at. When you add behavior a script can decide, add it to that feature's `check_*` function in `piluzctl.py` and list it in the feature file. A check that fails is a finding: report it, and never weaken the check to make it pass.
+
+What these checks do not cover is listed, with the test that does, in [features/README.md](features/README.md) under "Verified elsewhere".
 
 ## Drive
 

@@ -29,6 +29,15 @@ This directory is the maintained source for verifying what a user can do in Pilu
 - Report an entry point you could not drive with the command you tried and what blocked it. Do not report it as verified through a different entry point.
 - State in the report that the server was zmock.
 
+## Check or judge
+
+Every sub-feature is tagged in its feature file:
+
+- `check` is decided by `piluzctl check <name>`, with an exit code. Run it; do not re-drive it by hand unless it fails and you need to see why.
+- `judge` is decided by you from a screenshot or tree, against the criterion written next to it.
+
+`piluzctl check all` runs every check from nothing.
+
 ## Feature entry contract
 
 Each feature file starts with an H1 title and one paragraph on the user-visible behavior, then exactly four H2 sections in this order: `Sub-features`, `How to get to it (user POV)`, `Driving it with piluzctl`, `Gotchas`.
@@ -39,6 +48,21 @@ Each feature file starts with an H1 title and one paragraph on the user-visible 
 - [Send a message](./send-message.md) covers sending to the open Conversation with the send chord and the Send button, and that Enter adds a line.
 - [Start a new Topic](./new-topic.md) covers the Channel menu entry, the first message, and the Topic opening once it is sent.
 - [Shortcuts help](./shortcuts-help.md) covers opening the overlay with `?` and closing it with `q`, Escape and the Close button.
+- [Saved settings](./settings-file.md) covers a `settings.json` with one invalid value.
+
+## Verified elsewhere
+
+These behaviors cannot be decided by driving the app against zmock. Run the test named instead, and say in the report that the app was not driven for them.
+
+| Behavior | Why not here | Test |
+|---|---|---|
+| Re-registering after a server upgrade (`restart` events) | zmock sends every event type whatever the queue asked for | `cargo test --locked -p zapi piluz_register_request`; a real server for the rest |
+| Links with a backslash | A click opens the user's browser | `cargo test --locked -p app --lib external_urls` |
+| Visibility Policy for a Topic name in another case | Needs a server event zmock does not script from outside | `cargo test --locked -p app --lib a_visibility_policy_event` |
+| Direct Message previews retried after a cache error | Needs a failing SQLite read | `cargo test --locked -p zmodel --test presence_and_previews deferred` |
+| Typo tolerance and Return in the Direct Message search | zmock's seed has two people; the cases need chosen names | `cargo test --locked -p zui fold::tests`, `cargo test --locked -p zui dm_inbox_tests::return_` |
+| File picker error in the profile picture section | Needs a picker that fails to open | `cargo test --locked -p zui profile_tests` |
+| Cached images surviving power loss | Needs a power loss | none; read `MediaCache::put` |
 
 ## Not mapped yet
 

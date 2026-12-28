@@ -4,10 +4,11 @@ A user types in the composer of the open Conversation and sends. The message app
 
 ## Sub-features
 
-- `send-chord` sends with Ctrl+Enter, or Cmd+Enter on macOS.
-- `send-button` sends with the `Send` button.
-- `send-enter-newline` adds a line with Enter and does not send.
-- `send-empty` sends nothing for an empty or whitespace-only composer.
+- `send-chord` (check `send`) sends with Ctrl+Enter, or Cmd+Enter on macOS.
+- `send-button` (check `send`) sends with the `Send` button.
+- `send-enter-newline` (check `send`) adds a line with Enter and does not send.
+- `send-empty` (not scripted yet) sends nothing for an empty or whitespace-only composer.
+- `send-look` (judge) Criterion: in `check-send-after.png` the new messages are the last rows under `Mock User`, the two-line message shows on two lines, and the composer is empty.
 
 ## How to get to it (user POV)
 
