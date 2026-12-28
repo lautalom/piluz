@@ -34,10 +34,12 @@ use zmodel::{
     CrossOrgHit, CustomEmoji, DraftKey, DraftLoaded, Effect, HISTORY_PAGE, HistoryLoaded,
     MessageId, MessageView, ModelInput, QueueReset, SendFinished, SidebarChange, TopicSummary,
     TopicsLoaded, UiAction, UserId, UserPresence, VisibilityPolicy, conversation_of, reduce,
+    reply_request,
 };
 use zplatform::{
-    DeepLinkTarget, MemoryNotifier, MemorySecretStore, MemoryTrayController, NotificationRequest,
-    Notifier, PlatformError, SecretStore, StoredCredentials, TrayController, UpdateInfo, Updater,
+    DeepLinkTarget, MemoryNotifier, MemorySecretStore, MemoryTrayController, NotificationReply,
+    NotificationRequest, Notifier, PlatformError, SecretStore, StoredCredentials, TrayController,
+    UpdateInfo, Updater,
 };
 use zstore::{
     AccountIndex, AccountIndexEntry, AccountStore, AppSettings, CachedDmConversation,
@@ -350,6 +352,8 @@ enum HostEvent {
     },
     /// A clicked notification's `piluz://` link, from the notification click handler.
     NotificationClicked(String),
+    /// Text typed into a notification, from the notification reply handler.
+    NotificationReplied(NotificationReply),
     /// The sign-in methods of a checked server.
     SsoChecked(SsoChecked),
     /// The `zulip://` handler after a change or the startup look.
@@ -1233,6 +1237,27 @@ fn notification_senders(fx: &[Effect]) -> BTreeMap<(AccountId, MessageId), Strin
         .collect()
 }
 
+/// The Account and the Conversation a `piluz://` link names. Neither has to exist.
+fn conversation_of_link(target: DeepLinkTarget) -> (AccountId, ConversationKey) {
+    match target {
+        DeepLinkTarget::ChannelTopic {
+            account_id,
+            channel_id,
+            topic,
+        } => (
+            AccountId(account_id),
+            ConversationKey::channel_topic(ChannelId(channel_id), topic),
+        ),
+        DeepLinkTarget::DirectMessage {
+            account_id,
+            user_ids,
+        } => (
+            AccountId(account_id),
+            ConversationKey::direct_message(user_ids.into_iter().map(UserId)),
+        ),
+    }
+}
+
 impl AppHost {
     fn empty(data_dir: Option<PathBuf>, secret_store: Arc<dyn SecretStore>) -> Self {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
@@ -1425,6 +1450,50 @@ impl AppHost {
         });
     }
 
+    /// Routes replies typed into this app's notifications to the UI thread. Call it after
+    /// [`Self::start_runtime`], as [`Self::install_notification_click_handler`].
+    pub fn install_notification_reply_handler(&self) {
+        let events = self.events_tx.clone();
+        let waker = self.waker.clone();
+        zplatform::install_reply_handler(move |reply| {
+            send_event(&events, &waker, HostEvent::NotificationReplied(reply));
+        });
+    }
+
+    /// Sends a reply typed into a notification to the Conversation its link names, through that
+    /// Account's supervisor. The open Conversation, the active Account, and every Draft stay as
+    /// they are. Returns whether the message was handed over.
+    ///
+    /// Blank text, a malformed link, and an unknown Account are ignored. A reply that cannot be
+    /// sent, now or when the server answers, is announced by a notification, since the text is
+    /// gone from the first one.
+    pub fn handle_notification_reply(&mut self, reply: &NotificationReply) -> bool {
+        if reply.text.trim().is_empty() {
+            return false;
+        }
+        let Some(target) = zplatform::parse_deep_link(&reply.deep_link) else {
+            tracing::info!("ignored a notification reply with a malformed link");
+            return false;
+        };
+        let (id, conversation) = conversation_of_link(target);
+        let Some(acct) = self.app_state.account(&id) else {
+            tracing::info!("ignored a notification reply for an unknown account");
+            return false;
+        };
+        let sent = reply_request(acct, &conversation, &reply.text).is_some_and(|request| {
+            let command = SyncCommand::SendReply {
+                conversation: conversation.clone(),
+                request,
+            };
+            self.send_command(&id, command)
+        });
+        if !sent {
+            tracing::info!(account = %id, "could not send a notification reply");
+            self.announce_failed_reply(&id, &conversation);
+        }
+        sent
+    }
+
     /// Opens the Conversation a `piluz://` link names, switching to its Account first.
     /// Returns false for a malformed link or an Account this host does not have.
     pub fn handle_deep_link(&mut self, url: &str) -> bool {
@@ -1432,23 +1501,7 @@ impl AppHost {
             tracing::info!("ignored a malformed deep link");
             return false;
         };
-        let (account, conv) = match target {
-            DeepLinkTarget::ChannelTopic {
-                account_id,
-                channel_id,
-                topic,
-            } => (
-                AccountId(account_id),
-                ConversationKey::channel_topic(ChannelId(channel_id), topic),
-            ),
-            DeepLinkTarget::DirectMessage {
-                account_id,
-                user_ids,
-            } => (
-                AccountId(account_id),
-                ConversationKey::direct_message(user_ids.into_iter().map(UserId)),
-            ),
-        };
+        let (account, conv) = conversation_of_link(target);
         if self.app_state.account(&account).is_none() {
             tracing::info!("ignored a deep link for an unknown account");
             return false;
@@ -2106,6 +2159,10 @@ impl AppHost {
                 }
                 true
             }
+            HostEvent::NotificationReplied(reply) => {
+                self.handle_notification_reply(&reply);
+                false
+            }
             HostEvent::RemovalFinished { account, completed } => {
                 if completed {
                     self.forget_removals(&[account]);
@@ -2352,6 +2409,17 @@ impl AppHost {
                 self.reduce_and_save_names(&id, input);
                 self.note_page(&id);
                 rail_changed(self, &id)
+            }
+            SyncSignal::ReplyFinished {
+                conversation,
+                result,
+            } => {
+                if result.is_err() {
+                    // The server's error may name the Channel, so it is not logged.
+                    tracing::info!(account = %id, "a notification reply failed");
+                    self.announce_failed_reply(&id, &conversation);
+                }
+                false
             }
             SyncSignal::HistoryFailed {
                 conversation,
@@ -3349,16 +3417,10 @@ impl AppHost {
                     conversation,
                     message_id,
                 } => {
-                    if self.settings.notifications_muted {
-                        continue;
-                    }
-                    let Some(req) =
+                    if let Some(req) =
                         self.notification_request(&account, &conversation, message_id, &senders)
-                    else {
-                        continue;
-                    };
-                    if let Err(err) = self.notifier.notify(req) {
-                        tracing::debug!(account = %account, error = %err, "could not show a notification");
+                    {
+                        self.post_notification(&account, req);
                     }
                 }
             }
@@ -3490,7 +3552,36 @@ impl AppHost {
             .map(|m| m.sender_name.clone())
             .or_else(|| senders.get(&(account.clone(), message_id)).cloned())
             .filter(|name| !name.trim().is_empty());
-        let (title, body, target) = match conversation {
+        let (title, body) = match conversation {
+            ConversationKey::ChannelTopic { .. } => {
+                let body = match &sender {
+                    Some(name) => format!("New message from {name}"),
+                    None => "New message".to_owned(),
+                };
+                (None, body)
+            }
+            ConversationKey::DirectMessage(_) => {
+                let body = match &sender {
+                    Some(name) => format!("New direct message from {name}"),
+                    None => "New direct message".to_owned(),
+                };
+                (sender, body)
+            }
+        };
+        Some(self.conversation_notification(acct, conversation, title, body))
+    }
+
+    /// A notification about `conversation` that opens it, takes a reply, and replaces an earlier
+    /// one about it. `title` stands in for the name of the Conversation.
+    fn conversation_notification(
+        &self,
+        acct: &AccountState,
+        conversation: &ConversationKey,
+        title: Option<String>,
+        body: String,
+    ) -> NotificationRequest {
+        let account_id = acct.id.0.clone();
+        let (name, target) = match conversation {
             ConversationKey::ChannelTopic { channel_id, topic } => {
                 let channel = acct
                     .channels
@@ -3501,44 +3592,55 @@ impl AppHost {
                 } else {
                     topic.as_str()
                 };
-                let body = match &sender {
-                    Some(name) => format!("New message from {name}"),
-                    None => "New message".to_owned(),
-                };
                 let target = DeepLinkTarget::ChannelTopic {
-                    account_id: account.0.clone(),
+                    account_id,
                     channel_id: channel_id.0,
                     topic: topic.clone(),
                 };
-                (format!("#{channel} › {label}"), body, target)
+                (format!("#{channel} › {label}"), target)
             }
             ConversationKey::DirectMessage(users) => {
-                let title = sender
-                    .clone()
-                    .unwrap_or_else(|| "Direct message".to_owned());
-                let body = match &sender {
-                    Some(name) => format!("New direct message from {name}"),
-                    None => "New direct message".to_owned(),
-                };
                 let target = DeepLinkTarget::DirectMessage {
-                    account_id: account.0.clone(),
+                    account_id,
                     user_ids: users.iter().map(|u| u.0).collect(),
                 };
-                (title, body, target)
+                ("Direct message".to_owned(), target)
             }
         };
+        let title = title.unwrap_or(name);
         let title = if self.app_state.accounts.len() > 1 && !acct.realm_name.is_empty() {
             format!("{}: {title}", acct.realm_name)
         } else {
             title
         };
         let deep_link = Some(zplatform::format_deep_link(&target));
-        Some(NotificationRequest {
+        NotificationRequest {
             title,
             body,
             tag: deep_link.clone(),
             deep_link,
-        })
+            reply_label: Some(self.view.notification_reply_label().to_owned()),
+        }
+    }
+
+    /// Shows `req` unless the user muted notifications.
+    fn post_notification(&self, account: &AccountId, req: NotificationRequest) {
+        if self.settings.notifications_muted {
+            return;
+        }
+        if let Err(err) = self.notifier.notify(req) {
+            tracing::debug!(account = %account, error = %err, "could not show a notification");
+        }
+    }
+
+    /// Says that a reply typed into a notification about `conversation` was not sent. The text is
+    /// not repeated.
+    fn announce_failed_reply(&self, account: &AccountId, conversation: &ConversationKey) {
+        if let Some(acct) = self.app_state.account(account) {
+            let body = self.view.notification_reply_failed().to_owned();
+            let req = self.conversation_notification(acct, conversation, None, body);
+            self.post_notification(account, req);
+        }
     }
 
     /// Offline search: the newest cached messages matching the FTS5 expression `fts_query`,
@@ -5144,6 +5246,58 @@ mod tests {
             notifier.sent().last().map(|r| r.title.clone()),
             Some("Zune: Direct message".to_owned())
         );
+    }
+
+    /// The reply handler sends an event, and `poll_once` sends the message.
+    #[test]
+    fn a_replied_notification_is_sent_by_its_account() -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let notifier = MemoryNotifier::new();
+        m.host.notifier = Arc::new(notifier.clone());
+        let (a, b) = (m.a.clone(), m.b.clone());
+        m.connect(&b)?;
+        let mut reply = |text: &str, id: &AccountId| {
+            let event = HostEvent::NotificationReplied(NotificationReply {
+                deep_link: format!("piluz://conversation/{}/dm/10,11", id.0),
+                text: text.to_owned(),
+            });
+            m.host.sent_commands.clear();
+            send_event(&m.host.events_tx, &m.host.waker, event);
+            m.host.poll_once();
+            assert_eq!(m.host.app_state.active_account.as_ref(), Some(&a));
+            let sent = m.host.sent_commands.iter();
+            sent.filter_map(|c| match c {
+                SyncCommand::SendReply { request, .. } => Some(request.content.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(reply(" on my way ", &b), ["on my way"]);
+        assert!(notifier.is_empty());
+        assert!(reply("  ", &b).is_empty());
+        assert!(notifier.is_empty());
+        // Account A has no connection.
+        assert!(reply("on my way", &a).is_empty());
+        let shown = notifier.sent().pop().map(|r| (r.title, r.body));
+        let failed = (
+            "Direct message".to_owned(),
+            "Your reply could not be sent.".to_owned(),
+        );
+        assert_eq!(shown, Some(failed));
+        Ok(())
+    }
+
+    #[test]
+    fn notification_replies_are_labelled_in_the_language_of_the_app() {
+        let (mut host, notifier, id) = notify_host();
+        host.view.set_locale("de");
+        host.run_effects(vec![Effect::Notify {
+            account: id,
+            conversation: ConversationKey::channel_topic(ChannelId(5), ""),
+            message_id: MessageId(9),
+        }]);
+        let label = notifier.sent().pop().and_then(|r| r.reply_label);
+        assert_eq!(label.as_deref(), Some("Antworten"));
     }
 
     #[test]

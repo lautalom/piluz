@@ -328,5 +328,7 @@
   "login.sso_method": "使用 {name} 登入",
   "login.sso_waiting": "正在等待 {name} 在瀏覽器中完成登入。Piluz 再次開啟後，你就可以關閉那個分頁。",
   "login.sso_cancel": "取消瀏覽器登入",
-  "login.api_key_title": "或使用 API 金鑰登入"
+  "login.api_key_title": "或使用 API 金鑰登入",
+  "notification.reply": "回覆",
+  "notification.reply_failed": "無法傳送你的回覆。"
 }

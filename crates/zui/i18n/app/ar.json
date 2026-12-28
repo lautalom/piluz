@@ -328,5 +328,7 @@
   "login.sso_method": "تسجيل الدخول عبر {name}",
   "login.sso_waiting": "بانتظار إكمال {name} في متصفحك. بعد أن يفتح Piluz مجددًا، يمكنك إغلاق علامة التبويب تلك.",
   "login.sso_cancel": "إلغاء تسجيل الدخول عبر المتصفح",
-  "login.api_key_title": "أو سجّل الدخول بمفتاح API"
+  "login.api_key_title": "أو سجّل الدخول بمفتاح API",
+  "notification.reply": "رد",
+  "notification.reply_failed": "تعذّر إرسال ردّك."
 }

@@ -328,5 +328,7 @@
   "login.sso_method": "Войти через {name}",
   "login.sso_waiting": "Ожидание завершения входа через {name} в браузере. Когда Piluz снова откроется, эту вкладку можно закрыть.",
   "login.sso_cancel": "Отмена входа через браузер",
-  "login.api_key_title": "Или войдите с ключом API"
+  "login.api_key_title": "Или войдите с ключом API",
+  "notification.reply": "Ответить",
+  "notification.reply_failed": "Не удалось отправить ответ."
 }

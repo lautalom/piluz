@@ -30,6 +30,7 @@ pub(crate) enum Outcome {
 }
 
 struct Rule {
+    method: Option<&'static str>,
     path_prefix: Option<String>,
     fault: Fault,
 }
@@ -272,8 +273,17 @@ impl State {
         }
     }
 
-    pub fn push_rule(&mut self, path_prefix: Option<String>, fault: Fault) {
-        self.rules.push(Rule { path_prefix, fault });
+    pub fn push_rule(
+        &mut self,
+        method: Option<&'static str>,
+        path_prefix: Option<String>,
+        fault: Fault,
+    ) {
+        self.rules.push(Rule {
+            method,
+            path_prefix,
+            fault,
+        });
     }
 
     pub fn clear_rules(&mut self) {
@@ -608,7 +618,7 @@ impl State {
                 Fault::BadEventQueueId => method == "GET" && path == EVENTS_PATH,
                 _ => true,
             };
-            path_ok && kind_ok
+            path_ok && kind_ok && rule.method.is_none_or(|m| m == method)
         })?;
         Some(self.rules.remove(pos).fault)
     }

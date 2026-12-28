@@ -16,6 +16,7 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 - Piluz opens the Account, the view and the message you were at when it last quit. A `piluz://` link opens what it names instead.
 - Settings: check for updates automatically or only when asked, every 1, 3 or 7 days, and "Check for updates".
 - Inline math in messages is typeset, in paragraphs, headings, lists, tables, quotes, and spoiler headers. A line whose TeX cannot be passed to Rune safely still shows the TeX.
+- On Linux, reply to a message from its notification, on desktops whose notifications can hold a text box (KDE Plasma can). The reply goes to the Topic or Direct Message of the notification, and the open Conversation and its draft stay as they are. If it cannot be sent, a notification says so. The Flatpak build has no reply box.
 
 ### Changed
 

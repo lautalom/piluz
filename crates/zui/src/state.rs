@@ -1614,6 +1614,16 @@ impl PiluzViewState {
         i18n::is_rtl_locale(self.effective_locale())
     }
 
+    /// Labels the reply box of a notification.
+    pub fn notification_reply_label(&self) -> &'static str {
+        t!(self.tr(), "notification.reply")
+    }
+
+    /// The text of the notification about a reply that could not be sent.
+    pub fn notification_reply_failed(&self) -> &'static str {
+        t!(self.tr(), "notification.reply_failed")
+    }
+
     pub(crate) fn tr(&self) -> Tr {
         if self.tr_cached.matches(&self.locale) {
             self.tr_cached

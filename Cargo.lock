@@ -2835,6 +2835,7 @@ dependencies = [
 name = "zplatform"
 version = "0.3.1"
 dependencies = [
+ "rune-dbus",
  "rune-notify",
  "rune-shell",
  "rune-update",

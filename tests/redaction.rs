@@ -358,6 +358,52 @@ fn the_text_of_a_running_send_never_reaches_the_log() {
 }
 
 #[test]
+fn notification_replies_never_reach_the_log() {
+    let link = "piluz://conversation/acct-1/channel/9/topic/swordfish%20launch";
+    let reply = zplatform::NotificationReply {
+        deep_link: link.to_owned(),
+        text: BODY.to_owned(),
+    };
+    let request = zplatform::NotificationRequest {
+        title: "#general › swordfish launch".to_owned(),
+        body: "New message from Alice Smith".to_owned(),
+        deep_link: Some(link.to_owned()),
+        tag: Some(link.to_owned()),
+        reply_label: Some("Reply".to_owned()),
+    };
+    let conversation = ConversationKey::channel_topic(ChannelId(9), "swordfish launch");
+    let command = zsync::SyncCommand::SendReply {
+        conversation: conversation.clone(),
+        request: SendMessageRequest {
+            to: zapi::MessageDestination::Channel {
+                channel_id: 9,
+                topic: "swordfish launch".to_owned(),
+            },
+            content: BODY.to_owned(),
+            queue_id: None,
+            local_id: None,
+            read_by_sender: None,
+        },
+    };
+    let finished = zsync::SyncSignal::ReplyFinished {
+        conversation,
+        result: Err("HTTP 400".to_owned()),
+    };
+    let forbidden = [
+        "swordfish",
+        "secret plan",
+        "line two",
+        "Alice Smith",
+        "piluz://",
+        "acct-1",
+    ];
+    assert_debug_and_log_clean(&reply, &forbidden, "[REDACTED]");
+    assert_debug_and_log_clean(&request, &forbidden, "has_deep_link: true");
+    assert_debug_and_log_clean(&command, &forbidden, "content_len");
+    assert_debug_and_log_clean(&finished, &forbidden, "HTTP 400");
+}
+
+#[test]
 fn m4_searches_and_widget_writes_never_reach_the_log() {
     let query = format!("swordfish sender:{OWNER} \"launch codes\"");
     let account = AccountId("acct-1".to_owned());

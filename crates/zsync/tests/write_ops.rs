@@ -144,6 +144,53 @@ async fn send_reports_the_message_id_and_the_live_event() -> TestResult {
     h.finish().await
 }
 
+/// A reply has its own signal, so its result never settles a send from the composer.
+#[tokio::test]
+async fn a_reply_reports_its_conversation_and_no_send() -> TestResult {
+    let h = Harness::connected().await?;
+    let conversation = ConversationKey::channel_topic(ChannelId(CHANNEL), TOPIC);
+    let reply = SyncCommand::SendReply {
+        conversation: conversation.clone(),
+        request: channel_request("typed into a notification"),
+    };
+    let results = |signals: &[SyncSignal]| -> Vec<Result<MessageId, String>> {
+        let finished = signals.iter().filter_map(|s| match s {
+            SyncSignal::ReplyFinished {
+                conversation: c,
+                result,
+            } if *c == conversation => Some(result.clone()),
+            _ => None,
+        });
+        finished.collect()
+    };
+    h.send(reply.clone())?;
+    let id = h
+        .wait_for("the message event", |s| match s {
+            SyncSignal::Event(_) => message_event_ids(std::slice::from_ref(s)).pop(),
+            _ => None,
+        })
+        .await?;
+    h.rec
+        .wait_until("the first result", |s| {
+            (results(s).len() == 1).then_some(())
+        })
+        .await?;
+    h.server
+        .push_fault_for("/api/v1/messages", Fault::Status(400));
+    h.send(reply)?;
+    let both = h
+        .rec
+        .wait_until("both results", |s| {
+            Some(results(s)).filter(|r| r.len() == 2)
+        })
+        .await?;
+    assert_eq!(both[0], Ok(MessageId(id)));
+    assert_eq!(both[1], Err("HTTP 400 (MOCK_FAULT)".to_owned()));
+    let sends = |s: &&SyncSignal| matches!(s, SyncSignal::SendFinished { .. });
+    assert_eq!(h.rec.snapshot().iter().filter(sends).count(), 0);
+    h.finish().await
+}
+
 #[tokio::test]
 async fn send_reports_a_server_error() -> TestResult {
     let h = Harness::connected().await?;
@@ -641,6 +688,7 @@ fn debug_omits_bodies_filenames_bytes_and_urls() {
     let file_bytes = b"SECRETBYTES".to_vec();
     let url = "/user_uploads/1/ab/SECRETURL.png";
     let key = draft_key(TOPIC);
+    let secret_topic = ConversationKey::channel_topic(ChannelId(CHANNEL), "SECRETTOPIC");
 
     let commands = [
         SyncCommand::Send {
@@ -659,6 +707,16 @@ fn debug_omits_bodies_filenames_bytes_and_urls() {
         SyncCommand::UploadAvatar {
             filename: filename.to_owned(),
             bytes: file_bytes.clone(),
+        },
+        SyncCommand::SendReply {
+            conversation: secret_topic.clone(),
+            request: SendMessageRequest {
+                to: MessageDestination::Channel {
+                    channel_id: CHANNEL,
+                    topic: "SECRETTOPIC".to_owned(),
+                },
+                ..channel_request(body)
+            },
         },
     ];
     let signals = [
@@ -679,6 +737,10 @@ fn debug_omits_bodies_filenames_bytes_and_urls() {
         SyncSignal::AvatarUpdated {
             result: Ok(Some("/user_avatars/2/SECRETURL.png".to_owned())),
         },
+        SyncSignal::ReplyFinished {
+            conversation: secret_topic,
+            result: Ok(MessageId(42)),
+        },
     ];
     let mut texts: Vec<String> = commands.iter().map(|c| format!("{c:?}")).collect();
     texts.extend(signals.iter().map(|s| format!("{s:?}")));
@@ -686,6 +748,7 @@ fn debug_omits_bodies_filenames_bytes_and_urls() {
     for text in &texts {
         for secret in [
             "SECRETBODY",
+            "SECRETTOPIC",
             "SECRETMARKDOWN",
             "SECRETFILE",
             "SECRETBYTES",
@@ -701,8 +764,10 @@ fn debug_omits_bodies_filenames_bytes_and_urls() {
     assert!(texts[2].contains("filename_len"), "{}", texts[2]);
     assert!(texts[2].contains("bytes_len: 11"), "{}", texts[2]);
     assert!(texts[3].contains("bytes_len: 11"), "{}", texts[3]);
-    assert!(texts[4].contains("raw_content_len"), "{}", texts[4]);
-    assert!(texts[5].contains("url_len"), "{}", texts[5]);
-    assert!(texts[6].contains("HTTP 413"), "{}", texts[6]);
-    assert!(texts[7].contains("has_avatar"), "{}", texts[7]);
+    assert!(texts[4].contains("content_len"), "{}", texts[4]);
+    assert!(texts[5].contains("raw_content_len"), "{}", texts[5]);
+    assert!(texts[6].contains("url_len"), "{}", texts[6]);
+    assert!(texts[7].contains("HTTP 413"), "{}", texts[7]);
+    assert!(texts[8].contains("has_avatar"), "{}", texts[8]);
+    assert!(texts[9].contains("42"), "{}", texts[9]);
 }
