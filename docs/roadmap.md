@@ -100,6 +100,7 @@ Queued ahead of the remaining desired features below:
 - **Logged-in one-click auto-update with live progress, restart-in-place, and Settings controls**: show update availability only once signed in, start download and apply from a single click with dynamic loading/progress feedback, persist the active Account, view/Conversation, and scroll or selected-message position so the restarted app reopens in the same place, and add persisted Settings controls for manual vs automatic update discovery, check frequency, and a "Check for updates" action to trigger discovery immediately.
 - **Incremental recent-activity DM loading and typo-tolerant DM search**: load and display Direct Messages incrementally by recent activity instead of loading all DMs upfront, and support searching DMs (in both the DM Inbox and the DM picker) with typo-tolerant close-match ranking alongside accent folding.
 - **Immediate `?` keybindings overlay with `q` / `Escape` close**: ensure pressing `?` outside text inputs opens the keybindings reference immediately across keyboard layouts, and wire both `q` and `Escape` to close it.
+- **Multiline Enter in composer with Ctrl/Cmd+Enter send and Send tooltip**: make plain Enter insert a newline in the message composer for multi-line formatting (keeping Enter for autocomplete selection when open), bind Ctrl+Enter (Cmd+Enter on macOS) to send, and show the send keybinding on hover over the Send button.
 
 ## Desired features
 
