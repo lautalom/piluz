@@ -4,6 +4,8 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-28
+
 ### Added
 
 - Settings: choose what Enter does while you edit a message. It saves, as before, or it adds a line, as in the message field, and then Ctrl+Enter (Cmd+Enter on macOS) saves.
