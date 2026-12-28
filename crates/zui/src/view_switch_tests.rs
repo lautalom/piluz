@@ -162,13 +162,15 @@ fn dialogs_and_panels_open_and_close_whole() {
     }
 }
 
+const GROUP_SIZE: (u32, u32) = (200, 100);
+
 /// An emoji, so that the image atlas holds something, and a faded group of two boxes with a gap
 /// between them.
 fn faded_group(_: &(), _: &mut Cx<()>) -> El {
     let grey = Color::srgb(0x80_80_80);
     let bar = |key: &'static str| el().key(key).size(120.0, 10.0).fill(grey);
     row()
-        .size(200.0, 100.0)
+        .size(GROUP_SIZE.0 as f32, GROUP_SIZE.1 as f32)
         .fill(Color::BLACK)
         .child(text("🎉🔥🚀").font(TextStyle::new(20.0, 400.0)).w(80.0))
         .child(
@@ -182,8 +184,33 @@ fn faded_group(_: &(), _: &mut Cx<()>) -> El {
         )
 }
 
+/// Draws the next frame of [`faded_group`] and returns the first pixel that is wrong in it.
+fn fault_in_group(gpu: &Gpu, renderer: &mut Renderer, rt: &mut Runtime<()>) -> Option<String> {
+    let (w, h) = GROUP_SIZE;
+    let target = Offscreen::new(&gpu.device, w, h);
+    rt.frame(1.0 / 60.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, rt);
+    let rgba = target.read(&gpu.device);
+    let pixels = rgba.as_chunks::<4>().0;
+    let at = |x: u32, y: u32| pixels[(y * w + x) as usize];
+    if !(0..h).any(|y| (0..80).any(|x| at(x, y)[0] > 100)) {
+        return Some("no emoji, so the atlas has no pixels".to_owned());
+    }
+    let near = |px: [u8; 4], want: u8| px[..3].iter().all(|c| c.abs_diff(want) <= 2);
+    let gap = (12..88).flat_map(|y| (80..200).map(move |x| ("gap", x, y, 0)));
+    let bars = [("bar", 140, 5, 0x40), ("bar", 140, 95, 0x40)];
+    gap.chain(bars)
+        .find(|&(_, x, y, want)| !near(at(x, y), want))
+        .map(|(part, x, y, _)| format!("{part} at {x},{y}: {:?}", at(x, y)))
+}
+
 /// The window has no fades of its own, but any opacity, rounded clip or scroll fade added to it
 /// later makes such a group.
+///
+/// Rune draws the first frames with one large shader, and later ones with a small shader for each
+/// kind of paint, which a thread builds after the first frame. Both must draw the group. At the
+/// pinned commit the large one cannot on WARP, the software adapter of Windows and the only one CI
+/// has there, so on WARP only the small ones are checked (Gap 26).
 #[test]
 fn a_faded_group_draws_its_own_pixels_and_no_emoji() {
     let gpu = match Gpu::try_new(Gpu::instance(), None) {
@@ -193,26 +220,22 @@ fn a_faded_group_draws_its_own_pixels_and_no_emoji() {
             return;
         }
     };
-    let (w, h) = (200_u32, 100_u32);
-    let mut rt = Runtime::new((), faded_group, (w as f32, h as f32), Env::new(true, 1.0));
+    let info = gpu.device.adapter_info();
+    let adapter = format!("{} ({:?})", info.name, info.backend);
+    let size = (GROUP_SIZE.0 as f32, GROUP_SIZE.1 as f32);
+    let mut rt = Runtime::new((), faded_group, size, Env::new(true, 1.0));
     let mut renderer = Renderer::new(&gpu.device, rune::render::OFFSCREEN_FORMAT);
-    let target = Offscreen::new(&gpu.device, w, h);
-    for _ in 0..3 {
-        rt.frame(1.0 / 60.0);
-        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+
+    let large = fault_in_group(&gpu, &mut renderer, &mut rt);
+    eprintln!("large shader on {adapter}: {large:?}");
+    if !rune::gpu::present_policy::is_dx12_warp(&info) {
+        assert_eq!(large, None, "large shader on {adapter}");
     }
-    let rgba = target.read(&gpu.device);
-    let pixels = rgba.as_chunks::<4>().0;
-    let at = |x: u32, y: u32| pixels[(y * w + x) as usize];
-    let emoji = (0..h).any(|y| (0..80).any(|x| at(x, y)[0] > 100));
-    assert!(emoji, "the emoji is drawn, so the atlas has pixels");
-    let near = |px: [u8; 4], want: u8| px[..3].iter().all(|c| c.abs_diff(want) <= 2);
-    for y in 12..88 {
-        for x in 80..200 {
-            assert!(near(at(x, y), 0), "gap at {x},{y}: {:?}", at(x, y));
-        }
-    }
-    for y in [5, 95] {
-        assert!(near(at(140, y), 0x40), "bar at {y}: {:?}", at(140, y));
-    }
+
+    // The second frame starts the thread.
+    fault_in_group(&gpu, &mut renderer, &mut rt);
+    renderer.wait_pinned();
+    let small = fault_in_group(&gpu, &mut renderer, &mut rt);
+    eprintln!("small shaders on {adapter}: {small:?}");
+    assert_eq!(small, None, "small shaders on {adapter}");
 }
