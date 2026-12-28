@@ -337,6 +337,7 @@
   "login.sso_title": "Tarayıcınızla giriş yapın",
   "login.sso_scheme_notice": "Tarayıcıda giriş, zulip:// bağlantılarıyla Piluz’a döner. Piluz bu bağlantıları yalnızca izin verirseniz açar.",
   "login.sso_scheme_owned": "Şu anda zulip:// bağlantılarını Zulip Desktop gibi başka bir uygulama açıyor. İzin verirseniz, önceki uygulamayı geri yükleyene kadar bu bağlantıları Piluz açar.",
+  "login.sso_opt_in_title": "Önce Piluz’un girişi tamamlamasına izin verin",
   "login.sso_opt_in": "zulip:// bağlantılarına izin ver",
   "login.sso_scheme_ready": "zulip:// bağlantılarını Piluz açıyor.",
   "login.sso_restore": "Önceki uygulamayı geri yükle",

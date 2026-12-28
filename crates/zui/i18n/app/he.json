@@ -337,6 +337,7 @@
   "login.sso_title": "התחברות דרך הדפדפן",
   "login.sso_scheme_notice": "התחברות דרך הדפדפן חוזרת ל־Piluz באמצעות קישורי zulip://. ‏Piluz מטפל בקישורים האלה רק אם תאשרו זאת.",
   "login.sso_scheme_owned": "אפליקציה אחרת, למשל Zulip Desktop, מטפלת כרגע בקישורי zulip://. אם תאשרו, Piluz יטפל בהם עד שתשחזרו את המטפל הקודם.",
+  "login.sso_opt_in_title": "תחילה, אשרו ל־Piluz להשלים את ההתחברות",
   "login.sso_opt_in": "אישור קישורי zulip://",
   "login.sso_scheme_ready": "‏Piluz מטפל בקישורי zulip://.",
   "login.sso_restore": "שחזור המטפל הקודם",

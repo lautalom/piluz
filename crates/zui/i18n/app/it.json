@@ -337,6 +337,7 @@
   "login.sso_title": "Accedi con il browser",
   "login.sso_scheme_notice": "L’accesso nel browser torna a Piluz tramite link zulip://. Piluz apre questi link solo se lo consenti.",
   "login.sso_scheme_owned": "Ora un’altra app, come Zulip Desktop, apre i link zulip://. Se lo consenti, Piluz li gestirà finché non ripristini l’app precedente.",
+  "login.sso_opt_in_title": "Prima consenti a Piluz di completare l’accesso",
   "login.sso_opt_in": "Consenti link zulip://",
   "login.sso_scheme_ready": "Piluz apre i link zulip://.",
   "login.sso_restore": "Ripristina l’app precedente",

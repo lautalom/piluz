@@ -337,6 +337,7 @@
   "login.sso_title": "ブラウザーでサインイン",
   "login.sso_scheme_notice": "ブラウザーでのサインインは zulip:// リンクで Piluz に戻ります。Piluz は許可された場合にのみこのリンクを扱います。",
   "login.sso_scheme_owned": "現在は Zulip Desktop などの別のアプリが zulip:// リンクを扱っています。許可すると、以前のアプリに戻すまで Piluz がリンクを扱います。",
+  "login.sso_opt_in_title": "まず、Piluz がサインインを完了できるように許可してください",
   "login.sso_opt_in": "zulip:// リンクを許可",
   "login.sso_scheme_ready": "Piluz が zulip:// リンクを扱います。",
   "login.sso_restore": "以前のアプリに戻す",

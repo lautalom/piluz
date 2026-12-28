@@ -337,6 +337,7 @@
   "login.sso_title": "Đăng nhập bằng trình duyệt",
   "login.sso_scheme_notice": "Đăng nhập trên trình duyệt sẽ quay lại Piluz qua liên kết zulip://. Piluz chỉ mở các liên kết này khi bạn cho phép.",
   "login.sso_scheme_owned": "Hiện một ứng dụng khác, chẳng hạn Zulip Desktop, đang mở liên kết zulip://. Nếu bạn cho phép, Piluz sẽ đảm nhận cho đến khi bạn khôi phục ứng dụng trước đó.",
+  "login.sso_opt_in_title": "Trước tiên, hãy cho phép Piluz hoàn tất đăng nhập",
   "login.sso_opt_in": "Cho phép liên kết zulip://",
   "login.sso_scheme_ready": "Piluz đang mở liên kết zulip://.",
   "login.sso_restore": "Khôi phục ứng dụng trước đó",

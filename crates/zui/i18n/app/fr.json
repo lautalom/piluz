@@ -337,6 +337,7 @@
   "login.sso_title": "Se connecter avec le navigateur",
   "login.sso_scheme_notice": "La connexion dans le navigateur revient vers Piluz par des liens zulip://. Piluz n’ouvre ces liens que si vous l’autorisez.",
   "login.sso_scheme_owned": "Une autre application, comme Zulip Desktop, ouvre actuellement les liens zulip://. Si vous autorisez Piluz, il les prendra en charge jusqu’à ce que vous rétablissiez l’application précédente.",
+  "login.sso_opt_in_title": "D’abord, autorisez Piluz à terminer la connexion",
   "login.sso_opt_in": "Autoriser les liens zulip://",
   "login.sso_scheme_ready": "Piluz ouvre les liens zulip://.",
   "login.sso_restore": "Rétablir l’application précédente",

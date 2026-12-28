@@ -337,6 +337,7 @@
   "login.sso_title": "Sign in with your browser",
   "login.sso_scheme_notice": "Browser sign-in returns to Piluz through zulip:// links. Piluz handles those links only if you allow it.",
   "login.sso_scheme_owned": "Another app, such as Zulip Desktop, handles zulip:// links now. Allowing Piluz takes them over until you restore the previous handler.",
+  "login.sso_opt_in_title": "First, allow Piluz to finish the sign-in",
   "login.sso_opt_in": "Allow zulip:// links",
   "login.sso_scheme_ready": "Piluz handles zulip:// links.",
   "login.sso_restore": "Restore previous handler",

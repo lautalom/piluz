@@ -337,6 +337,7 @@
   "login.sso_title": "تسجيل الدخول عبر المتصفح",
   "login.sso_scheme_notice": "يعود تسجيل الدخول عبر المتصفح إلى Piluz من خلال روابط zulip://. لا يتولى Piluz هذه الروابط إلا إذا سمحت بذلك.",
   "login.sso_scheme_owned": "يتولى تطبيق آخر روابط zulip:// حاليًا، مثل Zulip Desktop. إذا سمحت لـ Piluz فسيتولاها حتى تستعيد المعالج السابق.",
+  "login.sso_opt_in_title": "أولاً، اسمح لـ Piluz بإكمال تسجيل الدخول",
   "login.sso_opt_in": "السماح بروابط zulip://",
   "login.sso_scheme_ready": "يتولى Piluz روابط zulip://.",
   "login.sso_restore": "استعادة المعالج السابق",

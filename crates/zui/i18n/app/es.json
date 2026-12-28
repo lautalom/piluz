@@ -337,6 +337,7 @@
   "login.sso_title": "Inicia sesión con el navegador",
   "login.sso_scheme_notice": "El inicio de sesión en el navegador vuelve a Piluz mediante enlaces zulip://. Piluz solo abre esos enlaces si lo permites.",
   "login.sso_scheme_owned": "Ahora otra aplicación, como Zulip Desktop, abre los enlaces zulip://. Si lo permites, Piluz se encargará de ellos hasta que restaures la aplicación anterior.",
+  "login.sso_opt_in_title": "Primero, permite que Piluz complete el inicio de sesión",
   "login.sso_opt_in": "Permitir enlaces zulip://",
   "login.sso_scheme_ready": "Piluz abre los enlaces zulip://.",
   "login.sso_restore": "Restaurar la aplicación anterior",
