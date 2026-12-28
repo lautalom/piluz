@@ -862,6 +862,10 @@ pub enum Effect {
         conversation: ConversationKey,
         query: GetMessagesQuery,
     },
+    OpenedConversation {
+        account: AccountId,
+        conversation: ConversationKey,
+    },
     /// `allow_empty_topic_name` is set only for servers at FL 334 or later.
     FetchChannelTopics {
         account: AccountId,
@@ -1134,6 +1138,12 @@ impl fmt::Debug for Effect {
                 conversation,
                 query,
             } => dbg_struct_arm!(f, FetchHistory, exhaustive, account, conversation, query),
+            Self::OpenedConversation {
+                account,
+                conversation,
+            } => {
+                dbg_struct_arm!(f, OpenedConversation, exhaustive, account, conversation => ConversationIds(conversation))
+            }
             Self::FetchChannelTopics {
                 account,
                 channel_id,
@@ -3515,7 +3525,11 @@ pub(crate) fn open_conversation(
     acct.set_active_view(Some(ActiveView::for_conversation(conv.clone())));
     acct.clear_feed(false);
     acct.messages.reset(Some(conv.clone()));
-    fx.push(fetch_history(acct, conv, HistoryPage::Newest));
+    fx.push(fetch_history(acct, conv.clone(), HistoryPage::Newest));
+    fx.push(Effect::OpenedConversation {
+        account: acct.id.clone(),
+        conversation: conv,
+    });
 }
 
 /// The messages an event edits, moves, deletes, or adds a reaction or submessage to.
@@ -4488,6 +4502,66 @@ mod tests {
         assert_eq!(acct, Some(1));
         assert_eq!(state.total_unread(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn every_way_of_opening_a_conversation_reports_it() {
+        let conv = ConversationKey::channel_topic(ChannelId(9), "release");
+        let dm = ConversationKey::DirectMessage(vec![UserId(1), UserId(2)]);
+        let new_topic = DraftKey::NewTopic {
+            channel_id: ChannelId(9),
+        };
+        let opens = |action: UiAction, opened: &ConversationKey| {
+            let (mut state, id) = app();
+            if let UiAction::SendDraft(key) = &action {
+                for typed in [
+                    UiAction::SetNewTopicName {
+                        channel_id: ChannelId(9),
+                        topic: "launch".to_owned(),
+                    },
+                    UiAction::EditDraft {
+                        key: key.clone(),
+                        text: DraftText("first".to_owned()),
+                    },
+                ] {
+                    reduce(&mut state, ModelInput::Ui(typed));
+                }
+            }
+            let fx = reduce(&mut state, ModelInput::Ui(action));
+            let reported: Vec<_> = fx
+                .iter()
+                .filter_map(|e| match e {
+                    Effect::OpenedConversation {
+                        account,
+                        conversation,
+                    } if *account == id => Some(conversation.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(reported, std::slice::from_ref(opened));
+            assert_eq!(acct(&state).active_conversation.as_ref(), Some(opened));
+        };
+        opens(UiAction::OpenConversation(conv.clone()), &conv);
+        opens(
+            UiAction::OpenView(ActiveView::Conversation(conv.clone())),
+            &conv,
+        );
+        let inbox = ActiveView::Inbox {
+            selected: Some(dm.clone()),
+        };
+        opens(UiAction::OpenView(inbox), &dm);
+        let launch = ConversationKey::channel_topic(ChannelId(9), "launch");
+        opens(UiAction::SendDraft(new_topic), &launch);
+
+        let (mut state, _) = app();
+        let fx = reduce(
+            &mut state,
+            ModelInput::Ui(UiAction::OpenView(ActiveView::Starred)),
+        );
+        let none = !fx
+            .iter()
+            .any(|e| matches!(e, Effect::OpenedConversation { .. }));
+        assert!(none, "a view without a Conversation opens none");
     }
 
     const REGISTER: &str = include_str!("../../../fixtures/zulip-13.5/register.json");
@@ -6978,7 +7052,7 @@ mod tests {
             UiAction::OpenView(ActiveView::Conversation(release())),
         );
         assert!(
-            matches!(fx.as_slice(), [Effect::FetchHistory { conversation, .. }] if *conversation == release())
+            matches!(fx.as_slice(), [Effect::FetchHistory { conversation, .. }, Effect::OpenedConversation { conversation: opened, .. }] if *conversation == release() && *opened == release())
         );
         assert_eq!(
             acct(&state).active_view,

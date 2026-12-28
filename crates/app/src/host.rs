@@ -2387,23 +2387,6 @@ impl AppHost {
         self.run_effects(fx);
     }
 
-    /// Applies an input that can make the model open a Conversation of Account `id`, active or not:
-    /// the first message of a new Topic does, and so does the server's own name for that Topic.
-    /// Running the fetch of its newest page shows the cached messages.
-    fn reduce_and_follow(&mut self, id: &AccountId, input: ModelInput) {
-        let open = |app: &AppState| app.account(id).and_then(|a| a.active_conversation.clone());
-        let before = open(&self.app_state);
-        let fx = reduce(&mut self.app_state, input);
-        let after = open(&self.app_state);
-        if after != before
-            && let Some(conv) = after
-        {
-            self.remember_open(id, &conv);
-            self.media_dirty = true;
-        }
-        self.run_effects(fx);
-    }
-
     /// Applies a page of messages of Account `id`, and saves the sidebar when the page named users
     /// or Channels not known before, so their names survive an offline restart.
     fn reduce_and_save_names(&mut self, id: &AccountId, input: ModelInput) {
@@ -2500,7 +2483,7 @@ impl AppHost {
             SimpleSignal::Input(
                 input @ (ModelInput::SendFinished(_) | ModelInput::SentLookedUp { .. }),
             ) => {
-                self.reduce_and_follow(&id, input);
+                self.reduce_and_run(input);
                 return true;
             }
             SimpleSignal::Input(input) => {
@@ -2890,7 +2873,7 @@ impl AppHost {
             envelope.event,
             ZulipEvent::RealmEmoji(_) | ZulipEvent::RealmUser(_)
         );
-        self.reduce_and_follow(&id, ModelInput::Server(id.clone(), envelope));
+        self.reduce_and_run(ModelInput::Server(id.clone(), envelope));
         if is_realm_event {
             self.save_realm_icon(&id);
         }
@@ -3248,6 +3231,13 @@ impl AppHost {
                             OFFLINE_FETCH.to_owned(),
                         );
                     }
+                }
+                Effect::OpenedConversation {
+                    account,
+                    conversation,
+                } => {
+                    self.remember_open(&account, &conversation);
+                    self.media_dirty = true;
                 }
                 Effect::FetchChannelTopics {
                     account,
@@ -4110,15 +4100,6 @@ impl AppHost {
                     self.show_account(&account, |host| host.open_conversation(conversation));
                 }
                 _ if gone => {}
-                UiAction::OpenConversation(conv)
-                | UiAction::OpenView(
-                    ActiveView::Conversation(conv)
-                    | ActiveView::Inbox {
-                        selected: Some(conv),
-                    },
-                ) => {
-                    self.open_conversation(conv);
-                }
                 UiAction::LoadOlderMessages {
                     conversation,
                     before_id,
@@ -4141,11 +4122,6 @@ impl AppHost {
                         self.retry_media(&id);
                     }
                     self.reduce_and_run(ModelInput::Ui(UiAction::RetryFailedFetches));
-                }
-                action @ (UiAction::SendDraft(_) | UiAction::RetrySend(_)) => {
-                    if let Some(id) = self.app_state.active_account.clone() {
-                        self.reduce_and_follow(&id, ModelInput::Ui(action));
-                    }
                 }
                 other => self.reduce_and_run(ModelInput::Ui(other)),
             }
@@ -4369,20 +4345,8 @@ impl AppHost {
                 .is_some_and(|a| a.connection != ConnectionState::Connected)
     }
 
-    /// Opens `conv` in the active Account: shows cached messages at once, remembers it for
-    /// the next start, and asks the server for its newest page.
     fn open_conversation(&mut self, conv: ConversationKey) {
-        let Some(id) = self.app_state.active_account.clone() else {
-            return;
-        };
-        let fx = reduce(
-            &mut self.app_state,
-            ModelInput::Ui(UiAction::OpenConversation(conv.clone())),
-        );
-        self.remember_open(&id, &conv);
-        self.load_cached_messages(&id, &conv, None);
-        self.run_effects(fx);
-        self.media_dirty = true;
+        self.reduce_and_run(ModelInput::Ui(UiAction::OpenConversation(conv)));
     }
 
     /// Saves `conv` as the Conversation that Account `id` opens with at the next start.
