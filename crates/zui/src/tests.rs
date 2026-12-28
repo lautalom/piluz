@@ -1706,6 +1706,35 @@ mod write {
     }
 
     #[test]
+    fn enter_saves_an_edit_or_adds_a_line_as_settings_say() {
+        for (adds_line, by_enter, by_chord) in [(false, 1, 1), (true, 0, 1)] {
+            let mut live = Live::new(demo_app_state());
+            live.rt.state.edit_enter_adds_line = adds_line;
+            live.rt.click("m105/meta/actions/edit");
+            live.apply_actions();
+            live.input(ModelInput::RawMessageLoaded {
+                account: account(),
+                message_id: MessageId(105),
+                result: Ok("draft one".to_owned()),
+            });
+            live.rt.click("m105/edit/edit-input");
+            take_actions(&mut live.rt);
+            let saves = |live: &mut Live| {
+                take_actions(&mut live.rt)
+                    .iter()
+                    .filter(|a| matches!(a, UiAction::SaveEditMessage))
+                    .count()
+            };
+            press(&mut live.rt, Key::Enter);
+            assert_eq!(saves(&mut live), by_enter, "adds_line {adds_line}");
+            let typed = live.rt.state.edit_box.text.text.contains('\n');
+            assert_eq!(typed, adds_line);
+            press_send(&mut live.rt);
+            assert_eq!(saves(&mut live), by_chord, "adds_line {adds_line}");
+        }
+    }
+
+    #[test]
     fn the_send_button_and_message_field_name_the_keys() {
         let rt = runtime(PiluzViewState::demo_rich());
         let help = |key: &str| {

@@ -7,6 +7,7 @@ use zmodel::{AccountId, ChannelId, ConnectionState, UiAction};
 use crate::layout_tests::{
     NARROW, SHORT, TILED, assert_apart, assert_audit_clean, element, press, settle, sized, within,
 };
+use crate::settings::SettingsSection;
 use crate::tests::{frames, runtime, tap};
 use crate::{
     PiluzViewState, SettingsChange, SignInPrompt, SignInReason, UpdateFrequency, UpdateInstall,
@@ -362,6 +363,7 @@ fn the_channel_menu_offers_what_applies_under_its_own_button() {
 fn frequency_menu() -> Window {
     let mut v = PiluzViewState::demo_daily_driver();
     v.show_settings = true;
+    v.settings_section = SettingsSection::About;
     let mut rt = runtime(v);
     open_frequency_menu(&mut rt);
     rt

@@ -116,6 +116,7 @@
   "message.quote_label": "उद्धृत करें और जवाब दें",
   "message.copy_label": "कॉपी करें (टेक्स्ट)",
   "message.edit_label": "संपादित करें (संदेश)",
+  "message.edit_keys": "नई पंक्ति के लिए {newline}, सहेजने के लिए {save}",
   "message.delete_label": "हटाएँ (संदेश)",
   "message.edited": "(संपादित)",
   "message.confirm_delete": "यह संदेश हटाएँ?",
@@ -227,6 +228,8 @@
   "channels.confirm": "चैनल छोड़ें",
 
   "settings.close": "सेटिंग बंद करें",
+  "settings.account": "खाता",
+  "settings.messages": "संदेश",
   "settings.picture": "प्रोफ़ाइल चित्र",
   "settings.picture_change": "चित्र बदलें",
   "settings.picture_remove": "चित्र हटाएँ",
@@ -244,6 +247,8 @@
   "settings.mute_desktop": "डेस्कटॉप सूचनाएँ म्यूट करें",
   "settings.mute_hint": "अपठित संदेशों की गिनती दिखती रहेगी।",
   "settings.reading": "पढ़ना",
+  "settings.editing": "संपादन",
+  "settings.edit_newline": "संपादन करते समय Enter नई पंक्ति जोड़ता है",
   "settings.language": "भाषा",
   "settings.system_default": "सिस्टम डिफ़ॉल्ट",
   "settings.links": "ब्राउज़र साइन-इन",
@@ -260,6 +265,7 @@
   "settings.updates_check_failed": "अपडेट नहीं जाँचे जा सके।",
   "settings.updates_unavailable": "Piluz की यह कॉपी अपडेट नहीं जाँच सकती।",
   "settings.about": "शॉर्टकट और जानकारी",
+  "settings.about_app": "Piluz के बारे में",
 
   "help.title": "कीबोर्ड शॉर्टकट",
   "help.close": "बंद करें",

@@ -116,6 +116,7 @@
   "message.quote_label": "Παράθεση και απάντηση",
   "message.copy_label": "Αντιγραφή κειμένου",
   "message.edit_label": "Επεξεργασία μηνύματος",
+  "message.edit_keys": "{newline} για νέα γραμμή, {save} για αποθήκευση",
   "message.delete_label": "Διαγραφή μηνύματος",
   "message.edited": "(επεξεργάστηκε)",
   "message.confirm_delete": "Διαγραφή αυτού του μηνύματος;",
@@ -227,6 +228,8 @@
   "channels.confirm": "Αποχώρηση από το κανάλι",
 
   "settings.close": "Κλείσιμο ρυθμίσεων",
+  "settings.account": "Λογαριασμός",
+  "settings.messages": "Μηνύματα",
   "settings.picture": "Εικόνα προφίλ",
   "settings.picture_change": "Αλλαγή εικόνας",
   "settings.picture_remove": "Αφαίρεση εικόνας",
@@ -244,6 +247,8 @@
   "settings.mute_desktop": "Σίγαση ειδοποιήσεων επιφάνειας εργασίας",
   "settings.mute_hint": "Ο αριθμός των μη αναγνωσμένων παραμένει ορατός.",
   "settings.reading": "Ανάγνωση",
+  "settings.editing": "Επεξεργασία",
+  "settings.edit_newline": "Το Enter προσθέτει γραμμή κατά την επεξεργασία",
   "settings.language": "Γλώσσα",
   "settings.system_default": "Προεπιλογή συστήματος",
   "settings.links": "Σύνδεση μέσω προγράμματος περιήγησης",
@@ -260,6 +265,7 @@
   "settings.updates_check_failed": "Δεν ήταν δυνατός ο έλεγχος για ενημερώσεις.",
   "settings.updates_unavailable": "Αυτό το αντίγραφο του Piluz δεν μπορεί να ελέγξει για ενημερώσεις.",
   "settings.about": "Συντομεύσεις και πληροφορίες",
+  "settings.about_app": "Σχετικά με το Piluz",
 
   "help.title": "Συντομεύσεις πληκτρολογίου",
   "help.close": "Κλείσιμο",

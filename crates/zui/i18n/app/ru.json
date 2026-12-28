@@ -116,6 +116,7 @@
   "message.quote_label": "Цитировать и ответить",
   "message.copy_label": "Копировать текст",
   "message.edit_label": "Изменить сообщение",
+  "message.edit_keys": "{newline} для новой строки, {save} для сохранения",
   "message.delete_label": "Удалить сообщение",
   "message.edited": "(изменено)",
   "message.confirm_delete": "Удалить это сообщение?",
@@ -227,6 +228,8 @@
   "channels.confirm": "Покинуть канал",
 
   "settings.close": "Закрыть настройки",
+  "settings.account": "Учётная запись",
+  "settings.messages": "Сообщения",
   "settings.picture": "Фото профиля",
   "settings.picture_change": "Изменить фото",
   "settings.picture_remove": "Удалить фото",
@@ -244,6 +247,8 @@
   "settings.mute_desktop": "Отключить уведомления на рабочем столе",
   "settings.mute_hint": "Счётчики непрочитанных останутся.",
   "settings.reading": "Чтение",
+  "settings.editing": "Редактирование",
+  "settings.edit_newline": "Enter добавляет строку при редактировании",
   "settings.language": "Язык",
   "settings.system_default": "Как в системе",
   "settings.links": "Вход через браузер",
@@ -260,6 +265,7 @@
   "settings.updates_check_failed": "Не удалось проверить обновления.",
   "settings.updates_unavailable": "Эта копия Piluz не может проверять обновления.",
   "settings.about": "Сочетания клавиш и сведения",
+  "settings.about_app": "О Piluz",
 
   "help.title": "Сочетания клавиш",
   "help.close": "Закрыть",

@@ -138,6 +138,8 @@ pub struct AppSettings {
         skip_serializing_if = "Option::is_none"
     )]
     pub dm_list_width: Option<u16>,
+    #[serde(default, deserialize_with = "edit_enter_adds_line_or_default")]
+    pub edit_enter_adds_line: bool,
     #[serde(default, deserialize_with = "or_default")]
     pub update_mode: UpdateMode,
     #[serde(default, deserialize_with = "or_default")]
@@ -167,6 +169,10 @@ fn sidebar_width_or_default<'de, D: Deserializer<'de>>(json: D) -> Result<Option
 
 fn dm_list_width_or_default<'de, D: Deserializer<'de>>(json: D) -> Result<Option<u16>, D::Error> {
     valid_or_default("dm_list_width", "default width", json)
+}
+
+fn edit_enter_adds_line_or_default<'de, D: Deserializer<'de>>(json: D) -> Result<bool, D::Error> {
+    valid_or_default("edit_enter_adds_line", "false", json).map(Option::unwrap_or_default)
 }
 
 fn valid_or_default<'de, D: Deserializer<'de>, T: DeserializeOwned>(
@@ -264,6 +270,7 @@ mod tests {
                 locale: Some("es".to_owned()),
                 sidebar_width: Some(311),
                 dm_list_width: Some(205),
+                edit_enter_adds_line: true,
                 update_mode: UpdateMode::Manual,
                 update_frequency: UpdateFrequency::SevenDays,
                 last_update_check_unix: Some(1_798_150_343),
@@ -343,6 +350,7 @@ mod tests {
             locale: Some("es".to_owned()),
             sidebar_width: Some(311),
             dm_list_width: Some(205),
+            edit_enter_adds_line: true,
             ..AppSettings::default()
         };
         let load_with = |key: &str, invalid: &str| -> Result<AppSettings, StoreError> {
@@ -368,6 +376,14 @@ mod tests {
             ..saved.clone()
         };
         assert_eq!(load_with("locale", "5")?, expected);
+        for invalid in ["1", "\"true\"", "[true]", "null"] {
+            let expected = AppSettings {
+                edit_enter_adds_line: false,
+                ..saved.clone()
+            };
+            let loaded = load_with("edit_enter_adds_line", invalid)?;
+            assert_eq!(loaded, expected, "{invalid}");
+        }
         for (valid, width) in [("0", 0), ("65535", u16::MAX)] {
             assert_eq!(
                 load_with("sidebar_width", valid)?.sidebar_width,

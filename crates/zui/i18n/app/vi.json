@@ -116,6 +116,7 @@
   "message.quote_label": "Trích dẫn và trả lời",
   "message.copy_label": "Sao chép văn bản",
   "message.edit_label": "Sửa tin nhắn",
+  "message.edit_keys": "{newline} để xuống dòng, {save} để lưu",
   "message.delete_label": "Xóa tin nhắn",
   "message.edited": "(đã sửa)",
   "message.confirm_delete": "Xóa tin nhắn này?",
@@ -227,6 +228,8 @@
   "channels.confirm": "Rời kênh",
 
   "settings.close": "Đóng cài đặt",
+  "settings.account": "Tài khoản",
+  "settings.messages": "Tin nhắn",
   "settings.picture": "Ảnh hồ sơ",
   "settings.picture_change": "Đổi ảnh",
   "settings.picture_remove": "Xóa ảnh",
@@ -244,6 +247,8 @@
   "settings.mute_desktop": "Tắt thông báo trên máy tính",
   "settings.mute_hint": "Số tin nhắn chưa đọc vẫn hiển thị.",
   "settings.reading": "Đọc tin",
+  "settings.editing": "Chỉnh sửa",
+  "settings.edit_newline": "Enter xuống dòng khi chỉnh sửa",
   "settings.language": "Ngôn ngữ",
   "settings.system_default": "Mặc định của hệ thống",
   "settings.links": "Đăng nhập bằng trình duyệt",
@@ -260,6 +265,7 @@
   "settings.updates_check_failed": "Không thể kiểm tra bản cập nhật.",
   "settings.updates_unavailable": "Bản sao Piluz này không thể kiểm tra bản cập nhật.",
   "settings.about": "Phím tắt và giới thiệu",
+  "settings.about_app": "Giới thiệu về Piluz",
 
   "help.title": "Phím tắt",
   "help.close": "Đóng",

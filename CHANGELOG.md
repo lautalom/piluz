@@ -4,8 +4,13 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Added
+
+- Settings: choose what Enter does while you edit a message. It saves, as before, or it adds a line, as in the message field, and then Ctrl+Enter (Cmd+Enter on macOS) saves.
+
 ### Changed
 
+- Settings has a sidebar with Account, Messages, Notifications, Language, and About Piluz, and shows one of them at a time. In a narrow window they are above the settings.
 - A profile picture can be as large as the Organization's server allows. The limit was always 5 MiB before, whatever the server said.
 
 ### Fixed

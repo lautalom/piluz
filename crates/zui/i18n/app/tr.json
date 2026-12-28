@@ -116,6 +116,7 @@
   "message.quote_label": "Alıntıla ve yanıtla",
   "message.copy_label": "Kopyala (metin)",
   "message.edit_label": "Düzenle (mesaj)",
+  "message.edit_keys": "Yeni satır için {newline}, kaydetmek için {save}",
   "message.delete_label": "Sil (mesaj)",
   "message.edited": "(düzenlendi)",
   "message.confirm_delete": "Bu mesaj silinsin mi?",
@@ -227,6 +228,8 @@
   "channels.confirm": "Kanaldan ayrıl",
 
   "settings.close": "Ayarları kapat",
+  "settings.account": "Hesap",
+  "settings.messages": "Mesajlar",
   "settings.picture": "Profil resmi",
   "settings.picture_change": "Resmi değiştir",
   "settings.picture_remove": "Resmi kaldır",
@@ -244,6 +247,8 @@
   "settings.mute_desktop": "Masaüstü bildirimlerini sessize al",
   "settings.mute_hint": "Okunmamış sayıları görünmeye devam eder.",
   "settings.reading": "Okuma",
+  "settings.editing": "Düzenleme",
+  "settings.edit_newline": "Düzenlerken Enter yeni satır ekler",
   "settings.language": "Dil",
   "settings.system_default": "Sistem varsayılanı",
   "settings.links": "Tarayıcıyla giriş",
@@ -260,6 +265,7 @@
   "settings.updates_check_failed": "Güncellemeler denetlenemedi.",
   "settings.updates_unavailable": "Bu Piluz kopyası güncellemeleri denetleyemez.",
   "settings.about": "Kısayollar ve hakkında",
+  "settings.about_app": "Piluz hakkında",
 
   "help.title": "Klavye kısayolları",
   "help.close": "Kapat",

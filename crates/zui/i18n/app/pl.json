@@ -116,6 +116,7 @@
   "message.quote_label": "Cytuj i odpowiedz",
   "message.copy_label": "Kopiuj tekst",
   "message.edit_label": "Edytuj wiadomość",
+  "message.edit_keys": "{newline}, aby dodać nowy wiersz, {save}, aby zapisać",
   "message.delete_label": "Usuń wiadomość",
   "message.edited": "(edytowano)",
   "message.confirm_delete": "Usunąć tę wiadomość?",
@@ -227,6 +228,8 @@
   "channels.confirm": "Opuść kanał",
 
   "settings.close": "Zamknij ustawienia",
+  "settings.account": "Konto",
+  "settings.messages": "Wiadomości",
   "settings.picture": "Zdjęcie profilowe",
   "settings.picture_change": "Zmień zdjęcie",
   "settings.picture_remove": "Usuń zdjęcie",
@@ -244,6 +247,8 @@
   "settings.mute_desktop": "Wycisz powiadomienia na pulpicie",
   "settings.mute_hint": "Liczniki nieprzeczytanych pozostają widoczne.",
   "settings.reading": "Czytanie",
+  "settings.editing": "Edycja",
+  "settings.edit_newline": "Enter dodaje wiersz podczas edycji",
   "settings.language": "Język",
   "settings.system_default": "Domyślny systemu",
   "settings.links": "Logowanie w przeglądarce",
@@ -260,6 +265,7 @@
   "settings.updates_check_failed": "Nie udało się sprawdzić aktualizacji.",
   "settings.updates_unavailable": "Ta kopia Piluz nie może sprawdzać aktualizacji.",
   "settings.about": "Skróty i informacje",
+  "settings.about_app": "O programie Piluz",
 
   "help.title": "Skróty klawiszowe",
   "help.close": "Zamknij",

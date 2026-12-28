@@ -116,6 +116,7 @@
   "message.quote_label": "Citer et répondre",
   "message.copy_label": "Copier le texte",
   "message.edit_label": "Modifier le message",
+  "message.edit_keys": "{newline} pour une nouvelle ligne, {save} pour enregistrer",
   "message.delete_label": "Supprimer le message",
   "message.edited": "(modifié)",
   "message.confirm_delete": "Supprimer ce message ?",
@@ -227,6 +228,8 @@
   "channels.confirm": "Quitter le canal",
 
   "settings.close": "Fermer les paramètres",
+  "settings.account": "Compte",
+  "settings.messages": "Messages",
   "settings.picture": "Photo de profil",
   "settings.picture_change": "Changer la photo",
   "settings.picture_remove": "Retirer la photo",
@@ -244,6 +247,8 @@
   "settings.mute_desktop": "Désactiver les notifications de bureau",
   "settings.mute_hint": "Le nombre de messages non lus reste affiché.",
   "settings.reading": "Lecture",
+  "settings.editing": "Modification",
+  "settings.edit_newline": "Entrée ajoute une ligne lors de la modification",
   "settings.language": "Langue",
   "settings.system_default": "Langue du système",
   "settings.links": "Connexion par navigateur",
@@ -260,6 +265,7 @@
   "settings.updates_check_failed": "Impossible de rechercher des mises à jour.",
   "settings.updates_unavailable": "Cette copie de Piluz ne peut pas rechercher de mises à jour.",
   "settings.about": "Raccourcis et à propos",
+  "settings.about_app": "À propos de Piluz",
 
   "help.title": "Raccourcis clavier",
   "help.close": "Fermer",

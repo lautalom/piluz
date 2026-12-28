@@ -116,6 +116,7 @@
   "message.quote_label": "引用して返信",
   "message.copy_label": "コピー（テキスト）",
   "message.edit_label": "編集（メッセージ）",
+  "message.edit_keys": "{newline} で改行、{save} で保存",
   "message.delete_label": "削除（メッセージ）",
   "message.edited": "（編集済み）",
   "message.confirm_delete": "このメッセージを削除しますか？",
@@ -227,6 +228,8 @@
   "channels.confirm": "チャンネルから退出",
 
   "settings.close": "設定を閉じる",
+  "settings.account": "アカウント",
+  "settings.messages": "メッセージ",
   "settings.picture": "プロフィール画像",
   "settings.picture_change": "画像を変更",
   "settings.picture_remove": "画像を削除",
@@ -244,6 +247,8 @@
   "settings.mute_desktop": "デスクトップ通知をミュート",
   "settings.mute_hint": "未読数は引き続き表示されます。",
   "settings.reading": "既読",
+  "settings.editing": "編集",
+  "settings.edit_newline": "編集中は Enter で改行",
   "settings.language": "言語",
   "settings.system_default": "システムの既定",
   "settings.links": "ブラウザーでのサインイン",
@@ -260,6 +265,7 @@
   "settings.updates_check_failed": "アップデートを確認できませんでした。",
   "settings.updates_unavailable": "この Piluz はアップデートを確認できません。",
   "settings.about": "ショートカットとアプリ情報",
+  "settings.about_app": "Piluz について",
 
   "help.title": "キーボードショートカット",
   "help.close": "閉じる",

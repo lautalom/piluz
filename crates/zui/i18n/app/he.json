@@ -116,6 +116,7 @@
   "message.quote_label": "ציטוט ותשובה",
   "message.copy_label": "העתקה של הטקסט",
   "message.edit_label": "עריכה של ההודעה",
+  "message.edit_keys": "{newline} לשורה חדשה, {save} לשמירה",
   "message.delete_label": "מחיקה של ההודעה",
   "message.edited": "(נערכה)",
   "message.confirm_delete": "למחוק את ההודעה הזו?",
@@ -227,6 +228,8 @@
   "channels.confirm": "עזיבת הערוץ",
 
   "settings.close": "סגירת ההגדרות",
+  "settings.account": "חשבון",
+  "settings.messages": "הודעות",
   "settings.picture": "תמונת פרופיל",
   "settings.picture_change": "שינוי תמונה",
   "settings.picture_remove": "הסרת תמונה",
@@ -244,6 +247,8 @@
   "settings.mute_desktop": "השתקת התראות בשולחן העבודה",
   "settings.mute_hint": "מספר ההודעות שלא נקראו נשאר מוצג.",
   "settings.reading": "קריאה",
+  "settings.editing": "עריכה",
+  "settings.edit_newline": "מקש Enter מוסיף שורה בעריכה",
   "settings.language": "שפה",
   "settings.system_default": "ברירת המחדל של המערכת",
   "settings.links": "כניסה דרך הדפדפן",
@@ -260,6 +265,7 @@
   "settings.updates_check_failed": "לא ניתן לחפש עדכונים.",
   "settings.updates_unavailable": "העותק הזה של Piluz לא יכול לחפש עדכונים.",
   "settings.about": "קיצורים ומידע",
+  "settings.about_app": "מידע על Piluz",
 
   "help.title": "קיצורי מקלדת",
   "help.close": "סגירה",
