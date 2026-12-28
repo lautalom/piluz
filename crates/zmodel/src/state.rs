@@ -29,6 +29,8 @@ pub const DEFAULT_TYPING_EXPIRY_MS: u64 = 15_000;
 /// Upload limit when `/register` does not send `max_file_upload_size_mib`.
 pub const DEFAULT_MAX_FILE_UPLOAD_SIZE_MIB: u64 = 25;
 
+pub const DEFAULT_MAX_AVATAR_FILE_SIZE_MIB: u64 = 5;
+
 /// Minimum gap between repeated typing `start` notifications when `/register` does not send
 /// `server_typing_started_wait_period_milliseconds`. Zulip's default is 10 seconds.
 pub const DEFAULT_TYPING_STARTED_WAIT_MS: u64 = 10_000;
@@ -1071,6 +1073,7 @@ pub struct AccountState {
     /// [`AccountState::set_custom_emoji`].
     pub custom_emoji: Vec<CustomEmoji>,
     pub max_file_upload_size_mib: u64,
+    pub max_avatar_file_size_mib: u64,
     /// From `server_typing_started_wait_period_milliseconds`, else
     /// [`DEFAULT_TYPING_STARTED_WAIT_MS`].
     pub typing_started_wait_ms: u64,
@@ -1088,6 +1091,7 @@ pub struct AccountState {
     pub new_topics_opened: u64,
     pub editing: Option<EditMessageState>,
     pub upload_state: UploadState,
+    pub upload_target_moved: Option<(DraftKey, DraftKey)>,
     /// Only administrators may change profile pictures: `realm_avatar_changes_disabled`, false
     /// until the server says otherwise.
     pub avatar_changes_disabled: bool,
@@ -1182,6 +1186,7 @@ impl fmt::Debug for AccountState {
             typing,
             custom_emoji,
             max_file_upload_size_mib,
+            max_avatar_file_size_mib,
             typing_started_wait_ms,
             typing_stopped_wait_ms,
             new_topic_names,
@@ -1189,6 +1194,7 @@ impl fmt::Debug for AccountState {
             new_topics_opened,
             editing,
             upload_state,
+            upload_target_moved => "upload_target_moved": upload_target_moved.is_some(),
             avatar_changes_disabled,
             avatar_update_state,
             write_error,
@@ -1256,6 +1262,7 @@ impl AccountState {
             typing: BTreeMap::new(),
             custom_emoji: Vec::new(),
             max_file_upload_size_mib: DEFAULT_MAX_FILE_UPLOAD_SIZE_MIB,
+            max_avatar_file_size_mib: DEFAULT_MAX_AVATAR_FILE_SIZE_MIB,
             typing_started_wait_ms: DEFAULT_TYPING_STARTED_WAIT_MS,
             typing_stopped_wait_ms: DEFAULT_TYPING_STOPPED_WAIT_MS,
             new_topic_names: BTreeMap::new(),
@@ -1263,6 +1270,7 @@ impl AccountState {
             new_topics_opened: 0,
             editing: None,
             upload_state: UploadState::Idle,
+            upload_target_moved: None,
             avatar_changes_disabled: false,
             avatar_update_state: AvatarUpdateState::Idle,
             write_error: None,
@@ -1564,6 +1572,9 @@ impl AccountState {
         }
         if let Some(mib) = reg.max_file_upload_size_mib.filter(|n| *n > 0) {
             self.max_file_upload_size_mib = mib;
+        }
+        if let Some(mib) = reg.max_avatar_file_size_mib.filter(|n| *n > 0) {
+            self.max_avatar_file_size_mib = mib;
         }
         if let Some(emoji) = &reg.realm_emoji {
             self.set_custom_emoji(emoji.values().cloned().map(CustomEmoji::from).collect());

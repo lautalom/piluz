@@ -236,7 +236,7 @@
   "settings.picture_disabled": "Bu kuruluş profil resimlerinin değiştirilmesine izin vermiyor.",
   "settings.picture_no_connection": "Resim güncellenemedi. Bağlantınızı kontrol edip tekrar deneyin.",
   "settings.picture_unreadable": "Seçilen dosya okunamadı.",
-  "settings.picture_too_large": "Resim 5 MiB sınırından büyük.",
+  "settings.picture_too_large": "Resim {limit} MiB sınırından büyük.",
   "settings.picture_unsupported": "PNG, JPEG, GIF veya WebP biçiminde bir resim seçin.",
   "settings.picture_failed": "Resim güncellenemedi: {reason}",
   "settings.picture_no_picker": "Dosya seçici açılamadı.",

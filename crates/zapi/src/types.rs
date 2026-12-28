@@ -347,6 +347,8 @@ pub struct RegisterResponse {
     pub user_id: Option<u64>,
     #[serde(default)]
     pub max_file_upload_size_mib: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub max_avatar_file_size_mib: Option<u64>,
     /// Requested with the `recent_private_conversations` event type. Absent or `null` when
     /// the server did not send it.
     #[serde(default)]
@@ -426,6 +428,7 @@ impl fmt::Debug for RegisterResponse {
             realm_name,
             user_id,
             max_file_upload_size_mib,
+            max_avatar_file_size_mib,
             recent_private_conversations,
             server_typing_started_expiry_period_milliseconds,
             server_typing_stopped_wait_period_milliseconds,

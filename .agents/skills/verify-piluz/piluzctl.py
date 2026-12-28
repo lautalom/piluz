@@ -27,6 +27,10 @@ COMPOSER = {"role": "textbox", "label": "Message"}
 TOPIC_NAME = {"role": "textbox", "label": "Topic name"}
 HELP = {"role": "dialog", "label": "Keyboard shortcuts"}
 SUPPORTED_SMALL_WINDOWS = ((941, 508), (461, 508))
+CONNECTION_TROUBLE = {"key": "status-bar"}
+QUEUED_OFFLINE = "Queued (offline)"
+WAIT_FOR_OFFLINE_SECONDS = 20
+WAIT_FOR_DELIVERY_SECONDS = 90
 
 
 class InspectError(Exception):
@@ -171,6 +175,32 @@ def newest_source_mtime():
     return newest
 
 
+def start_zmock(run_dir, port):
+    return subprocess.Popen(
+        [str(ZMOCK), "serve", "--addr", f"127.0.0.1:{port}", "--username", EMAIL,
+         "--password", "unused-by-api-key-sign-in", "--api-key", API_KEY],
+        stdout=open(Path(run_dir) / "zmock.log", "a"), stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+
+
+def stop_server(state):
+    stop(state["zmock_pid"], f"127.0.0.1:{state['port']}")
+
+
+def restart_server(state):
+    state["zmock_pid"] = start_zmock(state["run_dir"], state["port"]).pid
+    STATE.write_text(json.dumps(state, indent=2))
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            server_get(state, "/api/v1/server_settings")
+            return
+        except OSError:
+            time.sleep(0.2)
+    raise InspectError("zmock did not answer within 10s of its restart")
+
+
 def start(settings=None):
     if STATE.exists():
         fail("an instance is already recorded; run `piluzctl.py down` first")
@@ -185,11 +215,7 @@ def start(settings=None):
     if settings is not None:
         (run_dir / "data").mkdir()
         (run_dir / "data" / "settings.json").write_text(json.dumps(settings))
-    zmock = subprocess.Popen(
-        [str(ZMOCK), "serve", "--addr", f"127.0.0.1:{port}", "--username", EMAIL,
-         "--password", "unused-by-api-key-sign-in", "--api-key", API_KEY],
-        stdout=open(run_dir / "zmock.log", "w"), stderr=subprocess.STDOUT, start_new_session=True,
-    )
+    zmock = start_zmock(run_dir, port)
     env = dict(os.environ, RUNE_CREDENTIALS="memory", PILUZ_DATA_DIR=str(run_dir / "data"),
                PILUZ_LOG="debug")
     piluz = subprocess.Popen(
@@ -338,6 +364,16 @@ def cmd_server_messages(args):
     print(path)
 
 
+def cmd_server(args):
+    state = load_state()
+    if args.action == "stop":
+        stop_server(state)
+        print("zmock stopped; the app goes offline within a few seconds")
+    else:
+        restart_server(state)
+        print("zmock is back on the same port with its seed data only")
+
+
 def cmd_call(args):
     print(json.dumps(rpc(load_state(), args.method, json.loads(args.params)), indent=2))
 
@@ -362,7 +398,7 @@ def stop_instance():
         except (OSError, InspectError):
             pass
     stop(state["piluz_pid"], state["socket"])
-    stop(state["zmock_pid"], f"127.0.0.1:{state['port']}")
+    stop_server(state)
     run_dir = Path(state["run_dir"])
     for log in ("piluz.log", "zmock.log"):
         if (run_dir / log).exists():
@@ -392,6 +428,16 @@ def wait_gone(state, query, timeout=5):
             return
         time.sleep(0.2)
     raise InspectError(f"{query} is still showing after {timeout}s")
+
+
+def tap_until_gone(state, query, attempts=3):
+    for _ in range(attempts):
+        tap(state, query)
+        try:
+            return wait_gone(state, query, 2)
+        except InspectError:
+            pass
+    raise InspectError(f"{query} is still showing after {attempts} taps")
 
 
 def open_topic(state):
@@ -522,8 +568,50 @@ def check_settings(_state):
     return "an invalid sidebar_width kept the saved language and logged a warn with the value"
 
 
+def check_offline(state):
+    stamp = time.strftime("%H%M%S")
+    first, second = f"offline first {stamp}", f"offline second {stamp}"
+    queued = {"within": "messages", "text": QUEUED_OFFLINE, "nth": 0}
+    cancel_second = {"role": "button", "label": f"Cancel, {second}"}
+    tap(state, {"within": "sidebar-lists", "role": "button", "label": "welcome"})
+    wait_for(state, {"key": "heading", "within": "conversation-header", "label": "welcome"}, 10)
+    expect(not find(state, CONNECTION_TROUBLE).get("matched"),
+           "the status bar reports connection trouble before the server was stopped")
+    stop_server(state)
+    try:
+        wait_for(state, CONNECTION_TROUBLE, WAIT_FOR_OFFLINE_SECONDS)
+        for text in (first, second):
+            fill(state, COMPOSER, text)
+            press(state, "Enter", cmd=True)
+            wait_for(state, {"within": "messages", "text": text}, 10)
+            expect(composer_text(state) == "",
+                   f"the composer still holds {composer_text(state)!r} after {text!r} was submitted")
+        wait_for(state, queued, WAIT_FOR_OFFLINE_SECONDS)
+        snap(state, "check-offline-queued")
+        tap_until_gone(state, cancel_second)
+        expect(composer_text(state) == second,
+               f"Cancel left {composer_text(state)!r} in the composer, expected {second!r}")
+        tap(state, COMPOSER)
+        press(state, "Enter", cmd=True)
+        wait_for(state, cancel_second, 10)
+    finally:
+        restart_server(state)
+    wait_gone(state, {"within": "messages", "role": "button", "label": f"Cancel, {first}"},
+              WAIT_FOR_DELIVERY_SECONDS)
+    wait_gone(state, cancel_second, WAIT_FOR_DELIVERY_SECONDS)
+    for text in (first, second):
+        wait_for(state, {"within": "messages", "text": text}, 10)
+    after, _ = server_messages(state, "check-offline-after")
+    arrived = [row["content"] for row in after if stamp in row["content"]]
+    expect(arrived == [f"<p>{first}</p>", f"<p>{second}</p>"],
+           f"the restarted server holds {arrived}, expected the two messages once each, in order")
+    snap(state, "check-offline-delivered")
+    return ("two messages written offline were queued, Cancel returned one to the composer, "
+            "and after the reconnect the server holds both once, in order")
+
+
 CHECKS = {"settings": check_settings, "signin": check_signin, "send": check_send,
-          "new-topic": check_new_topic, "help": check_help}
+          "new-topic": check_new_topic, "help": check_help, "offline": check_offline}
 
 
 def run_check(name, state):
@@ -544,7 +632,7 @@ def cmd_check(args):
     try:
         signed_in = run_check("signin", state)
         results.append(signed_in)
-        for name in ("send", "new-topic", "help"):
+        for name in ("send", "new-topic", "help", "offline"):
             results.append(signed_in and run_check(name, state))
     finally:
         evidence = stop_instance()["evidence"]
@@ -583,6 +671,9 @@ def main():
     commands.add_parser("tree", help="save the labelled elements").add_argument("name")
     commands.add_parser(
         "server-messages", help="save what zmock holds, read over its API").add_argument("name")
+    commands.add_parser(
+        "server", help="stop zmock to take the app offline, or start it again on the same port"
+    ).add_argument("action", choices=["stop", "start"])
     call_parser = commands.add_parser("call", help="send a raw rune-inspect method")
     call_parser.add_argument("method")
     call_parser.add_argument("params", nargs="?", default="{}")

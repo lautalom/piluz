@@ -236,7 +236,7 @@
   "settings.picture_disabled": "이 조직에서는 프로필 사진을 변경할 수 없습니다.",
   "settings.picture_no_connection": "사진을 업데이트할 수 없습니다. 연결을 확인하고 다시 시도하세요.",
   "settings.picture_unreadable": "선택한 파일을 읽을 수 없습니다.",
-  "settings.picture_too_large": "사진이 5 MiB보다 큽니다.",
+  "settings.picture_too_large": "사진이 {limit} MiB보다 큽니다.",
   "settings.picture_unsupported": "PNG, JPEG, GIF 또는 WebP 사진을 선택하세요.",
   "settings.picture_failed": "사진을 업데이트할 수 없습니다: {reason}",
   "settings.picture_no_picker": "파일 선택기를 열 수 없습니다.",

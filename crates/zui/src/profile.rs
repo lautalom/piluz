@@ -35,6 +35,7 @@ pub struct ProfileView {
     /// The Organization does not let its users change their picture.
     pub changes_disabled: bool,
     pub update: AvatarUpdateState,
+    pub max_picture_mib: u64,
 }
 
 impl fmt::Debug for ProfileView {
@@ -66,6 +67,7 @@ impl PiluzViewState {
             has_custom_picture: acct.has_custom_avatar(),
             changes_disabled: acct.avatar_changes_disabled,
             update: acct.avatar_update_state.clone(),
+            max_picture_mib: acct.max_avatar_file_size_mib,
         }
     }
 }
@@ -105,11 +107,13 @@ fn choose_picture<S: HasViewState>(s: &mut S, tx: &mut Tx) {
 }
 
 /// Why the last change did not happen.
-fn failure(tr: Tr, error: &AvatarError) -> String {
+fn failure(tr: Tr, error: &AvatarError, max_picture_mib: u64) -> String {
     match error {
         AvatarError::Offline => t!(tr, "settings.picture_no_connection").to_owned(),
         AvatarError::Unreadable => t!(tr, "settings.picture_unreadable").to_owned(),
-        AvatarError::TooLarge => t!(tr, "settings.picture_too_large").to_owned(),
+        AvatarError::TooLarge => {
+            t!(tr, "settings.picture_too_large", limit = max_picture_mib).to_string()
+        }
         AvatarError::Unsupported => t!(tr, "settings.picture_unsupported").to_owned(),
         AvatarError::Request(reason) => {
             t!(tr, "settings.picture_failed", reason = reason.as_str()).to_string()
@@ -139,7 +143,7 @@ pub(crate) fn picture<S: HasViewState>(
         _ if v.picture_picker_failed => Some(t!(tr, "settings.picture_no_picker").to_owned()),
         // The note says it already.
         AvatarUpdateState::Failed(AvatarError::Offline) if offline => None,
-        AvatarUpdateState::Failed(error) => Some(failure(tr, error)),
+        AvatarUpdateState::Failed(error) => Some(failure(tr, error, profile.max_picture_mib)),
         AvatarUpdateState::Idle | AvatarUpdateState::Updating => None,
     };
     let button = |key: &'static str, label: &str| {

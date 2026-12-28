@@ -236,7 +236,7 @@
   "settings.picture_disabled": "لا تسمح هذه المؤسسة بتغيير صور الملفات الشخصية.",
   "settings.picture_no_connection": "تعذّر تحديث الصورة. تحقق من اتصالك وحاول مجددًا.",
   "settings.picture_unreadable": "تعذّرت قراءة الملف المحدد.",
-  "settings.picture_too_large": "حجم الصورة أكبر من 5 MiB.",
+  "settings.picture_too_large": "حجم الصورة أكبر من {limit} MiB.",
   "settings.picture_unsupported": "اختر صورة بتنسيق PNG أو JPEG أو GIF أو WebP.",
   "settings.picture_failed": "تعذّر تحديث الصورة: {reason}",
   "settings.picture_no_picker": "تعذّر فتح نافذة اختيار الملفات.",

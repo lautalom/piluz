@@ -236,7 +236,7 @@
   "settings.picture_disabled": "Questa organizzazione non consente di cambiare le immagini del profilo.",
   "settings.picture_no_connection": "Impossibile aggiornare l’immagine. Controlla la connessione e riprova.",
   "settings.picture_unreadable": "Impossibile leggere il file selezionato.",
-  "settings.picture_too_large": "L’immagine supera i 5 MiB.",
+  "settings.picture_too_large": "L’immagine supera i {limit} MiB.",
   "settings.picture_unsupported": "Scegli un’immagine PNG, JPEG, GIF o WebP.",
   "settings.picture_failed": "Impossibile aggiornare l’immagine: {reason}",
   "settings.picture_no_picker": "Impossibile aprire il selettore di file.",
