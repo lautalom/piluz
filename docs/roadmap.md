@@ -101,6 +101,7 @@ Queued ahead of the remaining desired features below:
 - **Incremental recent-activity DM loading and typo-tolerant DM search**: load and display Direct Messages incrementally by recent activity instead of loading all DMs upfront, and support searching DMs (in both the DM Inbox and the DM picker) with typo-tolerant close-match ranking alongside accent folding.
 - **Immediate `?` keybindings overlay with `q` / `Escape` close**: ensure pressing `?` outside text inputs opens the keybindings reference immediately across keyboard layouts, and wire both `q` and `Escape` to close it.
 - **Multiline Enter in composer with Ctrl/Cmd+Enter send and Send tooltip**: make plain Enter insert a newline in the message composer for multi-line formatting (keeping Enter for autocomplete selection when open), bind Ctrl+Enter (Cmd+Enter on macOS) to send, and show the send keybinding on hover over the Send button.
+- **Resizable lateral sidebar and DM list with drag-line preview**: allow dragging the edge of the lateral sidebar (channels, topics, people) and the DM list pane to resize them; show a moving vertical guide line while the mouse button is held, re-render the pane's subcomponents to the new width on release (persisting the widths), and clip/truncate text that does not fit without wrapping.
 
 ## Desired features
 
