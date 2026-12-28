@@ -7,8 +7,11 @@
 use std::ffi::OsString;
 use std::sync::Arc;
 
-use app::{AppHost, RuneUrlSchemeController, UPDATE_CHANNEL};
-use rune::{App, AppSpec, Chrome, ColorScheme, Tx, Waker};
+use app::{APP_TITLE, AppHost, RuneUrlSchemeController, UPDATE_CHANNEL, WindowRequest};
+use rune::{App, AppSpec, Chrome, ColorScheme, SharedWindowSpec, Tx, Waker};
+
+/// The size a window opens with, in points.
+const WINDOW_SIZE: (f32, f32) = (1024.0, 680.0);
 
 /// Wires math to the window, then starts sync, image decoding, notification clicks and
 /// replies, `piluz://` registration, and the update checks, except in scripted scenes and headless
@@ -29,10 +32,13 @@ fn setup(host: &mut AppHost, waker: Waker) {
 }
 
 /// A link the OS opened with the app. `url` can hold a sign-in secret, so it is never logged.
-fn on_open_url(host: &mut AppHost, url: &str, _tx: &mut Tx) {
-    if host.handle_incoming_url(url) && !host.offline_scene && !rune::is_headless() {
+fn on_open_url(host: &mut AppHost, url: &str, tx: &mut Tx) {
+    let opened = host.handle_incoming_url(url) && !host.offline_scene && !rune::is_headless();
+    // `bring_to_front` raises the main window.
+    if opened && !host.focuses_secondary_window() {
         zplatform::bring_to_front();
     }
+    run_window_requests(host, tx);
 }
 
 /// Whether `args` holds the flag `name`, alone or as `name=value`.
@@ -137,6 +143,10 @@ fn poll(host: &mut AppHost, _now: f64, tx: &mut Tx) -> bool {
     // Both run every time: `poll_math` also flushes renders a full queue held back.
     let host_changed = host.poll_once();
     let math_changed = host.poll_math();
+    run_window_requests(host, tx);
+    if let Some(title) = host.take_new_title() {
+        tx.set_title(title);
+    }
     // An image in the row across the top edge of the list changed size. The row below it is held
     // where it is, and at once: held while the image grows, it would move with the next scroll.
     if let Some(row) = host.view.take_scroll_anchor() {
@@ -160,12 +170,46 @@ fn poll(host: &mut AppHost, _now: f64, tx: &mut Tx) -> bool {
     host_changed || math_changed
 }
 
+/// Opens and focuses the windows the host asked for.
+fn run_window_requests(host: &mut AppHost, tx: &mut Tx) {
+    for request in host.take_window_requests() {
+        match request {
+            WindowRequest::Open { key, title } => {
+                let handle = tx.open_shared_window(organization_window(&key, title));
+                host.window_opened(&key, handle);
+            }
+            WindowRequest::Focus(key) => tx.focus_window(key),
+        }
+    }
+}
+
+/// The window of one Organization. It shares the host with the main window and runs the same view
+/// and poll, each time with its own state (see [`AppHost::enter_window`]).
+fn organization_window(key: &str, title: String) -> SharedWindowSpec<AppHost> {
+    SharedWindowSpec::new(key, title, WINDOW_SIZE, app::view)
+        .poll(poll)
+        .chrome(window_chrome())
+        .color_scheme(ColorScheme::Dark)
+        .on_open_failed(|_host, reason, _tx| {
+            tracing::warn!(error = %reason, "could not open an organization's window");
+        })
+        .on_close(on_window_close)
+}
+
+/// An Organization's window closed, or did not open. The host and the main window go on.
+fn on_window_close(host: &mut AppHost, tx: &mut Tx) {
+    if let Some(key) = tx.window_key().map(ToOwned::to_owned) {
+        host.window_closed(&key);
+    }
+}
+
 /// Rune ends a quit with `_exit`, which runs no destructor, so [`AppHost`]'s `Drop` is not reached.
 fn on_quit(host: &mut AppHost, _tx: &mut Tx) {
     host.shutdown();
 }
 
-/// The window settings and hooks of the main window.
+/// The window settings and hooks of the main window, and the hooks that give each window its own
+/// state for its turns.
 fn configure(app: App<AppHost>) -> App<AppHost> {
     app.app_id(zplatform::APP_IDENTITY_ID)
         .chrome(window_chrome())
@@ -173,6 +217,7 @@ fn configure(app: App<AppHost>) -> App<AppHost> {
         .centered()
         .on_open_url(on_open_url)
         .on_quit(on_quit)
+        .turn_scope_with_key(AppHost::enter_window, |host, _key| host.leave_window())
 }
 
 /// A standard titled window. By default Rune draws the app under a transparent macOS titlebar,
@@ -293,7 +338,7 @@ fn main() {
         scenes,
         setup: Some(setup),
         poll: Some(poll),
-        ..AppSpec::new("Piluz", (1024.0, 680.0), initial_host, app::view)
+        ..AppSpec::new(APP_TITLE, WINDOW_SIZE, initial_host, app::view)
     };
     let app = configure(App::new(spec));
     // On macOS this would replace the Dock icon that Piluz.app takes from its .icns.
@@ -319,9 +364,10 @@ fn main() {
 mod tests {
     use std::time::{Duration, Instant};
 
+    use app::MAIN_WINDOW;
     use rune::{Env, Key, KeyEvent, Runtime};
     use zmock::{FEATURE_LEVEL_13_5, Fault, MockConfig, MockServer};
-    use zmodel::{ActiveView, ConnectionState, MessageId};
+    use zmodel::{AccountId, ActiveView, ConnectionState, ConversationKey, MessageId, UiAction};
 
     use super::*;
 
@@ -1094,6 +1140,527 @@ mod tests {
             Some(&b"for the first Organization"[..])
         );
         assert_eq!(fetch(&servers[1]), None);
+        Ok(())
+    }
+
+    /// Two Organizations on their own mock servers, signed in and online, in a window that can
+    /// open others.
+    struct Organizations {
+        rt: tokio::runtime::Runtime,
+        ui: Window,
+        servers: Vec<MockServer>,
+        ids: Vec<AccountId>,
+        notifier: zplatform::MemoryNotifier,
+        log: Log,
+        _log_guard: tracing::subscriber::DefaultGuard,
+        _data: tempfile::TempDir,
+    }
+
+    /// A round of the main window, then one of each Organization's window.
+    fn turn_all(ui: &mut Window) {
+        turn(ui);
+        let keys: Vec<String> = ui
+            .shared_window_keys()
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        for key in keys {
+            ui.with_window(&key, turn);
+        }
+    }
+
+    fn wait_for_all(ui: &mut Window, what: &str, done: impl Fn(&mut Window) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done(ui) {
+            assert!(Instant::now() < deadline, "{what}: timed out");
+            turn_all(ui);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// What `f` says of the host during a turn of the window `key`.
+    fn within<T>(ui: &mut Window, key: &str, f: impl FnOnce(&AppHost) -> T) -> Option<T> {
+        ui.with_window(key, |window| {
+            let mut result = None;
+            window.update(|host, _| result = Some(f(host)));
+            result
+        })?
+    }
+
+    /// The messages the view shows, as text.
+    fn texts(host: &AppHost) -> Vec<String> {
+        let messages = &host.view.conversation.messages;
+        messages.iter().map(|m| m.body.plain_text()).collect()
+    }
+
+    fn shows(host: &AppHost, text: &str) -> bool {
+        texts(host).iter().any(|t| t.contains(text))
+    }
+
+    fn send(window: &mut Window, text: &str) {
+        window.settle_all();
+        window.click("composer/body");
+        type_text(window, text);
+        window.settle_all();
+        window.click("composer/controls/send");
+        turn(window);
+    }
+
+    impl Organizations {
+        fn sign_in() -> Result<Self, Box<dyn std::error::Error>> {
+            let rt = tokio::runtime::Runtime::new()?;
+            let data = tempfile::tempdir()?;
+            let notifier = zplatform::MemoryNotifier::new();
+            let secrets = Arc::new(zplatform::MemorySecretStore::new());
+            let mut host = AppHost::new_offline(data.path().to_path_buf(), secrets)
+                .with_notifier(Arc::new(notifier.clone()));
+            host.set_seen_debounce(Duration::from_millis(20));
+            host.start_runtime(Some(Arc::new(|| {})));
+            let (log, guard) = Log::start();
+            let size = (1100.0, 760.0);
+            let spec = AppSpec::new(APP_TITLE, size, AppHost::new_scene, app::view);
+            let mut ui = configure(App::new(spec))
+                .init(move || host)
+                .headless_runtime(size, Env::new(true, 1.0));
+            let mut servers = Vec::new();
+            for (n, name) in ["Zune", "Labs"].into_iter().enumerate() {
+                let mut config = MockConfig::new(FEATURE_LEVEL_13_5);
+                config.poll_wait = Duration::from_millis(200);
+                let (email, api_key) = (config.username.clone(), config.api_key.clone());
+                let server = rt.block_on(MockServer::spawn(config))?;
+                submit_login(&mut ui, server.url().as_str(), email, api_key);
+                wait_for(&mut ui, "sign-in", |ui| {
+                    let accounts = &ui.state.app_state.accounts;
+                    accounts.len() == n + 1
+                        && accounts
+                            .iter()
+                            .all(|a| a.connection == ConnectionState::Connected)
+                        && ui.state.view.active_draft_key().is_some()
+                });
+                // Both servers have the same fixtures. A name tells them apart.
+                ui.state.app_state.accounts[n].realm_name = name.to_owned();
+                servers.push(server);
+            }
+            let accounts = &ui.state.app_state.accounts;
+            let ids: Vec<AccountId> = accounts.iter().map(|a| a.id.clone()).collect();
+            let select = UiAction::SelectAccount(ids[0].clone());
+            ui.state.view.pending_actions.push(select);
+            turn(&mut ui);
+            ui.window_focus(true);
+            turn(&mut ui);
+            Ok(Self {
+                rt,
+                ui,
+                servers,
+                ids,
+                notifier,
+                log,
+                _log_guard: guard,
+                _data: data,
+            })
+        }
+
+        fn key(&self) -> String {
+            app::window_key(&self.ids[1])
+        }
+
+        /// Presses "Open in new window" beside the second Organization, in the main window.
+        fn open_second(&mut self) {
+            self.ui.settle_all();
+            self.ui.click("org-switcher-trigger");
+            turn_all(&mut self.ui);
+            self.ui.settle_all();
+            self.ui
+                .click(&format!("org-switcher-new-window-{}", self.ids[1]));
+            turn_all(&mut self.ui);
+            turn_all(&mut self.ui);
+        }
+
+        /// The Channel and Topic open in the Organization `i`.
+        fn open_topic(&self, i: usize) -> Option<(u64, String)> {
+            let acct = self.ui.state.app_state.account(&self.ids[i])?;
+            match acct.active_conversation.as_ref()? {
+                ConversationKey::ChannelTopic { channel_id, topic } => {
+                    Some((channel_id.0, topic.clone()))
+                }
+                ConversationKey::DirectMessage(_) => None,
+            }
+        }
+
+        /// Has somebody else mention the user where the Organization `i` is open.
+        fn post(&self, i: usize, text: &str) -> Result<MessageId, String> {
+            let (channel, topic) = self.open_topic(i).ok_or("no Topic is open")?;
+            let html = format!("<p>{text}</p>");
+            let id = self.servers[i].post_as(11, "Iago", channel, &topic, &html, &["mentioned"]);
+            Ok(MessageId(id))
+        }
+
+        fn is_read(&self, i: usize, id: MessageId) -> bool {
+            let acct = self.ui.state.app_state.account(&self.ids[i]);
+            let message = acct.and_then(|a| a.messages.get(id));
+            message.is_some_and(|m| m.flags.iter().any(|f| f == "read"))
+        }
+
+        /// Waits until message `id` of the Organization `i` is in the model.
+        fn arrives(&mut self, i: usize, id: MessageId) {
+            let account = self.ids[i].clone();
+            wait_for_all(&mut self.ui, "a posted message", |ui| {
+                let acct = ui.state.app_state.account(&account);
+                acct.is_some_and(|a| a.messages.get(id).is_some())
+            });
+        }
+    }
+
+    #[test]
+    fn a_second_organization_opens_in_its_own_window_once() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut orgs = Organizations::sign_in()?;
+        let key = orgs.key();
+        assert!(orgs.ui.shared_window_keys().is_empty());
+        orgs.open_second();
+        assert_eq!(orgs.ui.shared_window_keys(), [key.as_str()]);
+        let active = |host: &AppHost| host.app_state.active_account.clone();
+        assert_eq!(active(&orgs.ui.state), Some(orgs.ids[0].clone()));
+        assert_eq!(
+            within(&mut orgs.ui, &key, active),
+            Some(Some(orgs.ids[1].clone()))
+        );
+        assert!(!orgs.ui.state.view.show_org_switcher);
+        let shown = orgs.ui.with_window(&key, |w| w.find("composer").is_some());
+        assert_eq!(shown, Some(true));
+
+        // Asked for again, it comes forward.
+        orgs.ui.window_focus(true);
+        assert_eq!(orgs.ui.focused_window_key(), Some(MAIN_WINDOW));
+        orgs.open_second();
+        assert_eq!(orgs.ui.shared_window_keys(), [key.as_str()]);
+        assert_eq!(orgs.ui.focused_window_key(), Some(key.as_str()));
+
+        // So it does when the Organization is chosen in the main window, which stays as it is.
+        orgs.ui.window_focus(true);
+        let select = UiAction::SelectAccount(orgs.ids[1].clone());
+        orgs.ui.state.view.pending_actions.push(select);
+        turn_all(&mut orgs.ui);
+        assert_eq!(orgs.ui.focused_window_key(), Some(key.as_str()));
+        assert_eq!(active(&orgs.ui.state), Some(orgs.ids[0].clone()));
+
+        // Choosing the other one in the second window brings the main window forward.
+        let first = orgs.ids[0].clone();
+        orgs.ui.with_window(&key, |w| {
+            w.update(|host, _| {
+                let select = UiAction::SelectAccount(first);
+                host.view.pending_actions.push(select);
+            });
+            turn(w);
+        });
+        assert_eq!(orgs.ui.focused_window_key(), Some(MAIN_WINDOW));
+        assert_eq!(
+            within(&mut orgs.ui, &key, active),
+            Some(Some(orgs.ids[1].clone()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn both_windows_navigate_type_send_and_update_on_their_own()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut orgs = Organizations::sign_in()?;
+        orgs.open_second();
+        let key = orgs.key();
+
+        // Half-typed text in one window stays out of the other.
+        orgs.ui.settle_all();
+        orgs.ui.click("composer/body");
+        type_text(&mut orgs.ui, "draft in the first");
+        let typed = |host: &AppHost| host.view.composer.body.text.clone();
+        assert_eq!(within(&mut orgs.ui, &key, typed).as_deref(), Some(""));
+        orgs.ui
+            .with_window(&key, |w| send(w, "sent from the second"));
+        assert_eq!(typed(&orgs.ui.state), "draft in the first");
+        wait_for_all(&mut orgs.ui, "the second's message", |ui| {
+            within(ui, &key, |host| shows(host, "sent from the second")) == Some(true)
+        });
+        assert!(!shows(&orgs.ui.state, "sent from the second"));
+        orgs.ui.settle_all();
+        orgs.ui.click("composer/controls/send");
+        wait_for_all(&mut orgs.ui, "the first's message", |ui| {
+            shows(&ui.state, "draft in the first")
+        });
+        assert_eq!(
+            within(&mut orgs.ui, &key, |host| shows(host, "draft in the first")),
+            Some(false)
+        );
+
+        // Messages arrive in both without either being touched.
+        orgs.post(0, "live one")?;
+        orgs.post(1, "live two")?;
+        wait_for_all(&mut orgs.ui, "live messages", |ui| {
+            shows(&ui.state, "live one")
+                && within(ui, &key, |host| shows(host, "live two")) == Some(true)
+        });
+        assert!(!shows(&orgs.ui.state, "live two"));
+
+        // The Inbox in one leaves the other where it was.
+        let inbox =
+            |host: &AppHost| matches!(host.view.active_view, Some(ActiveView::Inbox { .. }));
+        orgs.ui.with_window(&key, |w| {
+            w.settle_all();
+            w.click("view-inbox");
+            turn(w);
+        });
+        assert_eq!(within(&mut orgs.ui, &key, inbox), Some(true));
+        assert!(!inbox(&orgs.ui.state));
+
+        // A setting changed in one holds for both.
+        orgs.ui.with_window(&key, |w| {
+            w.update(|host, _| {
+                let muted = zui::SettingsChange::NotificationsMuted(true);
+                host.view.pending_settings.push(muted);
+            });
+        });
+        turn_all(&mut orgs.ui);
+        assert!(orgs.ui.state.view.notifications_muted);
+        let muted = within(&mut orgs.ui, &key, |host| host.view.notifications_muted);
+        assert_eq!(muted, Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_focused_window_marks_read_and_holds_back_notifications()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut orgs = Organizations::sign_in()?;
+        orgs.open_second();
+        let key = orgs.key();
+        assert!(
+            orgs.ui
+                .state
+                .app_state
+                .accounts
+                .iter()
+                .all(|a| a.auto_mark_read)
+        );
+
+        for (focused, other) in [(1, 0), (0, 1)] {
+            match focused {
+                0 => orgs.ui.window_focus(true),
+                _ => {
+                    orgs.ui.with_window(&key, |w| w.window_focus(true));
+                }
+            }
+            let expected = if focused == 0 { MAIN_WINDOW } else { &key };
+            assert_eq!(orgs.ui.focused_window_key(), Some(expected));
+            turn_all(&mut orgs.ui);
+            let before = orgs.notifier.sent().len();
+            let seen = orgs.post(focused, "seen at once")?;
+            let missed = orgs.post(other, "nobody looks")?;
+            orgs.arrives(focused, seen);
+            orgs.arrives(other, missed);
+            let account = orgs.ids[focused].clone();
+            wait_for_all(&mut orgs.ui, "marked read", |ui| {
+                let acct = ui.state.app_state.account(&account);
+                let message = acct.and_then(|a| a.messages.get(seen));
+                message.is_some_and(|m| m.flags.iter().any(|f| f == "read"))
+            });
+            assert!(!orgs.is_read(other, missed), "its window has no focus");
+            let sent = orgs.notifier.sent();
+            assert_eq!(sent.len(), before + 1, "{sent:?}");
+            let link = sent.last().and_then(|n| n.deep_link.clone());
+            let link = link.unwrap_or_default();
+            assert!(link.contains(&orgs.ids[other].0), "{link}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn closing_a_second_window_leaves_the_rest_running() -> Result<(), Box<dyn std::error::Error>> {
+        let mut orgs = Organizations::sign_in()?;
+        orgs.open_second();
+        let key = orgs.key();
+        // Text typed since the last poll is kept.
+        orgs.ui.with_window(&key, |w| {
+            w.settle_all();
+            w.click("composer/body");
+            type_text(w, "unsent");
+            w.key(KeyEvent::from(Key::Text("!".to_owned())));
+            w.frame(1.0 / 60.0);
+        });
+        assert!(orgs.ui.request_close_window(&key));
+        assert!(orgs.ui.shared_window_keys().is_empty());
+        assert!(!orgs.ui.window_closed());
+        turn_all(&mut orgs.ui);
+        assert_eq!(orgs.log.shutdowns(), 0);
+
+        // The closed window's Organization still syncs.
+        let id = orgs.post(1, "while closed")?;
+        orgs.arrives(1, id);
+        orgs.ui.window_focus(true);
+        turn_all(&mut orgs.ui);
+        assert!(!orgs.is_read(1, id));
+
+        orgs.open_second();
+        assert_eq!(orgs.ui.shared_window_keys(), [key.as_str()]);
+        let reopened = within(&mut orgs.ui, &key, |host| {
+            let draft = host.view.composer.body.text.clone();
+            (draft, shows(host, "while closed"))
+        });
+        assert_eq!(reopened, Some(("unsent!".to_owned(), true)));
+        orgs.ui.with_window(&key, |w| send(w, " sent"));
+        wait_for_all(&mut orgs.ui, "sent after reopening", |ui| {
+            within(ui, &key, |host| shows(host, "sent")) == Some(true)
+        });
+        assert_eq!(orgs.log.shutdowns(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn removing_an_organization_closes_its_window() -> Result<(), Box<dyn std::error::Error>> {
+        for from_main in [false, true] {
+            let mut orgs = Organizations::sign_in()?;
+            orgs.open_second();
+            let key = orgs.key();
+            if from_main {
+                let remove = UiAction::RemoveAccount(orgs.ids[1].clone());
+                orgs.ui.state.view.pending_actions.push(remove);
+            } else {
+                orgs.ui.with_window(&key, |w| {
+                    for button in ["org-switcher-trigger", "remove-org", "confirm-remove-org"] {
+                        w.settle_all();
+                        w.click(button);
+                        w.frame(1.0 / 60.0);
+                    }
+                });
+            }
+            turn_all(&mut orgs.ui);
+            turn_all(&mut orgs.ui);
+            assert!(orgs.ui.shared_window_keys().is_empty(), "{from_main}");
+            let state = &orgs.ui.state.app_state;
+            assert_eq!(state.accounts.len(), 1);
+            assert_eq!(state.active_account.as_ref(), Some(&orgs.ids[0]));
+            assert!(!orgs.ui.state.view.login.open);
+            assert_eq!(orgs.log.shutdowns(), 0);
+            orgs.ui.settle_all();
+            send(&mut orgs.ui, "still here");
+            wait_for_all(&mut orgs.ui, "a message after the removal", |ui| {
+                shows(&ui.state, "still here")
+            });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn closing_the_main_window_shuts_the_host_down_once_with_others_open()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut orgs = Organizations::sign_in()?;
+        orgs.open_second();
+        orgs.ui.request_quit(rune::QuitReason::User);
+        assert!(orgs.ui.quitted());
+        assert!(orgs.ui.shared_window_keys().is_empty());
+        assert_eq!(orgs.log.shutdowns(), 1);
+        let Organizations { ui, log, .. } = orgs;
+        drop(ui);
+        assert_eq!(log.shutdowns(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_link_opens_in_its_organizations_window() -> Result<(), Box<dyn std::error::Error>> {
+        let mut orgs = Organizations::sign_in()?;
+        let key = orgs.key();
+        let link = |id: &AccountId, topic: &str| {
+            zplatform::format_deep_link(&zplatform::DeepLinkTarget::ChannelTopic {
+                account_id: id.0.clone(),
+                channel_id: 5,
+                topic: topic.to_owned(),
+            })
+        };
+        let topic = |host: &AppHost| match &host.view.active_view {
+            Some(ActiveView::Conversation(ConversationKey::ChannelTopic { topic, .. })) => {
+                topic.clone()
+            }
+            _ => String::new(),
+        };
+        let open = |ui: &mut Window, url: String| {
+            ui.update(|host, tx| on_open_url(host, &url, tx));
+            turn_all(ui);
+        };
+
+        // Without a window of its own, the main one switches.
+        open(&mut orgs.ui, link(&orgs.ids[1], "in main"));
+        let state = &orgs.ui.state;
+        assert_eq!(state.app_state.active_account.as_ref(), Some(&orgs.ids[1]));
+        assert_eq!(topic(state), "in main");
+        open(&mut orgs.ui, link(&orgs.ids[0], "first"));
+
+        orgs.open_second();
+        orgs.ui.window_focus(true);
+        open(&mut orgs.ui, link(&orgs.ids[1], "in its own"));
+        assert_eq!(orgs.ui.focused_window_key(), Some(key.as_str()));
+        assert_eq!(
+            within(&mut orgs.ui, &key, topic).as_deref(),
+            Some("in its own")
+        );
+        assert_eq!(topic(&orgs.ui.state), "first");
+        open(&mut orgs.ui, link(&orgs.ids[0], "back"));
+        assert_eq!(orgs.ui.focused_window_key(), Some(MAIN_WINDOW));
+        assert_eq!(topic(&orgs.ui.state), "back");
+        Ok(())
+    }
+
+    /// The Organization on screen can have a second window too. Both then show one Draft.
+    #[test]
+    fn two_windows_on_one_organization_share_its_draft() -> Result<(), Box<dyn std::error::Error>> {
+        let mut orgs = Organizations::sign_in()?;
+        let key = app::window_key(&orgs.ids[0]);
+        orgs.ui.state.view.pending_new_window = Some(orgs.ids[0].clone());
+        turn_all(&mut orgs.ui);
+        turn_all(&mut orgs.ui);
+        assert_eq!(orgs.ui.shared_window_keys(), [key.as_str()]);
+        let typed = |host: &AppHost| host.view.composer.body.text.clone();
+        orgs.ui.settle_all();
+        orgs.ui.click("composer/body");
+        type_text(&mut orgs.ui, "one");
+        assert_eq!(within(&mut orgs.ui, &key, typed).as_deref(), Some("one"));
+        orgs.ui.with_window(&key, |w| {
+            w.settle_all();
+            w.click("composer/body");
+            type_text(w, " two");
+        });
+        let both = within(&mut orgs.ui, &key, typed).unwrap_or_default();
+        assert!(both.contains("one") && both.contains(" two"), "{both}");
+        assert_eq!(typed(&orgs.ui.state), both);
+        Ok(())
+    }
+
+    /// "Add Organization" in a second window opens the form in the main one.
+    #[test]
+    fn adding_an_organization_from_a_second_window_brings_the_main_one_forward()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut orgs = Organizations::sign_in()?;
+        orgs.open_second();
+        let key = orgs.key();
+        orgs.ui.with_window(&key, |w| {
+            w.window_focus(true);
+            for button in ["org-switcher-trigger", "add-org"] {
+                w.settle_all();
+                w.click(button);
+                w.frame(1.0 / 60.0);
+            }
+        });
+        turn_all(&mut orgs.ui);
+        assert!(orgs.ui.state.view.login.open);
+        assert_eq!(orgs.ui.focused_window_key(), Some(MAIN_WINDOW));
+        let login = within(&mut orgs.ui, &key, |host| host.view.login.open);
+        assert_eq!(login, Some(false));
+
+        let config = MockConfig::new(FEATURE_LEVEL_13_5);
+        let (email, api_key) = (config.username.clone(), config.api_key.clone());
+        let third = orgs.rt.block_on(MockServer::spawn(config))?;
+        submit_login(&mut orgs.ui, third.url().as_str(), email, api_key);
+        wait_for_all(&mut orgs.ui, "a third Organization", |ui| {
+            ui.state.app_state.accounts.len() == 3 && !ui.state.view.login.open
+        });
+        let organizations = within(&mut orgs.ui, &key, |host| host.view.organizations.len());
+        assert_eq!(organizations, Some(3));
         Ok(())
     }
 

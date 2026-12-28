@@ -987,6 +987,9 @@ pub struct PiluzViewState {
     pub pending_login: Option<LoginSubmission>,
     /// Links the user clicked, waiting for `app` to open them.
     pub pending_open_urls: Vec<String>,
+    /// The Organization the user asked to see in a window of its own, waiting for `app` to open or
+    /// focus that window.
+    pub pending_new_window: Option<AccountId>,
     /// Changes whenever the Conversation or its messages change; keys the virtual list.
     pub messages_version: u64,
     /// Changes whenever the message list shows another view or another Organization's.
@@ -1144,6 +1147,8 @@ pub struct PiluzViewState {
     pub pending_install_update: bool,
     /// The user cancelled [`UpdateInstall::Downloading`].
     pub pending_cancel_update: bool,
+    /// The user dismissed why the update is not installed. `app` dismisses it in every window.
+    pub pending_dismiss_update_error: bool,
     /// The user clicked "Check for updates".
     pub pending_update_check: bool,
     pub update_check: UpdateCheck,
@@ -1189,6 +1194,7 @@ impl Default for PiluzViewState {
             pending_actions: Vec::new(),
             pending_login: None,
             pending_open_urls: Vec::new(),
+            pending_new_window: None,
             messages_version: 0,
             list_epoch: 0,
             composer: ComposerState::default(),
@@ -1259,6 +1265,7 @@ impl Default for PiluzViewState {
             pending_open_update: false,
             pending_install_update: false,
             pending_cancel_update: false,
+            pending_dismiss_update_error: false,
             pending_update_check: false,
             update_check: UpdateCheck::default(),
             automatic_updates: true,
@@ -1330,6 +1337,7 @@ impl fmt::Debug for PiluzViewState {
             .field("pending_actions", &self.pending_actions.len())
             .field("pending_login", &self.pending_login)
             .field("pending_open_urls", &self.pending_open_urls.len())
+            .field("pending_new_window", &self.pending_new_window)
             .field("messages_version", &self.messages_version)
             .field("composer", &self.composer)
             .field("edit_box", &self.edit_box)
@@ -1395,6 +1403,10 @@ impl fmt::Debug for PiluzViewState {
             .field("pending_open_update", &self.pending_open_update)
             .field("pending_install_update", &self.pending_install_update)
             .field("pending_cancel_update", &self.pending_cancel_update)
+            .field(
+                "pending_dismiss_update_error",
+                &self.pending_dismiss_update_error,
+            )
             .field("pending_update_check", &self.pending_update_check)
             .field("update_check", &self.update_check)
             .field("automatic_updates", &self.automatic_updates)
@@ -2486,6 +2498,90 @@ impl PiluzViewState {
         self.media_wanted.retain(|url| referenced.contains(url));
         self.media_placeholders
             .retain(|url, _| referenced.contains(url));
+    }
+
+    /// The state another window starts from: what [`Self::adopt_shared`] copies, and how the user
+    /// folded the sidebar. The caller projects the model into it.
+    pub fn for_new_window(&self) -> Self {
+        let mut view = Self {
+            new_topics_seen: self.new_topics_seen.clone(),
+            collapsed_channels: self.collapsed_channels.clone(),
+            expanded_all_topics: self.expanded_all_topics.clone(),
+            muted_channels_expanded: self.muted_channels_expanded.clone(),
+            sidebar_people_expanded: self.sidebar_people_expanded.clone(),
+            timestamp_tz: self.timestamp_tz,
+            timestamp_now_secs: self.timestamp_now_secs,
+            ..Self::default()
+        };
+        view.adopt_shared(self);
+        view
+    }
+
+    /// Copies from `main`, the view of the main window, what every window shows alike but the model
+    /// does not hold: the saved settings, the logos, who has to sign in again, the update notice,
+    /// and who handles `zulip://` links.
+    pub fn adopt_shared(&mut self, main: &Self) {
+        self.notifications_muted = main.notifications_muted;
+        self.locale_choice.clone_from(&main.locale_choice);
+        self.sidebar_width = main.sidebar_width;
+        self.dm_list_width = main.dm_list_width;
+        self.set_locale(&main.locale);
+        self.org_icons.clone_from(&main.org_icons);
+        self.sign_in_required.clone_from(&main.sign_in_required);
+        self.available_update.clone_from(&main.available_update);
+        self.dismissed_rollback.clone_from(&main.dismissed_rollback);
+        self.update_check = main.update_check;
+        self.automatic_updates = main.automatic_updates;
+        self.update_frequency = main.update_frequency;
+        let (login, shared) = (&mut self.login, &main.login);
+        login.zulip_scheme_opted_in = shared.zulip_scheme_opted_in;
+        login.zulip_scheme_owned_by_other = shared.zulip_scheme_owned_by_other;
+        login
+            .zulip_scheme_status
+            .clone_from(&shared.zulip_scheme_status);
+    }
+
+    /// Hands what the user asked for in this window, but that the main window carries out, to
+    /// `main`: changed settings, the update notice's buttons, a change of the `zulip://` handler,
+    /// and the login form. Returns whether the main window has to come forward for the form.
+    pub fn hand_over_to_main(&mut self, main: &mut Self) -> bool {
+        main.pending_settings.append(&mut self.pending_settings);
+        main.pending_open_update |= std::mem::take(&mut self.pending_open_update);
+        main.pending_install_update |= std::mem::take(&mut self.pending_install_update);
+        main.pending_cancel_update |= std::mem::take(&mut self.pending_cancel_update);
+        main.pending_update_check |= std::mem::take(&mut self.pending_update_check);
+        main.pending_dismiss_update_error |= std::mem::take(&mut self.pending_dismiss_update_error);
+        if let Some(action) = self.pending_url_scheme_action.take() {
+            main.pending_url_scheme_action = Some(action);
+        }
+        if !self.login.open {
+            return false;
+        }
+        let form = std::mem::take(&mut self.login);
+        // A sign-in under way keeps its form.
+        if !main.login.submitting && main.login.sso_in_progress.is_none() {
+            if form.reauth {
+                main.open_login_for(&form.realm_url.text);
+            } else {
+                main.open_login();
+                main.login.error = None;
+            }
+        }
+        true
+    }
+
+    /// Stops saying why the update is not installed. The release is still offered, except after a
+    /// rollback.
+    pub fn dismiss_update_error(&mut self) {
+        let Some(update) = &mut self.available_update else {
+            return;
+        };
+        match update.install {
+            UpdateInstall::RolledBack => self.dismissed_rollback = Some(update.version.clone()),
+            UpdateInstall::RestartFailed => update.install = UpdateInstall::Ready,
+            UpdateInstall::Failed => update.install = UpdateInstall::Available,
+            _ => {}
+        }
     }
 
     /// Drops every piece of per-Account UI state kept outside `AppState`.

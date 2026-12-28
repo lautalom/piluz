@@ -7,6 +7,8 @@
   "orgs.switch": "Van organisatie wisselen",
   "orgs.add": "Organisatie toevoegen",
   "orgs.remove": "{name} verwijderen",
+  "orgs.new_window": "Openen in nieuw venster",
+  "orgs.new_window_for": "{name} openen in nieuw venster",
   "header.mute_notifications": "Meldingen dempen",
   "header.unmute_notifications": "Dempen van meldingen opheffen",
   "settings.title": "Instellingen",

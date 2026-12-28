@@ -7,6 +7,8 @@
   "orgs.switch": "Organisation wechseln",
   "orgs.add": "Organisation hinzufügen",
   "orgs.remove": "{name} entfernen",
+  "orgs.new_window": "In neuem Fenster öffnen",
+  "orgs.new_window_for": "{name} in neuem Fenster öffnen",
   "header.mute_notifications": "Benachrichtigungen stummschalten",
   "header.unmute_notifications": "Benachrichtigungen einschalten",
   "settings.title": "Einstellungen",

@@ -7,6 +7,7 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 ### Added
 
 - The search in the Inbox and in "New direct message" finds names with one or two typos (`gacria` finds "García") and with their words in another order. Names that contain the search still come first. Searches of 1 or 2 characters and words with a digit have to match exactly.
+- Open an Organization in its own window with the button beside its name in the Organization switcher. The windows stay live next to each other. Pressing the button again, or following a notification or a `piluz://` link to that Organization, brings its window forward. Closing it keeps the Organization connected, and closing the main window quits Piluz.
 - "Show more" in the Inbox.
 - Drag the edge of the sidebar or of the Inbox's list to resize it. A guide line follows the pointer, the pane takes its new width on release, Escape cancels, and a double click goes back to the default. The widths are saved in `settings.json`.
 - Settings shows your profile picture, with buttons to change and remove it. It takes PNG, JPEG, GIF, and WebP files of up to 5 MiB. The file is uploaded without its name.

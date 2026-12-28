@@ -7,6 +7,8 @@
   "orgs.switch": "تبديل المؤسسة",
   "orgs.add": "إضافة مؤسسة",
   "orgs.remove": "إزالة {name}",
+  "orgs.new_window": "فتح في نافذة جديدة",
+  "orgs.new_window_for": "فتح {name} في نافذة جديدة",
   "header.mute_notifications": "كتم الإشعارات",
   "header.unmute_notifications": "إلغاء كتم الإشعارات",
   "settings.title": "الإعدادات",

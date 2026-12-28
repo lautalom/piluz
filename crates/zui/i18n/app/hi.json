@@ -7,6 +7,8 @@
   "orgs.switch": "संगठन बदलें",
   "orgs.add": "संगठन जोड़ें",
   "orgs.remove": "{name} को हटाएँ",
+  "orgs.new_window": "नई विंडो में खोलें",
+  "orgs.new_window_for": "{name} को नई विंडो में खोलें",
   "header.mute_notifications": "सूचनाएँ म्यूट करें",
   "header.unmute_notifications": "सूचनाएँ अनम्यूट करें",
   "settings.title": "सेटिंग",
