@@ -13,8 +13,9 @@ use zmodel::{
 
 use crate::tests::{frames, runtime};
 use crate::{
-    EmojiPickerTarget, PiluzViewState, SignInPrompt, SignInReason, UpdateInstall, UpdateNotice,
-    UpdateProgress, UpdateStep, demo_daily_driver_app_state, demo_write_app_state,
+    EmojiPickerTarget, OutboxRow, OutboxStatus, PiluzViewState, SignInPrompt, SignInReason,
+    UpdateInstall, UpdateNotice, UpdateProgress, UpdateStep, demo_daily_driver_app_state,
+    demo_write_app_state,
 };
 
 /// Every step of an [`UpdateNotice`].
@@ -279,6 +280,53 @@ fn write_demo_states_pass_the_audit() {
     let mut banners = PiluzViewState::from_app_state(&app);
     banners.composer.attach_error = Some("The file picker did not open.".to_owned());
     assert_clean("demo_write banners", banners);
+}
+
+/// Every state a message on its way can be in, two of them with the same text.
+#[test]
+fn audit_is_clean_with_messages_on_their_way() {
+    for (name, statuses) in [
+        (
+            "waiting",
+            vec![
+                OutboxStatus::Sent,
+                OutboxStatus::Checking,
+                OutboxStatus::Sending,
+                OutboxStatus::Queued,
+            ],
+        ),
+        (
+            "failed",
+            vec![
+                OutboxStatus::NoAnswer,
+                OutboxStatus::MaybeSent,
+                OutboxStatus::Refused("HTTP 400 (BAD_REQUEST)".to_owned()),
+            ],
+        ),
+    ] {
+        let mut v = PiluzViewState::demo_write();
+        v.conversation.messages.truncate(1);
+        v.conversation.outbox = statuses
+            .into_iter()
+            .enumerate()
+            .map(|(i, status)| OutboxRow {
+                local_id: format!("local-{i}"),
+                sender: "Cordelia Lear".to_owned(),
+                text: format!("message {i} on its way, https://chat.example.com/{i}"),
+                timestamp: 1_800_000_000,
+                can_cancel: !matches!(status, OutboxStatus::Sent | OutboxStatus::Sending),
+                status,
+            })
+            .collect();
+        assert_clean(&format!("messages {name}"), v.clone());
+        let rt = runtime(v);
+        for i in 0..rt.state.conversation.outbox.len() {
+            assert!(
+                rt.find(&format!("echo-local-{i}/body")).is_some(),
+                "{name} {i}"
+            );
+        }
+    }
 }
 
 /// The write demo with the composer ending in `@Sam`, which matches two users named

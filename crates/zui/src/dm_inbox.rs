@@ -1275,11 +1275,13 @@ fn dm_thread_pane<S: HasViewState>(
         Some(dm) => pane
             .on_drop_files(composer::drop_files::<S>)
             .child(dm_thread_header::<S>(p, v, dm, split, sidebar_shown))
-            .child(if v.conversation.messages.is_empty() {
-                empty_state(p, v)
-            } else {
-                message_list::<S>(v, touch)
-            }),
+            .child(
+                if v.conversation.messages.is_empty() && v.conversation.outbox.is_empty() {
+                    empty_state(p, v)
+                } else {
+                    message_list::<S>(v, touch)
+                },
+            ),
         None => pane.child(start_conversation::<S>(p, tr)),
     };
     pane.children(pane_overlays::<S>(p, v)).children(composer)

@@ -14,7 +14,8 @@ use zapi::{
 };
 use zmock::{FEATURE_LEVEL_13_5, Fault, MockConfig, MockServer};
 use zmodel::{
-    AccountId, ActiveView, ChannelId, ConversationKey, DraftKey, MessageId, VisibilityPolicy,
+    AccountId, ActiveView, ChannelId, ConversationKey, DraftKey, MessageId, SendFailure,
+    VisibilityPolicy,
 };
 use zsync::{ConnectionState, MediaFetchErrorKind, SyncCommand, SyncConfig, SyncSignal};
 
@@ -141,7 +142,6 @@ fn draft_key(topic: &str) -> DraftKey {
 
 fn send(topic: &str) -> SyncCommand {
     SyncCommand::Send {
-        key: draft_key(topic),
         request: SendMessageRequest {
             to: MessageDestination::Channel {
                 channel_id: CHANNEL,
@@ -149,8 +149,9 @@ fn send(topic: &str) -> SyncCommand {
             },
             content: "hello".to_owned(),
             queue_id: None,
-            local_id: None,
+            local_id: Some(topic.to_owned()),
             read_by_sender: None,
+            idempotency_key: None,
         },
     }
 }
@@ -667,9 +668,19 @@ async fn a_zulip_401_reports_every_unfinished_command_before_stopping() -> TestR
 
     let cut_off = || Err::<(), _>(CUT_OFF.to_owned());
     for n in 0..40 {
+        // A send that was running may have reached the server. One that was waiting did not.
+        let error = CUT_OFF.to_owned();
+        let failure = if n < 29 {
+            SendFailure::Unknown { error }
+        } else {
+            SendFailure::NotSent {
+                error,
+                retry_after_secs: None,
+            }
+        };
         let expected = SyncSignal::SendFinished {
-            key: draft_key(&format!("send {n}")),
-            result: Err(CUT_OFF.to_owned()),
+            local_id: format!("send {n}"),
+            result: Err(failure),
         };
         assert_eq!(s.count(|s| *s == expected), 1, "send {n}");
     }
@@ -758,9 +769,9 @@ async fn a_finished_write_is_not_reported_again_when_the_supervisor_stops() -> T
     s.server.set_blackout(Some(Fault::Status(401)));
     s.wait_for_end().await?;
     for n in 0..20 {
-        let key = draft_key(&format!("send {n}"));
+        let id = format!("send {n}");
         let reports =
-            s.count(|s| matches!(s, SyncSignal::SendFinished { key: k, .. } if *k == key));
+            s.count(|s| matches!(s, SyncSignal::SendFinished { local_id, .. } if *local_id == id));
         assert_eq!(reports, 1, "send {n}");
     }
     s.stop().await

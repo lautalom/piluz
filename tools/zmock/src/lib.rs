@@ -27,7 +27,7 @@ use tokio::task::JoinSet;
 use url::Url;
 
 pub use fixtures::{Fixtures, RegisterOverrides, channel_message, direct_message};
-pub use server::{PresenceRequest, PublicEmojiRequest};
+pub use server::{PresenceRequest, PublicEmojiRequest, SendRequest};
 
 use server::{Outcome, Post, PublicEmoji, Reaction, Shared, State};
 
@@ -59,6 +59,9 @@ pub enum MockError {
 pub enum Fault {
     /// Close the socket after reading the request, without answering.
     DropConnection,
+    /// Handle the request normally, then close the socket instead of answering, as a connection
+    /// lost at the worst moment does.
+    LoseAnswer,
     /// Answer with this status and a Zulip-style JSON error body.
     Status(u16),
     /// Answer with this status and an HTML body, as a reverse proxy in front of Zulip would.
@@ -259,6 +262,11 @@ impl MockServer {
         self.shared
             .lock()
             .push_rule(Some("GET"), messages, Some("search"), fault);
+    }
+
+    /// Queues a fault for the next `POST /messages`, whatever is fetched meanwhile.
+    pub fn push_send_fault(&self, fault: Fault) {
+        self.shared.lock().push_send_rule(fault);
     }
 
     pub fn clear_faults(&self) {
@@ -673,6 +681,17 @@ impl MockServer {
     /// among them.
     pub fn presence_requests(&self) -> Vec<PresenceRequest> {
         self.shared.lock().presence_requests.clone()
+    }
+
+    /// Every `POST /messages` that was handled, oldest first, including repeated ones. Faulted
+    /// ones are not among them, except those with a lost answer.
+    pub fn send_requests(&self) -> Vec<SendRequest> {
+        self.shared.lock().send_requests.clone()
+    }
+
+    /// The Markdown of every message the mock user sent and nobody deleted, oldest first.
+    pub fn sent_contents(&self) -> Vec<String> {
+        self.shared.lock().sent_contents()
     }
 
     /// Changes `realm_presence_disabled` for later registrations.

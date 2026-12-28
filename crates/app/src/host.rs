@@ -33,9 +33,10 @@ use zmodel::{
     ALL_ORGS_SEARCH_LIMIT, AccountId, AccountState, ActiveView, AllOrgSearch, AppState,
     AvatarError, CachedMessagesLoaded, ChannelId, ConnectionChanged, ConnectionState,
     ConversationKey, CrossOrgHit, CustomEmoji, DraftKey, DraftLoaded, Effect, HISTORY_PAGE,
-    HistoryLoaded, MessageId, MessageView, ModelInput, QueueReset, SendFinished, SidebarChange,
-    TopicSummary, TopicsLoaded, UiAction, UserId, UserPresence, VisibilityPolicy, conversation_of,
-    parse_search_query, reduce, reply_request,
+    HistoryLoaded, MessageId, MessageView, ModelInput, OutboxEntry, OutboxState, QueueReset,
+    SendFailure, SendFinished, SidebarChange, TopicSummary, TopicsLoaded, UiAction, UserId,
+    UserPresence, VisibilityPolicy, conversation_of, next_outbox_retry, parse_search_query, reduce,
+    reply_request,
 };
 use zplatform::{
     DeepLinkTarget, MemoryNotifier, MemorySecretStore, MemoryTrayController, NotificationReply,
@@ -44,8 +45,8 @@ use zplatform::{
 };
 use zstore::{
     AccountIndex, AccountIndexEntry, AccountStore, AppSettings, CachedDmConversation,
-    DEFAULT_MAX_CACHED_MESSAGES, MediaCache, SidebarSnapshot, StoreError, StoredMessage,
-    StoredSubmessage, account_db_path, remove_account_db,
+    DEFAULT_MAX_CACHED_MESSAGES, MediaCache, OutboxStore, SidebarSnapshot, StoreError,
+    StoredMessage, StoredSubmessage, account_db_path, outbox_db_path, remove_account_db,
 };
 use zsync::{
     AccountSupervisor, MediaFetchErrorKind, SignalSender, SyncCommand, SyncConfig, SyncSignal,
@@ -83,7 +84,7 @@ const ACTIVITY_REPORT_INTERVAL: Duration = Duration::from_secs(30);
 /// How often the host checks who has gone idle or offline by saying nothing.
 const DEFAULT_PRESENCE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// Longest typing wakeup timer. A later expiry is re-armed by the poll after the wakeup.
-const MAX_TYPING_WAKEUP_MS: u64 = 3_600_000;
+const MAX_MODEL_WAKEUP_MS: u64 = 3_600_000;
 /// Upper bound for stopping every supervisor (each deletes its queue with a 5 s limit).
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
 /// Shown when a file is attached while the Account has no live connection.
@@ -112,6 +113,7 @@ type UserTopics = Vec<(ChannelId, String, VisibilityPolicy)>;
 /// Local resources of one Account.
 struct AccountRes {
     store: AccountStore,
+    outbox: OutboxStore,
     media: MediaCache,
     realm: Option<Url>,
     /// Topic visibility policies, kept here because the unread tracker does not list them and
@@ -140,9 +142,15 @@ struct AccountRes {
 }
 
 impl AccountRes {
-    fn new(store: AccountStore, media: MediaCache, realm_url: &str) -> Self {
+    fn new(stores: AccountStores, realm_url: &str) -> Self {
+        let AccountStores {
+            store,
+            outbox,
+            media,
+        } = stores;
         Self {
             store,
+            outbox,
             media,
             realm: Url::parse(realm_url).ok(),
             user_topics: Vec::new(),
@@ -517,7 +525,7 @@ pub struct AppHost {
     started_at: Instant,
     /// The typing deadline (model time) the pending wakeup timer is set for, and the handle
     /// that cancels it.
-    typing_wakeup: WakeupTimer<u64>,
+    model_wakeup: WakeupTimer<u64>,
     /// When to check next whether somebody on screen went idle or offline and how old the messages
     /// in the Inbox's list are, and the handle that cancels the timer for it. `None` while no
     /// connected Organization has presence and the Inbox is closed.
@@ -685,13 +693,21 @@ pub(super) fn read_media_cache(media: &MediaCache, url: &str) -> Option<Vec<u8>>
     }
 }
 
-fn open_account_stores(
-    data_dir: &Path,
-    id: &AccountId,
-) -> Result<(AccountStore, MediaCache), StoreError> {
-    let store = AccountStore::open(account_db_path(data_dir, id)?)?;
-    let media = MediaCache::open(data_dir, id)?;
-    Ok((store, media))
+/// The files of one Account.
+struct AccountStores {
+    store: AccountStore,
+    outbox: OutboxStore,
+    media: MediaCache,
+}
+
+impl AccountStores {
+    fn open(data_dir: &Path, id: &AccountId) -> Result<Self, StoreError> {
+        Ok(Self {
+            store: AccountStore::open(account_db_path(data_dir, id)?)?,
+            outbox: OutboxStore::new(outbox_db_path(data_dir, id)?),
+            media: MediaCache::open(data_dir, id)?,
+        })
+    }
 }
 
 enum SimpleSignal {
@@ -701,11 +717,16 @@ enum SimpleSignal {
 
 fn simple_signal_input(id: &AccountId, signal: SyncSignal) -> SimpleSignal {
     let input = match signal {
-        SyncSignal::SendFinished { key, result } => ModelInput::SendFinished(SendFinished {
+        SyncSignal::SendFinished { local_id, result } => ModelInput::SendFinished(SendFinished {
             account: id.clone(),
-            key,
+            local_id,
             result,
         }),
+        SyncSignal::SentLookedUp { local_id, result } => ModelInput::SentLookedUp {
+            account: id.clone(),
+            local_id,
+            result,
+        },
         SyncSignal::RawMessageLoaded { message_id, result } => ModelInput::RawMessageLoaded {
             account: id.clone(),
             message_id,
@@ -896,6 +917,12 @@ fn earliest_typing_expiry(app: &AppState) -> Option<u64> {
             .map(|o| o.last_edited_ms.saturating_add(a.typing_stopped_wait_ms))
     });
     incoming.chain(outgoing).min()
+}
+
+/// The state of every message on its way. A tick can start the next attempt of one.
+fn outbox_states(app: &AppState) -> Vec<OutboxState> {
+    let entries = app.accounts.iter().flat_map(|a| &a.outbox);
+    entries.map(|e| e.state.clone()).collect()
 }
 
 /// Whether `action` only edits composer or edit-box text, so the view needs the composer
@@ -1302,7 +1329,7 @@ impl AppHost {
             picker_search: None,
             typed: TypedInput::default(),
             started_at: Instant::now(),
-            typing_wakeup: WakeupTimer::new(),
+            model_wakeup: WakeupTimer::new(),
             presence_wakeup: WakeupTimer::new(),
             presence_check_interval: DEFAULT_PRESENCE_CHECK_INTERVAL,
             org_icon_retry_delay: org_icon::RETRY_AFTER,
@@ -1556,12 +1583,12 @@ impl AppHost {
             return 0;
         };
         let id = entry.account_id.clone();
-        let opened = open_account_stores(data_dir, &id);
+        let opened = AccountStores::open(data_dir, &id);
         let mut acct = AccountState::new(id.clone(), entry.realm_url.clone());
         acct.user_id = Some(entry.user_id);
         acct.realm_icon_url = entry.realm_icon_url.clone();
-        let (store, media) = match opened {
-            Ok(pair) => pair,
+        let mut stores = match opened {
+            Ok(stores) => stores,
             Err(err) => {
                 tracing::warn!(account = %id, error = %err, "could not open the account cache");
                 acct.realm_name = entry.display_name.clone();
@@ -1570,7 +1597,7 @@ impl AppHost {
                 return 0;
             }
         };
-        let user_topics = match store.load_sidebar_snapshot() {
+        let user_topics = match stores.store.load_sidebar_snapshot() {
             Ok(snap) => apply_snapshot(&mut acct, snap),
             Err(err) => {
                 tracing::warn!(account = %id, error = %err, "could not read the sidebar cache");
@@ -1578,17 +1605,18 @@ impl AppHost {
             }
         };
         acct.defer_dm_previews();
-        let active = store
+        let active = stores
+            .store
             .sync_value(ACTIVE_CONVERSATION_KEY)
             .ok()
             .flatten()
             .and_then(|json| serde_json::from_str::<ConversationKey>(&json).ok())
             .or_else(|| newest_cached_conversation(&acct));
         self.app_state.accounts.push(acct);
-        self.restore_saved_input(&id, &store);
+        self.restore_saved_input(&id, &mut stores);
         // After the Drafts are read, which would give up a queued prune.
-        prune_cache(&id, &store, active.as_ref());
-        let mut res = AccountRes::new(store, media, &entry.realm_url);
+        prune_cache(&id, &stores.store, active.as_ref());
+        let mut res = AccountRes::new(stores, &entry.realm_url);
         res.user_topics = user_topics;
         self.accounts.insert(id.clone(), res);
         let Some(conv) = active else {
@@ -1601,9 +1629,10 @@ impl AppHost {
         self.load_cached_messages(&id, &conv, None)
     }
 
-    /// Loads the auto-mark-read setting and the Drafts saved in `store` into the Account's model
-    /// state, so they show at once, before any network call.
-    fn restore_saved_input(&mut self, id: &AccountId, store: &AccountStore) {
+    /// Loads the auto-mark-read setting, the Drafts, and the outbox saved in `stores` into the
+    /// Account's model state, so they show at once, before any network call.
+    fn restore_saved_input(&mut self, id: &AccountId, stores: &mut AccountStores) {
+        let AccountStores { store, outbox, .. } = stores;
         match store.sync_value(AUTO_MARK_READ_KEY) {
             Ok(Some(value)) if value == "1" || value == "0" => {
                 reduce(
@@ -1633,6 +1662,20 @@ impl AppHost {
                 }
             }
             Err(err) => tracing::warn!(account = %id, error = %err, "could not read drafts"),
+        }
+        match outbox.load() {
+            Ok(entries) if entries.is_empty() => {}
+            Ok(entries) => {
+                // Nothing is sent yet: the Account is not connected.
+                reduce(
+                    &mut self.app_state,
+                    ModelInput::OutboxLoaded {
+                        account: id.clone(),
+                        entries,
+                    },
+                );
+            }
+            Err(err) => tracing::warn!(account = %id, error = %err, "could not read the outbox"),
         }
     }
 
@@ -1910,7 +1953,7 @@ impl AppHost {
         if changed {
             self.sync_windows();
         }
-        self.schedule_typing_wakeup();
+        self.schedule_model_wakeup();
         changed
     }
 
@@ -1918,25 +1961,33 @@ impl AppHost {
     /// for everything it applied.
     fn tick(&mut self, now_ms: u64) -> bool {
         let now_ms = now_ms.max(self.app_state.now_ms);
-        let before = typing_entries(&self.app_state);
-        self.reduce_and_run(ModelInput::Tick { now_ms });
-        typing_entries(&self.app_state) != before
+        let visible = |app: &AppState| (typing_entries(app), outbox_states(app));
+        let before = visible(&self.app_state);
+        self.reduce_and_run(ModelInput::Tick {
+            now_ms,
+            unix_secs: current_epoch_ms() / 1000,
+        });
+        visible(&self.app_state) != before
     }
 
-    /// Keeps one timer that wakes the UI thread at the earliest typing deadline: an incoming
-    /// typing indicator expiring, or this client's own typing going idle so the next tick
-    /// sends `stop`. Nothing is scheduled while nobody is typing, a deadline whose timer is
-    /// still pending is not scheduled again, and a timer whose deadline no longer applies
-    /// (another keystroke moved it, or typing stopped) is aborted.
-    fn schedule_typing_wakeup(&mut self) {
-        let deadline = earliest_typing_expiry(&self.app_state);
+    /// Keeps one timer that wakes the UI thread at the earliest deadline of the model: an incoming
+    /// typing indicator expiring, this client's own typing going idle so the next tick sends
+    /// `stop`, or the next attempt to send a message. Nothing is scheduled without a deadline, a
+    /// deadline whose timer is still pending is not scheduled again, and a timer whose deadline no
+    /// longer applies (another keystroke moved it, or typing stopped) is aborted.
+    fn schedule_model_wakeup(&mut self) {
+        let retries = self.app_state.accounts.iter();
+        let deadline = earliest_typing_expiry(&self.app_state)
+            .into_iter()
+            .chain(retries.filter_map(next_outbox_retry))
+            .min();
         // A finished timer for the same deadline was capped short of it, so it is re-armed.
         if let Some(deadline) = deadline
-            && self.typing_wakeup.is_armed(&deadline)
+            && self.model_wakeup.is_armed(&deadline)
         {
             return;
         }
-        self.typing_wakeup.cancel();
+        self.model_wakeup.cancel();
         let Some(deadline) = deadline else {
             return;
         };
@@ -1946,8 +1997,8 @@ impl AppHost {
         let delay = deadline
             .saturating_sub(elapsed_ms(self.started_at))
             .saturating_add(1)
-            .min(MAX_TYPING_WAKEUP_MS);
-        self.typing_wakeup.arm_after(
+            .min(MAX_MODEL_WAKEUP_MS);
+        self.model_wakeup.arm_after(
             deadline,
             Duration::from_millis(delay),
             self.runtime.as_ref(),
@@ -2098,7 +2149,7 @@ impl AppHost {
             changed = true;
         }
         self.save_dirty_snapshots();
-        self.schedule_typing_wakeup();
+        self.schedule_model_wakeup();
         self.for_each_window(Self::schedule_seen_wakeup);
         self.schedule_presence_wakeup();
         changed
@@ -2336,6 +2387,23 @@ impl AppHost {
         self.run_effects(fx);
     }
 
+    /// Applies an input that can make the model open a Conversation of Account `id`, active or not:
+    /// the first message of a new Topic does, and so does the server's own name for that Topic.
+    /// Running the fetch of its newest page shows the cached messages.
+    fn reduce_and_follow(&mut self, id: &AccountId, input: ModelInput) {
+        let open = |app: &AppState| app.account(id).and_then(|a| a.active_conversation.clone());
+        let before = open(&self.app_state);
+        let fx = reduce(&mut self.app_state, input);
+        let after = open(&self.app_state);
+        if after != before
+            && let Some(conv) = after
+        {
+            self.remember_open(id, &conv);
+            self.media_dirty = true;
+        }
+        self.run_effects(fx);
+    }
+
     /// Applies a page of messages of Account `id`, and saves the sidebar when the page named users
     /// or Channels not known before, so their names survive an offline restart.
     fn reduce_and_save_names(&mut self, id: &AccountId, input: ModelInput) {
@@ -2429,8 +2497,10 @@ impl AppHost {
                     != rail_before.as_ref().and_then(Clone::clone)
         };
         let signal = match simple_signal_input(&id, signal) {
-            SimpleSignal::Input(ModelInput::SendFinished(sent)) => {
-                self.finish_send(sent);
+            SimpleSignal::Input(
+                input @ (ModelInput::SendFinished(_) | ModelInput::SentLookedUp { .. }),
+            ) => {
+                self.reduce_and_follow(&id, input);
                 return true;
             }
             SimpleSignal::Input(input) => {
@@ -2784,6 +2854,7 @@ impl AppHost {
                 is_shown && (any_presence_diff || offset_changed)
             }
             SyncSignal::SendFinished { .. }
+            | SyncSignal::SentLookedUp { .. }
             | SyncSignal::RawMessageLoaded { .. }
             | SyncSignal::EditMessageFinished { .. }
             | SyncSignal::DeleteMessageFinished { .. }
@@ -2819,11 +2890,7 @@ impl AppHost {
             envelope.event,
             ZulipEvent::RealmEmoji(_) | ZulipEvent::RealmUser(_)
         );
-        let fx = reduce(
-            &mut self.app_state,
-            ModelInput::Server(id.clone(), envelope),
-        );
-        self.run_effects(fx);
+        self.reduce_and_follow(&id, ModelInput::Server(id.clone(), envelope));
         if is_realm_event {
             self.save_realm_icon(&id);
         }
@@ -3059,21 +3126,33 @@ impl AppHost {
                 Effect::ClearDraft { account, key } => {
                     self.with_store(&account, "clear draft", |s| s.clear_draft(&key));
                 }
-                Effect::SendMessage {
-                    account,
-                    key,
-                    request,
-                } => {
-                    let command = SyncCommand::Send {
-                        key: key.clone(),
-                        request,
-                    };
-                    self.send_or_fail(account, command, |account| {
+                Effect::SaveOutboxEntry { account, entry } => {
+                    self.with_outbox(&account, "save a message to send", |o| o.save(&entry));
+                }
+                Effect::DeleteOutboxEntry { account, local_id } => {
+                    self.with_outbox(&account, "forget a sent message", |o| o.delete(&local_id));
+                }
+                Effect::SendMessage { account, request } => {
+                    let local_id = request.local_id.clone().unwrap_or_default();
+                    self.send_or_fail(account, SyncCommand::Send { request }, |account| {
                         ModelInput::SendFinished(SendFinished {
                             account,
-                            key,
-                            result: Err(OFFLINE_WRITE.to_owned()),
+                            local_id,
+                            result: Err(SendFailure::NotSent {
+                                error: OFFLINE_WRITE.to_owned(),
+                                retry_after_secs: None,
+                            }),
                         })
+                    });
+                }
+                Effect::FindSent { account, lookup } => {
+                    let local_id = lookup.local_id.clone();
+                    self.send_or_fail(account, SyncCommand::FindSent { lookup }, |account| {
+                        ModelInput::SentLookedUp {
+                            account,
+                            local_id,
+                            result: Err(OFFLINE_WRITE.to_owned()),
+                        }
                     });
                 }
                 Effect::FetchRawMessage {
@@ -3591,6 +3670,21 @@ impl AppHost {
         }
     }
 
+    /// [`Self::with_store`] for the outbox. A message that cannot be saved is still sent.
+    fn with_outbox(
+        &mut self,
+        id: &AccountId,
+        what: &'static str,
+        write: impl FnOnce(&mut OutboxStore) -> Result<(), StoreError>,
+    ) {
+        let Some(res) = self.accounts.get_mut(id) else {
+            return;
+        };
+        if let Err(err) = write(&mut res.outbox) {
+            tracing::warn!(account = %id, error = %err, "could not {what}");
+        }
+    }
+
     /// Runs one command on `account`'s supervisor, or feeds `on_fail()` into the model when
     /// offline so it never waits on a result that cannot come.
     fn send_or_fail(
@@ -4048,6 +4142,11 @@ impl AppHost {
                     }
                     self.reduce_and_run(ModelInput::Ui(UiAction::RetryFailedFetches));
                 }
+                action @ (UiAction::SendDraft(_) | UiAction::RetrySend(_)) => {
+                    if let Some(id) = self.app_state.active_account.clone() {
+                        self.reduce_and_follow(&id, ModelInput::Ui(action));
+                    }
+                }
                 other => self.reduce_and_run(ModelInput::Ui(other)),
             }
         }
@@ -4103,6 +4202,8 @@ impl AppHost {
         }
         let (supervisor, media) = match res {
             Some(res) => {
+                // Its file goes below, which Windows allows only once it is closed.
+                drop(res.outbox);
                 // Dropping the store joins its writer thread, which then has nothing to write.
                 if let Err(err) = res.store.flush_drafts() {
                     tracing::warn!(account = %id, error = %err, "could not flush drafts");
@@ -4284,24 +4385,6 @@ impl AppHost {
         self.media_dirty = true;
     }
 
-    /// Applies the result of a send. The first message of a new Topic makes the model open that
-    /// Topic, in the Account that sent it, active or not. Running the fetch of its newest page
-    /// shows the cached messages.
-    fn finish_send(&mut self, sent: SendFinished) {
-        let id = sent.account.clone();
-        let new_topic = matches!(sent.key, DraftKey::NewTopic { .. });
-        let fx = reduce(&mut self.app_state, ModelInput::SendFinished(sent));
-        let opened = fx.iter().find_map(|effect| match effect {
-            Effect::FetchHistory { conversation, .. } if new_topic => Some(conversation.clone()),
-            _ => None,
-        });
-        if let Some(conv) = opened {
-            self.remember_open(&id, &conv);
-            self.media_dirty = true;
-        }
-        self.run_effects(fx);
-    }
-
     /// Saves `conv` as the Conversation that Account `id` opens with at the next start.
     fn remember_open(&self, id: &AccountId, conv: &ConversationKey) {
         if let Some(res) = self.accounts.get(id) {
@@ -4435,12 +4518,16 @@ impl AppHost {
                 if let Err(err) = old.store.flush_drafts() {
                     tracing::warn!(account = %id, error = %err, "could not flush drafts");
                 }
-                Ok((old.store, old.media))
+                Ok(AccountStores {
+                    store: old.store,
+                    outbox: old.outbox,
+                    media: old.media,
+                })
             }
-            None => open_account_stores(&data_dir, &id),
+            None => AccountStores::open(&data_dir, &id),
         };
-        let (store, media) = match opened {
-            Ok(pair) => pair,
+        let mut stores = match opened {
+            Ok(stores) => stores,
             Err(err) => {
                 self.fail_login(format!("Could not save this Organization locally: {err}"));
                 return;
@@ -4453,12 +4540,16 @@ impl AppHost {
                 acct.new_topic_names = std::mem::take(&mut old.new_topic_names);
                 // The composer reloads its text when this changes.
                 acct.draft_revision = old.draft_revision + 1;
+                // Kept from memory, where also an entry is that could not be saved. The supervisor
+                // that was sending one is stopping.
+                let outbox = std::mem::take(&mut old.outbox);
+                acct.outbox = outbox.into_iter().map(OutboxEntry::after_restart).collect();
                 *old = acct;
             }
             None => self.app_state.accounts.push(acct),
         }
-        self.restore_saved_input(&id, &store);
-        let mut res = AccountRes::new(store, media, &entry.realm_url);
+        self.restore_saved_input(&id, &mut stores);
+        let mut res = AccountRes::new(stores, &entry.realm_url);
         res.user_topics = user_topics_of(&register);
         self.accounts.insert(id.clone(), res);
         self.view.sign_in_required.remove(&id);
@@ -4478,6 +4569,11 @@ impl AppHost {
                 ModelInput::Ui(UiAction::SelectAccount(id.clone())),
             );
         }
+        let pending_outbox = self
+            .app_state
+            .account_mut(&id)
+            .map(|a| std::mem::take(&mut a.outbox))
+            .unwrap_or_default();
         let mut fx = reduce(
             &mut self.app_state,
             ModelInput::QueueReset(QueueReset {
@@ -4498,6 +4594,9 @@ impl AppHost {
                     | Effect::FetchRecentDms { .. }
             )
         });
+        if let Some(acct) = self.app_state.account_mut(&id) {
+            acct.outbox = pending_outbox;
+        }
         self.mark_snapshot_dirty(id.clone());
         self.save_realm_icon(&id);
         self.pending_sso = None;
@@ -4812,7 +4911,7 @@ impl AppHost {
         self.cancel_staging();
         self.restart_when_idle = false;
         self.update_schedule.stop();
-        self.typing_wakeup.cancel();
+        self.model_wakeup.cancel();
         self.presence_wakeup.cancel();
         self.clear_all_pending_seen();
         self.pending_sso = None;
@@ -4820,10 +4919,15 @@ impl AppHost {
         self.update_check_running = false;
         self.flush_dirty_snapshots();
         // A clean exit commits debounced Drafts and sidebar changes now rather than leaving them
-        // to the writer thread's timer.
-        for (id, res) in &self.accounts {
+        // to the writer thread's timer, and makes up for outbox writes that failed.
+        for (id, res) in &mut self.accounts {
             if let Err(err) = res.store.flush_drafts() {
                 tracing::warn!(account = %id, error = %err, "could not save drafts and the sidebar");
+            }
+            if let Some(acct) = self.app_state.account(id)
+                && let Err(err) = res.outbox.flush(&acct.outbox)
+            {
+                tracing::warn!(account = %id, error = %err, "could not save the outbox");
             }
         }
         let supervisors: Vec<AccountSupervisor> = self
@@ -4945,14 +5049,14 @@ mod tests {
             assert!(!host.poll_once(), "typing expired early");
         }
         assert_eq!(
-            host.typing_wakeup.scheduled.as_ref().map(|w| w.0),
+            host.model_wakeup.scheduled.as_ref().map(|w| w.0),
             Some(deadline)
         );
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(wakes.load(Ordering::SeqCst), 1, "one timer per deadline");
         assert!(host.poll_once(), "expiry is a change");
         assert!(host.app_state.accounts[0].typing.is_empty());
-        assert!(host.typing_wakeup.scheduled.is_none());
+        assert!(host.model_wakeup.scheduled.is_none());
 
         assert!(!host.poll_once());
         std::thread::sleep(Duration::from_millis(100));
@@ -4989,7 +5093,7 @@ mod tests {
             .insert(conv.clone(), vec![entry(2, soon), entry(3, later)]);
         host.poll_once();
         assert_eq!(
-            host.typing_wakeup.scheduled.as_ref().map(|w| w.0),
+            host.model_wakeup.scheduled.as_ref().map(|w| w.0),
             Some(soon)
         );
 
@@ -4999,14 +5103,14 @@ mod tests {
             .insert(conv.clone(), vec![entry(3, later)]);
         host.poll_once();
         assert_eq!(
-            host.typing_wakeup.scheduled.as_ref().map(|w| w.0),
+            host.model_wakeup.scheduled.as_ref().map(|w| w.0),
             Some(later)
         );
 
         // Typing stops: no timer is left.
         host.app_state.accounts[0].typing.clear();
         host.poll_once();
-        assert!(host.typing_wakeup.scheduled.is_none());
+        assert!(host.model_wakeup.scheduled.is_none());
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(wakes.load(Ordering::SeqCst), 0, "a cancelled timer fired");
 
@@ -5014,9 +5118,9 @@ mod tests {
         let deadline = elapsed_ms(host.started_at) + 150;
         set_typing(&mut host, deadline);
         host.poll_once();
-        assert!(host.typing_wakeup.scheduled.is_some());
+        assert!(host.model_wakeup.scheduled.is_some());
         host.shutdown();
-        assert!(host.typing_wakeup.scheduled.is_none());
+        assert!(host.model_wakeup.scheduled.is_none());
     }
 
     #[test]
@@ -5024,13 +5128,13 @@ mod tests {
         let (mut host, wakes) = typing_host();
         set_typing(&mut host, u64::MAX - 1);
         host.poll_once();
-        let pending = host.typing_wakeup.scheduled.as_ref().map(|w| w.0);
+        let pending = host.model_wakeup.scheduled.as_ref().map(|w| w.0);
         assert_eq!(pending, Some(u64::MAX - 1), "extreme expiry scheduled");
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(wakes.load(Ordering::SeqCst), 0);
         // A timer task that panicked on its deadline would already be finished.
         assert!(
-            host.typing_wakeup
+            host.model_wakeup
                 .scheduled
                 .as_ref()
                 .is_some_and(|w| !w.1.is_finished()),
@@ -5071,7 +5175,7 @@ mod tests {
             panic!("typing did not start");
         };
         assert_eq!(
-            host.typing_wakeup.scheduled.as_ref().map(|w| w.0),
+            host.model_wakeup.scheduled.as_ref().map(|w| w.0),
             Some(edited + 150),
             "idle deadline armed"
         );
@@ -5092,7 +5196,7 @@ mod tests {
         );
         assert!(host.app_state.accounts[0].outgoing_typing.is_none());
         assert!(
-            host.typing_wakeup.scheduled.is_none(),
+            host.model_wakeup.scheduled.is_none(),
             "cancelled once typing stopped"
         );
     }
@@ -5108,14 +5212,14 @@ mod tests {
             text: zmodel::DraftText("h".to_owned()),
         });
         host.poll_once();
-        let Some(deadline) = host.typing_wakeup.scheduled.as_ref().map(|w| w.0) else {
+        let Some(deadline) = host.model_wakeup.scheduled.as_ref().map(|w| w.0) else {
             panic!("no wakeup armed");
         };
         // Only the outgoing typing state changes, which `tick_now` does not report.
         assert!(!host.tick_now(deadline));
         assert!(host.app_state.accounts[0].outgoing_typing.is_none());
         assert!(
-            host.typing_wakeup.scheduled.is_none(),
+            host.model_wakeup.scheduled.is_none(),
             "stale wakeup left armed"
         );
         assert_eq!(
@@ -5157,7 +5261,7 @@ mod tests {
     }
 
     #[test]
-    fn writes_without_a_supervisor_fail_at_once() {
+    fn writes_without_a_supervisor_fail_at_once_and_messages_wait() {
         let (mut host, _) = typing_host();
         let id = host.app_state.accounts[0].id.clone();
         host.app_state.active_account = Some(id.clone());
@@ -5173,8 +5277,17 @@ mod tests {
         ]);
         host.poll_once();
         let acct = &host.app_state.accounts[0];
-        assert!(matches!(acct.send_state, zmodel::SendState::Failed { .. }));
-        assert!(acct.drafts.contains_key(&key), "the Draft stays");
+        assert_eq!(acct.send_state, zmodel::SendState::Idle);
+        assert!(acct.drafts.is_empty());
+        assert_eq!(acct.outbox.len(), 1);
+        assert_eq!(acct.outbox[0].state, OutboxState::Queued);
+        let retry_at = acct.outbox[0].retry_at_ms;
+        assert!(retry_at.is_some());
+        assert_eq!(
+            host.model_wakeup.scheduled.as_ref().map(|w| w.0),
+            retry_at,
+            "the next attempt wakes the UI thread"
+        );
         assert!(
             acct.editing
                 .as_ref()
@@ -5578,13 +5691,23 @@ mod tests {
 
             let [in_a, in_b] = [0, 1].map(|i| &m.host.app_state.accounts[i]);
             let text = zmodel::DraftText("private to A".to_owned());
-            assert_eq!(in_a.drafts.get(&key), Some(&text));
+            let bodies = |entries: &[OutboxEntry]| -> Vec<String> {
+                entries.iter().map(|e| e.body.clone()).collect()
+            };
+            let (drafts, outbox) = if send {
+                (vec![], vec![text.0.clone()])
+            } else {
+                (vec![(key.clone(), text)], vec![])
+            };
+            assert!(in_a.drafts.iter().eq(drafts.iter().map(|(k, t)| (k, t))));
+            assert_eq!(bodies(&in_a.outbox), outbox);
             assert_eq!(in_a.send_state.is_sending(), send);
-            assert!(in_b.drafts.is_empty());
-            assert_eq!(in_b.send_state, zmodel::SendState::Idle);
+            assert!(in_b.drafts.is_empty() && in_b.outbox.is_empty());
             m.host.shutdown();
-            assert_eq!(m.res(&a).store.load_drafts()?, [(key, text)]);
+            assert_eq!(m.res(&a).store.load_drafts()?, drafts);
+            assert_eq!(bodies(&m.res(&a).outbox.load()?), outbox);
             assert!(m.res(&b).store.load_drafts()?.is_empty());
+            assert!(m.res(&b).outbox.load()?.is_empty());
         }
         Ok(())
     }
@@ -6311,9 +6434,7 @@ mod tests {
                 submessages: Vec::new(),
             });
             host.app_state.accounts.push(acct);
-            let store = AccountStore::open(account_db_path(data.path(), id)?)?;
-            let media = MediaCache::open(data.path(), id)?;
-            let res = AccountRes::new(store, media, realm.as_str());
+            let res = AccountRes::new(AccountStores::open(data.path(), id)?, realm.as_str());
             host.accounts.insert(id.clone(), res);
         }
         host.app_state.active_account = Some(a.clone());
@@ -6335,6 +6456,18 @@ mod tests {
     }
 
     impl MediaHost {
+        /// The first Account's message that is being sent.
+        fn sending(&self) -> String {
+            let outbox = &self.host.app_state.accounts[0].outbox;
+            let mut sending = outbox
+                .iter()
+                .filter(|e| matches!(e.state, OutboxState::Sending { .. }));
+            match sending.next() {
+                Some(entry) => entry.local_id.clone(),
+                None => panic!("nothing is being sent: {outbox:?}"),
+            }
+        }
+
         fn res(&mut self, id: &AccountId) -> &mut AccountRes {
             match self.host.accounts.get_mut(id) {
                 Some(res) => res,
@@ -6687,7 +6820,7 @@ mod tests {
     }
 
     /// What the user types and what finishes uploading while a message is on its way belongs to
-    /// the next one, and a failure stays with the Draft that failed.
+    /// the next one, and a failure leaves every Draft alone.
     #[test]
     fn a_send_in_flight_leaves_later_text_and_other_drafts_alone()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -6697,26 +6830,22 @@ mod tests {
         let Some(key) = m.host.view.active_draft_key() else {
             panic!("no Draft to write in");
         };
-        let type_text = |m: &mut MediaHost, text: &str| {
-            m.host.view.composer.body.replace_text(text);
-            m.host.poll_once();
-        };
         // The way signals arrive, so that the view is redrawn after them.
         let deliver = |m: &mut MediaHost, signal| {
             let event = HostEvent::Sync(m.a.clone(), signal);
             assert!(m.host.events_tx.send(event).is_ok());
             m.host.poll_once();
         };
-        type_text(&mut m, "first");
+        m.host.view.composer.body.replace_text("first");
         m.host.view.submit_draft();
+        // Typed before the model has seen the submission.
+        m.host.view.composer.body.replace_text("second");
         m.host.poll_once();
-        assert!(matches!(
-            &m.host.app_state.accounts[0].send_state,
-            zmodel::SendState::Sending { key: k, .. } if *k == key
-        ));
+        let first = m.sending();
+        assert_eq!(m.host.view.composer.body.text, "second");
 
         // The text and the finished upload reach the same round.
-        m.host.view.composer.body.replace_text("first second");
+        m.host.view.composer.body.replace_text("second one");
         deliver(
             &mut m,
             SyncSignal::FileUploaded {
@@ -6725,61 +6854,72 @@ mod tests {
                 result: Ok("/user_uploads/2/plan.png".to_owned()),
             },
         );
-        let link = "[plan.png](/user_uploads/2/plan.png)";
-        let body = m.host.view.composer.body.text.trim_end().to_owned();
-        assert_eq!(body, format!("first second {link}"));
-        let finished = |key: &DraftKey, result| SyncSignal::SendFinished {
-            key: key.clone(),
-            result,
-        };
-        m.host
-            .view
-            .composer
-            .body
-            .replace_text(format!("first second {link} third"));
-        deliver(&mut m, finished(&key, Ok(MessageId(2))));
-        let body = m.host.view.composer.body.text.clone();
-        assert_eq!(body, format!("second {link} third"));
+        let draft = "second one [plan.png](/user_uploads/2/plan.png)";
+        assert_eq!(m.host.view.composer.body.text.trim_end(), draft);
+        m.host.view.composer.body.replace_text(draft);
+        deliver(
+            &mut m,
+            SyncSignal::SendFinished {
+                local_id: first,
+                result: Ok(MessageId(2)),
+            },
+        );
+        assert_eq!(m.host.view.composer.body.text, draft);
         assert_eq!(
-            m.host.app_state.accounts[0].drafts.get(&key).map(|d| &d.0),
-            Some(&body)
+            m.host.app_state.accounts[0]
+                .drafts
+                .get(&key)
+                .map(|d| d.0.as_str()),
+            Some(draft)
         );
 
-        // This one fails while another Conversation, then a new Topic, is open.
+        // This one fails while another Conversation is open.
         m.host.view.submit_draft();
         m.host.poll_once();
+        let second = m.sending();
         let other = ConversationKey::channel_topic(ChannelId(5), "elsewhere");
         m.host
             .view
             .pending_actions
             .push(UiAction::OpenConversation(other));
         m.host.poll_once();
-        type_text(&mut m, "elsewhere");
-        deliver(&mut m, finished(&key, Err("HTTP 400".to_owned())));
-        assert_eq!(m.host.view.composer.body.text, "elsewhere");
-        let failed = m.host.app_state.accounts[0].send_state.clone();
-        assert!(matches!(&failed, zmodel::SendState::Failed { key: k, .. } if *k == key));
-        let shown = m.host.view.active_draft_key();
-        assert_eq!(
-            failed.for_composer(shown.as_ref()),
-            &zmodel::SendState::Idle
+        m.host.view.composer.body.replace_text("elsewhere");
+        deliver(
+            &mut m,
+            SyncSignal::SendFinished {
+                local_id: second.clone(),
+                result: Err(SendFailure::Refused {
+                    error: "HTTP 400".to_owned(),
+                }),
+            },
         );
+        assert_eq!(m.host.view.composer.body.text, "elsewhere");
+        let acct = &m.host.app_state.accounts[0];
+        assert_eq!(acct.send_state, zmodel::SendState::Idle);
+        assert!(!acct.drafts.contains_key(&key));
+        assert!(m.host.view.conversation.outbox.is_empty());
+
+        // It waits in its own Conversation.
+        let DraftKey::Conversation(conv) = key else {
+            panic!("a reply was expected");
+        };
         m.host
             .view
-            .enter_new_topic(ChannelId(5), "general".to_owned());
+            .pending_actions
+            .push(UiAction::OpenConversation(conv));
         m.host.poll_once();
-        assert!(m.host.view.composer.body.text.is_empty());
-        let shown = m.host.view.active_draft_key();
+        let row = &m.host.view.conversation.outbox;
+        assert!(row.iter().any(|r| r.local_id == second && r.text == draft));
         assert_eq!(
-            failed.for_composer(shown.as_ref()),
-            &zmodel::SendState::Idle
+            row[0].status,
+            zui::OutboxStatus::Refused("HTTP 400".to_owned())
         );
         Ok(())
     }
 
-    /// The first message of a new Topic comes back twice, as an event and as the result of the
-    /// send, in either order. The Topic opens with the message once, from the cache or live, before
-    /// the server's page is there. The Account need not be on screen any more.
+    /// The first message of a new Topic opens it at once. The message comes back twice, as an event
+    /// and as the result of the send, in either order, and is shown once at every step, before the
+    /// server's page is there. The Account need not be on screen any more.
     #[test]
     fn a_new_topic_opens_with_its_message_whatever_comes_first()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -6802,19 +6942,21 @@ mod tests {
             m.host.view.composer.body.replace_text("first post");
             m.host.view.submit_draft();
             m.host.poll_once();
-            assert!(m.host.app_state.accounts[0].send_state.is_sending());
+            let local_id = m.sending();
+            assert_eq!(m.host.view.conversation.key.as_ref(), Some(&launch));
+            assert_eq!(m.host.view.conversation.outbox.len(), 1);
+            let saved = m.res(&a).store.sync_value(ACTIVE_CONVERSATION_KEY)?;
+            assert_eq!(saved, Some(serde_json::to_string(&launch)?));
             if switched {
                 m.select(&b);
             }
 
-            let key = DraftKey::NewTopic {
-                channel_id: ChannelId(5),
-            };
             let event = SyncSignal::Event(serde_json::from_value(serde_json::json!({
-                "id": 1, "type": "message", "flags": ["read"], "message": message
+                "id": 1, "type": "message", "flags": ["read"], "message": message,
+                "local_message_id": local_id
             }))?);
             let finished = SyncSignal::SendFinished {
-                key,
+                local_id,
                 result: Ok(MessageId(50)),
             };
             let page = SyncSignal::HistoryLoaded {
@@ -6829,29 +6971,30 @@ mod tests {
                 assert!(sent.is_ok());
                 m.host.poll_once();
             };
-            let window = |m: &MediaHost| -> Vec<u64> {
-                let messages = &m.host.app_state.accounts[0].messages;
-                messages.iter().map(|m| m.id.0).collect()
+            // The messages and those still on their way.
+            let window = |m: &MediaHost| -> (Vec<u64>, usize) {
+                let acct = &m.host.app_state.accounts[0];
+                let messages = acct.messages.iter().map(|m| m.id.0).collect();
+                (messages, acct.outbox.len())
             };
+            assert_eq!(window(&m), (vec![], 1));
             if event_first {
                 deliver(&mut m, event);
-                let open = &m.host.app_state.accounts[0].active_conversation;
-                assert_eq!(*open, before);
+                assert_eq!(window(&m), (vec![50], 0));
                 deliver(&mut m, finished);
             } else {
                 deliver(&mut m, finished);
-                assert_eq!(window(&m), [] as [u64; 0]);
+                assert_eq!(window(&m), (vec![], 1));
                 deliver(&mut m, event);
             }
+            assert!(m.res(&a).outbox.load()?.is_empty());
             let acct = &m.host.app_state.accounts[0];
             assert_eq!(acct.active_conversation.as_ref(), Some(&launch));
             assert!(acct.messages.is_awaiting_resync(), "the page is not there");
-            assert_eq!(window(&m), [50], "event first: {event_first}");
+            assert_eq!(window(&m), (vec![50], 0), "event first: {event_first}");
             deliver(&mut m, page);
-            assert_eq!(window(&m), [50], "event first: {event_first}");
+            assert_eq!(window(&m), (vec![50], 0), "event first: {event_first}");
 
-            let saved = m.res(&a).store.sync_value(ACTIVE_CONVERSATION_KEY)?;
-            assert_eq!(saved, Some(serde_json::to_string(&launch)?));
             let on_screen = m.host.app_state.active_account.clone();
             assert_eq!(on_screen.as_ref(), Some(if switched { &b } else { &a }));
             if switched {
@@ -6873,12 +7016,10 @@ mod tests {
     }
 
     #[test]
-    fn a_new_topic_that_cannot_be_sent_leaves_the_open_conversation_alone()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn a_refused_first_message_waits_in_its_new_topic() -> Result<(), Box<dyn std::error::Error>> {
         let mut m = media_host()?;
         let a = m.a.clone();
         m.connect(&a)?;
-        let before = m.host.app_state.accounts[0].active_conversation.clone();
         m.host
             .view
             .enter_new_topic(ChannelId(5), "general".to_owned());
@@ -6886,26 +7027,29 @@ mod tests {
         m.host.view.composer.body.replace_text("first post");
         m.host.view.submit_draft();
         m.host.poll_once();
+        let local_id = m.sending();
         m.host.events_tx.send(HostEvent::Sync(
             a.clone(),
             SyncSignal::SendFinished {
-                key: DraftKey::NewTopic {
-                    channel_id: ChannelId(5),
-                },
-                result: Err("HTTP 400".to_owned()),
+                local_id: local_id.clone(),
+                result: Err(SendFailure::Refused {
+                    error: "HTTP 400".to_owned(),
+                }),
             },
         ))?;
         m.host.poll_once();
-        assert_eq!(m.host.view.conversation.key, before);
-        assert_eq!(m.host.view.conversation.messages.len(), 1);
-        assert!(matches!(
-            m.host.view.composer.mode,
-            Some(zui::ComposerMode::NewTopic { .. })
-        ));
+        let launch = ConversationKey::channel_topic(ChannelId(5), "launch");
+        assert_eq!(m.host.view.conversation.key.as_ref(), Some(&launch));
+        assert_eq!(m.host.view.conversation.outbox.len(), 1);
+        assert!(m.host.view.conversation.outbox[0].status.is_failed());
+
+        // Cancel leaves the text in the new Topic's composer.
+        let cancel = UiAction::CancelOutboxEntry(local_id);
+        m.host.view.pending_actions.push(cancel);
+        m.host.poll_once();
         assert_eq!(m.host.view.composer.body.text, "first post");
-        assert_eq!(m.host.view.composer.new_topic.text, "launch");
-        let saved = m.res(&a).store.sync_value(ACTIVE_CONVERSATION_KEY)?;
-        assert_eq!(saved, None);
+        assert!(m.host.view.conversation.outbox.is_empty());
+        assert!(m.res(&a).outbox.load()?.is_empty());
         Ok(())
     }
 
@@ -7067,9 +7211,7 @@ mod tests {
                 api_key: "M5mediaKEYq1w2e3r4t5y6u7i8o9p0ZX".to_owned(),
             };
             zplatform::store_credentials(secrets.as_ref(), id.as_str(), &creds)?;
-            let store = AccountStore::open(account_db_path(data.path(), id)?)?;
-            let media = MediaCache::open(data.path(), id)?;
-            let res = AccountRes::new(store, media, url);
+            let res = AccountRes::new(AccountStores::open(data.path(), id)?, url);
             host.accounts.insert(id.clone(), res);
             host.app_state
                 .accounts

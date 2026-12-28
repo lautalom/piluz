@@ -27,8 +27,9 @@ use crate::settings::{
 };
 use crate::shortcuts;
 use crate::state::{
-    HasViewState, MESSAGE_LIST, MessageRow, OrgRailItem, PersonRow, PiluzViewState, ReactionPill,
-    SIDEBAR_PEOPLE_PREVIEW, UpdateInstall, UpdateNotice, UpdateProgress, UpdateStep, view_title,
+    HasViewState, MESSAGE_LIST, MessageRow, OrgRailItem, OutboxRow, OutboxStatus, PersonRow,
+    PiluzViewState, ReactionPill, SIDEBAR_PEOPLE_PREVIEW, UpdateInstall, UpdateNotice,
+    UpdateProgress, UpdateStep, view_title,
 };
 use crate::theme::{
     self, BODY, COMPACT_HEADER, HEADER_HEIGHT, HEADING, NARROW_WINDOW, Palette, SECTION,
@@ -1193,15 +1194,136 @@ fn load_older_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
         )
 }
 
-/// Row keys of the virtual message list: the "Load older" row, then one per message. Two
-/// Organizations can use the same message ID, so another Account's rows carry its ID as well.
+/// The message on its way in row `i` of the message list, after the messages.
+fn outbox_row_at(v: &PiluzViewState, i: usize) -> Option<&OutboxRow> {
+    let i = i.checked_sub(1 + v.conversation.messages.len())?;
+    v.conversation.outbox.get(i)
+}
+
+/// Row keys of the virtual message list: the "Load older" row, then one per message, then one per
+/// message on its way. Two Organizations can use the same message ID, so another Account's rows
+/// carry its ID as well.
 fn message_list_key<S: HasViewState>(s: &S, i: usize) -> Cow<'_, str> {
-    let messages = &s.view_state().conversation.messages;
+    let v = s.view_state();
+    let messages = &v.conversation.messages;
     match i.checked_sub(1).and_then(|j| messages.get(j)) {
         Some(m) => Cow::Owned(m.list_key()),
         None if i == 0 => Cow::Borrowed("older"),
-        None => Cow::Owned(format!("gone-{i}")),
+        None => Cow::Owned(match outbox_row_at(v, i) {
+            Some(row) => row.list_key(),
+            None => format!("gone-{i}"),
+        }),
     }
+}
+
+/// A message on its way: dimmed, with what is happening to it, and with buttons once the user can
+/// do something about it. Its text is the Markdown source, as only the server renders it.
+fn outbox_row<S: HasViewState>(
+    p: &Palette,
+    v: &PiluzViewState,
+    entry: &OutboxRow,
+    now: LocalTime,
+) -> El {
+    let tr = v.tr();
+    let failed = entry.status.is_failed();
+    let status = match &entry.status {
+        OutboxStatus::Sending => Some(t!(tr, "composer.sending").to_owned()),
+        OutboxStatus::Queued => Some(t!(tr, "message.queued").to_owned()),
+        OutboxStatus::Checking => Some(t!(tr, "message.checking").to_owned()),
+        OutboxStatus::NoAnswer => Some(t!(tr, "message.no_answer").to_owned()),
+        OutboxStatus::MaybeSent => Some(t!(tr, "message.maybe_sent").to_owned()),
+        OutboxStatus::Refused(error) => Some(t!(tr, "message.not_sent", error = error)),
+        OutboxStatus::Sent => None,
+    };
+    let status = status.map(|status| {
+        row()
+            .key("status")
+            .role(if failed { "alert" } else { "status" })
+            .label(status.clone())
+            .shrink()
+            .min_w(0.0)
+            .child(
+                text(status)
+                    .key("text")
+                    .font(SMALL)
+                    .color(if failed { p.text } else { p.text_muted })
+                    .wrap_anywhere()
+                    .a11y_hidden(),
+            )
+    });
+    // Several rows can have the same buttons, so each names its message.
+    let start: String = entry.text.chars().take(40).collect();
+    let button = |key, shown: &str, action: UiAction| {
+        action_button(p, key, shown, &name_for(shown, &start)).on_press(push_action::<S>(action))
+    };
+    let retry = failed.then(|| {
+        let action = UiAction::RetryOutboxEntry(entry.local_id.clone());
+        button("retry", t!(tr, "composer.retry"), action)
+    });
+    let cancel = entry.can_cancel.then(|| {
+        let action = UiAction::CancelOutboxEntry(entry.local_id.clone());
+        button("cancel", t!(tr, "composer.cancel"), action)
+    });
+    col()
+        .key(entry.list_key())
+        .role("article")
+        .label(entry.sender.clone())
+        .w_full()
+        .gap(4.0)
+        .px(20.0)
+        .py(6.0)
+        .child(
+            row()
+                .key("meta")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(entry.sender.clone())
+                        .key("sender")
+                        .font(HEADING)
+                        .color(p.text_muted)
+                        .dir(Direction::Auto)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    text(format_message_time_at(
+                        tr,
+                        entry.timestamp,
+                        now,
+                        v.timestamp_tz,
+                    ))
+                    .key("time")
+                    .dir(Direction::Auto)
+                    .font(SMALL)
+                    .color(p.text_faint)
+                    .shrink_by(0.0),
+                ),
+        )
+        .child(
+            text(entry.text.clone())
+                .key("body")
+                .font(BODY)
+                .color(p.text_muted)
+                .dir(Direction::Auto)
+                .w_full()
+                .wrap_anywhere(),
+        )
+        .children(
+            (status.is_some() || retry.is_some() || cancel.is_some()).then(|| {
+                row()
+                    .key("delivery")
+                    .w_full()
+                    .flex_wrap()
+                    .gap(8.0)
+                    .center_y()
+                    .children(status)
+                    .children(retry)
+                    .children(cancel)
+            }),
+        )
 }
 
 fn message_list_row<S: HasViewState>(s: &S, i: usize, now: LocalTime, touch: bool) -> El {
@@ -1218,7 +1340,10 @@ fn message_list_row<S: HasViewState>(s: &S, i: usize, now: LocalTime, touch: boo
     }
     match v.conversation.messages.get(i - 1) {
         Some(m) => message_row::<S>(&p, v, m, now, touch),
-        None => el().h(0.0),
+        None => match outbox_row_at(v, i) {
+            Some(row) => outbox_row::<S>(&p, v, row, now),
+            None => el().h(0.0),
+        },
     }
 }
 
@@ -1287,7 +1412,7 @@ pub(crate) fn message_list<S: HasViewState>(v: &PiluzViewState, touch: bool) -> 
                 .pb(8.0)
                 .growth(GrowthSpec::default())
                 .virtual_rows::<S>(
-                    v.conversation.messages.len() + 1,
+                    1 + v.conversation.messages.len() + v.conversation.outbox.len(),
                     ESTIMATED_ROW,
                     message_list_key::<S>,
                     move |s: &S, i| message_list_row::<S>(s, i, now, touch),
@@ -1432,7 +1557,7 @@ fn conversation<S: HasViewState>(
     let body = match &v.active_view {
         Some(ActiveView::Unread) => unread_view::<S>(p, v),
         _ if v.is_feed_view() && conv.messages.is_empty() => feed_empty(p, v),
-        _ if conv.messages.is_empty() => empty_state(p, v),
+        _ if conv.messages.is_empty() && conv.outbox.is_empty() => empty_state(p, v),
         _ => message_list::<S>(v, touch),
     };
     let local_badge = v.is_feed_view().then(|| local_search_badge(p, v)).flatten();

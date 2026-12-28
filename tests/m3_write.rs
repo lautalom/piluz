@@ -423,7 +423,7 @@ fn sends_to_a_topic_a_dm_and_a_new_topic_clear_their_drafts() {
 }
 
 #[test]
-fn offline_send_keeps_the_draft_and_retry_succeeds() {
+fn an_offline_message_leaves_the_draft_and_goes_out_after_the_reconnect() {
     let logs = log_capture();
     let rt = tokio_rt();
     let (server, seed) = start_server(&rt);
@@ -440,37 +440,21 @@ fn offline_send_keeps_the_draft_and_retry_succeeds() {
     type_draft(&mut host, OFFLINE_DRAFT);
     host.view.submit_draft();
     host.poll_once();
-    assert!(
-        matches!(send_state(&host), SendState::Failed { .. }),
-        "offline send did not fail: {:?}",
-        send_state(&host)
-    );
-    assert_eq!(draft(&host, &topic_key()).as_deref(), Some(OFFLINE_DRAFT));
-    assert_eq!(composer_body(&host), OFFLINE_DRAFT);
-    let expected = vec![(topic_key(), OFFLINE_DRAFT.to_owned())];
-    assert_eq!(
-        wait_stored_drafts(&data_dir, &account, &expected),
-        expected,
-        "the Draft is not in SQLite"
-    );
+    assert_eq!(send_state(&host), SendState::Idle);
+    assert_eq!(draft(&host, &topic_key()), None);
+    assert_eq!(composer_body(&host), "");
+    let queued = &host.view.conversation.outbox;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].text, OFFLINE_DRAFT);
+    assert_eq!(queued[0].status, zui::OutboxStatus::Queued);
+    assert!(wait_stored_drafts(&data_dir, &account, &[]).is_empty());
 
     server.set_blackout(None);
-    let back = poll_until(&mut host, RECOVERY_TIMEOUT, |h| {
-        connection(h) == ConnectionState::Connected
-            && h.app_state
-                .active()
-                .is_some_and(|a| !a.messages.is_awaiting_resync())
+    let sent = poll_until(&mut host, RECOVERY_TIMEOUT, |h| {
+        find_row(h, OFFLINE_DRAFT).is_some() && h.view.conversation.outbox.is_empty()
     });
-    assert!(back, "no reconnect: {:?}", connection(&host));
-    let started = Instant::now();
-    push(&mut host, UiAction::RetrySend(topic_key()));
-    wait_live(&mut host, "retry send", started, |h| {
-        find_row(h, OFFLINE_DRAFT).is_some()
-            && draft(h, &topic_key()).is_none()
-            && composer_body(h).is_empty()
-            && send_state(h) == SendState::Idle
-    });
-    assert!(wait_stored_drafts(&data_dir, &account, &[]).is_empty());
+    assert!(sent, "not sent: {:?}", connection(&host));
+    assert_eq!(server.sent_contents(), [OFFLINE_DRAFT]);
     drop(host);
     assert_logs_clean(logs, &[&data_dir]);
 }

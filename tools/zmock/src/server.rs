@@ -33,6 +33,8 @@ struct Rule {
     method: Option<&'static str>,
     path_prefix: Option<String>,
     narrow_operator: Option<&'static str>,
+    /// Only for `POST /messages`.
+    send_only: bool,
     fault: Fault,
 }
 
@@ -84,6 +86,9 @@ pub(crate) struct State {
     /// The newest update ID in `presence`; 0 before the first report.
     presence_last_update_id: i64,
     pub presence_requests: Vec<PresenceRequest>,
+    pub send_requests: Vec<SendRequest>,
+    /// The status and body that `POST /messages` answered each `Idempotency-Key` with.
+    idempotent_answers: HashMap<String, (u16, Vec<u8>)>,
     /// The filename and bytes of the mock user's profile picture, once they uploaded one.
     pub uploaded_avatar: Option<(String, Vec<u8>)>,
     /// Counts the changes of the mock user's profile picture. Its URL holds the number, so a new
@@ -99,6 +104,16 @@ pub struct PresenceRequest {
     pub ping_only: bool,
     pub new_user_input: bool,
     pub last_update_id: Option<i64>,
+}
+
+/// A `POST /messages` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendRequest {
+    pub content: String,
+    pub queue_id: Option<String>,
+    pub local_id: Option<String>,
+    /// The `Idempotency-Key` header, whether or not the server's feature level honours it.
+    pub idempotency_key: Option<String>,
 }
 
 /// What a `/public_emoji/` path answers with.
@@ -269,6 +284,8 @@ impl State {
             presence: BTreeMap::new(),
             presence_last_update_id: 0,
             presence_requests: Vec::new(),
+            send_requests: Vec::new(),
+            idempotent_answers: HashMap::new(),
             uploaded_avatar: None,
             avatar_version: 0,
         }
@@ -285,6 +302,17 @@ impl State {
             method,
             path_prefix,
             narrow_operator,
+            send_only: false,
+            fault,
+        });
+    }
+
+    pub fn push_send_rule(&mut self, fault: Fault) {
+        self.rules.push(Rule {
+            method: None,
+            path_prefix: None,
+            narrow_operator: None,
+            send_only: true,
             fault,
         });
     }
@@ -625,7 +653,8 @@ impl State {
             let narrow_ok = rule
                 .narrow_operator
                 .is_none_or(|op| has_narrow_operator(req, op));
-            path_ok && kind_ok && narrow_ok && rule.method.is_none_or(|m| m == method)
+            let send_ok = !rule.send_only || (method == "POST" && path == "/api/v1/messages");
+            path_ok && kind_ok && narrow_ok && send_ok && rule.method.is_none_or(|m| m == method)
         })?;
         Some(self.rules.remove(pos).fault)
     }
@@ -644,6 +673,15 @@ impl State {
         }
     }
 
+    pub fn sent_contents(&self) -> Vec<String> {
+        let me = Some(self.config.user_id);
+        self.messages
+            .iter()
+            .filter(|m| m.get("sender_id").and_then(Value::as_u64) == me)
+            .filter_map(|m| self.raw_contents.get(&message_id(m)).cloned())
+            .collect()
+    }
+
     pub fn pending_faults(&self) -> usize {
         self.rules.len()
     }
@@ -652,6 +690,21 @@ impl State {
         for queue in self.queues.values_mut() {
             queue.expired = true;
         }
+    }
+
+    /// The Markdown of `message`, or the text of its paragraph when none was submitted.
+    fn raw_content(&self, message: &Value) -> String {
+        let submitted = self.raw_contents.get(&message_id(message));
+        submitted.cloned().unwrap_or_else(|| {
+            let html = message
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            html.strip_prefix("<p>")
+                .and_then(|h| h.strip_suffix("</p>"))
+                .unwrap_or(html)
+                .to_owned()
+        })
     }
 
     fn message_mut(&mut self, id: u64) -> Option<&mut Value> {
@@ -1108,7 +1161,7 @@ fn message_id(message: &Value) -> u64 {
 /// `OutOfOrderEvents` only reaches here during a blackout, where it means HTTP 503.
 fn fault_outcome(fault: &Fault, req: &Request) -> Outcome {
     match fault {
-        Fault::DropConnection => Outcome::Drop,
+        Fault::DropConnection | Fault::LoseAnswer => Outcome::Drop,
         Fault::Status(status) => {
             Outcome::Respond(error_json(*status, "MOCK_FAULT", "injected fault"))
         }
@@ -1179,6 +1232,15 @@ fn unix_now_f64() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// Whether `text` is a hyphenated UUID, the form Zulip requires of an `Idempotency-Key`.
+fn is_uuid(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
 }
 
 fn error_json(status: u16, code: &str, msg: &str) -> Response {
@@ -1253,6 +1315,10 @@ impl Shared {
                     () = tokio::time::sleep(delay) => {}
                     _ = shutdown.changed() => return Outcome::Drop,
                 }
+            }
+            Some(Fault::LoseAnswer) => {
+                self.route(req).await;
+                return Outcome::Drop;
             }
             Some(fault) => return fault_outcome(&fault, req),
             None => {}
@@ -1589,8 +1655,14 @@ impl Shared {
             };
         let st = self.lock();
         let win = Self::narrow_window(&st, &narrow, &anchor, include_anchor, num_before, num_after);
+        let mut out: Vec<Value> = win.out.iter().map(|m| (*m).clone()).collect();
+        if req.param("apply_markdown").as_deref() == Some("false") {
+            for message in &mut out {
+                message["content"] = json!(st.raw_content(message));
+            }
+        }
         ok_json(json!({
-            "messages": win.out,
+            "messages": out,
             "found_anchor": win.anchor_msg.is_some(),
             "found_oldest": win.found_oldest,
             "found_newest": win.found_newest,
@@ -1639,7 +1711,46 @@ impl Shared {
         ok_json(json!({ "topics": topics }))
     }
 
+    /// `POST /messages`. From feature level 529 on, a repeated `Idempotency-Key` gets the first
+    /// answer again and sends nothing.
     fn send_message(&self, req: &Request) -> Response {
+        let key = req.header(zapi::IDEMPOTENCY_KEY_HEADER);
+        let honoured = {
+            let mut st = self.lock();
+            st.send_requests.push(SendRequest {
+                content: req.param("content").unwrap_or_default(),
+                queue_id: req.param("queue_id"),
+                local_id: req.param("local_id"),
+                idempotency_key: key.map(str::to_owned),
+            });
+            st.config.feature_level >= zapi::IDEMPOTENCY_KEY_FEATURE_LEVEL
+        };
+        let Some(key) = key.filter(|_| honoured) else {
+            return self.send_new_message(req);
+        };
+        if !is_uuid(key) {
+            return error_json(
+                400,
+                "INVALID_IDEMPOTENCY_KEY",
+                "Invalid UUID in Idempotency-Key header",
+            );
+        }
+        let key = key.to_ascii_lowercase();
+        if let Some((status, body)) = self.lock().idempotent_answers.get(&key) {
+            return Response {
+                status: *status,
+                body: body.clone(),
+                ..Response::json(200, &Value::Null)
+            };
+        }
+        let resp = self.send_new_message(req);
+        self.lock()
+            .idempotent_answers
+            .insert(key, (resp.status, resp.body.clone()));
+        resp
+    }
+
+    fn send_new_message(&self, req: &Request) -> Response {
         let kind = req.param("type").unwrap_or_default();
         let to = req.param("to").unwrap_or_default();
         let content = req.param("content").unwrap_or_default();
@@ -1672,6 +1783,7 @@ impl Shared {
         };
         message["sender_id"] = json!(me);
         message["sender_full_name"] = json!("Mock User");
+        message["timestamp"] = json!(unix_now());
         st.next_message_id += 1;
         st.raw_contents.insert(id, content);
         st.messages.push(message.clone());
@@ -1879,16 +1991,7 @@ impl Shared {
         let Some(message) = st.messages.iter().find(|m| message_id(m) == id) else {
             return error_json(404, "BAD_REQUEST", "Invalid message(s)");
         };
-        let raw_content = st.raw_contents.get(&id).cloned().unwrap_or_else(|| {
-            let html = message
-                .get("content")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            html.strip_prefix("<p>")
-                .and_then(|h| h.strip_suffix("</p>"))
-                .unwrap_or(html)
-                .to_owned()
-        });
+        let raw_content = st.raw_content(message);
         ok_json(json!({ "raw_content": raw_content, "message": message }))
     }
 

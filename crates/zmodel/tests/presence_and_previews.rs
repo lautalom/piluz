@@ -406,10 +406,12 @@ fn the_age_of_a_report_is_measured_by_the_clock_of_the_server() {
     // The report grows old as the model's clock goes on.
     client.run(ModelInput::Tick {
         now_ms: UPTIME_MS + 170_000,
+        unix_secs: 0,
     });
     assert_eq!(client.status(ALICE), PresenceStatus::Online);
     client.run(ModelInput::Tick {
         now_ms: UPTIME_MS + 171_000,
+        unix_secs: 0,
     });
     assert_eq!(client.status(ALICE), PresenceStatus::Offline);
 }

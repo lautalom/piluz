@@ -130,6 +130,11 @@
   "message.reaction": "{emoji} 表情回應，{count}",
   "message.reaction_mine": "{emoji} 表情回應，{count}，包含你",
   "message.actions": "訊息操作",
+  "message.queued": "佇列中（離線）",
+  "message.checking": "正在確認是否已傳送…",
+  "message.no_answer": "伺服器沒有回應",
+  "message.maybe_sent": "訊息可能已傳送。重試可能會重複傳送。",
+  "message.not_sent": "未傳送：{error}",
 
   "composer.label": "撰寫訊息",
   "composer.sending": "傳送中…",

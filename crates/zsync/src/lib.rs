@@ -30,13 +30,14 @@ use tokio::task::{self, JoinError, JoinHandle, JoinSet};
 use tokio::time::Instant;
 use zapi::{
     Anchor, ApiError, ChannelTopicDto, FlagOp, FlagsForNarrowRequest, GetMessagesQuery,
-    GetMessagesResponse, PresenceStatusParam, RawEvent, ReactionRequest, RegisterRequest,
-    RegisterResponse, SendMessageRequest, TypingRequest, UpdateMessageRequest,
-    UpdatePresenceRequest, UpdatePresenceResponse, ZulipClient, ZulipEvent, ZulipEventEnvelope,
+    GetMessagesResponse, IDEMPOTENCY_KEY_FEATURE_LEVEL, IDEMPOTENCY_KEY_IN_USE,
+    PresenceStatusParam, RawEvent, ReactionRequest, RegisterRequest, RegisterResponse,
+    SendMessageRequest, TypingRequest, UpdateMessageRequest, UpdatePresenceRequest,
+    UpdatePresenceResponse, ZulipClient, ZulipEvent, ZulipEventEnvelope,
 };
 use zmodel::{
     AccountId, ActiveView, AllOrgSearch, ChannelId, ConversationKey, DraftKey, MessageId,
-    VisibilityPolicy,
+    SendFailure, SentLookup, VisibilityPolicy,
 };
 
 pub use zmodel::ConnectionState;
@@ -191,14 +192,15 @@ pub enum SyncCommand {
     /// Downloads an absolute media URL, such as a custom emoji on a CDN, without the Account's
     /// credentials. Reports [`SyncSignal::MediaFetched`].
     FetchPublicMedia { url: String },
-    /// `POST /messages`. Reports [`SyncSignal::SendFinished`] with the same `key`.
-    Send {
-        key: DraftKey,
-        request: SendMessageRequest,
-    },
+    /// `POST /messages`. Reports [`SyncSignal::SendFinished`] with the request's `local_id`. The
+    /// supervisor fills in the `queue_id`, so that the message's event names the `local_id`, and
+    /// drops the `idempotency_key` for a server that does not honour it.
+    Send { request: SendMessageRequest },
+    /// Looks for a message that may have been sent. Reports [`SyncSignal::SentLookedUp`].
+    FindSent { lookup: SentLookup },
     /// `POST /messages` for text that is in no Draft, such as a reply typed into a notification.
     /// Reports [`SyncSignal::ReplyFinished`] with the same `conversation`. A separate command,
-    /// because the result of a [`SyncCommand::Send`] clears or restores the Draft of its `key`.
+    /// because a [`SyncCommand::Send`] belongs to an outbox entry and a reply has none.
     SendReply {
         conversation: ConversationKey,
         request: SendMessageRequest,
@@ -353,7 +355,8 @@ impl fmt::Debug for SyncCommand {
             Self::FetchPublicMedia { .. } => {
                 f.debug_struct("FetchPublicMedia").finish_non_exhaustive()
             }
-            Self::Send { key, request } => zsync_dbg_struct!(f, Send, exhaustive, key, request),
+            Self::Send { request } => zsync_dbg_struct!(f, Send, exhaustive, request),
+            Self::FindSent { lookup } => zsync_dbg_struct!(f, FindSent, exhaustive, lookup),
             Self::SendReply { request, .. } => {
                 zsync_dbg_struct!(f, SendReply, non_exhaustive, request => "content_len": request.content.len())
             }
@@ -449,7 +452,8 @@ pub enum MediaFetchErrorKind {
 impl MediaFetchErrorKind {
     fn of(err: &ApiError) -> Self {
         match err {
-            ApiError::Transport(_)
+            ApiError::Connect(_)
+            | ApiError::Transport(_)
             | ApiError::RateLimited { .. }
             | ApiError::ProxyUnauthorized
             | ApiError::Http {
@@ -598,8 +602,14 @@ pub enum SyncSignal {
     },
     /// The result of [`SyncCommand::Send`]: the new message's ID.
     SendFinished {
-        key: DraftKey,
-        result: Result<MessageId, String>,
+        local_id: String,
+        result: Result<MessageId, SendFailure>,
+    },
+    /// The result of [`SyncCommand::FindSent`]: the ID of the message, or `None` if it is not
+    /// there.
+    SentLookedUp {
+        local_id: String,
+        result: Result<Option<MessageId>, String>,
     },
     /// The result of [`SyncCommand::SendReply`]: the new message's ID.
     ReplyFinished {
@@ -754,8 +764,11 @@ impl fmt::Debug for SyncSignal {
             Self::MediaFetched { url, result } => {
                 zsync_dbg_struct!(f, MediaFetched, exhaustive, url => "url_len": url.len(), result => "result_bytes": result.as_ref().map(Vec::len))
             }
-            Self::SendFinished { key, result } => {
-                zsync_dbg_struct!(f, SendFinished, exhaustive, key, result)
+            Self::SendFinished { local_id, result } => {
+                zsync_dbg_struct!(f, SendFinished, exhaustive, local_id, result)
+            }
+            Self::SentLookedUp { local_id, result } => {
+                zsync_dbg_struct!(f, SentLookedUp, exhaustive, local_id, result)
             }
             Self::ReplyFinished { result, .. } => {
                 zsync_dbg_struct!(f, ReplyFinished, non_exhaustive, result)
@@ -946,6 +959,8 @@ impl AccountSupervisor {
                 channel_writes: Lane::new(MAX_INFLIGHT_CHANNEL_WRITES, MAX_WAITING),
                 star_writes: Lane::new(MAX_INFLIGHT_STAR_WRITES, MAX_WAITING),
                 presence: Presence::default(),
+                queue_id: None,
+                feature_level: None,
                 fetches_paused_until: None,
                 unconfirmed_401s: 0,
             }
@@ -1045,7 +1060,7 @@ impl Lane {
         while self.running.len() < self.max_running
             && let Some(command) = self.waiting.pop_front()
         {
-            let if_cut_off = failure(&command, CUT_OFF);
+            let if_cut_off = cut_off_while_running(&command);
             let id = self.running.spawn(run(command)).id();
             if let Some(signal) = if_cut_off {
                 self.if_cut_off.insert(id, signal);
@@ -1295,6 +1310,10 @@ struct Loop {
     /// leaves this lane alone too.
     star_writes: Lane,
     presence: Presence,
+    /// The queue whose events are being read, if any.
+    queue_id: Option<String>,
+    /// The server's level at the last registration.
+    feature_level: Option<u32>,
     /// Set after a fetch from the realm got a 429. No fetch starts before this time.
     fetches_paused_until: Option<Instant>,
     /// HTTP 401 answers in a row that did not come from Zulip.
@@ -1345,8 +1364,15 @@ fn failure(command: &SyncCommand, error: &str) -> Option<SyncSignal> {
                 result: Err(MediaFetchError::transient(error)),
             }
         }
-        SyncCommand::Send { key, .. } => SyncSignal::SendFinished {
-            key: key.clone(),
+        SyncCommand::Send { request } => SyncSignal::SendFinished {
+            local_id: request.local_id.clone().unwrap_or_default(),
+            result: Err(SendFailure::NotSent {
+                error: err(),
+                retry_after_secs: None,
+            }),
+        },
+        SyncCommand::FindSent { lookup } => SyncSignal::SentLookedUp {
+            local_id: lookup.local_id.clone(),
             result: Err(err()),
         },
         SyncCommand::SendReply { conversation, .. } => SyncSignal::ReplyFinished {
@@ -1435,6 +1461,54 @@ fn failure(command: &SyncCommand, error: &str) -> Option<SyncSignal> {
             return None;
         }
     })
+}
+
+/// [`failure`] for a `command` that was started and then stopped. A message can have reached the
+/// server by then.
+fn cut_off_while_running(command: &SyncCommand) -> Option<SyncSignal> {
+    match command {
+        SyncCommand::Send { request } => Some(SyncSignal::SendFinished {
+            local_id: request.local_id.clone().unwrap_or_default(),
+            result: Err(SendFailure::Unknown {
+                error: CUT_OFF.to_owned(),
+            }),
+        }),
+        _ => failure(command, CUT_OFF),
+    }
+}
+
+/// What an error of `POST /messages` says about the message. Only an answer that Zulip itself gives
+/// instead of sending counts as a refusal, and only a request that did not reach Zulip, or that it
+/// turned away before looking at the message, as not sent. After anything else the message may be
+/// there.
+fn send_failure(err: &ApiError) -> SendFailure {
+    let error = safe_write_error(err);
+    let not_sent = |retry_after_secs| SendFailure::NotSent {
+        error: error.clone(),
+        retry_after_secs,
+    };
+    match err {
+        ApiError::Connect(_)
+        | ApiError::Unauthorized
+        | ApiError::ProxyUnauthorized
+        | ApiError::Redirect { .. } => not_sent(None),
+        ApiError::RateLimited { retry_after_secs } => not_sent(*retry_after_secs),
+        // The first request with this key is still running.
+        ApiError::Http {
+            code: Some(code), ..
+        } if code == IDEMPOTENCY_KEY_IN_USE => SendFailure::Unknown { error },
+        // 408 comes from a proxy that may have passed the request on.
+        ApiError::Http {
+            status: 400..=407 | 409..=499,
+            ..
+        }
+        | ApiError::InvalidUrl(_)
+        | ApiError::UnsupportedFeatureLevel { .. } => SendFailure::Refused { error },
+        ApiError::Http { .. }
+        | ApiError::Transport(_)
+        | ApiError::BodyTooLarge { .. }
+        | ApiError::BadEventQueueId { .. } => SendFailure::Unknown { error },
+    }
 }
 
 /// Runs one fetch and reports it, returning the realm's rate limit if it ran into it. The
@@ -1592,6 +1666,7 @@ pub fn safe_write_error(err: &ApiError) -> String {
         ApiError::Http {
             status, code: None, ..
         } => format!("HTTP {status}"),
+        ApiError::Connect(_) => "could not connect".to_owned(),
         ApiError::Transport(_) => "network error".to_owned(),
         ApiError::InvalidUrl(_) => "invalid URL".to_owned(),
     }
@@ -1608,13 +1683,28 @@ async fn run_write(
 ) -> Option<RateLimit> {
     let write_err = |err: ApiError| safe_write_error(&err);
     let signal = match command {
-        SyncCommand::Send { key, request } => {
+        SyncCommand::Send { request } => {
             let result = client
                 .send_message(&request)
                 .await
                 .map(|resp| MessageId(resp.id))
-                .map_err(write_err);
-            SyncSignal::SendFinished { key, result }
+                .map_err(|err| send_failure(&err));
+            SyncSignal::SendFinished {
+                local_id: request.local_id.unwrap_or_default(),
+                result,
+            }
+        }
+        SyncCommand::FindSent { lookup } => {
+            let result = client.get_messages(&lookup.query).await;
+            SyncSignal::SentLookedUp {
+                result: result.map_err(write_err).map(|page| {
+                    page.messages
+                        .iter()
+                        .find(|m| lookup.matches(MessageId(m.id), m.timestamp, &m.content))
+                        .map(|m| MessageId(m.id))
+                }),
+                local_id: lookup.local_id,
+            }
         }
         SyncCommand::SendReply {
             conversation,
@@ -1894,7 +1984,16 @@ impl Loop {
                 self.signals.clone(),
             )
         };
-        let write = |command| {
+        let write = |mut command| {
+            if let SyncCommand::Send { request } = &mut command {
+                request.queue_id.clone_from(&self.queue_id);
+                if self
+                    .feature_level
+                    .is_some_and(|level| level < IDEMPOTENCY_KEY_FEATURE_LEVEL)
+                {
+                    request.idempotency_key = None;
+                }
+            }
             let (client, account, signals) = context();
             run_write(client, account, signals, command)
         };
@@ -1961,6 +2060,7 @@ impl Loop {
             }
             SyncCommand::Send { .. }
             | SyncCommand::SendReply { .. }
+            | SyncCommand::FindSent { .. }
             | SyncCommand::FetchRawMessage { .. }
             | SyncCommand::EditMessage { .. }
             | SyncCommand::DeleteMessage { .. }
@@ -2191,6 +2291,8 @@ impl Loop {
             let mut ask_now = false;
             // Set by a `restart` event with a new feature level: when to replace this queue.
             let mut reregister_at: Option<Instant> = None;
+            self.queue_id = Some(queue_id.clone());
+            self.feature_level = Some(feature_level);
             self.presence.begin(&reg, planned_replacement, &self.config);
             tracing::info!(feature_level, "event queue registered");
             let registered = SyncSignal::Registered {
@@ -2335,6 +2437,7 @@ impl Loop {
                         // aborting one would leave its caller waiting for a result.
                         self.abort_fetches();
                         self.presence.stop();
+                        self.queue_id = None;
                         attempt = 0;
                         self.unconfirmed_401s = 0;
                         if let Flow::Stop = self.emit(SyncSignal::QueueExpired) {

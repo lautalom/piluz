@@ -130,6 +130,11 @@
   "message.reaction": "{emoji} 表情回应，{count}",
   "message.reaction_mine": "{emoji} 表情回应，{count}，包括你",
   "message.actions": "消息操作",
+  "message.queued": "排队中（离线）",
+  "message.checking": "正在确认是否已发送…",
+  "message.no_answer": "服务器没有响应",
+  "message.maybe_sent": "消息可能已发送。重试可能会重复发送。",
+  "message.not_sent": "未发送：{error}",
 
   "composer.label": "撰写消息",
   "composer.sending": "正在发送…",

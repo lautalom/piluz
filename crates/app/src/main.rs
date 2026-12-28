@@ -1007,21 +1007,14 @@ mod tests {
         Ok(())
     }
 
-    /// The Topic's name field, its Cancel button, and Retry go away once the message is sent. Rune
-    /// moves focus on them to the text, and focus in the text stays there, so what is typed next
-    /// is a reply.
+    /// The Topic's name field and its Cancel button go away when the message is submitted. Focus is
+    /// in the text then and stays there, so what is typed next is a reply.
     #[test]
     fn typing_goes_on_in_the_composer_once_a_new_topic_opens()
     -> Result<(), Box<dyn std::error::Error>> {
         let rt = tokio::runtime::Runtime::new()?;
         let row = "composer/new-topic-row";
-        let retry = "composer/send-error/retry";
-        for focused in [
-            "composer/body",
-            &format!("{row}/topic-name"),
-            &format!("{row}/leave-new-topic"),
-            retry,
-        ] {
+        for in_flight in [true, false] {
             let data = tempfile::tempdir()?;
             let (server, mut ui, _) = editing_window(&rt, data.path())?;
             wait_for(&mut ui, "edit text", |ui| !ui.state.view.edit_box.loading);
@@ -1030,37 +1023,24 @@ mod tests {
             v.composer.new_topic.replace_text("launch");
             v.composer.body.replace_text("first post");
             ui.settle_all();
-            let mut send = "composer/controls/send";
-            if focused == retry {
-                server.push_fault_for("/api/v1/messages", Fault::GatewayStatus(400));
-                ui.click(send);
-                wait_for(&mut ui, "the refusal", |ui| ui.find(retry).is_some());
-                ui.settle_all();
-                send = retry;
-            }
-            server.push_fault_for("/api/v1/messages", Fault::Delay(Duration::from_millis(300)));
-            ui.click(send);
-            turn(&mut ui);
-            if focused.ends_with("leave-new-topic") {
-                // Tab gets there without pressing it.
-                ui.click(&format!("{row}/topic-name"));
-                ui.key(KeyEvent::from(Key::Tab));
-            } else if focused != retry {
-                ui.click(focused);
-            }
+            ui.click(&format!("{row}/topic-name"));
+            server.push_send_fault(Fault::Delay(Duration::from_millis(300)));
+            ui.click("composer/controls/send");
             turn(&mut ui);
             let sending = |ui: &Window| {
                 let acct = ui.state.app_state.active();
                 acct.is_some_and(|a| a.send_state.is_sending())
             };
             assert!(sending(&ui));
-            wait_for(&mut ui, "the new Topic", |ui| !sending(ui));
+            if !in_flight {
+                wait_for(&mut ui, "the sent message", |ui| !sending(ui));
+            }
             ui.frame(1.0 / 60.0);
             assert!(ui.find(row).is_none());
 
             // Out of a text field, `i` opens the Inbox.
             type_text(&mut ui, "ij");
-            assert_eq!(ui.state.view.composer.body.text, "ij", "{focused}");
+            assert_eq!(ui.state.view.composer.body.text, "ij");
             assert!(matches!(
                 &ui.state.view.active_view,
                 Some(ActiveView::Conversation(zmodel::ConversationKey::ChannelTopic { topic, .. }))

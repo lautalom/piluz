@@ -17,9 +17,10 @@ use crate::types::json_string;
 use crate::{
     ApiError, ApiKeyResponse, AvatarResponse, ChannelTopicsResponse, Credentials, EventsResponse,
     FlagOp, FlagsForNarrowRequest, FlagsForNarrowResponse, GetMessagesQuery, GetMessagesResponse,
-    RawMessageResponse, ReactionRequest, RegisterRequest, RegisterResponse, SecretString,
-    SendMessageRequest, SendMessageResponse, ServerSettings, TypingRequest, UpdateMessageRequest,
-    UpdatePresenceRequest, UpdatePresenceResponse, UploadResponse, check_feature_level,
+    IDEMPOTENCY_KEY_HEADER, RawMessageResponse, ReactionRequest, RegisterRequest, RegisterResponse,
+    SecretString, SendMessageRequest, SendMessageResponse, ServerSettings, TypingRequest,
+    UpdateMessageRequest, UpdatePresenceRequest, UpdatePresenceResponse, UploadResponse,
+    check_feature_level,
 };
 
 const USER_AGENT: &str = concat!("Piluz/", env!("CARGO_PKG_VERSION"));
@@ -345,13 +346,17 @@ impl ZulipClient {
         self.send(rb).await
     }
 
-    /// `POST /messages`.
+    /// `POST /messages`. [`ApiError::Connect`] says that the server never saw the message; after
+    /// [`ApiError::Transport`] or an HTTP 5xx it may have been sent.
     pub async fn send_message(
         &self,
         req: &SendMessageRequest,
     ) -> Result<SendMessageResponse, ApiError> {
-        self.send(self.authed(Method::POST, "messages")?.form(&req.to_form()))
-            .await
+        let mut rb = self.authed(Method::POST, "messages")?;
+        if let Some(key) = &req.idempotency_key {
+            rb = rb.header(IDEMPOTENCY_KEY_HEADER, key);
+        }
+        self.send(rb.form(&req.to_form())).await
     }
 
     /// `GET /messages/{id}`, for the Markdown source of a message before editing it.

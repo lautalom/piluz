@@ -9,6 +9,7 @@
 #[cfg(feature = "client")]
 mod client;
 mod error;
+mod idempotency;
 mod realm_url;
 mod secret;
 mod sso;
@@ -17,6 +18,9 @@ mod types;
 #[cfg(feature = "client")]
 pub use client::{MAX_PUBLIC_MEDIA_RESPONSE_BYTES, ZulipClient};
 pub use error::ApiError;
+pub use idempotency::{
+    IDEMPOTENCY_KEY_FEATURE_LEVEL, IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_KEY_IN_USE, new_uuid_v4,
+};
 pub use realm_url::{
     is_gravatar_url, parse_realm_url, resolve_realm_url, resolve_realm_url_with_base,
 };

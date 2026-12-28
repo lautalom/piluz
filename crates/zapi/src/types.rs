@@ -909,11 +909,29 @@ impl fmt::Debug for MessageDto {
     }
 }
 
-/// Where a new message goes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Where a new message goes. `Debug` omits the Topic and the recipients.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MessageDestination {
     Channel { channel_id: u64, topic: String },
     Direct { user_ids: Vec<u64> },
+}
+
+impl fmt::Debug for MessageDestination {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Channel {
+                channel_id,
+                topic: _,
+            } => f
+                .debug_struct("Channel")
+                .field("channel_id", channel_id)
+                .finish_non_exhaustive(),
+            Self::Direct { user_ids } => f
+                .debug_struct("Direct")
+                .field("users", &user_ids.len())
+                .finish(),
+        }
+    }
 }
 
 /// `POST /api/v1/messages`. `Debug` omits the content.
@@ -924,6 +942,11 @@ pub struct SendMessageRequest {
     pub queue_id: Option<String>,
     pub local_id: Option<String>,
     pub read_by_sender: Option<bool>,
+    /// A version 4 UUID, sent in the `Idempotency-Key` header and never in the form. Servers from
+    /// [`IDEMPOTENCY_KEY_FEATURE_LEVEL`](crate::IDEMPOTENCY_KEY_FEATURE_LEVEL) on answer a repeated
+    /// key with the first answer; older ones ignore it.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 impl SendMessageRequest {
@@ -956,6 +979,7 @@ impl fmt::Debug for SendMessageRequest {
             .field("to", &self.to)
             .field("content_len", &self.content.len())
             .field("has_local_id", &self.local_id.is_some())
+            .field("has_idempotency_key", &self.idempotency_key.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -2096,11 +2120,16 @@ mod tests {
             queue_id: None,
             local_id: None,
             read_by_sender: Some(true),
+            idempotency_key: Some("6f0a2f1e-1c1d-4f4e-9d5a-0123456789ab".to_owned()),
         };
         let form = req.to_form();
         assert!(form.contains(&("type", "direct".to_owned())));
         assert!(form.contains(&("to", "[3,4]".to_owned())));
-        assert!(!format!("{req:?}").contains("hi\""));
+        assert!(form.iter().all(|(_, value)| !value.contains("6f0a2f1e")));
+        let shown = format!("{req:?}");
+        assert!(!shown.contains("hi\""), "{shown}");
+        assert!(!shown.contains("6f0a2f1e"), "{shown}");
+        assert!(shown.contains("has_idempotency_key: true"), "{shown}");
     }
 
     #[test]

@@ -35,6 +35,7 @@ fn accounts(names: &[&str]) -> AppState {
         active_account: accounts.first().map(|a| a.id.clone()),
         accounts,
         now_ms: 0,
+        unix_secs: 0,
     }
 }
 

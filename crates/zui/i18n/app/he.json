@@ -130,6 +130,11 @@
   "message.reaction": "{emoji}: תגובה, {count}",
   "message.reaction_mine": "{emoji}: תגובה, {count}, כולל שלך",
   "message.actions": "פעולות על ההודעה",
+  "message.queued": "בתור (לא מחובר)",
+  "message.checking": "בודק אם ההודעה נשלחה…",
+  "message.no_answer": "אין תשובה מהשרת",
+  "message.maybe_sent": "ייתכן שההודעה כבר נשלחה. ניסיון חוזר עלול לשלוח אותה פעמיים.",
+  "message.not_sent": "לא נשלח: {error}",
 
   "composer.label": "כתיבת הודעה",
   "composer.sending": "שולח…",

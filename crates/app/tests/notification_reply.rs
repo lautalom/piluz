@@ -161,6 +161,10 @@ impl Bench {
 
     /// The active Account, its view, its Drafts, and the text in the composer.
     fn assert_undisturbed(&self) -> TestResult {
+        self.assert_undisturbed_with("half a thought")
+    }
+
+    fn assert_undisturbed_with(&self, draft: &str) -> TestResult {
         assert_eq!(self.host.app_state.active_account.as_ref(), Some(&self.b));
         let bravo = self.account(&self.b)?;
         let open = ActiveView::Conversation(topic(TOPIC));
@@ -171,8 +175,8 @@ impl Bench {
             .map(|(k, t)| (k, t.0.as_str()))
             .collect();
         let key = DraftKey::Conversation(topic(TOPIC));
-        assert_eq!(drafts, [(&key, "half a thought")]);
-        assert_eq!(self.host.view.composer.body.text, "half a thought");
+        assert_eq!(drafts, [(&key, draft)]);
+        assert_eq!(self.host.view.composer.body.text, draft);
         assert!(self.account(&self.a)?.drafts.is_empty());
         Ok(())
     }
@@ -250,6 +254,8 @@ fn a_reply_leaves_a_running_send_in_the_same_conversation_alone() -> TestResult 
         assert!(Instant::now() < deadline, "the send did not start");
         std::thread::sleep(Duration::from_millis(1));
     }
+    b.host.view.composer.body.replace_text("the other half");
+    b.host.poll_once();
     let to = link(&b.b);
     assert!(b.reply(&to, "reply: meanwhile"));
     b.wait("the reply", |h| {
@@ -263,12 +269,18 @@ fn a_reply_leaves_a_running_send_in_the_same_conversation_alone() -> TestResult 
         b.host.poll_once();
         std::thread::sleep(Duration::from_millis(2));
     }
+    let on_its_way: Vec<_> = b.account(&b.b)?.outbox.iter().map(|e| &e.body).collect();
+    assert_eq!(on_its_way, ["half a thought"]);
     assert!(b.account(&b.b)?.send_state.is_sending());
-    b.assert_undisturbed()?;
+    b.assert_undisturbed_with("the other half")?;
 
     b.wait("the composer's message", |h| {
-        h.view.composer.body.text.is_empty()
+        let rows = &h.view.conversation.messages;
+        rows.iter()
+            .any(|m| m.body.plain_text().contains("half a thought"))
     })?;
+    assert!(b.account(&b.b)?.outbox.is_empty());
+    b.assert_undisturbed_with("the other half")?;
     assert!(b.notifier.is_empty());
     Ok(())
 }

@@ -130,6 +130,11 @@
   "message.reaction": "{emoji} reaction, {count}",
   "message.reaction_mine": "{emoji} reaction, {count}, you reacted",
   "message.actions": "Message actions",
+  "message.queued": "Queued (offline)",
+  "message.checking": "Checking whether it was sent...",
+  "message.no_answer": "No answer from the server",
+  "message.maybe_sent": "May have been sent. Retrying could send it twice.",
+  "message.not_sent": "Not sent: {error}",
 
   "composer.label": "Message composer",
   "composer.sending": "Sending...",

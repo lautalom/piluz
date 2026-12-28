@@ -130,6 +130,11 @@
   "message.reaction": "{emoji}: รีแอ็กชัน, {count}",
   "message.reaction_mine": "{emoji}: รีแอ็กชัน, {count}, รวมของคุณ",
   "message.actions": "การดำเนินการกับข้อความ",
+  "message.queued": "อยู่ในคิว (ออฟไลน์)",
+  "message.checking": "กำลังตรวจสอบว่าส่งแล้วหรือยัง…",
+  "message.no_answer": "เซิร์ฟเวอร์ไม่ตอบกลับ",
+  "message.maybe_sent": "ข้อความอาจถูกส่งไปแล้ว การลองอีกครั้งอาจส่งซ้ำ",
+  "message.not_sent": "ไม่ได้ส่ง: {error}",
 
   "composer.label": "เขียนข้อความ",
   "composer.sending": "กำลังส่ง…",

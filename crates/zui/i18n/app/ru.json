@@ -130,6 +130,11 @@
   "message.reaction": "{emoji}: реакция, {count}",
   "message.reaction_mine": "{emoji}: реакция, {count}, включая вашу",
   "message.actions": "Действия с сообщением",
+  "message.queued": "В очереди (не в сети)",
+  "message.checking": "Проверяем, отправлено ли…",
+  "message.no_answer": "Сервер не отвечает",
+  "message.maybe_sent": "Возможно, сообщение уже отправлено. При повторе оно может прийти дважды.",
+  "message.not_sent": "Не отправлено: {error}",
 
   "composer.label": "Написать сообщение",
   "composer.sending": "Отправка…",

@@ -274,6 +274,7 @@ pub fn demo_app_state() -> AppState {
         accounts: vec![acct],
         active_account: Some(id),
         now_ms: 0,
+        unix_secs: 0,
     }
 }
 
@@ -749,6 +750,7 @@ pub fn demo_rtl_app_state() -> AppState {
         accounts: vec![acct],
         active_account: Some(id),
         now_ms: 0,
+        unix_secs: 0,
     }
 }
 

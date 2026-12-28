@@ -130,6 +130,11 @@
   "message.reaction": "{emoji} : réaction, {count}",
   "message.reaction_mine": "{emoji} : réaction, {count}, dont la vôtre",
   "message.actions": "Actions du message",
+  "message.queued": "En attente (hors ligne)",
+  "message.checking": "Vérification de l’envoi…",
+  "message.no_answer": "Pas de réponse du serveur",
+  "message.maybe_sent": "Peut-être déjà envoyé. Réessayer pourrait l’envoyer deux fois.",
+  "message.not_sent": "Non envoyé : {error}",
 
   "composer.label": "Rédaction du message",
   "composer.sending": "Envoi…",

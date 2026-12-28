@@ -11,8 +11,8 @@ use zapi::{Anchor, MessageDestination, MessageDto};
 use zmodel::{
     AccountId, ActiveView, ChannelId, ConnectionChanged, ConnectionState, ConversationKey,
     DraftKey, DraftText, Effect, HISTORY_PAGE, HistoryLoaded, MESSAGE_WINDOW_CAPACITY, MessageId,
-    ModelInput, SendFinished, SendState, SidebarChange, UiAction, UserId, VisibilityPolicy,
-    WidgetView,
+    ModelInput, OutboxState, SendFailure, SendFinished, SendState, SidebarChange, UiAction, UserId,
+    VisibilityPolicy, WidgetView,
 };
 
 const REGISTER: &str = include_str!("../../../fixtures/zulip-13.5/register.json");
@@ -186,11 +186,19 @@ impl Client {
         self.acct().drafts.get(key).map(|d| d.0.as_str())
     }
 
-    fn sent(&mut self, key: &DraftKey, result: Result<u64, &str>) -> Vec<Effect> {
+    /// Answers the message that is on its way. An `Err` is a refusal.
+    fn sent(&mut self, result: Result<u64, &str>) -> Vec<Effect> {
+        let sending = |e: &&zmodel::OutboxEntry| matches!(e.state, OutboxState::Sending { .. });
+        let Some(entry) = self.acct().outbox.iter().find(sending) else {
+            panic!("no message on its way");
+        };
+        let local_id = entry.local_id.clone();
         self.run(ModelInput::SendFinished(SendFinished {
             account: id(),
-            key: key.clone(),
-            result: result.map(MessageId).map_err(str::to_owned),
+            local_id,
+            result: result.map(MessageId).map_err(|error| SendFailure::Refused {
+                error: error.to_owned(),
+            }),
         }))
     }
 
@@ -327,242 +335,58 @@ fn a_restart_event_leaves_the_account_connected_and_writes_allowed() {
 
 // Sending
 
-fn sending(text: &str) -> (Client, DraftKey) {
-    let key = draft_key("release");
-    let mut client = Client::with_open(&topic("release"), 100..101);
-    client.type_draft(&key, text);
-    client.ui(UiAction::SendDraft(key.clone()));
-    assert_eq!(
-        client.acct().send_state,
-        SendState::Sending {
-            key: key.clone(),
-            body: text.to_owned(),
-            to: topic("release"),
-        }
-    );
-    (client, key)
-}
-
-#[test]
-fn an_unchanged_draft_is_cleared_once_sent() {
-    let (mut client, key) = sending("hello");
-    let revision = client.acct().draft_revision;
-    let fx = client.sent(&key, Ok(200));
-    assert!(matches!(&fx[..], [Effect::ClearDraft { key: k, .. }] if *k == key));
-    assert_eq!(client.draft(&key), None);
-    assert_eq!(client.acct().send_state, SendState::Idle);
-    assert_eq!(client.acct().draft_revision, revision + 1);
-}
-
-#[test]
-fn text_typed_while_sending_stays_in_the_draft() {
-    for (typed, kept) in [
-        ("hello\nnext thought", "next thought"),
-        ("hello next", "next"),
-        ("hello\tnext", "\tnext"),
-        // One line break joined the texts; the second one is the user's.
-        ("hello\n\nnext", "\nnext"),
-    ] {
-        let (mut client, key) = sending("hello");
-        client.type_draft(&key, typed);
-        let revision = client.acct().draft_revision;
-        let fx = client.sent(&key, Ok(200));
-        assert_eq!(client.draft(&key), Some(kept));
-        assert_eq!(client.acct().send_state, SendState::Idle);
-        assert_eq!(client.acct().draft_revision, revision + 1);
-        assert!(
-            matches!(&fx[..], [Effect::PersistDraft { text, .. }] if text.0 == kept),
-            "the rest is saved"
-        );
-    }
-}
-
-#[test]
-fn a_draft_that_goes_on_from_the_sent_text_is_kept_whole() {
-    for (sent, typed) in [
-        ("hello", "hello, and more"),
-        ("hi", "hiking tomorrow?"),
-        ("no", "not yet"),
-        ("e", "e\u{301}clair"),
-        ("\u{1f44d}", "\u{1f44d}\u{1f3fd} great"),
-    ] {
-        let (mut client, key) = sending(sent);
-        client.type_draft(&key, typed);
-        let revision = client.acct().draft_revision;
-        assert!(client.sent(&key, Ok(200)).is_empty());
-        assert_eq!(client.draft(&key), Some(typed));
-        assert_eq!(client.acct().draft_revision, revision);
-        assert_eq!(client.acct().send_state, SendState::Idle);
-    }
-}
-
-#[test]
-fn a_failed_send_puts_the_text_back_into_an_emptied_draft() {
-    for blank in ["", " \n"] {
-        let (mut client, key) = sending("hello");
-        client.type_draft(&key, blank);
-        let revision = client.acct().draft_revision;
-        let fx = client.sent(&key, Err("Rate limited"));
-        assert!(
-            matches!(&fx[..], [Effect::PersistDraft { key: k, text, .. }] if *k == key && text.0 == "hello")
-        );
-        assert_eq!(client.draft(&key), Some("hello"));
-        assert_eq!(client.acct().draft_revision, revision + 1);
-
-        let fx = client.ui(UiAction::RetrySend(key.clone()));
-        assert!(matches!(
-            &fx[..],
-            [Effect::SendMessage { request, .. }] if request.content == "hello"
-        ));
-    }
-
-    // Text typed since is not overwritten.
-    for typed in ["hello", "another message"] {
-        let (mut client, key) = sending("hello");
-        client.type_draft(&key, typed);
-        let revision = client.acct().draft_revision;
-        assert!(client.sent(&key, Err("Rate limited")).is_empty());
-        assert_eq!(client.draft(&key), Some(typed));
-        assert_eq!(client.acct().draft_revision, revision);
-    }
-}
-
-#[test]
-fn emptying_a_draft_dismisses_its_failed_send() {
-    let (mut client, key) = sending("hello");
-    client.sent(&key, Err("Rate limited"));
-    client.type_draft(&draft_key("greetings"), "");
-    assert_eq!(client.acct().send_state.key(), Some(&key), "another Draft");
-    client.type_draft(&key, "");
-    assert_eq!(client.acct().send_state, SendState::Idle);
-}
-
-#[test]
-fn the_result_of_another_draft_does_not_end_a_running_send() {
-    let (mut client, key) = sending("hello");
-    let running = client.acct().send_state.clone();
-    for result in [Ok(200), Err("Rate limited")] {
-        assert!(client.sent(&draft_key("greetings"), result).is_empty());
-        assert_eq!(client.acct().send_state, running);
-    }
-    client.sent(&key, Ok(201));
-    assert_eq!(client.acct().send_state, SendState::Idle);
-    assert_eq!(client.draft(&key), None);
-}
-
 #[test]
 fn a_message_sent_from_a_detached_window_is_shown() {
     let conv = topic("release");
     let key = draft_key("release");
     let send = |client: &mut Client, key: &DraftKey| {
         client.type_draft(key, "hello");
-        client.ui(UiAction::SendDraft(key.clone()));
+        client.ui(UiAction::SendDraft(key.clone()))
     };
     let mut client = Client::with_open(&conv, 1000..1050);
     page_back(&mut client, &conv, 10);
 
-    // Neither a refused send nor one in another Conversation moves the window.
-    send(&mut client, &key);
-    let fx = client.sent(&key, Err("Rate limited"));
+    // One in another Conversation does not move the window.
+    let fx = send(&mut client, &draft_key("greetings"));
     assert!(history_fetches(&fx).is_empty());
-    send(&mut client, &draft_key("greetings"));
-    let fx = client.sent(&draft_key("greetings"), Ok(1050));
+    let fx = client.sent(Ok(1050));
     assert!(history_fetches(&fx).is_empty());
     assert!(client.acct().detached_from_live);
 
-    send(&mut client, &key);
-    let fx = client.sent(&key, Ok(1051));
+    // The entry is shown after the newest messages, so they are loaded at once.
+    let fx = send(&mut client, &key);
     assert_eq!(history_fetches(&fx), [Anchor::Newest]);
     assert!(!client.acct().detached_from_live);
-    assert_eq!(client.draft(&key), None);
+    client.sent(Ok(1051));
     client.event(message_event(1051, &["read"]));
     assert_eq!(client.window(), [1051], "shown before the page arrives");
     client.newest(&conv, (1002..1052).map(message).collect());
     assert_eq!(client.window(), (1002..1052).collect::<Vec<u64>>());
 
-    // An attached window has the message already.
+    // The user can page back while the message is on its way.
     send(&mut client, &key);
-    let fx = client.sent(&key, Ok(1052));
-    assert!(history_fetches(&fx).is_empty());
+    client.0.acct_mut().detached_from_live = true;
+    let fx = client.sent(Ok(1052));
+    assert_eq!(history_fetches(&fx), [Anchor::Newest]);
 }
 
 #[test]
-fn an_upload_that_finishes_while_sending_stays_in_the_draft() {
-    let (mut client, key) = sending("see the file");
+fn an_upload_that_finishes_after_the_send_stays_in_the_draft() {
+    let key = draft_key("release");
+    let mut client = Client::with_open(&topic("release"), 100..101);
+    client.type_draft(&key, "see the file");
+    client.ui(UiAction::SendDraft(key.clone()));
     client.run(ModelInput::FileUploaded {
         account: id(),
         key: key.clone(),
         filename: "notes.txt".to_owned(),
         result: Ok("/user_uploads/2/ab/notes.txt".to_owned()),
     });
-    client.sent(&key, Ok(200));
+    client.sent(Ok(200));
     assert_eq!(
         client.draft(&key),
         Some("[notes.txt](/user_uploads/2/ab/notes.txt)")
     );
-}
-
-#[test]
-fn a_draft_replaced_while_sending_is_not_touched() {
-    let (mut client, key) = sending("hello");
-    client.type_draft(&key, "another message");
-    let revision = client.acct().draft_revision;
-    let fx = client.sent(&key, Ok(200));
-    assert!(fx.is_empty());
-    assert_eq!(client.draft(&key), Some("another message"));
-    assert_eq!(client.acct().draft_revision, revision);
-    assert_eq!(client.acct().send_state, SendState::Idle);
-}
-
-#[test]
-fn a_send_that_fails_after_switching_is_retried_from_its_own_draft() {
-    let (mut client, key) = sending("for release");
-    let other = draft_key("greetings");
-    client.open(&topic("greetings"));
-    client.type_draft(&other, "for greetings");
-    assert!(
-        client.acct().send_state.is_sending(),
-        "kept while switching"
-    );
-
-    client.sent(&key, Err("Rate limited"));
-    let failed = SendState::Failed {
-        key: key.clone(),
-        error: "Rate limited".to_owned(),
-    };
-    assert_eq!(client.acct().send_state, failed);
-    assert_eq!(client.acct().send_state.key(), Some(&key));
-    assert_eq!(
-        *client.acct().send_state.for_composer(Some(&other)),
-        SendState::Idle,
-        "the open composer shows no error of another Draft"
-    );
-    client.open(&topic("release"));
-    assert_eq!(*client.acct().send_state.for_composer(Some(&key)), failed);
-    client.open(&topic("greetings"));
-
-    // Even when the action names the composer that is open.
-    let fx = client.ui(UiAction::RetrySend(other.clone()));
-    let request = fx
-        .iter()
-        .find_map(|e| match e {
-            Effect::SendMessage {
-                key: k, request, ..
-            } if *k == key => Some(request),
-            _ => None,
-        })
-        .expect("the failed Draft is sent");
-    assert_eq!(request.content, "for release");
-    assert_eq!(
-        request.to,
-        MessageDestination::Channel {
-            channel_id: GENERAL,
-            topic: "release".to_owned()
-        }
-    );
-    client.sent(&key, Ok(200));
-    assert_eq!(client.draft(&key), None);
-    assert_eq!(client.draft(&other), Some("for greetings"));
 }
 
 // Opening a new Topic
@@ -597,11 +421,16 @@ fn sent_to(effects: &[Effect]) -> Vec<&str> {
         .collect()
 }
 
-/// A Client with the Topic "release" open, and the message of a new Topic on its way.
+/// A Client that had the Topic "release" open, and has the first message of a new Topic on its way.
 fn starting(name: &str) -> Client {
     let mut client = Client::with_open(&topic("release"), 100..101);
     let fx = send_new_topic(&mut client, name, "first post");
     assert_eq!(sent_to(&fx), [name]);
+    assert_eq!(history_fetches(&fx), [Anchor::Newest]);
+    assert_open(&client, name);
+    assert_eq!(client.acct().new_topics_opened, 1);
+    assert_eq!(client.draft(&new_topic_key()), None);
+    assert!(client.acct().new_topic_names.is_empty());
     client
 }
 
@@ -638,19 +467,17 @@ fn assert_open(client: &Client, name: &str) {
 }
 
 #[test]
-fn a_new_topic_opens_when_its_event_comes_before_the_send_result() {
+fn a_new_topic_shows_its_message_when_the_event_comes_before_the_send_result() {
     let mut client = starting("launch");
     client.event(event_in(200, "launch"));
-    assert_open(&client, "release");
-    assert_eq!(client.window(), [100]);
+    assert_eq!(client.window(), [200]);
 
-    let fx = client.sent(&new_topic_key(), Ok(200));
+    let fx = client.sent(Ok(200));
     assert_open(&client, "launch");
-    assert_eq!(history_fetches(&fx), [Anchor::Newest]);
+    assert!(history_fetches(&fx).is_empty());
     assert_eq!(listed(&client), [("launch", 200), ("release", 100)]);
     assert_eq!(client.acct().send_state, SendState::Idle);
-    assert_eq!(client.draft(&new_topic_key()), None);
-    assert!(client.acct().new_topic_names.is_empty());
+    assert!(client.acct().outbox.is_empty());
 
     client.newest(&topic("launch"), page_of(200, "launch"));
     assert_eq!(client.window(), [200]);
@@ -658,13 +485,13 @@ fn a_new_topic_opens_when_its_event_comes_before_the_send_result() {
 }
 
 #[test]
-fn a_new_topic_opens_when_the_send_result_comes_before_its_event() {
+fn a_new_topic_shows_its_message_when_the_send_result_comes_before_the_event() {
     // The page can have been built with or without the message.
     for page in [page_of(200, "launch"), Vec::new()] {
         let mut client = starting("launch");
-        let fx = client.sent(&new_topic_key(), Ok(200));
+        let fx = client.sent(Ok(200));
         assert_open(&client, "launch");
-        assert_eq!(history_fetches(&fx), [Anchor::Newest]);
+        assert_eq!(client.acct().outbox.len(), 1, "until the event comes");
         assert_eq!(listed(&client), [("launch", 200), ("release", 100)]);
         let summary = client.acct().topics[&ChannelId(GENERAL)][0].clone();
         assert_eq!(
@@ -673,6 +500,7 @@ fn a_new_topic_opens_when_the_send_result_comes_before_its_event() {
         );
 
         client.event(event_in(200, "launch"));
+        assert!(client.acct().outbox.is_empty());
         assert_eq!(client.window(), [200], "shown before the page arrives");
         client.newest(&topic("launch"), page);
         assert_eq!(client.window(), [200]);
@@ -681,28 +509,28 @@ fn a_new_topic_opens_when_the_send_result_comes_before_its_event() {
 
     // The page before the event.
     let mut client = starting("launch");
-    client.sent(&new_topic_key(), Ok(200));
+    client.sent(Ok(200));
     client.newest(&topic("launch"), page_of(200, "launch"));
+    assert!(client.acct().outbox.is_empty());
     client.event(event_in(200, "launch"));
     assert_eq!(client.window(), [200]);
 }
 
 #[test]
-fn a_refused_new_topic_leaves_the_view_and_can_be_retried() {
+fn a_refused_new_topic_keeps_its_message_and_can_be_retried_or_taken_back() {
     let mut client = starting("launch");
-    client.type_draft(&new_topic_key(), "");
-    let fx = client.sent(&new_topic_key(), Err("Rate limited"));
-    assert!(history_fetches(&fx).is_empty());
-    assert_open(&client, "release");
-    assert_eq!(client.window(), [100]);
-    assert_eq!(listed(&client), [("release", 100)]);
-    assert_eq!(client.draft(&new_topic_key()), Some("first post"));
-    assert_eq!(client.acct().new_topics_opened, 0);
-
-    let fx = client.ui(UiAction::RetrySend(new_topic_key()));
-    assert_eq!(sent_to(&fx), ["launch"]);
-    client.sent(&new_topic_key(), Ok(200));
+    client.sent(Err("HTTP 400"));
     assert_open(&client, "launch");
+    assert_eq!(listed(&client), [("release", 100)]);
+    let local_id = client.acct().outbox[0].local_id.clone();
+
+    let fx = client.ui(UiAction::RetryOutboxEntry(local_id.clone()));
+    assert_eq!(sent_to(&fx), ["launch"]);
+    client.sent(Err("HTTP 400"));
+    client.ui(UiAction::CancelOutboxEntry(local_id));
+    assert!(client.acct().outbox.is_empty());
+    assert_open(&client, "launch");
+    assert_eq!(client.draft(&draft_key("launch")), Some("first post"));
     assert_eq!(client.acct().new_topics_opened, 1);
 }
 
@@ -713,7 +541,7 @@ fn a_new_topic_that_exists_in_another_case_opens_the_existing_one() {
     client.event(event_in(151, "other"));
     let fx = send_new_topic(&mut client, " AÑO nuevo ", "first post");
     assert_eq!(sent_to(&fx), ["Año Nuevo"], "the message joins the Topic");
-    client.sent(&new_topic_key(), Ok(200));
+    client.sent(Ok(200));
     assert_open(&client, "Año Nuevo");
     let topics = [("Año Nuevo", 200), ("other", 151), ("release", 100)];
     assert_eq!(listed(&client), topics);
@@ -724,7 +552,7 @@ fn a_new_topic_that_exists_in_another_case_opens_the_existing_one() {
     // The Topic list came while the message was on its way.
     let mut client = starting("LAUNCH");
     client.event(event_in(150, "launch"));
-    client.sent(&new_topic_key(), Ok(200));
+    client.sent(Ok(200));
     assert_open(&client, "launch");
     assert_eq!(listed(&client), [("launch", 200), ("release", 100)]);
 
@@ -740,7 +568,7 @@ fn a_new_topic_that_exists_in_another_case_opens_the_existing_one() {
 fn a_new_topic_opens_under_the_name_its_event_gave_it() {
     let mut client = starting("a name that the server cuts short");
     client.event(event_in(200, "a name that..."));
-    client.sent(&new_topic_key(), Ok(200));
+    client.sent(Ok(200));
     assert_open(&client, "a name that...");
     assert_eq!(listed(&client), [("a name that...", 200), ("release", 100)]);
 }
@@ -752,7 +580,7 @@ fn a_message_without_a_topic_name_opens_the_unnamed_topic() {
     client.type_draft(&new_topic_key(), "first post");
     let fx = client.ui(UiAction::SendDraft(new_topic_key()));
     assert_eq!(sent_to(&fx), [""]);
-    client.sent(&new_topic_key(), Ok(200));
+    client.sent(Ok(200));
     assert_open(&client, "");
     assert_eq!(listed(&client), [("", 200), ("release", 100)]);
     client.event(event_in(200, ""));
@@ -762,28 +590,15 @@ fn a_message_without_a_topic_name_opens_the_unnamed_topic() {
 #[test]
 fn a_new_topic_named_like_the_open_one_counts_as_opened() {
     let mut client = Client::with_open(&topic("release"), 100..101);
-    send_new_topic(&mut client, "Release", "first post");
-    client.event(event_in(200, "release"));
-    assert_eq!(client.window(), [100, 200]);
-    let fx = client.sent(&new_topic_key(), Ok(200));
+    let fx = send_new_topic(&mut client, "Release", "first post");
     assert_open(&client, "release");
     assert_eq!(client.acct().new_topics_opened, 1);
     assert_eq!(history_fetches(&fx), [Anchor::Newest]);
+    client.event(event_in(200, "release"));
+    assert_eq!(client.window(), [200]);
+    client.sent(Ok(200));
     client.newest(&topic("release"), vec![message(100), message(200)]);
     assert_eq!(client.window(), [100, 200]);
-}
-
-#[test]
-fn text_typed_while_a_new_topic_is_sent_stays_in_the_new_topic_draft() {
-    let mut client = starting("launch");
-    client.type_draft(&new_topic_key(), "first post\nnext thought");
-    client.sent(&new_topic_key(), Ok(200));
-    assert_open(&client, "launch");
-    assert_eq!(client.draft(&new_topic_key()), Some("next thought"));
-    assert_eq!(
-        client.acct().new_topic_names.get(&ChannelId(GENERAL)),
-        Some(&"launch".to_owned())
-    );
 }
 
 // Failed fetches

@@ -406,6 +406,7 @@ async fn send_message_appears_in_history_and_in_the_queue() -> TestResult {
             queue_id: Some(queue.clone()),
             local_id: Some("local-1".to_owned()),
             read_by_sender: None,
+            idempotency_key: None,
         })
         .await?;
     let history = c
@@ -430,6 +431,7 @@ async fn send_message_appears_in_history_and_in_the_queue() -> TestResult {
             queue_id: None,
             local_id: None,
             read_by_sender: None,
+            idempotency_key: None,
         })
         .await?;
     assert!(dm.id > sent.id);
@@ -738,7 +740,7 @@ async fn shutdown_refuses_new_connections() -> TestResult {
     c.server_settings().await?;
     s.shutdown().await;
     let err = c.server_settings().await.err();
-    assert!(matches!(err, Some(ApiError::Transport(_))), "got {err:?}");
+    assert!(matches!(err, Some(ApiError::Connect(_))), "got {err:?}");
     Ok(())
 }
 
@@ -3659,6 +3661,73 @@ async fn an_organization_can_turn_profile_picture_changes_off_and_on() -> TestRe
     });
     assert_eq!(disabled, Some(false));
     c.upload_avatar("avatar.png", vec![1]).await?;
+    s.shutdown().await;
+    Ok(())
+}
+
+fn keyed(content: &str, key: Option<&str>) -> SendMessageRequest {
+    SendMessageRequest {
+        to: MessageDestination::Channel {
+            channel_id: 5,
+            topic: "welcome".to_owned(),
+        },
+        content: content.to_owned(),
+        queue_id: None,
+        local_id: None,
+        read_by_sender: None,
+        idempotency_key: key.map(str::to_owned),
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_idempotency_key_gets_the_first_answer_from_529_on() -> TestResult {
+    let key = "6f0a2f1e-1c1d-4f4e-9d5a-0123456789ab";
+    for (level, copies) in [(528, 2), (529, 1)] {
+        let s = server(level).await?;
+        let c = client(&s)?;
+        let (queue, last) = register_queue(&c).await?;
+        // The message is sent, and only the answer is lost.
+        s.push_fault_for("/api/v1/messages", Fault::LoseAnswer);
+        let lost = c.send_message(&keyed("once", Some(key))).await.err();
+        assert!(matches!(lost, Some(ApiError::Transport(_))), "{lost:?}");
+        assert_eq!(s.sent_contents(), ["once"]);
+
+        c.send_message(&keyed("once", Some(key))).await?;
+        assert_eq!(s.sent_contents().len(), copies, "level {level}");
+        let events = c.get_events(&queue, last, POLL).await?;
+        assert_eq!(events.events.len(), copies, "level {level}");
+        let requests = s.send_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.idempotency_key.as_deref() == Some(key))
+        );
+        s.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn different_or_missing_idempotency_keys_send_again_and_bad_ones_are_refused() -> TestResult {
+    let s = server(529).await?;
+    let c = client(&s)?;
+    for key in [
+        None,
+        None,
+        Some("6f0a2f1e-1c1d-4f4e-9d5a-0123456789ab"),
+        Some("6f0a2f1e-1c1d-4f4e-9d5a-0123456789ac"),
+    ] {
+        c.send_message(&keyed("hi", key)).await?;
+    }
+    assert_eq!(s.sent_contents().len(), 4);
+    let refused = c.send_message(&keyed("hi", Some("not-a-uuid"))).await.err();
+    assert!(
+        matches!(&refused, Some(ApiError::Http { status: 400, code: Some(code), .. })
+            if code == "INVALID_IDEMPOTENCY_KEY"),
+        "{refused:?}"
+    );
+    assert_eq!(s.sent_contents().len(), 4);
     s.shutdown().await;
     Ok(())
 }
