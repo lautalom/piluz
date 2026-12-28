@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use zmodel::{
-    ChannelId, ChannelSummary, ConversationKey, CustomEmoji, DmPreview, DraftKey, DraftText,
-    MessageId, MessageView, ReactionView, TopicSummary, UserId, UserSummary, VisibilityPolicy,
-    dm_preview_snippet,
+    AccountState, CachedMessage, ChannelId, ChannelSummary, ConversationKey, CustomEmoji,
+    DmPreview, DraftKey, DraftText, MessageId, MessageView, ParsedSearch, ReactionView,
+    RowCondition, TopicSummary, UserId, UserSummary, VisibilityPolicy, dm_preview_snippet,
 };
 
 use crate::sidebar::{SidebarWrite, write_snapshot};
@@ -232,13 +233,85 @@ const LOAD_BEFORE_SQL: &str = concat!(
     message_columns!(),
     " FROM messages WHERE conversation = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3"
 );
-/// The query of [`AccountStore::search_messages_fts`]. It sorts by `f.rowid`, which FTS5 walks
-/// newest first, so it stops at the limit. Sorting by the equal `m.id` reads and sorts every match.
-const SEARCH_MESSAGES_SQL: &str = concat!(
-    "SELECT m.conversation, ",
-    joined_message_columns!(),
-    " FROM messages_fts f JOIN messages m ON m.id = f.rowid WHERE messages_fts MATCH ?1 ORDER BY f.rowid DESC LIMIT ?2"
-);
+/// The query of a cache search that finds `words` by their FTS5 expression, or every message
+/// without them. It has no `LIMIT`: the caller stops reading once it has enough, which it can only
+/// tell after looking at each row.
+///
+/// With words it sorts by `f.rowid`, which FTS5 walks newest first. Sorting by the equal `m.id`
+/// reads and sorts every match. Without them it walks the table by its key.
+fn search_sql(words: bool, conditions: &[String]) -> String {
+    let mut sql = concat!(
+        "SELECT m.conversation, ",
+        joined_message_columns!(),
+        " FROM "
+    )
+    .to_owned();
+    sql.push_str(if words {
+        "messages_fts f JOIN messages m ON m.id = f.rowid WHERE messages_fts MATCH ?"
+    } else {
+        "messages m WHERE 1"
+    });
+    for condition in conditions {
+        sql.push_str(" AND ");
+        sql.push_str(condition);
+    }
+    sql.push_str(if words {
+        " ORDER BY f.rowid DESC"
+    } else {
+        " ORDER BY m.id DESC"
+    });
+    sql
+}
+
+/// How the `conversation` of every message in `channel` starts.
+fn channel_prefix(channel: ChannelId) -> Result<String, StoreError> {
+    let mut key = encode_key(&ConversationKey::channel_topic(channel, ""))?;
+    let end = key.find("\"topic\"").unwrap_or(key.len());
+    key.truncate(end);
+    Ok(key)
+}
+
+/// `condition` as SQL on the row `m`, with its parameters added to `values`. A JSON string of
+/// letters stands in `flags` exactly as it is written here.
+fn condition_sql(condition: &RowCondition, values: &mut Vec<Value>) -> Result<String, StoreError> {
+    let placeholders = |n: usize| vec!["?"; n].join(", ");
+    Ok(match condition {
+        RowCondition::Channel(ids) if ids.is_empty() => "0".to_owned(),
+        RowCondition::Channel(ids) => {
+            let mut tests = Vec::new();
+            for id in ids {
+                values.push(Value::Text(channel_prefix(*id)?));
+                tests.push("instr(m.conversation, ?) = 1");
+            }
+            format!("({})", tests.join(" OR "))
+        }
+        RowCondition::Sender(ids) => {
+            values.extend(ids.iter().map(|id| Value::Integer(id.0 as i64)));
+            format!("m.sender_id IN ({})", placeholders(ids.len()))
+        }
+        RowCondition::Conversation(key) => {
+            values.push(Value::Text(encode_key(key)?));
+            "m.conversation = ?".to_owned()
+        }
+        RowCondition::Direct(direct) => {
+            let test = if *direct { "=" } else { "<>" };
+            format!("instr(m.conversation, '{{\"DirectMessage\"') {test} 1")
+        }
+        RowCondition::Flag(name, set) => {
+            values.push(Value::Text(format!("\"{name}\"")));
+            let test = if *set { ">" } else { "=" };
+            format!("instr(m.flags, ?) {test} 0")
+        }
+        RowCondition::Reactions(some) => {
+            let test = if *some { "<>" } else { "=" };
+            format!("m.reactions {test} '[]'")
+        }
+        RowCondition::Html(text) => {
+            values.push(Value::Text((*text).to_owned()));
+            "instr(m.content_html, ?) > 0".to_owned()
+        }
+    })
+}
 
 type MessageRow = (
     i64,
@@ -271,6 +344,19 @@ fn read_message_row_at(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Mes
         r.get(at + 8)?,
         r.get(at + 9)?,
     ))
+}
+
+/// A row that starts with its Conversation key, or `None` when that key cannot be read.
+fn stored_with_conversation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<StoredMessage>> {
+    let key: String = r.get(0)?;
+    let Ok(conversation) = serde_json::from_str::<ConversationKey>(&key) else {
+        tracing::warn!("skipping a cached message with an unreadable conversation");
+        return Ok(None);
+    };
+    Ok(Some(stored_from_row(
+        &conversation,
+        read_message_row_at(r, 1)?,
+    )))
 }
 
 fn stored_from_row(conversation: &ConversationKey, row: MessageRow) -> StoredMessage {
@@ -1330,27 +1416,112 @@ impl AccountStore {
         Ok(ids)
     }
 
-    /// The newest `limit` cached messages matching the FTS5 `MATCH` expression `fts_expr`,
-    /// from any Conversation, oldest first. Phrases, `NOT`, and the other operators apply
-    /// before the limit. Rows whose Conversation key cannot be read are skipped.
-    pub fn search_messages_fts(
+    /// [`Self::search_messages`] for an FTS5 `MATCH` expression alone.
+    #[cfg(test)]
+    fn search_messages_fts(
         &self,
         fts_expr: &str,
         limit: usize,
     ) -> Result<Vec<StoredMessage>, StoreError> {
-        if fts_expr.trim().is_empty() || limit == 0 {
+        if fts_expr.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let mut stmt = self.conn.prepare_cached(SEARCH_MESSAGES_SQL)?;
-        let rows = stmt.query_map(params![fts_expr, limit as i64], |r| {
-            Ok((r.get::<_, String>(0)?, read_message_row_at(r, 1)?))
-        })?;
+        self.search_rows(Some(fts_expr), &[], Vec::new(), limit, |_| true)
+    }
+
+    /// The cached messages with these IDs, in no particular order. IDs that are not cached, and rows
+    /// whose Conversation key cannot be read, are left out.
+    pub fn load_messages_by_id(&self, ids: &[MessageId]) -> Result<Vec<StoredMessage>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT m.conversation, ",
+            joined_message_columns!(),
+            " FROM messages m WHERE m.id = ?1"
+        ))?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let mut rows = stmt.query(params![id.0 as i64])?;
+            if let Some(row) = rows.next()? {
+                out.extend(stored_with_conversation(row)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The newest `limit` cached messages that `search` finds, oldest first: those with its words
+    /// that pass its operators. `acct` is the Account of this cache, the one `search` was parsed
+    /// for. An operator the cache cannot apply is left out, and a search with nothing else finds
+    /// nothing.
+    ///
+    /// Rows are read newest first, one at a time, until there are `limit` matches or none are left,
+    /// so memory holds the matches only.
+    pub fn search_messages(
+        &self,
+        search: &ParsedSearch,
+        acct: &AccountState,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>, StoreError> {
+        if !search.searches_cache() {
+            return Ok(Vec::new());
+        }
+        let mut values = Vec::new();
+        let mut conditions = search
+            .filter
+            .row_conditions()
+            .iter()
+            .map(|condition| condition_sql(condition, &mut values))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(excluded) = &search.fts_excluded {
+            conditions.push(
+                "m.id NOT IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)"
+                    .to_owned(),
+            );
+            values.push(Value::Text(excluded.clone()));
+        }
+        self.search_rows(
+            search.fts_query.as_deref(),
+            &conditions,
+            values,
+            limit,
+            |m| {
+                let message = CachedMessage {
+                    conversation: &m.conversation,
+                    sender_id: m.sender_id,
+                    sender_name: &m.sender_name,
+                    flags: &m.flags,
+                    content_html: &m.content_html,
+                    has_reactions: !m.reactions.is_empty(),
+                };
+                search.filter.matches(acct, &message)
+            },
+        )
+    }
+
+    /// Runs [`search_sql`] with the parameters `values` of `conditions`, and keeps the first
+    /// `limit` rows that `accept` takes. They come back oldest first.
+    fn search_rows(
+        &self,
+        words: Option<&str>,
+        conditions: &[String],
+        values: Vec<Value>,
+        limit: usize,
+        accept: impl Fn(&StoredMessage) -> bool,
+    ) -> Result<Vec<StoredMessage>, StoreError> {
         let mut out = Vec::new();
-        for row in rows {
-            let (key, row) = row?;
-            match serde_json::from_str::<ConversationKey>(&key) {
-                Ok(conversation) => out.push(stored_from_row(&conversation, row)),
-                Err(_) => tracing::warn!("skipping a search hit with an unreadable conversation"),
+        if limit == 0 {
+            return Ok(out);
+        }
+        let sql = search_sql(words.is_some(), conditions);
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let words = words.map(|w| Value::Text(w.to_owned()));
+        let mut rows = stmt.query(params_from_iter(words.into_iter().chain(values)))?;
+        while let Some(row) = rows.next()? {
+            if let Some(message) = stored_with_conversation(row)?
+                && accept(&message)
+            {
+                out.push(message);
+                if out.len() == limit {
+                    break;
+                }
             }
         }
         out.reverse();
@@ -1556,8 +1727,8 @@ mod tests {
         store.upsert_messages(&rows)?;
         let plan: Vec<String> = store
             .conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {SEARCH_MESSAGES_SQL}"))?
-            .query_map(params!["\"common\"", 3_i64], |r| r.get("detail"))?
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", search_sql(true, &[])))?
+            .query_map(params!["\"common\""], |r| r.get("detail"))?
             .collect::<Result<_, _>>()?;
         assert!(!plan.is_empty());
         assert!(
@@ -1568,6 +1739,241 @@ mod tests {
         );
         let hits = store.search_messages_fts("\"common\"", 3)?;
         assert_eq!(hit_ids(&hits), vec![38, 39, 40]);
+        Ok(())
+    }
+
+    /// The Account the operator tests search: user 1, with "General" (9), the muted "Noise" (10),
+    /// and Alice (2).
+    fn search_acct() -> AccountState {
+        let mut acct =
+            AccountState::new(zmodel::AccountId("a".to_owned()), "https://chat.zune.test");
+        acct.user_id = Some(UserId(1));
+        for (id, name) in [(9, "General"), (10, "Noise"), (91, "Ninety")] {
+            let channel = ChannelSummary {
+                id: ChannelId(id),
+                name: name.to_owned(),
+                subscribed: true,
+                muted: id == 10,
+                pinned: false,
+                color: None,
+                description: String::new(),
+                invite_only: false,
+            };
+            acct.unread.set_channel_muted(channel.id, channel.muted);
+            acct.channels.insert(channel.id, channel);
+        }
+        acct.unread
+            .set_topic_policy(ChannelId(10), "watched", VisibilityPolicy::Followed);
+        for (id, name) in [(1, "Me"), (2, "Alice"), (3, "Bob")] {
+            let user = UserSummary {
+                id: UserId(id),
+                full_name: name.to_owned(),
+                is_bot: false,
+                is_active: true,
+                avatar_url: None,
+            };
+            acct.users.insert(user.id, user);
+        }
+        acct
+    }
+
+    fn search(store: &AccountStore, query: &str, limit: usize) -> Result<Vec<u64>, StoreError> {
+        let acct = search_acct();
+        let parsed = zmodel::parse_search_query(query, &acct);
+        Ok(hit_ids(&store.search_messages(&parsed, &acct, limit)?))
+    }
+
+    /// One message for each operator to find.
+    fn save_operator_rows(store: &mut AccountStore) -> Result<(), StoreError> {
+        let topic = |channel, name: &str| ConversationKey::channel_topic(ChannelId(channel), name);
+        let dm = |users: &[u64]| ConversationKey::direct_message(users.iter().copied().map(UserId));
+        let general = topic(9, "Plans");
+        let mut rows = vec![
+            text_row(1, &general, "walrus one"),
+            text_row(2, &topic(10, "chatter"), "walrus two"),
+            text_row(3, &topic(10, "Watched"), "otter three"),
+            text_row(4, &dm(&[1, 2]), "walrus four"),
+            text_row(5, &dm(&[1, 2, 3]), "otter five"),
+            text_row(6, &dm(&[1]), "walrus six"),
+            text_row(7, &topic(91, "{\"DirectMessage\""), "walrus seven"),
+            text_row(8, &general, "otter eight"),
+        ];
+        for row in &mut rows {
+            row.flags = vec!["read".to_owned()];
+            row.sender_id = UserId(3);
+            row.sender_name = "Bob".to_owned();
+        }
+        rows[0].flags = vec!["read".to_owned(), "starred".to_owned()];
+        rows[1].flags = vec!["stream_wildcard_mentioned".to_owned()];
+        rows[3].flags = vec!["has_alert_word".to_owned(), "read".to_owned()];
+        rows[3].sender_id = UserId(2);
+        rows[3].sender_name = "Alice before".to_owned();
+        rows[7].content_html = "<p><a href=\"/user_uploads/2/a.pdf\">a.pdf</a></p>".to_owned();
+        rows[7].reactions = vec![ReactionView {
+            emoji_name: "tada".to_owned(),
+            emoji_code: "1f389".to_owned(),
+            reaction_type: "unicode_emoji".to_owned(),
+            user_ids: vec![UserId(3)],
+        }];
+        store.upsert_messages(&rows)
+    }
+
+    /// Every operator with words, without them, and negated. The SQL conditions and the filter have
+    /// to agree, so each expected list is what the filter alone would find, too.
+    #[test]
+    fn operators_apply_with_and_without_words() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        save_operator_rows(&mut store)?;
+        for (query, expected) in [
+            ("channel:general", &[1, 8][..]),
+            ("channel:9", &[1, 8]),
+            ("channel:nowhere", &[]),
+            ("topic:plans", &[1, 8]),
+            ("sender:alice", &[4]),
+            ("from:2", &[4]),
+            ("dm:alice", &[4]),
+            ("dm:alice,bob", &[5]),
+            ("dm:me", &[6]),
+            ("is:starred", &[1]),
+            ("is:unread", &[2]),
+            ("is:mentioned", &[2]),
+            ("is:dm", &[4, 5, 6]),
+            ("is:private", &[4, 5, 6]),
+            ("is:alerted", &[4]),
+            ("is:followed", &[3]),
+            ("is:muted", &[2]),
+            ("has:link", &[8]),
+            ("has:attachment", &[8]),
+            ("has:image", &[]),
+            ("has:reaction", &[8]),
+            ("channel:noise is:unread", &[2]),
+            ("is:dm -dm:me -is:alerted", &[5]),
+        ] {
+            assert_eq!(search(&store, query, 10)?, expected, "{query}");
+            let parsed = zmodel::parse_search_query(query, &search_acct());
+            let all = store.search_rows(None, &[], Vec::new(), 10, |m| {
+                let message = CachedMessage {
+                    conversation: &m.conversation,
+                    sender_id: m.sender_id,
+                    sender_name: &m.sender_name,
+                    flags: &m.flags,
+                    content_html: &m.content_html,
+                    has_reactions: !m.reactions.is_empty(),
+                };
+                parsed.filter.matches(&search_acct(), &message)
+            })?;
+            assert_eq!(hit_ids(&all), expected, "{query} without SQL conditions");
+
+            let with_word = search(&store, &format!("walrus {query}"), 10)?;
+            let walrus = [1, 2, 4, 6, 7];
+            let both: Vec<u64> = walrus
+                .into_iter()
+                .filter(|id| expected.contains(id))
+                .collect();
+            assert_eq!(with_word, both, "walrus {query}");
+            if !query.contains(' ') {
+                let others: Vec<u64> = (1..=8).filter(|id| !expected.contains(id)).collect();
+                assert_eq!(
+                    search(&store, &format!("-{query}"), 10)?,
+                    others,
+                    "-{query}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn negated_words_need_no_plain_word() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        save_operator_rows(&mut store)?;
+        assert_eq!(search(&store, "-walrus", 10)?, [3, 5, 8]);
+        assert_eq!(search(&store, "-walrus -\"otter five\"", 10)?, [3, 8]);
+        assert_eq!(search(&store, "-walrus is:dm", 10)?, [5]);
+        // Whole words only, as with a plain word.
+        assert_eq!(search(&store, "-wal -otter", 10)?, [1, 2, 4, 6, 7]);
+        assert_eq!(search(&store, "walrus -one is:starred", 10)?, [0; 0]);
+        Ok(())
+    }
+
+    /// The Account does not know whose address it is, so the rest of the query decides, if any.
+    #[test]
+    fn an_operator_the_cache_cannot_apply_is_left_out() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        save_operator_rows(&mut store)?;
+        assert_eq!(search(&store, "sender:x@y.test", 10)?, [0; 0]);
+        assert_eq!(search(&store, "sender:x@y.test is:starred", 10)?, [1]);
+        assert_eq!(search(&store, "", 10)?, [0; 0]);
+        assert_eq!(search(&store, "is:dm", 0)?, [0; 0]);
+        Ok(())
+    }
+
+    /// The limit counts matches, not the rows looked at, and keeps the newest.
+    #[test]
+    fn the_limit_applies_after_the_operators() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let plans = ConversationKey::channel_topic(ChannelId(9), "plans");
+        let noise = ConversationKey::channel_topic(ChannelId(10), "x");
+        let mut rows: Vec<_> = (1..=60)
+            .map(|i| text_row(i, if i <= 5 { &plans } else { &noise }, "walrus"))
+            .collect();
+        for row in &mut rows[..3] {
+            row.flags = vec!["starred".to_owned()];
+        }
+        store.upsert_messages(&rows)?;
+        for words in ["", "walrus "] {
+            for (filter, expected) in [
+                ("channel:general", [3, 4, 5]),
+                ("topic:plans", [3, 4, 5]),
+                ("is:unread", [1, 2, 3]),
+                ("is:starred", [1, 2, 3]),
+                ("-is:starred", [58, 59, 60]),
+            ] {
+                let query = format!("{words}{filter}");
+                assert_eq!(search(&store, &query, 3)?, expected, "{query}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Without a sort SQLite reads row by row, so a search ends at its limit.
+    #[test]
+    fn operator_searches_walk_the_newest_rows_without_a_sort() -> Result<(), StoreError> {
+        let (_dir, store) = open_temp()?;
+        let acct = search_acct();
+        for query in [
+            "is:starred",
+            "is:dm",
+            "-is:unread",
+            "channel:general",
+            "sender:alice",
+            "dm:alice",
+            "has:reaction",
+            "has:link",
+            "-walrus",
+        ] {
+            let parsed = zmodel::parse_search_query(query, &acct);
+            let mut values = Vec::new();
+            let mut conditions = Vec::new();
+            for condition in parsed.filter.row_conditions() {
+                conditions.push(condition_sql(&condition, &mut values)?);
+            }
+            for words in [false, true] {
+                let sql = format!("EXPLAIN QUERY PLAN {}", search_sql(words, &conditions));
+                let first = words.then(|| Value::Text("\"walrus\"".to_owned()));
+                let mut stmt = store.conn.prepare(&sql)?;
+                let plan: Vec<String> = stmt
+                    .query_map(
+                        params_from_iter(first.into_iter().chain(values.clone())),
+                        |r| r.get("detail"),
+                    )?
+                    .collect::<Result<_, _>>()?;
+                assert!(
+                    !plan.is_empty() && !plan.iter().any(|step| step.contains("ORDER BY")),
+                    "{query}: {plan:?}"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1825,6 +2231,20 @@ mod tests {
         assert_eq!(hit_ids(&hits), vec![4, 10]);
         assert_eq!(hits[0].conversation, topic);
         assert_eq!(hits[1], rich);
+        Ok(())
+    }
+
+    #[test]
+    fn messages_load_by_id_across_conversations() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let topic = ConversationKey::channel_topic(ChannelId(9), "release");
+        let dm = ConversationKey::direct_message([UserId(2), UserId(3)]);
+        let rows = [stored(&topic, 4), stored(&dm, 10), stored(&topic, 11)];
+        store.upsert_messages(&rows)?;
+        let mut found = store.load_messages_by_id(&[MessageId(10), MessageId(7), MessageId(4)])?;
+        found.sort_by_key(|m| m.id);
+        assert_eq!(found, rows[..2]);
+        assert!(store.load_messages_by_id(&[])?.is_empty());
         Ok(())
     }
 

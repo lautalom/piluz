@@ -81,7 +81,7 @@ Each milestone ends with a runnable demo, full local test results, binary size r
 
 ### After M5
 
-- Cross-Organization search (done): the "All organizations" toggle on search results searches the SQLite FTS5 cache of every Account, merges the matches by time, and shows the newest 200. It finds cached messages only. Opening a result switches to its Organization. Asking every server, and applying operators such as `channel:` and `is:` to the caches, are still open.
+- Cross-Organization search (done): the "All organizations" toggle on search results searches the SQLite cache of every Account at once and asks the server of every connected one, merges the matches by time, and shows the newest 200. Channel and user names are looked up in each Organization. An Organization that is offline or whose server fails keeps its cached matches, under a badge that names it. Operators such as `channel:` and `is:` also apply to the caches, except those with an email address. Opening a result switches to its Organization.
 
 ## Performance budgets
 
@@ -97,7 +97,6 @@ Missing any budget fails the milestone until the owning crate delivers a profile
 
 Queued ahead of the remaining desired features below:
 
-- **Logged-in one-click auto-update with live progress, restart-in-place, and Settings controls**: show update availability only once signed in, start download and apply from a single click with dynamic loading/progress feedback, persist the active Account, view/Conversation, and scroll or selected-message position so the restarted app reopens in the same place, and add persisted Settings controls for manual vs automatic update discovery, check frequency, and a "Check for updates" action to trigger discovery immediately.
 - **Incremental recent-activity DM loading and typo-tolerant DM search** (done): the DM Inbox lists the 40 newest Direct Messages and adds 40 with each "Show more", unread and open ones are always listed, and previews are read from SQLite only for the rows listed. The search in the DM Inbox and in the DM picker tolerates one or two typos and any word order, after exact and accent-folded matches.
 - **Immediate `?` keybindings overlay with `q` / `Escape` close** (done): `?` outside text inputs opens the keybindings reference, and `q`, `Escape` or `?` closes it. Layouts that type `؟` in place of `?` (Arabic) do not open it.
 - **Multiline Enter in composer with Ctrl/Cmd+Enter send and Send tooltip** (done): plain Enter inserts a newline in the message composer, or accepts the suggestion when autocomplete is open. Ctrl+Enter (Cmd+Enter on macOS) sends, and the Send button shows that keybinding on hover.
@@ -108,7 +107,6 @@ Queued ahead of the remaining desired features below:
 Features intentionally left out of the initial milestones, tracked here for later work:
 
 - **Optimistic local echo and persistent offline send queue**: add a local outbox table in `zstore` behind `zmodel::SendState` ([ADR 0003](adr/0003-online-only-sends-for-m3.md)). Use `Idempotency-Key` (v4 UUID) on servers at `zulip_feature_level >= 529` (Zulip 14.0+) for server-side retry deduplication, and `queue_id` + `local_id` / `local_message_id` reconciliation on older servers.
-- **Native Linux notification inline reply**: implement a `zplatform` D-Bus / XDG portal backend bypassing `rune-notify` for inline reply text boxes on Linux desktops that support them.
-- **Simultaneous multi-window support**: allow opening different Organizations in separate OS windows instead of only switching in one window.
-- **Inline KaTeX math typesetting**: render inline `<span class="katex">` formulas graphically in addition to display math blocks.
+- **Native Linux notification inline reply** (done): a notification has a reply box when the desktop's notification server has the `inline-reply` capability, as KDE Plasma does. The reply is sent to the Conversation of the notification and leaves the open Conversation and its Draft alone. Other servers and Flatpak keep notifications without a reply box, and so do macOS and Windows.
+- **Simultaneous multi-window support** (done): the button beside an Organization in the switcher opens it in a window of its own, next to the main one. All windows share one process, one SQLite handle and one event queue per Account. Which windows were open is not saved, so a start opens the main one only.
 - **Windows runtime validation, signing, and TSF IME**: the portable ZIP and `.tar.zst` are packaged in CI, and the Windows 11 checks listed under [Platform order](#platform-order) passed, including login, Credential Manager, external links and notifications. Still open are file upload to a live server, IMM32 input and an Authenticode certificate (the last two are in [docs/release-checklist.md](release-checklist.md)), and TSF input, since Rune has IMM32 only.

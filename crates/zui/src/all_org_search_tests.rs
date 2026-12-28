@@ -4,7 +4,7 @@
 use rune::{Key, KeyEvent, Pixels, Runtime, VisibleRows};
 use zmodel::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ConversationKey, CrossOrgHit,
-    CustomEmoji, MessageId, MessageView, ModelInput, UiAction, UserId, reduce,
+    CustomEmoji, MessageId, MessageView, ModelInput, ServerSearch, UiAction, UserId, reduce,
 };
 use zrender::{Block, Inline, RenderDoc};
 
@@ -590,10 +590,20 @@ fn a_link_of_another_organization_opens_only_with_its_own_host() {
                 image_url: None,
             },
             Block::Paragraph(vec![Inline::Link {
-                href: url,
+                href: url.clone(),
                 content: vec![Inline::Text("a link as wide as its line".repeat(4))],
                 title: None,
             }]),
+            Block::Paragraph(vec![
+                Inline::Link {
+                    href: url.clone(),
+                    content: vec![Inline::Text("a link as wide as its line".repeat(4))],
+                    title: None,
+                },
+                Inline::MathInline {
+                    tex: "x^2".to_owned(),
+                },
+            ]),
         ]
     };
     for (url, foreign_opens) in [
@@ -774,9 +784,9 @@ pub(crate) fn searched_for(query: &str, empty: bool) -> AppState {
     app
 }
 
-const IGNORED: &str = "Filters like channel: are ignored here.";
-const NO_WORDS: &str =
-    "Filters like channel: are ignored in local search. Enter words to search saved messages.";
+const IGNORED: &str = "Filters with an email address are ignored in saved messages.";
+const NEEDS_SERVER: &str =
+    "Saved messages cannot be searched by email address. Use a name instead.";
 const NO_MATCH: &str = "No messages match this search.";
 
 /// The line about filters, and the text of the empty pane.
@@ -789,15 +799,26 @@ fn notes(app: AppState) -> (Option<String>, Option<String>) {
 }
 
 #[test]
-fn a_local_search_says_that_it_ignores_filters() {
+fn a_local_search_says_when_it_ignores_a_filter() {
     let some = |s: &str| Some(s.to_owned());
     for (query, empty, expected) in [
         ("offsite", false, (None, None)),
-        ("channel:plans offsite", false, (some(IGNORED), None)),
+        (
+            "channel:general -topic:x sender:nobody offsite",
+            false,
+            (None, None),
+        ),
+        ("sender:x@y.test offsite", false, (some(IGNORED), None)),
         ("offsite", true, (None, some(NO_MATCH))),
-        ("channel:plans zebra", true, (some(IGNORED), some(NO_MATCH))),
-        ("is:starred", true, (None, some(NO_WORDS))),
-        ("channel:plans", true, (None, some(NO_WORDS))),
+        ("-dm:x@y.test zebra", true, (some(IGNORED), some(NO_MATCH))),
+        (
+            "from:x@y.test is:starred",
+            true,
+            (some(IGNORED), some(NO_MATCH)),
+        ),
+        ("is:starred", true, (None, some(NO_MATCH))),
+        ("channel:plans", true, (None, some(NO_MATCH))),
+        ("sender:x@y.test", true, (None, some(NEEDS_SERVER))),
         ("is:bogus", true, (None, some(NO_MATCH))),
     ] {
         assert_eq!(notes(searched_for(query, empty)), expected, "{query:?}");
@@ -819,10 +840,10 @@ fn a_local_search_says_that_it_ignores_filters() {
     }
 
     // Another view has nothing to do with the last search.
-    let mut live = Live::new(searched_for("channel:plans", true));
-    assert!(live.rt.state.search_ignored_operators && live.rt.state.search_has_no_words);
+    let mut live = Live::new(searched_for("sender:x@y.test", true));
+    assert!(live.rt.state.search_ignored_operators && live.rt.state.search_needs_server);
     live.change(|a| a.set_active_view(Some(ActiveView::Starred)));
-    assert!(!live.rt.state.search_ignored_operators && !live.rt.state.search_has_no_words);
+    assert!(!live.rt.state.search_ignored_operators && !live.rt.state.search_needs_server);
 }
 
 #[test]
@@ -848,9 +869,85 @@ fn organizations_that_could_not_be_searched_are_named() {
     assert!(live.rt.find("search-skipped").is_none());
 }
 
-/// A search with both notes over its results, and one with filters alone.
+/// [`searched`] with what the servers of "demo" and "labs" have said.
+fn answered(servers: [ServerSearch; 2]) -> AppState {
+    let mut app = searched();
+    let ids: Vec<_> = app.accounts.iter().map(|a| a.id.clone()).collect();
+    app.accounts[0].all_org_servers = ids.into_iter().zip(servers).collect();
+    app
+}
+
+/// A badge is for an exception. Servers that answered, or are about to, are none.
+#[test]
+fn only_organizations_with_cached_results_alone_are_called_out() {
+    use ServerSearch::{Done, Failed, Offline, Waiting};
+    const ALL: &str = "All organizations (saved messages)";
+    const LABS: &str = "Saved messages only: Zune Labs";
+    const DEMO: &str = "Saved messages only: Piluz Demo";
+    for (servers, expected) in [
+        ([Done, Done], None),
+        ([Waiting, Waiting], None),
+        ([Done, Waiting], None),
+        ([Done, Offline], Some(LABS)),
+        ([Waiting, Failed], Some(LABS)),
+        ([Failed, Done], Some(DEMO)),
+        ([Offline, Failed], Some(ALL)),
+        ([Offline, Offline], Some(ALL)),
+    ] {
+        let mut live = Live::new(answered(servers));
+        let badge = live.text("search-local/text");
+        assert_eq!(badge.as_deref(), expected, "{servers:?}");
+        assert!(!format!("{:?}", live.rt.state).contains("Zune Labs\"]"));
+        // An operator that a cache left out matters only where the cache is all there is.
+        live.change(|a| {
+            a.set_active_view(Some(ActiveView::AllOrganizationsSearch {
+                query: "sender:x@y.test offsite".to_owned(),
+            }));
+        });
+        let ignored = live.text("search-filters-ignored/text");
+        assert_eq!(ignored.is_some(), expected.is_some(), "{servers:?}");
+        // Another view has nothing to say about it.
+        live.change(|a| a.set_active_view(Some(ActiveView::Starred)));
+        assert!(live.rt.find("search-local").is_none(), "{servers:?}");
+    }
+}
+
+/// A cache that cannot be read is no loss when the server answered, and the other way round.
+#[test]
+fn an_organization_is_missing_only_without_its_server_and_its_cache() {
+    use ServerSearch::{Done, Failed, Offline, Waiting};
+    for (server, missing) in [
+        (Done, false),
+        (Waiting, false),
+        (Offline, true),
+        (Failed, true),
+    ] {
+        let mut app = answered([Done, server]);
+        app.accounts[0].all_org_skipped = vec![labs()];
+        let live = Live::new(app);
+        let expected = missing.then_some("Could not search: Zune Labs");
+        let note = live.text("search-skipped/text");
+        assert_eq!(note.as_deref(), expected, "{server:?}");
+        assert!(live.rt.find("search-local").is_none(), "{server:?}");
+
+        // Its cache has nothing to go by either when only the server knows the address.
+        let mut app = answered([Done, server]);
+        app.accounts[0].set_active_view(Some(ActiveView::AllOrganizationsSearch {
+            query: "sender:x@y.test".to_owned(),
+        }));
+        let live = Live::new(app);
+        let note = live.text("search-skipped/text");
+        assert_eq!(note.as_deref(), expected, "{server:?}");
+    }
+}
+
+/// A search with every note over its results, and one that only a server could answer.
 pub(crate) fn noted_views() -> [PiluzViewState; 2] {
-    [("channel:plans offsite", false), ("is:starred", true)].map(|(query, empty)| {
+    [
+        ("sender:x@y.test offsite", false),
+        ("sender:x@y.test", true),
+    ]
+    .map(|(query, empty)| {
         let mut app = searched_for(query, empty);
         app.accounts[0].all_org_skipped = vec![labs()];
         PiluzViewState::from_app_state(&app)

@@ -14,6 +14,7 @@
 //! userinfo, query, and fragment replaced by `[REDACTED]`.
 
 mod install;
+mod stage;
 
 use std::cmp::Ordering as CmpOrdering;
 use std::fmt;
@@ -42,6 +43,7 @@ use crate::logging::{REDACTED, redact_str};
 use crate::{PlatformError, UpdateInfo, Updater};
 
 pub use self::install::{InstallOverride, run_apply_helper_if_asked};
+pub use self::stage::{StageCancel, StageProgress, StageStep};
 pub use rune_update::transport::{HttpRequest, HttpResponse, Transport, TransportError};
 
 /// Longest channel name [`RuneUpdater::new`] accepts.
@@ -455,8 +457,14 @@ impl Updater for RuneUpdater {
         !self.no_file_for_install.load(Ordering::Relaxed) && self.installer().is_replaceable()
     }
 
-    fn stage_update(&self) -> Result<UpdateInfo, PlatformError> {
+    fn stage_update(
+        &self,
+        cancel: &StageCancel,
+        report: &dyn Fn(StageProgress),
+    ) -> Result<UpdateInfo, PlatformError> {
+        // Waits for a cancelled staging whose last read has not returned.
         let mut staged = self.staged.lock().map_err(|_| PlatformError::Poisoned)?;
+        cancel.check()?;
         *staged = None;
         if !self.can_self_update() {
             return Err(PlatformError::Unavailable(
@@ -470,9 +478,14 @@ impl Updater for RuneUpdater {
             last_sequence: update.sequence,
             last_digest: format!("sha256:{}", update.sha256_hex),
         };
-        let install =
-            self.installer()
-                .stage(Arc::new(self.feed()), &update.info.version, &release)?;
+        cancel.check()?;
+        let install = self.installer().stage(
+            Arc::new(self.feed()),
+            &update.info.version,
+            &release,
+            cancel,
+            report,
+        )?;
         // As in `download_and_verify`, another download may have recorded a newer sequence.
         let _state = self
             .state_lock
@@ -481,6 +494,10 @@ impl Updater for RuneUpdater {
         self.store_sequence(&self.next_sequence(release.last_sequence, &release.last_digest)?)?;
         *staged = Some(install);
         Ok(update.info)
+    }
+
+    fn has_staged_update(&self) -> bool {
+        self.staged.try_lock().is_ok_and(|staged| staged.is_some())
     }
 
     fn apply_staged_update(&self) -> Result<(), PlatformError> {
@@ -533,7 +550,11 @@ pub struct MemoryUpdater {
     offered: Arc<Mutex<Option<UpdateInfo>>>,
     checks: Arc<AtomicU64>,
     can_self_update: Arc<AtomicBool>,
+    fail_checks: Arc<AtomicBool>,
     fail_installs: Arc<AtomicBool>,
+    fail_applies: Arc<AtomicBool>,
+    progress: Arc<Mutex<Vec<StageProgress>>>,
+    hold_staging: Arc<AtomicBool>,
     staged: Arc<AtomicBool>,
     applied: Arc<AtomicU64>,
 }
@@ -569,6 +590,27 @@ impl MemoryUpdater {
         self.can_self_update.store(can, Ordering::Relaxed);
     }
 
+    /// Makes checks fail, or work again.
+    pub fn set_fail_checks(&self, fail: bool) {
+        self.fail_checks.store(fail, Ordering::Relaxed);
+    }
+
+    /// Makes applying fail and keep the staged update, or work again.
+    pub fn set_fail_applies(&self, fail: bool) {
+        self.fail_applies.store(fail, Ordering::Relaxed);
+    }
+
+    /// What every staging reports before it ends.
+    pub fn set_progress(&self, progress: Vec<StageProgress>) -> Result<(), PlatformError> {
+        *self.progress.lock().map_err(|_| PlatformError::Poisoned)? = progress;
+        Ok(())
+    }
+
+    /// Keeps a staging from ending, after its reports, until it is cancelled or this is unset.
+    pub fn set_hold_staging(&self, hold: bool) {
+        self.hold_staging.store(hold, Ordering::SeqCst);
+    }
+
     /// Makes staging and applying fail, or work again.
     pub fn set_fail_installs(&self, fail: bool) {
         self.fail_installs.store(fail, Ordering::Relaxed);
@@ -583,6 +625,9 @@ impl MemoryUpdater {
 impl Updater for MemoryUpdater {
     fn check_for_updates(&self) -> Result<Option<UpdateInfo>, PlatformError> {
         self.checks.fetch_add(1, Ordering::Relaxed);
+        if self.fail_checks.load(Ordering::Relaxed) {
+            return Err(PlatformError::Backend("the check failed".into()));
+        }
         Ok(self
             .offered
             .lock()
@@ -594,7 +639,20 @@ impl Updater for MemoryUpdater {
         self.can_self_update.load(Ordering::Relaxed)
     }
 
-    fn stage_update(&self) -> Result<UpdateInfo, PlatformError> {
+    fn stage_update(
+        &self,
+        cancel: &StageCancel,
+        report: &dyn Fn(StageProgress),
+    ) -> Result<UpdateInfo, PlatformError> {
+        let progress = self.progress.lock().map_err(|_| PlatformError::Poisoned)?;
+        for progress in progress.clone() {
+            report(progress);
+        }
+        drop(progress);
+        while self.hold_staging.load(Ordering::SeqCst) && !cancel.is_cancelled() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        cancel.check()?;
         if self.fail_installs.load(Ordering::Relaxed) {
             return Err(PlatformError::Backend("staging failed".into()));
         }
@@ -610,7 +668,14 @@ impl Updater for MemoryUpdater {
         Ok(info)
     }
 
+    fn has_staged_update(&self) -> bool {
+        self.staged.load(Ordering::Relaxed)
+    }
+
     fn apply_staged_update(&self) -> Result<(), PlatformError> {
+        if self.fail_applies.load(Ordering::Relaxed) {
+            return Err(PlatformError::Backend("applying failed".into()));
+        }
         if self.fail_installs.load(Ordering::Relaxed) || !self.staged.swap(false, Ordering::Relaxed)
         {
             return Err(PlatformError::Backend("applying failed".into()));

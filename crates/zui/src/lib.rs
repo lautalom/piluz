@@ -13,6 +13,7 @@ mod brand;
 #[cfg(test)]
 mod calm_ui_tests;
 mod channel_browser;
+mod channel_filter;
 mod channel_list;
 mod composer;
 #[cfg(any(debug_assertions, test, feature = "scenes"))]
@@ -23,6 +24,7 @@ mod emoji;
 mod fold;
 mod i18n;
 mod icons;
+mod inline_math;
 mod login;
 mod menu;
 mod org_switcher;
@@ -53,6 +55,8 @@ mod dm_picker_tests;
 #[cfg(test)]
 mod i18n_tests;
 #[cfg(test)]
+mod inline_math_tests;
+#[cfg(test)]
 mod layout_tests;
 #[cfg(test)]
 mod names_tests;
@@ -66,6 +70,8 @@ mod profile_tests;
 mod remove_org_tests;
 #[cfg(test)]
 mod scroll_tests;
+#[cfg(test)]
+mod sidebar_channels_tests;
 #[cfg(test)]
 mod sign_in_tests;
 #[cfg(test)]
@@ -98,13 +104,14 @@ pub use rune_i18n::TimeZone;
 pub use rune_kit::math::Client as MathClient;
 pub use settings::SettingsChange;
 pub use state::{
-    ChannelRow, ConversationView, DM_INBOX_PAGE, DM_INBOX_PEOPLE_CAP, DM_INBOX_RECENT_AVATAR_CAP,
-    DmRow, HasViewState, HitOrigin, LoginFormState, LoginSubmission, MEDIA_BYTE_CAP,
-    MEDIA_DIMENSIONS_CAP, MediaPlaceholder, MediaSlot, MessageRow, OrgRailItem, PendingSsoCheck,
-    PendingSsoStart, PersonRow, PiluzViewState, ReactionPill, SIDEBAR_PEOPLE_CAP,
-    SIDEBAR_PEOPLE_PREVIEW, SIDEBAR_TOPIC_CAP, SIDEBAR_TOPIC_PREVIEW, SidebarView, SignInPrompt,
-    SignInReason, SsoMethodItem, StatusView, TopicRow, UnreadRow, UpdateInstall, UpdateNotice,
-    UrlSchemeAction, normalize_server_url,
+    CachedOrgs, ChannelRow, ConversationView, DM_INBOX_PAGE, DM_INBOX_PEOPLE_CAP,
+    DM_INBOX_RECENT_AVATAR_CAP, DmRow, HasViewState, HitOrigin, LoginFormState, LoginSubmission,
+    MEDIA_BYTE_CAP, MEDIA_DIMENSIONS_CAP, MESSAGE_LIST, MediaPlaceholder, MediaSlot, MessageRow,
+    OrgRailItem, PendingSsoCheck, PendingSsoStart, PersonRow, PiluzViewState, ReactionPill,
+    ReadingPlace, SIDEBAR_PEOPLE_CAP, SIDEBAR_PEOPLE_PREVIEW, SIDEBAR_TOPIC_CAP,
+    SIDEBAR_TOPIC_PREVIEW, SidebarView, SignInPrompt, SignInReason, SsoMethodItem, StatusView,
+    TopicRow, UnreadRow, UpdateCheck, UpdateFrequency, UpdateInstall, UpdateNotice, UpdateProgress,
+    UpdateStep, UrlSchemeAction, normalize_server_url,
 };
 pub use theme::{PANE_MAX_WIDTH, PANE_MIN_WIDTH};
 pub use view::view;

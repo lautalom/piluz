@@ -4,8 +4,8 @@ use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::{
-    Align, Color, Cx, Direction, El, GrowthSpec, Icon, LocalTime, ScrollSpec, SurfaceFit, TextEdit,
-    Tx, VisibleRows, col, el, row, text, text_input,
+    Align, Color, Cx, Cycle, Direction, El, GrowthSpec, Icon, LocalTime, ScrollSpec, SurfaceFit,
+    TextEdit, Tx, VisibleRows, col, el, row, text, text_input,
 };
 use rune_i18n::{DateSkeleton, TimeZone};
 use zmodel::{ActiveView, ConversationKey, UiAction};
@@ -22,12 +22,13 @@ use crate::org_switcher::{TRIGGER, org_switcher, switcher_trigger};
 use crate::pane_resize::sidebar_divider;
 use crate::render_doc::{decode_unicode_emoji, render_doc};
 use crate::settings::{
-    HEADER_BUTTON, icon_button, mute_button, notifications_button, settings_button, settings_dialog,
+    HEADER_BUTTON, frequency_menu, icon_button, mute_button, notifications_button, settings_button,
+    settings_dialog,
 };
 use crate::shortcuts;
 use crate::state::{
-    HasViewState, MessageRow, OrgRailItem, PersonRow, PiluzViewState, ReactionPill,
-    SIDEBAR_PEOPLE_PREVIEW, UpdateInstall, UpdateNotice, view_title,
+    HasViewState, MESSAGE_LIST, MessageRow, OrgRailItem, PersonRow, PiluzViewState, ReactionPill,
+    SIDEBAR_PEOPLE_PREVIEW, UpdateInstall, UpdateNotice, UpdateProgress, UpdateStep, view_title,
 };
 use crate::theme::{
     self, BODY, COMPACT_HEADER, HEADER_HEIGHT, HEADING, NARROW_WINDOW, Palette, SECTION,
@@ -90,6 +91,7 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
     let picker = dm_picker::dm_picker::<S>(&p, v);
     let browser = channel_browser::<S>(&p, v);
     let settings = settings_dialog::<S>(&p, v);
+    let settings_menu = frequency_menu::<S>(&p, v);
     col()
         .key("window")
         .role("window")
@@ -121,6 +123,7 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
         .children(picker)
         .children(browser)
         .children(settings)
+        .children(settings_menu)
         .children(help)
 }
 
@@ -1270,7 +1273,7 @@ pub(crate) fn message_list<S: HasViewState>(v: &PiluzViewState, touch: bool) -> 
     let now_secs = v.timestamp_now_secs.unwrap_or_else(current_unix_secs);
     let now = civil_time(now_secs.saturating_mul(1000), v.timestamp_tz);
     let list = col()
-        .key("messages")
+        .key(MESSAGE_LIST)
         .role("log")
         .label(t!(v.tr(), "message.list"))
         .scroll(ScrollSpec { stick_bottom: true })
@@ -1433,7 +1436,7 @@ fn conversation<S: HasViewState>(
         _ => message_list::<S>(v, touch),
     };
     let local_badge = v.is_feed_view().then(|| local_search_badge(p, v)).flatten();
-    let notes = if local_badge.is_some() {
+    let notes = if v.is_feed_view() {
         local_search_notes(p, v)
     } else {
         Vec::new()
@@ -1491,18 +1494,31 @@ pub(crate) fn update_button<S: HasViewState>(p: &Palette, tr: Tr, update: &Updat
         UpdateInstall::Available | UpdateInstall::Failed => {
             with_version(t!(tr, "status.update_install"))
         }
-        UpdateInstall::Downloading => with_version(t!(tr, "status.update_downloading")),
-        UpdateInstall::Ready | UpdateInstall::Restarting => {
+        UpdateInstall::Ready | UpdateInstall::RestartFailed => {
             with_version(t!(tr, "status.update_restart"))
+        }
+        UpdateInstall::Restarting => with_version(t!(tr, "status.update_restarting")),
+        UpdateInstall::Downloading(progress) => {
+            let shown = match progress {
+                UpdateProgress {
+                    step: UpdateStep::Preparing,
+                    ..
+                } => t!(tr, "status.update_preparing").to_owned(),
+                UpdateProgress {
+                    percent: Some(percent),
+                    ..
+                } => t!(tr, "status.update_progress", percent = usize::from(percent)),
+                UpdateProgress { percent: None, .. } => {
+                    t!(tr, "status.update_downloading").to_owned()
+                }
+            };
+            return progress_pill(p, &shown, &format!("{shown}, {named}"), progress.percent);
         }
     };
     let manual = update.install == UpdateInstall::Manual;
     let inert =
         update.install == UpdateInstall::RolledBack || (manual && update.notes_url.is_none());
-    let busy = matches!(
-        update.install,
-        UpdateInstall::Downloading | UpdateInstall::Restarting
-    );
+    let busy = update.install == UpdateInstall::Restarting;
     let quiet = busy || inert;
     let pill = el()
         .key("update-available")
@@ -1535,6 +1551,76 @@ pub(crate) fn update_button<S: HasViewState>(p: &Palette, tr: Tr, update: &Updat
     })
 }
 
+/// Fades in and out, for work whose length is unknown. Reduced motion holds it still.
+const PULSE: Cycle = Cycle {
+    period: 1.4,
+    phase: 0.0,
+    stops: &[(0.0, 0.25), (0.5, 1.0), (1.0, 0.25)],
+    still: 0.6,
+    fps: 30.0,
+};
+
+/// The update notice while the release is downloaded and prepared: text over a bar that fills up,
+/// or that fades in and out without a `percent`.
+fn progress_pill(p: &Palette, shown: &str, label: &str, percent: Option<u8>) -> El {
+    let bar = row().key("bar").w_full().h(3.0).a11y_hidden();
+    let bar = match percent {
+        Some(percent) => {
+            let done = f32::from(percent.min(100));
+            bar.child(
+                el().key("done")
+                    .h_full()
+                    .min_w(0.0)
+                    .grow(done)
+                    .fill(p.accent),
+            )
+            .child(el().key("rest").h_full().min_w(0.0).grow(100.0 - done))
+        }
+        None => bar.child(
+            el().key("pulse")
+                .h_full()
+                .grow(1.0)
+                .fill(p.accent)
+                .cycle(PULSE),
+        ),
+    };
+    col()
+        .key("update-available")
+        .role("progressbar")
+        .label(label.to_owned())
+        .range_value(percent.map_or(f64::NAN, f64::from), 0.0, 100.0)
+        .h(24.0)
+        .px(10.0)
+        .radius(6.0)
+        .center()
+        .fill(p.raised)
+        .child(
+            text(shown.to_owned())
+                .key("text")
+                .font(SMALL)
+                .color(p.text)
+                .a11y_hidden(),
+        )
+        .child(bar)
+}
+
+/// Stops the download of an update.
+pub(crate) fn update_cancel_button<S: HasViewState>(
+    p: &Palette,
+    tr: Tr,
+    update: &UpdateNotice,
+) -> Option<El> {
+    if !matches!(update.install, UpdateInstall::Downloading(_)) {
+        return None;
+    }
+    let shown = t!(tr, "composer.cancel");
+    let named = t!(tr, "status.update", version = update.version);
+    Some(
+        action_button(p, "update-cancel", shown, &name_for(shown, &named))
+            .on_press(|s: &mut S| s.view_state_mut().pending_cancel_update = true),
+    )
+}
+
 /// Opens the release notes of an update whose notice does something else.
 pub(crate) fn update_notes_button<S: HasViewState>(
     p: &Palette,
@@ -1551,30 +1637,38 @@ pub(crate) fn update_notes_button<S: HasViewState>(
     )
 }
 
+/// Why the update is not installed, until the user dismisses it.
+pub(crate) fn update_error_message(v: &PiluzViewState) -> Option<String> {
+    let update = v.available_update.as_ref()?;
+    let version = &update.version;
+    match update.install {
+        UpdateInstall::Failed => Some(t!(v.tr(), "status.update_failed").to_owned()),
+        UpdateInstall::RestartFailed => Some(t!(v.tr(), "status.update_restart_failed").to_owned()),
+        UpdateInstall::RolledBack if v.dismissed_rollback.as_ref() != Some(version) => {
+            Some(t!(v.tr(), "status.update_rolled_back", version = version))
+        }
+        _ => None,
+    }
+}
+
+/// The update to announce under the panes: none before the first sign-in or over the login form.
+fn announced_update(v: &PiluzViewState) -> Option<&UpdateNotice> {
+    v.available_update
+        .as_ref()
+        .filter(|_| v.status.has_accounts && !v.login.open)
+}
+
 /// Says that installing the update failed, which the notice in the status bar tries again, or that
 /// the release was rolled back.
 fn update_error<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
-    let update = v.available_update.as_ref()?;
-    let version = &update.version;
-    let message = match update.install {
-        UpdateInstall::Failed => t!(v.tr(), "status.update_failed").to_owned(),
-        UpdateInstall::RolledBack if v.dismissed_rollback.as_ref() != Some(version) => {
-            t!(v.tr(), "status.update_rolled_back", version = version)
-        }
-        _ => return None,
-    };
+    announced_update(v)?;
+    let message = update_error_message(v)?;
     let dismiss = t!(v.tr(), "composer.dismiss");
     let banner = composer::banner(p, "update-error", "alert", &message, true).child(
         composer::small_button(p, "dismiss", dismiss, dismiss, false).on_press(|s: &mut S| {
             let v = s.view_state_mut();
-            let Some(update) = &mut v.available_update else {
-                return;
-            };
-            if update.install == UpdateInstall::RolledBack {
-                v.dismissed_rollback = Some(update.version.clone());
-            } else {
-                update.install = UpdateInstall::Available;
-            }
+            v.dismiss_update_error();
+            v.pending_dismiss_update_error = true;
         }),
     );
     Some(
@@ -1586,8 +1680,8 @@ fn update_error<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> 
     )
 }
 
-/// Drawn only while there is something to say: the connection is lost, or an update waits. A
-/// refused sign-in has its own banner, over the composer.
+/// Drawn only while there is something to say: the connection is lost, or an update waits for
+/// someone who is signed in. A refused sign-in has its own banner, over the composer.
 fn status_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
     use zmodel::ConnectionState;
     let tr = v.tr();
@@ -1595,13 +1689,14 @@ fn status_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
     let lost = status.has_accounts
         && status.connection != ConnectionState::Connected
         && composer::sign_in_prompt(v).is_none();
-    let update = v.available_update.as_ref();
+    let update = announced_update(v);
     let label = match update {
         _ if lost => status.label_tr(tr),
         Some(update) => t!(tr, "status.update", version = update.version),
         None => return None,
     };
     let notes = update.and_then(|u| update_notes_button::<S>(p, tr, u));
+    let cancel = update.and_then(|u| update_cancel_button::<S>(p, tr, u));
     let update = update.map(|u| update_button::<S>(p, tr, u));
     let connection = lost.then(|| {
         let dot = match status.connection {
@@ -1652,6 +1747,7 @@ fn status_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
                     .gap(10.0)
                     .center_y()
                     .children(notes)
+                    .children(cancel)
                     .children(update),
             ),
     )

@@ -35,7 +35,8 @@ use zapi::{
     UpdatePresenceRequest, UpdatePresenceResponse, ZulipClient, ZulipEvent, ZulipEventEnvelope,
 };
 use zmodel::{
-    AccountId, ActiveView, ChannelId, ConversationKey, DraftKey, MessageId, VisibilityPolicy,
+    AccountId, ActiveView, AllOrgSearch, ChannelId, ConversationKey, DraftKey, MessageId,
+    VisibilityPolicy,
 };
 
 pub use zmodel::ConnectionState;
@@ -131,14 +132,14 @@ impl Default for SyncConfig {
 ///
 /// Fetches and writes run as separate tasks next to the event long-poll, so a slow request
 /// never delays events and a command never restarts the long-poll. Fetches are
-/// `FetchHistory`, `FetchFeed`, `FetchRecentDms`, `FetchChannelTopics`, `FetchMedia`, and
-/// `FetchPublicMedia`; every other command except `ReportActivity` and `Shutdown` is a write. A
-/// queue expiry aborts fetches but lets writes finish and report.
+/// `FetchHistory`, `FetchFeed`, `FetchRecentDms`, `FetchAllOrgSearch`, `FetchChannelTopics`,
+/// `FetchMedia`, and `FetchPublicMedia`; every other command except `ReportActivity` and
+/// `Shutdown` is a write. A queue expiry aborts fetches but lets writes finish and report.
 ///
-/// At most 32 message pages (history, feeds, and recent Direct Messages), 32 media downloads, 4
-/// Topic lists, and 32 writes run at once. `SubscribeChannel`, `UnsubscribeChannel`,
-/// `SetChannelMuted`, and `UpdateUserTopic` run one at a time in the order they were sent, so the
-/// server ends at the last one. Each kind has its own queue of up to 1024 more (4096 for
+/// At most 32 message pages (history, feeds, recent Direct Messages, and all-Organizations
+/// searches), 32 media downloads, 4 Topic lists, and 32 writes run at once. `SubscribeChannel`,
+/// `UnsubscribeChannel`, `SetChannelMuted`, and `UpdateUserTopic` run one at a time in the order
+/// they were sent, so the server ends at the last one. Each kind has its own queue of up to 1024 more (4096 for
 /// Topic lists), and commands past that report an error right away. When a fetch gets HTTP 429, no
 /// new fetch starts until the server's `Retry-After` has passed; the ones already sent report their
 /// own result. A 429 for `FetchPublicMedia` pauses nothing, because it can come from another
@@ -146,10 +147,11 @@ impl Default for SyncConfig {
 ///
 /// `Debug` never prints message bodies, filenames, file bytes, media URLs (they can carry signed
 /// tokens), search queries, emails in narrows, or submessage content. `FetchFeed`,
-/// `FetchRecentDms`, `MarkFlagsForNarrow`, and `UpdateUserTopic` also leave out narrow operands and
-/// Topic names, printing lengths instead, as `SubscribeChannel` and `UnsubscribeChannel` do for the
+/// `FetchRecentDms`, `FetchAllOrgSearch`, `MarkFlagsForNarrow`, and `UpdateUserTopic` also leave
+/// out narrow operands and Topic names, printing lengths instead, as `SubscribeChannel` and `UnsubscribeChannel` do for the
 /// Channel name. Other commands print their `ConversationKey` or
-/// `DraftKey`, which name the Topic, and `FetchHistory` prints its query.
+/// `DraftKey`, which name the Topic, and `FetchHistory` prints its query. `SendReply` prints only
+/// the length of the message.
 #[derive(Clone, PartialEq)]
 pub enum SyncCommand {
     /// `GET /messages` for a Conversation. Reports [`SyncSignal::HistoryLoaded`] or
@@ -170,6 +172,13 @@ pub enum SyncCommand {
     /// `GET /messages` for the newest Direct Messages of every Conversation. Reports
     /// [`SyncSignal::RecentDmsLoaded`] or [`SyncSignal::RecentDmsFailed`].
     FetchRecentDms { query: GetMessagesQuery },
+    /// `GET /messages` for a search of all Organizations, which can be in the view of another
+    /// Account. Reports [`SyncSignal::AllOrgSearchFetched`] or
+    /// [`SyncSignal::AllOrgSearchFetchFailed`] with the same `search`.
+    FetchAllOrgSearch {
+        search: AllOrgSearch,
+        request: GetMessagesQuery,
+    },
     /// `GET /users/me/{channel_id}/topics`. Reports [`SyncSignal::TopicsLoaded`] or
     /// [`SyncSignal::TopicsFailed`]. Set `allow_empty_topic_name` only for servers at FL 334 or
     /// later.
@@ -185,6 +194,13 @@ pub enum SyncCommand {
     /// `POST /messages`. Reports [`SyncSignal::SendFinished`] with the same `key`.
     Send {
         key: DraftKey,
+        request: SendMessageRequest,
+    },
+    /// `POST /messages` for text that is in no Draft, such as a reply typed into a notification.
+    /// Reports [`SyncSignal::ReplyFinished`] with the same `conversation`. A separate command,
+    /// because the result of a [`SyncCommand::Send`] clears or restores the Draft of its `key`.
+    SendReply {
+        conversation: ConversationKey,
         request: SendMessageRequest,
     },
     /// `GET /messages/{id}` for the Markdown source. Reports
@@ -315,6 +331,9 @@ impl fmt::Debug for SyncCommand {
             } => {
                 zsync_dbg_struct!(f, FetchFeed, non_exhaustive, view, generation, query => "anchor": &query.anchor, query => "num_before": &query.num_before, query => "num_after": &query.num_after, query => "narrow_len": query.narrow.len())
             }
+            Self::FetchAllOrgSearch { search, request } => {
+                zsync_dbg_struct!(f, FetchAllOrgSearch, non_exhaustive, search, request => "anchor": &request.anchor, request => "num_before": &request.num_before, request => "num_after": &request.num_after, request => "narrow_len": request.narrow.len())
+            }
             Self::FetchRecentDms { query } => {
                 zsync_dbg_struct!(f, FetchRecentDms, non_exhaustive, query => "anchor": &query.anchor, query => "num_before": &query.num_before, query => "num_after": &query.num_after, query => "narrow_len": query.narrow.len())
             }
@@ -335,6 +354,9 @@ impl fmt::Debug for SyncCommand {
                 f.debug_struct("FetchPublicMedia").finish_non_exhaustive()
             }
             Self::Send { key, request } => zsync_dbg_struct!(f, Send, exhaustive, key, request),
+            Self::SendReply { request, .. } => {
+                zsync_dbg_struct!(f, SendReply, non_exhaustive, request => "content_len": request.content.len())
+            }
             Self::FetchRawMessage { message_id } => {
                 zsync_dbg_struct!(f, FetchRawMessage, exhaustive, message_id)
             }
@@ -545,6 +567,16 @@ pub enum SyncSignal {
     RecentDmsFailed {
         error: String,
     },
+    /// The result of [`SyncCommand::FetchAllOrgSearch`] for `search`.
+    AllOrgSearchFetched {
+        search: AllOrgSearch,
+        response: GetMessagesResponse,
+    },
+    /// A [`SyncCommand::FetchAllOrgSearch`] for `search` failed.
+    AllOrgSearchFetchFailed {
+        search: AllOrgSearch,
+        error: String,
+    },
     /// The answer to a periodic presence report: who was seen since the previous one, or everyone
     /// the server knows of after a registration without `presences`.
     PresenceUpdated {
@@ -567,6 +599,11 @@ pub enum SyncSignal {
     /// The result of [`SyncCommand::Send`]: the new message's ID.
     SendFinished {
         key: DraftKey,
+        result: Result<MessageId, String>,
+    },
+    /// The result of [`SyncCommand::SendReply`]: the new message's ID.
+    ReplyFinished {
+        conversation: ConversationKey,
         result: Result<MessageId, String>,
     },
     /// The result of [`SyncCommand::FetchRawMessage`]: the message's Markdown source.
@@ -702,6 +739,12 @@ impl fmt::Debug for SyncSignal {
             Self::RecentDmsFailed { error } => {
                 zsync_dbg_struct!(f, RecentDmsFailed, exhaustive, error)
             }
+            Self::AllOrgSearchFetched { search, response } => {
+                zsync_dbg_struct!(f, AllOrgSearchFetched, exhaustive, search, response => "messages": response.messages.len(), response => "found_oldest": &response.found_oldest, response => "found_newest": &response.found_newest)
+            }
+            Self::AllOrgSearchFetchFailed { search, error } => {
+                zsync_dbg_struct!(f, AllOrgSearchFetchFailed, exhaustive, search, error)
+            }
             Self::PresenceUpdated { response } => {
                 zsync_dbg_struct!(f, PresenceUpdated, exhaustive, response => "presences": response.presences.len(), response => "presence_last_update_id": &response.presence_last_update_id, response => "server_timestamp": &response.server_timestamp)
             }
@@ -713,6 +756,9 @@ impl fmt::Debug for SyncSignal {
             }
             Self::SendFinished { key, result } => {
                 zsync_dbg_struct!(f, SendFinished, exhaustive, key, result)
+            }
+            Self::ReplyFinished { result, .. } => {
+                zsync_dbg_struct!(f, ReplyFinished, non_exhaustive, result)
             }
             Self::RawMessageLoaded { message_id, result } => {
                 zsync_dbg_struct!(f, RawMessageLoaded, exhaustive, message_id, result => "raw_content_len": redacted_len_result(result))
@@ -1231,8 +1277,8 @@ struct Loop {
     commands: mpsc::UnboundedReceiver<SyncCommand>,
     signals: SignalSender,
     jitter: Jitter,
-    /// `FetchHistory`, `FetchFeed`, and `FetchRecentDms`. A queue expiry aborts this lane and the
-    /// two below, since their results would land after the new snapshot.
+    /// `FetchHistory`, `FetchFeed`, `FetchRecentDms`, and `FetchAllOrgSearch`. A queue expiry
+    /// aborts this lane and the two below, since their results would land after the new snapshot.
     pages: Lane,
     /// `FetchMedia` and `FetchPublicMedia`.
     media: Lane,
@@ -1285,6 +1331,10 @@ fn failure(command: &SyncCommand, error: &str) -> Option<SyncSignal> {
             error: err(),
         },
         SyncCommand::FetchRecentDms { .. } => SyncSignal::RecentDmsFailed { error: err() },
+        SyncCommand::FetchAllOrgSearch { search, .. } => SyncSignal::AllOrgSearchFetchFailed {
+            search: search.clone(),
+            error: err(),
+        },
         SyncCommand::FetchChannelTopics { channel_id, .. } => SyncSignal::TopicsFailed {
             channel_id: *channel_id,
             error: err(),
@@ -1297,6 +1347,10 @@ fn failure(command: &SyncCommand, error: &str) -> Option<SyncSignal> {
         }
         SyncCommand::Send { key, .. } => SyncSignal::SendFinished {
             key: key.clone(),
+            result: Err(err()),
+        },
+        SyncCommand::SendReply { conversation, .. } => SyncSignal::ReplyFinished {
+            conversation: conversation.clone(),
             result: Err(err()),
         },
         SyncCommand::FetchRawMessage { message_id } => SyncSignal::RawMessageLoaded {
@@ -1445,6 +1499,18 @@ async fn run_fetch(
                 Some(err),
             ),
         },
+        SyncCommand::FetchAllOrgSearch { search, request } => {
+            match client.get_messages(&request).await {
+                Ok(response) => (SyncSignal::AllOrgSearchFetched { search, response }, None),
+                Err(err) => (
+                    SyncSignal::AllOrgSearchFetchFailed {
+                        search,
+                        error: safe_write_error(&err),
+                    },
+                    Some(err),
+                ),
+            }
+        }
         SyncCommand::FetchChannelTopics {
             channel_id,
             allow_empty_topic_name,
@@ -1549,6 +1615,20 @@ async fn run_write(
                 .map(|resp| MessageId(resp.id))
                 .map_err(write_err);
             SyncSignal::SendFinished { key, result }
+        }
+        SyncCommand::SendReply {
+            conversation,
+            request,
+        } => {
+            let result = client
+                .send_message(&request)
+                .await
+                .map(|resp| MessageId(resp.id))
+                .map_err(write_err);
+            SyncSignal::ReplyFinished {
+                conversation,
+                result,
+            }
         }
         SyncCommand::FetchRawMessage { message_id } => {
             let result = client
@@ -1869,7 +1949,8 @@ impl Loop {
             }
             SyncCommand::FetchHistory { .. }
             | SyncCommand::FetchFeed { .. }
-            | SyncCommand::FetchRecentDms { .. } => &mut self.pages,
+            | SyncCommand::FetchRecentDms { .. }
+            | SyncCommand::FetchAllOrgSearch { .. } => &mut self.pages,
             SyncCommand::FetchMedia { .. } | SyncCommand::FetchPublicMedia { .. } => {
                 &mut self.media
             }
@@ -1879,6 +1960,7 @@ impl Loop {
                 &mut self.star_writes
             }
             SyncCommand::Send { .. }
+            | SyncCommand::SendReply { .. }
             | SyncCommand::FetchRawMessage { .. }
             | SyncCommand::EditMessage { .. }
             | SyncCommand::DeleteMessage { .. }

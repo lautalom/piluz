@@ -17,11 +17,11 @@ use std::path::PathBuf;
 use url::Url;
 use zmodel::AccountId;
 
-pub use host::{AppHost, UrlOpener};
+pub use host::{APP_TITLE, AppHost, MAIN_WINDOW, UrlOpener, WindowRequest, window_key};
 pub use update_transport::{ReqwestUpdateTransport, github_release_redirect_hosts};
 pub use url_scheme::{RuneUrlSchemeController, SchemeOwner, UrlSchemeController};
 
-/// The main window: [`zui::view`] with the window's focus changes reported to the host,
+/// What every window shows: [`zui::view`] with the window's focus changes reported to the host,
 /// which gates auto-mark-read and notification suppression on them.
 pub fn view(host: &AppHost, cx: &mut rune::Cx<AppHost>) -> rune::El {
     zui::view(host, cx).on_window_focus(|host: &mut AppHost, focused: bool, _tx: &mut rune::Tx| {

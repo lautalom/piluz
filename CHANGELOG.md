@@ -8,18 +8,35 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 - `q` closes the keyboard shortcuts help, as Escape and `?` do, and the help lists it.
 - The search in the Inbox and in "New direct message" finds names with one or two typos (`gacria` finds "García") and with their words in another order. Names that contain the search still come first. Searches of 1 or 2 characters and words with a digit have to match exactly.
+- Open an Organization in its own window with the button beside its name in the Organization switcher. The windows stay live next to each other. Pressing the button again, or following a notification or a `piluz://` link to that Organization, brings its window forward. Closing it keeps the Organization connected, and closing the main window quits Piluz.
 - "Show more" in the Inbox.
 - Drag the edge of the sidebar or of the Inbox's list to resize it. A guide line follows the pointer, the pane takes its new width on release, Escape cancels, and a double click goes back to the default. The widths are saved in `settings.json`.
 - Settings shows your profile picture, with buttons to change and remove it. It takes PNG, JPEG, GIF, and WebP files of up to 5 MiB. The file is uploaded without its name.
+- A button next to the "Channels" heading collapses all Channels and folds the muted ones. When all are collapsed, it expands them.
+- The filter in the sidebar finds Topics of one Channel: `#engineering > deploy`, `engineering / deploy`, or `engineering deploy`. "Filter topics" in a Channel's menu fills in the Channel's name.
+- One click on "Install update" downloads the release, shows the percent, and restarts Piluz into it. The download can be cancelled. The restart waits while a message edit, a send, an upload or a sign-in is under way.
+- Piluz opens the Account, the view and the message you were at when it last quit. A `piluz://` link opens what it names instead.
+- Settings: check for updates automatically or only when asked, every 1, 3 or 7 days, and "Check for updates".
+- "All organizations" asks the server of every connected Organization, so it also finds messages that Piluz has not saved. Saved messages show at once and the servers' results join them. If an Organization is offline or its server fails, a badge names it and its saved messages stay.
+- Search filters work on saved messages: `channel:`, `topic:`, `sender:`, `dm:`, `is:`, `has:`, and each with a `-` in front, with or without words. This applies to offline searches and to "All organizations". Filters with an email address still need the server.
+- Inline math in messages is typeset, in paragraphs, headings, lists, tables, quotes, and spoiler headers. A line whose TeX cannot be passed to Rune safely still shows the TeX.
+- On Linux, reply to a message from its notification, on desktops whose notifications can hold a text box (KDE Plasma can). The reply goes to the Topic or Direct Message of the notification, and the open Conversation and its draft stay as they are. If it cannot be sent, a notification says so. The Flatpak build has no reply box.
 
 ### Changed
 
 - Enter adds a line in the message field, and Ctrl+Enter (Cmd+Enter on macOS) sends. Before, Enter sent the message. On macOS, Ctrl+Enter does not send. Enter still accepts a suggestion when autocomplete is open, and still saves in the edit box.
 - Sending the first message of a new Topic opens that Topic with the message in it, expands its Channel in the sidebar, and leaves the composer ready for a reply. Before, the previous Conversation stayed open. If the send fails, the previous Conversation and the text stay, as before.
 - A new Topic whose name differs from an existing one in case only goes to the existing Topic, under its name.
+- The filter in the sidebar searches all loaded Topics of a Channel instead of the 50 newest. It also finds names with one or two typos, after the other matches, and with their words in another order.
 - The Inbox lists the 40 newest Direct Messages at first, and the older ones that are open or have unread messages. A search and the "Unread" filter still go through all of them.
 - A start reads message previews from the cache only for the rows the Inbox lists, and the first search in the Inbox reads the rest. The cache format is unchanged.
 - Text in the sidebar and the Inbox's list that does not fit ends in an ellipsis instead of wrapping. The question about removing an Organization still wraps.
+- Piluz looks for a release once a day by default. 0.3.1 looked at every start.
+- The status bar offers an update only once you are signed in. Settings shows it in any case.
+
+### Fixed
+
+- Typeset math again after leaving a view with math and coming back to one. Every formula stayed as TeX from then on, until a restart.
 
 ### Fixed
 

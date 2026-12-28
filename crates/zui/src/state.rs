@@ -24,7 +24,8 @@ use crate::render_doc::{INLINE_IMAGE_MAX, LINK_THUMB, UNKNOWN_IMAGE, fit_within}
 use crate::settings::SettingsChange;
 use crate::theme::IMAGE_MAX;
 
-/// Topics kept per Channel for the sidebar, most recent first. Its filter searches all of them.
+/// Topics the sidebar lists per Channel at most, most recent first, and the open one when it is
+/// older. Its filter searches and lists the others, too.
 pub const SIDEBAR_TOPIC_CAP: usize = 50;
 
 /// Topics the sidebar lists per Channel until the user asks for all of them. The open one is
@@ -121,7 +122,7 @@ pub struct ChannelRow {
     pub color: Option<String>,
     /// False when the user collapsed the Channel's Topic list.
     pub expanded: bool,
-    /// At most [`SIDEBAR_TOPIC_CAP`], most recent first.
+    /// All that are loaded, most recent first.
     pub topics: Vec<TopicRow>,
 }
 
@@ -684,6 +685,60 @@ pub enum UrlSchemeAction {
     RestoreZulipSso,
 }
 
+/// Where a message list is scrolled to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReadingPlace {
+    /// Not drawn yet.
+    #[default]
+    Unknown,
+    /// The newest message is on screen, and the list follows new ones.
+    Latest,
+    /// This message is the first one in view.
+    At(MessageId),
+}
+
+/// The element key of the message list.
+pub const MESSAGE_LIST: &str = "messages";
+
+/// What preparing an update is busy with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UpdateStep {
+    #[default]
+    Downloading,
+    /// Unpacking and checking what was downloaded.
+    Preparing,
+}
+
+/// How far [`UpdateInstall::Downloading`] has come.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UpdateProgress {
+    pub step: UpdateStep,
+    /// 0 to 100, or `None` while the size is unknown.
+    pub percent: Option<u8>,
+}
+
+/// The last search for a new release, as Settings shows it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UpdateCheck {
+    /// None ended yet, or it found a release.
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Failed,
+    /// This build has nowhere to look.
+    Unavailable,
+}
+
+/// How often Piluz looks for a release by itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UpdateFrequency {
+    #[default]
+    OneDay,
+    ThreeDays,
+    SevenDays,
+}
+
 /// How far installing an [`UpdateNotice`] has come.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum UpdateInstall {
@@ -691,15 +746,19 @@ pub enum UpdateInstall {
     /// there are any.
     #[default]
     Manual,
-    /// One click downloads the release.
+    /// One click downloads the release and restarts into it.
     Available,
-    Downloading,
-    /// Downloaded and checked. One click quits Piluz and starts the new version.
+    /// Can be cancelled.
+    Downloading(UpdateProgress),
+    /// Downloaded and checked. Piluz restarts by itself once nothing would be lost, such as a
+    /// message being sent, or at once on a click.
     Ready,
     /// Piluz is about to quit.
     Restarting,
-    /// The download or the restart failed. One click tries again.
+    /// The download failed. One click tries again.
     Failed,
+    /// The release is ready, but Piluz could not restart into it. One click tries again.
+    RestartFailed,
     /// The release was installed before, did not start, and was rolled back. It is not offered
     /// again.
     RolledBack,
@@ -928,6 +987,9 @@ pub struct PiluzViewState {
     pub pending_login: Option<LoginSubmission>,
     /// Links the user clicked, waiting for `app` to open them.
     pub pending_open_urls: Vec<String>,
+    /// The Organization the user asked to see in a window of its own, waiting for `app` to open or
+    /// focus that window.
+    pub pending_new_window: Option<AccountId>,
     /// Changes whenever the Conversation or its messages change; keys the virtual list.
     pub messages_version: u64,
     /// Changes whenever the message list shows another view or another Organization's.
@@ -1014,13 +1076,16 @@ pub struct PiluzViewState {
     pub feed_loading: bool,
     /// The feed holds offline search results from the local cache.
     pub search_is_local: bool,
-    /// The search on screen reads local caches, and its query has filters such as `channel:plans`
-    /// that they do not apply.
+    /// The search on screen shows cached messages, and the cache could not apply one of its
+    /// operators: `sender:` or `dm:` with an email address.
     pub search_ignored_operators: bool,
-    /// The search on screen reads local caches, and its query has no words to look for.
-    pub search_has_no_words: bool,
-    /// Organizations the all-Organizations search on screen could not read, as its rows would
-    /// name them.
+    /// The search on screen can only show cached messages, and the cache can look for nothing in
+    /// its query. [`Self::search_ignored_operators`] is then set, too.
+    pub search_needs_server: bool,
+    /// Which results of the all-Organizations search on screen are cached messages only.
+    pub all_org_cached: CachedOrgs,
+    /// Organizations of which the all-Organizations search on screen could search neither the
+    /// server nor the cache, as its rows would name them.
     pub all_org_skipped: Vec<String>,
     /// Mark messages read as they scroll into view.
     pub auto_mark_read: bool,
@@ -1057,6 +1122,10 @@ pub struct PiluzViewState {
     /// The element key of the message row to hold in place, for
     /// [`PiluzViewState::take_scroll_anchor`].
     pending_scroll_anchor: Option<String>,
+    /// The element key of the message row to scroll to, for
+    /// [`PiluzViewState::take_reveal_row`].
+    pending_reveal: Option<String>,
+    reading_place: ReadingPlace,
     /// The catalog locale the views draw in, `"en"` by default. Set it with
     /// [`PiluzViewState::set_locale`]; an unknown value draws in English.
     pub locale: String,
@@ -1079,6 +1148,19 @@ pub struct PiluzViewState {
     /// The user clicked "Install update" or "Restart to update". `app` takes the step that
     /// [`UpdateNotice::install`] allows.
     pub pending_install_update: bool,
+    /// The user cancelled [`UpdateInstall::Downloading`].
+    pub pending_cancel_update: bool,
+    /// The user dismissed why the update is not installed. `app` dismisses it in every window.
+    pub pending_dismiss_update_error: bool,
+    /// The user clicked "Check for updates".
+    pub pending_update_check: bool,
+    pub update_check: UpdateCheck,
+    /// Piluz looks for releases by itself. `app` keeps this and `update_frequency` in step with its
+    /// saved settings.
+    pub automatic_updates: bool,
+    pub update_frequency: UpdateFrequency,
+    /// Whether the menu of [`PiluzViewState::update_frequency`] is open, over Settings.
+    pub update_frequency_menu: bool,
     /// The people the Direct Message picker lists, by name: active users and the current user.
     pub active_users: Vec<DmPickerUser>,
     /// The open "New direct message" picker.
@@ -1115,6 +1197,7 @@ impl Default for PiluzViewState {
             pending_actions: Vec::new(),
             pending_login: None,
             pending_open_urls: Vec::new(),
+            pending_new_window: None,
             messages_version: 0,
             list_epoch: 0,
             composer: ComposerState::default(),
@@ -1155,7 +1238,8 @@ impl Default for PiluzViewState {
             feed_loading: false,
             search_is_local: false,
             search_ignored_operators: false,
-            search_has_no_words: false,
+            search_needs_server: false,
+            all_org_cached: CachedOrgs::None,
             all_org_skipped: Vec::new(),
             auto_mark_read: false,
             current_user: None,
@@ -1172,6 +1256,8 @@ impl Default for PiluzViewState {
             last_visible_rows: None,
             visible_rows_moved: false,
             pending_scroll_anchor: None,
+            pending_reveal: None,
+            reading_place: ReadingPlace::Unknown,
             locale: DEFAULT_LOCALE.to_owned(),
             tr_cached: Tr::new(DEFAULT_LOCALE),
             pending_sso_check: None,
@@ -1182,6 +1268,13 @@ impl Default for PiluzViewState {
             dismissed_rollback: None,
             pending_open_update: false,
             pending_install_update: false,
+            pending_cancel_update: false,
+            pending_dismiss_update_error: false,
+            pending_update_check: false,
+            update_check: UpdateCheck::default(),
+            automatic_updates: true,
+            update_frequency: UpdateFrequency::default(),
+            update_frequency_menu: false,
             active_users: Vec::new(),
             dm_picker: None,
             timestamp_tz: TimeZone::Local,
@@ -1248,6 +1341,7 @@ impl fmt::Debug for PiluzViewState {
             .field("pending_actions", &self.pending_actions.len())
             .field("pending_login", &self.pending_login)
             .field("pending_open_urls", &self.pending_open_urls.len())
+            .field("pending_new_window", &self.pending_new_window)
             .field("messages_version", &self.messages_version)
             .field("composer", &self.composer)
             .field("edit_box", &self.edit_box)
@@ -1292,7 +1386,8 @@ impl fmt::Debug for PiluzViewState {
             .field("feed_loading", &self.feed_loading)
             .field("search_is_local", &self.search_is_local)
             .field("search_ignored_operators", &self.search_ignored_operators)
-            .field("search_has_no_words", &self.search_has_no_words)
+            .field("search_needs_server", &self.search_needs_server)
+            .field("all_org_cached", &self.all_org_cached)
             .field("all_org_skipped", &self.all_org_skipped.len())
             .field("auto_mark_read", &self.auto_mark_read)
             .field("search_len", &self.search.text.len())
@@ -1312,6 +1407,16 @@ impl fmt::Debug for PiluzViewState {
             .field("dismissed_rollback", &self.dismissed_rollback)
             .field("pending_open_update", &self.pending_open_update)
             .field("pending_install_update", &self.pending_install_update)
+            .field("pending_cancel_update", &self.pending_cancel_update)
+            .field(
+                "pending_dismiss_update_error",
+                &self.pending_dismiss_update_error,
+            )
+            .field("pending_update_check", &self.pending_update_check)
+            .field("update_check", &self.update_check)
+            .field("automatic_updates", &self.automatic_updates)
+            .field("update_frequency", &self.update_frequency)
+            .field("update_frequency_menu", &self.update_frequency_menu)
             .field("active_users", &self.active_users.len())
             .field("dm_picker", &self.dm_picker)
             .field("timestamp_tz", &self.timestamp_tz)
@@ -1480,7 +1585,13 @@ impl PiluzViewState {
         self.channel_menu = None;
         self.dm_picker = None;
         self.channel_browser = None;
+        self.close_settings();
+    }
+
+    /// Closes Settings and the menu over it.
+    pub(crate) fn close_settings(&mut self) {
         self.show_settings = false;
+        self.update_frequency_menu = false;
     }
 
     /// Opens the login form when no Organization exists, for first start.
@@ -1518,6 +1629,16 @@ impl PiluzViewState {
     /// Whether the views lay out right to left.
     pub fn is_rtl(&self) -> bool {
         i18n::is_rtl_locale(self.effective_locale())
+    }
+
+    /// Labels the reply box of a notification.
+    pub fn notification_reply_label(&self) -> &'static str {
+        t!(self.tr(), "notification.reply")
+    }
+
+    /// The text of the notification about a reply that could not be sent.
+    pub fn notification_reply_failed(&self) -> &'static str {
+        t!(self.tr(), "notification.reply_failed")
     }
 
     pub(crate) fn tr(&self) -> Tr {
@@ -1587,23 +1708,11 @@ impl PiluzViewState {
             .unwrap_or_default();
         self.feed_loading = acct.is_some_and(|a| a.feed_loading);
         self.search_is_local = acct.is_some_and(|a| a.search_is_local);
-        let parsed = acct.and_then(|a| match &a.active_view {
-            Some(ActiveView::AllOrganizationsSearch { query }) => {
-                Some(parse_search_query(query, a))
-            }
-            Some(ActiveView::Search { query }) if a.search_is_local => {
-                Some(parse_search_query(query, a))
-            }
-            _ => None,
-        });
-        self.search_ignored_operators = parsed.as_ref().is_some_and(|p| p.has_operators);
-        self.search_has_no_words = parsed.is_some_and(|p| p.fts_query.is_none());
-        self.all_org_skipped = acct
-            .into_iter()
-            .flat_map(|a| &a.all_org_skipped)
-            .filter_map(|id| app.account(id))
-            .map(|a| disambiguated_org_name(app, a))
-            .collect();
+        let sources = acct.map(|a| SearchSources::of(app, a)).unwrap_or_default();
+        self.search_ignored_operators = sources.ignored_operators;
+        self.search_needs_server = sources.needs_server;
+        self.all_org_cached = sources.cached;
+        self.all_org_skipped = sources.skipped;
         let auto_mark_was_on = self.auto_mark_read;
         self.auto_mark_read = acct.is_some_and(|a| a.auto_mark_read);
         self.current_user = acct.and_then(|a| a.user_id);
@@ -1760,6 +1869,52 @@ impl PiluzViewState {
         self.last_visible_rows = None;
         self.visible_rows_moved = false;
         self.pending_scroll_anchor = None;
+        self.pending_reveal = None;
+        self.reading_place = ReadingPlace::Unknown;
+    }
+
+    /// The message `j` and `k` moved to.
+    pub fn selected_message(&self) -> Option<MessageId> {
+        let messages = &self.conversation.messages;
+        messages.get(self.selected_message_index?).map(|m| m.id)
+    }
+
+    /// Selects the message `id` if the list has it.
+    pub fn select_message(&mut self, id: MessageId) {
+        let at = self.conversation.messages.iter().position(|m| m.id == id);
+        if at.is_some() && self.selected_message_index != at {
+            self.selected_message_index = at;
+            self.messages_version = self.messages_version.wrapping_add(1);
+        }
+    }
+
+    /// Scrolls the list to the message `id` before the next frame, or to the one after it when it
+    /// is gone. Returns the message it scrolls to: `None` when the list starts later than `id`, or
+    /// is empty.
+    pub fn reveal_message(&mut self, id: MessageId) -> Option<MessageId> {
+        let messages = &self.conversation.messages;
+        messages.first().filter(|m| m.id <= id)?;
+        let row = messages.iter().find(|m| m.id >= id).or(messages.last())?;
+        let revealed = row.id;
+        self.pending_reveal = Some(row.list_key());
+        self.reading_place = ReadingPlace::Unknown;
+        Some(revealed)
+    }
+
+    /// Where the message list was scrolled to in the last frame.
+    pub fn reading_place(&self) -> ReadingPlace {
+        self.reading_place
+    }
+
+    /// Calls off a [`Self::reveal_message`] that was not drawn yet.
+    pub fn cancel_reveal(&mut self) {
+        self.pending_reveal = None;
+    }
+
+    /// The element key of the row to scroll to in [`MESSAGE_LIST`]. Call it once in every poll,
+    /// before the frame.
+    pub fn take_reveal_row(&mut self) -> Option<String> {
+        self.pending_reveal.take()
     }
 
     /// Closes a sidebar the user opened, which in a narrow window covers the Conversation. A
@@ -1880,12 +2035,30 @@ impl PiluzViewState {
         }
         let seen_queued = self.queue_visible_rows(&rows);
         let media_needed = self.note_media_on_screen(&rows);
+        self.reading_place = self.place_of(&rows);
         self.last_visible_rows = Some((self.messages_version, rows));
         self.visible_rows_moved = false;
         RowsNoted {
             seen_queued,
             media_needed,
         }
+    }
+
+    fn place_of(&self, rows: &VisibleRows) -> ReadingPlace {
+        // Row 0 is the "Load older" row, so the last message has the row `messages.len()`.
+        let messages = &self.conversation.messages;
+        let last = messages.len();
+        if rows.fully_visible.contains(&last) || rows.overlapping.start >= last {
+            return ReadingPlace::Latest;
+        }
+        let first = if rows.fully_visible.is_empty() {
+            rows.overlapping.start
+        } else {
+            rows.fully_visible.start
+        };
+        messages
+            .get(first.saturating_sub(1))
+            .map_or(ReadingPlace::Unknown, |m| ReadingPlace::At(m.id))
     }
 
     /// Queues the unread messages on screen again, as after turning auto-mark-read on or
@@ -1946,7 +2119,6 @@ impl PiluzViewState {
                     .get(&c.id)
                     .into_iter()
                     .flatten()
-                    .take(SIDEBAR_TOPIC_CAP)
                     .map(|t| TopicRow {
                         name: t.name.clone(),
                         unread: acct.unread.topic_unread_count(c.id, &t.name),
@@ -2043,6 +2215,28 @@ impl PiluzViewState {
             if row.id == channel {
                 row.expanded = expanded;
             }
+        }
+    }
+
+    /// Collapses or expands every Channel in the Organization on screen, whether it is listed now
+    /// or not. Collapsing also folds the muted Channels and goes back to the newest Topics of each
+    /// Channel, for when it is expanded again. Expanding leaves the muted Channels folded.
+    pub(crate) fn set_all_channels_expanded(&mut self, expanded: bool) {
+        let Some(account) = self.active_account().cloned() else {
+            return;
+        };
+        let collapsed = self.collapsed_channels.entry(account.clone()).or_default();
+        for row in &mut self.sidebar.channels {
+            row.expanded = expanded;
+            if expanded {
+                collapsed.remove(&row.id);
+            } else {
+                collapsed.insert(row.id);
+            }
+        }
+        if !expanded {
+            self.expanded_all_topics.remove(&account);
+            self.muted_channels_expanded.insert(account, false);
         }
     }
 
@@ -2299,6 +2493,90 @@ impl PiluzViewState {
             .retain(|url, _| referenced.contains(url));
     }
 
+    /// The state another window starts from: what [`Self::adopt_shared`] copies, and how the user
+    /// folded the sidebar. The caller projects the model into it.
+    pub fn for_new_window(&self) -> Self {
+        let mut view = Self {
+            new_topics_seen: self.new_topics_seen.clone(),
+            collapsed_channels: self.collapsed_channels.clone(),
+            expanded_all_topics: self.expanded_all_topics.clone(),
+            muted_channels_expanded: self.muted_channels_expanded.clone(),
+            sidebar_people_expanded: self.sidebar_people_expanded.clone(),
+            timestamp_tz: self.timestamp_tz,
+            timestamp_now_secs: self.timestamp_now_secs,
+            ..Self::default()
+        };
+        view.adopt_shared(self);
+        view
+    }
+
+    /// Copies from `main`, the view of the main window, what every window shows alike but the model
+    /// does not hold: the saved settings, the logos, who has to sign in again, the update notice,
+    /// and who handles `zulip://` links.
+    pub fn adopt_shared(&mut self, main: &Self) {
+        self.notifications_muted = main.notifications_muted;
+        self.locale_choice.clone_from(&main.locale_choice);
+        self.sidebar_width = main.sidebar_width;
+        self.dm_list_width = main.dm_list_width;
+        self.set_locale(&main.locale);
+        self.org_icons.clone_from(&main.org_icons);
+        self.sign_in_required.clone_from(&main.sign_in_required);
+        self.available_update.clone_from(&main.available_update);
+        self.dismissed_rollback.clone_from(&main.dismissed_rollback);
+        self.update_check = main.update_check;
+        self.automatic_updates = main.automatic_updates;
+        self.update_frequency = main.update_frequency;
+        let (login, shared) = (&mut self.login, &main.login);
+        login.zulip_scheme_opted_in = shared.zulip_scheme_opted_in;
+        login.zulip_scheme_owned_by_other = shared.zulip_scheme_owned_by_other;
+        login
+            .zulip_scheme_status
+            .clone_from(&shared.zulip_scheme_status);
+    }
+
+    /// Hands what the user asked for in this window, but that the main window carries out, to
+    /// `main`: changed settings, the update notice's buttons, a change of the `zulip://` handler,
+    /// and the login form. Returns whether the main window has to come forward for the form.
+    pub fn hand_over_to_main(&mut self, main: &mut Self) -> bool {
+        main.pending_settings.append(&mut self.pending_settings);
+        main.pending_open_update |= std::mem::take(&mut self.pending_open_update);
+        main.pending_install_update |= std::mem::take(&mut self.pending_install_update);
+        main.pending_cancel_update |= std::mem::take(&mut self.pending_cancel_update);
+        main.pending_update_check |= std::mem::take(&mut self.pending_update_check);
+        main.pending_dismiss_update_error |= std::mem::take(&mut self.pending_dismiss_update_error);
+        if let Some(action) = self.pending_url_scheme_action.take() {
+            main.pending_url_scheme_action = Some(action);
+        }
+        if !self.login.open {
+            return false;
+        }
+        let form = std::mem::take(&mut self.login);
+        // A sign-in under way keeps its form.
+        if !main.login.submitting && main.login.sso_in_progress.is_none() {
+            if form.reauth {
+                main.open_login_for(&form.realm_url.text);
+            } else {
+                main.open_login();
+                main.login.error = None;
+            }
+        }
+        true
+    }
+
+    /// Stops saying why the update is not installed. The release is still offered, except after a
+    /// rollback.
+    pub fn dismiss_update_error(&mut self) {
+        let Some(update) = &mut self.available_update else {
+            return;
+        };
+        match update.install {
+            UpdateInstall::RolledBack => self.dismissed_rollback = Some(update.version.clone()),
+            UpdateInstall::RestartFailed => update.install = UpdateInstall::Ready,
+            UpdateInstall::Failed => update.install = UpdateInstall::Available,
+            _ => {}
+        }
+    }
+
     /// Drops every piece of per-Account UI state kept outside `AppState`.
     pub fn forget_account(&mut self, id: &AccountId) {
         self.sign_in_required.remove(id);
@@ -2386,6 +2664,14 @@ impl PiluzViewState {
         !self.wanted_over_cap().is_empty()
     }
 
+    /// Whether any message in the open view has a formula, displayed or inline.
+    pub fn has_math(&self) -> bool {
+        self.conversation
+            .messages
+            .iter()
+            .any(|m| blocks_have_math(&m.body.blocks))
+    }
+
     /// Every image URL the open Conversation's messages reference, each once, in message
     /// order: block images, link preview thumbnails, custom emoji, inline images, and custom
     /// emoji reactions. While the emoji picker is open, the custom emoji it lists follow. The
@@ -2395,14 +2681,6 @@ impl PiluzViewState {
     /// Images dropped for [`MEDIA_BYTE_CAP`] are left out until their message is on screen or
     /// the picker lists them, or `app` would decode them again on every event. Even then, one
     /// that would not fit beside the others on screen stays out.
-    /// Whether any visible message contains a display math block.
-    pub fn has_display_math(&self) -> bool {
-        self.conversation
-            .messages
-            .iter()
-            .any(|m| blocks_have_math(&m.body.blocks))
-    }
-
     pub fn referenced_media_urls(&self) -> Vec<String> {
         self.referenced_media_slots()
             .into_iter()
@@ -2499,9 +2777,25 @@ fn message_media_slots(m: &MessageRow) -> Vec<(String, MediaSlot)> {
 fn blocks_have_math(blocks: &[Block]) -> bool {
     blocks.iter().any(|block| match block {
         Block::MathDisplay { .. } => true,
+        Block::Paragraph(inlines) | Block::Heading { inlines, .. } => inlines_have_math(inlines),
         Block::Quote(inner) => blocks_have_math(inner),
         Block::List { items, .. } => items.iter().any(|item| blocks_have_math(item)),
-        Block::Spoiler { content, .. } => blocks_have_math(content),
+        Block::Table { headers, rows } => headers
+            .iter()
+            .chain(rows.iter().flatten())
+            .any(|cell| inlines_have_math(cell)),
+        Block::Spoiler { header, content } => {
+            inlines_have_math(header) || blocks_have_math(content)
+        }
+        _ => false,
+    })
+}
+
+fn inlines_have_math(inlines: &[Inline]) -> bool {
+    inlines.iter().any(|inline| match inline {
+        Inline::MathInline { .. } => true,
+        Inline::Bold(c) | Inline::Italic(c) | Inline::Strike(c) => inlines_have_math(c),
+        Inline::Link { content, .. } => inlines_have_math(content),
         _ => false,
     })
 }
@@ -2592,6 +2886,83 @@ fn disambiguated_org_name(app: &AppState, acct: &AccountState) -> String {
     match user {
         Some(user) => format!("{org} ({user})"),
         None => org.to_owned(),
+    }
+}
+
+/// The Organizations of an all-Organizations search that show cached messages only, because they are
+/// offline or their server did not answer. `Debug` leaves out the names.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum CachedOrgs {
+    #[default]
+    None,
+    /// These, as their rows would name them.
+    Some(Vec<String>),
+    All,
+}
+
+impl fmt::Debug for CachedOrgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::Some(names) => write!(f, "Some({})", names.len()),
+            Self::All => f.write_str("All"),
+        }
+    }
+}
+
+/// Where the results of the search on screen come from, as far as the user should know.
+#[derive(Default)]
+struct SearchSources {
+    ignored_operators: bool,
+    needs_server: bool,
+    cached: CachedOrgs,
+    skipped: Vec<String>,
+}
+
+impl SearchSources {
+    /// The search in the view of `acct`, if there is one.
+    fn of(app: &AppState, acct: &AccountState) -> Self {
+        let query = match &acct.active_view {
+            Some(ActiveView::Search { query }) if acct.search_is_local => {
+                let parsed = parse_search_query(query, acct);
+                return Self {
+                    ignored_operators: parsed.ignored_operators,
+                    needs_server: parsed.ignored_operators && !parsed.searches_cache(),
+                    ..Self::default()
+                };
+            }
+            Some(ActiveView::AllOrganizationsSearch { query }) => query,
+            _ => return Self::default(),
+        };
+        let mut found = Self::default();
+        let mut cached = Vec::new();
+        let mut unsearchable = 0;
+        for org in &app.accounts {
+            if !acct.all_org_server(&org.id).uses_cache() {
+                continue;
+            }
+            let parsed = parse_search_query(query, org);
+            found.ignored_operators |= parsed.ignored_operators;
+            let needs_server = parsed.ignored_operators && !parsed.searches_cache();
+            unsearchable += usize::from(needs_server);
+            let name = disambiguated_org_name(app, org);
+            if needs_server || acct.all_org_skipped.contains(&org.id) {
+                found.skipped.push(name);
+            } else {
+                cached.push(name);
+            }
+        }
+        if unsearchable == app.accounts.len() {
+            // The empty pane says what to do about it.
+            found.needs_server = true;
+            found.skipped.clear();
+        }
+        found.cached = match cached.len() {
+            0 => CachedOrgs::None,
+            n if n == app.accounts.len() => CachedOrgs::All,
+            _ => CachedOrgs::Some(cached),
+        };
+        found
     }
 }
 

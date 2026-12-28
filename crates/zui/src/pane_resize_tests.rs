@@ -374,6 +374,12 @@ fn assert_one_line_at_the_least_width(locales: &[&'static str]) {
             ("inbox", long_view(&dms, locale)),
             ("skeleton", long_view(&AppState::default(), locale)),
         ];
+        let mut collapsed = long_view(&daily, locale);
+        collapsed.set_all_channels_expanded(false);
+        states.push(("collapsed", collapsed));
+        let mut scoped = long_view(&daily, locale);
+        scoped.sidebar_channel_filter = TextEdit::new("#Wolfeschlegelsteinhausen > e");
+        states.push(("scoped filter", scoped));
         let mut nothing = long_view(&dms, locale);
         nothing.sidebar_channel_filter = TextEdit::new("nothing is called this");
         nothing.dm_inbox_search = TextEdit::new("nobody is called this");
@@ -405,6 +411,14 @@ fn assert_one_line_at_the_least_width(locales: &[&'static str]) {
                 ],
             );
             assert!(within(element(&rt, "org-switcher-trigger").rect, header));
+            if matches!(state, "channels" | "collapsed" | "scoped filter") {
+                let heading = element(&rt, "channels-header").rect;
+                let parts = ["channels-label", "toggle-all-channels"];
+                assert_apart(&rt, &what, heading, &parts);
+                let button = element(&rt, "toggle-all-channels");
+                assert_eq!(button.rect[2..], [24.0, 24.0], "{what}");
+                assert_eq!(button.help, button.label, "{what}");
+            }
             if list {
                 assert_eq!(width_of(&rt, "dm-inbox/dm-list"), PANE_MIN_WIDTH - 1.0);
                 assert_single_lines(&rt, &what, "dm-inbox/dm-list");

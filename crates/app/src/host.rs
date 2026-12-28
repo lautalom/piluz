@@ -5,9 +5,11 @@ mod avatar;
 mod image_size;
 mod jpeg;
 mod org_icon;
+mod place;
 mod png;
 mod settings;
 mod ship;
+mod windows;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -28,15 +30,17 @@ use zapi::{
     SubmessageDto, ZulipClient, ZulipEvent, ZulipEventEnvelope,
 };
 use zmodel::{
-    ALL_ORGS_SEARCH_LIMIT, AccountId, AccountState, ActiveView, AppState, AvatarError,
-    CachedMessagesLoaded, ChannelId, ConnectionChanged, ConnectionState, ConversationKey,
-    CrossOrgHit, CustomEmoji, DraftKey, DraftLoaded, Effect, HISTORY_PAGE, HistoryLoaded,
-    MessageId, MessageView, ModelInput, QueueReset, SendFinished, SidebarChange, TopicSummary,
-    TopicsLoaded, UiAction, UserId, UserPresence, VisibilityPolicy, conversation_of, reduce,
+    ALL_ORGS_SEARCH_LIMIT, AccountId, AccountState, ActiveView, AllOrgSearch, AppState,
+    AvatarError, CachedMessagesLoaded, ChannelId, ConnectionChanged, ConnectionState,
+    ConversationKey, CrossOrgHit, CustomEmoji, DraftKey, DraftLoaded, Effect, HISTORY_PAGE,
+    HistoryLoaded, MessageId, MessageView, ModelInput, QueueReset, SendFinished, SidebarChange,
+    TopicSummary, TopicsLoaded, UiAction, UserId, UserPresence, VisibilityPolicy, conversation_of,
+    parse_search_query, reduce, reply_request,
 };
 use zplatform::{
-    DeepLinkTarget, MemoryNotifier, MemorySecretStore, MemoryTrayController, NotificationRequest,
-    Notifier, PlatformError, SecretStore, StoredCredentials, TrayController, UpdateInfo, Updater,
+    DeepLinkTarget, MemoryNotifier, MemorySecretStore, MemoryTrayController, NotificationReply,
+    NotificationRequest, Notifier, PlatformError, SecretStore, StoredCredentials, TrayController,
+    UpdateInfo, Updater,
 };
 use zstore::{
     AccountIndex, AccountIndexEntry, AccountStore, AppSettings, CachedDmConversation,
@@ -48,15 +52,20 @@ use zsync::{
 };
 use zui::{
     HasViewState, LoginFormState, MediaPlaceholder, PendingUpload, PiluzViewState, SignInPrompt,
-    SignInReason,
+    SignInReason, UpdateProgress,
 };
 
 use self::image_size::{is_large_image_source, upright_dimensions};
 use self::jpeg::sanitize_jpeg_empty_dht;
 use self::org_icon::OrgIcon;
+use self::place::Restore;
 use self::png::trim_png_trailing_bytes;
 pub use self::ship::UrlOpener;
-use self::ship::{ActiveSsoAttempt, CheckedSso, OfferedUpdate, SchemeUpdate, SsoChecked};
+use self::ship::{
+    ActiveSsoAttempt, CheckedSso, OfferedUpdate, SchemeUpdate, SsoChecked, Staging, UpdateSchedule,
+};
+pub use self::windows::{APP_TITLE, MAIN_WINDOW, WindowRequest, window_key};
+use self::windows::{SecondaryWindow, WindowState};
 use crate::url_scheme::UrlSchemeController;
 use crate::{derive_account_id, resolve_data_dir, resolve_external_url, validate_realm_url};
 
@@ -305,6 +314,7 @@ fn delete_credentials(store: &dyn SecretStore, id: &AccountId) -> bool {
         PlatformError::Logging(_) => "logging",
         PlatformError::Poisoned => "poisoned",
         PlatformError::UpdateRolledBack => "update rolled back",
+        PlatformError::UpdateCancelled => "update cancelled",
     };
     tracing::warn!(account = %id, error = kind, "could not delete the stored sign-in");
     false
@@ -345,6 +355,8 @@ enum HostEvent {
     },
     /// A clicked notification's `piluz://` link, from the notification click handler.
     NotificationClicked(String),
+    /// Text typed into a notification, from the notification reply handler.
+    NotificationReplied(NotificationReply),
     /// The sign-in methods of a checked server.
     SsoChecked(SsoChecked),
     /// The `zulip://` handler after a change or the startup look.
@@ -357,8 +369,16 @@ enum HostEvent {
     },
     /// The newer release, if any. The error text holds no URL query or credentials.
     UpdateChecked(Result<Option<OfferedUpdate>, String>),
-    /// The release that is downloaded and ready to install.
-    UpdateStaged(Result<UpdateInfo, PlatformError>),
+    /// How far the download that began as number `attempt` has come.
+    UpdateProgress {
+        attempt: u64,
+        progress: UpdateProgress,
+    },
+    /// The release that download `attempt` got ready to install.
+    UpdateStaged {
+        attempt: u64,
+        result: Result<UpdateInfo, PlatformError>,
+    },
     /// Whether the update helper took over, so Piluz has to quit.
     UpdateApplied(Result<(), PlatformError>),
     /// A background disk-cache write finished for `account`.
@@ -442,9 +462,19 @@ impl WakeupTimer<Instant> {
 /// Network and keychain work happen on a Tokio runtime started by [`AppHost::start_runtime`];
 /// their results come back through a channel drained by [`AppHost::poll_once`] on the UI
 /// thread, which is also the only place the model and SQLite are touched.
+///
+/// `view`, the active Account, and the other state in [`WindowState`] are those of the window whose
+/// turn it is, and the main window's between turns. See [`windows`].
 pub struct AppHost {
     pub app_state: AppState,
     pub view: PiluzViewState,
+    /// The key of the Organization's window whose turn it is, `None` for the main window.
+    window: Option<String>,
+    /// The Organizations' own windows by key.
+    secondary_windows: BTreeMap<String, SecondaryWindow>,
+    /// The state during a turn of a window that is not in `secondary_windows` any more.
+    closing_window: Option<Box<WindowState>>,
+    window_requests: Vec<WindowRequest>,
     /// A scripted or preview scene: no supervisors, no keychain reads, no network.
     pub offline_scene: bool,
     /// Whether clicked links go to the OS opener. Off in tests.
@@ -464,7 +494,7 @@ pub struct AppHost {
     signals_tx: Option<SignalSender>,
     /// Images being decoded, at most one of them large.
     pending_images: Vec<PendingImage>,
-    /// Large images of the active Account waiting for that one, each once.
+    /// Large images of the Accounts on screen waiting for that one, each once.
     deferred_large_images: VecDeque<DeferredImage>,
     media_dirty: bool,
     /// Accounts whose sidebar changed in ways only a full snapshot can save, mapped to when the
@@ -476,9 +506,9 @@ pub struct AppHost {
     /// until [`Self::finish_login`]. Signing in to a removed Organization again thus either
     /// writes its key after the deletion or calls the deletion off.
     key_writes: Arc<tokio::sync::Mutex<()>>,
-    /// The active Account just connected, so unread messages on screen are queued again:
+    /// Accounts that just connected, so their unread messages on screen are queued again:
     /// messages seen offline were not marked read.
-    recheck_seen: bool,
+    recheck_seen: BTreeSet<AccountId>,
     /// The open emoji picker's search text when its images were last requested.
     picker_search: Option<String>,
     /// What the search fields and the Inbox filter held at the last poll.
@@ -497,11 +527,11 @@ pub struct AppHost {
     org_icon_retry_delay: Duration,
     notifier: Arc<dyn Notifier>,
     tray: Box<dyn TrayController>,
-    /// Display math renders for this window.
+    /// Math renders for all windows.
     math: zui::MathClient,
-    /// Whether the view held any display math block at the last poll.
+    /// Whether a view held any math at the last poll.
     had_math: bool,
-    /// Whether the main window is focused, as reported by the window system.
+    /// Whether the window is focused, as reported by the window system.
     window_focused: bool,
     /// How long seen messages wait before they are marked read.
     seen_debounce: Duration,
@@ -522,11 +552,19 @@ pub struct AppHost {
     pending_sso: Option<ActiveSsoAttempt>,
     updater: Option<Arc<dyn Updater>>,
     update_check_running: bool,
+    update_schedule: UpdateSchedule,
+    /// The download of an update that is running and was not cancelled.
+    staging: Option<Staging>,
+    staging_attempts: u64,
+    /// An update was just made ready, and Piluz restarts into it once nothing would be lost.
+    restart_when_idle: bool,
+    /// The place of the last run that is still being opened again.
+    restore: Option<Restore>,
     /// [`Self::poll_once`] is applying events and actions. All-Organizations searches wait until
     /// it is done with them.
     in_poll: bool,
-    /// The searches that wait: Account, query, and FTS5 expression, the newest one per Account.
-    pending_all_org_searches: Vec<(AccountId, String, String)>,
+    /// The searches that wait, with the results to read again: the newest one per viewer.
+    pending_all_org_searches: Vec<(AllOrgSearch, Vec<(AccountId, MessageId)>)>,
     /// The update helper is waiting for Piluz to exit.
     quit_requested: bool,
     /// [`Self::shutdown`] has run.
@@ -585,6 +623,7 @@ impl fmt::Debug for AppHost {
             .field("runtime", &self.runtime.is_some())
             .field("pending_images", &self.pending_images.len())
             .field("window_focused", &self.window_focused)
+            .field("secondary_windows", &self.secondary_windows.len())
             .field(
                 "pending_seen",
                 &self.pending_seen.as_ref().map_or(0, |p| p.1.len()),
@@ -1208,12 +1247,37 @@ fn notification_senders(fx: &[Effect]) -> BTreeMap<(AccountId, MessageId), Strin
         .collect()
 }
 
+/// The Account and the Conversation a `piluz://` link names. Neither has to exist.
+fn conversation_of_link(target: DeepLinkTarget) -> (AccountId, ConversationKey) {
+    match target {
+        DeepLinkTarget::ChannelTopic {
+            account_id,
+            channel_id,
+            topic,
+        } => (
+            AccountId(account_id),
+            ConversationKey::channel_topic(ChannelId(channel_id), topic),
+        ),
+        DeepLinkTarget::DirectMessage {
+            account_id,
+            user_ids,
+        } => (
+            AccountId(account_id),
+            ConversationKey::direct_message(user_ids.into_iter().map(UserId)),
+        ),
+    }
+}
+
 impl AppHost {
     fn empty(data_dir: Option<PathBuf>, secret_store: Arc<dyn SecretStore>) -> Self {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         Self {
             app_state: AppState::default(),
             view: PiluzViewState::default(),
+            window: None,
+            secondary_windows: BTreeMap::new(),
+            closing_window: None,
+            window_requests: Vec::new(),
             offline_scene: false,
             allow_external_open: false,
             data_dir,
@@ -1234,7 +1298,7 @@ impl AppHost {
             dirty_snapshots: BTreeMap::new(),
             removals: Vec::new(),
             key_writes: Arc::default(),
-            recheck_seen: false,
+            recheck_seen: BTreeSet::new(),
             picker_search: None,
             typed: TypedInput::default(),
             started_at: Instant::now(),
@@ -1258,6 +1322,11 @@ impl AppHost {
             pending_sso: None,
             updater: None,
             update_check_running: false,
+            update_schedule: UpdateSchedule::default(),
+            staging: None,
+            staging_attempts: 0,
+            restart_when_idle: false,
+            restore: None,
             in_poll: false,
             pending_all_org_searches: Vec::new(),
             quit_requested: false,
@@ -1286,7 +1355,7 @@ impl AppHost {
         self
     }
 
-    /// Records whether the main window is focused. Losing focus drops messages waiting to be
+    /// Records whether the window is focused. Losing focus drops its messages waiting to be
     /// marked read; gaining it queues the unread messages on screen again, since nothing
     /// scrolled while the window was in the background, and arms the debounce timer for them.
     pub fn set_window_focused(&mut self, focused: bool) {
@@ -1306,12 +1375,12 @@ impl AppHost {
         self.seen_debounce = debounce;
     }
 
-    /// Wakes the UI thread when a display math render finishes.
+    /// Wakes the UI thread when a math render finishes.
     pub fn set_math_waker(&mut self, waker: Waker) {
         self.math.set_waker(waker);
     }
 
-    /// Whether display math finished rendering since the last call, so the view must redraw.
+    /// Whether math finished rendering since the last call, so the view must redraw.
     pub fn poll_math(&mut self) -> bool {
         self.math.changed()
     }
@@ -1343,8 +1412,10 @@ impl AppHost {
         host.app_state.active_account = host.app_state.accounts.first().map(|a| a.id.clone());
         host.settings = settings::load(&data_dir);
         host.apply_settings();
+        host.begin_restore();
         host.view.sync_from_app_state(&host.app_state);
         host.load_wanted_dm_previews();
+        host.continue_restore();
         host.view.open_login_if_empty();
         // The first frame already says which images are external.
         host.request_media();
@@ -1393,52 +1464,88 @@ impl AppHost {
         });
     }
 
-    /// Opens the Conversation a `piluz://` link names, switching to its Account first.
-    /// Returns false for a malformed link or an Account this host does not have.
+    /// Routes replies typed into this app's notifications to the UI thread. Call it after
+    /// [`Self::start_runtime`], as [`Self::install_notification_click_handler`].
+    pub fn install_notification_reply_handler(&self) {
+        let events = self.events_tx.clone();
+        let waker = self.waker.clone();
+        zplatform::install_reply_handler(move |reply| {
+            send_event(&events, &waker, HostEvent::NotificationReplied(reply));
+        });
+    }
+
+    /// Sends a reply typed into a notification to the Conversation its link names, through that
+    /// Account's supervisor. The open Conversation, the active Account, and every Draft stay as
+    /// they are. Returns whether the message was handed over.
+    ///
+    /// Blank text, a malformed link, and an unknown Account are ignored. A reply that cannot be
+    /// sent, now or when the server answers, is announced by a notification, since the text is
+    /// gone from the first one.
+    pub fn handle_notification_reply(&mut self, reply: &NotificationReply) -> bool {
+        if reply.text.trim().is_empty() {
+            return false;
+        }
+        let Some(target) = zplatform::parse_deep_link(&reply.deep_link) else {
+            tracing::info!("ignored a notification reply with a malformed link");
+            return false;
+        };
+        let (id, conversation) = conversation_of_link(target);
+        let Some(acct) = self.app_state.account(&id) else {
+            tracing::info!("ignored a notification reply for an unknown account");
+            return false;
+        };
+        let sent = reply_request(acct, &conversation, &reply.text).is_some_and(|request| {
+            let command = SyncCommand::SendReply {
+                conversation: conversation.clone(),
+                request,
+            };
+            self.send_command(&id, command)
+        });
+        if !sent {
+            tracing::info!(account = %id, "could not send a notification reply");
+            self.announce_failed_reply(&id, &conversation);
+        }
+        sent
+    }
+
+    /// Opens the Conversation a `piluz://` link names: in the window of its Organization if that
+    /// is open, else in the main one, which switches to its Account first. Returns false for a
+    /// malformed link or an Account this host does not have.
     pub fn handle_deep_link(&mut self, url: &str) -> bool {
         let Some(target) = zplatform::parse_deep_link(url) else {
             tracing::info!("ignored a malformed deep link");
             return false;
         };
-        let (account, conv) = match target {
-            DeepLinkTarget::ChannelTopic {
-                account_id,
-                channel_id,
-                topic,
-            } => (
-                AccountId(account_id),
-                ConversationKey::channel_topic(ChannelId(channel_id), topic),
-            ),
-            DeepLinkTarget::DirectMessage {
-                account_id,
-                user_ids,
-            } => (
-                AccountId(account_id),
-                ConversationKey::direct_message(user_ids.into_iter().map(UserId)),
-            ),
-        };
+        let (account, conv) = conversation_of_link(target);
         if self.app_state.account(&account).is_none() {
             tracing::info!("ignored a deep link for an unknown account");
             return false;
         }
         // The OS opens links between polls. Typed text and queued actions name no Account, so they
         // have to reach the one they were made in before another becomes active.
-        self.view.collect_composer_edits();
-        self.drain_actions();
+        self.drain_all_windows();
         if self.app_state.account(&account).is_none() {
             // One of those actions removed it.
-            self.view.sync_from_app_state(&self.app_state);
+            self.sync_windows();
             return false;
         }
-        self.view.login.open = false;
-        self.view.close_dialogs();
-        self.view.leave_sidebar();
-        if self.app_state.active_account.as_ref() != Some(&account) {
-            self.clear_pending_seen();
-            self.reduce_and_run(ModelInput::Ui(UiAction::SelectAccount(account)));
-        }
-        self.open_conversation(conv);
-        self.view.sync_from_app_state(&self.app_state);
+        let own = self.window_of(&account);
+        self.request_focus(own.as_deref());
+        self.in_window(own.as_deref(), |host| {
+            if host.window.is_none() {
+                // Also when the link names the Conversation that is being opened again.
+                host.forget_restore();
+            }
+            host.view.login.open = false;
+            host.view.close_dialogs();
+            host.view.leave_sidebar();
+            if host.app_state.active_account.as_ref() != Some(&account) {
+                host.clear_pending_seen();
+                host.reduce_and_run(ModelInput::Ui(UiAction::SelectAccount(account)));
+            }
+            host.open_conversation(conv);
+        });
+        self.sync_windows();
         true
     }
 
@@ -1605,6 +1712,7 @@ impl AppHost {
     /// the keychain.
     pub fn reset_offline_scene(&mut self) {
         self.shutdown();
+        self.close_secondary_windows();
         self.accounts.clear();
         self.index = None;
         self.app_state = AppState::default();
@@ -1635,7 +1743,7 @@ impl AppHost {
     }
 
     /// The `login-sso` scene: the login form after "Check server" found browser sign-in
-    /// methods, and an update notice.
+    /// methods.
     #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_login_sso(&mut self) {
         self.load_demo_scene(None, PiluzViewState::demo_login_sso());
@@ -1800,7 +1908,7 @@ impl AppHost {
     pub fn tick_now(&mut self, now_ms: u64) -> bool {
         let changed = self.tick(now_ms);
         if changed {
-            self.view.sync_from_app_state(&self.app_state);
+            self.sync_windows();
         }
         self.schedule_typing_wakeup();
         changed
@@ -1852,96 +1960,163 @@ impl AppHost {
     fn note_local_day(&mut self, day: (i32, u32, u32)) -> bool {
         let new_day = self.last_local_day.replace(day).is_some_and(|d| d != day);
         if new_day {
-            self.view.messages_version = self.view.messages_version.wrapping_add(1);
+            self.for_each_window(|host| {
+                host.view.messages_version = host.view.messages_version.wrapping_add(1);
+            });
         }
         new_day
     }
 
-    /// Runs one round of UI-thread work and returns whether the view changed: advances the
-    /// model clock, applies background results, drains the view's queued intents and
-    /// attachments, re-projects the view, requests media for the open Conversation, and
-    /// inserts decoded images.
+    /// Runs one round of UI-thread work for all windows, whichever one's turn it is, and returns
+    /// whether a view changed: advances the model clock, applies background results, drains the
+    /// views' queued intents and attachments, re-projects the views, requests media for the open
+    /// Conversations, and inserts decoded images.
     ///
     /// A round that only carried composer or edit-box text edits re-projects just the
     /// composer, so typing never rebuilds the sidebar or clones message rows.
     pub fn poll_once(&mut self) -> bool {
+        self.in_window(None, Self::poll_round)
+    }
+
+    /// [`Self::poll_once`] with the main window's state.
+    fn poll_round(&mut self) -> bool {
         let now = LocalTime::at(current_epoch_ms());
         let new_day = self.note_local_day((now.year, now.month, now.day));
+        self.follow_reader();
         self.in_poll = true;
         // An idle tick changes nothing visible, so only expired typing counts as a change.
         let mut full = self.tick(elapsed_ms(self.started_at));
+        // The windows the user did something in, and the Account each showed then.
+        let mut acted_in: Vec<(Option<String>, Option<AccountId>)> = Vec::new();
         // Typed text goes first: a finished upload or send changes the Draft, and an edit handed
         // over after that would put the old text back.
-        self.view.collect_composer_edits();
-        let typed = !self.typed.is_in(&self.view);
-        if typed || !self.view.pending_actions.is_empty() {
-            self.report_activity();
-        }
-        let (acted, text_only) = self.drain_actions();
-        full |= acted && !text_only;
-        let version_before_events = self.view.messages_version;
+        self.for_each_window(|host| {
+            host.view.collect_composer_edits();
+            let typed = !host.typed.is_in(&host.view);
+            if typed || !host.view.pending_actions.is_empty() {
+                host.report_activity();
+            }
+            let here = (host.window.clone(), host.app_state.active_account.clone());
+            let (acted, text_only) = host.drain_actions();
+            if acted {
+                acted_in.push(here);
+                full |= !text_only;
+            }
+            if let Some(id) = host.view.pending_new_window.take() {
+                host.request_window(&id);
+                full = true;
+            }
+        });
+        self.share_typed_text(&acted_in);
+        let versions_before_events = self.messages_versions();
         while let Ok(event) = self.events_rx.try_recv() {
             full |= self.handle_event(event);
         }
-        let events_touched_view = self.view.messages_version != version_before_events;
+        let events_touched_view = self.messages_versions() != versions_before_events;
+        full |= self.collect_shared_requests();
         full |= self.drain_login();
         full |= self.drain_sso();
-        full |= self.drain_uploads();
+        self.for_each_window(|host| full |= host.drain_uploads());
         full |= self.drain_settings();
-        self.ingest_seen();
-        full |= self.mark_due_seen();
+        self.for_each_window(|host| {
+            host.ingest_seen();
+            full |= host.mark_due_seen();
+        });
+        self.resume_shown_all_org_searches();
         self.in_poll = false;
         full |= self.presence_went_stale();
         full |= self.run_pending_all_org_searches();
-        self.drain_open_urls();
+        self.for_each_window(Self::drain_open_urls);
         self.drain_open_update();
         full |= self.drain_install_update();
-        let mut changed = new_day || full || acted || events_touched_view;
+        full |= self.drain_update_check();
+        let mut changed = new_day || full || !acted_in.is_empty() || events_touched_view;
         if full {
-            self.view.sync_from_app_state(&self.app_state);
-        } else if acted {
-            self.view.sync_composer_from_app_state(&self.app_state);
+            self.sync_windows();
+        } else if !acted_in.is_empty() {
+            self.for_each_window(|host| {
+                if acted_in.iter().any(|(window, _)| *window == host.window) {
+                    host.view.sync_composer_from_app_state(&host.app_state);
+                }
+            });
         }
-        changed |= self.load_wanted_dm_previews();
-        let has_math = self.view.has_display_math();
-        if self.had_math && !has_math {
-            self.math.rest();
+        let mut previews_loaded = false;
+        self.for_each_window(|host| previews_loaded |= host.load_wanted_dm_previews());
+        if previews_loaded && !self.secondary_windows.is_empty() {
+            // Another window may show the same Account.
+            self.sync_windows();
+        }
+        changed |= previews_loaded;
+        changed |= self.continue_restore();
+        let recheck_seen = std::mem::take(&mut self.recheck_seen);
+        let mut has_math = false;
+        self.for_each_window(|host| {
+            has_math |= host.view.has_math();
+            let active = host.app_state.active_account.as_ref();
+            if active.is_some_and(|id| recheck_seen.contains(id)) {
+                host.view.recheck_visible_rows();
+            }
+            // Turning auto-mark-read on re-queues the rows on screen during the projection.
+            host.ingest_seen();
+            // Opening the emoji picker or searching in it lists other custom emoji.
+            let picker = host.view.emoji_picker.as_ref();
+            if picker.map(|p| p.search.text.as_str()) != host.picker_search.as_deref() {
+                host.picker_search = picker.map(|p| p.search.text.clone());
+                host.media_dirty = true;
+            }
+            // A search in the Inbox lists other people, and so does its filter. Settings shows the
+            // user's own avatar.
+            if !host.typed.is_in(&host.view) {
+                host.typed = TypedInput::of(&host.view);
+                host.media_dirty = true;
+            }
+        });
+        if has_math != self.had_math {
+            // At rest nothing is typeset, so math that comes back has to end it.
+            if has_math {
+                self.math.hold();
+            } else {
+                self.math.rest();
+            }
         }
         self.had_math = has_math;
-        if std::mem::take(&mut self.recheck_seen) {
-            self.view.recheck_visible_rows();
-        }
-        // Turning auto-mark-read on re-queues the rows on screen during the projection.
-        self.ingest_seen();
-        // Opening the emoji picker or searching in it lists other custom emoji.
-        let picker = self.view.emoji_picker.as_ref();
-        if picker.map(|p| p.search.text.as_str()) != self.picker_search.as_deref() {
-            self.picker_search = picker.map(|p| p.search.text.clone());
-            self.media_dirty = true;
-        }
-        // A search in the Inbox lists other people, and so does its filter. Settings shows the user's
-        // own avatar.
-        if !self.typed.is_in(&self.view) {
-            self.typed = TypedInput::of(&self.view);
-            self.media_dirty = true;
-        }
         self.media_dirty |= self.retry_due_org_icons();
+        let mut icons_changed = false;
         // Text edits never change which images the messages reference.
         if full || self.media_dirty {
             self.media_dirty = false;
-            let version = self.view.messages_version;
-            self.request_media();
-            changed |= self.request_org_icons();
+            let versions = self.messages_versions();
+            self.for_each_window(Self::request_media);
+            icons_changed |= self.request_org_icons();
             // A caption may have changed.
-            changed |= self.view.messages_version != version;
+            changed |= self.messages_versions() != versions;
         }
         changed |= self.poll_pending_images();
-        changed |= self.poll_org_icons();
+        icons_changed |= self.poll_org_icons();
+        if icons_changed {
+            self.share_with_windows();
+            changed = true;
+        }
         self.save_dirty_snapshots();
         self.schedule_typing_wakeup();
-        self.schedule_seen_wakeup();
+        self.for_each_window(Self::schedule_seen_wakeup);
         self.schedule_presence_wakeup();
         changed
+    }
+
+    /// Projects the model into the view of every window.
+    fn sync_windows(&mut self) {
+        self.in_window(None, Self::share_with_windows);
+        self.for_each_window(|host| host.view.sync_from_app_state(&host.app_state));
+    }
+
+    /// Applies the text typed and the actions queued in every window, before the main one switches
+    /// to another Account or a window closes. Neither names the Account it was meant for.
+    fn drain_all_windows(&mut self) {
+        self.for_each_window(|host| {
+            host.view.collect_composer_edits();
+            host.drain_actions();
+        });
     }
 
     /// Reads the previews the Inbox shows or searches that are still only in the cache, and projects
@@ -1995,16 +2170,15 @@ impl AppHost {
         }
     }
 
-    /// Whether the presence timer is due and the view shows something that time has changed since:
+    /// Whether the presence timer is due and a view shows something that time has changed since:
     /// somebody went idle or offline, or the Inbox says how long ago messages were sent. The
     /// caller has advanced the model clock.
     fn presence_went_stale(&mut self) -> bool {
         self.presence_wakeup.take_if_due(Instant::now())
-            && (self.inbox_is_open() || self.view.presence_status_changed(&self.app_state))
+            && (self.inbox_is_open() || self.shown_presence_changed())
     }
 
-    /// Lets "Browse channels", open or not, offer a Channel again that the active Account could not
-    /// join. After a success it waits on, for the `subscription` event.
+    /// Lets "Browse channels", open or not, offer a Channel again that the Account could not join. After a success it waits on, for the `subscription` event.
     fn note_join_result(
         &mut self,
         account: &AccountId,
@@ -2012,13 +2186,16 @@ impl AppHost {
         joining: bool,
         result: &Result<(), String>,
     ) {
-        if joining && result.is_err() && self.app_state.active_account.as_ref() == Some(account) {
-            self.view.channel_join_failed(channel);
+        if joining && result.is_err() {
+            for view in self.views_of(account) {
+                view.channel_join_failed(channel);
+            }
         }
     }
 
     fn inbox_is_open(&self) -> bool {
-        matches!(self.view.active_view, Some(ActiveView::Inbox { .. }))
+        let inbox = |v: &PiluzViewState| matches!(v.active_view, Some(ActiveView::Inbox { .. }));
+        inbox(&self.view) || self.parked_windows().any(|w| inbox(&w.view))
     }
 
     /// Keeps one timer that wakes the UI thread to look for people whose clients stopped
@@ -2060,10 +2237,18 @@ impl AppHost {
                 true
             }
             HostEvent::NotificationClicked(link) => {
-                if self.handle_deep_link(&link) && self.allow_external_open && !self.offline_scene {
+                if self.handle_deep_link(&link)
+                    && self.allow_external_open
+                    && !self.offline_scene
+                    && !self.focuses_secondary_window()
+                {
                     zplatform::bring_to_front();
                 }
                 true
+            }
+            HostEvent::NotificationReplied(reply) => {
+                self.handle_notification_reply(&reply);
+                false
             }
             HostEvent::RemovalFinished { account, completed } => {
                 if completed {
@@ -2083,16 +2268,16 @@ impl AppHost {
                 self.on_update_checked(result);
                 true
             }
-            HostEvent::UpdateStaged(result) => {
-                self.on_update_staged(result);
-                true
+            HostEvent::UpdateProgress { attempt, progress } => {
+                self.on_update_progress(attempt, progress)
             }
+            HostEvent::UpdateStaged { attempt, result } => self.on_update_staged(attempt, result),
             HostEvent::UpdateApplied(result) => {
                 self.on_update_applied(result);
                 true
             }
             HostEvent::MediaCached { account } => {
-                if self.app_state.active_account.as_ref() == Some(&account) {
+                if self.is_shown(&account) {
                     self.media_dirty = true;
                 }
                 false
@@ -2227,21 +2412,16 @@ impl AppHost {
     }
 
     fn on_signal(&mut self, id: AccountId, signal: SyncSignal) -> bool {
-        let is_active = self.app_state.active_account.as_ref() == Some(&id);
-        let active_shows_all_orgs = self.app_state.active().is_some_and(|a| {
-            matches!(
-                a.active_view,
-                Some(ActiveView::AllOrganizationsSearch { .. })
-            )
-        });
-        let rail_before = (!is_active && !active_shows_all_orgs).then(|| {
+        let is_shown = self.is_shown(&id);
+        let shows_all_orgs = self.shows_all_orgs_search();
+        let rail_before = (!is_shown && !shows_all_orgs).then(|| {
             self.app_state
                 .account(&id)
                 .map(|a| (a.unread.total_unread_count(), a.realm_name.clone()))
         });
         let rail_changed = |host: &Self, id: &AccountId| {
-            is_active
-                || active_shows_all_orgs
+            is_shown
+                || shows_all_orgs
                 || host
                     .app_state
                     .account(id)
@@ -2269,8 +2449,8 @@ impl AppHost {
                     res.last_queue_id = Some(response.queue_id.clone());
                 }
                 self.view.sign_in_required.remove(&id);
-                if is_active {
-                    self.view.clear_external_media_placeholders();
+                for view in self.views_of(&id) {
+                    view.clear_external_media_placeholders();
                 }
                 self.retry_media(&id);
                 let fx = reduce(
@@ -2309,7 +2489,19 @@ impl AppHost {
                     found_newest: response.found_newest,
                 });
                 self.reduce_and_save_names(&id, input);
+                self.note_page(&id);
                 rail_changed(self, &id)
+            }
+            SyncSignal::ReplyFinished {
+                conversation,
+                result,
+            } => {
+                if result.is_err() {
+                    // The server's error may name the Channel, so it is not logged.
+                    tracing::info!(account = %id, "a notification reply failed");
+                    self.announce_failed_reply(&id, &conversation);
+                }
+                false
             }
             SyncSignal::HistoryFailed {
                 conversation,
@@ -2318,6 +2510,7 @@ impl AppHost {
             } => {
                 tracing::debug!(account = %id, error = %error, "history fetch failed");
                 self.history_failed(id.clone(), conversation, before_id, error);
+                self.note_page(&id);
                 rail_changed(self, &id)
             }
             SyncSignal::FeedFailed {
@@ -2350,7 +2543,7 @@ impl AppHost {
             SyncSignal::ConnectionState(state) => {
                 if state == ConnectionState::Connected {
                     self.retry_media(&id);
-                    self.recheck_seen |= is_active;
+                    self.recheck_seen.insert(id.clone());
                 }
                 // Connecting fetches again what failed before.
                 self.reduce_and_run(ModelInput::ConnectionChanged(ConnectionChanged {
@@ -2424,12 +2617,7 @@ impl AppHost {
                                 match err.kind {
                                     MediaFetchErrorKind::Permanent => {
                                         res.media_failed.insert(url.clone());
-                                        if is_active {
-                                            self.view.set_media_placeholder(
-                                                url,
-                                                MediaPlaceholder::Unavailable,
-                                            );
-                                        }
+                                        self.image_unavailable(&id, &url);
                                     }
                                     MediaFetchErrorKind::Transient => {
                                         res.media_retry.insert(url);
@@ -2444,10 +2632,7 @@ impl AppHost {
                         match err.kind {
                             MediaFetchErrorKind::Permanent => {
                                 res.media_failed.insert(url.clone());
-                                if is_active {
-                                    self.view
-                                        .set_media_placeholder(url, MediaPlaceholder::Unavailable);
-                                }
+                                self.image_unavailable(&id, &url);
                             }
                             MediaFetchErrorKind::Transient => {
                                 res.media_retry.insert(url);
@@ -2483,6 +2668,23 @@ impl AppHost {
                     found_newest: response.found_newest,
                 };
                 self.reduce_and_save_names(&id, input);
+                true
+            }
+            SyncSignal::AllOrgSearchFetched { search, response } => {
+                let input = ModelInput::AllOrgSearchFetched {
+                    account: id.clone(),
+                    search,
+                    messages: response.messages,
+                };
+                self.reduce_and_save_names(&id, input);
+                true
+            }
+            SyncSignal::AllOrgSearchFetchFailed { search, error } => {
+                tracing::warn!(account = %id, %error, "the server did not answer a search");
+                self.reduce_and_run(ModelInput::AllOrgSearchFetchFailed {
+                    account: id,
+                    search,
+                });
                 true
             }
             SyncSignal::FlagsUpdated {
@@ -2553,7 +2755,7 @@ impl AppHost {
                     .into_iter()
                     .filter_map(|(key, dto)| Some((UserId(key.parse().ok()?), dto.into())))
                     .collect();
-                let (offset_before, any_presence_diff) = if is_active {
+                let (offset_before, any_presence_diff) = if is_shown {
                     match self.app_state.account(&id) {
                         Some(acct) => (
                             acct.server_clock_offset_secs,
@@ -2571,7 +2773,7 @@ impl AppHost {
                     presences,
                     server_timestamp: response.server_timestamp,
                 });
-                let offset_changed = is_active
+                let offset_changed = is_shown
                     && self.app_state.account(&id).is_some_and(|acct| {
                         match (offset_before, acct.server_clock_offset_secs) {
                             (None, Some(_)) => true,
@@ -2579,7 +2781,7 @@ impl AppHost {
                             _ => false,
                         }
                     });
-                is_active && (any_presence_diff || offset_changed)
+                is_shown && (any_presence_diff || offset_changed)
             }
             SyncSignal::SendFinished { .. }
             | SyncSignal::RawMessageLoaded { .. }
@@ -2613,11 +2815,10 @@ impl AppHost {
             }
         }
         let is_realm_event = matches!(envelope.event, ZulipEvent::Realm(_));
-        let clears_external_media = self.app_state.active_account.as_ref() == Some(&id)
-            && matches!(
-                envelope.event,
-                ZulipEvent::RealmEmoji(_) | ZulipEvent::RealmUser(_)
-            );
+        let clears_external_media = matches!(
+            envelope.event,
+            ZulipEvent::RealmEmoji(_) | ZulipEvent::RealmUser(_)
+        );
         let fx = reduce(
             &mut self.app_state,
             ModelInput::Server(id.clone(), envelope),
@@ -2627,7 +2828,9 @@ impl AppHost {
             self.save_realm_icon(&id);
         }
         if clears_external_media {
-            self.view.clear_external_media_placeholders();
+            for view in self.views_of(&id) {
+                view.clear_external_media_placeholders();
+            }
         }
         if let Some(save) = save {
             self.save_sidebar(&id, save);
@@ -2830,16 +3033,12 @@ impl AppHost {
         }
         // A fresh Account has nothing open yet: open its newest Topic so its last page of
         // messages loads without a click. A virtual view opened meanwhile is left alone.
-        let is_active = self.app_state.active_account.as_ref() == Some(id);
         let idle = self
             .app_state
             .account(id)
             .is_some_and(|a| a.active_view.is_none());
-        if is_active
-            && idle
-            && let Some(conv) = newest
-        {
-            self.open_conversation(conv);
+        if idle && let Some(conv) = newest {
+            self.in_window_showing(id, |host| host.open_conversation(conv));
         }
     }
 
@@ -3139,32 +3338,36 @@ impl AppHost {
                         error: OFFLINE_FETCH.to_owned(),
                     });
                 }
-                Effect::SearchLocal {
-                    account,
-                    query,
-                    fts_query,
-                } => {
-                    let messages = self.search_local(&account, &fts_query);
+                Effect::SearchLocal { account, query } => {
+                    let messages = self.search_local(&account, &query);
                     self.reduce_and_run(ModelInput::LocalSearchLoaded {
                         account,
                         query,
                         messages,
                     });
                 }
-                Effect::SearchAllOrganizations {
-                    account,
-                    query,
-                    fts_query,
-                } => {
+                Effect::SearchAllOrganizations { search, reread } => {
                     if self.in_poll {
                         // A burst of events can ask for the same search many times.
                         self.pending_all_org_searches
-                            .retain(|(waiting, ..)| *waiting != account);
-                        self.pending_all_org_searches
-                            .push((account, query, fts_query));
+                            .retain(|(waiting, _)| waiting.viewer != search.viewer);
+                        self.pending_all_org_searches.push((search, reread));
                     } else {
-                        self.run_all_org_search(account, query, &fts_query);
+                        self.run_all_org_search(search, reread);
                     }
+                }
+                Effect::FetchAllOrgSearch {
+                    account,
+                    search,
+                    request,
+                } => {
+                    let command = SyncCommand::FetchAllOrgSearch {
+                        search: search.clone(),
+                        request,
+                    };
+                    self.send_or_fail(account, command, |account| {
+                        ModelInput::AllOrgSearchFetchFailed { account, search }
+                    });
                 }
                 Effect::MarkFlags {
                     account,
@@ -3300,12 +3503,17 @@ impl AppHost {
                     self.with_store(&account, "save the auto-mark-read setting", |store| {
                         store.set_sync_value(AUTO_MARK_READ_KEY, value)
                     });
-                    // The view's queue belongs to the active Account, the host's to the one
-                    // it names.
-                    let owns_queue = self.app_state.active_account.as_ref() == Some(&account)
-                        || self.pending_seen.as_ref().is_some_and(|p| p.0 == account);
-                    if !enabled && owns_queue {
-                        self.clear_pending_seen();
+                    if !enabled {
+                        self.for_each_window(|host| {
+                            // The view's queue belongs to the active Account, the host's to the
+                            // one it names.
+                            let owns_queue = host.app_state.active_account.as_ref()
+                                == Some(&account)
+                                || host.pending_seen.as_ref().is_some_and(|p| p.0 == account);
+                            if owns_queue {
+                                host.clear_pending_seen();
+                            }
+                        });
                     }
                 }
                 Effect::SetTrayBadge { count } => {
@@ -3318,16 +3526,10 @@ impl AppHost {
                     conversation,
                     message_id,
                 } => {
-                    if self.settings.notifications_muted {
-                        continue;
-                    }
-                    let Some(req) =
+                    if let Some(req) =
                         self.notification_request(&account, &conversation, message_id, &senders)
-                    else {
-                        continue;
-                    };
-                    if let Err(err) = self.notifier.notify(req) {
-                        tracing::debug!(account = %account, error = %err, "could not show a notification");
+                    {
+                        self.post_notification(&account, req);
                     }
                 }
             }
@@ -3437,7 +3639,7 @@ impl AppHost {
     }
 
     /// The notification for a new message, or `None` when the user is already looking at its
-    /// Conversation. Message text is never included: the body names only the sender.
+    /// Conversation in any window. Message text is never included: the body names only the sender.
     fn notification_request(
         &self,
         account: &AccountId,
@@ -3446,11 +3648,7 @@ impl AppHost {
         senders: &BTreeMap<(AccountId, MessageId), String>,
     ) -> Option<NotificationRequest> {
         let acct = self.app_state.account(account)?;
-        let looking = self.window_focused
-            && !self.view.login.open
-            && self.app_state.active_account.as_ref() == Some(account)
-            && acct.active_conversation.as_ref() == Some(conversation);
-        if looking {
+        if acct.active_conversation.as_ref() == Some(conversation) && self.is_watched(account) {
             return None;
         }
         let sender = acct
@@ -3459,7 +3657,36 @@ impl AppHost {
             .map(|m| m.sender_name.clone())
             .or_else(|| senders.get(&(account.clone(), message_id)).cloned())
             .filter(|name| !name.trim().is_empty());
-        let (title, body, target) = match conversation {
+        let (title, body) = match conversation {
+            ConversationKey::ChannelTopic { .. } => {
+                let body = match &sender {
+                    Some(name) => format!("New message from {name}"),
+                    None => "New message".to_owned(),
+                };
+                (None, body)
+            }
+            ConversationKey::DirectMessage(_) => {
+                let body = match &sender {
+                    Some(name) => format!("New direct message from {name}"),
+                    None => "New direct message".to_owned(),
+                };
+                (sender, body)
+            }
+        };
+        Some(self.conversation_notification(acct, conversation, title, body))
+    }
+
+    /// A notification about `conversation` that opens it, takes a reply, and replaces an earlier
+    /// one about it. `title` stands in for the name of the Conversation.
+    fn conversation_notification(
+        &self,
+        acct: &AccountState,
+        conversation: &ConversationKey,
+        title: Option<String>,
+        body: String,
+    ) -> NotificationRequest {
+        let account_id = acct.id.0.clone();
+        let (name, target) = match conversation {
             ConversationKey::ChannelTopic { channel_id, topic } => {
                 let channel = acct
                     .channels
@@ -3470,75 +3697,97 @@ impl AppHost {
                 } else {
                     topic.as_str()
                 };
-                let body = match &sender {
-                    Some(name) => format!("New message from {name}"),
-                    None => "New message".to_owned(),
-                };
                 let target = DeepLinkTarget::ChannelTopic {
-                    account_id: account.0.clone(),
+                    account_id,
                     channel_id: channel_id.0,
                     topic: topic.clone(),
                 };
-                (format!("#{channel} › {label}"), body, target)
+                (format!("#{channel} › {label}"), target)
             }
             ConversationKey::DirectMessage(users) => {
-                let title = sender
-                    .clone()
-                    .unwrap_or_else(|| "Direct message".to_owned());
-                let body = match &sender {
-                    Some(name) => format!("New direct message from {name}"),
-                    None => "New direct message".to_owned(),
-                };
                 let target = DeepLinkTarget::DirectMessage {
-                    account_id: account.0.clone(),
+                    account_id,
                     user_ids: users.iter().map(|u| u.0).collect(),
                 };
-                (title, body, target)
+                ("Direct message".to_owned(), target)
             }
         };
+        let title = title.unwrap_or(name);
         let title = if self.app_state.accounts.len() > 1 && !acct.realm_name.is_empty() {
             format!("{}: {title}", acct.realm_name)
         } else {
             title
         };
         let deep_link = Some(zplatform::format_deep_link(&target));
-        Some(NotificationRequest {
+        NotificationRequest {
             title,
             body,
             tag: deep_link.clone(),
             deep_link,
-        })
+            reply_label: Some(self.view.notification_reply_label().to_owned()),
+        }
     }
 
-    /// Offline search: the newest cached messages matching the FTS5 expression `fts_query`,
-    /// from any Conversation. A store error yields no results and is logged without its text,
-    /// since SQLite's FTS5 errors can quote query tokens.
-    fn search_local(&self, id: &AccountId, fts_query: &str) -> Vec<MessageView> {
+    /// Shows `req` unless the user muted notifications.
+    fn post_notification(&self, account: &AccountId, req: NotificationRequest) {
+        if self.settings.notifications_muted {
+            return;
+        }
+        if let Err(err) = self.notifier.notify(req) {
+            tracing::debug!(account = %account, error = %err, "could not show a notification");
+        }
+    }
+
+    /// Says that a reply typed into a notification about `conversation` was not sent. The text is
+    /// not repeated.
+    fn announce_failed_reply(&self, account: &AccountId, conversation: &ConversationKey) {
+        if let Some(acct) = self.app_state.account(account) {
+            let body = self.view.notification_reply_failed().to_owned();
+            let req = self.conversation_notification(acct, conversation, None, body);
+            self.post_notification(account, req);
+        }
+    }
+
+    /// Offline search: the newest cached messages that `query` finds, from any Conversation. A store
+    /// error yields no results and is logged without its text, since SQLite's FTS5 errors can quote
+    /// query tokens.
+    fn search_local(&self, id: &AccountId, query: &str) -> Vec<MessageView> {
         let Some(acct) = self.app_state.account(id) else {
             return Vec::new();
         };
-        self.search_store(id, fts_query, HISTORY_PAGE as usize)
+        self.search_store(acct, query, HISTORY_PAGE as usize, &[])
             .unwrap_or_default()
             .iter()
             .map(|m| stored_to_view(m, &acct.realm_url))
             .collect()
     }
 
-    /// The newest `limit` rows of the Account's cache matching `fts_query`, or `None` when the
-    /// cache did not open or cannot be searched.
+    /// The newest `limit` messages in the cache of `acct` that `query` finds, and those with the IDs
+    /// `reread` whether it finds them or not. `None` when the cache did not open or cannot be
+    /// searched. Channel and user names in `query` are those of `acct`.
     fn search_store(
         &self,
-        id: &AccountId,
-        fts_query: &str,
+        acct: &AccountState,
+        query: &str,
         limit: usize,
+        reread: &[MessageId],
     ) -> Option<Vec<StoredMessage>> {
-        let found = self
-            .accounts
-            .get(id)?
-            .store
-            .search_messages_fts(fts_query, limit);
+        let store = &self.accounts.get(&acct.id)?.store;
+        let parsed = parse_search_query(query, acct);
+        let found = store
+            .search_messages(&parsed, acct, limit)
+            .and_then(|mut found| {
+                let known: BTreeSet<MessageId> = found.iter().map(|m| m.id).collect();
+                let missing: Vec<_> = reread
+                    .iter()
+                    .copied()
+                    .filter(|id| !known.contains(id))
+                    .collect();
+                found.extend(store.load_messages_by_id(&missing)?);
+                Ok(found)
+            });
         if found.is_err() {
-            tracing::warn!(account = %id, "local search failed");
+            tracing::warn!(account = %acct.id, "local search failed");
         }
         found.ok()
     }
@@ -3548,41 +3797,43 @@ impl AppHost {
     fn run_pending_all_org_searches(&mut self) -> bool {
         let pending = std::mem::take(&mut self.pending_all_org_searches);
         let any = !pending.is_empty();
-        for (account, query, fts_query) in pending {
+        for (search, reread) in pending {
             // The user may have left the search since, or removed the Account.
-            let shown = self.app_state.account(&account).is_some_and(|a| {
-                matches!(&a.active_view,
-                    Some(ActiveView::AllOrganizationsSearch { query: q }) if *q == query)
-            });
-            if shown {
-                self.run_all_org_search(account, query, &fts_query);
+            if search.viewer(&self.app_state).is_some() {
+                self.run_all_org_search(search, reread);
             }
         }
         any
     }
 
-    fn run_all_org_search(&mut self, account: AccountId, query: String, fts_query: &str) {
+    fn run_all_org_search(&mut self, search: AllOrgSearch, reread: Vec<(AccountId, MessageId)>) {
         #[cfg(test)]
         {
             self.all_org_searches += 1;
         }
-        let (hits, skipped_accounts) = self.search_all_orgs(fts_query);
+        let (hits, skipped_accounts) = self.search_all_orgs(&search.query, &reread);
         self.reduce_and_run(ModelInput::AllOrganizationsSearchLoaded {
-            account,
-            query,
+            search,
+            reread,
             hits,
             skipped_accounts,
         });
     }
 
-    /// Searches every Account's cache for `fts_query` and returns the newest
-    /// [`ALL_ORGS_SEARCH_LIMIT`] matches of them all, newest first, and the Accounts whose cache
+    /// Searches every Account's cache for `query`, reads the messages in `reread` again, and returns
+    /// the newest [`ALL_ORGS_SEARCH_LIMIT`] of them all, newest first, and the Accounts whose cache
     /// did not open or cannot be searched.
-    fn search_all_orgs(&self, fts_query: &str) -> (Vec<CrossOrgHit>, Vec<AccountId>) {
+    fn search_all_orgs(
+        &self,
+        query: &str,
+        reread: &[(AccountId, MessageId)],
+    ) -> (Vec<CrossOrgHit>, Vec<AccountId>) {
         let mut rows: Vec<(&AccountState, StoredMessage)> = Vec::new();
         let mut skipped = Vec::new();
         for acct in &self.app_state.accounts {
-            match self.search_store(&acct.id, fts_query, ALL_ORGS_SEARCH_LIMIT) {
+            let own = reread.iter().filter(|(id, _)| *id == acct.id);
+            let own: Vec<MessageId> = own.map(|(_, message)| *message).collect();
+            match self.search_store(acct, query, ALL_ORGS_SEARCH_LIMIT, &own) {
                 Some(found) => rows.extend(found.into_iter().map(|m| (acct, m))),
                 None => skipped.push(acct.id.clone()),
             }
@@ -3613,7 +3864,7 @@ impl AppHost {
     /// while the window is in the background, or with auto-mark-read off, are dropped.
     fn ingest_seen(&mut self) {
         let seen = self.view.drain_seen_messages();
-        if !seen.is_empty() && self.window_focused {
+        if !seen.is_empty() && self.window_focused && !self.is_looking_for_place() {
             self.queue_seen(seen);
         }
     }
@@ -3754,7 +4005,7 @@ impl AppHost {
                 UiAction::RemoveAccount(id) => gone |= self.remove_account(id),
                 UiAction::SelectAccount(id) if self.app_state.account(&id).is_some() => {
                     gone = false;
-                    self.select_account(id);
+                    self.show_account(&id, |_| {});
                 }
                 // It names its Account, so it is meant for that one whatever else was removed.
                 UiAction::OpenCrossOrgConversation {
@@ -3762,8 +4013,7 @@ impl AppHost {
                     conversation,
                 } if self.app_state.account(&account).is_some() => {
                     gone = false;
-                    self.select_account(account);
-                    self.open_conversation(conversation);
+                    self.show_account(&account, |host| host.open_conversation(conversation));
                 }
                 _ if gone => {}
                 UiAction::OpenConversation(conv)
@@ -3820,12 +4070,22 @@ impl AppHost {
     /// Forgets the Account `id`: its place in the account list, its cache, its images, and, in
     /// the background, its event queue and its API key. A step that fails is logged and the
     /// others still run. Until all of them have worked, the list keeps the ID in its pending
-    /// removals, for [`Self::retry_removals`]. Returns whether it was the active Account.
+    /// removals, for [`Self::retry_removals`]. Its own window closes. Returns whether this window
+    /// showed it.
     fn remove_account(&mut self, id: AccountId) -> bool {
-        let res = self.accounts.remove(&id);
-        if res.is_none() && self.app_state.account(&id).is_none() {
+        if !self.accounts.contains_key(&id) && self.app_state.account(&id).is_none() {
             return false;
         }
+        let was_active = self.app_state.active_account.as_ref() == Some(&id);
+        self.close_window_of(&id);
+        self.in_window(None, |host| host.remove_account_from_main(id));
+        was_active
+    }
+
+    /// [`Self::remove_account`] with the main window's state, once the Account's own window is
+    /// gone.
+    fn remove_account_from_main(&mut self, id: AccountId) {
+        let res = self.accounts.remove(&id);
         // The list goes first, so a crash halfway does not bring back an emptied Account.
         let mut saved = true;
         if let Some(data_dir) = &self.data_dir {
@@ -3864,7 +4124,7 @@ impl AppHost {
         self.pending_images.retain(|p| p.large || p.account != id);
         self.deferred_large_images.retain(|d| d.account != id);
         self.dirty_snapshots.remove(&id);
-        self.view.forget_account(&id);
+        self.for_each_window(|host| host.view.forget_account(&id));
         // The projection that follows drops the decoded images and the open spoilers, as it does
         // whenever the active Account changes, and redraws the rows that showed them.
         self.reduce_and_run(ModelInput::Ui(UiAction::RemoveAccount(id.clone())));
@@ -3884,7 +4144,6 @@ impl AppHost {
             }
         }
         tracing::info!(account = %id, "organization removed");
-        was_active
     }
 
     /// Saves the Account list. Returns whether it is saved; a failure is logged.
@@ -4044,7 +4303,7 @@ impl AppHost {
     }
 
     /// Saves `conv` as the Conversation that Account `id` opens with at the next start.
-    fn remember_open(&mut self, id: &AccountId, conv: &ConversationKey) {
+    fn remember_open(&self, id: &AccountId, conv: &ConversationKey) {
         if let Some(res) = self.accounts.get(id) {
             let saved = serde_json::to_string(conv)
                 .map_err(|e| e.to_string())
@@ -4203,12 +4462,22 @@ impl AppHost {
         res.user_topics = user_topics_of(&register);
         self.accounts.insert(id.clone(), res);
         self.view.sign_in_required.remove(&id);
-        self.view.clear_external_media_placeholders();
-        self.clear_pending_seen();
-        reduce(
-            &mut self.app_state,
-            ModelInput::Ui(UiAction::SelectAccount(id.clone())),
-        );
+        self.for_each_window(|host| {
+            if host.window.is_none() || host.app_state.active_account.as_ref() == Some(&id) {
+                host.view.clear_external_media_placeholders();
+                host.clear_pending_seen();
+            }
+        });
+        // Signing in again to an Organization with its own window leaves the main one as it is.
+        let own = self.window_of(&id);
+        if own.is_some() {
+            self.request_focus(own.as_deref());
+        } else {
+            reduce(
+                &mut self.app_state,
+                ModelInput::Ui(UiAction::SelectAccount(id.clone())),
+            );
+        }
         let mut fx = reduce(
             &mut self.app_state,
             ModelInput::QueueReset(QueueReset {
@@ -4264,8 +4533,8 @@ impl AppHost {
         }
     }
 
-    /// Decodes an image loaded for Account `id`. Another Account's image is dropped: it is in the
-    /// disk cache for when that Account opens.
+    /// Decodes an image loaded for Account `id`. The image of an Account that no window shows is
+    /// dropped: it is in the disk cache for when that Account opens.
     ///
     /// Large images go one at a time, because each can take hundreds of megabytes while it is
     /// decoded. The others wait in `deferred_large_images`, as their URL alone when `cached_on_disk`
@@ -4283,13 +4552,15 @@ impl AppHost {
         bytes: Vec<u8>,
         cached_on_disk: bool,
     ) {
-        if self.app_state.active_account.as_ref() != Some(id) {
+        if !self.is_shown(id) {
             return;
         }
         // The placeholder takes the size of the image now. A decode can take a while, and the
         // image would push the messages under it down when it is done.
         if let Some(dimensions) = upright_dimensions(&bytes, scaled_image_limits()) {
-            self.view.note_media_dimensions(&url, dimensions);
+            for view in self.views_of(id) {
+                view.note_media_dimensions(&url, dimensions);
+            }
         }
         let large = is_large_image_source(&bytes);
         if !large || !self.is_decoding_large_image() {
@@ -4357,12 +4628,12 @@ impl AppHost {
         }
     }
 
-    /// Drops the waiting images of Accounts that are no longer active, then starts on the next one
-    /// unless a large image is still being decoded.
+    /// Drops the waiting images of Accounts that no window shows any more, then starts on the next
+    /// one unless a large image is still being decoded.
     fn decode_next_large_image(&mut self) {
-        let active = self.app_state.active_account.as_ref();
-        self.deferred_large_images
-            .retain(|d| Some(&d.account) == active);
+        let mut deferred = std::mem::take(&mut self.deferred_large_images);
+        deferred.retain(|d| self.is_shown(&d.account));
+        self.deferred_large_images = deferred;
         while !self.is_decoding_large_image()
             && let Some(next) = self.deferred_large_images.pop_front()
         {
@@ -4480,15 +4751,22 @@ impl AppHost {
         }
     }
 
-    /// Moves decoded images into the view, dropping those loaded for an Account that is no
-    /// longer active, and starts on the next large image. Returns whether the view changed.
+    /// Has the views of Account `id` say that the image at `url` cannot be shown.
+    fn image_unavailable(&mut self, id: &AccountId, url: &str) {
+        for view in self.views_of(id) {
+            view.set_media_placeholder(url.to_owned(), MediaPlaceholder::Unavailable);
+        }
+    }
+
+    /// Moves decoded images into the views of their Account, dropping those that no window shows
+    /// any more, and starts on the next large image. Returns whether a view changed.
     fn poll_pending_images(&mut self) -> bool {
         let mut changed = false;
         for pending in std::mem::take(&mut self.pending_images) {
             let error = pending.image.error();
             let failed = error.is_some();
             let ready = pending.image.is_ready();
-            if self.app_state.active_account.as_ref() != Some(&pending.account) {
+            if !self.is_shown(&pending.account) {
                 // Rune may not stop a decode it has started, so a large one counts until it is
                 // done.
                 if pending.large && !failed && !ready {
@@ -4499,16 +4777,19 @@ impl AppHost {
                 if let Some(res) = self.accounts.get_mut(&pending.account) {
                     res.media_failed.insert(pending.url.clone());
                 }
-                self.view
-                    .set_media_placeholder(pending.url, MediaPlaceholder::Unavailable);
+                self.image_unavailable(&pending.account, &pending.url);
                 changed = true;
             } else if ready {
-                let image = pending.image;
-                self.view
-                    .insert_media(pending.url, image.pixels().clone(), image.decoded_bytes());
+                let (url, image) = (pending.url, pending.image);
+                let mut dropped = false;
+                for view in self.views_of(&pending.account) {
+                    let pixels = image.pixels().clone();
+                    view.insert_media(url.clone(), pixels, image.decoded_bytes());
+                    // Making room may have dropped a smaller image that is still on screen.
+                    dropped |= view.wants_dropped_media();
+                }
                 changed = true;
-                // Making room may have dropped a smaller image that is still on screen.
-                if self.view.wants_dropped_media() {
+                if dropped {
                     self.on_media_needed();
                 }
             } else {
@@ -4527,9 +4808,13 @@ impl AppHost {
         if std::mem::replace(&mut self.shut_down, true) && self.runtime.is_none() {
             return;
         }
+        self.in_window(None, Self::remember_place);
+        self.cancel_staging();
+        self.restart_when_idle = false;
+        self.update_schedule.stop();
         self.typing_wakeup.cancel();
         self.presence_wakeup.cancel();
-        self.clear_pending_seen();
+        self.clear_all_pending_seen();
         self.pending_sso = None;
         self.scheme_job_running = false;
         self.update_check_running = false;
@@ -5109,6 +5394,58 @@ mod tests {
             notifier.sent().last().map(|r| r.title.clone()),
             Some("Zune: Direct message".to_owned())
         );
+    }
+
+    /// The reply handler sends an event, and `poll_once` sends the message.
+    #[test]
+    fn a_replied_notification_is_sent_by_its_account() -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let notifier = MemoryNotifier::new();
+        m.host.notifier = Arc::new(notifier.clone());
+        let (a, b) = (m.a.clone(), m.b.clone());
+        m.connect(&b)?;
+        let mut reply = |text: &str, id: &AccountId| {
+            let event = HostEvent::NotificationReplied(NotificationReply {
+                deep_link: format!("piluz://conversation/{}/dm/10,11", id.0),
+                text: text.to_owned(),
+            });
+            m.host.sent_commands.clear();
+            send_event(&m.host.events_tx, &m.host.waker, event);
+            m.host.poll_once();
+            assert_eq!(m.host.app_state.active_account.as_ref(), Some(&a));
+            let sent = m.host.sent_commands.iter();
+            sent.filter_map(|c| match c {
+                SyncCommand::SendReply { request, .. } => Some(request.content.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(reply(" on my way ", &b), ["on my way"]);
+        assert!(notifier.is_empty());
+        assert!(reply("  ", &b).is_empty());
+        assert!(notifier.is_empty());
+        // Account A has no connection.
+        assert!(reply("on my way", &a).is_empty());
+        let shown = notifier.sent().pop().map(|r| (r.title, r.body));
+        let failed = (
+            "Direct message".to_owned(),
+            "Your reply could not be sent.".to_owned(),
+        );
+        assert_eq!(shown, Some(failed));
+        Ok(())
+    }
+
+    #[test]
+    fn notification_replies_are_labelled_in_the_language_of_the_app() {
+        let (mut host, notifier, id) = notify_host();
+        host.view.set_locale("de");
+        host.run_effects(vec![Effect::Notify {
+            account: id,
+            conversation: ConversationKey::channel_topic(ChannelId(5), ""),
+            message_id: MessageId(9),
+        }]);
+        let label = notifier.sent().pop().and_then(|r| r.reply_label);
+        assert_eq!(label.as_deref(), Some("Antworten"));
     }
 
     #[test]
@@ -5867,6 +6204,52 @@ mod tests {
         assert!(host.app_state.accounts.is_empty());
         host.start_runtime(Some(Arc::new(|| {})));
         assert!(host.runtime.is_none());
+    }
+
+    #[test]
+    fn inline_math_that_comes_back_after_a_rest_is_typeset() {
+        let show = |html: &str| {
+            let mut state = zui::demo_app_state();
+            let messages = &mut state.accounts[0].messages;
+            for id in [101, 102, 103, 104, 105] {
+                if let Some(m) = messages.get_mut(MessageId(id)) {
+                    m.body = Arc::new(zrender::parse_zulip_html(html, zui::DEMO_REALM));
+                    m.widget = None;
+                }
+            }
+            zui::PiluzViewState::from_app_state(&state)
+        };
+        let formula = "<p>so <span class=\"katex\"><math><semantics><mi>z</mi>\
+             <annotation encoding=\"application/x-tex\">z_{hold}^2</annotation>\
+             </semantics></math></span> holds</p>";
+        let mut host = AppHost::new_scene();
+        host.view = show(formula);
+        host.poll_once();
+        assert!(host.had_math, "inline math alone keeps the client awake");
+        host.view = show("<p>no formulas</p>");
+        host.poll_once();
+        assert!(!host.had_math);
+
+        host.view = show(formula);
+        host.poll_once();
+        assert!(host.had_math);
+        let env = rune::Env::new(true, 1.0);
+        let mut rt = rune::Runtime::new(host, crate::view, (1100.0, 760.0), env);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let typeset = |rt: &rune::Runtime<AppHost>| {
+            rt.instances()
+                .iter()
+                .any(|q| q.kind() == Some(rune::render::Kind::Image))
+        };
+        while !typeset(&rt) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            rt.update(|host, _| {
+                host.poll_math();
+            });
+            rt.settle_all();
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(typeset(&rt), "the formula stayed as its TeX");
     }
 
     /// A 1x1 PNG.
@@ -7707,12 +8090,18 @@ mod tests {
             }
             let host = &ui.state;
             assert_eq!(host.app_state.active_account.as_ref(), Some(&m.a));
-            let commands = &host.dropped_commands;
+            // The search itself asks both servers.
+            let search = |c: &&SyncCommand| matches!(c, SyncCommand::FetchAllOrgSearch { .. });
+            let dropped = host.dropped_commands.iter();
+            assert_eq!(dropped.clone().filter(search).count(), 2);
+            let commands: Vec<_> = dropped.filter(|c| !search(c)).collect();
             if sends {
                 // The presses and the window's focus do reach the active Account's own message.
-                let read = |c: &SyncCommand| matches!(c, SyncCommand::MarkFlags { flag, .. } if flag == "read");
-                let star = |c: &SyncCommand| matches!(c, SyncCommand::MarkFlags { flag, .. } if flag == "starred");
-                assert!(commands.iter().any(read) && commands.iter().any(star));
+                let marks = |name: &str| {
+                    let mark = |c: &&SyncCommand| matches!(c, SyncCommand::MarkFlags { flag, .. } if flag == name);
+                    commands.iter().any(mark)
+                };
+                assert!(marks("read") && marks("starred"));
             } else {
                 assert!(commands.is_empty(), "{} commands", commands.len());
                 for acct in &host.app_state.accounts {
@@ -7802,6 +8191,160 @@ mod tests {
         Ok(())
     }
 
+    /// Opens the window of the Account `id` as [`AppHost::request_window`] and Rune do.
+    fn open_window(host: &mut AppHost, id: &AccountId) -> String {
+        host.view.pending_new_window = Some(id.clone());
+        assert!(host.poll_once());
+        let key = window_key(id);
+        let requests = host.take_window_requests();
+        assert!(
+            matches!(&requests[..], [WindowRequest::Open { key: k, .. }] if *k == key),
+            "{requests:?}"
+        );
+        key
+    }
+
+    #[test]
+    fn a_window_is_titled_after_its_organization() -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let (a, b) = (m.a.clone(), m.b.clone());
+        let name = |m: &mut MediaHost, id: &AccountId, name: &str| {
+            if let Some(acct) = m.host.app_state.account_mut(id) {
+                acct.realm_name = name.to_owned();
+            }
+        };
+        name(&mut m, &b, "Labs");
+        m.host.view.pending_new_window = Some(b.clone());
+        m.host.poll_once();
+        let open = WindowRequest::Open {
+            key: window_key(&b),
+            title: "Labs - Piluz".to_owned(),
+        };
+        assert_eq!(m.host.take_window_requests(), [open]);
+        name(&mut m, &b, "Research");
+        assert_eq!(
+            m.host.take_new_title(),
+            None,
+            "the main window's title stays"
+        );
+        m.host.enter_window(Some(&window_key(&b)));
+        let title = m.host.take_new_title();
+        assert_eq!(title.as_deref(), Some("Research - Piluz"));
+        assert_eq!(m.host.take_new_title(), None);
+        m.host.leave_window();
+        assert_eq!(m.host.app_state.active_account, Some(a));
+
+        // Nothing opens for an Account that is not there.
+        m.host.request_window(&AccountId("acct-gone".to_owned()));
+        assert!(m.host.take_window_requests().is_empty());
+        assert_eq!(m.host.secondary_windows.len(), 1);
+        Ok(())
+    }
+
+    /// Rune can still run a turn of a window that the host has forgotten.
+    #[test]
+    fn a_window_the_host_forgot_does_not_reach_the_main_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let (a, b) = (m.a.clone(), m.b.clone());
+        m.host.set_window_focused(true);
+        let key = open_window(&mut m.host, &b);
+        m.host.remove_account(b);
+        m.host.enter_window(Some(&key));
+        assert_eq!(m.host.app_state.active_account, None);
+        m.host.set_window_focused(false);
+        m.host.view.pending_actions.push(UiAction::RemoveAccount(a));
+        m.host.poll_once();
+        m.host.window_closed(&key);
+        m.host.leave_window();
+        assert!(m.host.window_focused);
+        assert_eq!(m.host.app_state.accounts.len(), 1);
+        assert_eq!(m.host.app_state.active_account, Some(m.a.clone()));
+        Ok(())
+    }
+
+    #[test]
+    fn images_go_to_the_windows_of_their_account() -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let (a, b, upload) = (m.a.clone(), m.b.clone(), m.upload.clone());
+        m.res(&b).media.put(&upload, PNG)?;
+        let key = open_window(&mut m.host, &b);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let in_second = |host: &mut AppHost| {
+            host.in_window(Some(&key), |host| host.view.media.contains_key(&upload))
+        };
+        while !in_second(&mut m.host) && Instant::now() < deadline {
+            m.host.poll_once();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(in_second(&mut m.host));
+        assert!(m.host.view.media.is_empty(), "the other Account's image");
+
+        m.host.on_signal(
+            a,
+            SyncSignal::MediaFetched {
+                url: upload.clone(),
+                result: Ok(PNG.to_vec()),
+            },
+        );
+        while !m.host.view.media.contains_key(&upload) && Instant::now() < deadline {
+            m.host.poll_once();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(m.host.view.media.contains_key(&upload));
+        Ok(())
+    }
+
+    /// The model runs only the active Account's search again. A second window's is on screen too.
+    #[test]
+    fn a_search_in_a_second_window_follows_events() -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = walrus_host()?;
+        let b = m.b.clone();
+        let leave = UiAction::OpenView(ActiveView::Unread);
+        m.host.view.pending_actions = vec![leave];
+        let key = open_window(&mut m.host, &b);
+        let before = m.host.all_org_searches;
+        let envelope = serde_json::from_value(serde_json::json!({
+            "id": 1, "type": "reaction", "op": "add", "message_id": 7, "user_id": 100,
+            "emoji_name": "tada", "emoji_code": "1f389", "reaction_type": "unicode_emoji"
+        }))?;
+        m.host
+            .events_tx
+            .send(HostEvent::Sync(m.a.clone(), SyncSignal::Event(envelope)))?;
+        assert!(m.host.poll_once());
+        assert_eq!(m.host.all_org_searches, before + 1);
+        let reactions = m.host.in_window(Some(&key), |host| {
+            let rows = &host.view.conversation.messages;
+            rows.iter().map(|r| r.reactions.len()).sum::<usize>()
+        });
+        assert_eq!(reactions, 1);
+        m.host.poll_once();
+        assert_eq!(m.host.all_org_searches, before + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_drops_what_every_window_has_seen() -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let key = open_window(&mut m.host, &m.b.clone());
+        m.host.in_window(Some(&key), |host| {
+            host.set_window_focused(true);
+            host.view.pending_seen_messages.push(MessageId(1));
+            host.on_seen_messages_queued();
+            assert!(host.pending_seen.is_some());
+        });
+        assert!(m.host.pending_seen.is_none());
+        m.host.shutdown();
+        let seen = m
+            .host
+            .in_window(Some(&key), |host| host.pending_seen.is_some());
+        assert!(!seen);
+        // Rune closes the other windows after the host has stopped.
+        m.host.window_closed(&key);
+        assert!(m.host.secondary_windows.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn a_search_left_in_the_same_poll_does_not_run() -> Result<(), Box<dyn std::error::Error>> {
         let mut m = walrus_host()?;
@@ -7827,14 +8370,27 @@ mod tests {
     #[test]
     fn a_cache_that_fails_a_search_is_reported() -> Result<(), Box<dyn std::error::Error>> {
         let mut m = walrus_host()?;
-        let (hits, skipped) = m.host.search_all_orgs("\"walrusword\"");
+        let (hits, skipped) = m.host.search_all_orgs("walrusword", &[]);
         assert_eq!((hits.len(), skipped), (2, Vec::new()));
-        // Not an FTS5 expression, so both stores return an error.
-        let (hits, skipped) = m.host.search_all_orgs("\"unclosed");
-        assert_eq!((hits.len(), skipped), (0, vec![m.a.clone(), m.b.clone()]));
+        // Not found by the query, but asked for by ID. Message 9 is in no cache.
+        m.res(&m.b.clone()).store.upsert_messages(&[StoredMessage {
+            plain_text: "otter".to_owned(),
+            ..walrus(8)
+        }])?;
+        let reread = [8, 7, 9].map(|id| (m.b.clone(), MessageId(id)));
+        let (hits, _) = m.host.search_all_orgs("walrusword", &reread);
+        let found: Vec<_> = hits.iter().map(|h| (&h.account_id, h.message.id)).collect();
+        assert_eq!(
+            found,
+            [
+                (&m.b, MessageId(8)),
+                (&m.b, MessageId(7)),
+                (&m.a, MessageId(7))
+            ]
+        );
         // One that did not open.
         m.host.accounts.remove(&m.b);
-        let (hits, skipped) = m.host.search_all_orgs("\"walrusword\"");
+        let (hits, skipped) = m.host.search_all_orgs("walrusword", &[]);
         assert_eq!((hits.len(), skipped), (1, vec![m.b.clone()]));
         Ok(())
     }

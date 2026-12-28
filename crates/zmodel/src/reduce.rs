@@ -13,14 +13,15 @@ use zapi::{
     ZulipEventEnvelope,
 };
 
+use crate::all_orgs::{self, AllOrgSearch};
 use crate::pages::{HistoryPage, LiveChange, arrivals, replay};
 use crate::state::{conversation_of, custom_realm_icon, normalize_flags};
 use crate::{
     AccountId, AccountState, ActiveView, AppState, AvatarError, AvatarUpdateState, ChannelId,
     ChannelSummary, ConnectionState, ConversationKey, CrossOrgHit, CustomEmoji, DmPreview,
     DraftKey, DraftText, EditMessageState, MessageId, MessageView, OutgoingTypingState, SendState,
-    TopicSummary, TypingEntry, UploadState, UserId, UserPresence, UserSummary, VisibilityPolicy,
-    WidgetView, dm_preview_snippet, parse_search_query,
+    ServerSearch, TopicSummary, TypingEntry, UploadState, UserId, UserPresence, UserSummary,
+    VisibilityPolicy, WidgetView, dm_preview_snippet, parse_search_query,
 };
 
 /// Messages requested per history page: when a Conversation opens, when scrolling back, and
@@ -29,9 +30,6 @@ pub const HISTORY_PAGE: u32 = 50;
 
 /// Messages requested to fill the previews of the Direct Message list.
 const RECENT_DMS_PAGE: u32 = 100;
-
-/// The most results an all-Organizations search shows, over all Accounts.
-pub const ALL_ORGS_SEARCH_LIMIT: usize = 200;
 
 /// User intents raised by the UI. `zui` re-exports this type.
 ///
@@ -464,14 +462,26 @@ pub enum ModelInput {
         query: String,
         messages: Vec<MessageView>,
     },
-    /// The results of an [`Effect::SearchAllOrganizations`], newest first, and the Accounts whose
-    /// cache could not be read. Ignored unless an all-Organizations search for `query` is still
-    /// the active view of `account`.
+    /// The results of an [`Effect::SearchAllOrganizations`] with the same `search` and `reread`,
+    /// and the Accounts whose cache could not be read. Ignored unless `search` is still the one in
+    /// the view of its Account.
     AllOrganizationsSearchLoaded {
-        account: AccountId,
-        query: String,
+        search: AllOrgSearch,
+        reread: Vec<(AccountId, MessageId)>,
         hits: Vec<CrossOrgHit>,
         skipped_accounts: Vec<AccountId>,
+    },
+    /// The answer to an [`Effect::FetchAllOrgSearch`] from the server of `account`. Ignored in the
+    /// same cases as [`ModelInput::AllOrganizationsSearchLoaded`], and when `account` is gone.
+    AllOrgSearchFetched {
+        account: AccountId,
+        search: AllOrgSearch,
+        messages: Vec<MessageDto>,
+    },
+    /// An [`Effect::FetchAllOrgSearch`] failed. The cached results of `account` stay.
+    AllOrgSearchFetchFailed {
+        account: AccountId,
+        search: AllOrgSearch,
     },
     /// The persisted auto-mark-read setting.
     AutoMarkReadLoaded {
@@ -674,12 +684,22 @@ impl fmt::Debug for ModelInput {
                 dbg_struct_arm!(f, LocalSearchLoaded, exhaustive, account, query => "query_len": query.len(), messages => "messages_len": messages.len())
             }
             Self::AllOrganizationsSearchLoaded {
-                account,
-                query,
+                search,
+                reread,
                 hits,
                 skipped_accounts,
             } => {
-                dbg_struct_arm!(f, AllOrganizationsSearchLoaded, exhaustive, account, query => "query_len": query.len(), hits => "hits_len": hits.len(), skipped_accounts => "skipped_accounts_len": skipped_accounts.len())
+                dbg_struct_arm!(f, AllOrganizationsSearchLoaded, exhaustive, search, reread => "reread_len": reread.len(), hits => "hits_len": hits.len(), skipped_accounts => "skipped_accounts_len": skipped_accounts.len())
+            }
+            Self::AllOrgSearchFetched {
+                account,
+                search,
+                messages,
+            } => {
+                dbg_struct_arm!(f, AllOrgSearchFetched, exhaustive, account, search, messages => "messages_len": messages.len())
+            }
+            Self::AllOrgSearchFetchFailed { account, search } => {
+                dbg_struct_arm!(f, AllOrgSearchFetchFailed, exhaustive, account, search)
             }
             Self::AutoMarkReadLoaded { account, enabled } => {
                 dbg_struct_arm!(f, AutoMarkReadLoaded, exhaustive, account, enabled)
@@ -1010,20 +1030,27 @@ pub enum Effect {
         account: AccountId,
         query: GetMessagesQuery,
     },
-    /// Search the local cache with the FTS5 expression `fts_query`; the result comes back as
+    /// Search the local cache for `query`; the result comes back as
     /// [`ModelInput::LocalSearchLoaded`] with the same `query`.
     SearchLocal {
         account: AccountId,
         query: String,
-        fts_query: String,
     },
-    /// Search the local cache of every Account with the FTS5 expression `fts_query`, for the view
-    /// of `account`; the newest [`ALL_ORGS_SEARCH_LIMIT`] matches come back as
-    /// [`ModelInput::AllOrganizationsSearchLoaded`] with the same `query`.
+    /// Search the local cache of every Account for the query of `search`, parsed for each of them;
+    /// the newest [`ALL_ORGS_SEARCH_LIMIT`](crate::ALL_ORGS_SEARCH_LIMIT) matches come back as
+    /// [`ModelInput::AllOrganizationsSearchLoaded`]. The cached messages in `reread` are results
+    /// whether the caches find them or not.
     SearchAllOrganizations {
+        search: AllOrgSearch,
+        reread: Vec<(AccountId, MessageId)>,
+    },
+    /// `GET /messages` on the server of `account`, for an all-Organizations search that can be in
+    /// the view of another Account; the result comes back as [`ModelInput::AllOrgSearchFetched`] or
+    /// [`ModelInput::AllOrgSearchFetchFailed`] with the same `account` and `search`.
+    FetchAllOrgSearch {
         account: AccountId,
-        query: String,
-        fts_query: String,
+        search: AllOrgSearch,
+        request: GetMessagesQuery,
     },
     /// `POST /messages/flags/narrow`; the result comes back as [`ModelInput::FlagsUpdated`]
     /// with `message_ids`, the messages already changed locally.
@@ -1286,19 +1313,18 @@ impl fmt::Debug for Effect {
             Self::FetchRecentDms { account, query } => {
                 dbg_struct_arm!(f, FetchRecentDms, non_exhaustive, account, query => "anchor": &query.anchor, query => "num_before": &query.num_before, query => "num_after": &query.num_after, query => "narrow_len": query.narrow.len())
             }
-            Self::SearchLocal {
-                account,
-                query,
-                fts_query,
-            } => {
-                dbg_struct_arm!(f, SearchLocal, exhaustive, account, query => "query_len": query.len(), fts_query => "fts_query_len": fts_query.len())
+            Self::SearchLocal { account, query } => {
+                dbg_struct_arm!(f, SearchLocal, exhaustive, account, query => "query_len": query.len())
             }
-            Self::SearchAllOrganizations {
+            Self::SearchAllOrganizations { search, reread } => {
+                dbg_struct_arm!(f, SearchAllOrganizations, exhaustive, search, reread => "reread_len": reread.len())
+            }
+            Self::FetchAllOrgSearch {
                 account,
-                query,
-                fts_query,
+                search,
+                request,
             } => {
-                dbg_struct_arm!(f, SearchAllOrganizations, exhaustive, account, query => "query_len": query.len(), fts_query => "fts_query_len": fts_query.len())
+                dbg_struct_arm!(f, FetchAllOrgSearch, non_exhaustive, account, search, request => "anchor": &request.anchor, request => "num_before": &request.num_before, request => "num_after": &request.num_after, request => "narrow_len": request.narrow.len())
             }
             Self::MarkFlagsForNarrow {
                 account,
@@ -1340,6 +1366,13 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
         ModelInput::Server(account, envelope) => {
             let now_ms = state.now_ms;
             let changed = changed_messages(&envelope.event);
+            let was_edited = matches!(
+                &envelope.event,
+                ZulipEvent::UpdateMessage {
+                    rendering_only: false,
+                    ..
+                }
+            );
             let renamed = renamed_user(&envelope.event);
             let flag_change = flag_event_change(&envelope.event);
             if let Some(acct) = state.account_mut(&account) {
@@ -1352,24 +1385,38 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
             if let Some((ids, all, add, flag)) = flag_change {
                 update_flags_in_all_org_hits(state, &account, &ids, all, add, &flag);
             }
+            if was_edited {
+                all_orgs::forget_edited(state, &account, &changed);
+            }
             // Last, so that the searches read the cache after the change reached it.
-            let showing = searches_showing(state, |h| {
-                h.account_id == account && changed.contains(&h.message.id)
-            });
-            refresh_all_org_searches(state, &showing, &mut fx);
+            all_orgs::refresh(
+                state,
+                |h| h.account_id == account && changed.contains(&h.message.id),
+                &mut fx,
+            );
         }
         ModelInput::HistoryLoaded(h) => {
             if let Some(acct) = state.account_mut(&h.account) {
                 history_loaded(acct, h, &mut fx);
             }
-            let showing = searches_showing(state, |h| fx.iter().any(|e| reconciles(e, h)));
-            refresh_all_org_searches(state, &showing, &mut fx);
+            let mut searches = Vec::new();
+            all_orgs::refresh(
+                state,
+                |h| fx.iter().any(|e| reconciles(e, h)),
+                &mut searches,
+            );
+            fx.append(&mut searches);
         }
         ModelInput::QueueReset(q) => {
             let now_ms = state.now_ms;
             if let Some(acct) = state.account_mut(&q.account) {
                 queue_reset(acct, now_ms, &q, &mut fx);
             }
+            // The supervisor dropped its fetches. Events kept the answers current only if the old
+            // queue lived until now.
+            let planned = q.planned_replacement;
+            let lost = |server| !planned || server == ServerSearch::Waiting;
+            all_orgs::server_is_back(state, &q.account, lost, &mut fx);
         }
         ModelInput::TopicsLoaded(t) => {
             if let Some(acct) = state.account_mut(&t.account) {
@@ -1388,10 +1435,15 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
                 let was = std::mem::replace(&mut acct.connection, c.state);
                 if c.state == ConnectionState::Connected && was != c.state {
                     refetch_failed(acct, &mut fx);
+                    all_orgs::server_is_back(state, &c.account, |_| false, &mut fx);
                 }
             }
         }
-        ModelInput::Ui(action) => ui_action(state, action, &mut fx),
+        ModelInput::Ui(action) => {
+            ui_action(state, action, &mut fx);
+            // A new search, or another Account on screen.
+            all_orgs::run_due(state, &mut fx);
+        }
         ModelInput::DraftLoaded(d) => {
             if let Some(acct) = state.account_mut(&d.account)
                 && !d.text.0.is_empty()
@@ -1655,23 +1707,18 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
             }
         }
         ModelInput::AllOrganizationsSearchLoaded {
+            search,
+            reread,
+            hits,
+            skipped_accounts,
+        } => all_orgs::cache_searched(state, &search, hits, reread, skipped_accounts),
+        ModelInput::AllOrgSearchFetched {
             account,
-            query,
-            mut hits,
-            mut skipped_accounts,
-        } => {
-            hits.retain(|h| state.account(&h.account_id).is_some());
-            skipped_accounts.retain(|id| state.account(id).is_some());
-            let view = ActiveView::AllOrganizationsSearch { query };
-            if let Some(acct) = state
-                .account_mut(&account)
-                .filter(|a| a.active_view.as_ref() == Some(&view))
-            {
-                acct.all_org_hits = hits;
-                acct.all_org_skipped = skipped_accounts;
-                acct.all_org_search_stale = false;
-                acct.feed_loading = false;
-            }
+            search,
+            messages,
+        } => all_orgs::server_answered(state, account, &search, messages, &mut fx),
+        ModelInput::AllOrgSearchFetchFailed { account, search } => {
+            all_orgs::server_failed(state, &account, &search, &mut fx);
         }
         ModelInput::AutoMarkReadLoaded { account, enabled } => {
             if let Some(acct) = state.account_mut(&account) {
@@ -1778,6 +1825,8 @@ fn queue_reset(acct: &mut AccountState, now_ms: u64, q: &QueueReset, fx: &mut Ve
     let feed_is_current = !acct.feed_loading && acct.feed_error.is_none() && !acct.search_is_local;
     if let Some(view) = acct.active_view.clone()
         && !(q.planned_replacement && feed_is_current)
+        // Its other Organizations have nothing to do with this queue.
+        && !matches!(view, ActiveView::AllOrganizationsSearch { .. })
     {
         start_feed(acct, view, fx);
     }
@@ -1943,7 +1992,7 @@ fn awaits_feed(acct: &AccountState, view: &ActiveView, generation: u64) -> bool 
 }
 
 /// Applies the events that overtook a page to the page.
-fn replay_over(acct: &AccountState, changes: &[LiveChange], page: &mut Vec<MessageDto>) {
+pub(crate) fn replay_over(acct: &AccountState, changes: &[LiveChange], page: &mut Vec<MessageDto>) {
     replay(changes, page, |id| {
         acct.channels.get(&id).map(|c| c.name.clone())
     });
@@ -3166,6 +3215,35 @@ fn destination(acct: &AccountState, conv: &ConversationKey) -> Option<MessageDes
     }
 }
 
+/// The request that sends `text`, without the whitespace around it, to `conv` with no Draft
+/// involved, as a reply typed into a notification. `None` when the text is blank, the Account is
+/// not connected (sends are online-only, ADR 0003), or it does not know the Channel.
+pub fn reply_request(
+    acct: &AccountState,
+    conv: &ConversationKey,
+    text: &str,
+) -> Option<SendMessageRequest> {
+    let content = text.trim();
+    let known = match conv {
+        ConversationKey::ChannelTopic { channel_id, .. } => acct.channels.contains_key(channel_id),
+        ConversationKey::DirectMessage(users) => !users.is_empty(),
+    };
+    if content.is_empty() || acct.connection != ConnectionState::Connected || !known {
+        return None;
+    }
+    Some(new_message(destination(acct, conv)?, content.to_owned()))
+}
+
+fn new_message(to: MessageDestination, content: String) -> SendMessageRequest {
+    SendMessageRequest {
+        to,
+        content,
+        queue_id: None,
+        local_id: None,
+        read_by_sender: Some(true),
+    }
+}
+
 fn set_typing(acct: &AccountState, conv: &ConversationKey, op: TypingOp, fx: &mut Vec<Effect>) {
     if let Some(to) = destination(acct, conv) {
         fx.push(Effect::SetTyping {
@@ -3285,13 +3363,7 @@ fn send_draft(acct: &mut AccountState, key: DraftKey, fx: &mut Vec<Effect>) {
     fx.push(Effect::SendMessage {
         account: acct.id.clone(),
         key,
-        request: SendMessageRequest {
-            to,
-            content,
-            queue_id: None,
-            local_id: None,
-            read_by_sender: Some(true),
-        },
+        request: new_message(to, content),
     });
     if acct
         .outgoing_typing
@@ -3625,59 +3697,6 @@ fn reconciles(effect: &Effect, hit: &CrossOrgHit) -> bool {
     in_range && hit.account_id == *account && hit.message.conversation == *conversation
 }
 
-/// The Accounts whose all-Organizations search shows a result that `is_changed` picks.
-fn searches_showing(state: &AppState, is_changed: impl Fn(&CrossOrgHit) -> bool) -> Vec<AccountId> {
-    state
-        .accounts
-        .iter()
-        .filter(|a| a.all_org_hits.iter().any(&is_changed))
-        .map(|a| a.id.clone())
-        .collect()
-}
-
-/// Runs the all-Organizations search of the active Account again if it is among `showing`. The
-/// others are off the screen, so theirs run once those Accounts are active again. Call it after
-/// the effects that change the cache, which the search reads.
-fn refresh_all_org_searches(state: &mut AppState, showing: &[AccountId], fx: &mut Vec<Effect>) {
-    let active = state.active_account.as_ref();
-    for acct in &mut state.accounts {
-        if !showing.contains(&acct.id) {
-            continue;
-        }
-        let Some(ActiveView::AllOrganizationsSearch { query }) = &acct.active_view else {
-            continue;
-        };
-        if active == Some(&acct.id) {
-            fx.extend(search_all_organizations(acct, query));
-        } else {
-            acct.all_org_search_stale = true;
-        }
-    }
-}
-
-/// Runs the all-Organizations search of the Account that just became active again, if one of its
-/// results changed while the Account was off the screen.
-fn resume_all_org_search(state: &mut AppState, fx: &mut Vec<Effect>) {
-    let Some(acct) = active_account_mut(state) else {
-        return;
-    };
-    if std::mem::take(&mut acct.all_org_search_stale)
-        && let Some(ActiveView::AllOrganizationsSearch { query }) = &acct.active_view
-    {
-        fx.extend(search_all_organizations(acct, query));
-    }
-}
-
-/// The search of every Account's cache for `query`, or `None` when it has no text to look for.
-fn search_all_organizations(acct: &AccountState, query: &str) -> Option<Effect> {
-    let fts_query = parse_search_query(query, acct).fts_query?;
-    Some(Effect::SearchAllOrganizations {
-        account: acct.id.clone(),
-        query: query.to_owned(),
-        fts_query,
-    })
-}
-
 /// Handles [`UiAction::OpenView`].
 fn open_view(acct: &mut AccountState, view: ActiveView, fx: &mut Vec<Effect>) {
     let view = match view {
@@ -3712,8 +3731,8 @@ fn fetch_feed(acct: &mut AccountState, view: ActiveView, narrow: Vec<NarrowTerm>
 }
 
 /// Empties the feed and requests the first page of `view`. Searches go to the server when
-/// connected and to the local cache otherwise; all-Organizations searches always read the local
-/// caches. Does nothing for Conversations, the selected one of the Inbox included.
+/// connected and to the local cache otherwise; all-Organizations searches wait for
+/// [`all_orgs::run_due`]. Does nothing for Conversations, the selected one of the Inbox included.
 fn start_feed(acct: &mut AccountState, view: ActiveView, fx: &mut Vec<Effect>) {
     acct.all_org_search_stale = false;
     let narrow = match &view {
@@ -3725,27 +3744,23 @@ fn start_feed(acct: &mut AccountState, view: ActiveView, fx: &mut Vec<Effect>) {
         ActiveView::CombinedFeed => Vec::new(),
         ActiveView::Starred => vec![NarrowTerm::is("starred")],
         ActiveView::Mentions => vec![NarrowTerm::is("mentioned")],
-        ActiveView::AllOrganizationsSearch { query } => {
-            let search = search_all_organizations(acct, query);
-            acct.clear_feed(search.is_some());
-            fx.extend(search);
-            return;
-        }
+        ActiveView::AllOrganizationsSearch { .. } => return all_orgs::start(acct),
         ActiveView::Search { query } => {
             let parsed = parse_search_query(query, acct);
             if acct.connection == ConnectionState::Connected {
                 parsed.terms
             } else {
-                acct.clear_feed(parsed.fts_query.is_some());
-                match parsed.fts_query {
-                    Some(fts_query) => fx.push(Effect::SearchLocal {
+                let searches_cache = parsed.searches_cache();
+                acct.clear_feed(searches_cache);
+                if searches_cache {
+                    fx.push(Effect::SearchLocal {
                         account: acct.id.clone(),
                         query: query.clone(),
-                        fts_query,
-                    }),
+                    });
+                } else {
                     // The local search is over before it starts. The server gets the query once
                     // connected, as after any local search.
-                    None => acct.search_is_local = true,
+                    acct.search_is_local = true;
                 }
                 return;
             }
@@ -3946,27 +3961,15 @@ fn widget_action(acct: &mut AccountState, action: UiAction, fx: &mut Vec<Effect>
 
 /// Drops the Account `id` and its messages from every all-Organizations search. When it was the
 /// active one, the Account after it takes its place, or the one before it if it was the last in the
-/// list. A search off the screen that lost results runs again when its Account is active: they may
-/// have kept older ones out. With one Account left, its all-Organizations search becomes an
-/// ordinary one.
+/// list. With one Account left, its all-Organizations search becomes an ordinary one.
 fn remove_account(state: &mut AppState, id: &AccountId, fx: &mut Vec<Effect>) {
     let Some(index) = state.accounts.iter().position(|a| &a.id == id) else {
         return;
     };
     state.accounts.remove(index);
     for acct in &mut state.accounts {
-        let before = acct.all_org_hits.len();
-        acct.all_org_hits.retain(|h| &h.account_id != id);
-        acct.all_org_skipped.retain(|a| a != id);
-        if acct.all_org_hits.len() < before
-            && state.active_account.as_ref() != Some(&acct.id)
-            && matches!(
-                acct.active_view,
-                Some(ActiveView::AllOrganizationsSearch { .. })
-            )
-        {
-            acct.all_org_search_stale = true;
-        }
+        let is_active = state.active_account.as_ref() == Some(&acct.id);
+        all_orgs::forget_account(acct, id, is_active);
     }
     let was_active = state.active_account.as_ref() == Some(id);
     if was_active {
@@ -3980,8 +3983,6 @@ fn remove_account(state: &mut AppState, id: &AccountId, fx: &mut Vec<Effect>) {
         && let Some(ActiveView::AllOrganizationsSearch { query }) = acct.active_view.clone()
     {
         open_view(acct, ActiveView::Search { query }, fx);
-    } else if was_active {
-        resume_all_org_search(state, fx);
     }
 }
 
@@ -3990,7 +3991,6 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
         UiAction::SelectAccount(id) => {
             if state.account(id).is_some() {
                 state.active_account = Some(id.clone());
-                resume_all_org_search(state, fx);
             }
             return;
         }
@@ -5781,6 +5781,48 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_request_needs_text_a_connection_and_a_known_channel() {
+        let mut acct = AccountState::new(AccountId("acct".to_owned()), "https://zune.test");
+        acct.user_id = Some(UserId(1));
+        acct.connection = ConnectionState::Connected;
+        let dm = ConversationKey::direct_message([UserId(1), UserId(2), UserId(3)]);
+        let to = |acct: &AccountState, conv: &ConversationKey, text: &str| {
+            reply_request(acct, conv, text).map(|r| (r.to, r.content))
+        };
+        let direct = MessageDestination::Direct {
+            user_ids: vec![2, 3],
+        };
+        let text = "two\n  lines".to_owned();
+        assert_eq!(
+            to(&acct, &dm, " \ntwo\n  lines\t"),
+            Some((direct, text.clone()))
+        );
+        assert_eq!(to(&acct, &dm, " \n\t"), None);
+
+        assert_eq!(to(&acct, &release(), &text), None, "unknown Channel");
+        acct.channels.insert(
+            ChannelId(9),
+            ChannelSummary {
+                id: ChannelId(9),
+                name: "releases".to_owned(),
+                subscribed: true,
+                muted: false,
+                pinned: false,
+                color: None,
+                description: String::new(),
+                invite_only: false,
+            },
+        );
+        assert_eq!(
+            to(&acct, &release(), &text),
+            Some((release_dest(), text.clone()))
+        );
+        acct.connection = ConnectionState::Connecting;
+        assert_eq!(to(&acct, &release(), &text), None);
+        assert_eq!(to(&acct, &dm, &text), None);
+    }
+
+    #[test]
     fn offline_send_keeps_the_draft_and_fails_at_once() {
         let (mut state, id) = app();
         let key = DraftKey::Conversation(release());
@@ -7152,13 +7194,12 @@ mod tests {
             vec![Effect::SearchLocal {
                 account: acct(&state).id.clone(),
                 query: query.clone(),
-                fts_query: "\"deploy\"".to_owned(),
             }]
         );
         assert!(acct(&state).feed_loading);
 
-        // Operators alone cannot be searched locally.
-        let fx = ui(&mut state, UiAction::Search("is:starred".to_owned()));
+        // The cache knows no email addresses.
+        let fx = ui(&mut state, UiAction::Search("sender:x@y.test".to_owned()));
         assert!(fx.is_empty(), "{fx:?}");
         assert!(!acct(&state).feed_loading);
 
@@ -7839,7 +7880,6 @@ mod tests {
                 Effect::SearchLocal {
                     account: id.clone(),
                     query: "swordfish".to_owned(),
-                    fts_query: "\"swordfish\"".to_owned(),
                 }
             ),
             format!(

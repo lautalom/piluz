@@ -14,17 +14,24 @@ use zmodel::{
 use crate::tests::{frames, runtime};
 use crate::{
     EmojiPickerTarget, PiluzViewState, SignInPrompt, SignInReason, UpdateInstall, UpdateNotice,
-    demo_daily_driver_app_state, demo_write_app_state,
+    UpdateProgress, UpdateStep, demo_daily_driver_app_state, demo_write_app_state,
 };
 
 /// Every step of an [`UpdateNotice`].
-pub(crate) const UPDATE_INSTALLS: [UpdateInstall; 7] = [
+const fn downloading(step: UpdateStep, percent: Option<u8>) -> UpdateInstall {
+    UpdateInstall::Downloading(UpdateProgress { step, percent })
+}
+
+pub(crate) const UPDATE_INSTALLS: [UpdateInstall; 10] = [
     UpdateInstall::Manual,
     UpdateInstall::Available,
-    UpdateInstall::Downloading,
+    downloading(UpdateStep::Downloading, None),
+    downloading(UpdateStep::Downloading, Some(62)),
+    downloading(UpdateStep::Preparing, None),
     UpdateInstall::Ready,
     UpdateInstall::Restarting,
     UpdateInstall::Failed,
+    UpdateInstall::RestartFailed,
     UpdateInstall::RolledBack,
 ];
 
@@ -40,8 +47,11 @@ const CONTROL_ROLES: &[&str] = &[
     "button", "link", "checkbox", "switch", "tab", "menuitem", "radio", "option",
 ];
 
+/// `s` in lower case with single spaces, without the invisible direction isolates that Rune's
+/// own audit ignores too.
 fn words(s: &str) -> String {
-    s.split_whitespace()
+    s.replace(|c| matches!(c, '\u{2066}'..='\u{2069}'), "")
+        .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
@@ -347,6 +357,13 @@ fn channel_menu_open() -> PiluzViewState {
     v
 }
 
+fn frequency_menu_open() -> PiluzViewState {
+    let mut v = PiluzViewState::demo_daily_driver();
+    v.show_settings = true;
+    v.update_frequency_menu = true;
+    v
+}
+
 #[test]
 fn daily_driver_views_pass_the_audit() {
     assert_clean("demo_daily_driver", PiluzViewState::demo_daily_driver());
@@ -376,6 +393,7 @@ fn daily_driver_views_pass_the_audit() {
     );
 
     assert_clean("demo_daily_driver channel menu", channel_menu_open());
+    assert_clean("Settings update frequency menu", frequency_menu_open());
 
     let mut help = PiluzViewState::demo_daily_driver();
     help.show_shortcuts_help = true;
@@ -529,6 +547,7 @@ fn translated_states_pass_the_audit() {
             ("demo_rich open spoiler, images decoded", rich_decoded()),
             ("demo_write autocomplete", PiluzViewState::demo_write()),
             ("demo_daily_driver channel menu", channel_menu_open()),
+            ("Settings update frequency menu", frequency_menu_open()),
             ("demo_write emoji picker", {
                 let mut v = PiluzViewState::demo_write();
                 v.open_emoji_picker(EmojiPickerTarget::Composer);
@@ -622,7 +641,7 @@ fn press_shift_tab(rt: &mut Runtime<PiluzViewState>) {
 }
 
 /// The key path of the focused element, or an empty string.
-fn focused(rt: &Runtime<PiluzViewState>) -> String {
+pub(crate) fn focused(rt: &Runtime<PiluzViewState>) -> String {
     rt.elements()
         .into_iter()
         .find(|e| e.focused && !e.exiting)
@@ -631,7 +650,7 @@ fn focused(rt: &Runtime<PiluzViewState>) -> String {
 }
 
 /// Presses Tab until the element whose key path ends with `key` has focus.
-fn tab_to(rt: &mut Runtime<PiluzViewState>, key: &str) -> bool {
+pub(crate) fn tab_to(rt: &mut Runtime<PiluzViewState>, key: &str) -> bool {
     for _ in 0..200 {
         if focused(rt).ends_with(key) {
             return true;

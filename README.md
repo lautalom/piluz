@@ -68,7 +68,7 @@ mkdir piluz && tar --zstd -xf piluz-<version>-linux-x86_64.tar.zst -C piluz
 ./piluz/bin/piluz --install-linux
 ```
 
-This installs to `~/.local/lib/piluz` and links `~/.local/bin/piluz` to it. When a new release is out, the status bar of that copy offers "Install update". In 0.1.0 the menu entry it creates has no icon. Add `--no-xdg` to leave the entry out. If `~/.local/bin/piluz` is an earlier copy, delete it first. `./piluz/bin/piluz --uninstall-linux` removes the install and keeps your data.
+This installs to `~/.local/lib/piluz` and links `~/.local/bin/piluz` to it. When a new release is out, the status bar of that copy offers "Install update" once you are signed in. One click downloads it and restarts Piluz where you left off. Settings has "Check for updates" and how often Piluz checks by itself. In 0.1.0 the menu entry it creates has no icon. Add `--no-xdg` to leave the entry out. If `~/.local/bin/piluz` is an earlier copy, delete it first. `./piluz/bin/piluz --uninstall-linux` removes the install and keeps your data.
 
 Piluz needs a Vulkan driver, a Secret Service provider such as GNOME Keyring, and the Wayland client and xkbcommon libraries. On Debian and Ubuntu:
 

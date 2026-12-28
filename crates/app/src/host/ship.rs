@@ -3,23 +3,31 @@
 //! The one-time pad, login URLs, callback URLs, and restore tokens handled here never reach
 //! the log or an error message.
 
+use std::cell::Cell;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use url::Url;
 use zapi::{
     ApiError, ExternalAuthMethod, SsoOtp, ZulipClient, build_sso_login_url, is_zulip_sso_callback,
     parse_sso_callback,
 };
+use zmodel::{AvatarUpdateState, UploadState};
 use zplatform::updater::{TransportError, UpdateConfig};
 use zplatform::{
-    PlatformError, RuneUpdater, StoredCredentials, UpdateInfo, Updater, UrlSchemeConsent,
-    UrlSchemeConsentStore,
+    PlatformError, RuneUpdater, StageCancel, StageProgress, StageStep, StoredCredentials,
+    UpdateInfo, Updater, UrlSchemeConsent, UrlSchemeConsentStore,
 };
-use zui::{SsoMethodItem, UpdateInstall, UpdateNotice, UrlSchemeAction, normalize_server_url};
+use zui::{
+    SsoMethodItem, UpdateCheck, UpdateInstall, UpdateNotice, UpdateProgress, UpdateStep,
+    UrlSchemeAction, normalize_server_url,
+};
 
-use super::{AppHost, HostEvent, login_error, open_external, send_event};
+use super::{
+    AppHost, HostEvent, WakeupTimer, current_epoch_ms, login_error, open_external, send_event,
+};
 use crate::update_transport::{ReqwestUpdateTransport, github_release_redirect_hosts};
 use crate::url_scheme::{SchemeOwner, UrlSchemeController};
 use crate::{UPDATE_CHANNEL, resolve_update_notes_url, validate_realm_url};
@@ -53,6 +61,10 @@ const UPDATE_PUBLIC_KEYS: Option<&str> = option_env!("PILUZ_UPDATE_PUBLIC_KEYS")
 const UPDATE_APP: &str = "piluz";
 const UPDATE_ARTIFACT: &str = "desktop";
 const UPDATE_STATE_FILE: &str = "update_state.json";
+/// How long after a failed check a scheduled one is tried again.
+const UPDATE_CHECK_RETRY: Duration = Duration::from_secs(60 * 60);
+/// How often, at the least, the time of the next scheduled check is looked at again.
+const UPDATE_SCHEDULE_CHECK: Duration = Duration::from_secs(60 * 60);
 
 /// A browser sign-in waiting for its `zulip://login` callback. Taken by the first callback
 /// that arrives, whether or not it is valid. Dropping it zeroes the one-time pad.
@@ -108,6 +120,57 @@ pub(super) struct SchemeUpdate {
 pub(super) struct OfferedUpdate {
     info: UpdateInfo,
     can_install: bool,
+}
+
+/// A running [`Updater::stage_update`].
+pub(super) struct Staging {
+    attempt: u64,
+    cancel: StageCancel,
+}
+
+/// When Piluz looks for a release by itself.
+pub(super) struct UpdateSchedule {
+    /// Set by [`AppHost::start_update_checks`].
+    running: bool,
+    /// When a check may follow one that failed.
+    retry_at: Option<Instant>,
+    wakeup: WakeupTimer<Instant>,
+}
+
+impl Default for UpdateSchedule {
+    fn default() -> Self {
+        Self {
+            running: false,
+            retry_at: None,
+            wakeup: WakeupTimer::new(),
+        }
+    }
+}
+
+impl UpdateSchedule {
+    pub(super) fn stop(&mut self) {
+        self.running = false;
+        self.wakeup.cancel();
+    }
+}
+
+fn interrupted() -> PlatformError {
+    PlatformError::Backend("the update was interrupted".to_owned())
+}
+
+/// Only a download has a percent worth showing: unpacking is short, and the check that follows
+/// reports none.
+fn shown_progress(stage: StageProgress) -> UpdateProgress {
+    match stage.step {
+        StageStep::Downloading => UpdateProgress {
+            step: UpdateStep::Downloading,
+            percent: stage.percent(),
+        },
+        StageStep::Unpacking | StageStep::Verifying => UpdateProgress {
+            step: UpdateStep::Preparing,
+            percent: None,
+        },
+    }
 }
 
 /// Text for a failed "Check server", without URLs or server-chosen secrets.
@@ -622,16 +685,57 @@ impl AppHost {
         }
     }
 
-    /// Asks the updater for a newer release in the background. Does nothing without an
-    /// updater or a runtime, in an offline scene, or while a check runs.
-    pub fn trigger_update_check(&mut self) {
-        let (Some(runtime), Some(updater)) = (&self.runtime, self.updater.clone()) else {
-            return;
+    /// Starts looking for releases by itself, as the settings say: whenever 1, 3 or 7 days
+    /// have passed since the last check, which can be now, or never.
+    pub fn start_update_checks(&mut self) {
+        self.update_schedule.running = true;
+        self.run_update_schedule();
+    }
+
+    /// Checks when a check is due, else keeps a timer for it.
+    fn run_update_schedule(&mut self) -> bool {
+        let now = Instant::now();
+        let schedule = &mut self.update_schedule;
+        schedule.wakeup.take_if_due(now);
+        if !schedule.running || self.update_check_running {
+            return false;
+        }
+        let now_unix = current_epoch_ms() / 1000;
+        let Some(secs) = self.settings.secs_until_update_check(now_unix) else {
+            schedule.wakeup.cancel();
+            return false;
         };
-        if self.offline_scene || self.update_check_running {
-            return;
+        let retry = schedule
+            .retry_at
+            .map(|at| at.saturating_duration_since(now));
+        let wait = Duration::from_secs(secs).max(retry.unwrap_or_default());
+        if wait.is_zero() {
+            return self.trigger_update_check();
+        }
+        if !schedule.wakeup.has_pending() {
+            // Capped, because the timer stands still while the computer sleeps.
+            let wait = wait.min(UPDATE_SCHEDULE_CHECK);
+            schedule
+                .wakeup
+                .arm_after(now + wait, wait, self.runtime.as_ref(), &self.waker);
+        }
+        false
+    }
+
+    /// Asks the updater for a newer release in the background, whatever the settings say. Returns
+    /// whether a check runs now. None does without an updater or a runtime or in an offline scene.
+    pub fn trigger_update_check(&mut self) -> bool {
+        let (Some(runtime), Some(updater)) = (&self.runtime, self.updater.clone()) else {
+            return false;
+        };
+        if self.offline_scene {
+            return false;
+        }
+        if self.update_check_running {
+            return true;
         }
         self.update_check_running = true;
+        self.view.update_check = UpdateCheck::Checking;
         let events = self.events_tx.clone();
         let waker = self.waker.clone();
         runtime.spawn(async move {
@@ -646,87 +750,166 @@ impl AppHost {
             let result = done.unwrap_or_else(|_| Err("the check was interrupted".to_owned()));
             send_event(&events, &waker, HostEvent::UpdateChecked(result));
         });
+        true
+    }
+
+    /// Starts the check that the user asked for or that is due. Returns whether the view changed.
+    pub(super) fn drain_update_check(&mut self) -> bool {
+        if !std::mem::take(&mut self.view.pending_update_check) {
+            return self.run_update_schedule();
+        }
+        if !self.trigger_update_check() {
+            self.view.update_check = UpdateCheck::Unavailable;
+        }
+        true
     }
 
     pub(super) fn on_update_checked(&mut self, result: Result<Option<OfferedUpdate>, String>) {
         self.update_check_running = false;
-        match result {
-            Ok(offer) => {
-                tracing::info!(
-                    available = offer.is_some(),
-                    can_install = offer.as_ref().is_some_and(|o| o.can_install),
-                    "checked for updates"
-                );
-                // An install under way keeps its notice.
-                if self.view.available_update.as_ref().is_some_and(|u| {
-                    matches!(
-                        u.install,
-                        UpdateInstall::Downloading
-                            | UpdateInstall::Ready
-                            | UpdateInstall::Restarting
-                    )
-                }) {
-                    return;
-                }
-                self.view.available_update = offer.map(|o| UpdateNotice {
-                    version: o.info.version,
-                    notes_url: o.info.notes_url,
-                    install: if o.info.blocked_after_rollback {
-                        UpdateInstall::RolledBack
-                    } else if o.can_install {
-                        UpdateInstall::Available
-                    } else {
-                        UpdateInstall::Manual
-                    },
-                });
+        let offer = match result {
+            Ok(offer) => offer,
+            Err(reason) => {
+                tracing::warn!(error = %reason, "update check failed");
+                self.view.update_check = UpdateCheck::Failed;
+                self.update_schedule.retry_at = Some(Instant::now() + UPDATE_CHECK_RETRY);
+                return;
             }
-            Err(reason) => tracing::warn!(error = %reason, "update check failed"),
+        };
+        tracing::info!(
+            available = offer.is_some(),
+            can_install = offer.as_ref().is_some_and(|o| o.can_install),
+            "checked for updates"
+        );
+        self.view.update_check = if offer.is_some() {
+            UpdateCheck::Idle
+        } else {
+            UpdateCheck::UpToDate
+        };
+        self.update_schedule.retry_at = None;
+        self.settings.last_update_check_unix = Some(current_epoch_ms() / 1000);
+        self.save_records();
+        // An install under way keeps its notice.
+        if self.view.available_update.as_ref().is_some_and(|u| {
+            matches!(
+                u.install,
+                UpdateInstall::Downloading(_)
+                    | UpdateInstall::Ready
+                    | UpdateInstall::Restarting
+                    | UpdateInstall::RestartFailed
+            )
+        }) {
+            return;
+        }
+        self.view.available_update = offer.map(|o| UpdateNotice {
+            version: o.info.version,
+            notes_url: o.info.notes_url,
+            install: if o.info.blocked_after_rollback {
+                UpdateInstall::RolledBack
+            } else if o.can_install {
+                UpdateInstall::Available
+            } else {
+                UpdateInstall::Manual
+            },
+        });
+    }
+
+    /// Follows clicks on the update notice: downloads the offered release, cancels that, or
+    /// restarts into the downloaded one. Also restarts by itself after a download, once nothing
+    /// would be lost. Returns whether the view changed.
+    pub(super) fn drain_install_update(&mut self) -> bool {
+        let mut changed = std::mem::take(&mut self.view.pending_dismiss_update_error);
+        if changed {
+            self.view.dismiss_update_error();
+        }
+        if std::mem::take(&mut self.view.pending_cancel_update) && self.cancel_staging() {
+            tracing::info!("the update download was cancelled");
+            self.set_install(UpdateInstall::Available);
+            changed = true;
+        }
+        if std::mem::take(&mut self.view.pending_install_update) {
+            changed |= match self.view.available_update.as_ref().map(|u| u.install) {
+                Some(UpdateInstall::Available | UpdateInstall::Failed) => self.stage_update(),
+                Some(UpdateInstall::Ready | UpdateInstall::RestartFailed) => {
+                    self.restart_into_update()
+                }
+                _ => false,
+            };
+        }
+        if self.restart_when_idle && !self.has_unfinished_work() {
+            changed |= self.restart_into_update();
+        }
+        changed
+    }
+
+    fn set_install(&mut self, install: UpdateInstall) {
+        if let Some(notice) = &mut self.view.available_update {
+            notice.install = install;
         }
     }
 
-    /// Downloads the offered release, or restarts into the downloaded one, after a click on the
-    /// update notice. Returns whether it started something.
-    pub(super) fn drain_install_update(&mut self) -> bool {
-        if !std::mem::take(&mut self.view.pending_install_update) {
-            return false;
-        }
+    /// Starts the download. Its steps and its result come back as [`HostEvent`]s.
+    fn stage_update(&mut self) -> bool {
         // An offline scene has no runtime.
         let (Some(runtime), Some(updater)) = (&self.runtime, self.updater.clone()) else {
             return false;
         };
-        let Some(notice) = &mut self.view.available_update else {
-            return false;
-        };
-        let restart = match notice.install {
-            UpdateInstall::Available | UpdateInstall::Failed => false,
-            UpdateInstall::Ready => true,
-            UpdateInstall::Manual
-            | UpdateInstall::Downloading
-            | UpdateInstall::Restarting
-            | UpdateInstall::RolledBack => return false,
-        };
-        notice.install = if restart {
-            UpdateInstall::Restarting
-        } else {
-            UpdateInstall::Downloading
-        };
+        self.staging_attempts += 1;
+        let attempt = self.staging_attempts;
+        let cancel = StageCancel::new();
         let events = self.events_tx.clone();
         let waker = self.waker.clone();
+        let task_cancel = cancel.clone();
         runtime.spawn(async move {
-            let interrupted = || PlatformError::Backend("the update was interrupted".to_owned());
-            let event = if restart {
-                let done = tokio::task::spawn_blocking(move || updater.apply_staged_update());
-                HostEvent::UpdateApplied(done.await.unwrap_or_else(|_| Err(interrupted())))
-            } else {
-                let done = tokio::task::spawn_blocking(move || updater.stage_update());
-                HostEvent::UpdateStaged(done.await.unwrap_or_else(|_| Err(interrupted())))
-            };
-            send_event(&events, &waker, event);
+            let (progress_events, progress_waker) = (events.clone(), waker.clone());
+            let done = tokio::task::spawn_blocking(move || {
+                let last = Cell::new(UpdateProgress::default());
+                updater.stage_update(&task_cancel, &|stage| {
+                    // Reported for every few kilobytes. The notice shows whole percents.
+                    let progress = shown_progress(stage);
+                    if last.replace(progress) != progress {
+                        let event = HostEvent::UpdateProgress { attempt, progress };
+                        send_event(&progress_events, &progress_waker, event);
+                    }
+                })
+            });
+            let result = done.await.unwrap_or_else(|_| Err(interrupted()));
+            send_event(&events, &waker, HostEvent::UpdateStaged { attempt, result });
         });
+        self.staging = Some(Staging { attempt, cancel });
+        self.set_install(UpdateInstall::Downloading(UpdateProgress::default()));
         true
     }
 
-    pub(super) fn on_update_staged(&mut self, result: Result<UpdateInfo, PlatformError>) {
+    /// Stops the download that runs, if any. What it still reports is ignored.
+    pub(super) fn cancel_staging(&mut self) -> bool {
+        let staging = self.staging.take();
+        if let Some(staging) = &staging {
+            staging.cancel.cancel();
+        }
+        staging.is_some()
+    }
+
+    fn is_staging(&self, attempt: u64) -> bool {
+        self.staging.as_ref().is_some_and(|s| s.attempt == attempt)
+    }
+
+    pub(super) fn on_update_progress(&mut self, attempt: u64, progress: UpdateProgress) -> bool {
+        let current = self.is_staging(attempt);
+        if current {
+            self.set_install(UpdateInstall::Downloading(progress));
+        }
+        current
+    }
+
+    pub(super) fn on_update_staged(
+        &mut self,
+        attempt: u64,
+        result: Result<UpdateInfo, PlatformError>,
+    ) -> bool {
+        if !self.is_staging(attempt) {
+            return false;
+        }
+        self.staging = None;
         match result {
             Ok(info) => {
                 tracing::info!("an update is ready to install");
@@ -736,9 +919,49 @@ impl AppHost {
                     notes_url: info.notes_url,
                     install: UpdateInstall::Ready,
                 });
+                self.restart_when_idle = true;
             }
-            Err(reason) => self.fail_update(&reason),
+            Err(reason) => self.fail_update(&reason, UpdateInstall::Failed),
         }
+        true
+    }
+
+    /// Whether a restart now would lose something the user is in the middle of. Drafts are saved,
+    /// but an edit of a sent message, a message or a file on its way, and a sign-in are not.
+    fn has_unfinished_work(&self) -> bool {
+        self.view.login.open
+            || self.pending_sso.is_some()
+            || !self.view.pending_uploads.is_empty()
+            || self
+                .parked_windows()
+                .any(|w| !w.view.pending_uploads.is_empty())
+            || self.app_state.accounts.iter().any(|a| {
+                a.editing.is_some()
+                    || a.send_state.is_sending()
+                    || a.upload_state == UploadState::Uploading
+                    || a.avatar_update_state == AvatarUpdateState::Updating
+            })
+    }
+
+    /// Saves where the user is and starts the downloaded version, which waits for this one to quit.
+    fn restart_into_update(&mut self) -> bool {
+        self.restart_when_idle = false;
+        if self.runtime.is_none() || self.updater.is_none() {
+            return false;
+        }
+        self.remember_place();
+        let (Some(runtime), Some(updater)) = (&self.runtime, self.updater.clone()) else {
+            return false;
+        };
+        let events = self.events_tx.clone();
+        let waker = self.waker.clone();
+        runtime.spawn(async move {
+            let done = tokio::task::spawn_blocking(move || updater.apply_staged_update());
+            let result = done.await.unwrap_or_else(|_| Err(interrupted()));
+            send_event(&events, &waker, HostEvent::UpdateApplied(result));
+        });
+        self.set_install(UpdateInstall::Restarting);
+        true
     }
 
     pub(super) fn on_update_applied(&mut self, result: Result<(), PlatformError>) {
@@ -747,18 +970,24 @@ impl AppHost {
                 tracing::info!("quitting for an update");
                 self.quit_requested = true;
             }
-            Err(reason) => self.fail_update(&reason),
+            Err(reason) => {
+                let still_staged = self.updater.as_ref().is_some_and(|u| u.has_staged_update());
+                let install = if still_staged {
+                    UpdateInstall::RestartFailed
+                } else {
+                    UpdateInstall::Failed
+                };
+                self.fail_update(&reason, install);
+            }
         }
     }
 
-    fn fail_update(&mut self, reason: &PlatformError) {
+    fn fail_update(&mut self, reason: &PlatformError, install: UpdateInstall) {
         tracing::warn!(error = %reason, "could not install the update");
-        if let Some(notice) = &mut self.view.available_update {
-            notice.install = match reason {
-                PlatformError::UpdateRolledBack => UpdateInstall::RolledBack,
-                _ => UpdateInstall::Failed,
-            };
-        }
+        self.set_install(match reason {
+            PlatformError::UpdateRolledBack => UpdateInstall::RolledBack,
+            _ => install,
+        });
     }
 
     /// Whether Piluz has to quit now for the update helper to finish. True once.
@@ -791,6 +1020,11 @@ impl AppHost {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+
+    use zmodel::{AccountId, AccountState};
+    use zplatform::MemoryUpdater;
+    use zstore::{AppSettings, UpdateFrequency, UpdateMode};
+    use zui::SettingsChange;
 
     use super::*;
 
@@ -1043,9 +1277,10 @@ mod tests {
             can_install: true,
         };
         for state in [
-            UpdateInstall::Downloading,
+            UpdateInstall::Downloading(UpdateProgress::default()),
             UpdateInstall::Ready,
             UpdateInstall::Restarting,
+            UpdateInstall::RestartFailed,
         ] {
             host.view.available_update = Some(UpdateNotice {
                 version: "1.2.0".to_owned(),
@@ -1087,6 +1322,381 @@ mod tests {
                 .map(|u| (u.version.as_str(), u.install)),
             Some(("2.0.0", UpdateInstall::Available))
         );
+        Ok(())
+    }
+
+    /// A host that is online for the updater only. Checks are off until a test starts them.
+    fn update_host(settings: AppSettings) -> Result<UpdateHost, Box<dyn std::error::Error>> {
+        let data = tempfile::tempdir()?;
+        settings.save(data.path())?;
+        let mut host = AppHost::new_offline(
+            data.path().to_path_buf(),
+            Arc::new(zplatform::MemorySecretStore::new()),
+        );
+        host.start_runtime(Some(Arc::new(|| {})));
+        let updater = MemoryUpdater::new();
+        updater.set_can_self_update(true);
+        host.set_updater(Arc::new(updater.clone()));
+        Ok(UpdateHost {
+            host,
+            updater,
+            data,
+        })
+    }
+
+    struct UpdateHost {
+        host: AppHost,
+        updater: MemoryUpdater,
+        data: tempfile::TempDir,
+    }
+
+    impl UpdateHost {
+        fn wait(&mut self, what: &str, done: impl Fn(&AppHost) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                self.host.poll_once();
+                if done(&self.host) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "{what}: timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        fn poll_for_a_while(&mut self) {
+            for _ in 0..30 {
+                self.host.poll_once();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        fn install(&self) -> Option<UpdateInstall> {
+            let update = self.host.view.available_update.as_ref();
+            update.map(|u| u.install)
+        }
+
+        /// Signs in, offers version 9.9.9, and clicks the notice.
+        fn click_install(&mut self) -> Result<(), PlatformError> {
+            let id = AccountId("acct-1".to_owned());
+            let account = AccountState::new(id.clone(), "https://chat.zune.test/");
+            self.host.app_state.accounts.push(account);
+            self.host.app_state.active_account = Some(id);
+            self.host.view.login.open = false;
+            self.updater.set_update(Some(offered("9.9.9")))?;
+            self.host.trigger_update_check();
+            self.wait("an offer", |h| h.view.available_update.is_some());
+            self.host.view.pending_install_update = true;
+            Ok(())
+        }
+    }
+
+    fn offered(version: &str) -> UpdateInfo {
+        UpdateInfo {
+            version: version.to_owned(),
+            notes_url: None,
+            blocked_after_rollback: false,
+        }
+    }
+
+    fn unix_now() -> i64 {
+        current_epoch_ms() / 1000
+    }
+
+    #[test]
+    fn checks_run_as_the_settings_say() -> Result<(), Box<dyn std::error::Error>> {
+        const DAY: i64 = 24 * 60 * 60;
+        use UpdateFrequency::{OneDay, SevenDays, ThreeDays};
+        use UpdateMode::{Automatic, Manual};
+        let now = unix_now();
+        for (mode, frequency, last, checks) in [
+            (Automatic, OneDay, None, 1),
+            (Automatic, OneDay, Some(now - DAY / 2), 0),
+            (Automatic, OneDay, Some(now - 2 * DAY), 1),
+            (Automatic, ThreeDays, None, 1),
+            (Automatic, ThreeDays, Some(now - 2 * DAY), 0),
+            (Automatic, ThreeDays, Some(now - 4 * DAY), 1),
+            (Automatic, SevenDays, None, 1),
+            (Automatic, SevenDays, Some(now - 4 * DAY), 0),
+            (Automatic, SevenDays, Some(now - 8 * DAY), 1),
+            (Manual, OneDay, None, 0),
+            (Manual, ThreeDays, Some(now - 4 * DAY), 0),
+            (Manual, SevenDays, None, 0),
+        ] {
+            let what = format!("{mode:?} {frequency:?} {last:?}");
+            let mut u = update_host(AppSettings {
+                update_mode: mode,
+                update_frequency: frequency,
+                last_update_check_unix: last,
+                ..AppSettings::default()
+            })?;
+            u.poll_for_a_while();
+            assert_eq!(u.updater.check_count(), 0, "{what}: not started");
+            u.host.start_update_checks();
+            u.wait("the check", |h| !h.update_check_running);
+            u.poll_for_a_while();
+            assert_eq!(u.updater.check_count(), checks, "{what}");
+            // A timer waits for the next one only where there is one.
+            let pending = u.host.update_schedule.wakeup.has_pending();
+            assert_eq!(pending, mode == Automatic, "{what}");
+            let saved = AppSettings::load(u.data.path())?.last_update_check_unix;
+            if checks == 0 {
+                assert_eq!(saved, last, "{what}");
+            } else {
+                assert!(saved.is_some_and(|at| at >= now), "{what}: {saved:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_change_in_settings_starts_and_stops_the_schedule() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut u = update_host(AppSettings {
+            update_mode: UpdateMode::Manual,
+            ..AppSettings::default()
+        })?;
+        assert!(!u.host.view.automatic_updates);
+        u.host.start_update_checks();
+        u.poll_for_a_while();
+        assert_eq!(u.updater.check_count(), 0);
+        u.host.view.pending_settings = vec![
+            SettingsChange::AutomaticUpdates(true),
+            SettingsChange::UpdateFrequency(zui::UpdateFrequency::ThreeDays),
+        ];
+        u.wait("the overdue check", |h| {
+            h.view.update_check == UpdateCheck::UpToDate
+        });
+        u.poll_for_a_while();
+        assert_eq!(u.updater.check_count(), 1);
+        assert!(u.host.update_schedule.wakeup.has_pending());
+        u.host.view.pending_settings = vec![SettingsChange::AutomaticUpdates(false)];
+        u.host.poll_once();
+        assert!(!u.host.update_schedule.wakeup.has_pending());
+        let saved = AppSettings::load(u.data.path())?;
+        assert_eq!(saved.update_mode, UpdateMode::Manual);
+        assert_eq!(saved.update_frequency, UpdateFrequency::ThreeDays);
+        assert!(saved.last_update_check_unix.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_scheduled_check_is_not_repeated_at_once() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut u = update_host(AppSettings::default())?;
+        u.updater.set_fail_checks(true);
+        u.host.start_update_checks();
+        u.wait("the failure", |h| {
+            h.view.update_check == UpdateCheck::Failed
+        });
+        u.poll_for_a_while();
+        assert_eq!(u.updater.check_count(), 1);
+        assert!(u.host.update_schedule.wakeup.has_pending());
+        assert_eq!(
+            AppSettings::load(u.data.path())?.last_update_check_unix,
+            None
+        );
+
+        u.host.update_schedule.retry_at = Some(Instant::now());
+        u.host.update_schedule.wakeup.cancel();
+        u.updater.set_fail_checks(false);
+        u.wait("the retry", |h| {
+            h.view.update_check == UpdateCheck::UpToDate
+        });
+        assert_eq!(u.updater.check_count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn the_check_button_works_in_manual_mode_and_shows_each_outcome()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut u = update_host(AppSettings {
+            update_mode: UpdateMode::Manual,
+            ..AppSettings::default()
+        })?;
+        u.host.start_update_checks();
+        assert_eq!(u.host.view.update_check, UpdateCheck::Idle);
+        let press = |u: &mut UpdateHost| {
+            u.host.view.pending_update_check = true;
+            assert!(u.host.poll_once(), "drawn again");
+            assert_eq!(u.host.view.update_check, UpdateCheck::Checking);
+            u.wait("the answer", |h| {
+                h.view.update_check != UpdateCheck::Checking
+            });
+        };
+        press(&mut u);
+        assert_eq!(u.host.view.update_check, UpdateCheck::UpToDate);
+        u.updater.set_fail_checks(true);
+        press(&mut u);
+        assert_eq!(u.host.view.update_check, UpdateCheck::Failed);
+        u.updater.set_fail_checks(false);
+        u.updater.set_update(Some(offered("9.9.9")))?;
+        press(&mut u);
+        assert_eq!(u.host.view.update_check, UpdateCheck::Idle);
+        assert_eq!(u.install(), Some(UpdateInstall::Available));
+        assert_eq!(u.updater.check_count(), 3);
+
+        // A build without a release manifest.
+        u.host.updater = None;
+        u.host.view.pending_update_check = true;
+        u.host.poll_once();
+        assert_eq!(u.host.view.update_check, UpdateCheck::Unavailable);
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancelled_download_restarts_nothing() -> Result<(), Box<dyn std::error::Error>> {
+        let mut u = update_host(AppSettings::default())?;
+        u.updater.set_hold_staging(true);
+        u.updater.set_progress(vec![
+            StageProgress {
+                step: StageStep::Downloading,
+                done: 1,
+                total: Some(4),
+            },
+            StageProgress {
+                step: StageStep::Unpacking,
+                done: 1,
+                total: Some(4),
+            },
+        ])?;
+        u.click_install()?;
+        let preparing = UpdateInstall::Downloading(UpdateProgress {
+            step: UpdateStep::Preparing,
+            percent: None,
+        });
+        u.wait("the last step", |h| {
+            h.view.available_update.as_ref().map(|u| u.install) == Some(preparing)
+        });
+        let attempt = u.host.staging_attempts;
+        u.host.view.pending_cancel_update = true;
+        u.host.poll_once();
+        assert_eq!(u.install(), Some(UpdateInstall::Available), "at once");
+        u.poll_for_a_while();
+        assert_eq!(u.install(), Some(UpdateInstall::Available));
+        assert_eq!(u.updater.applied_count(), 0);
+
+        // What the cancelled download still says is not taken for the next one's.
+        u.host.view.pending_install_update = true;
+        u.host.poll_once();
+        assert!(
+            !u.host
+                .on_update_progress(attempt, UpdateProgress::default())
+        );
+        assert!(!u.host.on_update_staged(attempt, Ok(offered("1.0.0"))));
+        assert!(!u.host.restart_when_idle);
+        u.updater.set_hold_staging(false);
+        u.wait("the restart", |h| h.quit_requested);
+        assert_eq!(u.updater.applied_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn the_update_buttons_work_in_another_window() -> Result<(), Box<dyn std::error::Error>> {
+        let mut u = update_host(AppSettings::default())?;
+        u.click_install()?;
+        u.host.view.pending_install_update = false;
+        let id = AccountId("acct-1".to_owned());
+        let key = crate::window_key(&id);
+        u.host.request_window(&id);
+        u.host.poll_once();
+        let shown = |u: &mut UpdateHost| {
+            u.host.in_window(Some(&key), |h| {
+                h.view.available_update.as_ref().map(|u| u.install)
+            })
+        };
+        assert_eq!(shown(&mut u), Some(UpdateInstall::Available));
+
+        u.updater.set_hold_staging(true);
+        u.host
+            .in_window(Some(&key), |h| h.view.pending_install_update = true);
+        u.host.poll_once();
+        assert!(matches!(shown(&mut u), Some(UpdateInstall::Downloading(_))));
+        u.host
+            .in_window(Some(&key), |h| h.view.pending_cancel_update = true);
+        assert!(u.host.poll_once());
+        assert_eq!(u.install(), Some(UpdateInstall::Available));
+        assert_eq!(shown(&mut u), Some(UpdateInstall::Available));
+
+        // An error dismissed there does not come back from the main window.
+        u.host.set_install(UpdateInstall::RestartFailed);
+        u.host.sync_windows();
+        assert_eq!(shown(&mut u), Some(UpdateInstall::RestartFailed));
+        u.host.in_window(Some(&key), |h| {
+            h.view.dismiss_update_error();
+            h.view.pending_dismiss_update_error = true;
+        });
+        assert!(u.host.poll_once());
+        assert_eq!(u.install(), Some(UpdateInstall::Ready));
+        assert_eq!(shown(&mut u), Some(UpdateInstall::Ready));
+
+        u.host
+            .in_window(Some(&key), |h| h.view.pending_update_check = true);
+        u.host.poll_once();
+        assert!(u.host.update_check_running);
+        Ok(())
+    }
+
+    #[test]
+    fn the_restart_waits_for_unfinished_work() -> Result<(), Box<dyn std::error::Error>> {
+        type Change = fn(&mut AppHost);
+        let cases: [(&str, Change, Change); 3] = [
+            (
+                "an upload",
+                |h| h.app_state.accounts[0].upload_state = UploadState::Uploading,
+                |h| h.app_state.accounts[0].upload_state = UploadState::Idle,
+            ),
+            (
+                "a new profile picture",
+                |h| h.app_state.accounts[0].avatar_update_state = AvatarUpdateState::Updating,
+                |h| h.app_state.accounts[0].avatar_update_state = AvatarUpdateState::Idle,
+            ),
+            (
+                "a sign-in",
+                |h| h.view.login.open = true,
+                |h| h.view.login.open = false,
+            ),
+        ];
+        for (what, begin, end) in cases {
+            let mut u = update_host(AppSettings::default())?;
+            u.click_install()?;
+            begin(&mut u.host);
+            u.wait("the download", |h| h.restart_when_idle);
+            u.poll_for_a_while();
+            assert_eq!(u.install(), Some(UpdateInstall::Ready), "{what}");
+            assert_eq!(u.updater.applied_count(), 0, "{what}");
+            end(&mut u.host);
+            u.wait("the restart", |h| h.quit_requested);
+            assert_eq!(u.updater.applied_count(), 1, "{what}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_place_is_saved_before_the_new_version_starts() -> Result<(), Box<dyn std::error::Error>>
+    {
+        /// Reads what is saved when it is applied.
+        struct Reader(std::path::PathBuf, Arc<Mutex<Option<AppSettings>>>);
+        impl Updater for Reader {
+            fn check_for_updates(&self) -> Result<Option<UpdateInfo>, PlatformError> {
+                Ok(None)
+            }
+            fn apply_staged_update(&self) -> Result<(), PlatformError> {
+                let saved = AppSettings::load(&self.0).ok();
+                *self.1.lock().map_err(|_| PlatformError::Poisoned)? = saved;
+                Ok(())
+            }
+        }
+        let mut u = update_host(AppSettings::default())?;
+        u.click_install()?;
+        u.host.view.pending_install_update = false;
+        let seen = Arc::new(Mutex::new(None));
+        u.host.updater = Some(Arc::new(Reader(u.data.path().to_path_buf(), seen.clone())));
+        u.host.set_install(UpdateInstall::Ready);
+        u.host.view.pending_install_update = true;
+        u.wait("the restart", |h| h.quit_requested);
+        let seen = seen.lock().map_err(|_| "poisoned")?.take();
+        let place = seen.and_then(|s| s.last_place).ok_or("no place")?;
+        assert_eq!(place.account.as_str(), "acct-1");
         Ok(())
     }
 }

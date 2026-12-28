@@ -27,6 +27,16 @@ line_icon!(
     r#"<path d="M4.5 6.25L8 9.75L11.5 6.25"/>"#
 );
 line_icon!(
+    COLLAPSE_ALL,
+    "piluz-collapse-all",
+    r#"<path d="M4.5 2.75L8 6.25L11.5 2.75M4.5 13.25L8 9.75L11.5 13.25"/>"#
+);
+line_icon!(
+    EXPAND_ALL,
+    "piluz-expand-all",
+    r#"<path d="M4.5 6.25L8 2.75L11.5 6.25M4.5 9.75L8 13.25L11.5 9.75"/>"#
+);
+line_icon!(
     CHECK,
     "piluz-check",
     r#"<path d="M3.5 8.5L6.5 11.5L12.5 4.75"/>"#
@@ -50,6 +60,11 @@ line_icon!(
     COPY,
     "piluz-copy",
     r#"<rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V4Q10.5 2.5 9 2.5H4Q2.5 2.5 2.5 4V9Q2.5 10.5 4 10.5H5.5"/>"#
+);
+line_icon!(
+    NEW_WINDOW,
+    "piluz-new-window",
+    r#"<path d="M7 3.5H4Q2.5 3.5 2.5 5V12Q2.5 13.5 4 13.5H11Q12.5 13.5 12.5 12V9M9.5 2.5H13.5V6.5M13.5 2.5L7.5 8.5"/>"#
 );
 line_icon!(
     PENCIL,

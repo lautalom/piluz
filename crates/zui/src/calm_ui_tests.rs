@@ -1,12 +1,17 @@
 //! The Organization switcher, the Channel menu, the message actions that show on demand, and the
 //! status bar that is drawn only while something is wrong.
 
-use rune::{Key, KeyEvent, Mods, Runtime};
+use rune::{Key, KeyEvent, Mods, Runtime, TextEdit};
 use zmodel::{AccountId, ChannelId, ConnectionState, UiAction};
 
-use crate::layout_tests::{NARROW, SHORT, TILED, element, press, settle, sized, within};
+use crate::layout_tests::{
+    NARROW, SHORT, TILED, assert_apart, assert_audit_clean, element, press, settle, sized, within,
+};
 use crate::tests::{frames, runtime, tap};
-use crate::{PiluzViewState, SignInPrompt, SignInReason, UpdateInstall, UpdateNotice};
+use crate::{
+    PiluzViewState, SettingsChange, SignInPrompt, SignInReason, UpdateFrequency, UpdateInstall,
+    UpdateNotice, supported_locales,
+};
 
 type Window = Runtime<PiluzViewState>;
 
@@ -146,6 +151,130 @@ fn arrows_and_j_k_move_through_the_switcher_and_a_number_switches() {
 }
 
 #[test]
+fn the_button_beside_an_organization_asks_for_a_window() {
+    let labs = AccountId("labs".to_owned());
+    let mut rt = daily();
+    rt.click("org-switcher-trigger");
+    settle(&mut rt);
+    let button = element(&rt, "org-switcher-new-window-labs");
+    assert_eq!(button.rect[2..], [24.0, 24.0]);
+    assert!(!button.path.contains("org-switcher-org-labs"), "a sibling");
+    rt.state.pending_actions.clear();
+    rt.click("org-switcher-new-window-labs");
+    frames(&mut rt, 3);
+    assert_eq!(rt.state.pending_new_window, Some(labs.clone()));
+    assert!(!rt.state.show_org_switcher);
+    assert!(rt.state.pending_actions.is_empty(), "it switches nothing");
+
+    // With the keyboard: Tab goes on to the button, and the arrows leave it for the next row.
+    rt.state.pending_new_window = None;
+    chord(&mut rt, 'o', true);
+    let at = |rt: &Window, key: &str| {
+        let at = focused(rt);
+        assert!(at.ends_with(key), "{at} is not {key}");
+    };
+    at(&rt, "org-switcher-org-demo");
+    press(&mut rt, Key::Tab);
+    at(&rt, "org-switcher-new-window-demo");
+    press(&mut rt, Key::Down);
+    at(&rt, "org-switcher-org-labs");
+    press(&mut rt, Key::Tab);
+    at(&rt, "org-switcher-new-window-labs");
+    press(&mut rt, Key::Up);
+    at(&rt, "org-switcher-org-demo");
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Enter);
+    frames(&mut rt, 3);
+    assert_eq!(rt.state.pending_new_window.take(), Some(labs));
+    assert!(!rt.state.show_org_switcher);
+
+    chord(&mut rt, 'o', true);
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Escape);
+    frames(&mut rt, 3);
+    assert!(!rt.state.show_org_switcher);
+    at(&rt, "org-switcher-trigger");
+    assert_eq!(rt.state.pending_new_window, None);
+}
+
+#[test]
+fn one_organization_alone_has_no_window_button() {
+    let mut v = PiluzViewState::demo_daily_driver();
+    v.organizations.truncate(1);
+    let mut rt = runtime(v);
+    rt.click("org-switcher-trigger");
+    frames(&mut rt, 3);
+    assert!(shown(&rt, "org-switcher-org-demo"));
+    assert!(!shown(&rt, "org-switcher-new-window-demo"));
+}
+
+#[test]
+fn the_window_buttons_fit_and_are_named_in_every_locale() {
+    for locale in supported_locales() {
+        let mut v = PiluzViewState::demo_daily_driver();
+        v.set_locale(locale);
+        let mut rt = sized(v, NARROW);
+        chord(&mut rt, 'o', true);
+        settle(&mut rt);
+        let list = element(&rt, "org-switcher/orgs").rect;
+        let mut labels = Vec::new();
+        for org in rt.state.organizations.clone() {
+            let id = &org.account_id;
+            let (choose, open) = (
+                format!("org-switcher-org-{id}"),
+                format!("org-switcher-new-window-{id}"),
+            );
+            assert_apart(&rt, locale, list, &[&choose, &open]);
+            let label = element(&rt, &open).label.unwrap_or_default();
+            assert!(label.contains(&org.name), "{locale}: {label}");
+            labels.push(label);
+        }
+        labels.dedup();
+        assert_eq!(labels.len(), 2, "{locale}: {labels:?}");
+        assert_audit_clean(&rt, locale);
+    }
+}
+
+#[test]
+fn another_window_starts_with_the_settings_and_hands_back_what_it_changes() {
+    let mut main = PiluzViewState::demo_daily_driver();
+    main.set_locale("de");
+    main.notifications_muted = true;
+    main.sidebar_width = Some(300);
+    main.show_settings = true;
+    let mut other = main.for_new_window();
+    assert_eq!(other.effective_locale(), "de");
+    assert!(other.notifications_muted && !other.show_settings);
+    assert_eq!(other.sidebar_width, Some(300));
+
+    let change = SettingsChange::SidebarWidth(Some(250));
+    other.pending_settings.push(change.clone());
+    other.pending_open_update = true;
+    other.pending_cancel_update = true;
+    other.pending_update_check = true;
+    other.pending_dismiss_update_error = true;
+    assert!(!other.hand_over_to_main(&mut main));
+    assert!(main.pending_cancel_update && !other.pending_cancel_update);
+    assert!(main.pending_update_check && !other.pending_update_check);
+    assert!(main.pending_dismiss_update_error && !other.pending_dismiss_update_error);
+    assert_eq!(main.pending_settings, [change]);
+    assert!(other.pending_settings.is_empty());
+    assert!(main.pending_open_update && !other.pending_open_update);
+
+    // The form opens in the main window, but not over a sign-in that is under way there.
+    other.open_login();
+    assert!(other.hand_over_to_main(&mut main));
+    assert!(main.login.open && !other.login.open);
+    main.login.submitting = true;
+    main.login.email = TextEdit::new("me@zune.test");
+    other.open_login();
+    assert!(other.hand_over_to_main(&mut main));
+    assert_eq!(main.login.email.text, "me@zune.test");
+    assert!(main.login.submitting && !other.login.open);
+}
+
+#[test]
 fn the_dot_says_only_that_another_organization_has_unread_messages() {
     let mut v = PiluzViewState::demo_daily_driver();
     assert!(v.organizations.iter().any(|o| !o.active && o.unread > 0));
@@ -227,6 +356,128 @@ fn the_channel_menu_offers_what_applies_under_its_own_button() {
         click_outside(&mut rt);
         assert_eq!(rt.state.channel_menu, None);
     }
+}
+
+/// Settings, with the menu of the update frequency open in it.
+fn frequency_menu() -> Window {
+    let mut v = PiluzViewState::demo_daily_driver();
+    v.show_settings = true;
+    let mut rt = runtime(v);
+    open_frequency_menu(&mut rt);
+    rt
+}
+
+fn open_frequency_menu(rt: &mut Window) {
+    rt.click("update-frequency");
+    frames(rt, 3);
+    assert!(shown(rt, "update-frequency-menu"));
+}
+
+#[test]
+fn the_update_frequency_is_a_menu_of_three_intervals() {
+    let mut rt = frequency_menu();
+    let rows: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.role == "menuitemradio")
+        .filter_map(|e| e.label)
+        .collect();
+    assert_eq!(rows, ["1 day", "3 days", "7 days"]);
+    let button = element(&rt, "update-frequency");
+    assert_eq!(button.role, "button");
+    assert_eq!(button.label.as_deref(), Some("1 day, How often to check"));
+    assert_eq!(button.expanded, Some(true));
+    let menu = element(&rt, "update-frequency-menu");
+    assert_eq!(menu.role, "menu");
+    let (above, below) = (button.rect[1] - 4.0, button.rect[1] + button.rect[3] + 4.0);
+    let [_, top, _, height] = menu.rect;
+    assert!(
+        top == below || (top + height - above).abs() < 0.5,
+        "{:?} {:?}",
+        menu.rect,
+        button.rect
+    );
+
+    rt.click("updates-three-days");
+    frames(&mut rt, 3);
+    assert!(!shown(&rt, "update-frequency-menu"));
+    assert!(rt.state.show_settings);
+    let button = element(&rt, "update-frequency");
+    assert_eq!(button.label.as_deref(), Some("3 days, How often to check"));
+    assert_eq!(button.expanded, Some(false));
+    assert_eq!(
+        element(&rt, "update-frequency/name").text.as_deref(),
+        Some("3 days")
+    );
+    assert_eq!(
+        rt.state.pending_settings,
+        [SettingsChange::UpdateFrequency(UpdateFrequency::ThreeDays)]
+    );
+
+    // The menu opens at the value in use.
+    open_frequency_menu(&mut rt);
+    let at = focused(&rt);
+    assert!(at.ends_with("updates-three-days"), "{at}");
+    assert!(shown(&rt, "updates-three-days/check"));
+    assert!(!shown(&rt, "updates-one-day/check"));
+}
+
+#[test]
+fn the_keyboard_picks_an_update_frequency() {
+    let mut rt = frequency_menu();
+    for (key, row) in [
+        (Key::Down, "updates-three-days"),
+        (Key::Down, "updates-seven-days"),
+        (Key::Down, "updates-one-day"),
+        (Key::Up, "updates-seven-days"),
+    ] {
+        press(&mut rt, key);
+        frames(&mut rt, 2);
+        let at = focused(&rt);
+        assert!(at.ends_with(row), "{at}, not {row}");
+    }
+    assert!(rt.state.pending_settings.is_empty(), "moving picks nothing");
+    press(&mut rt, Key::Enter);
+    frames(&mut rt, 3);
+    assert_eq!(rt.state.update_frequency, UpdateFrequency::SevenDays);
+    assert!(rt.state.show_settings && !rt.state.update_frequency_menu);
+    let at = focused(&rt);
+    assert!(at.ends_with("update-frequency"), "{at}");
+}
+
+#[test]
+fn closing_the_update_frequency_menu_leaves_settings_open() {
+    let mut rt = frequency_menu();
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Escape);
+    frames(&mut rt, 3);
+    assert!(!shown(&rt, "update-frequency-menu"));
+    assert!(rt.state.show_settings, "one Escape closes one thing");
+    let at = focused(&rt);
+    assert!(at.ends_with("update-frequency"), "{at}");
+
+    open_frequency_menu(&mut rt);
+    click_outside(&mut rt);
+    assert!(!rt.state.update_frequency_menu);
+    assert!(rt.state.show_settings);
+    assert!(rt.state.pending_settings.is_empty());
+    assert_eq!(rt.state.update_frequency, UpdateFrequency::OneDay);
+
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.show_settings);
+}
+
+#[test]
+fn the_update_frequency_menu_closes_with_settings() {
+    let mut rt = frequency_menu();
+    // Another Organization closes every dialog.
+    chord(&mut rt, '2', false);
+    assert!(!rt.state.show_settings && !rt.state.update_frequency_menu);
+    assert!(!shown(&rt, "update-frequency-menu"));
+    rt.click("open-settings");
+    frames(&mut rt, 3);
+    assert!(shown(&rt, "update-frequency"));
+    assert!(!shown(&rt, "update-frequency-menu"));
 }
 
 #[test]

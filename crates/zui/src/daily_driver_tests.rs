@@ -17,7 +17,8 @@ use crate::tests::frames;
 use crate::theme::dark;
 use crate::{
     ChannelBrowserState, DmPickerState, PiluzViewState, SIDEBAR_TOPIC_PREVIEW, SettingsChange,
-    UpdateInstall, UpdateNotice, UrlSchemeAction, demo_channels_app_state, supported_locales,
+    UpdateFrequency, UpdateInstall, UpdateNotice, UrlSchemeAction, demo_channels_app_state,
+    supported_locales,
 };
 
 type Window = Runtime<PiluzViewState>;
@@ -29,18 +30,18 @@ const LEADS: ChannelId = ChannelId(23);
 const EVENTS: ChannelId = ChannelId(24);
 const INTERNE: ChannelId = ChannelId(25);
 /// Room for the whole sidebar.
-const TALL: (f32, f32) = (1024.0, 1600.0);
+pub(crate) const TALL: (f32, f32) = (1024.0, 1600.0);
 
-fn view_of(app: &AppState) -> PiluzViewState {
+pub(crate) fn view_of(app: &AppState) -> PiluzViewState {
     PiluzViewState::from_app_state(app)
 }
 
-fn topic(channel: ChannelId, name: &str) -> ConversationKey {
+pub(crate) fn topic(channel: ChannelId, name: &str) -> ConversationKey {
     ConversationKey::channel_topic(channel, name)
 }
 
 /// The names of the Topics drawn under Channel `id`, top first.
-fn topics(rt: &Window, id: ChannelId) -> Vec<String> {
+pub(crate) fn topics(rt: &Window, id: ChannelId) -> Vec<String> {
     let channel = format!("/channel-{}/topic-", id.0);
     rt.elements()
         .into_iter()
@@ -50,7 +51,7 @@ fn topics(rt: &Window, id: ChannelId) -> Vec<String> {
 }
 
 /// The Channels drawn in the sidebar, top first.
-fn channels(rt: &Window) -> Vec<u64> {
+pub(crate) fn channels(rt: &Window) -> Vec<u64> {
     rt.elements()
         .into_iter()
         .filter(|e| !e.exiting && e.path.contains("/sidebar-lists/"))
@@ -58,17 +59,17 @@ fn channels(rt: &Window) -> Vec<u64> {
         .collect()
 }
 
-fn has(rt: &Window, suffix: &str) -> bool {
+pub(crate) fn has(rt: &Window, suffix: &str) -> bool {
     rt.elements()
         .iter()
         .any(|e| !e.exiting && e.path.ends_with(suffix))
 }
 
-fn text_of(rt: &Window, suffix: &str) -> String {
+pub(crate) fn text_of(rt: &Window, suffix: &str) -> String {
     element(rt, suffix).text.unwrap_or_default()
 }
 
-fn click(rt: &mut Window, suffix: &str) {
+pub(crate) fn click(rt: &mut Window, suffix: &str) {
     rt.click(suffix);
     settle(rt);
 }
@@ -85,12 +86,12 @@ fn copied(board: &rune::clipboard::MemoryClipboard) -> Option<String> {
     board.text().map(|text| text.to_string())
 }
 
-fn filter(rt: &mut Window, query: &str) {
+pub(crate) fn filter(rt: &mut Window, query: &str) {
     rt.state.sidebar_channel_filter = TextEdit::new(query);
     settle(rt);
 }
 
-fn sync(rt: &mut Window, app: &AppState) {
+pub(crate) fn sync(rt: &mut Window, app: &AppState) {
     let app = app.clone();
     rt.update(move |s, _| s.sync_from_app_state(&app));
     settle(rt);
@@ -114,7 +115,7 @@ fn click_in_message(rt: &mut Window, row: &str, key: &str) {
 }
 
 /// `f` on every locale, on several threads.
-fn in_every_locale(f: impl Fn(&'static str) + Sync) {
+pub(crate) fn in_every_locale(f: impl Fn(&'static str) + Sync) {
     let locales = supported_locales();
     std::thread::scope(|scope| {
         for part in locales.chunks(locales.len().div_ceil(6)) {
@@ -123,7 +124,7 @@ fn in_every_locale(f: impl Fn(&'static str) + Sync) {
     });
 }
 
-fn in_locale(app: &AppState, locale: &str) -> PiluzViewState {
+pub(crate) fn in_locale(app: &AppState, locale: &str) -> PiluzViewState {
     let mut v = view_of(app);
     v.set_locale(locale);
     v.sync_from_app_state(app);
@@ -287,15 +288,15 @@ fn a_broad_filter_lists_five_topics_per_channel_until_asked_for_all() {
     // Far above what they take, for a busy machine.
     assert!(keys.as_secs() < 3 && redraws.as_secs() < 3);
 
-    // The Channel holds 50 Topics, of which 33 match.
+    // The Channel has 75 Topics, of which 50 match.
     let more = "channel-100/show-all-topics";
     assert_eq!(
         text_of(&rt, &format!("{more}/text")),
-        "Show all topics (33)"
+        "Show all topics (50)"
     );
     click(&mut rt, more);
-    assert_eq!(topics(&rt, ids[0]).len(), 33);
-    assert_eq!(rows(&rt), 5 * 50 + 1 + 28, "only that Channel's");
+    assert_eq!(topics(&rt, ids[0]).len(), 50);
+    assert_eq!(rows(&rt), 5 * 50 + 1 + 45, "only that Channel's");
     click(&mut rt, "channel-100/show-fewer-topics");
     assert_eq!(topics(&rt, ids[0]), first);
     // A collapsed Channel lists what the filter finds, with the same limit.
@@ -1216,6 +1217,50 @@ fn settings_fit_in_every_locale() {
             }
             let last = element(&rt, "settings-shortcuts").rect;
             assert!(within(last, body), "{what}: {last:?} in {body:?}");
+        }
+    });
+}
+
+#[test]
+fn the_update_frequency_menu_fits_in_every_locale() {
+    let app = demo_channels_app_state();
+    in_every_locale(|locale| {
+        for size in [SHORT, TILED] {
+            for frequency in [
+                UpdateFrequency::OneDay,
+                UpdateFrequency::ThreeDays,
+                UpdateFrequency::SevenDays,
+            ] {
+                let what = format!("{size:?} {locale} {frequency:?}");
+                let mut v = in_locale(&app, locale);
+                v.show_settings = true;
+                v.update_frequency = frequency;
+                let mut rt = sized(v, size);
+                // Down to the button, which is then at the bottom of the dialog.
+                let body = element(&rt, "settings-body").rect;
+                let (x, y) = (body[0] + body[2] / 2.0, body[1] + body[3] / 2.0);
+                rt.pointer_move(x, y);
+                for _ in 0..40 {
+                    if within(element(&rt, "update-frequency").rect, body) {
+                        break;
+                    }
+                    rt.wheel(x, y, -20.0);
+                    frames(&mut rt, 2);
+                }
+                let button = element(&rt, "update-frequency").rect;
+                assert!(within(button, body), "{what}: {button:?} in {body:?}");
+                click(&mut rt, "update-frequency");
+                let menu = element(&rt, "update-frequency-menu").rect;
+                assert!(within(menu, [0.0, 0.0, size.0, size.1]), "{what}: {menu:?}");
+                assert_inside(&rt, &what, "update-frequency-menu", &["/text"]);
+                assert_inside(
+                    &rt,
+                    &what,
+                    "settings-backdrop/settings",
+                    &["/hint", "/name"],
+                );
+                assert_audit_clean(&rt, &what);
+            }
         }
     });
 }

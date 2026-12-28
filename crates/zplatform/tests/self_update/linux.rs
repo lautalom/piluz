@@ -1,5 +1,6 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
@@ -17,7 +18,7 @@ use rune_update::packaging::manifest::{
 };
 use serde_json::{Value, json};
 use zplatform::updater::{HttpRequest, HttpResponse, Transport, TransportError};
-use zplatform::{InstallOverride, RuneUpdater, UpdateConfig, Updater};
+use zplatform::{InstallOverride, RuneUpdater, StageCancel, StageStep, UpdateConfig, Updater};
 
 /// Holds the settings of the child that plays the running old version, as JSON.
 const OLD_VERSION_ENV: &str = "PILUZ_SELF_UPDATE_TEST";
@@ -37,8 +38,12 @@ pub fn main() {
         run_old_version(&settings);
         return;
     }
-    let cases: [Case; 19] = [
+    let cases: [Case; 20] = [
         ("installs_a_signed_release", installs_a_signed_release),
+        (
+            "a_cancelled_download_installs_nothing",
+            a_cancelled_download_installs_nothing,
+        ),
         (
             "refuses_an_untrusted_signature",
             refuses_an_untrusted_signature,
@@ -145,7 +150,22 @@ fn run_old_version(settings: &OsString) {
     let offer = can.then(|| updater.check_for_updates());
     let can_install_offer = matches!(offer, Some(Ok(_))) && updater.can_self_update();
     let offered = offer.and_then(Result::ok).flatten();
-    let staged = updater.stage_update().map(|info| info.version);
+    let cancelled = (settings["cancel_first"] == true).then(|| {
+        let cancel = StageCancel::new();
+        let result = updater.stage_update(&cancel, &|_| cancel.cancel());
+        assert!(!updater.has_staged_update());
+        result.map_err(|e| e.to_string())
+    });
+    let progress = RefCell::new(Vec::new());
+    let staged = updater
+        .stage_update(&StageCancel::new(), &|p| progress.borrow_mut().push(p))
+        .map(|info| info.version);
+    assert_eq!(updater.has_staged_update(), staged.is_ok());
+    let progress = progress.into_inner();
+    let mut steps: Vec<_> = progress.iter().map(|p| format!("{:?}", p.step)).collect();
+    steps.dedup();
+    let download = progress.iter().filter(|p| p.step == StageStep::Downloading);
+    let percents: Vec<_> = download.map(|p| p.percent()).collect();
     if let Some(path) = settings["append_to_staged"].as_str() {
         let updates = PathBuf::from(text("state_path")).with_file_name("updates");
         let ready = fs::read_dir(updates).unwrap().flatten().map(|e| e.path());
@@ -164,10 +184,10 @@ fn run_old_version(settings: &OsString) {
         .then(|| updater.check_for_updates().ok().flatten())
         .flatten();
     // A failed apply that dropped the release leaves nothing to apply again.
-    let retry = applied
-        .as_ref()
-        .is_some_and(Result::is_err)
-        .then(|| updater.stage_update().map_err(|e| e.to_string()));
+    let retry = applied.as_ref().is_some_and(Result::is_err).then(|| {
+        let staged = updater.stage_update(&StageCancel::new(), &|_| ());
+        staged.map_err(|e| e.to_string())
+    });
     println!(
         "{}",
         json!({
@@ -181,6 +201,11 @@ fn run_old_version(settings: &OsString) {
             "applied": matches!(applied, Some(Ok(()))),
             "apply_error": applied.and_then(Result::err),
             "retry_error": retry.and_then(Result::err),
+            "cancel_error": cancelled.and_then(Result::err),
+            "steps": steps,
+            "percent": percents.last(),
+            // Not when a second target is tried after a changed archive.
+            "percent_only_rises": percents.is_sorted(),
         })
     );
 }
@@ -304,6 +329,8 @@ struct Bench {
     env: Vec<(&'static str, String)>,
     /// A staged file to change before the update is applied.
     append_to_staged: Option<&'static str>,
+    /// Cancel a download before the one that is kept.
+    cancel_first: bool,
 }
 
 /// A path and its body.
@@ -402,6 +429,7 @@ impl Bench {
             key: generate_keypair().unwrap(),
             env: Vec::new(),
             append_to_staged: None,
+            cancel_first: false,
         }
     }
 
@@ -487,6 +515,7 @@ impl Bench {
             "state_path": self.state_path(),
             "exe": exe,
             "append_to_staged": self.append_to_staged,
+            "cancel_first": self.cancel_first,
         });
         let output = Command::new(program)
             .env_clear()
@@ -584,6 +613,25 @@ fn assert_stage_error(result: &Value, expected: &str) {
     assert_eq!(result["applied"], false, "{result}");
     let error = result["stage_error"].as_str().unwrap();
     assert!(error.contains(expected), "{error}");
+}
+
+fn a_cancelled_download_installs_nothing(mocks: &Mocks) {
+    let mut bench = Bench::new(mocks);
+    bench.publish(mocks, "new", 7);
+    bench.cancel_first = true;
+    let old = bench.run_old_version();
+    assert_eq!(old["cancel_error"], "update cancelled");
+    // The next click starts over and shows how far it has come.
+    assert_eq!(old["staged"], "0.2.0", "{old}");
+    assert_eq!(
+        old["steps"],
+        json!(["Downloading", "Unpacking", "Verifying"])
+    );
+    assert_eq!(old["percent"], 100);
+    assert_eq!(old["percent_only_rises"], true);
+    assert_eq!(old["applied"], true, "{old}");
+    assert!(bench.helper_result());
+    assert_eq!(bench.installed_banner(), NEW);
 }
 
 fn installs_a_signed_release(mocks: &Mocks) {

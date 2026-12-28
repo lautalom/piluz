@@ -168,6 +168,39 @@ fn matches_of_every_organization_come_merged_by_time() {
 }
 
 #[test]
+fn operators_filter_the_caches_with_and_without_words() {
+    let mut o = two_orgs();
+    for (query, expected) in [
+        ("topic:plans", vec![("bravo", 3), ("bravo", 2)]),
+        ("-topic:plans walrusword", vec![("alpha", 3), ("alpha", 1)]),
+        ("-walrusword", vec![("bravo", 1), ("alpha", 2)]),
+        ("is:unread", vec![]),
+        ("from:\"mock friend\" four", vec![("bravo", 3)]),
+        // Only a server knows addresses, so the filter is ignored.
+        ("four sender:x@zune.test", vec![("bravo", 3)]),
+        ("sender:x@zune.test", vec![]),
+    ] {
+        let all = UiAction::SearchAllOrganizations(query.to_owned());
+        act(&mut o.host, all);
+        assert_eq!(hits(&o.host), owned(&expected), "{query}");
+        let view = &o.host.view;
+        assert_eq!(
+            view.search_ignored_operators,
+            query.contains('@'),
+            "{query}"
+        );
+        assert_eq!(view.search_needs_server, query.starts_with("sender:x@"));
+
+        act(&mut o.host, UiAction::Search(query.to_owned()));
+        let active = o.host.app_state.active();
+        let found = active.map(|a| a.feed_messages.iter().rev().map(|m| m.id.0).collect());
+        let own = expected.iter().filter(|(account, _)| *account == "alpha");
+        let own: Vec<_> = own.map(|(_, id)| *id).collect();
+        assert_eq!(found, Some(own), "{query}");
+    }
+}
+
+#[test]
 fn equal_times_are_ordered_by_message_then_account() {
     let same = |ids: &[u64]| {
         ids.iter()

@@ -2,8 +2,9 @@
 //! updates, and the redacting `tracing` setup every binary installs at startup.
 //!
 //! Real backends wrap Rune's shell crates at the pinned revision. [`RuneSecretStore`] is the OS
-//! keychain backend, [`RuneNotifier`] posts system notifications, and [`RuneTrayController`]
-//! sets the app-wide unread badge. [`MemorySecretStore`], [`MemoryNotifier`], and
+//! keychain backend, [`RuneNotifier`] posts system notifications ([`default_notifier`] adds a
+//! reply box on Linux where the notification server has one), and [`RuneTrayController`] sets the
+//! app-wide unread badge. [`MemorySecretStore`], [`MemoryNotifier`], and
 //! [`MemoryTrayController`] serve headless runs and unit tests. [`RuneUpdater`] checks for,
 //! downloads and installs signed releases through `rune-update`, with [`MemoryUpdater`] for tests.
 //! [`UrlSchemeConsentStore`] records whether the user opted into the `zulip://` SSO scheme, and
@@ -25,8 +26,9 @@ pub use deeplink::{
     UrlSchemeConsentStore, ZULIP_SSO_URL_SCHEME,
 };
 pub use notify::{
-    APP_IDENTITY_ID, DeepLinkTarget, MemoryNotifier, RuneNotifier, app_focused, bring_to_front,
-    default_notifier, format_deep_link, install_click_handler, parse_deep_link,
+    APP_IDENTITY_ID, DeepLinkTarget, MemoryNotifier, NotificationReply, RuneNotifier, app_focused,
+    bring_to_front, default_notifier, format_deep_link, install_click_handler,
+    install_reply_handler, parse_deep_link,
 };
 pub use open_url::open_external_url;
 pub use paths::default_data_dir;
@@ -35,7 +37,10 @@ pub use secrets::{
     load_credentials, store_credentials,
 };
 pub use tray::{MemoryTrayController, RuneTrayController, default_tray_controller};
-pub use updater::{InstallOverride, MemoryUpdater, RuneUpdater, UpdateConfig, VerifiedUpdate};
+pub use updater::{
+    InstallOverride, MemoryUpdater, RuneUpdater, StageCancel, StageProgress, StageStep,
+    UpdateConfig, VerifiedUpdate,
+};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -59,6 +64,9 @@ pub enum PlatformError {
     /// The release was installed before, did not start, and was rolled back.
     #[error("update not installed: this release did not start the last time it was installed")]
     UpdateRolledBack,
+    /// The caller cancelled [`Updater::stage_update`].
+    #[error("update cancelled")]
+    UpdateCancelled,
 }
 
 /// Stores Account API keys in the OS keychain.
@@ -83,6 +91,9 @@ pub struct NotificationRequest {
     pub deep_link: Option<String>,
     /// Replaces an earlier notification with the same tag, such as one per Conversation.
     pub tag: Option<String>,
+    /// Labels the reply box of a notification whose `deep_link` names a Conversation, where the
+    /// system has one. Without a label it is "Reply".
+    pub reply_label: Option<String>,
 }
 
 impl fmt::Debug for NotificationRequest {
@@ -92,6 +103,7 @@ impl fmt::Debug for NotificationRequest {
             .field("body", &"[REDACTED]")
             .field("has_deep_link", &self.deep_link.is_some())
             .field("tag", &self.tag.as_ref().map(|_| "[REDACTED]"))
+            .field("reply_label", &self.reply_label)
             .finish()
     }
 }
@@ -154,9 +166,20 @@ pub trait Updater: Send + Sync {
     }
 
     /// Checks for a release again, downloads it, and prepares it next to the installed copy,
-    /// which stays as it is.
-    fn stage_update(&self) -> Result<UpdateInfo, PlatformError> {
+    /// which stays as it is. Calls `report` on the calling thread as it goes, and returns
+    /// [`PlatformError::UpdateCancelled`] soon after `cancel` is set.
+    fn stage_update(
+        &self,
+        _cancel: &StageCancel,
+        _report: &dyn Fn(StageProgress),
+    ) -> Result<UpdateInfo, PlatformError> {
         Err(PlatformError::Unavailable("in-app updates"))
+    }
+
+    /// Whether a staged release waits for [`Self::apply_staged_update`]. False while a staging or
+    /// an apply runs.
+    fn has_staged_update(&self) -> bool {
+        false
     }
 
     /// Hands the staged release to a helper process that installs and starts it. After `Ok` the

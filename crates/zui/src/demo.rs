@@ -15,10 +15,7 @@ use zmodel::{
     TypingEntry, UserId, UserPresence, UserSummary, WidgetView,
 };
 
-use crate::{
-    ChannelBrowserState, PiluzViewState, SignInPrompt, SignInReason, SsoMethodItem, UpdateInstall,
-    UpdateNotice,
-};
+use crate::{ChannelBrowserState, PiluzViewState, SignInPrompt, SignInReason, SsoMethodItem};
 
 /// The demo Organization's URL; every relative URL in the demo HTML resolves against it.
 pub const DEMO_REALM: &str = "https://chat.zune.test/";
@@ -887,8 +884,7 @@ impl PiluzViewState {
     }
 
     /// The login form for `chat.example.org` after "Check server" found four browser sign-in
-    /// methods, with `zulip://` owned by another app and not yet allowed, plus an update notice in
-    /// the status bar.
+    /// methods, with `zulip://` owned by another app and not yet allowed.
     pub fn demo_login_sso() -> Self {
         let mut view = Self::from_app_state(&AppState::default());
         view.login.open = true;
@@ -907,11 +903,6 @@ impl PiluzViewState {
         .to_vec();
         view.login.sso_checked_url = Some("https://chat.example.org".to_owned());
         view.login.zulip_scheme_owned_by_other = true;
-        view.available_update = Some(UpdateNotice {
-            version: "0.2.0".to_owned(),
-            notes_url: Some("https://piluz.zune.test/releases/0.2.0".to_owned()),
-            install: UpdateInstall::Manual,
-        });
         view
     }
 }

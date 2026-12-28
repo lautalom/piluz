@@ -6,10 +6,12 @@
 
 mod convert;
 mod dom;
+mod features;
 
 use serde::{Deserialize, Serialize};
 
 pub use convert::parse_zulip_html;
+pub use features::{ContentFeatures, content_features};
 
 /// A rendered message body.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

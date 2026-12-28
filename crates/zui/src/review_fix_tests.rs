@@ -4,14 +4,14 @@
 use rune::{Color, Key, KeyEvent, Mods, Runtime};
 use zmodel::{AccountId, ChannelId, ConnectionState, MessageId, UiAction};
 
+use crate::a11y_tests::UPDATE_INSTALLS;
 use crate::all_org_search_tests::searched_view;
 use crate::i18n::Tr;
 use crate::layout_tests::{SHORT, TILED, element, press, resize, settle, show, sized, within};
 use crate::shortcuts::modifier_name;
 use crate::tests::{frames, runtime, switcher_click};
 use crate::{
-    EmojiPickerTarget, PiluzViewState, UpdateInstall, UpdateNotice, demo_daily_driver_app_state,
-    supported_locales,
+    EmojiPickerTarget, PiluzViewState, UpdateNotice, demo_daily_driver_app_state, supported_locales,
 };
 
 type Window = Runtime<PiluzViewState>;
@@ -247,15 +247,7 @@ fn the_modifier_is_named_for_the_platform() {
 fn a_narrow_status_bar_keeps_the_connection_text_whole_beside_an_update() {
     let mut rt = sized(PiluzViewState::demo_daily_driver(), TILED);
     for locale in supported_locales() {
-        for install in [
-            UpdateInstall::Manual,
-            UpdateInstall::Available,
-            UpdateInstall::Downloading,
-            UpdateInstall::Ready,
-            UpdateInstall::Restarting,
-            UpdateInstall::Failed,
-            UpdateInstall::RolledBack,
-        ] {
+        for install in UPDATE_INSTALLS {
             for connection in [
                 ConnectionState::Offline,
                 ConnectionState::Connecting,

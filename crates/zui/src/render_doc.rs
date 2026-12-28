@@ -4,13 +4,15 @@ use std::ops::Range;
 use std::sync::OnceLock;
 
 use rune::{
-    Align, Color, Direction, El, InlineImage, Link, Pixels, Span, SurfaceFit, TextStyle, Tx, col,
-    el, rich, row, text,
+    Align, Color, Direction, El, InlineBox, InlineImage, Link, LinkPaint, Pixels, Span, SurfaceFit,
+    TextStyle, Tx, col, el, rich, row, text,
 };
+use rune_kit::{InlineBoxItem, InlineDecorations};
 use zmodel::{AccountId, MessageId};
 use zrender::{Block, CodeSpan, Inline};
 
 use crate::i18n::{Tr, t};
+use crate::inline_math::{DIALECT, MathLine};
 use crate::state::{HasViewState, MediaPlaceholder, MessageRow, PiluzViewState};
 use crate::theme::{BODY, HEADING, IMAGE_MAX, MONO, MONO_SMALL, Palette, SMALL};
 
@@ -116,6 +118,16 @@ struct RunStyle {
 const LRI: char = '\u{2066}';
 const PDI: char = '\u{2069}';
 
+/// Custom emoji and inline images: pixels drawn over the text that names them.
+struct Picture {
+    range: Range<usize>,
+    pixels: Pixels,
+    width: f32,
+    ascent: f32,
+    descent: f32,
+    label: String,
+}
+
 /// Accumulates inlines into one wrapped, selectable rich text element.
 struct RichText<'a> {
     view: &'a PiluzViewState,
@@ -128,9 +140,11 @@ struct RichText<'a> {
     isolate_ltr: bool,
     text: String,
     spans: Vec<Span>,
-    strikes: Vec<(usize, usize, Option<Color>)>,
+    strikes: Vec<Range<usize>>,
     links: Vec<(Range<usize>, String)>,
-    images: Vec<(Range<usize>, InlineImage)>,
+    pictures: Vec<Picture>,
+    /// The TeX of each inline formula.
+    math: Vec<Range<usize>>,
 }
 
 impl<'a> RichText<'a> {
@@ -145,7 +159,8 @@ impl<'a> RichText<'a> {
             spans: Vec::new(),
             strikes: Vec::new(),
             links: Vec::new(),
-            images: Vec::new(),
+            pictures: Vec::new(),
+            math: Vec::new(),
         }
     }
 
@@ -182,7 +197,7 @@ impl<'a> RichText<'a> {
             self.spans.push(span);
         }
         if style.strike {
-            self.strikes.push((start, end, None));
+            self.strikes.push(start..end);
         }
         start..end
     }
@@ -311,8 +326,14 @@ impl<'a> RichText<'a> {
                 match self.media(src) {
                     Some(px) => {
                         let range = self.run(&label, style);
-                        let image = InlineImage::new(px.clone(), 18.0, 14.0, 4.0).label(label);
-                        self.images.push((range, image));
+                        self.pictures.push(Picture {
+                            range,
+                            pixels: px.clone(),
+                            width: 18.0,
+                            ascent: 14.0,
+                            descent: 4.0,
+                            label,
+                        });
                     }
                     None => {
                         self.run(
@@ -336,8 +357,14 @@ impl<'a> RichText<'a> {
                         let (w, h) = px.size();
                         let (w, h) = fit_within(w as f32, h as f32, INLINE_IMAGE_MAX);
                         let range = self.run(label, style);
-                        let image = InlineImage::new(px.clone(), w, h, 0.0).label(label);
-                        self.images.push((range, image));
+                        self.pictures.push(Picture {
+                            range,
+                            pixels: px.clone(),
+                            width: w,
+                            ascent: h,
+                            descent: 0.0,
+                            label: label.to_owned(),
+                        });
                     }
                     None => {
                         self.run(
@@ -361,7 +388,7 @@ impl<'a> RichText<'a> {
                 );
             }
             Inline::MathInline { tex } => {
-                self.ltr_run(
+                let range = self.ltr_run(
                     tex,
                     RunStyle {
                         mono: true,
@@ -369,18 +396,30 @@ impl<'a> RichText<'a> {
                         ..style
                     },
                 );
+                if !range.is_empty() {
+                    self.math.push(range);
+                }
             }
             Inline::LineBreak => self.text.push('\n'),
         }
     }
 
+    /// The line as Markdown, when it has math and Markdown can carry it.
+    fn math_line(&self) -> Option<MathLine> {
+        MathLine::new(&self.text, &self.math, &self.strikes, &self.links)
+    }
+
     fn finish<S: HasViewState>(self, font: TextStyle, color: Color, selectable: bool) -> El {
+        if let Some(line) = self.math_line() {
+            return self.finish_math::<S>(line, font, color, selectable);
+        }
+        // Math in a line that cannot be written as Markdown stays the TeX that `inline` styled.
         let RichText {
             text: content,
             spans,
             strikes,
             links,
-            images,
+            pictures,
             foreign,
             ..
         } = self;
@@ -391,10 +430,11 @@ impl<'a> RichText<'a> {
             .dir(Direction::Auto)
             .selectable(selectable);
         if !strikes.is_empty() {
-            e = e.strikes(strikes);
+            e = e.strikes(strikes.into_iter().map(|r| (r.start, r.end, None)));
         }
-        for (range, image) in images {
-            e = e.inline_image(range, image);
+        for p in pictures {
+            let image = InlineImage::new(p.pixels, p.width, p.ascent, p.descent).label(p.label);
+            e = e.inline_image(p.range, image);
         }
         if !links.is_empty() {
             let mut hrefs = Vec::with_capacity(links.len());
@@ -409,6 +449,74 @@ impl<'a> RichText<'a> {
             });
         }
         e
+    }
+
+    /// The same line drawn by `rune_kit::Markdown`, which typesets the math over its TeX. The TeX
+    /// shows until that is done, or for good when it fails. `line` carries only the text,
+    /// strikethroughs and links; the rest of the look is laid over it here.
+    fn finish_math<S: HasViewState>(
+        self,
+        line: MathLine,
+        font: TextStyle,
+        color: Color,
+        selectable: bool,
+    ) -> El {
+        static STYLE: OnceLock<rune_kit::MarkdownStyle> = OnceLock::new();
+        let style = STYLE
+            .get_or_init(|| {
+                rune_kit::MarkdownStyle::neutral(true)
+                    .paragraph_margin(0.0, 0.0)
+                    // What `El::selectable` highlights with by default.
+                    .selection(Color::WHITE.alpha(0.2))
+            })
+            .clone()
+            .body_font(font)
+            .text(color);
+        let mut spans = self.spans;
+        for s in &mut spans {
+            let r = line.shift_range(&(s.start as usize..s.end as usize));
+            *s = Span {
+                start: r.start as u32,
+                end: r.end as u32,
+                ..s.clone()
+            };
+        }
+        // The delimiters are only there for the parser.
+        spans.extend(
+            line.delimiters()
+                .map(|r| Span::new(r.start, r.end).size(0.0)),
+        );
+        let mut pictures = self.pictures;
+        for p in &mut pictures {
+            p.range = line.shift_range(&p.range);
+        }
+        let link = Span::new(0, 0).color(self.p.accent);
+        let foreign = self.foreign;
+        rune_kit::Markdown::new(line.source)
+            .dialect(DIALECT)
+            .selectable(selectable)
+            .link_style(move |_| Some((link.clone(), LinkPaint::new())))
+            .on_link(move |s: &mut S, href| queue_url(s, href, foreign))
+            .on_inline_text(move |_, _| {
+                let mut look = InlineDecorations::new().with_spans(spans.iter().cloned());
+                for (i, p) in pictures.iter().enumerate() {
+                    let height = p.ascent + p.descent;
+                    let image = el()
+                        .key(format!("picture-{i}"))
+                        .role("img")
+                        .label(p.label.clone())
+                        .size(p.width, height)
+                        .pixels(&p.pixels);
+                    let slot = InlineBox::new(p.width, height).baseline(p.ascent);
+                    look.push_inline_box(
+                        InlineBoxItem::replace(p.range.clone(), slot, image)
+                            .a11y_exclude_replaced(true),
+                    );
+                }
+                look
+            })
+            .render(&style)
+            .w_full()
     }
 }
 
@@ -736,7 +844,8 @@ impl<'a> DocCx<'a> {
         label.inlines(header, RunStyle::default());
         // The button's name is the header text it shows; `expanded` says whether it is open.
         let mut name: String = label
-            .text
+            .math_line()
+            .map_or_else(|| label.text.clone(), |line| line.shown)
             .chars()
             .filter(|c| !matches!(*c, LRI | PDI))
             .collect();

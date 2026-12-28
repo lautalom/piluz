@@ -557,11 +557,20 @@ fn assert_update_fits(
         notes_button,
         "{what}"
     );
+    let downloading = matches!(install, UpdateInstall::Downloading(_));
+    assert_eq!(
+        rt.find("status-right/update-cancel").is_some(),
+        downloading,
+        "{what}"
+    );
     let mut parts = vec![
         "connection/dot",
         "connection/label",
         "status-right/update-available",
     ];
+    if downloading {
+        parts.push("status-right/update-cancel");
+    }
     if notes_button {
         parts.push("status-right/update-notes");
     }
@@ -574,7 +583,10 @@ fn assert_update_fits(
     let update = element(rt, "update-available").rect;
     let text = element(rt, "update-available/text").rect;
     assert!(within(text, update), "{what}: {text:?} in {update:?}");
-    if matches!(install, UpdateInstall::Failed | UpdateInstall::RolledBack) {
+    if matches!(
+        install,
+        UpdateInstall::Failed | UpdateInstall::RestartFailed | UpdateInstall::RolledBack
+    ) {
         let row = element(rt, "update-error-row").rect;
         assert!(
             within(row, [0.0, 0.0, size.0, bar[1] + 0.5]),
@@ -1209,7 +1221,7 @@ fn the_notes_of_a_local_search_fit_in_every_locale() {
             assert_audit_clean(&rt, &what);
 
             show(&mut rt, no_words);
-            let shown = ["search-skipped", "feed-empty/title", "feed-empty/body"];
+            let shown = ["feed-empty/title", "feed-empty/body"];
             assert_apart(&rt, &what, window, &shown);
             let body = element(&rt, "feed-empty/body");
             assert!(!body.text_cut, "{what}");

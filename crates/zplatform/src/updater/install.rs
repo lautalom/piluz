@@ -20,13 +20,13 @@ use rune_update::engine::UpdateEngine;
 use rune_update::feed::Feed;
 use rune_update::machine::Target;
 use rune_update::model::{BuildChannel, UpdateError};
-use rune_update::platform::{LastApplyFailure, Platform, StageStep};
+use rune_update::platform::{LastApplyFailure, Platform, StageStep as RuneStep};
 use rune_update::store::{ApplyFailureKind, FileUpdateStore, StoreData, UpdateStore};
 use rune_update::transport::{HttpRequest, HttpResponse, Transport, TransportError};
 use rune_update::trust::{SequenceState, SignatureMode, TrustPolicy};
 
 use self::os::last_apply_failure;
-use super::{UpdateConfig, read_sequence};
+use super::{StageCancel, StageProgress, StageStep, UpdateConfig, read_sequence};
 use crate::PlatformError;
 
 /// The display name. `rune-update` derives the package name `piluz` from it, which names the
@@ -107,11 +107,21 @@ impl rune_update::hooks::UpdateHooks for QuietHooks {
 
 /// The injected transport with fixed error text. The installer prints a failed request's error
 /// to stderr, where the log redaction does not reach.
-struct QuietTransport(Arc<dyn Transport>);
+///
+/// It also fails every request and read after a cancel. The engine's own
+/// `cancel_in_flight` ends only what is under way: a delta download it stops can be followed by
+/// one of the full archive.
+struct QuietTransport {
+    inner: Arc<dyn Transport>,
+    cancel: StageCancel,
+}
 
 impl Transport for QuietTransport {
     fn get(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
-        let response = self.0.get(req).map_err(|err| {
+        if self.cancel.is_cancelled() {
+            return Err(TransportError::Network("cancelled".to_owned()));
+        }
+        let response = self.inner.get(req).map_err(|err| {
             let text = "the request failed".to_owned();
             match err {
                 TransportError::Policy(_) => TransportError::Policy(text),
@@ -122,17 +132,26 @@ impl Transport for QuietTransport {
             }
         })?;
         Ok(HttpResponse {
-            body: Box::new(QuietBody(response.body)),
+            body: Box::new(QuietBody {
+                inner: response.body,
+                cancel: self.cancel.clone(),
+            }),
             ..response
         })
     }
 }
 
-struct QuietBody<R>(R);
+struct QuietBody<R> {
+    inner: R,
+    cancel: StageCancel,
+}
 
 impl<R: Read> Read for QuietBody<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buf).map_err(|err| err.kind().into())
+        if self.cancel.is_cancelled() {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        self.inner.read(buf).map_err(|err| err.kind().into())
     }
 }
 
@@ -404,14 +423,25 @@ fn refused(reason: &str) -> PlatformError {
     PlatformError::Backend(format!("update not installed: {reason}"))
 }
 
+/// A report of the installer. A `total` of 0 says that it does not know.
+fn progress(step: RuneStep, done: u64, total: u64) -> StageProgress {
+    StageProgress {
+        step: match step {
+            RuneStep::Downloading { .. } => StageStep::Downloading,
+            RuneStep::Patching | RuneStep::Unpacking => StageStep::Unpacking,
+            RuneStep::Verifying => StageStep::Verifying,
+        },
+        done,
+        total: (total > 0).then_some(total),
+    }
+}
+
 /// Why staging stopped, from the last step it reported.
 fn stage_error(step: Option<StageStep>) -> PlatformError {
     refused(match step {
         None => "the download could not start",
-        Some(StageStep::Downloading { .. }) => {
-            "the download failed or did not match its signed checksum"
-        }
-        Some(StageStep::Patching | StageStep::Unpacking) => {
+        Some(StageStep::Downloading) => "the download failed or did not match its signed checksum",
+        Some(StageStep::Unpacking) => {
             "the archive did not match its signed checksum or could not be unpacked"
         }
         Some(StageStep::Verifying) => "the new version did not pass its --version check",
@@ -436,6 +466,8 @@ impl Installer<'_> {
         feed: Arc<dyn Feed>,
         version: &str,
         expected: &SequenceState,
+        cancel: &StageCancel,
+        report: &dyn Fn(StageProgress),
     ) -> Result<StagedInstall, PlatformError> {
         let unavailable = PlatformError::Unavailable("this copy of Piluz cannot update itself");
         let (Some(rune_config), Some(updates)) = (self.rune_config(), self.updates_dir()) else {
@@ -453,14 +485,28 @@ impl Installer<'_> {
             channel: self.config.channel.clone(),
             accepted: Mutex::new(None),
         });
-        let transport = Arc::new(QuietTransport(self.transport.clone()));
-        let engine = UpdateEngine::new(rune_config, feed, transport, store.clone())
-            .with_signing_keys(self.keys.clone());
-        let Some(platform) = self.platform(Arc::new(engine)) else {
+        let transport = Arc::new(QuietTransport {
+            inner: self.transport.clone(),
+            cancel: cancel.clone(),
+        });
+        let engine = Arc::new(
+            UpdateEngine::new(rune_config, feed, transport, store.clone())
+                .with_signing_keys(self.keys.clone()),
+        );
+        // Weak, because the engine holds the transport, which holds `cancel`.
+        let running = Arc::downgrade(&engine);
+        cancel.on_cancel(move || {
+            if let Some(running) = running.upgrade() {
+                running.cancel_in_flight();
+            }
+        });
+        let Some(platform) = self.platform(engine) else {
             return Err(unavailable);
         };
 
-        match platform.check() {
+        let checked = platform.check();
+        cancel.check()?;
+        match checked {
             Ok(Some(Target::Restart(offered))) if offered == version => {}
             Ok(Some(Target::Restart(_))) | Ok(None) => {
                 return Err(refused("the offered release changed during the check"));
@@ -484,9 +530,14 @@ impl Installer<'_> {
         }
 
         let step = std::cell::Cell::new(None);
-        platform
-            .stage(&|now, _, _| step.set(Some(now)))
-            .map_err(|_| stage_error(step.get()))?;
+        let staged = platform.stage(&|now, done, total| {
+            let progress = progress(now, done, total);
+            step.set(Some(progress.step));
+            report(progress);
+        });
+        // A release staged just before the cancel stays unused, and the next staging clears it.
+        cancel.check()?;
+        staged.map_err(|_| stage_error(step.get()))?;
         if !platform
             .staged_digest()
             .is_some_and(|d| d.eq_ignore_ascii_case(digest))

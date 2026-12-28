@@ -12,7 +12,7 @@ use crate::shortcuts::{
     self, ArrowKey, SEARCH_INPUT, SHORTCUTS, ShortcutKeys, handle_global_chord, has_command_mods,
     modifier_name,
 };
-use crate::state::{HasViewState, MessageRow, PiluzViewState, UnreadRow};
+use crate::state::{CachedOrgs, HasViewState, MessageRow, PiluzViewState, UnreadRow};
 use crate::theme::{BODY, MONO, Palette, SMALL, TITLE};
 use crate::view::{
     dialog_header, leave_for, modal_backdrop, modal_card, open_conversation, push_action,
@@ -292,9 +292,7 @@ pub(crate) fn feed_empty(p: &Palette, v: &PiluzViewState) -> El {
     let body = match &v.active_view {
         Some(ActiveView::Starred) => t!(tr, "feed.starred_empty"),
         Some(ActiveView::Mentions) => t!(tr, "feed.mentions_empty"),
-        _ if v.search_ignored_operators && v.search_has_no_words => {
-            t!(tr, "feed.search_filters_only_empty")
-        }
+        _ if v.search_needs_server => t!(tr, "feed.search_filters_only_empty"),
         Some(ActiveView::Search { .. } | ActiveView::AllOrganizationsSearch { .. }) => {
             t!(tr, "feed.search_empty")
         }
@@ -303,26 +301,28 @@ pub(crate) fn feed_empty(p: &Palette, v: &PiluzViewState) -> El {
     pane_message(p, "feed-empty", t!(tr, "feed.no_messages"), body)
 }
 
-/// The badge over search results that come from the local cache: an offline search, or a search of
-/// all Organizations, which never asks a server.
+/// The badge over search results that are cached messages because no server answered: those of an
+/// offline search, or of some or all Organizations in a search of them all.
 pub(crate) fn local_search_badge(p: &Palette, v: &PiluzViewState) -> Option<El> {
     let tr = v.tr();
-    let label = if v.shows_all_orgs_search() {
-        t!(tr, "feed.all_orgs_search")
-    } else if v.search_is_local {
-        t!(tr, "feed.local_search")
-    } else {
-        return None;
+    let label = match &v.all_org_cached {
+        CachedOrgs::All => t!(tr, "feed.all_orgs_search").to_owned(),
+        CachedOrgs::Some(names) => {
+            t!(tr, "feed.all_orgs_cached", names = names.join(", "))
+        }
+        CachedOrgs::None if v.search_is_local => t!(tr, "feed.local_search").to_owned(),
+        CachedOrgs::None => return None,
     };
     Some(
         row()
             .key("search-local")
             .role("status")
-            .label(label)
-            .h(24.0)
+            .label(label.clone())
+            .min_h(24.0)
             .mx(20.0)
             .mt(8.0)
             .px(10.0)
+            .py(4.0)
             .center_y()
             .radius(12.0)
             .fill(p.warning.alpha(0.15))
@@ -331,15 +331,16 @@ pub(crate) fn local_search_badge(p: &Palette, v: &PiluzViewState) -> Option<El> 
                     .key("text")
                     .font(SMALL)
                     .color(p.text)
+                    .grow(1.0)
                     .min_w(0.0)
-                    .truncate()
+                    .wrap()
                     .a11y_hidden(),
             ),
     )
 }
 
-/// What the badge over local search results leaves out, on lines of their own: that filters such as
-/// `channel:` were ignored, and the Organizations whose cache could not be read.
+/// What the badge over local search results leaves out, on lines of their own: that a filter with an
+/// email address was ignored, and the Organizations that could not be searched.
 pub(crate) fn local_search_notes(p: &Palette, v: &PiluzViewState) -> Vec<El> {
     let tr = v.tr();
     let note = |key: &'static str, s: String, color: Color| {
@@ -361,9 +362,8 @@ pub(crate) fn local_search_notes(p: &Palette, v: &PiluzViewState) -> Vec<El> {
                     .a11y_hidden(),
             )
     };
-    // Without words there is nothing to find, and the empty pane says why.
-    let filtered = !v.search_has_no_words || !v.conversation.messages.is_empty();
-    let ignored = (v.search_ignored_operators && filtered).then(|| {
+    // When there was nothing left to look for, the empty pane says why.
+    let ignored = (v.search_ignored_operators && !v.search_needs_server).then(|| {
         note(
             "search-filters-ignored",
             t!(tr, "feed.search_filters_ignored").to_owned(),

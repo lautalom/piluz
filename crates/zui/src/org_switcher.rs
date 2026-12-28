@@ -1,13 +1,15 @@
 //! The Organization switcher: the button at the start of the sidebar's header, and the popover it
 //! opens with every Organization and the ways to add and remove one.
 
-use rune::{Align, Direction, El, KeyEvent, ScrollSpec, Side, SurfaceFit, Tx, col, el, icon, text};
+use rune::{
+    Align, Direction, El, KeyEvent, ScrollSpec, Side, SurfaceFit, Tx, col, el, icon, row, text,
+};
 use zmodel::AccountId;
 
 use crate::brand;
 use crate::i18n::t;
-use crate::icons::{CHECK, CHEVRON_DOWN};
-use crate::menu::{focus_step, menu_item, menu_step, menu_text_item};
+use crate::icons::{CHECK, CHEVRON_DOWN, NEW_WINDOW};
+use crate::menu::{focus_step_from, menu_item, menu_step, menu_text_item};
 use crate::shortcuts::{account_chord, is_switcher_chord, modifier_name, select_account};
 use crate::state::{HasViewState, OrgRailItem, PiluzViewState};
 use crate::theme::{BODY, HEADING, Palette, SMALL};
@@ -21,6 +23,10 @@ const REMOVE: &str = "remove-org";
 
 fn row_key(id: &AccountId) -> String {
     format!("org-switcher-org-{id}")
+}
+
+fn new_window_key(id: &AccountId) -> String {
+    format!("org-switcher-new-window-{id}")
 }
 
 /// Opens the switcher over everything else that is open, or closes it.
@@ -105,7 +111,7 @@ pub(crate) fn switcher_trigger<S: HasViewState>(p: &Palette, v: &PiluzViewState)
             .shrink_by(0.0)
             .a11y_hidden(),
     };
-    rune::row()
+    row()
         .key(TRIGGER)
         .role("button")
         .label(label)
@@ -190,11 +196,14 @@ fn org_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, i: usize, org: &Org
         .shrink_by(0.0)
         .a11y_hidden()
     });
-    let row = menu_item(p, row_key(&org.account_id))
+    let choose = menu_item(p, row_key(&org.account_id))
         .role("menuitemradio")
         .label(with_unread(tr, &org.name, org.unread))
         .checked(org.active)
         .h(36.0)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
         .on_press(move |s: &mut S, tx: &mut Tx| {
             let v = s.view_state_mut();
             close(v, tx);
@@ -216,7 +225,54 @@ fn org_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, i: usize, org: &Org
         .children(unread)
         .children(hint);
     // Where focus opens.
-    if org.active { row.autofocus() } else { row }
+    let choose = if org.active {
+        choose.autofocus()
+    } else {
+        choose
+    };
+    // With one Organization a second window would only repeat this one.
+    let new_window =
+        (v.organizations.len() > 1).then(|| new_window_button::<S>(p, v, &org.account_id));
+    // The two are siblings: a control inside another has no name or focus of its own for a
+    // screen reader.
+    row()
+        .key(format!("org-switcher-row-{}", org.account_id))
+        .w_full()
+        .shrink_by(0.0)
+        .gap(2.0)
+        .center_y()
+        .child(choose)
+        .children(new_window)
+}
+
+/// Opens the Organization `id` in a window of its own, or brings that window forward.
+fn new_window_button<S: HasViewState>(p: &Palette, v: &PiluzViewState, id: &AccountId) -> El {
+    let tr = v.tr();
+    let name = v.organizations.iter().find(|o| o.account_id == *id);
+    let name = name.map(|o| o.name.as_str()).unwrap_or_default();
+    let id = id.clone();
+    el().key(new_window_key(&id))
+        .role("menuitem")
+        .focusable(true)
+        .label(t!(tr, "orgs.new_window_for", name = name))
+        .help(t!(tr, "orgs.new_window"))
+        .size(24.0, 24.0)
+        .shrink_by(0.0)
+        .radius(6.0)
+        .center()
+        .hover(p.raised)
+        .focus_ring(2.0, -2.0, p.accent)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            let v = s.view_state_mut();
+            close(v, tx);
+            v.pending_new_window = Some(id.clone());
+        })
+        .child(
+            icon(&NEW_WINDOW, 14.0)
+                .key("icon")
+                .color(p.text_muted)
+                .a11y_hidden(),
+        )
 }
 
 fn switcher_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -235,6 +291,11 @@ fn switcher_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool 
     let Some(delta) = menu_step(ev) else {
         return false;
     };
+    // From the button beside an Organization, the arrows go on from its row.
+    let beside = v
+        .organizations
+        .iter()
+        .position(|o| tx.focus_within(&new_window_key(&o.account_id)));
     let mut keys: Vec<String> = v
         .organizations
         .iter()
@@ -244,7 +305,7 @@ fn switcher_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool 
     if v.organizations.iter().any(|o| o.active) {
         keys.push(REMOVE.to_owned());
     }
-    focus_step(tx, &keys, delta);
+    focus_step_from(tx, &keys, beside, delta);
     true
 }
 
