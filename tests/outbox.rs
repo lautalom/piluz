@@ -13,7 +13,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use app::AppHost;
-use zapi::IDEMPOTENCY_KEY_FEATURE_LEVEL;
+use zapi::{IDEMPOTENCY_KEY_FEATURE_LEVEL, MessageDestination, SendMessageRequest, ZulipClient};
 use zmock::{FEATURE_LEVEL_13_5, Fault, MockConfig, MockServer};
 use zmodel::{
     AccountState, ChannelId, ConnectionState, ConversationKey, DraftKey, OutboxState, SendState,
@@ -50,7 +50,7 @@ struct Bench {
     data: tempfile::TempDir,
     server: MockServer,
     /// Last, so the server stops inside its runtime.
-    _rt: tokio::runtime::Runtime,
+    rt: tokio::runtime::Runtime,
 }
 
 impl Bench {
@@ -69,7 +69,7 @@ impl Bench {
         Ok(Self {
             data: tempfile::tempdir()?,
             server,
-            _rt: rt,
+            rt,
         })
     }
 
@@ -363,6 +363,51 @@ fn a_request_lost_with_the_queue_is_repeated_only_where_that_is_safe() -> TestRe
             bench.assert_sent_once(&mut host, &["lost"])?;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn a_message_stored_before_a_crash_is_found_though_the_first_lookup_fails() -> TestResult {
+    let bench = Bench::new(FEATURE_LEVEL_13_5)?;
+    let mut host = bench.connect()?;
+    let newest_before = active(&host).and_then(|a| a.messages.id_range());
+    bench.go_offline(&mut host);
+    submit(&mut host, "arrived");
+    let mut entry = outbox(&host)[0].clone();
+    host.shutdown();
+    drop(host);
+
+    entry.state = OutboxState::Sending { first: true };
+    entry.sent_at = Some(entry.created_at);
+    entry.keyed = false;
+    entry.after_id = newest_before.map(|(_, newest)| newest);
+    let index = AccountIndex::load(bench.data.path())?;
+    let account = index.entries().first().ok_or("no Account")?;
+    OutboxStore::new(outbox_db_path(bench.data.path(), &account.account_id)?).save(&entry)?;
+    bench.server.set_blackout(None);
+    let request_whose_answer_the_crash_lost = SendMessageRequest {
+        to: MessageDestination::Channel {
+            channel_id: CHANNEL.0,
+            topic: TOPIC.to_owned(),
+        },
+        content: entry.body.clone(),
+        queue_id: None,
+        local_id: None,
+        read_by_sender: Some(true),
+        idempotency_key: None,
+    };
+    let client = ZulipClient::new(bench.server.credentials())?;
+    bench
+        .rt
+        .block_on(client.send_message(&request_whose_answer_the_crash_lost))?;
+    bench
+        .server
+        .push_fault_for_messages_of_one_sender(Fault::Status(500));
+
+    let mut host = restart(bench.data.path())?;
+    host.start_runtime(Some(Arc::new(|| {})));
+    bench.assert_sent_once(&mut host, &["arrived"])?;
+    assert_eq!(bench.server.pending_faults(), 0);
     Ok(())
 }
 
