@@ -155,7 +155,7 @@
           </div>
         </div>
         <div class="cmd" data-copy>
-          <code data-copy-text>sha256sum --ignore-missing -c SHA256SUMS.txt</code>
+          <code data-copy-text>curl -fsSLO https://github.com/lautalom/piluz/releases/latest/download/SHA256SUMS.txt &amp;&amp; sha256sum --ignore-missing -c SHA256SUMS.txt</code>
           <button class="btn btn--quiet btn--sm" type="button" data-copy-btn hidden>Copy</button>
           <span class="visually-hidden" role="status" data-copy-status></span>
         </div>
@@ -174,7 +174,7 @@
           </div>
         </div>
         <div class="cmd" data-copy>
-          <code data-copy-text>shasum -a 256 --ignore-missing -c SHA256SUMS.txt</code>
+          <code data-copy-text>curl -fsSLO https://github.com/lautalom/piluz/releases/latest/download/SHA256SUMS.txt &amp;&amp; shasum -a 256 --ignore-missing -c SHA256SUMS.txt</code>
           <button class="btn btn--quiet btn--sm" type="button" data-copy-btn hidden>Copy</button>
           <span class="visually-hidden" role="status" data-copy-status></span>
         </div>
@@ -193,7 +193,7 @@
           </div>
         </div>
         <div class="cmd" data-copy>
-          <code data-copy-text>Get-FileHash -Algorithm SHA256 piluz-*.zip</code>
+          <code data-copy-text>Invoke-WebRequest https://github.com/lautalom/piluz/releases/latest/download/SHA256SUMS.txt -OutFile SHA256SUMS.txt; $h=(Get-FileHash -Algorithm SHA256 piluz-*.zip).Hash.ToLower(); Select-String -Path SHA256SUMS.txt -SimpleMatch $h</code>
           <button class="btn btn--quiet btn--sm" type="button" data-copy-btn hidden>Copy</button>
           <span class="visually-hidden" role="status" data-copy-status></span>
         </div>
@@ -227,6 +227,12 @@
           <p class="key-label">Ed25519 update-signing public key</p>
           <div class="cmd cmd--compact" data-copy>
             <code data-copy-text>4jXoXbAeGPtbpBBjLK1t1C6VvZavuH+Kay1dxhQR4ks=</code>
+            <button class="btn btn--quiet btn--sm" type="button" data-copy-btn hidden>Copy</button>
+            <span class="visually-hidden" role="status" data-copy-status></span>
+          </div>
+          <p class="key-label">Verify latest.json signatures (Python 3 and OpenSSL 3+)</p>
+          <div class="cmd cmd--compact" data-copy>
+            <code data-copy-text>curl -fsSL https://github.com/lautalom/piluz/releases/latest/download/latest.json | python3 -c 'import base64,json,os,subprocess,sys,tempfile; m=json.load(sys.stdin); pub=bytes.fromhex("302a300506032b6570032100")+base64.b64decode("4jXoXbAeGPtbpBBjLK1t1C6VvZavuH+Kay1dxhQR4ks="); d=tempfile.TemporaryDirectory(); k=os.path.join(d.name,"k.der"); open(k,"wb").write(pub); [((open(os.path.join(d.name,"m"),"wb").write("\0".join(["rune-update-v1","target",m["app"],m["artifact"],m["channel"],str(m["sequence"]),m["release"]["version"],n,str(t["size"]),"sha256:"+t["sha256"],""]).encode()),open(os.path.join(d.name,"s"),"wb").write(base64.b64decode(t["signature"])),subprocess.run(["openssl","pkeyutl","-verify","-pubin","-keyform","DER","-inkey",k,"-rawin","-in",os.path.join(d.name,"m"),"-sigfile",os.path.join(d.name,"s")],check=True,stdout=subprocess.DEVNULL))) for n,t in m["release"]["targets"].items()]; d.cleanup(); print("Verified",m["release"]["version"],"for",len(m["release"]["targets"]),"targets")'</code>
             <button class="btn btn--quiet btn--sm" type="button" data-copy-btn hidden>Copy</button>
             <span class="visually-hidden" role="status" data-copy-status></span>
           </div>
