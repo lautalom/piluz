@@ -117,6 +117,7 @@
   "message.quote_label": "Citeren en antwoorden",
   "message.copy_label": "Kopiëren: tekst",
   "message.edit_label": "Bewerken: bericht",
+  "message.edit_keys": "{newline} voor een nieuwe regel, {save} om op te slaan",
   "message.delete_label": "Verwijderen: bericht",
   "message.edited": "(bewerkt)",
   "message.confirm_delete": "Dit bericht verwijderen?",
@@ -228,6 +229,8 @@
   "channels.confirm": "Kanaal verlaten",
 
   "settings.close": "Instellingen sluiten",
+  "settings.account": "Account",
+  "settings.messages": "Berichten",
   "settings.picture": "Profielfoto",
   "settings.picture_change": "Foto wijzigen",
   "settings.picture_remove": "Foto verwijderen",
@@ -245,6 +248,8 @@
   "settings.mute_desktop": "Bureaubladmeldingen dempen",
   "settings.mute_hint": "Het aantal ongelezen berichten blijft zichtbaar.",
   "settings.reading": "Lezen",
+  "settings.editing": "Bewerken",
+  "settings.edit_newline": "Enter voegt een regel toe bij het bewerken",
   "settings.language": "Taal",
   "settings.system_default": "Systeemstandaard",
   "settings.links": "Aanmelden via browser",
@@ -261,6 +266,7 @@
   "settings.updates_check_failed": "Kon niet naar updates zoeken.",
   "settings.updates_unavailable": "Deze kopie van Piluz kan niet naar updates zoeken.",
   "settings.about": "Sneltoetsen en info",
+  "settings.about_app": "Over Piluz",
 
   "help.title": "Sneltoetsen",
   "help.close": "Sluiten",

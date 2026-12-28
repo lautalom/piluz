@@ -22,8 +22,8 @@ use crate::org_switcher::{TRIGGER, org_switcher, switcher_trigger};
 use crate::pane_resize::sidebar_divider;
 use crate::render_doc::{decode_unicode_emoji, render_doc};
 use crate::settings::{
-    HEADER_BUTTON, frequency_menu, icon_button, mute_button, notifications_button, settings_button,
-    settings_dialog,
+    HEADER_BUTTON, edit_keys, frequency_menu, icon_button, mute_button, notifications_button,
+    settings_button, settings_dialog,
 };
 use crate::shortcuts;
 use crate::state::{
@@ -938,6 +938,8 @@ fn edit_area<S: HasViewState>(p: &Palette, v: &PiluzViewState, surface: Color) -
             text_input(&eb.text, BODY)
                 .key(shortcuts::EDIT_INPUT)
                 .label(t!(tr, "message.edit_label"))
+                .help(edit_keys(v))
+                .return_inserts_newline(v.edit_enter_adds_line)
                 .dir(Direction::Auto)
                 .color(p.text)
                 .w_full()

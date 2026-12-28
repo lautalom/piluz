@@ -46,6 +46,7 @@ Each feature file starts with an H1 title and one paragraph on the user-visible 
 
 - [Sign in](./sign-in.md) covers adding an Organization with email and API key.
 - [Send a message](./send-message.md) covers sending to the open Conversation with the send chord and the Send button, and that Enter adds a line.
+- [Edit a message](./edit-message.md) covers what Enter does in the edit box, and the setting that changes it.
 - [Start a new Topic](./new-topic.md) covers the Channel menu entry, the first message, and the Topic opening once it is sent.
 - [Shortcuts help](./shortcuts-help.md) covers opening the overlay with `?` and closing it with `q`, Escape and the Close button.
 - [Saved settings](./settings-file.md) covers a `settings.json` with one invalid value.

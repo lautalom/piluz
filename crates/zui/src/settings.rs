@@ -10,7 +10,7 @@ use rune::{
 };
 use zmodel::UiAction;
 
-use crate::composer::{action_button, small_button};
+use crate::composer::{action_button, send_chord, small_button};
 use crate::i18n::{Tr, t};
 use crate::icons::{CHECK, CHEVRON_DOWN};
 use crate::menu::{focus_step, menu_step, menu_text_item};
@@ -34,9 +34,60 @@ pub enum SettingsChange {
     SidebarWidth(Option<u16>),
     /// The width in points of the Inbox's list, or `None` for the default.
     DmListWidth(Option<u16>),
+    EditEnterAddsLine(bool),
     /// Whether Piluz looks for releases by itself.
     AutomaticUpdates(bool),
     UpdateFrequency(UpdateFrequency),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum SettingsSection {
+    #[default]
+    Account,
+    Messages,
+    Notifications,
+    Language,
+    About,
+}
+
+impl SettingsSection {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Account,
+        Self::Messages,
+        Self::Notifications,
+        Self::Language,
+        Self::About,
+    ];
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Account => "settings-tab-account",
+            Self::Messages => "settings-tab-messages",
+            Self::Notifications => "settings-tab-notifications",
+            Self::Language => "settings-tab-language",
+            Self::About => "settings-tab-about",
+        }
+    }
+
+    fn panel_key(self) -> &'static str {
+        match self {
+            Self::Account => "account",
+            Self::Messages => "messages",
+            Self::Notifications => "notifications",
+            Self::Language => "language",
+            Self::About => "about",
+        }
+    }
+
+    fn name(self, tr: Tr) -> &'static str {
+        match self {
+            Self::Account => t!(tr, "settings.account"),
+            Self::Messages => t!(tr, "settings.messages"),
+            Self::Notifications => t!(tr, "settings.notifications"),
+            Self::Language => t!(tr, "settings.language"),
+            Self::About => t!(tr, "settings.about_app"),
+        }
+    }
 }
 
 /// The translated locales with the name each language has for itself, in that order.
@@ -96,6 +147,12 @@ impl PiluzViewState {
         self.locale_choice = locale.map(str::to_owned);
         self.pending_settings
             .push(SettingsChange::Locale(self.locale_choice.clone()));
+    }
+
+    fn add_line_with_enter_in_edits(&mut self, adds_line: bool) {
+        self.edit_enter_adds_line = adds_line;
+        self.pending_settings
+            .push(SettingsChange::EditEnterAddsLine(adds_line));
     }
 
     fn update_automatically(&mut self, automatic: bool) {
@@ -639,16 +696,47 @@ fn reading<S: HasViewState>(p: &Palette, v: &PiluzViewState, tr: Tr) -> El {
     )
 }
 
-/// The open dialog over the window, or nothing.
-pub(crate) fn settings_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
-    if !v.show_settings {
-        return None;
-    }
+pub(crate) fn edit_keys(v: &PiluzViewState) -> String {
     let tr = v.tr();
-    let title = t!(tr, "settings.title");
-    let close = |s: &mut S| s.view_state_mut().close_settings();
+    let enter = t!(tr, "key.enter");
+    let (newline, save) = if v.edit_enter_adds_line {
+        (enter.to_owned(), send_chord(tr))
+    } else {
+        (format!("Shift+{enter}"), enter.to_owned())
+    };
+    t!(tr, "message.edit_keys", newline = newline, save = save)
+}
+
+fn editing<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let tr = v.tr();
+    let on = v.edit_enter_adds_line;
+    let keys = edit_keys(v);
+    section(p, "settings-editing", t!(tr, "settings.editing"))
+        .child(
+            switch_row(
+                p,
+                "settings-edit-newline",
+                t!(tr, "settings.edit_newline"),
+                &keys,
+                on,
+            )
+            .on_press(move |s: &mut S| s.view_state_mut().add_line_with_enter_in_edits(!on)),
+        )
+        .child(
+            text(keys)
+                .key("keys")
+                .font(SMALL)
+                .color(p.text_muted)
+                .w_full()
+                .px(8.0)
+                .wrap(),
+        )
+}
+
+fn notifications<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let tr = v.tr();
     let muted = v.notifications_muted;
-    let notifications = section(
+    section(
         p,
         "settings-notifications",
         t!(tr, "settings.notifications"),
@@ -662,8 +750,12 @@ pub(crate) fn settings_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
             muted,
         )
         .on_press(move |s: &mut S| s.view_state_mut().mute_notifications(!muted)),
-    );
-    let languages = section(p, "settings-language", t!(tr, "settings.language")).child(
+    )
+}
+
+fn languages<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let tr = v.tr();
+    section(p, "settings-language", t!(tr, "settings.language")).child(
         choices("languages", t!(tr, "settings.language"))
             .child(language::<S>(p, v, None, t!(tr, "settings.system_default")))
             .children(
@@ -671,15 +763,122 @@ pub(crate) fn settings_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
                     .iter()
                     .map(|(id, name)| language::<S>(p, v, Some(id), name)),
             ),
-    );
-    let reading = v.active_account().map(|_| reading::<S>(p, v, tr));
-    let me = v.profile.as_ref().filter(|me| me.user_id.is_some());
-    let picture = me.map(|me| picture::<S>(p, v, me));
+    )
+}
+
+fn section_tab<S: HasViewState>(p: &Palette, v: &PiluzViewState, section: SettingsSection) -> El {
+    let name = section.name(v.tr());
+    let on = v.settings_section == section;
+    let tab = row()
+        .key(section.key())
+        .role("tab")
+        .label(name)
+        .checked(on)
+        .focus_selected(on)
+        .shrink_by(0.0)
+        .max_w_full()
+        .px(10.0)
+        .py(6.0)
+        .radius(6.0)
+        .center_y()
+        .hover(p.raised)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            tx.instant();
+            s.view_state_mut().settings_section = section;
+        })
+        .child(
+            text(name)
+                .key("name")
+                .font(BODY)
+                .color(if on { p.text } else { p.text_muted })
+                .min_w(0.0)
+                .max_w_full()
+                .wrap()
+                .a11y_hidden(),
+        );
+    if on {
+        tab.fill(p.accent.alpha(0.2))
+    } else {
+        tab
+    }
+}
+
+fn section_tabs<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let tabs = SettingsSection::ALL.map(|section| section_tab::<S>(p, v, section));
+    let list = if v.narrow_window {
+        row().w_full().flex_wrap().children(tabs)
+    } else {
+        col()
+            .w(SECTION_TABS_WIDTH)
+            .children(tabs.map(|tab| tab.w_full()))
+    };
+    list.key("settings-tabs")
+        .role("tablist")
+        .label(t!(v.tr(), "settings.title"))
+        .shrink_by(0.0)
+        .gap(2.0)
+        .focus_group()
+}
+
+const SECTION_TABS_WIDTH: f32 = 168.0;
+const DIALOG_WIDTH: f32 = 660.0;
+const DIALOG_HEIGHT_FOR_EVERY_SECTION: f32 = 420.0;
+
+/// The open dialog over the window, or nothing.
+pub(crate) fn settings_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
+    if !v.show_settings {
+        return None;
+    }
+    let tr = v.tr();
+    let title = t!(tr, "settings.title");
+    let close = |s: &mut S| s.view_state_mut().close_settings();
+    let shown = v.settings_section;
+    let groups = match shown {
+        SettingsSection::Account => {
+            let me = v.profile.as_ref().filter(|me| me.user_id.is_some());
+            me.map(|me| picture::<S>(p, v, me))
+                .into_iter()
+                .chain([links::<S>(p, v)])
+                .collect()
+        }
+        SettingsSection::Messages => v
+            .active_account()
+            .map(|_| reading::<S>(p, v, tr))
+            .into_iter()
+            .chain([editing::<S>(p, v)])
+            .collect(),
+        SettingsSection::Notifications => vec![notifications::<S>(p, v)],
+        SettingsSection::Language => vec![languages::<S>(p, v)],
+        SettingsSection::About => vec![updates::<S>(p, v), about::<S>(p, v)],
+    };
+    let body = col()
+        .key("settings-body")
+        .role("tabpanel")
+        .label(shown.name(tr))
+        .min_h(0.0)
+        .min_w(0.0)
+        .grow(1.0)
+        .gap(16.0)
+        .scroll(ScrollSpec::default())
+        .child(
+            col()
+                .key(shown.panel_key())
+                .w_full()
+                .shrink_by(0.0)
+                .gap(16.0)
+                .children(groups),
+        );
+    let (parts, body) = if v.narrow_window {
+        (col().gap(12.0), body.w_full())
+    } else {
+        (row().gap(20.0), body.h_full())
+    };
     Some(
         modal_backdrop("settings-backdrop").child(
             modal_card(p, "settings", title, 12.0, close, layer_key::<S>)
                 .w_full()
-                .max_w(460.0)
+                .max_w(DIALOG_WIDTH)
+                .h(DIALOG_HEIGHT_FOR_EVERY_SECTION)
                 .max_h_frac(0.92)
                 .child(dialog_header(
                     p,
@@ -689,20 +888,13 @@ pub(crate) fn settings_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
                     true,
                 ))
                 .child(
-                    col()
-                        .key("settings-body")
+                    parts
+                        .key("settings-parts")
                         .w_full()
-                        .shrink()
+                        .grow(1.0)
                         .min_h(0.0)
-                        .gap(16.0)
-                        .scroll(ScrollSpec::default())
-                        .children(picture)
-                        .child(notifications)
-                        .children(reading)
-                        .child(languages)
-                        .child(updates::<S>(p, v))
-                        .child(links::<S>(p, v))
-                        .child(about::<S>(p, v)),
+                        .child(section_tabs::<S>(p, v))
+                        .child(body),
                 ),
         ),
     )

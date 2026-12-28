@@ -12,7 +12,7 @@ use crate::layout_tests::{
     NARROW, SHORT, TILED, assert_apart, assert_audit_clean, element, press, resize, settle, sized,
     type_text, within,
 };
-use crate::settings::LANGUAGES;
+use crate::settings::{LANGUAGES, SettingsSection};
 use crate::tests::frames;
 use crate::theme::dark;
 use crate::{
@@ -933,6 +933,7 @@ fn the_sidebar_header_mutes_notifications_and_opens_settings() {
 
     click(&mut rt, "open-settings");
     assert!(rt.state.show_settings);
+    click(&mut rt, "settings-tab-notifications");
     assert_eq!(element(&rt, "settings-mute/track").fill, dark().accent);
     click(&mut rt, "settings-mute");
     assert!(!rt.state.notifications_muted);
@@ -950,9 +951,11 @@ fn every_part_of_settings_works() {
     let app = demo_channels_app_state();
     let mut rt = sized(view_of(&app), TALL);
     click(&mut rt, "open-settings");
+    click(&mut rt, "settings-tab-messages");
     click(&mut rt, "settings-auto-mark");
     assert_eq!(taken(&mut rt), [UiAction::SetAutoMarkRead(false)]);
 
+    click(&mut rt, "settings-tab-language");
     assert!(picked(&rt, "language-system"));
     click(&mut rt, "language-ar");
     assert!(picked(&rt, "language-ar"));
@@ -966,6 +969,7 @@ fn every_part_of_settings_works() {
         ]
     );
 
+    click(&mut rt, "settings-tab-account");
     click(&mut rt, "settings-allow-links");
     assert_eq!(
         rt.state.pending_url_scheme_action.take(),
@@ -982,15 +986,74 @@ fn every_part_of_settings_works() {
     // Single keys stay off behind the dialog.
     type_text(&mut rt, "?");
     assert!(!rt.state.show_shortcuts_help);
+    click(&mut rt, "settings-tab-about");
     click(&mut rt, "settings-shortcuts");
     assert!(rt.state.show_shortcuts_help && !rt.state.show_settings);
 
     // Without an Account there is nothing to read, and the rest is there.
     let mut v = PiluzViewState::default();
     v.show_settings = true;
-    let rt = sized(v, SHORT);
-    assert!(!has(&rt, "settings-auto-mark"));
-    assert!(has(&rt, "settings-mute") && has(&rt, "language-en"));
+    let mut rt = sized(v, SHORT);
+    assert!(has(&rt, "settings-allow-links"));
+    click(&mut rt, "settings-tab-messages");
+    assert!(!has(&rt, "settings-auto-mark") && has(&rt, "settings-edit-newline"));
+    click(&mut rt, "settings-tab-notifications");
+    assert!(has(&rt, "settings-mute"));
+    click(&mut rt, "settings-tab-language");
+    assert!(has(&rt, "language-en"));
+}
+
+#[test]
+fn the_sidebar_of_settings_shows_one_section_at_a_time() {
+    const GROUPS: [(&str, &[&str]); 5] = [
+        (
+            "settings-tab-account",
+            &["settings-picture", "settings-links"],
+        ),
+        (
+            "settings-tab-messages",
+            &["settings-reading", "settings-editing"],
+        ),
+        ("settings-tab-notifications", &["settings-notifications"]),
+        ("settings-tab-language", &["settings-language"]),
+        (
+            "settings-tab-about",
+            &["settings-updates", "settings-about"],
+        ),
+    ];
+    let shown = |rt: &Window| -> Vec<&str> {
+        GROUPS
+            .iter()
+            .flat_map(|(_, groups)| groups.iter().copied())
+            .filter(|group| has(rt, &format!("/{group}")))
+            .collect()
+    };
+    for size in [SHORT, TILED] {
+        let mut rt = sized(PiluzViewState::demo_settings(), size);
+        let dialog = element(&rt, "settings-backdrop/settings").rect;
+        for (tab, groups) in GROUPS {
+            click(&mut rt, tab);
+            assert_eq!(shown(&rt), groups, "{size:?} {tab}");
+            assert!(picked(&rt, tab), "{size:?} {tab}");
+            let now = element(&rt, "settings-backdrop/settings").rect;
+            assert_eq!(now, dialog, "{size:?} {tab} keeps the dialog's size");
+        }
+        let beside = element(&rt, "settings-body").rect[0]
+            >= element(&rt, "settings-tab-about").rect[0]
+                + element(&rt, "settings-tab-about").rect[2];
+        assert_eq!(beside, size == SHORT, "{size:?}");
+
+        click(&mut rt, "settings-tab-account");
+        press(&mut rt, Key::Down);
+        settle(&mut rt);
+        assert_eq!(shown(&rt), GROUPS[1].1, "{size:?} by keyboard");
+        press(&mut rt, Key::Escape);
+        settle(&mut rt);
+        assert!(!rt.state.show_settings);
+        rt.state.show_settings = true;
+        settle(&mut rt);
+        assert_eq!(shown(&rt), GROUPS[1].1, "{size:?} opens where it was");
+    }
 }
 
 #[test]
@@ -1188,7 +1251,6 @@ fn settings_fit_in_every_locale() {
     let app = demo_channels_app_state();
     in_every_locale(|locale| {
         for size in [SHORT, TILED] {
-            let what = format!("{size:?} {locale}");
             let mut v = in_locale(&app, locale);
             v.show_settings = true;
             v.available_update = Some(UpdateNotice {
@@ -1197,26 +1259,40 @@ fn settings_fit_in_every_locale() {
                 install: UpdateInstall::Ready,
             });
             let mut rt = sized(v, size);
-            let dialog = element(&rt, "settings-backdrop/settings").rect;
-            assert!(within(dialog, [0.0, 0.0, size.0, size.1]), "{what}");
-            assert!(dialog[3] <= size.1 * 0.92 + 0.5, "{what}: {dialog:?}");
-            assert_inside(
-                &rt,
-                &what,
-                "settings-backdrop/settings",
-                &["header/title", "/text", "/label", "/hint", "/name"],
-            );
-            assert_audit_clean(&rt, &what);
-            // The last button is in reach.
-            let body = element(&rt, "settings-body").rect;
-            let (x, y) = (body[0] + body[2] / 2.0, body[1] + body[3] / 2.0);
-            rt.pointer_move(x, y);
-            for _ in 0..20 {
-                rt.wheel(x, y, -80.0);
-                frames(&mut rt, 2);
+            for (section, last) in [
+                (SettingsSection::Account, "settings-allow-links"),
+                (SettingsSection::Messages, "settings-editing/keys"),
+                (SettingsSection::Notifications, "settings-mute"),
+                (SettingsSection::Language, "language-zh-Hant"),
+                (SettingsSection::About, "settings-shortcuts"),
+            ] {
+                let what = format!("{size:?} {locale} {section:?}");
+                click(&mut rt, section.key());
+                let dialog = element(&rt, "settings-backdrop/settings").rect;
+                assert!(within(dialog, [0.0, 0.0, size.0, size.1]), "{what}");
+                assert!(dialog[3] <= size.1 * 0.92 + 0.5, "{what}: {dialog:?}");
+                assert_inside(
+                    &rt,
+                    &what,
+                    "settings-backdrop/settings",
+                    &["header/title", "/text", "/label", "/hint", "/name"],
+                );
+                assert_audit_clean(&rt, &what);
+                let body = element(&rt, "settings-body").rect;
+                assert!(within(body, dialog), "{what}: {body:?} in {dialog:?}");
+                assert!(body[3] >= 120.0, "{what}: {body:?} leaves room to read");
+                let (x, y) = (body[0] + body[2] / 2.0, body[1] + body[3] / 2.0);
+                rt.pointer_move(x, y);
+                for _ in 0..20 {
+                    if within(element(&rt, last).rect, body) {
+                        break;
+                    }
+                    rt.wheel(x, y, -80.0);
+                    frames(&mut rt, 2);
+                }
+                let last = element(&rt, last).rect;
+                assert!(within(last, body), "{what}: {last:?} in {body:?}");
             }
-            let last = element(&rt, "settings-shortcuts").rect;
-            assert!(within(last, body), "{what}: {last:?} in {body:?}");
         }
     });
 }
@@ -1234,6 +1310,7 @@ fn the_update_frequency_menu_fits_in_every_locale() {
                 let what = format!("{size:?} {locale} {frequency:?}");
                 let mut v = in_locale(&app, locale);
                 v.show_settings = true;
+                v.settings_section = SettingsSection::About;
                 v.update_frequency = frequency;
                 let mut rt = sized(v, size);
                 // Down to the button, which is then at the bottom of the dialog.

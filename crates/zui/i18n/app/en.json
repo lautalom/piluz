@@ -117,6 +117,7 @@
   "message.quote_label": "Quote and reply",
   "message.copy_label": "Copy text",
   "message.edit_label": "Edit message",
+  "message.edit_keys": "{newline} for a new line, {save} to save",
   "message.delete_label": "Delete message",
   "message.edited": "(edited)",
   "message.confirm_delete": "Delete this message?",
@@ -228,6 +229,8 @@
   "channels.confirm": "Leave channel",
 
   "settings.close": "Close settings",
+  "settings.account": "Account",
+  "settings.messages": "Messages",
   "settings.picture": "Profile picture",
   "settings.picture_change": "Change picture",
   "settings.picture_remove": "Remove picture",
@@ -245,6 +248,8 @@
   "settings.mute_desktop": "Mute desktop notifications",
   "settings.mute_hint": "Unread counts stay on.",
   "settings.reading": "Reading",
+  "settings.editing": "Editing",
+  "settings.edit_newline": "Enter adds a line when editing",
   "settings.language": "Language",
   "settings.system_default": "System default",
   "settings.links": "Browser sign-in",
@@ -261,6 +266,7 @@
   "settings.updates_check_failed": "Could not check for updates.",
   "settings.updates_unavailable": "This copy of Piluz cannot check for updates.",
   "settings.about": "Shortcuts and about",
+  "settings.about_app": "About Piluz",
 
   "help.title": "Keyboard shortcuts",
   "help.close": "Close",

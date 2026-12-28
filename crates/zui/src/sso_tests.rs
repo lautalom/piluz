@@ -482,6 +482,7 @@ fn no_update_is_announced_before_the_sign_in() {
 fn settings_window(change: impl FnOnce(&mut PiluzViewState)) -> Runtime<PiluzViewState> {
     let mut v = PiluzViewState::demo_rich();
     v.show_settings = true;
+    v.settings_section = crate::settings::SettingsSection::About;
     change(&mut v);
     runtime(v)
 }

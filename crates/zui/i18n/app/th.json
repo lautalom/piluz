@@ -117,6 +117,7 @@
   "message.quote_label": "อ้างอิงและตอบกลับ",
   "message.copy_label": "คัดลอกข้อความ",
   "message.edit_label": "แก้ไขข้อความ",
+  "message.edit_keys": "{newline} เพื่อขึ้นบรรทัดใหม่, {save} เพื่อบันทึก",
   "message.delete_label": "ลบข้อความ",
   "message.edited": "(แก้ไขแล้ว)",
   "message.confirm_delete": "ลบข้อความนี้ไหม",
@@ -228,6 +229,8 @@
   "channels.confirm": "ออกจากช่อง",
 
   "settings.close": "ปิดการตั้งค่า",
+  "settings.account": "บัญชี",
+  "settings.messages": "ข้อความ",
   "settings.picture": "รูปโปรไฟล์",
   "settings.picture_change": "เปลี่ยนรูป",
   "settings.picture_remove": "ลบรูป",
@@ -245,6 +248,8 @@
   "settings.mute_desktop": "ปิดเสียงการแจ้งเตือนบนเดสก์ท็อป",
   "settings.mute_hint": "จำนวนข้อความที่ยังไม่ได้อ่านจะยังแสดงอยู่",
   "settings.reading": "การอ่าน",
+  "settings.editing": "การแก้ไข",
+  "settings.edit_newline": "Enter ขึ้นบรรทัดใหม่ขณะแก้ไข",
   "settings.language": "ภาษา",
   "settings.system_default": "ค่าเริ่มต้นของระบบ",
   "settings.links": "ลงชื่อเข้าใช้ผ่านเบราว์เซอร์",
@@ -261,6 +266,7 @@
   "settings.updates_check_failed": "ตรวจหาอัปเดตไม่ได้",
   "settings.updates_unavailable": "Piluz ชุดนี้ตรวจหาอัปเดตไม่ได้",
   "settings.about": "แป้นพิมพ์ลัดและเกี่ยวกับ",
+  "settings.about_app": "เกี่ยวกับ Piluz",
 
   "help.title": "แป้นพิมพ์ลัด",
   "help.close": "ปิด",

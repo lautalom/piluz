@@ -117,6 +117,7 @@
   "message.quote_label": "引用並回覆",
   "message.copy_label": "複製文字",
   "message.edit_label": "編輯訊息",
+  "message.edit_keys": "{newline} 換行，{save} 儲存",
   "message.delete_label": "刪除訊息",
   "message.edited": "（已編輯）",
   "message.confirm_delete": "要刪除這則訊息嗎？",
@@ -228,6 +229,8 @@
   "channels.confirm": "離開頻道",
 
   "settings.close": "關閉設定",
+  "settings.account": "帳戶",
+  "settings.messages": "訊息",
   "settings.picture": "個人資料圖片",
   "settings.picture_change": "更換圖片",
   "settings.picture_remove": "移除圖片",
@@ -245,6 +248,8 @@
   "settings.mute_desktop": "將桌面通知靜音",
   "settings.mute_hint": "仍會顯示未讀數量。",
   "settings.reading": "閱讀",
+  "settings.editing": "編輯",
+  "settings.edit_newline": "編輯時按 Enter 換行",
   "settings.language": "語言",
   "settings.system_default": "跟隨系統",
   "settings.links": "瀏覽器登入",
@@ -261,6 +266,7 @@
   "settings.updates_check_failed": "無法檢查更新。",
   "settings.updates_unavailable": "此 Piluz 副本無法檢查更新。",
   "settings.about": "快速鍵與關於",
+  "settings.about_app": "關於 Piluz",
 
   "help.title": "鍵盤快速鍵",
   "help.close": "關閉",

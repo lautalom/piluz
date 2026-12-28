@@ -11,6 +11,7 @@ use zmodel::{
     MessageView, SendState, UploadState,
 };
 
+use crate::settings::SettingsSection;
 use crate::tests::{frames, runtime};
 use crate::{
     EmojiPickerTarget, OutboxRow, OutboxStatus, PiluzViewState, SignInPrompt, SignInReason,
@@ -408,8 +409,18 @@ fn channel_menu_open() -> PiluzViewState {
 fn frequency_menu_open() -> PiluzViewState {
     let mut v = PiluzViewState::demo_daily_driver();
     v.show_settings = true;
+    v.settings_section = SettingsSection::About;
     v.update_frequency_menu = true;
     v
+}
+
+#[test]
+fn every_section_of_settings_passes_the_audit() {
+    for section in SettingsSection::ALL {
+        let mut v = PiluzViewState::demo_settings();
+        v.settings_section = section;
+        assert_clean(section.key(), v);
+    }
 }
 
 #[test]
