@@ -4,9 +4,9 @@ A user adds an Organization by entering its server URL, their email address and 
 
 ## Sub-features
 
-- `signin-form` shows the `Add an Organization` card on a start with no Accounts.
-- `signin-api-key` signs in with server URL, email and API key.
-- `signin-loaded` lists the Organization's Channels and people afterwards.
+- `signin-form` (judge) shows the `Add an Organization` card on a start with no Accounts. Criterion: `signin-form.png` shows the card centred with all three fields and both buttons, nothing cut.
+- `signin-api-key` (check `signin`) signs in with server URL, email and API key.
+- `signin-loaded` (check `signin`) lists the Organization's Channels and people afterwards.
 
 ## How to get to it (user POV)
 

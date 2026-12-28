@@ -4,9 +4,10 @@ A user starts a Topic in a Channel by naming it and sending its first message. O
 
 ## Sub-features
 
-- `topic-compose` opens the new-Topic composer with a `Topic name` field.
-- `topic-first-send` sends the first message to the named Topic.
-- `topic-opens` opens the Topic after the send and lists it in the sidebar.
+- `topic-compose` (check `new-topic`) opens the new-Topic composer with a `Topic name` field.
+- `topic-first-send` (check `new-topic`) sends the first message to the named Topic.
+- `topic-opens` (check `new-topic`) opens the Topic after the send and lists it in the sidebar.
+- `topic-look` (judge) Criterion: in `check-new-topic-after.png` the new Topic is selected under an expanded `#general`, and the composer has no `Topic name` field.
 
 ## How to get to it (user POV)
 
