@@ -10,11 +10,14 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 - "Show more" in the Inbox.
 - Drag the edge of the sidebar or of the Inbox's list to resize it. A guide line follows the pointer, the pane takes its new width on release, Escape cancels, and a double click goes back to the default. The widths are saved in `settings.json`.
 - Settings shows your profile picture, with buttons to change and remove it. It takes PNG, JPEG, GIF, and WebP files of up to 5 MiB. The file is uploaded without its name.
+- A button next to the "Channels" heading collapses all Channels and folds the muted ones. When all are collapsed, it expands them.
+- The filter in the sidebar finds Topics of one Channel: `#engineering > deploy`, `engineering / deploy`, or `engineering deploy`. "Filter topics" in a Channel's menu fills in the Channel's name.
 
 ### Changed
 
 - Sending the first message of a new Topic opens that Topic with the message in it, expands its Channel in the sidebar, and leaves the composer ready for a reply. Before, the previous Conversation stayed open. If the send fails, the previous Conversation and the text stay, as before.
 - A new Topic whose name differs from an existing one in case only goes to the existing Topic, under its name.
+- The filter in the sidebar searches all loaded Topics of a Channel instead of the 50 newest. It also finds names with one or two typos, after the other matches, and with their words in another order.
 - The Inbox lists the 40 newest Direct Messages at first, and the older ones that are open or have unread messages. A search and the "Unread" filter still go through all of them.
 - A start reads message previews from the cache only for the rows the Inbox lists, and the first search in the Inbox reads the rest. The cache format is unchanged.
 - Text in the sidebar and the Inbox's list that does not fit ends in an ellipsis instead of wrapping. The question about removing an Organization still wraps.

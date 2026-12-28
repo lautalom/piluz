@@ -27,6 +27,16 @@ line_icon!(
     r#"<path d="M4.5 6.25L8 9.75L11.5 6.25"/>"#
 );
 line_icon!(
+    COLLAPSE_ALL,
+    "piluz-collapse-all",
+    r#"<path d="M4.5 2.75L8 6.25L11.5 2.75M4.5 13.25L8 9.75L11.5 13.25"/>"#
+);
+line_icon!(
+    EXPAND_ALL,
+    "piluz-expand-all",
+    r#"<path d="M4.5 6.25L8 2.75L11.5 6.25M4.5 9.75L8 13.25L11.5 9.75"/>"#
+);
+line_icon!(
     CHECK,
     "piluz-check",
     r#"<path d="M3.5 8.5L6.5 11.5L12.5 4.75"/>"#

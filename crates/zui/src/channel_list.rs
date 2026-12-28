@@ -5,23 +5,25 @@ use rune::{Align, El, Icon, Key, KeyEvent, Side, TextEdit, Tx, col, el, icon, ro
 use zmodel::{ChannelId, ConversationKey, UiAction};
 
 use crate::channel_browser;
+use crate::channel_filter::{self, ChannelFilter};
 use crate::composer::{self, action_button};
-use crate::fold::SearchQuery;
 use crate::i18n::{Tr, t};
-use crate::icons::{CHEVRON_DOWN, DOTS};
+use crate::icons::{CHEVRON_DOWN, COLLAPSE_ALL, DOTS, EXPAND_ALL};
 use crate::menu::{focus_step, menu_step, menu_text_item};
 use crate::shortcuts::handle_global_chord;
 use crate::state::{
-    ChannelRow, HasViewState, PiluzViewState, SIDEBAR_TOPIC_PREVIEW, TopicRow, display_topic,
+    ChannelRow, HasViewState, PiluzViewState, SIDEBAR_TOPIC_CAP, SIDEBAR_TOPIC_PREVIEW, TopicRow,
+    display_topic,
 };
-use crate::theme::{BODY, Palette, SMALL};
+use crate::theme::{BODY, Palette, SECTION, SMALL};
 use crate::view::{
-    empty_label, name_for, open_conversation, parse_hex_color, section_label, single_line_input,
-    skeleton_rows, unread_badge, with_unread,
+    empty_label, name_for, open_conversation, parse_hex_color, single_line_input, skeleton_rows,
+    unread_badge, with_unread,
 };
 
 /// Keys of the rows of a Channel's menu.
 const NEW_TOPIC: &str = "new-topic";
+const FILTER_TOPICS: &str = "filter-topics";
 const MARK_READ: &str = "mark-read";
 const MUTE: &str = "toggle-channel-mute";
 
@@ -57,15 +59,14 @@ struct Shown<'a> {
     more: Option<More>,
     /// The user has the Channel expanded. The filter lists the Topics it finds either way.
     expanded: bool,
+    /// The filter found the Channel only with typos.
+    has_typos: bool,
 }
 
 impl PiluzViewState {
-    /// What the filter over the Channels looks for, if anything. A `#` before a Channel's name is
-    /// how it is drawn, not part of it.
-    fn channel_filter_query(&self) -> Option<SearchQuery> {
-        let text = self.sidebar_channel_filter.text.trim();
-        let text = text.trim_start_matches('#').trim_start();
-        (!text.is_empty()).then(|| SearchQuery::new(text))
+    /// Whether the filter over the Channels looks for anything.
+    fn filters_channels(&self) -> bool {
+        channel_filter::trimmed(&self.sidebar_channel_filter.text).is_some()
     }
 
     fn lists_all_topics(&self, channel: ChannelId) -> bool {
@@ -106,7 +107,7 @@ impl PiluzViewState {
                 if *channel_id == channel
                     || self.sidebar.channels.iter().any(|c| c.muted && c.id == *channel_id)
         );
-        !unfolded && !held && self.channel_filter_query().is_none()
+        !unfolded && !held && !self.filters_channels()
     }
 
     /// Expands `channel` and shows it, whatever the filter or the fold of the muted Channels hid.
@@ -131,25 +132,26 @@ impl PiluzViewState {
     fn shown_channel<'a>(
         &self,
         channel: &'a ChannelRow,
-        filter: Option<&SearchQuery>,
+        filter: Option<&ChannelFilter>,
     ) -> Option<Shown<'a>> {
         // Read the UI-local set, not `channel.expanded`: a header click changes the set at once,
         // while the projected row only catches up on the next `sync_from_app_state`.
         let expanded = !self
             .active_account()
             .is_some_and(|a| self.is_channel_collapsed(a, channel.id));
-        let all = 0..channel.topics.len();
         let mut topics: Vec<usize> = Vec::new();
-        if let Some(query) = filter {
-            let tr = self.tr();
-            let found = |t: &TopicRow| query.contains(display_topic(tr, &t.name));
-            topics.extend(all.clone().filter(|&i| found(&channel.topics[i])));
-            if topics.is_empty() && !query.contains(&channel.name) {
-                return None;
-            }
+        let (mut browsed, mut has_typos) = (expanded, false);
+        if let Some(filter) = filter {
+            let found = filter.find(self.tr(), channel)?;
+            topics = found.topics;
+            browsed |= found.all_topics;
+            has_typos = found.has_typos;
         }
-        if topics.is_empty() && expanded {
-            topics.extend(all);
+        if topics.is_empty() && browsed {
+            topics.extend(
+                (0..channel.topics.len())
+                    .filter(|&i| i < SIDEBAR_TOPIC_CAP || channel.topics[i].active),
+            );
         }
         let count = topics.len();
         let lists_all = self.lists_all_topics(channel.id);
@@ -175,6 +177,7 @@ impl PiluzViewState {
             count,
             more,
             expanded,
+            has_typos,
         })
     }
 }
@@ -401,11 +404,16 @@ fn channel_menu_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> b
         .channels
         .iter()
         .any(|c| Some(c.id) == v.channel_menu && c.unread > 0);
-    let keys: Vec<String> = [Some(NEW_TOPIC), unread.then_some(MARK_READ), Some(MUTE)]
-        .into_iter()
-        .flatten()
-        .map(str::to_owned)
-        .collect();
+    let keys: Vec<String> = [
+        Some(NEW_TOPIC),
+        Some(FILTER_TOPICS),
+        unread.then_some(MARK_READ),
+        Some(MUTE),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::to_owned)
+    .collect();
     focus_step(tx, &keys, delta);
     true
 }
@@ -429,6 +437,17 @@ pub(crate) fn channel_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
             v.enter_new_topic(id, name.clone());
             tx.focus_when_shown("topic-name", true);
         });
+    let scope = format!("{hashed} > ");
+    let filter_topics =
+        channel_menu_item(p, FILTER_TOPICS, t!(tr, "sidebar.filter_topics"), &hashed).on_press(
+            move |s: &mut S, tx: &mut Tx| {
+                let v = s.view_state_mut();
+                v.channel_menu = None;
+                // This leaves the cursor at the end.
+                v.sidebar_channel_filter.replace_text(scope.clone());
+                tx.focus_when_shown(CHANNEL_FILTER, true);
+            },
+        );
     let mark_read = (ch.unread > 0).then(|| {
         channel_menu_item(p, MARK_READ, t!(tr, "sidebar.mark_read"), &hashed).on_press(
             move |s: &mut S, tx: &mut Tx| {
@@ -475,6 +494,7 @@ pub(crate) fn channel_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
             .fill(p.sidebar)
             .border(1.0, p.hairline)
             .child(new_topic)
+            .child(filter_topics)
             .children(mark_read)
             .child(mute)
             .anchored_fit(actions_key(id), Side::Bottom, Align::Start, 4.0),
@@ -595,22 +615,78 @@ fn muted_toggle<S: HasViewState>(
         )
 }
 
-/// The Channels label and everything under it.
+/// The Channels heading, with the [`toggle_all_button`] at its end when there is one. The row is
+/// as high without the button, or the filter under it would jump as it is typed in.
+fn channels_header(p: &Palette, tr: Tr, button: Option<El>) -> El {
+    let heading = t!(tr, "sidebar.channels");
+    row()
+        .key("channels-header")
+        .w_full()
+        .h(18.0 + 24.0 + 4.0)
+        .pl(16.0)
+        .pr(12.0)
+        .pt(18.0)
+        .pb(4.0)
+        .gap(4.0)
+        .justify_between()
+        .center_y()
+        .child(
+            text(heading)
+                .key("channels-label")
+                .role("heading")
+                .font(SECTION)
+                .color(p.text_faint)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .help_when_truncated(heading),
+        )
+        .children(button)
+}
+
+/// Collapses every Channel, or expands them with `expand`. `folds_away` says that collapsing leaves
+/// no Channel with Topics in the list, and so takes this button away.
+fn toggle_all_button<S: HasViewState>(p: &Palette, tr: Tr, expand: bool, folds_away: bool) -> El {
+    let (label, picture) = if expand {
+        (t!(tr, "sidebar.expand_all"), &EXPAND_ALL)
+    } else {
+        (t!(tr, "sidebar.collapse_all"), &COLLAPSE_ALL)
+    };
+    el().key("toggle-all-channels")
+        .role("button")
+        .label(label)
+        .help(label)
+        .size(24.0, 24.0)
+        .shrink_by(0.0)
+        .radius(6.0)
+        .center()
+        .hover(p.raised)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            s.view_state_mut().set_all_channels_expanded(expand);
+            if folds_away && !expand {
+                tx.focus_when_shown("muted-channels-toggle", tx.focus_visible());
+            }
+        })
+        .child(
+            icon(picture, 16.0)
+                .key("icon")
+                .color(p.text_muted)
+                .a11y_hidden(),
+        )
+}
+
+/// The Channels heading and everything under it.
 pub(crate) fn channels_section<S: HasViewState>(
     p: &Palette,
     v: &PiluzViewState,
     touch: bool,
 ) -> Vec<El> {
     let tr = v.tr();
-    let mut out = vec![section_label(
-        p,
-        "channels-label",
-        t!(tr, "sidebar.channels"),
-    )];
     let channels = &v.sidebar.channels;
     // Skeleton bars only stand in before any Organization exists; a connected Organization with
     // nothing to list says so.
     if !v.status.has_accounts {
+        let mut out = vec![channels_header(p, tr, None)];
         out.extend(skeleton_rows(
             p,
             "channel-skeleton",
@@ -618,6 +694,37 @@ pub(crate) fn channels_section<S: HasViewState>(
         ));
         return out;
     }
+    let filter = ChannelFilter::new(&v.sidebar_channel_filter.text, channels);
+    let mut shown: Vec<_> = channels
+        .iter()
+        .filter_map(|c| v.shown_channel(c, filter.as_ref()))
+        .collect();
+    // Stable: each part keeps the order of the sidebar.
+    shown.sort_by_key(|shown| shown.has_typos);
+    let (muted, listed): (Vec<_>, Vec<_>) =
+        shown.into_iter().partition(|shown| shown.channel.muted);
+    let open = v.conversation.key.as_ref();
+    let has_open = |shown: &Shown<'_>| matches!(open, Some(ConversationKey::ChannelTopic { channel_id, .. }) if *channel_id == shown.channel.id);
+    // The muted Channels cannot be folded now.
+    let held = filter.is_some() || muted.iter().any(has_open);
+    let unfolded = held
+        || v.active_account()
+            .and_then(|account| v.muted_channels_expanded.get(account))
+            .is_some_and(|unfolded| *unfolded);
+
+    let has_topics = |shown: &&Shown<'_>| !shown.channel.topics.is_empty();
+    let mut visible = listed
+        .iter()
+        .chain(muted.iter().filter(|_| unfolded))
+        .filter(has_topics)
+        .peekable();
+    let toggle_all = visible.peek().is_some().then(|| {
+        let expand = !visible.any(|shown| shown.expanded);
+        let folds_away = !held && !listed.iter().any(|shown| has_topics(&shown));
+        toggle_all_button::<S>(p, tr, expand, folds_away)
+    });
+
+    let mut out = vec![channels_header(p, tr, toggle_all)];
     if !channels.is_empty() {
         out.push(filter_field::<S>(p, v));
     }
@@ -625,11 +732,6 @@ pub(crate) fn channels_section<S: HasViewState>(
         composer::topics_error_banner::<S>(p, v)
             .map(|banner| col().key("topics-error-row").px(12.0).pb(6.0).child(banner)),
     );
-    let filter = v.channel_filter_query();
-    let (muted, listed): (Vec<_>, Vec<_>) = channels
-        .iter()
-        .filter_map(|c| v.shown_channel(c, filter.as_ref()))
-        .partition(|shown| shown.channel.muted);
     if channels.is_empty() {
         out.push(empty_label(
             p,
@@ -647,13 +749,6 @@ pub(crate) fn channels_section<S: HasViewState>(
             .map(|shown| channel_row::<S>(p, v, shown, touch)),
     );
     if !muted.is_empty() {
-        let open = v.conversation.key.as_ref();
-        let has_open = |shown: &Shown<'_>| matches!(open, Some(ConversationKey::ChannelTopic { channel_id, .. }) if *channel_id == shown.channel.id);
-        let held = filter.is_some() || muted.iter().any(has_open);
-        let unfolded = held
-            || v.active_account()
-                .and_then(|account| v.muted_channels_expanded.get(account))
-                .is_some_and(|unfolded| *unfolded);
         out.push(muted_toggle::<S>(p, v, muted.len(), unfolded, held));
         if unfolded {
             out.extend(

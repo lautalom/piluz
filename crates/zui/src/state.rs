@@ -24,7 +24,8 @@ use crate::render_doc::{INLINE_IMAGE_MAX, LINK_THUMB, UNKNOWN_IMAGE, fit_within}
 use crate::settings::SettingsChange;
 use crate::theme::IMAGE_MAX;
 
-/// Topics kept per Channel for the sidebar, most recent first. Its filter searches all of them.
+/// Topics the sidebar lists per Channel at most, most recent first, and the open one when it is
+/// older. Its filter searches and lists the others, too.
 pub const SIDEBAR_TOPIC_CAP: usize = 50;
 
 /// Topics the sidebar lists per Channel until the user asks for all of them. The open one is
@@ -121,7 +122,7 @@ pub struct ChannelRow {
     pub color: Option<String>,
     /// False when the user collapsed the Channel's Topic list.
     pub expanded: bool,
-    /// At most [`SIDEBAR_TOPIC_CAP`], most recent first.
+    /// All that are loaded, most recent first.
     pub topics: Vec<TopicRow>,
 }
 
@@ -1946,7 +1947,6 @@ impl PiluzViewState {
                     .get(&c.id)
                     .into_iter()
                     .flatten()
-                    .take(SIDEBAR_TOPIC_CAP)
                     .map(|t| TopicRow {
                         name: t.name.clone(),
                         unread: acct.unread.topic_unread_count(c.id, &t.name),
@@ -2043,6 +2043,28 @@ impl PiluzViewState {
             if row.id == channel {
                 row.expanded = expanded;
             }
+        }
+    }
+
+    /// Collapses or expands every Channel in the Organization on screen, whether it is listed now
+    /// or not. Collapsing also folds the muted Channels and goes back to the newest Topics of each
+    /// Channel, for when it is expanded again. Expanding leaves the muted Channels folded.
+    pub(crate) fn set_all_channels_expanded(&mut self, expanded: bool) {
+        let Some(account) = self.active_account().cloned() else {
+            return;
+        };
+        let collapsed = self.collapsed_channels.entry(account.clone()).or_default();
+        for row in &mut self.sidebar.channels {
+            row.expanded = expanded;
+            if expanded {
+                collapsed.remove(&row.id);
+            } else {
+                collapsed.insert(row.id);
+            }
+        }
+        if !expanded {
+            self.expanded_all_topics.remove(&account);
+            self.muted_channels_expanded.insert(account, false);
         }
     }
 
