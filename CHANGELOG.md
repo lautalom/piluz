@@ -4,8 +4,15 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-28
+
+### Added
+
+- Settings: an Appearance section to adjust font size (80% to 150% in 5% steps, with 85%, Default, 115%, and 130% presets) and choose a system font for the interface. Both apply live and are saved in `settings.json`.
+
 ### Changed
 
+- The Inbox lists the 6 newest Direct Messages at first (alongside unread and open ones) with "Show more" and "Show fewer" controls, and names the people section below Direct Messages "Suggested".
 - Browser sign-in shows "Allow zulip:// links" as the first step, in a highlighted box with a wide accented button. The sign-in buttons under it are dimmed until you allow the links. It looked like the other buttons before, and they looked ready to use.
 
 ## [0.5.0] - 2026-12-28
