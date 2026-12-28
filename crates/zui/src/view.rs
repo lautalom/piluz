@@ -22,8 +22,8 @@ use crate::org_switcher::{TRIGGER, org_switcher, switcher_trigger};
 use crate::pane_resize::sidebar_divider;
 use crate::render_doc::{decode_unicode_emoji, render_doc};
 use crate::settings::{
-    HEADER_BUTTON, edit_keys, frequency_menu, icon_button, mute_button, notifications_button,
-    settings_button, settings_dialog,
+    HEADER_BUTTON, edit_keys, font_family_menu, frequency_menu, icon_button, mute_button,
+    notifications_button, settings_button, settings_dialog,
 };
 use crate::shortcuts;
 use crate::state::{
@@ -52,6 +52,7 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
     cx.web_focus();
     cx.press_on_return();
     let v = state.view_state();
+    cx.zoom(v.zoom_factor());
     let p = theme::dark();
     let width = cx.window_width();
     let narrow = width < NARROW_WINDOW;
@@ -93,6 +94,7 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
     let browser = channel_browser::<S>(&p, v);
     let settings = settings_dialog::<S>(&p, v);
     let settings_menu = frequency_menu::<S>(&p, v);
+    let fonts_menu = font_family_menu::<S>(&p, v);
     col()
         .key("window")
         .role("window")
@@ -128,6 +130,7 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
         .children(browser)
         .children(settings)
         .children(settings_menu)
+        .children(fonts_menu)
         .children(help)
 }
 

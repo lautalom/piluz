@@ -138,6 +138,20 @@ pub struct AppSettings {
         skip_serializing_if = "Option::is_none"
     )]
     pub dm_list_width: Option<u16>,
+    /// The UI font size as a percentage (e.g. `100` is default). `None` is the default (`100%`).
+    #[serde(
+        default,
+        deserialize_with = "font_size_percent_or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub font_size_percent: Option<u16>,
+    /// The chosen system font family name. `None` uses the default font.
+    #[serde(
+        default,
+        deserialize_with = "font_family_or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub font_family: Option<String>,
     #[serde(default, deserialize_with = "edit_enter_adds_line_or_default")]
     pub edit_enter_adds_line: bool,
     #[serde(default, deserialize_with = "or_default")]
@@ -169,6 +183,16 @@ fn sidebar_width_or_default<'de, D: Deserializer<'de>>(json: D) -> Result<Option
 
 fn dm_list_width_or_default<'de, D: Deserializer<'de>>(json: D) -> Result<Option<u16>, D::Error> {
     valid_or_default("dm_list_width", "default width", json)
+}
+
+fn font_size_percent_or_default<'de, D: Deserializer<'de>>(
+    json: D,
+) -> Result<Option<u16>, D::Error> {
+    valid_or_default("font_size_percent", "100%", json)
+}
+
+fn font_family_or_default<'de, D: Deserializer<'de>>(json: D) -> Result<Option<String>, D::Error> {
+    valid_or_default("font_family", "default font", json)
 }
 
 fn edit_enter_adds_line_or_default<'de, D: Deserializer<'de>>(json: D) -> Result<bool, D::Error> {
@@ -270,6 +294,8 @@ mod tests {
                 locale: Some("es".to_owned()),
                 sidebar_width: Some(311),
                 dm_list_width: Some(205),
+                font_size_percent: Some(115),
+                font_family: Some("DejaVu Sans".to_owned()),
                 edit_enter_adds_line: true,
                 update_mode: UpdateMode::Manual,
                 update_frequency: UpdateFrequency::SevenDays,

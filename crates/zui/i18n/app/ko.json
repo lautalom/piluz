@@ -2,7 +2,6 @@
   "app.name": "Piluz",
   "count.unread": "{count, plural, other {읽지 않음 #개}}",
   "count.messages": "{count, plural, other {메시지 #개}}",
-
   "orgs.label": "조직",
   "orgs.switch": "조직 전환",
   "orgs.add": "조직 추가",
@@ -12,7 +11,6 @@
   "header.mute_notifications": "알림 음소거",
   "header.unmute_notifications": "알림 음소거 해제",
   "settings.title": "설정",
-
   "sidebar.label": "채널 및 다이렉트 메시지",
   "sidebar.no_org": "조직 없음",
   "sidebar.other_unread": "다른 조직에 읽지 않은 메시지 있음",
@@ -44,7 +42,6 @@
   "sidebar.browse_channels": "채널 둘러보기",
   "sidebar.not_sent": "전송 안 됨",
   "sidebar.resize": "사이드바 너비 조절",
-
   "view.inbox": "받은편지함",
   "view.unread": "읽지 않음",
   "view.feed": "통합 피드",
@@ -52,7 +49,6 @@
   "view.starred": "별표",
   "view.starred_title": "별표한 메시지",
   "view.search_title": "검색 결과",
-
   "people.you_suffix": "{name}(나)",
   "people.you": "나",
   "people.unknown_user": "알 수 없는 사용자",
@@ -63,7 +59,6 @@
   "typing.one": "{a} 님이 입력 중…",
   "typing.two": "{a} 님과 {b} 님이 입력 중…",
   "typing.many": "{a} 님, {b} 님 외 {count, plural, other {#명}}이 입력 중…",
-
   "status.no_org": "추가된 조직 없음",
   "status.offline": "오프라인",
   "status.connecting": "연결 중…",
@@ -83,21 +78,18 @@
   "status.update_restart_failed": "업데이트를 설치하기 위해 다시 시작할 수 없습니다.",
   "status.update_skipped": "업데이트 {version} 건너뜀",
   "status.update_rolled_back": "업데이트 {version}이(가) 지난번에 시작되지 않아 이전 버전으로 되돌렸습니다.",
-
   "header.no_conversation": "선택한 대화 없음",
   "header.mute": "음소거",
   "header.unmute": "음소거 해제",
   "header.auto_mark": "자동으로 읽음 표시",
   "header.auto_mark_on": "스크롤해서 지나간 메시지는 읽음으로 표시됩니다",
   "header.auto_mark_off": "직접 표시하기 전까지 메시지는 읽지 않음 상태로 남습니다",
-
   "empty.no_messages": "아직 메시지가 없습니다",
   "empty.no_messages_body": "서버나 로컬 사본에서 불러오면 여기에 메시지가 표시됩니다.",
   "empty.no_messages_loaded_body": "아래에서 메시지를 보내 대화를 시작하세요.",
   "empty.pick_body": "사이드바에서 토픽이나 다이렉트 메시지를 선택하세요.",
   "empty.nothing": "아직 아무것도 없습니다",
   "empty.nothing_body": "조직을 추가하면 읽기를 시작할 수 있습니다. Piluz는 로컬 사본을 보관하므로 저장된 메시지는 오프라인에서도 읽을 수 있습니다.",
-
   "conversation.jump_to_latest": "최신 메시지로 이동",
   "fetch.messages_failed": "메시지를 불러올 수 없습니다.",
   "fetch.topics_failed": "일부 토픽을 불러올 수 없습니다.",
@@ -108,7 +100,6 @@
   "account.remove_hint": "조직 제거",
   "account.confirm_remove": "{name} 조직을 제거할까요?",
   "account.confirm_remove_body": "저장된 메시지와 임시 저장본이 이 컴퓨터에서 삭제됩니다.",
-
   "message.list": "메시지",
   "message.load_older": "이전 메시지 불러오기",
   "message.star": "메시지에 별표",
@@ -137,7 +128,6 @@
   "message.no_answer": "서버에서 응답이 없습니다",
   "message.maybe_sent": "이미 전송되었을 수 있습니다. 다시 시도하면 두 번 전송될 수 있습니다.",
   "message.not_sent": "전송 안 됨: {error}",
-
   "composer.label": "메시지 작성",
   "composer.sending": "보내는 중…",
   "composer.retry": "다시 시도",
@@ -162,11 +152,9 @@
   "composer.emoji_label": "이모지 선택기",
   "composer.newline_hint": "{enter}로 줄 바꿈, {send}로 보내기",
   "composer.send": "보내기",
-
   "autocomplete.wildcard_channel": "채널의 모든 사람에게 알림",
   "autocomplete.wildcard_topic": "토픽의 모든 사람에게 알림",
   "autocomplete.user": "사용자 {id}",
-
   "inbox.mentions_you": "나를 멘션함",
   "inbox.mentions_all": "모두를 멘션함",
   "inbox.caught_up": "모두 읽었습니다",
@@ -183,6 +171,7 @@
   "dm_inbox.filter": "읽지 않은 항목만 표시",
   "dm_inbox.back": "받은편지함으로 돌아가기",
   "dm_inbox.resize": "다이렉트 메시지 목록 너비 조절",
+  "dm_inbox.suggested": "추천",
   "time.now": "지금",
   "time.minutes": "{count}분",
   "time.hours": "{count}시간",
@@ -215,7 +204,6 @@
   "dm_picker.remove": "{name}, 제거",
   "dm_picker.empty": "이 검색과 일치하는 사용자가 없습니다.",
   "dm_picker.start": "대화 시작",
-
   "channels.close": "채널 목록 닫기",
   "channels.search": "채널 검색",
   "channels.list": "채널",
@@ -227,7 +215,6 @@
   "channels.confirm_leave": "비공개 채널 #{name}에서 나갈까요?",
   "channels.confirm_leave_body": "채널 구성원이 다시 추가해야 돌아올 수 있습니다.",
   "channels.confirm": "채널 나가기",
-
   "settings.close": "설정 닫기",
   "settings.account": "계정",
   "settings.messages": "메시지",
@@ -251,6 +238,11 @@
   "settings.editing": "편집",
   "settings.edit_newline": "편집할 때 Enter로 줄 바꿈",
   "settings.language": "언어",
+  "settings.appearance": "모양",
+  "settings.font_size": "글꼴 크기",
+  "settings.font_size_default": "기본값",
+  "settings.font_family": "글꼴",
+  "settings.font_family_hint": "인터페이스에 사용할 시스템 글꼴을 선택하세요.",
   "settings.system_default": "시스템 기본값",
   "settings.links": "브라우저 로그인",
   "settings.updates": "업데이트",
@@ -267,7 +259,6 @@
   "settings.updates_unavailable": "이 Piluz 사본은 업데이트를 확인할 수 없습니다.",
   "settings.about": "단축키 및 정보",
   "settings.about_app": "Piluz 정보",
-
   "help.title": "키보드 단축키",
   "help.close": "닫기",
   "help.close_label": "닫기(단축키)",
@@ -297,7 +288,6 @@
   "key.ctrl_n": "{modifier}+{n}",
   "key.switcher": "{modifier}+Shift+O",
   "key.shift_m": "Shift+M",
-
   "poll.default": "투표",
   "poll.label": "투표: {question}",
   "poll.option": "{option}: {count, plural, other {#표}}",
@@ -309,7 +299,6 @@
   "todo.label": "할 일 목록: {title}",
   "todo.add_task": "추가(할 일)",
   "widget.add": "추가",
-
   "doc.video": "동영상",
   "doc.audio": "오디오",
   "doc.image": "이미지",
@@ -321,7 +310,6 @@
   "doc.spoiler": "스포일러",
   "doc.code": "코드 블록",
   "doc.code_in": "{language} 코드",
-
   "login.title": "조직 추가",
   "login.server_url": "서버 URL",
   "login.email": "이메일",

@@ -1004,8 +1004,38 @@ fn every_part_of_settings_works() {
 }
 
 #[test]
+fn appearance_settings_adjust_font_size_and_family() {
+    let mut rt = sized(PiluzViewState::demo_settings(), SHORT);
+    click(&mut rt, "settings-tab-appearance");
+    assert_eq!(rt.state.font_size_percent, None);
+    assert_eq!(rt.state.zoom_factor(), 1.0);
+
+    click(&mut rt, "font-size-inc");
+    assert_eq!(rt.state.font_size_percent, Some(105));
+    assert!((rt.state.zoom_factor() - 1.05).abs() < f32::EPSILON);
+
+    click(&mut rt, "font-size-dec");
+    assert_eq!(rt.state.font_size_percent, None);
+
+    click(&mut rt, "font-size-115");
+    assert_eq!(rt.state.font_size_percent, Some(115));
+    assert!(
+        rt.state
+            .pending_settings
+            .contains(&SettingsChange::FontSize(Some(115)))
+    );
+
+    click(&mut rt, "font-family");
+    assert!(rt.state.font_family_menu);
+    assert!(rt.find("font-family-menu").is_some());
+    click(&mut rt, "font-family-default");
+    assert!(!rt.state.font_family_menu);
+    assert_eq!(rt.state.font_family, None);
+}
+
+#[test]
 fn the_sidebar_of_settings_shows_one_section_at_a_time() {
-    const GROUPS: [(&str, &[&str]); 5] = [
+    const GROUPS: [(&str, &[&str]); 6] = [
         (
             "settings-tab-account",
             &["settings-picture", "settings-links"],
@@ -1015,6 +1045,10 @@ fn the_sidebar_of_settings_shows_one_section_at_a_time() {
             &["settings-reading", "settings-editing"],
         ),
         ("settings-tab-notifications", &["settings-notifications"]),
+        (
+            "settings-tab-appearance",
+            &["settings-font-size", "settings-font-family"],
+        ),
         ("settings-tab-language", &["settings-language"]),
         (
             "settings-tab-about",

@@ -2,7 +2,6 @@
   "app.name": "Piluz",
   "count.unread": "{count, plural, one {# непрочитане} few {# непрочитані} many {# непрочитаних} other {# непрочитаного}}",
   "count.messages": "{count, plural, one {# повідомлення} few {# повідомлення} many {# повідомлень} other {# повідомлення}}",
-
   "orgs.label": "Організації",
   "orgs.switch": "Змінити організацію",
   "orgs.add": "Додати організацію",
@@ -12,7 +11,6 @@
   "header.mute_notifications": "Вимкнути сповіщення",
   "header.unmute_notifications": "Увімкнути сповіщення",
   "settings.title": "Налаштування",
-
   "sidebar.label": "Канали та особисті повідомлення",
   "sidebar.no_org": "Немає організації",
   "sidebar.other_unread": "є непрочитане в іншій організації",
@@ -44,7 +42,6 @@
   "sidebar.browse_channels": "Огляд каналів",
   "sidebar.not_sent": "не надіслано",
   "sidebar.resize": "Змінити ширину бічної панелі",
-
   "view.inbox": "Вхідні",
   "view.unread": "Непрочитані",
   "view.feed": "Спільна стрічка",
@@ -52,7 +49,6 @@
   "view.starred": "Обране",
   "view.starred_title": "Обрані повідомлення",
   "view.search_title": "Результати пошуку",
-
   "people.you_suffix": "{name} (ви)",
   "people.you": "Ви",
   "people.unknown_user": "Невідомий користувач",
@@ -63,7 +59,6 @@
   "typing.one": "{a} друкує…",
   "typing.two": "{a} і {b} друкують…",
   "typing.many": "{a}, {b} і ще {count, plural, one {# учасник} few {# учасники} many {# учасників} other {# учасника}} друкують…",
-
   "status.no_org": "Організацію не додано",
   "status.offline": "Офлайн",
   "status.connecting": "Підключення…",
@@ -83,21 +78,18 @@
   "status.update_restart_failed": "Не вдалося перезапустити Piluz, щоб установити оновлення.",
   "status.update_skipped": "Оновлення {version} пропущено",
   "status.update_rolled_back": "Оновлення {version} минулого разу не запустилося, і було відновлено попередню версію.",
-
   "header.no_conversation": "Розмову не вибрано",
   "header.mute": "Заглушити",
   "header.unmute": "Увімкнути звук",
   "header.auto_mark": "Позначати прочитаним автоматично",
   "header.auto_mark_on": "Повідомлення позначаються прочитаними, коли ви їх прогортаєте",
   "header.auto_mark_off": "Повідомлення залишаються непрочитаними, доки ви їх не позначите",
-
   "empty.no_messages": "Повідомлень поки немає",
   "empty.no_messages_body": "Повідомлення з’являться тут, коли завантажаться із сервера або з локальної копії.",
   "empty.no_messages_loaded_body": "Надішліть повідомлення нижче, щоб почати розмову.",
   "empty.pick_body": "Виберіть тему або особисте повідомлення на бічній панелі.",
   "empty.nothing": "Тут поки нічого немає",
   "empty.nothing_body": "Додайте організацію, щоб почати читати. Piluz зберігає локальну копію, тому збережені повідомлення можна читати офлайн.",
-
   "conversation.jump_to_latest": "До останніх повідомлень",
   "fetch.messages_failed": "Не вдалося завантажити повідомлення.",
   "fetch.topics_failed": "Не вдалося завантажити деякі теми.",
@@ -108,7 +100,6 @@
   "account.remove_hint": "Прибрати організацію",
   "account.confirm_remove": "Прибрати {name}?",
   "account.confirm_remove_body": "Збережені повідомлення та чернетки буде видалено з цього комп’ютера.",
-
   "message.list": "Повідомлення",
   "message.load_older": "Завантажити давніші повідомлення",
   "message.star": "Додати повідомлення до обраного",
@@ -137,7 +128,6 @@
   "message.no_answer": "Сервер не відповідає",
   "message.maybe_sent": "Можливо, повідомлення вже надіслано. Повторна спроба може надіслати його двічі.",
   "message.not_sent": "Не надіслано: {error}",
-
   "composer.label": "Написати повідомлення",
   "composer.sending": "Надсилання…",
   "composer.retry": "Повторити",
@@ -162,11 +152,9 @@
   "composer.emoji_label": "Емодзі: відкрити вибір",
   "composer.newline_hint": "{enter} для нового рядка, {send} для надсилання",
   "composer.send": "Надіслати",
-
   "autocomplete.wildcard_channel": "Сповістити всіх у каналі",
   "autocomplete.wildcard_topic": "Сповістити всіх у темі",
   "autocomplete.user": "Користувач {id}",
-
   "inbox.mentions_you": "Згадує вас",
   "inbox.mentions_all": "Згадує всіх",
   "inbox.caught_up": "Усе прочитано",
@@ -183,6 +171,7 @@
   "dm_inbox.filter": "Показувати лише непрочитані",
   "dm_inbox.back": "Назад до вхідних",
   "dm_inbox.resize": "Змінити ширину списку особистих повідомлень",
+  "dm_inbox.suggested": "Рекомендовані",
   "time.now": "зараз",
   "time.minutes": "{count} хв",
   "time.hours": "{count} год",
@@ -215,7 +204,6 @@
   "dm_picker.remove": "{name}, прибрати",
   "dm_picker.empty": "Ніхто не відповідає цьому запиту.",
   "dm_picker.start": "Почати розмову",
-
   "channels.close": "Закрити огляд каналів",
   "channels.search": "Пошук каналів",
   "channels.list": "Канали",
@@ -227,7 +215,6 @@
   "channels.confirm_leave": "Вийти з приватного каналу #{name}?",
   "channels.confirm_leave_body": "Повернутися можна, лише якщо вас додасть учасник каналу.",
   "channels.confirm": "Вийти з каналу",
-
   "settings.close": "Закрити налаштування",
   "settings.account": "Обліковий запис",
   "settings.messages": "Повідомлення",
@@ -251,6 +238,11 @@
   "settings.editing": "Редагування",
   "settings.edit_newline": "Enter додає рядок під час редагування",
   "settings.language": "Мова",
+  "settings.appearance": "Зовнішній вигляд",
+  "settings.font_size": "Розмір шрифту",
+  "settings.font_size_default": "Типовий",
+  "settings.font_family": "Шрифт",
+  "settings.font_family_hint": "Виберіть системний шрифт для інтерфейсу.",
   "settings.system_default": "Як у системі",
   "settings.links": "Вхід через браузер",
   "settings.updates": "Оновлення",
@@ -267,7 +259,6 @@
   "settings.updates_unavailable": "Ця копія Piluz не може перевіряти оновлення.",
   "settings.about": "Сполучення клавіш і відомості",
   "settings.about_app": "Про Piluz",
-
   "help.title": "Клавіатурні скорочення",
   "help.close": "Закрити",
   "help.close_label": "Закрити скорочення",
@@ -297,7 +288,6 @@
   "key.ctrl_n": "{modifier}+{n}",
   "key.switcher": "{modifier}+Shift+O",
   "key.shift_m": "Shift+M",
-
   "poll.default": "Опитування",
   "poll.label": "Опитування: {question}",
   "poll.option": "{option}: {count, plural, one {# голос} few {# голоси} many {# голосів} other {# голосу}}",
@@ -309,7 +299,6 @@
   "todo.label": "Список завдань: {title}",
   "todo.add_task": "Додати завдання",
   "widget.add": "Додати",
-
   "doc.video": "Відео",
   "doc.audio": "Аудіо",
   "doc.image": "Зображення",
@@ -321,7 +310,6 @@
   "doc.spoiler": "Спойлер",
   "doc.code": "Блок коду",
   "doc.code_in": "Код {language}",
-
   "login.title": "Додати організацію",
   "login.server_url": "Адреса сервера",
   "login.email": "Пошта",

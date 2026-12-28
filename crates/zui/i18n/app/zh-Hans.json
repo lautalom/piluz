@@ -2,7 +2,6 @@
   "app.name": "Piluz",
   "count.unread": "{count, plural, other {# 条未读}}",
   "count.messages": "{count, plural, other {# 条消息}}",
-
   "orgs.label": "组织",
   "orgs.switch": "切换组织",
   "orgs.add": "添加组织",
@@ -12,7 +11,6 @@
   "header.mute_notifications": "通知静音",
   "header.unmute_notifications": "取消通知静音",
   "settings.title": "设置",
-
   "sidebar.label": "频道和私信",
   "sidebar.no_org": "没有组织",
   "sidebar.other_unread": "其他组织有未读消息",
@@ -44,7 +42,6 @@
   "sidebar.browse_channels": "浏览频道",
   "sidebar.not_sent": "未发送",
   "sidebar.resize": "调整侧边栏宽度",
-
   "view.inbox": "收件箱",
   "view.unread": "未读",
   "view.feed": "综合动态",
@@ -52,7 +49,6 @@
   "view.starred": "已加星标",
   "view.starred_title": "已加星标的消息",
   "view.search_title": "搜索结果",
-
   "people.you_suffix": "{name}（你）",
   "people.you": "你",
   "people.unknown_user": "未知用户",
@@ -63,7 +59,6 @@
   "typing.one": "{a} 正在输入…",
   "typing.two": "{a} 和 {b} 正在输入…",
   "typing.many": "{a}、{b} 和其他 {count, plural, other {# 人}}正在输入…",
-
   "status.no_org": "尚未添加组织",
   "status.offline": "离线",
   "status.connecting": "正在连接…",
@@ -83,21 +78,18 @@
   "status.update_restart_failed": "无法重启以安装更新。",
   "status.update_skipped": "已跳过更新 {version}",
   "status.update_rolled_back": "更新 {version} 上次未能启动，已回退到之前的版本。",
-
   "header.no_conversation": "未选择会话",
   "header.mute": "静音",
   "header.unmute": "取消静音",
   "header.auto_mark": "自动标为已读",
   "header.auto_mark_on": "滚动经过的消息会被标为已读",
   "header.auto_mark_off": "消息会保持未读，直到你手动标记",
-
   "empty.no_messages": "还没有消息",
   "empty.no_messages_body": "从服务器或本地副本加载后，消息会显示在这里。",
   "empty.no_messages_loaded_body": "在下方发送消息，开始对话。",
   "empty.pick_body": "从侧边栏中选择一个话题或私信。",
   "empty.nothing": "这里还什么都没有",
   "empty.nothing_body": "添加一个组织即可开始阅读。Piluz 会保留本地副本，离线时也能阅读已保存的消息。",
-
   "conversation.jump_to_latest": "跳到最新消息",
   "fetch.messages_failed": "无法加载消息。",
   "fetch.topics_failed": "无法加载部分话题。",
@@ -108,7 +100,6 @@
   "account.remove_hint": "移除组织",
   "account.confirm_remove": "要移除 {name} 吗？",
   "account.confirm_remove_body": "其已保存的消息和草稿将从这台电脑上删除。",
-
   "message.list": "消息",
   "message.load_older": "加载更早的消息",
   "message.star": "为消息加星标",
@@ -137,7 +128,6 @@
   "message.no_answer": "服务器没有响应",
   "message.maybe_sent": "消息可能已发送。重试可能会重复发送。",
   "message.not_sent": "未发送：{error}",
-
   "composer.label": "撰写消息",
   "composer.sending": "正在发送…",
   "composer.retry": "重试",
@@ -162,11 +152,9 @@
   "composer.emoji_label": "表情选择器",
   "composer.newline_hint": "{enter} 换行，{send} 发送",
   "composer.send": "发送",
-
   "autocomplete.wildcard_channel": "通知频道中的所有人",
   "autocomplete.wildcard_topic": "通知话题中的所有人",
   "autocomplete.user": "用户 {id}",
-
   "inbox.mentions_you": "提及了你",
   "inbox.mentions_all": "提及了所有人",
   "inbox.caught_up": "已全部读完",
@@ -183,6 +171,7 @@
   "dm_inbox.filter": "仅显示未读",
   "dm_inbox.back": "返回收件箱",
   "dm_inbox.resize": "调整私信列表宽度",
+  "dm_inbox.suggested": "推荐",
   "time.now": "刚刚",
   "time.minutes": "{count}分钟",
   "time.hours": "{count}小时",
@@ -215,7 +204,6 @@
   "dm_picker.remove": "{name}，移除",
   "dm_picker.empty": "没有符合此搜索的用户。",
   "dm_picker.start": "开始对话",
-
   "channels.close": "关闭频道浏览窗口",
   "channels.search": "搜索频道",
   "channels.list": "频道",
@@ -227,7 +215,6 @@
   "channels.confirm_leave": "退出私有频道 #{name}？",
   "channels.confirm_leave_body": "只有频道成员重新添加你，你才能回来。",
   "channels.confirm": "退出频道",
-
   "settings.close": "关闭设置",
   "settings.account": "账户",
   "settings.messages": "消息",
@@ -251,6 +238,11 @@
   "settings.editing": "编辑",
   "settings.edit_newline": "编辑时按 Enter 换行",
   "settings.language": "语言",
+  "settings.appearance": "外观",
+  "settings.font_size": "字体大小",
+  "settings.font_size_default": "默认",
+  "settings.font_family": "字体",
+  "settings.font_family_hint": "选择界面使用的系统字体。",
   "settings.system_default": "跟随系统",
   "settings.links": "浏览器登录",
   "settings.updates": "更新",
@@ -267,7 +259,6 @@
   "settings.updates_unavailable": "此 Piluz 副本无法检查更新。",
   "settings.about": "快捷键与关于",
   "settings.about_app": "关于 Piluz",
-
   "help.title": "键盘快捷键",
   "help.close": "关闭",
   "help.close_label": "关闭快捷键列表",
@@ -297,7 +288,6 @@
   "key.ctrl_n": "{modifier}+{n}",
   "key.switcher": "{modifier}+Shift+O",
   "key.shift_m": "Shift+M",
-
   "poll.default": "投票",
   "poll.label": "投票：{question}",
   "poll.option": "{option}：{count, plural, other {# 票}}",
@@ -309,7 +299,6 @@
   "todo.label": "任务列表：{title}",
   "todo.add_task": "添加任务",
   "widget.add": "添加",
-
   "doc.video": "视频",
   "doc.audio": "音频",
   "doc.image": "图片",
@@ -321,7 +310,6 @@
   "doc.spoiler": "剧透",
   "doc.code": "代码块",
   "doc.code_in": "{language} 代码",
-
   "login.title": "添加组织",
   "login.server_url": "服务器网址",
   "login.email": "邮箱",

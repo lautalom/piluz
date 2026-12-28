@@ -2,7 +2,6 @@
   "app.name": "Piluz",
   "count.unread": "{count, plural, one {# непрочитанное} few {# непрочитанных} many {# непрочитанных} other {# непрочитанного}}",
   "count.messages": "{count, plural, one {# сообщение} few {# сообщения} many {# сообщений} other {# сообщения}}",
-
   "orgs.label": "Организации",
   "orgs.switch": "Сменить организацию",
   "orgs.add": "Добавить организацию",
@@ -12,7 +11,6 @@
   "header.mute_notifications": "Отключить уведомления",
   "header.unmute_notifications": "Включить уведомления",
   "settings.title": "Настройки",
-
   "sidebar.label": "Каналы и личные сообщения",
   "sidebar.no_org": "Нет организации",
   "sidebar.other_unread": "есть непрочитанное в другой организации",
@@ -44,7 +42,6 @@
   "sidebar.browse_channels": "Обзор каналов",
   "sidebar.not_sent": "не отправлено",
   "sidebar.resize": "Изменить ширину боковой панели",
-
   "view.inbox": "Входящие",
   "view.unread": "Непрочитанные",
   "view.feed": "Общая лента",
@@ -52,7 +49,6 @@
   "view.starred": "Избранное",
   "view.starred_title": "Избранные сообщения",
   "view.search_title": "Результаты поиска",
-
   "people.you_suffix": "{name} (вы)",
   "people.you": "Вы",
   "people.unknown_user": "Неизвестный пользователь",
@@ -63,7 +59,6 @@
   "typing.one": "{a} печатает…",
   "typing.two": "{a} и {b} печатают…",
   "typing.many": "{a}, {b} и ещё {count, plural, one {# участник} few {# участника} many {# участников} other {# участника}} печатают…",
-
   "status.no_org": "Организация не добавлена",
   "status.offline": "Не в сети",
   "status.connecting": "Подключение…",
@@ -83,21 +78,18 @@
   "status.update_restart_failed": "Не удалось перезапустить Piluz для установки обновления.",
   "status.update_skipped": "Обновление {version} пропущено",
   "status.update_rolled_back": "Обновление {version} в прошлый раз не запустилось, и была восстановлена прежняя версия.",
-
   "header.no_conversation": "Беседа не выбрана",
   "header.mute": "Заглушить",
   "header.unmute": "Включить звук",
   "header.auto_mark": "Отмечать прочитанным автоматически",
   "header.auto_mark_on": "Сообщения отмечаются прочитанными, когда вы прокручиваете их",
   "header.auto_mark_off": "Сообщения остаются непрочитанными, пока вы их не отметите",
-
   "empty.no_messages": "Сообщений пока нет",
   "empty.no_messages_body": "Сообщения появятся здесь, когда загрузятся с сервера или из локальной копии.",
   "empty.no_messages_loaded_body": "Отправьте сообщение ниже, чтобы начать беседу.",
   "empty.pick_body": "Выберите тему или личное сообщение на боковой панели.",
   "empty.nothing": "Здесь пока ничего нет",
   "empty.nothing_body": "Добавьте организацию, чтобы начать читать. Piluz хранит локальную копию, поэтому сохранённые сообщения можно читать без сети.",
-
   "conversation.jump_to_latest": "К последним сообщениям",
   "fetch.messages_failed": "Не удалось загрузить сообщения.",
   "fetch.topics_failed": "Не удалось загрузить некоторые темы.",
@@ -108,7 +100,6 @@
   "account.remove_hint": "Убрать организацию",
   "account.confirm_remove": "Убрать {name}?",
   "account.confirm_remove_body": "Сохранённые сообщения и черновики будут удалены с этого компьютера.",
-
   "message.list": "Сообщения",
   "message.load_older": "Загрузить более ранние сообщения",
   "message.star": "Добавить сообщение в избранное",
@@ -137,7 +128,6 @@
   "message.no_answer": "Сервер не отвечает",
   "message.maybe_sent": "Возможно, сообщение уже отправлено. При повторе оно может прийти дважды.",
   "message.not_sent": "Не отправлено: {error}",
-
   "composer.label": "Написать сообщение",
   "composer.sending": "Отправка…",
   "composer.retry": "Повторить",
@@ -162,11 +152,9 @@
   "composer.emoji_label": "Эмодзи: открыть выбор",
   "composer.newline_hint": "{enter} для новой строки, {send} для отправки",
   "composer.send": "Отправить",
-
   "autocomplete.wildcard_channel": "Уведомить всех в канале",
   "autocomplete.wildcard_topic": "Уведомить всех в теме",
   "autocomplete.user": "Пользователь {id}",
-
   "inbox.mentions_you": "Упоминает вас",
   "inbox.mentions_all": "Упоминает всех",
   "inbox.caught_up": "Всё прочитано",
@@ -183,6 +171,7 @@
   "dm_inbox.filter": "Показывать только непрочитанные",
   "dm_inbox.back": "Назад ко входящим",
   "dm_inbox.resize": "Изменить ширину списка личных сообщений",
+  "dm_inbox.suggested": "Рекомендуемые",
   "time.now": "сейчас",
   "time.minutes": "{count} мин",
   "time.hours": "{count} ч",
@@ -215,7 +204,6 @@
   "dm_picker.remove": "{name}, убрать",
   "dm_picker.empty": "Никто не соответствует этому запросу.",
   "dm_picker.start": "Начать беседу",
-
   "channels.close": "Закрыть обзор каналов",
   "channels.search": "Поиск каналов",
   "channels.list": "Каналы",
@@ -227,7 +215,6 @@
   "channels.confirm_leave": "Покинуть закрытый канал #{name}?",
   "channels.confirm_leave_body": "Вернуться можно, только если вас добавит участник канала.",
   "channels.confirm": "Покинуть канал",
-
   "settings.close": "Закрыть настройки",
   "settings.account": "Учётная запись",
   "settings.messages": "Сообщения",
@@ -251,6 +238,11 @@
   "settings.editing": "Редактирование",
   "settings.edit_newline": "Enter добавляет строку при редактировании",
   "settings.language": "Язык",
+  "settings.appearance": "Внешний вид",
+  "settings.font_size": "Размер шрифта",
+  "settings.font_size_default": "По умолчанию",
+  "settings.font_family": "Шрифт",
+  "settings.font_family_hint": "Выберите системный шрифт для интерфейса.",
   "settings.system_default": "Как в системе",
   "settings.links": "Вход через браузер",
   "settings.updates": "Обновления",
@@ -267,7 +259,6 @@
   "settings.updates_unavailable": "Эта копия Piluz не может проверять обновления.",
   "settings.about": "Сочетания клавиш и сведения",
   "settings.about_app": "О Piluz",
-
   "help.title": "Сочетания клавиш",
   "help.close": "Закрыть",
   "help.close_label": "Закрыть сочетания клавиш",
@@ -297,7 +288,6 @@
   "key.ctrl_n": "{modifier}+{n}",
   "key.switcher": "{modifier}+Shift+O",
   "key.shift_m": "Shift+M",
-
   "poll.default": "Опрос",
   "poll.label": "Опрос: {question}",
   "poll.option": "{option}: {count, plural, one {# голос} few {# голоса} many {# голосов} other {# голоса}}",
@@ -309,7 +299,6 @@
   "todo.label": "Список задач: {title}",
   "todo.add_task": "Добавить задачу",
   "widget.add": "Добавить",
-
   "doc.video": "Видео",
   "doc.audio": "Аудио",
   "doc.image": "Изображение",
@@ -321,7 +310,6 @@
   "doc.spoiler": "Спойлер",
   "doc.code": "Блок кода",
   "doc.code_in": "Код на {language}",
-
   "login.title": "Добавить организацию",
   "login.server_url": "Адрес сервера",
   "login.email": "Почта",

@@ -41,9 +41,17 @@ pub const SIDEBAR_PEOPLE_PREVIEW: usize = 10;
 /// People listed under the Direct Messages in the Inbox.
 pub const DM_INBOX_PEOPLE_CAP: usize = 30;
 
-/// How many recent Direct Messages the Inbox lists at first, and how many more each "Show more"
-/// adds. A window 1,440 pt tall has room for about 24.
+/// How many recent Direct Messages the Inbox lists at first, before the user expands the list.
+pub const DM_INBOX_PREVIEW: usize = 6;
+
+/// How many more Direct Messages each "Show more" click adds in the Inbox.
 pub const DM_INBOX_PAGE: usize = 40;
+
+/// Default, minimum, and maximum UI font size percentage.
+pub const FONT_SIZE_DEFAULT: u16 = 100;
+pub const FONT_SIZE_MIN: u16 = 80;
+pub const FONT_SIZE_MAX: u16 = 150;
+pub const FONT_SIZE_STEP: u16 = 5;
 
 /// How many Direct Message rows of the Inbox load an avatar, from the top of the list. The rest
 /// draw initials.
@@ -1148,8 +1156,16 @@ pub struct PiluzViewState {
     /// The width the user gave the sidebar, in points, or `None` for the default. The view keeps it
     /// within what the window has room for.
     pub sidebar_width: Option<u16>,
-    /// The same for the Inbox's list beside the open Direct Message.
+    /// The width in points of the Inbox's list beside the open Direct Message.
     pub dm_list_width: Option<u16>,
+    /// The UI font size as a percentage (`None` means [`FONT_SIZE_DEFAULT`], 100%).
+    pub font_size_percent: Option<u16>,
+    /// The chosen system font family name, or `None` for the default font.
+    pub font_family: Option<String>,
+    /// Whether the font family picker menu in Settings is open.
+    pub font_family_menu: bool,
+    /// Pending font family CSS update `(sans, mono)` for `app` to apply via `tx.set_font_families`.
+    pub(crate) pending_font_family: Option<(String, String)>,
     /// The pane whose edge the user is dragging.
     pub(crate) pane_drag: Option<PaneDrag>,
     /// Settings the user changed, waiting for `app` to apply and save them.
@@ -1305,7 +1321,7 @@ impl Default for PiluzViewState {
             dm_inbox_unread_only: false,
             dm_inbox_people: Vec::new(),
             dm_inbox_matches: Vec::new(),
-            dm_inbox_limit: DM_INBOX_PAGE,
+            dm_inbox_limit: DM_INBOX_PREVIEW,
             dm_inbox_has_more: false,
             expanded_all_topics: BTreeMap::new(),
             muted_channels_expanded: BTreeMap::new(),
@@ -1321,6 +1337,10 @@ impl Default for PiluzViewState {
             locale_choice: None,
             sidebar_width: None,
             dm_list_width: None,
+            font_size_percent: None,
+            font_family: None,
+            font_family_menu: false,
+            pending_font_family: None,
             pane_drag: None,
             pending_settings: Vec::new(),
             profile: None,
@@ -1511,6 +1531,9 @@ impl fmt::Debug for PiluzViewState {
             .field("automatic_updates", &self.automatic_updates)
             .field("update_frequency", &self.update_frequency)
             .field("update_frequency_menu", &self.update_frequency_menu)
+            .field("font_size_percent", &self.font_size_percent)
+            .field("font_family", &self.font_family)
+            .field("font_family_menu", &self.font_family_menu)
             .field("active_users", &self.active_users.len())
             .field("dm_picker", &self.dm_picker)
             .field("timestamp_tz", &self.timestamp_tz)
@@ -1682,10 +1705,49 @@ impl PiluzViewState {
         self.close_settings();
     }
 
-    /// Closes Settings and the menu over it.
+    /// Closes Settings and any menu over it.
     pub(crate) fn close_settings(&mut self) {
         self.show_settings = false;
         self.update_frequency_menu = false;
+        self.font_family_menu = false;
+    }
+
+    /// The zoom factor applied to the root view for the configured font size percentage.
+    pub(crate) fn zoom_factor(&self) -> f32 {
+        self.font_size_percent.map_or(1.0, |pct| {
+            let clamped = pct.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
+            f32::from(clamped) / 100.0
+        })
+    }
+
+    /// The `(sans, mono)` CSS family lists for `font_family`.
+    pub(crate) fn font_family_css(&self) -> (String, String) {
+        let sans = match self
+            .font_family
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(name) => {
+                let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{escaped}\", Inter")
+            }
+            None => "Inter".to_owned(),
+        };
+        (sans, "ui-monospace".to_owned())
+    }
+
+    /// Sets the configured font family and queues a font family update for `app` when it changes.
+    pub fn set_font_family(&mut self, family: Option<String>) {
+        if self.font_family != family {
+            self.font_family = family;
+            self.pending_font_family = Some(self.font_family_css());
+        }
+    }
+
+    /// Takes a pending font family change for `app` to apply with `tx.set_font_families`.
+    pub fn take_font_family_update(&mut self) -> Option<(String, String)> {
+        self.pending_font_family.take()
     }
 
     /// Opens the login form when no Organization exists, for first start.
@@ -1953,7 +2015,7 @@ impl PiluzViewState {
         self.sidebar_channel_filter.replace_text(String::new());
         self.dm_inbox_search.replace_text(String::new());
         self.dm_inbox_unread_only = false;
-        self.dm_inbox_limit = DM_INBOX_PAGE;
+        self.dm_inbox_limit = DM_INBOX_PREVIEW;
         if !self.search.text.is_empty() {
             self.search.replace_text(String::new());
         }

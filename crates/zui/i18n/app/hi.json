@@ -2,7 +2,6 @@
   "app.name": "Piluz",
   "count.unread": "{count, plural, one {# अपठित} other {# अपठित}}",
   "count.messages": "{count, plural, one {# संदेश} other {# संदेश}}",
-
   "orgs.label": "संगठन",
   "orgs.switch": "संगठन बदलें",
   "orgs.add": "संगठन जोड़ें",
@@ -12,7 +11,6 @@
   "header.mute_notifications": "सूचनाएँ म्यूट करें",
   "header.unmute_notifications": "सूचनाएँ अनम्यूट करें",
   "settings.title": "सेटिंग",
-
   "sidebar.label": "चैनल और डायरेक्ट मैसेज",
   "sidebar.no_org": "कोई संगठन नहीं",
   "sidebar.other_unread": "किसी अन्य संगठन में अपठित संदेश",
@@ -44,7 +42,6 @@
   "sidebar.browse_channels": "चैनल देखें",
   "sidebar.not_sent": "नहीं भेजा गया",
   "sidebar.resize": "साइडबार की चौड़ाई बदलें",
-
   "view.inbox": "इनबॉक्स",
   "view.unread": "अपठित",
   "view.feed": "संयुक्त फ़ीड",
@@ -52,7 +49,6 @@
   "view.starred": "तारांकित",
   "view.starred_title": "तारांकित संदेश",
   "view.search_title": "खोज परिणाम",
-
   "people.you_suffix": "{name} (आप)",
   "people.you": "आप",
   "people.unknown_user": "अज्ञात उपयोगकर्ता",
@@ -63,7 +59,6 @@
   "typing.one": "{a} टाइप कर रहे हैं…",
   "typing.two": "{a} और {b} टाइप कर रहे हैं…",
   "typing.many": "{a}, {b} और {count, plural, one {# अन्य} other {# अन्य}} टाइप कर रहे हैं…",
-
   "status.no_org": "कोई संगठन नहीं जोड़ा गया",
   "status.offline": "ऑफ़लाइन",
   "status.connecting": "कनेक्ट हो रहा है…",
@@ -83,21 +78,18 @@
   "status.update_restart_failed": "अपडेट इंस्टॉल करने के लिए रीस्टार्ट नहीं हो सका।",
   "status.update_skipped": "अपडेट {version} छोड़ा गया",
   "status.update_rolled_back": "अपडेट {version} पिछली बार शुरू नहीं हुआ, इसलिए पिछला संस्करण वापस लाया गया।",
-
   "header.no_conversation": "कोई बातचीत नहीं चुनी गई",
   "header.mute": "म्यूट करें",
   "header.unmute": "अनम्यूट करें",
   "header.auto_mark": "अपने आप पढ़ा हुआ चिह्नित करें",
   "header.auto_mark_on": "स्क्रॉल करके आगे बढ़ने पर संदेश पढ़े हुए चिह्नित हो जाते हैं",
   "header.auto_mark_off": "जब तक आप चिह्नित न करें, संदेश अपठित रहते हैं",
-
   "empty.no_messages": "अभी कोई संदेश नहीं",
   "empty.no_messages_body": "सर्वर या स्थानीय कॉपी से लोड होने पर संदेश यहाँ दिखते हैं।",
   "empty.no_messages_loaded_body": "बातचीत शुरू करने के लिए नीचे एक संदेश भेजें।",
   "empty.pick_body": "साइडबार से कोई विषय या डायरेक्ट मैसेज चुनें।",
   "empty.nothing": "यहाँ अभी कुछ नहीं है",
   "empty.nothing_body": "पढ़ना शुरू करने के लिए एक संगठन जोड़ें। Piluz एक स्थानीय कॉपी रखता है, इसलिए सहेजे गए संदेश ऑफ़लाइन भी पढ़े जा सकते हैं।",
-
   "conversation.jump_to_latest": "नवीनतम संदेशों पर जाएँ",
   "fetch.messages_failed": "संदेश लोड नहीं हो सके।",
   "fetch.topics_failed": "कुछ विषय लोड नहीं हो सके।",
@@ -108,7 +100,6 @@
   "account.remove_hint": "संगठन हटाएँ",
   "account.confirm_remove": "{name} को हटाएँ?",
   "account.confirm_remove_body": "सहेजे गए संदेश और ड्राफ़्ट इस कंप्यूटर से हटा दिए जाएँगे।",
-
   "message.list": "संदेश",
   "message.load_older": "पुराने संदेश लोड करें",
   "message.star": "संदेश को तारांकित करें",
@@ -137,7 +128,6 @@
   "message.no_answer": "सर्वर से कोई जवाब नहीं",
   "message.maybe_sent": "हो सकता है कि संदेश भेजा जा चुका हो। फिर से कोशिश करने पर यह दो बार भेजा जा सकता है।",
   "message.not_sent": "नहीं भेजा गया: {error}",
-
   "composer.label": "संदेश लिखें",
   "composer.sending": "भेजा जा रहा है…",
   "composer.retry": "फिर से कोशिश करें",
@@ -162,11 +152,9 @@
   "composer.emoji_label": "इमोजी पिकर",
   "composer.newline_hint": "नई पंक्ति के लिए {enter}, भेजने के लिए {send}",
   "composer.send": "भेजें",
-
   "autocomplete.wildcard_channel": "चैनल में सभी को सूचित करें",
   "autocomplete.wildcard_topic": "विषय में सभी को सूचित करें",
   "autocomplete.user": "उपयोगकर्ता {id}",
-
   "inbox.mentions_you": "आपका उल्लेख है",
   "inbox.mentions_all": "सभी का उल्लेख है",
   "inbox.caught_up": "सब पढ़ लिया",
@@ -183,6 +171,7 @@
   "dm_inbox.filter": "केवल अपठित दिखाएँ",
   "dm_inbox.back": "इनबॉक्स पर वापस जाएँ",
   "dm_inbox.resize": "डायरेक्ट मैसेज सूची की चौड़ाई बदलें",
+  "dm_inbox.suggested": "सुझाए गए",
   "time.now": "अभी",
   "time.minutes": "{count} मि॰",
   "time.hours": "{count} घं॰",
@@ -215,7 +204,6 @@
   "dm_picker.remove": "{name}, हटाएँ",
   "dm_picker.empty": "इस खोज से कोई व्यक्ति मेल नहीं खाता।",
   "dm_picker.start": "बातचीत शुरू करें",
-
   "channels.close": "चैनल सूची बंद करें",
   "channels.search": "चैनल खोजें",
   "channels.list": "चैनल",
@@ -227,7 +215,6 @@
   "channels.confirm_leave": "निजी चैनल #{name} छोड़ें?",
   "channels.confirm_leave_body": "आप तभी लौट सकते हैं जब चैनल का कोई सदस्य आपको जोड़े।",
   "channels.confirm": "चैनल छोड़ें",
-
   "settings.close": "सेटिंग बंद करें",
   "settings.account": "खाता",
   "settings.messages": "संदेश",
@@ -251,6 +238,11 @@
   "settings.editing": "संपादन",
   "settings.edit_newline": "संपादन करते समय Enter नई पंक्ति जोड़ता है",
   "settings.language": "भाषा",
+  "settings.appearance": "रूप",
+  "settings.font_size": "फ़ॉन्ट आकार",
+  "settings.font_size_default": "डिफ़ॉल्ट",
+  "settings.font_family": "फ़ॉन्ट",
+  "settings.font_family_hint": "इंटरफ़ेस के लिए सिस्टम फ़ॉन्ट चुनें।",
   "settings.system_default": "सिस्टम डिफ़ॉल्ट",
   "settings.links": "ब्राउज़र साइन-इन",
   "settings.updates": "अपडेट",
@@ -267,7 +259,6 @@
   "settings.updates_unavailable": "Piluz की यह कॉपी अपडेट नहीं जाँच सकती।",
   "settings.about": "शॉर्टकट और जानकारी",
   "settings.about_app": "Piluz के बारे में",
-
   "help.title": "कीबोर्ड शॉर्टकट",
   "help.close": "बंद करें",
   "help.close_label": "बंद करें (शॉर्टकट)",
@@ -297,7 +288,6 @@
   "key.ctrl_n": "{modifier}+{n}",
   "key.switcher": "{modifier}+Shift+O",
   "key.shift_m": "Shift+M",
-
   "poll.default": "पोल",
   "poll.label": "पोल: {question}",
   "poll.option": "{option}: {count, plural, one {# वोट} other {# वोट}}",
@@ -309,7 +299,6 @@
   "todo.label": "कार्य सूची: {title}",
   "todo.add_task": "जोड़ें (कार्य)",
   "widget.add": "जोड़ें",
-
   "doc.video": "वीडियो",
   "doc.audio": "ऑडियो",
   "doc.image": "चित्र",
@@ -321,7 +310,6 @@
   "doc.spoiler": "स्पॉइलर",
   "doc.code": "कोड ब्लॉक",
   "doc.code_in": "{language} कोड",
-
   "login.title": "संगठन जोड़ें",
   "login.server_url": "सर्वर URL",
   "login.email": "ईमेल",

@@ -25,7 +25,7 @@ pub(crate) fn menu_item(p: &Palette, key: impl Into<String>) -> El {
 /// A popover menu row whose body is a single truncated line of text.
 pub(crate) fn menu_text_item(
     p: &Palette,
-    key: &'static str,
+    key: impl Into<String>,
     shown: &str,
     label: String,
     ink: Color,

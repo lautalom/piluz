@@ -2,7 +2,6 @@
   "app.name": "Piluz",
   "count.unread": "{count, plural, zero {لا رسائل غير مقروءة} one {رسالة واحدة غير مقروءة} two {رسالتان غير مقروءتين} few {# رسائل غير مقروءة} many {# رسالة غير مقروءة} other {# رسالة غير مقروءة}}",
   "count.messages": "{count, plural, zero {لا رسائل} one {رسالة واحدة} two {رسالتان} few {# رسائل} many {# رسالة} other {# رسالة}}",
-
   "orgs.label": "المؤسسات",
   "orgs.switch": "تبديل المؤسسة",
   "orgs.add": "إضافة مؤسسة",
@@ -12,7 +11,6 @@
   "header.mute_notifications": "كتم الإشعارات",
   "header.unmute_notifications": "إلغاء كتم الإشعارات",
   "settings.title": "الإعدادات",
-
   "sidebar.label": "القنوات والرسائل المباشرة",
   "sidebar.no_org": "لا توجد مؤسسة",
   "sidebar.other_unread": "رسائل غير مقروءة في مؤسسة أخرى",
@@ -44,7 +42,6 @@
   "sidebar.browse_channels": "تصفح القنوات",
   "sidebar.not_sent": "لم تُرسل",
   "sidebar.resize": "تغيير عرض الشريط الجانبي",
-
   "view.inbox": "صندوق الوارد",
   "view.unread": "غير المقروءة",
   "view.feed": "الموجز المجمّع",
@@ -52,7 +49,6 @@
   "view.starred": "المميّزة بنجمة",
   "view.starred_title": "الرسائل المميّزة بنجمة",
   "view.search_title": "نتائج البحث",
-
   "people.you_suffix": "{name} (أنت)",
   "people.you": "أنت",
   "people.unknown_user": "مستخدم غير معروف",
@@ -63,7 +59,6 @@
   "typing.one": "{a} يكتب…",
   "typing.two": "{a} و{b} يكتبان…",
   "typing.many": "{a} و{b} و{count, plural, one {شخص آخر} two {شخصان آخران} few {# أشخاص آخرين} many {# شخصًا آخر} other {# شخص آخر}} يكتبون…",
-
   "status.no_org": "لم تُضف أي مؤسسة",
   "status.offline": "غير متصل",
   "status.connecting": "جارٍ الاتصال…",
@@ -83,21 +78,18 @@
   "status.update_restart_failed": "تعذّرت إعادة التشغيل لتثبيت التحديث.",
   "status.update_skipped": "تم تخطي التحديث {version}",
   "status.update_rolled_back": "لم يبدأ التحديث {version} في المرة السابقة، فتمت استعادة الإصدار السابق.",
-
   "header.no_conversation": "لم تُحدَّد أي محادثة",
   "header.mute": "كتم",
   "header.unmute": "إلغاء الكتم",
   "header.auto_mark": "التعليم التلقائي كمقروء",
   "header.auto_mark_on": "تُعلَّم الرسائل كمقروءة عند التمرير بعدها",
   "header.auto_mark_off": "تبقى الرسائل غير مقروءة حتى تعلّمها بنفسك",
-
   "empty.no_messages": "لا توجد رسائل بعد",
   "empty.no_messages_body": "تظهر الرسائل هنا بعد تحميلها من الخادم أو من النسخة المحلية.",
   "empty.no_messages_loaded_body": "أرسل رسالة أدناه لبدء المحادثة.",
   "empty.pick_body": "اختر موضوعًا أو رسالة مباشرة من الشريط الجانبي.",
   "empty.nothing": "لا شيء هنا بعد",
   "empty.nothing_body": "أضف مؤسسة لتبدأ القراءة. يحتفظ Piluz بنسخة محلية، فتبقى الرسائل المحفوظة متاحة دون اتصال.",
-
   "conversation.jump_to_latest": "الانتقال إلى الأحدث",
   "fetch.messages_failed": "تعذّر تحميل الرسائل.",
   "fetch.topics_failed": "تعذّر تحميل بعض المواضيع.",
@@ -108,7 +100,6 @@
   "account.remove_hint": "إزالة المؤسسة",
   "account.confirm_remove": "إزالة {name}؟",
   "account.confirm_remove_body": "ستُحذف رسائلها ومسوداتها المحفوظة من هذا الكمبيوتر.",
-
   "message.list": "الرسائل",
   "message.load_older": "تحميل الرسائل الأقدم",
   "message.star": "تمييز الرسالة بنجمة",
@@ -137,7 +128,6 @@
   "message.no_answer": "لا رد من الخادم",
   "message.maybe_sent": "ربما أُرسلت الرسالة. قد تؤدي إعادة المحاولة إلى إرسالها مرتين.",
   "message.not_sent": "لم تُرسل: {error}",
-
   "composer.label": "محرّر الرسائل",
   "composer.sending": "جارٍ الإرسال…",
   "composer.retry": "إعادة المحاولة",
@@ -162,11 +152,9 @@
   "composer.emoji_label": "رموز تعبيرية: فتح المنتقي",
   "composer.newline_hint": "{enter} لسطر جديد، {send} للإرسال",
   "composer.send": "إرسال",
-
   "autocomplete.wildcard_channel": "تنبيه كل من في القناة",
   "autocomplete.wildcard_topic": "تنبيه كل من في الموضوع",
   "autocomplete.user": "المستخدم {id}",
-
   "inbox.mentions_you": "يشير إليك",
   "inbox.mentions_all": "يشير إلى الجميع",
   "inbox.caught_up": "قرأت كل شيء",
@@ -183,6 +171,7 @@
   "dm_inbox.filter": "إظهار غير المقروءة فقط",
   "dm_inbox.back": "العودة إلى صندوق الوارد",
   "dm_inbox.resize": "تغيير عرض قائمة الرسائل المباشرة",
+  "dm_inbox.suggested": "مقترحون",
   "time.now": "الآن",
   "time.minutes": "{count} د",
   "time.hours": "{count} س",
@@ -215,7 +204,6 @@
   "dm_picker.remove": "{name}، إزالة",
   "dm_picker.empty": "لا يوجد أشخاص يطابقون هذا البحث.",
   "dm_picker.start": "بدء المحادثة",
-
   "channels.close": "إغلاق متصفح القنوات",
   "channels.search": "البحث في القنوات",
   "channels.list": "القنوات",
@@ -227,7 +215,6 @@
   "channels.confirm_leave": "هل تريد مغادرة القناة الخاصة #{name}؟",
   "channels.confirm_leave_body": "لا يمكنك العودة إلا إذا أضافك أحد أعضاء القناة.",
   "channels.confirm": "مغادرة القناة",
-
   "settings.close": "إغلاق الإعدادات",
   "settings.account": "الحساب",
   "settings.messages": "الرسائل",
@@ -251,6 +238,11 @@
   "settings.editing": "التعديل",
   "settings.edit_newline": "مفتاح Enter يضيف سطرًا عند التعديل",
   "settings.language": "اللغة",
+  "settings.appearance": "المظهر",
+  "settings.font_size": "حجم الخط",
+  "settings.font_size_default": "افتراضي",
+  "settings.font_family": "الخط",
+  "settings.font_family_hint": "اختر خطًا من النظام للواجهة.",
   "settings.system_default": "لغة النظام",
   "settings.links": "تسجيل الدخول عبر المتصفح",
   "settings.updates": "التحديثات",
@@ -267,7 +259,6 @@
   "settings.updates_unavailable": "لا يمكن لهذه النسخة من Piluz البحث عن تحديثات.",
   "settings.about": "الاختصارات وحول التطبيق",
   "settings.about_app": "حول Piluz",
-
   "help.title": "اختصارات لوحة المفاتيح",
   "help.close": "إغلاق",
   "help.close_label": "إغلاق الاختصارات",
@@ -297,7 +288,6 @@
   "key.ctrl_n": "{modifier}+{n}",
   "key.switcher": "{modifier}+Shift+O",
   "key.shift_m": "Shift+M",
-
   "poll.default": "استطلاع",
   "poll.label": "استطلاع: {question}",
   "poll.option": "{option}: {count, plural, zero {لا أصوات} one {صوت واحد} two {صوتان} few {# أصوات} many {# صوتًا} other {# صوت}}",
@@ -309,7 +299,6 @@
   "todo.label": "قائمة مهام: {title}",
   "todo.add_task": "إضافة مهمة",
   "widget.add": "إضافة",
-
   "doc.video": "فيديو",
   "doc.audio": "صوت",
   "doc.image": "صورة",
@@ -321,7 +310,6 @@
   "doc.spoiler": "محتوى مخفي",
   "doc.code": "كتلة شيفرة",
   "doc.code_in": "شيفرة {language}",
-
   "login.title": "إضافة مؤسسة",
   "login.server_url": "عنوان الخادم",
   "login.email": "البريد الإلكتروني",

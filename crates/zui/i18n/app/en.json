@@ -2,7 +2,6 @@
   "app.name": "Piluz",
   "count.unread": "{count, plural, one {# unread} other {# unread}}",
   "count.messages": "{count, plural, one {# message} other {# messages}}",
-
   "orgs.label": "Organizations",
   "orgs.switch": "Switch organization",
   "orgs.add": "Add organization",
@@ -12,7 +11,6 @@
   "header.mute_notifications": "Mute notifications",
   "header.unmute_notifications": "Unmute notifications",
   "settings.title": "Settings",
-
   "sidebar.label": "Channels and Direct Messages",
   "sidebar.no_org": "No Organization",
   "sidebar.other_unread": "unread in another organization",
@@ -44,7 +42,6 @@
   "sidebar.browse_channels": "Browse channels",
   "sidebar.not_sent": "not sent",
   "sidebar.resize": "Resize sidebar",
-
   "view.inbox": "Inbox",
   "view.unread": "Unread",
   "view.feed": "Combined Feed",
@@ -52,7 +49,6 @@
   "view.starred": "Starred",
   "view.starred_title": "Starred messages",
   "view.search_title": "Search results",
-
   "people.you_suffix": "{name} (you)",
   "people.you": "You",
   "people.unknown_user": "Unknown user",
@@ -63,7 +59,6 @@
   "typing.one": "{a} is typing…",
   "typing.two": "{a} and {b} are typing…",
   "typing.many": "{a}, {b}, and {count, plural, one {# other} other {# others}} are typing…",
-
   "status.no_org": "No Organization added",
   "status.offline": "Offline",
   "status.connecting": "Connecting…",
@@ -83,21 +78,18 @@
   "status.update_restart_failed": "Could not restart to install the update.",
   "status.update_skipped": "Update {version} skipped",
   "status.update_rolled_back": "Update {version} did not start last time and was rolled back.",
-
   "header.no_conversation": "No Conversation selected",
   "header.mute": "Mute",
   "header.unmute": "Unmute",
   "header.auto_mark": "Auto-mark read",
   "header.auto_mark_on": "Messages are marked read as you scroll past them",
   "header.auto_mark_off": "Messages stay unread until you mark them",
-
   "empty.no_messages": "No messages yet",
   "empty.no_messages_body": "Messages appear here once they load from the server or the local copy.",
   "empty.no_messages_loaded_body": "Send a message below to start the conversation.",
   "empty.pick_body": "Pick a Topic or Direct Message from the sidebar.",
   "empty.nothing": "Nothing here yet",
   "empty.nothing_body": "Add an Organization to start reading. Piluz keeps a local copy, so saved messages stay readable offline.",
-
   "conversation.jump_to_latest": "Jump to latest",
   "fetch.messages_failed": "Could not load messages.",
   "fetch.topics_failed": "Could not load some Topics.",
@@ -108,7 +100,6 @@
   "account.remove_hint": "Remove Organization",
   "account.confirm_remove": "Remove {name}?",
   "account.confirm_remove_body": "This deletes its saved messages and drafts from this computer.",
-
   "message.list": "Messages",
   "message.load_older": "Load older messages",
   "message.star": "Star message",
@@ -137,7 +128,6 @@
   "message.no_answer": "No answer from the server",
   "message.maybe_sent": "May have been sent. Retrying could send it twice.",
   "message.not_sent": "Not sent: {error}",
-
   "composer.label": "Message composer",
   "composer.sending": "Sending...",
   "composer.retry": "Retry",
@@ -162,11 +152,9 @@
   "composer.emoji_label": "Emoji picker",
   "composer.newline_hint": "{enter} for a new line, {send} to send",
   "composer.send": "Send",
-
   "autocomplete.wildcard_channel": "Notify everyone in the Channel",
   "autocomplete.wildcard_topic": "Notify everyone in the Topic",
   "autocomplete.user": "User {id}",
-
   "inbox.mentions_you": "Mentions you",
   "inbox.mentions_all": "Mentions everyone",
   "inbox.caught_up": "All caught up",
@@ -183,6 +171,7 @@
   "dm_inbox.filter": "Show only unread",
   "dm_inbox.back": "Back to Inbox",
   "dm_inbox.resize": "Resize direct message list",
+  "dm_inbox.suggested": "Suggested",
   "time.now": "now",
   "time.minutes": "{count}m",
   "time.hours": "{count}h",
@@ -215,7 +204,6 @@
   "dm_picker.remove": "{name}, remove",
   "dm_picker.empty": "No people match this search.",
   "dm_picker.start": "Start conversation",
-
   "channels.close": "Close channel browser",
   "channels.search": "Search channels",
   "channels.list": "Channels",
@@ -227,7 +215,6 @@
   "channels.confirm_leave": "Leave private channel #{name}?",
   "channels.confirm_leave_body": "Someone in the channel has to add you before you can come back.",
   "channels.confirm": "Leave channel",
-
   "settings.close": "Close settings",
   "settings.account": "Account",
   "settings.messages": "Messages",
@@ -251,6 +238,11 @@
   "settings.editing": "Editing",
   "settings.edit_newline": "Enter adds a line when editing",
   "settings.language": "Language",
+  "settings.appearance": "Appearance",
+  "settings.font_size": "Font size",
+  "settings.font_size_default": "Default",
+  "settings.font_family": "Font",
+  "settings.font_family_hint": "Choose a system font for the interface.",
   "settings.system_default": "System default",
   "settings.links": "Browser sign-in",
   "settings.updates": "Updates",
@@ -267,7 +259,6 @@
   "settings.updates_unavailable": "This copy of Piluz cannot check for updates.",
   "settings.about": "Shortcuts and about",
   "settings.about_app": "About Piluz",
-
   "help.title": "Keyboard shortcuts",
   "help.close": "Close",
   "help.close_label": "Close shortcuts",
@@ -297,7 +288,6 @@
   "key.ctrl_n": "{modifier}+{n}",
   "key.switcher": "{modifier}+Shift+O",
   "key.shift_m": "Shift+M",
-
   "poll.default": "Poll",
   "poll.label": "Poll: {question}",
   "poll.option": "{option}: {count, plural, one {# vote} other {# votes}}",
@@ -309,7 +299,6 @@
   "todo.label": "Task list: {title}",
   "todo.add_task": "Add task",
   "widget.add": "Add",
-
   "doc.video": "Video",
   "doc.audio": "Audio",
   "doc.image": "Image",
@@ -321,7 +310,6 @@
   "doc.spoiler": "Spoiler",
   "doc.code": "Code block",
   "doc.code_in": "{language} code",
-
   "login.title": "Add an Organization",
   "login.server_url": "Server URL",
   "login.email": "Email",

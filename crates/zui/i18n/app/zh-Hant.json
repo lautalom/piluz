@@ -2,7 +2,6 @@
   "app.name": "Piluz",
   "count.unread": "{count, plural, other {# 則未讀}}",
   "count.messages": "{count, plural, other {# 則訊息}}",
-
   "orgs.label": "組織",
   "orgs.switch": "切換組織",
   "orgs.add": "新增組織",
@@ -12,7 +11,6 @@
   "header.mute_notifications": "通知靜音",
   "header.unmute_notifications": "取消通知靜音",
   "settings.title": "設定",
-
   "sidebar.label": "頻道與私人訊息",
   "sidebar.no_org": "沒有組織",
   "sidebar.other_unread": "其他組織有未讀訊息",
@@ -44,7 +42,6 @@
   "sidebar.browse_channels": "瀏覽頻道",
   "sidebar.not_sent": "未傳送",
   "sidebar.resize": "調整側邊欄寬度",
-
   "view.inbox": "收件匣",
   "view.unread": "未讀",
   "view.feed": "綜合動態",
@@ -52,7 +49,6 @@
   "view.starred": "已加星號",
   "view.starred_title": "已加星號的訊息",
   "view.search_title": "搜尋結果",
-
   "people.you_suffix": "{name}（你）",
   "people.you": "你",
   "people.unknown_user": "不明使用者",
@@ -63,7 +59,6 @@
   "typing.one": "{a} 正在輸入…",
   "typing.two": "{a} 和 {b} 正在輸入…",
   "typing.many": "{a}、{b} 和另外 {count, plural, other {# 人}}正在輸入…",
-
   "status.no_org": "尚未新增組織",
   "status.offline": "離線",
   "status.connecting": "連線中…",
@@ -83,21 +78,18 @@
   "status.update_restart_failed": "無法重新啟動以安裝更新。",
   "status.update_skipped": "已略過更新 {version}",
   "status.update_rolled_back": "更新 {version} 上次未能啟動，已還原為先前的版本。",
-
   "header.no_conversation": "未選取對話",
   "header.mute": "靜音",
   "header.unmute": "取消靜音",
   "header.auto_mark": "自動標示為已讀",
   "header.auto_mark_on": "捲動經過的訊息會標示為已讀",
   "header.auto_mark_off": "訊息會保持未讀，直到你手動標示",
-
   "empty.no_messages": "尚無訊息",
   "empty.no_messages_body": "從伺服器或本機副本載入後，訊息會顯示在這裡。",
   "empty.no_messages_loaded_body": "在下方傳送訊息，開始對話。",
   "empty.pick_body": "從側邊欄選擇一個主題或私人訊息。",
   "empty.nothing": "這裡還沒有任何內容",
   "empty.nothing_body": "新增組織即可開始閱讀。Piluz 會保留本機副本，離線時也能閱讀已儲存的訊息。",
-
   "conversation.jump_to_latest": "跳到最新訊息",
   "fetch.messages_failed": "無法載入訊息。",
   "fetch.topics_failed": "無法載入部分主題。",
@@ -108,7 +100,6 @@
   "account.remove_hint": "移除組織",
   "account.confirm_remove": "要移除 {name} 嗎？",
   "account.confirm_remove_body": "其已儲存的訊息和草稿將從這部電腦上刪除。",
-
   "message.list": "訊息",
   "message.load_older": "載入較早的訊息",
   "message.star": "為訊息加上星號",
@@ -137,7 +128,6 @@
   "message.no_answer": "伺服器沒有回應",
   "message.maybe_sent": "訊息可能已傳送。重試可能會重複傳送。",
   "message.not_sent": "未傳送：{error}",
-
   "composer.label": "撰寫訊息",
   "composer.sending": "傳送中…",
   "composer.retry": "重試",
@@ -162,11 +152,9 @@
   "composer.emoji_label": "表情符號選擇器",
   "composer.newline_hint": "{enter} 換行，{send} 傳送",
   "composer.send": "傳送",
-
   "autocomplete.wildcard_channel": "通知頻道中的所有人",
   "autocomplete.wildcard_topic": "通知主題中的所有人",
   "autocomplete.user": "使用者 {id}",
-
   "inbox.mentions_you": "提及了你",
   "inbox.mentions_all": "提及了所有人",
   "inbox.caught_up": "全部讀完了",
@@ -183,6 +171,7 @@
   "dm_inbox.filter": "只顯示未讀",
   "dm_inbox.back": "返回收件匣",
   "dm_inbox.resize": "調整私人訊息列表寬度",
+  "dm_inbox.suggested": "推薦",
   "time.now": "剛剛",
   "time.minutes": "{count}分鐘",
   "time.hours": "{count}小時",
@@ -215,7 +204,6 @@
   "dm_picker.remove": "{name}，移除",
   "dm_picker.empty": "沒有符合此搜尋的使用者。",
   "dm_picker.start": "開始對話",
-
   "channels.close": "關閉頻道瀏覽視窗",
   "channels.search": "搜尋頻道",
   "channels.list": "頻道",
@@ -227,7 +215,6 @@
   "channels.confirm_leave": "離開私人頻道 #{name}？",
   "channels.confirm_leave_body": "只有頻道成員重新加入你，你才能回來。",
   "channels.confirm": "離開頻道",
-
   "settings.close": "關閉設定",
   "settings.account": "帳戶",
   "settings.messages": "訊息",
@@ -251,6 +238,11 @@
   "settings.editing": "編輯",
   "settings.edit_newline": "編輯時按 Enter 換行",
   "settings.language": "語言",
+  "settings.appearance": "外觀",
+  "settings.font_size": "字體大小",
+  "settings.font_size_default": "預設",
+  "settings.font_family": "字體",
+  "settings.font_family_hint": "選擇介面使用的系統字體。",
   "settings.system_default": "跟隨系統",
   "settings.links": "瀏覽器登入",
   "settings.updates": "更新",
@@ -267,7 +259,6 @@
   "settings.updates_unavailable": "此 Piluz 副本無法檢查更新。",
   "settings.about": "快速鍵與關於",
   "settings.about_app": "關於 Piluz",
-
   "help.title": "鍵盤快速鍵",
   "help.close": "關閉",
   "help.close_label": "關閉快速鍵清單",
@@ -297,7 +288,6 @@
   "key.ctrl_n": "{modifier}+{n}",
   "key.switcher": "{modifier}+Shift+O",
   "key.shift_m": "Shift+M",
-
   "poll.default": "投票",
   "poll.label": "投票：{question}",
   "poll.option": "{option}：{count, plural, other {# 票}}",
@@ -309,7 +299,6 @@
   "todo.label": "工作清單：{title}",
   "todo.add_task": "新增工作",
   "widget.add": "新增",
-
   "doc.video": "影片",
   "doc.audio": "音訊",
   "doc.image": "圖片",
@@ -321,7 +310,6 @@
   "doc.spoiler": "暴雷內容",
   "doc.code": "程式碼區塊",
   "doc.code_in": "{language} 程式碼",
-
   "login.title": "新增組織",
   "login.server_url": "伺服器網址",
   "login.email": "電子郵件",

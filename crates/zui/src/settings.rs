@@ -16,7 +16,10 @@ use crate::icons::{CHECK, CHEVRON_DOWN};
 use crate::menu::{focus_step, menu_step, menu_text_item};
 use crate::profile::picture;
 use crate::shortcuts::{handle_global_chord, layer_key};
-use crate::state::{HasViewState, PiluzViewState, UpdateCheck, UpdateFrequency, UrlSchemeAction};
+use crate::state::{
+    FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP, HasViewState, PiluzViewState,
+    UpdateCheck, UpdateFrequency, UrlSchemeAction,
+};
 use crate::theme::{BODY, Palette, SECTION, SMALL};
 use crate::view::{
     dialog_header, modal_backdrop, modal_card, push_action, update_button, update_cancel_button,
@@ -34,6 +37,10 @@ pub enum SettingsChange {
     SidebarWidth(Option<u16>),
     /// The width in points of the Inbox's list, or `None` for the default.
     DmListWidth(Option<u16>),
+    /// The UI font size as a percentage, or `None` for 100%.
+    FontSize(Option<u16>),
+    /// The chosen system font family name, or `None` for the default font.
+    FontFamily(Option<String>),
     EditEnterAddsLine(bool),
     /// Whether Piluz looks for releases by itself.
     AutomaticUpdates(bool),
@@ -46,15 +53,17 @@ pub(crate) enum SettingsSection {
     Account,
     Messages,
     Notifications,
+    Appearance,
     Language,
     About,
 }
 
 impl SettingsSection {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Account,
         Self::Messages,
         Self::Notifications,
+        Self::Appearance,
         Self::Language,
         Self::About,
     ];
@@ -64,6 +73,7 @@ impl SettingsSection {
             Self::Account => "settings-tab-account",
             Self::Messages => "settings-tab-messages",
             Self::Notifications => "settings-tab-notifications",
+            Self::Appearance => "settings-tab-appearance",
             Self::Language => "settings-tab-language",
             Self::About => "settings-tab-about",
         }
@@ -74,6 +84,7 @@ impl SettingsSection {
             Self::Account => "account",
             Self::Messages => "messages",
             Self::Notifications => "notifications",
+            Self::Appearance => "appearance",
             Self::Language => "language",
             Self::About => "about",
         }
@@ -84,6 +95,7 @@ impl SettingsSection {
             Self::Account => t!(tr, "settings.account"),
             Self::Messages => t!(tr, "settings.messages"),
             Self::Notifications => t!(tr, "settings.notifications"),
+            Self::Appearance => t!(tr, "settings.appearance"),
             Self::Language => t!(tr, "settings.language"),
             Self::About => t!(tr, "settings.about_app"),
         }
@@ -165,6 +177,25 @@ impl PiluzViewState {
         self.update_frequency = frequency;
         self.pending_settings
             .push(SettingsChange::UpdateFrequency(frequency));
+    }
+
+    fn choose_font_size(&mut self, percent: u16) {
+        let clamped = percent.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
+        let choice = (clamped != FONT_SIZE_DEFAULT).then_some(clamped);
+        self.font_size_percent = choice;
+        self.pending_settings.push(SettingsChange::FontSize(choice));
+    }
+
+    fn choose_font_family(&mut self, family: Option<String>, tx: &mut Tx) {
+        let choice = family
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self.font_family.clone_from(&choice);
+        self.pending_settings
+            .push(SettingsChange::FontFamily(choice));
+        let (sans, mono) = self.font_family_css();
+        self.pending_font_family = None;
+        tx.set_font_families(sans, mono);
     }
 }
 
@@ -753,6 +784,266 @@ fn notifications<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     )
 }
 
+/// Key of the button that opens [`font_family_menu`].
+const FONT_FAMILY: &str = "font-family";
+
+/// Preset font size percentages shown as quick choices.
+const FONT_SIZE_PRESETS: [u16; 4] = [85, 100, 115, 130];
+
+/// Proportional font families installed on the system, sorted by Rune.
+fn system_font_families() -> Vec<String> {
+    rune::text::installed_families()
+        .iter()
+        .filter(|f| !f.monospace())
+        .map(|f| f.name().to_owned())
+        .collect()
+}
+
+fn close_font_family_menu(v: &mut PiluzViewState, tx: &mut Tx) {
+    v.font_family_menu = false;
+    tx.focus(FONT_FAMILY, tx.focus_visible());
+}
+
+fn font_family_menu_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let v = s.view_state_mut();
+    if let Some(handled) = handle_global_chord(v, ev, tx) {
+        return handled;
+    }
+    if ev.key == Key::Escape {
+        close_font_family_menu(v, tx);
+        return true;
+    }
+    let Some(delta) = menu_step(ev) else {
+        return false;
+    };
+    let mut keys = vec!["font-family-default".to_owned()];
+    keys.extend(
+        system_font_families()
+            .into_iter()
+            .enumerate()
+            .map(|(i, _)| format!("font-family-{i}")),
+    );
+    focus_step(tx, &keys, delta);
+    true
+}
+
+/// The open menu under the font family button.
+pub(crate) fn font_family_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
+    if !(v.show_settings && v.font_family_menu) {
+        return None;
+    }
+    let tr = v.tr();
+    let default_label = t!(tr, "settings.system_default");
+    let current = v.font_family.as_deref();
+    let default_on = current.is_none();
+    let default_row = menu_text_item(
+        p,
+        "font-family-default",
+        default_label,
+        default_label.to_owned(),
+        p.text,
+    )
+    .role("menuitemradio")
+    .checked(default_on)
+    .children(default_on.then(|| {
+        icon(&CHECK, 14.0)
+            .key("check")
+            .shrink_by(0.0)
+            .color(p.accent)
+            .a11y_hidden()
+    }))
+    .on_press(|s: &mut S, tx: &mut Tx| {
+        let v = s.view_state_mut();
+        v.choose_font_family(None, tx);
+        close_font_family_menu(v, tx);
+    });
+    let default_row = if default_on {
+        default_row.autofocus()
+    } else {
+        default_row
+    };
+    let families = system_font_families();
+    let rows = families.into_iter().enumerate().map(|(i, name)| {
+        let on = current == Some(name.as_str());
+        let selected_name = name.clone();
+        let row = menu_text_item(p, format!("font-family-{i}"), &name, name.clone(), p.text)
+            .role("menuitemradio")
+            .checked(on)
+            .children(on.then(|| {
+                icon(&CHECK, 14.0)
+                    .key("check")
+                    .shrink_by(0.0)
+                    .color(p.accent)
+                    .a11y_hidden()
+            }))
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                let v = s.view_state_mut();
+                v.choose_font_family(Some(selected_name.clone()), tx);
+                close_font_family_menu(v, tx);
+            });
+        if on { row.autofocus() } else { row }
+    });
+    Some(
+        col()
+            .key("font-family-menu")
+            .role("menu")
+            .label(t!(tr, "settings.font_family"))
+            .modal_tx(true, |s: &mut S, tx: &mut Tx| {
+                close_font_family_menu(s.view_state_mut(), tx);
+            })
+            .key_layer(font_family_menu_key::<S>)
+            .w(240.0)
+            .max_h(280.0)
+            .scroll(ScrollSpec::default())
+            .padding(6.0)
+            .gap(2.0)
+            .radius(8.0)
+            .fill(p.sidebar)
+            .border(1.0, p.hairline)
+            .child(default_row)
+            .children(rows)
+            .anchored_fit(FONT_FAMILY, Side::Bottom, Align::End, 4.0),
+    )
+}
+
+fn font_size_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let tr = v.tr();
+    let current = v.font_size_percent.unwrap_or(FONT_SIZE_DEFAULT);
+    let label = t!(tr, "settings.font_size");
+    let dec_disabled = current <= FONT_SIZE_MIN;
+    let inc_disabled = current >= FONT_SIZE_MAX;
+    let stepper = row()
+        .key("font-size-stepper")
+        .gap(6.0)
+        .center_y()
+        .child(
+            small_button(p, "font-size-dec", "−", label, false)
+                .disabled(dec_disabled)
+                .on_press(move |s: &mut S| {
+                    s.view_state_mut()
+                        .choose_font_size(current.saturating_sub(FONT_SIZE_STEP));
+                }),
+        )
+        .child(
+            text(format!("{current}%"))
+                .key("font-size-value")
+                .font(BODY)
+                .color(p.text)
+                .min_w(44.0)
+                .align(Align::Center),
+        )
+        .child(
+            small_button(p, "font-size-inc", "+", label, false)
+                .disabled(inc_disabled)
+                .on_press(move |s: &mut S| {
+                    s.view_state_mut()
+                        .choose_font_size(current.saturating_add(FONT_SIZE_STEP));
+                }),
+        );
+    let presets = choices("font-size-presets", label).children(FONT_SIZE_PRESETS.map(|pct| {
+        let on = current == pct;
+        let name = if pct == FONT_SIZE_DEFAULT {
+            t!(tr, "settings.font_size_default").to_owned()
+        } else {
+            format!("{pct}%")
+        };
+        el().key(format!("font-size-{pct}"))
+            .role("radio")
+            .label(name.clone())
+            .checked(on)
+            .h(26.0)
+            .max_w_full()
+            .px(10.0)
+            .radius(13.0)
+            .center()
+            .fill(if on { p.accent.alpha(0.2) } else { p.raised })
+            .hover(p.hairline)
+            .on_press(move |s: &mut S| s.view_state_mut().choose_font_size(pct))
+            .child(
+                text(name)
+                    .key("name")
+                    .font(SMALL)
+                    .color(p.text)
+                    .min_w(0.0)
+                    .max_w_full()
+                    .truncate()
+                    .a11y_hidden(),
+            )
+    }));
+    section(p, "settings-font-size", label).child(
+        row()
+            .key("font-size-row")
+            .w_full()
+            .flex_wrap()
+            .gap(10.0)
+            .center_y()
+            .child(stepper)
+            .child(presets),
+    )
+}
+
+fn font_family_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let tr = v.tr();
+    let label = t!(tr, "settings.font_family");
+    let current = v
+        .font_family
+        .as_deref()
+        .unwrap_or_else(|| t!(tr, "settings.system_default"));
+    section(p, "settings-font-family", label).child(
+        row()
+            .key("font-family-row")
+            .w_full()
+            .flex_wrap()
+            .px(8.0)
+            .gap(10.0)
+            .center_y()
+            .child(
+                text(t!(tr, "settings.font_family_hint"))
+                    .key("hint")
+                    .font(BODY)
+                    .color(p.text_muted)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .max_w_full()
+                    .wrap()
+                    .a11y_hidden(),
+            )
+            .child(
+                row()
+                    .key(FONT_FAMILY)
+                    .role("button")
+                    .label(format!("{current}, {label}"))
+                    .expanded(v.font_family_menu)
+                    .h(28.0)
+                    .max_w_full()
+                    .px(10.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(p.raised)
+                    .hover(p.hairline)
+                    .on_press(|s: &mut S| s.view_state_mut().font_family_menu = true)
+                    .child(
+                        text(current.to_owned())
+                            .key("name")
+                            .font(BODY)
+                            .color(p.text)
+                            .dir(Direction::Auto)
+                            .min_w(0.0)
+                            .truncate()
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        icon(&CHEVRON_DOWN, 12.0)
+                            .key("chevron")
+                            .shrink_by(0.0)
+                            .color(p.text_muted)
+                            .a11y_hidden(),
+                    ),
+            ),
+    )
+}
+
 fn languages<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
     section(p, "settings-language", t!(tr, "settings.language")).child(
@@ -848,6 +1139,9 @@ pub(crate) fn settings_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
             .chain([editing::<S>(p, v)])
             .collect(),
         SettingsSection::Notifications => vec![notifications::<S>(p, v)],
+        SettingsSection::Appearance => {
+            vec![font_size_section::<S>(p, v), font_family_section::<S>(p, v)]
+        }
         SettingsSection::Language => vec![languages::<S>(p, v)],
         SettingsSection::About => vec![updates::<S>(p, v), about::<S>(p, v)],
     };

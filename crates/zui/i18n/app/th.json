@@ -2,7 +2,6 @@
   "app.name": "Piluz",
   "count.unread": "{count, plural, other {ยังไม่อ่าน # รายการ}}",
   "count.messages": "{count, plural, other {# ข้อความ}}",
-
   "orgs.label": "องค์กร",
   "orgs.switch": "สลับองค์กร",
   "orgs.add": "เพิ่มองค์กร",
@@ -12,7 +11,6 @@
   "header.mute_notifications": "ปิดเสียงการแจ้งเตือน",
   "header.unmute_notifications": "เปิดเสียงการแจ้งเตือน",
   "settings.title": "การตั้งค่า",
-
   "sidebar.label": "ช่องและข้อความส่วนตัว",
   "sidebar.no_org": "ไม่มีองค์กร",
   "sidebar.other_unread": "มีข้อความที่ยังไม่อ่านในองค์กรอื่น",
@@ -44,7 +42,6 @@
   "sidebar.browse_channels": "เรียกดูช่อง",
   "sidebar.not_sent": "ไม่ได้ส่ง",
   "sidebar.resize": "ปรับความกว้างแถบด้านข้าง",
-
   "view.inbox": "กล่องข้อความ",
   "view.unread": "ยังไม่อ่าน",
   "view.feed": "ฟีดรวม",
@@ -52,7 +49,6 @@
   "view.starred": "ติดดาว",
   "view.starred_title": "ข้อความที่ติดดาว",
   "view.search_title": "ผลการค้นหา",
-
   "people.you_suffix": "{name} (คุณ)",
   "people.you": "คุณ",
   "people.unknown_user": "ผู้ใช้ที่ไม่รู้จัก",
@@ -63,7 +59,6 @@
   "typing.one": "{a} กำลังพิมพ์…",
   "typing.two": "{a} และ {b} กำลังพิมพ์…",
   "typing.many": "{a}, {b} และอีก {count, plural, other {# คน}}กำลังพิมพ์…",
-
   "status.no_org": "ยังไม่ได้เพิ่มองค์กร",
   "status.offline": "ออฟไลน์",
   "status.connecting": "กำลังเชื่อมต่อ…",
@@ -83,21 +78,18 @@
   "status.update_restart_failed": "รีสตาร์ทเพื่อติดตั้งอัปเดตไม่ได้",
   "status.update_skipped": "ข้ามอัปเดต {version} แล้ว",
   "status.update_rolled_back": "อัปเดต {version} ไม่เริ่มทำงานเมื่อครั้งก่อน จึงย้อนกลับไปเป็นเวอร์ชันเดิม",
-
   "header.no_conversation": "ยังไม่ได้เลือกการสนทนา",
   "header.mute": "ปิดเสียง",
   "header.unmute": "เปิดเสียง",
   "header.auto_mark": "ทำเครื่องหมายว่าอ่านแล้วโดยอัตโนมัติ",
   "header.auto_mark_on": "ข้อความจะถูกทำเครื่องหมายว่าอ่านแล้วเมื่อคุณเลื่อนผ่าน",
   "header.auto_mark_off": "ข้อความจะยังไม่ถูกอ่านจนกว่าคุณจะทำเครื่องหมาย",
-
   "empty.no_messages": "ยังไม่มีข้อความ",
   "empty.no_messages_body": "ข้อความจะแสดงที่นี่เมื่อโหลดจากเซิร์ฟเวอร์หรือสำเนาในเครื่องแล้ว",
   "empty.no_messages_loaded_body": "ส่งข้อความด้านล่างเพื่อเริ่มการสนทนา",
   "empty.pick_body": "เลือกหัวข้อหรือข้อความส่วนตัวจากแถบด้านข้าง",
   "empty.nothing": "ยังไม่มีอะไรที่นี่",
   "empty.nothing_body": "เพิ่มองค์กรเพื่อเริ่มอ่าน Piluz เก็บสำเนาไว้ในเครื่อง จึงอ่านข้อความที่บันทึกไว้ได้แม้ออฟไลน์",
-
   "conversation.jump_to_latest": "ไปที่ข้อความล่าสุด",
   "fetch.messages_failed": "โหลดข้อความไม่ได้",
   "fetch.topics_failed": "โหลดบางหัวข้อไม่ได้",
@@ -108,7 +100,6 @@
   "account.remove_hint": "นำองค์กรออก",
   "account.confirm_remove": "นำ {name} ออกไหม",
   "account.confirm_remove_body": "ข้อความและฉบับร่างที่บันทึกไว้จะถูกลบออกจากคอมพิวเตอร์เครื่องนี้",
-
   "message.list": "ข้อความ",
   "message.load_older": "โหลดข้อความที่เก่ากว่า",
   "message.star": "ติดดาวข้อความ",
@@ -137,7 +128,6 @@
   "message.no_answer": "เซิร์ฟเวอร์ไม่ตอบกลับ",
   "message.maybe_sent": "ข้อความอาจถูกส่งไปแล้ว การลองอีกครั้งอาจส่งซ้ำ",
   "message.not_sent": "ไม่ได้ส่ง: {error}",
-
   "composer.label": "เขียนข้อความ",
   "composer.sending": "กำลังส่ง…",
   "composer.retry": "ลองอีกครั้ง",
@@ -162,11 +152,9 @@
   "composer.emoji_label": "อีโมจิ: เปิดตัวเลือก",
   "composer.newline_hint": "{enter} เพื่อขึ้นบรรทัดใหม่, {send} เพื่อส่ง",
   "composer.send": "ส่ง",
-
   "autocomplete.wildcard_channel": "แจ้งทุกคนในช่อง",
   "autocomplete.wildcard_topic": "แจ้งทุกคนในหัวข้อ",
   "autocomplete.user": "ผู้ใช้ {id}",
-
   "inbox.mentions_you": "กล่าวถึงคุณ",
   "inbox.mentions_all": "กล่าวถึงทุกคน",
   "inbox.caught_up": "อ่านครบแล้ว",
@@ -183,6 +171,7 @@
   "dm_inbox.filter": "แสดงเฉพาะที่ยังไม่อ่าน",
   "dm_inbox.back": "กลับไปที่กล่องข้อความ",
   "dm_inbox.resize": "ปรับความกว้างรายการข้อความส่วนตัว",
+  "dm_inbox.suggested": "แนะนำ",
   "time.now": "ตอนนี้",
   "time.minutes": "{count} นาที",
   "time.hours": "{count} ชม.",
@@ -215,7 +204,6 @@
   "dm_picker.remove": "{name} นำออก",
   "dm_picker.empty": "ไม่มีใครตรงกับการค้นหานี้",
   "dm_picker.start": "เริ่มการสนทนา",
-
   "channels.close": "ปิดรายการช่อง",
   "channels.search": "ค้นหาช่อง",
   "channels.list": "ช่อง",
@@ -227,7 +215,6 @@
   "channels.confirm_leave": "ออกจากช่องส่วนตัว #{name} ไหม",
   "channels.confirm_leave_body": "คุณจะกลับมาได้ก็ต่อเมื่อมีคนในช่องเพิ่มคุณ",
   "channels.confirm": "ออกจากช่อง",
-
   "settings.close": "ปิดการตั้งค่า",
   "settings.account": "บัญชี",
   "settings.messages": "ข้อความ",
@@ -251,6 +238,11 @@
   "settings.editing": "การแก้ไข",
   "settings.edit_newline": "Enter ขึ้นบรรทัดใหม่ขณะแก้ไข",
   "settings.language": "ภาษา",
+  "settings.appearance": "ลักษณะ",
+  "settings.font_size": "ขนาดตัวอักษร",
+  "settings.font_size_default": "ค่าเริ่มต้น",
+  "settings.font_family": "แบบอักษร",
+  "settings.font_family_hint": "เลือกแบบอักษรของระบบสำหรับอินเทอร์เฟซ",
   "settings.system_default": "ค่าเริ่มต้นของระบบ",
   "settings.links": "ลงชื่อเข้าใช้ผ่านเบราว์เซอร์",
   "settings.updates": "อัปเดต",
@@ -267,7 +259,6 @@
   "settings.updates_unavailable": "Piluz ชุดนี้ตรวจหาอัปเดตไม่ได้",
   "settings.about": "แป้นพิมพ์ลัดและเกี่ยวกับ",
   "settings.about_app": "เกี่ยวกับ Piluz",
-
   "help.title": "แป้นพิมพ์ลัด",
   "help.close": "ปิด",
   "help.close_label": "ปิดแป้นพิมพ์ลัด",
@@ -297,7 +288,6 @@
   "key.ctrl_n": "{modifier}+{n}",
   "key.switcher": "{modifier}+Shift+O",
   "key.shift_m": "Shift+M",
-
   "poll.default": "โพล",
   "poll.label": "โพล: {question}",
   "poll.option": "{option}: {count, plural, other {# โหวต}}",
@@ -309,7 +299,6 @@
   "todo.label": "รายการงาน: {title}",
   "todo.add_task": "เพิ่มงาน",
   "widget.add": "เพิ่ม",
-
   "doc.video": "วิดีโอ",
   "doc.audio": "เสียง",
   "doc.image": "รูปภาพ",
@@ -321,7 +310,6 @@
   "doc.spoiler": "สปอยเลอร์",
   "doc.code": "บล็อกโค้ด",
   "doc.code_in": "โค้ด {language}",
-
   "login.title": "เพิ่มองค์กร",
   "login.server_url": "URL เซิร์ฟเวอร์",
   "login.email": "อีเมล",

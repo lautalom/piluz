@@ -2,7 +2,6 @@
   "app.name": "Piluz",
   "count.unread": "{count, plural, other {# chưa đọc}}",
   "count.messages": "{count, plural, other {# tin nhắn}}",
-
   "orgs.label": "Tổ chức",
   "orgs.switch": "Chuyển tổ chức",
   "orgs.add": "Thêm tổ chức",
@@ -12,7 +11,6 @@
   "header.mute_notifications": "Tắt thông báo",
   "header.unmute_notifications": "Bật lại thông báo",
   "settings.title": "Cài đặt",
-
   "sidebar.label": "Kênh và tin nhắn trực tiếp",
   "sidebar.no_org": "Không có tổ chức",
   "sidebar.other_unread": "có tin chưa đọc ở tổ chức khác",
@@ -44,7 +42,6 @@
   "sidebar.browse_channels": "Duyệt kênh",
   "sidebar.not_sent": "chưa gửi",
   "sidebar.resize": "Đổi độ rộng thanh bên",
-
   "view.inbox": "Hộp thư đến",
   "view.unread": "Chưa đọc",
   "view.feed": "Bảng tin tổng hợp",
@@ -52,7 +49,6 @@
   "view.starred": "Đã gắn sao",
   "view.starred_title": "Tin nhắn đã gắn sao",
   "view.search_title": "Kết quả tìm kiếm",
-
   "people.you_suffix": "{name} (bạn)",
   "people.you": "Bạn",
   "people.unknown_user": "Người dùng không xác định",
@@ -63,7 +59,6 @@
   "typing.one": "{a} đang nhập…",
   "typing.two": "{a} và {b} đang nhập…",
   "typing.many": "{a}, {b} và {count, plural, other {# người khác}} đang nhập…",
-
   "status.no_org": "Chưa thêm tổ chức nào",
   "status.offline": "Ngoại tuyến",
   "status.connecting": "Đang kết nối…",
@@ -83,21 +78,18 @@
   "status.update_restart_failed": "Không thể khởi động lại để cài đặt bản cập nhật.",
   "status.update_skipped": "Đã bỏ qua bản cập nhật {version}",
   "status.update_rolled_back": "Bản cập nhật {version} không khởi động được ở lần trước và đã được hoàn tác.",
-
   "header.no_conversation": "Chưa chọn cuộc trò chuyện",
   "header.mute": "Tắt tiếng",
   "header.unmute": "Bật tiếng",
   "header.auto_mark": "Tự động đánh dấu đã đọc",
   "header.auto_mark_on": "Tin nhắn được đánh dấu đã đọc khi bạn cuộn qua",
   "header.auto_mark_off": "Tin nhắn vẫn chưa đọc cho đến khi bạn đánh dấu",
-
   "empty.no_messages": "Chưa có tin nhắn",
   "empty.no_messages_body": "Tin nhắn sẽ hiện ở đây sau khi được tải từ máy chủ hoặc bản sao cục bộ.",
   "empty.no_messages_loaded_body": "Gửi tin nhắn bên dưới để bắt đầu cuộc trò chuyện.",
   "empty.pick_body": "Chọn một chủ đề hoặc tin nhắn trực tiếp trong thanh bên.",
   "empty.nothing": "Chưa có gì ở đây",
   "empty.nothing_body": "Thêm một tổ chức để bắt đầu đọc. Piluz giữ một bản sao cục bộ, nên tin nhắn đã lưu vẫn đọc được khi ngoại tuyến.",
-
   "conversation.jump_to_latest": "Đến tin nhắn mới nhất",
   "fetch.messages_failed": "Không thể tải tin nhắn.",
   "fetch.topics_failed": "Không thể tải một số chủ đề.",
@@ -108,7 +100,6 @@
   "account.remove_hint": "Gỡ tổ chức",
   "account.confirm_remove": "Gỡ {name}?",
   "account.confirm_remove_body": "Tin nhắn và bản nháp đã lưu sẽ bị xóa khỏi máy tính này.",
-
   "message.list": "Tin nhắn",
   "message.load_older": "Tải tin nhắn cũ hơn",
   "message.star": "Gắn sao tin nhắn",
@@ -137,7 +128,6 @@
   "message.no_answer": "Máy chủ không phản hồi",
   "message.maybe_sent": "Có thể tin nhắn đã được gửi. Thử lại có thể gửi hai lần.",
   "message.not_sent": "Chưa gửi: {error}",
-
   "composer.label": "Soạn tin nhắn",
   "composer.sending": "Đang gửi…",
   "composer.retry": "Thử lại",
@@ -162,11 +152,9 @@
   "composer.emoji_label": "Emoji: mở bộ chọn",
   "composer.newline_hint": "{enter} để xuống dòng, {send} để gửi",
   "composer.send": "Gửi",
-
   "autocomplete.wildcard_channel": "Thông báo cho mọi người trong kênh",
   "autocomplete.wildcard_topic": "Thông báo cho mọi người trong chủ đề",
   "autocomplete.user": "Người dùng {id}",
-
   "inbox.mentions_you": "Nhắc đến bạn",
   "inbox.mentions_all": "Nhắc đến mọi người",
   "inbox.caught_up": "Đã đọc hết",
@@ -183,6 +171,7 @@
   "dm_inbox.filter": "Chỉ hiện tin chưa đọc",
   "dm_inbox.back": "Quay lại hộp thư đến",
   "dm_inbox.resize": "Đổi độ rộng danh sách tin nhắn trực tiếp",
+  "dm_inbox.suggested": "Gợi ý",
   "time.now": "bây giờ",
   "time.minutes": "{count} phút",
   "time.hours": "{count} giờ",
@@ -215,7 +204,6 @@
   "dm_picker.remove": "{name}, xóa",
   "dm_picker.empty": "Không có ai khớp với tìm kiếm này.",
   "dm_picker.start": "Bắt đầu cuộc trò chuyện",
-
   "channels.close": "Đóng danh sách kênh",
   "channels.search": "Tìm kênh",
   "channels.list": "Kênh",
@@ -227,7 +215,6 @@
   "channels.confirm_leave": "Rời kênh riêng tư #{name}?",
   "channels.confirm_leave_body": "Bạn chỉ có thể quay lại nếu có người trong kênh thêm bạn.",
   "channels.confirm": "Rời kênh",
-
   "settings.close": "Đóng cài đặt",
   "settings.account": "Tài khoản",
   "settings.messages": "Tin nhắn",
@@ -251,6 +238,11 @@
   "settings.editing": "Chỉnh sửa",
   "settings.edit_newline": "Enter xuống dòng khi chỉnh sửa",
   "settings.language": "Ngôn ngữ",
+  "settings.appearance": "Giao diện",
+  "settings.font_size": "Cỡ chữ",
+  "settings.font_size_default": "Mặc định",
+  "settings.font_family": "Phông chữ",
+  "settings.font_family_hint": "Chọn phông chữ hệ thống cho giao diện.",
   "settings.system_default": "Mặc định của hệ thống",
   "settings.links": "Đăng nhập bằng trình duyệt",
   "settings.updates": "Cập nhật",
@@ -267,7 +259,6 @@
   "settings.updates_unavailable": "Bản sao Piluz này không thể kiểm tra bản cập nhật.",
   "settings.about": "Phím tắt và giới thiệu",
   "settings.about_app": "Giới thiệu về Piluz",
-
   "help.title": "Phím tắt",
   "help.close": "Đóng",
   "help.close_label": "Đóng phím tắt",
@@ -297,7 +288,6 @@
   "key.ctrl_n": "{modifier}+{n}",
   "key.switcher": "{modifier}+Shift+O",
   "key.shift_m": "Shift+M",
-
   "poll.default": "Bình chọn",
   "poll.label": "Bình chọn: {question}",
   "poll.option": "{option}: {count, plural, other {# phiếu}}",
@@ -309,7 +299,6 @@
   "todo.label": "Danh sách việc: {title}",
   "todo.add_task": "Thêm việc",
   "widget.add": "Thêm",
-
   "doc.video": "Video",
   "doc.audio": "Âm thanh",
   "doc.image": "Hình ảnh",
@@ -321,7 +310,6 @@
   "doc.spoiler": "Tiết lộ nội dung",
   "doc.code": "Khối mã",
   "doc.code_in": "Mã {language}",
-
   "login.title": "Thêm tổ chức",
   "login.server_url": "URL máy chủ",
   "login.email": "Email",

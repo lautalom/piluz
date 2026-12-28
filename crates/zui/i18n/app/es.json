@@ -2,7 +2,6 @@
   "app.name": "Piluz",
   "count.unread": "{count, plural, one {# sin leer} other {# sin leer}}",
   "count.messages": "{count, plural, one {# mensaje} other {# mensajes}}",
-
   "orgs.label": "Organizaciones",
   "orgs.switch": "Cambiar de organización",
   "orgs.add": "Añadir organización",
@@ -12,7 +11,6 @@
   "header.mute_notifications": "Silenciar notificaciones",
   "header.unmute_notifications": "Reactivar notificaciones",
   "settings.title": "Ajustes",
-
   "sidebar.label": "Canales y mensajes directos",
   "sidebar.no_org": "Sin organización",
   "sidebar.other_unread": "mensajes sin leer en otra organización",
@@ -44,7 +42,6 @@
   "sidebar.browse_channels": "Explorar canales",
   "sidebar.not_sent": "no enviado",
   "sidebar.resize": "Cambiar el ancho de la barra lateral",
-
   "view.inbox": "Bandeja de entrada",
   "view.unread": "No leídos",
   "view.feed": "Feed combinado",
@@ -52,7 +49,6 @@
   "view.starred": "Destacados",
   "view.starred_title": "Mensajes destacados",
   "view.search_title": "Resultados de búsqueda",
-
   "people.you_suffix": "{name} (tú)",
   "people.you": "Tú",
   "people.unknown_user": "Usuario desconocido",
@@ -63,7 +59,6 @@
   "typing.one": "{a} está escribiendo…",
   "typing.two": "{a} y {b} están escribiendo…",
   "typing.many": "{a}, {b} y {count, plural, one {# persona más} other {# personas más}} están escribiendo…",
-
   "status.no_org": "No se ha añadido ninguna organización",
   "status.offline": "Sin conexión",
   "status.connecting": "Conectando…",
@@ -83,21 +78,18 @@
   "status.update_restart_failed": "No se pudo reiniciar para instalar la actualización.",
   "status.update_skipped": "Actualización {version} omitida",
   "status.update_rolled_back": "La actualización {version} no se inició la última vez y se revirtió.",
-
   "header.no_conversation": "Ninguna conversación seleccionada",
   "header.mute": "Silenciar",
   "header.unmute": "Reactivar",
   "header.auto_mark": "Marcar como leído automáticamente",
   "header.auto_mark_on": "Los mensajes se marcan como leídos al desplazarte por ellos",
   "header.auto_mark_off": "Los mensajes siguen sin leer hasta que los marques",
-
   "empty.no_messages": "Aún no hay mensajes",
   "empty.no_messages_body": "Los mensajes aparecen aquí cuando se cargan desde el servidor o desde la copia local.",
   "empty.no_messages_loaded_body": "Envía un mensaje abajo para iniciar la conversación.",
   "empty.pick_body": "Elige un tema o un mensaje directo en la barra lateral.",
   "empty.nothing": "Aún no hay nada aquí",
   "empty.nothing_body": "Añade una organización para empezar a leer. Piluz guarda una copia local, así que los mensajes guardados se pueden leer sin conexión.",
-
   "conversation.jump_to_latest": "Ir a los más recientes",
   "fetch.messages_failed": "No se pudieron cargar los mensajes.",
   "fetch.topics_failed": "No se pudieron cargar algunos temas.",
@@ -108,7 +100,6 @@
   "account.remove_hint": "Quitar organización",
   "account.confirm_remove": "¿Quitar {name}?",
   "account.confirm_remove_body": "Se borrarán de este equipo sus mensajes guardados y borradores.",
-
   "message.list": "Mensajes",
   "message.load_older": "Cargar mensajes anteriores",
   "message.star": "Destacar mensaje",
@@ -137,7 +128,6 @@
   "message.no_answer": "El servidor no responde",
   "message.maybe_sent": "Puede que ya se haya enviado. Si reintentas, podría enviarse dos veces.",
   "message.not_sent": "No enviado: {error}",
-
   "composer.label": "Redactar mensaje",
   "composer.sending": "Enviando…",
   "composer.retry": "Reintentar",
@@ -162,11 +152,9 @@
   "composer.emoji_label": "Emoji: abrir el selector",
   "composer.newline_hint": "{enter} para una línea nueva, {send} para enviar",
   "composer.send": "Enviar",
-
   "autocomplete.wildcard_channel": "Avisar a todos en el canal",
   "autocomplete.wildcard_topic": "Avisar a todos en el tema",
   "autocomplete.user": "Usuario {id}",
-
   "inbox.mentions_you": "Te menciona",
   "inbox.mentions_all": "Menciona a todos",
   "inbox.caught_up": "Estás al día",
@@ -183,6 +171,7 @@
   "dm_inbox.filter": "Mostrar solo los no leídos",
   "dm_inbox.back": "Volver a la bandeja de entrada",
   "dm_inbox.resize": "Cambiar el ancho de la lista de mensajes directos",
+  "dm_inbox.suggested": "Sugeridos",
   "time.now": "ahora",
   "time.minutes": "{count} min",
   "time.hours": "{count} h",
@@ -215,7 +204,6 @@
   "dm_picker.remove": "{name}, quitar",
   "dm_picker.empty": "Ninguna persona coincide con esta búsqueda.",
   "dm_picker.start": "Iniciar conversación",
-
   "channels.close": "Cerrar explorador de canales",
   "channels.search": "Buscar canales",
   "channels.list": "Canales",
@@ -227,7 +215,6 @@
   "channels.confirm_leave": "¿Salir del canal privado #{name}?",
   "channels.confirm_leave_body": "Solo podrás volver si alguien del canal te añade.",
   "channels.confirm": "Salir del canal",
-
   "settings.close": "Cerrar ajustes",
   "settings.account": "Cuenta",
   "settings.messages": "Mensajes",
@@ -251,6 +238,11 @@
   "settings.editing": "Edición",
   "settings.edit_newline": "Intro añade una línea al editar",
   "settings.language": "Idioma",
+  "settings.appearance": "Apariencia",
+  "settings.font_size": "Tamaño de fuente",
+  "settings.font_size_default": "Normal",
+  "settings.font_family": "Fuente",
+  "settings.font_family_hint": "Elige una fuente del sistema para la interfaz.",
   "settings.system_default": "Idioma del sistema",
   "settings.links": "Inicio de sesión en el navegador",
   "settings.updates": "Actualizaciones",
@@ -267,7 +259,6 @@
   "settings.updates_unavailable": "Esta copia de Piluz no puede buscar actualizaciones.",
   "settings.about": "Atajos e información",
   "settings.about_app": "Acerca de Piluz",
-
   "help.title": "Atajos de teclado",
   "help.close": "Cerrar",
   "help.close_label": "Cerrar atajos",
@@ -297,7 +288,6 @@
   "key.ctrl_n": "{modifier}+{n}",
   "key.switcher": "{modifier}+Mayús+O",
   "key.shift_m": "Mayús+M",
-
   "poll.default": "Encuesta",
   "poll.label": "Encuesta: {question}",
   "poll.option": "{option}: {count, plural, one {# voto} other {# votos}}",
@@ -309,7 +299,6 @@
   "todo.label": "Lista de tareas: {title}",
   "todo.add_task": "Añadir tarea",
   "widget.add": "Añadir",
-
   "doc.video": "Vídeo",
   "doc.audio": "Audio",
   "doc.image": "Imagen",
@@ -321,7 +310,6 @@
   "doc.spoiler": "Spoiler",
   "doc.code": "Bloque de código",
   "doc.code_in": "Código {language}",
-
   "login.title": "Añadir una organización",
   "login.server_url": "URL del servidor",
   "login.email": "Correo electrónico",

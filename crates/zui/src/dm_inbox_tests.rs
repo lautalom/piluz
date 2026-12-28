@@ -14,9 +14,9 @@ use crate::layout_tests::{
     type_text,
 };
 use crate::{
-    DM_INBOX_PAGE, DM_INBOX_PEOPLE_CAP, DM_INBOX_RECENT_AVATAR_CAP, DmPickerState, PiluzViewState,
-    SIDEBAR_PEOPLE_CAP, SIDEBAR_PEOPLE_PREVIEW, demo_daily_driver_app_state,
-    demo_dm_inbox_app_state, supported_locales,
+    DM_INBOX_PAGE, DM_INBOX_PEOPLE_CAP, DM_INBOX_PREVIEW, DM_INBOX_RECENT_AVATAR_CAP,
+    DmPickerState, PiluzViewState, SIDEBAR_PEOPLE_CAP, SIDEBAR_PEOPLE_PREVIEW,
+    demo_daily_driver_app_state, demo_dm_inbox_app_state, supported_locales,
 };
 
 const ME: UserId = UserId(10);
@@ -539,7 +539,10 @@ fn a_large_organization_keeps_the_lists_and_the_avatars_bounded() {
     assert_eq!(last, Some(MANY - 47), "partners before strangers");
 
     let bound = DM_INBOX_RECENT_AVATAR_CAP + DM_INBOX_PEOPLE_CAP;
-    assert_eq!(v.referenced_media_urls().len(), bound);
+    assert_eq!(
+        v.referenced_media_urls().len(),
+        DM_INBOX_PREVIEW + DM_INBOX_PEOPLE_CAP
+    );
     v.dm_inbox_search = TextEdit::new("person");
     v.refresh_dm_inbox();
     assert_eq!(v.dm_inbox_people.len(), DM_INBOX_PEOPLE_CAP);
@@ -556,11 +559,17 @@ fn a_large_organization_keeps_the_lists_and_the_avatars_bounded() {
     let open = dm(&[UserId(MANY)]);
     app.accounts[0].set_active_view(Some(ActiveView::for_conversation(open)));
     v.sync_from_app_state(&app);
-    assert_eq!(v.referenced_media_urls().len(), bound);
+    assert_eq!(
+        v.referenced_media_urls().len(),
+        DM_INBOX_PREVIEW + DM_INBOX_PEOPLE_CAP
+    );
     let stranger = dm(&[UserId(1_500)]);
     app.accounts[0].set_active_view(Some(ActiveView::for_conversation(stranger)));
     v.sync_from_app_state(&app);
-    assert_eq!(v.referenced_media_urls().len(), bound + 1);
+    assert_eq!(
+        v.referenced_media_urls().len(),
+        DM_INBOX_PREVIEW + DM_INBOX_PEOPLE_CAP + 1
+    );
     // Other views load none.
     app.accounts[0].set_active_view(Some(ActiveView::Unread));
     v.sync_from_app_state(&app);
@@ -922,8 +931,9 @@ fn newest(n: u64) -> Vec<u64> {
 fn the_inbox_lists_recent_direct_messages_a_page_at_a_time() {
     let mut app = a_hundred_dms();
     let mut rt = sized(view_of(&app), TALL);
+    assert_eq!(DM_INBOX_PREVIEW, 6);
     assert_eq!(DM_INBOX_PAGE, 40);
-    assert_eq!(listed(&rt.state), newest(40));
+    assert_eq!(listed(&rt.state), newest(6));
     let more = element(&rt, "dm-inbox-more");
     assert_eq!(more.label.as_deref(), Some("Show more, Direct messages"));
     assert_eq!(
@@ -931,40 +941,69 @@ fn the_inbox_lists_recent_direct_messages_a_page_at_a_time() {
         Some("Show more")
     );
     let top = |rt: &Window, key: &str| element(rt, key).rect[1];
-    assert!(top(&rt, "dm-inbox-row-39") < more.rect[1]);
+    assert!(top(&rt, "dm-inbox-row-5") < more.rect[1]);
+    assert!(!has(&rt, "dm-inbox-fewer"));
     assert_eq!(rt.state.dm_inbox_people.len(), DM_INBOX_PEOPLE_CAP);
 
     rt.click("dm-inbox-more");
     settle(&mut rt);
-    assert_eq!(listed(&rt.state), newest(80));
+    assert_eq!(listed(&rt.state), newest(46));
+    assert!(rt.state.dm_inbox_can_collapse());
     // A new message moves its Conversation to the top and keeps the pages.
     app.accounts[0].note_dm(dm(&[UserId(1_001)]), MessageId(2_000));
     rt.state.sync_from_app_state(&app);
-    assert_eq!(listed(&rt.state).len(), 80);
+    assert_eq!(listed(&rt.state).len(), 46);
     assert_eq!(listed(&rt.state)[..2], [1_001, 1_100]);
 
+    rt.state.list_more_dms();
+    assert_eq!(listed(&rt.state).len(), 86);
     rt.state.list_more_dms();
     assert_eq!(listed(&rt.state).len(), 100);
     settle(&mut rt);
     assert!(!rt.state.dm_inbox_has_more && !has(&rt, "dm-inbox-more"));
+    assert!(rt.state.dm_inbox_can_collapse());
 
-    // Another Organization starts with one page.
+    // Collapsing returns to the top 6.
+    rt.state.list_fewer_dms();
+    settle(&mut rt);
+    assert_eq!(listed(&rt.state).len(), DM_INBOX_PREVIEW);
+    assert!(has(&rt, "dm-inbox-more") && !has(&rt, "dm-inbox-fewer"));
+
+    // Another Organization starts with the preview count.
     let other = AccountId("other".to_owned());
     let mut second = app.accounts[0].clone();
     second.id = other.clone();
     app.accounts.push(second);
     app.active_account = Some(other);
     rt.state.sync_from_app_state(&app);
-    assert_eq!(listed(&rt.state).len(), 40);
+    assert_eq!(listed(&rt.state).len(), DM_INBOX_PREVIEW);
+}
+
+#[test]
+fn show_fewer_collapses_an_expanded_inbox() {
+    let mut app = a_hundred_dms();
+    app.accounts[0].dm_conversations.truncate(10);
+    let mut rt = sized(view_of(&app), TALL);
+    assert_eq!(listed(&rt.state).len(), DM_INBOX_PREVIEW);
+    assert!(has(&rt, "dm-inbox-more") && !has(&rt, "dm-inbox-fewer"));
+    rt.click("dm-inbox-more");
+    settle(&mut rt);
+    assert_eq!(listed(&rt.state).len(), 10);
+    assert!(!has(&rt, "dm-inbox-more") && has(&rt, "dm-inbox-fewer"));
+    rt.click("dm-inbox-fewer");
+    settle(&mut rt);
+    assert_eq!(listed(&rt.state).len(), DM_INBOX_PREVIEW);
+    assert!(has(&rt, "dm-inbox-more") && !has(&rt, "dm-inbox-fewer"));
 }
 
 #[test]
 fn a_short_list_has_no_button_for_more() {
     let mut app = a_hundred_dms();
-    app.accounts[0].dm_conversations.truncate(DM_INBOX_PAGE);
+    app.accounts[0].dm_conversations.truncate(DM_INBOX_PREVIEW);
     let v = view_of(&app);
-    assert_eq!(listed(&v).len(), 40);
+    assert_eq!(listed(&v).len(), DM_INBOX_PREVIEW);
     assert!(!v.dm_inbox_has_more);
+    assert!(!v.dm_inbox_can_collapse());
     assert!(!view_of(&demo_in(INBOX)).dm_inbox_has_more);
 }
 
@@ -976,12 +1015,12 @@ fn unread_and_open_direct_messages_past_the_page_are_listed() {
         .add_message(MessageId(1_005), &dm(&[UserId(1_005)]));
     acct.set_active_view(Some(ActiveView::for_conversation(dm(&[UserId(1_002)]))));
     let mut v = view_of(&app);
-    let mut expected = newest(40);
+    let mut expected = newest(DM_INBOX_PREVIEW as u64);
     expected.extend([1_005, 1_002]);
     assert_eq!(listed(&v), expected);
     assert!(v.dm_inbox_has_more);
     let wanted = v.dm_previews_wanted();
-    assert_eq!(wanted.len(), 42);
+    assert_eq!(wanted.len(), DM_INBOX_PREVIEW + 2);
     assert!(wanted.contains(&&dm(&[UserId(1_005)])));
 
     v.dm_inbox_unread_only = true;
@@ -1009,7 +1048,7 @@ fn a_search_goes_past_the_page() {
         user.full_name = "Beatrice Messina".to_owned();
     }
     let mut v = view_of(&app);
-    assert_eq!(listed(&v).len(), 40);
+    assert_eq!(listed(&v).len(), DM_INBOX_PREVIEW);
     for (query, id) in [
         ("person 1002", 1_002),
         ("walrus", 1_003),
@@ -1022,7 +1061,11 @@ fn a_search_goes_past_the_page() {
         assert_eq!(v.dm_previews_wanted().len(), 100, "previews are searched");
     }
     v.clear_dm_inbox_search();
-    assert_eq!(listed(&v), newest(40), "back to the page");
+    assert_eq!(
+        listed(&v),
+        newest(DM_INBOX_PREVIEW as u64),
+        "back to the preview"
+    );
     app.accounts[0].set_active_view(Some(ActiveView::Unread));
     v.sync_from_app_state(&app);
     assert!(v.dm_previews_wanted().is_empty(), "not in the Inbox");
@@ -1036,13 +1079,13 @@ fn show_more_passes_its_focus_to_the_first_new_row() {
         let focused = rt.elements().into_iter().find(|e| e.focused && !e.exiting);
         focused.and_then(|e| e.key).unwrap_or_default()
     };
-    rt.update(|_, tx| tx.focus("dm-inbox-row-39", true));
+    rt.update(|_, tx| tx.focus("dm-inbox-row-5", true));
     settle(&mut rt);
     press(&mut rt, Key::Tab);
     assert_eq!(focused(&rt), "dm-inbox-more");
     press(&mut rt, Key::Enter);
     settle(&mut rt);
-    assert_eq!(focused(&rt), "dm-inbox-row-40");
+    assert_eq!(focused(&rt), "dm-inbox-row-6");
 }
 
 #[test]

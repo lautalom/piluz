@@ -2,7 +2,6 @@
   "app.name": "Piluz",
   "count.unread": "{count, plural, one {# ongelezen} other {# ongelezen}}",
   "count.messages": "{count, plural, one {# bericht} other {# berichten}}",
-
   "orgs.label": "Organisaties",
   "orgs.switch": "Van organisatie wisselen",
   "orgs.add": "Organisatie toevoegen",
@@ -12,7 +11,6 @@
   "header.mute_notifications": "Meldingen dempen",
   "header.unmute_notifications": "Dempen van meldingen opheffen",
   "settings.title": "Instellingen",
-
   "sidebar.label": "Kanalen en directe berichten",
   "sidebar.no_org": "Geen organisatie",
   "sidebar.other_unread": "ongelezen berichten in een andere organisatie",
@@ -44,7 +42,6 @@
   "sidebar.browse_channels": "Kanalen bekijken",
   "sidebar.not_sent": "niet verzonden",
   "sidebar.resize": "Breedte van zijbalk aanpassen",
-
   "view.inbox": "Inbox",
   "view.unread": "Ongelezen",
   "view.feed": "Gecombineerde feed",
@@ -52,7 +49,6 @@
   "view.starred": "Met ster",
   "view.starred_title": "Berichten met ster",
   "view.search_title": "Zoekresultaten",
-
   "people.you_suffix": "{name} (jij)",
   "people.you": "Jij",
   "people.unknown_user": "Onbekende gebruiker",
@@ -63,7 +59,6 @@
   "typing.one": "{a} is aan het typen…",
   "typing.two": "{a} en {b} zijn aan het typen…",
   "typing.many": "{a}, {b} en {count, plural, one {# ander} other {# anderen}} zijn aan het typen…",
-
   "status.no_org": "Geen organisatie toegevoegd",
   "status.offline": "Offline",
   "status.connecting": "Verbinden…",
@@ -83,21 +78,18 @@
   "status.update_restart_failed": "Kon niet opnieuw starten om de update te installeren.",
   "status.update_skipped": "Update {version} overgeslagen",
   "status.update_rolled_back": "Update {version} startte de vorige keer niet en is teruggedraaid.",
-
   "header.no_conversation": "Geen gesprek geselecteerd",
   "header.mute": "Dempen",
   "header.unmute": "Dempen opheffen",
   "header.auto_mark": "Automatisch markeren als gelezen",
   "header.auto_mark_on": "Berichten worden als gelezen gemarkeerd wanneer je er voorbij scrolt",
   "header.auto_mark_off": "Berichten blijven ongelezen tot je ze markeert",
-
   "empty.no_messages": "Nog geen berichten",
   "empty.no_messages_body": "Berichten verschijnen hier zodra ze van de server of uit de lokale kopie zijn geladen.",
   "empty.no_messages_loaded_body": "Stuur hieronder een bericht om het gesprek te starten.",
   "empty.pick_body": "Kies een onderwerp of direct bericht in de zijbalk.",
   "empty.nothing": "Hier staat nog niets",
   "empty.nothing_body": "Voeg een organisatie toe om te beginnen met lezen. Piluz bewaart een lokale kopie, zodat opgeslagen berichten offline leesbaar blijven.",
-
   "conversation.jump_to_latest": "Naar de nieuwste",
   "fetch.messages_failed": "Berichten konden niet worden geladen.",
   "fetch.topics_failed": "Sommige onderwerpen konden niet worden geladen.",
@@ -108,7 +100,6 @@
   "account.remove_hint": "Organisatie verwijderen",
   "account.confirm_remove": "{name} verwijderen?",
   "account.confirm_remove_body": "Opgeslagen berichten en concepten worden van deze computer verwijderd.",
-
   "message.list": "Berichten",
   "message.load_older": "Oudere berichten laden",
   "message.star": "Bericht een ster geven",
@@ -137,7 +128,6 @@
   "message.no_answer": "Geen antwoord van de server",
   "message.maybe_sent": "Mogelijk al verzonden. Bij opnieuw proberen wordt het misschien twee keer verzonden.",
   "message.not_sent": "Niet verzonden: {error}",
-
   "composer.label": "Bericht opstellen",
   "composer.sending": "Verzenden…",
   "composer.retry": "Opnieuw proberen",
@@ -162,11 +152,9 @@
   "composer.emoji_label": "Emojikiezer",
   "composer.newline_hint": "{enter} voor een nieuwe regel, {send} om te verzenden",
   "composer.send": "Verzenden",
-
   "autocomplete.wildcard_channel": "Iedereen in het kanaal melden",
   "autocomplete.wildcard_topic": "Iedereen in het onderwerp melden",
   "autocomplete.user": "Gebruiker {id}",
-
   "inbox.mentions_you": "Vermeldt jou",
   "inbox.mentions_all": "Vermeldt iedereen",
   "inbox.caught_up": "Alles gelezen",
@@ -183,6 +171,7 @@
   "dm_inbox.filter": "Alleen ongelezen tonen",
   "dm_inbox.back": "Terug naar inbox",
   "dm_inbox.resize": "Breedte van lijst met directe berichten aanpassen",
+  "dm_inbox.suggested": "Voorgesteld",
   "time.now": "nu",
   "time.minutes": "{count} min",
   "time.hours": "{count} u",
@@ -215,7 +204,6 @@
   "dm_picker.remove": "{name}, verwijderen",
   "dm_picker.empty": "Niemand komt overeen met deze zoekopdracht.",
   "dm_picker.start": "Gesprek starten",
-
   "channels.close": "Kanaaloverzicht sluiten",
   "channels.search": "Kanalen zoeken",
   "channels.list": "Kanalen",
@@ -227,7 +215,6 @@
   "channels.confirm_leave": "Privékanaal #{name} verlaten?",
   "channels.confirm_leave_body": "Je kunt alleen terugkomen als iemand uit het kanaal je toevoegt.",
   "channels.confirm": "Kanaal verlaten",
-
   "settings.close": "Instellingen sluiten",
   "settings.account": "Account",
   "settings.messages": "Berichten",
@@ -251,6 +238,11 @@
   "settings.editing": "Bewerken",
   "settings.edit_newline": "Enter voegt een regel toe bij het bewerken",
   "settings.language": "Taal",
+  "settings.appearance": "Weergave",
+  "settings.font_size": "Tekengrootte",
+  "settings.font_size_default": "Standaard",
+  "settings.font_family": "Lettertype",
+  "settings.font_family_hint": "Kies een systeemlettertype voor de interface.",
   "settings.system_default": "Systeemstandaard",
   "settings.links": "Aanmelden via browser",
   "settings.updates": "Updates",
@@ -267,7 +259,6 @@
   "settings.updates_unavailable": "Deze kopie van Piluz kan niet naar updates zoeken.",
   "settings.about": "Sneltoetsen en info",
   "settings.about_app": "Over Piluz",
-
   "help.title": "Sneltoetsen",
   "help.close": "Sluiten",
   "help.close_label": "Sluiten: sneltoetsen",
@@ -297,7 +288,6 @@
   "key.ctrl_n": "{modifier}+{n}",
   "key.switcher": "{modifier}+Shift+O",
   "key.shift_m": "Shift+M",
-
   "poll.default": "Peiling",
   "poll.label": "Peiling: {question}",
   "poll.option": "{option}: {count, plural, one {# stem} other {# stemmen}}",
@@ -309,7 +299,6 @@
   "todo.label": "Takenlijst: {title}",
   "todo.add_task": "Toevoegen: taak",
   "widget.add": "Toevoegen",
-
   "doc.video": "Video",
   "doc.audio": "Audio",
   "doc.image": "Afbeelding",
@@ -321,7 +310,6 @@
   "doc.spoiler": "Spoiler",
   "doc.code": "Codeblok",
   "doc.code_in": "{language}-code",
-
   "login.title": "Een organisatie toevoegen",
   "login.server_url": "Server-URL",
   "login.email": "E-mail",

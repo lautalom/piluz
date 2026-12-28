@@ -5853,7 +5853,8 @@ mod tests {
             read.map(|p| p.message_id.0).collect()
         };
         assert_eq!(host.app_state.accounts[0].dm_conversations.len(), 100);
-        let mut expected: Vec<u64> = (161..=200).rev().collect();
+        let preview_start = 201 - zui::DM_INBOX_PREVIEW as u64;
+        let mut expected: Vec<u64> = (preview_start..=200).rev().collect();
         expected.push(103);
         assert_eq!(read(&host), expected);
         let shown = |host: &AppHost, user| {
@@ -5866,7 +5867,7 @@ mod tests {
         assert_eq!(shown(&host, 150), None);
         host.poll_once();
         assert!(!host.poll_once(), "nothing is left to read");
-        assert_eq!(read(&host).len(), 41);
+        assert_eq!(read(&host).len(), zui::DM_INBOX_PREVIEW + 1);
 
         // The next poll reads the rest, and the search finds the message.
         host.view.dm_inbox_search.replace_text("from 150");
