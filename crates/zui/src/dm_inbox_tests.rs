@@ -14,7 +14,7 @@ use crate::layout_tests::{
     type_text,
 };
 use crate::{
-    DM_INBOX_PEOPLE_CAP, DM_INBOX_RECENT_AVATAR_CAP, DmPickerState, PiluzViewState,
+    DM_INBOX_PAGE, DM_INBOX_PEOPLE_CAP, DM_INBOX_RECENT_AVATAR_CAP, DmPickerState, PiluzViewState,
     SIDEBAR_PEOPLE_CAP, SIDEBAR_PEOPLE_PREVIEW, demo_daily_driver_app_state,
     demo_dm_inbox_app_state, supported_locales,
 };
@@ -846,8 +846,12 @@ fn a_thousand_direct_messages_build_few_rows() {
     for (message, id) in (100_u64..).zip(1_000..1_940) {
         app.accounts[0].note_dm(dm(&[UserId(id)]), MessageId(message));
     }
-    let mut rt = sized(view_of(&app), SHORT);
+    let mut v = view_of(&app);
+    v.dm_inbox_limit = 1_000;
+    v.refresh_dm_inbox();
+    let mut rt = sized(v, SHORT);
     assert_eq!(rt.state.dm_inbox_rows().count(), 1_000);
+    assert!(!rt.state.dm_inbox_has_more);
     let built = |rt: &Window| {
         let paths = rt.elements().into_iter().filter(|e| !e.exiting);
         let rows = paths.filter_map(|e| e.key);
@@ -888,6 +892,255 @@ fn a_thousand_direct_messages_build_few_rows() {
     assert!(built(&rt) < 60, "{}", built(&rt));
 }
 
+/// The IDs of the people whose Direct Messages the Inbox lists, from the top.
+fn listed(v: &PiluzViewState) -> Vec<u64> {
+    let id = |key: &ConversationKey| match key {
+        ConversationKey::DirectMessage(users) => users.iter().find(|id| **id != ME).copied(),
+        ConversationKey::ChannelTopic { .. } => None,
+    };
+    let ids = v.dm_inbox_rows().filter_map(|dm| id(&dm.key));
+    ids.map(|id| id.0).collect()
+}
+
+/// [`large_organization`] with Direct Messages with 100 people. Person 1,100 wrote last, and person
+/// 1,001 the longest ago.
+fn a_hundred_dms() -> AppState {
+    let mut app = large_organization();
+    app.accounts[0].dm_conversations.clear();
+    for id in 1_001..=1_100 {
+        app.accounts[0].note_dm(dm(&[UserId(id)]), MessageId(id));
+    }
+    app
+}
+
+fn newest(n: u64) -> Vec<u64> {
+    (1_101 - n..=1_100).rev().collect()
+}
+
+#[test]
+fn the_inbox_lists_recent_direct_messages_a_page_at_a_time() {
+    let mut app = a_hundred_dms();
+    let mut rt = sized(view_of(&app), TALL);
+    assert_eq!(DM_INBOX_PAGE, 40);
+    assert_eq!(listed(&rt.state), newest(40));
+    let more = element(&rt, "dm-inbox-more");
+    assert_eq!(more.label.as_deref(), Some("Show more, Direct messages"));
+    assert_eq!(
+        element(&rt, "dm-inbox-more/text").text.as_deref(),
+        Some("Show more")
+    );
+    let top = |rt: &Window, key: &str| element(rt, key).rect[1];
+    assert!(top(&rt, "dm-inbox-row-39") < more.rect[1]);
+    assert_eq!(rt.state.dm_inbox_people.len(), DM_INBOX_PEOPLE_CAP);
+
+    rt.click("dm-inbox-more");
+    settle(&mut rt);
+    assert_eq!(listed(&rt.state), newest(80));
+    // A new message moves its Conversation to the top and keeps the pages.
+    app.accounts[0].note_dm(dm(&[UserId(1_001)]), MessageId(2_000));
+    rt.state.sync_from_app_state(&app);
+    assert_eq!(listed(&rt.state).len(), 80);
+    assert_eq!(listed(&rt.state)[..2], [1_001, 1_100]);
+
+    rt.state.list_more_dms();
+    assert_eq!(listed(&rt.state).len(), 100);
+    settle(&mut rt);
+    assert!(!rt.state.dm_inbox_has_more && !has(&rt, "dm-inbox-more"));
+
+    // Another Organization starts with one page.
+    let other = AccountId("other".to_owned());
+    let mut second = app.accounts[0].clone();
+    second.id = other.clone();
+    app.accounts.push(second);
+    app.active_account = Some(other);
+    rt.state.sync_from_app_state(&app);
+    assert_eq!(listed(&rt.state).len(), 40);
+}
+
+#[test]
+fn a_short_list_has_no_button_for_more() {
+    let mut app = a_hundred_dms();
+    app.accounts[0].dm_conversations.truncate(DM_INBOX_PAGE);
+    let v = view_of(&app);
+    assert_eq!(listed(&v).len(), 40);
+    assert!(!v.dm_inbox_has_more);
+    assert!(!view_of(&demo_in(INBOX)).dm_inbox_has_more);
+}
+
+#[test]
+fn unread_and_open_direct_messages_past_the_page_are_listed() {
+    let mut app = a_hundred_dms();
+    let acct = &mut app.accounts[0];
+    acct.unread
+        .add_message(MessageId(1_005), &dm(&[UserId(1_005)]));
+    acct.set_active_view(Some(ActiveView::for_conversation(dm(&[UserId(1_002)]))));
+    let mut v = view_of(&app);
+    let mut expected = newest(40);
+    expected.extend([1_005, 1_002]);
+    assert_eq!(listed(&v), expected);
+    assert!(v.dm_inbox_has_more);
+    let wanted = v.dm_previews_wanted();
+    assert_eq!(wanted.len(), 42);
+    assert!(wanted.contains(&&dm(&[UserId(1_005)])));
+
+    v.dm_inbox_unread_only = true;
+    v.refresh_dm_inbox();
+    assert_eq!(listed(&v), [1_005, 1_002]);
+    assert!(!v.dm_inbox_has_more, "there are no others");
+    let rt = sized(v, SHORT);
+    assert!(!has(&rt, "dm-inbox-more"));
+}
+
+#[test]
+fn a_search_goes_past_the_page() {
+    let mut app = a_hundred_dms();
+    let acct = &mut app.accounts[0];
+    let old = dm(&[UserId(1_003)]);
+    let preview = DmPreview {
+        message_id: MessageId(1_003),
+        sender_id: UserId(1_003),
+        sender_name: "Person 1003".to_owned(),
+        preview_text: "the walrus is asleep".to_owned(),
+        timestamp: NOW,
+    };
+    acct.apply_dm_preview(&old, preview);
+    if let Some(user) = acct.users.get_mut(&UserId(1_004)) {
+        user.full_name = "Beatrice Messina".to_owned();
+    }
+    let mut v = view_of(&app);
+    assert_eq!(listed(&v).len(), 40);
+    for (query, id) in [
+        ("person 1002", 1_002),
+        ("walrus", 1_003),
+        ("beatrcie", 1_004),
+    ] {
+        v.dm_inbox_search = TextEdit::new(query);
+        v.refresh_dm_inbox();
+        assert_eq!(listed(&v), [id], "{query}");
+        assert!(!v.dm_inbox_has_more);
+        assert_eq!(v.dm_previews_wanted().len(), 100, "previews are searched");
+    }
+    v.clear_dm_inbox_search();
+    assert_eq!(listed(&v), newest(40), "back to the page");
+    app.accounts[0].set_active_view(Some(ActiveView::Unread));
+    v.sync_from_app_state(&app);
+    assert!(v.dm_previews_wanted().is_empty(), "not in the Inbox");
+}
+
+/// Pressed from the keyboard, the button hands its focus to the first row it added.
+#[test]
+fn show_more_passes_its_focus_to_the_first_new_row() {
+    let mut rt = sized(view_of(&a_hundred_dms()), TALL);
+    let focused = |rt: &Window| {
+        let focused = rt.elements().into_iter().find(|e| e.focused && !e.exiting);
+        focused.and_then(|e| e.key).unwrap_or_default()
+    };
+    rt.update(|_, tx| tx.focus("dm-inbox-row-39", true));
+    settle(&mut rt);
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused(&rt), "dm-inbox-more");
+    press(&mut rt, Key::Enter);
+    settle(&mut rt);
+    assert_eq!(focused(&rt), "dm-inbox-row-40");
+}
+
+#[test]
+fn show_more_fits_in_every_locale() {
+    let app = a_hundred_dms();
+    in_every_locale(|locales| {
+        for locale in locales {
+            let mut v = view_of(&app);
+            v.set_locale(locale);
+            v.sync_from_app_state(&app);
+            let rt = sized(v, TALL);
+            assert!(!element(&rt, "dm-inbox-more/text").text_cut, "{locale}");
+            assert_audit_clean(&rt, locale);
+        }
+    });
+}
+
+/// Six people, of whom those in `with_dm` have a Direct Message, the last of them the newest.
+fn garcias(with_dm: &[u64]) -> AppState {
+    let mut app = large_organization();
+    let acct = &mut app.accounts[0];
+    acct.dm_conversations.clear();
+    acct.users.retain(|id, _| *id == ME);
+    for (id, name) in [
+        (21, "García Accented"),
+        (22, "Garcia Plain"),
+        (23, "Mia García"),
+        (24, "Gacria Swapped"),
+        (25, "Karcis Two"),
+        (26, "Unrelated Person"),
+    ] {
+        let user = UserSummary {
+            id: UserId(id),
+            full_name: name.to_owned(),
+            is_bot: false,
+            is_active: true,
+            avatar_url: None,
+        };
+        acct.users.insert(user.id, user);
+    }
+    for (message, id) in (1..).zip(with_dm) {
+        acct.note_dm(dm(&[UserId(*id)]), MessageId(message));
+    }
+    app
+}
+
+#[test]
+fn the_best_matches_lead_the_direct_messages_and_the_people() {
+    let mut app = garcias(&[21, 22, 23, 24, 25, 26]);
+    let said = DmPreview {
+        message_id: MessageId(6),
+        sender_id: UserId(26),
+        sender_name: "Unrelated Person".to_owned(),
+        preview_text: "ask garcía".to_owned(),
+        timestamp: NOW,
+    };
+    app.accounts[0].apply_dm_preview(&dm(&[UserId(26)]), said);
+    let mut v = view_of(&app);
+    assert_eq!(listed(&v), [26, 25, 24, 23, 22, 21], "newest first");
+    let mut find = |query: &str| {
+        v.dm_inbox_search = TextEdit::new(query);
+        v.refresh_dm_inbox();
+        let people = v.dm_inbox_people.iter().map(|p| p.id.0).collect();
+        (listed(&v), people)
+    };
+    let (dms, people): (_, Vec<u64>) = find("garcía");
+    assert_eq!(dms, [21, 22, 23, 24, 25, 26], "the message comes last");
+    assert_eq!(people, [21, 22, 23, 24, 25]);
+    // A preview is not searched for typos, and neither is anything for two characters.
+    assert_eq!(find("akss"), (vec![], vec![]));
+    assert_eq!(find("agrcia"), (vec![23, 22, 21, 24], vec![23, 22, 21, 24]));
+    assert_eq!(find("qz"), (vec![], vec![]));
+    assert_eq!(find("qwertyui"), (vec![], vec![]));
+}
+
+/// What follows Return is typed to whoever it opens.
+#[test]
+fn return_prefers_the_name_typed_to_a_direct_message_with_a_close_one() {
+    for (with_dm, opened) in [(&[24][..], 22), (&[24, 21][..], 21)] {
+        let mut rt = sized(view_of(&garcias(with_dm)), SHORT);
+        rt.click("dm-inbox-search");
+        type_text(&mut rt, "garcia");
+        press(&mut rt, Key::Enter);
+        assert_eq!(
+            rt.state.pending_actions,
+            [UiAction::OpenConversation(dm(&[UserId(opened)]))]
+        );
+    }
+    let mut rt = sized(view_of(&garcias(&[21])), SHORT);
+    rt.click("dm-inbox-search");
+    type_text(&mut rt, "gacira");
+    press(&mut rt, Key::Enter);
+    assert_eq!(
+        rt.state.pending_actions,
+        [UiAction::OpenConversation(dm(&[UserId(21)]))],
+        "nobody is called so"
+    );
+}
+
 /// The name before a preview says who wrote it. It is not part of the message.
 #[test]
 fn the_search_reads_previews_without_the_name_before_them() {
@@ -906,7 +1159,8 @@ fn the_search_reads_previews_without_the_name_before_them() {
             .map(str::to_owned)
             .collect::<Vec<_>>()
     };
-    assert_eq!(find("you: "), Vec::<String>::new());
+    // "you" alone finds the notes to oneself, "Ada Lovelace (you)".
+    assert_eq!(find("you: thanks"), Vec::<String>::new());
     assert_eq!(find("thanks, the crash"), ["Zoe Quinn"]);
     assert_eq!(find("lear: can one"), Vec::<String>::new());
     assert_eq!(find("can one of"), ["Cordelia Lear, Hamlet Prince"]);

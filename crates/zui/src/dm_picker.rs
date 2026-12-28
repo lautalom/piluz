@@ -76,14 +76,13 @@ impl DmPickerState {
     }
 }
 
-/// The people whose name contains `query`, ignoring case and accents, at most
-/// [`DM_PICKER_LIMIT`]. Names that start with it come first, and of those, names with the accents
-/// of `query` before the rest; within each group the order of `users` stays.
+/// The people whose name matches `query`, best first, at most [`DM_PICKER_LIMIT`]: see
+/// [`SearchQuery::match_name`]. Among equally good matches the order of `users` stays.
 fn matching<'a>(users: &'a [DmPickerUser], query: &str) -> Vec<&'a DmPickerUser> {
     let query = SearchQuery::new(query.trim());
     let mut found: Vec<_> = users
         .iter()
-        .filter_map(|user| Some((query.prefix_or_contains(&user.full_name)?, user)))
+        .filter_map(|user| Some((query.match_name(&user.full_name)?, user)))
         .collect();
     found.sort_by_key(|(rank, _)| *rank);
     found.truncate(DM_PICKER_LIMIT);

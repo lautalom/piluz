@@ -38,6 +38,10 @@ pub const SIDEBAR_PEOPLE_PREVIEW: usize = 10;
 /// People listed under the Direct Messages in the Inbox.
 pub const DM_INBOX_PEOPLE_CAP: usize = 30;
 
+/// How many recent Direct Messages the Inbox lists at first, and how many more each "Show more"
+/// adds. A window 1,440 pt tall has room for about 24.
+pub const DM_INBOX_PAGE: usize = 40;
+
 /// How many Direct Message rows of the Inbox load an avatar, from the top of the list. The rest
 /// draw initials.
 pub const DM_INBOX_RECENT_AVATAR_CAP: usize = 40;
@@ -956,6 +960,11 @@ pub struct PiluzViewState {
     /// The Direct Messages the Inbox lists, by index into `sidebar.direct_messages`. Found once per
     /// change of the search, so that drawing a few rows does not search all of them again.
     pub(crate) dm_inbox_matches: Vec<usize>,
+    /// How many of the newest Direct Messages the Inbox lists without a search. Grows by
+    /// [`DM_INBOX_PAGE`].
+    pub(crate) dm_inbox_limit: usize,
+    /// Whether `dm_inbox_matches` leaves out older Direct Messages.
+    pub(crate) dm_inbox_has_more: bool,
     /// Channels whose sidebar row lists all its Topics instead of the newest
     /// [`SIDEBAR_TOPIC_PREVIEW`], by Account.
     pub expanded_all_topics: BTreeMap<AccountId, BTreeSet<ChannelId>>,
@@ -1107,6 +1116,8 @@ impl Default for PiluzViewState {
             dm_inbox_unread_only: false,
             dm_inbox_people: Vec::new(),
             dm_inbox_matches: Vec::new(),
+            dm_inbox_limit: DM_INBOX_PAGE,
+            dm_inbox_has_more: false,
             expanded_all_topics: BTreeMap::new(),
             muted_channels_expanded: BTreeMap::new(),
             sidebar_people_expanded: BTreeMap::new(),
@@ -1235,6 +1246,8 @@ impl fmt::Debug for PiluzViewState {
             .field("dm_inbox_unread_only", &self.dm_inbox_unread_only)
             .field("dm_inbox_people", &self.dm_inbox_people.len())
             .field("dm_inbox_matches", &self.dm_inbox_matches.len())
+            .field("dm_inbox_limit", &self.dm_inbox_limit)
+            .field("dm_inbox_has_more", &self.dm_inbox_has_more)
             .field("expanded_all_topics", &self.expanded_all_topics)
             .field("muted_channels_expanded", &self.muted_channels_expanded)
             .field("sidebar_people_expanded", &self.sidebar_people_expanded)
@@ -1692,8 +1705,8 @@ impl PiluzViewState {
     }
 
     /// Drops UI state tied to the Organization being left: the Direct Message picker, the "Browse
-    /// channels" dialog, the Channels being joined, search text, the Inbox's search and filter, the
-    /// Channel filter, widget drafts, the selected message, and messages seen but not yet drained.
+    /// channels" dialog, the Channels being joined, search text, the Inbox's search, filter, and
+    /// pages, the Channel filter, widget drafts, the selected message, and messages seen but not yet drained.
     pub(crate) fn clear_virtual_view_ui(&mut self) {
         self.dm_picker = None;
         self.channel_browser = None;
@@ -1701,6 +1714,7 @@ impl PiluzViewState {
         self.sidebar_channel_filter.replace_text(String::new());
         self.dm_inbox_search.replace_text(String::new());
         self.dm_inbox_unread_only = false;
+        self.dm_inbox_limit = DM_INBOX_PAGE;
         if !self.search.text.is_empty() {
             self.search.replace_text(String::new());
         }

@@ -954,6 +954,10 @@ pub struct AccountState {
     /// [`ConnectionState::Connected`], by [`crate::UiAction::RetryFailedFetches`], or on the next
     /// queue.
     pub recent_dms_stale: bool,
+    /// The Direct Messages whose newest cached message has not been read yet: a missing
+    /// [`DmSummary::preview`] says nothing about the cache there. See
+    /// [`AccountState::defer_dm_previews`].
+    pub(crate) deferred_dm_previews: BTreeSet<ConversationKey>,
     /// Pages on their way and the events to replay over them.
     pub(crate) page_fetches: PageFetches,
     /// `feed_messages` holds offline search results from the local cache.
@@ -1070,6 +1074,7 @@ impl fmt::Debug for AccountState {
             topics_errors,
             topics_pending,
             recent_dms_stale,
+            deferred_dm_previews => "deferred_dm_previews": deferred_dm_previews.len(),
             page_fetches,
             search_is_local,
             feed_dropped,
@@ -1135,6 +1140,7 @@ impl AccountState {
             topics_errors: BTreeMap::new(),
             topics_pending: BTreeSet::new(),
             recent_dms_stale: false,
+            deferred_dm_previews: BTreeSet::new(),
             page_fetches: PageFetches::default(),
             search_is_local: false,
             feed_dropped: BTreeSet::new(),
@@ -1761,6 +1767,46 @@ impl AccountState {
             self.apply_dm_preview_unsorted(&key, preview);
         }
         self.sort_dm_conversations();
+    }
+
+    /// Marks every Direct Message without a preview as one whose newest cached message is still to
+    /// be read, so that a start need not read them all.
+    pub fn defer_dm_previews(&mut self) {
+        let without = self.dm_conversations.iter().filter(|d| d.preview.is_none());
+        self.deferred_dm_previews = without.map(|d| d.key.clone()).collect();
+    }
+
+    /// Those of `wanted` whose preview is still to be read, with the newest message each is known
+    /// to have. The cache can hold a newer one that was deleted since. Each is returned only once.
+    pub fn take_deferred_dm_previews(
+        &mut self,
+        wanted: &[&ConversationKey],
+    ) -> Vec<(ConversationKey, MessageId)> {
+        let deferred = &mut self.deferred_dm_previews;
+        let taken: BTreeSet<&ConversationKey> = wanted
+            .iter()
+            .copied()
+            .filter(|key| deferred.remove(*key))
+            .collect();
+        if taken.is_empty() {
+            return Vec::new();
+        }
+        self.dm_conversations
+            .iter()
+            .filter(|d| d.preview.is_none() && taken.contains(&d.key))
+            .map(|d| (d.key.clone(), d.max_message_id))
+            .collect()
+    }
+
+    /// Shows the previews read for [`AccountState::take_deferred_dm_previews`]. A preview that is
+    /// there already stays, and so does the order of the list.
+    pub fn fill_dm_previews(&mut self, previews: Vec<(ConversationKey, DmPreview)>) {
+        let mut previews: BTreeMap<_, _> = previews.into_iter().collect();
+        for dm in &mut self.dm_conversations {
+            if dm.preview.is_none() {
+                dm.preview = previews.remove(&dm.key);
+            }
+        }
     }
 
     /// Records that the Direct Message Conversation `key` saw message `max_message_id`,

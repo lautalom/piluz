@@ -15,11 +15,11 @@ use zmodel::{AccountState, ActiveView, ConversationKey, PresenceStatus, UiAction
 
 use crate::composer::{self, ComposerMode, action_button};
 use crate::dm_picker::{self, DmPickerUser};
-use crate::fold::SearchQuery;
+use crate::fold::{NameMatch, SearchQuery};
 use crate::i18n::{Tr, t};
 use crate::shortcuts;
 use crate::state::{
-    DM_INBOX_PEOPLE_CAP, DM_INBOX_RECENT_AVATAR_CAP, DmRow, HasViewState, PersonRow,
+    DM_INBOX_PAGE, DM_INBOX_PEOPLE_CAP, DM_INBOX_RECENT_AVATAR_CAP, DmRow, HasViewState, PersonRow,
     PiluzViewState, SIDEBAR_PEOPLE_CAP, group_initials, initials, only_person,
 };
 use crate::theme::{
@@ -39,6 +39,8 @@ pub(crate) const DM_INBOX_SEARCH: &str = "dm-inbox-search";
 const LIST_ROW_HEIGHT: f32 = 56.0;
 /// Height of the label over the people in the list.
 const LIST_HEADING_HEIGHT: f32 = 36.0;
+/// Height of the button under the Direct Messages that lists more of them.
+const MORE_ROW_HEIGHT: f32 = 40.0;
 /// Side of an avatar in the list and in the thread's header.
 const LIST_AVATAR: f32 = 36.0;
 const HEADER_AVATAR: f32 = 32.0;
@@ -242,36 +244,77 @@ impl PiluzViewState {
             })
         } else {
             let query = SearchQuery::new(query);
-            self.ranked_people(me, dms, |user| query.prefix_or_contains(&user.full_name))
+            self.ranked_people(me, dms, |user| query.match_name(&user.full_name))
         };
         people.truncate(DM_INBOX_PEOPLE_CAP);
         let people = self.person_rows(me, dms, &people, self.conversation.key.as_ref());
         self.dm_inbox_people = people;
-        self.dm_inbox_matches = self.find_dms();
+        (self.dm_inbox_matches, self.dm_inbox_has_more) = self.find_dms();
     }
 
-    /// The Direct Messages the Inbox lists, by index: those whose participants or newest message
-    /// match the search, and with `dm_inbox_unread_only` on, only those with unread messages and
-    /// the open one, which would otherwise leave the list as it is read. Who wrote the newest
-    /// message does not count, or "you" would find every answer of the user's own.
-    fn find_dms(&self) -> Vec<usize> {
+    /// The Direct Messages the Inbox lists, by index, and whether it leaves out older ones.
+    ///
+    /// Without a search, the newest `dm_inbox_limit`, and of the older ones those with unread
+    /// messages and the open one. A search goes through all of them: first those whose
+    /// participants match, best first, then those whose newest message contains it. Equally good
+    /// matches stay newest first. Who wrote the newest message does not count, or "you" would find
+    /// every answer of the user's own.
+    ///
+    /// With `dm_inbox_unread_only` on, only those with unread messages and the open one, which
+    /// would otherwise leave the list as it is read.
+    fn find_dms(&self) -> (Vec<usize>, bool) {
         let text = self.dm_inbox_search.text.trim();
-        let query = (!text.is_empty()).then(|| SearchQuery::new(text));
-        self.sidebar
-            .direct_messages
-            .iter()
-            .enumerate()
-            .filter(|(_, dm)| !self.dm_inbox_unread_only || dm.unread > 0 || dm.active)
-            .filter(|(_, dm)| {
-                query.as_ref().is_none_or(|query| {
-                    [Some(dm.label.as_str()), dm.preview_snippet.as_deref()]
-                        .into_iter()
-                        .flatten()
-                        .any(|text| query.contains(text))
-                })
-            })
-            .map(|(i, _)| i)
-            .collect()
+        let dms = || self.sidebar.direct_messages.iter().enumerate();
+        let stays = |dm: &DmRow| dm.unread > 0 || dm.active;
+        if text.is_empty() {
+            let limit = if self.dm_inbox_unread_only {
+                0
+            } else {
+                self.dm_inbox_limit
+            };
+            let listed = dms().filter(|(i, dm)| *i < limit || stays(dm));
+            let listed: Vec<usize> = listed.map(|(i, _)| i).collect();
+            let has_more = !self.dm_inbox_unread_only && listed.len() < dms().len();
+            return (listed, has_more);
+        }
+        let query = SearchQuery::new(text);
+        // Typos are looked for in names only: a message has enough words to be close to anything.
+        let rank = |dm: &DmRow| match query.match_name(&dm.label) {
+            Some(name) => Some((false, Some(name))),
+            None => {
+                let found = dm
+                    .preview_snippet
+                    .as_deref()
+                    .is_some_and(|s| query.contains(s));
+                found.then_some((true, None))
+            }
+        };
+        let mut found: Vec<((bool, Option<NameMatch>), usize)> = dms()
+            .filter(|(_, dm)| !self.dm_inbox_unread_only || stays(dm))
+            .filter_map(|(i, dm)| Some((rank(dm)?, i)))
+            .collect();
+        found.sort_unstable();
+        (found.into_iter().map(|(_, i)| i).collect(), false)
+    }
+
+    /// Lists the next [`DM_INBOX_PAGE`] Direct Messages in the Inbox as well.
+    pub(crate) fn list_more_dms(&mut self) {
+        self.dm_inbox_limit = self.dm_inbox_limit.saturating_add(DM_INBOX_PAGE);
+        self.refresh_dm_inbox();
+    }
+
+    /// The Direct Messages whose newest message the Inbox shows or searches: those it lists, or all
+    /// of them during a search. Empty in every other view. `app` reads the previews of these from
+    /// the cache.
+    pub fn dm_previews_wanted(&self) -> Vec<&ConversationKey> {
+        if !matches!(self.active_view, Some(ActiveView::Inbox { .. })) {
+            Vec::new()
+        } else if self.dm_inbox_search.text.trim().is_empty() {
+            self.dm_inbox_rows().map(|dm| &dm.key).collect()
+        } else {
+            let all = self.sidebar.direct_messages.iter();
+            all.map(|dm| &dm.key).collect()
+        }
     }
 
     /// The Direct Messages the Inbox lists, as [`PiluzViewState::refresh_dm_inbox`] found them.
@@ -287,12 +330,18 @@ impl PiluzViewState {
         if let Some(&at) = self.dm_inbox_matches.get(i) {
             return self.sidebar.direct_messages.get(at).map(ListItem::Dm);
         }
-        let after = i.checked_sub(dms.max(1));
-        match after {
-            None => Some(ListItem::NoDms),
-            Some(_) if !self.dm_inbox_lists_people() => None,
-            Some(0) => Some(ListItem::PeopleHeading),
-            Some(n) => self.dm_inbox_people.get(n - 1).map(ListItem::Person),
+        let Some(after) = i.checked_sub(dms.max(1)) else {
+            return Some(ListItem::NoDms);
+        };
+        if after == 0 && self.dm_inbox_has_more {
+            return Some(ListItem::MoreDms);
+        }
+        if !self.dm_inbox_lists_people() {
+            return None;
+        }
+        match after - usize::from(self.dm_inbox_has_more) {
+            0 => Some(ListItem::PeopleHeading),
+            n => self.dm_inbox_people.get(n - 1).map(ListItem::Person),
         }
     }
 
@@ -303,7 +352,7 @@ impl PiluzViewState {
         } else {
             0
         };
-        self.dm_inbox_matches.len().max(1) + people
+        self.dm_inbox_matches.len().max(1) + usize::from(self.dm_inbox_has_more) + people
     }
 
     /// Whether the Inbox lists people under the Direct Messages. Without a search nobody there has
@@ -418,6 +467,8 @@ enum ListItem<'a> {
     Dm(&'a DmRow),
     /// Says why there are no Direct Messages.
     NoDms,
+    /// Lists older Direct Messages.
+    MoreDms,
     PeopleHeading,
     Person(&'a PersonRow),
 }
@@ -734,15 +785,22 @@ fn search_text<S: HasViewState>(s: &mut S) -> &mut TextEdit {
     &mut s.view_state_mut().dm_inbox_search
 }
 
-/// Return in the search opens the first row below it.
+/// Return in the search opens the first row below it. Somebody whose name has the search in it goes
+/// before a Direct Message that is only close to it, or the text that follows would go to the wrong
+/// person.
 fn submit_search<S: HasViewState>(s: &mut S, tx: &mut Tx) {
     let v = s.view_state_mut();
     if v.dm_inbox_search.text.trim().is_empty() {
         return;
     }
-    let dm = v.dm_inbox_rows().next().map(|dm| dm.key.clone());
-    let person = v.dm_inbox_people.first().map(|p| p.dm_key.clone());
-    if let Some(key) = dm.or(person) {
+    let query = SearchQuery::new(v.dm_inbox_search.text.trim());
+    let is_close = |name: &str| query.match_name(name).is_some_and(NameMatch::has_typos);
+    let dm = v.dm_inbox_rows().next();
+    let person = v.dm_inbox_people.first();
+    let person_first = dm.is_some_and(|dm| is_close(&dm.label))
+        && person.is_some_and(|person| !is_close(&person.full_name));
+    let dm = dm.filter(|_| !person_first).map(|dm| &dm.key);
+    if let Some(key) = dm.or(person.map(|p| &p.dm_key)).cloned() {
         go_to_conversation(v, key);
         tx.focus_when_shown_in("composer", "body", false);
     }
@@ -853,6 +911,7 @@ fn list_item_key<S: HasViewState>(s: &S, i: usize) -> Cow<'_, str> {
     match s.view_state().dm_inbox_item(i) {
         Some(ListItem::Dm(_)) => Cow::Owned(format!("dm-inbox-row-{i}")),
         Some(ListItem::NoDms) => Cow::Borrowed("dm-inbox-no-rows"),
+        Some(ListItem::MoreDms) => Cow::Borrowed("dm-inbox-more"),
         Some(ListItem::PeopleHeading) => Cow::Borrowed("dm-inbox-people"),
         Some(ListItem::Person(person)) => Cow::Owned(format!("dm-inbox-person-{}", person.id.0)),
         None => Cow::Owned(format!("dm-inbox-gone-{i}")),
@@ -866,6 +925,7 @@ fn list_item<S: HasViewState>(s: &S, i: usize, now_secs: i64) -> El {
     match v.dm_inbox_item(i) {
         Some(ListItem::Dm(dm)) => dm_row::<S>(&p, v, i, dm, now_secs),
         Some(ListItem::Person(person)) => person_row::<S>(&p, v, person),
+        Some(ListItem::MoreDms) => more_dms_row::<S>(&p, tr),
         Some(ListItem::PeopleHeading) => row()
             .key("dm-inbox-people")
             .w_full()
@@ -902,6 +962,36 @@ fn list_item<S: HasViewState>(s: &S, i: usize, now_secs: i64) -> El {
         }
         None => el().h(0.0),
     }
+}
+
+/// Lists more Direct Messages. The first of them takes this row's place, and its focus.
+fn more_dms_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
+    let shown = t!(tr, "sidebar.show_more_people");
+    row()
+        .key("dm-inbox-more")
+        .role("button")
+        .label(name_for(shown, t!(tr, "dm_inbox.list")))
+        .w_full()
+        .h(MORE_ROW_HEIGHT)
+        .shrink_by(0.0)
+        .px(12.0)
+        .center()
+        .hover(p.raised)
+        .on_press(|s: &mut S, tx: &mut Tx| {
+            let v = s.view_state_mut();
+            let first = v.dm_inbox_limit;
+            v.list_more_dms();
+            tx.focus(format!("dm-inbox-row-{first}"), tx.focus_visible());
+        })
+        .child(
+            text(shown)
+                .key("text")
+                .font(BODY)
+                .color(p.text_muted)
+                .min_w(0.0)
+                .truncate()
+                .a11y_hidden(),
+        )
 }
 
 /// The list of Direct Messages, then people to start one with. Only the rows near the ones on

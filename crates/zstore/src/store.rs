@@ -47,6 +47,12 @@ const DM_PREVIEWS_SQL: &str =
      )
      ORDER BY d.max_message_id DESC, d.user_ids";
 
+/// The newest cached message of one Conversation up to a message ID, through
+/// `messages_by_conversation`.
+const DM_PREVIEW_SQL: &str = "SELECT id, sender_id, sender_name, timestamp, plain_text
+     FROM messages WHERE conversation = ?1 AND id <= ?2
+     ORDER BY id DESC LIMIT 1";
+
 const FTS_UPDATE_TRIGGER_SQL: &str = "CREATE TRIGGER messages_fts_update AFTER UPDATE OF plain_text ON messages \
 WHEN old.plain_text IS NOT new.plain_text BEGIN \
 INSERT INTO messages_fts (messages_fts, rowid, plain_text) VALUES ('delete', old.id, old.plain_text); \
@@ -352,6 +358,18 @@ fn upsert_in(tx: &rusqlite::Transaction<'_>, messages: &[StoredMessage]) -> Resu
         ])?;
     }
     Ok(())
+}
+
+/// A preview from the columns `id`, `sender_id`, `sender_name`, `timestamp`, and `plain_text`, of
+/// which the first is column `at`.
+fn dm_preview_row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<DmPreview> {
+    Ok(DmPreview {
+        message_id: MessageId(r.get::<_, i64>(at)? as u64),
+        sender_id: UserId(r.get::<_, i64>(at + 1)? as u64),
+        sender_name: r.get(at + 2)?,
+        timestamp: r.get(at + 3)?,
+        preview_text: dm_preview_snippet(&r.get::<_, String>(at + 4)?),
+    })
 }
 
 fn encode_key<T: serde::Serialize>(key: &T) -> Result<String, StoreError> {
@@ -1217,34 +1235,34 @@ impl AccountStore {
             self.flush_drafts()?;
         }
         let mut stmt = self.conn.prepare_cached(DM_PREVIEWS_SQL)?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, String>(5)?,
-            ))
-        })?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, dm_preview_row(r, 1)?)))?;
         let mut out = Vec::new();
         for row in rows {
-            let (ids, msg_id, sender_id, sender_name, timestamp, plain_text) = row?;
+            let (ids, preview) = row?;
             let Ok(user_ids) = serde_json::from_str::<Vec<UserId>>(&ids) else {
                 tracing::warn!("skipping DM conversation with unreadable key");
                 continue;
             };
-            let key = ConversationKey::direct_message(user_ids);
-            out.push((
-                key,
-                DmPreview {
-                    message_id: MessageId(msg_id as u64),
-                    sender_id: UserId(sender_id as u64),
-                    sender_name,
-                    timestamp,
-                    preview_text: dm_preview_snippet(&plain_text),
-                },
-            ));
+            out.push((ConversationKey::direct_message(user_ids), preview));
+        }
+        Ok(out)
+    }
+
+    /// The newest cached message of each of `dms` with at most the message ID given with it, in the
+    /// order of `dms`. Conversations without one are left out. Reads one row for each of `dms`, for
+    /// a list that shows a page of many, and does not wait for queued writes.
+    pub fn load_dm_previews_of(
+        &self,
+        dms: &[(ConversationKey, MessageId)],
+    ) -> Result<Vec<(ConversationKey, DmPreview)>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(DM_PREVIEW_SQL)?;
+        let mut out = Vec::with_capacity(dms.len());
+        for (key, up_to) in dms {
+            let up_to = i64::try_from(up_to.0).unwrap_or(i64::MAX);
+            let newest = stmt
+                .query_row(params![encode_key(key)?, up_to], |r| dm_preview_row(r, 0))
+                .optional()?;
+            out.extend(newest.map(|preview| (key.clone(), preview)));
         }
         Ok(out)
     }
@@ -1662,6 +1680,53 @@ mod tests {
         assert_eq!(previews[0].1.preview_text, dm_preview_snippet(&long));
         assert_eq!(previews[0].1.preview_text.chars().count(), 161);
         assert!(previews[0].1.preview_text.ends_with('…'));
+        Ok(())
+    }
+
+    #[test]
+    fn dm_previews_of_some_read_only_those_and_nothing_newer() -> Result<(), StoreError> {
+        let (_dir, mut store) = open_temp()?;
+        let with = |id| ConversationKey::direct_message([UserId(1), UserId(id)]);
+        let rows: Vec<_> = (0..300)
+            .map(|n| text_row(10 + n, &with(2 + n % 100), &format!("message {n}")))
+            .collect();
+        store.upsert_messages(&rows)?;
+        let shown = |dms: &[(ConversationKey, MessageId)]| -> Result<Vec<_>, StoreError> {
+            let previews = store.load_dm_previews_of(dms)?;
+            let shown = previews.into_iter();
+            Ok(shown
+                .map(|(key, p)| (key, p.message_id.0, p.preview_text))
+                .collect())
+        };
+        let any = MessageId(u64::MAX);
+        assert_eq!(
+            shown(&[(with(4), any), (with(500), any), (with(2), MessageId(209))])?,
+            [
+                (with(4), 212, "message 202".to_owned()),
+                // Message 210 was deleted on the server.
+                (with(2), 110, "message 100".to_owned()),
+            ]
+        );
+        assert!(shown(&[])?.is_empty());
+
+        // The same as reading them all.
+        let dms = (2..102).map(|id| dm(&[1, id], 208 + id)).collect();
+        save_dms(&mut store, dms)?;
+        let all = store.load_dm_previews()?;
+        assert_eq!(all.len(), 100);
+        let keys: Vec<_> = all.iter().map(|(key, _)| (key.clone(), any)).collect();
+        assert_eq!(store.load_dm_previews_of(&keys)?, all);
+
+        let plan: Vec<String> = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {DM_PREVIEW_SQL}"))?
+            .query_map(params!["", 0], |r| r.get("detail"))?
+            .collect::<Result<_, _>>()?;
+        assert!(
+            matches!(&plan[..], [step] if step.contains("SEARCH")
+                && step.contains("messages_by_conversation (conversation=? AND id<?)")),
+            "{plan:?}"
+        );
         Ok(())
     }
 
