@@ -1082,13 +1082,25 @@ fn typing_indicator_follows_start_stop_expiry_and_messages() {
     live.change(|acct| start_typing(acct, 1_000, IAGO));
     assert!(live.rt.find("typing-indicator").is_some());
     let expiry = 1_000 + live.app.accounts[0].typing_expiry_ms;
-    zmodel::reduce(&mut live.app, ModelInput::Tick { now_ms: expiry - 1 });
+    zmodel::reduce(
+        &mut live.app,
+        ModelInput::Tick {
+            now_ms: expiry - 1,
+            unix_secs: 0,
+        },
+    );
     live.sync();
     assert!(
         live.rt.find("typing-indicator").is_some(),
         "still within expiry"
     );
-    zmodel::reduce(&mut live.app, ModelInput::Tick { now_ms: expiry });
+    zmodel::reduce(
+        &mut live.app,
+        ModelInput::Tick {
+            now_ms: expiry,
+            unix_secs: 0,
+        },
+    );
     live.sync();
     assert!(live.rt.find("typing-indicator").is_none(), "expired");
 
@@ -1357,17 +1369,17 @@ fn demo_live_shows_edits_reactions_typing_and_unreads() {
 mod write {
     use std::path::PathBuf;
 
-    use rune::{Key, KeyEvent, Mods, Runtime};
+    use rune::{Key, KeyEvent, Mods, Runtime, VisibleRows};
     use zmodel::{
         AccountId, AppState, ChannelId, ConnectionState, ConversationKey, DraftKey, DraftText,
-        EditMessageState, MessageId, ModelInput, SendFinished, SendState, UiAction, UploadState,
-        reduce,
+        EditMessageState, MessageId, ModelInput, OutboxState, SendFailure, SendFinished, SendState,
+        UiAction, UploadState, reduce,
     };
 
     use super::{GENERAL, Live, channel_menu_click, frames, runtime, switcher_click};
     use crate::{
-        ComposerMode, DEMO_WRITE_DRAFT, EmojiPickerTarget, PendingUpload, PiluzViewState,
-        demo_app_state, demo_live_app_state, demo_write_app_state,
+        ComposerMode, DEMO_WRITE_DRAFT, EmojiPickerTarget, OutboxStatus, PendingUpload,
+        PiluzViewState, demo_app_state, demo_live_app_state, demo_write_app_state,
     };
 
     const SECRET_DRAFT: &str = "secret draft about the merger";
@@ -1499,9 +1511,10 @@ mod write {
         press_send(&mut rt);
         let actions = take_actions(&mut rt);
         assert_eq!(actions, [UiAction::SendDraft(open_key())]);
-        assert_eq!(body(&rt), "a\nb\nc", "no newline, and the model clears it");
+        assert_eq!(body(&rt), "", "what is typed next is a new message");
 
         // The Send button does the same; a blank Draft sends nothing.
+        type_text(&mut rt, "d");
         rt.click("composer/controls/send");
         assert_eq!(sends(&take_actions(&mut rt)), 1);
         rt.state.composer.body.replace_text("   ");
@@ -1517,18 +1530,11 @@ mod write {
         press_send(&mut live.rt);
         live.apply_actions();
         assert!(live.app.accounts[0].send_state.is_sending());
-        assert_eq!(live.text("send-status/text").as_deref(), Some("Sending..."));
+        assert_eq!(body(&live.rt), "", "the message list has it now");
         assert!(live.rt.find("composer/controls/send").is_some());
 
-        let v0 = live.rt.state.messages_version;
-        live.input(ModelInput::SendFinished(SendFinished {
-            account: account(),
-            key: open_key(),
-            result: Ok(MessageId(500)),
-        }));
-        assert_eq!(body(&live.rt), "", "a finished send clears the composer");
-        assert!(live.rt.find("send-status").is_none());
-        assert_eq!(live.rt.state.messages_version, v0);
+        finish_send(&mut live, Ok(500));
+        assert_eq!(body(&live.rt), "");
         live.rt.state.collect_composer_edits();
         assert!(
             live.rt.state.pending_actions.is_empty(),
@@ -1648,8 +1654,12 @@ mod write {
         assert!(rt.find("composer/autocomplete").is_some());
         take_actions(&mut rt);
         press_send(&mut rt);
-        assert_eq!(take_actions(&mut rt), [UiAction::SendDraft(open_key())]);
-        assert_eq!(body(&rt), "hi @ia", "no suggestion and no newline");
+        assert_eq!(
+            take_actions(&mut rt),
+            [UiAction::SendDraft(open_key())],
+            "no suggestion and no newline"
+        );
+        assert_eq!(body(&rt), "");
         assert!(rt.find("composer/autocomplete").is_none());
     }
 
@@ -1745,7 +1755,6 @@ mod write {
 
     #[test]
     fn typing_goes_on_in_the_composer_after_a_click_on_send() {
-        // The button is disabled once the model has the message on its way.
         for in_flight in [false, true] {
             let mut live = Live::new(demo_app_state());
             live.rt.click("composer/body");
@@ -1756,7 +1765,7 @@ mod write {
                 assert!(live.app.accounts[0].send_state.is_sending());
             }
             type_on(&mut live.rt);
-            assert_eq!(body(&live.rt), "helloaM");
+            assert_eq!(body(&live.rt), "aM", "not a part of what was sent");
         }
     }
 
@@ -2494,26 +2503,7 @@ mod write {
         }));
         assert_eq!(actions.last(), Some(&UiAction::SendDraft(key.clone())));
         assert!(live.app.accounts[0].send_state.is_sending());
-        assert_eq!(
-            live.app.accounts[0]
-                .new_topic_names
-                .get(&ChannelId(9))
-                .map(String::as_str),
-            Some("launch")
-        );
-        assert!(
-            matches!(
-                live.rt.state.composer.mode,
-                Some(ComposerMode::NewTopic { .. })
-            ),
-            "re-projection keeps new-Topic mode"
-        );
-
-        live.input(ModelInput::SendFinished(SendFinished {
-            account: account(),
-            key,
-            result: Ok(MessageId(501)),
-        }));
+        assert!(live.app.accounts[0].new_topic_names.is_empty());
         assert_eq!(body(&live.rt), "");
         assert_eq!(live.rt.state.composer.new_topic.text, "");
         let launch = ConversationKey::channel_topic(ChannelId(9), "launch");
@@ -2523,6 +2513,8 @@ mod write {
         );
         assert_eq!(live.rt.state.conversation.key, Some(launch.clone()));
         assert!(live.rt.find("composer/new-topic-row").is_none());
+        assert!(live.rt.find("empty-state").is_none());
+        assert_eq!(echoes(&live), [("kickoff", &OutboxStatus::Sending)]);
 
         // Cancel returns to replying, and a Conversation switch resets the mode too.
         channel_menu_click(&mut live.rt, 9, "new-topic");
@@ -2539,7 +2531,7 @@ mod write {
     }
 
     /// Sends "kickoff" as the first message of the Topic `name` in Channel 9.
-    fn send_new_topic(live: &mut Live, channel: ChannelId, name: &str) -> DraftKey {
+    fn send_new_topic(live: &mut Live, channel: ChannelId, name: &str) {
         live.rt
             .state
             .enter_new_topic(channel, "a channel".to_owned());
@@ -2547,26 +2539,171 @@ mod write {
         live.rt.state.composer.body.replace_text("kickoff");
         live.rt.state.submit_draft();
         live.apply_actions();
-        assert!(live.app.accounts[0].send_state.is_sending());
-        DraftKey::NewTopic {
-            channel_id: channel,
+    }
+
+    /// Answers the request that is running.
+    fn finish_send(live: &mut Live, result: Result<u64, SendFailure>) {
+        let outbox = &live.app.accounts[0].outbox;
+        let running = outbox
+            .iter()
+            .find(|e| matches!(e.state, OutboxState::Sending { .. }));
+        let Some(local_id) = running.map(|e| e.local_id.clone()) else {
+            panic!("nothing is being sent: {outbox:?}");
+        };
+        live.input(ModelInput::SendFinished(SendFinished {
+            account: account(),
+            local_id,
+            result: result.map(MessageId),
+        }));
+    }
+
+    /// The text and the status of every message on its way that the list shows.
+    fn echoes(live: &Live) -> Vec<(&str, &OutboxStatus)> {
+        let rows = &live.rt.state.conversation.outbox;
+        rows.iter().map(|r| (r.text.as_str(), &r.status)).collect()
+    }
+
+    /// Types `text` into the composer and sends it.
+    fn submit(live: &mut Live, text: &str) {
+        live.rt.click("composer/body");
+        type_text(&mut live.rt, text);
+        press_send(&mut live.rt);
+        live.apply_actions();
+        frames(&mut live.rt, 2);
+    }
+
+    /// Hands the queued actions to the model without showing the result.
+    fn reduce_pending(live: &mut Live) {
+        for action in std::mem::take(&mut live.rt.state.pending_actions) {
+            reduce(&mut live.app, ModelInput::Ui(action));
         }
     }
 
-    fn finish_send(live: &mut Live, key: DraftKey, result: Result<u64, &str>) {
-        live.input(ModelInput::SendFinished(SendFinished {
-            account: account(),
-            key,
-            result: result.map(MessageId).map_err(str::to_owned),
-        }));
+    /// The path of the row of message `i` on its way.
+    fn echo_path(live: &Live, i: usize, part: &str) -> String {
+        let id = &live.rt.state.conversation.outbox[i].local_id;
+        format!("echo-{id}/{part}")
+    }
+
+    #[test]
+    fn a_submitted_message_is_the_last_row_until_the_server_has_it() {
+        let mut live = Live::new(demo_app_state());
+        submit(&mut live, "hello **you**");
+        assert_eq!(echoes(&live), [("hello **you**", &OutboxStatus::Sending)]);
+        let text = echo_path(&live, 0, "body");
+        assert_eq!(live.text(&text).as_deref(), Some("hello **you**"));
+        let status = echo_path(&live, 0, "delivery/status/text");
+        assert_eq!(live.text(&status).as_deref(), Some("Sending..."));
+        for button in ["delivery/retry", "delivery/cancel"] {
+            assert!(live.rt.find(&echo_path(&live, 0, button)).is_none());
+        }
+        let last = live.rt.state.conversation.messages.last().map(|m| m.id);
+        let last = last.unwrap_or(MessageId(0));
+        let y = |live: &Live, path: &str| live.rt.find(path).map(|(_, y)| y);
+        assert!(y(&live, &text) > y(&live, &format!("m{}", last.0)));
+
+        // The row stays, without a status, until the message is there.
+        finish_send(&mut live, Ok(900));
+        assert_eq!(echoes(&live), [("hello **you**", &OutboxStatus::Sent)]);
+        frames(&mut live.rt, 2);
+        assert!(live.rt.find(&echo_path(&live, 0, "delivery")).is_none());
+        live.change(|acct| {
+            let Some(mut message) = acct.messages.iter().last().cloned() else {
+                return;
+            };
+            message.id = MessageId(900);
+            let mut messages: Vec<_> = acct.messages.iter().cloned().collect();
+            messages.push(message);
+            acct.messages.finish_resync(messages, true);
+        });
+        live.input(ModelInput::Tick {
+            now_ms: 1,
+            unix_secs: 1,
+        });
+        assert_eq!(echoes(&live), []);
+        assert!(live.rt.find("m900").is_some());
+    }
+
+    #[test]
+    fn messages_written_offline_are_queued_and_can_be_taken_back() {
+        let mut live = Live::new(demo_app_state());
+        live.change(|acct| acct.connection = ConnectionState::Offline);
+        submit(&mut live, "first");
+        submit(&mut live, "second");
+        assert_eq!(
+            echoes(&live),
+            [
+                ("first", &OutboxStatus::Queued),
+                ("second", &OutboxStatus::Queued)
+            ]
+        );
+        let status = echo_path(&live, 1, "delivery/status/text");
+        assert_eq!(live.text(&status).as_deref(), Some("Queued (offline)"));
+        assert!(
+            live.rt
+                .find(&echo_path(&live, 1, "delivery/retry"))
+                .is_none(),
+            "there is nothing to retry yet"
+        );
+
+        let cancel = echo_path(&live, 1, "delivery/cancel");
+        let labels: Vec<_> = live.rt.elements().into_iter().map(|e| e.label).collect();
+        assert!(labels.contains(&Some("Cancel, second".to_owned())));
+        live.rt.click(&cancel);
+        live.apply_actions();
+        assert_eq!(echoes(&live), [("first", &OutboxStatus::Queued)]);
+        assert_eq!(body(&live.rt), "second");
+    }
+
+    #[test]
+    fn a_failed_message_says_why_and_offers_retry_and_cancel() {
+        let mut live = Live::new(demo_app_state());
+        submit(&mut live, "too long");
+        let error = "HTTP 400 (BAD_REQUEST)".to_owned();
+        finish_send(&mut live, Err(SendFailure::Refused { error }));
+        frames(&mut live.rt, 2);
+        let status = echo_path(&live, 0, "delivery/status/text");
+        assert_eq!(
+            live.text(&status).as_deref(),
+            Some("Not sent: HTTP 400 (BAD_REQUEST)")
+        );
+        assert!(
+            live.rt
+                .find(&echo_path(&live, 0, "delivery/cancel"))
+                .is_some()
+        );
+        live.rt.click(&echo_path(&live, 0, "delivery/retry"));
+        let id = live.rt.state.conversation.outbox[0].local_id.clone();
+        assert_eq!(live.apply_actions(), [UiAction::RetryOutboxEntry(id)]);
+        assert_eq!(echoes(&live), [("too long", &OutboxStatus::Sending)]);
+    }
+
+    #[test]
+    fn submitting_goes_back_to_the_end_of_the_list() {
+        let mut live = Live::new(demo_app_state());
+        let epoch = live.rt.state.list_epoch;
+        let rows = 1 + live.rt.state.conversation.messages.len();
+        for (last_visible, starts_over) in [(rows, false), (2, true)] {
+            live.rt.state.composer.body.replace_text("hello");
+            live.rt.state.submit_draft();
+            live.rt.state.record_visible_rows(VisibleRows {
+                overlapping: 1..last_visible,
+                fully_visible: 1..last_visible,
+            });
+            reduce_pending(&mut live);
+            live.sync();
+            assert_eq!(live.rt.state.list_epoch != epoch, starts_over);
+        }
+        frames(&mut live.rt, 2);
+        assert!(live.rt.find(&echo_path(&live, 1, "body")).is_some());
     }
 
     #[test]
     fn a_new_topic_that_was_open_already_still_leaves_new_topic_mode() {
         let mut live = Live::new(demo_app_state());
         for id in [501, 502] {
-            let key = send_new_topic(&mut live, GENERAL, "m1 DEMO");
-            finish_send(&mut live, key, Ok(id));
+            send_new_topic(&mut live, GENERAL, "m1 DEMO");
+            finish_send(&mut live, Ok(id));
             assert_eq!(
                 live.rt.state.composer.mode,
                 Some(ComposerMode::Reply(open()))
@@ -2586,24 +2723,32 @@ mod write {
     }
 
     #[test]
-    fn a_refused_new_topic_keeps_its_mode_and_text() {
+    fn a_new_topic_that_cannot_be_submitted_keeps_its_mode_and_text() {
         let mut live = Live::new(demo_app_state());
-        let key = send_new_topic(&mut live, ChannelId(9), "launch");
-        live.rt.state.composer.body.replace_text("");
-        live.rt.state.collect_composer_edits();
-        live.apply_actions();
-        finish_send(&mut live, key.clone(), Err("Rate limited"));
+        // Older servers have no Topic without a name.
+        live.change(|acct| acct.feature_level = 333);
+        send_new_topic(&mut live, ChannelId(9), "");
         assert!(matches!(
             live.rt.state.composer.mode,
             Some(ComposerMode::NewTopic { .. })
         ));
         assert_eq!(live.rt.state.conversation.key, Some(open()));
         assert_eq!(body(&live.rt), "kickoff");
-        assert_eq!(live.rt.state.composer.new_topic.text, "launch");
+        assert_eq!(echoes(&live), []);
+        assert_eq!(
+            live.text("send-error/text").as_deref(),
+            Some("Enter a topic name.")
+        );
 
+        live.rt.click("composer/new-topic-row/topic-name");
+        type_text(&mut live.rt, "launch");
         live.rt.click("composer/send-error/retry");
-        assert_eq!(live.apply_actions(), [UiAction::RetrySend(key)]);
+        let key = DraftKey::NewTopic {
+            channel_id: ChannelId(9),
+        };
+        assert_eq!(live.apply_actions().last(), Some(&UiAction::RetrySend(key)));
         assert!(live.app.accounts[0].send_state.is_sending());
+        assert!(live.rt.find("send-error").is_none());
     }
 
     #[test]
@@ -2616,9 +2761,9 @@ mod write {
             v.is_channel_collapsed(&account(), ChannelId(id))
         };
         assert!(collapsed(&live, 9) && collapsed(&live, 3));
-        let key = send_new_topic(&mut live, ChannelId(9), "launch");
-        assert!(collapsed(&live, 9), "not before it is sent");
-        finish_send(&mut live, key, Ok(501));
+        send_new_topic(&mut live, ChannelId(9), "launch");
+        assert!(!collapsed(&live, 9) && collapsed(&live, 3));
+        finish_send(&mut live, Ok(501));
         assert!(!collapsed(&live, 9) && collapsed(&live, 3));
 
         let channels = &live.rt.state.sidebar.channels;
@@ -2651,23 +2796,24 @@ mod write {
         other.id = AccountId("other".to_owned());
         app.accounts.push(other);
         let mut live = Live::new(app);
-        let key = send_new_topic(&mut live, ChannelId(9), "launch");
         live.rt
             .state
             .collapsed_channels
             .insert(account(), [ChannelId(9)].into());
-        live.app.active_account = Some(AccountId("other".to_owned()));
-        live.sync();
+        // The user switches before the view has shown the new Topic.
         live.rt
             .state
             .enter_new_topic(ChannelId(9), "design".to_owned());
-        finish_send(&mut live, key, Ok(501));
+        live.rt.state.composer.new_topic.replace_text("launch");
+        live.rt.state.composer.body.replace_text("kickoff");
+        live.rt.state.submit_draft();
+        reduce_pending(&mut live);
+        live.app.active_account = Some(AccountId("other".to_owned()));
+        live.sync();
         assert!(!live.rt.state.is_channel_collapsed(&account(), ChannelId(9)));
-        assert!(
-            matches!(
-                live.rt.state.composer.mode,
-                Some(ComposerMode::NewTopic { .. })
-            ),
+        assert_eq!(
+            live.rt.state.composer.mode,
+            Some(ComposerMode::Reply(open())),
             "this Organization's composer is another one"
         );
     }

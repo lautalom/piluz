@@ -159,28 +159,28 @@ impl fmt::Debug for DraftText {
     }
 }
 
-/// The Account's last send and the Draft it came from (ADR 0003: online-only sends in M3). One
-/// send runs at a time. `Debug` prints the length of the submitted text, never the text or a Topic
-/// name.
+/// The message of the Account's outbox that is on its way, or the last Draft that could not be
+/// submitted. One send runs at a time. `Debug` prints the length of the submitted text, never the
+/// text or a Topic name.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SendState {
     #[default]
     Idle,
-    /// `body` is the text as submitted. The Draft can change while the send is running. `to` is
-    /// the Conversation it goes to, which [`DraftKey::NewTopic`] does not name.
+    /// `body` is the text as submitted, and `key` the Draft it came from, which is empty or holds
+    /// newer text by now. `to` is the Conversation it goes to, which [`DraftKey::NewTopic`] does
+    /// not name.
     Sending {
         key: DraftKey,
         body: String,
         to: ConversationKey,
     },
-    Failed {
-        key: DraftKey,
-        error: String,
-    },
+    /// The Draft `key` still has its text: a new Topic needs a name, for example. A message that
+    /// failed after it was submitted is an [`OutboxEntry`](crate::OutboxEntry).
+    Failed { key: DraftKey, error: String },
 }
 
 impl SendState {
-    /// The Draft being sent, or the one whose send failed.
+    /// The Draft being sent, or the one that could not be submitted.
     pub fn key(&self) -> Option<&DraftKey> {
         match self {
             SendState::Idle => None,
@@ -192,8 +192,7 @@ impl SendState {
         matches!(self, SendState::Sending { .. })
     }
 
-    /// The state to show in the composer of `key`: a failure belongs to its own Draft only,
-    /// while a running send blocks every composer of the Account.
+    /// The state to show in the composer of `key`: a failure belongs to its own Draft only.
     pub fn for_composer(&self, key: Option<&DraftKey>) -> &SendState {
         match self {
             SendState::Failed { key: failed, .. } if Some(failed) != key => &SendState::Idle,

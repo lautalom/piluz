@@ -19,9 +19,9 @@ use zapi::{
 use zmodel::{
     AccountId, AccountState, ActiveView, AllOrgSearch, AppState, ChannelId, ChannelSummary,
     ConnectionState, ConversationKey, CrossOrgHit, DmPreview, DraftKey, DraftText,
-    EditMessageState, Effect, LocalMessageUpdate, MessageId, MessageView, ModelInput, QueueReset,
-    SendState, SidebarChange, UiAction, UserId, UserPresence, UserSummary, parse_search_query,
-    reduce,
+    EditMessageState, Effect, LocalMessageUpdate, MessageId, MessageView, ModelInput, OutboxEntry,
+    OutboxState, QueueReset, SendFailure, SendState, SidebarChange, UiAction, UserId, UserPresence,
+    UserSummary, parse_search_query, reduce,
 };
 use zplatform::logging::{TRUNCATED, build_redacting_subscriber, make_redacting_writer};
 use zstore::{AccountIndexEntry, StoredMessage};
@@ -92,6 +92,7 @@ fn secret_and_message_types_never_reach_the_log() {
         queue_id: None,
         local_id: None,
         read_by_sender: None,
+        idempotency_key: None,
     };
     let update = UpdateMessageRequest {
         content: Some("edit body swordfish".to_owned()),
@@ -358,6 +359,85 @@ fn the_text_of_a_running_send_never_reaches_the_log() {
     assert!(out.contains("body_len"), "{out}");
 }
 
+/// A submitted message through the model: the actions, the entry in each state, the effects that
+/// save, send, and look for it, and the row that shows it.
+#[test]
+fn queued_messages_never_reach_the_log() {
+    const KEY: &str = "4c1b6d2e-7a51-4c5e-9d4f-0b8f3b2a6c11";
+    let account = AccountId("acct-1".to_owned());
+    let conversation = ConversationKey::channel_topic(ChannelId(3), "swordfish topic");
+    let entry = OutboxEntry {
+        seq: 1,
+        local_id: "local-1".to_owned(),
+        idempotency_key: KEY.to_owned(),
+        draft_key: DraftKey::Conversation(conversation.clone()),
+        conversation: conversation.clone(),
+        body: BODY.to_owned(),
+        created_at: 1_700_000_000,
+        state: OutboxState::Unconfirmed,
+        sent_at: Some(1_700_000_000),
+        keyed: true,
+        after_id: None,
+        attempts: 0,
+        retry_at_ms: None,
+    };
+    let mut lines = vec![format!("{entry:?} {entry:#?}")];
+    for feature_level in [382, 529] {
+        let mut acct = AccountState::new(account.clone(), "https://zune.test");
+        acct.connection = ConnectionState::Connected;
+        acct.feature_level = feature_level;
+        let mut state = AppState {
+            accounts: vec![acct],
+            active_account: Some(account.clone()),
+            now_ms: 0,
+            unix_secs: 1_700_000_100,
+        };
+        let loaded = ModelInput::OutboxLoaded {
+            account: account.clone(),
+            entries: vec![entry.clone()],
+        };
+        lines.push(format!("{loaded:?}"));
+        // Sent again with its key, or looked for.
+        let effects = reduce(&mut state, loaded);
+        assert!(!effects.is_empty(), "level {feature_level}");
+        lines.push(format!("{effects:?}"));
+        let failed = SendFailure::Refused {
+            error: "HTTP 400".to_owned(),
+        };
+        lines.push(format!("{failed:?}"));
+        lines.push(format!("{state:?}"));
+        state.accounts[0].active_conversation = Some(conversation.clone());
+        let view = zui::PiluzViewState::from_app_state(&state);
+        assert_eq!(view.conversation.outbox.len(), 1);
+        lines.push(format!("{:?}", view.conversation.outbox));
+    }
+    let request = SendMessageRequest {
+        to: zapi::MessageDestination::Channel {
+            channel_id: 3,
+            topic: "swordfish topic".to_owned(),
+        },
+        content: BODY.to_owned(),
+        queue_id: None,
+        local_id: None,
+        read_by_sender: None,
+        idempotency_key: Some(KEY.to_owned()),
+    };
+    lines.push(format!("{request:?} {request:#?}"));
+
+    // The types themselves must not print these; the log scrubber is a second layer.
+    let forbidden = ["secret plan", "line two", "swordfish", KEY];
+    for line in &lines {
+        assert_clean(line, &forbidden);
+    }
+    let out = capture(|| {
+        for line in &lines {
+            tracing::info!(target: "piluz", "outbox {line}");
+        }
+    });
+    assert_clean(&out, &forbidden);
+    assert!(out.contains("has_idempotency_key: true"), "{out}");
+}
+
 #[test]
 fn notification_replies_never_reach_the_log() {
     let link = "piluz://conversation/acct-1/channel/9/topic/swordfish%20launch";
@@ -384,6 +464,7 @@ fn notification_replies_never_reach_the_log() {
             queue_id: None,
             local_id: None,
             read_by_sender: None,
+            idempotency_key: None,
         },
     };
     let finished = zsync::SyncSignal::ReplyFinished {
@@ -423,6 +504,7 @@ fn m4_searches_and_widget_writes_never_reach_the_log() {
         accounts: vec![acct],
         active_account: Some(account.clone()),
         now_ms: 0,
+        unix_secs: 0,
     };
     let search_fx = reduce(&mut state, ModelInput::Ui(UiAction::Search(query.clone())));
     assert!(matches!(search_fx.as_slice(), [Effect::FetchFeed { .. }]));

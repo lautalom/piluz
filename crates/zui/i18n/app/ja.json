@@ -130,6 +130,11 @@
   "message.reaction": "{emoji} のリアクション、{count}",
   "message.reaction_mine": "{emoji} のリアクション、{count}、あなたもリアクション済み",
   "message.actions": "メッセージの操作",
+  "message.queued": "送信待ち（オフライン）",
+  "message.checking": "送信されたか確認中…",
+  "message.no_answer": "サーバーから応答がありません",
+  "message.maybe_sent": "すでに送信されている可能性があります。再試行すると二重に送信されることがあります。",
+  "message.not_sent": "未送信: {error}",
 
   "composer.label": "メッセージ作成",
   "composer.sending": "送信中…",

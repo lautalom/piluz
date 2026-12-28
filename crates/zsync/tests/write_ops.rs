@@ -13,7 +13,7 @@ use zapi::{
     TypingOp, TypingRequest, UpdateMessageRequest, ZulipEvent,
 };
 use zmock::Fault;
-use zmodel::{AccountId, ChannelId, ConversationKey, DraftKey, MessageId};
+use zmodel::{AccountId, ChannelId, ConversationKey, DraftKey, MessageId, SendFailure};
 use zsync::{SyncCommand, SyncSignal};
 
 const CHANNEL: u64 = 5;
@@ -52,22 +52,27 @@ impl Harness {
     /// Sends a channel message through the supervisor and returns its ID.
     async fn send_message(
         &self,
-        key: DraftKey,
+        local_id: &str,
         content: &str,
     ) -> Result<MessageId, Box<dyn Error>> {
         self.send(SyncCommand::Send {
-            key: key.clone(),
-            request: channel_request(content),
+            request: channel_request(local_id, content),
         })?;
-        let result = self.wait_send(&key).await?;
-        Ok(result?)
+        let result = self.wait_send(local_id).await?;
+        result.map_err(|failure| format!("{failure:?}").into())
     }
 
-    async fn wait_send(&self, key: &DraftKey) -> Result<Result<MessageId, String>, Box<dyn Error>> {
+    async fn wait_send(
+        &self,
+        local_id: &str,
+    ) -> Result<Result<MessageId, SendFailure>, Box<dyn Error>> {
         self.rec
             .wait_until("SendFinished", |s| {
                 s.iter().find_map(|sig| match sig {
-                    SyncSignal::SendFinished { key: k, result } if k == key => Some(result.clone()),
+                    SyncSignal::SendFinished {
+                        local_id: id,
+                        result,
+                    } if id == local_id => Some(result.clone()),
                     _ => None,
                 })
             })
@@ -90,7 +95,7 @@ fn draft_key(topic: &str) -> DraftKey {
     DraftKey::Conversation(ConversationKey::channel_topic(ChannelId(CHANNEL), topic))
 }
 
-fn channel_request(content: &str) -> SendMessageRequest {
+fn channel_request(local_id: &str, content: &str) -> SendMessageRequest {
     SendMessageRequest {
         to: MessageDestination::Channel {
             channel_id: CHANNEL,
@@ -98,8 +103,9 @@ fn channel_request(content: &str) -> SendMessageRequest {
         },
         content: content.to_owned(),
         queue_id: None,
-        local_id: None,
+        local_id: Some(local_id.to_owned()),
         read_by_sender: None,
+        idempotency_key: None,
     }
 }
 
@@ -134,8 +140,7 @@ fn message_event_ids(signals: &[SyncSignal]) -> Vec<u64> {
 #[tokio::test]
 async fn send_reports_the_message_id_and_the_live_event() -> TestResult {
     let h = Harness::connected().await?;
-    let key = draft_key(TOPIC);
-    let id = h.send_message(key, "hello from the composer").await?;
+    let id = h.send_message("l1", "hello from the composer").await?;
     h.rec
         .wait_until("message event", |s| {
             message_event_ids(s).contains(&id.0).then_some(())
@@ -151,7 +156,7 @@ async fn a_reply_reports_its_conversation_and_no_send() -> TestResult {
     let conversation = ConversationKey::channel_topic(ChannelId(CHANNEL), TOPIC);
     let reply = SyncCommand::SendReply {
         conversation: conversation.clone(),
-        request: channel_request("typed into a notification"),
+        request: channel_request("", "typed into a notification"),
     };
     let results = |signals: &[SyncSignal]| -> Vec<Result<MessageId, String>> {
         let finished = signals.iter().filter_map(|s| match s {
@@ -196,15 +201,16 @@ async fn send_reports_a_server_error() -> TestResult {
     let h = Harness::connected().await?;
     h.server
         .push_fault_for("/api/v1/messages", Fault::Status(500));
-    let key = draft_key(TOPIC);
     h.send(SyncCommand::Send {
-        key: key.clone(),
-        request: channel_request("doomed body text"),
+        request: channel_request("l1", "doomed body text"),
     })?;
-    let result = h.wait_send(&key).await?;
-    let err = result.err().ok_or("send should fail")?;
-    assert!(err.contains("500"), "{err}");
-    assert!(!err.contains("doomed body text"), "{err}");
+    let result = h.wait_send("l1").await?;
+    // The server may have stored the message before it failed.
+    let Err(SendFailure::Unknown { error }) = result else {
+        return Err(format!("{result:?}").into());
+    };
+    assert!(error.contains("500"), "{error}");
+    assert!(!error.contains("doomed body text"), "{error}");
     h.finish().await
 }
 
@@ -212,7 +218,7 @@ async fn send_reports_a_server_error() -> TestResult {
 async fn raw_message_loads_markdown_and_reports_a_missing_message() -> TestResult {
     let h = Harness::connected().await?;
     let markdown = "**bold** and `code`";
-    let id = h.send_message(draft_key(TOPIC), markdown).await?;
+    let id = h.send_message("l1", markdown).await?;
 
     h.send(SyncCommand::FetchRawMessage { message_id: id })?;
     let raw = h
@@ -245,7 +251,7 @@ async fn raw_message_loads_markdown_and_reports_a_missing_message() -> TestResul
 #[tokio::test]
 async fn edit_reports_success_with_a_live_update_and_reports_failure() -> TestResult {
     let h = Harness::connected().await?;
-    let id = h.send_message(draft_key(TOPIC), "first draft").await?;
+    let id = h.send_message("l1", "first draft").await?;
 
     h.send(SyncCommand::EditMessage {
         message_id: id,
@@ -295,7 +301,7 @@ async fn edit_reports_success_with_a_live_update_and_reports_failure() -> TestRe
 #[tokio::test]
 async fn delete_reports_success_with_a_live_delete() -> TestResult {
     let h = Harness::connected().await?;
-    let id = h.send_message(draft_key(TOPIC), "short-lived").await?;
+    let id = h.send_message("l1", "short-lived").await?;
 
     h.send(SyncCommand::DeleteMessage { message_id: id })?;
     let result = h
@@ -612,14 +618,12 @@ async fn queue_expiry_aborts_fetches_but_lets_a_send_finish() -> TestResult {
     h.server
         .push_fault_for("/api/v1/messages", Fault::Delay(delay));
 
-    let key = draft_key(TOPIC);
     h.send(SyncCommand::FetchHistory {
         conversation: ConversationKey::channel_topic(ChannelId(CHANNEL), TOPIC),
         query: GetMessagesQuery::newest(vec![NarrowTerm::channel(CHANNEL)], 20),
     })?;
     h.send(SyncCommand::Send {
-        key: key.clone(),
-        request: channel_request("sent across an expiry"),
+        request: channel_request("l1", "sent across an expiry"),
     })?;
     // Both requests are now held by the server.
     h.rec
@@ -641,7 +645,7 @@ async fn queue_expiry_aborts_fetches_but_lets_a_send_finish() -> TestResult {
         .rec
         .wait_until("SendFinished", |s| {
             s.iter().enumerate().find_map(|(i, sig)| match sig {
-                SyncSignal::SendFinished { key: k, result } if *k == key => {
+                SyncSignal::SendFinished { local_id, result } if local_id == "l1" => {
                     Some((i, result.clone()))
                 }
                 _ => None,
@@ -652,7 +656,7 @@ async fn queue_expiry_aborts_fetches_but_lets_a_send_finish() -> TestResult {
         finished_at > expired_at,
         "the send finished after the expiry"
     );
-    let id = result?;
+    let id = result.map_err(|failure| format!("{failure:?}"))?;
 
     // The history request was delayed as long as the send, so an unaborted fetch would have
     // reported by now. Give it extra time anyway.
@@ -692,8 +696,7 @@ fn debug_omits_bodies_filenames_bytes_and_urls() {
 
     let commands = [
         SyncCommand::Send {
-            key: key.clone(),
-            request: channel_request(body),
+            request: channel_request("l1", body),
         },
         SyncCommand::EditMessage {
             message_id: MessageId(42),
@@ -715,7 +718,7 @@ fn debug_omits_bodies_filenames_bytes_and_urls() {
                     channel_id: CHANNEL,
                     topic: "SECRETTOPIC".to_owned(),
                 },
-                ..channel_request(body)
+                ..channel_request("", body)
             },
         },
     ];

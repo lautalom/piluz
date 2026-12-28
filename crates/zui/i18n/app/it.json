@@ -130,6 +130,11 @@
   "message.reaction": "{emoji}: reazione, {count}",
   "message.reaction_mine": "{emoji}: reazione, {count}, inclusa la tua",
   "message.actions": "Azioni sul messaggio",
+  "message.queued": "In coda (offline)",
+  "message.checking": "Verifica dell’invio…",
+  "message.no_answer": "Nessuna risposta dal server",
+  "message.maybe_sent": "Potrebbe essere già stato inviato. Riprovando potrebbe essere inviato due volte.",
+  "message.not_sent": "Non inviato: {error}",
 
   "composer.label": "Scrivi messaggio",
   "composer.sending": "Invio…",

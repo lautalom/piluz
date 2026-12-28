@@ -130,6 +130,11 @@
   "message.reaction": "{emoji}: reactie, {count}",
   "message.reaction_mine": "{emoji}: reactie, {count}, ook van jou",
   "message.actions": "Berichtacties",
+  "message.queued": "In de wachtrij (offline)",
+  "message.checking": "Controleren of het is verzonden…",
+  "message.no_answer": "Geen antwoord van de server",
+  "message.maybe_sent": "Mogelijk al verzonden. Bij opnieuw proberen wordt het misschien twee keer verzonden.",
+  "message.not_sent": "Niet verzonden: {error}",
 
   "composer.label": "Bericht opstellen",
   "composer.sending": "Verzenden…",

@@ -130,6 +130,11 @@
   "message.reaction": "{emoji}: Reaktion, {count}",
   "message.reaction_mine": "{emoji}: Reaktion, {count}, auch von dir",
   "message.actions": "Nachrichtenaktionen",
+  "message.queued": "In der Warteschlange (offline)",
+  "message.checking": "Es wird geprüft, ob die Nachricht gesendet wurde…",
+  "message.no_answer": "Keine Antwort vom Server",
+  "message.maybe_sent": "Möglicherweise schon gesendet. Ein neuer Versuch könnte sie doppelt senden.",
+  "message.not_sent": "Nicht gesendet: {error}",
 
   "composer.label": "Nachricht verfassen",
   "composer.sending": "Wird gesendet…",

@@ -83,6 +83,7 @@ async fn post_message(s: &MockServer) -> Result<u64, Box<dyn Error>> {
             queue_id: None,
             local_id: None,
             read_by_sender: None,
+            idempotency_key: None,
         })
         .await?;
     Ok(resp.id)

@@ -834,26 +834,25 @@ fn a_new_topic_opens_and_shows_its_message_once_it_is_sent() {
     host.view.composer.new_topic.replace_text("launch");
     host.view.composer.body.replace_text("the first post");
 
-    // The first attempt is refused.
-    bench
-        .server
-        .push_fault_for(HISTORY, Fault::GatewayStatus(400));
+    // The first attempt is refused. The Topic is open by then, with the message in it.
+    bench.server.push_send_fault(Fault::GatewayStatus(400));
     host.view.submit_draft();
-    wait(&mut host, "the refusal", |h| {
-        matches!(active(h).send_state, SendState::Failed { .. })
-    });
-    let key = DraftKey::NewTopic {
-        channel_id: CHANNEL,
-    };
-    assert_eq!(host.view.conversation.key, Some(topic()));
-    assert_eq!(host.view.active_draft_key(), Some(key.clone()));
-    assert_eq!(host.view.composer.body.text, "the first post");
-    assert!(host.view.is_channel_collapsed(&id, CHANNEL));
-
-    act(&mut host, UiAction::RetrySend(key));
+    host.poll_once();
     let launch = ConversationKey::channel_topic(CHANNEL, "launch");
     let open = Some(launch.clone());
-    wait(&mut host, "the new Topic", |h| {
+    assert_eq!(host.view.conversation.key, open);
+    assert_eq!(host.view.conversation.outbox.len(), 1);
+    assert!(!host.view.is_channel_collapsed(&id, CHANNEL));
+    wait(&mut host, "the refusal", |h| {
+        h.view.conversation.outbox[0].status.is_failed()
+    });
+    let entry = &host.view.conversation.outbox[0];
+    assert_eq!(entry.text, "the first post");
+    assert!(entry.can_cancel);
+
+    let retry = UiAction::RetryOutboxEntry(entry.local_id.clone());
+    act(&mut host, retry);
+    wait(&mut host, "the message", |h| {
         h.view.conversation.key == open && settled(h) && !shown(h).is_empty()
     });
     poll_for(&mut host, Duration::from_millis(200));
@@ -1832,12 +1831,19 @@ fn a_67_megapixel_photo_is_refused_and_the_next_one_shows() {
 /// What is on disk for the Account `id`: its database files, then its image directory.
 fn stored_files(data_dir: &Path, id: &AccountId) -> Vec<PathBuf> {
     let db = account_db_path(data_dir, id).expect("path");
-    ["sqlite3", "sqlite3-wal", "sqlite3-shm"]
-        .map(|extension| db.with_extension(extension))
-        .into_iter()
-        .chain([data_dir.join("media").join(id.as_str())])
-        .filter(|path| path.exists())
-        .collect()
+    [
+        "sqlite3",
+        "sqlite3-wal",
+        "sqlite3-shm",
+        "outbox.sqlite3",
+        "outbox.sqlite3-wal",
+        "outbox.sqlite3-shm",
+    ]
+    .map(|extension| db.with_extension(extension))
+    .into_iter()
+    .chain([data_dir.join("media").join(id.as_str())])
+    .filter(|path| path.exists())
+    .collect()
 }
 
 fn indexed(data_dir: &Path) -> Vec<AccountId> {

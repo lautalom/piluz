@@ -14,14 +14,16 @@ use zapi::{
 };
 
 use crate::all_orgs::{self, AllOrgSearch};
+use crate::outbox::Now;
 use crate::pages::{HistoryPage, LiveChange, arrivals, replay};
 use crate::state::{conversation_of, custom_realm_icon, normalize_flags};
 use crate::{
     AccountId, AccountState, ActiveView, AppState, AvatarError, AvatarUpdateState, ChannelId,
     ChannelSummary, ConnectionState, ConversationKey, CrossOrgHit, CustomEmoji, DmPreview,
-    DraftKey, DraftText, EditMessageState, MessageId, MessageView, OutgoingTypingState, SendState,
-    ServerSearch, TopicSummary, TypingEntry, UploadState, UserId, UserPresence, UserSummary,
-    VisibilityPolicy, WidgetView, dm_preview_snippet, parse_search_query,
+    DraftKey, DraftText, EditMessageState, MessageId, MessageView, OutboxEntry,
+    OutgoingTypingState, SendFailure, SentLookup, ServerSearch, TopicSummary, TypingEntry,
+    UploadState, UserId, UserPresence, UserSummary, VisibilityPolicy, WidgetView,
+    dm_preview_snippet, outbox, parse_search_query,
 };
 
 /// Messages requested per history page: when a Conversation opens, when scrolling back, and
@@ -49,9 +51,16 @@ pub enum UiAction {
         key: DraftKey,
         text: DraftText,
     },
+    /// Moves the text of a Draft to the outbox, which sends it now or once the Account is online.
     SendDraft(DraftKey),
     /// Send the Draft whose send failed. The key is used only when no send has failed.
     RetrySend(DraftKey),
+    /// Sends a failed message of the outbox again, or one that waits without further delay. Named
+    /// by its [`OutboxEntry::local_id`].
+    RetryOutboxEntry(String),
+    /// Takes a message out of the outbox and puts its text back into the Draft of its
+    /// Conversation. Ignored while the message is on its way.
+    CancelOutboxEntry(String),
     MarkConversationRead(ConversationKey),
     /// Fetch the page of messages older than `before_id`.
     LoadOlderMessages {
@@ -197,6 +206,8 @@ impl fmt::Debug for UiAction {
             Self::EditDraft { key, text } => dbg_struct_arm!(f, EditDraft, exhaustive, key, text),
             Self::SendDraft(k) => f.debug_tuple("SendDraft").field(k).finish(),
             Self::RetrySend(k) => f.debug_tuple("RetrySend").field(k).finish(),
+            Self::RetryOutboxEntry(id) => f.debug_tuple("RetryOutboxEntry").field(id).finish(),
+            Self::CancelOutboxEntry(id) => f.debug_tuple("CancelOutboxEntry").field(id).finish(),
             Self::MarkConversationRead(c) => {
                 f.debug_tuple("MarkConversationRead").field(c).finish()
             }
@@ -341,8 +352,9 @@ pub struct DraftLoaded {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendFinished {
     pub account: AccountId,
-    pub key: DraftKey,
-    pub result: Result<MessageId, String>,
+    /// The [`OutboxEntry::local_id`] of the message.
+    pub local_id: String,
+    pub result: Result<MessageId, SendFailure>,
 }
 
 /// Everything that can change the model.
@@ -364,8 +376,23 @@ pub enum ModelInput {
     Ui(UiAction),
     DraftLoaded(DraftLoaded),
     SendFinished(SendFinished),
+    /// The answer to an [`Effect::FindSent`]: the ID of the message, or `None` if the server does
+    /// not have it.
+    SentLookedUp {
+        account: AccountId,
+        local_id: String,
+        result: Result<Option<MessageId>, String>,
+    },
+    /// The saved outbox of an Account, read when its state is set up.
+    OutboxLoaded {
+        account: AccountId,
+        entries: Vec<OutboxEntry>,
+    },
+    /// `now_ms` counts on the app's own clock, which never goes back. `unix_secs` is the computer's
+    /// time of day.
     Tick {
         now_ms: u64,
+        unix_secs: i64,
     },
     /// The Markdown source of a message, fetched to start editing it.
     RawMessageLoaded {
@@ -573,7 +600,17 @@ impl fmt::Debug for ModelInput {
             Self::Ui(a) => f.debug_tuple("Ui").field(a).finish(),
             Self::DraftLoaded(d) => f.debug_tuple("DraftLoaded").field(d).finish(),
             Self::SendFinished(s) => f.debug_tuple("SendFinished").field(s).finish(),
-            Self::Tick { now_ms } => dbg_struct_arm!(f, Tick, exhaustive, now_ms),
+            Self::SentLookedUp {
+                account,
+                local_id,
+                result,
+            } => dbg_struct_arm!(f, SentLookedUp, exhaustive, account, local_id, result),
+            Self::OutboxLoaded { account, entries } => {
+                dbg_struct_arm!(f, OutboxLoaded, exhaustive, account, entries)
+            }
+            Self::Tick { now_ms, unix_secs } => {
+                dbg_struct_arm!(f, Tick, exhaustive, now_ms, unix_secs)
+            }
             Self::RawMessageLoaded {
                 account,
                 message_id,
@@ -831,10 +868,27 @@ pub enum Effect {
         channel_id: ChannelId,
         allow_empty_topic_name: bool,
     },
+    /// `POST /messages` for the outbox entry named by the request's `local_id`. The result comes
+    /// back as [`ModelInput::SendFinished`].
     SendMessage {
         account: AccountId,
-        key: DraftKey,
         request: SendMessageRequest,
+    },
+    /// Looks for a message that may have been sent. The result comes back as
+    /// [`ModelInput::SentLookedUp`].
+    FindSent {
+        account: AccountId,
+        lookup: SentLookup,
+    },
+    /// Adds an entry to the saved outbox or replaces it. It has to be on disk before the next
+    /// effect runs, which may send the message.
+    SaveOutboxEntry {
+        account: AccountId,
+        entry: OutboxEntry,
+    },
+    DeleteOutboxEntry {
+        account: AccountId,
+        local_id: String,
     },
     PersistDraft {
         account: AccountId,
@@ -1092,11 +1146,18 @@ impl fmt::Debug for Effect {
                 channel_id,
                 allow_empty_topic_name
             ),
-            Self::SendMessage {
-                account,
-                key,
-                request,
-            } => dbg_struct_arm!(f, SendMessage, exhaustive, account, key, request),
+            Self::SendMessage { account, request } => {
+                dbg_struct_arm!(f, SendMessage, exhaustive, account, request)
+            }
+            Self::FindSent { account, lookup } => {
+                dbg_struct_arm!(f, FindSent, exhaustive, account, lookup)
+            }
+            Self::SaveOutboxEntry { account, entry } => {
+                dbg_struct_arm!(f, SaveOutboxEntry, exhaustive, account, entry)
+            }
+            Self::DeleteOutboxEntry { account, local_id } => {
+                dbg_struct_arm!(f, DeleteOutboxEntry, exhaustive, account, local_id)
+            }
             Self::PersistDraft { account, key, text } => {
                 dbg_struct_arm!(f, PersistDraft, exhaustive, account, key, text)
             }
@@ -1364,7 +1425,7 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
     let mut fx = Vec::new();
     match input {
         ModelInput::Server(account, envelope) => {
-            let now_ms = state.now_ms;
+            let now = state.now();
             let changed = changed_messages(&envelope.event);
             let was_edited = matches!(
                 &envelope.event,
@@ -1377,7 +1438,7 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
             let flag_change = flag_event_change(&envelope.event);
             if let Some(acct) = state.account_mut(&account) {
                 acct.last_event_id = Some(envelope.id);
-                apply_event(acct, now_ms, envelope.event, &mut fx);
+                apply_event(acct, now, envelope.event, &mut fx);
             }
             if let Some(user) = renamed {
                 rename_in_all_org_hits(state, &account, user);
@@ -1408,9 +1469,9 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
             fx.append(&mut searches);
         }
         ModelInput::QueueReset(q) => {
-            let now_ms = state.now_ms;
+            let now = state.now();
             if let Some(acct) = state.account_mut(&q.account) {
-                queue_reset(acct, now_ms, &q, &mut fx);
+                queue_reset(acct, now, &q, &mut fx);
             }
             // The supervisor dropped its fetches. Events kept the answers current only if the old
             // queue lived until now.
@@ -1431,10 +1492,12 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
             }
         }
         ModelInput::ConnectionChanged(c) => {
+            let now = state.now();
             if let Some(acct) = state.account_mut(&c.account) {
                 let was = std::mem::replace(&mut acct.connection, c.state);
                 if c.state == ConnectionState::Connected && was != c.state {
                     refetch_failed(acct, &mut fx);
+                    outbox::connected(acct, now, &mut fx);
                     all_orgs::server_is_back(state, &c.account, |_| false, &mut fx);
                 }
             }
@@ -1453,12 +1516,31 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
             }
         }
         ModelInput::SendFinished(s) => {
+            let now = state.now();
             if let Some(acct) = state.account_mut(&s.account) {
-                send_finished(acct, s.key, s.result, &mut fx);
+                outbox::send_finished(acct, &s.local_id, s.result, now, &mut fx);
             }
         }
-        ModelInput::Tick { now_ms } => {
+        ModelInput::SentLookedUp {
+            account,
+            local_id,
+            result,
+        } => {
+            let now = state.now();
+            if let Some(acct) = state.account_mut(&account) {
+                outbox::sent_looked_up(acct, &local_id, result, now, &mut fx);
+            }
+        }
+        ModelInput::OutboxLoaded { account, entries } => {
+            let now = state.now();
+            if let Some(acct) = state.account_mut(&account) {
+                outbox::loaded(acct, entries, now, &mut fx);
+            }
+        }
+        ModelInput::Tick { now_ms, unix_secs } => {
             state.now_ms = now_ms;
+            state.unix_secs = unix_secs;
+            let now = state.now();
             for acct in &mut state.accounts {
                 prune_typing(acct, now_ms);
                 let idle = acct.outgoing_typing.as_ref().is_some_and(|t| {
@@ -1467,6 +1549,7 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
                 if idle {
                     stop_typing(acct, &mut fx);
                 }
+                outbox::drain(acct, now, &mut fx);
             }
         }
         ModelInput::RawMessageLoaded {
@@ -1782,6 +1865,9 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
             }
         }
     }
+    for acct in &mut state.accounts {
+        outbox::settle(acct);
+    }
     if let Some(unread_before) = unread_before {
         let unread_after = state.total_unread();
         if unread_after != unread_before || state.accounts.len() != accounts_before {
@@ -1796,7 +1882,10 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
 /// Applies a fresh `/register` snapshot and fetches what the snapshot does not hold. What the
 /// user is looking at comes first: a server with the default rate limit answers about 200
 /// requests a minute, and there is one Topic list per Channel.
-fn queue_reset(acct: &mut AccountState, now_ms: u64, q: &QueueReset, fx: &mut Vec<Effect>) {
+fn queue_reset(acct: &mut AccountState, now: Now, q: &QueueReset, fx: &mut Vec<Effect>) {
+    if !q.planned_replacement {
+        outbox::queue_lost(acct);
+    }
     acct.typing.clear();
     // The old queue is gone, and the server forgot its typing state with it.
     acct.outgoing_typing = None;
@@ -1804,7 +1893,7 @@ fn queue_reset(acct: &mut AccountState, now_ms: u64, q: &QueueReset, fx: &mut Ve
         acct.presence.clear();
     }
     acct.apply_register(&q.register);
-    acct.note_server_time(q.register.server_timestamp, now_ms);
+    acct.note_server_time(q.register.server_timestamp, now.ms);
     // The supervisor drops its fetches before it registers again.
     let mut stale_topics = std::mem::take(&mut acct.topics_pending);
     stale_topics.extend(std::mem::take(&mut acct.topics_errors).into_keys());
@@ -1851,6 +1940,10 @@ fn queue_reset(acct: &mut AccountState, now_ms: u64, q: &QueueReset, fx: &mut Ve
         })
         .collect();
     fx.extend(channels.into_iter().filter_map(|c| fetch_topics(acct, c)));
+    // A register answer means that the Account is connected, so no change to it follows.
+    if !q.planned_replacement {
+        outbox::connected(acct, now, fx);
+    }
 }
 
 /// Requests the newest Direct Messages. Events are kept from now on, to be replayed over them.
@@ -2217,7 +2310,7 @@ fn cache_found_oldest(
     Some(!missed)
 }
 
-fn narrow_for(acct: &AccountState, conv: &ConversationKey) -> Vec<NarrowTerm> {
+pub(crate) fn narrow_for(acct: &AccountState, conv: &ConversationKey) -> Vec<NarrowTerm> {
     match conv {
         ConversationKey::ChannelTopic { channel_id, topic } => {
             vec![
@@ -2233,7 +2326,7 @@ fn narrow_for(acct: &AccountState, conv: &ConversationKey) -> Vec<NarrowTerm> {
 }
 
 /// Points the window at the newest messages of the open Conversation and requests them.
-fn jump_to_latest(acct: &mut AccountState, fx: &mut Vec<Effect>) {
+pub(crate) fn jump_to_latest(acct: &mut AccountState, fx: &mut Vec<Effect>) {
     let Some(conv) = acct.active_conversation.clone() else {
         return;
     };
@@ -2329,9 +2422,25 @@ fn prune_typing(acct: &mut AccountState, now_ms: u64) {
     });
 }
 
-fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut Vec<Effect>) {
+fn apply_event(acct: &mut AccountState, now: Now, event: ZulipEvent, fx: &mut Vec<Effect>) {
+    let now_ms = now.ms;
     match event {
-        ZulipEvent::Message { message, flags, .. } => message_event(acct, message, flags, fx),
+        ZulipEvent::Message {
+            message,
+            flags,
+            local_message_id,
+        } => {
+            let id = MessageId(message.id);
+            let view = message_event(acct, message, flags, fx);
+            outbox::message_arrived(
+                acct,
+                id,
+                view.as_ref(),
+                local_message_id.as_deref(),
+                now,
+                fx,
+            );
+        }
         ZulipEvent::UpdateMessage {
             message_id,
             message_ids,
@@ -2775,7 +2884,7 @@ fn persist_channel(acct: &AccountState, id: ChannelId, fx: &mut Vec<Effect>) {
     }
 }
 
-fn persist_sidebar(acct: &AccountState, change: SidebarChange, fx: &mut Vec<Effect>) {
+pub(crate) fn persist_sidebar(acct: &AccountState, change: SidebarChange, fx: &mut Vec<Effect>) {
     fx.push(Effect::PersistSidebarChange {
         account: acct.id.clone(),
         change,
@@ -2831,12 +2940,10 @@ fn message_event(
     mut message: MessageDto,
     flags: Vec<String>,
     fx: &mut Vec<Effect>,
-) {
+) -> Option<MessageView> {
     message.flags = normalize_flags(flags);
     acct.learn_names_from_message(&message);
-    let Some(conv) = conversation_of(&message) else {
-        return;
-    };
+    let conv = conversation_of(&message)?;
     let id = MessageId(message.id);
     remove_typer(acct, &conv, UserId(message.sender_id));
     acct.page_fetches.record(|| LiveChange::Arrived {
@@ -2865,17 +2972,18 @@ fn message_event(
         acct.starred_ids.insert(id);
     }
     let mut persist_views = Vec::new();
-    if let Some(view) = MessageView::from_dto(&message, &acct.realm_url) {
+    let built_view = MessageView::from_dto(&message, &acct.realm_url);
+    if let Some(view) = &built_view {
         persist_views.push(view.clone());
         if matches!(conv, ConversationKey::DirectMessage(_)) {
-            acct.apply_dm_preview(&conv, DmPreview::from(&view));
+            acct.apply_dm_preview(&conv, DmPreview::from(view));
         }
         if feed_accepts(acct, &message.flags) {
             acct.feed_upsert(view.clone());
         }
         // A resync replaces the window, so messages for it are collected in any case.
         if !acct.detached_from_live || acct.messages.is_awaiting_resync() {
-            acct.messages.upsert(view);
+            acct.messages.upsert(view.clone());
         }
     }
     if notify {
@@ -2890,6 +2998,7 @@ fn message_event(
         messages: vec![message],
         views: persist_views,
     });
+    built_view
 }
 
 /// Whether a new message with `flags` belongs in the active feed view. Search results are
@@ -3203,7 +3312,10 @@ fn active_account_mut(state: &mut AppState) -> Option<&mut AccountState> {
 }
 
 /// The send and typing destination of `conv`.
-fn destination(acct: &AccountState, conv: &ConversationKey) -> Option<MessageDestination> {
+pub(crate) fn destination(
+    acct: &AccountState,
+    conv: &ConversationKey,
+) -> Option<MessageDestination> {
     match conv {
         ConversationKey::ChannelTopic { channel_id, topic } => Some(MessageDestination::Channel {
             channel_id: channel_id.0,
@@ -3231,17 +3343,14 @@ pub fn reply_request(
     if content.is_empty() || acct.connection != ConnectionState::Connected || !known {
         return None;
     }
-    Some(new_message(destination(acct, conv)?, content.to_owned()))
-}
-
-fn new_message(to: MessageDestination, content: String) -> SendMessageRequest {
-    SendMessageRequest {
-        to,
-        content,
+    Some(SendMessageRequest {
+        to: destination(acct, conv)?,
+        content: content.to_owned(),
         queue_id: None,
         local_id: None,
         read_by_sender: Some(true),
-    }
+        idempotency_key: None,
+    })
 }
 
 fn set_typing(acct: &AccountState, conv: &ConversationKey, op: TypingOp, fx: &mut Vec<Effect>) {
@@ -3254,7 +3363,7 @@ fn set_typing(acct: &AccountState, conv: &ConversationKey, op: TypingOp, fx: &mu
 }
 
 /// Tells the server the user stopped typing, if this client said they were.
-fn stop_typing(acct: &mut AccountState, fx: &mut Vec<Effect>) {
+pub(crate) fn stop_typing(acct: &mut AccountState, fx: &mut Vec<Effect>) {
     if let Some(t) = acct.outgoing_typing.take() {
         set_typing(acct, &t.conversation, TypingOp::Stop, fx);
     }
@@ -3302,195 +3411,6 @@ fn note_draft_typing(
                 last_edited_ms: now_ms,
             });
         }
-    }
-}
-
-const OFFLINE_SEND: &str = "Offline. Draft saved; retry once connected.";
-
-/// Handles [`UiAction::SendDraft`] and [`UiAction::RetrySend`]. Sends are online-only (ADR
-/// 0003): offline, the Draft stays and the send fails at once.
-fn send_draft(acct: &mut AccountState, key: DraftKey, fx: &mut Vec<Effect>) {
-    if acct.send_state.is_sending() {
-        return;
-    }
-    let Some(content) = acct
-        .drafts
-        .get(&key)
-        .filter(|t| !t.0.trim().is_empty())
-        .map(|t| t.0.clone())
-    else {
-        return;
-    };
-    if acct.connection != ConnectionState::Connected {
-        acct.send_state = SendState::Failed {
-            key,
-            error: OFFLINE_SEND.to_owned(),
-        };
-        return;
-    }
-    let conv = match &key {
-        DraftKey::Conversation(conv) => conv.clone(),
-        DraftKey::NewTopic { channel_id } => {
-            let topic = acct
-                .new_topic_names
-                .get(channel_id)
-                .map(|s| s.trim())
-                .unwrap_or_default();
-            // Servers before FL 334 reject an empty Topic name.
-            if topic.is_empty() && acct.feature_level < 334 {
-                acct.send_state = SendState::Failed {
-                    key,
-                    error: "Enter a topic name.".to_owned(),
-                };
-                return;
-            }
-            // A Topic that exists keeps its spelling. The message would otherwise come back under
-            // a name that no open window matches.
-            let topic = acct
-                .listed_topic(*channel_id, topic)
-                .map_or(topic, |t| t.name.as_str());
-            ConversationKey::channel_topic(*channel_id, topic)
-        }
-    };
-    let Some(to) = destination(acct, &conv) else {
-        return;
-    };
-    acct.send_state = SendState::Sending {
-        key: key.clone(),
-        body: content.clone(),
-        to: conv.clone(),
-    };
-    fx.push(Effect::SendMessage {
-        account: acct.id.clone(),
-        key,
-        request: new_message(to, content),
-    });
-    if acct
-        .outgoing_typing
-        .as_ref()
-        .is_some_and(|t| t.conversation == conv)
-    {
-        stop_typing(acct, fx);
-    }
-}
-
-/// Handles [`ModelInput::SendFinished`]. The first message of a new Topic opens that Topic.
-fn send_finished(
-    acct: &mut AccountState,
-    key: DraftKey,
-    result: Result<MessageId, String>,
-    fx: &mut Vec<Effect>,
-) {
-    let sent = match &acct.send_state {
-        SendState::Sending {
-            key: sending,
-            body,
-            to,
-        } if *sending == key => Some((body.clone(), to.clone())),
-        // The result of a send this state no longer knows says nothing about another one.
-        SendState::Sending { .. } => return,
-        SendState::Idle | SendState::Failed { .. } => None,
-    };
-    match result {
-        Err(error) => {
-            if let Some((body, _)) = sent {
-                restore_unsent_text(acct, &key, body, fx);
-            }
-            acct.send_state = SendState::Failed { key, error };
-        }
-        Ok(id) => {
-            // A detached window does not take the new message.
-            if acct.detached_from_live
-                && matches!(&key, DraftKey::Conversation(conv) if acct.active_conversation.as_ref() == Some(conv))
-            {
-                jump_to_latest(acct, fx);
-            }
-            if let Some((body, to)) = sent {
-                acct.send_state = SendState::Idle;
-                let new_topic = matches!(key, DraftKey::NewTopic { .. });
-                take_sent_text(acct, key, &body, fx);
-                if new_topic && let ConversationKey::ChannelTopic { channel_id, topic } = to {
-                    open_new_topic(acct, channel_id, topic, id, fx);
-                }
-            }
-        }
-    }
-}
-
-/// Lists and opens the Topic that `id` was sent to from a [`DraftKey::NewTopic`] Draft. The
-/// message's own event may have arrived already or may still come.
-fn open_new_topic(
-    acct: &mut AccountState,
-    channel: ChannelId,
-    topic: String,
-    id: MessageId,
-    fx: &mut Vec<Effect>,
-) {
-    // The event names the Topic as the server stored it.
-    let from_event = acct
-        .topics
-        .get(&channel)
-        .and_then(|topics| topics.iter().find(|t| t.max_message_id == id));
-    let topic = from_event
-        .or_else(|| acct.listed_topic(channel, &topic))
-        .map_or(topic, |t| t.name.clone());
-    acct.note_topic(channel, &topic, id);
-    if let Some(listed) = acct.listed_topic(channel, &topic).cloned() {
-        persist_sidebar(acct, SidebarChange::UpsertTopicMeta(channel, listed), fx);
-    }
-    acct.new_topics_opened += 1;
-    open_conversation(acct, ConversationKey::channel_topic(channel, topic), fx);
-}
-
-/// Puts the text of a refused send back when its Draft was emptied meanwhile, so that it is not
-/// lost and Retry has something to send. A Draft with other text stays as it is.
-fn restore_unsent_text(
-    acct: &mut AccountState,
-    key: &DraftKey,
-    body: String,
-    fx: &mut Vec<Effect>,
-) {
-    let draft = acct.drafts.get(key);
-    if draft.is_some_and(|d| !d.0.trim().is_empty()) {
-        return;
-    }
-    let text = DraftText(body);
-    acct.drafts.insert(key.clone(), text.clone());
-    acct.draft_revision += 1;
-    fx.push(Effect::PersistDraft {
-        account: acct.id.clone(),
-        key: key.clone(),
-        text,
-    });
-}
-
-/// Takes the text of a finished send out of its Draft, which may have changed since: the user
-/// can go on typing, and a finished upload adds a link. `sent` is cut only where whitespace or
-/// the end of the Draft follows it. Any other Draft is taken to be a different message and stays
-/// as it is: "hiking" must not become "king" once "hi" is sent.
-fn take_sent_text(acct: &mut AccountState, key: DraftKey, sent: &str, fx: &mut Vec<Effect>) {
-    let rest = match acct.drafts.get(&key) {
-        Some(draft) => match draft.0.strip_prefix(sent) {
-            // The line break or space that joined the new text to the old one goes too.
-            Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => {
-                rest.strip_prefix(['\n', ' ']).unwrap_or(rest).to_owned()
-            }
-            _ => return,
-        },
-        None => String::new(),
-    };
-    acct.draft_revision += 1;
-    let account = acct.id.clone();
-    if rest.trim().is_empty() {
-        acct.drafts.remove(&key);
-        if let DraftKey::NewTopic { channel_id } = &key {
-            acct.new_topic_names.remove(channel_id);
-        }
-        fx.push(Effect::ClearDraft { account, key });
-    } else {
-        let text = DraftText(rest);
-        acct.drafts.insert(key.clone(), text.clone());
-        fx.push(Effect::PersistDraft { account, key, text });
     }
 }
 
@@ -3581,7 +3501,11 @@ fn leave_view(acct: &mut AccountState, next: Option<&ConversationKey>, fx: &mut 
     }
 }
 
-fn open_conversation(acct: &mut AccountState, conv: ConversationKey, fx: &mut Vec<Effect>) {
+pub(crate) fn open_conversation(
+    acct: &mut AccountState,
+    conv: ConversationKey,
+    fx: &mut Vec<Effect>,
+) {
     leave_view(acct, Some(&conv), fx);
     acct.set_active_view(Some(ActiveView::for_conversation(conv.clone())));
     acct.clear_feed(false);
@@ -4014,7 +3938,8 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
         }
         _ => {}
     }
-    let now_ms = state.now_ms;
+    let now = state.now();
+    let now_ms = now.ms;
     let one_account = state.accounts.len() == 1;
     let Some(acct) = active_account_mut(state) else {
         return;
@@ -4032,9 +3957,8 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
             }
             if text.0.is_empty() {
                 // Nothing is left to retry.
-                if matches!(&acct.send_state, SendState::Failed { key: failed, .. } if *failed == key)
-                {
-                    acct.send_state = SendState::Idle;
+                if matches!(&acct.refused_draft, Some((refused, _)) if *refused == key) {
+                    acct.refused_draft = None;
                 }
                 acct.drafts.remove(&key);
                 fx.push(Effect::ClearDraft {
@@ -4050,14 +3974,16 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
                 });
             }
         }
-        UiAction::SendDraft(key) => send_draft(acct, key, fx),
+        UiAction::SendDraft(key) => outbox::submit(acct, key, now, fx),
         UiAction::RetrySend(key) => {
-            let key = match &acct.send_state {
-                SendState::Failed { key: failed, .. } => failed.clone(),
-                _ => key,
-            };
-            send_draft(acct, key, fx);
+            let key = acct
+                .refused_draft
+                .take()
+                .map_or(key, |(refused, _)| refused);
+            outbox::submit(acct, key, now, fx);
         }
+        UiAction::RetryOutboxEntry(local_id) => outbox::retry(acct, &local_id, now, fx),
+        UiAction::CancelOutboxEntry(local_id) => outbox::cancel(acct, &local_id, now, fx),
         UiAction::MarkConversationRead(conv) => {
             let ids = acct.unread.unread_ids(&conv);
             if !ids.is_empty() {
@@ -4348,6 +4274,14 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
 mod tests {
     use super::*;
     use crate::MESSAGE_WINDOW_CAPACITY;
+    use crate::SendState;
+
+    fn tick_at(now_ms: u64) -> ModelInput {
+        ModelInput::Tick {
+            now_ms,
+            unix_secs: 0,
+        }
+    }
 
     fn app() -> (AppState, AccountId) {
         let id = AccountId("acct-1".to_owned());
@@ -4358,6 +4292,7 @@ mod tests {
             accounts: vec![acct],
             active_account: Some(id.clone()),
             now_ms: 0,
+            unix_secs: 0,
         };
         (state, id)
     }
@@ -4550,43 +4485,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn send_flow_clears_draft_on_success() {
-        let (mut state, id) = app();
-        let key = DraftKey::Conversation(ConversationKey::direct_message([UserId(1), UserId(5)]));
-        reduce(
-            &mut state,
-            ModelInput::Ui(UiAction::EditDraft {
-                key: key.clone(),
-                text: DraftText("hello".to_owned()),
-            }),
-        );
-        let fx = reduce(&mut state, ModelInput::Ui(UiAction::SendDraft(key.clone())));
-        assert!(matches!(&fx[0], Effect::SendMessage { request, .. }
-            if request.to == MessageDestination::Direct { user_ids: vec![5] }));
-        assert_eq!(
-            state.active().map(|a| a.send_state.clone()),
-            Some(SendState::Sending {
-                key: key.clone(),
-                body: "hello".to_owned(),
-                to: ConversationKey::direct_message([UserId(1), UserId(5)]),
-            })
-        );
-        let fx = reduce(
-            &mut state,
-            ModelInput::SendFinished(SendFinished {
-                account: id,
-                key: key.clone(),
-                result: Ok(MessageId(7)),
-            }),
-        );
-        assert!(matches!(&fx[0], Effect::ClearDraft { .. }));
-        assert!(
-            state
-                .active()
-                .is_some_and(|a| a.drafts.is_empty() && a.send_state == SendState::Idle)
-        );
-    }
     const REGISTER: &str = include_str!("../../../fixtures/zulip-13.5/register.json");
 
     fn fixture_register(
@@ -5559,7 +5457,7 @@ mod tests {
     #[test]
     fn typing_starts_stops_and_expires_on_tick() {
         let (mut state, id) = app();
-        reduce(&mut state, ModelInput::Tick { now_ms: 1_000 });
+        reduce(&mut state, tick_at(1_000));
         let typing = |op: &str, sender: u64| {
             serde_json::json!({"id": 1, "type": "typing", "op": op, "message_type": "direct",
                 "sender": {"user_id": sender, "email": "x@zune.test"},
@@ -5595,9 +5493,9 @@ mod tests {
         );
 
         // Expiry is 15 s by default: still shown just before, gone at the deadline.
-        reduce(&mut state, ModelInput::Tick { now_ms: 15_999 });
+        reduce(&mut state, tick_at(15_999));
         assert_eq!(typers(&state, &channel), [UserId(6)]);
-        reduce(&mut state, ModelInput::Tick { now_ms: 16_000 });
+        reduce(&mut state, tick_at(16_000));
         assert!(state.active().is_some_and(|a| a.typing.is_empty()));
 
         // A new message from the typer clears the indicator.
@@ -5738,7 +5636,7 @@ mod tests {
     }
 
     fn tick(state: &mut AppState, now_ms: u64) -> Vec<Effect> {
-        reduce(state, ModelInput::Tick { now_ms })
+        reduce(state, tick_at(now_ms))
     }
 
     fn edit_draft(state: &mut AppState, key: &DraftKey, text: &str) -> Vec<Effect> {
@@ -5823,85 +5721,41 @@ mod tests {
     }
 
     #[test]
-    fn offline_send_keeps_the_draft_and_fails_at_once() {
-        let (mut state, id) = app();
-        let key = DraftKey::Conversation(release());
-        edit_draft(&mut state, &key, "hello");
-        acct_mut(&mut state).connection = ConnectionState::Backoff {
-            attempt: 1,
-            retry_in_ms: 500,
-        };
-        let fx = ui(&mut state, UiAction::SendDraft(key.clone()));
-        assert!(fx.is_empty(), "{fx:?}");
-        assert_eq!(
-            acct(&state).send_state,
-            SendState::Failed {
-                key: key.clone(),
-                error: "Offline. Draft saved; retry once connected.".to_owned()
-            }
-        );
-        assert_eq!(
-            acct(&state).drafts.get(&key),
-            Some(&DraftText("hello".to_owned()))
-        );
-
-        // Back online, a retry sends; a failure keeps the Draft.
-        acct_mut(&mut state).connection = ConnectionState::Connected;
-        let fx = ui(&mut state, UiAction::RetrySend(key.clone()));
-        assert_eq!(sent_requests(&fx).len(), 1);
-        assert!(acct(&state).send_state.is_sending());
-        // A second send while one is in flight is ignored.
-        assert!(ui(&mut state, UiAction::SendDraft(key.clone())).is_empty());
-        reduce(
-            &mut state,
-            ModelInput::SendFinished(SendFinished {
-                account: id,
-                key: key.clone(),
-                result: Err("server said no".to_owned()),
-            }),
-        );
-        assert_eq!(
-            acct(&state).send_state,
-            SendState::Failed {
-                key: key.clone(),
-                error: "server said no".to_owned()
-            }
-        );
-        assert!(acct(&state).drafts.contains_key(&key));
-        assert_eq!(acct(&state).draft_revision, 0);
-
-        // Blank Drafts never send, online or not.
-        edit_draft(&mut state, &key, "   ");
-        acct_mut(&mut state).send_state = SendState::Idle;
-        assert!(ui(&mut state, UiAction::SendDraft(key)).is_empty());
-        assert_eq!(acct(&state).send_state, SendState::Idle);
-    }
-
-    #[test]
-    fn open_conversation_keeps_the_send_state_and_clears_the_write_error() {
+    fn a_refused_draft_stays_refused_until_it_is_emptied() {
         let (mut state, _) = app();
-        let other = DraftKey::Conversation(ConversationKey::direct_message([UserId(5)]));
-        let failed = SendState::Failed {
-            key: other.clone(),
-            error: "x".to_owned(),
+        let new_topic = DraftKey::NewTopic {
+            channel_id: ChannelId(9),
         };
-        acct_mut(&mut state).send_state = failed.clone();
         acct_mut(&mut state).write_error = Some("y".to_owned());
+        edit_draft(&mut state, &new_topic, "first post");
+        ui(&mut state, UiAction::SendDraft(new_topic.clone()));
+        let refused = SendState::Failed {
+            key: new_topic.clone(),
+            error: "Enter a topic name.".to_owned(),
+        };
         ui(&mut state, UiAction::OpenConversation(release()));
         assert_eq!(acct(&state).write_error, None);
         let here = DraftKey::Conversation(release());
-        let shown = |key| acct(&state).send_state.for_composer(Some(key)).clone();
-        assert_eq!(shown(&here), SendState::Idle);
-        assert_eq!(shown(&other), failed);
+        let shown = |state: &AppState, key| acct(state).send_state.for_composer(Some(key)).clone();
+        assert_eq!(shown(&state, &here), SendState::Idle);
+        assert_eq!(shown(&state, &new_topic), refused);
 
-        let sending = SendState::Sending {
-            key: other,
-            body: "x".to_owned(),
-            to: ConversationKey::direct_message([UserId(5)]),
-        };
-        acct_mut(&mut state).send_state = sending.clone();
-        ui(&mut state, UiAction::OpenConversation(release()));
-        assert_eq!(acct(&state).send_state, sending);
+        // A message on its way hides it for a while.
+        edit_draft(&mut state, &here, "hello");
+        ui(&mut state, UiAction::SendDraft(here.clone()));
+        assert!(acct(&state).send_state.is_sending());
+
+        // Blank Drafts are never submitted.
+        edit_draft(&mut state, &here, "   ");
+        assert!(sent_requests(&ui(&mut state, UiAction::SendDraft(here))).is_empty());
+        assert_eq!(acct(&state).outbox.len(), 1);
+
+        acct_mut(&mut state).outbox.clear();
+        edit_draft(&mut state, &DraftKey::Conversation(release()), "");
+        ui(&mut state, UiAction::SendDraft(new_topic.clone()));
+        assert_eq!(acct(&state).send_state, refused);
+        edit_draft(&mut state, &new_topic, "");
+        assert_eq!(acct(&state).send_state, SendState::Idle);
     }
 
     #[test]
@@ -5951,22 +5805,21 @@ mod tests {
             }
         );
         assert_eq!(requests[0].content, "first post");
-
-        let fx = reduce(
-            &mut state,
-            ModelInput::SendFinished(SendFinished {
-                account: id,
-                key: key.clone(),
-                result: Ok(MessageId(70)),
-            }),
-        );
+        let sent = requests[0].local_id.clone().unwrap_or_default();
         assert!(fx.contains(&Effect::ClearDraft {
             account: acct(&state).id.clone(),
             key: key.clone(),
         }));
         assert!(acct(&state).new_topic_names.is_empty());
         assert!(!acct(&state).drafts.contains_key(&key));
-        assert_eq!(acct(&state).draft_revision, 1);
+        reduce(
+            &mut state,
+            ModelInput::SendFinished(SendFinished {
+                account: id,
+                local_id: sent,
+                result: Ok(MessageId(70)),
+            }),
+        );
         assert_eq!(acct(&state).send_state, SendState::Idle);
 
         // From FL 334 an empty name sends to the general chat Topic.
@@ -6138,7 +5991,7 @@ mod tests {
         let key = DraftKey::Conversation(release());
         edit_draft(&mut state, &key, "done");
         let fx = ui(&mut state, UiAction::SendDraft(key));
-        assert!(matches!(fx.first(), Some(Effect::SendMessage { .. })));
+        assert_eq!(sent_requests(&fx).len(), 1);
         assert_eq!(typing_ops(&fx), vec![(TypingOp::Stop, release_dest())]);
         assert_eq!(acct(&state).outgoing_typing, None);
 

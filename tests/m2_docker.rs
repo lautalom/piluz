@@ -177,6 +177,7 @@ impl Actors {
             queue_id: None,
             local_id: None,
             read_by_sender: None,
+            idempotency_key: None,
         };
         self.rt
             .block_on(self.alice.send_message(&req))

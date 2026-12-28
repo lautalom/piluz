@@ -130,6 +130,11 @@
   "message.reaction": "{emoji}: αντίδραση, {count}",
   "message.reaction_mine": "{emoji}: αντίδραση, {count}, μαζί με τη δική σας",
   "message.actions": "Ενέργειες μηνύματος",
+  "message.queued": "Σε αναμονή (εκτός σύνδεσης)",
+  "message.checking": "Έλεγχος αν στάλθηκε…",
+  "message.no_answer": "Καμία απάντηση από τον διακομιστή",
+  "message.maybe_sent": "Ίσως έχει ήδη σταλεί. Αν προσπαθήσετε ξανά, μπορεί να σταλεί δύο φορές.",
+  "message.not_sent": "Δεν στάλθηκε: {error}",
 
   "composer.label": "Σύνταξη μηνύματος",
   "composer.sending": "Αποστολή…",

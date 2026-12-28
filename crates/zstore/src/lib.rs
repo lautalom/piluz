@@ -1,7 +1,8 @@
 //! Per-Account local storage (ADR 0002).
 //!
 //! Each Account gets `<data_dir>/accounts/<account_id>.sqlite3` in WAL mode and a media cache
-//! under `<data_dir>/media/<account_id>/`. A small non-secret `<data_dir>/accounts.json` lists
+//! under `<data_dir>/media/<account_id>/`. Submitted messages the server has not confirmed yet are
+//! in `<data_dir>/accounts/<account_id>.outbox.sqlite3`. A small non-secret `<data_dir>/accounts.json` lists
 //! the Accounts, and `<data_dir>/settings.json` holds the settings that belong to no Account. API
 //! keys and passwords are never written here; they live in the OS keychain.
 //!
@@ -12,6 +13,7 @@
 
 mod index;
 mod media;
+mod outbox;
 mod private;
 mod settings;
 mod sha256;
@@ -30,6 +32,7 @@ use zmodel::{
 
 pub use index::{AccountIndex, AccountIndexEntry};
 pub use media::{DEFAULT_MEDIA_CAPACITY_BYTES, MediaCache};
+pub use outbox::{OUTBOX_SCHEMA_VERSION, OutboxStore};
 pub use settings::{AppSettings, SavedPlace, SavedView, UpdateFrequency, UpdateMode};
 pub use sha256::{sha256, sha256_hex};
 pub use store::{
@@ -188,22 +191,36 @@ pub fn account_db_path(data_dir: &Path, id: &AccountId) -> Result<PathBuf, Store
         .join(format!("{name}.sqlite3")))
 }
 
-/// Deletes the Account's database with its `-wal` and `-shm` files. A missing file is not an
-/// error. When one cannot be deleted the others still are, and the first failure is returned.
+/// `<data_dir>/accounts/<account_id>.outbox.sqlite3`. An Account ID holds no `.`, so no Account's
+/// own database has this name.
+pub fn outbox_db_path(data_dir: &Path, id: &AccountId) -> Result<PathBuf, StoreError> {
+    let name = validate_account_id(id)?;
+    Ok(data_dir
+        .join(private::ACCOUNTS_DIR)
+        .join(format!("{name}.outbox.sqlite3")))
+}
+
+/// Deletes the Account's database and its outbox, each with its `-wal` and `-shm` files. A missing
+/// file is not an error. When one cannot be deleted the others still are, and the first failure is
+/// returned.
 ///
-/// Drop the Account's [`AccountStore`] first: Windows does not delete open files, and elsewhere
+/// Drop the Account's [`AccountStore`] and [`OutboxStore`] first: Windows does not delete open files, and elsewhere
 /// SQLite would go on writing to the deleted ones.
 pub fn remove_account_db(data_dir: &Path, account_id: &AccountId) -> Result<(), StoreError> {
-    let db = account_db_path(data_dir, account_id)?;
     let mut result = Ok(());
-    for suffix in ["", "-wal", "-shm"] {
-        let mut file = db.clone().into_os_string();
-        file.push(suffix);
-        match std::fs::remove_file(PathBuf::from(file)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                result = result.and(Err(e.into()));
+    for db in [
+        account_db_path(data_dir, account_id)?,
+        outbox_db_path(data_dir, account_id)?,
+    ] {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = db.clone().into_os_string();
+            file.push(suffix);
+            match std::fs::remove_file(PathBuf::from(file)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    result = result.and(Err(e.into()));
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     result

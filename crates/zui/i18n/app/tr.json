@@ -130,6 +130,11 @@
   "message.reaction": "{emoji} tepkisi, {count}",
   "message.reaction_mine": "{emoji} tepkisi, {count}, sizinki dahil",
   "message.actions": "Mesaj işlemleri",
+  "message.queued": "Sırada (çevrimdışı)",
+  "message.checking": "Gönderilip gönderilmediği denetleniyor…",
+  "message.no_answer": "Sunucudan yanıt yok",
+  "message.maybe_sent": "Gönderilmiş olabilir. Yeniden denerseniz iki kez gönderilebilir.",
+  "message.not_sent": "Gönderilmedi: {error}",
 
   "composer.label": "Mesaj yaz",
   "composer.sending": "Gönderiliyor…",

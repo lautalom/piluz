@@ -11,10 +11,11 @@ use zapi::{
 };
 use zrender::RenderDoc;
 
+use crate::outbox::Now;
 use crate::pages::{HistoryPage, PageFetches};
 use crate::pending::PendingWrites;
 use crate::{
-    AccountId, ChannelId, ConversationKey, DraftKey, DraftText, MessageId, SendState,
+    AccountId, ChannelId, ConversationKey, DraftKey, DraftText, MessageId, OutboxEntry, SendState,
     UnreadTracker, UserId, VisibilityPolicy, WidgetView, replay_submessages,
 };
 
@@ -1052,7 +1053,14 @@ pub struct AccountState {
     /// Mark messages read as they are shown. Persisted per Account.
     pub auto_mark_read: bool,
     pub drafts: BTreeMap<DraftKey, DraftText>,
+    /// Whether a message is on its way to the server, or why the last Draft could not be
+    /// submitted. [`crate::reduce`] keeps it in step with `outbox`.
     pub send_state: SendState,
+    /// Submitted messages that the server has not confirmed or whose own event has not come yet, in
+    /// the order they are sent. Saved per Account.
+    pub outbox: Vec<OutboxEntry>,
+    /// The Draft that could not be submitted, and why.
+    pub(crate) refused_draft: Option<(DraftKey, String)>,
     /// From `server_typing_started_expiry_period_milliseconds`, else
     /// [`DEFAULT_TYPING_EXPIRY_MS`].
     pub typing_expiry_ms: u64,
@@ -1075,7 +1083,7 @@ pub struct AccountState {
     /// loaded Draft, a finished send, an uploaded file), so the composer knows to reload
     /// its text. Edits typed by the user never bump it.
     pub draft_revision: u64,
-    /// Counts the new Topics opened once their first message was sent, so that the view leaves
+    /// Counts the new Topics opened because their first message was submitted, so that the view leaves
     /// the new-Topic composer even when the Topic was the open Conversation already.
     pub new_topics_opened: u64,
     pub editing: Option<EditMessageState>,
@@ -1168,6 +1176,8 @@ impl fmt::Debug for AccountState {
             auto_mark_read,
             drafts,
             send_state,
+            outbox,
+            refused_draft => "refused_draft": refused_draft.is_some(),
             typing_expiry_ms,
             typing,
             custom_emoji,
@@ -1240,6 +1250,8 @@ impl AccountState {
             auto_mark_read: true,
             drafts: BTreeMap::new(),
             send_state: SendState::Idle,
+            outbox: Vec::new(),
+            refused_draft: None,
             typing_expiry_ms: DEFAULT_TYPING_EXPIRY_MS,
             typing: BTreeMap::new(),
             custom_emoji: Vec::new(),
@@ -2081,9 +2093,18 @@ pub struct AppState {
     /// Last time reported by [`crate::ModelInput::Tick`], in milliseconds. The model never
     /// reads a clock itself.
     pub now_ms: u64,
+    /// Unix time as the same input reported it.
+    pub unix_secs: i64,
 }
 
 impl AppState {
+    pub(crate) fn now(&self) -> Now {
+        Now {
+            ms: self.now_ms,
+            unix_secs: self.unix_secs,
+        }
+    }
+
     pub fn account(&self, id: &AccountId) -> Option<&AccountState> {
         self.accounts.iter().find(|a| &a.id == id)
     }

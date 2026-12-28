@@ -292,6 +292,7 @@ fn alice_send(
         queue_id: None,
         local_id: None,
         read_by_sender: Some(true),
+        idempotency_key: None,
     };
     rt.block_on(alice.send_message(&req)).expect("send").id
 }

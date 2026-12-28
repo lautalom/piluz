@@ -22,6 +22,7 @@ impl BaseClient {
                 accounts: vec![AccountState::new(account.clone(), realm_url)],
                 active_account: Some(account),
                 now_ms,
+                unix_secs: 0,
             },
             next_event: 0,
         }

@@ -105,7 +105,14 @@ pub struct MockHarness {
 
 impl MockHarness {
     pub async fn connected(account: AccountId) -> Result<Self, Box<dyn Error>> {
-        let server = MockServer::spawn(MockConfig::new(FEATURE_LEVEL_13_5)).await?;
+        Self::connected_at(account, FEATURE_LEVEL_13_5).await
+    }
+
+    pub async fn connected_at(
+        account: AccountId,
+        feature_level: u32,
+    ) -> Result<Self, Box<dyn Error>> {
+        let server = MockServer::spawn(MockConfig::new(feature_level)).await?;
         let client = ZulipClient::new(server.credentials())?;
         let (tx, rx) = mpsc::unbounded_channel();
         let sync = SyncConfig {

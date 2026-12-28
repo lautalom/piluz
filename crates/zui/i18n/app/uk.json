@@ -130,6 +130,11 @@
   "message.reaction": "{emoji}: реакція, {count}",
   "message.reaction_mine": "{emoji}: реакція, {count}, зокрема ваша",
   "message.actions": "Дії з повідомленням",
+  "message.queued": "У черзі (офлайн)",
+  "message.checking": "Перевіряємо, чи надіслано…",
+  "message.no_answer": "Сервер не відповідає",
+  "message.maybe_sent": "Можливо, повідомлення вже надіслано. Повторна спроба може надіслати його двічі.",
+  "message.not_sent": "Не надіслано: {error}",
 
   "composer.label": "Написати повідомлення",
   "composer.sending": "Надсилання…",

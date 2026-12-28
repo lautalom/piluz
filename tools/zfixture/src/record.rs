@@ -107,6 +107,7 @@ impl Session<'_> {
             queue_id: None,
             local_id: None,
             read_by_sender: None,
+            idempotency_key: None,
         };
         let v = self.call(who, "POST", "messages", &[], &req.to_form())?;
         v["id"]

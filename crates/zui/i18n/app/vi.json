@@ -130,6 +130,11 @@
   "message.reaction": "{emoji}: biểu cảm, {count}",
   "message.reaction_mine": "{emoji}: biểu cảm, {count}, có cả của bạn",
   "message.actions": "Thao tác với tin nhắn",
+  "message.queued": "Đang chờ gửi (ngoại tuyến)",
+  "message.checking": "Đang kiểm tra xem đã gửi chưa…",
+  "message.no_answer": "Máy chủ không phản hồi",
+  "message.maybe_sent": "Có thể tin nhắn đã được gửi. Thử lại có thể gửi hai lần.",
+  "message.not_sent": "Chưa gửi: {error}",
 
   "composer.label": "Soạn tin nhắn",
   "composer.sending": "Đang gửi…",

@@ -130,6 +130,11 @@
   "message.reaction": "{emoji} प्रतिक्रिया, {count}",
   "message.reaction_mine": "{emoji} प्रतिक्रिया, {count}, आपकी प्रतिक्रिया सहित",
   "message.actions": "संदेश कार्रवाइयाँ",
+  "message.queued": "कतार में (ऑफ़लाइन)",
+  "message.checking": "जाँच हो रही है कि संदेश भेजा गया या नहीं…",
+  "message.no_answer": "सर्वर से कोई जवाब नहीं",
+  "message.maybe_sent": "हो सकता है कि संदेश भेजा जा चुका हो। फिर से कोशिश करने पर यह दो बार भेजा जा सकता है।",
+  "message.not_sent": "नहीं भेजा गया: {error}",
 
   "composer.label": "संदेश लिखें",
   "composer.sending": "भेजा जा रहा है…",

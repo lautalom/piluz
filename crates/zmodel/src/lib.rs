@@ -1,11 +1,13 @@
 //! Pure Piluz state and reducers.
 //!
 //! No network, filesystem, async runtime, UI, or clock access: time arrives as
-//! [`ModelInput::Tick`], and every side effect leaves as an [`Effect`] for `app` to run.
+//! [`ModelInput::Tick`], and every side effect leaves as an [`Effect`] for `app` to run. The one
+//! thing not derived from the inputs is the random UUIDs that name a submitted message.
 
 mod all_orgs;
 mod ids;
 mod narrow;
+mod outbox;
 mod pages;
 mod pending;
 mod reduce;
@@ -19,6 +21,9 @@ pub use ids::{
     SendState, UserId, VisibilityPolicy,
 };
 pub use narrow::{CachedMessage, LocalFilter, ParsedSearch, RowCondition, parse_search_query};
+pub use outbox::{
+    OutboxEntry, OutboxError, OutboxState, SendFailure, SentLookup, next_outbox_retry,
+};
 pub use pages::HistoryPage;
 pub use reduce::{
     CachedMessagesLoaded, ConnectionChanged, DraftLoaded, Effect, HISTORY_PAGE, HistoryLoaded,

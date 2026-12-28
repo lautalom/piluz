@@ -512,6 +512,7 @@ fn new_client(account: &AccountId) -> AppState {
         accounts: vec![AccountState::new(account.clone(), REALM)],
         active_account: Some(account.clone()),
         now_ms: 0,
+        unix_secs: 0,
     }
 }
 
@@ -1835,7 +1836,10 @@ impl Trial {
             users.retain(|_, expires| *expires > now);
         }
         self.typing.retain(|_, users| !users.is_empty());
-        self.input(ModelInput::Tick { now_ms: now });
+        self.input(ModelInput::Tick {
+            now_ms: now,
+            unix_secs: 0,
+        });
     }
 
     /// Deletes every message the window shows.

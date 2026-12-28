@@ -7,6 +7,8 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 ### Added
 
 - `q` closes the keyboard shortcuts help, as Escape and `?` do, and the help lists it.
+- Messages can be written offline. A submitted message shows in the Conversation at once, is sent as soon as the connection is back, in the order written, and survives a crash or a restart. Cancel puts the text of a waiting message back in the composer.
+- A message that the server refuses, or that gets no answer, stays in the Conversation with the reason and with Retry and Cancel. Piluz sends a message again by itself only when that cannot post it twice: Zulip 14.0 and newer recognise the repeated request, and on older servers Piluz looks for the message first.
 - The search in the Inbox and in "New direct message" finds names with one or two typos (`gacria` finds "García") and with their words in another order. Names that contain the search still come first. Searches of 1 or 2 characters and words with a digit have to match exactly.
 - Open an Organization in its own window with the button beside its name in the Organization switcher. The windows stay live next to each other. Pressing the button again, or following a notification or a `piluz://` link to that Organization, brings its window forward. Closing it keeps the Organization connected, and closing the main window quits Piluz.
 - "Show more" in the Inbox.
@@ -25,7 +27,9 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 ### Changed
 
 - Enter adds a line in the message field, and Ctrl+Enter (Cmd+Enter on macOS) sends. Before, Enter sent the message. On macOS, Ctrl+Enter does not send. Enter still accepts a suggestion when autocomplete is open, and still saves in the edit box.
-- Sending the first message of a new Topic opens that Topic with the message in it, expands its Channel in the sidebar, and leaves the composer ready for a reply. Before, the previous Conversation stayed open. If the send fails, the previous Conversation and the text stay, as before.
+- Sending the first message of a new Topic opens that Topic with the message in it, expands its Channel in the sidebar, and leaves the composer ready for a reply. Before, the previous Conversation stayed open. If the send fails, the message stays in the new Topic with Retry and Cancel.
+- The composer is empty and ready for the next message as soon as one is submitted. Before, Send was disabled until the server had answered.
+- Queued messages are saved in a new file per Account, `<account>.outbox.sqlite3`. The format of the existing files is unchanged, so 0.3.1 still opens them after a rollback.
 - A new Topic whose name differs from an existing one in case only goes to the existing Topic, under its name.
 - The filter in the sidebar searches all loaded Topics of a Channel instead of the 50 newest. It also finds names with one or two typos, after the other matches, and with their words in another order.
 - The Inbox lists the 40 newest Direct Messages at first, and the older ones that are open or have unread messages. A search and the "Unread" filter still go through all of them.

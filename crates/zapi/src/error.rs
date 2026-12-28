@@ -36,6 +36,11 @@ pub enum ApiError {
         code: Option<String>,
         message: String,
     },
+    /// No connection to the server could be made, so it never saw the request.
+    #[error("could not connect: {0}")]
+    Connect(String),
+    /// The connection failed or the answer could not be read. The server may have acted on the
+    /// request.
     #[error("transport error: {0}")]
     Transport(String),
     #[error("invalid URL: {0}")]
@@ -45,7 +50,14 @@ pub enum ApiError {
 #[cfg(feature = "client")]
 impl From<reqwest::Error> for ApiError {
     fn from(err: reqwest::Error) -> Self {
-        ApiError::Transport(err.without_url().to_string())
+        // A request that could not be built was not sent either.
+        let unsent = err.is_connect() || err.is_builder();
+        let message = err.without_url().to_string();
+        if unsent {
+            ApiError::Connect(message)
+        } else {
+            ApiError::Transport(message)
+        }
     }
 }
 

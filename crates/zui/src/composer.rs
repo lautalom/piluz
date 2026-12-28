@@ -526,7 +526,9 @@ impl PiluzViewState {
         true
     }
 
-    /// Queues `SendDraft` for the active Draft when it holds more than whitespace.
+    /// Queues `SendDraft` for the active Draft when it holds more than whitespace, and empties the
+    /// composer: what the user types next is a new message, also before the model has taken this
+    /// one. A Draft it does not take comes back with the next `draft_revision`.
     pub fn submit_draft(&mut self) {
         self.collect_composer_edits();
         let Some(key) = self.active_draft_key() else {
@@ -535,8 +537,9 @@ impl PiluzViewState {
         if self.composer.body.text.trim().is_empty() {
             return;
         }
-        self.composer.autocomplete = None;
-        self.pending_actions.push(UiAction::SendDraft(key));
+        self.pending_actions.push(UiAction::SendDraft(key.clone()));
+        self.composer.drafts.remove(&key);
+        self.load_composer_text();
     }
 
     /// Switches the composer to a new Topic in `channel_id`, loading any saved Draft for it.
@@ -925,14 +928,8 @@ fn banners<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
     let retry = t!(tr, "composer.retry");
     let dismiss = t!(tr, "composer.dismiss");
     match c.send_state.for_composer(v.active_draft_key().as_ref()) {
-        SendState::Idle => {}
-        SendState::Sending { .. } => out.push(banner(
-            p,
-            "send-status",
-            "status",
-            t!(tr, "composer.sending"),
-            false,
-        )),
+        // The message list shows what is on its way.
+        SendState::Idle | SendState::Sending { .. } => {}
         SendState::Failed { key, error } => {
             let key = key.clone();
             out.push(banner(p, "send-error", "alert", error, true).child(
@@ -1504,7 +1501,6 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .on_input_change(|s: &mut S, _tx: &mut Tx| s.view_state_mut().collect_composer_edits())
         .on_input_selection(|s: &mut S, _tx: &mut Tx| s.view_state_mut().refresh_autocomplete())
         .on_submit(|s: &mut S, _tx: &mut Tx| s.view_state_mut().submit_draft());
-    let sending = c.send_state.is_sending();
     let controls = row()
         .key("controls")
         .w_full()
@@ -1551,20 +1547,11 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
             small_button(
                 p,
                 "send",
-                if sending {
-                    t!(tr, "composer.sending")
-                } else {
-                    t!(tr, "composer.send")
-                },
-                if sending {
-                    t!(tr, "composer.sending")
-                } else {
-                    t!(tr, "composer.send")
-                },
+                t!(tr, "composer.send"),
+                t!(tr, "composer.send"),
                 true,
             )
             .help(send_chord(tr))
-            .disabled(sending)
             .on_press(|s: &mut S, tx: &mut Tx| {
                 s.view_state_mut().submit_draft();
                 focus_body(tx);

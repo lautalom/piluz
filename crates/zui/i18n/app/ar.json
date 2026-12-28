@@ -130,6 +130,11 @@
   "message.reaction": "{emoji}: تفاعل، {count}",
   "message.reaction_mine": "{emoji}: تفاعل، {count}، وأنت ممن تفاعلوا",
   "message.actions": "إجراءات الرسالة",
+  "message.queued": "في الانتظار (غير متصل)",
+  "message.checking": "جارٍ التحقق مما إذا كانت قد أُرسلت…",
+  "message.no_answer": "لا رد من الخادم",
+  "message.maybe_sent": "ربما أُرسلت الرسالة. قد تؤدي إعادة المحاولة إلى إرسالها مرتين.",
+  "message.not_sent": "لم تُرسل: {error}",
 
   "composer.label": "محرّر الرسائل",
   "composer.sending": "جارٍ الإرسال…",

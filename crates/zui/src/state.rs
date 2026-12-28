@@ -8,8 +8,8 @@ use rune::{Pixels, TextEdit, VisibleRows};
 use rune_i18n::TimeZone;
 use zmodel::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionState, ConversationKey,
-    DmPreview, MessageId, MessageView, PresenceStatus, UiAction, UserId, WidgetView,
-    parse_search_query,
+    DmPreview, MessageId, MessageView, OutboxError, OutboxState, PresenceStatus, UiAction, UserId,
+    WidgetView, parse_search_query,
 };
 use zrender::{Block, Inline, RenderDoc};
 
@@ -446,11 +446,91 @@ impl fmt::Debug for MessageRow {
     }
 }
 
+/// What the row of a message on its way says about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboxStatus {
+    Sending,
+    /// Waits for the connection.
+    Queued,
+    /// The server is asked whether it has the message.
+    Checking,
+    /// The server has it. The row stays until the message takes its place.
+    Sent,
+    /// The server did not answer for a while. Retry cannot send the message twice.
+    NoAnswer,
+    /// The server may have it. Retry can send it twice.
+    MaybeSent,
+    /// The server refused it. Holds the HTTP error.
+    Refused(String),
+}
+
+impl OutboxStatus {
+    fn of(state: &OutboxState, connection: ConnectionState) -> Self {
+        match state {
+            OutboxState::Queued | OutboxState::Unconfirmed
+                if connection != ConnectionState::Connected =>
+            {
+                Self::Queued
+            }
+            OutboxState::Queued | OutboxState::Sending { .. } => Self::Sending,
+            OutboxState::Unconfirmed => Self::Checking,
+            OutboxState::Sent(_) => Self::Sent,
+            OutboxState::Failed { error, retryable } => match error {
+                OutboxError::Refused(error) => Self::Refused(error.clone()),
+                OutboxError::MaybeDelivered if *retryable => Self::NoAnswer,
+                OutboxError::MaybeDelivered => Self::MaybeSent,
+            },
+        }
+    }
+
+    /// Whether the message waits for the user to decide.
+    pub fn is_failed(&self) -> bool {
+        matches!(self, Self::NoAnswer | Self::MaybeSent | Self::Refused(_))
+    }
+}
+
+/// A message of the open Conversation that the user submitted and the server has not confirmed.
+/// `Debug` omits its text.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OutboxRow {
+    pub local_id: String,
+    /// The user's own name.
+    pub sender: String,
+    /// The Markdown source.
+    pub text: String,
+    /// Unix time of the submission, in seconds.
+    pub timestamp: i64,
+    pub status: OutboxStatus,
+    pub can_cancel: bool,
+}
+
+impl OutboxRow {
+    /// The key of the row in the message list.
+    pub(crate) fn list_key(&self) -> String {
+        format!("echo-{}", self.local_id)
+    }
+}
+
+impl fmt::Debug for OutboxRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OutboxRow")
+            .field("local_id", &self.local_id)
+            .field("text_len", &self.text.len())
+            .field("timestamp", &self.timestamp)
+            .field("status", &self.status)
+            .field("can_cancel", &self.can_cancel)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConversationView {
     pub key: Option<ConversationKey>,
     pub title: String,
     pub messages: Vec<MessageRow>,
+    /// The messages on their way, shown after `messages`. Empty while the newest messages are not
+    /// in the list.
+    pub outbox: Vec<OutboxRow>,
     /// "Iago is typing…" and similar, or `None` when nobody else is typing here.
     pub typing_label: Option<String>,
     /// Unread messages in the open Conversation; 0 in the virtual views.
@@ -1729,8 +1809,14 @@ impl PiluzViewState {
         if view_changed
             || conversation.has_older != self.conversation.has_older
             || conversation.messages != self.conversation.messages
+            || conversation.outbox != self.conversation.outbox
         {
             self.messages_version = self.messages_version.wrapping_add(1);
+        }
+        if !view_changed && self.submits_below_the_view(&conversation) {
+            // The list starts over at its end.
+            self.list_epoch = self.list_epoch.wrapping_add(1);
+            self.forget_visible_rows();
         }
         if view_changed {
             self.list_epoch = self.list_epoch.wrapping_add(1);
@@ -1862,6 +1948,16 @@ impl PiluzViewState {
         self.pending_seen_messages.clear();
         self.selected_message_index = None;
         self.forget_visible_rows();
+    }
+
+    /// Whether the user has just submitted a message while the end of the list was out of view.
+    fn submits_below_the_view(&self, new: &ConversationView) -> bool {
+        let old = &self.conversation;
+        let known = |row: &OutboxRow| old.outbox.iter().any(|r| r.local_id == row.local_id);
+        new.outbox.iter().any(|row| !known(row))
+            && self.last_visible_rows.as_ref().is_some_and(|(_, rows)| {
+                rows.overlapping.end < 1 + old.messages.len() + old.outbox.len()
+            })
     }
 
     /// Forgets where the message list was scrolled to, for a list that shows something else.
@@ -3073,6 +3169,7 @@ fn project_conversation(app: &AppState, acct: &AccountState, tr: Tr) -> Conversa
             .iter()
             .map(|m| project_message(acct, tr, m))
             .collect(),
+        outbox: project_outbox(acct, tr),
         typing_label,
         unread,
         topic_muted,
@@ -3083,6 +3180,29 @@ fn project_conversation(app: &AppState, acct: &AccountState, tr: Tr) -> Conversa
         detached: acct.detached_from_live,
         load_failed: acct.history_error.is_some(),
     }
+}
+
+/// The messages on their way to the open Conversation. A list without the newest messages has no
+/// place for them.
+fn project_outbox(acct: &AccountState, tr: Tr) -> Vec<OutboxRow> {
+    if acct.detached_from_live {
+        return Vec::new();
+    }
+    let sender = acct
+        .user_id
+        .map_or(t!(tr, "people.unknown_user"), |id| user_name(acct, tr, id));
+    acct.outbox
+        .iter()
+        .filter(|e| acct.active_conversation.as_ref() == Some(&e.conversation))
+        .map(|e| OutboxRow {
+            local_id: e.local_id.clone(),
+            sender: sender.to_owned(),
+            text: e.body.trim().to_owned(),
+            timestamp: e.created_at,
+            status: OutboxStatus::of(&e.state, acct.connection),
+            can_cancel: e.can_cancel(),
+        })
+        .collect()
 }
 
 fn project_unread(acct: &AccountState, tr: Tr) -> Vec<UnreadRow> {
@@ -3243,6 +3363,7 @@ mod tests {
             accounts: vec![acct],
             active_account: Some(id),
             now_ms: 0,
+            unix_secs: 0,
         };
         let view = PiluzViewState::from_app_state(&app);
         assert_eq!(view.organizations[0].initials, "PT");

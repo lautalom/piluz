@@ -458,7 +458,7 @@ fn dm_preview_row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<DmPrevie
     })
 }
 
-fn encode_key<T: serde::Serialize>(key: &T) -> Result<String, StoreError> {
+pub(crate) fn encode_key<T: serde::Serialize>(key: &T) -> Result<String, StoreError> {
     Ok(serde_json::to_string(key)?)
 }
 
