@@ -258,10 +258,18 @@ impl MockServer {
     }
 
     pub fn push_fault_for_message_search(&self, fault: Fault) {
+        self.push_fault_for_messages_narrowed_by("search", fault);
+    }
+
+    pub fn push_fault_for_messages_of_one_sender(&self, fault: Fault) {
+        self.push_fault_for_messages_narrowed_by("sender", fault);
+    }
+
+    fn push_fault_for_messages_narrowed_by(&self, operator: &'static str, fault: Fault) {
         let messages = Some("/api/v1/messages".to_owned());
         self.shared
             .lock()
-            .push_rule(Some("GET"), messages, Some("search"), fault);
+            .push_rule(Some("GET"), messages, Some(operator), fault);
     }
 
     /// Queues a fault for the next `POST /messages`, whatever is fetched meanwhile.
@@ -271,6 +279,10 @@ impl MockServer {
 
     pub fn clear_faults(&self) {
         self.shared.lock().clear_rules();
+    }
+
+    pub fn end_running_delays(&self) {
+        self.shared.end_running_delays();
     }
 
     /// Appends events to a queue, assigning ids. Returns the assigned ids.

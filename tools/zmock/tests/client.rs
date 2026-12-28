@@ -611,6 +611,29 @@ async fn delay_fault_postpones_the_response() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_delay_holds_a_request_until_the_test_ends_it() -> TestResult {
+    const LONGER_THAN_THE_TEST_WAITS: Duration = Duration::from_secs(3600);
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let held = ZulipClient::anonymous(s.url())?;
+    s.push_fault(Fault::Delay(LONGER_THAN_THE_TEST_WAITS));
+    let request = tokio::spawn(async move { held.server_settings().await });
+    while s.pending_faults() > 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(!request.is_finished());
+    s.end_running_delays();
+    tokio::time::timeout(Duration::from_secs(30), request).await???;
+
+    let later = ZulipClient::anonymous(s.url())?;
+    s.push_fault(Fault::Delay(Duration::from_millis(300)));
+    let started = Instant::now();
+    later.server_settings().await?;
+    assert!(started.elapsed() >= Duration::from_millis(290));
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn faults_apply_in_order_and_can_target_a_path() -> TestResult {
     let s = server(FEATURE_LEVEL_13_5).await?;
     let c = client(&s)?;

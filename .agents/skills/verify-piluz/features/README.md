@@ -64,7 +64,7 @@ These behaviors cannot be decided by driving the app against zmock. Run the test
 | Typo tolerance and Return in the Direct Message search | zmock's seed has two people; the cases need chosen names | `cargo test --locked -p zui fold::tests`, `cargo test --locked -p zui dm_inbox_tests::return_` |
 | File picker error in the profile picture section | Needs a picker that fails to open | `cargo test --locked -p zui profile_tests` |
 | Queued messages surviving a restart or a kill | `RUNE_CREDENTIALS=memory` forgets the sign-in when Piluz stops, and nobody can sign in again while the server is down | `cargo test --locked -p app --test outbox` |
-| A lost answer, a lost request and a refusal while sending | zmock's faults are set from inside a test, not over its API | `cargo test --locked -p app --test outbox`, `cargo test --locked -p zmodel --test outbox` |
+| A lost answer, a lost request, a failed lookup and a refusal while sending | zmock's faults are set from inside a test, not over its API | `cargo test --locked -p app --test outbox`, `cargo test --locked -p zmodel --test outbox` |
 | Cached images surviving power loss | Needs a power loss | none; read `MediaCache::put` |
 
 ## Not mapped yet
