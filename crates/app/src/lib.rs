@@ -144,6 +144,10 @@ fn check_bare_authority(raw: &str) -> Result<(), String> {
 /// `https` targets without an embedded user name or password. Returns `None` for
 /// `javascript:`, `file:`, `https://user:pw@host/`, and anything unparsable.
 pub fn resolve_external_url(raw: &str, realm_url: Option<&str>) -> Option<Url> {
+    let before_query = raw.split(['?', '#']).next().unwrap_or_default();
+    if before_query.contains('\\') {
+        return None;
+    }
     let url = match Url::parse(raw) {
         Ok(url) => url,
         Err(url::ParseError::RelativeUrlWithoutBase) => {
@@ -428,5 +432,27 @@ mod tests {
         assert!(resolve_external_url("http://:pw@zulip.com/", realm).is_none());
         assert!(resolve_external_url("//user@evil.test/x", realm).is_none());
         assert!(resolve_external_url("https://zulip.com/@user", realm).is_some());
+    }
+
+    #[test]
+    fn external_urls_allow_a_backslash_only_in_the_query_or_fragment() {
+        let realm = Some("https://chat.zune.test/");
+        for refused in [
+            r"https://zulip.test\sekret",
+            r"https://zulip.test/a\b?q=1",
+            r"\\evil.test\x",
+            r"/user_uploads\1/a.png",
+        ] {
+            assert!(resolve_external_url(refused, realm).is_none(), "{refused}");
+        }
+        for allowed in [
+            r"https://regex101.com/?regex=\d+",
+            r"https://regex101.com/#\d+",
+        ] {
+            assert_eq!(
+                resolve_external_url(allowed, realm).map(String::from),
+                Some(allowed.to_owned())
+            );
+        }
     }
 }

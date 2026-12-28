@@ -1141,6 +1141,35 @@ fn return_prefers_the_name_typed_to_a_direct_message_with_a_close_one() {
     );
 }
 
+#[test]
+fn return_prefers_the_name_typed_to_a_direct_message_that_only_says_it() {
+    for (with_dm, typed, opened) in [
+        (&[26][..], "garcia", 22),
+        (&[26, 21][..], "garcia", 21),
+        (&[26][..], "gacira", 26),
+        (&[26][..], "abundant", 26),
+    ] {
+        let mut app = garcias(with_dm);
+        let said = DmPreview {
+            message_id: MessageId(1),
+            sender_id: UserId(26),
+            sender_name: "Unrelated Person".to_owned(),
+            preview_text: "abundant garcia gacira".to_owned(),
+            timestamp: NOW,
+        };
+        app.accounts[0].apply_dm_preview(&dm(&[UserId(26)]), said);
+        let mut rt = sized(view_of(&app), SHORT);
+        rt.click("dm-inbox-search");
+        type_text(&mut rt, typed);
+        press(&mut rt, Key::Enter);
+        assert_eq!(
+            rt.state.pending_actions,
+            [UiAction::OpenConversation(dm(&[UserId(opened)]))],
+            "{typed} with {with_dm:?}"
+        );
+    }
+}
+
 /// The name before a preview says who wrote it. It is not part of the message.
 #[test]
 fn the_search_reads_previews_without_the_name_before_them() {

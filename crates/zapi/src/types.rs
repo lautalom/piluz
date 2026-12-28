@@ -243,6 +243,7 @@ impl RegisterRequest {
                 "presence",
                 "realm",
                 "user_settings",
+                "restart",
             ]),
             fetch_event_types: owned(&[
                 "message",
@@ -3264,6 +3265,7 @@ mod tests {
         assert!(events.contains(&"message".to_owned()));
         assert!(events.contains(&"presence".to_owned()));
         assert!(events.contains(&"user_settings".to_owned()));
+        assert!(events.contains(&"restart".to_owned()));
         assert!(!events.contains(&"alert_words".to_owned()));
         assert!(!events.contains(&"drafts".to_owned()));
         assert!(fetch.contains(&"message".to_owned()));
@@ -3271,6 +3273,7 @@ mod tests {
         assert!(fetch.contains(&"recent_private_conversations".to_owned()));
         assert!(fetch.contains(&"starred_messages".to_owned()));
         assert!(!fetch.contains(&"realm_domains".to_owned()));
+        assert!(!fetch.contains(&"restart".to_owned()));
     }
 
     #[test]

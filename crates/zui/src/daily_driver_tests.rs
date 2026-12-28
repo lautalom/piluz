@@ -1450,6 +1450,9 @@ fn only_a_plain_q_closes_the_shortcuts_help_and_other_single_keys_stay_off() {
     );
     assert!(rt.state.show_shortcuts_help);
     assert!(!rt.state.show_org_switcher);
+    let q_with_caps_lock_on = "Q";
+    key(&mut rt, q_with_caps_lock_on, Mods::default());
+    assert!(!rt.state.show_shortcuts_help);
     assert!(rt.state.pending_actions.is_empty());
 }
 
