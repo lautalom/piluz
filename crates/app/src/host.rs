@@ -1150,10 +1150,6 @@ fn open_external(url: &Url) -> bool {
         tracing::info!("refused to open a link with an unsupported scheme");
         return false;
     }
-    if url.as_str().contains('\\') {
-        tracing::info!("refused to open a link with a backslash");
-        return false;
-    }
     #[cfg(target_os = "windows")]
     {
         let opened = zplatform::open_external_url(url.as_str()).is_ok();
