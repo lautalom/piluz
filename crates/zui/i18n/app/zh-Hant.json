@@ -42,6 +42,7 @@
   "sidebar.mute_channel": "將頻道靜音",
   "sidebar.unmute_channel": "取消頻道靜音",
   "sidebar.browse_channels": "瀏覽頻道",
+  "sidebar.not_sent": "未傳送",
   "sidebar.resize": "調整側邊欄寬度",
 
   "view.inbox": "收件匣",

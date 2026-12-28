@@ -42,6 +42,7 @@
   "sidebar.mute_channel": "Silenciar canal",
   "sidebar.unmute_channel": "Reativar canal",
   "sidebar.browse_channels": "Explorar canais",
+  "sidebar.not_sent": "não enviada",
   "sidebar.resize": "Redimensionar a barra lateral",
 
   "view.inbox": "Caixa de entrada",

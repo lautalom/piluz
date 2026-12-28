@@ -42,6 +42,7 @@
   "sidebar.mute_channel": "كتم القناة",
   "sidebar.unmute_channel": "إلغاء كتم القناة",
   "sidebar.browse_channels": "تصفح القنوات",
+  "sidebar.not_sent": "لم تُرسل",
   "sidebar.resize": "تغيير عرض الشريط الجانبي",
 
   "view.inbox": "صندوق الوارد",

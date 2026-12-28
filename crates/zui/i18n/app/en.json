@@ -42,6 +42,7 @@
   "sidebar.mute_channel": "Mute channel",
   "sidebar.unmute_channel": "Unmute channel",
   "sidebar.browse_channels": "Browse channels",
+  "sidebar.not_sent": "not sent",
   "sidebar.resize": "Resize sidebar",
 
   "view.inbox": "Inbox",

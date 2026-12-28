@@ -509,20 +509,80 @@ fn a_lost_answer_is_never_repeated_on_its_own_before_529() -> TestResult {
 }
 
 #[test]
-fn a_lookup_that_fails_is_repeated_on_the_next_connection_only() -> TestResult {
+fn a_lookup_that_fails_is_repeated_and_the_request_is_not() -> TestResult {
     let mut client = Client::new(OLD)?;
     client.submit("release", "hello");
+    client.submit("release", "next");
     let local = client.local(0);
     client.finish(&local, Err(lost()));
     client.offline();
     client.looked_up(&local, Err("network error"));
-    assert_eq!(client.states(), [OutboxState::Unconfirmed]);
+    assert_eq!(client.states()[0], OutboxState::Unconfirmed);
     assert_eq!(
         lookups(&client.connection(ConnectionState::Connected)).len(),
         1
     );
+
+    let fx = client.looked_up(&local, Err("HTTP 500"));
+    assert!(requests(&fx).is_empty() && lookups(&fx).is_empty());
+    assert!(saved(&fx).is_empty());
+    assert_eq!(client.states(), [OutboxState::Queued, OutboxState::Queued]);
+    let due = client.0.app.now_ms + 2_000;
+    assert_eq!(next_outbox_retry(client.0.acct()), Some(due));
+    assert!(client.outbox()[0].can_cancel());
+    let fx = client.tick(1_999);
+    assert!(requests(&fx).is_empty() && lookups(&fx).is_empty());
+    let fx = client.tick(1);
+    assert_eq!(lookups(&fx).len(), 1);
+    assert!(requests(&fx).is_empty(), "the next one keeps its place");
+
+    let fx = client.looked_up(&local, Ok(Some(200)));
+    assert_eq!(deleted(&fx), [&local]);
+    assert_eq!(contents(&fx), ["next"]);
+    Ok(())
+}
+
+#[test]
+fn a_lookup_that_fails_six_times_in_a_row_leaves_the_decision_to_the_user() -> TestResult {
+    let mut client = Client::new(OLD)?;
+    client.submit("release", "hello");
+    client.submit("release", "next");
+    let local = client.local(0);
+    let fx = client.finish(&local, Err(lost()));
+    assert_eq!(lookups(&fx).len(), 1);
+    for wait in [2_000, 4_000, 8_000, 16_000, 32_000] {
+        client.looked_up(&local, Err("HTTP 500"));
+        assert_eq!(client.states()[0], OutboxState::Queued);
+        assert!(lookups(&client.tick(wait - 1)).is_empty());
+        let fx = client.tick(1);
+        assert_eq!(lookups(&fx).len(), 1);
+        assert!(requests(&fx).is_empty());
+    }
+    let fx = client.looked_up(&local, Err("HTTP 500"));
+    assert_eq!(client.states()[0], maybe_delivered(false));
+    assert_eq!(saved(&fx)[0].state, maybe_delivered(false));
+    assert_eq!(contents(&fx), ["next"]);
+
+    let fx = client.tick(3_600_000);
+    assert!(lookups(&fx).is_empty(), "the user decides from here on");
+    Ok(())
+}
+
+#[test]
+fn a_new_connection_starts_the_count_of_failed_lookups_again() -> TestResult {
+    let mut client = Client::new(OLD)?;
+    client.submit("release", "hello");
+    let local = client.local(0);
+    client.finish(&local, Err(lost()));
+    for wait in [2_000, 4_000, 8_000, 16_000, 32_000] {
+        client.looked_up(&local, Err("HTTP 500"));
+        client.tick(wait);
+    }
+    client.offline();
+    let fx = client.connection(ConnectionState::Connected);
+    assert_eq!(lookups(&fx).len(), 1);
     client.looked_up(&local, Err("HTTP 500"));
-    assert_eq!(client.states(), [maybe_delivered(false)]);
+    assert_eq!(client.states(), [OutboxState::Queued]);
     Ok(())
 }
 

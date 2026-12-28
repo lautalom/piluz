@@ -4,12 +4,14 @@ Supersedes [ADR 0003](0003-online-only-sends-for-m3.md).
 
 A submitted message leaves its Draft at once, online or not, and becomes an entry in the Account's outbox. The Conversation shows the entry after its newest messages until the server's copy replaces it. One message per Account is sent at a time, in the order of submission. A message the server refused, or one that needs a decision from the user, does not hold up those after it.
 
+Until the server has the message, its Conversation is listed in the sidebar or the Inbox, also when the server does not know it yet. The row has a "not sent" mark unless the message is just being sent. A collapsed Channel and the folded muted Channels show the mark of the Topics they hide.
+
 ## When a request gets no answer
 
 `queue_id` and `local_id` only tag the message's event, so they cannot make a repeated request safe. What Piluz does with a request that may have arrived depends on the server:
 
 - From feature level 529 (Zulip 14.0) it sends the request again with the same `Idempotency-Key`, and Zulip answers with the first message. Zulip keeps a key for at least 24 hours. Piluz trusts it for 23.
-- Below that, or with an older key, it fetches the user's messages in that Conversation that are newer than the request and compares their Markdown source. A match settles the entry. Without one the entry fails with "May have been sent", and the user picks Retry or Cancel. Piluz never repeats such a request by itself.
+- Below that, or with an older key, it fetches the user's messages in that Conversation that are newer than the request and compares their Markdown source. A match settles the entry. Without one the entry fails with "May have been sent", and the user picks Retry or Cancel. Piluz never repeats such a request by itself. A fetch that fails says nothing about the message, so Piluz repeats the fetch after 2 s, then 4 s and so on up to a minute. The entry fails only after six failed fetches in a row on one connection.
 
 An event with the entry's `local_id` settles it in every state, also after it failed.
 

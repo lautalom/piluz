@@ -207,6 +207,7 @@ mod tests {
                     unread: 0,
                     muted: false,
                     active: false,
+                    has_unsent: false,
                 })
                 .collect(),
         }

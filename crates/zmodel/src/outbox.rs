@@ -533,17 +533,28 @@ pub(crate) fn sent_looked_up(
     if acct.outbox[i].state != OutboxState::Unconfirmed {
         return;
     }
-    match result {
-        Ok(Some(id)) => delivered(acct, i, id, fx),
+    let asks_again = match result {
+        Ok(Some(id)) => {
+            delivered(acct, i, id, fx);
+            return drain(acct, now, fx);
+        }
         // The next connection asks again.
         Err(_) if acct.connection != ConnectionState::Connected => return,
-        Ok(None) | Err(_) => {
-            acct.outbox[i].state = OutboxState::Failed {
-                error: OutboxError::MaybeDelivered,
-                retryable: false,
-            };
-            save(acct, i, fx);
+        Ok(None) => false,
+        Err(_) => {
+            let entry = &mut acct.outbox[i];
+            entry.back_off(now, None);
+            entry.attempts < MAX_UNANSWERED
         }
+    };
+    if asks_again {
+        acct.outbox[i].state = OutboxState::Queued;
+    } else {
+        acct.outbox[i].state = OutboxState::Failed {
+            error: OutboxError::MaybeDelivered,
+            retryable: false,
+        };
+        save(acct, i, fx);
     }
     drain(acct, now, fx);
 }

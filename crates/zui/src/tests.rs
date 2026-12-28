@@ -2684,6 +2684,133 @@ mod write {
         assert_eq!(body(&live.rt), "second");
     }
 
+    fn button_labels(live: &Live) -> Vec<String> {
+        let elements = live.rt.elements().into_iter();
+        elements
+            .filter(|e| !e.exiting && e.role == "button")
+            .filter_map(|e| e.label)
+            .collect()
+    }
+
+    fn marked_unsent(live: &Live) -> Vec<String> {
+        let mut labels = button_labels(live);
+        labels.retain(|label| label.ends_with(", not sent"));
+        labels
+    }
+
+    fn go_to(live: &mut Live, conversation: ConversationKey) {
+        live.input(ModelInput::Ui(UiAction::OpenConversation(conversation)));
+        frames(&mut live.rt, 2);
+    }
+
+    #[test]
+    fn a_new_topic_started_offline_stays_in_the_sidebar_until_it_is_delivered() {
+        let mut live = Live::new(demo_app_state());
+        live.change(|acct| acct.connection = ConnectionState::Offline);
+        send_new_topic(&mut live, ChannelId(9), "launch");
+        go_to(
+            &mut live,
+            ConversationKey::direct_message([super::ME, super::IAGO]),
+        );
+        assert_eq!(marked_unsent(&live), ["launch, not sent"]);
+
+        let header = "channel-9/header/toggle";
+        live.rt.click(header);
+        frames(&mut live.rt, 2);
+        let marked = marked_unsent(&live);
+        assert!(
+            matches!(&marked[..], [channel] if channel.starts_with('#')),
+            "a collapsed Channel has the mark of its Topic: {marked:?}"
+        );
+        live.rt.click(header);
+        live.change(|acct| {
+            if let Some(channel) = acct.channels.get_mut(&ChannelId(9)) {
+                channel.muted = true;
+            }
+        });
+        let marked = marked_unsent(&live);
+        assert!(
+            matches!(&marked[..], [fold] if fold.starts_with("Muted channels")),
+            "{marked:?}"
+        );
+        live.change(|acct| {
+            if let Some(channel) = acct.channels.get_mut(&ChannelId(9)) {
+                channel.muted = false;
+            }
+        });
+
+        live.change(|acct| {
+            acct.connection = ConnectionState::Connected;
+            for entry in &mut acct.outbox {
+                entry.state = OutboxState::Sending { first: true };
+            }
+        });
+        assert!(marked_unsent(&live).is_empty());
+        assert!(button_labels(&live).contains(&"launch".to_owned()));
+
+        let error = "HTTP 400 (BAD_REQUEST)".to_owned();
+        finish_send(&mut live, Err(SendFailure::Refused { error }));
+        assert_eq!(marked_unsent(&live), ["launch, not sent"]);
+        let id = live.app.accounts[0].outbox[0].local_id.clone();
+        live.input(ModelInput::Ui(UiAction::RetryOutboxEntry(id)));
+        finish_send(&mut live, Ok(900));
+        assert!(marked_unsent(&live).is_empty());
+        let launch = button_labels(&live);
+        assert_eq!(launch.iter().filter(|label| *label == "launch").count(), 1);
+    }
+
+    #[test]
+    fn an_old_topic_with_an_unsent_message_is_listed_past_the_newest_ones() {
+        let mut live = Live::new(demo_app_state());
+        live.change(|acct| {
+            let names = (0..60).map(|i| format!("topic {i}"));
+            let topics = names.zip(0..).map(|(name, i)| zmodel::TopicSummary {
+                name,
+                max_message_id: MessageId(100_000 - i),
+            });
+            acct.apply_topics(ChannelId(9), topics.collect());
+            acct.connection = ConnectionState::Offline;
+        });
+        go_to(
+            &mut live,
+            ConversationKey::channel_topic(ChannelId(9), "topic 55"),
+        );
+        submit(&mut live, "late answer");
+        go_to(
+            &mut live,
+            ConversationKey::channel_topic(ChannelId(9), "topic 0"),
+        );
+        assert_eq!(marked_unsent(&live), ["topic 55, not sent"]);
+    }
+
+    #[test]
+    fn a_first_direct_message_written_offline_is_in_the_inbox_and_marks_it() {
+        let mut live = Live::new(demo_app_state());
+        live.change(|acct| {
+            acct.connection = ConnectionState::Offline;
+            acct.dm_conversations.clear();
+        });
+        let dm = ConversationKey::direct_message([super::ME, super::IAGO]);
+        go_to(&mut live, dm.clone());
+        submit(&mut live, "are you there?");
+        live.input(ModelInput::Ui(UiAction::OpenView(
+            zmodel::ActiveView::Inbox { selected: None },
+        )));
+        frames(&mut live.rt, 2);
+        let marked = marked_unsent(&live);
+        assert!(
+            marked.iter().any(|label| label.starts_with("Inbox")),
+            "{marked:?}"
+        );
+        let rows: Vec<_> = live.rt.state.dm_inbox_rows().map(|dm| &dm.key).collect();
+        assert_eq!(rows, [&dm]);
+        assert_eq!(
+            marked.len(),
+            3,
+            "the Inbox, its row, the person: {marked:?}"
+        );
+    }
+
     #[test]
     fn a_failed_message_says_why_and_offers_retry_and_cancel() {
         let mut live = Live::new(demo_app_state());

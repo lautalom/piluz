@@ -25,6 +25,7 @@ const ME: u64 = 10;
 const FRIEND: u64 = 11;
 const TOPIC: &str = "heron nesting";
 const FAILED: &str = "Your reply could not be sent.";
+const UNTIL_THE_TEST_ENDS_IT: Duration = Duration::from_secs(3600);
 
 /// A host signed in to two Organizations. `bravo` is active with an open Topic and a Draft in it.
 struct Bench {
@@ -246,7 +247,7 @@ fn a_reply_leaves_a_running_send_in_the_same_conversation_alone() -> TestResult 
     };
     // The composer's message is held by the server while the reply is sent and answered.
     b.bravo
-        .push_fault_for_method("POST", MESSAGES, Fault::Delay(Duration::from_secs(2)));
+        .push_fault_for_method("POST", MESSAGES, Fault::Delay(UNTIL_THE_TEST_ENDS_IT));
     let key = DraftKey::Conversation(topic(TOPIC));
     b.act(UiAction::SendDraft(key));
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -274,6 +275,7 @@ fn a_reply_leaves_a_running_send_in_the_same_conversation_alone() -> TestResult 
     assert!(b.account(&b.b)?.send_state.is_sending());
     b.assert_undisturbed_with("the other half")?;
 
+    b.bravo.end_running_delays();
     b.wait("the composer's message", |h| {
         let rows = &h.view.conversation.messages;
         rows.iter()

@@ -77,6 +77,12 @@ line_icon!(
     r#"<path d="M2.75 4.25H13.25M6 4.25V2.75H10V4.25M4.25 4.25L4.75 13.25H11.25L11.75 4.25M6.75 6.75V10.75M9.25 6.75V10.75"/>"#
 );
 
+line_icon!(
+    NOT_SENT,
+    "piluz-not-sent",
+    r#"<circle cx="8" cy="8" r="5.5"/><path d="M8 5V8.5M8 10.9V11"/>"#
+);
+
 pub(crate) static STAR_FILLED: Icon = Icon {
     name: "piluz-star-filled",
     view: 16.0,

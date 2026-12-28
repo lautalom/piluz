@@ -1,6 +1,6 @@
 //! The UI projection of the model.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -110,6 +110,7 @@ pub struct TopicRow {
     pub unread: usize,
     pub muted: bool,
     pub active: bool,
+    pub has_unsent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +151,7 @@ pub struct DmRow {
     pub preview_snippet: Option<String>,
     /// When the newest message was sent, in Unix seconds.
     pub last_timestamp: Option<i64>,
+    pub has_unsent: bool,
 }
 
 impl fmt::Debug for DmRow {
@@ -162,6 +164,7 @@ impl fmt::Debug for DmRow {
             .field("has_avatar", &self.avatar_url.is_some())
             .field("has_preview", &self.preview_text.is_some())
             .field("last_timestamp", &self.last_timestamp)
+            .field("has_unsent", &self.has_unsent)
             .finish_non_exhaustive()
     }
 }
@@ -186,6 +189,7 @@ pub struct PersonRow {
     pub unread: usize,
     /// That Conversation is open.
     pub active: bool,
+    pub has_unsent: bool,
 }
 
 impl PersonRow {
@@ -481,6 +485,10 @@ impl OutboxStatus {
                 OutboxError::MaybeDelivered => Self::MaybeSent,
             },
         }
+    }
+
+    fn is_unsent(&self) -> bool {
+        !matches!(self, Self::Sending | Self::Sent)
     }
 
     /// Whether the message waits for the user to decide.
@@ -2205,6 +2213,13 @@ impl PiluzViewState {
 
     fn project_sidebar(&mut self, acct: &AccountState, now_ms: u64) -> SidebarView {
         let active = acct.active_conversation.as_ref();
+        let unsent: HashSet<&ConversationKey> = acct
+            .outbox
+            .iter()
+            .filter(|e| OutboxStatus::of(&e.state, acct.connection).is_unsent())
+            .map(|e| &e.conversation)
+            .collect();
+        let unlisted = unlisted_with_undelivered(acct);
         let mut channels: Vec<_> = acct.channels.values().filter(|c| c.subscribed).collect();
         channels.sort_by_cached_key(|c| (!c.pinned, c.name.to_lowercase()));
         let channels = channels
@@ -2216,29 +2231,43 @@ impl PiluzViewState {
                 muted: c.muted,
                 color: c.color.clone(),
                 expanded: !self.is_channel_collapsed(&acct.id, c.id),
-                topics: acct
-                    .topics
-                    .get(&c.id)
-                    .into_iter()
-                    .flatten()
-                    .map(|t| TopicRow {
-                        name: t.name.clone(),
-                        unread: acct.unread.topic_unread_count(c.id, &t.name),
-                        muted: acct.unread.is_topic_muted(c.id, &t.name),
-                        active: matches!(
-                            active,
-                            Some(ConversationKey::ChannelTopic { channel_id, topic })
-                                if *channel_id == c.id && *topic == t.name
-                        ),
+                topics: unlisted
+                    .iter()
+                    .filter_map(|key| match key {
+                        ConversationKey::ChannelTopic { channel_id, topic }
+                            if *channel_id == c.id =>
+                        {
+                            Some(topic)
+                        }
+                        _ => None,
+                    })
+                    .chain(
+                        acct.topics
+                            .get(&c.id)
+                            .into_iter()
+                            .flatten()
+                            .map(|t| &t.name),
+                    )
+                    .map(|name| {
+                        let key = ConversationKey::channel_topic(c.id, name.clone());
+                        TopicRow {
+                            name: name.clone(),
+                            unread: acct.unread.topic_unread_count(c.id, name),
+                            muted: acct.unread.is_topic_muted(c.id, name),
+                            active: active == Some(&key),
+                            has_unsent: unsent.contains(&key),
+                        }
                     })
                     .collect(),
             })
             .collect();
-        let direct_messages: Vec<DmRow> = acct
-            .dm_conversations
+        let listed_dms = acct.dm_conversations.iter();
+        let direct_messages: Vec<DmRow> = unlisted
             .iter()
-            .filter_map(|dm| {
-                let ConversationKey::DirectMessage(users) = &dm.key else {
+            .map(|key| (*key, None))
+            .chain(listed_dms.map(|dm| (&dm.key, dm.preview.as_ref())))
+            .filter_map(|(key, preview)| {
+                let ConversationKey::DirectMessage(users) = key else {
                     return None;
                 };
                 let tr = self.tr();
@@ -2252,23 +2281,19 @@ impl PiluzViewState {
                     },
                     label,
                     unread: acct.unread.dm_unread_count(users),
-                    active: active == Some(&dm.key),
+                    active: active == Some(key),
                     avatar_url: person.and_then(|id| self.avatar_url(acct, id)),
                     is_group,
                     presence: person
                         .filter(|_| !acct.presence_disabled)
                         .map(|id| acct.presence_status(id, now_ms)),
-                    preview_snippet: dm
-                        .preview
-                        .as_ref()
+                    preview_snippet: preview
                         .map(|p| p.preview_text.clone())
                         .filter(|text| !text.is_empty()),
-                    preview_text: dm
-                        .preview
-                        .as_ref()
-                        .and_then(|p| preview_line(acct, tr, is_group, p)),
-                    last_timestamp: dm.preview.as_ref().map(|p| p.timestamp),
-                    key: dm.key.clone(),
+                    preview_text: preview.and_then(|p| preview_line(acct, tr, is_group, p)),
+                    last_timestamp: preview.map(|p| p.timestamp),
+                    has_unsent: unsent.contains(key),
+                    key: key.clone(),
                 })
             })
             .collect();
@@ -3189,6 +3214,30 @@ fn project_conversation(app: &AppState, acct: &AccountState, tr: Tr) -> Conversa
     }
 }
 
+fn unlisted_with_undelivered(acct: &AccountState) -> Vec<&ConversationKey> {
+    let is_listed = |conversation: &ConversationKey| match conversation {
+        ConversationKey::ChannelTopic { channel_id, topic } => acct
+            .topics
+            .get(channel_id)
+            .is_some_and(|topics| topics.iter().any(|t| t.name == *topic)),
+        ConversationKey::DirectMessage(_) => acct
+            .dm_conversations
+            .iter()
+            .any(|dm| dm.key == *conversation),
+    };
+    let mut newest_first: Vec<&ConversationKey> = Vec::new();
+    for entry in acct.outbox.iter().rev() {
+        let key = &entry.conversation;
+        if !matches!(entry.state, OutboxState::Sent(_))
+            && !newest_first.contains(&key)
+            && !is_listed(key)
+        {
+            newest_first.push(key);
+        }
+    }
+    newest_first
+}
+
 /// The messages on their way to the open Conversation. A list without the newest messages has no
 /// place for them.
 fn project_outbox(acct: &AccountState, tr: Tr) -> Vec<OutboxRow> {
@@ -3948,6 +3997,7 @@ mod tests {
             preview_text: None,
             preview_snippet: None,
             last_timestamp: None,
+            has_unsent: false,
         });
         view.refresh_dm_inbox();
         assert_eq!(

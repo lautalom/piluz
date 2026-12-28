@@ -18,7 +18,7 @@ use crate::state::{
 use crate::theme::{BODY, Palette, SECTION, SMALL};
 use crate::view::{
     empty_label, name_for, open_conversation, parse_hex_color, single_line_input, skeleton_rows,
-    unread_badge, with_unread,
+    unread_badge, unsent_mark, with_unread, with_unsent,
 };
 
 /// Keys of the rows of a Channel's menu.
@@ -61,6 +61,15 @@ struct Shown<'a> {
     expanded: bool,
     /// The filter found the Channel only with typos.
     has_typos: bool,
+}
+
+impl Shown<'_> {
+    fn hides_unsent(&self) -> bool {
+        let topics = self.channel.topics.iter().enumerate();
+        topics
+            .filter(|(_, topic)| topic.has_unsent)
+            .any(|(i, _)| !self.topics.contains(&i))
+    }
 }
 
 impl PiluzViewState {
@@ -147,10 +156,11 @@ impl PiluzViewState {
             browsed |= found.all_topics;
             has_typos = found.has_typos;
         }
+        let stays = |topic: &TopicRow| topic.active || topic.has_unsent;
         if topics.is_empty() && browsed {
             topics.extend(
                 (0..channel.topics.len())
-                    .filter(|&i| i < SIDEBAR_TOPIC_CAP || channel.topics[i].active),
+                    .filter(|&i| i < SIDEBAR_TOPIC_CAP || stays(&channel.topics[i])),
             );
         }
         let count = topics.len();
@@ -159,7 +169,7 @@ impl PiluzViewState {
             let mut before = 0;
             topics.retain(|&i| {
                 before += 1;
-                before <= SIDEBAR_TOPIC_PREVIEW || channel.topics[i].active
+                before <= SIDEBAR_TOPIC_PREVIEW || stays(&channel.topics[i])
             });
         }
         let more = if count <= SIDEBAR_TOPIC_PREVIEW {
@@ -229,7 +239,7 @@ fn topic_row<S: HasViewState>(p: &Palette, tr: Tr, id: ChannelId, i: usize, t: &
     row()
         .key(format!("topic-{i}"))
         .role("button")
-        .label(with_unread(tr, name, unread))
+        .label(with_unsent(tr, with_unread(tr, name, unread), t.has_unsent))
         .checked(t.active)
         .h(24.0)
         .pl(36.0)
@@ -254,6 +264,7 @@ fn topic_row<S: HasViewState>(p: &Palette, tr: Tr, id: ChannelId, i: usize, t: &
                 .min_w(0.0)
                 .truncate(),
         )
+        .children(unsent_mark(p, t.has_unsent))
         .children(unread_badge(p, unread))
 }
 
@@ -299,6 +310,7 @@ fn channel_row<S: HasViewState>(
     let more = shown
         .more
         .map(|more| more_row::<S>(p, tr, ch, shown.count, more));
+    let hides_unsent = shown.hides_unsent();
     let open = v.channel_menu == Some(id);
     let actions_label = t!(tr, "sidebar.channel_actions");
     // Each Channel's button has its own key, which the menu anchors to.
@@ -331,7 +343,11 @@ fn channel_row<S: HasViewState>(
     let toggle = row()
         .key("toggle")
         .role("button")
-        .label(with_unread(tr, &hashed, ch.unread))
+        .label(with_unsent(
+            tr,
+            with_unread(tr, &hashed, ch.unread),
+            hides_unsent,
+        ))
         .expanded(shown.expanded || !shown.topics.is_empty())
         .h_full()
         .grow(1.0)
@@ -364,6 +380,7 @@ fn channel_row<S: HasViewState>(
                 .hover_group()
                 .child(toggle)
                 .child(actions)
+                .children(unsent_mark(p, hides_unsent))
                 // Last, so it lines up with the Topics' counts.
                 .children(unread_badge(p, ch.unread)),
         )
@@ -571,6 +588,7 @@ fn muted_toggle<S: HasViewState>(
     count: usize,
     unfolded: bool,
     held: bool,
+    hides_unsent: bool,
 ) -> El {
     let shown = t!(v.tr(), "sidebar.muted_channels", count = count);
     let chevron = if unfolded {
@@ -583,7 +601,7 @@ fn muted_toggle<S: HasViewState>(
     row()
         .key("muted-channels-toggle")
         .role("button")
-        .label(shown.clone())
+        .label(with_unsent(v.tr(), shown.clone(), hides_unsent))
         .expanded(unfolded)
         .w_full()
         .h(28.0)
@@ -613,6 +631,7 @@ fn muted_toggle<S: HasViewState>(
                 .truncate()
                 .a11y_hidden(),
         )
+        .children(unsent_mark(p, hides_unsent))
 }
 
 /// The Channels heading, with the [`toggle_all_button`] at its end when there is one. The row is
@@ -749,7 +768,16 @@ pub(crate) fn channels_section<S: HasViewState>(
             .map(|shown| channel_row::<S>(p, v, shown, touch)),
     );
     if !muted.is_empty() {
-        out.push(muted_toggle::<S>(p, v, muted.len(), unfolded, held));
+        let has_unsent = |shown: &Shown<'_>| shown.channel.topics.iter().any(|t| t.has_unsent);
+        let hides_unsent = !unfolded && muted.iter().any(has_unsent);
+        out.push(muted_toggle::<S>(
+            p,
+            v,
+            muted.len(),
+            unfolded,
+            held,
+            hides_unsent,
+        ));
         if unfolded {
             out.extend(
                 muted

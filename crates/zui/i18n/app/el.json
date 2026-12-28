@@ -42,6 +42,7 @@
   "sidebar.mute_channel": "Σίγαση καναλιού",
   "sidebar.unmute_channel": "Κατάργηση σίγασης καναλιού",
   "sidebar.browse_channels": "Περιήγηση στα κανάλια",
+  "sidebar.not_sent": "δεν στάλθηκε",
   "sidebar.resize": "Αλλαγή πλάτους πλαϊνής στήλης",
 
   "view.inbox": "Εισερχόμενα",

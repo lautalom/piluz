@@ -42,6 +42,7 @@
   "sidebar.mute_channel": "Kanal stummschalten",
   "sidebar.unmute_channel": "Stummschaltung aufheben",
   "sidebar.browse_channels": "Kanäle durchsuchen",
+  "sidebar.not_sent": "nicht gesendet",
   "sidebar.resize": "Breite der Seitenleiste ändern",
 
   "view.inbox": "Posteingang",
