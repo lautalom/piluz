@@ -37,6 +37,7 @@
   "sidebar.mute_channel": "채널 음소거",
   "sidebar.unmute_channel": "채널 음소거 해제",
   "sidebar.browse_channels": "채널 둘러보기",
+  "sidebar.resize": "사이드바 너비 조절",
 
   "view.inbox": "받은편지함",
   "view.unread": "읽지 않음",
@@ -165,6 +166,7 @@
   "dm_inbox.all": "전체",
   "dm_inbox.filter": "읽지 않은 항목만 표시",
   "dm_inbox.back": "받은편지함으로 돌아가기",
+  "dm_inbox.resize": "다이렉트 메시지 목록 너비 조절",
   "time.now": "지금",
   "time.minutes": "{count}분",
   "time.hours": "{count}시간",

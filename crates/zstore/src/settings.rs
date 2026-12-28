@@ -15,6 +15,13 @@ pub struct AppSettings {
     /// The language of the interface. `None` follows the system.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
+    /// The sidebar's width in points. `None` is the default width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_width: Option<u16>,
+    /// The width in points of the Inbox's list beside the open Direct Message. `None` is the
+    /// default width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dm_list_width: Option<u16>,
 }
 
 impl AppSettings {
@@ -48,6 +55,8 @@ mod tests {
             AppSettings {
                 notifications_muted: true,
                 locale: Some("es".to_owned()),
+                sidebar_width: Some(311),
+                dm_list_width: Some(205),
             },
             AppSettings::default(),
         ] {
@@ -71,6 +80,42 @@ mod tests {
             AppSettings::load(dir.path()),
             Err(StoreError::Json(_))
         ));
+        Ok(())
+    }
+
+    /// `AppSettings` as 0.3.1 has it, which must still read what this version writes.
+    #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    struct SettingsV0_3_1 {
+        #[serde(default)]
+        notifications_muted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locale: Option<String>,
+    }
+
+    #[test]
+    fn pane_widths_go_to_0_3_1_and_back() -> Result<(), serde_json::Error> {
+        let resized = AppSettings {
+            notifications_muted: true,
+            locale: Some("es".to_owned()),
+            sidebar_width: Some(311),
+            dm_list_width: Some(205),
+        };
+        let old: SettingsV0_3_1 = serde_json::from_str(&serde_json::to_string(&resized)?)?;
+        let expected = SettingsV0_3_1 {
+            notifications_muted: true,
+            locale: Some("es".to_owned()),
+        };
+        assert_eq!(old, expected);
+        // What 0.3.1 writes has no widths, so they are the defaults again.
+        let back: AppSettings = serde_json::from_str(&serde_json::to_string(&old)?)?;
+        let defaults = AppSettings {
+            sidebar_width: None,
+            dm_list_width: None,
+            ..resized
+        };
+        assert_eq!(back, defaults);
+        // Without a chosen width the file is what 0.3.1 writes, byte for byte.
+        assert_eq!(serde_json::to_string(&back)?, serde_json::to_string(&old)?);
         Ok(())
     }
 

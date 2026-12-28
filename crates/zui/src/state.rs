@@ -18,6 +18,7 @@ use crate::composer::{ComposerMode, ComposerState, EditBoxState, EmojiPickerStat
 use crate::dm_picker::{DmPickerState, DmPickerUser};
 use crate::emoji::EmojiEntry;
 use crate::i18n::{self, DEFAULT_LOCALE, Tr, t};
+use crate::pane_resize::PaneDrag;
 use crate::render_doc::{INLINE_IMAGE_MAX, LINK_THUMB, UNKNOWN_IMAGE, fit_within};
 use crate::settings::SettingsChange;
 use crate::theme::IMAGE_MAX;
@@ -989,6 +990,13 @@ pub struct PiluzViewState {
     pub notifications_muted: bool,
     /// The catalog locale the user picked in Settings, or `None` to follow the system.
     pub locale_choice: Option<String>,
+    /// The width the user gave the sidebar, in points, or `None` for the default. The view keeps it
+    /// within what the window has room for.
+    pub sidebar_width: Option<u16>,
+    /// The same for the Inbox's list beside the open Direct Message.
+    pub dm_list_width: Option<u16>,
+    /// The pane whose edge the user is dragging.
+    pub(crate) pane_drag: Option<PaneDrag>,
     /// Settings the user changed, waiting for `app` to apply and save them.
     pub pending_settings: Vec<SettingsChange>,
     /// Absolute avatar URLs by the URL the server sent, for the Account in `avatar_realm`.
@@ -1128,6 +1136,9 @@ impl Default for PiluzViewState {
             show_settings: false,
             notifications_muted: false,
             locale_choice: None,
+            sidebar_width: None,
+            dm_list_width: None,
+            pane_drag: None,
             pending_settings: Vec::new(),
             avatar_urls: HashMap::new(),
             avatar_realm: String::new(),
@@ -1261,6 +1272,9 @@ impl fmt::Debug for PiluzViewState {
             .field("show_settings", &self.show_settings)
             .field("notifications_muted", &self.notifications_muted)
             .field("locale_choice", &self.locale_choice)
+            .field("sidebar_width", &self.sidebar_width)
+            .field("dm_list_width", &self.dm_list_width)
+            .field("pane_drag", &self.pane_drag)
             .field("pending_settings", &self.pending_settings)
             .field("feed_loading", &self.feed_loading)
             .field("search_is_local", &self.search_is_local)

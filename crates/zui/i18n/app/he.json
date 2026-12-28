@@ -37,6 +37,7 @@
   "sidebar.mute_channel": "השתקת הערוץ",
   "sidebar.unmute_channel": "ביטול השתקת הערוץ",
   "sidebar.browse_channels": "עיון בערוצים",
+  "sidebar.resize": "שינוי רוחב סרגל הצד",
 
   "view.inbox": "תיבת הדואר הנכנס",
   "view.unread": "לא נקראו",
@@ -165,6 +166,7 @@
   "dm_inbox.all": "הכול",
   "dm_inbox.filter": "הצגת הודעות שלא נקראו בלבד",
   "dm_inbox.back": "חזרה לתיבת הדואר הנכנס",
+  "dm_inbox.resize": "שינוי רוחב רשימת ההודעות הישירות",
   "time.now": "עכשיו",
   "time.minutes": "{count} ד׳",
   "time.hours": "{count} ש׳",

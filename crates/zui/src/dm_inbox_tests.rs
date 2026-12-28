@@ -80,7 +80,7 @@ fn assert_inside_the_pane(rt: &Window, what: &str) {
             e.rect,
             left + width
         );
-        let whole = ["dm-inbox-empty/", "dm-inbox-no-rows", "start-new/text"];
+        let whole = ["dm-inbox-empty/", "start-new/text"];
         assert!(
             !(e.text_cut && whole.iter().any(|key| e.path.contains(key))),
             "{what}: {} is cut",

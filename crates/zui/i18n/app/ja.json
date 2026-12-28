@@ -37,6 +37,7 @@
   "sidebar.mute_channel": "チャンネルをミュート",
   "sidebar.unmute_channel": "チャンネルのミュートを解除",
   "sidebar.browse_channels": "チャンネルを探す",
+  "sidebar.resize": "サイドバーの幅を変更",
 
   "view.inbox": "受信トレイ",
   "view.unread": "未読",
@@ -165,6 +166,7 @@
   "dm_inbox.all": "すべて",
   "dm_inbox.filter": "未読のみ表示",
   "dm_inbox.back": "受信トレイに戻る",
+  "dm_inbox.resize": "ダイレクトメッセージ一覧の幅を変更",
   "time.now": "今",
   "time.minutes": "{count}分",
   "time.hours": "{count}時間",

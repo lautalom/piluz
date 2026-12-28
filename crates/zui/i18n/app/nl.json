@@ -37,6 +37,7 @@
   "sidebar.mute_channel": "Kanaal dempen",
   "sidebar.unmute_channel": "Dempen van kanaal opheffen",
   "sidebar.browse_channels": "Kanalen bekijken",
+  "sidebar.resize": "Breedte van zijbalk aanpassen",
 
   "view.inbox": "Inbox",
   "view.unread": "Ongelezen",
@@ -165,6 +166,7 @@
   "dm_inbox.all": "Alle",
   "dm_inbox.filter": "Alleen ongelezen tonen",
   "dm_inbox.back": "Terug naar inbox",
+  "dm_inbox.resize": "Breedte van lijst met directe berichten aanpassen",
   "time.now": "nu",
   "time.minutes": "{count} min",
   "time.hours": "{count} u",

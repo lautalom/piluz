@@ -37,6 +37,7 @@
   "sidebar.mute_channel": "Tắt tiếng kênh",
   "sidebar.unmute_channel": "Bật tiếng kênh",
   "sidebar.browse_channels": "Duyệt kênh",
+  "sidebar.resize": "Đổi độ rộng thanh bên",
 
   "view.inbox": "Hộp thư đến",
   "view.unread": "Chưa đọc",
@@ -165,6 +166,7 @@
   "dm_inbox.all": "Tất cả",
   "dm_inbox.filter": "Chỉ hiện tin chưa đọc",
   "dm_inbox.back": "Quay lại hộp thư đến",
+  "dm_inbox.resize": "Đổi độ rộng danh sách tin nhắn trực tiếp",
   "time.now": "bây giờ",
   "time.minutes": "{count} phút",
   "time.hours": "{count} giờ",

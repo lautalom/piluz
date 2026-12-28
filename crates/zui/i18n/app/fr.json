@@ -37,6 +37,7 @@
   "sidebar.mute_channel": "Mettre le canal en sourdine",
   "sidebar.unmute_channel": "Réactiver le canal",
   "sidebar.browse_channels": "Parcourir les canaux",
+  "sidebar.resize": "Redimensionner la barre latérale",
 
   "view.inbox": "Boîte de réception",
   "view.unread": "Non lus",
@@ -165,6 +166,7 @@
   "dm_inbox.all": "Tous",
   "dm_inbox.filter": "Afficher seulement les non lus",
   "dm_inbox.back": "Retour à la boîte de réception",
+  "dm_inbox.resize": "Redimensionner la liste des messages directs",
   "time.now": "maintenant",
   "time.minutes": "{count} min",
   "time.hours": "{count} h",

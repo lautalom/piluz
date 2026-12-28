@@ -35,13 +35,16 @@ impl AppHost {
     pub(super) fn apply_settings(&mut self) {
         self.view.notifications_muted = self.settings.notifications_muted;
         self.view.locale_choice.clone_from(&self.settings.locale);
+        self.view.sidebar_width = self.settings.sidebar_width;
+        self.view.dm_list_width = self.settings.dm_list_width;
         match &self.settings.locale {
             Some(locale) => self.view.set_locale(locale),
             None => self.view.set_locale_from_languages(&self.system_languages),
         }
     }
 
-    /// Applies what the user changed in Settings or the sidebar's header, and saves it. Returns whether there
+    /// Applies what the user changed in Settings, the sidebar's header, or by dragging a pane's
+    /// edge, and saves it. Returns whether there
     /// was anything, so that the caller projects the view again.
     pub(super) fn drain_settings(&mut self) -> bool {
         let changes = std::mem::take(&mut self.view.pending_settings);
@@ -55,6 +58,8 @@ impl AppHost {
                     self.settings.notifications_muted = muted;
                 }
                 SettingsChange::Locale(locale) => self.settings.locale = locale,
+                SettingsChange::SidebarWidth(width) => self.settings.sidebar_width = width,
+                SettingsChange::DmListWidth(width) => self.settings.dm_list_width = width,
             }
         }
         self.apply_settings();
@@ -101,11 +106,15 @@ mod tests {
         assert!(!dir.path().join(AppSettings::FILE_NAME).exists());
         change(&mut first, SettingsChange::NotificationsMuted(true));
         change(&mut first, SettingsChange::Locale(Some("es".to_owned())));
+        change(&mut first, SettingsChange::SidebarWidth(Some(311)));
+        change(&mut first, SettingsChange::DmListWidth(Some(205)));
         assert_eq!(
             AppSettings::load(dir.path())?,
             AppSettings {
                 notifications_muted: true,
                 locale: Some("es".to_owned()),
+                sidebar_width: Some(311),
+                dm_list_width: Some(205),
             }
         );
         drop(first);
@@ -120,6 +129,13 @@ mod tests {
             "es",
             "the user's choice wins"
         );
+        assert_eq!(second.view.sidebar_width, Some(311));
+        assert_eq!(second.view.dm_list_width, Some(205));
+
+        // Back to the default width leaves nothing in the file.
+        change(&mut second, SettingsChange::SidebarWidth(None));
+        let json = fs::read_to_string(dir.path().join(AppSettings::FILE_NAME))?;
+        assert!(!json.contains("sidebar_width") && json.contains("dm_list_width"));
         Ok(())
     }
 

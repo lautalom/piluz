@@ -829,7 +829,8 @@ pub(crate) fn action_button(p: &Palette, key: &'static str, label: &str, a11y: &
         )
 }
 
-pub(crate) fn banner(
+/// The box of a banner, without its text. `message` is its accessible name.
+fn banner_box(
     p: &Palette,
     key: &'static str,
     role: &'static str,
@@ -847,7 +848,6 @@ pub(crate) fn banner(
         .role(role)
         .label(message.to_owned())
         .w_full()
-        .flex_wrap()
         .min_h(30.0)
         .px(10.0)
         .py(4.0)
@@ -856,17 +856,26 @@ pub(crate) fn banner(
         .radius(6.0)
         .fill(fill)
         .border(1.0, border)
-        .child(
-            text(message.to_owned())
-                .key("text")
-                .font(SMALL)
-                .color(p.text)
-                .grow(1.0)
-                // Next to too little text, the button wraps onto a line of its own.
-                .min_w_frac(0.6)
-                .wrap_anywhere()
-                .a11y_hidden(),
-        )
+}
+
+pub(crate) fn banner(
+    p: &Palette,
+    key: &'static str,
+    role: &'static str,
+    message: &str,
+    danger: bool,
+) -> El {
+    banner_box(p, key, role, message, danger).flex_wrap().child(
+        text(message.to_owned())
+            .key("text")
+            .font(SMALL)
+            .color(p.text)
+            .grow(1.0)
+            // Next to too little text, the button wraps onto a line of its own.
+            .min_w_frac(0.6)
+            .wrap_anywhere()
+            .a11y_hidden(),
+    )
 }
 
 fn banners<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
@@ -936,36 +945,45 @@ pub(crate) fn write_error_banner<S: HasViewState>(p: &Palette, v: &PiluzViewStat
 
 /// A failed fetch with its Retry button. Shown only while connected: offline the button could
 /// do nothing, and the model fetches everything that failed again on the next connection.
-fn fetch_error<S: HasViewState>(
-    p: &Palette,
-    v: &PiluzViewState,
-    key: &'static str,
-    failed: bool,
-    message: &str,
-) -> Option<El> {
-    if !failed || v.status.connection != ConnectionState::Connected {
-        return None;
-    }
+fn shows_fetch_error(v: &PiluzViewState, failed: bool) -> bool {
+    failed && v.status.connection == ConnectionState::Connected
+}
+
+fn retry_fetches<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let retry = t!(v.tr(), "composer.retry");
-    Some(banner(p, key, "alert", message, true).child(
-        small_button(p, "retry", retry, retry, false).on_press(|s: &mut S| {
-            s.view_state_mut()
-                .pending_actions
-                .push(UiAction::RetryFailedFetches);
-        }),
-    ))
+    small_button(p, "retry", retry, retry, false).on_press(|s: &mut S| {
+        s.view_state_mut()
+            .pending_actions
+            .push(UiAction::RetryFailedFetches);
+    })
 }
 
 /// Says that messages of the open Conversation or feed did not load.
 pub(crate) fn load_error_banner<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
-    let message = t!(v.tr(), "fetch.messages_failed");
-    fetch_error::<S>(p, v, "load-error", v.conversation.load_failed, message)
+    shows_fetch_error(v, v.conversation.load_failed).then(|| {
+        let message = t!(v.tr(), "fetch.messages_failed");
+        banner(p, "load-error", "alert", message, true).child(retry_fetches::<S>(p, v))
+    })
 }
 
 /// Says that some Channel's Topic list did not load. Drawn in the sidebar.
 pub(crate) fn topics_error_banner<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
-    let message = t!(v.tr(), "fetch.topics_failed");
-    fetch_error::<S>(p, v, "topics-error", v.sidebar.topics_failed, message)
+    shows_fetch_error(v, v.sidebar.topics_failed).then(|| {
+        let message = t!(v.tr(), "fetch.topics_failed");
+        banner_box(p, "topics-error", "alert", message, true)
+            .help(message)
+            .child(
+                text(message)
+                    .key("text")
+                    .font(SMALL)
+                    .color(p.text)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate()
+                    .a11y_hidden(),
+            )
+            .child(retry_fetches::<S>(p, v).shrink_by(0.0))
+    })
 }
 
 /// Why the Organization on screen needs a new sign-in, if it does.

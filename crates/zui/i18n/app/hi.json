@@ -37,6 +37,7 @@
   "sidebar.mute_channel": "चैनल म्यूट करें",
   "sidebar.unmute_channel": "चैनल अनम्यूट करें",
   "sidebar.browse_channels": "चैनल देखें",
+  "sidebar.resize": "साइडबार की चौड़ाई बदलें",
 
   "view.inbox": "इनबॉक्स",
   "view.unread": "अपठित",
@@ -165,6 +166,7 @@
   "dm_inbox.all": "सभी",
   "dm_inbox.filter": "केवल अपठित दिखाएँ",
   "dm_inbox.back": "इनबॉक्स पर वापस जाएँ",
+  "dm_inbox.resize": "डायरेक्ट मैसेज सूची की चौड़ाई बदलें",
   "time.now": "अभी",
   "time.minutes": "{count} मि॰",
   "time.hours": "{count} घं॰",

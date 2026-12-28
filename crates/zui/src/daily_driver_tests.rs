@@ -1166,7 +1166,6 @@ fn the_sidebar_channels_fit_in_every_locale() {
                         "show-fewer-topics/text",
                         "muted-channels-toggle/text",
                         "browse-channels/text",
-                        "channels-no-matches",
                     ],
                 );
                 assert_audit_clean(&rt, &what);

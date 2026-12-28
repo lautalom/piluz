@@ -13,14 +13,13 @@ use zmodel::{ActiveView, ConversationKey, UiAction};
 use crate::channel_browser::channel_browser;
 use crate::channel_list::{channel_menu, channels_section};
 use crate::composer::{self, ComposerMode, EmojiPickerTarget, action_button, focus_body};
-use crate::dm_inbox::{
-    beside_width, dm_inbox, header_button, person_name, presence_dot, with_presence,
-};
+use crate::dm_inbox::{dm_inbox, header_button, person_name, presence_dot, with_presence};
 use crate::dm_picker;
 use crate::i18n::{Tr, t};
 use crate::icons::{COPY, PANEL, PENCIL, QUOTE, REACT, STAR, STAR_FILLED, TRASH};
 use crate::login::login_view;
 use crate::org_switcher::{TRIGGER, org_switcher, switcher_trigger};
+use crate::pane_resize::sidebar_divider;
 use crate::render_doc::{decode_unicode_emoji, render_doc};
 use crate::settings::{
     HEADER_BUTTON, icon_button, mute_button, notifications_button, settings_button, settings_dialog,
@@ -67,17 +66,15 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
     } else if narrow && sidebar_shown {
         panes.child(sidebar::<S>(&p, v, touch).w(SIDEBAR_WIDTH).grow(1.0))
     } else {
-        let main_width = width - beside_width(sidebar_shown);
+        let main_width = v.main_width_in(width, sidebar_shown);
         panes
-            .children(sidebar_shown.then(|| sidebar::<S>(&p, v, touch).w(SIDEBAR_WIDTH - 1.0)))
-            // Not a border of the sidebar, whose rows would paint over it.
             .children(sidebar_shown.then(|| {
-                el().key("sidebar-divider")
-                    .w(1.0)
-                    .h_full()
+                sidebar::<S>(&p, v, touch)
+                    .w(v.sidebar_width_in(width) - 1.0)
                     .shrink_by(0.0)
-                    .fill(p.hairline)
             }))
+            // Not a border of the sidebar, whose rows would paint over it.
+            .children(sidebar_shown.then(|| sidebar_divider::<S>(&p, v, width)))
             .child(match &v.active_view {
                 Some(ActiveView::Inbox { .. }) => {
                     dm_inbox::<S>(&p, v, main_width, sidebar_shown, touch)
@@ -284,6 +281,7 @@ pub(crate) fn section_label(p: &Palette, key: &'static str, label: &'static str)
         .pl(16.0)
         .pt(18.0)
         .pb(4.0)
+        .truncate()
 }
 
 /// Grey bars standing in for rows that load once an Organization is connected.
@@ -310,6 +308,7 @@ pub(crate) fn skeleton_rows(p: &Palette, prefix: &'static str, widths: &[f32]) -
         .collect()
 }
 
+/// Says that a sidebar list has no rows. The tooltip has all of it when the sidebar is too narrow.
 pub(crate) fn empty_label(p: &Palette, key: &'static str, label: &'static str) -> El {
     text(label)
         .key(key)
@@ -317,6 +316,8 @@ pub(crate) fn empty_label(p: &Palette, key: &'static str, label: &'static str) -
         .color(p.text_faint)
         .px(16.0)
         .py(6.0)
+        .truncate()
+        .help(label)
 }
 
 /// The unread count at the end of a sidebar or Inbox row. The row's accessible name carries

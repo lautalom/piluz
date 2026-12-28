@@ -17,14 +17,15 @@ use crate::composer::{self, ComposerMode, action_button};
 use crate::dm_picker::{self, DmPickerUser};
 use crate::fold::{NameMatch, SearchQuery};
 use crate::i18n::{Tr, t};
+use crate::pane_resize::dm_list_divider;
 use crate::shortcuts;
 use crate::state::{
     DM_INBOX_PAGE, DM_INBOX_PEOPLE_CAP, DM_INBOX_RECENT_AVATAR_CAP, DmRow, HasViewState, PersonRow,
     PiluzViewState, SIDEBAR_PEOPLE_CAP, group_initials, initials, only_person,
 };
 use crate::theme::{
-    self, BODY, BODY_STRONG, DM_LIST_WIDTH, DM_SPLIT_MIN_WIDTH, HEADER_HEIGHT, HEADING, Palette,
-    SECTION, SIDEBAR_WIDTH, SMALL, TITLE,
+    self, BODY, BODY_STRONG, DM_SPLIT_MIN_WIDTH, HEADER_HEIGHT, HEADING, Palette, SECTION, SMALL,
+    TITLE,
 };
 use crate::view::{
     badge_count, civil_time, current_unix_secs, empty_state, go_to_conversation, message_list,
@@ -451,7 +452,16 @@ impl PiluzViewState {
     /// Whether the list and the thread fit side by side, as of the last layout.
     pub(crate) fn dm_inbox_is_split(&self) -> bool {
         let sidebar_shown = self.sidebar_open.unwrap_or(!self.narrow_window);
-        is_split(self.window_width - beside_width(sidebar_shown))
+        is_split(self.main_width_in(self.window_width, sidebar_shown))
+    }
+
+    /// What the sidebar leaves of a window `window_width` wide.
+    pub(crate) fn main_width_in(&self, window_width: f32, sidebar_shown: bool) -> f32 {
+        if sidebar_shown {
+            window_width - self.sidebar_width_in(window_width)
+        } else {
+            window_width
+        }
     }
 
     /// Empties the Inbox's search.
@@ -471,11 +481,6 @@ enum ListItem<'a> {
     MoreDms,
     PeopleHeading,
     Person(&'a PersonRow),
-}
-
-/// What the sidebar takes from the window's width.
-pub(crate) fn beside_width(sidebar_shown: bool) -> f32 {
-    if sidebar_shown { SIDEBAR_WIDTH } else { 0.0 }
 }
 
 fn is_split(main_width: f32) -> bool {
@@ -956,7 +961,8 @@ fn list_item<S: HasViewState>(s: &S, i: usize, now_secs: i64) -> El {
                 .font(BODY)
                 .color(p.text_muted)
                 .w_full()
-                .wrap()
+                .truncate()
+                .help(why)
                 .px(12.0)
                 .py(14.0)
         }
@@ -1286,7 +1292,7 @@ pub(crate) fn dm_inbox<S: HasViewState>(
     let list = if split {
         Some(
             dm_list_pane::<S>(p, v, sidebar_shown)
-                .w(DM_LIST_WIDTH - 1.0)
+                .w(v.dm_list_width_in(main_width) - 1.0)
                 .shrink_by(0.0),
         )
     } else if show_thread {
@@ -1309,12 +1315,6 @@ pub(crate) fn dm_inbox<S: HasViewState>(
         .fill(p.content)
         .children(list)
         // Not a border of the list, whose rows would paint over it.
-        .children(split.then(|| {
-            el().key("divider")
-                .w(1.0)
-                .h_full()
-                .shrink_by(0.0)
-                .fill(p.hairline)
-        }))
+        .children(split.then(|| dm_list_divider::<S>(p, v, main_width)))
         .children(show_thread.then(|| dm_thread_pane::<S>(p, v, split, sidebar_shown, touch)))
 }

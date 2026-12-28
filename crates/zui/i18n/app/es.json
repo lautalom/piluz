@@ -37,6 +37,7 @@
   "sidebar.mute_channel": "Silenciar canal",
   "sidebar.unmute_channel": "Reactivar canal",
   "sidebar.browse_channels": "Explorar canales",
+  "sidebar.resize": "Cambiar el ancho de la barra lateral",
 
   "view.inbox": "Bandeja de entrada",
   "view.unread": "No leídos",
@@ -165,6 +166,7 @@
   "dm_inbox.all": "Todos",
   "dm_inbox.filter": "Mostrar solo los no leídos",
   "dm_inbox.back": "Volver a la bandeja de entrada",
+  "dm_inbox.resize": "Cambiar el ancho de la lista de mensajes directos",
   "time.now": "ahora",
   "time.minutes": "{count} min",
   "time.hours": "{count} h",

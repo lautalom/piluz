@@ -37,6 +37,7 @@
   "sidebar.mute_channel": "Kanalı sessize al",
   "sidebar.unmute_channel": "Kanalın sesini aç",
   "sidebar.browse_channels": "Kanallara göz at",
+  "sidebar.resize": "Kenar çubuğunu yeniden boyutlandır",
 
   "view.inbox": "Gelen kutusu",
   "view.unread": "Okunmamış",
@@ -165,6 +166,7 @@
   "dm_inbox.all": "Tümü",
   "dm_inbox.filter": "Yalnızca okunmamışları göster",
   "dm_inbox.back": "Gelen kutusuna dön",
+  "dm_inbox.resize": "Doğrudan mesaj listesini yeniden boyutlandır",
   "time.now": "şimdi",
   "time.minutes": "{count} dk",
   "time.hours": "{count} sa",

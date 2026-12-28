@@ -37,6 +37,7 @@
   "sidebar.mute_channel": "将频道静音",
   "sidebar.unmute_channel": "取消频道静音",
   "sidebar.browse_channels": "浏览频道",
+  "sidebar.resize": "调整侧边栏宽度",
 
   "view.inbox": "收件箱",
   "view.unread": "未读",
@@ -165,6 +166,7 @@
   "dm_inbox.all": "全部",
   "dm_inbox.filter": "仅显示未读",
   "dm_inbox.back": "返回收件箱",
+  "dm_inbox.resize": "调整私信列表宽度",
   "time.now": "刚刚",
   "time.minutes": "{count}分钟",
   "time.hours": "{count}小时",
