@@ -1,11 +1,13 @@
 # Piluz agent notes
 
-Run `scripts/ci-local.sh` before pushing. It runs the same checks as `.github/workflows/ci.yml`:
+Run `scripts/ci-local.sh` before pushing. It runs these checks from `.github/workflows/ci.yml` on this machine:
 
 - `python3 scripts/check_rune_pins.py`
 - `python3 scripts/check_i18n.py`
 - `python3 scripts/check_site.py`
 - `bash -n scripts/*.sh`
+- YAML parse of `.github/workflows/*.yml` (skipped with a message without PyYAML)
+- `appstreamcli validate --no-net` on the Linux metainfo (skipped with a message without `appstreamcli`)
 - `cargo metadata --locked --format-version 1 >/dev/null`
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`
@@ -13,6 +15,8 @@ Run `scripts/ci-local.sh` before pushing. It runs the same checks as `.github/wo
 - `cargo test --locked -p app --test redaction`
 - Dependency DAG checks (`zui` must not reach `reqwest`, `tokio`, `rusqlite`, `zsync`, or `zstore`; `zapi` must not reach `rune*` or `rusqlite`)
 - Headless `--snap` checks with `--features scenes`
+
+CI also builds and packages releases and runs on Linux, macOS and Windows, which the script does not. CI runs the tests, except `self_update`, with `cargo nextest` in two shards (`zui` and the rest) with the overrides in `.config/nextest.toml`; the script uses `cargo test`.
 
 ## Lint rules that break CI
 
