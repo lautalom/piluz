@@ -328,5 +328,7 @@
   "login.sso_method": "Entrar com {name}",
   "login.sso_waiting": "Aguardando {name} concluir no navegador. Quando o Piluz abrir novamente, você pode fechar essa aba.",
   "login.sso_cancel": "Cancelar login pelo navegador",
-  "login.api_key_title": "Ou entre com uma chave de API"
+  "login.api_key_title": "Ou entre com uma chave de API",
+  "notification.reply": "Responder",
+  "notification.reply_failed": "Não foi possível enviar a sua resposta."
 }

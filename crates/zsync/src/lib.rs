@@ -149,7 +149,8 @@ impl Default for SyncConfig {
 /// `FetchRecentDms`, `MarkFlagsForNarrow`, and `UpdateUserTopic` also leave out narrow operands and
 /// Topic names, printing lengths instead, as `SubscribeChannel` and `UnsubscribeChannel` do for the
 /// Channel name. Other commands print their `ConversationKey` or
-/// `DraftKey`, which name the Topic, and `FetchHistory` prints its query.
+/// `DraftKey`, which name the Topic, and `FetchHistory` prints its query. `SendReply` prints only
+/// the length of the message.
 #[derive(Clone, PartialEq)]
 pub enum SyncCommand {
     /// `GET /messages` for a Conversation. Reports [`SyncSignal::HistoryLoaded`] or
@@ -185,6 +186,13 @@ pub enum SyncCommand {
     /// `POST /messages`. Reports [`SyncSignal::SendFinished`] with the same `key`.
     Send {
         key: DraftKey,
+        request: SendMessageRequest,
+    },
+    /// `POST /messages` for text that is in no Draft, such as a reply typed into a notification.
+    /// Reports [`SyncSignal::ReplyFinished`] with the same `conversation`. A separate command,
+    /// because the result of a [`SyncCommand::Send`] clears or restores the Draft of its `key`.
+    SendReply {
+        conversation: ConversationKey,
         request: SendMessageRequest,
     },
     /// `GET /messages/{id}` for the Markdown source. Reports
@@ -335,6 +343,9 @@ impl fmt::Debug for SyncCommand {
                 f.debug_struct("FetchPublicMedia").finish_non_exhaustive()
             }
             Self::Send { key, request } => zsync_dbg_struct!(f, Send, exhaustive, key, request),
+            Self::SendReply { request, .. } => {
+                zsync_dbg_struct!(f, SendReply, non_exhaustive, request => "content_len": request.content.len())
+            }
             Self::FetchRawMessage { message_id } => {
                 zsync_dbg_struct!(f, FetchRawMessage, exhaustive, message_id)
             }
@@ -569,6 +580,11 @@ pub enum SyncSignal {
         key: DraftKey,
         result: Result<MessageId, String>,
     },
+    /// The result of [`SyncCommand::SendReply`]: the new message's ID.
+    ReplyFinished {
+        conversation: ConversationKey,
+        result: Result<MessageId, String>,
+    },
     /// The result of [`SyncCommand::FetchRawMessage`]: the message's Markdown source.
     RawMessageLoaded {
         message_id: MessageId,
@@ -713,6 +729,9 @@ impl fmt::Debug for SyncSignal {
             }
             Self::SendFinished { key, result } => {
                 zsync_dbg_struct!(f, SendFinished, exhaustive, key, result)
+            }
+            Self::ReplyFinished { result, .. } => {
+                zsync_dbg_struct!(f, ReplyFinished, non_exhaustive, result)
             }
             Self::RawMessageLoaded { message_id, result } => {
                 zsync_dbg_struct!(f, RawMessageLoaded, exhaustive, message_id, result => "raw_content_len": redacted_len_result(result))
@@ -1299,6 +1318,10 @@ fn failure(command: &SyncCommand, error: &str) -> Option<SyncSignal> {
             key: key.clone(),
             result: Err(err()),
         },
+        SyncCommand::SendReply { conversation, .. } => SyncSignal::ReplyFinished {
+            conversation: conversation.clone(),
+            result: Err(err()),
+        },
         SyncCommand::FetchRawMessage { message_id } => SyncSignal::RawMessageLoaded {
             message_id: *message_id,
             result: Err(err()),
@@ -1549,6 +1572,20 @@ async fn run_write(
                 .map(|resp| MessageId(resp.id))
                 .map_err(write_err);
             SyncSignal::SendFinished { key, result }
+        }
+        SyncCommand::SendReply {
+            conversation,
+            request,
+        } => {
+            let result = client
+                .send_message(&request)
+                .await
+                .map(|resp| MessageId(resp.id))
+                .map_err(write_err);
+            SyncSignal::ReplyFinished {
+                conversation,
+                result,
+            }
         }
         SyncCommand::FetchRawMessage { message_id } => {
             let result = client
@@ -1879,6 +1916,7 @@ impl Loop {
                 &mut self.star_writes
             }
             SyncCommand::Send { .. }
+            | SyncCommand::SendReply { .. }
             | SyncCommand::FetchRawMessage { .. }
             | SyncCommand::EditMessage { .. }
             | SyncCommand::DeleteMessage { .. }

@@ -1,9 +1,10 @@
-//! System notifications through `rune-notify`, plus the `piluz://` conversation links that
-//! notification clicks carry back to the app.
+//! System notifications through `rune-notify`, or on Linux straight through D-Bus when the
+//! notification server has a reply box, plus the `piluz://` conversation links that notification
+//! clicks and replies carry back to the app.
 //!
-//! Nothing in this module logs a notification's title, body, tag, or deep link, or the payload of
-//! a click. Deep links name an Account and a topic, so [`DeepLinkTarget`]'s `Debug` output
-//! redacts both.
+//! Nothing in this module logs a notification's title, body, tag, or deep link, the payload of a
+//! click, or the text of a reply. Deep links name an Account and a topic, so [`DeepLinkTarget`]'s
+//! `Debug` output redacts both.
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,6 +13,9 @@ use std::sync::{Arc, Mutex, Once};
 use rune_notify::{Click, Identity, Notification};
 
 use crate::{NotificationRequest, Notifier, PlatformError};
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 /// Reverse-DNS id Piluz registers as its notification identity and Linux desktop entry
 /// (`app.piluz.client.desktop`).
@@ -30,6 +34,9 @@ static NEXT_UNTAGGED_ID: AtomicU64 = AtomicU64::new(1);
 
 type AvailableFn = dyn Fn() -> bool + Send + Sync;
 type PostFn = dyn Fn(&Notification) -> bool + Send + Sync;
+type ClickFn = dyn Fn(String) + Send + Sync;
+#[cfg(target_os = "linux")]
+type ReplyFn = dyn Fn(NotificationReply) + Send + Sync;
 
 /// [`Notifier`] over `rune-notify`: `UNUserNotificationCenter` on macOS, toasts on Windows, and
 /// `org.freedesktop.Notifications` on Linux.
@@ -84,13 +91,15 @@ impl Notifier for RuneNotifier {
 }
 
 /// Maps a request onto a `rune-notify` notification. The tag becomes the notification id so a
-/// newer notification for the same Conversation replaces the older one.
+/// newer notification for the same Conversation replaces the older one. The reply label is unused,
+/// because this backend shows no reply box.
 fn build_notification(req: NotificationRequest) -> Notification {
     let NotificationRequest {
         title,
         body,
         deep_link,
         tag,
+        reply_label: _,
     } = req;
     let id = tag.filter(|t| !t.is_empty()).unwrap_or_else(|| {
         let n = NEXT_UNTAGGED_ID.fetch_add(1, Ordering::Relaxed);
@@ -112,11 +121,43 @@ fn click_deep_link(click: &Click) -> Option<String> {
 /// a link are dropped. `f` may run on any thread, so it should only hand the link to the UI loop.
 /// Installing a new handler replaces the previous one.
 pub fn install_click_handler(f: impl Fn(String) + Send + Sync + 'static) {
+    let f: Arc<ClickFn> = Arc::new(f);
+    #[cfg(target_os = "linux")]
+    linux::set_click_handler(Arc::clone(&f));
     rune_notify::on_click(move |click| {
         if let Some(link) = click_deep_link(&click) {
             f(link);
         }
     });
+}
+
+/// A reply typed into a notification.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NotificationReply {
+    /// The `piluz://` link of the notification, which names the Conversation to reply in.
+    pub deep_link: String,
+    /// The text as typed, which may be blank.
+    pub text: String,
+}
+
+impl fmt::Debug for NotificationReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NotificationReply")
+            .field("deep_link", &"[REDACTED]")
+            .field("text", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Calls `f` with every reply typed into a Piluz notification. Only Linux notification servers
+/// with the `inline-reply` capability offer a reply box, so on other systems `f` is never called.
+/// `f` may run on any thread, so it should only hand the reply to the UI loop. Installing a new
+/// handler replaces the previous one.
+pub fn install_reply_handler(f: impl Fn(NotificationReply) + Send + Sync + 'static) {
+    #[cfg(target_os = "linux")]
+    linux::set_reply_handler(Arc::new(f));
+    #[cfg(not(target_os = "linux"))]
+    drop(f);
 }
 
 /// Whether a Piluz window is in front and focused. Always false on Linux at the pinned Rune
@@ -199,9 +240,17 @@ impl Notifier for MemoryNotifier {
     }
 }
 
-/// The notifier the app uses: system notifications via Rune.
+/// The notifier the app uses: system notifications via Rune. On Linux outside Flatpak,
+/// notifications of a Conversation get a reply box when the notification server has the
+/// `inline-reply` capability. Finding that out does not block. Headless runs must use
+/// [`MemoryNotifier`] instead, because this connects to the session bus.
 pub fn default_notifier() -> Box<dyn Notifier> {
-    Box::new(RuneNotifier::system())
+    let rune = RuneNotifier::system();
+    #[cfg(target_os = "linux")]
+    let notifier = linux::with_inline_reply(rune, linux::sandboxed(), linux::session_bus());
+    #[cfg(not(target_os = "linux"))]
+    let notifier = Box::new(rune);
+    notifier
 }
 
 /// The Conversation a `piluz://` link opens.
@@ -415,6 +464,7 @@ mod tests {
             body: "secret-body".into(),
             deep_link: deep_link.map(str::to_owned),
             tag: tag.map(str::to_owned),
+            reply_label: None,
         }
     }
 
@@ -571,8 +621,21 @@ mod tests {
         // test thread.
         #[cfg(target_os = "linux")]
         let _ = app_focused();
-        let boxed = default_notifier();
-        let _ = boxed.is_available();
+        // On Linux this would start the D-Bus backend on the session bus. `linux::tests` cover it
+        // on a bus of their own.
+        #[cfg(not(target_os = "linux"))]
+        let _ = default_notifier().is_available();
+    }
+
+    #[test]
+    fn notification_reply_debug_is_redacted() {
+        let reply = NotificationReply {
+            deep_link: "piluz://conversation/acct-secret/dm/1".into(),
+            text: "text-secret".into(),
+        };
+        let shown = format!("{reply:?} {reply:#?}");
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(!shown.contains("piluz://"), "{shown}");
     }
 
     #[test]

@@ -328,5 +328,7 @@
   "login.sso_method": "使用 {name} 登录",
   "login.sso_waiting": "正在等待 {name} 在浏览器中完成登录。Piluz 再次打开后，你就可以关闭那个标签页。",
   "login.sso_cancel": "取消浏览器登录",
-  "login.api_key_title": "或使用 API 密钥登录"
+  "login.api_key_title": "或使用 API 密钥登录",
+  "notification.reply": "回复",
+  "notification.reply_failed": "无法发送你的回复。"
 }

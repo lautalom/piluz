@@ -328,5 +328,7 @@
   "login.sso_method": "Aanmelden met {name}",
   "login.sso_waiting": "Wachten tot {name} klaar is in je browser. Zodra Piluz weer opent, kun je dat tabblad sluiten.",
   "login.sso_cancel": "Annuleren: aanmelden via browser",
-  "login.api_key_title": "Of meld je aan met een API-sleutel"
+  "login.api_key_title": "Of meld je aan met een API-sleutel",
+  "notification.reply": "Antwoorden",
+  "notification.reply_failed": "Je antwoord kon niet worden verzonden."
 }

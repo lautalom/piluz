@@ -23,7 +23,7 @@ Gaps in `anomalyco/rune` at pinned commit `f89a243c4c26616d73d5c2773ac441ced71c4
 - What we needed: M4 native notifications with inline reply and click-to-focus on Linux and macOS.
 - What is missing: `rune-notify` on Linux (`org.freedesktop.Notifications` / XDG portal) exposes no reply text box, and notification clicks arrive only while the posting process is running. On macOS, `UNUserNotificationCenter` reports `available` only inside a bundled `.app` with a bundle identifier (unbundled `cargo run` binaries show no notifications).
 - Source: `crates/rune-notify/src/lib.rs` at `f89a243c` ([docs/ground-truth.md §1.7](ground-truth.md#17-platform-glue)).
-- Workaround: use `rune-notify` behind `zplatform::Notifier` for M4 with click-to-focus on Linux and bundled `.app` notifications on macOS. Defer custom Linux D-Bus inline reply past M4 (listed in [docs/roadmap.md](roadmap.md)).
+- Workaround: use `rune-notify` behind `zplatform::Notifier` for click-to-focus on Linux and bundled `.app` notifications on macOS. For the reply box on Linux, `crates/zplatform/src/notify/linux.rs` calls `org.freedesktop.Notifications` itself through `rune-dbus`, while the server lists `inline-reply` in `GetCapabilities`. `rune-notify` still shows the notification on every other server, in Flatpak (the portal has no reply box), and without a session bus. A reply arrives only while Piluz runs.
 - Upstream status: draft candidate after M4 notification testing.
 
 ## Gap 4: Unverified live keychain backends on macOS and Linux

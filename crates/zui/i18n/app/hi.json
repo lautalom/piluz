@@ -328,5 +328,7 @@
   "login.sso_method": "{name} से साइन इन करें",
   "login.sso_waiting": "ब्राउज़र में {name} के पूरा होने की प्रतीक्षा हो रही है। Piluz फिर से खुलने के बाद आप वह टैब बंद कर सकते हैं।",
   "login.sso_cancel": "रद्द करें (ब्राउज़र साइन-इन)",
-  "login.api_key_title": "या API कुंजी से साइन इन करें"
+  "login.api_key_title": "या API कुंजी से साइन इन करें",
+  "notification.reply": "जवाब दें",
+  "notification.reply_failed": "आपका जवाब भेजा नहीं जा सका।"
 }

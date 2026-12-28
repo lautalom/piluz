@@ -21,7 +21,7 @@ pub use pages::HistoryPage;
 pub use reduce::{
     ALL_ORGS_SEARCH_LIMIT, CachedMessagesLoaded, ConnectionChanged, DraftLoaded, Effect,
     HISTORY_PAGE, HistoryLoaded, LocalMessageUpdate, ModelInput, QueueReset, SendFinished,
-    SidebarChange, TopicsLoaded, UiAction, reduce,
+    SidebarChange, TopicsLoaded, UiAction, reduce, reply_request,
 };
 pub use state::{
     AccountState, ActiveView, AppState, AvatarError, AvatarUpdateState, ChannelSummary,

@@ -10,9 +10,9 @@ use std::sync::Arc;
 use app::{AppHost, RuneUrlSchemeController, UPDATE_CHANNEL};
 use rune::{App, AppSpec, Chrome, ColorScheme, Tx, Waker};
 
-/// Wires math to the window, then starts sync, image decoding, notification clicks,
-/// `piluz://` registration, and the update checks, except in scripted scenes and headless runs
-/// (`--snap`), which stay off the network, out of the keychain, and away from the OS's link
+/// Wires math to the window, then starts sync, image decoding, notification clicks and
+/// replies, `piluz://` registration, and the update checks, except in scripted scenes and headless
+/// runs (`--snap`), which stay off the network, out of the keychain, and away from the OS's link
 /// handlers.
 fn setup(host: &mut AppHost, waker: Waker) {
     // Before the early return, so an offline `--scene m4-daily` still renders math.
@@ -22,6 +22,7 @@ fn setup(host: &mut AppHost, waker: Waker) {
     }
     host.start_runtime(Some(waker));
     host.install_notification_click_handler();
+    host.install_notification_reply_handler();
     host.start_url_schemes();
     host.configure_updater_from_build();
     host.start_update_checks();

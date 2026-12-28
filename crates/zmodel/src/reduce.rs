@@ -3166,6 +3166,35 @@ fn destination(acct: &AccountState, conv: &ConversationKey) -> Option<MessageDes
     }
 }
 
+/// The request that sends `text`, without the whitespace around it, to `conv` with no Draft
+/// involved, as a reply typed into a notification. `None` when the text is blank, the Account is
+/// not connected (sends are online-only, ADR 0003), or it does not know the Channel.
+pub fn reply_request(
+    acct: &AccountState,
+    conv: &ConversationKey,
+    text: &str,
+) -> Option<SendMessageRequest> {
+    let content = text.trim();
+    let known = match conv {
+        ConversationKey::ChannelTopic { channel_id, .. } => acct.channels.contains_key(channel_id),
+        ConversationKey::DirectMessage(users) => !users.is_empty(),
+    };
+    if content.is_empty() || acct.connection != ConnectionState::Connected || !known {
+        return None;
+    }
+    Some(new_message(destination(acct, conv)?, content.to_owned()))
+}
+
+fn new_message(to: MessageDestination, content: String) -> SendMessageRequest {
+    SendMessageRequest {
+        to,
+        content,
+        queue_id: None,
+        local_id: None,
+        read_by_sender: Some(true),
+    }
+}
+
 fn set_typing(acct: &AccountState, conv: &ConversationKey, op: TypingOp, fx: &mut Vec<Effect>) {
     if let Some(to) = destination(acct, conv) {
         fx.push(Effect::SetTyping {
@@ -3285,13 +3314,7 @@ fn send_draft(acct: &mut AccountState, key: DraftKey, fx: &mut Vec<Effect>) {
     fx.push(Effect::SendMessage {
         account: acct.id.clone(),
         key,
-        request: SendMessageRequest {
-            to,
-            content,
-            queue_id: None,
-            local_id: None,
-            read_by_sender: Some(true),
-        },
+        request: new_message(to, content),
     });
     if acct
         .outgoing_typing
@@ -5778,6 +5801,48 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_reply_request_needs_text_a_connection_and_a_known_channel() {
+        let mut acct = AccountState::new(AccountId("acct".to_owned()), "https://zune.test");
+        acct.user_id = Some(UserId(1));
+        acct.connection = ConnectionState::Connected;
+        let dm = ConversationKey::direct_message([UserId(1), UserId(2), UserId(3)]);
+        let to = |acct: &AccountState, conv: &ConversationKey, text: &str| {
+            reply_request(acct, conv, text).map(|r| (r.to, r.content))
+        };
+        let direct = MessageDestination::Direct {
+            user_ids: vec![2, 3],
+        };
+        let text = "two\n  lines".to_owned();
+        assert_eq!(
+            to(&acct, &dm, " \ntwo\n  lines\t"),
+            Some((direct, text.clone()))
+        );
+        assert_eq!(to(&acct, &dm, " \n\t"), None);
+
+        assert_eq!(to(&acct, &release(), &text), None, "unknown Channel");
+        acct.channels.insert(
+            ChannelId(9),
+            ChannelSummary {
+                id: ChannelId(9),
+                name: "releases".to_owned(),
+                subscribed: true,
+                muted: false,
+                pinned: false,
+                color: None,
+                description: String::new(),
+                invite_only: false,
+            },
+        );
+        assert_eq!(
+            to(&acct, &release(), &text),
+            Some((release_dest(), text.clone()))
+        );
+        acct.connection = ConnectionState::Connecting;
+        assert_eq!(to(&acct, &release(), &text), None);
+        assert_eq!(to(&acct, &dm, &text), None);
     }
 
     #[test]

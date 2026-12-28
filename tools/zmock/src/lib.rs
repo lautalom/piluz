@@ -236,14 +236,22 @@ impl MockServer {
 
     /// Queues a fault for the next request, whatever its path.
     pub fn push_fault(&self, fault: Fault) {
-        self.shared.lock().push_rule(None, fault);
+        self.shared.lock().push_rule(None, None, fault);
     }
 
     /// Queues a fault for the next request whose path starts with `path_prefix`.
     pub fn push_fault_for(&self, path_prefix: &str, fault: Fault) {
         self.shared
             .lock()
-            .push_rule(Some(path_prefix.to_owned()), fault);
+            .push_rule(None, Some(path_prefix.to_owned()), fault);
+    }
+
+    /// Queues a fault for the next `method` request whose path starts with `path_prefix`, for a
+    /// path that other requests in flight may use too, as `/messages` does for history and sends.
+    pub fn push_fault_for_method(&self, method: &'static str, path_prefix: &str, fault: Fault) {
+        self.shared
+            .lock()
+            .push_rule(Some(method), Some(path_prefix.to_owned()), fault);
     }
 
     pub fn clear_faults(&self) {

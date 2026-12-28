@@ -328,5 +328,7 @@
   "login.sso_method": "Accedi con {name}",
   "login.sso_waiting": "In attesa che {name} completi l’accesso nel browser. Quando Piluz si riapre, puoi chiudere quella scheda.",
   "login.sso_cancel": "Annulla accesso nel browser",
-  "login.api_key_title": "Oppure accedi con una chiave API"
+  "login.api_key_title": "Oppure accedi con una chiave API",
+  "notification.reply": "Rispondi",
+  "notification.reply_failed": "Impossibile inviare la risposta."
 }

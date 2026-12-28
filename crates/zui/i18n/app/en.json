@@ -328,5 +328,7 @@
   "login.sso_method": "Sign in with {name}",
   "login.sso_waiting": "Waiting for {name} to finish in your browser. Once Piluz opens again, you can close that tab.",
   "login.sso_cancel": "Cancel browser sign-in",
-  "login.api_key_title": "Or sign in with an API key"
+  "login.api_key_title": "Or sign in with an API key",
+  "notification.reply": "Reply",
+  "notification.reply_failed": "Your reply could not be sent."
 }
