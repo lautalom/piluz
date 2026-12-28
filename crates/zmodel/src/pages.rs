@@ -10,7 +10,7 @@ use std::fmt;
 
 use zapi::{DisplayRecipient, MessageDto, ReactionDto, SubmessageDto};
 
-use crate::{ChannelId, ConversationKey, MessageId};
+use crate::{AccountId, ChannelId, ConversationKey, MessageId};
 
 /// Events kept while pages are being fetched. Past this, the oldest fetch is given up: its page
 /// is still accepted, but events from before the kept ones are not replayed over it.
@@ -37,6 +37,9 @@ enum Target {
     Feed(u64),
     /// The newest Direct Messages of every Conversation.
     RecentDms,
+    /// The results of an all-Organizations search, by the Account that shows it and its
+    /// `all_org_generation`.
+    AllOrgSearch(AccountId, u64),
 }
 
 /// A change to messages, taken from an event. `Debug` prints IDs only.
@@ -119,6 +122,10 @@ impl PageFetches {
         self.begin(Target::RecentDms);
     }
 
+    pub fn begin_all_org_search(&mut self, viewer: &AccountId, generation: u64) {
+        self.begin(Target::AllOrgSearch(viewer.clone(), generation));
+    }
+
     fn begin(&mut self, target: Target) {
         let next = self.first + self.changes.len() as u64;
         self.in_flight.push((target, next));
@@ -153,6 +160,18 @@ impl PageFetches {
 
     pub fn finish_recent_dms(&mut self) -> Vec<LiveChange> {
         self.finish(&Target::RecentDms)
+    }
+
+    pub fn finish_all_org_search(
+        &mut self,
+        viewer: &AccountId,
+        generation: u64,
+    ) -> Vec<LiveChange> {
+        self.finish(&Target::AllOrgSearch(viewer.clone(), generation))
+    }
+
+    pub fn fail_all_org_search(&mut self, viewer: &AccountId, generation: u64) {
+        self.forget_last(&Target::AllOrgSearch(viewer.clone(), generation));
     }
 
     /// Ends the failed fetch of the newest Direct Messages.

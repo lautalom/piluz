@@ -1436,7 +1436,7 @@ fn conversation<S: HasViewState>(
         _ => message_list::<S>(v, touch),
     };
     let local_badge = v.is_feed_view().then(|| local_search_badge(p, v)).flatten();
-    let notes = if local_badge.is_some() {
+    let notes = if v.is_feed_view() {
         local_search_notes(p, v)
     } else {
         Vec::new()

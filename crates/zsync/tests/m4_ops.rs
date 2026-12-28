@@ -15,7 +15,7 @@ use zapi::{
     MessageDto, NarrowTerm, RegisterRequest, ZulipEvent,
 };
 use zmock::Fault;
-use zmodel::{AccountId, ActiveView, ChannelId, MessageId, VisibilityPolicy};
+use zmodel::{AccountId, ActiveView, AllOrgSearch, ChannelId, MessageId, VisibilityPolicy};
 use zsync::{SyncCommand, SyncSignal};
 
 const CHANNEL: u64 = 5;
@@ -214,6 +214,50 @@ async fn fetch_feed_loads_combined_starred_mentions_and_search() -> TestResult {
         assert_eq!(ids(&resp), vec![want.0], "{view:?}");
         assert!(resp.found_oldest && resp.found_newest, "{view:?}");
     }
+    h.finish().await
+}
+
+#[tokio::test]
+async fn an_all_organizations_search_comes_back_with_its_ticket() -> TestResult {
+    let h = Harness::connected().await?;
+    let id = h.post("walrus", "<p>swordfish</p>", &["read"]);
+    h.post("walrus", "<p>nothing</p>", &["read"]);
+    let search = |generation| AllOrgSearch {
+        viewer: AccountId("acct-elsewhere".to_owned()),
+        query: "swordfish topic:walrus".to_owned(),
+        generation,
+    };
+    let command = |generation| SyncCommand::FetchAllOrgSearch {
+        search: search(generation),
+        request: GetMessagesQuery::newest(
+            vec![NarrowTerm::topic("walrus"), NarrowTerm::search("swordfish")],
+            200,
+        ),
+    };
+    h.send(command(1))?;
+    let response = h
+        .wait_for("AllOrgSearchFetched", |s| match s {
+            SyncSignal::AllOrgSearchFetched {
+                search: s,
+                response,
+            } if *s == search(1) => Some(response.clone()),
+            _ => None,
+        })
+        .await?;
+    assert_eq!(ids(&response), vec![id.0]);
+
+    h.server
+        .push_fault_for("/api/v1/messages", Fault::Status(400));
+    h.send(command(2))?;
+    let error = h
+        .wait_for("AllOrgSearchFetchFailed", |s| match s {
+            SyncSignal::AllOrgSearchFetchFailed { search: s, error } if *s == search(2) => {
+                Some(error.clone())
+            }
+            _ => None,
+        })
+        .await?;
+    assert!(!error.is_empty() && !error.contains("swordfish"), "{error}");
     h.finish().await
 }
 

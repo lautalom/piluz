@@ -81,7 +81,7 @@ Each milestone ends with a runnable demo, full local test results, binary size r
 
 ### After M5
 
-- Cross-Organization search (done): the "All organizations" toggle on search results searches the SQLite FTS5 cache of every Account, merges the matches by time, and shows the newest 200. It finds cached messages only. Opening a result switches to its Organization. Asking every server, and applying operators such as `channel:` and `is:` to the caches, are still open.
+- Cross-Organization search (done): the "All organizations" toggle on search results searches the SQLite cache of every Account at once and asks the server of every connected one, merges the matches by time, and shows the newest 200. Channel and user names are looked up in each Organization. An Organization that is offline or whose server fails keeps its cached matches, under a badge that names it. Operators such as `channel:` and `is:` also apply to the caches, except those with an email address. Opening a result switches to its Organization.
 
 ## Performance budgets
 

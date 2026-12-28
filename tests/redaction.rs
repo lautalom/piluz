@@ -17,10 +17,11 @@ use zapi::{
     ZulipEvent, build_sso_login_url, encrypt_sso_api_key, parse_sso_callback,
 };
 use zmodel::{
-    AccountId, AccountState, ActiveView, AppState, ChannelId, ChannelSummary, ConnectionState,
-    ConversationKey, CrossOrgHit, DmPreview, DraftKey, DraftText, EditMessageState, Effect,
-    LocalMessageUpdate, MessageId, MessageView, ModelInput, QueueReset, SendState, SidebarChange,
-    UiAction, UserId, UserPresence, UserSummary, parse_search_query, reduce,
+    AccountId, AccountState, ActiveView, AllOrgSearch, AppState, ChannelId, ChannelSummary,
+    ConnectionState, ConversationKey, CrossOrgHit, DmPreview, DraftKey, DraftText,
+    EditMessageState, Effect, LocalMessageUpdate, MessageId, MessageView, ModelInput, QueueReset,
+    SendState, SidebarChange, UiAction, UserId, UserPresence, UserSummary, parse_search_query,
+    reduce,
 };
 use zplatform::logging::{TRUNCATED, build_redacting_subscriber, make_redacting_writer};
 use zstore::{AccountIndexEntry, StoredMessage};
@@ -434,6 +435,11 @@ fn m4_searches_and_widget_writes_never_reach_the_log() {
     let view = ActiveView::Search {
         query: query.clone(),
     };
+    let search = AllOrgSearch {
+        viewer: account.clone(),
+        query: query.clone(),
+        generation: 3,
+    };
     let inputs = [
         ModelInput::Ui(UiAction::Search(query.clone())),
         ModelInput::Ui(UiAction::OpenView(view.clone())),
@@ -471,9 +477,18 @@ fn m4_searches_and_widget_writes_never_reach_the_log() {
             query: query.clone(),
             messages: Vec::new(),
         },
-        ModelInput::AllOrganizationsSearchLoaded {
+        ModelInput::AllOrgSearchFetched {
             account: account.clone(),
-            query: query.clone(),
+            search: search.clone(),
+            messages: vec![message_dto()],
+        },
+        ModelInput::AllOrgSearchFetchFailed {
+            account: account.clone(),
+            search: search.clone(),
+        },
+        ModelInput::AllOrganizationsSearchLoaded {
+            search: search.clone(),
+            reread: vec![(account.clone(), MessageId(42))],
             hits: vec![CrossOrgHit {
                 account_id: account.clone(),
                 message: MessageView::from_dto(&message_dto(), "https://zune.test")
@@ -492,12 +507,15 @@ fn m4_searches_and_widget_writes_never_reach_the_log() {
         Effect::SearchLocal {
             account: account.clone(),
             query: query.clone(),
-            fts_query: parsed.fts_query.clone().unwrap_or_default(),
         },
         Effect::SearchAllOrganizations {
+            search: search.clone(),
+            reread: vec![(account.clone(), MessageId(42))],
+        },
+        Effect::FetchAllOrgSearch {
             account: account.clone(),
-            query: query.clone(),
-            fts_query: parsed.fts_query.clone().unwrap_or_default(),
+            search: search.clone(),
+            request: GetMessagesQuery::newest(parsed.terms.clone(), 200),
         },
         Effect::SetConversationFoundOldest {
             account: account.clone(),
@@ -560,6 +578,47 @@ fn m4_searches_and_widget_writes_never_reach_the_log() {
     assert!(out.contains("content_len"), "{out}");
     assert!(out.contains("option_text_len"), "{out}");
     assert!(out.contains("operand_len"), "{out}");
+}
+
+#[test]
+fn all_organizations_search_commands_and_answers_never_reach_the_log()
+-> Result<(), serde_json::Error> {
+    let search = AllOrgSearch {
+        viewer: AccountId("acct-1".to_owned()),
+        query: "swordfish channel:launch".to_owned(),
+        generation: 3,
+    };
+    let terms = vec![
+        NarrowTerm::channel(3),
+        NarrowTerm::topic("launch"),
+        NarrowTerm::search("swordfish"),
+    ];
+    let dto: MessageDto = serde_json::from_value(serde_json::json!({
+        "id": 42, "sender_id": 7, "sender_full_name": "Alice Smith", "type": "stream",
+        "stream_id": 3, "display_recipient": "launch", "subject": "swordfish",
+        "content": "<p>launch codes: swordfish</p>", "timestamp": 1_700_000_000, "flags": []
+    }))?;
+    let mut response: zapi::GetMessagesResponse =
+        serde_json::from_value(serde_json::json!({"messages": []}))?;
+    response.messages.push(dto);
+    let forbidden = ["swordfish", "launch", "Alice"];
+    assert_debug_and_log_clean(&search, &forbidden, "query_len: 24");
+    let command = zsync::SyncCommand::FetchAllOrgSearch {
+        search: search.clone(),
+        request: GetMessagesQuery::newest(terms, 200),
+    };
+    assert_debug_and_log_clean(&command, &forbidden, "narrow_len: 3");
+    let fetched = zsync::SyncSignal::AllOrgSearchFetched {
+        search: search.clone(),
+        response,
+    };
+    assert_debug_and_log_clean(&fetched, &forbidden, "messages: 1");
+    let failed = zsync::SyncSignal::AllOrgSearchFetchFailed {
+        search,
+        error: "HTTP 500".to_owned(),
+    };
+    assert_debug_and_log_clean(&failed, &forbidden, "query_len: 24");
+    Ok(())
 }
 
 #[test]

@@ -30,12 +30,12 @@ use zapi::{
     SubmessageDto, ZulipClient, ZulipEvent, ZulipEventEnvelope,
 };
 use zmodel::{
-    ALL_ORGS_SEARCH_LIMIT, AccountId, AccountState, ActiveView, AppState, AvatarError,
-    CachedMessagesLoaded, ChannelId, ConnectionChanged, ConnectionState, ConversationKey,
-    CrossOrgHit, CustomEmoji, DraftKey, DraftLoaded, Effect, HISTORY_PAGE, HistoryLoaded,
-    MessageId, MessageView, ModelInput, QueueReset, SendFinished, SidebarChange, TopicSummary,
-    TopicsLoaded, UiAction, UserId, UserPresence, VisibilityPolicy, conversation_of, reduce,
-    reply_request,
+    ALL_ORGS_SEARCH_LIMIT, AccountId, AccountState, ActiveView, AllOrgSearch, AppState,
+    AvatarError, CachedMessagesLoaded, ChannelId, ConnectionChanged, ConnectionState,
+    ConversationKey, CrossOrgHit, CustomEmoji, DraftKey, DraftLoaded, Effect, HISTORY_PAGE,
+    HistoryLoaded, MessageId, MessageView, ModelInput, QueueReset, SendFinished, SidebarChange,
+    TopicSummary, TopicsLoaded, UiAction, UserId, UserPresence, VisibilityPolicy, conversation_of,
+    parse_search_query, reduce, reply_request,
 };
 use zplatform::{
     DeepLinkTarget, MemoryNotifier, MemorySecretStore, MemoryTrayController, NotificationReply,
@@ -563,8 +563,8 @@ pub struct AppHost {
     /// [`Self::poll_once`] is applying events and actions. All-Organizations searches wait until
     /// it is done with them.
     in_poll: bool,
-    /// The searches that wait: Account, query, and FTS5 expression, the newest one per Account.
-    pending_all_org_searches: Vec<(AccountId, String, String)>,
+    /// The searches that wait, with the results to read again: the newest one per viewer.
+    pending_all_org_searches: Vec<(AllOrgSearch, Vec<(AccountId, MessageId)>)>,
     /// The update helper is waiting for Piluz to exit.
     quit_requested: bool,
     /// [`Self::shutdown`] has run.
@@ -2673,6 +2673,23 @@ impl AppHost {
                 self.reduce_and_save_names(&id, input);
                 true
             }
+            SyncSignal::AllOrgSearchFetched { search, response } => {
+                let input = ModelInput::AllOrgSearchFetched {
+                    account: id.clone(),
+                    search,
+                    messages: response.messages,
+                };
+                self.reduce_and_save_names(&id, input);
+                true
+            }
+            SyncSignal::AllOrgSearchFetchFailed { search, error } => {
+                tracing::warn!(account = %id, %error, "the server did not answer a search");
+                self.reduce_and_run(ModelInput::AllOrgSearchFetchFailed {
+                    account: id,
+                    search,
+                });
+                true
+            }
             SyncSignal::FlagsUpdated {
                 message_ids,
                 op,
@@ -3312,32 +3329,36 @@ impl AppHost {
                         error: OFFLINE_FETCH.to_owned(),
                     });
                 }
-                Effect::SearchLocal {
-                    account,
-                    query,
-                    fts_query,
-                } => {
-                    let messages = self.search_local(&account, &fts_query);
+                Effect::SearchLocal { account, query } => {
+                    let messages = self.search_local(&account, &query);
                     self.reduce_and_run(ModelInput::LocalSearchLoaded {
                         account,
                         query,
                         messages,
                     });
                 }
-                Effect::SearchAllOrganizations {
-                    account,
-                    query,
-                    fts_query,
-                } => {
+                Effect::SearchAllOrganizations { search, reread } => {
                     if self.in_poll {
                         // A burst of events can ask for the same search many times.
                         self.pending_all_org_searches
-                            .retain(|(waiting, ..)| *waiting != account);
-                        self.pending_all_org_searches
-                            .push((account, query, fts_query));
+                            .retain(|(waiting, _)| waiting.viewer != search.viewer);
+                        self.pending_all_org_searches.push((search, reread));
                     } else {
-                        self.run_all_org_search(account, query, &fts_query);
+                        self.run_all_org_search(search, reread);
                     }
+                }
+                Effect::FetchAllOrgSearch {
+                    account,
+                    search,
+                    request,
+                } => {
+                    let command = SyncCommand::FetchAllOrgSearch {
+                        search: search.clone(),
+                        request,
+                    };
+                    self.send_or_fail(account, command, |account| {
+                        ModelInput::AllOrgSearchFetchFailed { account, search }
+                    });
                 }
                 Effect::MarkFlags {
                     account,
@@ -3718,35 +3739,46 @@ impl AppHost {
         }
     }
 
-    /// Offline search: the newest cached messages matching the FTS5 expression `fts_query`,
-    /// from any Conversation. A store error yields no results and is logged without its text,
-    /// since SQLite's FTS5 errors can quote query tokens.
-    fn search_local(&self, id: &AccountId, fts_query: &str) -> Vec<MessageView> {
+    /// Offline search: the newest cached messages that `query` finds, from any Conversation. A store
+    /// error yields no results and is logged without its text, since SQLite's FTS5 errors can quote
+    /// query tokens.
+    fn search_local(&self, id: &AccountId, query: &str) -> Vec<MessageView> {
         let Some(acct) = self.app_state.account(id) else {
             return Vec::new();
         };
-        self.search_store(id, fts_query, HISTORY_PAGE as usize)
+        self.search_store(acct, query, HISTORY_PAGE as usize, &[])
             .unwrap_or_default()
             .iter()
             .map(|m| stored_to_view(m, &acct.realm_url))
             .collect()
     }
 
-    /// The newest `limit` rows of the Account's cache matching `fts_query`, or `None` when the
-    /// cache did not open or cannot be searched.
+    /// The newest `limit` messages in the cache of `acct` that `query` finds, and those with the IDs
+    /// `reread` whether it finds them or not. `None` when the cache did not open or cannot be
+    /// searched. Channel and user names in `query` are those of `acct`.
     fn search_store(
         &self,
-        id: &AccountId,
-        fts_query: &str,
+        acct: &AccountState,
+        query: &str,
         limit: usize,
+        reread: &[MessageId],
     ) -> Option<Vec<StoredMessage>> {
-        let found = self
-            .accounts
-            .get(id)?
-            .store
-            .search_messages_fts(fts_query, limit);
+        let store = &self.accounts.get(&acct.id)?.store;
+        let parsed = parse_search_query(query, acct);
+        let found = store
+            .search_messages(&parsed, acct, limit)
+            .and_then(|mut found| {
+                let known: BTreeSet<MessageId> = found.iter().map(|m| m.id).collect();
+                let missing: Vec<_> = reread
+                    .iter()
+                    .copied()
+                    .filter(|id| !known.contains(id))
+                    .collect();
+                found.extend(store.load_messages_by_id(&missing)?);
+                Ok(found)
+            });
         if found.is_err() {
-            tracing::warn!(account = %id, "local search failed");
+            tracing::warn!(account = %acct.id, "local search failed");
         }
         found.ok()
     }
@@ -3756,41 +3788,43 @@ impl AppHost {
     fn run_pending_all_org_searches(&mut self) -> bool {
         let pending = std::mem::take(&mut self.pending_all_org_searches);
         let any = !pending.is_empty();
-        for (account, query, fts_query) in pending {
+        for (search, reread) in pending {
             // The user may have left the search since, or removed the Account.
-            let shown = self.app_state.account(&account).is_some_and(|a| {
-                matches!(&a.active_view,
-                    Some(ActiveView::AllOrganizationsSearch { query: q }) if *q == query)
-            });
-            if shown {
-                self.run_all_org_search(account, query, &fts_query);
+            if search.viewer(&self.app_state).is_some() {
+                self.run_all_org_search(search, reread);
             }
         }
         any
     }
 
-    fn run_all_org_search(&mut self, account: AccountId, query: String, fts_query: &str) {
+    fn run_all_org_search(&mut self, search: AllOrgSearch, reread: Vec<(AccountId, MessageId)>) {
         #[cfg(test)]
         {
             self.all_org_searches += 1;
         }
-        let (hits, skipped_accounts) = self.search_all_orgs(fts_query);
+        let (hits, skipped_accounts) = self.search_all_orgs(&search.query, &reread);
         self.reduce_and_run(ModelInput::AllOrganizationsSearchLoaded {
-            account,
-            query,
+            search,
+            reread,
             hits,
             skipped_accounts,
         });
     }
 
-    /// Searches every Account's cache for `fts_query` and returns the newest
-    /// [`ALL_ORGS_SEARCH_LIMIT`] matches of them all, newest first, and the Accounts whose cache
+    /// Searches every Account's cache for `query`, reads the messages in `reread` again, and returns
+    /// the newest [`ALL_ORGS_SEARCH_LIMIT`] of them all, newest first, and the Accounts whose cache
     /// did not open or cannot be searched.
-    fn search_all_orgs(&self, fts_query: &str) -> (Vec<CrossOrgHit>, Vec<AccountId>) {
+    fn search_all_orgs(
+        &self,
+        query: &str,
+        reread: &[(AccountId, MessageId)],
+    ) -> (Vec<CrossOrgHit>, Vec<AccountId>) {
         let mut rows: Vec<(&AccountState, StoredMessage)> = Vec::new();
         let mut skipped = Vec::new();
         for acct in &self.app_state.accounts {
-            match self.search_store(&acct.id, fts_query, ALL_ORGS_SEARCH_LIMIT) {
+            let own = reread.iter().filter(|(id, _)| *id == acct.id);
+            let own: Vec<MessageId> = own.map(|(_, message)| *message).collect();
+            match self.search_store(acct, query, ALL_ORGS_SEARCH_LIMIT, &own) {
                 Some(found) => rows.extend(found.into_iter().map(|m| (acct, m))),
                 None => skipped.push(acct.id.clone()),
             }
@@ -8012,12 +8046,18 @@ mod tests {
             }
             let host = &ui.state;
             assert_eq!(host.app_state.active_account.as_ref(), Some(&m.a));
-            let commands = &host.dropped_commands;
+            // The search itself asks both servers.
+            let search = |c: &&SyncCommand| matches!(c, SyncCommand::FetchAllOrgSearch { .. });
+            let dropped = host.dropped_commands.iter();
+            assert_eq!(dropped.clone().filter(search).count(), 2);
+            let commands: Vec<_> = dropped.filter(|c| !search(c)).collect();
             if sends {
                 // The presses and the window's focus do reach the active Account's own message.
-                let read = |c: &SyncCommand| matches!(c, SyncCommand::MarkFlags { flag, .. } if flag == "read");
-                let star = |c: &SyncCommand| matches!(c, SyncCommand::MarkFlags { flag, .. } if flag == "starred");
-                assert!(commands.iter().any(read) && commands.iter().any(star));
+                let marks = |name: &str| {
+                    let mark = |c: &&SyncCommand| matches!(c, SyncCommand::MarkFlags { flag, .. } if flag == name);
+                    commands.iter().any(mark)
+                };
+                assert!(marks("read") && marks("starred"));
             } else {
                 assert!(commands.is_empty(), "{} commands", commands.len());
                 for acct in &host.app_state.accounts {
@@ -8286,14 +8326,27 @@ mod tests {
     #[test]
     fn a_cache_that_fails_a_search_is_reported() -> Result<(), Box<dyn std::error::Error>> {
         let mut m = walrus_host()?;
-        let (hits, skipped) = m.host.search_all_orgs("\"walrusword\"");
+        let (hits, skipped) = m.host.search_all_orgs("walrusword", &[]);
         assert_eq!((hits.len(), skipped), (2, Vec::new()));
-        // Not an FTS5 expression, so both stores return an error.
-        let (hits, skipped) = m.host.search_all_orgs("\"unclosed");
-        assert_eq!((hits.len(), skipped), (0, vec![m.a.clone(), m.b.clone()]));
+        // Not found by the query, but asked for by ID. Message 9 is in no cache.
+        m.res(&m.b.clone()).store.upsert_messages(&[StoredMessage {
+            plain_text: "otter".to_owned(),
+            ..walrus(8)
+        }])?;
+        let reread = [8, 7, 9].map(|id| (m.b.clone(), MessageId(id)));
+        let (hits, _) = m.host.search_all_orgs("walrusword", &reread);
+        let found: Vec<_> = hits.iter().map(|h| (&h.account_id, h.message.id)).collect();
+        assert_eq!(
+            found,
+            [
+                (&m.b, MessageId(8)),
+                (&m.b, MessageId(7)),
+                (&m.a, MessageId(7))
+            ]
+        );
         // One that did not open.
         m.host.accounts.remove(&m.b);
-        let (hits, skipped) = m.host.search_all_orgs("\"walrusword\"");
+        let (hits, skipped) = m.host.search_all_orgs("walrusword", &[]);
         assert_eq!((hits.len(), skipped), (1, vec![m.b.clone()]));
         Ok(())
     }

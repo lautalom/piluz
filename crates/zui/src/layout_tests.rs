@@ -1193,7 +1193,7 @@ fn the_notes_of_a_local_search_fit_in_every_locale() {
             assert_audit_clean(&rt, &what);
 
             show(&mut rt, no_words);
-            let shown = ["search-skipped", "feed-empty/title", "feed-empty/body"];
+            let shown = ["feed-empty/title", "feed-empty/body"];
             assert_apart(&rt, &what, window, &shown);
             let body = element(&rt, "feed-empty/body");
             assert!(!body.text_cut, "{what}");

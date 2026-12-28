@@ -1076,13 +1076,16 @@ pub struct PiluzViewState {
     pub feed_loading: bool,
     /// The feed holds offline search results from the local cache.
     pub search_is_local: bool,
-    /// The search on screen reads local caches, and its query has filters such as `channel:plans`
-    /// that they do not apply.
+    /// The search on screen shows cached messages, and the cache could not apply one of its
+    /// operators: `sender:` or `dm:` with an email address.
     pub search_ignored_operators: bool,
-    /// The search on screen reads local caches, and its query has no words to look for.
-    pub search_has_no_words: bool,
-    /// Organizations the all-Organizations search on screen could not read, as its rows would
-    /// name them.
+    /// The search on screen can only show cached messages, and the cache can look for nothing in
+    /// its query. [`Self::search_ignored_operators`] is then set, too.
+    pub search_needs_server: bool,
+    /// Which results of the all-Organizations search on screen are cached messages only.
+    pub all_org_cached: CachedOrgs,
+    /// Organizations of which the all-Organizations search on screen could search neither the
+    /// server nor the cache, as its rows would name them.
     pub all_org_skipped: Vec<String>,
     /// Mark messages read as they scroll into view.
     pub auto_mark_read: bool,
@@ -1235,7 +1238,8 @@ impl Default for PiluzViewState {
             feed_loading: false,
             search_is_local: false,
             search_ignored_operators: false,
-            search_has_no_words: false,
+            search_needs_server: false,
+            all_org_cached: CachedOrgs::None,
             all_org_skipped: Vec::new(),
             auto_mark_read: false,
             current_user: None,
@@ -1382,7 +1386,8 @@ impl fmt::Debug for PiluzViewState {
             .field("feed_loading", &self.feed_loading)
             .field("search_is_local", &self.search_is_local)
             .field("search_ignored_operators", &self.search_ignored_operators)
-            .field("search_has_no_words", &self.search_has_no_words)
+            .field("search_needs_server", &self.search_needs_server)
+            .field("all_org_cached", &self.all_org_cached)
             .field("all_org_skipped", &self.all_org_skipped.len())
             .field("auto_mark_read", &self.auto_mark_read)
             .field("search_len", &self.search.text.len())
@@ -1703,23 +1708,11 @@ impl PiluzViewState {
             .unwrap_or_default();
         self.feed_loading = acct.is_some_and(|a| a.feed_loading);
         self.search_is_local = acct.is_some_and(|a| a.search_is_local);
-        let parsed = acct.and_then(|a| match &a.active_view {
-            Some(ActiveView::AllOrganizationsSearch { query }) => {
-                Some(parse_search_query(query, a))
-            }
-            Some(ActiveView::Search { query }) if a.search_is_local => {
-                Some(parse_search_query(query, a))
-            }
-            _ => None,
-        });
-        self.search_ignored_operators = parsed.as_ref().is_some_and(|p| p.has_operators);
-        self.search_has_no_words = parsed.is_some_and(|p| p.fts_query.is_none());
-        self.all_org_skipped = acct
-            .into_iter()
-            .flat_map(|a| &a.all_org_skipped)
-            .filter_map(|id| app.account(id))
-            .map(|a| disambiguated_org_name(app, a))
-            .collect();
+        let sources = acct.map(|a| SearchSources::of(app, a)).unwrap_or_default();
+        self.search_ignored_operators = sources.ignored_operators;
+        self.search_needs_server = sources.needs_server;
+        self.all_org_cached = sources.cached;
+        self.all_org_skipped = sources.skipped;
         let auto_mark_was_on = self.auto_mark_read;
         self.auto_mark_read = acct.is_some_and(|a| a.auto_mark_read);
         self.current_user = acct.and_then(|a| a.user_id);
@@ -2893,6 +2886,83 @@ fn disambiguated_org_name(app: &AppState, acct: &AccountState) -> String {
     match user {
         Some(user) => format!("{org} ({user})"),
         None => org.to_owned(),
+    }
+}
+
+/// The Organizations of an all-Organizations search that show cached messages only, because they are
+/// offline or their server did not answer. `Debug` leaves out the names.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum CachedOrgs {
+    #[default]
+    None,
+    /// These, as their rows would name them.
+    Some(Vec<String>),
+    All,
+}
+
+impl fmt::Debug for CachedOrgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::Some(names) => write!(f, "Some({})", names.len()),
+            Self::All => f.write_str("All"),
+        }
+    }
+}
+
+/// Where the results of the search on screen come from, as far as the user should know.
+#[derive(Default)]
+struct SearchSources {
+    ignored_operators: bool,
+    needs_server: bool,
+    cached: CachedOrgs,
+    skipped: Vec<String>,
+}
+
+impl SearchSources {
+    /// The search in the view of `acct`, if there is one.
+    fn of(app: &AppState, acct: &AccountState) -> Self {
+        let query = match &acct.active_view {
+            Some(ActiveView::Search { query }) if acct.search_is_local => {
+                let parsed = parse_search_query(query, acct);
+                return Self {
+                    ignored_operators: parsed.ignored_operators,
+                    needs_server: parsed.ignored_operators && !parsed.searches_cache(),
+                    ..Self::default()
+                };
+            }
+            Some(ActiveView::AllOrganizationsSearch { query }) => query,
+            _ => return Self::default(),
+        };
+        let mut found = Self::default();
+        let mut cached = Vec::new();
+        let mut unsearchable = 0;
+        for org in &app.accounts {
+            if !acct.all_org_server(&org.id).uses_cache() {
+                continue;
+            }
+            let parsed = parse_search_query(query, org);
+            found.ignored_operators |= parsed.ignored_operators;
+            let needs_server = parsed.ignored_operators && !parsed.searches_cache();
+            unsearchable += usize::from(needs_server);
+            let name = disambiguated_org_name(app, org);
+            if needs_server || acct.all_org_skipped.contains(&org.id) {
+                found.skipped.push(name);
+            } else {
+                cached.push(name);
+            }
+        }
+        if unsearchable == app.accounts.len() {
+            // The empty pane says what to do about it.
+            found.needs_server = true;
+            found.skipped.clear();
+        }
+        found.cached = match cached.len() {
+            0 => CachedOrgs::None,
+            n if n == app.accounts.len() => CachedOrgs::All,
+            _ => CachedOrgs::Some(cached),
+        };
+        found
     }
 }
 
