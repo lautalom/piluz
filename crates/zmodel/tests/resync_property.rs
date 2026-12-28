@@ -391,6 +391,7 @@ impl ReferenceServer {
             realm_name: Some("Piluz test".to_owned()),
             user_id: Some(ME),
             max_file_upload_size_mib: None,
+            max_avatar_file_size_mib: None,
             recent_private_conversations: None,
             server_typing_started_expiry_period_milliseconds: self.typing_expiry,
             server_typing_stopped_wait_period_milliseconds: Some(5_000),

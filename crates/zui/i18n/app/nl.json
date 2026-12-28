@@ -236,7 +236,7 @@
   "settings.picture_disabled": "Deze organisatie staat het wijzigen van profielfoto’s niet toe.",
   "settings.picture_no_connection": "De foto kon niet worden bijgewerkt. Controleer je verbinding en probeer het opnieuw.",
   "settings.picture_unreadable": "Het gekozen bestand kon niet worden gelezen.",
-  "settings.picture_too_large": "De foto is groter dan 5 MiB.",
+  "settings.picture_too_large": "De foto is groter dan {limit} MiB.",
   "settings.picture_unsupported": "Kies een PNG-, JPEG-, GIF- of WebP-foto.",
   "settings.picture_failed": "De foto kon niet worden bijgewerkt: {reason}",
   "settings.picture_no_picker": "De bestandskiezer kon niet worden geopend.",

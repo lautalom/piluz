@@ -3,13 +3,12 @@
 
 use std::path::{Path, PathBuf};
 
-use zmodel::{AccountId, AvatarError, AvatarUpdateState, ModelInput};
+use zmodel::{
+    AccountId, AvatarError, AvatarUpdateState, DEFAULT_MAX_AVATAR_FILE_SIZE_MIB, ModelInput,
+};
 use zsync::SyncCommand;
 
 use super::{AppHost, HostEvent, ReadError, read_capped, send_event};
-
-/// Zulip's default `MAX_AVATAR_FILE_SIZE_MIB`, in bytes. The server does not tell clients its limit.
-const MAX_AVATAR_BYTES: u64 = 5 * 1024 * 1024;
 
 /// An image file that can be uploaded as a profile picture. No `Debug`, since it holds the image.
 pub(super) struct Picture {
@@ -46,8 +45,8 @@ fn picture_filename(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// Reads the picture at `path`. Runs on a blocking thread.
-fn read_picture(path: &Path) -> Result<Picture, AvatarError> {
-    let bytes = read_capped(path, MAX_AVATAR_BYTES).map_err(|err| match err {
+fn read_picture(path: &Path, max_bytes: u64) -> Result<Picture, AvatarError> {
+    let bytes = read_capped(path, max_bytes).map_err(|err| match err {
         ReadError::NotRegular | ReadError::Unreadable => AvatarError::Unreadable,
         ReadError::TooLarge => AvatarError::TooLarge,
         ReadError::Empty => AvatarError::Unsupported,
@@ -64,10 +63,17 @@ impl AppHost {
             self.avatar_failed(account, AvatarError::Offline);
             return;
         };
+        let limit_mib = self
+            .app_state
+            .account(&account)
+            .map_or(DEFAULT_MAX_AVATAR_FILE_SIZE_MIB, |a| {
+                a.max_avatar_file_size_mib
+            });
+        let max_bytes = limit_mib.saturating_mul(1024 * 1024);
         let events = self.events_tx.clone();
         let waker = self.waker.clone();
         runtime.spawn_blocking(move || {
-            let result = read_picture(&path);
+            let result = read_picture(&path, max_bytes);
             send_event(&events, &waker, HostEvent::PictureRead { account, result });
         });
     }
@@ -118,8 +124,10 @@ mod tests {
 
     use super::*;
 
+    const SERVER_LIMIT_BYTES: u64 = 2 * 1024 * 1024;
+
     fn refusal(path: &Path) -> Option<AvatarError> {
-        read_picture(path).err()
+        read_picture(path, SERVER_LIMIT_BYTES).err()
     }
 
     #[test]
@@ -145,11 +153,11 @@ mod tests {
     fn a_picture_is_read_up_to_the_limit() -> Result<(), Box<dyn Error>> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("me.txt");
-        let limit = usize::try_from(MAX_AVATAR_BYTES)?;
+        let limit = usize::try_from(SERVER_LIMIT_BYTES)?;
         let mut bytes = b"GIF89a".to_vec();
         bytes.resize(limit, 0);
         std::fs::write(&path, &bytes)?;
-        let picture = read_picture(&path).map_err(|e| format!("{e:?}"))?;
+        let picture = read_picture(&path, SERVER_LIMIT_BYTES).map_err(|e| format!("{e:?}"))?;
         assert_eq!(picture.filename, "avatar.gif");
         assert_eq!(picture.bytes.len(), limit);
 

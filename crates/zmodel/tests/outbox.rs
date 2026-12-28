@@ -765,6 +765,45 @@ fn two_identical_dms_before_529_do_not_match_each_other() -> TestResult {
 }
 
 #[test]
+fn an_upload_that_ends_after_its_new_topic_opened_lands_in_that_topic() -> TestResult {
+    let mut client = Client::new(NEW)?;
+    let new_key = DraftKey::NewTopic {
+        channel_id: ChannelId(GENERAL),
+    };
+    let uploaded = |key: &DraftKey, name: &str| ModelInput::FileUploaded {
+        account: id(),
+        key: key.clone(),
+        filename: name.to_owned(),
+        result: Ok(format!("/user_uploads/1/{name}")),
+    };
+    let started = |key: &DraftKey| ModelInput::UploadStarted {
+        account: id(),
+        key: key.clone(),
+    };
+    client.ui(UiAction::SetNewTopicName {
+        channel_id: ChannelId(GENERAL),
+        topic: "launch".to_owned(),
+    });
+    client.ui(UiAction::EditDraft {
+        key: new_key.clone(),
+        text: DraftText("first post".to_owned()),
+    });
+    client.0.run(started(&new_key));
+    client.ui(UiAction::SendDraft(new_key.clone()));
+    client.0.run(uploaded(&new_key, "a.png"));
+    let drafts = &client.0.acct().drafts;
+    assert_eq!(drafts.get(&new_key), None);
+    let link = DraftText("[a.png](/user_uploads/1/a.png)".to_owned());
+    assert_eq!(drafts.get(&key("launch")), Some(&link));
+
+    client.0.run(started(&new_key));
+    client.0.run(uploaded(&new_key, "b.png"));
+    let link = DraftText("[b.png](/user_uploads/1/b.png)".to_owned());
+    assert_eq!(client.0.acct().drafts.get(&new_key), Some(&link));
+    Ok(())
+}
+
+#[test]
 fn a_new_topic_switches_to_the_server_spelling_when_the_answer_comes_first() -> TestResult {
     let mut client = Client::new(NEW)?;
     let new_key = DraftKey::NewTopic {

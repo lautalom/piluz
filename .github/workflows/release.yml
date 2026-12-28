@@ -11,8 +11,23 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  ci-passed:
+    name: CI passed on this commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Wait for ci-pass on the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/require-ci-pass.sh
+
   build:
     name: build (${{ matrix.platform }})
+    needs: ci-passed
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

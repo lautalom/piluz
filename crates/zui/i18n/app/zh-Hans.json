@@ -236,7 +236,7 @@
   "settings.picture_disabled": "此组织不允许更换个人资料图片。",
   "settings.picture_no_connection": "无法更新图片。请检查网络连接后重试。",
   "settings.picture_unreadable": "无法读取所选文件。",
-  "settings.picture_too_large": "图片大于 5 MiB。",
+  "settings.picture_too_large": "图片大于 {limit} MiB。",
   "settings.picture_unsupported": "请选择 PNG、JPEG、GIF 或 WebP 图片。",
   "settings.picture_failed": "无法更新图片：{reason}",
   "settings.picture_no_picker": "无法打开文件选择器。",

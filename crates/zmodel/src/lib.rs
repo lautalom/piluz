@@ -32,12 +32,12 @@ pub use reduce::{
 };
 pub use state::{
     AccountState, ActiveView, AppState, AvatarError, AvatarUpdateState, ChannelSummary,
-    ConnectionState, CrossOrgHit, CustomEmoji, DEFAULT_MAX_FILE_UPLOAD_SIZE_MIB,
-    DEFAULT_PRESENCE_OFFLINE_THRESHOLD_SECS, DEFAULT_TYPING_EXPIRY_MS,
-    DEFAULT_TYPING_STARTED_WAIT_MS, DEFAULT_TYPING_STOPPED_WAIT_MS, DmPreview, DmSummary,
-    EditMessageState, MESSAGE_WINDOW_CAPACITY, MessageView, MessageWindow, OutgoingTypingState,
-    PresenceStatus, ReactionView, ServerSearch, TopicSummary, TypingEntry, UploadState,
-    UserPresence, UserSummary, conversation_of, custom_realm_icon, dm_preview_snippet,
+    ConnectionState, CrossOrgHit, CustomEmoji, DEFAULT_MAX_AVATAR_FILE_SIZE_MIB,
+    DEFAULT_MAX_FILE_UPLOAD_SIZE_MIB, DEFAULT_PRESENCE_OFFLINE_THRESHOLD_SECS,
+    DEFAULT_TYPING_EXPIRY_MS, DEFAULT_TYPING_STARTED_WAIT_MS, DEFAULT_TYPING_STOPPED_WAIT_MS,
+    DmPreview, DmSummary, EditMessageState, MESSAGE_WINDOW_CAPACITY, MessageView, MessageWindow,
+    OutgoingTypingState, PresenceStatus, ReactionView, ServerSearch, TopicSummary, TypingEntry,
+    UploadState, UserPresence, UserSummary, conversation_of, custom_realm_icon, dm_preview_snippet,
 };
 pub use unread::{InboxEntry, UnreadTracker};
 pub use widget::{

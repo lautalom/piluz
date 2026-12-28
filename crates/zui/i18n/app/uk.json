@@ -236,7 +236,7 @@
   "settings.picture_disabled": "Ця організація не дозволяє змінювати фото профілю.",
   "settings.picture_no_connection": "Не вдалося оновити фото. Перевірте з’єднання та спробуйте ще раз.",
   "settings.picture_unreadable": "Не вдалося прочитати вибраний файл.",
-  "settings.picture_too_large": "Розмір фото більший за 5 MiB.",
+  "settings.picture_too_large": "Розмір фото більший за {limit} MiB.",
   "settings.picture_unsupported": "Виберіть фото у форматі PNG, JPEG, GIF або WebP.",
   "settings.picture_failed": "Не вдалося оновити фото: {reason}",
   "settings.picture_no_picker": "Не вдалося відкрити вікно вибору файлу.",

@@ -246,6 +246,16 @@ fn every_failure_has_its_own_words() {
 }
 
 #[test]
+fn a_picture_that_is_too_large_names_the_limit_of_the_server() {
+    let rt = window(|a| {
+        a.max_avatar_file_size_mib = 2;
+        a.avatar_update_state = AvatarUpdateState::Failed(AvatarError::TooLarge);
+    });
+    let expected = "The picture is larger than 2 MiB.";
+    assert_eq!(error(&rt).as_deref(), Some(expected));
+}
+
+#[test]
 fn settings_asks_for_the_users_own_avatar_only_while_open() {
     let mut v = settings(&app());
     let url = format!("{}{PICTURE}", DEMO_REALM.trim_end_matches('/'));

@@ -1545,6 +1545,7 @@ fn server_settings_external_auth_and_realm_emoji_debug_redact_urls()
         realm_name: None,
         user_id: None,
         max_file_upload_size_mib: None,
+        max_avatar_file_size_mib: None,
         recent_private_conversations: None,
         server_typing_started_expiry_period_milliseconds: None,
         server_typing_stopped_wait_period_milliseconds: None,

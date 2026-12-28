@@ -236,7 +236,7 @@
   "settings.picture_disabled": "องค์กรนี้ไม่อนุญาตให้เปลี่ยนรูปโปรไฟล์",
   "settings.picture_no_connection": "อัปเดตรูปไม่ได้ ตรวจสอบการเชื่อมต่อแล้วลองอีกครั้ง",
   "settings.picture_unreadable": "อ่านไฟล์ที่เลือกไม่ได้",
-  "settings.picture_too_large": "รูปมีขนาดใหญ่กว่า 5 MiB",
+  "settings.picture_too_large": "รูปมีขนาดใหญ่กว่า {limit} MiB",
   "settings.picture_unsupported": "เลือกรูป PNG, JPEG, GIF หรือ WebP",
   "settings.picture_failed": "อัปเดตรูปไม่ได้: {reason}",
   "settings.picture_no_picker": "เปิดตัวเลือกไฟล์ไม่ได้",
