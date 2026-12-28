@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::{
     Align, Color, Cx, Cycle, Direction, El, GrowthSpec, Icon, LocalTime, ScrollSpec, SurfaceFit,
-    TextEdit, Tx, VisibleRows, col, el, row, text, text_input,
+    TextEdit, Tx, VisibleRows, col, el, icon, row, text, text_input,
 };
 use rune_i18n::{DateSkeleton, TimeZone};
 use zmodel::{ActiveView, ConversationKey, UiAction};
@@ -16,7 +16,7 @@ use crate::composer::{self, ComposerMode, EmojiPickerTarget, action_button, focu
 use crate::dm_inbox::{dm_inbox, header_button, person_name, presence_dot, with_presence};
 use crate::dm_picker;
 use crate::i18n::{Tr, t};
-use crate::icons::{COPY, PANEL, PENCIL, QUOTE, REACT, STAR, STAR_FILLED, TRASH};
+use crate::icons::{COPY, NOT_SENT, PANEL, PENCIL, QUOTE, REACT, STAR, STAR_FILLED, TRASH};
 use crate::login::login_view;
 use crate::org_switcher::{TRIGGER, org_switcher, switcher_trigger};
 use crate::pane_resize::sidebar_divider;
@@ -177,6 +177,24 @@ pub(crate) fn with_unread(tr: Tr, name: &str, unread: usize) -> String {
     } else {
         format!("{name}, {}", t!(tr, "count.unread", count = unread))
     }
+}
+
+pub(crate) fn with_unsent(tr: Tr, name: String, has_unsent: bool) -> String {
+    if has_unsent {
+        format!("{name}, {}", t!(tr, "sidebar.not_sent"))
+    } else {
+        name
+    }
+}
+
+pub(crate) fn unsent_mark(p: &Palette, has_unsent: bool) -> Option<El> {
+    has_unsent.then(|| {
+        icon(&NOT_SENT, 14.0)
+            .key("unsent")
+            .color(p.warning)
+            .shrink_by(0.0)
+            .a11y_hidden()
+    })
 }
 
 /// `#rrggbb` as a colour; anything else is `None`.
@@ -352,7 +370,11 @@ fn person_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, person: &PersonR
     row()
         .key(format!("person-{}", person.id.0))
         .role("button")
-        .label(with_unread(tr, &name, person.unread))
+        .label(with_unsent(
+            tr,
+            with_unread(tr, &name, person.unread),
+            person.has_unsent,
+        ))
         .checked(person.active)
         .h(28.0)
         .px(16.0)
@@ -363,6 +385,7 @@ fn person_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, person: &PersonR
         .on_press(open_dm::<S>(person.dm_key.clone()))
         .children(presence.map(|status| presence_dot(p, status)))
         .child(person_name(p, &person.full_name, person.disambiguator.as_deref(), BODY).grow(1.0))
+        .children(unsent_mark(p, person.has_unsent))
         .children(unread_badge(p, person.unread))
 }
 
@@ -373,7 +396,9 @@ fn people_rows<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
     let tr = v.tr();
     let people = &v.sidebar.people;
     let expanded = v.lists_all_people();
-    let stays = |(i, person): &(usize, &PersonRow)| *i < SIDEBAR_PEOPLE_PREVIEW || person.active;
+    let stays = |(i, person): &(usize, &PersonRow)| {
+        *i < SIDEBAR_PEOPLE_PREVIEW || person.active || person.has_unsent
+    };
     let folded = people.iter().enumerate().filter(stays).count();
     let mut rows: Vec<El> = people
         .iter()

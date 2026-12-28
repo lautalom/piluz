@@ -8,7 +8,8 @@ A user submits a message while Piluz has no connection. The message leaves the c
 - `offline-cancel` (check `offline`) puts the text of a queued message back in the composer and removes its row.
 - `offline-deliver` (check `offline`) sends every queued message once, in the order written, after the reconnect.
 - `offline-look` (judge) Criterion: in `check-offline-queued.png` the two queued messages are the last rows, each with its status and `Cancel` under the text, and the bar at the bottom says the app is reconnecting. In `check-offline-delivered.png` neither has a status line and the bar is gone.
-- `offline-new-topic` (judge, a known finding) Criterion: after the first message of a new Topic is submitted offline and another Conversation is opened, some row or mark leads back to that message. On v0.4.0 none does: the Topic has no row in the sidebar until the message is delivered.
+- `offline-new-topic` (check `offline`) lists a new Topic in the sidebar as `<topic>, not sent` after another Conversation is opened, and drops the mark once the message is delivered. v0.4.0 fails here: the Topic had no row until then.
+- `offline-mark-look` (judge) Criterion: in `check-offline-new-topic.png` the Topic's row, and that of `welcome`, end with an amber circled exclamation mark that does not cover the name.
 - `offline-restart` and `offline-failures` are in the README under "Verified elsewhere".
 
 ## How to get to it (user POV)
@@ -27,6 +28,7 @@ Preconditions:
 - **Submit.** Run `piluzctl fill --role textbox --label "Message" "<text>"` and `piluzctl key Enter --cmd`, then `piluzctl wait --within messages --text "<text>"`. The printed path has `message-rows/echo-<id>/body`.
 - **Queued.** Run `piluzctl wait --within messages --text "Queued (offline)" --nth 0` and `piluzctl snap offline-queued`.
 - **Cancel.** Run `piluzctl tap --role button --label "Cancel, <text>"`, then `piluzctl find --role textbox --label "Message"`. Its `text` is `<text>` again and the row is gone.
+- **New Topic.** Start a Topic from the menu of `#general`, submit its first message, and open `welcome` again. `piluzctl find --within sidebar-lists --role button --label "<topic>, not sent"` finds its row.
 - **Reconnect.** Run `piluzctl server start`. Piluz retries on its own schedule, so allow 90 s: `piluzctl wait --within messages --text "<text>" --timeout 90` prints a path with `message-rows/m<id>/body` once the server's copy has replaced the row.
 - **Server view.** Run `piluzctl server-messages offline-after`. The text is there once.
 
