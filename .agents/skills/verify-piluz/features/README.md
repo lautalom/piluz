@@ -49,6 +49,7 @@ Each feature file starts with an H1 title and one paragraph on the user-visible 
 - [Start a new Topic](./new-topic.md) covers the Channel menu entry, the first message, and the Topic opening once it is sent.
 - [Shortcuts help](./shortcuts-help.md) covers opening the overlay with `?` and closing it with `q`, Escape and the Close button.
 - [Saved settings](./settings-file.md) covers a `settings.json` with one invalid value.
+- [Write offline](./offline-send.md) covers messages submitted without a connection: the queue, Cancel, and delivery after the reconnect.
 
 ## Verified elsewhere
 
@@ -62,6 +63,8 @@ These behaviors cannot be decided by driving the app against zmock. Run the test
 | Direct Message previews retried after a cache error | Needs a failing SQLite read | `cargo test --locked -p zmodel --test presence_and_previews deferred` |
 | Typo tolerance and Return in the Direct Message search | zmock's seed has two people; the cases need chosen names | `cargo test --locked -p zui fold::tests`, `cargo test --locked -p zui dm_inbox_tests::return_` |
 | File picker error in the profile picture section | Needs a picker that fails to open | `cargo test --locked -p zui profile_tests` |
+| Queued messages surviving a restart or a kill | `RUNE_CREDENTIALS=memory` forgets the sign-in when Piluz stops, and nobody can sign in again while the server is down | `cargo test --locked -p app --test outbox` |
+| A lost answer, a lost request and a refusal while sending | zmock's faults are set from inside a test, not over its API | `cargo test --locked -p app --test outbox`, `cargo test --locked -p zmodel --test outbox` |
 | Cached images surviving power loss | Needs a power loss | none; read `MediaCache::put` |
 
 ## Not mapped yet
