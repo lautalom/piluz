@@ -78,21 +78,20 @@ impl NameMatch {
 struct Typed {
     text: String,
     chars: Vec<char>,
-    /// By [`typos_allowed`], but none with a digit in it: `Team 12` is no typo of `Team 13`.
+    /// By [`typos_allowed`], but none with a digit, Hangul, Han, or kana in it: `Team 12` is no typo
+    /// of `Team 13`, nor `김민수` of `김민지`.
     typos_allowed: u8,
 }
 
 impl Typed {
     fn new(text: &str) -> Self {
         let chars: Vec<char> = text.chars().collect();
-        let numbered = chars.iter().any(|c| c.is_numeric());
+        let exact = chars
+            .iter()
+            .any(|c| c.is_numeric() || is_hangul_han_or_kana(*c));
         Self {
             text: text.to_owned(),
-            typos_allowed: if numbered {
-                0
-            } else {
-                typos_allowed(chars.len())
-            },
+            typos_allowed: if exact { 0 } else { typos_allowed(chars.len()) },
             chars,
         }
     }
@@ -264,6 +263,24 @@ impl SearchQuery {
 /// `Some` if `text` contains `query`, with whether it starts elsewhere than `text` does.
 fn prefix_or_contains(text: &str, query: &str) -> Option<bool> {
     text.contains(query).then(|| !text.starts_with(query))
+}
+
+fn is_hangul_han_or_kana(c: char) -> bool {
+    matches!(
+        c,
+        '\u{1100}'..='\u{11ff}'
+            | '\u{3005}'..='\u{3007}'
+            | '\u{3040}'..='\u{30ff}'
+            | '\u{3130}'..='\u{318f}'
+            | '\u{31f0}'..='\u{31ff}'
+            | '\u{3400}'..='\u{4dbf}'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{a960}'..='\u{a97f}'
+            | '\u{ac00}'..='\u{d7ff}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{ff66}'..='\u{ffdc}'
+            | '\u{20000}'..='\u{3ffff}'
+    )
 }
 
 fn is_combining_mark(c: char) -> bool {
@@ -533,10 +550,25 @@ mod tests {
             ("room 13", "Room 12"),
             ("room13", "Room12"),
             ("sam smiht 31", "Sam Smith 32"),
+            ("김민수", "김민지"),
+            ("김민수", "김영수"),
+            ("김민수", "박민수"),
+            ("王小明", "王小红"),
+            ("たなか", "たなべ"),
+            ("ｱﾝﾅ", "ｱﾝﾇ"),
+            ("サクラ", "サクヤ"),
             ("...", "Iván García"),
         ] {
             assert_eq!(SearchQuery::new(query).match_name(name), None, "{query}");
         }
+        for name in ["김민수", "王小明", "たなか", "サクラ"] {
+            let rank = SearchQuery::new(name).match_name(name);
+            assert_eq!(rank, contains(false, false), "{name}");
+        }
+        assert_eq!(
+            SearchQuery::new("小明 王").match_name("王 小明"),
+            Some(NameMatch::Words)
+        );
         // As far as a comparison goes, and past it.
         for n in [MAX_TYPO_CHARS, MAX_TYPO_CHARS + 1, 1_000] {
             let name = "a".repeat(n);
@@ -566,29 +598,34 @@ mod tests {
 
     #[test]
     fn typos_agree_with_the_plain_distance() {
-        // Every pair of a six-letter search and a word of four to six letters out of `a`, `b`.
+        // Every pair of a search and a word, each of four to six letters out of `a`, `b`.
         let word = |n: u32, bits: u32| -> String {
             let letter = |i| if bits >> i & 1 == 0 { 'a' } else { 'b' };
             (0..n).map(letter).collect()
         };
-        for query in (0..64).map(|bits| word(6, bits)) {
+        let words = || (4..=6).flat_map(|n| (0..1 << n).map(move |bits| (n, bits)));
+        for query in words().map(|(n, bits)| word(n, bits)) {
             let typed = Typed::new(&query);
-            for text in (4..=6).flat_map(|n| (0..1 << n).map(move |bits| (n, bits))) {
-                let text = word(text.0, text.1);
+            for text in words().map(|(n, bits)| word(n, bits)) {
                 let chars: Vec<char> = text.chars().collect();
                 // The start has to end as typed, by itself or as a swapped pair.
                 let q = &typed.chars;
+                let n = q.len();
                 let ends = |end: usize| {
-                    let swapped = end > 1 && (chars[end - 1], chars[end - 2]) == (q[4], q[5]);
-                    end == chars.len() || chars[end - 1] == q[5] || swapped
+                    let swapped =
+                        end > 1 && (chars[end - 1], chars[end - 2]) == (q[n - 2], q[n - 1]);
+                    end == chars.len() || chars[end - 1] == q[n - 1] || swapped
                 };
                 let least = (1..=chars.len())
                     .filter(|end| ends(*end))
                     .map(|end| slow_typos(q, &chars[..end]))
                     .min();
-                let expected = least.filter(|n| *n <= 2);
-                let found = typed.typos_in(&text, 2).map(usize::from);
-                assert_eq!(found, expected, "{query} in {text}");
+                for max in 1..=2 {
+                    let allowed = usize::from(max.min(typed.typos_allowed));
+                    let expected = least.filter(|typos| *typos <= allowed);
+                    let found = typed.typos_in(&text, max).map(usize::from);
+                    assert_eq!(found, expected, "{query} in {text}, at most {max}");
+                }
             }
         }
     }
