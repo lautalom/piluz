@@ -7,6 +7,8 @@
   "orgs.switch": "Kuruluş değiştir",
   "orgs.add": "Kuruluş ekle",
   "orgs.remove": "{name} kuruluşunu kaldır",
+  "orgs.new_window": "Yeni pencerede aç",
+  "orgs.new_window_for": "{name} kuruluşunu yeni pencerede aç",
   "header.mute_notifications": "Bildirimleri sessize al",
   "header.unmute_notifications": "Bildirimlerin sesini aç",
   "settings.title": "Ayarlar",

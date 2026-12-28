@@ -7,6 +7,8 @@
   "orgs.switch": "สลับองค์กร",
   "orgs.add": "เพิ่มองค์กร",
   "orgs.remove": "นำ {name} ออก",
+  "orgs.new_window": "เปิดในหน้าต่างใหม่",
+  "orgs.new_window_for": "เปิด {name} ในหน้าต่างใหม่",
   "header.mute_notifications": "ปิดเสียงการแจ้งเตือน",
   "header.unmute_notifications": "เปิดเสียงการแจ้งเตือน",
   "settings.title": "การตั้งค่า",

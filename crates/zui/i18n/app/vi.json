@@ -7,6 +7,8 @@
   "orgs.switch": "Chuyển tổ chức",
   "orgs.add": "Thêm tổ chức",
   "orgs.remove": "Gỡ {name}",
+  "orgs.new_window": "Mở trong cửa sổ mới",
+  "orgs.new_window_for": "Mở {name} trong cửa sổ mới",
   "header.mute_notifications": "Tắt thông báo",
   "header.unmute_notifications": "Bật lại thông báo",
   "settings.title": "Cài đặt",

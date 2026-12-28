@@ -7,6 +7,8 @@
   "orgs.switch": "Змінити організацію",
   "orgs.add": "Додати організацію",
   "orgs.remove": "Прибрати {name}",
+  "orgs.new_window": "Відкрити в новому вікні",
+  "orgs.new_window_for": "Відкрити {name} у новому вікні",
   "header.mute_notifications": "Вимкнути сповіщення",
   "header.unmute_notifications": "Увімкнути сповіщення",
   "settings.title": "Налаштування",

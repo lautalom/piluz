@@ -1,4 +1,4 @@
-//! Saving where the user is, and opening it again at the next start.
+//! Saving where the user is in the main window, and opening it again at the next start.
 //!
 //! `settings.json` holds the Account, the view, and message IDs: no message text, no search text.
 
@@ -188,9 +188,9 @@ impl AppHost {
     }
 
     /// Whether the list is at its newest messages only until the saved place is found, so that what
-    /// it shows was not read.
+    /// it shows was not read. Only the main window opens a saved place.
     pub(super) fn is_looking_for_place(&self) -> bool {
-        self.restore.as_ref().is_some_and(|r| !r.found)
+        self.window.is_none() && self.restore.as_ref().is_some_and(|r| !r.found)
     }
 
     /// Leaves the user where they are.
@@ -234,7 +234,8 @@ impl AppHost {
         Some(place)
     }
 
-    /// Saves where the user is, for [`Self::begin_restore`]. A scripted scene saves nothing.
+    /// Saves where the user is, for [`Self::begin_restore`]. A scripted scene saves nothing. Runs
+    /// with the main window's state.
     pub(super) fn remember_place(&mut self) {
         if self.offline_scene || self.data_dir.is_none() {
             return;
@@ -378,6 +379,56 @@ mod tests {
         let next = host(data.path());
         let conversation = ActiveView::Conversation(topic("plans"));
         assert_eq!(open(&next), (Some(id("b")), Some(conversation)));
+        Ok(())
+    }
+
+    #[test]
+    fn quitting_from_another_window_saves_the_place_in_the_main_one() -> TestResult {
+        let data = two_accounts()?;
+        let mut first = host(data.path());
+        act(&mut first, UiAction::OpenView(ActiveView::Unread));
+        first.view.pending_new_window = Some(id("b"));
+        first.poll_once();
+        first.enter_window(Some(&crate::window_key(&id("b"))));
+        assert_eq!(first.app_state.active_account, Some(id("b")));
+        first.shutdown();
+        drop(first);
+        let next = host(data.path());
+        assert_eq!(open(&next), (Some(id("a")), Some(ActiveView::Unread)));
+        Ok(())
+    }
+
+    /// Only the main window opens a saved place, so what another one shows counts as seen.
+    #[test]
+    fn another_window_is_not_looking_for_the_place() -> TestResult {
+        let data = two_accounts()?;
+        let mut host = host(data.path());
+        host.restore = Some(Restore {
+            account: id("a"),
+            view: ActiveView::Conversation(topic("plans")),
+            top_message: Some(MessageId(1)),
+            selected_message: None,
+            found: false,
+            waiting: true,
+            pages_left: 1,
+        });
+        host.request_window(&id("b"));
+        assert!(host.is_looking_for_place());
+        let key = crate::window_key(&id("b"));
+        assert!(!host.in_window(Some(&key), |h| h.is_looking_for_place()));
+
+        // A link to the other window's Organization leaves the main window's place alone.
+        let link = |name: &str| {
+            format_deep_link(&DeepLinkTarget::ChannelTopic {
+                account_id: id(name).0,
+                channel_id: 5,
+                topic: "plans".to_owned(),
+            })
+        };
+        assert!(host.handle_deep_link(&link("b")));
+        assert!(host.restore.is_some());
+        assert!(host.handle_deep_link(&link("a")));
+        assert!(host.restore.is_none());
         Ok(())
     }
 

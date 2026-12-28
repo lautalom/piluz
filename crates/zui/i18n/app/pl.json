@@ -7,6 +7,8 @@
   "orgs.switch": "Przełącz organizację",
   "orgs.add": "Dodaj organizację",
   "orgs.remove": "Usuń {name}",
+  "orgs.new_window": "Otwórz w nowym oknie",
+  "orgs.new_window_for": "Otwórz {name} w nowym oknie",
   "header.mute_notifications": "Wycisz powiadomienia",
   "header.unmute_notifications": "Włącz powiadomienia",
   "settings.title": "Ustawienia",

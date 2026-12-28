@@ -623,6 +623,38 @@ impl PiluzViewState {
         c.dismissed_trigger = None;
     }
 
+    /// Takes over the Drafts, the new Topic's name, and the text of the edit box from `app` where
+    /// they differ. A window whose Account another window shows too calls this when text was typed
+    /// there, which changes no `draft_revision`. Call [`Self::collect_composer_edits`] and apply
+    /// its actions first, or text typed here is lost.
+    pub fn adopt_typed_text(&mut self, app: &AppState) {
+        let acct = app.active();
+        let Some(acct) = acct.filter(|a| self.composer.account.as_ref() == Some(&a.id)) else {
+            return;
+        };
+        let c = &mut self.composer;
+        let known = |(key, text): (&DraftKey, &DraftText)| c.drafts.get(key) == Some(&text.0);
+        let same_drafts = c.drafts.len() == acct.drafts.len() && acct.drafts.iter().all(known);
+        if !same_drafts || c.topic_names != acct.new_topic_names {
+            c.drafts = acct
+                .drafts
+                .iter()
+                .map(|(k, v)| (k.clone(), v.0.clone()))
+                .collect();
+            c.topic_names.clone_from(&acct.new_topic_names);
+            self.load_composer_text();
+        }
+        let eb = &mut self.edit_box;
+        if let Some(editing) = &acct.editing
+            && eb.loaded
+            && eb.message_id == Some(editing.message_id)
+            && eb.text.text != editing.content.0
+        {
+            eb.text.replace_text(editing.content.0.clone());
+            eb.last_emitted_edit.clone_from(&editing.content.0);
+        }
+    }
+
     /// Brings composer, Draft, send, upload, write-error, edit-box, status, and autocomplete
     /// state over from `app`, without projecting the sidebar or the messages.
     ///

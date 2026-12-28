@@ -7,6 +7,8 @@
   "orgs.switch": "החלפת ארגון",
   "orgs.add": "הוספת ארגון",
   "orgs.remove": "הסרת {name}",
+  "orgs.new_window": "פתיחה בחלון חדש",
+  "orgs.new_window_for": "פתיחת {name} בחלון חדש",
   "header.mute_notifications": "השתקת התראות",
   "header.unmute_notifications": "ביטול השתקת ההתראות",
   "settings.title": "הגדרות",

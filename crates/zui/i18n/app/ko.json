@@ -7,6 +7,8 @@
   "orgs.switch": "조직 전환",
   "orgs.add": "조직 추가",
   "orgs.remove": "{name} 제거",
+  "orgs.new_window": "새 창에서 열기",
+  "orgs.new_window_for": "{name} 새 창에서 열기",
   "header.mute_notifications": "알림 음소거",
   "header.unmute_notifications": "알림 음소거 해제",
   "settings.title": "설정",

@@ -1667,16 +1667,8 @@ fn update_error<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> 
     let banner = composer::banner(p, "update-error", "alert", &message, true).child(
         composer::small_button(p, "dismiss", dismiss, dismiss, false).on_press(|s: &mut S| {
             let v = s.view_state_mut();
-            let Some(update) = &mut v.available_update else {
-                return;
-            };
-            match update.install {
-                UpdateInstall::RolledBack => {
-                    v.dismissed_rollback = Some(update.version.clone());
-                }
-                UpdateInstall::RestartFailed => update.install = UpdateInstall::Ready,
-                _ => update.install = UpdateInstall::Available,
-            }
+            v.dismiss_update_error();
+            v.pending_dismiss_update_error = true;
         }),
     );
     Some(

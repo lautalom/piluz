@@ -7,6 +7,8 @@
   "orgs.switch": "切換組織",
   "orgs.add": "新增組織",
   "orgs.remove": "移除 {name}",
+  "orgs.new_window": "在新視窗中開啟",
+  "orgs.new_window_for": "在新視窗中開啟 {name}",
   "header.mute_notifications": "通知靜音",
   "header.unmute_notifications": "取消通知靜音",
   "settings.title": "設定",

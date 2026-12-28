@@ -55,11 +55,16 @@ pub(crate) fn menu_step(ev: &KeyEvent) -> Option<isize> {
 
 /// Moves focus `delta` rows from the focused one of `keys`, wrapping at both ends.
 pub(crate) fn focus_step(tx: &mut Tx, keys: &[String], delta: isize) {
+    focus_step_from(tx, keys, None, delta);
+}
+
+/// [`focus_step`] from the row `at`, or from the focused one of `keys` without it.
+pub(crate) fn focus_step_from(tx: &mut Tx, keys: &[String], at: Option<usize>, delta: isize) {
     let len = keys.len() as isize;
     if len == 0 {
         return;
     }
-    let at = keys.iter().position(|key| tx.focus_within(key));
+    let at = at.or_else(|| keys.iter().position(|key| tx.focus_within(key)));
     let next = match at {
         Some(at) => (at as isize + delta).rem_euclid(len),
         None if delta > 0 => 0,

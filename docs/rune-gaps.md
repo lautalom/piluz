@@ -195,3 +195,12 @@ Gaps in `anomalyco/rune` at pinned commit `f89a243c4c26616d73d5c2773ac441ced71c4
 - Limits: a wheel event that arrives between the poll and the next frame is lost. `Tx::instant` covers the whole commit, so a message that arrives in the same poll appears without its growth animation. When no other row is in view below the image, nothing is held.
 - `crates/zui/src/scroll_tests.rs` covers both parts, and a test in `crates/app/src/main.rs` covers `poll`.
 - Upstream status: not drafted yet.
+
+## Gap 25: Bringing a second window forward depends on the platform
+
+- What we needed: follow a notification or a `piluz://` link to an Organization that is open in its own window.
+- What works: at `f89a243c`, `SharedWindowSpec`, `Tx::open_shared_window`, `Tx::focus_window`, and `App::turn_scope_with_key` cover several windows on one state, natively and in `App::headless_runtime`.
+- What is missing: `rune_notify::bring_to_front` takes no window. It raises the main window on macOS and the frontmost one on Windows, and does nothing on Linux. `Tx::focus_window` picks the window, but on Wayland it goes through `xdg_activation_v1` with the serial of the seat's last input. Without a serial or the protocol, Rune asks for the user's attention instead: in a headless Sway session without input devices, the window was marked urgent and focus stayed where it was.
+- Source: `crates/rune-notify/src/lib.rs` and `crates/rune-notify/src/windows.rs`, `Host::focus` and `wayland_activate` in `crates/rune-host/src/window/host/lifecycle/show.rs`, at `f89a243c`.
+- Workaround: `AppHost::focuses_secondary_window` makes `main` and the notification click skip `bring_to_front` when an Organization's own window is the target, and `Tx::focus_window` runs alone. Windows can refuse focus to a process in the background, and its taskbar button may flash then.
+- Upstream status: not drafted yet.

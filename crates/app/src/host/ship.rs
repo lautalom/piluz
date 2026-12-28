@@ -817,7 +817,10 @@ impl AppHost {
     /// restarts into the downloaded one. Also restarts by itself after a download, once nothing
     /// would be lost. Returns whether the view changed.
     pub(super) fn drain_install_update(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = std::mem::take(&mut self.view.pending_dismiss_update_error);
+        if changed {
+            self.view.dismiss_update_error();
+        }
         if std::mem::take(&mut self.view.pending_cancel_update) && self.cancel_staging() {
             tracing::info!("the update download was cancelled");
             self.set_install(UpdateInstall::Available);
@@ -929,6 +932,9 @@ impl AppHost {
         self.view.login.open
             || self.pending_sso.is_some()
             || !self.view.pending_uploads.is_empty()
+            || self
+                .parked_windows()
+                .any(|w| !w.view.pending_uploads.is_empty())
             || self.app_state.accounts.iter().any(|a| {
                 a.editing.is_some()
                     || a.send_state.is_sending()
@@ -1581,6 +1587,52 @@ mod tests {
         u.updater.set_hold_staging(false);
         u.wait("the restart", |h| h.quit_requested);
         assert_eq!(u.updater.applied_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn the_update_buttons_work_in_another_window() -> Result<(), Box<dyn std::error::Error>> {
+        let mut u = update_host(AppSettings::default())?;
+        u.click_install()?;
+        u.host.view.pending_install_update = false;
+        let id = AccountId("acct-1".to_owned());
+        let key = crate::window_key(&id);
+        u.host.request_window(&id);
+        u.host.poll_once();
+        let shown = |u: &mut UpdateHost| {
+            u.host.in_window(Some(&key), |h| {
+                h.view.available_update.as_ref().map(|u| u.install)
+            })
+        };
+        assert_eq!(shown(&mut u), Some(UpdateInstall::Available));
+
+        u.updater.set_hold_staging(true);
+        u.host
+            .in_window(Some(&key), |h| h.view.pending_install_update = true);
+        u.host.poll_once();
+        assert!(matches!(shown(&mut u), Some(UpdateInstall::Downloading(_))));
+        u.host
+            .in_window(Some(&key), |h| h.view.pending_cancel_update = true);
+        assert!(u.host.poll_once());
+        assert_eq!(u.install(), Some(UpdateInstall::Available));
+        assert_eq!(shown(&mut u), Some(UpdateInstall::Available));
+
+        // An error dismissed there does not come back from the main window.
+        u.host.set_install(UpdateInstall::RestartFailed);
+        u.host.sync_windows();
+        assert_eq!(shown(&mut u), Some(UpdateInstall::RestartFailed));
+        u.host.in_window(Some(&key), |h| {
+            h.view.dismiss_update_error();
+            h.view.pending_dismiss_update_error = true;
+        });
+        assert!(u.host.poll_once());
+        assert_eq!(u.install(), Some(UpdateInstall::Ready));
+        assert_eq!(shown(&mut u), Some(UpdateInstall::Ready));
+
+        u.host
+            .in_window(Some(&key), |h| h.view.pending_update_check = true);
+        u.host.poll_once();
+        assert!(u.host.update_check_running);
         Ok(())
     }
 
