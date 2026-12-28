@@ -590,10 +590,20 @@ fn a_link_of_another_organization_opens_only_with_its_own_host() {
                 image_url: None,
             },
             Block::Paragraph(vec![Inline::Link {
-                href: url,
+                href: url.clone(),
                 content: vec![Inline::Text("a link as wide as its line".repeat(4))],
                 title: None,
             }]),
+            Block::Paragraph(vec![
+                Inline::Link {
+                    href: url.clone(),
+                    content: vec![Inline::Text("a link as wide as its line".repeat(4))],
+                    title: None,
+                },
+                Inline::MathInline {
+                    tex: "x^2".to_owned(),
+                },
+            ]),
         ]
     };
     for (url, foreign_opens) in [

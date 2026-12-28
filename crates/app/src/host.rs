@@ -510,9 +510,9 @@ pub struct AppHost {
     org_icon_retry_delay: Duration,
     notifier: Arc<dyn Notifier>,
     tray: Box<dyn TrayController>,
-    /// Display math renders for this window.
+    /// Math renders for this window.
     math: zui::MathClient,
-    /// Whether the view held any display math block at the last poll.
+    /// Whether the view held any math at the last poll.
     had_math: bool,
     /// Whether the main window is focused, as reported by the window system.
     window_focused: bool,
@@ -1336,12 +1336,12 @@ impl AppHost {
         self.seen_debounce = debounce;
     }
 
-    /// Wakes the UI thread when a display math render finishes.
+    /// Wakes the UI thread when a math render finishes.
     pub fn set_math_waker(&mut self, waker: Waker) {
         self.math.set_waker(waker);
     }
 
-    /// Whether display math finished rendering since the last call, so the view must redraw.
+    /// Whether math finished rendering since the last call, so the view must redraw.
     pub fn poll_math(&mut self) -> bool {
         self.math.changed()
     }
@@ -1940,9 +1940,14 @@ impl AppHost {
         }
         changed |= self.load_wanted_dm_previews();
         changed |= self.continue_restore();
-        let has_math = self.view.has_display_math();
-        if self.had_math && !has_math {
-            self.math.rest();
+        let has_math = self.view.has_math();
+        if has_math != self.had_math {
+            // At rest nothing is typeset, so math that comes back has to end it.
+            if has_math {
+                self.math.hold();
+            } else {
+                self.math.rest();
+            }
         }
         self.had_math = has_math;
         if std::mem::take(&mut self.recheck_seen) {
@@ -5862,6 +5867,52 @@ mod tests {
         assert!(host.app_state.accounts.is_empty());
         host.start_runtime(Some(Arc::new(|| {})));
         assert!(host.runtime.is_none());
+    }
+
+    #[test]
+    fn inline_math_that_comes_back_after_a_rest_is_typeset() {
+        let show = |html: &str| {
+            let mut state = zui::demo_app_state();
+            let messages = &mut state.accounts[0].messages;
+            for id in [101, 102, 103, 104, 105] {
+                if let Some(m) = messages.get_mut(MessageId(id)) {
+                    m.body = Arc::new(zrender::parse_zulip_html(html, zui::DEMO_REALM));
+                    m.widget = None;
+                }
+            }
+            zui::PiluzViewState::from_app_state(&state)
+        };
+        let formula = "<p>so <span class=\"katex\"><math><semantics><mi>z</mi>\
+             <annotation encoding=\"application/x-tex\">z_{hold}^2</annotation>\
+             </semantics></math></span> holds</p>";
+        let mut host = AppHost::new_scene();
+        host.view = show(formula);
+        host.poll_once();
+        assert!(host.had_math, "inline math alone keeps the client awake");
+        host.view = show("<p>no formulas</p>");
+        host.poll_once();
+        assert!(!host.had_math);
+
+        host.view = show(formula);
+        host.poll_once();
+        assert!(host.had_math);
+        let env = rune::Env::new(true, 1.0);
+        let mut rt = rune::Runtime::new(host, crate::view, (1100.0, 760.0), env);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let typeset = |rt: &rune::Runtime<AppHost>| {
+            rt.instances()
+                .iter()
+                .any(|q| q.kind() == Some(rune::render::Kind::Image))
+        };
+        while !typeset(&rt) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            rt.update(|host, _| {
+                host.poll_math();
+            });
+            rt.settle_all();
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(typeset(&rt), "the formula stayed as its TeX");
     }
 
     /// A 1x1 PNG.

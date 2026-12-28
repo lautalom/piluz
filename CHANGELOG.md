@@ -15,6 +15,7 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 - One click on "Install update" downloads the release, shows the percent, and restarts Piluz into it. The download can be cancelled. The restart waits while a message edit, a send, an upload or a sign-in is under way.
 - Piluz opens the Account, the view and the message you were at when it last quit. A `piluz://` link opens what it names instead.
 - Settings: check for updates automatically or only when asked, every 1, 3 or 7 days, and "Check for updates".
+- Inline math in messages is typeset, in paragraphs, headings, lists, tables, quotes, and spoiler headers. A line whose TeX cannot be passed to Rune safely still shows the TeX.
 
 ### Changed
 
@@ -26,6 +27,10 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 - Text in the sidebar and the Inbox's list that does not fit ends in an ellipsis instead of wrapping. The question about removing an Organization still wraps.
 - Piluz looks for a release once a day by default. 0.3.1 looked at every start.
 - The status bar offers an update only once you are signed in. Settings shows it in any case.
+
+### Fixed
+
+- Typeset math again after leaving a view with math and coming back to one. Every formula stayed as TeX from then on, until a restart.
 
 ## [0.3.1] - 2026-12-27
 

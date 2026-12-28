@@ -2565,6 +2565,14 @@ impl PiluzViewState {
         !self.wanted_over_cap().is_empty()
     }
 
+    /// Whether any message in the open view has a formula, displayed or inline.
+    pub fn has_math(&self) -> bool {
+        self.conversation
+            .messages
+            .iter()
+            .any(|m| blocks_have_math(&m.body.blocks))
+    }
+
     /// Every image URL the open Conversation's messages reference, each once, in message
     /// order: block images, link preview thumbnails, custom emoji, inline images, and custom
     /// emoji reactions. While the emoji picker is open, the custom emoji it lists follow. The
@@ -2574,14 +2582,6 @@ impl PiluzViewState {
     /// Images dropped for [`MEDIA_BYTE_CAP`] are left out until their message is on screen or
     /// the picker lists them, or `app` would decode them again on every event. Even then, one
     /// that would not fit beside the others on screen stays out.
-    /// Whether any visible message contains a display math block.
-    pub fn has_display_math(&self) -> bool {
-        self.conversation
-            .messages
-            .iter()
-            .any(|m| blocks_have_math(&m.body.blocks))
-    }
-
     pub fn referenced_media_urls(&self) -> Vec<String> {
         self.referenced_media_slots()
             .into_iter()
@@ -2678,9 +2678,25 @@ fn message_media_slots(m: &MessageRow) -> Vec<(String, MediaSlot)> {
 fn blocks_have_math(blocks: &[Block]) -> bool {
     blocks.iter().any(|block| match block {
         Block::MathDisplay { .. } => true,
+        Block::Paragraph(inlines) | Block::Heading { inlines, .. } => inlines_have_math(inlines),
         Block::Quote(inner) => blocks_have_math(inner),
         Block::List { items, .. } => items.iter().any(|item| blocks_have_math(item)),
-        Block::Spoiler { content, .. } => blocks_have_math(content),
+        Block::Table { headers, rows } => headers
+            .iter()
+            .chain(rows.iter().flatten())
+            .any(|cell| inlines_have_math(cell)),
+        Block::Spoiler { header, content } => {
+            inlines_have_math(header) || blocks_have_math(content)
+        }
+        _ => false,
+    })
+}
+
+fn inlines_have_math(inlines: &[Inline]) -> bool {
+    inlines.iter().any(|inline| match inline {
+        Inline::MathInline { .. } => true,
+        Inline::Bold(c) | Inline::Italic(c) | Inline::Strike(c) => inlines_have_math(c),
+        Inline::Link { content, .. } => inlines_have_math(content),
         _ => false,
     })
 }
