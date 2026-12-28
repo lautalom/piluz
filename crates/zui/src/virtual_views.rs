@@ -6,7 +6,7 @@ use rune::{
 };
 use zmodel::{ActiveView, UiAction};
 
-use crate::composer::action_button;
+use crate::composer::{action_button, send_chord};
 use crate::i18n::{Tr, t};
 use crate::shortcuts::{
     self, ArrowKey, SEARCH_INPUT, SHORTCUTS, ShortcutKeys, handle_global_chord, modifier_name,
@@ -582,6 +582,8 @@ fn shortcut_keys(tr: Tr, keys: ShortcutKeys) -> String {
                 modifier = modifier_name(tr, cfg!(target_os = "macos"))
             )
         ),
+        ShortcutKeys::Enter => t!(tr, "key.enter").to_owned(),
+        ShortcutKeys::SendChord => send_chord(tr),
         ShortcutKeys::ShiftM => t!(tr, "key.shift_m").to_owned(),
         ShortcutKeys::LetterOr(letter, arrow) => {
             let arrow = match arrow {

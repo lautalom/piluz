@@ -43,6 +43,10 @@ pub(crate) enum ShortcutKeys {
     OrgChord,
     /// `Ctrl+Shift+O / o`, with the localized names of Ctrl and Shift.
     Switcher,
+    /// The localized name of Enter.
+    Enter,
+    /// `Ctrl+Enter`, with the localized names of Ctrl and Enter.
+    SendChord,
     /// `Shift+M`, with the localized name of Shift.
     ShiftM,
     /// A letter, then the localized name of an arrow key.
@@ -105,6 +109,14 @@ pub(crate) const SHORTCUTS: &[(ShortcutKeys, rune_i18n::Key)] = &[
     (
         ShortcutKeys::Literal("c"),
         rune_i18n::Key::named(KEYS, "shortcut.new_topic"),
+    ),
+    (
+        ShortcutKeys::Enter,
+        rune_i18n::Key::named(KEYS, "shortcut.newline"),
+    ),
+    (
+        ShortcutKeys::SendChord,
+        rune_i18n::Key::named(KEYS, "shortcut.send"),
     ),
     (
         ShortcutKeys::ShiftM,

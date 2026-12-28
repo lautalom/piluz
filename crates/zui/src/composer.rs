@@ -28,6 +28,7 @@ use crate::autocomplete::{
 };
 use crate::emoji::{CustomEmojiEntry, EmojiEntry, search_emoji};
 use crate::i18n::{Tr, t};
+use crate::shortcuts::modifier_name;
 use crate::state::{HasViewState, PiluzViewState, SignInPrompt, SignInReason, display_topic};
 use crate::theme::{BODY, HEADING, Palette, SMALL};
 
@@ -1056,6 +1057,16 @@ fn suggestion_detail(tr: Tr, detail: &str) -> String {
     detail.to_owned()
 }
 
+/// The chord that sends the Draft, as tooltips and the shortcuts help name it.
+pub(crate) fn send_chord(tr: Tr) -> String {
+    t!(
+        tr,
+        "key.ctrl_n",
+        modifier = modifier_name(tr, cfg!(target_os = "macos")),
+        n = t!(tr, "key.enter")
+    )
+}
+
 fn autocomplete_popup<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
     let ac = v.composer.autocomplete.as_ref()?;
     let tr = v.tr();
@@ -1414,7 +1425,14 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .px(12.0)
         .py(10.0)
         .radius(8.0)
-        .help(t!(tr, "composer.newline_hint"))
+        .help(t!(
+            tr,
+            "composer.newline_hint",
+            enter = t!(tr, "key.enter"),
+            send = send_chord(tr)
+        ))
+        // Enter is a new line; `on_submit` runs for Cmd+Enter on macOS, Ctrl+Enter elsewhere.
+        .return_inserts_newline(true)
         .fill(p.raised)
         .border(1.0, Color::TRANSPARENT)
         .focus_border(p.accent)
@@ -1427,14 +1445,7 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .on_edit(composer_body::<S>)
         .on_input_change(|s: &mut S, _tx: &mut Tx| s.view_state_mut().collect_composer_edits())
         .on_input_selection(|s: &mut S, _tx: &mut Tx| s.view_state_mut().refresh_autocomplete())
-        .on_submit(|s: &mut S, _tx: &mut Tx| {
-            let v = s.view_state_mut();
-            if v.composer.autocomplete.is_some() {
-                v.accept_autocomplete();
-            } else {
-                v.submit_draft();
-            }
-        });
+        .on_submit(|s: &mut S, _tx: &mut Tx| s.view_state_mut().submit_draft());
     let sending = c.send_state.is_sending();
     let controls = row()
         .key("controls")
@@ -1494,7 +1505,7 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 },
                 true,
             )
-            .help(t!(tr, "composer.newline_hint"))
+            .help(send_chord(tr))
             .disabled(sending)
             .on_press(|s: &mut S, tx: &mut Tx| {
                 s.view_state_mut().submit_draft();
