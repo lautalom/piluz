@@ -29,7 +29,8 @@ use crate::theme::{
 };
 use crate::view::{
     badge_count, civil_time, current_unix_secs, empty_state, go_to_conversation, message_list,
-    name_for, open_dm, pane_overlays, push_action, sidebar_toggle, single_line_input, with_unread,
+    name_for, open_dm, pane_overlays, push_action, sidebar_toggle, single_line_input, unsent_mark,
+    with_unread, with_unsent,
 };
 use crate::virtual_views::toggle_button;
 
@@ -225,6 +226,7 @@ impl PiluzViewState {
                     avatar_url: user.avatar_url.clone(),
                     presence: user.presence,
                     unread: dm.map_or(0, |dm| dm.unread),
+                    has_unsent: dm.is_some_and(|dm| dm.has_unsent),
                     active: open == Some(&dm_key),
                     dm_key,
                 }
@@ -266,7 +268,7 @@ impl PiluzViewState {
     fn find_dms(&self) -> (Vec<usize>, bool) {
         let text = self.dm_inbox_search.text.trim();
         let dms = || self.sidebar.direct_messages.iter().enumerate();
-        let stays = |dm: &DmRow| dm.unread > 0 || dm.active;
+        let stays = |dm: &DmRow| dm.unread > 0 || dm.active || dm.has_unsent;
         if text.is_empty() {
             let limit = if self.dm_inbox_unread_only {
                 0
@@ -397,6 +399,7 @@ impl PiluzViewState {
             preview_text: None,
             preview_snippet: None,
             last_timestamp: None,
+            has_unsent: false,
         })
     }
 
@@ -676,7 +679,11 @@ fn dm_row<S: HasViewState>(
     let time = dm
         .last_timestamp
         .map(|sent| format_compact_time(tr, sent, now_secs, v.timestamp_tz));
-    let mut label = with_unread(tr, &with_presence(tr, &dm.label, dm.presence), dm.unread);
+    let mut label = with_unsent(
+        tr,
+        with_unread(tr, &with_presence(tr, &dm.label, dm.presence), dm.unread),
+        dm.has_unsent,
+    );
     for part in [&dm.preview_text, &time].into_iter().flatten() {
         label.push_str(", ");
         label.push_str(part);
@@ -724,6 +731,7 @@ fn dm_row<S: HasViewState>(
                 .truncate()
                 .a11y_hidden(),
         )
+        .children(unsent_mark(p, dm.has_unsent))
         .children(unread_pill(p, dm.unread));
     list_row(p, format!("dm-inbox-row-{i}"), label, dm.active)
         .on_press(open_dm::<S>(dm.key.clone()))

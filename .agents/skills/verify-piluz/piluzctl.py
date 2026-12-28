@@ -191,6 +191,10 @@ def stop_server(state):
 def restart_server(state):
     state["zmock_pid"] = start_zmock(state["run_dir"], state["port"]).pid
     STATE.write_text(json.dumps(state, indent=2))
+    wait_for_server(state)
+
+
+def wait_for_server(state):
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         try:
@@ -198,7 +202,7 @@ def restart_server(state):
             return
         except OSError:
             time.sleep(0.2)
-    raise InspectError("zmock did not answer within 10s of its restart")
+    raise InspectError("zmock did not answer within 10s of its start")
 
 
 def start(settings=None):
@@ -244,6 +248,11 @@ def start(settings=None):
     else:
         stop_instance()
         fail("the sign-in screen did not appear within 30s")
+    try:
+        wait_for_server(state)
+    except InspectError as err:
+        stop_instance()
+        fail(str(err))
     return state
 
 
@@ -440,6 +449,17 @@ def tap_until_gone(state, query, attempts=3):
     raise InspectError(f"{query} is still showing after {attempts} taps")
 
 
+def open_welcome(state, attempts=3):
+    heading = {"key": "heading", "within": "conversation-header", "label": "welcome"}
+    for _ in range(attempts):
+        tap(state, {"within": "sidebar-lists", "role": "button", "label": "welcome"})
+        try:
+            return wait_for(state, heading, 3)
+        except InspectError:
+            pass
+    raise InspectError(f"welcome did not open after {attempts} taps")
+
+
 def open_topic(state):
     label = must_find(state, {"key": "heading", "within": "conversation-header"})["label"]
     return label.split(" › ", 1)[1]
@@ -483,15 +503,19 @@ def check_send(state):
     return "send chord, Send button, and Enter adding a line; the server holds both messages"
 
 
-def check_new_topic(state):
-    topic = f"verify topic {time.strftime('%H%M%S')}"
-    text = f"first message of {topic}"
+def write_new_topic(state, topic, text):
     tap(state, {"role": "button", "label": "Channel actions, #general"})
     wait_for(state, {"role": "menuitem", "label": "New topic, #general"}, 5)
     tap(state, {"role": "menuitem", "label": "New topic, #general"})
     wait_for(state, TOPIC_NAME, 5)
     fill(state, TOPIC_NAME, topic)
     fill(state, COMPOSER, text)
+
+
+def check_new_topic(state):
+    topic = f"verify topic {time.strftime('%H%M%S')}"
+    text = f"first message of {topic}"
+    write_new_topic(state, topic, text)
     snap(state, "check-new-topic-before")
     tap(state, {"role": "button", "label": "Send"})
     wait_for(state, {"key": "heading", "within": "conversation-header", "label": topic}, 10)
@@ -571,10 +595,11 @@ def check_settings(_state):
 def check_offline(state):
     stamp = time.strftime("%H%M%S")
     first, second = f"offline first {stamp}", f"offline second {stamp}"
+    topic, third = f"offline topic {stamp}", f"offline third {stamp}"
+    marked_topic = {"within": "sidebar-lists", "role": "button", "label": f"{topic}, not sent"}
     queued = {"within": "messages", "text": QUEUED_OFFLINE, "nth": 0}
     cancel_second = {"role": "button", "label": f"Cancel, {second}"}
-    tap(state, {"within": "sidebar-lists", "role": "button", "label": "welcome"})
-    wait_for(state, {"key": "heading", "within": "conversation-header", "label": "welcome"}, 10)
+    open_welcome(state)
     expect(not find(state, CONNECTION_TROUBLE).get("matched"),
            "the status bar reports connection trouble before the server was stopped")
     stop_server(state)
@@ -594,20 +619,28 @@ def check_offline(state):
         tap(state, COMPOSER)
         press(state, "Enter", cmd=True)
         wait_for(state, cancel_second, 10)
+        write_new_topic(state, topic, third)
+        press(state, "Enter", cmd=True)
+        wait_for(state, {"key": "heading", "within": "conversation-header", "label": topic}, 10)
+        open_welcome(state)
+        wait_for(state, marked_topic, 5)
+        snap(state, "check-offline-new-topic")
     finally:
         restart_server(state)
     wait_gone(state, {"within": "messages", "role": "button", "label": f"Cancel, {first}"},
               WAIT_FOR_DELIVERY_SECONDS)
     wait_gone(state, cancel_second, WAIT_FOR_DELIVERY_SECONDS)
+    wait_gone(state, marked_topic, WAIT_FOR_DELIVERY_SECONDS)
+    must_find(state, {"within": "sidebar-lists", "role": "button", "label": topic})
     for text in (first, second):
         wait_for(state, {"within": "messages", "text": text}, 10)
     after, _ = server_messages(state, "check-offline-after")
     arrived = [row["content"] for row in after if stamp in row["content"]]
-    expect(arrived == [f"<p>{first}</p>", f"<p>{second}</p>"],
-           f"the restarted server holds {arrived}, expected the two messages once each, in order")
+    expect(arrived == [f"<p>{text}</p>" for text in (first, second, third)],
+           f"the restarted server holds {arrived}, expected the three messages once each, in order")
     snap(state, "check-offline-delivered")
-    return ("two messages written offline were queued, Cancel returned one to the composer, "
-            "and after the reconnect the server holds both once, in order")
+    return ("messages written offline were queued, Cancel returned one to the composer, a new Topic "
+            "was marked in the sidebar, and after the reconnect the server holds each once, in order")
 
 
 CHECKS = {"settings": check_settings, "signin": check_signin, "send": check_send,

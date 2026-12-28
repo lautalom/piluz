@@ -16,7 +16,7 @@ use crate::state::{CachedOrgs, HasViewState, MessageRow, PiluzViewState, UnreadR
 use crate::theme::{BODY, MONO, Palette, SMALL, TITLE};
 use crate::view::{
     dialog_header, leave_for, modal_backdrop, modal_card, open_conversation, push_action,
-    single_line_input, unread_badge, with_unread,
+    single_line_input, unread_badge, unsent_mark, with_unread, with_unsent,
 };
 
 /// One of the view rows. `a11y` is its accessible name: `label`, then what `badge`
@@ -76,6 +76,7 @@ pub(crate) fn views_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
     let s = &v.sidebar;
     let tr = v.tr();
     let (inbox, unread) = (t!(tr, "view.inbox"), t!(tr, "view.unread"));
+    let has_unsent_dm = s.direct_messages.iter().any(|dm| dm.has_unsent);
     let feed = t!(tr, "view.feed");
     let (mentions, starred) = (t!(tr, "view.mentions"), t!(tr, "view.starred"));
     vec![
@@ -84,10 +85,11 @@ pub(crate) fn views_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
             v,
             "view-inbox",
             inbox,
-            with_unread(tr, inbox, s.dm_unread),
+            with_unsent(tr, with_unread(tr, inbox, s.dm_unread), has_unsent_dm),
             ActiveView::Inbox { selected: None },
             s.dm_unread,
-        ),
+        )
+        .children(unsent_mark(p, has_unsent_dm)),
         view_row::<S>(
             p,
             v,

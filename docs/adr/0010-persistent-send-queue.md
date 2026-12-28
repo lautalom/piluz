@@ -4,6 +4,8 @@ Supersedes [ADR 0003](0003-online-only-sends-for-m3.md).
 
 A submitted message leaves its Draft at once, online or not, and becomes an entry in the Account's outbox. The Conversation shows the entry after its newest messages until the server's copy replaces it. One message per Account is sent at a time, in the order of submission. A message the server refused, or one that needs a decision from the user, does not hold up those after it.
 
+Until the server has the message, its Conversation is listed in the sidebar or the Inbox, also when the server does not know it yet. The row has a "not sent" mark unless the message is just being sent. A collapsed Channel and the folded muted Channels show the mark of the Topics they hide.
+
 ## When a request gets no answer
 
 `queue_id` and `local_id` only tag the message's event, so they cannot make a repeated request safe. What Piluz does with a request that may have arrived depends on the server:

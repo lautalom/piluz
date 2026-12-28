@@ -42,6 +42,7 @@
   "sidebar.mute_channel": "채널 음소거",
   "sidebar.unmute_channel": "채널 음소거 해제",
   "sidebar.browse_channels": "채널 둘러보기",
+  "sidebar.not_sent": "전송 안 됨",
   "sidebar.resize": "사이드바 너비 조절",
 
   "view.inbox": "받은편지함",

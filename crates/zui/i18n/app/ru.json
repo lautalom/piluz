@@ -42,6 +42,7 @@
   "sidebar.mute_channel": "Заглушить канал",
   "sidebar.unmute_channel": "Включить уведомления канала",
   "sidebar.browse_channels": "Обзор каналов",
+  "sidebar.not_sent": "не отправлено",
   "sidebar.resize": "Изменить ширину боковой панели",
 
   "view.inbox": "Входящие",

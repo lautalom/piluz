@@ -42,6 +42,7 @@
   "sidebar.mute_channel": "Kanalı sessize al",
   "sidebar.unmute_channel": "Kanalın sesini aç",
   "sidebar.browse_channels": "Kanallara göz at",
+  "sidebar.not_sent": "gönderilmedi",
   "sidebar.resize": "Kenar çubuğunu yeniden boyutlandır",
 
   "view.inbox": "Gelen kutusu",
