@@ -1628,9 +1628,10 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
                 acct.write_error = Some(e);
             }
         }
-        ModelInput::UploadStarted { account, .. } => {
+        ModelInput::UploadStarted { account, key } => {
             if let Some(acct) = state.account_mut(&account) {
                 acct.upload_state = UploadState::Uploading;
+                acct.upload_target_moved.take_if(|(from, _)| *from == key);
             }
         }
         ModelInput::FileUploaded {
@@ -1640,6 +1641,10 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
             result,
         } => {
             if let Some(acct) = state.account_mut(&account) {
+                let key = match &acct.upload_target_moved {
+                    Some((from, to)) if *from == key => to.clone(),
+                    _ => key,
+                };
                 match result {
                     Ok(url) => {
                         acct.upload_state = UploadState::Idle;
@@ -6501,10 +6506,12 @@ mod tests {
     fn register_sets_custom_emoji_upload_limit_and_typing_waits() -> Result<(), serde_json::Error> {
         let (mut state, id) = app();
         assert_eq!(acct(&state).max_file_upload_size_mib, 25);
+        assert_eq!(acct(&state).max_avatar_file_size_mib, 5);
         assert_eq!(acct(&state).typing_started_wait_ms, 10_000);
         assert_eq!(acct(&state).typing_stopped_wait_ms, 5_000);
         let register = fixture_register(|raw| {
             raw["max_file_upload_size_mib"] = 100.into();
+            raw["max_avatar_file_size_mib"] = 2.into();
             raw["realm_emoji"] = serde_json::json!({
                 "3": {"id": "3", "name": "zebra", "source_url": "/e/3.png"},
                 "1": {"id": "1", "name": "apple", "source_url": "/e/1.png", "deactivated": true},
@@ -6522,6 +6529,7 @@ mod tests {
         );
         let a = acct(&state);
         assert_eq!(a.max_file_upload_size_mib, 100);
+        assert_eq!(a.max_avatar_file_size_mib, 2);
         assert_eq!(a.typing_started_wait_ms, 30_000);
         assert_eq!(a.typing_stopped_wait_ms, 12_000);
         let emoji: Vec<(&str, &str)> = a
@@ -6544,6 +6552,7 @@ mod tests {
         // Zero values keep the previous settings; an absent emoji map keeps the list.
         let register = fixture_register(|raw| {
             raw["max_file_upload_size_mib"] = 0.into();
+            raw["max_avatar_file_size_mib"] = 0.into();
             raw["server_typing_started_wait_period_milliseconds"] = 0.into();
             raw["server_typing_stopped_wait_period_milliseconds"] = 0.into();
             if let Some(obj) = raw.as_object_mut() {
@@ -6560,6 +6569,7 @@ mod tests {
         );
         let a = acct(&state);
         assert_eq!(a.max_file_upload_size_mib, 100);
+        assert_eq!(a.max_avatar_file_size_mib, 2);
         assert_eq!(a.typing_started_wait_ms, 30_000);
         assert_eq!(a.typing_stopped_wait_ms, 12_000);
         assert_eq!(a.custom_emoji.len(), 4);

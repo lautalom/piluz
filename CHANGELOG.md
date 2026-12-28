@@ -4,6 +4,14 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Changed
+
+- A profile picture can be as large as the Organization's server allows. The limit was always 5 MiB before, whatever the server said.
+
+### Fixed
+
+- A file attached to the first message of a new Topic, when its upload ends after that message was sent, has its link put in the composer of the Topic. It went to the "New topic" composer of the Channel before, which was no longer on screen.
+
 ## [0.4.0] - 2026-12-28
 
 ### Added

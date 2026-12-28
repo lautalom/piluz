@@ -16,7 +16,7 @@ use crate::reduce::{
 };
 use crate::{
     AccountId, AccountState, ConnectionState, ConversationKey, DraftKey, DraftText, Effect,
-    MessageId, MessageView, RedactedDraftKey, SendState, SidebarChange,
+    MessageId, MessageView, RedactedDraftKey, SendState, SidebarChange, UploadState,
 };
 
 /// How long a server is trusted to recognise a request again. Zulip keeps an `Idempotency-Key` for
@@ -323,6 +323,10 @@ pub(crate) fn submit(acct: &mut AccountState, key: DraftKey, now: Now, fx: &mut 
     if let DraftKey::NewTopic { channel_id } = &key {
         acct.new_topic_names.remove(channel_id);
         acct.new_topics_opened += 1;
+        if acct.upload_state == UploadState::Uploading {
+            let opened = DraftKey::Conversation(conversation.clone());
+            acct.upload_target_moved = Some((key.clone(), opened));
+        }
     }
     let new_topic = matches!(key, DraftKey::NewTopic { .. });
     fx.push(Effect::ClearDraft {

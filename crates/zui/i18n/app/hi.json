@@ -236,7 +236,7 @@
   "settings.picture_disabled": "यह संगठन प्रोफ़ाइल चित्र बदलने की अनुमति नहीं देता।",
   "settings.picture_no_connection": "चित्र अपडेट नहीं हो सका। अपना कनेक्शन जाँचें और फिर कोशिश करें।",
   "settings.picture_unreadable": "चुनी गई फ़ाइल पढ़ी नहीं जा सकी।",
-  "settings.picture_too_large": "चित्र 5 MiB से बड़ा है।",
+  "settings.picture_too_large": "चित्र {limit} MiB से बड़ा है।",
   "settings.picture_unsupported": "PNG, JPEG, GIF या WebP चित्र चुनें।",
   "settings.picture_failed": "चित्र अपडेट नहीं हो सका: {reason}",
   "settings.picture_no_picker": "फ़ाइल चयनकर्ता नहीं खुल सका।",
