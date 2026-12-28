@@ -35,7 +35,10 @@ pub use secrets::{
     load_credentials, store_credentials,
 };
 pub use tray::{MemoryTrayController, RuneTrayController, default_tray_controller};
-pub use updater::{InstallOverride, MemoryUpdater, RuneUpdater, UpdateConfig, VerifiedUpdate};
+pub use updater::{
+    InstallOverride, MemoryUpdater, RuneUpdater, StageCancel, StageProgress, StageStep,
+    UpdateConfig, VerifiedUpdate,
+};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -59,6 +62,9 @@ pub enum PlatformError {
     /// The release was installed before, did not start, and was rolled back.
     #[error("update not installed: this release did not start the last time it was installed")]
     UpdateRolledBack,
+    /// The caller cancelled [`Updater::stage_update`].
+    #[error("update cancelled")]
+    UpdateCancelled,
 }
 
 /// Stores Account API keys in the OS keychain.
@@ -154,9 +160,20 @@ pub trait Updater: Send + Sync {
     }
 
     /// Checks for a release again, downloads it, and prepares it next to the installed copy,
-    /// which stays as it is.
-    fn stage_update(&self) -> Result<UpdateInfo, PlatformError> {
+    /// which stays as it is. Calls `report` on the calling thread as it goes, and returns
+    /// [`PlatformError::UpdateCancelled`] soon after `cancel` is set.
+    fn stage_update(
+        &self,
+        _cancel: &StageCancel,
+        _report: &dyn Fn(StageProgress),
+    ) -> Result<UpdateInfo, PlatformError> {
         Err(PlatformError::Unavailable("in-app updates"))
+    }
+
+    /// Whether a staged release waits for [`Self::apply_staged_update`]. False while a staging or
+    /// an apply runs.
+    fn has_staged_update(&self) -> bool {
+        false
     }
 
     /// Hands the staged release to a helper process that installs and starts it. After `Ok` the

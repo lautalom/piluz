@@ -3,10 +3,12 @@
 
 use rune::{Runtime, TextEdit};
 
+use crate::a11y_tests::UPDATE_INSTALLS;
 use crate::tests::{frames, runtime, tap};
 use crate::{
-    LoginFormState, PendingSsoCheck, PendingSsoStart, PiluzViewState, SsoMethodItem, UpdateInstall,
-    UpdateNotice, UrlSchemeAction,
+    LoginFormState, PendingSsoCheck, PendingSsoStart, PiluzViewState, SettingsChange,
+    SsoMethodItem, UpdateCheck, UpdateFrequency, UpdateInstall, UpdateNotice, UpdateProgress,
+    UpdateStep, UrlSchemeAction,
 };
 
 const SECRET_QUERY: &str = "otp=s3cr3t-token";
@@ -248,6 +250,7 @@ fn an_installable_update_is_installed_from_the_notice() {
         (UpdateInstall::Available, "Install update"),
         (UpdateInstall::Ready, "Restart to update"),
         (UpdateInstall::Failed, "Install update"),
+        (UpdateInstall::RestartFailed, "Restart to update"),
     ] {
         let mut rt = with_update(install, true);
         assert_eq!(update_label(&rt), format!("{shown}, Update 0.2.0"));
@@ -263,17 +266,13 @@ fn an_installable_update_is_installed_from_the_notice() {
         assert!(!rt.state.pending_install_update, "{install:?}");
         assert!(rt.state.pending_open_urls.is_empty(), "{install:?}");
     }
-    for (install, shown) in [
-        (UpdateInstall::Downloading, "Downloading update..."),
-        (UpdateInstall::Restarting, "Restart to update"),
-    ] {
-        let mut rt = with_update(install, true);
-        assert_eq!(update_label(&rt), format!("{shown}, Update 0.2.0"));
-        assert!(disabled(&rt, "update-available"), "{install:?}");
-        rt.click("update-available");
-        assert!(!rt.state.pending_install_update, "{install:?}");
-        assert!(rt.find("update-notes").is_some(), "{install:?}");
-    }
+    let mut rt = with_update(UpdateInstall::Restarting, true);
+    assert_eq!(update_label(&rt), "Restarting..., Update 0.2.0");
+    assert!(disabled(&rt, "update-available"));
+    rt.click("update-available");
+    assert!(!rt.state.pending_install_update);
+    assert!(rt.find("update-notes").is_some());
+    assert!(rt.find("update-cancel").is_none());
     // Nothing to link, and nothing but the notes to offer.
     assert!(
         with_update(UpdateInstall::Available, false)
@@ -369,20 +368,206 @@ fn a_failed_install_shows_a_banner_until_dismissed() {
     for install in [
         UpdateInstall::Manual,
         UpdateInstall::Available,
-        UpdateInstall::Downloading,
+        UpdateInstall::Downloading(UpdateProgress::default()),
         UpdateInstall::Ready,
         UpdateInstall::Restarting,
     ] {
         assert!(with_update(install, true).find("update-error").is_none());
     }
-    let mut rt = with_update(UpdateInstall::Failed, true);
-    assert!(rt.find("update-error/text").is_some());
-    rt.click("update-error/dismiss");
-    let install = rt.state.available_update.as_ref().map(|u| u.install);
-    assert_eq!(install, Some(UpdateInstall::Available));
-    assert!(!rt.state.pending_install_update);
+    for (failed, dismissed) in [
+        (UpdateInstall::Failed, UpdateInstall::Available),
+        // Downloaded already, so there is nothing to download again.
+        (UpdateInstall::RestartFailed, UpdateInstall::Ready),
+    ] {
+        let mut rt = with_update(failed, true);
+        assert!(rt.find("update-error/text").is_some());
+        rt.click("update-error/dismiss");
+        let install = rt.state.available_update.as_ref().map(|u| u.install);
+        assert_eq!(install, Some(dismissed));
+        assert!(!rt.state.pending_install_update);
+        frames(&mut rt, 30);
+        assert!(rt.find("update-error/text").is_none());
+    }
+}
+
+fn progress(rt: &Runtime<PiluzViewState>) -> (Option<String>, bool) {
+    let elements = rt.elements();
+    let has = |key: &str| elements.iter().any(|e| !e.exiting && e.path.ends_with(key));
+    let text = elements
+        .iter()
+        .find(|e| !e.exiting && e.path.ends_with("update-available/text"))
+        .and_then(|e| e.text.clone());
+    assert_ne!(has("update-available/bar/pulse"), has("bar/done"));
+    (text, has("update-available/bar/pulse"))
+}
+
+#[test]
+fn a_download_shows_its_progress_and_can_be_cancelled() {
+    let at = |step, percent| UpdateInstall::Downloading(UpdateProgress { step, percent });
+    let mut rt = with_update(at(UpdateStep::Downloading, Some(25)), true);
+    assert_eq!(role_of(&rt, "update-available"), "progressbar");
+    assert_eq!(update_label(&rt), "Downloading update, 25%, Update 0.2.0");
+    assert_eq!(
+        progress(&rt),
+        (Some("Downloading update, 25%".into()), false)
+    );
+    let widths = |rt: &Runtime<PiluzViewState>| {
+        let width = |key: &str| {
+            let elements = rt.elements();
+            let found = elements.iter().find(|e| e.path.ends_with(key));
+            found.map_or(0.0, |e| e.rect[2])
+        };
+        width("bar/done") / width("update-available/bar")
+    };
+    assert!((widths(&rt) - 0.25).abs() < 0.01, "{}", widths(&rt));
+    rt.update(|v, _| {
+        if let Some(update) = &mut v.available_update {
+            update.install = at(UpdateStep::Downloading, Some(80));
+        }
+    });
+    rt.settle_all();
     frames(&mut rt, 30);
-    assert!(rt.find("update-error/text").is_none());
+    assert!((widths(&rt) - 0.8).abs() < 0.01, "{}", widths(&rt));
+
+    // Without a size, something still moves.
+    for (step, text) in [
+        (UpdateStep::Downloading, "Downloading update..."),
+        (UpdateStep::Preparing, "Preparing update..."),
+    ] {
+        let rt = with_update(at(step, None), true);
+        assert_eq!(progress(&rt), (Some(text.to_owned()), true));
+    }
+
+    rt.click("update-available");
+    assert!(!rt.state.pending_install_update && !rt.state.pending_cancel_update);
+    rt.click("update-cancel");
+    assert!(rt.state.pending_cancel_update);
+    assert!(!rt.state.pending_install_update);
+}
+
+#[test]
+fn no_update_is_announced_before_the_sign_in() {
+    for install in UPDATE_INSTALLS {
+        let signed_in = with_update(install, true);
+        assert!(signed_in.find("status-bar").is_some(), "{install:?}");
+        assert!(signed_in.find("update-available").is_some(), "{install:?}");
+        let failed = signed_in.find("update-error").is_some();
+
+        let mut form_open = signed_in.state.clone();
+        form_open.login.open = true;
+        let mut signed_out = PiluzViewState::from_app_state(&zmodel::AppState::default());
+        signed_out.available_update = signed_in.state.available_update.clone();
+        let mut signed_out_form = signed_out.clone();
+        signed_out_form.login.open = true;
+        for v in [form_open.clone(), signed_out, signed_out_form] {
+            let rt = runtime(v);
+            for key in [
+                "update-available",
+                "update-notes",
+                "update-cancel",
+                "update-error",
+            ] {
+                assert!(rt.find(key).is_none(), "{install:?} {key}");
+            }
+            assert!(rt.find("status-bar").is_none(), "{install:?}");
+        }
+        // It comes back with the form closed, a failure included.
+        form_open.login.open = false;
+        let rt = runtime(form_open);
+        assert!(rt.find("update-available").is_some(), "{install:?}");
+        assert_eq!(rt.find("update-error").is_some(), failed, "{install:?}");
+    }
+}
+
+fn settings_window(change: impl FnOnce(&mut PiluzViewState)) -> Runtime<PiluzViewState> {
+    let mut v = PiluzViewState::demo_rich();
+    v.show_settings = true;
+    change(&mut v);
+    runtime(v)
+}
+
+fn text_at(rt: &Runtime<PiluzViewState>, key: &str) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.path.ends_with(key))
+        .and_then(|e| e.text)
+}
+
+#[test]
+fn settings_choose_when_to_check_for_updates() {
+    let mut rt = settings_window(|_| {});
+    assert!(
+        rt.find("update-frequency").is_some(),
+        "automatic by default"
+    );
+    assert_eq!(rt.state.update_frequency, UpdateFrequency::OneDay);
+    rt.click("update-frequency");
+    frames(&mut rt, 3);
+    rt.click("updates-seven-days");
+    frames(&mut rt, 3);
+    assert_eq!(rt.state.update_frequency, UpdateFrequency::SevenDays);
+    rt.click("settings-automatic-updates");
+    assert!(!rt.state.automatic_updates);
+    frames(&mut rt, 30);
+    assert!(rt.find("update-frequency").is_none(), "nothing to repeat");
+    rt.click("settings-automatic-updates");
+    frames(&mut rt, 30);
+    assert!(rt.find("update-frequency").is_some());
+    assert_eq!(
+        rt.state.pending_settings,
+        [
+            SettingsChange::UpdateFrequency(UpdateFrequency::SevenDays),
+            SettingsChange::AutomaticUpdates(false),
+            SettingsChange::AutomaticUpdates(true),
+        ]
+    );
+}
+
+#[test]
+fn settings_check_for_updates_now_and_say_what_came_of_it() {
+    for (check, status) in [
+        (UpdateCheck::Idle, None),
+        (UpdateCheck::Checking, Some("Checking for updates...")),
+        (UpdateCheck::UpToDate, Some("Up to date")),
+        (UpdateCheck::Failed, Some("Could not check for updates.")),
+        (
+            UpdateCheck::Unavailable,
+            Some("This copy of Piluz cannot check for updates."),
+        ),
+    ] {
+        for automatic in [true, false] {
+            let mut rt = settings_window(|v| {
+                v.update_check = check;
+                v.automatic_updates = automatic;
+            });
+            let said = text_at(&rt, "settings-updates/check/status");
+            assert_eq!(said.as_deref(), status, "{check:?}");
+            let checking = check == UpdateCheck::Checking;
+            assert_eq!(disabled(&rt, "settings-check-updates"), checking);
+            rt.click("settings-check-updates");
+            assert_eq!(rt.state.pending_update_check, !checking, "{check:?}");
+            assert!(rt.find("settings-updates/update").is_none());
+        }
+    }
+
+    // What to do with a release that was found is offered here as well.
+    let found = |install| {
+        settings_window(move |v| {
+            v.available_update = Some(UpdateNotice {
+                version: "0.2.0".to_owned(),
+                notes_url: None,
+                install,
+            });
+        })
+    };
+    let mut rt = found(UpdateInstall::Available);
+    rt.click("settings-updates/update/update-available");
+    assert!(rt.state.pending_install_update);
+    let mut rt = found(UpdateInstall::Downloading(UpdateProgress::default()));
+    rt.click("settings-updates/update/update-cancel");
+    assert!(rt.state.pending_cancel_update);
+    let rt = found(UpdateInstall::RestartFailed);
+    assert!(text_at(&rt, "settings-updates/error").is_some());
 }
 
 #[test]

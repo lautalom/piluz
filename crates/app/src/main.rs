@@ -11,7 +11,7 @@ use app::{AppHost, RuneUrlSchemeController, UPDATE_CHANNEL};
 use rune::{App, AppSpec, Chrome, ColorScheme, Tx, Waker};
 
 /// Wires display math to the window, then starts sync, image decoding, notification clicks,
-/// `piluz://` registration, and the update check, except in scripted scenes and headless runs
+/// `piluz://` registration, and the update checks, except in scripted scenes and headless runs
 /// (`--snap`), which stay off the network, out of the keychain, and away from the OS's link
 /// handlers.
 fn setup(host: &mut AppHost, waker: Waker) {
@@ -24,7 +24,7 @@ fn setup(host: &mut AppHost, waker: Waker) {
     host.install_notification_click_handler();
     host.start_url_schemes();
     host.configure_updater_from_build();
-    host.trigger_update_check();
+    host.start_update_checks();
 }
 
 /// A link the OS opened with the app. `url` can hold a sign-in secret, so it is never logged.
@@ -141,6 +141,11 @@ fn poll(host: &mut AppHost, _now: f64, tx: &mut Tx) -> bool {
     if let Some(row) = host.view.take_scroll_anchor() {
         tx.keep_on_screen(row);
         tx.instant();
+    }
+    // Where the user was before a restart.
+    if let Some(row) = host.view.take_reveal_row() {
+        tx.release_stick_bottom(zui::MESSAGE_LIST);
+        tx.scroll_key_to(row, 0.0);
     }
     // Someone who went on to type in another field keeps it.
     if host.view.take_focus_edit_input() && !tx.text_focused() {
@@ -356,7 +361,10 @@ mod tests {
     }
 
     fn window(data: &std::path::Path) -> Window {
-        let secrets = Arc::new(zplatform::MemorySecretStore::new());
+        window_with(data, Arc::new(zplatform::MemorySecretStore::new()))
+    }
+
+    fn window_with(data: &std::path::Path, secrets: Arc<zplatform::MemorySecretStore>) -> Window {
         let mut host = AppHost::new_offline(data.to_path_buf(), secrets);
         host.start_runtime(Some(Arc::new(|| {})));
         Runtime::new(host, app::view, (1100.0, 760.0), Env::new(true, 1.0))
@@ -568,11 +576,7 @@ mod tests {
         Ok((server, ui, own))
     }
 
-    #[test]
-    fn piluz_quits_once_the_update_helper_took_over() -> Result<(), Box<dyn std::error::Error>> {
-        let data = tempfile::tempdir()?;
-        let (log, _guard) = Log::start();
-        let mut ui = window(data.path());
+    fn offers_an_update(ui: &mut Window) -> zplatform::MemoryUpdater {
         let updater = zplatform::MemoryUpdater::with_update(zplatform::UpdateInfo {
             version: "9.9.9".to_owned(),
             notes_url: None,
@@ -581,43 +585,93 @@ mod tests {
         updater.set_can_self_update(true);
         ui.state.set_updater(Arc::new(updater.clone()));
         ui.state.trigger_update_check();
-        let reaches = |ui: &mut Window, install: zui::UpdateInstall| {
-            wait_for(ui, &format!("{install:?}"), |ui| {
-                let update = ui.state.view.available_update.as_ref();
-                update.is_some_and(|u| u.install == install)
-            });
-        };
+        updater
+    }
+
+    /// Someone who is signed in to an Organization that is offline.
+    fn signed_in_window(data: &std::path::Path) -> Window {
+        let mut ui = window(data);
+        let id = zmodel::AccountId("acct-1".to_owned());
+        let account = zmodel::AccountState::new(id.clone(), "https://chat.zune.test/");
+        ui.state.app_state.accounts.push(account);
+        ui.state.app_state.active_account = Some(id);
+        let host = &mut ui.state;
+        host.view.login.open = false;
+        host.view.sync_from_app_state(&host.app_state);
+        ui
+    }
+
+    fn reaches(ui: &mut Window, install: zui::UpdateInstall) {
+        wait_for(ui, &format!("{install:?}"), |ui| {
+            let update = ui.state.view.available_update.as_ref();
+            update.is_some_and(|u| u.install == install)
+        });
+    }
+
+    fn wait_for_quit(ui: &mut Window, log: &Log) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            turn(ui);
+            if let Some(request) = ui.take_shell_request() {
+                assert_eq!(format!("{request:?}"), "Quit");
+                return Ok(());
+            }
+            assert_eq!(log.shutdowns(), 0);
+            if Instant::now() >= deadline {
+                return Err("Piluz never quit".to_owned());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn one_click_updates_and_restarts() -> Result<(), Box<dyn std::error::Error>> {
+        use zplatform::{StageProgress, StageStep};
+        let data = tempfile::tempdir()?;
+        let (log, _guard) = Log::start();
+        let mut ui = signed_in_window(data.path());
+        let updater = offers_an_update(&mut ui);
+        updater.set_progress(vec![StageProgress {
+            step: StageStep::Downloading,
+            done: 40,
+            total: Some(100),
+        }])?;
+        updater.set_hold_staging(true);
         reaches(&mut ui, zui::UpdateInstall::Available);
         ui.settle_all();
         ui.click("update-available");
-        reaches(&mut ui, zui::UpdateInstall::Ready);
+        let downloading = zui::UpdateInstall::Downloading(zui::UpdateProgress {
+            step: zui::UpdateStep::Downloading,
+            percent: Some(40),
+        });
+        reaches(&mut ui, downloading);
+        turn(&mut ui);
+        let elements = ui.elements();
+        let shown = elements
+            .iter()
+            .find(|e| e.path.ends_with("update-available/text"));
+        assert_eq!(
+            shown.and_then(|e| e.text.as_deref()),
+            Some("Downloading update, 40%")
+        );
+
+        // Cancelled, nothing restarts, and the update is offered again.
+        ui.settle_all();
+        ui.click("update-cancel");
+        reaches(&mut ui, zui::UpdateInstall::Available);
+        updater.set_hold_staging(false);
+        for _ in 0..50 {
+            turn(&mut ui);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        reaches(&mut ui, zui::UpdateInstall::Available);
         assert_eq!(updater.applied_count(), 0);
         assert_eq!(ui.take_shell_request(), None);
 
-        // A restart that fails leaves Piluz running.
-        updater.set_fail_installs(true);
+        // One click from here to the restart.
         ui.settle_all();
         ui.click("update-available");
-        reaches(&mut ui, zui::UpdateInstall::Failed);
-        assert_eq!(ui.take_shell_request(), None);
-        updater.set_fail_installs(false);
-        ui.settle_all();
-        ui.click("update-available");
-        reaches(&mut ui, zui::UpdateInstall::Ready);
-
-        ui.settle_all();
-        ui.click("update-available");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let request = loop {
-            turn(&mut ui);
-            if let Some(request) = ui.take_shell_request() {
-                break request;
-            }
-            assert_eq!(log.shutdowns(), 0);
-            assert!(Instant::now() < deadline, "Piluz never quit");
-            std::thread::sleep(Duration::from_millis(2));
-        };
-        assert_eq!(format!("{request:?}"), "Quit");
+        wait_for_quit(&mut ui, &log)?;
         // Rune exits without running a destructor, so this has to be done by now.
         assert_eq!(log.shutdowns(), 1);
         assert_eq!(updater.applied_count(), 1);
@@ -625,6 +679,237 @@ mod tests {
         assert_eq!(ui.take_shell_request(), None, "it asks once");
         drop(ui);
         assert_eq!(log.shutdowns(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_restart_leaves_piluz_running_and_can_be_tried_again()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let data = tempfile::tempdir()?;
+        let (log, _guard) = Log::start();
+        let mut ui = signed_in_window(data.path());
+        let updater = offers_an_update(&mut ui);
+        reaches(&mut ui, zui::UpdateInstall::Available);
+
+        updater.set_fail_installs(true);
+        ui.settle_all();
+        ui.click("update-available");
+        reaches(&mut ui, zui::UpdateInstall::Failed);
+        updater.set_fail_installs(false);
+
+        updater.set_fail_applies(true);
+        ui.settle_all();
+        ui.click("update-available");
+        reaches(&mut ui, zui::UpdateInstall::RestartFailed);
+        turn(&mut ui);
+        ui.settle_all();
+        assert!(ui.find("update-error/text").is_some());
+        assert_eq!(ui.take_shell_request(), None);
+
+        // Dismissed, it waits for a click and does not try again by itself.
+        ui.click("update-error/dismiss");
+        updater.set_fail_applies(false);
+        for _ in 0..50 {
+            turn(&mut ui);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        reaches(&mut ui, zui::UpdateInstall::Ready);
+        assert_eq!(updater.applied_count(), 0);
+        ui.settle_all();
+        ui.click("update-available");
+        wait_for_quit(&mut ui, &log)?;
+        assert_eq!(updater.applied_count(), 1);
+        Ok(())
+    }
+
+    const HISTORY: u64 = 140;
+
+    /// The key and the distance from the top of the list of the first message in view.
+    fn first_in_view(ui: &Window) -> Option<(String, f32)> {
+        let elements = ui.elements();
+        let list = elements.iter().find(|e| e.path.ends_with("/messages"))?;
+        let top = list.rect[1];
+        elements
+            .iter()
+            .filter(|e| !e.exiting && e.rect[1] >= top - 1.5)
+            .filter_map(|e| {
+                let key = e.path.rsplit('/').next()?;
+                key.strip_prefix('m')?.parse::<u64>().ok()?;
+                Some((key.to_owned(), e.rect[1] - top))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    /// Signs in to a server whose Topic has [`HISTORY`] messages, scrolls far back, and quits.
+    /// Returns the first message in view, too.
+    fn read_back_and_quit(
+        rt: &tokio::runtime::Runtime,
+        data: &std::path::Path,
+        secrets: &Arc<zplatform::MemorySecretStore>,
+    ) -> Result<(MockServer, MessageId), Box<dyn std::error::Error>> {
+        let mut config = MockConfig::new(FEATURE_LEVEL_13_5);
+        config.poll_wait = Duration::from_millis(500);
+        let (email, api_key) = (config.username.clone(), config.api_key.clone());
+        let server = rt.block_on(MockServer::spawn(config))?;
+        for i in 0..HISTORY {
+            post(&server, &format!("walrusword {i}"), &["read"]);
+        }
+        let mut ui = window_with(data, secrets.clone());
+        submit_login(&mut ui, server.url().as_str(), email, api_key);
+        wait_for(&mut ui, "sign-in", is_live);
+        ui.state
+            .view
+            .pending_actions
+            .push(zmodel::UiAction::SetAutoMarkRead(true));
+        while ui.state.view.conversation.messages.len() < 100 {
+            let messages = &ui.state.view.conversation.messages;
+            let (len, before_id) = (messages.len(), messages[0].id);
+            let conversation = ui.state.view.conversation.key.clone();
+            let conversation = conversation.ok_or("a Conversation is open")?;
+            ui.state
+                .view
+                .pending_actions
+                .push(zmodel::UiAction::LoadOlderMessages {
+                    conversation,
+                    before_id,
+                });
+            wait_for(&mut ui, "an older page", |ui| {
+                ui.state.view.conversation.messages.len() > len
+            });
+        }
+        let goal = ui.state.view.conversation.messages[20].id;
+        let (x, y) = ui.find("messages").ok_or("a message list")?;
+        ui.pointer_move(x, y);
+        for _ in 0..2_000 {
+            if matches!(ui.state.view.reading_place(), zui::ReadingPlace::At(id) if id <= goal) {
+                break;
+            }
+            ui.wheel(x, y, 60.0);
+            turn(&mut ui);
+        }
+        // Not `settle_all`, which goes back to the newest message.
+        for _ in 0..60 {
+            turn(&mut ui);
+        }
+        let zui::ReadingPlace::At(place) = ui.state.view.reading_place() else {
+            return Err("the list is not scrolled".into());
+        };
+        assert!(place <= goal, "{place:?} {goal:?}");
+        ui.state.shutdown();
+        Ok((server, place))
+    }
+
+    fn post(server: &MockServer, text: &str, flags: &[&str]) -> u64 {
+        let html = format!("<p>{text}</p>");
+        server.post_as(11, "Mock Friend", 5, "restart", &html, flags)
+    }
+
+    fn is_live(ui: &Window) -> bool {
+        ui.state.app_state.active().is_some_and(|a| {
+            a.connection == ConnectionState::Connected
+                && !a.messages.is_awaiting_resync()
+                && !a.messages.is_empty()
+        })
+    }
+
+    #[test]
+    fn a_restart_opens_the_same_messages_and_reads_none_of_the_new_ones()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rt = tokio::runtime::Runtime::new()?;
+        let data = tempfile::tempdir()?;
+        let secrets = Arc::new(zplatform::MemorySecretStore::new());
+        let (server, place) = read_back_and_quit(&rt, data.path(), &secrets)?;
+        let settings = std::fs::read_to_string(data.path().join("settings.json"))?;
+        assert!(settings.contains("top_message"), "{settings}");
+        assert!(!settings.contains("walrusword"), "{settings}");
+        for i in 0..20 {
+            post(&server, &format!("new {i}"), &[]);
+        }
+
+        let mut ui = window_with(data.path(), secrets);
+        let expected = Some(format!("m{}", place.0));
+        let first = |ui: &Window| first_in_view(ui).map(|(key, _)| key);
+        ui.state.set_window_focused(true);
+        turn(&mut ui);
+        assert_eq!(first(&ui), expected, "the first frame, from the cache");
+        assert_eq!(first_in_view(&ui).map(|(_, y)| y.round()), Some(0.0));
+        // The newest page replaces the cached messages, and older ones are loaded back to the place.
+        wait_for(&mut ui, "the place", |ui| {
+            let messages = &ui.state.view.conversation.messages;
+            is_live(ui)
+                && messages.iter().any(|m| m.id == place)
+                && messages.iter().any(|m| m.unread)
+        });
+        let until = Instant::now() + Duration::from_millis(1_200);
+        while Instant::now() < until {
+            turn(&mut ui);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(first(&ui), expected);
+        assert!(ui.state.view.auto_mark_read);
+        let unread = |ui: &Window| {
+            let messages = &ui.state.view.conversation.messages;
+            messages.iter().filter(|m| m.unread).count()
+        };
+        assert_eq!(unread(&ui), 20, "nobody has seen them");
+
+        // The list is the reader's again.
+        let (x, y) = ui.find("messages").ok_or("a message list")?;
+        ui.pointer_move(x, y);
+        ui.wheel(x, y, -300.0);
+        for _ in 0..60 {
+            turn(&mut ui);
+        }
+        let later = first(&ui).ok_or("a message in view")?;
+        assert!(Some(&later) > expected.as_ref(), "{later} {expected:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_link_wins_over_the_place_of_the_last_run() -> Result<(), Box<dyn std::error::Error>> {
+        let rt = tokio::runtime::Runtime::new()?;
+        let data = tempfile::tempdir()?;
+        let secrets = Arc::new(zplatform::MemorySecretStore::new());
+        let (_server, place) = read_back_and_quit(&rt, data.path(), &secrets)?;
+        for topic in ["restart", "elsewhere"] {
+            let mut ui = window_with(data.path(), secrets.clone());
+            let account = ui.state.app_state.active_account.clone();
+            let account = account.ok_or("an Account")?;
+            let link = zplatform::format_deep_link(&zplatform::DeepLinkTarget::ChannelTopic {
+                account_id: account.0,
+                channel_id: 5,
+                topic: topic.to_owned(),
+            });
+            assert!(ui.state.handle_incoming_url(&link));
+            for _ in 0..5 {
+                turn(&mut ui);
+            }
+            let conversation = zmodel::ConversationKey::channel_topic(zmodel::ChannelId(5), topic);
+            assert_eq!(ui.state.view.conversation.key, Some(conversation));
+            wait_for(&mut ui, "the link", |ui| {
+                ui.state.app_state.active().is_some_and(|a| {
+                    a.connection == ConnectionState::Connected && !a.messages.is_awaiting_resync()
+                })
+            });
+            for _ in 0..20 {
+                turn(&mut ui);
+            }
+            let first = first_in_view(&ui).map(|(key, _)| key);
+            assert_ne!(first, Some(format!("m{}", place.0)));
+            if topic == "restart" {
+                assert_eq!(ui.state.view.reading_place(), zui::ReadingPlace::Latest);
+            }
+            // Quitting here would save another place for the next round.
+            std::fs::copy(
+                data.path().join("settings.json"),
+                data.path().join("settings.bak"),
+            )?;
+            drop(ui);
+            std::fs::rename(
+                data.path().join("settings.bak"),
+                data.path().join("settings.json"),
+            )?;
+        }
         Ok(())
     }
 

@@ -685,6 +685,60 @@ pub enum UrlSchemeAction {
     RestoreZulipSso,
 }
 
+/// Where a message list is scrolled to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReadingPlace {
+    /// Not drawn yet.
+    #[default]
+    Unknown,
+    /// The newest message is on screen, and the list follows new ones.
+    Latest,
+    /// This message is the first one in view.
+    At(MessageId),
+}
+
+/// The element key of the message list.
+pub const MESSAGE_LIST: &str = "messages";
+
+/// What preparing an update is busy with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UpdateStep {
+    #[default]
+    Downloading,
+    /// Unpacking and checking what was downloaded.
+    Preparing,
+}
+
+/// How far [`UpdateInstall::Downloading`] has come.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UpdateProgress {
+    pub step: UpdateStep,
+    /// 0 to 100, or `None` while the size is unknown.
+    pub percent: Option<u8>,
+}
+
+/// The last search for a new release, as Settings shows it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UpdateCheck {
+    /// None ended yet, or it found a release.
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Failed,
+    /// This build has nowhere to look.
+    Unavailable,
+}
+
+/// How often Piluz looks for a release by itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UpdateFrequency {
+    #[default]
+    OneDay,
+    ThreeDays,
+    SevenDays,
+}
+
 /// How far installing an [`UpdateNotice`] has come.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum UpdateInstall {
@@ -692,15 +746,19 @@ pub enum UpdateInstall {
     /// there are any.
     #[default]
     Manual,
-    /// One click downloads the release.
+    /// One click downloads the release and restarts into it.
     Available,
-    Downloading,
-    /// Downloaded and checked. One click quits Piluz and starts the new version.
+    /// Can be cancelled.
+    Downloading(UpdateProgress),
+    /// Downloaded and checked. Piluz restarts by itself once nothing would be lost, such as a
+    /// message being sent, or at once on a click.
     Ready,
     /// Piluz is about to quit.
     Restarting,
-    /// The download or the restart failed. One click tries again.
+    /// The download failed. One click tries again.
     Failed,
+    /// The release is ready, but Piluz could not restart into it. One click tries again.
+    RestartFailed,
     /// The release was installed before, did not start, and was rolled back. It is not offered
     /// again.
     RolledBack,
@@ -1058,6 +1116,10 @@ pub struct PiluzViewState {
     /// The element key of the message row to hold in place, for
     /// [`PiluzViewState::take_scroll_anchor`].
     pending_scroll_anchor: Option<String>,
+    /// The element key of the message row to scroll to, for
+    /// [`PiluzViewState::take_reveal_row`].
+    pending_reveal: Option<String>,
+    reading_place: ReadingPlace,
     /// The catalog locale the views draw in, `"en"` by default. Set it with
     /// [`PiluzViewState::set_locale`]; an unknown value draws in English.
     pub locale: String,
@@ -1080,6 +1142,17 @@ pub struct PiluzViewState {
     /// The user clicked "Install update" or "Restart to update". `app` takes the step that
     /// [`UpdateNotice::install`] allows.
     pub pending_install_update: bool,
+    /// The user cancelled [`UpdateInstall::Downloading`].
+    pub pending_cancel_update: bool,
+    /// The user clicked "Check for updates".
+    pub pending_update_check: bool,
+    pub update_check: UpdateCheck,
+    /// Piluz looks for releases by itself. `app` keeps this and `update_frequency` in step with its
+    /// saved settings.
+    pub automatic_updates: bool,
+    pub update_frequency: UpdateFrequency,
+    /// Whether the menu of [`PiluzViewState::update_frequency`] is open, over Settings.
+    pub update_frequency_menu: bool,
     /// The people the Direct Message picker lists, by name: active users and the current user.
     pub active_users: Vec<DmPickerUser>,
     /// The open "New direct message" picker.
@@ -1173,6 +1246,8 @@ impl Default for PiluzViewState {
             last_visible_rows: None,
             visible_rows_moved: false,
             pending_scroll_anchor: None,
+            pending_reveal: None,
+            reading_place: ReadingPlace::Unknown,
             locale: DEFAULT_LOCALE.to_owned(),
             tr_cached: Tr::new(DEFAULT_LOCALE),
             pending_sso_check: None,
@@ -1183,6 +1258,12 @@ impl Default for PiluzViewState {
             dismissed_rollback: None,
             pending_open_update: false,
             pending_install_update: false,
+            pending_cancel_update: false,
+            pending_update_check: false,
+            update_check: UpdateCheck::default(),
+            automatic_updates: true,
+            update_frequency: UpdateFrequency::default(),
+            update_frequency_menu: false,
             active_users: Vec::new(),
             dm_picker: None,
             timestamp_tz: TimeZone::Local,
@@ -1313,6 +1394,12 @@ impl fmt::Debug for PiluzViewState {
             .field("dismissed_rollback", &self.dismissed_rollback)
             .field("pending_open_update", &self.pending_open_update)
             .field("pending_install_update", &self.pending_install_update)
+            .field("pending_cancel_update", &self.pending_cancel_update)
+            .field("pending_update_check", &self.pending_update_check)
+            .field("update_check", &self.update_check)
+            .field("automatic_updates", &self.automatic_updates)
+            .field("update_frequency", &self.update_frequency)
+            .field("update_frequency_menu", &self.update_frequency_menu)
             .field("active_users", &self.active_users.len())
             .field("dm_picker", &self.dm_picker)
             .field("timestamp_tz", &self.timestamp_tz)
@@ -1481,7 +1568,13 @@ impl PiluzViewState {
         self.channel_menu = None;
         self.dm_picker = None;
         self.channel_browser = None;
+        self.close_settings();
+    }
+
+    /// Closes Settings and the menu over it.
+    pub(crate) fn close_settings(&mut self) {
         self.show_settings = false;
+        self.update_frequency_menu = false;
     }
 
     /// Opens the login form when no Organization exists, for first start.
@@ -1761,6 +1854,52 @@ impl PiluzViewState {
         self.last_visible_rows = None;
         self.visible_rows_moved = false;
         self.pending_scroll_anchor = None;
+        self.pending_reveal = None;
+        self.reading_place = ReadingPlace::Unknown;
+    }
+
+    /// The message `j` and `k` moved to.
+    pub fn selected_message(&self) -> Option<MessageId> {
+        let messages = &self.conversation.messages;
+        messages.get(self.selected_message_index?).map(|m| m.id)
+    }
+
+    /// Selects the message `id` if the list has it.
+    pub fn select_message(&mut self, id: MessageId) {
+        let at = self.conversation.messages.iter().position(|m| m.id == id);
+        if at.is_some() && self.selected_message_index != at {
+            self.selected_message_index = at;
+            self.messages_version = self.messages_version.wrapping_add(1);
+        }
+    }
+
+    /// Scrolls the list to the message `id` before the next frame, or to the one after it when it
+    /// is gone. Returns the message it scrolls to: `None` when the list starts later than `id`, or
+    /// is empty.
+    pub fn reveal_message(&mut self, id: MessageId) -> Option<MessageId> {
+        let messages = &self.conversation.messages;
+        messages.first().filter(|m| m.id <= id)?;
+        let row = messages.iter().find(|m| m.id >= id).or(messages.last())?;
+        let revealed = row.id;
+        self.pending_reveal = Some(row.list_key());
+        self.reading_place = ReadingPlace::Unknown;
+        Some(revealed)
+    }
+
+    /// Where the message list was scrolled to in the last frame.
+    pub fn reading_place(&self) -> ReadingPlace {
+        self.reading_place
+    }
+
+    /// Calls off a [`Self::reveal_message`] that was not drawn yet.
+    pub fn cancel_reveal(&mut self) {
+        self.pending_reveal = None;
+    }
+
+    /// The element key of the row to scroll to in [`MESSAGE_LIST`]. Call it once in every poll,
+    /// before the frame.
+    pub fn take_reveal_row(&mut self) -> Option<String> {
+        self.pending_reveal.take()
     }
 
     /// Closes a sidebar the user opened, which in a narrow window covers the Conversation. A
@@ -1881,12 +2020,30 @@ impl PiluzViewState {
         }
         let seen_queued = self.queue_visible_rows(&rows);
         let media_needed = self.note_media_on_screen(&rows);
+        self.reading_place = self.place_of(&rows);
         self.last_visible_rows = Some((self.messages_version, rows));
         self.visible_rows_moved = false;
         RowsNoted {
             seen_queued,
             media_needed,
         }
+    }
+
+    fn place_of(&self, rows: &VisibleRows) -> ReadingPlace {
+        // Row 0 is the "Load older" row, so the last message has the row `messages.len()`.
+        let messages = &self.conversation.messages;
+        let last = messages.len();
+        if rows.fully_visible.contains(&last) || rows.overlapping.start >= last {
+            return ReadingPlace::Latest;
+        }
+        let first = if rows.fully_visible.is_empty() {
+            rows.overlapping.start
+        } else {
+            rows.fully_visible.start
+        };
+        messages
+            .get(first.saturating_sub(1))
+            .map_or(ReadingPlace::Unknown, |m| ReadingPlace::At(m.id))
     }
 
     /// Queues the unread messages on screen again, as after turning auto-mark-read on or

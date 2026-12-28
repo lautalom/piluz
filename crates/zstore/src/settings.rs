@@ -2,9 +2,113 @@
 
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
+use zmodel::{AccountId, ActiveView, ConversationKey, MessageId};
 
 use crate::{StoreError, private};
+
+/// Who looks for new releases.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateMode {
+    /// Piluz, as often as [`UpdateFrequency`] says.
+    #[default]
+    Automatic,
+    /// Only the user, with "Check for updates".
+    Manual,
+}
+
+/// How often [`UpdateMode::Automatic`] looks for a release.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateFrequency {
+    #[default]
+    OneDay,
+    ThreeDays,
+    SevenDays,
+}
+
+impl UpdateFrequency {
+    /// The time between two checks.
+    pub fn interval_secs(self) -> i64 {
+        const DAY: i64 = 24 * 60 * 60;
+        match self {
+            Self::OneDay => DAY,
+            Self::ThreeDays => 3 * DAY,
+            Self::SevenDays => 7 * DAY,
+        }
+    }
+}
+
+/// A view that is opened again at the next start. Searches are not: their text is the user's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedView {
+    Conversation(ConversationKey),
+    Inbox,
+    CombinedFeed,
+    Unread,
+    Starred,
+    Mentions,
+}
+
+impl SavedView {
+    /// `None` for a search.
+    pub fn of(view: &ActiveView) -> Option<Self> {
+        Some(match view {
+            ActiveView::Conversation(conv)
+            | ActiveView::Inbox {
+                selected: Some(conv),
+            } => Self::Conversation(conv.clone()),
+            ActiveView::Inbox { selected: None } => Self::Inbox,
+            ActiveView::CombinedFeed => Self::CombinedFeed,
+            ActiveView::Unread => Self::Unread,
+            ActiveView::Starred => Self::Starred,
+            ActiveView::Mentions => Self::Mentions,
+            ActiveView::Search { .. } | ActiveView::AllOrganizationsSearch { .. } => return None,
+        })
+    }
+}
+
+impl From<SavedView> for ActiveView {
+    fn from(view: SavedView) -> Self {
+        match view {
+            SavedView::Conversation(conv) => Self::for_conversation(conv),
+            SavedView::Inbox => Self::Inbox { selected: None },
+            SavedView::CombinedFeed => Self::CombinedFeed,
+            SavedView::Unread => Self::Unread,
+            SavedView::Starred => Self::Starred,
+            SavedView::Mentions => Self::Mentions,
+        }
+    }
+}
+
+/// Where the user was when Piluz quit. Holds IDs and a Topic name, never message text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedPlace {
+    pub account: AccountId,
+    /// `None` opens what the Account shows by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<SavedView>,
+    /// The message at the top of the list. `None` while the newest one was on screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_message: Option<MessageId>,
+    /// The message `j` and `k` had moved to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_message: Option<MessageId>,
+}
+
+/// Reads a value that this version does not understand as the default. A later version can write
+/// one, and it must not cost the user the other settings.
+fn or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(T::deserialize(value).unwrap_or_default())
+}
 
 /// Settings that belong to no Account. A setting that is missing from the file has its default.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,10 +126,42 @@ pub struct AppSettings {
     /// default width.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dm_list_width: Option<u16>,
+    #[serde(default, deserialize_with = "or_default")]
+    pub update_mode: UpdateMode,
+    #[serde(default, deserialize_with = "or_default")]
+    pub update_frequency: UpdateFrequency,
+    /// When a check last got an answer, in Unix seconds.
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_update_check_unix: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_place: Option<SavedPlace>,
 }
 
 impl AppSettings {
     pub const FILE_NAME: &'static str = "settings.json";
+
+    /// How many seconds from `now_unix` the next scheduled check is due, 0 when it is now, as
+    /// before the first check. `None` when the user checks by hand.
+    pub fn secs_until_update_check(&self, now_unix: i64) -> Option<u64> {
+        if self.update_mode == UpdateMode::Manual {
+            return None;
+        }
+        let interval = self.update_frequency.interval_secs();
+        let due = match self.last_update_check_unix {
+            // A check in the future means that the clock was set back.
+            Some(last) if last <= now_unix => last.saturating_add(interval),
+            _ => now_unix,
+        };
+        Some(u64::try_from(due.saturating_sub(now_unix)).unwrap_or(0))
+    }
 
     /// Loads the settings from `data_dir`; a missing file gives the defaults. On Unix, makes an
     /// existing settings file owner-only, and `data_dir` too if Piluz has stored data there.
@@ -38,12 +174,47 @@ impl AppSettings {
     pub fn save(&self, data_dir: &Path) -> Result<(), StoreError> {
         private::write_json_atomic(data_dir, &data_dir.join(Self::FILE_NAME), self)
     }
+
+    /// Writes only what Piluz records by itself: the last check for updates and the last place.
+    /// Everything else in the file stays, values of a later version included, and so does a file
+    /// that cannot be read, which gives an error.
+    pub fn save_records(&self, data_dir: &Path) -> Result<(), StoreError> {
+        type Object = serde_json::Map<String, serde_json::Value>;
+        let (_, mut file): (_, Object) = private::read_json_or_default(data_dir, Self::FILE_NAME)?;
+        let mut records = Object::new();
+        records.insert(
+            "last_update_check_unix".to_owned(),
+            serde_json::to_value(self.last_update_check_unix)?,
+        );
+        records.insert(
+            "last_place".to_owned(),
+            serde_json::to_value(&self.last_place)?,
+        );
+        for (key, value) in records {
+            if value.is_null() {
+                file.remove(&key);
+            } else {
+                file.insert(key, value);
+            }
+        }
+        private::write_json_atomic(data_dir, &data_dir.join(Self::FILE_NAME), &file)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+    use zmodel::{ChannelId, UserId};
+
+    fn place(view: SavedView) -> SavedPlace {
+        SavedPlace {
+            account: AccountId("acct-1".to_owned()),
+            view: Some(view),
+            top_message: Some(MessageId(41)),
+            selected_message: None,
+        }
+    }
 
     #[test]
     fn settings_round_trip() -> Result<(), StoreError> {
@@ -57,6 +228,12 @@ mod tests {
                 locale: Some("es".to_owned()),
                 sidebar_width: Some(311),
                 dm_list_width: Some(205),
+                update_mode: UpdateMode::Manual,
+                update_frequency: UpdateFrequency::SevenDays,
+                last_update_check_unix: Some(1_798_150_343),
+                last_place: Some(place(SavedView::Conversation(
+                    ConversationKey::channel_topic(ChannelId(7), "release"),
+                ))),
             },
             AppSettings::default(),
         ] {
@@ -83,9 +260,10 @@ mod tests {
         Ok(())
     }
 
-    /// `AppSettings` as 0.3.1 has it, which must still read what this version writes.
+    /// `AppSettings` as 0.3.1 has it, which must still read what this version writes,
+    /// and the other way round.
     #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
-    struct SettingsV0_3_1 {
+    struct Settings031 {
         #[serde(default)]
         notifications_muted: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -99,9 +277,10 @@ mod tests {
             locale: Some("es".to_owned()),
             sidebar_width: Some(311),
             dm_list_width: Some(205),
+            ..AppSettings::default()
         };
-        let old: SettingsV0_3_1 = serde_json::from_str(&serde_json::to_string(&resized)?)?;
-        let expected = SettingsV0_3_1 {
+        let old: Settings031 = serde_json::from_str(&serde_json::to_string(&resized)?)?;
+        let expected = Settings031 {
             notifications_muted: true,
             locale: Some("es".to_owned()),
         };
@@ -114,9 +293,215 @@ mod tests {
             ..resized
         };
         assert_eq!(back, defaults);
-        // Without a chosen width the file is what 0.3.1 writes, byte for byte.
-        assert_eq!(serde_json::to_string(&back)?, serde_json::to_string(&old)?);
+        // Without a chosen width the file has neither key.
+        assert!(!serde_json::to_string(&back)?.contains("width"));
         Ok(())
+    }
+
+    #[test]
+    fn the_previous_release_reads_this_file_and_this_one_reads_its_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let settings = AppSettings {
+            notifications_muted: true,
+            locale: Some("es".to_owned()),
+            update_mode: UpdateMode::Manual,
+            update_frequency: UpdateFrequency::ThreeDays,
+            last_update_check_unix: Some(5),
+            last_place: Some(place(SavedView::Unread)),
+            ..AppSettings::default()
+        };
+        settings.save(dir.path())?;
+        let file = dir.path().join(AppSettings::FILE_NAME);
+        let old: Settings031 = serde_json::from_slice(&fs::read(&file)?)?;
+        assert_eq!(
+            old,
+            Settings031 {
+                notifications_muted: true,
+                locale: Some("es".to_owned()),
+            }
+        );
+
+        fs::write(&file, r#"{"notifications_muted": true, "locale": "es"}"#)?;
+        assert_eq!(
+            AppSettings::load(dir.path())?,
+            AppSettings {
+                notifications_muted: true,
+                locale: Some("es".to_owned()),
+                ..AppSettings::default()
+            }
+        );
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.update_mode, UpdateMode::Automatic);
+        assert_eq!(defaults.update_frequency, UpdateFrequency::OneDay);
+        Ok(())
+    }
+
+    #[test]
+    fn each_frequency_has_its_name_in_the_file() -> Result<(), serde_json::Error> {
+        for (frequency, name) in [
+            (UpdateFrequency::OneDay, "\"one_day\""),
+            (UpdateFrequency::ThreeDays, "\"three_days\""),
+            (UpdateFrequency::SevenDays, "\"seven_days\""),
+        ] {
+            assert_eq!(serde_json::to_string(&frequency)?, name);
+            let settings: AppSettings =
+                serde_json::from_str(&format!("{{\"update_frequency\": {name}}}"))?;
+            assert_eq!(settings.update_frequency, frequency);
+        }
+        let unknown: AppSettings = serde_json::from_str("{\"update_frequency\": \"weekly\"}")?;
+        assert_eq!(unknown.update_frequency, UpdateFrequency::OneDay);
+        Ok(())
+    }
+
+    #[test]
+    fn values_of_a_later_version_cost_no_other_setting() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join(AppSettings::FILE_NAME),
+            r#"{
+                "notifications_muted": true,
+                "update_mode": "when_idle",
+                "update_frequency": {"days": 3},
+                "last_update_check_unix": "yesterday",
+                "last_place": {"account": "acct-1", "view": {"board": 3}}
+            }"#,
+        )?;
+        assert_eq!(
+            AppSettings::load(dir.path())?,
+            AppSettings {
+                notifications_muted: true,
+                ..AppSettings::default()
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn records_leave_the_rest_of_the_file_alone() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join(AppSettings::FILE_NAME);
+        let settings = AppSettings {
+            notifications_muted: true,
+            last_update_check_unix: Some(5),
+            last_place: Some(place(SavedView::Unread)),
+            sidebar_width: Some(200),
+            ..AppSettings::default()
+        };
+        fs::write(
+            &file,
+            r#"{"locale": "tlh", "sidebar_width": 311, "dm_list_width": 205,
+                "update_mode": "when_idle", "board": 3, "last_place": 1}"#,
+        )?;
+        settings.save_records(dir.path())?;
+        let written: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+        assert_eq!(
+            written,
+            serde_json::json!({
+                "locale": "tlh",
+                "sidebar_width": 311,
+                "dm_list_width": 205,
+                "update_mode": "when_idle",
+                "board": 3,
+                "last_update_check_unix": 5,
+                "last_place": {"account": "acct-1", "view": "unread", "top_message": 41},
+            })
+        );
+        AppSettings::default().save_records(dir.path())?;
+        let written: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+        assert_eq!(
+            written,
+            serde_json::json!({
+                "locale": "tlh",
+                "sidebar_width": 311,
+                "dm_list_width": 205,
+                "update_mode": "when_idle",
+                "board": 3,
+            })
+        );
+
+        fs::write(&file, "{ not json")?;
+        assert!(settings.save_records(dir.path()).is_err());
+        assert_eq!(fs::read_to_string(&file)?, "{ not json");
+        Ok(())
+    }
+
+    #[test]
+    fn a_view_survives_the_round_trip_and_a_search_is_not_saved()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let topic = ConversationKey::channel_topic(ChannelId(7), "release");
+        let dm = ConversationKey::direct_message([UserId(1), UserId(2)]);
+        for view in [
+            ActiveView::Conversation(topic),
+            ActiveView::Inbox { selected: Some(dm) },
+            ActiveView::Inbox { selected: None },
+            ActiveView::CombinedFeed,
+            ActiveView::Unread,
+            ActiveView::Starred,
+            ActiveView::Mentions,
+        ] {
+            let saved = SavedView::of(&view).ok_or("not saved")?;
+            let json = serde_json::to_string(&place(saved))?;
+            let read: SavedPlace = serde_json::from_str(&json)?;
+            assert_eq!(read.view.map(ActiveView::from), Some(view));
+        }
+        for query in ["salary", ""] {
+            let query = query.to_owned();
+            assert_eq!(
+                SavedView::of(&ActiveView::Search {
+                    query: query.clone()
+                }),
+                None
+            );
+            assert_eq!(
+                SavedView::of(&ActiveView::AllOrganizationsSearch { query }),
+                None
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_checks_follow_the_mode_and_the_frequency() {
+        const NOW: i64 = 1_798_150_343;
+        const DAY: i64 = 86_400;
+        let wait = |update_mode, update_frequency, last_update_check_unix| {
+            AppSettings {
+                update_mode,
+                update_frequency,
+                last_update_check_unix,
+                ..AppSettings::default()
+            }
+            .secs_until_update_check(NOW)
+        };
+        use UpdateFrequency::{OneDay, SevenDays, ThreeDays};
+        use UpdateMode::{Automatic, Manual};
+        for frequency in [OneDay, ThreeDays, SevenDays] {
+            assert_eq!(wait(Manual, frequency, None), None);
+        }
+        for (frequency, last, expected) in [
+            (OneDay, None, 0),
+            (OneDay, Some(NOW - DAY), 0),
+            (OneDay, Some(NOW - DAY + 60), 60),
+            (OneDay, Some(NOW), 86_400),
+            (ThreeDays, None, 0),
+            (ThreeDays, Some(NOW - DAY), 2 * 86_400),
+            (ThreeDays, Some(NOW - 3 * DAY), 0),
+            (SevenDays, None, 0),
+            (SevenDays, Some(NOW - 3 * DAY), 4 * 86_400),
+            (SevenDays, Some(NOW - 7 * DAY + 1), 1),
+            (SevenDays, Some(NOW - 7 * DAY), 0),
+            // The clock was set back.
+            (SevenDays, Some(NOW + 1), 0),
+            (SevenDays, Some(i64::MIN), 0),
+            (SevenDays, Some(i64::MAX), 0),
+        ] {
+            assert_eq!(
+                wait(Automatic, frequency, last),
+                Some(expected),
+                "{frequency:?} {last:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

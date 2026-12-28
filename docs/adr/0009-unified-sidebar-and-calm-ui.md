@@ -8,7 +8,7 @@ The switcher button shows the active Organization and a dot when another one has
 
 Controls that act on one row are hidden until the pointer or keyboard focus reaches it. A message has its actions on the sender's line, and they also show while the message is selected. A channel has one button that opens a menu with "New topic", "Mark read" and "Mute channel". On a device without hover both are always visible.
 
-The status bar is drawn only for a lost connection or an available update. A connected window has none, and the version is in Settings.
+The status bar is drawn only for a lost connection or, once signed in, an available update. A connected window has none, and the version is in Settings.
 
 ## Options not taken
 

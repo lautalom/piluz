@@ -17,7 +17,8 @@ use crate::tests::frames;
 use crate::theme::dark;
 use crate::{
     ChannelBrowserState, DmPickerState, PiluzViewState, SIDEBAR_TOPIC_PREVIEW, SettingsChange,
-    UpdateInstall, UpdateNotice, UrlSchemeAction, demo_channels_app_state, supported_locales,
+    UpdateFrequency, UpdateInstall, UpdateNotice, UrlSchemeAction, demo_channels_app_state,
+    supported_locales,
 };
 
 type Window = Runtime<PiluzViewState>;
@@ -1216,6 +1217,50 @@ fn settings_fit_in_every_locale() {
             }
             let last = element(&rt, "settings-shortcuts").rect;
             assert!(within(last, body), "{what}: {last:?} in {body:?}");
+        }
+    });
+}
+
+#[test]
+fn the_update_frequency_menu_fits_in_every_locale() {
+    let app = demo_channels_app_state();
+    in_every_locale(|locale| {
+        for size in [SHORT, TILED] {
+            for frequency in [
+                UpdateFrequency::OneDay,
+                UpdateFrequency::ThreeDays,
+                UpdateFrequency::SevenDays,
+            ] {
+                let what = format!("{size:?} {locale} {frequency:?}");
+                let mut v = in_locale(&app, locale);
+                v.show_settings = true;
+                v.update_frequency = frequency;
+                let mut rt = sized(v, size);
+                // Down to the button, which is then at the bottom of the dialog.
+                let body = element(&rt, "settings-body").rect;
+                let (x, y) = (body[0] + body[2] / 2.0, body[1] + body[3] / 2.0);
+                rt.pointer_move(x, y);
+                for _ in 0..40 {
+                    if within(element(&rt, "update-frequency").rect, body) {
+                        break;
+                    }
+                    rt.wheel(x, y, -20.0);
+                    frames(&mut rt, 2);
+                }
+                let button = element(&rt, "update-frequency").rect;
+                assert!(within(button, body), "{what}: {button:?} in {body:?}");
+                click(&mut rt, "update-frequency");
+                let menu = element(&rt, "update-frequency-menu").rect;
+                assert!(within(menu, [0.0, 0.0, size.0, size.1]), "{what}: {menu:?}");
+                assert_inside(&rt, &what, "update-frequency-menu", &["/text"]);
+                assert_inside(
+                    &rt,
+                    &what,
+                    "settings-backdrop/settings",
+                    &["/hint", "/name"],
+                );
+                assert_audit_clean(&rt, &what);
+            }
         }
     });
 }

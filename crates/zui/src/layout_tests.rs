@@ -556,11 +556,20 @@ fn assert_update_fits(
         notes_button,
         "{what}"
     );
+    let downloading = matches!(install, UpdateInstall::Downloading(_));
+    assert_eq!(
+        rt.find("status-right/update-cancel").is_some(),
+        downloading,
+        "{what}"
+    );
     let mut parts = vec![
         "connection/dot",
         "connection/label",
         "status-right/update-available",
     ];
+    if downloading {
+        parts.push("status-right/update-cancel");
+    }
     if notes_button {
         parts.push("status-right/update-notes");
     }
@@ -573,7 +582,10 @@ fn assert_update_fits(
     let update = element(rt, "update-available").rect;
     let text = element(rt, "update-available/text").rect;
     assert!(within(text, update), "{what}: {text:?} in {update:?}");
-    if matches!(install, UpdateInstall::Failed | UpdateInstall::RolledBack) {
+    if matches!(
+        install,
+        UpdateInstall::Failed | UpdateInstall::RestartFailed | UpdateInstall::RolledBack
+    ) {
         let row = element(rt, "update-error-row").rect;
         assert!(
             within(row, [0.0, 0.0, size.0, bar[1] + 0.5]),

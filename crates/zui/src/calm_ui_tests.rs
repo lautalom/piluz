@@ -6,7 +6,10 @@ use zmodel::{AccountId, ChannelId, ConnectionState, UiAction};
 
 use crate::layout_tests::{NARROW, SHORT, TILED, element, press, settle, sized, within};
 use crate::tests::{frames, runtime, tap};
-use crate::{PiluzViewState, SignInPrompt, SignInReason, UpdateInstall, UpdateNotice};
+use crate::{
+    PiluzViewState, SettingsChange, SignInPrompt, SignInReason, UpdateFrequency, UpdateInstall,
+    UpdateNotice,
+};
 
 type Window = Runtime<PiluzViewState>;
 
@@ -227,6 +230,128 @@ fn the_channel_menu_offers_what_applies_under_its_own_button() {
         click_outside(&mut rt);
         assert_eq!(rt.state.channel_menu, None);
     }
+}
+
+/// Settings, with the menu of the update frequency open in it.
+fn frequency_menu() -> Window {
+    let mut v = PiluzViewState::demo_daily_driver();
+    v.show_settings = true;
+    let mut rt = runtime(v);
+    open_frequency_menu(&mut rt);
+    rt
+}
+
+fn open_frequency_menu(rt: &mut Window) {
+    rt.click("update-frequency");
+    frames(rt, 3);
+    assert!(shown(rt, "update-frequency-menu"));
+}
+
+#[test]
+fn the_update_frequency_is_a_menu_of_three_intervals() {
+    let mut rt = frequency_menu();
+    let rows: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.role == "menuitemradio")
+        .filter_map(|e| e.label)
+        .collect();
+    assert_eq!(rows, ["1 day", "3 days", "7 days"]);
+    let button = element(&rt, "update-frequency");
+    assert_eq!(button.role, "button");
+    assert_eq!(button.label.as_deref(), Some("1 day, How often to check"));
+    assert_eq!(button.expanded, Some(true));
+    let menu = element(&rt, "update-frequency-menu");
+    assert_eq!(menu.role, "menu");
+    let (above, below) = (button.rect[1] - 4.0, button.rect[1] + button.rect[3] + 4.0);
+    let [_, top, _, height] = menu.rect;
+    assert!(
+        top == below || (top + height - above).abs() < 0.5,
+        "{:?} {:?}",
+        menu.rect,
+        button.rect
+    );
+
+    rt.click("updates-three-days");
+    frames(&mut rt, 3);
+    assert!(!shown(&rt, "update-frequency-menu"));
+    assert!(rt.state.show_settings);
+    let button = element(&rt, "update-frequency");
+    assert_eq!(button.label.as_deref(), Some("3 days, How often to check"));
+    assert_eq!(button.expanded, Some(false));
+    assert_eq!(
+        element(&rt, "update-frequency/name").text.as_deref(),
+        Some("3 days")
+    );
+    assert_eq!(
+        rt.state.pending_settings,
+        [SettingsChange::UpdateFrequency(UpdateFrequency::ThreeDays)]
+    );
+
+    // The menu opens at the value in use.
+    open_frequency_menu(&mut rt);
+    let at = focused(&rt);
+    assert!(at.ends_with("updates-three-days"), "{at}");
+    assert!(shown(&rt, "updates-three-days/check"));
+    assert!(!shown(&rt, "updates-one-day/check"));
+}
+
+#[test]
+fn the_keyboard_picks_an_update_frequency() {
+    let mut rt = frequency_menu();
+    for (key, row) in [
+        (Key::Down, "updates-three-days"),
+        (Key::Down, "updates-seven-days"),
+        (Key::Down, "updates-one-day"),
+        (Key::Up, "updates-seven-days"),
+    ] {
+        press(&mut rt, key);
+        frames(&mut rt, 2);
+        let at = focused(&rt);
+        assert!(at.ends_with(row), "{at}, not {row}");
+    }
+    assert!(rt.state.pending_settings.is_empty(), "moving picks nothing");
+    press(&mut rt, Key::Enter);
+    frames(&mut rt, 3);
+    assert_eq!(rt.state.update_frequency, UpdateFrequency::SevenDays);
+    assert!(rt.state.show_settings && !rt.state.update_frequency_menu);
+    let at = focused(&rt);
+    assert!(at.ends_with("update-frequency"), "{at}");
+}
+
+#[test]
+fn closing_the_update_frequency_menu_leaves_settings_open() {
+    let mut rt = frequency_menu();
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Escape);
+    frames(&mut rt, 3);
+    assert!(!shown(&rt, "update-frequency-menu"));
+    assert!(rt.state.show_settings, "one Escape closes one thing");
+    let at = focused(&rt);
+    assert!(at.ends_with("update-frequency"), "{at}");
+
+    open_frequency_menu(&mut rt);
+    click_outside(&mut rt);
+    assert!(!rt.state.update_frequency_menu);
+    assert!(rt.state.show_settings);
+    assert!(rt.state.pending_settings.is_empty());
+    assert_eq!(rt.state.update_frequency, UpdateFrequency::OneDay);
+
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.show_settings);
+}
+
+#[test]
+fn the_update_frequency_menu_closes_with_settings() {
+    let mut rt = frequency_menu();
+    // Another Organization closes every dialog.
+    chord(&mut rt, '2', false);
+    assert!(!rt.state.show_settings && !rt.state.update_frequency_menu);
+    assert!(!shown(&rt, "update-frequency-menu"));
+    rt.click("open-settings");
+    frames(&mut rt, 3);
+    assert!(shown(&rt, "update-frequency"));
+    assert!(!shown(&rt, "update-frequency-menu"));
 }
 
 #[test]

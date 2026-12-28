@@ -4,17 +4,23 @@
 //! What Piluz itself keeps, `app` saves in `settings.json`. A change is queued in
 //! [`PiluzViewState::pending_settings`] for it.
 
-use rune::{Color, Direction, El, Icon, ScrollSpec, col, el, icon, row, text};
+use rune::{
+    Align, Color, Direction, El, Icon, Key, KeyEvent, ScrollSpec, Side, Tx, col, el, icon, row,
+    text,
+};
 use zmodel::UiAction;
 
 use crate::composer::{action_button, small_button};
 use crate::i18n::{Tr, t};
+use crate::icons::{CHECK, CHEVRON_DOWN};
+use crate::menu::{focus_step, menu_step, menu_text_item};
 use crate::profile::picture;
-use crate::shortcuts::layer_key;
-use crate::state::{HasViewState, PiluzViewState, UrlSchemeAction};
+use crate::shortcuts::{handle_global_chord, layer_key};
+use crate::state::{HasViewState, PiluzViewState, UpdateCheck, UpdateFrequency, UrlSchemeAction};
 use crate::theme::{BODY, Palette, SECTION, SMALL};
 use crate::view::{
-    dialog_header, modal_backdrop, modal_card, push_action, update_button, update_notes_button,
+    dialog_header, modal_backdrop, modal_card, push_action, update_button, update_cancel_button,
+    update_error_message, update_notes_button,
 };
 
 /// A change to the settings Piluz keeps on this computer.
@@ -28,6 +34,9 @@ pub enum SettingsChange {
     SidebarWidth(Option<u16>),
     /// The width in points of the Inbox's list, or `None` for the default.
     DmListWidth(Option<u16>),
+    /// Whether Piluz looks for releases by itself.
+    AutomaticUpdates(bool),
+    UpdateFrequency(UpdateFrequency),
 }
 
 /// The translated locales with the name each language has for itself, in that order.
@@ -87,6 +96,18 @@ impl PiluzViewState {
         self.locale_choice = locale.map(str::to_owned);
         self.pending_settings
             .push(SettingsChange::Locale(self.locale_choice.clone()));
+    }
+
+    fn update_automatically(&mut self, automatic: bool) {
+        self.automatic_updates = automatic;
+        self.pending_settings
+            .push(SettingsChange::AutomaticUpdates(automatic));
+    }
+
+    fn choose_update_frequency(&mut self, frequency: UpdateFrequency) {
+        self.update_frequency = frequency;
+        self.pending_settings
+            .push(SettingsChange::UpdateFrequency(frequency));
     }
 }
 
@@ -247,6 +268,43 @@ fn switch_row(p: &Palette, key: &'static str, label: &'static str, hint: &str, o
         })
 }
 
+/// One of several values to pick.
+fn choice(p: &Palette, key: String, name: &'static str, on: bool) -> El {
+    el().key(key)
+        .role("radio")
+        .label(name)
+        .checked(on)
+        .h(26.0)
+        .max_w_full()
+        .px(10.0)
+        .radius(13.0)
+        .center()
+        .fill(if on { p.accent.alpha(0.2) } else { p.raised })
+        .hover(p.hairline)
+        .child(
+            text(name)
+                .key("name")
+                .font(SMALL)
+                .color(p.text)
+                .dir(Direction::Auto)
+                .min_w(0.0)
+                .max_w_full()
+                .truncate()
+                .a11y_hidden(),
+        )
+}
+
+/// A row of [`choice`]s under the accessible name `label`.
+fn choices(key: &'static str, label: &'static str) -> El {
+    row()
+        .key(key)
+        .role("radiogroup")
+        .label(label)
+        .w_full()
+        .flex_wrap()
+        .gap(6.0)
+}
+
 /// One language to pick. `locale` is `None` for the system's.
 fn language<S: HasViewState>(
     p: &Palette,
@@ -254,35 +312,13 @@ fn language<S: HasViewState>(
     locale: Option<&'static str>,
     name: &'static str,
 ) -> El {
-    let on = v.locale_choice.as_deref() == locale;
-    let fill = if on { p.accent.alpha(0.2) } else { p.raised };
-    el().key(match locale {
+    let key = match locale {
         Some(id) => format!("language-{id}"),
         None => "language-system".to_owned(),
-    })
-    .role("radio")
-    .label(name)
-    .checked(on)
-    .lang(locale.unwrap_or(v.effective_locale()))
-    .h(26.0)
-    .max_w_full()
-    .px(10.0)
-    .radius(13.0)
-    .center()
-    .fill(fill)
-    .hover(p.hairline)
-    .on_press(move |s: &mut S| s.view_state_mut().choose_locale(locale))
-    .child(
-        text(name)
-            .key("name")
-            .font(SMALL)
-            .color(p.text)
-            .dir(Direction::Auto)
-            .min_w(0.0)
-            .max_w_full()
-            .truncate()
-            .a11y_hidden(),
-    )
+    };
+    choice(p, key, name, v.locale_choice.as_deref() == locale)
+        .lang(locale.unwrap_or(v.effective_locale()))
+        .on_press(move |s: &mut S| s.view_state_mut().choose_locale(locale))
 }
 
 /// Who handles `zulip://` links, and the button that changes it.
@@ -338,9 +374,179 @@ fn links<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         )
 }
 
-fn about<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+/// Key of the button that opens [`frequency_menu`].
+const FREQUENCY: &str = "update-frequency";
+
+/// The values of [`frequency_menu`], with their keys.
+const FREQUENCIES: [(&str, UpdateFrequency); 3] = [
+    ("updates-one-day", UpdateFrequency::OneDay),
+    ("updates-three-days", UpdateFrequency::ThreeDays),
+    ("updates-seven-days", UpdateFrequency::SevenDays),
+];
+
+fn frequency_name(tr: Tr, frequency: UpdateFrequency) -> &'static str {
+    match frequency {
+        UpdateFrequency::OneDay => t!(tr, "settings.updates_one_day"),
+        UpdateFrequency::ThreeDays => t!(tr, "settings.updates_three_days"),
+        UpdateFrequency::SevenDays => t!(tr, "settings.updates_seven_days"),
+    }
+}
+
+/// How often Piluz looks for a release, on the button that opens the menu to change it.
+fn frequency_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
-    let shortcuts = t!(tr, "help.title");
+    let how_often = t!(tr, "settings.updates_frequency");
+    let current = frequency_name(tr, v.update_frequency);
+    row()
+        .key("frequency")
+        .w_full()
+        .flex_wrap()
+        .px(8.0)
+        .gap(10.0)
+        .center_y()
+        .child(
+            text(how_often)
+                .key("hint")
+                .font(BODY)
+                .color(p.text)
+                .grow(1.0)
+                .min_w(0.0)
+                .max_w_full()
+                .wrap()
+                .a11y_hidden(),
+        )
+        .child(
+            row()
+                .key(FREQUENCY)
+                .role("button")
+                .label(format!("{current}, {how_often}"))
+                .expanded(v.update_frequency_menu)
+                .h(28.0)
+                .max_w_full()
+                .px(10.0)
+                .gap(6.0)
+                .center_y()
+                .radius(6.0)
+                .fill(p.raised)
+                .hover(p.hairline)
+                .on_press(|s: &mut S| s.view_state_mut().update_frequency_menu = true)
+                .child(
+                    text(current)
+                        .key("name")
+                        .font(BODY)
+                        .color(p.text)
+                        .dir(Direction::Auto)
+                        .min_w(0.0)
+                        .truncate()
+                        .a11y_hidden(),
+                )
+                .child(
+                    icon(&CHEVRON_DOWN, 12.0)
+                        .key("chevron")
+                        .shrink_by(0.0)
+                        .color(p.text_muted)
+                        .a11y_hidden(),
+                ),
+        )
+}
+
+/// Closes the menu and hands focus back to its button. Settings stays open.
+fn close_frequency_menu(v: &mut PiluzViewState, tx: &mut Tx) {
+    v.update_frequency_menu = false;
+    tx.focus(FREQUENCY, tx.focus_visible());
+}
+
+fn frequency_menu_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let v = s.view_state_mut();
+    if let Some(handled) = handle_global_chord(v, ev, tx) {
+        return handled;
+    }
+    if ev.key == Key::Escape {
+        close_frequency_menu(v, tx);
+        return true;
+    }
+    let Some(delta) = menu_step(ev) else {
+        return false;
+    };
+    focus_step(tx, &FREQUENCIES.map(|(key, _)| key.to_owned()), delta);
+    true
+}
+
+/// The open menu under the frequency's button. It is over the Settings dialog, whose backdrop
+/// covers the window already.
+pub(crate) fn frequency_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
+    if !(v.show_settings && v.automatic_updates && v.update_frequency_menu) {
+        return None;
+    }
+    let tr = v.tr();
+    let rows = FREQUENCIES.map(|(key, frequency)| {
+        let name = frequency_name(tr, frequency);
+        let on = v.update_frequency == frequency;
+        let row = menu_text_item(p, key, name, name.to_owned(), p.text)
+            .role("menuitemradio")
+            .checked(on)
+            .children(on.then(|| {
+                icon(&CHECK, 14.0)
+                    .key("check")
+                    .shrink_by(0.0)
+                    .color(p.accent)
+                    .a11y_hidden()
+            }))
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                let v = s.view_state_mut();
+                v.choose_update_frequency(frequency);
+                close_frequency_menu(v, tx);
+            });
+        // Where focus opens.
+        if on { row.autofocus() } else { row }
+    });
+    Some(
+        col()
+            .key("update-frequency-menu")
+            .role("menu")
+            .label(t!(tr, "settings.updates_frequency"))
+            .modal_tx(true, |s: &mut S, tx: &mut Tx| {
+                close_frequency_menu(s.view_state_mut(), tx);
+            })
+            // The dialog's handlers do not run behind a modal.
+            .key_layer(frequency_menu_key::<S>)
+            .w(160.0)
+            .padding(6.0)
+            .gap(2.0)
+            .radius(8.0)
+            .fill(p.sidebar)
+            .border(1.0, p.hairline)
+            .children(rows)
+            .anchored_fit(FREQUENCY, Side::Bottom, Align::End, 4.0),
+    )
+}
+
+/// Whether and how often Piluz looks for a release, the button that looks now, and what to do with
+/// the release it found.
+fn updates<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let tr = v.tr();
+    let automatic = v.automatic_updates;
+    let frequency = automatic.then(|| frequency_picker::<S>(p, v));
+    let status = match v.update_check {
+        UpdateCheck::Checking => Some(t!(tr, "settings.updates_checking")),
+        UpdateCheck::UpToDate if v.available_update.is_none() => {
+            Some(t!(tr, "settings.updates_current"))
+        }
+        UpdateCheck::Failed => Some(t!(tr, "settings.updates_check_failed")),
+        UpdateCheck::Unavailable => Some(t!(tr, "settings.updates_unavailable")),
+        UpdateCheck::Idle | UpdateCheck::UpToDate => None,
+    };
+    let line = |key: &'static str, line: String| {
+        text(line)
+            .key(key)
+            .role("status")
+            .font(SMALL)
+            .color(p.text_muted)
+            .min_w(0.0)
+            .max_w_full()
+            .wrap()
+    };
+    let check = t!(tr, "settings.updates_check");
     let update = v.available_update.as_ref().map(|update| {
         row()
             .key("update")
@@ -349,37 +555,69 @@ fn about<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
             .gap(8.0)
             .center_y()
             .child(update_button::<S>(p, tr, update))
+            .children(update_cancel_button::<S>(p, tr, update))
             .children(update_notes_button::<S>(p, tr, update))
     });
-    section(p, "settings-about", t!(tr, "settings.about"))
+    section(p, "settings-updates", t!(tr, "settings.updates"))
+        .child(
+            switch_row(
+                p,
+                "settings-automatic-updates",
+                t!(tr, "settings.updates_automatic"),
+                t!(tr, "settings.updates_automatic_hint"),
+                automatic,
+            )
+            .on_press(move |s: &mut S| s.view_state_mut().update_automatically(!automatic)),
+        )
+        .children(frequency)
         .child(
             row()
-                .key("line")
+                .key("check")
                 .w_full()
                 .flex_wrap()
                 .gap(10.0)
                 .center_y()
                 .child(
-                    small_button(p, "settings-shortcuts", shortcuts, shortcuts, false).on_press(
-                        |s: &mut S| {
-                            let v = s.view_state_mut();
-                            v.show_settings = false;
-                            v.show_shortcuts_help = true;
-                        },
-                    ),
+                    small_button(p, "settings-check-updates", check, check, false)
+                        .disabled(v.update_check == UpdateCheck::Checking)
+                        .on_press(|s: &mut S| s.view_state_mut().pending_update_check = true),
                 )
-                .child(
-                    text(t!(
-                        tr,
-                        "status.version",
-                        version = env!("CARGO_PKG_VERSION")
-                    ))
-                    .key("version")
-                    .font(SMALL)
-                    .color(p.text_muted),
-                ),
+                .children(status.map(|status| line("status", status.to_owned()))),
         )
+        .children(update_error_message(v).map(|message| line("error", message).color(p.text)))
         .children(update)
+}
+
+fn about<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let tr = v.tr();
+    let shortcuts = t!(tr, "help.title");
+    section(p, "settings-about", t!(tr, "settings.about")).child(
+        row()
+            .key("line")
+            .w_full()
+            .flex_wrap()
+            .gap(10.0)
+            .center_y()
+            .child(
+                small_button(p, "settings-shortcuts", shortcuts, shortcuts, false).on_press(
+                    |s: &mut S| {
+                        let v = s.view_state_mut();
+                        v.close_settings();
+                        v.show_shortcuts_help = true;
+                    },
+                ),
+            )
+            .child(
+                text(t!(
+                    tr,
+                    "status.version",
+                    version = env!("CARGO_PKG_VERSION")
+                ))
+                .key("version")
+                .font(SMALL)
+                .color(p.text_muted),
+            ),
+    )
 }
 
 fn reading<S: HasViewState>(p: &Palette, v: &PiluzViewState, tr: Tr) -> El {
@@ -408,7 +646,7 @@ pub(crate) fn settings_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
     }
     let tr = v.tr();
     let title = t!(tr, "settings.title");
-    let close = |s: &mut S| s.view_state_mut().show_settings = false;
+    let close = |s: &mut S| s.view_state_mut().close_settings();
     let muted = v.notifications_muted;
     let notifications = section(
         p,
@@ -426,13 +664,7 @@ pub(crate) fn settings_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
         .on_press(move |s: &mut S| s.view_state_mut().mute_notifications(!muted)),
     );
     let languages = section(p, "settings-language", t!(tr, "settings.language")).child(
-        row()
-            .key("languages")
-            .role("radiogroup")
-            .label(t!(tr, "settings.language"))
-            .w_full()
-            .flex_wrap()
-            .gap(6.0)
+        choices("languages", t!(tr, "settings.language"))
             .child(language::<S>(p, v, None, t!(tr, "settings.system_default")))
             .children(
                 LANGUAGES
@@ -468,6 +700,7 @@ pub(crate) fn settings_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
                         .child(notifications)
                         .children(reading)
                         .child(languages)
+                        .child(updates::<S>(p, v))
                         .child(links::<S>(p, v))
                         .child(about::<S>(p, v)),
                 ),
