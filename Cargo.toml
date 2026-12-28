@@ -30,7 +30,8 @@ zplatform = { path = "crates/zplatform" }
 zui = { path = "crates/zui" }
 
 # Rune: every Rune crate uses this exact git URL and rev (ADR 0004), with no crates.io patch section.
-rune = { git = "https://github.com/anomalyco/rune", rev = "f89a243c4c26616d73d5c2773ac441ced71c4ae3", default-features = false, features = ["desktop-shell", "native-file-dialog", "x11", "wayland-csd-frame", "wayland-csd-title", "macos-standard-menus", "metal-backend", "accessibility", "a11y-tree", "cpu-boot", "retained-paint", "partial-damage", "virtual-list", "text-full", "text-edit", "text-selection", "aat", "autohint", "tt-hinting", "embedded-fonts", "png", "jpeg", "gif", "webp", "bmp", "animated", "icc", "svg", "svg-raster"] }
+# Without `layer-effects`, Rune draws the image atlas over everything that fades (Gap 26 in docs/rune-gaps.md).
+rune = { git = "https://github.com/anomalyco/rune", rev = "f89a243c4c26616d73d5c2773ac441ced71c4ae3", default-features = false, features = ["desktop-shell", "native-file-dialog", "x11", "wayland-csd-frame", "wayland-csd-title", "macos-standard-menus", "metal-backend", "accessibility", "a11y-tree", "cpu-boot", "retained-paint", "partial-damage", "virtual-list", "layer-effects", "text-full", "text-edit", "text-selection", "aat", "autohint", "tt-hinting", "embedded-fonts", "png", "jpeg", "gif", "webp", "bmp", "animated", "icc", "svg", "svg-raster"] }
 rune-shell = { git = "https://github.com/anomalyco/rune", rev = "f89a243c4c26616d73d5c2773ac441ced71c4ae3", default-features = false, features = ["dbus", "desktop-shell"] }
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "f89a243c4c26616d73d5c2773ac441ced71c4ae3" }
 rune-dbus = { git = "https://github.com/anomalyco/rune", rev = "f89a243c4c26616d73d5c2773ac441ced71c4ae3" }

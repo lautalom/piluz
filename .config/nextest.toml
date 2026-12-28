@@ -7,3 +7,9 @@ threads-required = "num-test-threads"
 [[profile.default.overrides]]
 filter = 'binary(=m1_flow) & test(=m1_login_sync_media_and_offline_cold_start)'
 threads-required = "num-test-threads"
+
+# On Windows CI this test runs on WARP and checks less there (Gap 26 in docs/rune-gaps.md). The log
+# shows the adapter, and what each shader drew, also when it passes.
+[[profile.default.overrides]]
+filter = 'package(zui) & test(=view_switch_tests::a_faded_group_draws_its_own_pixels_and_no_emoji)'
+success-output = "final"

@@ -14,7 +14,7 @@ use crate::tests::{frames, runtime};
 use crate::{PiluzViewState, demo_app_state};
 
 /// Messages `ids` in `conversation`, one to three lines each.
-fn messages(
+pub(crate) fn messages(
     conversation: &ConversationKey,
     ids: impl IntoIterator<Item = u64>,
 ) -> Vec<MessageView> {

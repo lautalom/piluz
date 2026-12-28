@@ -4,6 +4,11 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Fixed
+
+- Switching Organizations, Channels, Topics, Direct Messages or views, and opening or closing Settings and other dialogs, no longer flashes a strip of emoji over the window. The old view no longer shows through the new one either: every switch lands at once instead of fading.
+- Custom emoji and profile pictures that were shown before are there as soon as their view opens again. Before, the first frame showed the name of each emoji, such as `:party:`.
+
 ## [0.5.0] - 2026-12-28
 
 ### Added
