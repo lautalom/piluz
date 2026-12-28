@@ -211,6 +211,12 @@ pub enum SyncCommand {
         filename: String,
         bytes: Vec<u8>,
     },
+    /// `POST /users/me/avatar`: makes `bytes` the user's profile picture. Reports
+    /// [`SyncSignal::AvatarUpdated`].
+    UploadAvatar { filename: String, bytes: Vec<u8> },
+    /// `DELETE /users/me/avatar`: removes the picture the user uploaded. Reports
+    /// [`SyncSignal::AvatarUpdated`].
+    ResetAvatar,
     /// `POST /typing`. Reports nothing; a failure is only logged.
     SetTyping { request: TypingRequest },
     /// `POST /messages/flags`. Reports [`SyncSignal::FlagsUpdated`].
@@ -353,6 +359,10 @@ impl fmt::Debug for SyncCommand {
             } => {
                 zsync_dbg_struct!(f, UploadFile, exhaustive, key, filename => "filename_len": filename.len(), bytes => "bytes_len": bytes.len())
             }
+            Self::UploadAvatar { filename, bytes } => {
+                zsync_dbg_struct!(f, UploadAvatar, exhaustive, filename => "filename_len": filename.len(), bytes => "bytes_len": bytes.len())
+            }
+            Self::ResetAvatar => f.write_str("ResetAvatar"),
             Self::SetTyping { request } => {
                 zsync_dbg_struct!(f, SetTyping, non_exhaustive, request => "op": &request.op)
             }
@@ -583,6 +593,11 @@ pub enum SyncSignal {
         filename: String,
         result: Result<String, String>,
     },
+    /// The result of [`SyncCommand::UploadAvatar`] or [`SyncCommand::ResetAvatar`]: the URL of the
+    /// user's profile picture from now on, usually relative to the realm.
+    AvatarUpdated {
+        result: Result<Option<String>, String>,
+    },
     /// The result of [`SyncCommand::MarkFlags`] or [`SyncCommand::MarkFlagsForNarrow`].
     /// `message_ids` is empty for the latter, whose messages only the server knows.
     FlagsUpdated {
@@ -717,6 +732,9 @@ impl fmt::Debug for SyncSignal {
                 result,
             } => {
                 zsync_dbg_struct!(f, FileUploaded, exhaustive, key, filename => "filename_len": filename.len(), result => "url_len": redacted_len_result(result))
+            }
+            Self::AvatarUpdated { result } => {
+                zsync_dbg_struct!(f, AvatarUpdated, exhaustive, result => "has_avatar": result.as_ref().map(Option::is_some))
             }
             Self::FlagsUpdated {
                 message_ids,
@@ -1302,6 +1320,9 @@ fn failure(command: &SyncCommand, error: &str) -> Option<SyncSignal> {
             filename: filename.clone(),
             result: Err(err()),
         },
+        SyncCommand::UploadAvatar { .. } | SyncCommand::ResetAvatar => {
+            SyncSignal::AvatarUpdated { result: Err(err()) }
+        }
         SyncCommand::MarkFlags {
             message_ids,
             op,
@@ -1580,6 +1601,22 @@ async fn run_write(
                 result,
             }
         }
+        SyncCommand::UploadAvatar { filename, bytes } => {
+            let result = client
+                .upload_avatar(&filename, bytes)
+                .await
+                .map(|resp| resp.avatar_url)
+                .map_err(write_err);
+            SyncSignal::AvatarUpdated { result }
+        }
+        SyncCommand::ResetAvatar => {
+            let result = client
+                .delete_avatar()
+                .await
+                .map(|resp| resp.avatar_url)
+                .map_err(write_err);
+            SyncSignal::AvatarUpdated { result }
+        }
         SyncCommand::SetTyping { request } => {
             if let Err(err) = client.set_typing(&request).await {
                 tracing::debug!(error = %write_err(err), "typing notification failed");
@@ -1847,6 +1884,8 @@ impl Loop {
             | SyncCommand::DeleteMessage { .. }
             | SyncCommand::ToggleReaction { .. }
             | SyncCommand::UploadFile { .. }
+            | SyncCommand::UploadAvatar { .. }
+            | SyncCommand::ResetAvatar
             | SyncCommand::SetTyping { .. }
             | SyncCommand::MarkFlags { .. }
             | SyncCommand::MarkFlagsForNarrow { .. }

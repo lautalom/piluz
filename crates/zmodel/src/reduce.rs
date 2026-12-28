@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::PathBuf;
 
 use serde::Deserialize as _;
 use zapi::{
@@ -15,11 +16,11 @@ use zapi::{
 use crate::pages::{HistoryPage, LiveChange, arrivals, replay};
 use crate::state::{conversation_of, custom_realm_icon, normalize_flags};
 use crate::{
-    AccountId, AccountState, ActiveView, AppState, ChannelId, ChannelSummary, ConnectionState,
-    ConversationKey, CrossOrgHit, CustomEmoji, DmPreview, DraftKey, DraftText, EditMessageState,
-    MessageId, MessageView, OutgoingTypingState, SendState, TopicSummary, TypingEntry, UploadState,
-    UserId, UserPresence, UserSummary, VisibilityPolicy, WidgetView, dm_preview_snippet,
-    parse_search_query,
+    AccountId, AccountState, ActiveView, AppState, AvatarError, AvatarUpdateState, ChannelId,
+    ChannelSummary, ConnectionState, ConversationKey, CrossOrgHit, CustomEmoji, DmPreview,
+    DraftKey, DraftText, EditMessageState, MessageId, MessageView, OutgoingTypingState, SendState,
+    TopicSummary, TypingEntry, UploadState, UserId, UserPresence, UserSummary, VisibilityPolicy,
+    WidgetView, dm_preview_snippet, parse_search_query,
 };
 
 /// Messages requested per history page: when a Conversation opens, when scrolling back, and
@@ -100,6 +101,15 @@ pub enum UiAction {
         reaction_type: String,
     },
     DismissWriteError,
+    /// Make the image file at `path` the profile picture of the user of `account`, active or not.
+    /// Ignored while the Organization does not allow it or another change is under way.
+    UploadAvatar {
+        account: AccountId,
+        path: PathBuf,
+    },
+    /// Remove the picture the user uploaded in the active Account. Ignored without one, and in the
+    /// same cases as [`UiAction::UploadAvatar`].
+    ResetAvatar,
     /// Switch the main pane. Opening a Conversation this way is the same as
     /// [`UiAction::OpenConversation`].
     OpenView(ActiveView),
@@ -231,6 +241,10 @@ impl fmt::Debug for UiAction {
                 reaction_type
             ),
             Self::DismissWriteError => f.write_str("DismissWriteError"),
+            Self::UploadAvatar { account, path } => {
+                dbg_struct_arm!(f, UploadAvatar, exhaustive, account, path => "path_len": path.as_os_str().len())
+            }
+            Self::ResetAvatar => f.write_str("ResetAvatar"),
             Self::OpenView(v) => f.debug_tuple("OpenView").field(v).finish(),
             Self::Search(query) => {
                 dbg_struct_arm!(f, Search, exhaustive, query => "query_len": query.len())
@@ -386,6 +400,12 @@ pub enum ModelInput {
         key: DraftKey,
         filename: String,
         result: Result<String, String>,
+    },
+    /// The profile picture changed, or could not be: the result of an [`Effect::UploadAvatar`] or
+    /// [`Effect::ResetAvatar`]. `Ok` holds the new URL as the server sent it.
+    AvatarUpdated {
+        account: AccountId,
+        result: Result<Option<String>, AvatarError>,
     },
     /// The first page of a feed view. Ignored unless `view` is still the active view and
     /// `generation` is that of its last [`Effect::FetchFeed`].
@@ -590,6 +610,9 @@ impl fmt::Debug for ModelInput {
                 result,
             } => {
                 dbg_struct_arm!(f, FileUploaded, exhaustive, account, key, filename => "filename_len": filename.len(), result => RedactedResult(result, "url_len"))
+            }
+            Self::AvatarUpdated { account, result } => {
+                dbg_struct_arm!(f, AvatarUpdated, exhaustive, account, result => "has_avatar": result.as_ref().map(Option::is_some))
             }
             Self::HistoryFailed {
                 account,
@@ -950,6 +973,17 @@ pub enum Effect {
         add: bool,
         request: ReactionRequest,
     },
+    /// Read the image file at `path` and upload it as the user's profile picture; the result comes
+    /// back as [`ModelInput::AvatarUpdated`].
+    UploadAvatar {
+        account: AccountId,
+        path: PathBuf,
+    },
+    /// Remove the user's uploaded profile picture; the result comes back as
+    /// [`ModelInput::AvatarUpdated`].
+    ResetAvatar {
+        account: AccountId,
+    },
     SetTyping {
         account: AccountId,
         request: TypingRequest,
@@ -1226,6 +1260,12 @@ impl fmt::Debug for Effect {
                 add,
                 request
             ),
+            Self::UploadAvatar { account, path } => {
+                dbg_struct_arm!(f, UploadAvatar, exhaustive, account, path => "path_len": path.as_os_str().len())
+            }
+            Self::ResetAvatar { account } => {
+                dbg_struct_arm!(f, ResetAvatar, exhaustive, account)
+            }
             Self::SetTyping { account, request } => {
                 dbg_struct_arm!(f, SetTyping, exhaustive, account, request)
             }
@@ -1478,6 +1518,19 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
                     }
                     Err(reason) => acct.upload_state = UploadState::Failed { reason },
                 }
+            }
+        }
+        ModelInput::AvatarUpdated { account, result } => {
+            if let Some(acct) = state.account_mut(&account) {
+                acct.avatar_update_state = match result {
+                    Ok(url) => {
+                        if let Some(me) = acct.user_id {
+                            acct.set_avatar(me, url);
+                        }
+                        AvatarUpdateState::Idle
+                    }
+                    Err(reason) => AvatarUpdateState::Failed(reason),
+                };
             }
         }
         ModelInput::FeedLoaded {
@@ -2507,6 +2560,9 @@ fn apply_event(acct: &mut AccountState, now_ms: u64, event: ZulipEvent, fx: &mut
                 acct.realm_icon_url =
                     custom_realm_icon(Some(&icon.icon_url), Some(&icon.icon_source));
             }
+            if let Some(disabled) = raw.parse_realm_avatar_changes_disabled() {
+                acct.avatar_changes_disabled = disabled;
+            }
         }
         ZulipEvent::UserSettings(raw) => {
             if let Some(enabled) = raw.parse_user_settings_presence_enabled() {
@@ -2532,6 +2588,9 @@ fn realm_user_event(acct: &mut AccountState, raw: &RawEvent, fx: &mut Vec<Effect
             if update.is_active == Some(false) {
                 acct.presence.remove(&id);
             }
+            if let Some(avatar_url) = update.avatar_url {
+                acct.set_avatar(id, avatar_url);
+            }
             let Some(user) = acct.users.get_mut(&id) else {
                 return;
             };
@@ -2541,9 +2600,6 @@ fn realm_user_event(acct: &mut AccountState, raw: &RawEvent, fx: &mut Vec<Effect
             }
             if let Some(name) = update.full_name {
                 user.full_name = name;
-            }
-            if let Some(avatar_url) = update.avatar_url {
-                user.avatar_url = avatar_url;
             }
             // The cache has no avatars, so a change of nothing else is not worth a write.
             if (&user.full_name, user.is_active) == (&before.full_name, before.is_active) {
@@ -3363,6 +3419,22 @@ fn require_online(acct: &mut AccountState, offline: &str) -> bool {
     online
 }
 
+/// Whether a change of the user's profile picture can start, and if so marks it as started. One runs
+/// at a time, so the last answer is about the picture the user asked for last. Offline it fails at
+/// once.
+fn begin_avatar_update(acct: &mut AccountState) -> bool {
+    if acct.avatar_changes_disabled || acct.avatar_update_state == AvatarUpdateState::Updating {
+        return false;
+    }
+    let online = acct.connection == ConnectionState::Connected;
+    acct.avatar_update_state = if online {
+        AvatarUpdateState::Updating
+    } else {
+        AvatarUpdateState::Failed(AvatarError::Offline)
+    };
+    online
+}
+
 /// The name of a known Channel that is not archived. The server finds a Channel to subscribe to or
 /// unsubscribe from by name.
 fn channel_to_change(acct: &AccountState, id: ChannelId) -> Option<String> {
@@ -3878,6 +3950,17 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
             return;
         }
         UiAction::RemoveAccount(id) => return remove_account(state, id, fx),
+        UiAction::UploadAvatar { account, path } => {
+            if let Some(acct) = state.account_mut(account)
+                && begin_avatar_update(acct)
+            {
+                fx.push(Effect::UploadAvatar {
+                    account: account.clone(),
+                    path: path.clone(),
+                });
+            }
+            return;
+        }
         UiAction::OpenCrossOrgConversation { account, .. } => {
             if state.account(account).is_none() {
                 return;
@@ -3892,7 +3975,8 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
         return;
     };
     match action {
-        UiAction::SelectAccount(_) | UiAction::RemoveAccount(_) => {}
+        UiAction::SelectAccount(_) | UiAction::RemoveAccount(_) | UiAction::UploadAvatar { .. } => {
+        }
         UiAction::OpenConversation(conv)
         | UiAction::OpenCrossOrgConversation {
             conversation: conv, ..
@@ -4117,6 +4201,13 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
             });
         }
         UiAction::DismissWriteError => acct.write_error = None,
+        UiAction::ResetAvatar => {
+            if acct.has_custom_avatar() && begin_avatar_update(acct) {
+                fx.push(Effect::ResetAvatar {
+                    account: acct.id.clone(),
+                });
+            }
+        }
         UiAction::SearchAllOrganizations(query)
         | UiAction::OpenView(ActiveView::AllOrganizationsSearch { query }) => {
             let view = if one_account {

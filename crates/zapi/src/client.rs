@@ -15,8 +15,8 @@ use crate::realm_url::{is_clean_url_text, normalize_realm_url};
 use crate::sso::is_loopback_host;
 use crate::types::json_string;
 use crate::{
-    ApiError, ApiKeyResponse, ChannelTopicsResponse, Credentials, EventsResponse, FlagOp,
-    FlagsForNarrowRequest, FlagsForNarrowResponse, GetMessagesQuery, GetMessagesResponse,
+    ApiError, ApiKeyResponse, AvatarResponse, ChannelTopicsResponse, Credentials, EventsResponse,
+    FlagOp, FlagsForNarrowRequest, FlagsForNarrowResponse, GetMessagesQuery, GetMessagesResponse,
     RawMessageResponse, ReactionRequest, RegisterRequest, RegisterResponse, SecretString,
     SendMessageRequest, SendMessageResponse, ServerSettings, TypingRequest, UpdateMessageRequest,
     UpdatePresenceRequest, UpdatePresenceResponse, UploadResponse, check_feature_level,
@@ -403,15 +403,40 @@ impl ZulipClient {
         filename: &str,
         bytes: Vec<u8>,
     ) -> Result<UploadResponse, ApiError> {
-        self.send(self.upload_request(filename, bytes)?).await
+        self.send(self.upload_request("user_uploads", filename, bytes)?)
+            .await
     }
 
-    fn upload_request(&self, filename: &str, bytes: Vec<u8>) -> Result<RequestBuilder, ApiError> {
+    /// `POST /users/me/avatar` as multipart: makes `bytes` the user's profile picture. The timeout
+    /// grows with their size, as in [`ZulipClient::upload_file`]. Zulip tells the image format from
+    /// the extension of `filename`.
+    pub async fn upload_avatar(
+        &self,
+        filename: &str,
+        bytes: Vec<u8>,
+    ) -> Result<AvatarResponse, ApiError> {
+        self.send(self.upload_request("users/me/avatar", filename, bytes)?)
+            .await
+    }
+
+    /// `DELETE /users/me/avatar`: goes back to the generated profile picture.
+    pub async fn delete_avatar(&self) -> Result<AvatarResponse, ApiError> {
+        self.send(self.authed(Method::DELETE, "users/me/avatar")?)
+            .await
+    }
+
+    /// A multipart `POST` with `bytes` as its only part, `file`.
+    fn upload_request(
+        &self,
+        path: &str,
+        filename: &str,
+        bytes: Vec<u8>,
+    ) -> Result<RequestBuilder, ApiError> {
         let timeout = upload_timeout(bytes.len());
         let part = reqwest::multipart::Part::bytes(bytes).file_name(filename.to_owned());
         let form = reqwest::multipart::Form::new().part("file", part);
         Ok(self
-            .authed(Method::POST, "user_uploads")?
+            .authed(Method::POST, path)?
             .multipart(form)
             .timeout(timeout))
     }
@@ -1332,22 +1357,31 @@ mod tests {
         assert!(MEDIA_TRANSFER_TIMEOUT > at_one_megabit(MAX_MEDIA_RESPONSE_BYTES));
 
         let client = loopback_client(SocketAddr::from(([127, 0, 0, 1], 9)))?;
-        for (len, at_least, at_most) in [
-            (0, REQUEST_TIMEOUT, REQUEST_TIMEOUT),
+        for (path, len, at_least, at_most) in [
+            ("user_uploads", 0, REQUEST_TIMEOUT, REQUEST_TIMEOUT),
             (
+                "user_uploads",
                 25 << 20,
                 at_one_megabit(25 << 20) * 2,
                 Duration::from_secs(600),
             ),
+            (
+                "users/me/avatar",
+                5 << 20,
+                at_one_megabit(5 << 20) * 2,
+                Duration::from_secs(200),
+            ),
         ] {
-            let request = client.upload_request("a.bin", vec![0; len])?.build()?;
+            let request = client
+                .upload_request(path, "a.bin", vec![0; len])?
+                .build()?;
             let timeout = request
                 .timeout()
                 .copied()
                 .ok_or("upload without a timeout")?;
             assert!(
                 (at_least..=at_most).contains(&timeout),
-                "{len}: {timeout:?}"
+                "{path} {len}: {timeout:?}"
             );
         }
 

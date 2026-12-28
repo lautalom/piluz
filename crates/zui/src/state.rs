@@ -19,6 +19,7 @@ use crate::dm_picker::{DmPickerState, DmPickerUser};
 use crate::emoji::EmojiEntry;
 use crate::i18n::{self, DEFAULT_LOCALE, Tr, t};
 use crate::pane_resize::PaneDrag;
+use crate::profile::ProfileView;
 use crate::render_doc::{INLINE_IMAGE_MAX, LINK_THUMB, UNKNOWN_IMAGE, fit_within};
 use crate::settings::SettingsChange;
 use crate::theme::IMAGE_MAX;
@@ -999,6 +1000,10 @@ pub struct PiluzViewState {
     pub(crate) pane_drag: Option<PaneDrag>,
     /// Settings the user changed, waiting for `app` to apply and save them.
     pub pending_settings: Vec<SettingsChange>,
+    /// The signed-in user of the active Organization, for the profile picture in Settings.
+    pub profile: Option<ProfileView>,
+    /// The file picker for a profile picture could not open.
+    pub(crate) picture_picker_failed: bool,
     /// Absolute avatar URLs by the URL the server sent, for the Account in `avatar_realm`.
     /// Resolving thousands of them on every event would take milliseconds.
     pub(crate) avatar_urls: HashMap<String, Option<String>>,
@@ -1140,6 +1145,8 @@ impl Default for PiluzViewState {
             dm_list_width: None,
             pane_drag: None,
             pending_settings: Vec::new(),
+            profile: None,
+            picture_picker_failed: false,
             avatar_urls: HashMap::new(),
             avatar_realm: String::new(),
             feed_loading: false,
@@ -1276,6 +1283,8 @@ impl fmt::Debug for PiluzViewState {
             .field("dm_list_width", &self.dm_list_width)
             .field("pane_drag", &self.pane_drag)
             .field("pending_settings", &self.pending_settings)
+            .field("profile", &self.profile)
+            .field("picture_picker_failed", &self.picture_picker_failed)
             .field("feed_loading", &self.feed_loading)
             .field("search_is_local", &self.search_is_local)
             .field("search_ignored_operators", &self.search_ignored_operators)
@@ -1592,6 +1601,7 @@ impl PiluzViewState {
         let auto_mark_was_on = self.auto_mark_read;
         self.auto_mark_read = acct.is_some_and(|a| a.auto_mark_read);
         self.current_user = acct.and_then(|a| a.user_id);
+        self.profile = acct.map(|a| self.project_profile(a));
         if let Some(picker) = &mut self.dm_picker {
             // Someone deactivated while selected can no longer be messaged.
             let users = &self.active_users;
@@ -2372,8 +2382,8 @@ impl PiluzViewState {
     /// Every image URL the open Conversation's messages reference, each once, in message
     /// order: block images, link preview thumbnails, custom emoji, inline images, and custom
     /// emoji reactions. While the emoji picker is open, the custom emoji it lists follow. The
-    /// spinner Zulip sends until a thumbnail is ready is left out. In the Inbox, the avatars its
-    /// list draws come first.
+    /// spinner Zulip sends until a thumbnail is ready is left out. The avatars that the Inbox's list
+    /// and Settings draw come first.
     ///
     /// Images dropped for [`MEDIA_BYTE_CAP`] are left out until their message is on screen or
     /// the picker lists them, or `app` would decode them again on every event. Even then, one
@@ -2410,11 +2420,12 @@ impl PiluzViewState {
             .collect()
     }
 
-    /// The images drawn beside the messages: those in the open emoji picker and the avatars of the
-    /// Inbox's list. They are small, and no message on screen should push them out.
+    /// The images drawn beside the messages: those in the open emoji picker, the avatars of the
+    /// Inbox's list, and the user's own in Settings. They are small, and no message on screen should
+    /// push them out.
     fn media_outside_messages(&self) -> BTreeSet<String> {
         let mut urls: BTreeSet<String> = self.picker_media_urls().into_iter().collect();
-        urls.extend(self.dm_inbox_avatar_urls());
+        urls.extend(self.shown_avatar_urls());
         urls
     }
 
@@ -2432,7 +2443,7 @@ impl PiluzViewState {
                 out.push((url, slot));
             }
         };
-        for url in self.dm_inbox_avatar_urls() {
+        for url in self.shown_avatar_urls() {
             push(url, MediaSlot::Avatar);
         }
         for msg in &self.conversation.messages {

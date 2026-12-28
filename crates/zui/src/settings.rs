@@ -9,6 +9,7 @@ use zmodel::UiAction;
 
 use crate::composer::{action_button, small_button};
 use crate::i18n::{Tr, t};
+use crate::profile::picture;
 use crate::shortcuts::layer_key;
 use crate::state::{HasViewState, PiluzViewState, UrlSchemeAction};
 use crate::theme::{BODY, Palette, SECTION, SMALL};
@@ -178,7 +179,7 @@ pub(crate) fn settings_button<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
 }
 
 /// A titled part of the dialog.
-fn section(p: &Palette, key: &'static str, title: &'static str) -> El {
+pub(crate) fn section(p: &Palette, key: &'static str, title: &'static str) -> El {
     col()
         .key(key)
         .role("group")
@@ -440,6 +441,8 @@ pub(crate) fn settings_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
             ),
     );
     let reading = v.active_account().map(|_| reading::<S>(p, v, tr));
+    let me = v.profile.as_ref().filter(|me| me.user_id.is_some());
+    let picture = me.map(|me| picture::<S>(p, v, me));
     Some(
         modal_backdrop("settings-backdrop").child(
             modal_card(p, "settings", title, 12.0, close, layer_key::<S>)
@@ -461,6 +464,7 @@ pub(crate) fn settings_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
                         .min_h(0.0)
                         .gap(16.0)
                         .scroll(ScrollSpec::default())
+                        .children(picture)
                         .child(notifications)
                         .children(reading)
                         .child(languages)

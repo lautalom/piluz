@@ -852,9 +852,17 @@ impl PiluzViewState {
 
     /// The Settings dialog for the `settings` scene.
     pub fn demo_settings() -> Self {
+        let mut app = demo_channels_app_state();
+        if let Some(me) = app.accounts[0].users.get_mut(&ME) {
+            me.avatar_url = Some("/user_avatars/2/me.png".to_owned());
+        }
         let mut view = Self::demo_channels();
         view.notifications_muted = true;
         view.show_settings = true;
+        view.sync_from_app_state(&app);
+        for url in view.shown_avatar_urls() {
+            view.insert_media(url, demo_image(4), 0);
+        }
         view
     }
 

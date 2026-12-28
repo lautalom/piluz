@@ -101,6 +101,9 @@ pub struct MockConfig {
     /// `realm_icon_source` in the `POST /register` body: `U` for an upload, `G` for Gravatar.
     /// `None` keeps the fixture's, or leaves it out.
     pub realm_icon_source: Option<String>,
+    /// Makes `POST /register` report `realm_avatar_changes_disabled`, and has both
+    /// `/users/me/avatar` requests refused. False keeps the fixture's value, or leaves it out.
+    pub realm_avatar_changes_disabled: bool,
     /// Replaces the value in the `POST /register` body. `None` keeps the fixture's, or 200.
     pub server_presence_offline_threshold_seconds: Option<u64>,
     /// Replaces the value in the `POST /register` body. `None` keeps the fixture's, or 60.
@@ -125,6 +128,7 @@ impl MockConfig {
             user_presence_enabled: true,
             realm_icon_url: None,
             realm_icon_source: None,
+            realm_avatar_changes_disabled: false,
             server_presence_offline_threshold_seconds: None,
             server_presence_ping_interval_seconds: None,
             fixtures: Fixtures::default(),
@@ -462,6 +466,27 @@ impl MockServer {
                 "data": {"icon_url": icon_url, "icon_source": icon_source},
             }));
         });
+    }
+
+    /// Changes whether profile pictures may be changed and queues the `realm` event for it. Later
+    /// registrations report it.
+    pub fn set_avatar_changes_disabled(&self, disabled: bool) {
+        self.mutate(|st| {
+            st.config.realm_avatar_changes_disabled = disabled;
+            st.broadcast(&json!({
+                "type": "realm",
+                "op": "update",
+                "property": "avatar_changes_disabled",
+                "value": disabled,
+            }));
+        });
+    }
+
+    /// The image bytes the mock user last uploaded as a profile picture with
+    /// `POST /users/me/avatar`, with the filename sent for them. `None` before the first upload
+    /// and after a `DELETE`.
+    pub fn uploaded_avatar(&self) -> Option<(String, Vec<u8>)> {
+        self.shared.lock().uploaded_avatar.clone()
     }
 
     /// [`add_channel`](Self::add_channel) for a public Channel without a description.

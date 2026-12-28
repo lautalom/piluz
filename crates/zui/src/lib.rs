@@ -27,6 +27,7 @@ mod login;
 mod menu;
 mod org_switcher;
 mod pane_resize;
+mod profile;
 mod render_doc;
 #[cfg(test)]
 mod review_fix_tests;
@@ -60,6 +61,8 @@ mod pane_resize_tests;
 #[cfg(test)]
 mod polish_tests;
 #[cfg(test)]
+mod profile_tests;
+#[cfg(test)]
 mod remove_org_tests;
 #[cfg(test)]
 mod scroll_tests;
@@ -90,6 +93,7 @@ pub use emoji::{CustomEmojiEntry, EmojiEntry, UNICODE_EMOJI, UnicodeEmoji, searc
 pub use i18n::{
     DEFAULT_LOCALE, is_rtl_locale, negotiate_locale, resolve_locale, supported_locales,
 };
+pub use profile::ProfileView;
 pub use rune_i18n::TimeZone;
 pub use rune_kit::math::Client as MathClient;
 pub use settings::SettingsChange;

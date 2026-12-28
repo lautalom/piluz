@@ -422,6 +422,14 @@ impl PiluzViewState {
             .collect()
     }
 
+    /// The avatars on screen: those of the Inbox, and the user's own while Settings is open.
+    pub fn shown_avatar_urls(&self) -> Vec<String> {
+        let own = self.profile.as_ref().filter(|_| self.show_settings);
+        let mut urls = self.dm_inbox_avatar_urls();
+        urls.extend(own.and_then(|p| p.avatar_url.clone()));
+        urls
+    }
+
     /// Whether someone this view shows has another status in `app` than when the view was last
     /// synced. Time alone does that, when a client stops reporting.
     pub fn presence_status_changed(&self, app: &zmodel::AppState) -> bool {
