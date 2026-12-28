@@ -337,6 +337,7 @@
   "login.sso_title": "通过浏览器登录",
   "login.sso_scheme_notice": "浏览器登录会通过 zulip:// 链接返回 Piluz。只有在你允许后，Piluz 才会处理这些链接。",
   "login.sso_scheme_owned": "目前由其他应用（例如 Zulip Desktop）处理 zulip:// 链接。允许后，Piluz 会接管这些链接，直到你恢复之前的应用。",
+  "login.sso_opt_in_title": "请先允许 Piluz 完成登录",
   "login.sso_opt_in": "允许 zulip:// 链接",
   "login.sso_scheme_ready": "Piluz 正在处理 zulip:// 链接。",
   "login.sso_restore": "恢复之前的应用",

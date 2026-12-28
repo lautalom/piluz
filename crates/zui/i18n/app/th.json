@@ -337,6 +337,7 @@
   "login.sso_title": "ลงชื่อเข้าใช้ด้วยเบราว์เซอร์",
   "login.sso_scheme_notice": "การลงชื่อเข้าใช้ในเบราว์เซอร์จะกลับมาที่ Piluz ผ่านลิงก์ zulip:// โดย Piluz จะเปิดลิงก์เหล่านี้เมื่อคุณอนุญาตเท่านั้น",
   "login.sso_scheme_owned": "ขณะนี้แอปอื่น เช่น Zulip Desktop เป็นผู้เปิดลิงก์ zulip:// หากอนุญาต Piluz จะรับหน้าที่นี้จนกว่าคุณจะคืนค่าแอปเดิม",
+  "login.sso_opt_in_title": "ก่อนอื่น อนุญาตให้ Piluz ลงชื่อเข้าใช้ให้เสร็จสมบูรณ์",
   "login.sso_opt_in": "อนุญาตลิงก์ zulip://",
   "login.sso_scheme_ready": "Piluz เป็นผู้เปิดลิงก์ zulip://",
   "login.sso_restore": "คืนค่าแอปเดิม",

@@ -337,6 +337,7 @@
   "login.sso_title": "Aanmelden via je browser",
   "login.sso_scheme_notice": "Aanmelden in de browser keert terug naar Piluz via zulip://-links. Piluz opent die links alleen als je dat toestaat.",
   "login.sso_scheme_owned": "Een andere app, zoals Zulip Desktop, opent nu zulip://-links. Als je Piluz toestemming geeft, neemt het die links over tot je de vorige app herstelt.",
+  "login.sso_opt_in_title": "Sta eerst toe dat Piluz het aanmelden afrondt",
   "login.sso_opt_in": "zulip://-links toestaan",
   "login.sso_scheme_ready": "Piluz opent zulip://-links.",
   "login.sso_restore": "Vorige app herstellen",

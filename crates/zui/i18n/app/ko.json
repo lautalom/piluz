@@ -337,6 +337,7 @@
   "login.sso_title": "브라우저로 로그인",
   "login.sso_scheme_notice": "브라우저 로그인은 zulip:// 링크를 통해 Piluz로 돌아옵니다. Piluz는 허용한 경우에만 이 링크를 처리합니다.",
   "login.sso_scheme_owned": "현재 Zulip Desktop 같은 다른 앱이 zulip:// 링크를 처리하고 있습니다. 허용하면 이전 앱으로 복원할 때까지 Piluz가 이 링크를 처리합니다.",
+  "login.sso_opt_in_title": "먼저 Piluz가 로그인을 완료할 수 있도록 허용하세요",
   "login.sso_opt_in": "zulip:// 링크 허용",
   "login.sso_scheme_ready": "Piluz가 zulip:// 링크를 처리합니다.",
   "login.sso_restore": "이전 앱으로 복원",

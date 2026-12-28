@@ -337,6 +337,7 @@
   "login.sso_title": "Вход через браузер",
   "login.sso_scheme_notice": "После входа в браузере вы вернётесь в Piluz по ссылке zulip://. Piluz открывает такие ссылки только с вашего разрешения.",
   "login.sso_scheme_owned": "Сейчас ссылки zulip:// открывает другое приложение, например Zulip Desktop. Если разрешить, Piluz будет открывать их, пока вы не вернёте прежнее приложение.",
+  "login.sso_opt_in_title": "Сначала разрешите Piluz завершить вход",
   "login.sso_opt_in": "Разрешить ссылки zulip://",
   "login.sso_scheme_ready": "Piluz открывает ссылки zulip://.",
   "login.sso_restore": "Вернуть прежнее приложение",

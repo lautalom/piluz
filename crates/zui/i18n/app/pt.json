@@ -337,6 +337,7 @@
   "login.sso_title": "Entrar pelo navegador",
   "login.sso_scheme_notice": "O login pelo navegador volta para o Piluz por links zulip://. O Piluz só abre esses links se você permitir.",
   "login.sso_scheme_owned": "Outro aplicativo, como o Zulip Desktop, abre os links zulip:// agora. Se você permitir, o Piluz assume esses links até você restaurar o aplicativo anterior.",
+  "login.sso_opt_in_title": "Primeiro, permita que o Piluz conclua o login",
   "login.sso_opt_in": "Permitir links zulip://",
   "login.sso_scheme_ready": "O Piluz abre os links zulip://.",
   "login.sso_restore": "Restaurar aplicativo anterior",

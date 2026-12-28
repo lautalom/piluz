@@ -337,6 +337,7 @@
   "login.sso_title": "अपने ब्राउज़र से साइन इन करें",
   "login.sso_scheme_notice": "ब्राउज़र साइन-इन zulip:// लिंक के ज़रिए Piluz पर लौटता है। Piluz इन लिंक को तभी खोलता है जब आप अनुमति दें।",
   "login.sso_scheme_owned": "अभी zulip:// लिंक कोई दूसरा ऐप, जैसे Zulip Desktop, खोलता है। अनुमति देने पर Piluz ये लिंक तब तक खोलेगा जब तक आप पिछला ऐप बहाल नहीं करते।",
+  "login.sso_opt_in_title": "पहले, Piluz को साइन-इन पूरा करने की अनुमति दें",
   "login.sso_opt_in": "zulip:// लिंक की अनुमति दें",
   "login.sso_scheme_ready": "Piluz zulip:// लिंक खोलता है।",
   "login.sso_restore": "पिछला ऐप बहाल करें",

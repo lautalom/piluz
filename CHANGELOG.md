@@ -4,6 +4,10 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Changed
+
+- Browser sign-in shows "Allow zulip:// links" as the first step, in a highlighted box with a wide accented button. The sign-in buttons under it are dimmed until you allow the links. It looked like the other buttons before, and they looked ready to use.
+
 ## [0.5.0] - 2026-12-28
 
 ### Added

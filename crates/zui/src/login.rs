@@ -319,25 +319,45 @@ fn sso_section<S: HasViewState>(p: &Palette, tr: Tr, login: &LoginFormState) -> 
             notice.push(' ');
             notice.push_str(t!(tr, "login.sso_scheme_owned"));
         }
+        // The step to take before the method buttons work, so it stands out from them.
         col()
             .key("zulip-scheme")
             .w_full()
-            .gap(6.0)
-            .child(message_box(p, "notice", &notice, false))
+            .gap(8.0)
+            .padding(12.0)
+            .radius(8.0)
+            .fill(p.raised)
+            .border(1.0, p.accent)
             .child(
-                row().key("opt-in-row").w_full().justify_end().child(
-                    button(
-                        p,
-                        "zulip-sso-opt-in",
-                        t!(tr, "login.sso_opt_in"),
-                        t!(tr, "login.sso_opt_in"),
-                        false,
-                    )
-                    .on_press(|s: &mut S| {
-                        s.view_state_mut().pending_url_scheme_action =
-                            Some(UrlSchemeAction::OptInZulipSso);
-                    }),
-                ),
+                text(t!(tr, "login.sso_opt_in_title"))
+                    .key("opt-in-title")
+                    .role("heading")
+                    .font(HEADING)
+                    .color(p.text)
+                    .w_full()
+                    .wrap(),
+            )
+            .child(
+                text(notice)
+                    .key("notice")
+                    .font(SMALL)
+                    .color(p.text_muted)
+                    .w_full()
+                    .wrap(),
+            )
+            .child(
+                button(
+                    p,
+                    "zulip-sso-opt-in",
+                    t!(tr, "login.sso_opt_in"),
+                    t!(tr, "login.sso_opt_in"),
+                    true,
+                )
+                .w_full()
+                .on_press(|s: &mut S| {
+                    s.view_state_mut().pending_url_scheme_action =
+                        Some(UrlSchemeAction::OptInZulipSso);
+                }),
             )
     };
     let status = login
@@ -360,6 +380,7 @@ fn sso_section<S: HasViewState>(p: &Palette, tr: Tr, login: &LoginFormState) -> 
             false,
         )
         .w_full()
+        .opacity(if methods_disabled { 0.5 } else { 1.0 })
         .disabled(methods_disabled)
         .on_press(move |s: &mut S| start_sso(s, i))
     });
@@ -443,7 +464,11 @@ pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) ->
     } else {
         t!(tr, "login.sign_in")
     };
-    let sign_in = button(p, "sign-in", sign_in_label, sign_in_label, true)
+    let sso = sso_section::<S>(p, tr, login);
+    let has_sso = sso.is_some();
+    // While the `zulip://` opt-in is asked for, it is the only accented button.
+    let sign_in_primary = !has_sso || login.zulip_scheme_opted_in;
+    let sign_in = button(p, "sign-in", sign_in_label, sign_in_label, sign_in_primary)
         .disabled(busy(login))
         .on_press(|s: &mut S| submit(s));
     let cancel = can_cancel.then(|| {
@@ -464,8 +489,6 @@ pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) ->
     let check = button(p, "check-server", check_label, check_label, false)
         .disabled(busy(login))
         .on_press(|s: &mut S| check_server(s));
-    let sso = sso_section::<S>(p, tr, login);
-    let has_sso = sso.is_some();
     let api_key_title = has_sso.then(|| {
         text(t!(tr, "login.api_key_title"))
             .key("api-key-title")

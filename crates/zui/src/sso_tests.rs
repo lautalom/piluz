@@ -99,6 +99,30 @@ fn sso_buttons_wait_for_the_zulip_scheme_opt_in() {
     );
 }
 
+#[test]
+fn the_opt_in_stands_out_until_the_links_are_allowed() {
+    let shown = |rt: &Runtime<PiluzViewState>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.path.ends_with(key))
+            .unwrap_or_else(|| panic!("no element {key:?}"))
+    };
+    let accent = crate::theme::dark().accent;
+    let mut v = PiluzViewState::demo_login_sso();
+    let rt = runtime(v.clone());
+    let opt_in = shown(&rt, "zulip-sso-opt-in");
+    let method = shown(&rt, "sso-method-0");
+    assert_eq!(opt_in.fill, accent);
+    assert_ne!(shown(&rt, "sign-in").fill, accent, "one accented button");
+    assert!(opt_in.rect[1] + opt_in.rect[3] <= method.rect[1]);
+    assert_eq!((opt_in.opacity, method.opacity), (1.0, 0.5));
+
+    v.login.zulip_scheme_opted_in = true;
+    let rt = runtime(v);
+    assert_eq!(shown(&rt, "sso-method-0").opacity, 1.0);
+    assert_eq!(shown(&rt, "sign-in").fill, accent);
+}
+
 /// The icons the frame draws under the login form's buttons, by button.
 fn drawn_icons(rt: &mut Runtime<PiluzViewState>) -> Vec<(String, String)> {
     let paint = rt.frame_snapshot(1.0 / 60.0).snapshot.commands;
