@@ -2,7 +2,6 @@
   "app.name": "Piluz",
   "count.unread": "{count, plural, one {הודעה אחת שלא נקראה} two {שתי הודעות שלא נקראו} other {# הודעות שלא נקראו}}",
   "count.messages": "{count, plural, one {הודעה אחת} two {שתי הודעות} other {# הודעות}}",
-
   "orgs.label": "ארגונים",
   "orgs.switch": "החלפת ארגון",
   "orgs.add": "הוספת ארגון",
@@ -12,7 +11,6 @@
   "header.mute_notifications": "השתקת התראות",
   "header.unmute_notifications": "ביטול השתקת ההתראות",
   "settings.title": "הגדרות",
-
   "sidebar.label": "ערוצים והודעות ישירות",
   "sidebar.no_org": "אין ארגון",
   "sidebar.other_unread": "יש הודעות שלא נקראו בארגון אחר",
@@ -44,7 +42,6 @@
   "sidebar.browse_channels": "עיון בערוצים",
   "sidebar.not_sent": "לא נשלח",
   "sidebar.resize": "שינוי רוחב סרגל הצד",
-
   "view.inbox": "תיבת הדואר הנכנס",
   "view.unread": "לא נקראו",
   "view.feed": "פיד משולב",
@@ -52,7 +49,6 @@
   "view.starred": "מסומנות בכוכב",
   "view.starred_title": "הודעות מסומנות בכוכב",
   "view.search_title": "תוצאות חיפוש",
-
   "people.you_suffix": "{name} (את/ה)",
   "people.you": "את/ה",
   "people.unknown_user": "משתמש לא ידוע",
@@ -63,7 +59,6 @@
   "typing.one": "{a} מקליד/ה…",
   "typing.two": "{a} ו{b} מקלידים…",
   "typing.many": "{a}, {b} ו{count, plural, one {עוד אחד} two {עוד שניים} other {עוד #}} מקלידים…",
-
   "status.no_org": "לא נוסף ארגון",
   "status.offline": "לא מחובר",
   "status.connecting": "מתחבר…",
@@ -83,21 +78,18 @@
   "status.update_restart_failed": "לא ניתן להפעיל מחדש כדי להתקין את העדכון.",
   "status.update_skipped": "העדכון {version} דולג",
   "status.update_rolled_back": "העדכון {version} לא הופעל בפעם הקודמת, והגרסה הקודמת שוחזרה.",
-
   "header.no_conversation": "לא נבחרה שיחה",
   "header.mute": "השתקה",
   "header.unmute": "ביטול השתקה",
   "header.auto_mark": "סימון אוטומטי כנקרא",
   "header.auto_mark_on": "הודעות מסומנות כנקראו כשגוללים מעבר להן",
   "header.auto_mark_off": "הודעות נשארות לא נקראות עד שתסמנו אותן",
-
   "empty.no_messages": "אין עדיין הודעות",
   "empty.no_messages_body": "הודעות יופיעו כאן כשייטענו מהשרת או מהעותק המקומי.",
   "empty.no_messages_loaded_body": "שלחו הודעה למטה כדי להתחיל את השיחה.",
   "empty.pick_body": "בחרו נושא או הודעה ישירה מסרגל הצד.",
   "empty.nothing": "אין כאן עדיין כלום",
   "empty.nothing_body": "הוסיפו ארגון כדי להתחיל לקרוא. Piluz שומר עותק מקומי, כך שהודעות שמורות נשארות זמינות גם בלי חיבור.",
-
   "conversation.jump_to_latest": "מעבר להודעות האחרונות",
   "fetch.messages_failed": "לא ניתן לטעון את ההודעות.",
   "fetch.topics_failed": "לא ניתן לטעון חלק מהנושאים.",
@@ -108,7 +100,6 @@
   "account.remove_hint": "הסרת הארגון",
   "account.confirm_remove": "להסיר את {name}?",
   "account.confirm_remove_body": "ההודעות והטיוטות השמורות שלו יימחקו מהמחשב הזה.",
-
   "message.list": "הודעות",
   "message.load_older": "טעינת הודעות ישנות יותר",
   "message.star": "סימון ההודעה בכוכב",
@@ -137,7 +128,6 @@
   "message.no_answer": "אין תשובה מהשרת",
   "message.maybe_sent": "ייתכן שההודעה כבר נשלחה. ניסיון חוזר עלול לשלוח אותה פעמיים.",
   "message.not_sent": "לא נשלח: {error}",
-
   "composer.label": "כתיבת הודעה",
   "composer.sending": "שולח…",
   "composer.retry": "ניסיון חוזר",
@@ -162,11 +152,9 @@
   "composer.emoji_label": "אמוג׳י: פתיחת הבוחר",
   "composer.newline_hint": "{enter} לשורה חדשה, {send} לשליחה",
   "composer.send": "שליחה",
-
   "autocomplete.wildcard_channel": "שליחת התראה לכל מי שבערוץ",
   "autocomplete.wildcard_topic": "שליחת התראה לכל מי שבנושא",
   "autocomplete.user": "משתמש {id}",
-
   "inbox.mentions_you": "מאזכר אותך",
   "inbox.mentions_all": "מאזכר את כולם",
   "inbox.caught_up": "קראת הכול",
@@ -183,6 +171,7 @@
   "dm_inbox.filter": "הצגת הודעות שלא נקראו בלבד",
   "dm_inbox.back": "חזרה לתיבת הדואר הנכנס",
   "dm_inbox.resize": "שינוי רוחב רשימת ההודעות הישירות",
+  "dm_inbox.suggested": "מוצעים",
   "time.now": "עכשיו",
   "time.minutes": "{count} ד׳",
   "time.hours": "{count} ש׳",
@@ -215,7 +204,6 @@
   "dm_picker.remove": "{name}, הסרה",
   "dm_picker.empty": "אין אנשים שתואמים לחיפוש הזה.",
   "dm_picker.start": "התחלת שיחה",
-
   "channels.close": "סגירת העיון בערוצים",
   "channels.search": "חיפוש ערוצים",
   "channels.list": "ערוצים",
@@ -227,7 +215,6 @@
   "channels.confirm_leave": "לעזוב את הערוץ הפרטי #{name}?",
   "channels.confirm_leave_body": "אפשר לחזור רק אם מישהו מהערוץ יוסיף אותך.",
   "channels.confirm": "עזיבת הערוץ",
-
   "settings.close": "סגירת ההגדרות",
   "settings.account": "חשבון",
   "settings.messages": "הודעות",
@@ -251,6 +238,11 @@
   "settings.editing": "עריכה",
   "settings.edit_newline": "מקש Enter מוסיף שורה בעריכה",
   "settings.language": "שפה",
+  "settings.appearance": "מראה",
+  "settings.font_size": "גודל גופן",
+  "settings.font_size_default": "ברירת מחדל",
+  "settings.font_family": "גופן",
+  "settings.font_family_hint": "בחרו גופן מערכת עבור הממשק.",
   "settings.system_default": "ברירת המחדל של המערכת",
   "settings.links": "כניסה דרך הדפדפן",
   "settings.updates": "עדכונים",
@@ -267,7 +259,6 @@
   "settings.updates_unavailable": "העותק הזה של Piluz לא יכול לחפש עדכונים.",
   "settings.about": "קיצורים ומידע",
   "settings.about_app": "מידע על Piluz",
-
   "help.title": "קיצורי מקלדת",
   "help.close": "סגירה",
   "help.close_label": "סגירה של הקיצורים",
@@ -297,7 +288,6 @@
   "key.ctrl_n": "{modifier}+{n}",
   "key.switcher": "{modifier}+Shift+O",
   "key.shift_m": "Shift+M",
-
   "poll.default": "סקר",
   "poll.label": "סקר: {question}",
   "poll.option": "{option}: {count, plural, one {קול אחד} two {שני קולות} other {# קולות}}",
@@ -309,7 +299,6 @@
   "todo.label": "רשימת משימות: {title}",
   "todo.add_task": "הוספה של משימה",
   "widget.add": "הוספה",
-
   "doc.video": "סרטון",
   "doc.audio": "שמע",
   "doc.image": "תמונה",
@@ -321,7 +310,6 @@
   "doc.spoiler": "ספוילר",
   "doc.code": "קטע קוד",
   "doc.code_in": "קוד {language}",
-
   "login.title": "הוספת ארגון",
   "login.server_url": "כתובת השרת",
   "login.email": "דוא״ל",

@@ -20,8 +20,9 @@ use crate::i18n::{Tr, t};
 use crate::pane_resize::dm_list_divider;
 use crate::shortcuts;
 use crate::state::{
-    DM_INBOX_PAGE, DM_INBOX_PEOPLE_CAP, DM_INBOX_RECENT_AVATAR_CAP, DmRow, HasViewState, PersonRow,
-    PiluzViewState, SIDEBAR_PEOPLE_CAP, group_initials, initials, only_person,
+    DM_INBOX_PAGE, DM_INBOX_PEOPLE_CAP, DM_INBOX_PREVIEW, DM_INBOX_RECENT_AVATAR_CAP, DmRow,
+    HasViewState, PersonRow, PiluzViewState, SIDEBAR_PEOPLE_CAP, group_initials, initials,
+    only_person,
 };
 use crate::theme::{
     self, BODY, BODY_STRONG, DM_SPLIT_MIN_WIDTH, HEADER_HEIGHT, HEADING, Palette, SECTION, SMALL,
@@ -306,6 +307,21 @@ impl PiluzViewState {
         self.refresh_dm_inbox();
     }
 
+    /// Collapses the Inbox's Direct Messages back to the top [`DM_INBOX_PREVIEW`].
+    pub(crate) fn list_fewer_dms(&mut self) {
+        self.dm_inbox_limit = DM_INBOX_PREVIEW;
+        self.refresh_dm_inbox();
+    }
+
+    /// Whether the Inbox's Direct Messages are expanded past [`DM_INBOX_PREVIEW`] and can be
+    /// collapsed back.
+    pub(crate) fn dm_inbox_can_collapse(&self) -> bool {
+        !self.dm_inbox_unread_only
+            && self.dm_inbox_search.text.trim().is_empty()
+            && self.dm_inbox_limit > DM_INBOX_PREVIEW
+            && self.sidebar.direct_messages.len() > DM_INBOX_PREVIEW
+    }
+
     /// The Direct Messages whose newest message the Inbox shows or searches: those it lists, or all
     /// of them during a search. Empty in every other view. `app` reads the previews of these from
     /// the cache.
@@ -336,13 +352,19 @@ impl PiluzViewState {
         let Some(after) = i.checked_sub(dms.max(1)) else {
             return Some(ListItem::NoDms);
         };
-        if after == 0 && self.dm_inbox_has_more {
+        let has_more = self.dm_inbox_has_more;
+        let can_collapse = self.dm_inbox_can_collapse();
+        let controls = usize::from(has_more) + usize::from(can_collapse);
+        if has_more && after == 0 {
             return Some(ListItem::MoreDms);
+        }
+        if can_collapse && after == usize::from(has_more) {
+            return Some(ListItem::FewerDms);
         }
         if !self.dm_inbox_lists_people() {
             return None;
         }
-        match after - usize::from(self.dm_inbox_has_more) {
+        match after - controls {
             0 => Some(ListItem::PeopleHeading),
             n => self.dm_inbox_people.get(n - 1).map(ListItem::Person),
         }
@@ -355,7 +377,9 @@ impl PiluzViewState {
         } else {
             0
         };
-        self.dm_inbox_matches.len().max(1) + usize::from(self.dm_inbox_has_more) + people
+        let controls =
+            usize::from(self.dm_inbox_has_more) + usize::from(self.dm_inbox_can_collapse());
+        self.dm_inbox_matches.len().max(1) + controls + people
     }
 
     /// Whether the Inbox lists people under the Direct Messages. Without a search nobody there has
@@ -490,6 +514,8 @@ enum ListItem<'a> {
     NoDms,
     /// Lists older Direct Messages.
     MoreDms,
+    /// Collapses the list back to the newest [`DM_INBOX_PREVIEW`] Direct Messages.
+    FewerDms,
     PeopleHeading,
     Person(&'a PersonRow),
 }
@@ -933,6 +959,7 @@ fn list_item_key<S: HasViewState>(s: &S, i: usize) -> Cow<'_, str> {
         Some(ListItem::Dm(_)) => Cow::Owned(format!("dm-inbox-row-{i}")),
         Some(ListItem::NoDms) => Cow::Borrowed("dm-inbox-no-rows"),
         Some(ListItem::MoreDms) => Cow::Borrowed("dm-inbox-more"),
+        Some(ListItem::FewerDms) => Cow::Borrowed("dm-inbox-fewer"),
         Some(ListItem::PeopleHeading) => Cow::Borrowed("dm-inbox-people"),
         Some(ListItem::Person(person)) => Cow::Owned(format!("dm-inbox-person-{}", person.id.0)),
         None => Cow::Owned(format!("dm-inbox-gone-{i}")),
@@ -947,6 +974,7 @@ fn list_item<S: HasViewState>(s: &S, i: usize, now_secs: i64) -> El {
         Some(ListItem::Dm(dm)) => dm_row::<S>(&p, v, i, dm, now_secs),
         Some(ListItem::Person(person)) => person_row::<S>(&p, v, person),
         Some(ListItem::MoreDms) => more_dms_row::<S>(&p, tr),
+        Some(ListItem::FewerDms) => fewer_dms_row::<S>(&p, tr),
         Some(ListItem::PeopleHeading) => row()
             .key("dm-inbox-people")
             .w_full()
@@ -955,7 +983,7 @@ fn list_item<S: HasViewState>(s: &S, i: usize, now_secs: i64) -> El {
             .pt(8.0)
             .center_y()
             .child(
-                text(t!(tr, "dm_picker.list"))
+                text(t!(tr, "dm_inbox.suggested"))
                     .key("label")
                     .role("heading")
                     .font(BODY_STRONG)
@@ -1004,6 +1032,35 @@ fn more_dms_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
             let first = v.dm_inbox_limit;
             v.list_more_dms();
             tx.focus(format!("dm-inbox-row-{first}"), tx.focus_visible());
+        })
+        .child(
+            text(shown)
+                .key("text")
+                .font(BODY)
+                .color(p.text_muted)
+                .min_w(0.0)
+                .truncate()
+                .a11y_hidden(),
+        )
+}
+
+/// Collapses the Direct Messages back to the top [`DM_INBOX_PREVIEW`]. Focus moves to the expand
+/// button that takes its place.
+fn fewer_dms_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
+    let shown = t!(tr, "sidebar.show_fewer_people");
+    row()
+        .key("dm-inbox-fewer")
+        .role("button")
+        .label(name_for(shown, t!(tr, "dm_inbox.list")))
+        .w_full()
+        .h(MORE_ROW_HEIGHT)
+        .shrink_by(0.0)
+        .px(12.0)
+        .center()
+        .hover(p.raised)
+        .on_press(|s: &mut S, tx: &mut Tx| {
+            s.view_state_mut().list_fewer_dms();
+            tx.focus("dm-inbox-more", tx.focus_visible());
         })
         .child(
             text(shown)

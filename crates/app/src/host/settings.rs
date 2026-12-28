@@ -28,6 +28,17 @@ pub(super) fn load(data_dir: &Path) -> AppSettings {
             tracing::warn!(setting, value, used, "a saved pane width is out of range");
         }
     }
+    if let Some(pct) = settings.font_size_percent {
+        let used = pct.clamp(zui::FONT_SIZE_MIN, zui::FONT_SIZE_MAX);
+        if used != pct {
+            tracing::warn!(
+                setting = "font_size_percent",
+                value = pct,
+                used,
+                "a saved font size is out of range"
+            );
+        }
+    }
     settings
 }
 
@@ -65,6 +76,8 @@ impl AppHost {
         self.view.locale_choice.clone_from(&self.settings.locale);
         self.view.sidebar_width = self.settings.sidebar_width;
         self.view.dm_list_width = self.settings.dm_list_width;
+        self.view.font_size_percent = self.settings.font_size_percent;
+        self.view.set_font_family(self.settings.font_family.clone());
         self.view.edit_enter_adds_line = self.settings.edit_enter_adds_line;
         match &self.settings.locale {
             Some(locale) => self.view.set_locale(locale),
@@ -89,6 +102,8 @@ impl AppHost {
                 SettingsChange::Locale(locale) => self.settings.locale = locale,
                 SettingsChange::SidebarWidth(width) => self.settings.sidebar_width = width,
                 SettingsChange::DmListWidth(width) => self.settings.dm_list_width = width,
+                SettingsChange::FontSize(pct) => self.settings.font_size_percent = pct,
+                SettingsChange::FontFamily(family) => self.settings.font_family = family,
                 SettingsChange::EditEnterAddsLine(adds_line) => {
                     self.settings.edit_enter_adds_line = adds_line;
                 }
@@ -160,6 +175,11 @@ mod tests {
         change(&mut first, SettingsChange::Locale(Some("es".to_owned())));
         change(&mut first, SettingsChange::SidebarWidth(Some(311)));
         change(&mut first, SettingsChange::DmListWidth(Some(205)));
+        change(&mut first, SettingsChange::FontSize(Some(115)));
+        change(
+            &mut first,
+            SettingsChange::FontFamily(Some("DejaVu Sans".to_owned())),
+        );
         change(&mut first, SettingsChange::EditEnterAddsLine(true));
         assert_eq!(
             AppSettings::load(dir.path())?,
@@ -168,6 +188,8 @@ mod tests {
                 locale: Some("es".to_owned()),
                 sidebar_width: Some(311),
                 dm_list_width: Some(205),
+                font_size_percent: Some(115),
+                font_family: Some("DejaVu Sans".to_owned()),
                 edit_enter_adds_line: true,
                 ..AppSettings::default()
             }

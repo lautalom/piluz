@@ -2,7 +2,6 @@
   "app.name": "Piluz",
   "count.unread": "{count, plural, one {# μη αναγνωσμένο} other {# μη αναγνωσμένα}}",
   "count.messages": "{count, plural, one {# μήνυμα} other {# μηνύματα}}",
-
   "orgs.label": "Οργανισμοί",
   "orgs.switch": "Αλλαγή οργανισμού",
   "orgs.add": "Προσθήκη οργανισμού",
@@ -12,7 +11,6 @@
   "header.mute_notifications": "Σίγαση ειδοποιήσεων",
   "header.unmute_notifications": "Κατάργηση σίγασης ειδοποιήσεων",
   "settings.title": "Ρυθμίσεις",
-
   "sidebar.label": "Κανάλια και άμεσα μηνύματα",
   "sidebar.no_org": "Κανένας οργανισμός",
   "sidebar.other_unread": "μη αναγνωσμένα σε άλλον οργανισμό",
@@ -44,7 +42,6 @@
   "sidebar.browse_channels": "Περιήγηση στα κανάλια",
   "sidebar.not_sent": "δεν στάλθηκε",
   "sidebar.resize": "Αλλαγή πλάτους πλαϊνής στήλης",
-
   "view.inbox": "Εισερχόμενα",
   "view.unread": "Μη αναγνωσμένα",
   "view.feed": "Συνδυασμένη ροή",
@@ -52,7 +49,6 @@
   "view.starred": "Με αστέρι",
   "view.starred_title": "Μηνύματα με αστέρι",
   "view.search_title": "Αποτελέσματα αναζήτησης",
-
   "people.you_suffix": "{name} (εσείς)",
   "people.you": "Εσείς",
   "people.unknown_user": "Άγνωστος χρήστης",
@@ -63,7 +59,6 @@
   "typing.one": "{a} πληκτρολογεί…",
   "typing.two": "{a} και {b} πληκτρολογούν…",
   "typing.many": "{a}, {b} και {count, plural, one {# ακόμη} other {# ακόμη}} πληκτρολογούν…",
-
   "status.no_org": "Δεν έχει προστεθεί οργανισμός",
   "status.offline": "Εκτός σύνδεσης",
   "status.connecting": "Σύνδεση…",
@@ -83,21 +78,18 @@
   "status.update_restart_failed": "Δεν ήταν δυνατή η επανεκκίνηση για την εγκατάσταση της ενημέρωσης.",
   "status.update_skipped": "Η ενημέρωση {version} παραλείφθηκε",
   "status.update_rolled_back": "Η ενημέρωση {version} δεν ξεκίνησε την προηγούμενη φορά και αναιρέθηκε.",
-
   "header.no_conversation": "Δεν επιλέχθηκε συζήτηση",
   "header.mute": "Σίγαση",
   "header.unmute": "Κατάργηση σίγασης",
   "header.auto_mark": "Αυτόματη σήμανση ως αναγνωσμένα",
   "header.auto_mark_on": "Τα μηνύματα σημειώνονται ως αναγνωσμένα καθώς κάνετε κύλιση",
   "header.auto_mark_off": "Τα μηνύματα μένουν μη αναγνωσμένα μέχρι να τα σημειώσετε",
-
   "empty.no_messages": "Δεν υπάρχουν ακόμη μηνύματα",
   "empty.no_messages_body": "Τα μηνύματα εμφανίζονται εδώ μόλις φορτωθούν από τον διακομιστή ή το τοπικό αντίγραφο.",
   "empty.no_messages_loaded_body": "Στείλτε ένα μήνυμα παρακάτω για να ξεκινήσει η συνομιλία.",
   "empty.pick_body": "Επιλέξτε θέμα ή άμεσο μήνυμα από την πλαϊνή στήλη.",
   "empty.nothing": "Δεν υπάρχει τίποτα εδώ ακόμη",
   "empty.nothing_body": "Προσθέστε έναν οργανισμό για να ξεκινήσετε. Το Piluz κρατά τοπικό αντίγραφο, ώστε τα αποθηκευμένα μηνύματα να διαβάζονται και εκτός σύνδεσης.",
-
   "conversation.jump_to_latest": "Μετάβαση στα πιο πρόσφατα",
   "fetch.messages_failed": "Δεν ήταν δυνατή η φόρτωση των μηνυμάτων.",
   "fetch.topics_failed": "Δεν ήταν δυνατή η φόρτωση ορισμένων θεμάτων.",
@@ -108,7 +100,6 @@
   "account.remove_hint": "Αφαίρεση οργανισμού",
   "account.confirm_remove": "Αφαίρεση: {name};",
   "account.confirm_remove_body": "Τα αποθηκευμένα μηνύματα και τα πρόχειρα θα διαγραφούν από αυτόν τον υπολογιστή.",
-
   "message.list": "Μηνύματα",
   "message.load_older": "Φόρτωση παλαιότερων μηνυμάτων",
   "message.star": "Προσθήκη αστεριού στο μήνυμα",
@@ -137,7 +128,6 @@
   "message.no_answer": "Καμία απάντηση από τον διακομιστή",
   "message.maybe_sent": "Ίσως έχει ήδη σταλεί. Αν προσπαθήσετε ξανά, μπορεί να σταλεί δύο φορές.",
   "message.not_sent": "Δεν στάλθηκε: {error}",
-
   "composer.label": "Σύνταξη μηνύματος",
   "composer.sending": "Αποστολή…",
   "composer.retry": "Επανάληψη",
@@ -162,11 +152,9 @@
   "composer.emoji_label": "Emoji: άνοιγμα επιλογέα",
   "composer.newline_hint": "{enter} για νέα γραμμή, {send} για αποστολή",
   "composer.send": "Αποστολή",
-
   "autocomplete.wildcard_channel": "Ειδοποίηση όλων στο κανάλι",
   "autocomplete.wildcard_topic": "Ειδοποίηση όλων στο θέμα",
   "autocomplete.user": "Χρήστης {id}",
-
   "inbox.mentions_you": "Σας αναφέρει",
   "inbox.mentions_all": "Αναφέρει όλους",
   "inbox.caught_up": "Όλα διαβάστηκαν",
@@ -183,6 +171,7 @@
   "dm_inbox.filter": "Εμφάνιση μόνο μη αναγνωσμένων",
   "dm_inbox.back": "Πίσω στα εισερχόμενα",
   "dm_inbox.resize": "Αλλαγή πλάτους λίστας άμεσων μηνυμάτων",
+  "dm_inbox.suggested": "Προτεινόμενοι",
   "time.now": "τώρα",
   "time.minutes": "{count} λ.",
   "time.hours": "{count} ώ.",
@@ -215,7 +204,6 @@
   "dm_picker.remove": "{name}, αφαίρεση",
   "dm_picker.empty": "Κανένα άτομο δεν ταιριάζει με αυτήν την αναζήτηση.",
   "dm_picker.start": "Έναρξη συνομιλίας",
-
   "channels.close": "Κλείσιμο περιήγησης καναλιών",
   "channels.search": "Αναζήτηση καναλιών",
   "channels.list": "Κανάλια",
@@ -227,7 +215,6 @@
   "channels.confirm_leave": "Αποχώρηση από το ιδιωτικό κανάλι #{name};",
   "channels.confirm_leave_body": "Για να επιστρέψετε, πρέπει να σας προσθέσει κάποιο μέλος του καναλιού.",
   "channels.confirm": "Αποχώρηση από το κανάλι",
-
   "settings.close": "Κλείσιμο ρυθμίσεων",
   "settings.account": "Λογαριασμός",
   "settings.messages": "Μηνύματα",
@@ -251,6 +238,11 @@
   "settings.editing": "Επεξεργασία",
   "settings.edit_newline": "Το Enter προσθέτει γραμμή κατά την επεξεργασία",
   "settings.language": "Γλώσσα",
+  "settings.appearance": "Εμφάνιση",
+  "settings.font_size": "Μέγεθος γραμματοσειράς",
+  "settings.font_size_default": "Προεπιλογή",
+  "settings.font_family": "Γραμματοσειρά",
+  "settings.font_family_hint": "Επιλέξτε μια γραμματοσειρά συστήματος για τη διεπαφή.",
   "settings.system_default": "Προεπιλογή συστήματος",
   "settings.links": "Σύνδεση μέσω προγράμματος περιήγησης",
   "settings.updates": "Ενημερώσεις",
@@ -267,7 +259,6 @@
   "settings.updates_unavailable": "Αυτό το αντίγραφο του Piluz δεν μπορεί να ελέγξει για ενημερώσεις.",
   "settings.about": "Συντομεύσεις και πληροφορίες",
   "settings.about_app": "Σχετικά με το Piluz",
-
   "help.title": "Συντομεύσεις πληκτρολογίου",
   "help.close": "Κλείσιμο",
   "help.close_label": "Κλείσιμο συντομεύσεων",
@@ -297,7 +288,6 @@
   "key.ctrl_n": "{modifier}+{n}",
   "key.switcher": "{modifier}+Shift+O",
   "key.shift_m": "Shift+M",
-
   "poll.default": "Ψηφοφορία",
   "poll.label": "Ψηφοφορία: {question}",
   "poll.option": "{option}: {count, plural, one {# ψήφος} other {# ψήφοι}}",
@@ -309,7 +299,6 @@
   "todo.label": "Λίστα εργασιών: {title}",
   "todo.add_task": "Προσθήκη εργασίας",
   "widget.add": "Προσθήκη",
-
   "doc.video": "Βίντεο",
   "doc.audio": "Ήχος",
   "doc.image": "Εικόνα",
@@ -321,7 +310,6 @@
   "doc.spoiler": "Spoiler",
   "doc.code": "Μπλοκ κώδικα",
   "doc.code_in": "Κώδικας {language}",
-
   "login.title": "Προσθήκη οργανισμού",
   "login.server_url": "URL διακομιστή",
   "login.email": "Email",

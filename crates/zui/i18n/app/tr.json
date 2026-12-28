@@ -2,7 +2,6 @@
   "app.name": "Piluz",
   "count.unread": "{count, plural, one {# okunmamış} other {# okunmamış}}",
   "count.messages": "{count, plural, one {# mesaj} other {# mesaj}}",
-
   "orgs.label": "Kuruluşlar",
   "orgs.switch": "Kuruluş değiştir",
   "orgs.add": "Kuruluş ekle",
@@ -12,7 +11,6 @@
   "header.mute_notifications": "Bildirimleri sessize al",
   "header.unmute_notifications": "Bildirimlerin sesini aç",
   "settings.title": "Ayarlar",
-
   "sidebar.label": "Kanallar ve doğrudan mesajlar",
   "sidebar.no_org": "Kuruluş yok",
   "sidebar.other_unread": "başka bir kuruluşta okunmamış mesaj var",
@@ -44,7 +42,6 @@
   "sidebar.browse_channels": "Kanallara göz at",
   "sidebar.not_sent": "gönderilmedi",
   "sidebar.resize": "Kenar çubuğunu yeniden boyutlandır",
-
   "view.inbox": "Gelen kutusu",
   "view.unread": "Okunmamış",
   "view.feed": "Birleşik akış",
@@ -52,7 +49,6 @@
   "view.starred": "Yıldızlı",
   "view.starred_title": "Yıldızlı mesajlar",
   "view.search_title": "Arama sonuçları",
-
   "people.you_suffix": "{name} (siz)",
   "people.you": "Siz",
   "people.unknown_user": "Bilinmeyen kullanıcı",
@@ -63,7 +59,6 @@
   "typing.one": "{a} yazıyor…",
   "typing.two": "{a} ve {b} yazıyor…",
   "typing.many": "{a}, {b} ve {count, plural, one {# kişi daha} other {# kişi daha}} yazıyor…",
-
   "status.no_org": "Kuruluş eklenmedi",
   "status.offline": "Çevrimdışı",
   "status.connecting": "Bağlanıyor…",
@@ -83,21 +78,18 @@
   "status.update_restart_failed": "Güncellemeyi yüklemek için yeniden başlatılamadı.",
   "status.update_skipped": "Güncelleme {version} atlandı",
   "status.update_rolled_back": "Güncelleme {version} geçen sefer başlamadı ve geri alındı.",
-
   "header.no_conversation": "Sohbet seçilmedi",
   "header.mute": "Sessize al",
   "header.unmute": "Sesini aç",
   "header.auto_mark": "Otomatik okundu işaretle",
   "header.auto_mark_on": "Mesajlar, üzerlerinden kaydırdığınızda okundu olarak işaretlenir",
   "header.auto_mark_off": "Mesajlar siz işaretleyene kadar okunmamış kalır",
-
   "empty.no_messages": "Henüz mesaj yok",
   "empty.no_messages_body": "Mesajlar sunucudan veya yerel kopyadan yüklendiğinde burada görünür.",
   "empty.no_messages_loaded_body": "Konuşmayı başlatmak için aşağıdan bir mesaj gönderin.",
   "empty.pick_body": "Kenar çubuğundan bir konu veya doğrudan mesaj seçin.",
   "empty.nothing": "Burada henüz bir şey yok",
   "empty.nothing_body": "Okumaya başlamak için bir kuruluş ekleyin. Piluz yerel bir kopya tutar, böylece kayıtlı mesajlar çevrimdışıyken de okunabilir.",
-
   "conversation.jump_to_latest": "En yenilere git",
   "fetch.messages_failed": "Mesajlar yüklenemedi.",
   "fetch.topics_failed": "Bazı konular yüklenemedi.",
@@ -108,7 +100,6 @@
   "account.remove_hint": "Kuruluşu kaldır",
   "account.confirm_remove": "{name} kaldırılsın mı?",
   "account.confirm_remove_body": "Kayıtlı mesajlar ve taslaklar bu bilgisayardan silinir.",
-
   "message.list": "Mesajlar",
   "message.load_older": "Daha eski mesajları yükle",
   "message.star": "Mesajı yıldızla",
@@ -137,7 +128,6 @@
   "message.no_answer": "Sunucudan yanıt yok",
   "message.maybe_sent": "Gönderilmiş olabilir. Yeniden denerseniz iki kez gönderilebilir.",
   "message.not_sent": "Gönderilmedi: {error}",
-
   "composer.label": "Mesaj yaz",
   "composer.sending": "Gönderiliyor…",
   "composer.retry": "Yeniden dene",
@@ -162,11 +152,9 @@
   "composer.emoji_label": "Emoji seçici",
   "composer.newline_hint": "Yeni satır için {enter}, göndermek için {send}",
   "composer.send": "Gönder",
-
   "autocomplete.wildcard_channel": "Kanaldaki herkese bildir",
   "autocomplete.wildcard_topic": "Konudaki herkese bildir",
   "autocomplete.user": "Kullanıcı {id}",
-
   "inbox.mentions_you": "Sizi anıyor",
   "inbox.mentions_all": "Herkesi anıyor",
   "inbox.caught_up": "Hepsi okundu",
@@ -183,6 +171,7 @@
   "dm_inbox.filter": "Yalnızca okunmamışları göster",
   "dm_inbox.back": "Gelen kutusuna dön",
   "dm_inbox.resize": "Doğrudan mesaj listesini yeniden boyutlandır",
+  "dm_inbox.suggested": "Önerilenler",
   "time.now": "şimdi",
   "time.minutes": "{count} dk",
   "time.hours": "{count} sa",
@@ -215,7 +204,6 @@
   "dm_picker.remove": "{name}, kaldır",
   "dm_picker.empty": "Bu aramayla eşleşen kişi yok.",
   "dm_picker.start": "Konuşmayı başlat",
-
   "channels.close": "Kanal listesini kapat",
   "channels.search": "Kanal ara",
   "channels.list": "Kanallar",
@@ -227,7 +215,6 @@
   "channels.confirm_leave": "#{name} özel kanalından ayrılmak istiyor musunuz?",
   "channels.confirm_leave_body": "Yalnızca kanaldan biri sizi eklerse geri dönebilirsiniz.",
   "channels.confirm": "Kanaldan ayrıl",
-
   "settings.close": "Ayarları kapat",
   "settings.account": "Hesap",
   "settings.messages": "Mesajlar",
@@ -251,6 +238,11 @@
   "settings.editing": "Düzenleme",
   "settings.edit_newline": "Düzenlerken Enter yeni satır ekler",
   "settings.language": "Dil",
+  "settings.appearance": "Görünüm",
+  "settings.font_size": "Yazı tipi boyutu",
+  "settings.font_size_default": "Varsayılan",
+  "settings.font_family": "Yazı tipi",
+  "settings.font_family_hint": "Arayüz için bir sistem yazı tipi seçin.",
   "settings.system_default": "Sistem varsayılanı",
   "settings.links": "Tarayıcıyla giriş",
   "settings.updates": "Güncellemeler",
@@ -267,7 +259,6 @@
   "settings.updates_unavailable": "Bu Piluz kopyası güncellemeleri denetleyemez.",
   "settings.about": "Kısayollar ve hakkında",
   "settings.about_app": "Piluz hakkında",
-
   "help.title": "Klavye kısayolları",
   "help.close": "Kapat",
   "help.close_label": "Kapat (kısayollar)",
@@ -297,7 +288,6 @@
   "key.ctrl_n": "{modifier}+{n}",
   "key.switcher": "{modifier}+Shift+O",
   "key.shift_m": "Shift+M",
-
   "poll.default": "Anket",
   "poll.label": "Anket: {question}",
   "poll.option": "{option}: {count, plural, one {# oy} other {# oy}}",
@@ -309,7 +299,6 @@
   "todo.label": "Görev listesi: {title}",
   "todo.add_task": "Ekle (görev)",
   "widget.add": "Ekle",
-
   "doc.video": "Video",
   "doc.audio": "Ses",
   "doc.image": "Görsel",
@@ -321,7 +310,6 @@
   "doc.spoiler": "Spoiler",
   "doc.code": "Kod bloğu",
   "doc.code_in": "{language} kodu",
-
   "login.title": "Kuruluş ekle",
   "login.server_url": "Sunucu URL’si",
   "login.email": "E-posta",

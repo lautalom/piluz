@@ -144,6 +144,9 @@ fn poll(host: &mut AppHost, _now: f64, tx: &mut Tx) -> bool {
     let host_changed = host.poll_once();
     let math_changed = host.poll_math();
     run_window_requests(host, tx);
+    if let Some((sans, mono)) = host.view.take_font_family_update() {
+        tx.set_font_families(sans, mono);
+    }
     if let Some(title) = host.take_new_title() {
         tx.set_title(title);
     }

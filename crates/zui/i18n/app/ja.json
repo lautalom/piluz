@@ -2,7 +2,6 @@
   "app.name": "Piluz",
   "count.unread": "{count, plural, other {未読 # 件}}",
   "count.messages": "{count, plural, other {メッセージ # 件}}",
-
   "orgs.label": "組織",
   "orgs.switch": "組織を切り替え",
   "orgs.add": "組織を追加",
@@ -12,7 +11,6 @@
   "header.mute_notifications": "通知をミュート",
   "header.unmute_notifications": "通知のミュートを解除",
   "settings.title": "設定",
-
   "sidebar.label": "チャンネルとダイレクトメッセージ",
   "sidebar.no_org": "組織がありません",
   "sidebar.other_unread": "別の組織に未読あり",
@@ -44,7 +42,6 @@
   "sidebar.browse_channels": "チャンネルを探す",
   "sidebar.not_sent": "未送信",
   "sidebar.resize": "サイドバーの幅を変更",
-
   "view.inbox": "受信トレイ",
   "view.unread": "未読",
   "view.feed": "統合フィード",
@@ -52,7 +49,6 @@
   "view.starred": "スター付き",
   "view.starred_title": "スター付きメッセージ",
   "view.search_title": "検索結果",
-
   "people.you_suffix": "{name}（あなた）",
   "people.you": "あなた",
   "people.unknown_user": "不明なユーザー",
@@ -63,7 +59,6 @@
   "typing.one": "{a} さんが入力中…",
   "typing.two": "{a} さんと {b} さんが入力中…",
   "typing.many": "{a} さん、{b} さんほか {count, plural, other {# 人}}が入力中…",
-
   "status.no_org": "組織が追加されていません",
   "status.offline": "オフライン",
   "status.connecting": "接続中…",
@@ -83,21 +78,18 @@
   "status.update_restart_failed": "アップデートをインストールするための再起動ができませんでした。",
   "status.update_skipped": "アップデート {version} をスキップ",
   "status.update_rolled_back": "アップデート {version} は前回起動しなかったため、元のバージョンに戻しました。",
-
   "header.no_conversation": "会話が選択されていません",
   "header.mute": "ミュート",
   "header.unmute": "ミュート解除",
   "header.auto_mark": "自動で既読にする",
   "header.auto_mark_on": "スクロールして通り過ぎたメッセージは既読になります",
   "header.auto_mark_off": "既読にするまでメッセージは未読のままです",
-
   "empty.no_messages": "メッセージはまだありません",
   "empty.no_messages_body": "サーバーまたはローカルコピーから読み込まれると、ここにメッセージが表示されます。",
   "empty.no_messages_loaded_body": "下の欄からメッセージを送信して、会話を始めましょう。",
   "empty.pick_body": "サイドバーからトピックまたはダイレクトメッセージを選んでください。",
   "empty.nothing": "まだ何もありません",
   "empty.nothing_body": "組織を追加すると読み始められます。Piluz はローカルコピーを保持するので、保存済みのメッセージはオフラインでも読めます。",
-
   "conversation.jump_to_latest": "最新のメッセージへ移動",
   "fetch.messages_failed": "メッセージを読み込めませんでした。",
   "fetch.topics_failed": "一部のトピックを読み込めませんでした。",
@@ -108,7 +100,6 @@
   "account.remove_hint": "組織を削除",
   "account.confirm_remove": "{name} を削除しますか？",
   "account.confirm_remove_body": "保存済みのメッセージと下書きがこのコンピューターから削除されます。",
-
   "message.list": "メッセージ",
   "message.load_older": "以前のメッセージを読み込む",
   "message.star": "メッセージにスターを付ける",
@@ -137,7 +128,6 @@
   "message.no_answer": "サーバーから応答がありません",
   "message.maybe_sent": "すでに送信されている可能性があります。再試行すると二重に送信されることがあります。",
   "message.not_sent": "未送信: {error}",
-
   "composer.label": "メッセージ作成",
   "composer.sending": "送信中…",
   "composer.retry": "再試行",
@@ -162,11 +152,9 @@
   "composer.emoji_label": "絵文字ピッカー",
   "composer.newline_hint": "{enter} で改行、{send} で送信",
   "composer.send": "送信",
-
   "autocomplete.wildcard_channel": "チャンネルの全員に通知",
   "autocomplete.wildcard_topic": "トピックの全員に通知",
   "autocomplete.user": "ユーザー {id}",
-
   "inbox.mentions_you": "あなたへのメンション",
   "inbox.mentions_all": "全員へのメンション",
   "inbox.caught_up": "すべて既読です",
@@ -183,6 +171,7 @@
   "dm_inbox.filter": "未読のみ表示",
   "dm_inbox.back": "受信トレイに戻る",
   "dm_inbox.resize": "ダイレクトメッセージ一覧の幅を変更",
+  "dm_inbox.suggested": "おすすめ",
   "time.now": "今",
   "time.minutes": "{count}分",
   "time.hours": "{count}時間",
@@ -215,7 +204,6 @@
   "dm_picker.remove": "{name}、削除",
   "dm_picker.empty": "この検索に一致するユーザーはいません。",
   "dm_picker.start": "会話を始める",
-
   "channels.close": "チャンネル一覧を閉じる",
   "channels.search": "チャンネルを検索",
   "channels.list": "チャンネル",
@@ -227,7 +215,6 @@
   "channels.confirm_leave": "非公開チャンネル #{name} から退出しますか？",
   "channels.confirm_leave_body": "戻るには、チャンネルのメンバーに追加してもらう必要があります。",
   "channels.confirm": "チャンネルから退出",
-
   "settings.close": "設定を閉じる",
   "settings.account": "アカウント",
   "settings.messages": "メッセージ",
@@ -251,6 +238,11 @@
   "settings.editing": "編集",
   "settings.edit_newline": "編集中は Enter で改行",
   "settings.language": "言語",
+  "settings.appearance": "外観",
+  "settings.font_size": "フォントサイズ",
+  "settings.font_size_default": "標準",
+  "settings.font_family": "フォント",
+  "settings.font_family_hint": "インターフェースに使用するシステムフォントを選択します。",
   "settings.system_default": "システムの既定",
   "settings.links": "ブラウザーでのサインイン",
   "settings.updates": "アップデート",
@@ -267,7 +259,6 @@
   "settings.updates_unavailable": "この Piluz はアップデートを確認できません。",
   "settings.about": "ショートカットとアプリ情報",
   "settings.about_app": "Piluz について",
-
   "help.title": "キーボードショートカット",
   "help.close": "閉じる",
   "help.close_label": "閉じる（ショートカット）",
@@ -297,7 +288,6 @@
   "key.ctrl_n": "{modifier}+{n}",
   "key.switcher": "{modifier}+Shift+O",
   "key.shift_m": "Shift+M",
-
   "poll.default": "投票",
   "poll.label": "投票: {question}",
   "poll.option": "{option}: {count, plural, other {# 票}}",
@@ -309,7 +299,6 @@
   "todo.label": "タスクリスト: {title}",
   "todo.add_task": "追加（タスク）",
   "widget.add": "追加",
-
   "doc.video": "動画",
   "doc.audio": "音声",
   "doc.image": "画像",
@@ -321,7 +310,6 @@
   "doc.spoiler": "ネタバレ",
   "doc.code": "コードブロック",
   "doc.code_in": "{language} のコード",
-
   "login.title": "組織を追加",
   "login.server_url": "サーバー URL",
   "login.email": "メールアドレス",
