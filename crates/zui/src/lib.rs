@@ -78,6 +78,8 @@ mod sign_in_tests;
 mod sso_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod view_switch_tests;
 
 pub use autocomplete::{
     AutocompleteSources, Suggestion, Trigger, TriggerKind, WILDCARDS, apply_suggestion,

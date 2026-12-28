@@ -100,6 +100,9 @@ const OFFLINE_FETCH: &str = "Offline.";
 const MEDIA_SCALE: f32 = 2.0;
 /// How many bytes of images waiting to be decoded are held because they are not on disk.
 const DEFERRED_BYTES_CAP: usize = 32 * 1024 * 1024;
+/// How many bytes of decoded emoji and avatars [`AppHost::small_images`] holds: about 600 still
+/// emoji.
+const SMALL_IMAGES_CAP: usize = 4 * 1024 * 1024;
 /// Shown when removing an Organization could not be saved, so it may come back.
 const LIST_NOT_SAVED: &str = "Could not save the list of Organizations.";
 /// Shown in an Organization whose database or image cache does not open.
@@ -296,6 +299,7 @@ struct Removal {
 struct PendingImage {
     account: AccountId,
     url: String,
+    slot: zui::MediaSlot,
     image: Image,
     /// Whether [`is_large_image_source`] holds for it.
     large: bool,
@@ -504,6 +508,10 @@ pub struct AppHost {
     pending_images: Vec<PendingImage>,
     /// Large images of the Accounts on screen waiting for that one, each once.
     deferred_large_images: VecDeque<DeferredImage>,
+    /// The emoji and avatars decoded last, newest at the back. A view drops its images when the user
+    /// leaves it, and decoding them again takes until the next frame, which would draw the names of
+    /// the emoji. While one is held here, Rune answers a request for the same bytes at once.
+    small_images: VecDeque<(AccountId, String, Image)>,
     media_dirty: bool,
     /// Accounts whose sidebar changed in ways only a full snapshot can save, mapped to when the
     /// change was first queued so `snapshot_of` runs at most once per `SNAPSHOT_DEBOUNCE`.
@@ -1320,6 +1328,7 @@ impl AppHost {
             events_rx,
             signals_tx: None,
             pending_images: Vec::new(),
+            small_images: VecDeque::new(),
             deferred_large_images: VecDeque::new(),
             media_dirty: true,
             dirty_snapshots: BTreeMap::new(),
@@ -1766,6 +1775,7 @@ impl AppHost {
         self.checked_sso = None;
         self.pending_images.clear();
         self.deferred_large_images.clear();
+        self.small_images.clear();
     }
 
     /// Loads one offline demo scene into the host.
@@ -4200,6 +4210,7 @@ impl AppHost {
         // Rune may not stop a decode it has started, so a large one counts until it is done.
         self.pending_images.retain(|p| p.large || p.account != id);
         self.deferred_large_images.retain(|d| d.account != id);
+        self.small_images.retain(|(account, ..)| *account != id);
         self.dirty_snapshots.remove(&id);
         self.for_each_window(|host| host.view.forget_account(&id));
         // The projection that follows drops the decoded images and the open spoilers, as it does
@@ -4685,6 +4696,7 @@ impl AppHost {
             self.pending_images.push(PendingImage {
                 account,
                 url,
+                slot,
                 image,
                 large,
             });
@@ -4821,6 +4833,25 @@ impl AppHost {
         }
     }
 
+    /// Keeps `image` decoded for the next view that shows it.
+    fn hold_small_image(&mut self, account: AccountId, url: String, image: Image) {
+        let held = &mut self.small_images;
+        held.retain(|(a, u, _)| (a, u) != (&account, &url));
+        held.push_back((account, url, image));
+        self.trim_small_images(SMALL_IMAGES_CAP);
+    }
+
+    /// Lets go of the emoji and avatars shown longest ago until the others hold at most `cap` bytes.
+    fn trim_small_images(&mut self, cap: usize) {
+        let held = &mut self.small_images;
+        let mut bytes: usize = held.iter().map(|(.., i)| i.decoded_bytes()).sum();
+        while bytes > cap
+            && let Some((.., oldest)) = held.pop_front()
+        {
+            bytes = bytes.saturating_sub(oldest.decoded_bytes());
+        }
+    }
+
     /// Moves decoded images into the views of their Account, dropping those that no window shows
     /// any more, and starts on the next large image. Returns whether a view changed.
     fn poll_pending_images(&mut self) -> bool {
@@ -4854,6 +4885,9 @@ impl AppHost {
                 changed = true;
                 if dropped {
                     self.on_media_needed();
+                }
+                if pending.slot <= zui::MediaSlot::Avatar {
+                    self.hold_small_image(pending.account, url, image);
                 }
             } else {
                 self.pending_images.push(pending);
@@ -4901,6 +4935,7 @@ impl AppHost {
             .collect();
         self.signals_tx = None;
         self.image_cache = None;
+        self.small_images.clear();
         let Some(runtime) = self.runtime.take() else {
             return;
         };
@@ -7237,6 +7272,60 @@ mod tests {
         assert!(kept.realm_url == m.realm.as_str() && !kept.messages.is_empty());
         let supervisor = m.res(&a).supervisor.as_ref();
         assert!(supervisor.is_some_and(|s| !s.is_stopped()));
+        Ok(())
+    }
+
+    /// A host whose first Account shows a message with the custom emoji it returns.
+    fn emoji_host() -> Result<(MediaHost, String), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let (a, realm) = (m.a.clone(), m.realm.to_string());
+        let emoji = format!("{realm}user_avatars/2/emoji/images/1.png");
+        let html = format!("<p><img alt=\":party:\" class=\"emoji\" src=\"{emoji}\"></p>");
+        let messages = &mut m.host.app_state.accounts[0].messages;
+        if let Some(message) = messages.get_mut(MessageId(1)) {
+            message.body = Arc::new(zrender::parse_zulip_html(&html, &realm));
+        }
+        m.res(&a).media.put(&emoji, PNG)?;
+        m.host.view.sync_from_app_state(&m.host.app_state);
+        m.host.media_dirty = true;
+        assert!(m.shows(&emoji));
+        Ok((m, emoji))
+    }
+
+    /// Rune decodes on another thread. An emoji whose picture went with its view came back a frame
+    /// after the view did, and that frame drew `:party:`.
+    #[test]
+    fn emoji_seen_before_are_back_in_the_poll_that_switches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut m, emoji) = emoji_host()?;
+        let (a, b) = (m.a.clone(), m.b.clone());
+        for _ in 0..20 {
+            m.select(&b);
+            assert!(m.host.view.media.is_empty(), "nothing of the other Account");
+            m.select(&a);
+            assert!(m.host.view.media.contains_key(&emoji));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_small_images_shown_longest_ago_are_let_go_first()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut m, emoji) = emoji_host()?;
+        let (_, _, image) = m.host.small_images[0].clone();
+        let bytes = image.decoded_bytes();
+        assert!(bytes > 0);
+        for url in ["second", "third", emoji.as_str()] {
+            let (a, image) = (m.a.clone(), image.clone());
+            m.host.hold_small_image(a, url.to_owned(), image);
+        }
+        let held = |m: &MediaHost| -> Vec<String> {
+            let urls = m.host.small_images.iter().map(|(_, url, _)| url.clone());
+            urls.collect()
+        };
+        assert_eq!(held(&m), ["second", "third", emoji.as_str()]);
+        m.host.trim_small_images(2 * bytes);
+        assert_eq!(held(&m), ["third", emoji.as_str()]);
         Ok(())
     }
 

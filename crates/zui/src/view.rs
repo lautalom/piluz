@@ -106,6 +106,9 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
         .w_full()
         .h_full()
         .fill(p.window)
+        // Rune fades every element in and out by default, so a switch would draw the old view
+        // through the new one. Everything the window gains or loses lands at once instead.
+        .instant_changes()
         // The view reads the width itself, so noting it here redraws nothing.
         .on_layout_tx(|s: &mut S, [_, _, width, _], tx| {
             let v = s.view_state_mut();

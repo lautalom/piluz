@@ -204,3 +204,15 @@ Gaps in `anomalyco/rune` at pinned commit `f89a243c4c26616d73d5c2773ac441ced71c4
 - Source: `crates/rune-notify/src/lib.rs` and `crates/rune-notify/src/windows.rs`, `Host::focus` and `wayland_activate` in `crates/rune-host/src/window/host/lifecycle/show.rs`, at `f89a243c`.
 - Workaround: `AppHost::focuses_secondary_window` makes `main` and the notification click skip `bring_to_front` when an Organization's own window is the target, and `Tx::focus_window` runs alone. Windows can refuse focus to a process in the background, and its taskbar button may flash then.
 - Upstream status: not drafted yet.
+
+## Gap 26: Without `layer-effects`, a fading group draws the image atlas
+
+- What we needed: a build without the Rune features Piluz does not use, and views that change without artifacts.
+- What happened: from 0.2.0 on, `Cargo.toml` turned off the default features of `rune` and did not list `layer-effects`. Every switch of Organization, view or dialog then drew the emoji atlas over the window for about 0.3 s, at full opacity, with the old and the new view on top of each other.
+- What is missing: at `f89a243c`, the runtime wraps each group of paints that has an opacity below 1 in `Kind::Layer` and `Kind::LayerEnd` instances (`open_isolating_layer_cold` in `crates/rune-runtime-paint/src/runtime/paint/build/layers/cold.rs`), whether or not the build can blend them. Without `layer-effects` there is no offscreen compositor, and `draw_layer_range` in `crates/rune-render-core/src/layers_core/fx_hooks/defaults.rs` passes the range to `draw_plain`. The marker is drawn as a quad, and the `kind == 8` branch of `fs` in `crates/rune-render-core/src/shaders/shader.wgsl` reads the texture bound at `images`. That is a page of the image atlas, copied 1:1 from the corner of the group. The opacity of the group is lost too. Nothing warns about it.
+- Why it showed everywhere: Rune fades every element in and out by default (`Transition::opacity()`) in a commit that input caused.
+- Workaround, in two parts:
+  - `Cargo.toml` lists `layer-effects`. Opacity is one reason for such a group. A rounded clip that cuts through text, a soft scroll fade and a blend mode open one too, so a later change to a view could bring the atlas back without it.
+  - The root of `view` in `crates/zui/src/view.rs` has `.instant_changes()`, so what the window gains or loses lands at once. With `layer-effects` alone, the old and the new view showed through each other during a switch.
+- `crates/zui/src/view_switch_tests.rs` covers both. Its pixel test needs a GPU adapter, which can be a software one, and is skipped without one.
+- Upstream status: fixed by [#10431](https://github.com/anomalyco/rune/pull/10431) (`d48b4569`, 2026-12-20), which draws the contents of such a group with its opacity and clip when `layer-effects` is off. The pinned commit is older. After a pin bump past it, the feature only decides whether overlapping paints in a fading group blend as one.
