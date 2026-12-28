@@ -65,6 +65,7 @@ impl AppHost {
         self.view.locale_choice.clone_from(&self.settings.locale);
         self.view.sidebar_width = self.settings.sidebar_width;
         self.view.dm_list_width = self.settings.dm_list_width;
+        self.view.edit_enter_adds_line = self.settings.edit_enter_adds_line;
         match &self.settings.locale {
             Some(locale) => self.view.set_locale(locale),
             None => self.view.set_locale_from_languages(&self.system_languages),
@@ -88,6 +89,9 @@ impl AppHost {
                 SettingsChange::Locale(locale) => self.settings.locale = locale,
                 SettingsChange::SidebarWidth(width) => self.settings.sidebar_width = width,
                 SettingsChange::DmListWidth(width) => self.settings.dm_list_width = width,
+                SettingsChange::EditEnterAddsLine(adds_line) => {
+                    self.settings.edit_enter_adds_line = adds_line;
+                }
                 SettingsChange::AutomaticUpdates(automatic) => {
                     self.settings.update_mode = if automatic {
                         UpdateMode::Automatic
@@ -156,6 +160,7 @@ mod tests {
         change(&mut first, SettingsChange::Locale(Some("es".to_owned())));
         change(&mut first, SettingsChange::SidebarWidth(Some(311)));
         change(&mut first, SettingsChange::DmListWidth(Some(205)));
+        change(&mut first, SettingsChange::EditEnterAddsLine(true));
         assert_eq!(
             AppSettings::load(dir.path())?,
             AppSettings {
@@ -163,6 +168,7 @@ mod tests {
                 locale: Some("es".to_owned()),
                 sidebar_width: Some(311),
                 dm_list_width: Some(205),
+                edit_enter_adds_line: true,
                 ..AppSettings::default()
             }
         );
@@ -180,6 +186,7 @@ mod tests {
         );
         assert_eq!(second.view.sidebar_width, Some(311));
         assert_eq!(second.view.dm_list_width, Some(205));
+        assert!(second.view.edit_enter_adds_line);
 
         // Back to the default width leaves nothing in the file.
         change(&mut second, SettingsChange::SidebarWidth(None));
@@ -291,6 +298,31 @@ mod tests {
                 format!("setting=\"sidebar_width\" value={invalid} used=\"default width\"");
             assert!(log.contains(&warned), "{log}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_invalid_edit_box_setting_is_logged_and_the_others_stay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join(AppSettings::FILE_NAME),
+            r#"{"edit_enter_adds_line": 1, "sidebar_width": 311}"#,
+        )?;
+        let log = dir.path().join("log");
+        let subscriber = zplatform::logging::build_redacting_subscriber(
+            fs::File::create(&log)?,
+            tracing::level_filters::LevelFilter::WARN,
+        );
+        let settings = tracing::subscriber::with_default(subscriber, || load(dir.path()));
+        assert!(!settings.edit_enter_adds_line);
+        assert_eq!(settings.sidebar_width, Some(311));
+        let log = fs::read_to_string(log)?;
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(
+            log.contains("setting=\"edit_enter_adds_line\" value=1 used=\"false\""),
+            "{log}"
+        );
         Ok(())
     }
 }

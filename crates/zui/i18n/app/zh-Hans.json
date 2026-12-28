@@ -117,6 +117,7 @@
   "message.quote_label": "引用并回复",
   "message.copy_label": "复制文本",
   "message.edit_label": "编辑消息",
+  "message.edit_keys": "{newline} 换行，{save} 保存",
   "message.delete_label": "删除消息",
   "message.edited": "（已编辑）",
   "message.confirm_delete": "要删除这条消息吗？",
@@ -228,6 +229,8 @@
   "channels.confirm": "退出频道",
 
   "settings.close": "关闭设置",
+  "settings.account": "账户",
+  "settings.messages": "消息",
   "settings.picture": "个人资料图片",
   "settings.picture_change": "更换图片",
   "settings.picture_remove": "移除图片",
@@ -245,6 +248,8 @@
   "settings.mute_desktop": "将桌面通知静音",
   "settings.mute_hint": "仍会显示未读数量。",
   "settings.reading": "阅读",
+  "settings.editing": "编辑",
+  "settings.edit_newline": "编辑时按 Enter 换行",
   "settings.language": "语言",
   "settings.system_default": "跟随系统",
   "settings.links": "浏览器登录",
@@ -261,6 +266,7 @@
   "settings.updates_check_failed": "无法检查更新。",
   "settings.updates_unavailable": "此 Piluz 副本无法检查更新。",
   "settings.about": "快捷键与关于",
+  "settings.about_app": "关于 Piluz",
 
   "help.title": "键盘快捷键",
   "help.close": "关闭",

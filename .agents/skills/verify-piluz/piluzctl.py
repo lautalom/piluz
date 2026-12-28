@@ -25,6 +25,7 @@ ORGANIZATION = "Piluz Mock"
 SELECTORS = ("role", "label", "text", "key", "within")
 COMPOSER = {"role": "textbox", "label": "Message"}
 TOPIC_NAME = {"role": "textbox", "label": "Topic name"}
+EDIT_BOX = {"role": "textbox", "label": "Edit message"}
 HELP = {"role": "dialog", "label": "Keyboard shortcuts"}
 SUPPORTED_SMALL_WINDOWS = ((941, 508), (461, 508))
 CONNECTION_TROUBLE = {"key": "status-bar"}
@@ -503,6 +504,61 @@ def check_send(state):
     return "send chord, Send button, and Enter adding a line; the server holds both messages"
 
 
+def open_edit_box(state, message):
+    tap(state, {"key": "edit", "role": "button", "within": f"m{message}"})
+    wait_for(state, EDIT_BOX, 10)
+    tap(state, EDIT_BOX)
+    press(state, "End")
+
+
+def set_enter_adds_line_in_edits(state, wanted):
+    tap(state, {"key": "open-settings"})
+    tap(state, {"role": "tab", "label": "Messages"})
+    tap(state, {"key": "settings-edit-newline"})
+    snap(state, f"check-edit-settings-{'on' if wanted else 'off'}")
+    tap(state, {"key": "settings-close"})
+    wait_gone(state, {"key": "settings-body"})
+    saved = json.loads((Path(state["run_dir"]) / "data" / "settings.json").read_text())
+    expect(saved["edit_enter_adds_line"] is wanted,
+           f"settings.json has edit_enter_adds_line {saved['edit_enter_adds_line']}")
+
+
+def check_edit(state):
+    text = f"verify edit {time.strftime('%H%M%S')}"
+    fill(state, COMPOSER, text)
+    press(state, "Enter", cmd=True)
+    wait_for(state, {"within": "messages", "text": text}, 10)
+    rows, _ = server_messages(state, "check-edit-sent")
+    message = rows[-1]["id"]
+
+    def on_server(name):
+        rows, _ = server_messages(state, name)
+        return next(row["content"] for row in rows if row["id"] == message)
+
+    open_edit_box(state, message)
+    type_text(state, " saved by Enter")
+    press(state, "Enter")
+    wait_gone(state, EDIT_BOX)
+    saved = on_server("check-edit-enter-saves")
+    expect("saved by Enter" in saved, f"Enter did not save the edit: the server holds {saved!r}")
+
+    set_enter_adds_line_in_edits(state, True)
+    open_edit_box(state, message)
+    press(state, "Enter")
+    type_text(state, "second line")
+    snap(state, "check-edit-two-lines")
+    typed = must_find(state, EDIT_BOX)["text"]
+    expect(typed.endswith("saved by Enter\nsecond line"),
+           f"Enter did not add a line: the edit box holds {typed!r}")
+    expect("second line" not in on_server("check-edit-enter-adds-line"), "Enter saved the edit")
+    press(state, "Enter", cmd=True)
+    wait_gone(state, EDIT_BOX)
+    saved = on_server("check-edit-chord-saves")
+    expect("second line" in saved, f"the chord did not save the edit: the server holds {saved!r}")
+    set_enter_adds_line_in_edits(state, False)
+    return "Enter saves an edit, or adds a line once Settings says so and the chord saves"
+
+
 def write_new_topic(state, topic, text):
     tap(state, {"role": "button", "label": "Channel actions, #general"})
     wait_for(state, {"role": "menuitem", "label": "New topic, #general"}, 5)
@@ -643,7 +699,7 @@ def check_offline(state):
             "was marked in the sidebar, and after the reconnect the server holds each once, in order")
 
 
-CHECKS = {"settings": check_settings, "signin": check_signin, "send": check_send,
+CHECKS = {"settings": check_settings, "signin": check_signin, "send": check_send, "edit": check_edit,
           "new-topic": check_new_topic, "help": check_help, "offline": check_offline}
 
 
@@ -665,7 +721,7 @@ def cmd_check(args):
     try:
         signed_in = run_check("signin", state)
         results.append(signed_in)
-        for name in ("send", "new-topic", "help", "offline"):
+        for name in ("send", "edit", "new-topic", "help", "offline"):
             results.append(signed_in and run_check(name, state))
     finally:
         evidence = stop_instance()["evidence"]

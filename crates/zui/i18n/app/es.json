@@ -117,6 +117,7 @@
   "message.quote_label": "Citar y responder",
   "message.copy_label": "Copiar texto",
   "message.edit_label": "Editar mensaje",
+  "message.edit_keys": "{newline} para una línea nueva, {save} para guardar",
   "message.delete_label": "Eliminar mensaje",
   "message.edited": "(editado)",
   "message.confirm_delete": "¿Eliminar este mensaje?",
@@ -228,6 +229,8 @@
   "channels.confirm": "Salir del canal",
 
   "settings.close": "Cerrar ajustes",
+  "settings.account": "Cuenta",
+  "settings.messages": "Mensajes",
   "settings.picture": "Foto de perfil",
   "settings.picture_change": "Cambiar foto",
   "settings.picture_remove": "Quitar foto",
@@ -245,6 +248,8 @@
   "settings.mute_desktop": "Silenciar notificaciones de escritorio",
   "settings.mute_hint": "Los contadores de no leídos siguen activos.",
   "settings.reading": "Lectura",
+  "settings.editing": "Edición",
+  "settings.edit_newline": "Intro añade una línea al editar",
   "settings.language": "Idioma",
   "settings.system_default": "Idioma del sistema",
   "settings.links": "Inicio de sesión en el navegador",
@@ -261,6 +266,7 @@
   "settings.updates_check_failed": "No se pudieron buscar actualizaciones.",
   "settings.updates_unavailable": "Esta copia de Piluz no puede buscar actualizaciones.",
   "settings.about": "Atajos e información",
+  "settings.about_app": "Acerca de Piluz",
 
   "help.title": "Atajos de teclado",
   "help.close": "Cerrar",

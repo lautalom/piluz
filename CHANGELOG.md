@@ -4,8 +4,20 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Fixed
+
+- Switching Organizations, Channels, Topics, Direct Messages or views, and opening or closing Settings and other dialogs, no longer flashes a strip of emoji over the window. The old view no longer shows through the new one either: every switch lands at once instead of fading.
+- Custom emoji and profile pictures that were shown before are there as soon as their view opens again. Before, the first frame showed the name of each emoji, such as `:party:`.
+
+## [0.5.0] - 2026-12-28
+
+### Added
+
+- Settings: choose what Enter does while you edit a message. It saves, as before, or it adds a line, as in the message field, and then Ctrl+Enter (Cmd+Enter on macOS) saves.
+
 ### Changed
 
+- Settings has a sidebar with Account, Messages, Notifications, Language, and About Piluz, and shows one of them at a time. In a narrow window they are above the settings.
 - A profile picture can be as large as the Organization's server allows. The limit was always 5 MiB before, whatever the server said.
 
 ### Fixed
@@ -13,8 +25,6 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 - A file attached to the first message of a new Topic, when its upload ends after that message was sent, has its link put in the composer of the Topic. It went to the "New topic" composer of the Channel before, which was no longer on screen.
 - On servers older than Zulip 14.0, Piluz checks again when it could not find out whether a message arrived, and says "May have been sent" only after six failed checks in a row. One failed check was enough before, and Retry could then post a message a second time that the server already had.
 - A Conversation with a message that waits for the connection, for an answer or for you has a mark in the sidebar and in the Inbox. The first message of a new Topic or of a new Direct Message written offline could not be found again after opening another Conversation, because its Conversation was listed only once the message was sent.
-- Switching Organizations, Channels, Topics, Direct Messages or views, and opening or closing Settings and other dialogs, no longer flashes a strip of emoji over the window. The old view no longer shows through the new one either: every switch lands at once instead of fading.
-- Custom emoji and profile pictures that were shown before are there as soon as their view opens again. Before, the first frame showed the name of each emoji, such as `:party:`.
 
 ## [0.4.0] - 2026-12-28
 

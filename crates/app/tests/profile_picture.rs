@@ -63,11 +63,7 @@ impl Bench {
             server,
             _rt: rt,
         };
-        bench.wait("the first sync", |h| {
-            h.app_state
-                .active()
-                .is_some_and(|a| a.connection == ConnectionState::Connected)
-        })?;
+        bench.wait("the first sync", connected_through_the_supervisors_queue)?;
         bench.ui.state.view.show_settings = true;
         bench.draw();
         Ok(bench)
@@ -143,6 +139,12 @@ impl Bench {
         let found = elements.find(|e| !e.exiting && e.path.ends_with(suffix));
         found.map(|e| e.text.unwrap_or_default())
     }
+}
+
+fn connected_through_the_supervisors_queue(host: &AppHost) -> bool {
+    host.app_state.active().is_some_and(|a| {
+        a.connection == ConnectionState::Connected && host.last_queue_id(&a.id).is_some()
+    })
 }
 
 /// The absolute URL of the picture the user uploaded.

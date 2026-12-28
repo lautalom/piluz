@@ -21,7 +21,7 @@ use crate::i18n::{self, DEFAULT_LOCALE, Tr, t};
 use crate::pane_resize::PaneDrag;
 use crate::profile::ProfileView;
 use crate::render_doc::{INLINE_IMAGE_MAX, LINK_THUMB, UNKNOWN_IMAGE, fit_within};
-use crate::settings::SettingsChange;
+use crate::settings::{SettingsChange, SettingsSection};
 use crate::theme::IMAGE_MAX;
 
 /// Topics the sidebar lists per Channel at most, most recent first, and the open one when it is
@@ -1139,6 +1139,8 @@ pub struct PiluzViewState {
     pub pending_join: BTreeSet<ChannelId>,
     /// The Settings dialog is open.
     pub show_settings: bool,
+    pub(crate) settings_section: SettingsSection,
+    pub edit_enter_adds_line: bool,
     /// Piluz shows no desktop notifications. `app` keeps it in step with its saved settings.
     pub notifications_muted: bool,
     /// The catalog locale the user picked in Settings, or `None` to follow the system.
@@ -1313,6 +1315,8 @@ impl Default for PiluzViewState {
             channel_browser: None,
             pending_join: BTreeSet::new(),
             show_settings: false,
+            settings_section: SettingsSection::default(),
+            edit_enter_adds_line: false,
             notifications_muted: false,
             locale_choice: None,
             sidebar_width: None,
@@ -1463,6 +1467,8 @@ impl fmt::Debug for PiluzViewState {
             .field("channel_browser", &self.channel_browser)
             .field("pending_join", &self.pending_join)
             .field("show_settings", &self.show_settings)
+            .field("settings_section", &self.settings_section)
+            .field("edit_enter_adds_line", &self.edit_enter_adds_line)
             .field("notifications_muted", &self.notifications_muted)
             .field("locale_choice", &self.locale_choice)
             .field("sidebar_width", &self.sidebar_width)
@@ -2639,6 +2645,7 @@ impl PiluzViewState {
         self.locale_choice.clone_from(&main.locale_choice);
         self.sidebar_width = main.sidebar_width;
         self.dm_list_width = main.dm_list_width;
+        self.edit_enter_adds_line = main.edit_enter_adds_line;
         self.set_locale(&main.locale);
         self.org_icons.clone_from(&main.org_icons);
         self.sign_in_required.clone_from(&main.sign_in_required);

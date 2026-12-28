@@ -117,6 +117,7 @@
   "message.quote_label": "اقتباس والرد",
   "message.copy_label": "نسخ النص",
   "message.edit_label": "تعديل الرسالة",
+  "message.edit_keys": "{newline} لسطر جديد، {save} للحفظ",
   "message.delete_label": "حذف الرسالة",
   "message.edited": "(معدّلة)",
   "message.confirm_delete": "هل تريد حذف هذه الرسالة؟",
@@ -228,6 +229,8 @@
   "channels.confirm": "مغادرة القناة",
 
   "settings.close": "إغلاق الإعدادات",
+  "settings.account": "الحساب",
+  "settings.messages": "الرسائل",
   "settings.picture": "صورة الملف الشخصي",
   "settings.picture_change": "تغيير الصورة",
   "settings.picture_remove": "إزالة الصورة",
@@ -245,6 +248,8 @@
   "settings.mute_desktop": "كتم إشعارات سطح المكتب",
   "settings.mute_hint": "تبقى أعداد الرسائل غير المقروءة ظاهرة.",
   "settings.reading": "القراءة",
+  "settings.editing": "التعديل",
+  "settings.edit_newline": "مفتاح Enter يضيف سطرًا عند التعديل",
   "settings.language": "اللغة",
   "settings.system_default": "لغة النظام",
   "settings.links": "تسجيل الدخول عبر المتصفح",
@@ -261,6 +266,7 @@
   "settings.updates_check_failed": "تعذّر البحث عن تحديثات.",
   "settings.updates_unavailable": "لا يمكن لهذه النسخة من Piluz البحث عن تحديثات.",
   "settings.about": "الاختصارات وحول التطبيق",
+  "settings.about_app": "حول Piluz",
 
   "help.title": "اختصارات لوحة المفاتيح",
   "help.close": "إغلاق",

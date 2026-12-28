@@ -117,6 +117,7 @@
   "message.quote_label": "Цитувати й відповісти",
   "message.copy_label": "Копіювати текст",
   "message.edit_label": "Редагувати повідомлення",
+  "message.edit_keys": "{newline} для нового рядка, {save} для збереження",
   "message.delete_label": "Видалити повідомлення",
   "message.edited": "(змінено)",
   "message.confirm_delete": "Видалити це повідомлення?",
@@ -228,6 +229,8 @@
   "channels.confirm": "Вийти з каналу",
 
   "settings.close": "Закрити налаштування",
+  "settings.account": "Обліковий запис",
+  "settings.messages": "Повідомлення",
   "settings.picture": "Фото профілю",
   "settings.picture_change": "Змінити фото",
   "settings.picture_remove": "Видалити фото",
@@ -245,6 +248,8 @@
   "settings.mute_desktop": "Вимкнути сповіщення на робочому столі",
   "settings.mute_hint": "Лічильники непрочитаних залишаться.",
   "settings.reading": "Читання",
+  "settings.editing": "Редагування",
+  "settings.edit_newline": "Enter додає рядок під час редагування",
   "settings.language": "Мова",
   "settings.system_default": "Як у системі",
   "settings.links": "Вхід через браузер",
@@ -261,6 +266,7 @@
   "settings.updates_check_failed": "Не вдалося перевірити оновлення.",
   "settings.updates_unavailable": "Ця копія Piluz не може перевіряти оновлення.",
   "settings.about": "Сполучення клавіш і відомості",
+  "settings.about_app": "Про Piluz",
 
   "help.title": "Клавіатурні скорочення",
   "help.close": "Закрити",
