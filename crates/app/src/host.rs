@@ -2604,8 +2604,9 @@ impl AppHost {
         if let (Some(SidebarSave::TopicPolicy(channel, topic, policy)), Some(res)) =
             (&save, self.accounts.get_mut(&id))
         {
+            let topic_lower = topic.to_lowercase();
             res.user_topics
-                .retain(|(c, name, _)| !(c == channel && name == topic));
+                .retain(|(c, name, _)| !(c == channel && name.to_lowercase() == topic_lower));
             if *policy != VisibilityPolicy::None {
                 res.user_topics.push((*channel, topic.clone(), *policy));
             }
@@ -5564,6 +5565,41 @@ mod tests {
         assert_eq!(
             store.load_sidebar_snapshot()?.topics,
             [(ChannelId(5), vec![saved])]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_visibility_policy_event_replaces_the_topic_whatever_its_case()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        m.res(&a).user_topics = vec![
+            (ChannelId(5), "Équipe".to_owned(), VisibilityPolicy::Muted),
+            (ChannelId(5), "Release".to_owned(), VisibilityPolicy::Muted),
+            (ChannelId(6), "Release".to_owned(), VisibilityPolicy::Muted),
+        ];
+        for (id, topic, policy) in [(1, "équipe", 3), (2, "RELEASE", 0)] {
+            let envelope = serde_json::from_value(serde_json::json!({
+                "id": id, "type": "user_topic", "stream_id": 5, "topic_name": topic,
+                "last_updated": 1, "visibility_policy": policy
+            }))?;
+            m.host.on_signal(a.clone(), SyncSignal::Event(envelope));
+        }
+        m.host.mark_snapshot_dirty(a.clone());
+        m.host.shutdown();
+        let data_dir = m.host.data_dir.clone().unwrap_or_default();
+        let store = AccountStore::open(account_db_path(&data_dir, &a)?)?;
+        assert_eq!(
+            store.load_sidebar_snapshot()?.user_topics,
+            [
+                (
+                    ChannelId(5),
+                    "équipe".to_owned(),
+                    VisibilityPolicy::Followed
+                ),
+                (ChannelId(6), "release".to_owned(), VisibilityPolicy::Muted),
+            ]
         );
         Ok(())
     }
