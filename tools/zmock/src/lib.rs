@@ -273,6 +273,10 @@ impl MockServer {
         self.shared.lock().clear_rules();
     }
 
+    pub fn end_running_delays(&self) {
+        self.shared.end_running_delays();
+    }
+
     /// Appends events to a queue, assigning ids. Returns the assigned ids.
     pub fn enqueue_events(
         &self,

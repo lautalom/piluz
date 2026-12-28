@@ -2375,6 +2375,10 @@ fn a_short_conversation_from_the_cache_never_offers_older_messages() {
 
     // Back from another Conversation, in the poll that opens it.
     act(&mut host, UiAction::OpenView(ActiveView::Unread));
+    let no_answer_while_the_cached_rows_are_checked = Fault::Delay(Duration::from_secs(3600));
+    bench
+        .server
+        .set_blackout(Some(no_answer_while_the_cached_rows_are_checked));
     act(&mut host, UiAction::OpenConversation(topic()));
     assert_eq!(shown(&host), ids);
     assert!(

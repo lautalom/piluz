@@ -229,6 +229,7 @@ struct UserTopic {
 pub(crate) struct Shared {
     pub state: Mutex<State>,
     changed: watch::Sender<u64>,
+    delays_ended: watch::Sender<u64>,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -1283,11 +1284,17 @@ fn dont_block(req: &Request) -> bool {
 impl Shared {
     pub fn new(state: State, shutdown: watch::Receiver<bool>) -> Self {
         let (changed, _) = watch::channel(0);
+        let (delays_ended, _) = watch::channel(0);
         Self {
             state: Mutex::new(state),
             changed,
+            delays_ended,
             shutdown,
         }
+    }
+
+    pub fn end_running_delays(&self) {
+        self.delays_ended.send_modify(|ended| *ended += 1);
     }
 
     pub fn lock(&self) -> MutexGuard<'_, State> {
@@ -1300,6 +1307,7 @@ impl Shared {
     }
 
     pub async fn handle(&self, req: &Request) -> Outcome {
+        let mut delays_ended = self.delays_ended.subscribe();
         let fault = {
             let mut st = self.lock();
             st.requests += 1;
@@ -1313,6 +1321,7 @@ impl Shared {
                 let mut shutdown = self.shutdown.clone();
                 tokio::select! {
                     () = tokio::time::sleep(delay) => {}
+                    _ = delays_ended.changed() => {}
                     _ = shutdown.changed() => return Outcome::Drop,
                 }
             }
