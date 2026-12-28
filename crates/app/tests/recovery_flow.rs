@@ -2068,7 +2068,9 @@ fn a_search_drops_a_result_deleted_while_its_organization_was_away() {
     assert_eq!(active(&host).id, first);
     assert_eq!(host.view.conversation.messages.len(), 1);
     let store = bench.store(&second);
-    assert!(store.search_fts("theirs", 5).unwrap().is_empty());
+    wait(&mut host, "the cache to lose the deleted message", |_| {
+        store.search_fts("theirs", 5).unwrap().is_empty()
+    });
 }
 
 #[test]

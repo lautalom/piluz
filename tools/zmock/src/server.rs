@@ -32,6 +32,7 @@ pub(crate) enum Outcome {
 struct Rule {
     method: Option<&'static str>,
     path_prefix: Option<String>,
+    narrow_operator: Option<&'static str>,
     fault: Fault,
 }
 
@@ -277,11 +278,13 @@ impl State {
         &mut self,
         method: Option<&'static str>,
         path_prefix: Option<String>,
+        narrow_operator: Option<&'static str>,
         fault: Fault,
     ) {
         self.rules.push(Rule {
             method,
             path_prefix,
+            narrow_operator,
             fault,
         });
     }
@@ -607,7 +610,8 @@ impl State {
 
     /// Removes and returns the first rule that applies to this request. `OutOfOrderEvents` is
     /// left for the events handler, which knows when a response actually carries events.
-    fn take_fault(&mut self, method: &str, path: &str) -> Option<Fault> {
+    fn take_fault(&mut self, req: &Request) -> Option<Fault> {
+        let (method, path) = (req.method.as_str(), req.path.as_str());
         let pos = self.rules.iter().position(|rule| {
             let path_ok = rule
                 .path_prefix
@@ -618,7 +622,10 @@ impl State {
                 Fault::BadEventQueueId => method == "GET" && path == EVENTS_PATH,
                 _ => true,
             };
-            path_ok && kind_ok && rule.method.is_none_or(|m| m == method)
+            let narrow_ok = rule
+                .narrow_operator
+                .is_none_or(|op| has_narrow_operator(req, op));
+            path_ok && kind_ok && narrow_ok && rule.method.is_none_or(|m| m == method)
         })?;
         Some(self.rules.remove(pos).fault)
     }
@@ -1236,7 +1243,7 @@ impl Shared {
             st.requests += 1;
             match st.standing_fault(req) {
                 Some(fault) => Some(fault),
-                None => st.take_fault(&req.method, &req.path),
+                None => st.take_fault(req),
             }
         };
         match fault {
@@ -2476,6 +2483,10 @@ fn window<'a>(
 
 /// Parses the `narrow` form parameter. An absent parameter is the empty narrow (Combined
 /// Feed); a value that is not a JSON array is a 400.
+fn has_narrow_operator(req: &Request, operator: &str) -> bool {
+    parse_narrow(req).is_ok_and(|terms| terms.iter().any(|term| term["operator"] == operator))
+}
+
 fn parse_narrow(req: &Request) -> Result<Vec<Value>, Response> {
     let Some(raw) = req.param("narrow") else {
         return Ok(Vec::new());
