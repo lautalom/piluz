@@ -6,6 +6,7 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ### Added
 
+- `q` closes the keyboard shortcuts help, as Escape and `?` do, and the help lists it.
 - The search in the Inbox and in "New direct message" finds names with one or two typos (`gacria` finds "García") and with their words in another order. Names that contain the search still come first. Searches of 1 or 2 characters and words with a digit have to match exactly.
 - "Show more" in the Inbox.
 - Drag the edge of the sidebar or of the Inbox's list to resize it. A guide line follows the pointer, the pane takes its new width on release, Escape cancels, and a double click goes back to the default. The widths are saved in `settings.json`.
@@ -13,6 +14,7 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ### Changed
 
+- Enter adds a line in the message field, and Ctrl+Enter (Cmd+Enter on macOS) sends. Before, Enter sent the message. On macOS, Ctrl+Enter does not send. Enter still accepts a suggestion when autocomplete is open, and still saves in the edit box.
 - Sending the first message of a new Topic opens that Topic with the message in it, expands its Channel in the sidebar, and leaves the composer ready for a reply. Before, the previous Conversation stayed open. If the send fails, the previous Conversation and the text stay, as before.
 - A new Topic whose name differs from an existing one in case only goes to the existing Topic, under its name.
 - The Inbox lists the 40 newest Direct Messages at first, and the older ones that are open or have unread messages. A search and the "Unread" filter still go through all of them.

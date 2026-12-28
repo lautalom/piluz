@@ -100,4 +100,4 @@ gh variable delete RELEASE_WINDOWS_RUNNER -R ORG/piluz
 
 ## Workflow changes that need no vendor
 
-[`pingdotgg/t3code`](https://github.com/pingdotgg/t3code/tree/main/.github/workflows) runs on Blacksmith. Its `ci.yml` also skips jobs a pull request cannot affect, runs lint and tests on separate runners and saves some caches only from `main`. Those patterns work on GitHub-hosted runners too. Compare them with the open pull requests [#8](https://github.com/lautalom/piluz/pull/8), [#9](https://github.com/lautalom/piluz/pull/9) and [#10](https://github.com/lautalom/piluz/pull/10).
+[`pingdotgg/t3code`](https://github.com/pingdotgg/t3code/tree/main/.github/workflows) runs on Blacksmith. Its `ci.yml` also skips jobs a pull request cannot affect, runs lint and tests on separate runners and saves some caches only from `main`. Those patterns work on GitHub-hosted runners too. Compare them with the merged pull requests [#8](https://github.com/lautalom/piluz/pull/8), [#9](https://github.com/lautalom/piluz/pull/9) and [#10](https://github.com/lautalom/piluz/pull/10).
