@@ -1,6 +1,7 @@
 //! [`AppHost`]: the Rune app state that owns the model, the view projection, the per-Account
 //! stores, and the sync supervisors.
 
+mod avatar;
 mod image_size;
 mod jpeg;
 mod org_icon;
@@ -27,11 +28,11 @@ use zapi::{
     SubmessageDto, ZulipClient, ZulipEvent, ZulipEventEnvelope,
 };
 use zmodel::{
-    ALL_ORGS_SEARCH_LIMIT, AccountId, AccountState, ActiveView, AppState, CachedMessagesLoaded,
-    ChannelId, ConnectionChanged, ConnectionState, ConversationKey, CrossOrgHit, CustomEmoji,
-    DraftKey, DraftLoaded, Effect, HISTORY_PAGE, HistoryLoaded, MessageId, MessageView, ModelInput,
-    QueueReset, SendFinished, SidebarChange, TopicSummary, TopicsLoaded, UiAction, UserId,
-    UserPresence, VisibilityPolicy, conversation_of, reduce,
+    ALL_ORGS_SEARCH_LIMIT, AccountId, AccountState, ActiveView, AppState, AvatarError,
+    CachedMessagesLoaded, ChannelId, ConnectionChanged, ConnectionState, ConversationKey,
+    CrossOrgHit, CustomEmoji, DraftKey, DraftLoaded, Effect, HISTORY_PAGE, HistoryLoaded,
+    MessageId, MessageView, ModelInput, QueueReset, SendFinished, SidebarChange, TopicSummary,
+    TopicsLoaded, UiAction, UserId, UserPresence, VisibilityPolicy, conversation_of, reduce,
 };
 use zplatform::{
     DeepLinkTarget, MemoryNotifier, MemorySecretStore, MemoryTrayController, NotificationRequest,
@@ -337,6 +338,11 @@ enum HostEvent {
         filename: String,
         result: Result<Vec<u8>, String>,
     },
+    /// A file picked as a profile picture, read off the UI thread.
+    PictureRead {
+        account: AccountId,
+        result: Result<avatar::Picture, AvatarError>,
+    },
     /// A clicked notification's `piluz://` link, from the notification click handler.
     NotificationClicked(String),
     /// The sign-in methods of a checked server.
@@ -543,9 +549,10 @@ pub struct AppHost {
     sent_commands: Vec<SyncCommand>,
 }
 
-/// Text the user types that reaches the host through no [`UiAction`].
+/// What the user types or opens that reaches the host through no [`UiAction`].
 #[derive(Default, PartialEq, Eq)]
 struct TypedInput {
+    show_settings: bool,
     search: String,
     dm_inbox_search: String,
     dm_inbox_unread_only: bool,
@@ -553,13 +560,15 @@ struct TypedInput {
 
 impl TypedInput {
     fn is_in(&self, view: &PiluzViewState) -> bool {
-        self.search == view.search.text
+        self.show_settings == view.show_settings
+            && self.search == view.search.text
             && self.dm_inbox_search == view.dm_inbox_search.text
             && self.dm_inbox_unread_only == view.dm_inbox_unread_only
     }
 
     fn of(view: &PiluzViewState) -> Self {
         Self {
+            show_settings: view.show_settings,
             search: view.search.text.clone(),
             dm_inbox_search: view.dm_inbox_search.text.clone(),
             dm_inbox_unread_only: view.dm_inbox_unread_only,
@@ -689,6 +698,10 @@ fn simple_signal_input(id: &AccountId, signal: SyncSignal) -> SimpleSignal {
             key,
             filename,
             result,
+        },
+        SyncSignal::AvatarUpdated { result } => ModelInput::AvatarUpdated {
+            account: id.clone(),
+            result: result.map_err(AvatarError::Request),
         },
         SyncSignal::UserTopicUpdated {
             channel_id,
@@ -865,35 +878,51 @@ fn upload_filename(path: &Path) -> String {
         .to_owned()
 }
 
-/// Reads an attachment of at most `max_bytes`. Runs on a blocking thread. Directories,
-/// FIFOs, and devices are refused, and the read stops one byte past the limit so a file that
-/// grows after the size check cannot be read whole. The error text never holds the path or
-/// the file name.
+/// Why [`read_capped`] refused a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadError {
+    NotRegular,
+    Unreadable,
+    TooLarge,
+    Empty,
+}
+
+/// Reads an attachment of at most `max_bytes`. Runs on a blocking thread. The error text never
+/// holds the path or the file name.
 fn read_upload(path: &Path, max_bytes: u64, limit_mib: u64) -> Result<Vec<u8>, String> {
-    let too_big = || format!("File exceeds the {limit_mib} MiB server limit.");
-    let unreadable = || "Could not read the selected file.".to_owned();
-    let not_regular = || "Only regular files can be uploaded.".to_owned();
+    read_capped(path, max_bytes).map_err(|err| match err {
+        ReadError::NotRegular => "Only regular files can be uploaded.".to_owned(),
+        ReadError::Unreadable => "Could not read the selected file.".to_owned(),
+        ReadError::TooLarge => format!("File exceeds the {limit_mib} MiB server limit."),
+        ReadError::Empty => "Selected file is empty.".to_owned(),
+    })
+}
+
+/// Reads a file of at most `max_bytes`. Directories, FIFOs, and devices are refused, and the read
+/// stops one byte past the limit so a file that grows after the size check cannot be read whole.
+fn read_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ReadError> {
     // Checked before opening too, because opening a FIFO blocks until a writer appears.
-    if !std::fs::metadata(path).map_err(|_| unreadable())?.is_file() {
-        return Err(not_regular());
-    }
-    let file = std::fs::File::open(path).map_err(|_| unreadable())?;
-    let meta = file.metadata().map_err(|_| unreadable())?;
+    let meta = std::fs::metadata(path).map_err(|_| ReadError::Unreadable)?;
     if !meta.is_file() {
-        return Err(not_regular());
+        return Err(ReadError::NotRegular);
+    }
+    let file = std::fs::File::open(path).map_err(|_| ReadError::Unreadable)?;
+    let meta = file.metadata().map_err(|_| ReadError::Unreadable)?;
+    if !meta.is_file() {
+        return Err(ReadError::NotRegular);
     }
     if meta.len() > max_bytes {
-        return Err(too_big());
+        return Err(ReadError::TooLarge);
     }
     let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|_| unreadable())?;
+        .map_err(|_| ReadError::Unreadable)?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
-        return Err(too_big());
+        return Err(ReadError::TooLarge);
     }
     if bytes.is_empty() {
-        return Err("Selected file is empty.".to_owned());
+        return Err(ReadError::Empty);
     }
     Ok(bytes)
 }
@@ -1894,7 +1923,8 @@ impl AppHost {
             self.picker_search = picker.map(|p| p.search.text.clone());
             self.media_dirty = true;
         }
-        // A search in the Inbox lists other people, and so does its filter.
+        // A search in the Inbox lists other people, and so does its filter. Settings shows the user's
+        // own avatar.
         if !self.typed.is_in(&self.view) {
             self.typed = TypedInput::of(&self.view);
             self.media_dirty = true;
@@ -2073,6 +2103,10 @@ impl AppHost {
             HostEvent::LoginFailed(reason) => {
                 tracing::info!("sign-in failed");
                 self.fail_login(reason);
+                true
+            }
+            HostEvent::PictureRead { account, result } => {
+                self.on_picture_read(account, result);
                 true
             }
             HostEvent::FileRead {
@@ -2891,6 +2925,10 @@ impl AppHost {
                         message_id,
                         result: Err(OFFLINE_WRITE.to_owned()),
                     });
+                }
+                Effect::UploadAvatar { account, path } => self.start_avatar_upload(account, path),
+                Effect::ResetAvatar { account } => {
+                    self.send_avatar_command(account, SyncCommand::ResetAvatar);
                 }
                 Effect::SetTyping { account, request } => {
                     self.send_command(&account, SyncCommand::SetTyping { request });
@@ -4309,10 +4347,10 @@ impl AppHost {
     }
 
     /// Requests every image the open Conversation or emoji picker shows that is not decoded
-    /// yet, and the avatars in the Inbox: from the disk cache when present, from the server for
-    /// same-origin uploads and avatars, or without credentials for the Organization's custom
-    /// emoji and the avatars it keeps on another host. Any other URL, such as an external image
-    /// in a message body, is never requested.
+    /// yet, and the avatars in the Inbox and Settings: from the disk cache when present, from the
+    /// server for same-origin uploads and avatars, or without credentials for the Organization's
+    /// custom emoji and the avatars it keeps on another host. Any other URL, such as an external
+    /// image in a message body, is never requested.
     ///
     /// Also tells the view which images will not load, offline and before the runtime starts too.
     fn request_media(&mut self) {
@@ -4322,8 +4360,7 @@ impl AppHost {
         let mut fetches = Vec::new();
         let mut allowed_emoji = None;
         let mut allowed_avatars = None;
-        let shown_avatars: BTreeSet<String> =
-            self.view.dm_inbox_avatar_urls().into_iter().collect();
+        let shown_avatars: BTreeSet<String> = self.view.shown_avatar_urls().into_iter().collect();
         for (url, slot) in self.view.referenced_media_slots() {
             let Some(res) = self.accounts.get(&id) else {
                 return;

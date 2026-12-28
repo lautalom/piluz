@@ -389,6 +389,9 @@ pub struct RegisterResponse {
     /// `U` for an uploaded logo, `G` for a Gravatar image.
     #[serde(default, deserialize_with = "lenient")]
     pub realm_icon_source: Option<String>,
+    /// Only administrators may change profile pictures.
+    #[serde(default, deserialize_with = "lenient")]
+    pub realm_avatar_changes_disabled: Option<bool>,
     /// The user's own settings. Sent with the `user_settings` event type.
     #[serde(default, deserialize_with = "lenient")]
     pub user_settings: Option<UserSettingsDto>,
@@ -437,6 +440,7 @@ impl fmt::Debug for RegisterResponse {
             server_timestamp,
             realm_icon_url => "has_realm_icon": realm_icon_url.is_some(),
             realm_icon_source,
+            realm_avatar_changes_disabled,
             user_settings,
         })
     }
@@ -1060,6 +1064,23 @@ impl fmt::Debug for UploadResponse {
     }
 }
 
+/// `POST` and `DELETE /api/v1/users/me/avatar` response. `Debug` omits the URL.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvatarResponse {
+    /// The user's profile picture from now on, usually relative to the Organization URL. After a
+    /// `DELETE` it is the generated one, a Gravatar image on most servers.
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+}
+
+impl fmt::Debug for AvatarResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AvatarResponse")
+            .field("has_avatar", &self.avatar_url.is_some())
+            .finish()
+    }
+}
+
 /// `GET /api/v1/messages/{message_id}`, limited to the Markdown source. `Debug` prints its
 /// length only.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1330,8 +1351,9 @@ fn loggable_event_type(event_type: Option<&str>) -> String {
 /// Generic body for event types Piluz does not model field by field yet.
 ///
 /// [`RawEvent::parse_realm_user`], [`RawEvent::parse_stream`], [`RawEvent::parse_presence`],
-/// [`RawEvent::parse_realm_icon`], and [`RawEvent::parse_user_settings_presence_enabled`] read the
-/// bodies of [`ZulipEvent::RealmUser`], [`ZulipEvent::Stream`], [`ZulipEvent::Presence`],
+/// [`RawEvent::parse_realm_icon`], [`RawEvent::parse_realm_avatar_changes_disabled`], and
+/// [`RawEvent::parse_user_settings_presence_enabled`] read the bodies of
+/// [`ZulipEvent::RealmUser`], [`ZulipEvent::Stream`], [`ZulipEvent::Presence`],
 /// [`ZulipEvent::Realm`], and [`ZulipEvent::UserSettings`].
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RawEvent {
@@ -1562,6 +1584,21 @@ impl RawEvent {
             icon_url: text("icon_url")?,
             icon_source: text("icon_source").unwrap_or_default(),
         })
+    }
+
+    /// Reads this as the body of a `realm` event that changes whether only administrators may change
+    /// profile pictures. Zulip sends it as an `update` of that one property. An `update_dict` with
+    /// `avatar_changes_disabled` in its `data` counts too. `None` for every other `realm` event and
+    /// when the value is not a boolean.
+    pub fn parse_realm_avatar_changes_disabled(&self) -> Option<bool> {
+        const PROPERTY: &str = "avatar_changes_disabled";
+        match self.op.as_deref()? {
+            "update" if self.fields.get("property")?.as_str() == Some(PROPERTY) => {
+                self.fields.get("value")?.as_bool()
+            }
+            "update_dict" => self.fields.get("data")?.get(PROPERTY)?.as_bool(),
+            _ => None,
+        }
     }
 
     /// Reads this as the body of a `user_settings` event that changes `presence_enabled`. `None` for
@@ -3142,6 +3179,75 @@ mod tests {
         ] {
             assert_eq!(parse(other.clone())?, None, "{other}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn avatar_changes_disabled_is_read_from_register_and_realm_events()
+    -> Result<(), serde_json::Error> {
+        for (sent, read) in [
+            (serde_json::json!(true), Some(true)),
+            (serde_json::json!(false), Some(false)),
+            (serde_json::json!("yes"), None),
+            (Value::Null, None),
+        ] {
+            let reg: RegisterResponse = serde_json::from_value(serde_json::json!({
+                "last_event_id": -1, "realm_avatar_changes_disabled": sent,
+            }))?;
+            assert_eq!(reg.realm_avatar_changes_disabled, read, "{sent}");
+            let debug = format!("{reg:?}");
+            let shown = format!("realm_avatar_changes_disabled: {read:?}");
+            assert!(debug.contains(&shown), "{debug}");
+        }
+        for (body, read) in [
+            (
+                serde_json::json!({"op": "update", "property": "avatar_changes_disabled",
+                    "value": true}),
+                Some(true),
+            ),
+            (
+                serde_json::json!({"op": "update_dict", "property": "default",
+                    "data": {"avatar_changes_disabled": false}}),
+                Some(false),
+            ),
+            (
+                serde_json::json!({"op": "update", "property": "name_changes_disabled",
+                    "value": true}),
+                None,
+            ),
+            (
+                serde_json::json!({"op": "update", "property": "avatar_changes_disabled",
+                    "value": "yes"}),
+                None,
+            ),
+            (
+                serde_json::json!({"op": "update_dict", "property": "icon",
+                    "data": {"icon_url": ICON, "icon_source": "U"}}),
+                None,
+            ),
+            (serde_json::json!({"op": "deactivated"}), None),
+        ] {
+            let raw: RawEvent = serde_json::from_value(body.clone())?;
+            assert_eq!(raw.parse_realm_avatar_changes_disabled(), read, "{body}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn avatar_response_debug_hides_the_url() -> Result<(), serde_json::Error> {
+        let response: AvatarResponse = serde_json::from_str(
+            r#"{"result":"success","msg":"","avatar_url":"/user_avatars/2/secret.png"}"#,
+        )?;
+        assert_eq!(
+            response.avatar_url.as_deref(),
+            Some("/user_avatars/2/secret.png")
+        );
+        assert_eq!(
+            format!("{response:?}"),
+            "AvatarResponse { has_avatar: true }"
+        );
+        let generated: AvatarResponse = serde_json::from_str(r#"{"avatar_url":null}"#)?;
+        assert_eq!(generated.avatar_url, None);
         Ok(())
     }
 

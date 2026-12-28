@@ -3525,3 +3525,120 @@ async fn the_organization_icon_is_reported_and_changes_with_an_event() -> TestRe
     s.shutdown().await;
     Ok(())
 }
+
+const AVATAR_PATH: &str = "/api/v1/users/me/avatar";
+
+/// The mock user's avatar in `realm_users` of a fresh registration.
+async fn registered_avatar(c: &ZulipClient, me: u64) -> Result<Option<String>, ApiError> {
+    let reg = c.register(&RegisterRequest::default()).await?;
+    let users = reg.realm_users.unwrap_or_default();
+    let user = users.into_iter().find(|u| u.user_id == me);
+    Ok(user.and_then(|u| u.avatar_url))
+}
+
+/// Waits for the next `realm_user` update of an avatar and returns the URL in it.
+async fn avatar_event(
+    c: &ZulipClient,
+    queue: &mut (String, i64),
+) -> Result<String, Box<dyn Error>> {
+    let resp = c.get_events(&queue.0, queue.1, POLL).await?;
+    for e in resp.events {
+        queue.1 = queue.1.max(e.id);
+        if let ZulipEvent::RealmUser(raw) = &e.event
+            && let Some(url) = raw.fields["person"]["avatar_url"].as_str()
+        {
+            return Ok(url.to_owned());
+        }
+    }
+    Err("no avatar event".into())
+}
+
+#[tokio::test]
+async fn a_profile_picture_is_uploaded_replaced_and_removed() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let me = MockConfig::new(FEATURE_LEVEL_13_5).user_id;
+    let mut queue = register_queue(&c).await?;
+
+    // Bytes that would end a carelessly built body early.
+    let mut png = b"\x89PNG\r\n\x1a\n\xff\x00".to_vec();
+    png.extend_from_slice(b"\r\n--not-a-boundary--\r\n");
+    let first = c.upload_avatar("avatar.png", png.clone()).await?;
+    let first = first.avatar_url.ok_or("no URL")?;
+    assert_eq!(
+        s.uploaded_avatar(),
+        Some(("avatar.png".to_owned(), png.clone()))
+    );
+    assert_eq!(c.fetch_authorized_bytes(&first).await?, png);
+    assert_eq!(avatar_event(&c, &mut queue).await?, first);
+    assert_eq!(registered_avatar(&c, me).await?.as_deref(), Some(&*first));
+
+    let second = c.upload_avatar("avatar.gif", b"GIF89a".to_vec()).await?;
+    let second = second.avatar_url.ok_or("no URL")?;
+    assert_ne!(first, second, "a new picture has a new URL");
+    assert_eq!(avatar_event(&c, &mut queue).await?, second);
+
+    let removed = c.delete_avatar().await?.avatar_url.ok_or("no URL")?;
+    assert!(zapi::is_gravatar_url(&removed), "{removed}");
+    assert_eq!(s.uploaded_avatar(), None);
+    assert_eq!(avatar_event(&c, &mut queue).await?, removed);
+    // `client_gravatar` leaves the generated picture to the client.
+    assert_eq!(registered_avatar(&c, me).await?, None);
+
+    // Nothing is left to remove, and the answer stays the same.
+    assert_eq!(c.delete_avatar().await?.avatar_url, Some(removed));
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_profile_picture_changes_nothing() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let refused = |r: Result<zapi::AvatarResponse, ApiError>| match r {
+        Ok(_) => Err("accepted"),
+        Err(err) => Ok(err.to_string()),
+    };
+    let err = refused(c.upload_avatar("notes.txt", b"text".to_vec()).await)?;
+    assert!(err.contains("Invalid image format"), "{err}");
+    let big = vec![0; 5 * 1024 * 1024 + 1];
+    let err = refused(c.upload_avatar("avatar.png", big).await)?;
+    assert!(err.contains("larger than the allowed limit"), "{err}");
+    assert_eq!(s.uploaded_avatar(), None);
+
+    assert!(wrong_key_client(&s)?.delete_avatar().await.is_err());
+    let (status, _) = raw_request(&s, "POST", AVATAR_PATH, "a=b").await?;
+    assert_eq!(status, 400);
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_organization_can_turn_profile_picture_changes_off_and_on() -> TestResult {
+    let mut config = MockConfig::new(FEATURE_LEVEL_13_5);
+    config.realm_avatar_changes_disabled = true;
+    let s = MockServer::spawn(config).await?;
+    let c = client(&s)?;
+    let reg = c.register(&RegisterRequest::default()).await?;
+    assert_eq!(reg.realm_avatar_changes_disabled, Some(true));
+    for result in [
+        c.upload_avatar("avatar.png", vec![1]).await,
+        c.delete_avatar().await,
+    ] {
+        let Err(ApiError::Http { message, .. }) = result else {
+            return Err("not refused".into());
+        };
+        assert!(message.contains("disabled"), "{message}");
+    }
+
+    s.set_avatar_changes_disabled(false);
+    let resp = c.get_events(&reg.queue_id, reg.last_event_id, POLL).await?;
+    let disabled = resp.events.iter().find_map(|e| match &e.event {
+        ZulipEvent::Realm(raw) => raw.parse_realm_avatar_changes_disabled(),
+        _ => None,
+    });
+    assert_eq!(disabled, Some(false));
+    c.upload_avatar("avatar.png", vec![1]).await?;
+    s.shutdown().await;
+    Ok(())
+}

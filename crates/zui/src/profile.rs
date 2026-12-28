@@ -1,0 +1,203 @@
+//! The user's profile picture in Settings: what it is now, and the buttons that change it.
+//!
+//! The file picker only names a file. `app` reads and checks it when it runs
+//! [`UiAction::UploadAvatar`].
+
+use std::fmt;
+
+use rune::{El, FileDialogOptions, Tx, col, row, text};
+use zmodel::{
+    AccountId, AccountState, AvatarError, AvatarUpdateState, ConnectionState, UiAction, UserId,
+};
+
+use crate::composer::small_button;
+use crate::dm_inbox::avatar_circle;
+use crate::i18n::{Tr, t};
+use crate::settings::section;
+use crate::state::{HasViewState, MediaSlot, PiluzViewState, initials, user_name};
+use crate::theme::{BODY, Palette, SMALL};
+use crate::view::push_action;
+
+/// Extensions of the image formats the file picker offers.
+const PICTURE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
+
+/// The signed-in user of one Account, as Settings shows them. `Debug` leaves out the name, the
+/// user's ID, and the picture's URL.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProfileView {
+    pub account: AccountId,
+    pub user_id: Option<UserId>,
+    pub name: String,
+    /// The absolute URL of the picture. The initials stand in without one.
+    pub avatar_url: Option<String>,
+    /// The user uploaded the picture, so it can be removed.
+    pub has_custom_picture: bool,
+    /// The Organization does not let its users change their picture.
+    pub changes_disabled: bool,
+    pub update: AvatarUpdateState,
+}
+
+impl fmt::Debug for ProfileView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProfileView")
+            .field("account", &self.account)
+            .field("has_user_id", &self.user_id.is_some())
+            .field("has_avatar", &self.avatar_url.is_some())
+            .field("has_custom_picture", &self.has_custom_picture)
+            .field("changes_disabled", &self.changes_disabled)
+            .field("update", &self.update)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PiluzViewState {
+    pub(crate) fn project_profile(&mut self, acct: &AccountState) -> ProfileView {
+        let tr = self.tr();
+        let me = acct.user_id;
+        ProfileView {
+            account: acct.id.clone(),
+            user_id: me,
+            name: me.map_or_else(String::new, |id| user_name(acct, tr, id).to_owned()),
+            avatar_url: me.and_then(|id| self.avatar_url(acct, id)),
+            has_custom_picture: acct.has_custom_avatar(),
+            changes_disabled: acct.avatar_changes_disabled,
+            update: acct.avatar_update_state.clone(),
+        }
+    }
+}
+
+/// Opens the file picker for a new picture. As with attachments, the answer goes to the Account the
+/// picker was opened in, and only one picker opens at a time.
+fn choose_picture<S: HasViewState>(s: &mut S, tx: &mut Tx) {
+    let v = s.view_state_mut();
+    if v.composer.file_dialog_open {
+        return;
+    }
+    let Some(account) = v.profile.as_ref().map(|p| p.account.clone()) else {
+        return;
+    };
+    let tr = v.tr();
+    let options = FileDialogOptions {
+        title: t!(tr, "settings.picture_change").to_owned(),
+        ..FileDialogOptions::default()
+    }
+    .filter(t!(tr, "settings.picture_images"), &PICTURE_EXTENSIONS);
+    v.picture_picker_failed = false;
+    v.composer.file_dialog_open = true;
+    tx.open_file(options, move |s: &mut S, result, _: &mut Tx| {
+        let v = s.view_state_mut();
+        v.composer.file_dialog_open = false;
+        match result {
+            Ok(Some(path)) => v
+                .pending_actions
+                .push(UiAction::UploadAvatar { account, path }),
+            Ok(None) => {}
+            Err(_) if v.profile.as_ref().is_some_and(|p| p.account == account) => {
+                v.picture_picker_failed = true;
+            }
+            Err(_) => {}
+        }
+    });
+}
+
+/// Why the last change did not happen.
+fn failure(tr: Tr, error: &AvatarError) -> String {
+    match error {
+        AvatarError::Offline => t!(tr, "settings.picture_no_connection").to_owned(),
+        AvatarError::Unreadable => t!(tr, "settings.picture_unreadable").to_owned(),
+        AvatarError::TooLarge => t!(tr, "settings.picture_too_large").to_owned(),
+        AvatarError::Unsupported => t!(tr, "settings.picture_unsupported").to_owned(),
+        AvatarError::Request(reason) => {
+            t!(tr, "settings.picture_failed", reason = reason.as_str()).to_string()
+        }
+    }
+}
+
+/// The section of Settings for the user's picture in the Organization on screen.
+pub(crate) fn picture<S: HasViewState>(
+    p: &Palette,
+    v: &PiluzViewState,
+    profile: &ProfileView,
+) -> El {
+    let tr = v.tr();
+    let updating = profile.update == AvatarUpdateState::Updating;
+    let offline = v.status.connection != ConnectionState::Connected;
+    let note = if profile.changes_disabled {
+        Some(t!(tr, "settings.picture_disabled"))
+    } else if updating {
+        Some(t!(tr, "settings.picture_updating"))
+    } else if offline {
+        Some(t!(tr, "settings.picture_offline"))
+    } else {
+        None
+    };
+    let error = match &profile.update {
+        _ if v.picture_picker_failed => Some(t!(tr, "settings.picture_no_picker").to_owned()),
+        // The note says it already.
+        AvatarUpdateState::Failed(AvatarError::Offline) if offline => None,
+        AvatarUpdateState::Failed(error) => Some(failure(tr, error)),
+        AvatarUpdateState::Idle | AvatarUpdateState::Updating => None,
+    };
+    let button = |key: &'static str, label: &str| {
+        small_button(p, key, label, label, false).disabled(updating || offline)
+    };
+    let buttons = (!profile.changes_disabled).then(|| {
+        row()
+            .key("buttons")
+            .w_full()
+            .flex_wrap()
+            .gap(8.0)
+            .child(
+                button("settings-change-picture", t!(tr, "settings.picture_change"))
+                    .on_press(choose_picture::<S>),
+            )
+            .children(profile.has_custom_picture.then(|| {
+                button("settings-remove-picture", t!(tr, "settings.picture_remove"))
+                    .on_press(push_action::<S>(UiAction::ResetAvatar))
+            }))
+    });
+    let pixels = profile.avatar_url.as_ref().and_then(|url| v.media.get(url));
+    let line = |key: &'static str, line: String| {
+        text(line)
+            .key(key)
+            .font(SMALL)
+            .color(p.text_muted)
+            .w_full()
+            .wrap_anywhere()
+    };
+    section(p, "settings-picture", t!(tr, "settings.picture"))
+        .child(
+            row()
+                .key("profile")
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(avatar_circle(
+                    p,
+                    pixels,
+                    &initials(&profile.name),
+                    profile.user_id.map_or(0, |id| id.0),
+                    MediaSlot::Avatar.max_pt()[0],
+                    None,
+                    p.content,
+                ))
+                .child(
+                    col()
+                        .key("who")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .child(
+                            text(profile.name.clone())
+                                .key("user")
+                                .font(BODY)
+                                .color(p.text)
+                                .w_full()
+                                .truncate(),
+                        )
+                        .children(buttons),
+                ),
+        )
+        .children(note.map(|note| line("note", note.to_owned()).role("status")))
+        .children(error.map(|error| line("error", error).role("alert").color(p.danger)))
+}

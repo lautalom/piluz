@@ -82,6 +82,11 @@ pub(crate) struct State {
     /// The newest update ID in `presence`; 0 before the first report.
     presence_last_update_id: i64,
     pub presence_requests: Vec<PresenceRequest>,
+    /// The filename and bytes of the mock user's profile picture, once they uploaded one.
+    pub uploaded_avatar: Option<(String, Vec<u8>)>,
+    /// Counts the changes of the mock user's profile picture. Its URL holds the number, so a new
+    /// picture always has a new URL, as in Zulip.
+    avatar_version: u64,
 }
 
 /// The parameters of a `POST /users/me/presence` request.
@@ -262,6 +267,8 @@ impl State {
             presence: BTreeMap::new(),
             presence_last_update_id: 0,
             presence_requests: Vec::new(),
+            uploaded_avatar: None,
+            avatar_version: 0,
         }
     }
 
@@ -412,6 +419,64 @@ impl State {
                 register.insert(key.to_owned(), json!(value));
             }
         }
+    }
+
+    /// Reports `realm_avatar_changes_disabled`, and the mock user's picture once a request changed
+    /// it. A Gravatar image is `null` there, because clients that set `client_gravatar` compute it.
+    fn add_avatar_state(&self, register: &mut serde_json::Map<String, Value>) {
+        if self.config.realm_avatar_changes_disabled {
+            register.insert("realm_avatar_changes_disabled".to_owned(), json!(true));
+        }
+        if self.avatar_version == 0 {
+            return;
+        }
+        let url = self.uploaded_avatar.as_ref().map(|_| self.avatar_url());
+        let users = register
+            .get_mut("realm_users")
+            .and_then(Value::as_array_mut);
+        for user in users.into_iter().flatten() {
+            if user.get("user_id").and_then(Value::as_u64) == Some(self.config.user_id) {
+                user["avatar_url"] = json!(url);
+            }
+        }
+    }
+
+    /// The mock user's profile picture as Zulip names it in answers and events.
+    fn avatar_url(&self) -> String {
+        let version = self.avatar_version;
+        match self.uploaded_avatar {
+            Some(_) => format!("/user_avatars/2/mock-user-{version}.png"),
+            None => {
+                format!("https://secure.gravatar.com/avatar/mock?d=identicon&version={version}")
+            }
+        }
+    }
+
+    /// Changes the mock user's profile picture and queues `realm_user` for it. Returns its URL.
+    fn change_avatar(&mut self, upload: Option<(String, Vec<u8>)>) -> String {
+        self.avatar_version += 1;
+        self.uploaded_avatar = upload;
+        let url = self.avatar_url();
+        if let Some((_, bytes)) = &self.uploaded_avatar {
+            self.uploads.insert(url.clone(), bytes.clone());
+        }
+        let source = if self.uploaded_avatar.is_some() {
+            "U"
+        } else {
+            "G"
+        };
+        self.broadcast(&json!({
+            "type": "realm_user",
+            "op": "update",
+            "person": {
+                "user_id": self.config.user_id,
+                "avatar_source": source,
+                "avatar_url": url,
+                "avatar_url_medium": url,
+                "avatar_version": self.avatar_version,
+            },
+        }));
+        url
     }
 
     pub fn broadcast_presence(&mut self, user_id: u64, presence: zapi::UserPresenceDto) {
@@ -1014,6 +1079,9 @@ impl Queue {
 }
 
 const EVENTS_PATH: &str = "/api/v1/events";
+const AVATAR_PATH: &str = "/api/v1/users/me/avatar";
+/// Zulip's default `MAX_AVATAR_FILE_SIZE_MIB`, in bytes.
+const MAX_AVATAR_BYTES: usize = 5 * 1024 * 1024;
 
 fn message_id(message: &Value) -> u64 {
     message.get("id").and_then(Value::as_u64).unwrap_or(0)
@@ -1210,6 +1278,8 @@ impl Shared {
                     ("GET", "/api/v1/messages") => self.get_messages(req),
                     ("POST", "/api/v1/messages") => self.send_message(req),
                     ("POST", "/api/v1/user_uploads") => self.upload_file(req),
+                    ("POST", AVATAR_PATH) => self.upload_avatar(req),
+                    ("DELETE", AVATAR_PATH) => self.delete_avatar(),
                     ("POST", "/api/v1/messages/flags") => self.update_flags(req),
                     ("POST", "/api/v1/messages/flags/narrow") => self.update_flags_for_narrow(req),
                     ("POST", "/api/v1/typing") => self.typing(req),
@@ -1328,6 +1398,7 @@ impl Shared {
         if let Some(obj) = body.as_object_mut() {
             st.add_presence(obj);
             st.add_realm_icon(obj);
+            st.add_avatar_state(obj);
         }
         drop(st);
         if let Some(obj) = body.as_object_mut() {
@@ -1822,6 +1893,54 @@ impl Shared {
         ok_json(json!({ "url": path, "filename": safe_name }))
     }
 
+    /// `POST /users/me/avatar`: makes the file part of a `multipart/form-data` body the mock user's
+    /// profile picture, served under `/user_avatars/`. Like Zulip it goes by the extension of the
+    /// filename, takes up to 5 MiB, and does not look at the bytes here.
+    fn upload_avatar(&self, req: &Request) -> Response {
+        let Some(boundary) = req.header("content-type").and_then(multipart_boundary) else {
+            return error_json(400, "BAD_REQUEST", "Invalid multipart boundary");
+        };
+        let Some((name, bytes)) = multipart_file(&req.body, &boundary) else {
+            return error_json(400, "BAD_REQUEST", "You must upload exactly one avatar.");
+        };
+        let mut st = self.lock();
+        if st.config.realm_avatar_changes_disabled {
+            return avatar_changes_disabled();
+        }
+        if bytes.len() > MAX_AVATAR_BYTES {
+            let msg = "Uploaded file is larger than the allowed limit of 5 MiB";
+            return error_json(400, "BAD_REQUEST", msg);
+        }
+        let extension = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+        if !matches!(
+            extension.as_deref(),
+            Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "heic" | "tiff")
+        ) {
+            return error_json(400, "BAD_IMAGE", "Invalid image format");
+        }
+        let url = st.change_avatar(Some((name, bytes)));
+        drop(st);
+        self.notify();
+        ok_json(json!({ "avatar_url": url }))
+    }
+
+    /// `DELETE /users/me/avatar`. Without an uploaded picture nothing changes, and no event is
+    /// queued.
+    fn delete_avatar(&self) -> Response {
+        let mut st = self.lock();
+        if st.config.realm_avatar_changes_disabled {
+            return avatar_changes_disabled();
+        }
+        let url = if st.uploaded_avatar.is_some() {
+            st.change_avatar(None)
+        } else {
+            st.avatar_url()
+        };
+        drop(st);
+        self.notify();
+        ok_json(json!({ "avatar_url": url }))
+    }
+
     fn delete_message(&self, id: u64) -> Response {
         let found = self.lock().delete_message(id);
         self.notify();
@@ -2259,6 +2378,11 @@ fn topics_stream_id(path: &str) -> Option<&str> {
     path.strip_prefix("/api/v1/users/me/")?
         .strip_suffix("/topics")
         .filter(|id| !id.is_empty() && !id.contains('/'))
+}
+
+fn avatar_changes_disabled() -> Response {
+    let msg = "Avatar changes are disabled in this organization.";
+    error_json(400, "BAD_REQUEST", msg)
 }
 
 fn unauthorized() -> Response {

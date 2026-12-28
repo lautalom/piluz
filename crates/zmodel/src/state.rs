@@ -127,6 +127,12 @@ pub fn custom_realm_icon(url: Option<&str>, source: Option<&str>) -> Option<Stri
     uploaded.then(|| url.to_owned())
 }
 
+/// The current user's avatar URL if they uploaded that picture, from what the server sent. A
+/// Gravatar image, which the server generates while there is no upload, counts as none.
+pub(crate) fn custom_avatar(url: Option<String>) -> Option<String> {
+    url.filter(|url| !url.trim().is_empty() && !zapi::is_gravatar_url(url))
+}
+
 /// `Debug` says whether there is an avatar, never its URL.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserSummary {
@@ -363,6 +369,32 @@ pub enum UploadState {
     Failed {
         reason: String,
     },
+}
+
+/// State of the last change to the current user's profile picture.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AvatarUpdateState {
+    #[default]
+    Idle,
+    /// A file is being read or uploaded, or the picture is being removed.
+    Updating,
+    /// Stays until the next change starts.
+    Failed(AvatarError),
+}
+
+/// Why the profile picture did not change. The views word it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AvatarError {
+    /// There is no connection to the server.
+    Offline,
+    /// The file is gone, is not a regular file, or may not be read.
+    Unreadable,
+    /// The file is over the size limit.
+    TooLarge,
+    /// The file is not an image in a format the server takes.
+    Unsupported,
+    /// The request failed. The text names no URL or file.
+    Request(String),
 }
 
 /// The Conversation this client last told the server the user is typing in.
@@ -1004,6 +1036,10 @@ pub struct AccountState {
     pub draft_revision: u64,
     pub editing: Option<EditMessageState>,
     pub upload_state: UploadState,
+    /// Only administrators may change profile pictures: `realm_avatar_changes_disabled`, false
+    /// until the server says otherwise.
+    pub avatar_changes_disabled: bool,
+    pub avatar_update_state: AvatarUpdateState,
     /// The last write that failed outside the composer and the edit box, shown until dismissed.
     pub write_error: Option<String>,
     /// Set while this client has told the server the user is typing.
@@ -1095,6 +1131,8 @@ impl fmt::Debug for AccountState {
             draft_revision,
             editing,
             upload_state,
+            avatar_changes_disabled,
+            avatar_update_state,
             write_error,
             outgoing_typing,
             presence,
@@ -1161,6 +1199,8 @@ impl AccountState {
             draft_revision: 0,
             editing: None,
             upload_state: UploadState::Idle,
+            avatar_changes_disabled: false,
+            avatar_update_state: AvatarUpdateState::Idle,
             write_error: None,
             outgoing_typing: None,
             presence: BTreeMap::new(),
@@ -1375,6 +1415,27 @@ impl AccountState {
         zapi::resolve_realm_url(&self.realm_url, url)
     }
 
+    /// Whether the current user has a profile picture they uploaded, and not a generated one.
+    pub fn has_custom_avatar(&self) -> bool {
+        self.user_id
+            .and_then(|id| self.users.get(&id))
+            .is_some_and(|me| custom_avatar(me.avatar_url.clone()).is_some())
+    }
+
+    /// Sets a user's avatar to `url` as the server sent it. For the current user a Gravatar image
+    /// counts as none, so an answer, an event, and the next `/register`, which leaves Gravatar URLs
+    /// out, all end in the same state.
+    pub(crate) fn set_avatar(&mut self, user_id: UserId, url: Option<String>) {
+        let url = if self.user_id == Some(user_id) {
+            custom_avatar(url)
+        } else {
+            url
+        };
+        if let Some(user) = self.users.get_mut(&user_id) {
+            user.avatar_url = url;
+        }
+    }
+
     /// The absolute avatar URLs of every known user.
     pub fn allowed_avatar_urls(&self) -> BTreeSet<String> {
         let Some(base) = zapi::parse_realm_url(&self.realm_url) else {
@@ -1434,6 +1495,7 @@ impl AccountState {
             );
         }
         self.presence_disabled = reg.realm_presence_disabled.unwrap_or(false);
+        self.avatar_changes_disabled = reg.realm_avatar_changes_disabled.unwrap_or(false);
         self.user_presence_enabled = reg
             .user_settings
             .as_ref()

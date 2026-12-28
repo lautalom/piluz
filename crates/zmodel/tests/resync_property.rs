@@ -340,6 +340,7 @@ impl ReferenceServer {
             server_presence_offline_threshold_seconds: None,
             server_presence_ping_interval_seconds: None,
             realm_presence_disabled: None,
+            realm_avatar_changes_disabled: None,
             presences: None,
             presence_last_update_id: None,
             server_timestamp: None,

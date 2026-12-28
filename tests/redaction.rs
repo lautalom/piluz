@@ -1366,6 +1366,7 @@ fn server_settings_external_auth_and_realm_emoji_debug_redact_urls()
         server_presence_offline_threshold_seconds: None,
         server_presence_ping_interval_seconds: None,
         realm_presence_disabled: None,
+        realm_avatar_changes_disabled: Some(false),
         presences: None,
         presence_last_update_id: None,
         server_timestamp: None,

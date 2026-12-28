@@ -727,6 +727,7 @@ impl PiluzViewState {
         self.list_epoch = self.list_epoch.wrapping_add(1);
         self.emoji_picker = None;
         self.composer.attach_error = None;
+        self.picture_picker_failed = false;
         let had_media = self.clear_media();
         let had_spoilers =
             !(self.open_spoilers.is_empty() && self.open_foreign_spoilers.is_empty());

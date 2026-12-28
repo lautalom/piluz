@@ -1,0 +1,288 @@
+//! The profile picture in Settings.
+
+use std::path::PathBuf;
+
+use rune::{Key, Runtime};
+use zmodel::{
+    AccountId, AccountState, AppState, AvatarError, AvatarUpdateState, ConnectionState, UiAction,
+};
+
+use crate::demo::DEMO_REALM;
+use crate::layout_tests::{
+    SHORT, TILED, assert_audit_clean, element, press, settle, show, sized, within,
+};
+use crate::{PiluzViewState, demo_channels_app_state, supported_locales};
+
+type Window = Runtime<PiluzViewState>;
+
+const CHANGE: &str = "settings-change-picture";
+const REMOVE: &str = "settings-remove-picture";
+const PICTURE: &str = "/user_avatars/2/me-secret.png";
+
+/// The demo Organization with a picture the user uploaded.
+fn app() -> AppState {
+    let mut app = demo_channels_app_state();
+    set_picture(&mut app.accounts[0], Some(PICTURE));
+    app
+}
+
+fn set_picture(acct: &mut AccountState, url: Option<&str>) {
+    if let Some(me) = acct.user_id.and_then(|id| acct.users.get_mut(&id)) {
+        me.avatar_url = url.map(str::to_owned);
+    }
+}
+
+fn settings(app: &AppState) -> PiluzViewState {
+    let mut v = PiluzViewState::from_app_state(app);
+    v.show_settings = true;
+    v
+}
+
+/// Settings after `change` to the Account.
+fn window(change: impl FnOnce(&mut AccountState)) -> Window {
+    let mut app = app();
+    change(&mut app.accounts[0]);
+    sized(settings(&app), SHORT)
+}
+
+fn has(rt: &Window, suffix: &str) -> bool {
+    let elements = rt.elements();
+    elements
+        .iter()
+        .any(|e| !e.exiting && e.path.ends_with(suffix))
+}
+
+fn text(rt: &Window, suffix: &str) -> Option<String> {
+    has(rt, suffix).then(|| element(rt, suffix).text.unwrap_or_default())
+}
+
+fn note(rt: &Window) -> Option<String> {
+    text(rt, "settings-picture/note")
+}
+
+fn error(rt: &Window) -> Option<String> {
+    text(rt, "settings-picture/error")
+}
+
+fn click(rt: &mut Window, suffix: &str) {
+    rt.click(suffix);
+    settle(rt);
+}
+
+fn upload(account: AccountId, path: &str) -> UiAction {
+    UiAction::UploadAvatar {
+        account,
+        path: PathBuf::from(path),
+    }
+}
+
+#[test]
+fn a_picked_file_is_uploaded_and_a_cancel_changes_nothing() {
+    let mut rt = window(|_| {});
+    let account = app().accounts[0].id.clone();
+    assert_eq!((note(&rt), error(&rt)), (None, None));
+    click(&mut rt, CHANGE);
+    let Some(dialog) = rt.file_dialog() else {
+        panic!("no file picker");
+    };
+    let shown = format!("{dialog:?}");
+    for extension in ["png", "jpg", "jpeg", "gif", "webp"] {
+        assert!(shown.contains(&format!("\"{extension}\"")), "{shown}");
+    }
+    assert!(rt.resolve_file_dialog(Some("/tmp/me.png".into())).is_ok());
+    settle(&mut rt);
+    let actions = std::mem::take(&mut rt.state.pending_actions);
+    assert_eq!(actions, [upload(account, "/tmp/me.png")]);
+
+    click(&mut rt, CHANGE);
+    assert!(rt.resolve_file_dialog(None).is_ok());
+    settle(&mut rt);
+    assert!(rt.state.pending_actions.is_empty());
+    assert!(!rt.state.composer.file_dialog_open);
+}
+
+#[test]
+fn one_file_picker_is_open_at_a_time() {
+    // The composer's is open.
+    let mut rt = window(|_| {});
+    rt.state.composer.file_dialog_open = true;
+    click(&mut rt, CHANGE);
+    assert!(rt.file_dialog().is_none());
+
+    // This one keeps the composer from opening another.
+    rt.state.composer.file_dialog_open = false;
+    click(&mut rt, CHANGE);
+    assert!(rt.file_dialog().is_some() && rt.state.composer.file_dialog_open);
+}
+
+#[test]
+fn a_file_picked_after_switching_organization_goes_to_the_first_one() {
+    let mut app = app();
+    let first = app.accounts[0].id.clone();
+    let mut rt = sized(settings(&app), SHORT);
+    click(&mut rt, CHANGE);
+    app.active_account = Some(app.accounts[1].id.clone());
+    rt.update(|s, _| s.sync_from_app_state(&app));
+    settle(&mut rt);
+    assert!(rt.resolve_file_dialog(Some("/tmp/me.png".into())).is_ok());
+    settle(&mut rt);
+    assert_eq!(rt.state.pending_actions, [upload(first, "/tmp/me.png")]);
+}
+
+#[test]
+fn a_file_picker_that_cannot_open_says_so_until_the_next_try() {
+    let mut rt = window(|_| {});
+    click(&mut rt, CHANGE);
+    rt.refuse_file_dialog("no portal");
+    settle(&mut rt);
+    let expected = "Could not open the file picker.";
+    assert_eq!(error(&rt).as_deref(), Some(expected));
+    click(&mut rt, CHANGE);
+    assert_eq!(error(&rt), None);
+}
+
+#[test]
+fn only_an_uploaded_picture_can_be_removed() {
+    let mut app = app();
+    let mut rt = sized(settings(&app), SHORT);
+    click(&mut rt, REMOVE);
+    let actions = std::mem::take(&mut rt.state.pending_actions);
+    assert_eq!(actions, [UiAction::ResetAvatar]);
+
+    // The button goes away with the picture, and the dialog still takes the keyboard.
+    set_picture(&mut app.accounts[0], None);
+    rt.update(|s, _| s.sync_from_app_state(&app));
+    settle(&mut rt);
+    assert!(has(&rt, CHANGE) && !has(&rt, REMOVE));
+    press(&mut rt, Key::Escape);
+    settle(&mut rt);
+    assert!(!rt.state.show_settings);
+}
+
+#[test]
+fn the_buttons_wait_while_a_change_runs() {
+    let mut rt = window(|a| a.avatar_update_state = AvatarUpdateState::Updating);
+    assert_eq!(note(&rt).as_deref(), Some("Updating picture..."));
+    for button in [CHANGE, REMOVE] {
+        assert!(element(&rt, button).disabled, "{button}");
+        click(&mut rt, button);
+    }
+    assert!(rt.file_dialog().is_none());
+    assert!(rt.state.pending_actions.is_empty());
+}
+
+#[test]
+fn offline_and_forbidden_changes_are_explained() {
+    let mut rt = window(|a| {
+        a.connection = ConnectionState::Offline;
+        a.avatar_update_state = AvatarUpdateState::Failed(AvatarError::Offline);
+    });
+    let offline = "Offline. Connect to change your picture.";
+    assert_eq!(note(&rt).as_deref(), Some(offline));
+    assert_eq!(error(&rt), None, "said once");
+    click(&mut rt, CHANGE);
+    click(&mut rt, REMOVE);
+    assert!(rt.file_dialog().is_none() && rt.state.pending_actions.is_empty());
+
+    let rt = window(|a| a.avatar_changes_disabled = true);
+    assert!(!has(&rt, CHANGE) && !has(&rt, REMOVE));
+    let disabled = "This Organization does not allow changing profile pictures.";
+    assert_eq!(note(&rt).as_deref(), Some(disabled));
+}
+
+#[test]
+fn every_failure_has_its_own_words() {
+    for (reason, expected) in [
+        (
+            AvatarError::Offline,
+            "Could not update the picture. Check your connection and try again.",
+        ),
+        (AvatarError::Unreadable, "Could not read the selected file."),
+        (AvatarError::TooLarge, "The picture is larger than 5 MiB."),
+        (
+            AvatarError::Unsupported,
+            "Choose a PNG, JPEG, GIF, or WebP picture.",
+        ),
+        (
+            AvatarError::Request("HTTP 500".to_owned()),
+            "Could not update the picture: HTTP 500",
+        ),
+    ] {
+        let rt = window(|a| a.avatar_update_state = AvatarUpdateState::Failed(reason));
+        assert_eq!(error(&rt).as_deref(), Some(expected));
+        assert!(!element(&rt, CHANGE).disabled, "it can be tried again");
+    }
+}
+
+#[test]
+fn settings_asks_for_the_users_own_avatar_only_while_open() {
+    let mut v = settings(&app());
+    let url = format!("{}{PICTURE}", DEMO_REALM.trim_end_matches('/'));
+    assert_eq!(v.shown_avatar_urls(), std::slice::from_ref(&url));
+    assert!(v.referenced_media_urls().contains(&url));
+    v.show_settings = false;
+    assert!(v.shown_avatar_urls().is_empty());
+    assert!(!v.referenced_media_urls().contains(&url));
+}
+
+#[test]
+fn nobody_signed_in_has_no_picture_section() {
+    let mut v = PiluzViewState::default();
+    v.show_settings = true;
+    assert!(!has(&sized(v, SHORT), "/settings-picture"));
+    let rt = window(|a| a.user_id = None);
+    assert!(!has(&rt, "/settings-picture"));
+}
+
+#[test]
+fn debug_output_names_no_user_and_no_url() {
+    let v = settings(&app());
+    let Some(profile) = &v.profile else {
+        panic!("no profile");
+    };
+    assert!(profile.has_custom_picture && !profile.name.is_empty());
+    for text in [format!("{profile:?}"), format!("{v:?}")] {
+        assert!(text.contains("has_avatar: true"), "{text}");
+        assert!(!text.contains("me-secret"), "{text}");
+    }
+    assert!(!format!("{profile:?}").contains(&profile.name));
+}
+
+#[test]
+fn the_picture_section_fits_in_every_locale() {
+    let failed = AvatarUpdateState::Failed(AvatarError::Request("HTTP 500".to_owned()));
+    let states = [
+        (false, ConnectionState::Connected, failed),
+        (
+            false,
+            ConnectionState::Connected,
+            AvatarUpdateState::Updating,
+        ),
+        (false, ConnectionState::Offline, AvatarUpdateState::Idle),
+        (true, ConnectionState::Connected, AvatarUpdateState::Idle),
+    ];
+    for size in [SHORT, TILED] {
+        let mut rt = sized(settings(&app()), size);
+        for locale in supported_locales() {
+            for (disabled, connection, update) in &states {
+                let mut app = app();
+                let acct = &mut app.accounts[0];
+                acct.avatar_changes_disabled = *disabled;
+                acct.connection = *connection;
+                acct.avatar_update_state = update.clone();
+                let mut v = settings(&app);
+                v.set_locale(locale);
+                v.sync_from_app_state(&app);
+                show(&mut rt, v);
+                let what = format!("{size:?} {locale} {update:?}");
+                let area = element(&rt, "/settings-picture").rect;
+                for e in rt.elements() {
+                    if !e.exiting && e.path.contains("/settings-picture/") {
+                        assert!(within(e.rect, area), "{what}: {}", e.path);
+                    }
+                }
+                assert_audit_clean(&rt, &what);
+            }
+        }
+    }
+}

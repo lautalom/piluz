@@ -1,6 +1,6 @@
 //! Write commands (`Send`, `FetchRawMessage`, `EditMessage`, `DeleteMessage`,
-//! `ToggleReaction`, `UploadFile`, `SetTyping`) against `zmock`, the queue-expiry race that
-//! must not abort an in-flight write, and `Debug` redaction of write commands and results.
+//! `ToggleReaction`, `UploadFile`, `UploadAvatar`, `ResetAvatar`, `SetTyping`) against `zmock`, the
+//! queue-expiry race that must not abort an in-flight write, and `Debug` redaction of write commands and results.
 
 mod common;
 
@@ -395,6 +395,63 @@ async fn upload_errors_do_not_name_the_file() -> TestResult {
     h.finish().await
 }
 
+/// The result of the `n`th change of the profile picture, counted from 1.
+async fn avatar_result(
+    h: &Harness,
+    n: usize,
+) -> Result<Result<Option<String>, String>, Box<dyn Error>> {
+    h.rec
+        .wait_until("AvatarUpdated", |s| {
+            s.iter()
+                .filter_map(|sig| match sig {
+                    SyncSignal::AvatarUpdated { result } => Some(result.clone()),
+                    _ => None,
+                })
+                .nth(n - 1)
+        })
+        .await
+}
+
+fn upload_avatar(bytes: &[u8]) -> SyncCommand {
+    SyncCommand::UploadAvatar {
+        filename: "avatar.png".to_owned(),
+        bytes: bytes.to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn a_profile_picture_change_reports_the_new_url() -> TestResult {
+    let h = Harness::connected().await?;
+    h.send(upload_avatar(b"\x89PNG\r\n\x1a\npixels"))?;
+    let url = avatar_result(&h, 1).await??.ok_or("no URL")?;
+    assert!(url.starts_with("/user_avatars/"), "{url}");
+    let uploaded = h.server.uploaded_avatar().ok_or("nothing uploaded")?;
+    assert_eq!(uploaded.0, "avatar.png");
+    assert_eq!(uploaded.1, b"\x89PNG\r\n\x1a\npixels");
+
+    h.send(SyncCommand::ResetAvatar)?;
+    let url = avatar_result(&h, 2).await??.ok_or("no URL")?;
+    assert!(zapi::is_gravatar_url(&url), "{url}");
+    assert_eq!(h.server.uploaded_avatar(), None);
+    h.finish().await
+}
+
+#[tokio::test]
+async fn a_failed_profile_picture_change_says_why() -> TestResult {
+    let h = Harness::connected().await?;
+    h.server
+        .push_fault_for("/api/v1/users/me/avatar", Fault::Status(500));
+    h.send(upload_avatar(b"pixels"))?;
+    let err = avatar_result(&h, 1).await?.err().ok_or("should fail")?;
+    assert!(err.contains("500") && !err.contains("avatar"), "{err}");
+
+    h.server.set_avatar_changes_disabled(true);
+    h.send(SyncCommand::ResetAvatar)?;
+    let err = avatar_result(&h, 2).await?.err().ok_or("should fail")?;
+    assert!(err.contains("HTTP 400"), "{err}");
+    h.finish().await
+}
+
 fn is_typing_start(signal: &SyncSignal) -> bool {
     match signal {
         SyncSignal::Event(e) => {
@@ -599,6 +656,10 @@ fn debug_omits_bodies_filenames_bytes_and_urls() {
             filename: filename.to_owned(),
             bytes: file_bytes.clone(),
         },
+        SyncCommand::UploadAvatar {
+            filename: filename.to_owned(),
+            bytes: file_bytes.clone(),
+        },
     ];
     let signals = [
         SyncSignal::RawMessageLoaded {
@@ -615,6 +676,9 @@ fn debug_omits_bodies_filenames_bytes_and_urls() {
             filename: filename.to_owned(),
             result: Err("HTTP 413 (MOCK_FAULT)".to_owned()),
         },
+        SyncSignal::AvatarUpdated {
+            result: Ok(Some("/user_avatars/2/SECRETURL.png".to_owned())),
+        },
     ];
     let mut texts: Vec<String> = commands.iter().map(|c| format!("{c:?}")).collect();
     texts.extend(signals.iter().map(|s| format!("{s:?}")));
@@ -627,6 +691,7 @@ fn debug_omits_bodies_filenames_bytes_and_urls() {
             "SECRETBYTES",
             "SECRETURL",
             "user_uploads",
+            "user_avatars",
             byte_list.trim_matches(|c| c == '[' || c == ']'),
         ] {
             assert!(!text.contains(secret), "{secret} leaked in {text}");
@@ -635,7 +700,9 @@ fn debug_omits_bodies_filenames_bytes_and_urls() {
     assert!(texts[0].contains("content_len"), "{}", texts[0]);
     assert!(texts[2].contains("filename_len"), "{}", texts[2]);
     assert!(texts[2].contains("bytes_len: 11"), "{}", texts[2]);
-    assert!(texts[3].contains("raw_content_len"), "{}", texts[3]);
-    assert!(texts[4].contains("url_len"), "{}", texts[4]);
-    assert!(texts[5].contains("HTTP 413"), "{}", texts[5]);
+    assert!(texts[3].contains("bytes_len: 11"), "{}", texts[3]);
+    assert!(texts[4].contains("raw_content_len"), "{}", texts[4]);
+    assert!(texts[5].contains("url_len"), "{}", texts[5]);
+    assert!(texts[6].contains("HTTP 413"), "{}", texts[6]);
+    assert!(texts[7].contains("has_avatar"), "{}", texts[7]);
 }
