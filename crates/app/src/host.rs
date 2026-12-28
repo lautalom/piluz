@@ -2580,7 +2580,18 @@ impl AppHost {
                     });
                 is_active && (any_presence_diff || offset_changed)
             }
-            _ => unreachable!("handled by simple_signal_input"),
+            SyncSignal::SendFinished { .. }
+            | SyncSignal::RawMessageLoaded { .. }
+            | SyncSignal::EditMessageFinished { .. }
+            | SyncSignal::DeleteMessageFinished { .. }
+            | SyncSignal::ReactionFinished { .. }
+            | SyncSignal::FileUploaded { .. }
+            | SyncSignal::AvatarUpdated { .. }
+            | SyncSignal::UserTopicUpdated { .. }
+            | SyncSignal::ChannelMuteUpdated { .. }
+            | SyncSignal::SubmessagePosted { .. } => {
+                unreachable!("handled by simple_signal_input")
+            }
         }
     }
 
