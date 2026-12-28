@@ -12,6 +12,9 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 - Settings shows your profile picture, with buttons to change and remove it. It takes PNG, JPEG, GIF, and WebP files of up to 5 MiB. The file is uploaded without its name.
 - A button next to the "Channels" heading collapses all Channels and folds the muted ones. When all are collapsed, it expands them.
 - The filter in the sidebar finds Topics of one Channel: `#engineering > deploy`, `engineering / deploy`, or `engineering deploy`. "Filter topics" in a Channel's menu fills in the Channel's name.
+- One click on "Install update" downloads the release, shows the percent, and restarts Piluz into it. The download can be cancelled. The restart waits while a message edit, a send, an upload or a sign-in is under way.
+- Piluz opens the Account, the view and the message you were at when it last quit. A `piluz://` link opens what it names instead.
+- Settings: check for updates automatically or only when asked, every 1, 3 or 7 days, and "Check for updates".
 
 ### Changed
 
@@ -21,6 +24,8 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 - The Inbox lists the 40 newest Direct Messages at first, and the older ones that are open or have unread messages. A search and the "Unread" filter still go through all of them.
 - A start reads message previews from the cache only for the rows the Inbox lists, and the first search in the Inbox reads the rest. The cache format is unchanged.
 - Text in the sidebar and the Inbox's list that does not fit ends in an ellipsis instead of wrapping. The question about removing an Organization still wraps.
+- Piluz looks for a release once a day by default. 0.3.1 looked at every start.
+- The status bar offers an update only once you are signed in. Settings shows it in any case.
 
 ## [0.3.1] - 2026-12-27
 

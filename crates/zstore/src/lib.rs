@@ -30,7 +30,7 @@ use zmodel::{
 
 pub use index::{AccountIndex, AccountIndexEntry};
 pub use media::{DEFAULT_MEDIA_CAPACITY_BYTES, MediaCache};
-pub use settings::AppSettings;
+pub use settings::{AppSettings, SavedPlace, SavedView, UpdateFrequency, UpdateMode};
 pub use sha256::{sha256, sha256_hex};
 pub use store::{
     AccountStore, CACHE_SIZE_KIB, DEFAULT_MAX_CACHED_MESSAGES, DRAFT_DEBOUNCE, SCHEMA_VERSION,

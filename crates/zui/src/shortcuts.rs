@@ -181,7 +181,7 @@ fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
         return true;
     }
     if v.show_settings {
-        v.show_settings = false;
+        v.close_settings();
         return true;
     }
     if v.channel_browser.is_some() {

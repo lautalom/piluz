@@ -5,6 +5,7 @@ mod avatar;
 mod image_size;
 mod jpeg;
 mod org_icon;
+mod place;
 mod png;
 mod settings;
 mod ship;
@@ -48,15 +49,18 @@ use zsync::{
 };
 use zui::{
     HasViewState, LoginFormState, MediaPlaceholder, PendingUpload, PiluzViewState, SignInPrompt,
-    SignInReason,
+    SignInReason, UpdateProgress,
 };
 
 use self::image_size::{is_large_image_source, upright_dimensions};
 use self::jpeg::sanitize_jpeg_empty_dht;
 use self::org_icon::OrgIcon;
+use self::place::Restore;
 use self::png::trim_png_trailing_bytes;
 pub use self::ship::UrlOpener;
-use self::ship::{ActiveSsoAttempt, CheckedSso, OfferedUpdate, SchemeUpdate, SsoChecked};
+use self::ship::{
+    ActiveSsoAttempt, CheckedSso, OfferedUpdate, SchemeUpdate, SsoChecked, Staging, UpdateSchedule,
+};
 use crate::url_scheme::UrlSchemeController;
 use crate::{derive_account_id, resolve_data_dir, resolve_external_url, validate_realm_url};
 
@@ -305,6 +309,7 @@ fn delete_credentials(store: &dyn SecretStore, id: &AccountId) -> bool {
         PlatformError::Logging(_) => "logging",
         PlatformError::Poisoned => "poisoned",
         PlatformError::UpdateRolledBack => "update rolled back",
+        PlatformError::UpdateCancelled => "update cancelled",
     };
     tracing::warn!(account = %id, error = kind, "could not delete the stored sign-in");
     false
@@ -357,8 +362,16 @@ enum HostEvent {
     },
     /// The newer release, if any. The error text holds no URL query or credentials.
     UpdateChecked(Result<Option<OfferedUpdate>, String>),
-    /// The release that is downloaded and ready to install.
-    UpdateStaged(Result<UpdateInfo, PlatformError>),
+    /// How far the download that began as number `attempt` has come.
+    UpdateProgress {
+        attempt: u64,
+        progress: UpdateProgress,
+    },
+    /// The release that download `attempt` got ready to install.
+    UpdateStaged {
+        attempt: u64,
+        result: Result<UpdateInfo, PlatformError>,
+    },
     /// Whether the update helper took over, so Piluz has to quit.
     UpdateApplied(Result<(), PlatformError>),
     /// A background disk-cache write finished for `account`.
@@ -522,6 +535,14 @@ pub struct AppHost {
     pending_sso: Option<ActiveSsoAttempt>,
     updater: Option<Arc<dyn Updater>>,
     update_check_running: bool,
+    update_schedule: UpdateSchedule,
+    /// The download of an update that is running and was not cancelled.
+    staging: Option<Staging>,
+    staging_attempts: u64,
+    /// An update was just made ready, and Piluz restarts into it once nothing would be lost.
+    restart_when_idle: bool,
+    /// The place of the last run that is still being opened again.
+    restore: Option<Restore>,
     /// [`Self::poll_once`] is applying events and actions. All-Organizations searches wait until
     /// it is done with them.
     in_poll: bool,
@@ -1262,6 +1283,11 @@ impl AppHost {
             pending_sso: None,
             updater: None,
             update_check_running: false,
+            update_schedule: UpdateSchedule::default(),
+            staging: None,
+            staging_attempts: 0,
+            restart_when_idle: false,
+            restore: None,
             in_poll: false,
             pending_all_org_searches: Vec::new(),
             quit_requested: false,
@@ -1347,8 +1373,10 @@ impl AppHost {
         host.app_state.active_account = host.app_state.accounts.first().map(|a| a.id.clone());
         host.settings = settings::load(&data_dir);
         host.apply_settings();
+        host.begin_restore();
         host.view.sync_from_app_state(&host.app_state);
         host.load_wanted_dm_previews();
+        host.continue_restore();
         host.view.open_login_if_empty();
         // The first frame already says which images are external.
         host.request_media();
@@ -1425,6 +1453,8 @@ impl AppHost {
             tracing::info!("ignored a deep link for an unknown account");
             return false;
         }
+        // Also when it names the Conversation that is being opened again.
+        self.forget_restore();
         // The OS opens links between polls. Typed text and queued actions name no Account, so they
         // have to reach the one they were made in before another becomes active.
         self.view.collect_composer_edits();
@@ -1639,7 +1669,7 @@ impl AppHost {
     }
 
     /// The `login-sso` scene: the login form after "Check server" found browser sign-in
-    /// methods, and an update notice.
+    /// methods.
     #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_login_sso(&mut self) {
         self.load_demo_scene(None, PiluzViewState::demo_login_sso());
@@ -1871,6 +1901,7 @@ impl AppHost {
     pub fn poll_once(&mut self) -> bool {
         let now = LocalTime::at(current_epoch_ms());
         let new_day = self.note_local_day((now.year, now.month, now.day));
+        self.follow_reader();
         self.in_poll = true;
         // An idle tick changes nothing visible, so only expired typing counts as a change.
         let mut full = self.tick(elapsed_ms(self.started_at));
@@ -1900,6 +1931,7 @@ impl AppHost {
         self.drain_open_urls();
         self.drain_open_update();
         full |= self.drain_install_update();
+        full |= self.drain_update_check();
         let mut changed = new_day || full || acted || events_touched_view;
         if full {
             self.view.sync_from_app_state(&self.app_state);
@@ -1907,6 +1939,7 @@ impl AppHost {
             self.view.sync_composer_from_app_state(&self.app_state);
         }
         changed |= self.load_wanted_dm_previews();
+        changed |= self.continue_restore();
         let has_math = self.view.has_display_math();
         if self.had_math && !has_math {
             self.math.rest();
@@ -2086,10 +2119,10 @@ impl AppHost {
                 self.on_update_checked(result);
                 true
             }
-            HostEvent::UpdateStaged(result) => {
-                self.on_update_staged(result);
-                true
+            HostEvent::UpdateProgress { attempt, progress } => {
+                self.on_update_progress(attempt, progress)
             }
+            HostEvent::UpdateStaged { attempt, result } => self.on_update_staged(attempt, result),
             HostEvent::UpdateApplied(result) => {
                 self.on_update_applied(result);
                 true
@@ -2312,6 +2345,7 @@ impl AppHost {
                     found_newest: response.found_newest,
                 });
                 self.reduce_and_save_names(&id, input);
+                self.note_page(&id);
                 rail_changed(self, &id)
             }
             SyncSignal::HistoryFailed {
@@ -2321,6 +2355,7 @@ impl AppHost {
             } => {
                 tracing::debug!(account = %id, error = %error, "history fetch failed");
                 self.history_failed(id.clone(), conversation, before_id, error);
+                self.note_page(&id);
                 rail_changed(self, &id)
             }
             SyncSignal::FeedFailed {
@@ -3604,7 +3639,7 @@ impl AppHost {
     /// while the window is in the background, or with auto-mark-read off, are dropped.
     fn ingest_seen(&mut self) {
         let seen = self.view.drain_seen_messages();
-        if !seen.is_empty() && self.window_focused {
+        if !seen.is_empty() && self.window_focused && !self.is_looking_for_place() {
             self.queue_seen(seen);
         }
     }
@@ -4035,7 +4070,7 @@ impl AppHost {
     }
 
     /// Saves `conv` as the Conversation that Account `id` opens with at the next start.
-    fn remember_open(&mut self, id: &AccountId, conv: &ConversationKey) {
+    fn remember_open(&self, id: &AccountId, conv: &ConversationKey) {
         if let Some(res) = self.accounts.get(id) {
             let saved = serde_json::to_string(conv)
                 .map_err(|e| e.to_string())
@@ -4518,6 +4553,10 @@ impl AppHost {
         if std::mem::replace(&mut self.shut_down, true) && self.runtime.is_none() {
             return;
         }
+        self.remember_place();
+        self.cancel_staging();
+        self.restart_when_idle = false;
+        self.update_schedule.stop();
         self.typing_wakeup.cancel();
         self.presence_wakeup.cancel();
         self.clear_pending_seen();

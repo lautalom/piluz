@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use zstore::AppSettings;
+use zstore::{AppSettings, UpdateFrequency, UpdateMode};
 use zui::SettingsChange;
 
 use super::AppHost;
@@ -21,6 +21,22 @@ pub(super) fn load(data_dir: &Path) -> AppSettings {
     settings
 }
 
+fn shown(frequency: UpdateFrequency) -> zui::UpdateFrequency {
+    match frequency {
+        UpdateFrequency::OneDay => zui::UpdateFrequency::OneDay,
+        UpdateFrequency::ThreeDays => zui::UpdateFrequency::ThreeDays,
+        UpdateFrequency::SevenDays => zui::UpdateFrequency::SevenDays,
+    }
+}
+
+fn saved(frequency: zui::UpdateFrequency) -> UpdateFrequency {
+    match frequency {
+        zui::UpdateFrequency::OneDay => UpdateFrequency::OneDay,
+        zui::UpdateFrequency::ThreeDays => UpdateFrequency::ThreeDays,
+        zui::UpdateFrequency::SevenDays => UpdateFrequency::SevenDays,
+    }
+}
+
 impl AppHost {
     /// Draws the views in the catalog locale that best matches `langs`, most wanted first, unless
     /// the user picked one in Settings.
@@ -34,6 +50,8 @@ impl AppHost {
     /// Copies the settings into the view. The labels the projection builds follow with it.
     pub(super) fn apply_settings(&mut self) {
         self.view.notifications_muted = self.settings.notifications_muted;
+        self.view.automatic_updates = self.settings.update_mode == UpdateMode::Automatic;
+        self.view.update_frequency = shown(self.settings.update_frequency);
         self.view.locale_choice.clone_from(&self.settings.locale);
         self.view.sidebar_width = self.settings.sidebar_width;
         self.view.dm_list_width = self.settings.dm_list_width;
@@ -60,6 +78,16 @@ impl AppHost {
                 SettingsChange::Locale(locale) => self.settings.locale = locale,
                 SettingsChange::SidebarWidth(width) => self.settings.sidebar_width = width,
                 SettingsChange::DmListWidth(width) => self.settings.dm_list_width = width,
+                SettingsChange::AutomaticUpdates(automatic) => {
+                    self.settings.update_mode = if automatic {
+                        UpdateMode::Automatic
+                    } else {
+                        UpdateMode::Manual
+                    };
+                }
+                SettingsChange::UpdateFrequency(frequency) => {
+                    self.settings.update_frequency = saved(frequency);
+                }
             }
         }
         self.apply_settings();
@@ -72,6 +100,16 @@ impl AppHost {
             tracing::warn!(error = %err, "could not save the settings");
         }
         true
+    }
+
+    /// Saves what the settings record by themselves, and nothing the user chose.
+    pub(super) fn save_records(&self) {
+        if !self.offline_scene
+            && let Some(data_dir) = &self.data_dir
+            && let Err(err) = self.settings.save_records(data_dir)
+        {
+            tracing::warn!(error = %err, "could not save the last place and update check");
+        }
     }
 }
 
@@ -115,6 +153,7 @@ mod tests {
                 locale: Some("es".to_owned()),
                 sidebar_width: Some(311),
                 dm_list_width: Some(205),
+                ..AppSettings::default()
             }
         );
         drop(first);
