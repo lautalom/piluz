@@ -273,6 +273,12 @@ jobs:
           # mold names itself in .comment; this fails if another linker was used.
           if [[ "$RUNNER_OS" == Linux ]]; then readelf -p .comment "$bin" | grep -F mold; fi
 
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          command -v zstd || brew install zstd
+          scripts/package-macos.sh
+
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
