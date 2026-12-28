@@ -10,6 +10,7 @@ use std::fmt;
 
 use zapi::{GetMessagesQuery, MessageDto};
 
+use crate::pages::LiveChange;
 use crate::reduce::replay_over;
 use crate::{
     AccountId, AccountState, ActiveView, AppState, ConnectionState, CrossOrgHit, Effect, MessageId,
@@ -238,6 +239,12 @@ pub(crate) fn server_answered(
         return;
     }
     replay_over(org, &changes, &mut messages);
+    let cache_decides = !parse_search_query(&search.query, org).ignored_operators;
+    let edited_since_asked: BTreeSet<MessageId> = changes
+        .iter()
+        .filter(|_| cache_decides)
+        .flat_map(LiveChange::text_or_place_changed)
+        .collect();
     let mut views = Vec::with_capacity(messages.len());
     for dto in &messages {
         org.learn_names_from_message(dto);
@@ -261,7 +268,7 @@ pub(crate) fn server_answered(
         }
         keep
     });
-    for message in &views {
+    for message in views.iter().filter(|m| !edited_since_asked.contains(&m.id)) {
         let hit = CrossOrgHit {
             account_id: account.clone(),
             message: message.clone(),
@@ -276,6 +283,12 @@ pub(crate) fn server_answered(
             messages,
             views,
         });
+    }
+    if !edited_since_asked.is_empty()
+        && let Some(viewer) = search.viewer_mut(state)
+    {
+        viewer.all_org_search_stale = true;
+        run_due(state, fx);
     }
 }
 

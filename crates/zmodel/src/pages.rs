@@ -83,6 +83,20 @@ pub(crate) enum LiveChange {
     },
 }
 
+impl LiveChange {
+    pub(crate) fn text_or_place_changed(&self) -> Vec<MessageId> {
+        match self {
+            Self::Edited {
+                id,
+                rendering_only: false,
+                ..
+            } => vec![*id],
+            Self::Moved { ids, .. } => ids.clone(),
+            _ => Vec::new(),
+        }
+    }
+}
+
 impl fmt::Debug for LiveChange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

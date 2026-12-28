@@ -568,6 +568,26 @@ async fn rate_limit_fault_carries_retry_after() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_fault_for_a_message_search_passes_over_other_message_requests() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    s.push_fault_for_message_search(Fault::Status(400));
+    let history = vec![NarrowTerm::channel(5), NarrowTerm::topic("welcome")];
+    c.get_messages(&GetMessagesQuery::newest(history, 5))
+        .await?;
+    assert_eq!(s.pending_faults(), 1);
+    let search = || GetMessagesQuery::newest(vec![NarrowTerm::search("welcome")], 5);
+    let refused = c.get_messages(&search()).await.err();
+    assert!(
+        matches!(refused, Some(ApiError::Http { status: 400, .. })),
+        "got {refused:?}"
+    );
+    c.get_messages(&search()).await?;
+    s.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn delay_fault_postpones_the_response() -> TestResult {
     let s = server(FEATURE_LEVEL_13_5).await?;
     let c = ZulipClient::anonymous(s.url())?;

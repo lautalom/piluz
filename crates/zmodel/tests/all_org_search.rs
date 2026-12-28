@@ -1026,6 +1026,33 @@ fn the_cache_decides_whether_an_edited_result_still_matches() {
 }
 
 #[test]
+fn an_edit_that_overtakes_an_answer_leaves_the_match_to_the_cache() {
+    let edit = json!({"id": 1, "type": "update_message", "message_id": 7, "message_ids": [7],
+        "rendering_only": false, "stream_id": 9, "rendered_content": "<p>edited</p>",
+        "edit_timestamp": 5});
+    let both = [(id("b"), MessageId(7)), (id("b"), MessageId(8))];
+    for (query, found, on_screen) in [
+        (QUERY, &both[1..], vec!["b8*"]),
+        ("release sender:x@y.test", &both[..], vec!["b8*", "b7"]),
+    ] {
+        let (mut state, search) = searching(&["a", "b"], query);
+        event(&mut state, "b", edit.clone());
+        let fx = answer(&mut state, "b", &search, &[7, 8]);
+        assert_eq!(shown(&state), on_screen, "{query}");
+        match fx.as_slice() {
+            [
+                Effect::PersistMessages { .. },
+                Effect::SearchAllOrganizations { reread, .. },
+            ] => {
+                assert_eq!(reread, found, "{query}");
+            }
+            [Effect::PersistMessages { .. }] => assert_eq!(found.len(), 2, "{query}"),
+            _ => panic!("{fx:?}"),
+        }
+    }
+}
+
+#[test]
 fn an_event_that_overtakes_an_answer_applies_to_it() {
     let (mut state, search) = searching(&["a", "b"], QUERY);
     let delete = json!({"id": 2, "type": "delete_message", "message_ids": [7],
