@@ -37,6 +37,7 @@
   "sidebar.mute_channel": "Σίγαση καναλιού",
   "sidebar.unmute_channel": "Κατάργηση σίγασης καναλιού",
   "sidebar.browse_channels": "Περιήγηση στα κανάλια",
+  "sidebar.resize": "Αλλαγή πλάτους πλαϊνής στήλης",
 
   "view.inbox": "Εισερχόμενα",
   "view.unread": "Μη αναγνωσμένα",
@@ -165,6 +166,7 @@
   "dm_inbox.all": "Όλα",
   "dm_inbox.filter": "Εμφάνιση μόνο μη αναγνωσμένων",
   "dm_inbox.back": "Πίσω στα εισερχόμενα",
+  "dm_inbox.resize": "Αλλαγή πλάτους λίστας άμεσων μηνυμάτων",
   "time.now": "τώρα",
   "time.minutes": "{count} λ.",
   "time.hours": "{count} ώ.",

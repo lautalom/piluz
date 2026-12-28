@@ -37,6 +37,7 @@
   "sidebar.mute_channel": "Wycisz kanał",
   "sidebar.unmute_channel": "Wyłącz wyciszenie kanału",
   "sidebar.browse_channels": "Przeglądaj kanały",
+  "sidebar.resize": "Zmień szerokość paska bocznego",
 
   "view.inbox": "Skrzynka odbiorcza",
   "view.unread": "Nieprzeczytane",
@@ -165,6 +166,7 @@
   "dm_inbox.all": "Wszystkie",
   "dm_inbox.filter": "Pokaż tylko nieprzeczytane",
   "dm_inbox.back": "Wróć do skrzynki odbiorczej",
+  "dm_inbox.resize": "Zmień szerokość listy wiadomości prywatnych",
   "time.now": "teraz",
   "time.minutes": "{count} min",
   "time.hours": "{count} godz.",

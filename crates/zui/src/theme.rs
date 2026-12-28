@@ -70,9 +70,19 @@ pub(crate) fn dark() -> Palette {
     }
 }
 
+/// Width of the sidebar until the user drags its edge.
 pub(crate) const SIDEBAR_WIDTH: f32 = 252.0;
+/// The most of the window's width the sidebar takes, however wide the user made it.
+pub(crate) const SIDEBAR_MAX_FRACTION: f32 = 0.45;
+/// The narrowest and widest the user can make the sidebar and the Inbox's list. At 180 points the
+/// sidebar's header still has room for its three buttons and the start of the Organization's name.
+pub(crate) const PANE_MIN_WIDTH: f32 = 180.0;
+pub(crate) const PANE_MAX_WIDTH: f32 = 480.0;
+/// What widening the sidebar or the Inbox's list leaves for the pane beside it: enough for a
+/// message's sender, time, and actions on one line.
+pub(crate) const CONVERSATION_MIN_WIDTH: f32 = 420.0;
 pub(crate) const HEADER_HEIGHT: f32 = 52.0;
-/// Width of the Inbox's list beside the open Direct Message.
+/// Width of the Inbox's list beside the open Direct Message, until the user drags its edge.
 pub(crate) const DM_LIST_WIDTH: f32 = 260.0;
 /// From this pane width on, the Inbox shows its list and the open Direct Message side by side.
 pub(crate) const DM_SPLIT_MIN_WIDTH: f32 = 680.0;

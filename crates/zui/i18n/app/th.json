@@ -37,6 +37,7 @@
   "sidebar.mute_channel": "ปิดเสียงช่อง",
   "sidebar.unmute_channel": "เปิดเสียงช่อง",
   "sidebar.browse_channels": "เรียกดูช่อง",
+  "sidebar.resize": "ปรับความกว้างแถบด้านข้าง",
 
   "view.inbox": "กล่องข้อความ",
   "view.unread": "ยังไม่อ่าน",
@@ -165,6 +166,7 @@
   "dm_inbox.all": "ทั้งหมด",
   "dm_inbox.filter": "แสดงเฉพาะที่ยังไม่อ่าน",
   "dm_inbox.back": "กลับไปที่กล่องข้อความ",
+  "dm_inbox.resize": "ปรับความกว้างรายการข้อความส่วนตัว",
   "time.now": "ตอนนี้",
   "time.minutes": "{count} นาที",
   "time.hours": "{count} ชม.",

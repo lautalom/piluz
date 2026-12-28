@@ -37,6 +37,7 @@
   "sidebar.mute_channel": "Silenzia canale",
   "sidebar.unmute_channel": "Riattiva canale",
   "sidebar.browse_channels": "Sfoglia canali",
+  "sidebar.resize": "Ridimensiona la barra laterale",
 
   "view.inbox": "Posta in arrivo",
   "view.unread": "Non letti",
@@ -165,6 +166,7 @@
   "dm_inbox.all": "Tutti",
   "dm_inbox.filter": "Mostra solo i non letti",
   "dm_inbox.back": "Torna alla posta in arrivo",
+  "dm_inbox.resize": "Ridimensiona l'elenco dei messaggi diretti",
   "time.now": "ora",
   "time.minutes": "{count} min",
   "time.hours": "{count} h",

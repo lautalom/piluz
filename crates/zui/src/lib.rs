@@ -26,6 +26,7 @@ mod icons;
 mod login;
 mod menu;
 mod org_switcher;
+mod pane_resize;
 mod render_doc;
 #[cfg(test)]
 mod review_fix_tests;
@@ -54,6 +55,8 @@ mod i18n_tests;
 mod layout_tests;
 #[cfg(test)]
 mod names_tests;
+#[cfg(test)]
+mod pane_resize_tests;
 #[cfg(test)]
 mod polish_tests;
 #[cfg(test)]

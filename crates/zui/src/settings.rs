@@ -23,6 +23,10 @@ pub enum SettingsChange {
     NotificationsMuted(bool),
     /// The catalog locale to draw in, or `None` to follow the system.
     Locale(Option<String>),
+    /// The sidebar's width in points, or `None` for the default.
+    SidebarWidth(Option<u16>),
+    /// The width in points of the Inbox's list, or `None` for the default.
+    DmListWidth(Option<u16>),
 }
 
 /// The translated locales with the name each language has for itself, in that order.

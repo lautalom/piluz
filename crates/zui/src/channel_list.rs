@@ -638,9 +638,7 @@ pub(crate) fn channels_section<S: HasViewState>(
         ));
     } else if muted.is_empty() && listed.is_empty() {
         out.push(
-            empty_label(p, "channels-no-matches", t!(tr, "sidebar.filter_empty"))
-                .role("status")
-                .wrap(),
+            empty_label(p, "channels-no-matches", t!(tr, "sidebar.filter_empty")).role("status"),
         );
     }
     out.extend(

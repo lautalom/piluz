@@ -37,6 +37,7 @@
   "sidebar.mute_channel": "Mute channel",
   "sidebar.unmute_channel": "Unmute channel",
   "sidebar.browse_channels": "Browse channels",
+  "sidebar.resize": "Resize sidebar",
 
   "view.inbox": "Inbox",
   "view.unread": "Unread",
@@ -165,6 +166,7 @@
   "dm_inbox.all": "All",
   "dm_inbox.filter": "Show only unread",
   "dm_inbox.back": "Back to Inbox",
+  "dm_inbox.resize": "Resize direct message list",
   "time.now": "now",
   "time.minutes": "{count}m",
   "time.hours": "{count}h",

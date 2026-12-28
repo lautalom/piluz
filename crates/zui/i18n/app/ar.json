@@ -37,6 +37,7 @@
   "sidebar.mute_channel": "كتم القناة",
   "sidebar.unmute_channel": "إلغاء كتم القناة",
   "sidebar.browse_channels": "تصفح القنوات",
+  "sidebar.resize": "تغيير عرض الشريط الجانبي",
 
   "view.inbox": "صندوق الوارد",
   "view.unread": "غير المقروءة",
@@ -165,6 +166,7 @@
   "dm_inbox.all": "الكل",
   "dm_inbox.filter": "إظهار غير المقروءة فقط",
   "dm_inbox.back": "العودة إلى صندوق الوارد",
+  "dm_inbox.resize": "تغيير عرض قائمة الرسائل المباشرة",
   "time.now": "الآن",
   "time.minutes": "{count} د",
   "time.hours": "{count} س",

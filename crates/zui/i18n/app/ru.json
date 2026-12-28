@@ -37,6 +37,7 @@
   "sidebar.mute_channel": "Заглушить канал",
   "sidebar.unmute_channel": "Включить уведомления канала",
   "sidebar.browse_channels": "Обзор каналов",
+  "sidebar.resize": "Изменить ширину боковой панели",
 
   "view.inbox": "Входящие",
   "view.unread": "Непрочитанные",
@@ -165,6 +166,7 @@
   "dm_inbox.all": "Все",
   "dm_inbox.filter": "Показывать только непрочитанные",
   "dm_inbox.back": "Назад ко входящим",
+  "dm_inbox.resize": "Изменить ширину списка личных сообщений",
   "time.now": "сейчас",
   "time.minutes": "{count} мин",
   "time.hours": "{count} ч",
