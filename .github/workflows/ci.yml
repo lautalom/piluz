@@ -40,10 +40,10 @@ jobs:
             if changed="$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.number }}/files" --jq '.[] | .filename, .previous_filename // empty')"; then
               if [[ -n "$changed" ]]; then
                 non_doc_or_site="$(printf '%s\n' "$changed" | grep -vE '^(site/|docs/|[^/]+\.md$)' || true)"
-                if [[ -z "$non_doc_or_site" ]]; then
+                packaging="$(printf '%s\n' "$changed" | grep -E '^(packaging/|scripts/package-|crates/app/build\.rs$|crates/app/src/update_channel\.rs$|\.github/workflows/release\.yml$|Cargo\.toml$|Cargo\.lock$|\.cargo/config\.toml$|rust-toolchain\.toml$|LICENSE$|THIRD_PARTY_NOTICES\.md$)' || true)"
+                if [[ -z "$non_doc_or_site" && -z "$packaging" ]]; then
                   rust=false
                 fi
-                packaging="$(printf '%s\n' "$changed" | grep -E '^(packaging/|scripts/package-|crates/app/build\.rs$|crates/app/src/update_channel\.rs$|\.github/workflows/release\.yml$|Cargo\.toml$|Cargo\.lock$|LICENSE$|THIRD_PARTY_NOTICES\.md$)' || true)"
                 if [[ -z "$packaging" ]]; then
                   release_all_os=false
                 fi
@@ -208,8 +208,9 @@ jobs:
           done
 
   # Apart from `test`, so neither waits for the other and each keeps a cache of its own profile.
-  # A pull request that leaves packaging, the app build script, Cargo manifests, notices and
-  # release.yml alone builds Linux only. Pushes to main build all three.
+  # A pull request that leaves packaging, the app build script, Cargo manifests and config, the
+  # toolchain file, notices and release.yml alone builds Linux only. Pushes to main build all
+  # three.
   release:
     name: release (${{ matrix.os }})
     runs-on: ${{ matrix.os == 'ubuntu-latest' && (vars.CI_LINUX_RUNNER || 'ubuntu-latest') || (matrix.os == 'macos-latest' && (vars.CI_MACOS_RUNNER || 'macos-latest') || (vars.CI_WINDOWS_RUNNER || 'windows-latest')) }}
