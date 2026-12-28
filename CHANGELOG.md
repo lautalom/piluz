@@ -15,6 +15,8 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 - One click on "Install update" downloads the release, shows the percent, and restarts Piluz into it. The download can be cancelled. The restart waits while a message edit, a send, an upload or a sign-in is under way.
 - Piluz opens the Account, the view and the message you were at when it last quit. A `piluz://` link opens what it names instead.
 - Settings: check for updates automatically or only when asked, every 1, 3 or 7 days, and "Check for updates".
+- "All organizations" asks the server of every connected Organization, so it also finds messages that Piluz has not saved. Saved messages show at once and the servers' results join them. If an Organization is offline or its server fails, a badge names it and its saved messages stay.
+- Search filters work on saved messages: `channel:`, `topic:`, `sender:`, `dm:`, `is:`, `has:`, and each with a `-` in front, with or without words. This applies to offline searches and to "All organizations". Filters with an email address still need the server.
 - Inline math in messages is typeset, in paragraphs, headings, lists, tables, quotes, and spoiler headers. A line whose TeX cannot be passed to Rune safely still shows the TeX.
 - On Linux, reply to a message from its notification, on desktops whose notifications can hold a text box (KDE Plasma can). The reply goes to the Topic or Direct Message of the notification, and the open Conversation and its draft stay as they are. If it cannot be sent, a notification says so. The Flatpak build has no reply box.
 

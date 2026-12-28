@@ -845,7 +845,7 @@ pub enum ActiveView {
     Search {
         query: String,
     },
-    /// Cached messages of every Account that match `query`, in [`AccountState::all_org_hits`].
+    /// Messages of every Account that match `query`, in [`AccountState::all_org_hits`].
     AllOrganizationsSearch {
         query: String,
     },
@@ -913,6 +913,38 @@ pub struct CrossOrgHit {
     pub message: MessageView,
 }
 
+impl CrossOrgHit {
+    pub(crate) fn key(&self) -> (AccountId, MessageId) {
+        (self.account_id.clone(), self.message.id)
+    }
+
+    /// What results are sorted by, the newest being the greatest.
+    pub(crate) fn order(&self) -> (i64, MessageId, &AccountId) {
+        (self.message.timestamp, self.message.id, &self.account_id)
+    }
+}
+
+/// What the server of one Organization has said to an all-Organizations search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerSearch {
+    /// Not asked yet, because the Account is not connected. It is asked once it is.
+    Offline,
+    /// Asked, with the answer on its way.
+    Waiting,
+    /// Its matches are among the results, or nothing there can match.
+    Done,
+    /// It refused the search or did not answer. It is asked again on the next change to
+    /// [`ConnectionState::Connected`].
+    Failed,
+}
+
+impl ServerSearch {
+    /// Whether the results of this Organization are cached messages only.
+    pub fn uses_cache(self) -> bool {
+        matches!(self, Self::Offline | Self::Failed)
+    }
+}
+
 /// Everything the client knows about one Account. `Debug` says whether there is a
 /// `realm_icon_url` and leaves out the URL.
 #[derive(Clone, PartialEq, Eq)]
@@ -963,9 +995,18 @@ pub struct AccountState {
     /// Results of [`ActiveView::AllOrganizationsSearch`], newest first. They are kept apart from
     /// `feed_messages`, which holds this Account's messages only.
     pub all_org_hits: Vec<CrossOrgHit>,
-    /// A message in `all_org_hits` changed while another Account was on screen. The search runs
-    /// again when this Account becomes the active one.
+    /// The all-Organizations search has to read the caches again, and ask the servers it has not
+    /// asked yet: a message in `all_org_hits` changed, or an Organization connected. That happens
+    /// at once, or when this Account becomes the active one.
     pub all_org_search_stale: bool,
+    /// Counts all-Organizations searches. An answer belongs to the current one only if it carries
+    /// this number.
+    pub all_org_generation: u64,
+    /// The server of each Account in the current all-Organizations search. See
+    /// [`AccountState::all_org_server`].
+    pub all_org_servers: BTreeMap<AccountId, ServerSearch>,
+    /// The results in `all_org_hits` that a server found. The cache may not find them by the query.
+    pub(crate) all_org_found: BTreeSet<(AccountId, MessageId)>,
     /// Accounts whose cache the last all-Organizations search could not read.
     pub all_org_skipped: Vec<AccountId>,
     /// Waiting for the first page of the active feed view.
@@ -1106,6 +1147,9 @@ impl fmt::Debug for AccountState {
             feed_messages,
             all_org_hits,
             all_org_search_stale,
+            all_org_generation,
+            all_org_servers,
+            all_org_found => "all_org_found": all_org_found.len(),
             all_org_skipped,
             feed_loading,
             feed_generation,
@@ -1175,6 +1219,9 @@ impl AccountState {
             feed_messages: Vec::new(),
             all_org_hits: Vec::new(),
             all_org_search_stale: false,
+            all_org_generation: 0,
+            all_org_servers: BTreeMap::new(),
+            all_org_found: BTreeSet::new(),
             all_org_skipped: Vec::new(),
             feed_loading: false,
             feed_generation: 0,
@@ -1236,11 +1283,27 @@ impl AccountState {
     pub fn clear_feed(&mut self, loading: bool) {
         self.feed_messages.clear();
         self.all_org_hits.clear();
+        self.all_org_servers.clear();
+        self.all_org_found.clear();
         self.all_org_skipped.clear();
         self.feed_dropped.clear();
         self.feed_loading = loading;
         self.feed_error = None;
         self.search_is_local = false;
+    }
+
+    /// What the server of `account` has said to the all-Organizations search in this view.
+    pub fn all_org_server(&self, account: &AccountId) -> ServerSearch {
+        self.all_org_servers
+            .get(account)
+            .copied()
+            .unwrap_or(ServerSearch::Offline)
+    }
+
+    pub(crate) fn awaits_all_org_servers(&self) -> bool {
+        self.all_org_servers
+            .values()
+            .any(|s| *s == ServerSearch::Waiting)
     }
 
     /// Removes a message from the feed and, while a page is loading, keeps it out of that
