@@ -236,14 +236,14 @@ impl MockServer {
 
     /// Queues a fault for the next request, whatever its path.
     pub fn push_fault(&self, fault: Fault) {
-        self.shared.lock().push_rule(None, None, fault);
+        self.shared.lock().push_rule(None, None, None, fault);
     }
 
     /// Queues a fault for the next request whose path starts with `path_prefix`.
     pub fn push_fault_for(&self, path_prefix: &str, fault: Fault) {
         self.shared
             .lock()
-            .push_rule(None, Some(path_prefix.to_owned()), fault);
+            .push_rule(None, Some(path_prefix.to_owned()), None, fault);
     }
 
     /// Queues a fault for the next `method` request whose path starts with `path_prefix`, for a
@@ -251,7 +251,14 @@ impl MockServer {
     pub fn push_fault_for_method(&self, method: &'static str, path_prefix: &str, fault: Fault) {
         self.shared
             .lock()
-            .push_rule(Some(method), Some(path_prefix.to_owned()), fault);
+            .push_rule(Some(method), Some(path_prefix.to_owned()), None, fault);
+    }
+
+    pub fn push_fault_for_message_search(&self, fault: Fault) {
+        let messages = Some("/api/v1/messages".to_owned());
+        self.shared
+            .lock()
+            .push_rule(Some("GET"), messages, Some("search"), fault);
     }
 
     pub fn clear_faults(&self) {

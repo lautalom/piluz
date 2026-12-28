@@ -18,7 +18,6 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const EMAIL: &str = "search@zune.test";
 const API_KEY: &str = "X1searchKEYq1w2e3r4t5y6u7i8o9p0a";
-const MESSAGES: &str = "/api/v1/messages";
 /// How long a late answer is held back.
 const LATE: Duration = Duration::from_millis(400);
 
@@ -341,7 +340,7 @@ fn an_offline_organization_shows_its_cached_messages_until_it_is_back() -> TestR
     // unrelated message.
     b.orgs[1]
         .server
-        .push_fault_for(MESSAGES, Fault::Status(400));
+        .push_fault_for_message_search(Fault::Status(400));
     b.search("walrus");
     b.wait_servers([ServerSearch::Done, ServerSearch::Failed])?;
     assert_eq!(b.hits()?.len(), 3, "the caches have the earlier answers");
@@ -359,7 +358,7 @@ fn a_late_answer_to_an_earlier_search_is_dropped() -> TestResult {
     })?;
     let hold = |b: &Bench| {
         let server = &b.orgs[1].server;
-        server.push_fault_for(MESSAGES, Fault::Delay(LATE));
+        server.push_fault_for_message_search(Fault::Delay(LATE));
     };
     hold(&b);
     b.search("walrus");
