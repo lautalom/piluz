@@ -37,9 +37,6 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 ### Fixed
 
 - Typeset math again after leaving a view with math and coming back to one. Every formula stayed as TeX from then on, until a restart.
-
-### Fixed
-
 - Piluz notices when the server was upgraded and registers again to pick up the change. Before, it kept the old server's capabilities until the next start.
 - Links with a backslash in the query or fragment, such as regex101 links, open again on macOS and Linux.
 - Clearing a Topic's Visibility Policy no longer comes undone in the local cache when the Topic name differs in case.
