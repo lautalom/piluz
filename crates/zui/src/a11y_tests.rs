@@ -622,7 +622,7 @@ fn press_shift_tab(rt: &mut Runtime<PiluzViewState>) {
 }
 
 /// The key path of the focused element, or an empty string.
-fn focused(rt: &Runtime<PiluzViewState>) -> String {
+pub(crate) fn focused(rt: &Runtime<PiluzViewState>) -> String {
     rt.elements()
         .into_iter()
         .find(|e| e.focused && !e.exiting)
@@ -631,7 +631,7 @@ fn focused(rt: &Runtime<PiluzViewState>) -> String {
 }
 
 /// Presses Tab until the element whose key path ends with `key` has focus.
-fn tab_to(rt: &mut Runtime<PiluzViewState>, key: &str) -> bool {
+pub(crate) fn tab_to(rt: &mut Runtime<PiluzViewState>, key: &str) -> bool {
     for _ in 0..200 {
         if focused(rt).ends_with(key) {
             return true;

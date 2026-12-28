@@ -13,6 +13,7 @@ mod brand;
 #[cfg(test)]
 mod calm_ui_tests;
 mod channel_browser;
+mod channel_filter;
 mod channel_list;
 mod composer;
 #[cfg(any(debug_assertions, test, feature = "scenes"))]
@@ -66,6 +67,8 @@ mod profile_tests;
 mod remove_org_tests;
 #[cfg(test)]
 mod scroll_tests;
+#[cfg(test)]
+mod sidebar_channels_tests;
 #[cfg(test)]
 mod sign_in_tests;
 #[cfg(test)]
