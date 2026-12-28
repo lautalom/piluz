@@ -13,15 +13,15 @@ use rune::{Env, Runtime};
 use zmock::{FEATURE_LEVEL_13_5, Fault, MockConfig, MockServer};
 use zmodel::{
     AccountId, AccountState, ActiveView, ChannelId, ConnectionState, ConversationKey, DraftKey,
-    DraftText, MESSAGE_WINDOW_CAPACITY, MessageId, PresenceStatus, UiAction, UserId, UserSummary,
-    VisibilityPolicy,
+    DraftText, MESSAGE_WINDOW_CAPACITY, MessageId, PresenceStatus, SendState, UiAction, UserId,
+    UserSummary, VisibilityPolicy,
 };
 use zplatform::{MemorySecretStore, PlatformError, SecretStore};
 use zstore::{
     AccountIndex, AccountIndexEntry, AccountStore, DEFAULT_MAX_CACHED_MESSAGES, MediaCache,
     StoredMessage, account_db_path,
 };
-use zui::{SignInPrompt, SignInReason};
+use zui::{ComposerMode, SignInPrompt, SignInReason};
 
 const EMAIL: &str = "recovery@zune.test";
 const API_KEY: &str = "W2recoverKEYq1w2e3r4t5y6u7i8o9p0";
@@ -820,6 +820,80 @@ fn a_restart_event_after_a_failed_poll_leaves_the_account_able_to_send() {
             .any(|m| m.is_mine && m.body.plain_text().contains("sent after a restart"))
             && active(h).drafts.is_empty()
     });
+}
+
+/// From the new-Topic composer to the Topic on screen, over HTTP, and after a restart.
+#[test]
+fn a_new_topic_opens_and_shows_its_message_once_it_is_sent() {
+    let (bench, _) = Bench::new(2);
+    let (mut host, id) = bench.connect();
+    host.view
+        .collapsed_channels
+        .insert(id.clone(), [CHANNEL].into());
+    host.view.enter_new_topic(CHANNEL, "general".to_owned());
+    host.view.composer.new_topic.replace_text("launch");
+    host.view.composer.body.replace_text("the first post");
+
+    // The first attempt is refused.
+    bench
+        .server
+        .push_fault_for(HISTORY, Fault::GatewayStatus(400));
+    host.view.submit_draft();
+    wait(&mut host, "the refusal", |h| {
+        matches!(active(h).send_state, SendState::Failed { .. })
+    });
+    let key = DraftKey::NewTopic {
+        channel_id: CHANNEL,
+    };
+    assert_eq!(host.view.conversation.key, Some(topic()));
+    assert_eq!(host.view.active_draft_key(), Some(key.clone()));
+    assert_eq!(host.view.composer.body.text, "the first post");
+    assert!(host.view.is_channel_collapsed(&id, CHANNEL));
+
+    act(&mut host, UiAction::RetrySend(key));
+    let launch = ConversationKey::channel_topic(CHANNEL, "launch");
+    let open = Some(launch.clone());
+    wait(&mut host, "the new Topic", |h| {
+        h.view.conversation.key == open && settled(h) && !shown(h).is_empty()
+    });
+    poll_for(&mut host, Duration::from_millis(200));
+    let messages = &host.view.conversation.messages;
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].is_mine);
+    assert_eq!(messages[0].body.plain_text().trim(), "the first post");
+    assert_eq!(
+        active(&host).active_view,
+        Some(ActiveView::Conversation(launch.clone()))
+    );
+    assert_eq!(
+        host.view.composer.mode,
+        Some(ComposerMode::Reply(launch.clone()))
+    );
+    assert!(host.view.composer.body.text.is_empty());
+    assert_eq!(active(&host).send_state, SendState::Idle);
+    let channels = &host.view.sidebar.channels;
+    let Some(general) = channels.iter().find(|c| c.id == CHANNEL) else {
+        panic!("the Channel is not in the sidebar");
+    };
+    assert!(general.expanded);
+    let topics: Vec<_> = general
+        .topics
+        .iter()
+        .map(|t| (t.name.as_str(), t.active))
+        .collect();
+    assert_eq!(topics[0], ("launch", true));
+    assert_eq!(topics.iter().filter(|t| t.0 == "launch").count(), 1);
+
+    // A reply goes to the same Topic.
+    host.view.composer.body.replace_text("the second post");
+    host.view.submit_draft();
+    wait(&mut host, "the reply", |h| shown(h).len() == 2);
+
+    host.shutdown();
+    drop(host);
+    let host = AppHost::new_offline(bench.data.path().to_path_buf(), bench.secrets.clone());
+    assert_eq!(host.view.conversation.key, Some(launch));
+    assert_eq!(shown(&host).len(), 2);
 }
 
 #[test]

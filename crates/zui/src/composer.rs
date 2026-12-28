@@ -18,7 +18,7 @@ use rune::{
 };
 use zmodel::{
     AccountId, AccountState, AppState, ChannelId, ConnectionState, ConversationKey, DraftKey,
-    DraftText, MessageId, SendState, UiAction, UploadState, UserId,
+    DraftText, MessageId, RedactedDraftKey, SendState, UiAction, UploadState, UserId,
 };
 use zrender::{Block, RenderDoc};
 
@@ -53,31 +53,9 @@ impl fmt::Debug for PendingUpload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PendingUpload")
             .field("account", &self.account)
-            .field("key", &DebugDraftKey(&self.key))
+            .field("key", &RedactedDraftKey(&self.key))
             .field("path_len", &self.path.as_os_str().len())
             .finish()
-    }
-}
-
-/// A [`DraftKey`] as `Debug` may print it: Topic names and user IDs stay out.
-struct DebugDraftKey<'a>(&'a DraftKey);
-
-impl fmt::Debug for DebugDraftKey<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            DraftKey::Conversation(ConversationKey::ChannelTopic { channel_id, .. }) => f
-                .debug_struct("ChannelTopic")
-                .field("channel_id", channel_id)
-                .finish_non_exhaustive(),
-            DraftKey::Conversation(ConversationKey::DirectMessage(users)) => f
-                .debug_struct("DirectMessage")
-                .field("users", &users.len())
-                .finish(),
-            DraftKey::NewTopic { channel_id } => f
-                .debug_struct("NewTopic")
-                .field("channel_id", channel_id)
-                .finish(),
-        }
     }
 }
 
@@ -98,7 +76,7 @@ impl fmt::Debug for ComposerMode {
         match self {
             ComposerMode::Reply(key) => f
                 .debug_tuple("Reply")
-                .field(&DebugDraftKey(&DraftKey::Conversation(key.clone())))
+                .field(&RedactedDraftKey(&DraftKey::Conversation(key.clone())))
                 .finish(),
             ComposerMode::NewTopic { channel_id, .. } => f
                 .debug_struct("NewTopic")
@@ -655,9 +633,38 @@ impl PiluzViewState {
         self.sync_composer_inner(app, false);
     }
 
+    /// Shows the new Topics that opened since the last sync because their first message was sent:
+    /// expands their Channels, and turns the new-Topic composer into a reply. Comparing the open
+    /// Conversation is not enough, as the Topic can have been open before the send.
+    pub(crate) fn follow_new_topics(&mut self, app: &AppState) {
+        for acct in &app.accounts {
+            let seen = self.new_topics_seen.get(&acct.id).copied();
+            if seen.unwrap_or_default() == acct.new_topics_opened {
+                continue;
+            }
+            self.new_topics_seen
+                .insert(acct.id.clone(), acct.new_topics_opened);
+            let Some(conv) = &acct.active_conversation else {
+                continue;
+            };
+            if let ConversationKey::ChannelTopic { channel_id, .. } = conv
+                && let Some(collapsed) = self.collapsed_channels.get_mut(&acct.id)
+            {
+                collapsed.remove(channel_id);
+            }
+            let c = &mut self.composer;
+            if c.account.as_ref() == Some(&acct.id)
+                && matches!(c.mode, Some(ComposerMode::NewTopic { .. }))
+            {
+                c.mode = Some(ComposerMode::Reply(conv.clone()));
+            }
+        }
+    }
+
     pub(crate) fn sync_composer_inner(&mut self, app: &AppState, rebuild_sources: bool) {
         self.status.connection = app.active().map(|a| a.connection).unwrap_or_default();
         self.status.has_accounts = !app.accounts.is_empty();
+        self.follow_new_topics(app);
         let Some(acct) = app.active() else {
             let signed_out_now = self.composer.account.is_some();
             self.composer = ComposerState {

@@ -13,8 +13,8 @@ mod unread;
 mod widget;
 
 pub use ids::{
-    AccountId, ChannelId, ConversationKey, DraftKey, DraftText, MessageId, SendState, UserId,
-    VisibilityPolicy,
+    AccountId, ChannelId, ConversationKey, DraftKey, DraftText, MessageId, RedactedDraftKey,
+    SendState, UserId, VisibilityPolicy,
 };
 pub use narrow::{ParsedSearch, parse_search_query};
 pub use pages::HistoryPage;

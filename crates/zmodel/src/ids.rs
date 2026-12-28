@@ -126,6 +126,28 @@ pub enum DraftKey {
     },
 }
 
+/// A [`DraftKey`] as `Debug` may print it: Topic names and user IDs stay out.
+pub struct RedactedDraftKey<'a>(pub &'a DraftKey);
+
+impl fmt::Debug for RedactedDraftKey<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            DraftKey::Conversation(ConversationKey::ChannelTopic { channel_id, .. }) => f
+                .debug_struct("ChannelTopic")
+                .field("channel_id", channel_id)
+                .finish_non_exhaustive(),
+            DraftKey::Conversation(ConversationKey::DirectMessage(users)) => f
+                .debug_struct("DirectMessage")
+                .field("users", &users.len())
+                .finish(),
+            DraftKey::NewTopic { channel_id } => f
+                .debug_struct("NewTopic")
+                .field("channel_id", channel_id)
+                .finish(),
+        }
+    }
+}
+
 /// Draft or composer text. `Debug` prints `[REDACTED]` so message bodies stay out of
 /// logs.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,15 +160,18 @@ impl fmt::Debug for DraftText {
 }
 
 /// The Account's last send and the Draft it came from (ADR 0003: online-only sends in M3). One
-/// send runs at a time. `Debug` prints the length of the submitted text, never the text.
+/// send runs at a time. `Debug` prints the length of the submitted text, never the text or a Topic
+/// name.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SendState {
     #[default]
     Idle,
-    /// `body` is the text as submitted. The Draft can change while the send is running.
+    /// `body` is the text as submitted. The Draft can change while the send is running. `to` is
+    /// the Conversation it goes to, which [`DraftKey::NewTopic`] does not name.
     Sending {
         key: DraftKey,
         body: String,
+        to: ConversationKey,
     },
     Failed {
         key: DraftKey,
@@ -181,14 +206,14 @@ impl fmt::Debug for SendState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SendState::Idle => f.write_str("Idle"),
-            SendState::Sending { key, body } => f
+            SendState::Sending { key, body, to: _ } => f
                 .debug_struct("Sending")
-                .field("key", key)
+                .field("key", &RedactedDraftKey(key))
                 .field("body_len", &body.len())
-                .finish(),
+                .finish_non_exhaustive(),
             SendState::Failed { key, error } => f
                 .debug_struct("Failed")
-                .field("key", key)
+                .field("key", &RedactedDraftKey(key))
                 .field("error", error)
                 .finish(),
         }
@@ -236,8 +261,9 @@ mod tests {
         let sending = SendState::Sending {
             key: key(1),
             body: "secret plan".to_owned(),
+            to: ConversationKey::channel_topic(ChannelId(1), "secret topic"),
         };
-        let shown = format!("{sending:?}");
+        let shown = format!("{sending:?} {sending:#?}");
         assert!(!shown.contains("secret"), "{shown}");
         assert!(shown.contains("body_len: 11"), "{shown}");
         assert_eq!(sending.key(), Some(&key(1)));
@@ -250,6 +276,21 @@ mod tests {
         assert_eq!(failed.for_composer(Some(&key(1))), &failed);
         assert_eq!(failed.for_composer(Some(&key(2))), &SendState::Idle);
         assert_eq!(failed.for_composer(None), &SendState::Idle);
+
+        // Nor does the Draft of a Conversation name its Topic.
+        let to = ConversationKey::channel_topic(ChannelId(1), "secret topic");
+        let key = DraftKey::Conversation(to.clone());
+        let sending = SendState::Sending {
+            key: key.clone(),
+            body: String::new(),
+            to,
+        };
+        let failed = SendState::Failed {
+            key,
+            error: "no".to_owned(),
+        };
+        let shown = format!("{sending:?} {failed:?}");
+        assert!(!shown.contains("secret"), "{shown}");
         assert_eq!(SendState::Idle.key(), None);
     }
 }

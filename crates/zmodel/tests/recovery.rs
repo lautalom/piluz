@@ -336,7 +336,8 @@ fn sending(text: &str) -> (Client, DraftKey) {
         client.acct().send_state,
         SendState::Sending {
             key: key.clone(),
-            body: text.to_owned()
+            body: text.to_owned(),
+            to: topic("release"),
         }
     );
     (client, key)
@@ -562,6 +563,227 @@ fn a_send_that_fails_after_switching_is_retried_from_its_own_draft() {
     client.sent(&key, Ok(200));
     assert_eq!(client.draft(&key), None);
     assert_eq!(client.draft(&other), Some("for greetings"));
+}
+
+// Opening a new Topic
+
+fn new_topic_key() -> DraftKey {
+    DraftKey::NewTopic {
+        channel_id: ChannelId(GENERAL),
+    }
+}
+
+/// Types `text` for a new Topic called `name` and sends it.
+fn send_new_topic(client: &mut Client, name: &str, text: &str) -> Vec<Effect> {
+    client.ui(UiAction::SetNewTopicName {
+        channel_id: ChannelId(GENERAL),
+        topic: name.to_owned(),
+    });
+    client.type_draft(&new_topic_key(), text);
+    client.ui(UiAction::SendDraft(new_topic_key()))
+}
+
+/// The Topic each message of `effects` is sent to.
+fn sent_to(effects: &[Effect]) -> Vec<&str> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::SendMessage { request, .. } => match &request.to {
+                MessageDestination::Channel { topic, .. } => Some(topic.as_str()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// A Client with the Topic "release" open, and the message of a new Topic on its way.
+fn starting(name: &str) -> Client {
+    let mut client = Client::with_open(&topic("release"), 100..101);
+    let fx = send_new_topic(&mut client, name, "first post");
+    assert_eq!(sent_to(&fx), [name]);
+    client
+}
+
+fn message_in(id: u64, topic: &str) -> Value {
+    let mut message = message_json(id);
+    message["subject"] = json!(topic);
+    message
+}
+
+fn event_in(id: u64, topic: &str) -> Value {
+    json!({"type": "message", "flags": ["read"], "message": message_in(id, topic)})
+}
+
+fn page_of(id: u64, topic: &str) -> Vec<MessageDto> {
+    serde_json::from_value(json!([message_in(id, topic)])).unwrap_or_default()
+}
+
+fn listed(client: &Client) -> Vec<(&str, u64)> {
+    let topics = client.acct().topics.get(&ChannelId(GENERAL));
+    topics
+        .into_iter()
+        .flatten()
+        .map(|t| (t.name.as_str(), t.max_message_id.0))
+        .collect()
+}
+
+fn assert_open(client: &Client, name: &str) {
+    let conv = topic(name);
+    assert_eq!(client.acct().active_conversation.as_ref(), Some(&conv));
+    assert_eq!(
+        client.acct().active_view,
+        Some(ActiveView::Conversation(conv))
+    );
+}
+
+#[test]
+fn a_new_topic_opens_when_its_event_comes_before_the_send_result() {
+    let mut client = starting("launch");
+    client.event(event_in(200, "launch"));
+    assert_open(&client, "release");
+    assert_eq!(client.window(), [100]);
+
+    let fx = client.sent(&new_topic_key(), Ok(200));
+    assert_open(&client, "launch");
+    assert_eq!(history_fetches(&fx), [Anchor::Newest]);
+    assert_eq!(listed(&client), [("launch", 200), ("release", 100)]);
+    assert_eq!(client.acct().send_state, SendState::Idle);
+    assert_eq!(client.draft(&new_topic_key()), None);
+    assert!(client.acct().new_topic_names.is_empty());
+
+    client.newest(&topic("launch"), page_of(200, "launch"));
+    assert_eq!(client.window(), [200]);
+    assert_eq!(listed(&client), [("launch", 200), ("release", 100)]);
+}
+
+#[test]
+fn a_new_topic_opens_when_the_send_result_comes_before_its_event() {
+    // The page can have been built with or without the message.
+    for page in [page_of(200, "launch"), Vec::new()] {
+        let mut client = starting("launch");
+        let fx = client.sent(&new_topic_key(), Ok(200));
+        assert_open(&client, "launch");
+        assert_eq!(history_fetches(&fx), [Anchor::Newest]);
+        assert_eq!(listed(&client), [("launch", 200), ("release", 100)]);
+        let summary = client.acct().topics[&ChannelId(GENERAL)][0].clone();
+        assert_eq!(
+            sidebar_changes(&fx),
+            [&SidebarChange::UpsertTopicMeta(ChannelId(GENERAL), summary)]
+        );
+
+        client.event(event_in(200, "launch"));
+        assert_eq!(client.window(), [200], "shown before the page arrives");
+        client.newest(&topic("launch"), page);
+        assert_eq!(client.window(), [200]);
+        assert_eq!(listed(&client), [("launch", 200), ("release", 100)]);
+    }
+
+    // The page before the event.
+    let mut client = starting("launch");
+    client.sent(&new_topic_key(), Ok(200));
+    client.newest(&topic("launch"), page_of(200, "launch"));
+    client.event(event_in(200, "launch"));
+    assert_eq!(client.window(), [200]);
+}
+
+#[test]
+fn a_refused_new_topic_leaves_the_view_and_can_be_retried() {
+    let mut client = starting("launch");
+    client.type_draft(&new_topic_key(), "");
+    let fx = client.sent(&new_topic_key(), Err("Rate limited"));
+    assert!(history_fetches(&fx).is_empty());
+    assert_open(&client, "release");
+    assert_eq!(client.window(), [100]);
+    assert_eq!(listed(&client), [("release", 100)]);
+    assert_eq!(client.draft(&new_topic_key()), Some("first post"));
+    assert_eq!(client.acct().new_topics_opened, 0);
+
+    let fx = client.ui(UiAction::RetrySend(new_topic_key()));
+    assert_eq!(sent_to(&fx), ["launch"]);
+    client.sent(&new_topic_key(), Ok(200));
+    assert_open(&client, "launch");
+    assert_eq!(client.acct().new_topics_opened, 1);
+}
+
+#[test]
+fn a_new_topic_that_exists_in_another_case_opens_the_existing_one() {
+    let mut client = Client::with_open(&topic("release"), 100..101);
+    client.event(event_in(150, "Año Nuevo"));
+    client.event(event_in(151, "other"));
+    let fx = send_new_topic(&mut client, " AÑO nuevo ", "first post");
+    assert_eq!(sent_to(&fx), ["Año Nuevo"], "the message joins the Topic");
+    client.sent(&new_topic_key(), Ok(200));
+    assert_open(&client, "Año Nuevo");
+    let topics = [("Año Nuevo", 200), ("other", 151), ("release", 100)];
+    assert_eq!(listed(&client), topics);
+    client.event(event_in(200, "Año Nuevo"));
+    assert_eq!(client.window(), [200]);
+    assert_eq!(listed(&client), topics);
+
+    // The Topic list came while the message was on its way.
+    let mut client = starting("LAUNCH");
+    client.event(event_in(150, "launch"));
+    client.sent(&new_topic_key(), Ok(200));
+    assert_open(&client, "launch");
+    assert_eq!(listed(&client), [("launch", 200), ("release", 100)]);
+
+    // An exact match goes before a newer one in another case.
+    let mut client = Client::with_open(&topic("release"), 100..101);
+    client.event(event_in(150, "launch"));
+    client.event(event_in(151, "Launch"));
+    let fx = send_new_topic(&mut client, "launch", "first post");
+    assert_eq!(sent_to(&fx), ["launch"]);
+}
+
+#[test]
+fn a_new_topic_opens_under_the_name_its_event_gave_it() {
+    let mut client = starting("a name that the server cuts short");
+    client.event(event_in(200, "a name that..."));
+    client.sent(&new_topic_key(), Ok(200));
+    assert_open(&client, "a name that...");
+    assert_eq!(listed(&client), [("a name that...", 200), ("release", 100)]);
+}
+
+#[test]
+fn a_message_without_a_topic_name_opens_the_unnamed_topic() {
+    let mut client = Client::with_open(&topic("release"), 100..101);
+    assert!(client.acct().feature_level >= 334);
+    client.type_draft(&new_topic_key(), "first post");
+    let fx = client.ui(UiAction::SendDraft(new_topic_key()));
+    assert_eq!(sent_to(&fx), [""]);
+    client.sent(&new_topic_key(), Ok(200));
+    assert_open(&client, "");
+    assert_eq!(listed(&client), [("", 200), ("release", 100)]);
+    client.event(event_in(200, ""));
+    assert_eq!(client.window(), [200]);
+}
+
+#[test]
+fn a_new_topic_named_like_the_open_one_counts_as_opened() {
+    let mut client = Client::with_open(&topic("release"), 100..101);
+    send_new_topic(&mut client, "Release", "first post");
+    client.event(event_in(200, "release"));
+    assert_eq!(client.window(), [100, 200]);
+    let fx = client.sent(&new_topic_key(), Ok(200));
+    assert_open(&client, "release");
+    assert_eq!(client.acct().new_topics_opened, 1);
+    assert_eq!(history_fetches(&fx), [Anchor::Newest]);
+    client.newest(&topic("release"), vec![message(100), message(200)]);
+    assert_eq!(client.window(), [100, 200]);
+}
+
+#[test]
+fn text_typed_while_a_new_topic_is_sent_stays_in_the_new_topic_draft() {
+    let mut client = starting("launch");
+    client.type_draft(&new_topic_key(), "first post\nnext thought");
+    client.sent(&new_topic_key(), Ok(200));
+    assert_open(&client, "launch");
+    assert_eq!(client.draft(&new_topic_key()), Some("next thought"));
+    assert_eq!(
+        client.acct().new_topic_names.get(&ChannelId(GENERAL)),
+        Some(&"launch".to_owned())
+    );
 }
 
 // Failed fetches
@@ -795,6 +1017,7 @@ fn debug_output_of_the_failures_names_no_topic_or_query() {
             channel_id: ChannelId(2),
         },
         body: "swordfish".to_owned(),
+        to: topic("swordfish"),
     };
     assert!(!format!("{state:?}").contains("swordfish"));
 }

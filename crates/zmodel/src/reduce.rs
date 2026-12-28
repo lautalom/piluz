@@ -772,6 +772,7 @@ pub enum SidebarChange {
     UpsertChannel(ChannelSummary),
     /// Removes the Channel and its Topic list.
     RemoveChannel(ChannelId),
+    UpsertTopicMeta(ChannelId, TopicSummary),
 }
 
 impl fmt::Debug for SidebarChange {
@@ -781,6 +782,11 @@ impl fmt::Debug for SidebarChange {
             Self::RemoveUser(id) => f.debug_tuple("RemoveUser").field(id).finish(),
             Self::UpsertChannel(ch) => f.debug_tuple("UpsertChannel").field(&ch.id).finish(),
             Self::RemoveChannel(id) => f.debug_tuple("RemoveChannel").field(id).finish(),
+            Self::UpsertTopicMeta(channel, topic) => f
+                .debug_tuple("UpsertTopicMeta")
+                .field(channel)
+                .field(&topic.max_message_id)
+                .finish(),
         }
     }
 }
@@ -3260,6 +3266,11 @@ fn send_draft(acct: &mut AccountState, key: DraftKey, fx: &mut Vec<Effect>) {
                 };
                 return;
             }
+            // A Topic that exists keeps its spelling. The message would otherwise come back under
+            // a name that no open window matches.
+            let topic = acct
+                .listed_topic(*channel_id, topic)
+                .map_or(topic, |t| t.name.as_str());
             ConversationKey::channel_topic(*channel_id, topic)
         }
     };
@@ -3269,6 +3280,7 @@ fn send_draft(acct: &mut AccountState, key: DraftKey, fx: &mut Vec<Effect>) {
     acct.send_state = SendState::Sending {
         key: key.clone(),
         body: content.clone(),
+        to: conv.clone(),
     };
     fx.push(Effect::SendMessage {
         account: acct.id.clone(),
@@ -3290,7 +3302,7 @@ fn send_draft(acct: &mut AccountState, key: DraftKey, fx: &mut Vec<Effect>) {
     }
 }
 
-/// Handles [`ModelInput::SendFinished`].
+/// Handles [`ModelInput::SendFinished`]. The first message of a new Topic opens that Topic.
 fn send_finished(
     acct: &mut AccountState,
     key: DraftKey,
@@ -3298,31 +3310,64 @@ fn send_finished(
     fx: &mut Vec<Effect>,
 ) {
     let sent = match &acct.send_state {
-        SendState::Sending { key: sending, body } if *sending == key => Some(body.clone()),
+        SendState::Sending {
+            key: sending,
+            body,
+            to,
+        } if *sending == key => Some((body.clone(), to.clone())),
         // The result of a send this state no longer knows says nothing about another one.
         SendState::Sending { .. } => return,
         SendState::Idle | SendState::Failed { .. } => None,
     };
     match result {
         Err(error) => {
-            if let Some(body) = sent {
+            if let Some((body, _)) = sent {
                 restore_unsent_text(acct, &key, body, fx);
             }
             acct.send_state = SendState::Failed { key, error };
         }
-        Ok(_) => {
+        Ok(id) => {
             // A detached window does not take the new message.
             if acct.detached_from_live
                 && matches!(&key, DraftKey::Conversation(conv) if acct.active_conversation.as_ref() == Some(conv))
             {
                 jump_to_latest(acct, fx);
             }
-            if let Some(body) = sent {
+            if let Some((body, to)) = sent {
                 acct.send_state = SendState::Idle;
+                let new_topic = matches!(key, DraftKey::NewTopic { .. });
                 take_sent_text(acct, key, &body, fx);
+                if new_topic && let ConversationKey::ChannelTopic { channel_id, topic } = to {
+                    open_new_topic(acct, channel_id, topic, id, fx);
+                }
             }
         }
     }
+}
+
+/// Lists and opens the Topic that `id` was sent to from a [`DraftKey::NewTopic`] Draft. The
+/// message's own event may have arrived already or may still come.
+fn open_new_topic(
+    acct: &mut AccountState,
+    channel: ChannelId,
+    topic: String,
+    id: MessageId,
+    fx: &mut Vec<Effect>,
+) {
+    // The event names the Topic as the server stored it.
+    let from_event = acct
+        .topics
+        .get(&channel)
+        .and_then(|topics| topics.iter().find(|t| t.max_message_id == id));
+    let topic = from_event
+        .or_else(|| acct.listed_topic(channel, &topic))
+        .map_or(topic, |t| t.name.clone());
+    acct.note_topic(channel, &topic, id);
+    if let Some(listed) = acct.listed_topic(channel, &topic).cloned() {
+        persist_sidebar(acct, SidebarChange::UpsertTopicMeta(channel, listed), fx);
+    }
+    acct.new_topics_opened += 1;
+    open_conversation(acct, ConversationKey::channel_topic(channel, topic), fx);
 }
 
 /// Puts the text of a refused send back when its Draft was emptied meanwhile, so that it is not
@@ -4524,6 +4569,7 @@ mod tests {
             Some(SendState::Sending {
                 key: key.clone(),
                 body: "hello".to_owned(),
+                to: ConversationKey::direct_message([UserId(1), UserId(5)]),
             })
         );
         let fx = reduce(
@@ -5809,6 +5855,7 @@ mod tests {
         let sending = SendState::Sending {
             key: other,
             body: "x".to_owned(),
+            to: ConversationKey::direct_message([UserId(5)]),
         };
         acct_mut(&mut state).send_state = sending.clone();
         ui(&mut state, UiAction::OpenConversation(release()));

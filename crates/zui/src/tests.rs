@@ -2516,18 +2516,160 @@ mod write {
         }));
         assert_eq!(body(&live.rt), "");
         assert_eq!(live.rt.state.composer.new_topic.text, "");
+        let launch = ConversationKey::channel_topic(ChannelId(9), "launch");
+        assert_eq!(
+            live.rt.state.composer.mode,
+            Some(ComposerMode::Reply(launch.clone()))
+        );
+        assert_eq!(live.rt.state.conversation.key, Some(launch.clone()));
+        assert!(live.rt.find("composer/new-topic-row").is_none());
 
         // Cancel returns to replying, and a Conversation switch resets the mode too.
+        channel_menu_click(&mut live.rt, 9, "new-topic");
         live.rt.click("composer/new-topic-row/leave-new-topic");
         assert_eq!(
             live.rt.state.composer.mode,
-            Some(ComposerMode::Reply(open()))
+            Some(ComposerMode::Reply(launch))
         );
         channel_menu_click(&mut live.rt, 9, "new-topic");
         let dm = ConversationKey::direct_message([super::ME, super::IAGO]);
         live.change(|acct| acct.active_conversation = Some(dm.clone()));
         assert_eq!(live.rt.state.composer.mode, Some(ComposerMode::Reply(dm)));
         assert!(live.rt.find("composer/new-topic-row").is_none());
+    }
+
+    /// Sends "kickoff" as the first message of the Topic `name` in Channel 9.
+    fn send_new_topic(live: &mut Live, channel: ChannelId, name: &str) -> DraftKey {
+        live.rt
+            .state
+            .enter_new_topic(channel, "a channel".to_owned());
+        live.rt.state.composer.new_topic.replace_text(name);
+        live.rt.state.composer.body.replace_text("kickoff");
+        live.rt.state.submit_draft();
+        live.apply_actions();
+        assert!(live.app.accounts[0].send_state.is_sending());
+        DraftKey::NewTopic {
+            channel_id: channel,
+        }
+    }
+
+    fn finish_send(live: &mut Live, key: DraftKey, result: Result<u64, &str>) {
+        live.input(ModelInput::SendFinished(SendFinished {
+            account: account(),
+            key,
+            result: result.map(MessageId).map_err(str::to_owned),
+        }));
+    }
+
+    #[test]
+    fn a_new_topic_that_was_open_already_still_leaves_new_topic_mode() {
+        let mut live = Live::new(demo_app_state());
+        for id in [501, 502] {
+            let key = send_new_topic(&mut live, GENERAL, "m1 DEMO");
+            finish_send(&mut live, key, Ok(id));
+            assert_eq!(
+                live.rt.state.composer.mode,
+                Some(ComposerMode::Reply(open()))
+            );
+            assert_eq!(live.rt.state.conversation.key, Some(open()));
+            assert_eq!(body(&live.rt), "");
+            assert!(live.rt.find("composer/new-topic-row").is_none());
+        }
+
+        // Only a send does that: the next sync leaves a new Topic alone.
+        live.rt.state.enter_new_topic(GENERAL, "general".to_owned());
+        live.sync();
+        assert!(matches!(
+            live.rt.state.composer.mode,
+            Some(ComposerMode::NewTopic { .. })
+        ));
+    }
+
+    #[test]
+    fn a_refused_new_topic_keeps_its_mode_and_text() {
+        let mut live = Live::new(demo_app_state());
+        let key = send_new_topic(&mut live, ChannelId(9), "launch");
+        live.rt.state.composer.body.replace_text("");
+        live.rt.state.collect_composer_edits();
+        live.apply_actions();
+        finish_send(&mut live, key.clone(), Err("Rate limited"));
+        assert!(matches!(
+            live.rt.state.composer.mode,
+            Some(ComposerMode::NewTopic { .. })
+        ));
+        assert_eq!(live.rt.state.conversation.key, Some(open()));
+        assert_eq!(body(&live.rt), "kickoff");
+        assert_eq!(live.rt.state.composer.new_topic.text, "launch");
+
+        live.rt.click("composer/send-error/retry");
+        assert_eq!(live.apply_actions(), [UiAction::RetrySend(key)]);
+        assert!(live.app.accounts[0].send_state.is_sending());
+    }
+
+    #[test]
+    fn a_new_topic_expands_its_collapsed_channel_and_is_highlighted() {
+        let mut live = Live::new(demo_app_state());
+        live.rt.click("channel-9/header/toggle");
+        live.rt.click("channel-3/header/toggle");
+        let collapsed = |live: &Live, id| {
+            let v = &live.rt.state;
+            v.is_channel_collapsed(&account(), ChannelId(id))
+        };
+        assert!(collapsed(&live, 9) && collapsed(&live, 3));
+        let key = send_new_topic(&mut live, ChannelId(9), "launch");
+        assert!(collapsed(&live, 9), "not before it is sent");
+        finish_send(&mut live, key, Ok(501));
+        assert!(!collapsed(&live, 9) && collapsed(&live, 3));
+
+        let channels = &live.rt.state.sidebar.channels;
+        let Some(design) = channels.iter().find(|c| c.id == ChannelId(9)) else {
+            panic!("no Channel 9");
+        };
+        assert!(design.expanded);
+        let shown: Vec<_> = design
+            .topics
+            .iter()
+            .map(|t| (t.name.as_str(), t.active))
+            .collect();
+        assert_eq!(shown.first(), Some(&("launch", true)));
+        assert_eq!(shown.iter().filter(|(_, active)| *active).count(), 1);
+        assert_eq!(
+            live.text("channel-9/topic-0/name").as_deref(),
+            Some("launch")
+        );
+
+        // The user can collapse it again.
+        live.rt.click("channel-9/header/toggle");
+        live.sync();
+        assert!(collapsed(&live, 9));
+    }
+
+    #[test]
+    fn a_topic_started_in_another_organization_expands_its_channel_there() {
+        let mut app = demo_app_state();
+        let mut other = app.accounts[0].clone();
+        other.id = AccountId("other".to_owned());
+        app.accounts.push(other);
+        let mut live = Live::new(app);
+        let key = send_new_topic(&mut live, ChannelId(9), "launch");
+        live.rt
+            .state
+            .collapsed_channels
+            .insert(account(), [ChannelId(9)].into());
+        live.app.active_account = Some(AccountId("other".to_owned()));
+        live.sync();
+        live.rt
+            .state
+            .enter_new_topic(ChannelId(9), "design".to_owned());
+        finish_send(&mut live, key, Ok(501));
+        assert!(!live.rt.state.is_channel_collapsed(&account(), ChannelId(9)));
+        assert!(
+            matches!(
+                live.rt.state.composer.mode,
+                Some(ComposerMode::NewTopic { .. })
+            ),
+            "this Organization's composer is another one"
+        );
     }
 
     #[test]
@@ -2826,6 +2968,7 @@ mod write {
         app.accounts[0].send_state = SendState::Sending {
             key: open_key(),
             body: "sent".to_owned(),
+            to: open(),
         };
         view.sync_composer_from_app_state(&app);
         assert_eq!(view.composer.body.text, "loaded");

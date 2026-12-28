@@ -337,6 +337,7 @@ fn the_text_of_a_running_send_never_reaches_the_log() {
             channel_id: ChannelId(3),
         },
         body: BODY.to_owned(),
+        to: ConversationKey::channel_topic(ChannelId(3), "swordfish topic"),
     };
     let mut acct = AccountState::new(AccountId("acct-1".to_owned()), "https://zune.test");
     acct.send_state = send_state.clone();
@@ -344,6 +345,7 @@ fn the_text_of_a_running_send_never_reaches_the_log() {
     // The type itself must not print the text; the log scrubber is a second layer.
     assert_clean(&format!("{send_state:?}"), &forbidden);
     assert_clean(&format!("{send_state:#?}"), &forbidden);
+    assert_clean(&format!("{send_state:?} {send_state:#?}"), &["swordfish"]);
     assert_clean(&format!("{acct:?}"), &forbidden);
 
     let out = capture(|| {
