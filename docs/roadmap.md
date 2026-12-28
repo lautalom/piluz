@@ -93,6 +93,14 @@ Each milestone ends with a runnable demo, full local test results, binary size r
 
 Missing any budget fails the milestone until the owning crate delivers a profile, root cause, and fix.
 
+## Next wave
+
+Queued ahead of the remaining desired features below:
+
+- **Logged-in one-click auto-update with live progress and restart-in-place**: show update availability only once signed in, start download and apply from a single click with dynamic loading/progress feedback, and persist the active Account, view/Conversation, and scroll or selected-message position so the restarted app reopens in the same place.
+- **Incremental recent-activity DM loading and typo-tolerant DM search**: load and display Direct Messages incrementally by recent activity instead of loading all DMs upfront, and support searching DMs (in both the DM Inbox and the DM picker) with typo-tolerant close-match ranking alongside accent folding.
+- **Immediate `?` keybindings overlay with `q` / `Escape` close**: ensure pressing `?` outside text inputs opens the keybindings reference immediately across keyboard layouts, and wire both `q` and `Escape` to close it.
+
 ## Desired features
 
 Features intentionally left out of the initial milestones, tracked here for later work:
