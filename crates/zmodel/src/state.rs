@@ -1907,7 +1907,8 @@ impl AccountState {
     }
 
     /// Those of `wanted` whose preview is still to be read, with the newest message each is known
-    /// to have. The cache can hold a newer one that was deleted since. Each is returned only once.
+    /// to have. The cache can hold a newer one that was deleted since. Each is returned only once,
+    /// unless [`AccountState::put_back_deferred_dm_previews`] returns it.
     pub fn take_deferred_dm_previews(
         &mut self,
         wanted: &[&ConversationKey],
@@ -1926,6 +1927,11 @@ impl AccountState {
             .filter(|d| d.preview.is_none() && taken.contains(&d.key))
             .map(|d| (d.key.clone(), d.max_message_id))
             .collect()
+    }
+
+    pub fn put_back_deferred_dm_previews(&mut self, unread: Vec<(ConversationKey, MessageId)>) {
+        self.deferred_dm_previews
+            .extend(unread.into_iter().map(|(key, _)| key));
     }
 
     /// Shows the previews read for [`AccountState::take_deferred_dm_previews`]. A preview that is

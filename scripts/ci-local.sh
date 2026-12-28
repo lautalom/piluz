@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the same checks as .github/workflows/ci.yml on this machine.
+# Runs the checks of .github/workflows/ci.yml on this machine, without release builds or packaging.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -15,6 +15,26 @@ python3 scripts/check_site.py
 
 echo "== shell syntax"
 bash -n scripts/*.sh
+
+echo "== workflow YAML"
+if python3 -c 'import yaml' 2>/dev/null; then
+    python3 -c '
+import glob, yaml
+for path in sorted(glob.glob(".github/workflows/*.yml")):
+    with open(path, encoding="utf-8") as fh:
+        yaml.safe_load(fh)
+    print(f"yaml ok: {path}")
+'
+else
+    echo "SKIPPED: python3 has no yaml module (PyYAML)" >&2
+fi
+
+echo "== AppStream metainfo"
+if command -v appstreamcli >/dev/null; then
+    appstreamcli validate --no-net packaging/linux/app.piluz.client.metainfo.xml
+else
+    echo "SKIPPED: appstreamcli is not installed" >&2
+fi
 
 echo "== lockfile metadata"
 cargo metadata --locked --format-version 1 >/dev/null

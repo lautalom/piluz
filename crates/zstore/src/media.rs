@@ -95,7 +95,7 @@ impl MediaCache {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let prev_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        private::write_atomic_no_sync(&path, bytes)?;
+        private::write_atomic(&path, bytes)?;
         let total = match *guard {
             Some(current) => current
                 .saturating_sub(prev_len)

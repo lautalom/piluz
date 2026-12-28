@@ -3,3 +3,7 @@
 [[profile.default.overrides]]
 filter = 'package(zstore) & test(=store::tests::dropping_or_flushing_the_store_gives_up_a_queued_prune)'
 threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+filter = 'binary(=m1_flow) & test(=m1_login_sync_media_and_offline_cold_start)'
+threads-required = "num-test-threads"

@@ -10,6 +10,7 @@ use zmodel::{
 use crate::a11y_tests::UPDATE_INSTALLS;
 use crate::all_org_search_tests::{noted_views, searched_view};
 use crate::composer::EMOJI_PICKER_MIN_HEIGHT;
+use crate::shortcuts::SHORTCUTS;
 use crate::tests::{frames, tap};
 use crate::{
     EMOJI_PICKER_LIMIT, EmojiPickerTarget, PiluzViewState, SignInPrompt, SignInReason,
@@ -661,6 +662,33 @@ fn the_sidebar_takes_turns_with_the_conversation_in_a_tiled_window() {
     assert!(rt.find("panes/sidebar").is_none());
     rt.click("toggle-sidebar");
     assert!(rt.find("panes/sidebar").is_some() && rt.find("panes/conversation").is_some());
+}
+
+#[test]
+fn the_shortcuts_help_scrolls_inside_short_and_tiled_windows_in_every_locale() {
+    for size in [SHORT, TILED] {
+        let window = [0.0, 0.0, size.0, size.1];
+        for locale in supported_locales() {
+            let mut v = busy_header(locale);
+            v.show_shortcuts_help = true;
+            let mut rt = sized(v, size);
+            let what = format!("{size:?} {locale}");
+            let card = element(&rt, "shortcuts-help").rect;
+            assert!(within(card, window), "{what}: {card:?} in {window:?}");
+            let body = element(&rt, "shortcuts-help/shortcuts-body").rect;
+            assert!(within(body, card), "{what}: {body:?} in {card:?}");
+            let close = element(&rt, "shortcuts-help/header/close").rect;
+            assert!(within(close, card), "{what}: {close:?} in {card:?}");
+            assert_audit_clean(&rt, &what);
+
+            let last = format!("shortcut-{}", SHORTCUTS.len() - 1);
+            rt.wheel(body[0] + body[2] / 2.0, body[1] + body[3] / 2.0, -2_000.0);
+            settle(&mut rt);
+            let last = element(&rt, &last).rect;
+            assert!(within(last, body), "{what}: {last:?} in {body:?}");
+            assert_eq!(element(&rt, "shortcuts-help/header/close").rect, close);
+        }
+    }
 }
 
 #[test]

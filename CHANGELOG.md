@@ -6,6 +6,7 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ### Added
 
+- `q` closes the keyboard shortcuts help, as Escape and `?` do, and the help lists it.
 - The search in the Inbox and in "New direct message" finds names with one or two typos (`gacria` finds "García") and with their words in another order. Names that contain the search still come first. Searches of 1 or 2 characters and words with a digit have to match exactly.
 - Open an Organization in its own window with the button beside its name in the Organization switcher. The windows stay live next to each other. Pressing the button again, or following a notification or a `piluz://` link to that Organization, brings its window forward. Closing it keeps the Organization connected, and closing the main window quits Piluz.
 - "Show more" in the Inbox.
@@ -23,6 +24,7 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ### Changed
 
+- Enter adds a line in the message field, and Ctrl+Enter (Cmd+Enter on macOS) sends. Before, Enter sent the message. On macOS, Ctrl+Enter does not send. Enter still accepts a suggestion when autocomplete is open, and still saves in the edit box.
 - Sending the first message of a new Topic opens that Topic with the message in it, expands its Channel in the sidebar, and leaves the composer ready for a reply. Before, the previous Conversation stayed open. If the send fails, the previous Conversation and the text stay, as before.
 - A new Topic whose name differs from an existing one in case only goes to the existing Topic, under its name.
 - The filter in the sidebar searches all loaded Topics of a Channel instead of the 50 newest. It also finds names with one or two typos, after the other matches, and with their words in another order.
@@ -35,6 +37,17 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 ### Fixed
 
 - Typeset math again after leaving a view with math and coming back to one. Every formula stayed as TeX from then on, until a restart.
+- Piluz notices when the server was upgraded and registers again to pick up the change. Before, it kept the old server's capabilities until the next start.
+- Links with a backslash in the query or fragment, such as regex101 links, open again on macOS and Linux.
+- Clearing a Topic's Visibility Policy no longer comes undone in the local cache when the Topic name differs in case.
+- Direct Message previews that could not be read from the cache are tried again instead of staying empty.
+- One invalid value for a pane width or the language in `settings.json` no longer resets every other setting. Only that setting goes back to its default, and the log says which one.
+- An image downloaded just before a power loss no longer stays "Image unavailable" after a restart.
+- The keyboard shortcuts help fits in short windows and scrolls.
+- `q` closes the keyboard shortcuts help with Caps Lock on.
+- Settings no longer keeps showing a file picker error after a later change of the profile picture.
+- Searching for a person by a Korean, Chinese or Japanese name no longer finds people whose name differs by a character.
+- Return in the Direct Message search opens the person whose name matches, not a Direct Message that only mentions the text.
 
 ## [0.3.1] - 2026-12-27
 

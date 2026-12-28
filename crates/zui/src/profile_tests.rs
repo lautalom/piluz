@@ -142,6 +142,37 @@ fn a_file_picker_that_cannot_open_says_so_until_the_next_try() {
 }
 
 #[test]
+fn the_picture_error_is_about_whatever_happened_last() {
+    let mut app = app();
+    let mut rt = sized(settings(&app), SHORT);
+    let mut update = |rt: &mut Window, state: AvatarUpdateState| {
+        app.accounts[0].avatar_update_state = state;
+        rt.update(|s, _| s.sync_from_app_state(&app));
+        settle(rt);
+        error(rt)
+    };
+    let refuse_picker = |rt: &mut Window| {
+        click(rt, CHANGE);
+        rt.refuse_file_dialog("no portal");
+        settle(rt);
+        error(rt)
+    };
+    let no_picker = Some("Could not open the file picker.".to_owned());
+    let too_large = || AvatarUpdateState::Failed(AvatarError::TooLarge);
+
+    assert_eq!(refuse_picker(&mut rt), no_picker);
+    assert_eq!(update(&mut rt, AvatarUpdateState::Idle), no_picker);
+    assert_eq!(update(&mut rt, AvatarUpdateState::Updating), None);
+    let failed = update(&mut rt, too_large());
+    assert!(failed.is_some() && failed != no_picker, "{failed:?}");
+
+    assert_eq!(refuse_picker(&mut rt), no_picker);
+    assert_eq!(update(&mut rt, too_large()), no_picker);
+    assert_eq!(update(&mut rt, AvatarUpdateState::Updating), None);
+    assert_eq!(update(&mut rt, AvatarUpdateState::Idle), None);
+}
+
+#[test]
 fn only_an_uploaded_picture_can_be_removed() {
     let mut app = app();
     let mut rt = sized(settings(&app), SHORT);

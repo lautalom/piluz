@@ -52,6 +52,10 @@ impl fmt::Debug for ProfileView {
 
 impl PiluzViewState {
     pub(crate) fn project_profile(&mut self, acct: &AccountState) -> ProfileView {
+        let shown = self.profile.as_ref().map(|p| &p.update);
+        if shown.is_some_and(|update| *update != acct.avatar_update_state) {
+            self.picture_picker_failed = false;
+        }
         let tr = self.tr();
         let me = acct.user_id;
         ProfileView {
