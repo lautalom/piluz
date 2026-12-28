@@ -147,6 +147,13 @@ impl Bench {
         self.act(UiAction::SearchAllOrganizations(query.to_owned()));
     }
 
+    fn search_while_the_servers_are_slow(&mut self, query: &str) {
+        for org in &self.orgs {
+            org.server.push_fault_for_message_search(Fault::Delay(LATE));
+        }
+        self.search(query);
+    }
+
     fn wait(&mut self, what: &str, done: impl Fn(&AppHost) -> bool) -> TestResult {
         wait(&mut self.host, what, done)
     }
@@ -244,7 +251,7 @@ fn every_server_is_asked_for_its_own_channel_and_user() -> TestResult {
         post(server, ids.yan, ids.planning, "roadmap", "walrus");
         post(server, ids.zoe, ids.lounge, "roadmap", "walrus");
     })?;
-    b.search("channel:planning sender:\"zoe quill\" walrus");
+    b.search_while_the_servers_are_slow("channel:planning sender:\"zoe quill\" walrus");
     assert!(b.hits()?.is_empty(), "no cache has a message yet");
     assert!(active(&b.host)?.feed_loading);
     b.wait_servers([ServerSearch::Done; 2])?;
@@ -290,7 +297,7 @@ fn server_results_join_the_cached_ones_without_repeating_them() -> TestResult {
     for (org, id) in recent.into_iter().enumerate() {
         b.wait_cached(org, id)?;
     }
-    b.search("walrus");
+    b.search_while_the_servers_are_slow("walrus");
     let cached = b.sorted_hits()?;
     assert_eq!(cached, [(0, recent[0]), (1, recent[1])], "shown at once");
 
