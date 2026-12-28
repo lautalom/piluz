@@ -697,36 +697,44 @@ mod tests {
     fn unmatched_end_tags_in_a_discarded_subtree_are_linear() {
         use std::time::{Duration, Instant};
 
+        const TAGS: usize = 20_000;
+        const TIMES_MORE_TAGS: usize = 4;
+        const SLOWDOWN_BELOW_QUADRATIC: u32 = 10;
+
         let wrappers = "<span>".repeat(MAX_DEPTH + 1);
-        // With a linear search per end tag, each of these needs 10^8 or more comparisons.
-        let starts = "<i>".repeat(20_000);
-        let ends = "</u>".repeat(20_000);
-        for (name, html) in [
-            (
-                "no such element",
-                format!("{wrappers}<svg>{starts}{ends}LEAK"),
-            ),
-            (
-                "no such element, preview wrapper",
-                format!("{wrappers}<b class=\"message_inline_ref\">{starts}{ends}LEAK"),
-            ),
-            (
-                "element outside a barrier",
-                format!("{wrappers}<b class=\"message_inline_ref\"><u><svg>{starts}{ends}LEAK"),
-            ),
-        ] {
-            assert!(html.len() > 100_000);
-            // The best of three, so a busy test machine does not fail the check.
+        let best_of_three = |html: &str, name: &str| {
             let mut best = Duration::MAX;
             for _ in 0..3 {
                 let started = Instant::now();
-                let nodes = parse(&html);
+                let nodes = parse(html);
                 best = best.min(started.elapsed());
                 let mut text = String::new();
                 collect_text(&nodes, &mut text);
                 assert_eq!(text, "", "{name}");
             }
-            assert!(best < Duration::from_millis(250), "{name}: {best:?}");
+            best
+        };
+        for (name, opening) in [
+            ("no such element", "<svg>"),
+            (
+                "no such element, preview wrapper",
+                "<b class=\"message_inline_ref\">",
+            ),
+            (
+                "element outside a barrier",
+                "<b class=\"message_inline_ref\"><u><svg>",
+            ),
+        ] {
+            let html = |tags: usize| {
+                let (starts, ends) = ("<i>".repeat(tags), "</u>".repeat(tags));
+                format!("{wrappers}{opening}{starts}{ends}LEAK")
+            };
+            let few = best_of_three(&html(TAGS), name);
+            let many = best_of_three(&html(TAGS * TIMES_MORE_TAGS), name);
+            assert!(
+                many < few * SLOWDOWN_BELOW_QUADRATIC,
+                "{name}: {few:?} for {TAGS} tags, {many:?} for {TIMES_MORE_TAGS} times as many"
+            );
         }
     }
 

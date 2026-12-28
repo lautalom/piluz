@@ -735,12 +735,12 @@ async fn check_flags_a_fixture_that_does_not_match_zapi_types() -> TestResult {
 #[tokio::test]
 async fn shutdown_refuses_new_connections() -> TestResult {
     let s = server(FEATURE_LEVEL_13_5).await?;
-    let url = s.url();
-    let c = ZulipClient::anonymous(url)?;
-    c.server_settings().await?;
+    let addr = s.addr();
+    ZulipClient::anonymous(s.url())?.server_settings().await?;
     s.shutdown().await;
-    let err = c.server_settings().await.err();
-    assert!(matches!(err, Some(ApiError::Connect(_))), "got {err:?}");
+    let refused = tokio::net::TcpStream::connect(addr).await.err();
+    let kind = refused.map(|e| e.kind());
+    assert_eq!(kind, Some(std::io::ErrorKind::ConnectionRefused));
     Ok(())
 }
 
