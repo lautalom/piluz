@@ -558,7 +558,9 @@ fn help_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     let close = match &ev.key {
         Key::Escape => true,
-        Key::Text(t) => t == "?" || (t == "q" && !has_command_mods(ev)),
+        Key::Text(t) => {
+            t == "?" || (matches!(t.as_str(), "q" | "Q") && !ev.mods.shift && !has_command_mods(ev))
+        }
         _ => false,
     };
     if close {
