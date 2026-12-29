@@ -25,6 +25,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.scope.outputs.rust }}
+      test_shards: ${{ steps.scope.outputs.test_shards }}
       release_matrix: ${{ steps.scope.outputs.release_matrix }}
     steps:
       - name: Determine which Rust jobs are required
@@ -34,6 +35,7 @@ jobs:
         run: |
           set -euo pipefail
           rust=true
+          ui=true
           release_all_os=true
           if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
             # A renamed file counts under both its old and its new path.
@@ -41,8 +43,14 @@ jobs:
               if [[ -n "$changed" ]]; then
                 non_doc_or_site="$(printf '%s\n' "$changed" | grep -vE '^(site/|docs/|[^/]+\.md$)' || true)"
                 packaging="$(printf '%s\n' "$changed" | grep -E '^(packaging/|scripts/package-|crates/app/build\.rs$|crates/app/src/update_channel\.rs$|\.github/workflows/release\.yml$|Cargo\.toml$|Cargo\.lock$|\.cargo/config\.toml$|rust-toolchain\.toml$|LICENSE$|THIRD_PARTY_NOTICES\.md$)' || true)"
+                # `zui` never reaches these crates (enforced by the dependency DAG check in `checks`).
+                # Fail open: any path outside this allowlist still runs the `ui` shard.
+                affects_ui="$(printf '%s\n' "$changed" | grep -vE '^(site/|docs/|[^/]+\.md$|crates/(zapi|zstore|zsync|zplatform|app)/|tools/|tests/|packaging/|scripts/)' || true)"
                 if [[ -z "$non_doc_or_site" && -z "$packaging" ]]; then
                   rust=false
+                  ui=false
+                elif [[ -z "$affects_ui" ]]; then
+                  ui=false
                 fi
                 if [[ -z "$packaging" ]]; then
                   release_all_os=false
@@ -52,13 +60,19 @@ jobs:
               echo "could not list changed files; running the Rust jobs" >&2
             fi
           fi
+          test_shards='["core"]'
+          if [[ "$ui" == true ]]; then
+            test_shards='["ui","core"]'
+          fi
           release_matrix='["ubuntu-latest"]'
           if [[ "$release_all_os" == true ]]; then
             release_matrix='["ubuntu-latest","macos-latest","windows-latest"]'
           fi
           echo "rust=$rust" >>"$GITHUB_OUTPUT"
+          echo "test_shards=$test_shards" >>"$GITHUB_OUTPUT"
           echo "release_matrix=$release_matrix" >>"$GITHUB_OUTPUT"
           echo "rust jobs required: $rust"
+          echo "test shards: $test_shards"
           echo "release matrix: $release_matrix"
 
   checks:
@@ -128,7 +142,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         # Split at the DAG boundary: `zui` never builds SQLite, tokio, reqwest, zsync or app.
-        shard: [ui, core]
+        shard: ${{ fromJSON(needs.scope.outputs.test_shards) }}
     # On Windows the default is pwsh, which only reports the exit code of a step's last command.
     defaults:
       run:
@@ -138,14 +152,24 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install Linux libraries and mold
+      # Runs in the background while Rust, nextest and rust-cache set up; waited for before Cargo runs.
+      - name: Start installing Linux libraries and mold
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -o Acquire::Languages=none
-          sudo apt-get install -y --no-install-recommends libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers mold
           # Set before rust-cache, which keys on RUSTFLAGS. Linux only: on Windows, RUSTFLAGS would
           # replace the crt-static flag in .cargo/config.toml.
           echo 'RUSTFLAGS=-C link-arg=-fuse-ld=mold' >>"$GITHUB_ENV"
+          (
+            set +e
+            update() {
+              sudo apt-get update -o Acquire::Languages=none \
+                -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+                -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
+            }
+            { update || { sleep 5 && update; }; } &&
+              sudo apt-get install -y --no-install-recommends libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers mold
+            echo "$?" >"$RUNNER_TEMP/apt-status"
+          ) >"$RUNNER_TEMP/apt.log" 2>&1 < /dev/null &
 
       # The linker variable leaves the rustflags in .cargo/config.toml in effect.
       - name: Use lld-link (Windows)
@@ -170,11 +194,23 @@ jobs:
           tool: nextest
 
       # Both shards restore one cache, the key `main` already has; only `core`, which builds
-      # nearly every dependency, saves it.
+      # nearly every dependency, saves it. Hash the Cargo manifests into `key` so feature-only
+      # changes (which can leave Cargo.lock untouched, as PR #49's `layer-effects` did) never
+      # silently reuse stale compiled crates.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: "test"
+          key: ${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'tools/*/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml') }}
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 'core' }}
+
+      - name: Finish installing Linux libraries and mold
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: |
+          for _ in $(seq 280); do test -s "$RUNNER_TEMP/apt-status" && break; sleep 1; done
+          cat "$RUNNER_TEMP/apt.log"
+          test -s "$RUNNER_TEMP/apt-status" || { echo "::error::apt did not finish in 280s" >&2; exit 1; }
+          exit "$(cat "$RUNNER_TEMP/apt-status")"
 
       # Run Clippy in `core`, which shares the main `test` cache and finishes faster than `ui`.
       - name: Clippy
@@ -226,21 +262,31 @@ jobs:
         shell: bash
     env:
       CARGO_INCREMENTAL: 0
-      # Faster than the fat LTO and single codegen unit of [profile.release], which release.yml
-      # keeps for tagged builds. Set for pushes to main too, so they fill the cache PRs restore.
-      CARGO_PROFILE_RELEASE_LTO: thin
+      # Skip LTO and use 16 codegen units in CI so PRs and main verify the release build quickly.
+      # release.yml keeps [profile.release]'s fat LTO and single codegen unit for tagged builds.
+      CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install Linux libraries and mold
+      # Runs in the background while Rust and rust-cache set up; waited for before Cargo runs.
+      - name: Start installing Linux libraries and mold
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -o Acquire::Languages=none
-          sudo apt-get install -y --no-install-recommends libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers mold
           # Set before rust-cache, which keys on RUSTFLAGS. Linux only: on Windows, RUSTFLAGS would
           # replace the crt-static flag in .cargo/config.toml.
           echo 'RUSTFLAGS=-C link-arg=-fuse-ld=mold' >>"$GITHUB_ENV"
+          (
+            set +e
+            update() {
+              sudo apt-get update -o Acquire::Languages=none \
+                -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+                -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
+            }
+            { update || { sleep 5 && update; }; } &&
+              sudo apt-get install -y --no-install-recommends libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers mold
+            echo "$?" >"$RUNNER_TEMP/apt-status"
+          ) >"$RUNNER_TEMP/apt.log" 2>&1 < /dev/null &
 
       # The linker variable leaves the rustflags in .cargo/config.toml in effect.
       - name: Use lld-link (Windows)
@@ -259,10 +305,23 @@ jobs:
         with:
           toolchain: 1.99.1
 
+      # Hash the Cargo manifests into `key` so feature-only changes (which can leave
+      # Cargo.lock untouched, as PR #49's `layer-effects` did) never silently reuse stale
+      # compiled crates.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: "release"
+          key: ${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'tools/*/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml') }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Finish installing Linux libraries and mold
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: |
+          for _ in $(seq 280); do test -s "$RUNNER_TEMP/apt-status" && break; sleep 1; done
+          cat "$RUNNER_TEMP/apt.log"
+          test -s "$RUNNER_TEMP/apt-status" || { echo "::error::apt did not finish in 280s" >&2; exit 1; }
+          exit "$(cat "$RUNNER_TEMP/apt-status")"
 
       - name: Release build and binary size
         run: |
