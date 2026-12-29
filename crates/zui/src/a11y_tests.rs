@@ -10,6 +10,7 @@ use zmodel::{
     ActiveView, AppState, ConnectionState, DraftKey, DraftText, EditMessageState, MessageId,
     MessageView, SendState, UploadState,
 };
+use zmodel::{ChannelId, ConversationKey};
 
 use crate::settings::SettingsSection;
 use crate::tests::{frames, runtime};
@@ -391,7 +392,14 @@ fn daily_view(view: ActiveView) -> PiluzViewState {
     let acct = &mut app.accounts[0];
     let messages: Vec<MessageView> = acct.messages.iter().cloned().collect();
     let search = matches!(view, ActiveView::Search { .. });
-    let unread = matches!(view, ActiveView::Unread);
+    let unread = matches!(view, ActiveView::Unread | ActiveView::Drafts);
+    acct.drafts.insert(
+        DraftKey::Conversation(ConversationKey::channel_topic(
+            ChannelId(9),
+            "rollback plan",
+        )),
+        DraftText("The first line of a Draft".to_owned()),
+    );
     acct.set_active_view(Some(view));
     if !unread {
         acct.feed_messages = messages;
@@ -435,6 +443,7 @@ fn daily_driver_views_pass_the_audit() {
     assert_clean("demo_daily_driver", PiluzViewState::demo_daily_driver());
     for view in [
         ActiveView::Unread,
+        ActiveView::Drafts,
         ActiveView::Mentions,
         ActiveView::Starred,
         ActiveView::CombinedFeed,

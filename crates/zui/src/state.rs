@@ -8,8 +8,9 @@ use rune::{Pixels, TextEdit, VisibleRows};
 use rune_i18n::TimeZone;
 use zmodel::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionState, ConversationKey,
-    DmPreview, MessageId, MessageView, OutboxError, OutboxState, PresenceStatus, UiAction, UserId,
-    VisibilityPolicy, WidgetView, parse_search_query,
+    DmPreview, DraftKey, MessageId, MessageView, OutboxError, OutboxState, PresenceStatus,
+    RedactedDraftKey, UiAction, UserId, VisibilityPolicy, WidgetView, dm_preview_snippet,
+    parse_search_query,
 };
 use zrender::{Block, Inline, RenderDoc};
 
@@ -280,6 +281,23 @@ impl fmt::Debug for UnreadRow {
             .field("unread", &self.unread)
             .field("has_mention", &self.has_mention)
             .field("has_wildcard_mention", &self.has_wildcard_mention)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct DraftRow {
+    pub key: DraftKey,
+    pub label: String,
+    pub snippet: String,
+}
+
+impl fmt::Debug for DraftRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DraftRow")
+            .field("key", &RedactedDraftKey(&self.key))
+            .field("label_len", &self.label.len())
+            .field("snippet_len", &self.snippet.len())
             .finish()
     }
 }
@@ -1129,6 +1147,7 @@ pub struct PiluzViewState {
     pub active_view: Option<ActiveView>,
     /// Unread Conversations for the Unread view, newest unread first.
     pub unread_rows: Vec<UnreadRow>,
+    pub draft_rows: Vec<DraftRow>,
     /// Decoded Organization logos. `app` keeps them, for inactive Accounts too, so they are
     /// neither counted against [`MEDIA_BYTE_CAP`] nor dropped with the images in `media`.
     pub org_icons: BTreeMap<AccountId, Pixels>,
@@ -1347,6 +1366,7 @@ impl Default for PiluzViewState {
             pending_uploads: Vec::new(),
             active_view: None,
             unread_rows: Vec::new(),
+            draft_rows: Vec::new(),
             org_icons: BTreeMap::new(),
             dm_inbox_search: TextEdit::default(),
             dm_inbox_unread_only: false,
@@ -1462,6 +1482,7 @@ impl fmt::Debug for DebugActiveView<'_> {
                 .finish(),
             ActiveView::CombinedFeed => f.write_str("CombinedFeed"),
             ActiveView::Unread => f.write_str("Unread"),
+            ActiveView::Drafts => f.write_str("Drafts"),
             ActiveView::Starred => f.write_str("Starred"),
             ActiveView::Mentions => f.write_str("Mentions"),
         }
@@ -1507,6 +1528,7 @@ impl fmt::Debug for PiluzViewState {
                 &self.active_view.as_ref().map(DebugActiveView),
             )
             .field("unread_rows", &self.unread_rows)
+            .field("draft_rows", &self.draft_rows)
             .field("people", &self.sidebar.people.len())
             .field("org_icons", &self.org_icons.len())
             .field("dm_inbox_search_len", &self.dm_inbox_search.text.len())
@@ -2257,6 +2279,7 @@ impl PiluzViewState {
             self.active_view,
             Some(
                 ActiveView::Unread
+                    | ActiveView::Drafts
                     | ActiveView::Inbox { selected: None }
                     | ActiveView::Starred
                     | ActiveView::Mentions
@@ -3126,14 +3149,17 @@ pub(crate) fn display_topic(tr: Tr, topic: &str) -> &str {
 fn conversation_label(acct: &AccountState, tr: Tr, key: &ConversationKey) -> String {
     match key {
         ConversationKey::ChannelTopic { channel_id, topic } => {
-            let channel = acct
-                .channels
-                .get(channel_id)
-                .map_or(t!(tr, "people.unknown_channel"), |c| c.name.as_str());
-            format!("#{channel} › {}", display_topic(tr, topic))
+            let channel = channel_label(acct, tr, *channel_id);
+            format!("{channel} › {}", display_topic(tr, topic))
         }
         ConversationKey::DirectMessage(users) => dm_label(acct, tr, users),
     }
+}
+
+fn channel_label(acct: &AccountState, tr: Tr, id: ChannelId) -> String {
+    let channel = acct.channels.get(&id);
+    let name = channel.map_or(t!(tr, "people.unknown_channel"), |c| c.name.as_str());
+    format!("#{name}")
 }
 
 const REACTOR_NAMES_SHOWN: usize = 20;
@@ -3321,6 +3347,7 @@ pub(crate) fn view_title(tr: Tr, view: &ActiveView) -> &'static str {
     match view {
         ActiveView::Inbox { .. } => t!(tr, "view.inbox"),
         ActiveView::Unread => t!(tr, "view.unread"),
+        ActiveView::Drafts => t!(tr, "view.drafts"),
         ActiveView::CombinedFeed => t!(tr, "view.feed"),
         ActiveView::Starred => t!(tr, "view.starred_title"),
         ActiveView::Mentions => t!(tr, "view.mentions"),
@@ -3333,7 +3360,9 @@ pub(crate) fn view_title(tr: Tr, view: &ActiveView) -> &'static str {
 
 fn project_conversation(app: &AppState, acct: &AccountState, tr: Tr) -> ConversationView {
     match &acct.active_view {
-        Some(view @ (ActiveView::Unread | ActiveView::Inbox { selected: None })) => {
+        Some(
+            view @ (ActiveView::Unread | ActiveView::Drafts | ActiveView::Inbox { selected: None }),
+        ) => {
             return ConversationView {
                 title: view_title(tr, view).to_owned(),
                 ..ConversationView::default()
@@ -3463,6 +3492,25 @@ fn project_unread(acct: &AccountState, tr: Tr) -> Vec<UnreadRow> {
             unread: e.unread_count,
             has_mention: e.has_mention,
             has_wildcard_mention: e.has_wildcard_mention,
+        })
+        .collect()
+}
+
+pub(crate) fn project_drafts(acct: &AccountState, tr: Tr) -> Vec<DraftRow> {
+    acct.drafts
+        .iter()
+        .filter(|(_, text)| !text.0.trim().is_empty())
+        .map(|(key, text)| DraftRow {
+            key: key.clone(),
+            label: match key {
+                DraftKey::Conversation(conv) => conversation_label(acct, tr, conv),
+                DraftKey::NewTopic { channel_id } => {
+                    let named = acct.new_topic_names.get(channel_id);
+                    let topic = named.map_or(t!(tr, "sidebar.new_topic"), String::as_str);
+                    format!("{} › {topic}", channel_label(acct, tr, *channel_id))
+                }
+            },
+            snippet: dm_preview_snippet(&text.0),
         })
         .collect()
 }

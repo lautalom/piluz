@@ -7,6 +7,7 @@ An AI agent such as Claude Code starts `piluz --mcp`, finds a Conversation and l
 - `agent-draft-find` (check `agent-draft`) lists the Conversation by name with its `piluz://` link.
 - `agent-draft-save` (check `agent-draft`) puts the text below what the user typed, and the server gets nothing.
 - `agent-draft-send` (check `agent-draft`) sends the Draft once, with the send chord.
+- `agent-draft-list` (check `agent-draft`) finds a Draft for a Topic that does not exist yet under Drafts in the sidebar and opens it.
 - `agent-draft-look` (judge) Criterion: in `check-agent-draft.png` the message field shows the typed text, an empty line and the agent's text, and no message row holds that text.
 
 ## How to get to it (user POV)
