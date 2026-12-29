@@ -23,6 +23,16 @@ Pull requests run Linux only, unless `scope` in `ci.yml` finds platform-specific
 
 Pull requests test only the crates they change and the crates that depend on those, directly or not. `scope` works this out from its `workspace_graph`. A changed file outside the crates, `tests/`, `docs/`, `site/` and the top-level `*.md` files runs every test, and so does a push to `main`. When you add a crate, a dependency between workspace crates, or a test outside its crate's directory, update `workspace_graph`; `scripts/check_ci_scope.py` fails until it matches `cargo metadata`.
 
+## Tests that fail now and then
+
+`nightly.yml` runs two things that pull requests do not: `scripts/stress-tests.sh`, which runs the tests 10 times with 8 of them per CPU, and the Docker tests against a real Zulip server (`scripts/*-docker-demo.sh`). It also runs on pull requests that change those files.
+
+- When a test fails in CI, do not only run it again. Read the assertion, make it fail with `scripts/stress-tests.sh -p <crate> <test name>`, and say whether the app or the test is wrong before you merge, tag or release.
+- Do not assert that something took less than a fixed time, unless that time is what the test is about. Assert what happened instead. A deadline that only stops a hang is fine; make it 30 s or more.
+- Do not expect to see a state that another thread or process only passes through. Assert something that stays true.
+- After you change a test, break the code it guards and check that the test fails. Then run it with `scripts/stress-tests.sh`.
+- When you change what happens after a send, an upload, a new Topic or a sign-in, run the Docker tests. Their steps depend on it.
+
 ## Lint rules that break CI
 
 `Cargo.toml` sets these workspace lints, and CI runs `clippy` with `--all-targets -- -D warnings`:
