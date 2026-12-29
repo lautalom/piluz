@@ -406,6 +406,13 @@ fn channel_menu_open() -> PiluzViewState {
     v
 }
 
+fn message_menu_open() -> PiluzViewState {
+    let mut v = PiluzViewState::demo_daily_driver();
+    v.reminders_supported = true;
+    v.open_message_menu(MessageId(107));
+    v
+}
+
 fn frequency_menu_open() -> PiluzViewState {
     let mut v = PiluzViewState::demo_daily_driver();
     v.show_settings = true;
@@ -452,6 +459,7 @@ fn daily_driver_views_pass_the_audit() {
     );
 
     assert_clean("demo_daily_driver channel menu", channel_menu_open());
+    assert_clean("demo_daily_driver message menu", message_menu_open());
     assert_clean("Settings update frequency menu", frequency_menu_open());
 
     let mut help = PiluzViewState::demo_daily_driver();
@@ -605,6 +613,7 @@ fn assert_translated_states(locales: &[&str]) {
             ("demo_rich open spoiler, images decoded", rich_decoded()),
             ("demo_write autocomplete", PiluzViewState::demo_write()),
             ("demo_daily_driver channel menu", channel_menu_open()),
+            ("demo_daily_driver message menu", message_menu_open()),
             ("Settings update frequency menu", frequency_menu_open()),
             ("demo_write emoji picker", {
                 let mut v = PiluzViewState::demo_write();

@@ -27,7 +27,7 @@ use tokio::task::JoinSet;
 use url::Url;
 
 pub use fixtures::{Fixtures, RegisterOverrides, channel_message, direct_message};
-pub use server::{PresenceRequest, PublicEmojiRequest, SendRequest};
+pub use server::{PresenceRequest, PublicEmojiRequest, Reminder, SendRequest};
 
 use server::{Outcome, Post, PublicEmoji, Reaction, Shared, State};
 
@@ -367,6 +367,10 @@ impl MockServer {
     /// Every request received under `/public_emoji/`, oldest first.
     pub fn public_emoji_requests(&self) -> Vec<PublicEmojiRequest> {
         self.shared.lock().public_emoji_requests.clone()
+    }
+
+    pub fn reminders(&self) -> Vec<Reminder> {
+        self.shared.lock().reminders.clone()
     }
 
     /// One-shot fault rules not yet consumed by a request.

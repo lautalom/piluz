@@ -194,6 +194,10 @@ fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
         v.dm_picker = None;
         return true;
     }
+    if v.forward.is_some() {
+        v.forward = None;
+        return true;
+    }
     if v.login.open {
         // As Cancel does. Without an Organization there is nothing to go back to.
         let can_cancel = !v.organizations.is_empty();
@@ -320,7 +324,10 @@ pub(crate) fn layer_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) 
     }
     // An open edit box turns them off wherever focus is: it takes focus only once its text has
     // loaded, and it is read-only while a save is in flight, when `Tx::text_focused` is false.
-    let in_dialog = v.dm_picker.is_some() || v.channel_browser.is_some() || v.show_settings;
+    let in_dialog = v.dm_picker.is_some()
+        || v.forward.is_some()
+        || v.channel_browser.is_some()
+        || v.show_settings;
     if tx.text_focused() || v.login.open || in_dialog || v.edit_box_shown() {
         return false;
     }

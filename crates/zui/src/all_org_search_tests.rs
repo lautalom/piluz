@@ -386,6 +386,7 @@ fn a_spoiler_opens_in_one_organizations_message_only() {
             let owner = row.and_then(|p| p.split('/').next());
             if let Some(owner) = owner
                 && e.expanded == Some(false)
+                && !e.path.contains("/message-menu-")
                 && !spoilers.contains(&(owner.to_owned(), e.path.clone()))
             {
                 spoilers.push((owner.to_owned(), e.path.clone()));

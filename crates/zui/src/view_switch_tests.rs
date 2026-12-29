@@ -140,6 +140,15 @@ fn an_organization_switch_shows_only_the_new_organization() {
 }
 
 #[test]
+fn the_message_menu_opens_and_closes_whole() {
+    let mut w = Window::new();
+    assert_whole("open the message menu", &w.click("message-menu-133"));
+    assert!(w.rt.find("message-menu").is_some());
+    assert_whole("close the message menu", &w.key(rune::Key::Escape));
+    assert!(w.rt.find("message-menu").is_none());
+}
+
+#[test]
 fn dialogs_and_panels_open_and_close_whole() {
     let mut w = Window::new();
     for (surface, open, shown) in [

@@ -275,6 +275,10 @@ pub enum SyncCommand {
         msg_type: String,
         content: String,
     },
+    CreateReminder {
+        message_id: MessageId,
+        deliver_at: i64,
+    },
     /// The user interacted with the app just now, so the next presence reports say `active`. Sends
     /// no request of its own and reports nothing.
     ReportActivity,
@@ -434,6 +438,10 @@ impl fmt::Debug for SyncCommand {
             } => {
                 zsync_dbg_struct!(f, PostSubmessage, exhaustive, message_id, msg_type, content => "content_len": content.len())
             }
+            Self::CreateReminder {
+                message_id,
+                deliver_at,
+            } => zsync_dbg_struct!(f, CreateReminder, exhaustive, message_id, deliver_at),
             Self::ReportActivity => f.write_str("ReportActivity"),
             Self::Shutdown => f.write_str("Shutdown"),
         }
@@ -678,6 +686,10 @@ pub enum SyncSignal {
         message_id: MessageId,
         result: Result<(), String>,
     },
+    ReminderCreated {
+        deliver_at: i64,
+        result: Result<(), String>,
+    },
     /// The queue was garbage-collected, or is being replaced after a server restart. A new
     /// `Registered` follows once re-registration succeeds, and state derived from the old queue
     /// must be replaced. Fetches still in flight or waiting to start are dropped and report
@@ -837,6 +849,9 @@ impl fmt::Debug for SyncSignal {
             ),
             Self::SubmessagePosted { message_id, result } => {
                 zsync_dbg_struct!(f, SubmessagePosted, exhaustive, message_id, result)
+            }
+            Self::ReminderCreated { deliver_at, result } => {
+                zsync_dbg_struct!(f, ReminderCreated, exhaustive, deliver_at, result)
             }
             Self::QueueExpired => f.write_str("QueueExpired"),
             Self::Error(err) => f.debug_tuple("Error").field(err).finish(),
@@ -1457,6 +1472,10 @@ fn failure(command: &SyncCommand, error: &str) -> Option<SyncSignal> {
             message_id: *message_id,
             result: Err(err()),
         },
+        SyncCommand::CreateReminder { deliver_at, .. } => SyncSignal::ReminderCreated {
+            deliver_at: *deliver_at,
+            result: Err(err()),
+        },
         SyncCommand::SetTyping { .. } | SyncCommand::ReportActivity | SyncCommand::Shutdown => {
             return None;
         }
@@ -1884,6 +1903,16 @@ async fn run_write(
                 .map_err(write_err);
             SyncSignal::SubmessagePosted { message_id, result }
         }
+        SyncCommand::CreateReminder {
+            message_id,
+            deliver_at,
+        } => {
+            let result = client
+                .create_reminder(message_id.0, deliver_at)
+                .await
+                .map_err(write_err);
+            SyncSignal::ReminderCreated { deliver_at, result }
+        }
         _ => return None,
     };
     let _ = signals.send((account, signal));
@@ -2071,7 +2100,8 @@ impl Loop {
             | SyncCommand::SetTyping { .. }
             | SyncCommand::MarkFlags { .. }
             | SyncCommand::MarkFlagsForNarrow { .. }
-            | SyncCommand::PostSubmessage { .. } => &mut self.writes,
+            | SyncCommand::PostSubmessage { .. }
+            | SyncCommand::CreateReminder { .. } => &mut self.writes,
             SyncCommand::UpdateUserTopic { .. }
             | SyncCommand::SubscribeChannel { .. }
             | SyncCommand::UnsubscribeChannel { .. }

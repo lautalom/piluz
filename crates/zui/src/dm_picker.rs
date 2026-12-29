@@ -91,7 +91,7 @@ fn matching<'a>(users: &'a [DmPickerUser], query: &str) -> Vec<&'a DmPickerUser>
 
 /// What someone is called in the picker.
 #[derive(Default)]
-struct PickerName {
+pub(crate) struct PickerName {
     /// With "(you)" after the current user's.
     name: String,
     /// The user ID, as in `(#123)`, when more than one person has this name.
@@ -100,13 +100,13 @@ struct PickerName {
 
 impl PickerName {
     /// The name and the disambiguator, for accessible names.
-    fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         label_with_id(&self.name, self.disambiguator.as_deref())
     }
 }
 
 /// What each of `users` is called in the picker.
-fn picker_names(
+pub(crate) fn picker_names(
     tr: Tr,
     users: &[DmPickerUser],
     me: Option<UserId>,

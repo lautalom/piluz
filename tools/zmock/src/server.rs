@@ -67,6 +67,7 @@ pub(crate) struct State {
     /// Files under `/public_emoji/`, keyed by full path.
     pub public_emoji: HashMap<String, PublicEmoji>,
     pub public_emoji_requests: Vec<PublicEmojiRequest>,
+    pub reminders: Vec<Reminder>,
     next_upload_id: u64,
     /// The Markdown submitted for each message sent or edited through the API.
     raw_contents: HashMap<u64, String>,
@@ -121,6 +122,12 @@ pub(crate) enum PublicEmoji {
     Bytes(Vec<u8>),
     /// HTTP 302 with this `Location`.
     Redirect(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reminder {
+    pub message_id: u64,
+    pub scheduled_delivery_timestamp: i64,
 }
 
 /// A request received under `/public_emoji/`.
@@ -273,6 +280,7 @@ impl State {
             uploads,
             public_emoji: HashMap::new(),
             public_emoji_requests: Vec::new(),
+            reminders: Vec::new(),
             next_upload_id: 1,
             raw_contents: HashMap::new(),
             rules: Vec::new(),
@@ -1383,6 +1391,8 @@ impl Shared {
                         self.subscription_properties(req)
                     }
                     ("POST", "/api/v1/submessage") => self.submessage(req),
+                    ("POST", "/api/v1/reminders") => self.create_reminder(req),
+                    ("GET", "/api/v1/reminders") => self.list_reminders(),
                     ("GET", p) if topics_stream_id(p).is_some() => {
                         self.channel_topics(req, topics_stream_id(p).unwrap_or_default())
                     }
@@ -2309,6 +2319,43 @@ impl Shared {
             Some(_) => ok_json(json!({})),
             None => error_json(404, "BAD_REQUEST", "Invalid message(s)"),
         }
+    }
+
+    fn create_reminder(&self, req: &Request) -> Response {
+        let message = req.param("message_id").and_then(|v| v.parse().ok());
+        let at = req.param("scheduled_delivery_timestamp");
+        let (Some(message), Some(at)) = (message, at.and_then(|v| v.parse().ok())) else {
+            return error_json(400, "BAD_REQUEST", "Missing or invalid argument");
+        };
+        let mut st = self.lock();
+        if !st.messages.iter().any(|m| message_id(m) == message) {
+            return error_json(400, "BAD_REQUEST", "Invalid message(s)");
+        }
+        st.reminders.push(Reminder {
+            message_id: message,
+            scheduled_delivery_timestamp: at,
+        });
+        ok_json(json!({"reminder_id": st.reminders.len()}))
+    }
+
+    fn list_reminders(&self) -> Response {
+        let st = self.lock();
+        let reminders: Vec<Value> = (1..)
+            .zip(&st.reminders)
+            .map(|(id, r)| {
+                json!({
+                    "reminder_id": id,
+                    "type": "private",
+                    "to": [st.config.user_id],
+                    "content": "",
+                    "rendered_content": "",
+                    "scheduled_delivery_timestamp": r.scheduled_delivery_timestamp,
+                    "failed": false,
+                    "reminder_target_message_id": r.message_id,
+                })
+            })
+            .collect();
+        ok_json(json!({"reminders": reminders}))
     }
 
     /// Serves a file to anyone, as a CDN would, and records whether credentials were sent.

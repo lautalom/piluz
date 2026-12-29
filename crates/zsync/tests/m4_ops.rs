@@ -767,6 +767,33 @@ async fn submessage_posted(
 }
 
 #[tokio::test]
+async fn a_reminder_reaches_the_server_and_a_refused_one_reports_why() -> TestResult {
+    let h = Harness::connected().await?;
+    let message_id = h.post("release", "<p>later</p>", &["read"]);
+    for (id, deliver_at) in [(message_id, 1_900_000_000), (MessageId(9_999_997), 7)] {
+        h.send(SyncCommand::CreateReminder {
+            message_id: id,
+            deliver_at,
+        })?;
+        let (_, result) = h
+            .wait_nth("ReminderCreated", 1, |s| match s {
+                SyncSignal::ReminderCreated {
+                    deliver_at: at,
+                    result,
+                } if *at == deliver_at => Some(result.clone()),
+                _ => None,
+            })
+            .await?;
+        assert_eq!(result.is_ok(), id == message_id, "{result:?}");
+    }
+    let stored = h.server.reminders();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].message_id, message_id.0);
+    assert_eq!(stored[0].scheduled_delivery_timestamp, 1_900_000_000);
+    Ok(())
+}
+
+#[tokio::test]
 async fn post_submessage_votes_and_strikes_with_live_events() -> TestResult {
     let h = Harness::connected().await?;
     let poll = h.post("widgets", "<p>/poll Lunch?</p>", &["read"]);

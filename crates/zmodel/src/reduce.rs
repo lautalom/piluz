@@ -131,6 +131,12 @@ pub enum UiAction {
     ToggleStar(MessageId),
     /// Mark the given messages read, for example as they scroll into view.
     MarkMessagesRead(Vec<MessageId>),
+    MarkUnreadFrom(MessageId),
+    CreateReminder {
+        message_id: MessageId,
+        deliver_at: i64,
+    },
+    DismissReminderNotice,
     /// Mark every message in the Channel read, muted Topics included.
     MarkChannelRead(ChannelId),
     SetAutoMarkRead(bool),
@@ -264,6 +270,12 @@ impl fmt::Debug for UiAction {
             Self::ClearSearch => f.write_str("ClearSearch"),
             Self::ToggleStar(id) => f.debug_tuple("ToggleStar").field(id).finish(),
             Self::MarkMessagesRead(ids) => f.debug_tuple("MarkMessagesRead").field(ids).finish(),
+            Self::MarkUnreadFrom(id) => f.debug_tuple("MarkUnreadFrom").field(id).finish(),
+            Self::CreateReminder {
+                message_id,
+                deliver_at,
+            } => dbg_struct_arm!(f, CreateReminder, exhaustive, message_id, deliver_at),
+            Self::DismissReminderNotice => f.write_str("DismissReminderNotice"),
             Self::MarkChannelRead(id) => f.debug_tuple("MarkChannelRead").field(id).finish(),
             Self::SetAutoMarkRead(on) => f.debug_tuple("SetAutoMarkRead").field(on).finish(),
             Self::PollVote {
@@ -520,6 +532,11 @@ pub enum ModelInput {
         message_id: MessageId,
         result: Result<(), String>,
     },
+    ReminderCreated {
+        account: AccountId,
+        deliver_at: i64,
+        result: Result<(), String>,
+    },
     /// The result of an [`Effect::MarkFlags`] or [`Effect::MarkFlagsForNarrow`], with that
     /// effect's message IDs, flag, and operation. A failure undoes the local change to `ids`.
     FlagsUpdated {
@@ -746,6 +763,11 @@ impl fmt::Debug for ModelInput {
                 message_id,
                 result,
             } => dbg_struct_arm!(f, SubmessagePosted, exhaustive, account, message_id, result),
+            Self::ReminderCreated {
+                account,
+                deliver_at,
+                result,
+            } => dbg_struct_arm!(f, ReminderCreated, exhaustive, account, deliver_at, result),
             Self::FlagsUpdated {
                 account,
                 ids,
@@ -1124,6 +1146,11 @@ pub enum Effect {
         msg_type: String,
         content: String,
     },
+    CreateReminder {
+        account: AccountId,
+        message_id: MessageId,
+        deliver_at: i64,
+    },
     PersistAutoMarkRead {
         account: AccountId,
         enabled: bool,
@@ -1412,6 +1439,18 @@ impl fmt::Debug for Effect {
             } => {
                 dbg_struct_arm!(f, PostSubmessage, exhaustive, account, message_id, msg_type, content => "content_len": content.len())
             }
+            Self::CreateReminder {
+                account,
+                message_id,
+                deliver_at,
+            } => dbg_struct_arm!(
+                f,
+                CreateReminder,
+                exhaustive,
+                account,
+                message_id,
+                deliver_at
+            ),
             Self::PersistAutoMarkRead { account, enabled } => {
                 dbg_struct_arm!(f, PersistAutoMarkRead, exhaustive, account, enabled)
             }
@@ -1636,6 +1675,18 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
         } => {
             if let (Some(acct), Err(e)) = (state.account_mut(&account), result) {
                 acct.write_error = Some(e);
+            }
+        }
+        ModelInput::ReminderCreated {
+            account,
+            deliver_at,
+            result,
+        } => {
+            if let Some(acct) = state.account_mut(&account) {
+                match result {
+                    Ok(()) => acct.reminder_set_for = Some(deliver_at),
+                    Err(e) => acct.write_error = Some(e),
+                }
             }
         }
         ModelInput::UploadStarted { account, key } => {
@@ -3501,6 +3552,8 @@ fn channel_to_change(acct: &AccountState, id: ChannelId) -> Option<String> {
 /// again when the user returns.
 fn leave_view(acct: &mut AccountState, next: Option<&ConversationKey>, fx: &mut Vec<Effect>) {
     acct.write_error = None;
+    acct.reminder_set_for = None;
+    acct.keeps_unread_until_view_changes = false;
     acct.history_error = None;
     acct.history_retry.clear();
     acct.older_asked.clear();
@@ -3734,6 +3787,7 @@ fn settle_flags(acct: &mut AccountState, ids: &[MessageId], flag: &str, op: Flag
                     acct.update_open_message(id, |view| view.set_flag("read", false));
                 }
             }
+            ("read", FlagOp::Remove) if !ok => acct.keeps_unread_until_view_changes = false,
             ("starred", _) => {
                 if let Some(starred) =
                     crate::pending::finish_in(&mut acct.star_writes, &id, op == FlagOp::Remove, ok)
@@ -4004,6 +4058,7 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
         UiAction::RetryOutboxEntry(local_id) => outbox::retry(acct, &local_id, now, fx),
         UiAction::CancelOutboxEntry(local_id) => outbox::cancel(acct, &local_id, now, fx),
         UiAction::MarkConversationRead(conv) => {
+            acct.keeps_unread_until_view_changes = false;
             let ids = acct.unread.unread_ids(&conv);
             if !ids.is_empty() {
                 mark_read_locally(acct, &ids);
@@ -4233,7 +4288,8 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
         UiAction::MarkMessagesRead(ids) => {
             // Raised by scrolling, so there is no error to show. Read marks made offline would
             // hide messages that every other client still counts as unread.
-            if acct.connection != ConnectionState::Connected {
+            if acct.connection != ConnectionState::Connected || acct.keeps_unread_until_view_changes
+            {
                 return;
             }
             let mut ids: Vec<MessageId> = ids
@@ -4253,6 +4309,43 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
                 flag: "read".to_owned(),
             });
         }
+        UiAction::MarkUnreadFrom(id) => {
+            let Some(conversation) = acct.open_message(id).map(|m| m.conversation.clone()) else {
+                return;
+            };
+            if !require_online(acct, "Offline. Connect to mark messages as unread.") {
+                return;
+            }
+            acct.keeps_unread_until_view_changes = true;
+            fx.push(Effect::MarkFlagsForNarrow {
+                account: acct.id.clone(),
+                message_ids: vec![id],
+                request: FlagsForNarrowRequest {
+                    anchor: Anchor::Message(id.0),
+                    include_anchor: true,
+                    num_before: 0,
+                    num_after: 5000,
+                    narrow: narrow_for(acct, &conversation),
+                    op: FlagOp::Remove,
+                    flag: "read".to_owned(),
+                },
+            });
+        }
+        UiAction::CreateReminder {
+            message_id,
+            deliver_at,
+        } => {
+            if acct.supports_reminders()
+                && require_online(acct, "Offline. Connect to set reminders.")
+            {
+                fx.push(Effect::CreateReminder {
+                    account: acct.id.clone(),
+                    message_id,
+                    deliver_at,
+                });
+            }
+        }
+        UiAction::DismissReminderNotice => acct.reminder_set_for = None,
         UiAction::MarkChannelRead(channel) => {
             if !require_online(acct, "Offline. Connect to mark channels as read.") {
                 return;
@@ -7487,6 +7580,131 @@ mod tests {
         assert!(acct(&state).feed_messages[0].has_flag("read"));
         assert!(ui(&mut state, UiAction::MarkMessagesRead(vec![MessageId(2)])).is_empty());
         Ok(())
+    }
+
+    fn topic_with_read_messages() -> Result<(AppState, AccountId), serde_json::Error> {
+        let (mut state, id) = app();
+        let release = ConversationKey::channel_topic(ChannelId(9), "release");
+        ui(&mut state, UiAction::OpenConversation(release));
+        for event in [1, 2] {
+            reduce(
+                &mut state,
+                ModelInput::Server(id.clone(), message_event(event, &["read"])?),
+            );
+        }
+        Ok((state, id))
+    }
+
+    #[test]
+    fn mark_unread_covers_the_conversation_from_that_message_on() -> Result<(), serde_json::Error> {
+        let (mut state, id) = topic_with_read_messages()?;
+        assert!(ui(&mut state, UiAction::MarkUnreadFrom(MessageId(999))).is_empty());
+
+        acct_mut(&mut state).connection = ConnectionState::Offline;
+        assert!(ui(&mut state, UiAction::MarkUnreadFrom(MessageId(102))).is_empty());
+        assert!(acct(&state).write_error.is_some());
+        assert!(!acct(&state).keeps_unread_until_view_changes);
+
+        acct_mut(&mut state).connection = ConnectionState::Connected;
+        assert_eq!(
+            ui(&mut state, UiAction::MarkUnreadFrom(MessageId(102))),
+            [Effect::MarkFlagsForNarrow {
+                account: id,
+                message_ids: vec![MessageId(102)],
+                request: FlagsForNarrowRequest {
+                    anchor: Anchor::Message(102),
+                    include_anchor: true,
+                    num_before: 0,
+                    num_after: 5000,
+                    narrow: vec![NarrowTerm::channel(9), NarrowTerm::topic("release")],
+                    op: FlagOp::Remove,
+                    flag: "read".to_owned(),
+                },
+            }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn messages_marked_unread_stay_unread_on_screen_until_the_view_changes()
+    -> Result<(), serde_json::Error> {
+        let seen = || UiAction::MarkMessagesRead(vec![MessageId(102)]);
+        let release = ConversationKey::channel_topic(ChannelId(9), "release");
+        let refused = |id: &AccountId| ModelInput::FlagsUpdated {
+            account: id.clone(),
+            ids: vec![MessageId(102)],
+            flag: "read".to_owned(),
+            op: FlagOp::Remove,
+            result: Err("refused".to_owned()),
+        };
+        for ends in ["open", "view", "mark read", "refused"] {
+            let (mut state, id) = topic_with_read_messages()?;
+            ui(&mut state, UiAction::MarkUnreadFrom(MessageId(102)));
+            acct_mut(&mut state)
+                .unread
+                .add_message(MessageId(102), &release);
+            assert!(ui(&mut state, seen()).is_empty(), "{ends}");
+            assert!(acct(&state).unread.is_unread(MessageId(102)), "{ends}");
+
+            match ends {
+                "open" => drop(ui(&mut state, UiAction::OpenConversation(release.clone()))),
+                "view" => drop(ui(&mut state, UiAction::OpenView(ActiveView::CombinedFeed))),
+                "mark read" => {
+                    ui(&mut state, UiAction::MarkConversationRead(release.clone()));
+                    acct_mut(&mut state)
+                        .unread
+                        .add_message(MessageId(102), &release);
+                }
+                _ => {
+                    reduce(&mut state, refused(&id));
+                    assert_eq!(acct(&state).write_error.as_deref(), Some("refused"));
+                }
+            }
+            assert!(!ui(&mut state, seen()).is_empty(), "{ends}");
+            assert!(!acct(&state).unread.is_unread(MessageId(102)), "{ends}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_reminder_needs_a_server_that_has_them_and_a_connection() {
+        let (mut state, id) = app();
+        let remind = || UiAction::CreateReminder {
+            message_id: MessageId(5),
+            deliver_at: 1_800_000_000,
+        };
+        acct_mut(&mut state).feature_level = 380;
+        assert!(ui(&mut state, remind()).is_empty());
+
+        acct_mut(&mut state).feature_level = 381;
+        assert_eq!(
+            ui(&mut state, remind()),
+            [Effect::CreateReminder {
+                account: id.clone(),
+                message_id: MessageId(5),
+                deliver_at: 1_800_000_000,
+            }]
+        );
+        let finished = |result| ModelInput::ReminderCreated {
+            account: id.clone(),
+            deliver_at: 1_800_000_000,
+            result,
+        };
+        reduce(&mut state, finished(Err("too soon".to_owned())));
+        assert_eq!(acct(&state).write_error.as_deref(), Some("too soon"));
+        assert_eq!(acct(&state).reminder_set_for, None);
+
+        reduce(&mut state, finished(Ok(())));
+        assert_eq!(acct(&state).reminder_set_for, Some(1_800_000_000));
+        ui(&mut state, UiAction::DismissReminderNotice);
+        assert_eq!(acct(&state).reminder_set_for, None);
+        reduce(&mut state, finished(Ok(())));
+        ui(&mut state, UiAction::OpenView(ActiveView::Unread));
+        assert_eq!(acct(&state).reminder_set_for, None);
+
+        acct_mut(&mut state).connection = ConnectionState::Offline;
+        assert!(ui(&mut state, remind()).is_empty());
+        assert!(acct(&state).write_error.is_some());
     }
 
     #[test]

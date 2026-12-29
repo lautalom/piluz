@@ -9,7 +9,7 @@ use rune_i18n::TimeZone;
 use zmodel::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionState, ConversationKey,
     DmPreview, MessageId, MessageView, OutboxError, OutboxState, PresenceStatus, UiAction, UserId,
-    WidgetView, parse_search_query,
+    VisibilityPolicy, WidgetView, parse_search_query,
 };
 use zrender::{Block, Inline, RenderDoc};
 
@@ -17,7 +17,9 @@ use crate::channel_browser::{BrowseChannelRow, ChannelBrowserState, project_chan
 use crate::composer::{ComposerMode, ComposerState, EditBoxState, EmojiPickerState, PendingUpload};
 use crate::dm_picker::{DmPickerState, DmPickerUser};
 use crate::emoji::EmojiEntry;
+use crate::forward::ForwardState;
 use crate::i18n::{self, DEFAULT_LOCALE, Tr, t};
+use crate::message_menu::MessageMenuState;
 use crate::pane_resize::PaneDrag;
 use crate::profile::ProfileView;
 use crate::render_doc::{INLINE_IMAGE_MAX, LINK_THUMB, UNKNOWN_IMAGE, fit_within};
@@ -1118,6 +1120,8 @@ pub struct PiluzViewState {
     pub show_org_switcher: bool,
     /// The Channel whose actions menu is open.
     pub channel_menu: Option<ChannelId>,
+    pub message_menu: Option<MessageMenuState>,
+    pub forward: Option<ForwardState>,
     /// Files attached since `app` last called [`PiluzViewState::drain_uploads`].
     pub pending_uploads: Vec<PendingUpload>,
     /// What the main pane shows, as the model last said.
@@ -1217,6 +1221,9 @@ pub struct PiluzViewState {
     pub auto_mark_read: bool,
     /// The signed-in user of the active Organization, for poll votes.
     pub current_user: Option<UserId>,
+    pub realm_url: String,
+    pub reminders_supported: bool,
+    pub followed_topics: Vec<(ChannelId, String)>,
     /// The search field in the Conversation pane header.
     pub search: TextEdit,
     /// The query of the last search copied into `search`.
@@ -1333,6 +1340,8 @@ impl Default for PiluzViewState {
             confirm_remove: None,
             show_org_switcher: false,
             channel_menu: None,
+            message_menu: None,
+            forward: None,
             pending_uploads: Vec::new(),
             active_view: None,
             unread_rows: Vec::new(),
@@ -1377,6 +1386,9 @@ impl Default for PiluzViewState {
             all_org_skipped: Vec::new(),
             auto_mark_read: false,
             current_user: None,
+            realm_url: String::new(),
+            reminders_supported: false,
+            followed_topics: Vec::new(),
             search: TextEdit::default(),
             search_synced: None,
             selected_message_index: None,
@@ -1484,6 +1496,8 @@ impl fmt::Debug for PiluzViewState {
             .field("confirm_remove", &self.confirm_remove)
             .field("show_org_switcher", &self.show_org_switcher)
             .field("channel_menu", &self.channel_menu)
+            .field("message_menu", &self.message_menu)
+            .field("forward", &self.forward)
             .field("pending_uploads", &self.pending_uploads)
             .field(
                 "active_view",
@@ -1727,6 +1741,8 @@ impl PiluzViewState {
     pub fn close_dialogs(&mut self) {
         self.show_org_switcher = false;
         self.channel_menu = None;
+        self.drop_message_menu();
+        self.forward = None;
         self.dm_picker = None;
         self.channel_browser = None;
         self.close_settings();
@@ -1902,6 +1918,15 @@ impl PiluzViewState {
         let auto_mark_was_on = self.auto_mark_read;
         self.auto_mark_read = acct.is_some_and(|a| a.auto_mark_read);
         self.current_user = acct.and_then(|a| a.user_id);
+        self.realm_url = acct.map(|a| a.realm_url.clone()).unwrap_or_default();
+        self.reminders_supported = acct.is_some_and(AccountState::supports_reminders);
+        self.followed_topics = acct
+            .map(|a| a.unread.topic_policies())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, _, policy)| *policy == VisibilityPolicy::Followed)
+            .map(|(channel, topic, _)| (channel, topic))
+            .collect();
         self.profile = acct.map(|a| self.project_profile(a));
         if let Some(picker) = &mut self.dm_picker {
             // Someone deactivated while selected can no longer be messaged.
@@ -1957,6 +1982,10 @@ impl PiluzViewState {
         }
         self.active_view = active_view;
         self.conversation = conversation;
+        let menu_message = self.message_menu.map(|menu| menu.message);
+        if view_changed || menu_message.is_some_and(|id| self.own_message(id).is_none()) {
+            self.drop_message_menu();
+        }
         // Deleted elsewhere, a message takes its Delete question along. Left set, the question
         // would swallow the next Escape.
         if let Some(id) = self.confirm_delete
@@ -2041,6 +2070,7 @@ impl PiluzViewState {
     /// but not yet drained.
     pub(crate) fn clear_virtual_view_ui(&mut self) {
         self.dm_picker = None;
+        self.forward = None;
         self.channel_browser = None;
         self.pending_join.clear();
         self.sidebar_channel_filter.replace_text(String::new());
