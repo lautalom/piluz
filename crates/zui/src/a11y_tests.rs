@@ -586,9 +586,8 @@ pub(crate) fn in_locale(mut v: PiluzViewState, locale: &str) -> PiluzViewState {
     v
 }
 
-#[test]
-fn translated_states_pass_the_audit() {
-    for locale in TRANSLATED {
+fn assert_translated_states(locales: &[&str]) {
+    for &locale in locales {
         let states = [
             ("demo_live", PiluzViewState::demo_live()),
             ("login SSO", PiluzViewState::demo_login_sso()),
@@ -644,6 +643,27 @@ fn translated_states_pass_the_audit() {
             assert_clean(&format!("{name} {locale}"), in_locale(v, locale));
         }
     }
+}
+
+// Split across four tests so nextest schedules the 20 locales in parallel instead of on one thread.
+#[test]
+fn translated_states_pass_the_audit_1() {
+    assert_translated_states(&TRANSLATED[0..5]);
+}
+
+#[test]
+fn translated_states_pass_the_audit_2() {
+    assert_translated_states(&TRANSLATED[5..10]);
+}
+
+#[test]
+fn translated_states_pass_the_audit_3() {
+    assert_translated_states(&TRANSLATED[10..15]);
+}
+
+#[test]
+fn translated_states_pass_the_audit_4() {
+    assert_translated_states(&TRANSLATED[15..20]);
 }
 
 #[test]
