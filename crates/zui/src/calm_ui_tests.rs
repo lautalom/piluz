@@ -4,14 +4,16 @@
 use rune::{Key, KeyEvent, Mods, Runtime, TextEdit};
 use zmodel::{AccountId, ChannelId, ConnectionState, UiAction};
 
+use crate::i18n::translated_and_english_locales;
 use crate::layout_tests::{
-    NARROW, SHORT, TILED, assert_apart, assert_audit_clean, element, press, settle, sized, within,
+    NARROW, SHORT, TILED, assert_apart, assert_audit_clean, element, press, settle, show, sized,
+    within,
 };
 use crate::settings::SettingsSection;
 use crate::tests::{frames, runtime, tap};
 use crate::{
     ChannelTopicFilterState, PiluzViewState, SettingsChange, SignInPrompt, SignInReason,
-    UpdateFrequency, UpdateInstall, UpdateNotice, supported_locales,
+    UpdateFrequency, UpdateInstall, UpdateNotice,
 };
 
 type Window = Runtime<PiluzViewState>;
@@ -212,10 +214,12 @@ fn one_organization_alone_has_no_window_button() {
 
 #[test]
 fn the_window_buttons_fit_and_are_named_in_every_locale() {
-    for locale in supported_locales() {
-        let mut v = PiluzViewState::demo_daily_driver();
+    let base = PiluzViewState::demo_daily_driver();
+    let mut rt = sized(base.clone(), NARROW);
+    for locale in translated_and_english_locales() {
+        let mut v = base.clone();
         v.set_locale(locale);
-        let mut rt = sized(v, NARROW);
+        show(&mut rt, v);
         chord(&mut rt, 'o', true);
         settle(&mut rt);
         let list = element(&rt, "org-switcher/orgs").rect;

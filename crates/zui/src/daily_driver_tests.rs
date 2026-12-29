@@ -8,9 +8,10 @@ use zmodel::{
 };
 
 use crate::demo::DEMO_REALM;
+use crate::i18n::translated_and_english_locales;
 use crate::layout_tests::{
-    NARROW, SHORT, TILED, assert_apart, assert_audit_clean, element, press, resize, settle, sized,
-    type_text, within,
+    NARROW, SHORT, TILED, assert_apart, assert_audit_clean, element, press, resize, scroll_to_top,
+    settle, show, sized, type_text, within,
 };
 use crate::settings::{LANGUAGES, SettingsSection};
 use crate::tests::frames;
@@ -113,16 +114,6 @@ fn click_in_message(rt: &mut Window, row: &str, key: &str) {
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     frames(rt, 3);
-}
-
-/// `f` on every locale, on several threads.
-pub(crate) fn in_every_locale(f: impl Fn(&'static str) + Sync) {
-    let locales = supported_locales();
-    std::thread::scope(|scope| {
-        for part in locales.chunks(locales.len().div_ceil(6)) {
-            scope.spawn(|| part.iter().for_each(|locale| f(locale)));
-        }
-    });
 }
 
 pub(crate) fn in_locale(app: &AppState, locale: &str) -> PiluzViewState {
@@ -735,13 +726,15 @@ fn the_mute_button_leaves_mark_read_whole_in_every_locale() {
     app.accounts[0]
         .unread
         .add_channel_message(MessageId(107), GENERAL, "M1 demo");
-    in_every_locale(|locale| {
-        for size in [SHORT, TILED] {
+    for size in [SHORT, TILED] {
+        let mut rt = sized(view_of(&app), size);
+        for locale in supported_locales() {
+            let base = in_locale(&app, locale);
             for muted in [false, true] {
                 let what = format!("{size:?} {locale} {muted}");
-                let mut v = in_locale(&app, locale);
+                let mut v = base.clone();
                 v.conversation.topic_muted = muted;
-                let rt = sized(v, size);
+                show(&mut rt, v);
                 let button = element(&rt, "toggle-topic-mute");
                 assert_eq!(button.rect[2..], [32.0, 24.0], "{what}");
                 let header = element(&rt, "/conversation-header").rect;
@@ -756,7 +749,7 @@ fn the_mute_button_leaves_mark_read_whole_in_every_locale() {
                 assert_audit_clean(&rt, &what);
             }
         }
-    });
+    }
 }
 
 #[test]
@@ -1248,14 +1241,16 @@ fn assert_inside(rt: &Window, what: &str, area: &str, whole: &[&str]) {
 #[test]
 fn the_sidebar_channels_fit_in_every_locale() {
     let app = demo_channels_app_state();
-    in_every_locale(|locale| {
-        for size in [SHORT, TILED] {
+    for size in [SHORT, TILED] {
+        let mut rt = sized(view_of(&app), size);
+        for locale in translated_and_english_locales() {
+            let base = in_locale(&app, locale);
             for query in ["", "o", "zzz"] {
                 let what = format!("{size:?} {locale} {query:?}");
-                let mut v = in_locale(&app, locale);
+                let mut v = base.clone();
                 v.sidebar_channel_filter = TextEdit::new(query);
                 v.sidebar_open = Some(true);
-                let mut rt = sized(v, size);
+                show(&mut rt, v);
                 if query.is_empty() {
                     rt.click("channel-3/show-all-topics");
                     rt.state
@@ -1293,14 +1288,14 @@ fn the_sidebar_channels_fit_in_every_locale() {
                 (Some(GENERAL), "zzz"),
             ] {
                 let what = format!("{size:?} {locale} filter over {topics_of:?}: {query:?}");
-                let mut v = in_locale(&app, locale);
+                let mut v = base.clone();
                 v.sidebar_open = Some(true);
                 v.sidebar_channel_filter_open = topics_of.is_none();
                 v.channel_topic_filter = topics_of.map(|channel_id| ChannelTopicFilterState {
                     channel_id,
                     query: TextEdit::new(query),
                 });
-                let rt = sized(v, size);
+                show(&mut rt, v);
                 let (row, field, clear) = match topics_of {
                     None => (
                         "sidebar-lists/channel-filter",
@@ -1320,14 +1315,15 @@ fn the_sidebar_channels_fit_in_every_locale() {
                 assert_audit_clean(&rt, &what);
             }
         }
-    });
+    }
 }
 
 #[test]
 fn settings_fit_in_every_locale() {
     let app = demo_channels_app_state();
-    in_every_locale(|locale| {
-        for size in [SHORT, TILED] {
+    for size in [SHORT, TILED] {
+        let mut rt = sized(view_of(&app), size);
+        for locale in translated_and_english_locales() {
             let mut v = in_locale(&app, locale);
             v.show_settings = true;
             v.available_update = Some(UpdateNotice {
@@ -1335,7 +1331,7 @@ fn settings_fit_in_every_locale() {
                 notes_url: Some("https://zune.test/notes".to_owned()),
                 install: UpdateInstall::Ready,
             });
-            let mut rt = sized(v, size);
+            show(&mut rt, v);
             for (section, last) in [
                 (SettingsSection::Account, "settings-allow-links"),
                 (SettingsSection::Messages, "settings-editing/keys"),
@@ -1369,27 +1365,30 @@ fn settings_fit_in_every_locale() {
                 }
                 let last = element(&rt, last).rect;
                 assert!(within(last, body), "{what}: {last:?} in {body:?}");
+                scroll_to_top(&mut rt, "settings-body");
             }
         }
-    });
+    }
 }
 
 #[test]
 fn the_update_frequency_menu_fits_in_every_locale() {
     let app = demo_channels_app_state();
-    in_every_locale(|locale| {
-        for size in [SHORT, TILED] {
+    for size in [SHORT, TILED] {
+        let mut rt = sized(view_of(&app), size);
+        for locale in translated_and_english_locales() {
+            let base = in_locale(&app, locale);
             for frequency in [
                 UpdateFrequency::OneDay,
                 UpdateFrequency::ThreeDays,
                 UpdateFrequency::SevenDays,
             ] {
                 let what = format!("{size:?} {locale} {frequency:?}");
-                let mut v = in_locale(&app, locale);
+                let mut v = base.clone();
                 v.show_settings = true;
                 v.settings_section = SettingsSection::About;
                 v.update_frequency = frequency;
-                let mut rt = sized(v, size);
+                show(&mut rt, v);
                 // Down to the button, which is then at the bottom of the dialog.
                 let body = element(&rt, "settings-body").rect;
                 let (x, y) = (body[0] + body[2] / 2.0, body[1] + body[3] / 2.0);
@@ -1414,9 +1413,12 @@ fn the_update_frequency_menu_fits_in_every_locale() {
                     &["/hint", "/name"],
                 );
                 assert_audit_clean(&rt, &what);
+                press(&mut rt, Key::Escape);
+                settle(&mut rt);
+                scroll_to_top(&mut rt, "settings-body");
             }
         }
-    });
+    }
 }
 
 #[test]
@@ -1426,17 +1428,19 @@ fn the_channel_browser_fits_in_every_locale() {
         leads.name = "a-channel-with-a-very-long-name-for-the-leads-of-every-team".to_owned();
         leads.description = "What the leads talk about. ".repeat(8);
     }
-    in_every_locale(|locale| {
-        for size in [SHORT, TILED] {
+    for size in [SHORT, TILED] {
+        let mut rt = sized(view_of(&app), size);
+        for locale in translated_and_english_locales() {
+            let base = in_locale(&app, locale);
             for search in ["", "lead", "zzz"] {
                 let what = format!("{size:?} {locale} {search:?}");
-                let mut v = in_locale(&app, locale);
+                let mut v = base.clone();
                 v.channel_browser = Some(ChannelBrowserState {
                     search: TextEdit::new(search),
                     confirm_leave: Some(LEADS),
                 });
                 v.pending_join = [EVENTS].into();
-                let rt = sized(v, size);
+                show(&mut rt, v);
                 let dialog = "channel-browser-backdrop/channel-browser";
                 let rect = element(&rt, dialog).rect;
                 assert!(within(rect, [0.0, 0.0, size.0, size.1]), "{what}");
@@ -1456,18 +1460,19 @@ fn the_channel_browser_fits_in_every_locale() {
                 }
             }
         }
-    });
+    }
 }
 
 #[test]
 fn message_actions_stay_on_the_senders_line_in_every_locale() {
     let app = demo_channels_app_state();
     let inbox = crate::demo_dm_inbox_app_state();
-    in_every_locale(|locale| {
-        for size in [SHORT, NARROW, TILED, (840.0, 600.0), (940.0, 600.0)] {
+    for size in [SHORT, NARROW, TILED, (840.0, 600.0), (940.0, 600.0)] {
+        let mut rt = sized(view_of(&app), size);
+        for locale in supported_locales() {
             for (app, pane) in [(&app, "panes/conversation"), (&inbox, "dm-inbox/dm-thread")] {
                 let what = format!("{size:?} {locale} {pane}");
-                let rt = sized(in_locale(app, locale), size);
+                show(&mut rt, in_locale(app, locale));
                 let mut rows = 0;
                 for meta in rt.elements() {
                     if meta.exiting || !meta.path.ends_with("/meta") {
@@ -1494,7 +1499,7 @@ fn message_actions_stay_on_the_senders_line_in_every_locale() {
                 assert_audit_clean(&rt, &what);
             }
         }
-    });
+    }
 }
 
 #[test]

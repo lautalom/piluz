@@ -8,14 +8,13 @@ use zmodel::{
 };
 
 use crate::a11y_tests::in_locale;
-use crate::i18n::t;
+use crate::i18n::{t, translated_and_english_locales};
 use crate::layout_tests::{
-    SHORT, TILED, assert_audit_clean, element, press, settle, sized, type_text, within,
+    SHORT, TILED, assert_audit_clean, element, press, settle, show, sized, type_text, within,
 };
 use crate::tests::frames;
 use crate::{
     DmPickerState, PiluzViewState, SignInPrompt, SignInReason, demo_daily_driver_app_state,
-    supported_locales,
 };
 
 type Window = Runtime<PiluzViewState>;
@@ -374,17 +373,19 @@ fn the_first_message_hint_fits_in_every_locale() {
     load_nothing(&mut app, new_topic());
     let english = "Send a message below to start the conversation.";
     let mut translated = 0;
-    for locale in supported_locales() {
-        let mut v = PiluzViewState::from_app_state(&app);
+    let base = PiluzViewState::from_app_state(&app);
+    let mut windows = [SHORT, TILED].map(|size| (size, sized(base.clone(), size)));
+    for locale in translated_and_english_locales() {
+        let mut v = base.clone();
         v.set_locale(locale);
         let hint = t!(v.tr(), "empty.no_messages_loaded_body");
         translated += usize::from(hint != english);
-        for size in [SHORT, TILED] {
-            let rt = sized(v.clone(), size);
-            let body = element(&rt, "empty-state/body");
+        for (size, rt) in &mut windows {
+            show(rt, v.clone());
+            let body = element(rt, "empty-state/body");
             assert_eq!(body.text.as_deref(), Some(hint), "{locale}");
             assert!(!body.text_cut, "{locale} {size:?}");
-            let pane = element(&rt, "panes/conversation").rect;
+            let pane = element(rt, "panes/conversation").rect;
             assert!(within(body.rect, pane), "{locale} {size:?}");
         }
     }

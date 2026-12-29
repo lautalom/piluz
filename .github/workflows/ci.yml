@@ -28,6 +28,9 @@ jobs:
       clippy_matrix: ${{ steps.scope.outputs.clippy_matrix }}
       test_matrix: ${{ steps.scope.outputs.test_matrix }}
       release_matrix: ${{ steps.scope.outputs.release_matrix }}
+      workspace_packages: ${{ steps.scope.outputs.workspace_packages }}
+      run_self_update: ${{ steps.scope.outputs.run_self_update }}
+      run_snapshot: ${{ steps.scope.outputs.run_snapshot }}
     steps:
       - name: Determine which Rust jobs are required
         id: scope
@@ -36,8 +39,24 @@ jobs:
           ALL_OS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:all-os') }}
         run: |
           set -euo pipefail
-          rust=true
-          zui=true
+          # scripts/check_ci_scope.py compares this with `cargo metadata`.
+          workspace_graph='{
+            "app": {
+              "paths": ["crates/app/", "tests/"],
+              "deps": ["zapi", "zmock", "zmodel", "zplatform", "zrender", "zstore", "zsync", "zui"]
+            },
+            "zapi": {"paths": ["crates/zapi/"], "deps": []},
+            "zfixture": {"paths": ["tools/zfixture/"], "deps": ["zapi"]},
+            "zmock": {"paths": ["tools/zmock/"], "deps": ["zapi"]},
+            "zmodel": {"paths": ["crates/zmodel/"], "deps": ["zapi", "zrender"]},
+            "zplatform": {"paths": ["crates/zplatform/"], "deps": []},
+            "zrender": {"paths": ["crates/zrender/"], "deps": []},
+            "zstore": {"paths": ["crates/zstore/"], "deps": ["zmodel"]},
+            "zsync": {"paths": ["crates/zsync/"], "deps": ["zapi", "zmock", "zmodel"]},
+            "zui": {"paths": ["crates/zui/"], "deps": ["zmodel", "zrender"]}
+          }'
+          # The changed crates and every crate that depends on one, or "all".
+          affected='"all"'
           all_os=true
           release_all_os=true
           if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
@@ -46,20 +65,22 @@ jobs:
               changed="$(printf '%s' "$files" | jq -r '.filename, .previous_filename // empty')" &&
               platform_code="$(printf '%s' "$files" | jq -r 'select(.filename | endswith(".rs"))
                 | select(if .patch then .patch | test("target_(os|family|arch|env)|cfg.*\\b(unix|windows)\\b") else .changes > 0 end)
-                | .filename')"; then
+                | .filename')" &&
+              closure="$(printf '%s\n' "$changed" | jq -Rnc --argjson graph "$workspace_graph" '
+                def with_dependents:
+                  . as $crates
+                  | ($crates + [$graph | to_entries[] | select(any(.value.deps[]; IN($crates[]))) | .key] | unique)
+                  | if . == $crates then . else with_dependents end;
+                [
+                  inputs
+                  | select((test("^(site/|docs/|[^/]+\\.md$)") and . != "THIRD_PARTY_NOTICES.md") | not) as $path
+                  | [$graph | to_entries[] | select(any(.value.paths[]; . as $prefix | $path | startswith($prefix))) | .key]
+                ]
+                | if any(.[]; . == []) then "all" else (add // [] | unique | with_dependents) end')"; then
               if [[ -n "$changed" ]]; then
-                non_doc_or_site="$(printf '%s\n' "$changed" | grep -vE '^(site/|docs/|[^/]+\.md$)' || true)"
+                affected="$closure"
                 packaging="$(printf '%s\n' "$changed" | grep -E '^(packaging/|scripts/package-|crates/app/build\.rs$|crates/app/src/update_channel\.rs$|\.github/actions/|\.github/workflows/release\.yml$|Cargo\.toml$|Cargo\.lock$|\.cargo/config\.toml$|rust-toolchain\.toml$|LICENSE$|THIRD_PARTY_NOTICES\.md$)' || true)"
                 platform_path="$(printf '%s\n' "$changed" | grep -E '^(\.github/actions/|\.github/workflows/ci\.yml$|crates/(zplatform|zstore)/|crates/app/src/(host|main)\.rs$|crates/zui/src/(composer|i18n_tests|org_switcher|tests|virtual_views)\.rs$|tests/(m3_write|m5_ship)\.rs$)' || true)"
-                # `zui` never reaches these crates (enforced by the dependency DAG check in `checks`).
-                # Fail open: any path outside this allowlist still runs the `zui` shard.
-                affects_zui="$(printf '%s\n' "$changed" | grep -vE '^(site/|docs/|[^/]+\.md$|crates/(zapi|zstore|zsync|zplatform|app)/|tools/|tests/|packaging/|scripts/)' || true)"
-                if [[ -z "$non_doc_or_site" && -z "$packaging" ]]; then
-                  rust=false
-                  zui=false
-                elif [[ -z "$affects_zui" ]]; then
-                  zui=false
-                fi
                 if [[ -z "$packaging" ]]; then
                   release_all_os=false
                   if [[ "$ALL_OS_LABEL" != true && -z "$platform_path" && -z "$platform_code" ]]; then
@@ -79,19 +100,29 @@ jobs:
           if [[ "$all_os" == true || "$release_all_os" == true ]]; then
             release_matrix='["ubuntu-22.04","macos-15","windows-2022"]'
           fi
-          # macOS is not sliced: GitHub Free and Pro run at most 5 macOS jobs at once.
-          test_matrix="$(jq -cn --argjson all_os "$all_os" --argjson zui "$zui" '[
-            ({os: "ubuntu-latest", total: 2},
-              (select($all_os) | {os: "windows-latest", total: 2}, {os: "macos-latest", total: 1})) as $runner
-            | ("workspace-without-zui", (select($zui) | "zui")) as $shard
-            | range(1; $runner.total + 1) as $slice
-            | {os: $runner.os, shard: $shard, slice: $slice, total: $runner.total}
-          ]')"
           {
-            echo "rust=$rust"
             echo "clippy_matrix=$clippy_matrix"
-            echo "test_matrix=$test_matrix"
             echo "release_matrix=$release_matrix"
+            # macOS is not sliced: GitHub Free and Pro run at most 5 macOS jobs at once. `zui` is not
+            # sliced either: Rune loads the system fonts once per process.
+            jq -rn --argjson graph "$workspace_graph" --argjson affected "$affected" --argjson all_os "$all_os" '
+              ($affected == "all") as $all
+              | (if $all then $graph | keys else $affected end) as $crates
+              | ($crates - ["zui"]) as $rest
+              | def runs($crate): any($crates[]; . == $crate);
+                "rust=\($crates != [])",
+                "workspace_packages=\(if $all then "--workspace --exclude zui" else $rest | map("-p " + .) | join(" ") end)",
+                "run_self_update=\(runs("zplatform"))",
+                "run_snapshot=\(runs("app"))",
+                "test_matrix=\([
+                  ("ubuntu-latest", (select($all_os) | "windows-latest", "macos-latest")) as $os
+                  | (
+                      (select($rest != []) | {shard: "workspace-without-zui", total: (if $os != "macos-latest" and runs("app") then 2 else 1 end)}),
+                      (select(runs("zui")) | {shard: "zui", total: 1})
+                    ) as $shard
+                  | range(1; $shard.total + 1) as $slice
+                  | {os: $os, shard: $shard.shard, slice: $slice, total: $shard.total}
+                ])"'
           } | tee -a "$GITHUB_OUTPUT"
 
   checks:
@@ -137,6 +168,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo metadata --locked --format-version 1 >/dev/null
+          python3 scripts/check_ci_scope.py
           cargo fmt --all -- --check
           zui_tree="$(cargo tree --locked -p zui --edges normal)"
           if grep -E '\b(reqwest|tokio|rusqlite|zsync|zstore) v' <<<"$zui_tree"; then
@@ -271,6 +303,7 @@ jobs:
           components: clippy
 
       - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        if: matrix.shard != 'zui'
         with:
           tool: nextest
 
@@ -299,27 +332,34 @@ jobs:
 
       - name: Test (zui)
         if: matrix.shard == 'zui'
-        run: cargo nextest run --locked -p zui --partition slice:${{ matrix.slice }}/${{ matrix.total }} --no-fail-fast
+        run: cargo test --locked -p zui
+
+      # This test runs on WARP and checks less there (Gap 26 in docs/rune-gaps.md). The log shows the
+      # adapter, and what each shader drew, also when it passes.
+      - name: Shader diagnostics (Windows)
+        if: runner.os == 'Windows' && matrix.shard == 'zui'
+        run: cargo test --locked -p zui --lib view_switch_tests::a_faded_group_draws_its_own_pixels_and_no_emoji -- --exact --nocapture
 
       - name: Test (workspace without zui)
         if: matrix.shard == 'workspace-without-zui'
         run: >-
-          cargo nextest run --locked --workspace --exclude zui
-          ${{ runner.os == 'Linux' && env.LINUX_SNAPSHOT_FEATURES || '' }}
+          cargo nextest run --locked ${{ needs.scope.outputs.workspace_packages }}
+          ${{ runner.os == 'Linux' && needs.scope.outputs.run_snapshot == 'true' && env.LINUX_SNAPSHOT_FEATURES || '' }}
           -E 'not binary(=self_update)'
           --partition slice:${{ matrix.slice }}/${{ matrix.total }} --no-fail-fast
 
       # `self_update` has its own `main`, which nextest cannot list. Only Linux x86_64 runs cases.
+      # The packages and features of the step before: `-p zplatform` alone would build Rune again.
       - name: Self-update test
-        if: runner.os == 'Linux' && matrix.shard == 'workspace-without-zui' && matrix.slice == 1
-        run: cargo test --locked --workspace --exclude zui ${{ env.LINUX_SNAPSHOT_FEATURES }} --test self_update
+        if: runner.os == 'Linux' && matrix.shard == 'workspace-without-zui' && matrix.slice == 1 && needs.scope.outputs.run_self_update == 'true'
+        run: cargo test --locked ${{ needs.scope.outputs.workspace_packages }} ${{ needs.scope.outputs.run_snapshot == 'true' && env.LINUX_SNAPSHOT_FEATURES || '' }} --test self_update
 
       # `cargo run -p app` would build it again, with other dependency features.
       - name: Headless snapshot
-        if: runner.os == 'Linux' && matrix.shard == 'workspace-without-zui' && matrix.slice == matrix.total
+        if: runner.os == 'Linux' && matrix.shard == 'workspace-without-zui' && matrix.slice == matrix.total && needs.scope.outputs.run_snapshot == 'true'
         run: |
           set -euo pipefail
-          piluz_bin="$(cargo test --locked --workspace --exclude zui ${{ env.LINUX_SNAPSHOT_FEATURES }} --no-run --message-format=json \
+          piluz_bin="$(cargo test --locked ${{ needs.scope.outputs.workspace_packages }} ${{ env.LINUX_SNAPSHOT_FEATURES }} --no-run --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "piluz" and (.target.kind | index("bin")) and .profile.test == false) | .executable' \
             | tail -n 1)"
           test -x "$piluz_bin"

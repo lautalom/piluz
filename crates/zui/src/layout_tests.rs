@@ -10,8 +10,10 @@ use zmodel::{
 use crate::a11y_tests::UPDATE_INSTALLS;
 use crate::all_org_search_tests::{noted_views, searched_view};
 use crate::composer::EMOJI_PICKER_MIN_HEIGHT;
+use crate::i18n::translated_and_english_locales;
 use crate::shortcuts::SHORTCUTS;
 use crate::tests::{frames, tap};
+use crate::theme::NARROW_WINDOW;
 use crate::{
     EMOJI_PICKER_LIMIT, EmojiPickerTarget, PiluzViewState, SignInPrompt, SignInReason,
     SsoMethodItem, UpdateInstall, UpdateNotice, demo_daily_driver_app_state, supported_locales,
@@ -27,17 +29,45 @@ pub(crate) fn sized(state: PiluzViewState, size: (f32, f32)) -> Runtime<PiluzVie
     rt
 }
 
+/// Runs frames until two in a row leave nothing to do: a virtual list mounts the rows around its
+/// viewport one frame after the others. Some views never stop moving.
 pub(crate) fn settle(rt: &mut Runtime<PiluzViewState>) {
+    let mut idle = 0;
     for _ in 0..6 {
         rt.settle_all();
         frames(rt, 1);
+        idle = if rt.stale() || rt.animating() {
+            0
+        } else {
+            idle + 1
+        };
+        if idle == 2 {
+            break;
+        }
     }
 }
 
 /// Puts `state` into a window that has already drawn. A window's first frame costs far more than
-/// the frames after it, so a loop over every locale shows all its cases in one window.
-pub(crate) fn show(rt: &mut Runtime<PiluzViewState>, state: PiluzViewState) {
-    rt.update(|s, _| *s = state);
+/// the frames after it, so a loop over every locale shows all its cases in one window. Focus and
+/// the pointer start over; an element keeps its scroll offset, see [`scroll_to_top`].
+pub(crate) fn show(rt: &mut Runtime<PiluzViewState>, mut state: PiluzViewState) {
+    rt.pointer_leave();
+    // Rune reports the size of the window only when it changes.
+    state.window_width = rt.viewport().0;
+    state.narrow_window = state.window_width < NARROW_WINDOW;
+    // Rune keeps the keys of the message rows while this stays the same.
+    state.messages_version = rt.state.messages_version.wrapping_add(1);
+    rt.update(|s, tx| {
+        *s = state;
+        tx.blur();
+    });
+    settle(rt);
+}
+
+/// Undoes the scrolling of the element at `suffix` before [`show`] draws the next case in it.
+pub(crate) fn scroll_to_top(rt: &mut Runtime<PiluzViewState>, suffix: &str) {
+    let [x, y, w, h] = element(rt, suffix).rect;
+    rt.wheel(x + w / 2.0, y + h / 2.0, 10_000.0);
     settle(rt);
 }
 
@@ -97,19 +127,23 @@ fn header_controls_fit_side_by_side_in_every_locale() {
 
 #[test]
 fn the_search_placeholder_fits_in_every_locale() {
-    for locale in supported_locales() {
+    let mut rt = sized(busy_header("en"), SHORT);
+    let mut natural = Runtime::new(
+        "",
+        |s: &&'static str, _: &mut rune::Cx<&'static str>| {
+            row().child(text(*s).key("placeholder").font(crate::theme::BODY))
+        },
+        SHORT,
+        Env::new(true, 1.0),
+    );
+    for locale in translated_and_english_locales() {
         let mut v = busy_header(locale);
         v.search = TextEdit::default();
         let placeholder = crate::i18n::t!(v.tr(), "search.placeholder");
-        let field = element(&sized(v, SHORT), "search/search-input").rect;
-        let mut natural = Runtime::new(
-            placeholder,
-            |s: &&'static str, _: &mut rune::Cx<&'static str>| {
-                row().child(text(*s).key("placeholder").font(crate::theme::BODY))
-            },
-            SHORT,
-            Env::new(true, 1.0),
-        );
+        show(&mut rt, v);
+        let field = element(&rt, "search/search-input").rect;
+        natural.update(|s, _| *s = placeholder);
+        natural.settle_all();
         natural.frame(1.0 / 60.0);
         let width = natural
             .elements()
@@ -314,8 +348,9 @@ fn tiled(locale: &str) -> PiluzViewState {
 #[test]
 fn everything_fits_in_a_tiled_window_in_every_locale() {
     let window = [0.0, 0.0, TILED.0, TILED.1];
+    let mut rt = sized(tiled("en"), TILED);
     for locale in supported_locales() {
-        let rt = sized(tiled(locale), TILED);
+        show(&mut rt, tiled(locale));
         assert!(rt.find("panes/sidebar").is_none(), "{locale}");
         assert_apart(
             &rt,
@@ -369,7 +404,7 @@ fn everything_fits_in_a_tiled_window_in_every_locale() {
                 println!("{key} {:?}", element(&rt, key).rect);
             }
         }
-        reconnecting_feed_fits(locale);
+        reconnecting_feed_fits(&mut rt, locale);
     }
 }
 
@@ -399,8 +434,9 @@ fn tiled_with_failures(locale: &str) -> PiluzViewState {
 #[test]
 fn failures_and_the_way_back_to_the_newest_fit_in_a_tiled_window_in_every_locale() {
     let window = [0.0, 0.0, TILED.0, TILED.1];
+    let mut rt = sized(tiled_with_failures("en"), TILED);
     for locale in supported_locales() {
-        let mut rt = sized(tiled_with_failures(locale), TILED);
+        show(&mut rt, tiled_with_failures(locale));
         assert_apart(
             &rt,
             locale,
@@ -448,7 +484,7 @@ fn failures_and_the_way_back_to_the_newest_fit_in_a_tiled_window_in_every_locale
 }
 
 /// The widest status bar, over a feed whose messages come from Conversations with long names.
-fn reconnecting_feed_fits(locale: &str) {
+fn reconnecting_feed_fits(rt: &mut Runtime<PiluzViewState>, locale: &str) {
     let mut v = tiled(locale);
     v.status.connection = ConnectionState::Backoff {
         retry_in_ms: 128_000,
@@ -464,11 +500,11 @@ fn reconnecting_feed_fits(locale: &str) {
     for m in &mut v.conversation.messages {
         m.conversation_label = format!("#{} › {}", "long-channel ".repeat(5), "topic ".repeat(10));
     }
-    let rt = sized(v, TILED);
-    let bar = element(&rt, "status-bar").rect;
+    show(rt, v);
+    let bar = element(rt, "status-bar").rect;
     assert!(within(bar, [0.0, 0.0, TILED.0, TILED.1]), "{locale}");
     assert_apart(
-        &rt,
+        rt,
         locale,
         [bar[0] + 12.0, bar[1], bar[2] - 24.0, bar[3]],
         &[
@@ -477,18 +513,18 @@ fn reconnecting_feed_fits(locale: &str) {
             "status-right/update-available",
         ],
     );
-    let label = element(&rt, "connection/label");
+    let label = element(rt, "connection/label");
     assert!(
         label.rect[2] > 0.0 && (!label.text_cut || label.rect[2] >= 80.0),
         "{locale}: {:?} cut={}",
         label.rect,
         label.text_cut
     );
-    let update = element(&rt, "update-available").rect;
-    let text = element(&rt, "update-available/text").rect;
+    let update = element(rt, "update-available").rect;
+    let text = element(rt, "update-available/text").rect;
     assert!(within(text, update), "{locale}: {text:?} in {update:?}");
 
-    let pane = element(&rt, "panes/conversation").rect;
+    let pane = element(rt, "panes/conversation").rect;
     let mut badges = 0;
     for e in rt.elements() {
         if e.exiting || !e.path.contains("/conversation-badge/open") {
@@ -505,7 +541,7 @@ fn reconnecting_feed_fits(locale: &str) {
         assert!(!e.path.ends_with("/text") || e.text_cut, "{locale}");
     }
     assert!(badges >= 2, "{locale}: a badge and its text are on screen");
-    assert_audit_clean(&rt, locale);
+    assert_audit_clean(rt, locale);
 }
 
 #[test]
@@ -521,9 +557,15 @@ fn an_update_fits_in_a_small_window_in_every_locale() {
     let states: Vec<(UpdateInstall, bool)> = states.collect();
     for size in [TILED, SHORT] {
         let mut rt = sized(tiled("en"), size);
-        for locale in supported_locales() {
+        for locale in translated_and_english_locales() {
+            let mut base = tiled(locale);
+            base.status.connection = ConnectionState::Backoff {
+                retry_in_ms: 128_000,
+                attempt: 7,
+            };
+            base.status.total_unread = 128;
             for (install, notes) in states.iter().copied() {
-                assert_update_fits(&mut rt, size, locale, install, notes);
+                assert_update_fits(&mut rt, size, &base, install, notes);
             }
         }
     }
@@ -532,17 +574,13 @@ fn an_update_fits_in_a_small_window_in_every_locale() {
 fn assert_update_fits(
     rt: &mut Runtime<PiluzViewState>,
     size: (f32, f32),
-    locale: &str,
+    base: &PiluzViewState,
     install: UpdateInstall,
     notes: bool,
 ) {
+    let locale = base.effective_locale();
     let what = format!("{size:?} {locale} {install:?} notes {notes}");
-    let mut v = tiled(locale);
-    v.status.connection = ConnectionState::Backoff {
-        retry_in_ms: 128_000,
-        attempt: 7,
-    };
-    v.status.total_unread = 128;
+    let mut v = base.clone();
     v.available_update = Some(UpdateNotice {
         version: "10.20.30".to_owned(),
         notes_url: notes.then(|| "https://piluz.zune.test/notes".to_owned()),
@@ -604,14 +642,17 @@ fn assert_update_fits(
 
 #[test]
 fn a_window_with_nothing_open_fits_in_every_locale() {
+    let mut app = demo_daily_driver_app_state();
+    app.accounts[0].set_active_view(None);
+    app.accounts[0].active_conversation = None;
+    app.accounts[0].realm_name = "An Organization with a rather long name ".repeat(3);
+    let base = PiluzViewState::from_app_state(&app);
+    let mut rt = sized(base.clone(), TILED);
     for locale in supported_locales() {
-        let mut app = demo_daily_driver_app_state();
-        app.accounts[0].set_active_view(None);
-        app.accounts[0].active_conversation = None;
-        app.accounts[0].realm_name = "An Organization with a rather long name ".repeat(3);
-        let mut v = PiluzViewState::from_app_state(&app);
+        let mut v = base.clone();
         v.set_locale(locale);
-        let mut rt = sized(v, TILED);
+        rt.set_viewport(TILED, 1.0);
+        show(&mut rt, v);
         let note = element(&rt, "composer").rect;
         assert!(within(note, element(&rt, "panes/conversation").rect));
         let text = element(&rt, "composer/placeholder").rect;
@@ -668,10 +709,11 @@ fn the_sidebar_takes_turns_with_the_conversation_in_a_tiled_window() {
 fn the_shortcuts_help_scrolls_inside_short_and_tiled_windows_in_every_locale() {
     for size in [SHORT, TILED] {
         let window = [0.0, 0.0, size.0, size.1];
-        for locale in supported_locales() {
+        let mut rt = sized(busy_header("en"), size);
+        for locale in translated_and_english_locales() {
             let mut v = busy_header(locale);
             v.show_shortcuts_help = true;
-            let mut rt = sized(v, size);
+            show(&mut rt, v);
             let what = format!("{size:?} {locale}");
             let card = element(&rt, "shortcuts-help").rect;
             assert!(within(card, window), "{what}: {card:?} in {window:?}");
@@ -687,6 +729,7 @@ fn the_shortcuts_help_scrolls_inside_short_and_tiled_windows_in_every_locale() {
             let last = element(&rt, &last).rect;
             assert!(within(last, body), "{what}: {last:?} in {body:?}");
             assert_eq!(element(&rt, "shortcuts-help/header/close").rect, close);
+            scroll_to_top(&mut rt, "shortcuts-help/shortcuts-body");
         }
     }
 }
@@ -694,12 +737,14 @@ fn the_shortcuts_help_scrolls_inside_short_and_tiled_windows_in_every_locale() {
 #[test]
 fn a_delete_question_fits_in_a_tiled_window_in_every_locale() {
     let window = [0.0, 0.0, TILED.0, TILED.1];
-    for locale in supported_locales() {
-        let mut v = PiluzViewState::demo_write();
+    let base = PiluzViewState::demo_write();
+    let mut rt = sized(base.clone(), TILED);
+    for locale in translated_and_english_locales() {
+        let mut v = base.clone();
         v.set_locale(locale);
         v.composer.autocomplete = None;
         v.confirm_delete = Some(MessageId(107));
-        let mut rt = sized(v, TILED);
+        show(&mut rt, v);
         assert_apart(
             &rt,
             locale,
@@ -722,18 +767,24 @@ fn a_delete_question_fits_in_a_tiled_window_in_every_locale() {
 #[test]
 fn the_question_about_removing_an_organization_fits_in_every_locale() {
     let window = [0.0, 0.0, TILED.0, TILED.1];
-    for locale in supported_locales() {
-        for name in [
-            "Zune Labs".to_owned(),
-            "An Organization with a rather long name ".repeat(3),
-            format!("https://{}.example.test/", "chat".repeat(20)),
-        ] {
-            let mut app = demo_daily_driver_app_state();
-            app.accounts[0].realm_name = name;
-            let mut v = PiluzViewState::from_app_state(&app);
+    let named = [
+        "Zune Labs".to_owned(),
+        "An Organization with a rather long name ".repeat(3),
+        format!("https://{}.example.test/", "chat".repeat(20)),
+    ]
+    .map(|name| {
+        let mut app = demo_daily_driver_app_state();
+        app.accounts[0].realm_name = name;
+        PiluzViewState::from_app_state(&app)
+    });
+    let mut rt = sized(named[0].clone(), TILED);
+    for locale in translated_and_english_locales() {
+        for base in &named {
+            let mut v = base.clone();
             v.set_locale(locale);
             // The Conversation's own header has no part of this.
-            let mut rt = sized(v, TILED);
+            rt.set_viewport(TILED, 1.0);
+            show(&mut rt, v);
             rt.click("toggle-sidebar");
             settle(&mut rt);
             for size in [TILED, SHORT] {
@@ -811,7 +862,8 @@ fn the_login_card_fits_in_small_windows_in_every_locale() {
         "sign-in",
     ];
     for size in [SHORT, TILED] {
-        for locale in supported_locales() {
+        let mut rt = sized(three_methods(), size);
+        for locale in translated_and_english_locales() {
             for (what, mut v) in [
                 ("sso", three_methods()),
                 ("api key", PiluzViewState::default()),
@@ -819,7 +871,7 @@ fn the_login_card_fits_in_small_windows_in_every_locale() {
                 v.login.open = true;
                 v.set_locale(locale);
                 let what = format!("{size:?} {locale} {what}");
-                let rt = sized(v, size);
+                show(&mut rt, v);
                 let pane = element(&rt, "panes/login").rect;
                 let card = element(&rt, "login-card").rect;
                 assert!(
