@@ -45,8 +45,9 @@ use zplatform::{
 };
 use zstore::{
     AccountIndex, AccountIndexEntry, AccountStore, AppSettings, CachedDmConversation,
-    DEFAULT_MAX_CACHED_MESSAGES, MediaCache, OutboxStore, SidebarSnapshot, StoreError,
-    StoredMessage, StoredSubmessage, account_db_path, outbox_db_path, remove_account_db,
+    DEFAULT_MAX_CACHED_MESSAGES, IncomingDraft, MediaCache, OutboxStore, SidebarSnapshot,
+    StoreError, StoredMessage, StoredSubmessage, account_db_path, outbox_db_path,
+    remove_account_db,
 };
 use zsync::{
     AccountSupervisor, MediaFetchErrorKind, SignalSender, SyncCommand, SyncConfig, SyncSignal,
@@ -78,9 +79,10 @@ const AUTO_MARK_READ_KEY: &str = "auto_mark_read";
 /// read.
 const DEFAULT_SEEN_DEBOUNCE: Duration = Duration::from_millis(500);
 /// Shown in a notification title for Zulip's empty "general chat" Topic.
-const EMPTY_TOPIC_LABEL: &str = "general chat";
+pub(crate) const EMPTY_TOPIC_LABEL: &str = "general chat";
 /// The shortest time between two [`SyncCommand::ReportActivity`] for one Account.
 const ACTIVITY_REPORT_INTERVAL: Duration = Duration::from_secs(30);
+const INCOMING_DRAFTS_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 /// How often the host checks who has gone idle or offline by saying nothing.
 const DEFAULT_PRESENCE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// Longest typing wakeup timer. A later expiry is re-armed by the poll after the wakeup.
@@ -369,6 +371,7 @@ enum HostEvent {
     NotificationClicked(String),
     /// Text typed into a notification, from the notification reply handler.
     NotificationReplied(NotificationReply),
+    DraftsWaiting,
     /// The sign-in methods of a checked server.
     SsoChecked(SsoChecked),
     /// The `zulip://` handler after a change or the startup look.
@@ -1288,7 +1291,7 @@ fn notification_senders(fx: &[Effect]) -> BTreeMap<(AccountId, MessageId), Strin
 }
 
 /// The Account and the Conversation a `piluz://` link names. Neither has to exist.
-fn conversation_of_link(target: DeepLinkTarget) -> (AccountId, ConversationKey) {
+pub(crate) fn conversation_of_link(target: DeepLinkTarget) -> (AccountId, ConversationKey) {
     match target {
         DeepLinkTarget::ChannelTopic {
             account_id,
@@ -1305,6 +1308,41 @@ fn conversation_of_link(target: DeepLinkTarget) -> (AccountId, ConversationKey) 
             AccountId(account_id),
             ConversationKey::direct_message(user_ids.into_iter().map(UserId)),
         ),
+    }
+}
+
+pub(crate) fn conversation_link(account: &AccountId, conversation: &ConversationKey) -> String {
+    let account_id = account.0.clone();
+    zplatform::format_deep_link(&match conversation {
+        ConversationKey::ChannelTopic { channel_id, topic } => DeepLinkTarget::ChannelTopic {
+            account_id,
+            channel_id: channel_id.0,
+            topic: topic.clone(),
+        },
+        ConversationKey::DirectMessage(users) => DeepLinkTarget::DirectMessage {
+            account_id,
+            user_ids: users.iter().map(|u| u.0).collect(),
+        },
+    })
+}
+
+async fn announce_incoming_drafts(
+    data_dir: PathBuf,
+    events: mpsc::UnboundedSender<HostEvent>,
+    waker: Option<Waker>,
+) {
+    let mut announced = Vec::new();
+    let mut checks = tokio::time::interval(INCOMING_DRAFTS_CHECK_INTERVAL);
+    loop {
+        checks.tick().await;
+        let waiting = zstore::incoming_draft_files(&data_dir).unwrap_or_else(|err| {
+            tracing::debug!(error = %err, "could not look for incoming drafts");
+            Vec::new()
+        });
+        if !waiting.is_empty() && waiting != announced {
+            send_event(&events, &waker, HostEvent::DraftsWaiting);
+        }
+        announced = waiting;
     }
 }
 
@@ -1851,6 +1889,13 @@ impl AppHost {
             }
         });
         self.signals_tx = Some(signals_tx);
+        if let Some(data_dir) = self.data_dir.clone() {
+            runtime.spawn(announce_incoming_drafts(
+                data_dir,
+                self.events_tx.clone(),
+                self.waker.clone(),
+            ));
+        }
 
         // An Account whose cache did not open has nowhere to keep what a supervisor fetches.
         let with_store = |acct: &&AccountState| self.accounts.contains_key(&acct.id);
@@ -2316,6 +2361,7 @@ impl AppHost {
                 self.handle_notification_reply(&reply);
                 false
             }
+            HostEvent::DraftsWaiting => self.take_incoming_drafts(),
             HostEvent::RemovalFinished { account, completed } => {
                 if completed {
                     self.forget_removals(&[account]);
@@ -3800,8 +3846,7 @@ impl AppHost {
         title: Option<String>,
         body: String,
     ) -> NotificationRequest {
-        let account_id = acct.id.0.clone();
-        let (name, target) = match conversation {
+        let name = match conversation {
             ConversationKey::ChannelTopic { channel_id, topic } => {
                 let channel = acct
                     .channels
@@ -3812,20 +3857,9 @@ impl AppHost {
                 } else {
                     topic.as_str()
                 };
-                let target = DeepLinkTarget::ChannelTopic {
-                    account_id,
-                    channel_id: channel_id.0,
-                    topic: topic.clone(),
-                };
-                (format!("#{channel} › {label}"), target)
+                format!("#{channel} › {label}")
             }
-            ConversationKey::DirectMessage(users) => {
-                let target = DeepLinkTarget::DirectMessage {
-                    account_id,
-                    user_ids: users.iter().map(|u| u.0).collect(),
-                };
-                ("Direct message".to_owned(), target)
-            }
+            ConversationKey::DirectMessage(_) => "Direct message".to_owned(),
         };
         let title = title.unwrap_or(name);
         let title = if self.app_state.accounts.len() > 1 && !acct.realm_name.is_empty() {
@@ -3833,7 +3867,7 @@ impl AppHost {
         } else {
             title
         };
-        let deep_link = Some(zplatform::format_deep_link(&target));
+        let deep_link = Some(conversation_link(&acct.id, conversation));
         NotificationRequest {
             title,
             body,
@@ -3858,6 +3892,71 @@ impl AppHost {
     fn announce_failed_reply(&self, account: &AccountId, conversation: &ConversationKey) {
         if let Some(acct) = self.app_state.account(account) {
             let body = self.view.notification_reply_failed().to_owned();
+            let req = self.conversation_notification(acct, conversation, None, body);
+            self.post_notification(account, req);
+        }
+    }
+
+    fn take_incoming_drafts(&mut self) -> bool {
+        let Some(data_dir) = self.data_dir.clone() else {
+            return false;
+        };
+        let files = zstore::incoming_draft_files(&data_dir).unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "could not list incoming drafts");
+            Vec::new()
+        });
+        let mut changed = false;
+        for file in files {
+            let draft = match zstore::read_incoming_draft(&file) {
+                Ok(draft) => draft,
+                Err(err) if !matches!(err, StoreError::Json(_)) => {
+                    tracing::warn!(error = %err, "could not read an incoming draft");
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "set aside an incoming draft that is not valid");
+                    if let Err(err) = zstore::set_aside_incoming_draft(&file) {
+                        tracing::warn!(error = %err, "could not set aside an incoming draft");
+                    }
+                    continue;
+                }
+            };
+            let IncomingDraft {
+                account,
+                conversation,
+                text,
+            } = draft;
+            if !self.accounts.contains_key(&account) {
+                tracing::warn!(account = %account, "an incoming draft waits for an account that is not open");
+                continue;
+            }
+            self.reduce_and_run(ModelInput::DraftReceived(DraftLoaded {
+                account: account.clone(),
+                key: DraftKey::Conversation(conversation.clone()),
+                text,
+            }));
+            changed = true;
+            let saved = self
+                .accounts
+                .get(&account)
+                .map_or(Ok(()), |res| res.store.flush_drafts());
+            if let Err(err) = saved.and_then(|()| Ok(std::fs::remove_file(&file)?)) {
+                tracing::warn!(account = %account, error = %err, "could not finish taking an incoming draft");
+            }
+            self.announce_received_draft(&account, &conversation);
+        }
+        changed
+    }
+
+    fn announce_received_draft(&self, account: &AccountId, conversation: &ConversationKey) {
+        let on_screen = self.window_focused
+            && self.app_state.active_account.as_ref() == Some(account)
+            && self
+                .app_state
+                .account(account)
+                .is_some_and(|acct| acct.active_conversation.as_ref() == Some(conversation));
+        if !on_screen && let Some(acct) = self.app_state.account(account) {
+            let body = self.view.notification_draft_received().to_owned();
             let req = self.conversation_notification(acct, conversation, None, body);
             self.post_notification(account, req);
         }
@@ -4285,6 +4384,10 @@ impl AppHost {
         if let Err(err) = &db {
             tracing::warn!(account = %id, error = %err, "could not delete the message cache");
         }
+        let incoming = zstore::remove_incoming_drafts_of(data_dir, id);
+        if let Err(err) = &incoming {
+            tracing::warn!(account = %id, error = %err, "could not delete incoming drafts");
+        }
         let images = match media {
             Some(media) => media.remove_all(),
             None => MediaCache::open(data_dir, id).and_then(MediaCache::remove_all),
@@ -4292,7 +4395,7 @@ impl AppHost {
         if let Err(err) = &images {
             tracing::warn!(account = %id, error = %err, "could not delete the image cache");
         }
-        db.is_ok() && images.is_ok()
+        db.is_ok() && incoming.is_ok() && images.is_ok()
     }
 
     /// Takes Accounts of which nothing is left out of the pending removals. If that is not saved,
@@ -5565,6 +5668,91 @@ mod tests {
             "Your reply could not be sent.".to_owned(),
         );
         assert_eq!(shown, Some(failed));
+        Ok(())
+    }
+
+    #[test]
+    fn an_incoming_draft_goes_below_typed_text_and_is_announced()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let notifier = MemoryNotifier::new();
+        m.host.notifier = Arc::new(notifier.clone());
+        let data_dir = m.host.data_dir.clone().unwrap_or_default();
+        let key = DraftKey::Conversation(ConversationKey::channel_topic(ChannelId(5), "images"));
+        let leave = |account: &AccountId, text: &str| {
+            zstore::leave_incoming_draft(
+                &data_dir,
+                &IncomingDraft {
+                    account: account.clone(),
+                    conversation: ConversationKey::channel_topic(ChannelId(5), "images"),
+                    text: zmodel::DraftText(text.to_owned()),
+                },
+            )
+        };
+        m.host.reduce_and_run(ModelInput::DraftLoaded(DraftLoaded {
+            account: m.b.clone(),
+            key: key.clone(),
+            text: zmodel::DraftText("typed".to_owned()),
+        }));
+        let (a, b) = (m.a.clone(), m.b.clone());
+        m.host.set_window_focused(true);
+        leave(&a, "for a")?;
+        leave(&b, "for b")?;
+        leave(&AccountId("acct-unknown".to_owned()), "nobody")?;
+        assert!(m.host.handle_event(HostEvent::DraftsWaiting));
+
+        for (id, text) in [(&a, "for a"), (&b, "typed\n\nfor b")] {
+            let expected = zmodel::DraftText(text.to_owned());
+            let shown = m
+                .host
+                .app_state
+                .account(id)
+                .and_then(|a| a.drafts.get(&key));
+            assert_eq!(shown, Some(&expected));
+            assert_eq!(m.res(id).store.load_drafts()?, [(key.clone(), expected)]);
+        }
+        let sent = notifier.sent();
+        let link = "piluz://conversation/acct-b/channel/5/topic/images";
+        assert_eq!(sent.len(), 1, "the Conversation of acct-a is on screen");
+        assert_eq!(sent[0].deep_link.as_deref(), Some(link));
+        assert!(!sent[0].body.contains("for b"));
+
+        let left = zstore::incoming_draft_files(&data_dir)?;
+        assert_eq!(
+            left.len(),
+            1,
+            "a Draft for an Account that is not open stays"
+        );
+        assert!(!m.host.handle_event(HostEvent::DraftsWaiting));
+        std::fs::write(&left[0], "not json")?;
+        assert!(!m.host.handle_event(HostEvent::DraftsWaiting));
+        assert!(zstore::incoming_draft_files(&data_dir)?.is_empty());
+        assert!(left[0].with_extension("rejected").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_running_host_notices_a_draft_that_another_process_leaves()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let data_dir = m.host.data_dir.clone().unwrap_or_default();
+        let conversation = ConversationKey::direct_message([UserId(10), UserId(11)]);
+        zstore::leave_incoming_draft(
+            &data_dir,
+            &IncomingDraft {
+                account: m.a.clone(),
+                conversation: conversation.clone(),
+                text: zmodel::DraftText("hello".to_owned()),
+            },
+        )?;
+        let deadline = Instant::now() + INCOMING_DRAFTS_CHECK_INTERVAL * 10;
+        let key = DraftKey::Conversation(conversation);
+        while !m.host.app_state.accounts[0].drafts.contains_key(&key) {
+            assert!(Instant::now() < deadline, "the Draft was not picked up");
+            m.host.poll_once();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(zstore::incoming_draft_files(&data_dir)?.is_empty());
         Ok(())
     }
 

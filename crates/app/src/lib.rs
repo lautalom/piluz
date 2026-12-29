@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod host;
+pub mod mcp;
 #[cfg(test)]
 mod update_channel;
 mod update_transport;

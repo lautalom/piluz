@@ -351,5 +351,6 @@
   "login.sso_cancel": "Cancelar inicio de sesión en el navegador",
   "login.api_key_title": "O inicia sesión con una clave de API",
   "notification.reply": "Responder",
+  "notification.draft_received": "Un borrador de un agente de IA está pendiente de revisar y enviar.",
   "notification.reply_failed": "No se pudo enviar la respuesta."
 }

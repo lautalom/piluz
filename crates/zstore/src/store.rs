@@ -8,7 +8,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, params_from_iter,
+};
 use zmodel::{
     AccountState, CachedMessage, ChannelId, ChannelSummary, ConversationKey, CustomEmoji,
     DmPreview, DraftKey, DraftText, MessageId, MessageView, ParsedSearch, ReactionView,
@@ -1167,9 +1169,19 @@ impl AccountStore {
         if self.sidebar_queued.get() {
             self.flush_drafts()?;
         }
+        Self::read_sidebar_snapshot(&self.conn)
+    }
+
+    pub fn load_sidebar_snapshot_read_only(path: &Path) -> Result<SidebarSnapshot, StoreError> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        check_schema(&conn)?;
+        Self::read_sidebar_snapshot(&conn)
+    }
+
+    fn read_sidebar_snapshot(conn: &Connection) -> Result<SidebarSnapshot, StoreError> {
         let meta = |key: &str| -> Result<Option<String>, StoreError> {
-            Ok(self
-                .conn
+            Ok(conn
                 .query_row(
                     "SELECT value FROM account_meta WHERE key = ?1",
                     params![key],
@@ -1185,8 +1197,7 @@ impl AccountStore {
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(0);
 
-        let users = self
-            .conn
+        let users = conn
             .prepare_cached("SELECT id, full_name, is_bot, is_active FROM users ORDER BY id")?
             .query_map([], |r| {
                 Ok(UserSummary {
@@ -1199,8 +1210,7 @@ impl AccountStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
-        let channels = self
-            .conn
+        let channels = conn
             .prepare_cached(
                 "SELECT id, name, subscribed, muted, pinned, color FROM channels ORDER BY id",
             )?
@@ -1221,7 +1231,7 @@ impl AccountStore {
 
         let mut topics: Vec<(ChannelId, Vec<TopicSummary>)> = Vec::new();
         {
-            let mut stmt = self.conn.prepare_cached(
+            let mut stmt = conn.prepare_cached(
                 "SELECT channel_id, name, max_message_id FROM topics
                  ORDER BY channel_id, max_message_id DESC, name",
             )?;
@@ -1243,8 +1253,7 @@ impl AccountStore {
             }
         }
 
-        let user_topics = self
-            .conn
+        let user_topics = conn
             .prepare_cached(
                 "SELECT channel_id, topic_name, visibility_policy FROM user_topics
                  ORDER BY channel_id, topic_name",
@@ -1267,7 +1276,7 @@ impl AccountStore {
 
         let mut dm_conversations = Vec::new();
         {
-            let mut stmt = self.conn.prepare_cached(
+            let mut stmt = conn.prepare_cached(
                 "SELECT user_ids, max_message_id FROM dm_conversations
                  ORDER BY max_message_id DESC, user_ids",
             )?;
@@ -1284,8 +1293,7 @@ impl AccountStore {
             }
         }
 
-        let custom_emoji = self
-            .conn
+        let custom_emoji = conn
             .prepare_cached(
                 "SELECT id, name, source_url, deactivated FROM custom_emoji ORDER BY name, id",
             )?
@@ -2245,6 +2253,30 @@ mod tests {
         found.sort_by_key(|m| m.id);
         assert_eq!(found, rows[..2]);
         assert!(store.load_messages_by_id(&[])?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_read_only_snapshot_matches_and_never_creates_a_database() -> Result<(), StoreError> {
+        let (dir, mut store) = open_temp()?;
+        let mut snapshot = store.load_sidebar_snapshot()?;
+        snapshot.realm_name = "Zune".to_owned();
+        store.save_sidebar_snapshot(&snapshot)?;
+        let path = store.path().to_path_buf();
+        assert_eq!(
+            AccountStore::load_sidebar_snapshot_read_only(&path)?,
+            snapshot,
+            "while Piluz runs"
+        );
+        drop(store);
+        assert_eq!(
+            AccountStore::load_sidebar_snapshot_read_only(&path)?,
+            snapshot,
+            "after Piluz quit"
+        );
+        let missing = dir.path().join("missing.sqlite3");
+        assert!(AccountStore::load_sidebar_snapshot_read_only(&missing).is_err());
+        assert!(!missing.exists());
         Ok(())
     }
 

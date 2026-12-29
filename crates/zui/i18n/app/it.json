@@ -351,5 +351,6 @@
   "login.sso_cancel": "Annulla accesso nel browser",
   "login.api_key_title": "Oppure accedi con una chiave API",
   "notification.reply": "Rispondi",
+  "notification.draft_received": "Una bozza di un agente IA è in attesa di essere rivista e inviata.",
   "notification.reply_failed": "Impossibile inviare la risposta."
 }

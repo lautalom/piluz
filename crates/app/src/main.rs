@@ -60,6 +60,16 @@ fn wants_version(args: impl IntoIterator<Item = OsString>) -> bool {
         .any(|arg| arg == "--version" || arg == "-V")
 }
 
+fn wants_mcp(args: impl IntoIterator<Item = OsString>) -> bool {
+    args.into_iter().any(|arg| arg == "--mcp")
+}
+
+fn serve_mcp() -> Result<(), Box<dyn std::error::Error>> {
+    let data_dir = app::resolve_data_dir()?;
+    app::mcp::serve(&data_dir, std::io::stdin().lock(), std::io::stdout().lock())?;
+    Ok(())
+}
+
 /// Whether `args` asks for the usage text, under the same rule as [`wants_version`].
 fn wants_help(args: impl IntoIterator<Item = OsString>) -> bool {
     args.into_iter().any(|arg| arg == "--help" || arg == "-h")
@@ -78,6 +88,8 @@ URL is a piluz:// link, or the zulip:// link that ends a browser sign-in.
 Options:
   -h, --help         Print this help and exit
   -V, --version      Print the version and release channel and exit
+  --mcp              Let an AI agent save Drafts: serve the Model Context
+                     Protocol on stdin and stdout, without a window
 ",
     );
     if cfg!(target_os = "linux") {
@@ -256,6 +268,13 @@ fn main() {
     }
     if let Err(err) = zplatform::logging::init_redacting_tracing() {
         eprintln!("piluz: {err}");
+    }
+    if wants_mcp(std::env::args_os().skip(1)) {
+        if let Err(err) = serve_mcp() {
+            eprintln!("piluz: {err}");
+            std::process::exit(1);
+        }
+        return;
     }
     // Rune names the desktop file it registers link schemes under after this id; `App::app_id`
     // below only covers the window.
@@ -1709,6 +1728,14 @@ mod tests {
     }
 
     #[test]
+    fn the_mcp_flag_matches_exactly() {
+        let wants = |args: &[&str]| wants_mcp(args.iter().map(OsString::from));
+        assert!(wants(&["--mcp"]));
+        assert!(!wants(&[]));
+        assert!(!wants(&["--mcp=1", "--mcps", "piluz://x?--mcp"]));
+    }
+
+    #[test]
     fn help_flags_match_exactly() {
         let wants = |args: &[&str]| wants_help(args.iter().map(OsString::from));
         assert!(wants(&["--help"]));
@@ -1728,7 +1755,7 @@ mod tests {
     fn the_usage_text_lists_what_this_build_handles() {
         let usage = usage();
         assert!(usage.starts_with("Usage: piluz [OPTIONS] [URL]\n"));
-        let common = ["-h, --help", "-V, --version", app::DATA_DIR_ENV];
+        let common = ["-h, --help", "-V, --version", "--mcp", app::DATA_DIR_ENV];
         for name in common
             .into_iter()
             .chain([zplatform::logging::LOG_LEVEL_ENV])
@@ -1764,6 +1791,7 @@ mod tests {
         for later in [
             "wants_version(",
             "init_redacting_tracing(",
+            "wants_mcp(",
             "rune::single_instance(",
             "initial_host",
         ] {

@@ -387,6 +387,7 @@ pub enum ModelInput {
     ConnectionChanged(ConnectionChanged),
     Ui(UiAction),
     DraftLoaded(DraftLoaded),
+    DraftReceived(DraftLoaded),
     SendFinished(SendFinished),
     /// The answer to an [`Effect::FindSent`]: the ID of the message, or `None` if the server does
     /// not have it.
@@ -616,6 +617,7 @@ impl fmt::Debug for ModelInput {
             Self::ConnectionChanged(c) => f.debug_tuple("ConnectionChanged").field(c).finish(),
             Self::Ui(a) => f.debug_tuple("Ui").field(a).finish(),
             Self::DraftLoaded(d) => f.debug_tuple("DraftLoaded").field(d).finish(),
+            Self::DraftReceived(d) => f.debug_tuple("DraftReceived").field(d).finish(),
             Self::SendFinished(s) => f.debug_tuple("SendFinished").field(s).finish(),
             Self::SentLookedUp {
                 account,
@@ -1562,6 +1564,24 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
             {
                 acct.drafts.insert(d.key, d.text);
                 acct.draft_revision += 1;
+            }
+        }
+        ModelInput::DraftReceived(DraftLoaded { account, key, text }) => {
+            if let Some(acct) = state.account_mut(&account) {
+                let draft = acct.drafts.entry(key.clone()).or_default();
+                let received = text.0;
+                let below_typed_text = format!("\n\n{received}");
+                if draft.0 != received && !draft.0.ends_with(&below_typed_text) {
+                    if draft.0.trim().is_empty() {
+                        draft.0 = received;
+                    } else {
+                        draft.0.truncate(draft.0.trim_end().len());
+                        draft.0.push_str(&below_typed_text);
+                    }
+                    let text = draft.clone();
+                    acct.draft_revision += 1;
+                    fx.push(Effect::PersistDraft { account, key, text });
+                }
             }
         }
         ModelInput::SendFinished(s) => {
@@ -6640,6 +6660,39 @@ mod tests {
             Some(&DraftText("draft".to_owned()))
         );
         assert_eq!(acct(&state).draft_revision, 0);
+    }
+
+    #[test]
+    fn a_received_draft_goes_below_typed_text_and_only_once() {
+        let (mut state, id) = app();
+        let key = DraftKey::Conversation(release());
+        let receive = |state: &mut AppState, text: &str| {
+            let fx = reduce(
+                state,
+                ModelInput::DraftReceived(DraftLoaded {
+                    account: id.clone(),
+                    key: key.clone(),
+                    text: DraftText(text.to_owned()),
+                }),
+            );
+            let saved = fx.into_iter().find_map(|effect| match effect {
+                Effect::PersistDraft { text, .. } => Some(text.0),
+                _ => None,
+            });
+            let shown = acct(state).drafts.get(&key).map(|draft| draft.0.clone());
+            (saved, shown, acct(state).draft_revision)
+        };
+        let both = |text: &str| (Some(text.to_owned()), Some(text.to_owned()));
+        let (saved, shown, revision) = receive(&mut state, "yes");
+        assert_eq!(((saved, shown), revision), (both("yes"), 1));
+        assert_eq!(receive(&mut state, "yes"), (None, both("yes").1, 1));
+        edit_draft(&mut state, &key, "I typed: yes\n");
+        let (saved, shown, revision) = receive(&mut state, "yes");
+        assert_eq!(((saved, shown), revision), (both("I typed: yes\n\nyes"), 2));
+        let twice = receive(&mut state, "yes");
+        assert_eq!(twice, (None, both("I typed: yes\n\nyes").1, 2));
+        edit_draft(&mut state, &key, " \n");
+        assert_eq!(receive(&mut state, "ok").1.as_deref(), Some("ok"));
     }
 
     #[test]

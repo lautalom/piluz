@@ -22,6 +22,30 @@ The browser returns to Piluz through a `zulip://` link. Piluz handles those link
 
 To sign in without the browser, enter your email address and your API key. The key is in Zulip's settings, under Account & privacy.
 
+## Drafts from AI agents
+
+Claude Code, Codex and other programs that speak the [Model Context Protocol](https://modelcontextprotocol.io) can write messages for you in Piluz. The agent finds a Topic or a person and leaves the text there as a Draft. It cannot send. You review the Draft in Piluz, change what you want, and send it yourself.
+
+Sign in to Piluz first, then add it to the agent. In Claude Code on macOS:
+
+```sh
+claude mcp add --scope user piluz -- /Applications/Piluz.app/Contents/MacOS/piluz --mcp
+```
+
+In Codex, add this to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.piluz]
+command = "/Applications/Piluz.app/Contents/MacOS/piluz"
+args = ["--mcp"]
+```
+
+On Linux and Windows, use the path of your `piluz` or `piluz.exe`. Other agents need the same command and argument. Then ask, for example, "draft a message to Ann in Zulip that the deploy is done".
+
+A Draft shows up within a few seconds, with a notification that opens its Conversation. If Piluz is closed, it shows up at the next start. If the message field already has text, the new text goes below it.
+
+The agent can see the names of your Organizations, Channels, Topics and people, and its provider may receive them. Piluz does not show it any messages or your API key. Piluz opens no network port for this: the agent starts `piluz --mcp` on your computer. Agents that only connect to a web address, such as ChatGPT in the browser, cannot use it.
+
 ## Verify a release
 
 Download Piluz only from <https://github.com/lautalom/piluz/releases> or from the links on <https://piluz.app>. Put `SHA256SUMS.txt` in the same directory as the files you downloaded and check them:

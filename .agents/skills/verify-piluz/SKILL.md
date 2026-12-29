@@ -70,7 +70,7 @@ Run every check from nothing. It starts and stops its own instances:
 .agents/skills/verify-piluz/piluzctl.py check all
 ```
 
-It prints one `PASS <name>: ...` or `FAIL <name>: <reason>` line per check and exits non-zero if any failed. The checks are `settings`, `signin`, `send`, `edit`, `message-menu`, `new-topic`, `help`, `quick-keys` and `offline`. Run one alone with `piluzctl.py check <name>`: `settings` needs no instance up, `signin` needs `up`, the others need `up` and `signin`.
+It prints one `PASS <name>: ...` or `FAIL <name>: <reason>` line per check and exits non-zero if any failed. The checks are `settings`, `signin`, `send`, `edit`, `message-menu`, `new-topic`, `help`, `quick-keys`, `agent-draft` and `offline`. Run one alone with `piluzctl.py check <name>`: `settings` needs no instance up, `signin` needs `up`, the others need `up` and `signin`.
 
 A change to a feature needs its check to pass and its judge items looked at. When you add behavior a script can decide, add it to that feature's `check_*` function in `piluzctl.py` and list it in the feature file. A check that fails is a finding: report it, and never weaken the check to make it pass.
 
