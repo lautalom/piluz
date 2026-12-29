@@ -66,7 +66,9 @@ impl SavedView {
             ActiveView::Unread => Self::Unread,
             ActiveView::Starred => Self::Starred,
             ActiveView::Mentions => Self::Mentions,
-            ActiveView::Search { .. } | ActiveView::AllOrganizationsSearch { .. } => return None,
+            ActiveView::Drafts
+            | ActiveView::Search { .. }
+            | ActiveView::AllOrganizationsSearch { .. } => return None,
         })
     }
 }
@@ -566,6 +568,11 @@ mod tests {
             let read: SavedPlace = serde_json::from_str(&json)?;
             assert_eq!(read.view.map(ActiveView::from), Some(view));
         }
+        assert_eq!(
+            SavedView::of(&ActiveView::Drafts),
+            None,
+            "0.10.0 cannot read it"
+        );
         for query in ["salary", ""] {
             let query = query.to_owned();
             assert_eq!(

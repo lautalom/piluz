@@ -4,7 +4,7 @@
 use rune::{
     Align, Color, Direction, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text,
 };
-use zmodel::{ActiveView, UiAction};
+use zmodel::{ActiveView, DraftKey, UiAction};
 
 use crate::composer::{action_button, send_chord};
 use crate::i18n::{Tr, t};
@@ -12,11 +12,11 @@ use crate::shortcuts::{
     self, ArrowKey, SEARCH_INPUT, SHORTCUTS, ShortcutKeys, handle_global_chord, has_command_mods,
     modifier_name,
 };
-use crate::state::{CachedOrgs, HasViewState, MessageRow, PiluzViewState, UnreadRow};
+use crate::state::{CachedOrgs, DraftRow, HasViewState, MessageRow, PiluzViewState, UnreadRow};
 use crate::theme::{BODY, MONO, Palette, SMALL, TITLE};
 use crate::view::{
-    dialog_header, leave_for, modal_backdrop, modal_card, open_conversation, push_action,
-    single_line_input, unread_badge, unsent_mark, with_unread, with_unsent,
+    dialog_header, go_to_conversation, leave_for, modal_backdrop, modal_card, open_conversation,
+    push_action, single_line_input, unread_badge, unsent_mark, with_unread, with_unsent,
 };
 
 /// One of the view rows. `a11y` is its accessible name: `label`, then what `badge`
@@ -79,7 +79,21 @@ pub(crate) fn views_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
     let has_unsent_dm = s.direct_messages.iter().any(|dm| dm.has_unsent);
     let feed = t!(tr, "view.feed");
     let (mentions, starred) = (t!(tr, "view.mentions"), t!(tr, "view.starred"));
-    vec![
+    let waiting = v.waiting_drafts().count();
+    let drafts = (waiting > 0 || v.active_view == Some(ActiveView::Drafts)).then(|| {
+        let name = t!(tr, "view.drafts");
+        let label = with_messages(tr, name, waiting);
+        view_row::<S>(
+            p,
+            v,
+            "view-drafts",
+            name,
+            label,
+            ActiveView::Drafts,
+            waiting,
+        )
+    });
+    let mut rows = vec![
         view_row::<S>(
             p,
             v,
@@ -126,7 +140,9 @@ pub(crate) fn views_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
             ActiveView::Starred,
             s.starred_count,
         ),
-    ]
+    ];
+    rows.extend(drafts);
+    rows
 }
 
 /// What the `@` marker of a row in the Unread view means, when it shows.
@@ -241,6 +257,77 @@ pub(crate) fn unread_view<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> E
                 .enumerate()
                 .map(|(i, r)| unread_row::<S>(p, tr, i, r)),
         )
+}
+
+fn open_draft<S: HasViewState>(row: &DraftRow) -> impl Fn(&mut S, &mut Tx) + 'static {
+    let key = row.key.clone();
+    move |s: &mut S, tx: &mut Tx| {
+        let v = s.view_state_mut();
+        match &key {
+            DraftKey::Conversation(conv) => go_to_conversation(v, conv.clone()),
+            DraftKey::NewTopic { channel_id } => {
+                let channel = v.all_channels.iter().find(|c| c.id == *channel_id);
+                let name = channel.map(|c| c.name.clone()).unwrap_or_default();
+                v.enter_new_topic(*channel_id, name);
+            }
+        }
+        tx.focus_when_shown_in("composer", "body", false);
+    }
+}
+
+fn draft_row<S: HasViewState>(p: &Palette, i: usize, r: &DraftRow) -> El {
+    let line = |key: &'static str, shown: &str, color: Color| {
+        text(shown.to_owned())
+            .key(key)
+            .font(BODY)
+            .color(color)
+            .dir(Direction::Auto)
+            .w_full()
+            .min_w(0.0)
+            .truncate()
+            .a11y_hidden()
+    };
+    col()
+        .key(format!("draft-{i}"))
+        .role("button")
+        .label(format!("{}, {}", r.label, r.snippet))
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(2.0)
+        .radius(6.0)
+        .hover(p.raised)
+        .on_press(open_draft::<S>(r))
+        .child(line("label", &r.label, p.text))
+        .child(line("snippet", &r.snippet, p.text_muted))
+}
+
+pub(crate) fn drafts_view<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let tr = v.tr();
+    if v.waiting_drafts().next().is_none() {
+        return pane_message(
+            p,
+            "drafts-empty",
+            t!(tr, "drafts.none"),
+            t!(tr, "drafts.none_hint"),
+        );
+    }
+    let rows = v.waiting_drafts().enumerate();
+    col()
+        .key("drafts")
+        .role("list")
+        .label(t!(tr, "view.drafts"))
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(2.0)
+        .children(rows.map(|(i, r)| draft_row::<S>(p, i, r)))
 }
 
 /// A centred title and line of text filling the message pane.

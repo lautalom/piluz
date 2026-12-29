@@ -42,7 +42,7 @@ args = ["--mcp"]
 
 On Linux and Windows, use the path of your `piluz` or `piluz.exe`. Other agents need the same command and argument. Then ask, for example, "draft a message to Ann in Zulip that the deploy is done".
 
-A Draft shows up within a few seconds, with a notification that opens its Conversation. If Piluz is closed, it shows up at the next start. If the message field already has text, the new text goes below it.
+A Draft shows up within a few seconds, with a notification that opens its Conversation, and stays under Drafts in the sidebar until you send or delete it. If Piluz is closed, it shows up at the next start. If the message field already has text, the new text goes below it.
 
 The agent can see the names of your Organizations, Channels, Topics and people, and its provider may receive them. Piluz does not show it any messages or your API key. Piluz opens no network port for this: the agent starts `piluz --mcp` on your computer. Agents that only connect to a web address, such as ChatGPT in the browser, cannot use it.
 

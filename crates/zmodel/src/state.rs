@@ -842,6 +842,7 @@ pub enum ActiveView {
     CombinedFeed,
     /// Unread Conversations from [`UnreadTracker::inbox_entries`].
     Unread,
+    Drafts,
     Starred,
     Mentions,
     /// Messages of this Account that match `query`.
@@ -894,6 +895,7 @@ impl fmt::Debug for ActiveView {
                 f.debug_struct("Inbox").field("selected", selected).finish()
             }
             ActiveView::Unread => f.write_str("Unread"),
+            ActiveView::Drafts => f.write_str("Drafts"),
             ActiveView::Starred => f.write_str("Starred"),
             ActiveView::Mentions => f.write_str("Mentions"),
             ActiveView::Search { query } => f

@@ -29,7 +29,10 @@ use crate::autocomplete::{
 use crate::emoji::{CustomEmojiEntry, EmojiEntry, search_emoji};
 use crate::i18n::{Tr, t};
 use crate::shortcuts::modifier_name;
-use crate::state::{HasViewState, PiluzViewState, SignInPrompt, SignInReason, display_topic};
+use crate::state::{
+    DraftRow, HasViewState, PiluzViewState, SignInPrompt, SignInReason, display_topic,
+    project_drafts,
+};
 use crate::theme::{BODY, HEADING, Palette, SMALL};
 use crate::view::{current_unix_secs, format_message_time, push_action};
 
@@ -357,6 +360,13 @@ impl PiluzViewState {
     /// The Draft the composer writes to, if any.
     pub fn active_draft_key(&self) -> Option<DraftKey> {
         self.composer.mode.as_ref().map(ComposerMode::draft_key)
+    }
+
+    pub fn waiting_drafts(&self) -> impl Iterator<Item = &DraftRow> {
+        let typing_in = self.active_draft_key();
+        self.draft_rows
+            .iter()
+            .filter(move |row| Some(&row.key) != typing_in.as_ref())
     }
 
     /// The Account and Draft a file attached now belongs to.
@@ -713,6 +723,7 @@ impl PiluzViewState {
                 file_dialog_open: self.composer.file_dialog_open,
                 ..ComposerState::default()
             };
+            self.draft_rows.clear();
             self.clear_account_ui();
             self.load_composer_text();
             self.sync_edit_box(None, signed_out_now);
@@ -723,6 +734,7 @@ impl PiluzViewState {
             self.clear_account_ui();
         }
         let tr = self.tr();
+        self.draft_rows = project_drafts(acct, tr);
         let c = &mut self.composer;
         let mut reload = false;
         if account_changed || c.draft_revision != acct.draft_revision {

@@ -876,7 +876,20 @@ def check_agent_draft(state):
     wait_for(state, {"within": "messages", "text": text}, 10)
     rows, _ = server_messages(state, "check-agent-draft-sent")
     expect(sum(text in row["content"] for row in rows) == 1, "the Draft was not sent once")
-    return "a Draft from `piluz --mcp` went below typed text and left only when the user sent it"
+    topic, text = f"drafts {text[-6:]}", f"{text} in a new Topic"
+    ask_mcp(state, "save_draft", conversation=links[0], text=text, topic=topic)
+    wait_for(state, {"key": "view-drafts"}, 10)
+    tap(state, {"key": "view-drafts"})
+    waiting = {"role": "button", "label": f"#general › {topic}, {text}"}
+    wait_for(state, waiting, 10)
+    snap(state, "check-agent-draft-list")
+    tap(state, waiting)
+    wait_for(state, COMPOSER, 10)
+    expect(composer_text(state) == text, f"the composer holds {composer_text(state)!r}")
+    press(state, "Enter", cmd=True)
+    wait_for(state, {"within": "messages", "text": text}, 10)
+    return ("a Draft from `piluz --mcp` went below typed text and left only when the user sent it, and "
+            "one for a new Topic was found under Drafts")
 
 
 CHECKS = {"settings": check_settings, "signin": check_signin, "send": check_send, "edit": check_edit,

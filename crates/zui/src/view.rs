@@ -38,8 +38,8 @@ use crate::theme::{
     SIDEBAR_WIDTH, SMALL, STATUS_HEIGHT,
 };
 use crate::virtual_views::{
-    conversation_badge, feed_empty, local_search_badge, local_search_notes, search_bar,
-    search_scope, shortcuts_help, unread_view, views_section,
+    conversation_badge, drafts_view, feed_empty, local_search_badge, local_search_notes,
+    search_bar, search_scope, shortcuts_help, unread_view, views_section,
 };
 use crate::widget::widget_card;
 
@@ -1665,6 +1665,7 @@ fn conversation<S: HasViewState>(
     let conv = &v.conversation;
     let body = match &v.active_view {
         Some(ActiveView::Unread) => unread_view::<S>(p, v),
+        Some(ActiveView::Drafts) => drafts_view::<S>(p, v),
         _ if v.is_feed_view() && conv.messages.is_empty() => feed_empty(p, v),
         _ if conv.messages.is_empty() && conv.outbox.is_empty() => empty_state(p, v),
         _ => message_list::<S>(v, touch),

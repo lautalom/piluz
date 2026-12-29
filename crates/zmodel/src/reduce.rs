@@ -3753,7 +3753,7 @@ fn start_feed(acct: &mut AccountState, view: ActiveView, fx: &mut Vec<Effect>) {
     acct.all_org_search_stale = false;
     let narrow = match &view {
         ActiveView::Conversation(_) | ActiveView::Inbox { selected: Some(_) } => return,
-        ActiveView::Inbox { selected: None } | ActiveView::Unread => {
+        ActiveView::Inbox { selected: None } | ActiveView::Unread | ActiveView::Drafts => {
             acct.clear_feed(false);
             return;
         }

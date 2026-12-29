@@ -4,6 +4,10 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Added
+
+- The sidebar has "Drafts" with a count while messages you have not sent wait in other Conversations. It lists them with their first words, also those an AI agent left in a Topic that does not exist yet, and pressing one opens it.
+
 ## [0.10.0] - 2026-12-29
 
 ### Added
