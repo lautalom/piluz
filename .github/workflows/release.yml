@@ -27,7 +27,8 @@ jobs:
 
   build:
     name: build (${{ matrix.platform }})
-    needs: ci-passed
+    # Runs in parallel with ci-passed so tagged builds do not wait for the whole CI run to finish.
+    # `publish` still requires both `ci-passed` and `build` before signing or drafting a release.
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -49,6 +50,9 @@ jobs:
       # Only the Windows build reads this: crates/app/build.rs fails when it cannot embed the icon.
       PILUZ_REQUIRE_WIN_ICON: "1"
       CARGO_INCREMENTAL: 0
+      # Parallel thin LTO avoids the single-threaded 5-8 min fat-LTO tail on each platform.
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -77,7 +81,26 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -o Acquire::Languages=none
-          sudo apt-get install -y --no-install-recommends libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers zstd
+          sudo apt-get install -y --no-install-recommends libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers zstd mold || \
+            sudo apt-get install -y --no-install-recommends libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers zstd
+          if command -v mold >/dev/null 2>&1; then
+            echo 'RUSTFLAGS=-C link-arg=-fuse-ld=mold' >>"$GITHUB_ENV"
+          else
+            echo "::warning::mold not found, linking with default linker"
+          fi
+
+      # The linker variable leaves the rustflags in .cargo/config.toml in effect.
+      - name: Use lld-link (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          lld='C:/Program Files/LLVM/bin/lld-link.exe'
+          if [[ -x "$lld" ]]; then
+            "$lld" --version
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" >>"$GITHUB_ENV"
+          else
+            echo "::warning::$lld not found, linking with link.exe"
+          fi
 
       - name: Install zstd
         if: runner.os == 'macOS'
@@ -187,7 +210,7 @@ jobs:
 
   publish:
     name: checksums, update manifest, draft release
-    needs: build
+    needs: [ci-passed, build]
     runs-on: ${{ vars.RELEASE_PUBLISH_RUNNER || 'ubuntu-22.04' }}
     permissions:
       contents: write
