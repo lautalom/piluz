@@ -105,9 +105,7 @@ pub use demo::{
 pub use dm_picker::{DM_PICKER_LIMIT, DmPickerState, DmPickerUser};
 pub use emoji::{CustomEmojiEntry, EmojiEntry, UNICODE_EMOJI, UnicodeEmoji, search_emoji};
 pub use forward::ForwardState;
-pub use i18n::{
-    DEFAULT_LOCALE, is_rtl_locale, negotiate_locale, resolve_locale, supported_locales,
-};
+pub use i18n::{DEFAULT_LOCALE, negotiate_locale, resolve_locale, supported_locales};
 pub use message_menu::MessageMenuState;
 pub use profile::ProfileView;
 pub use rune_i18n::TimeZone;

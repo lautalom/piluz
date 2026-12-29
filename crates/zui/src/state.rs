@@ -1836,11 +1836,6 @@ impl PiluzViewState {
         self.set_locale(i18n::negotiate_locale(langs));
     }
 
-    /// Whether the views lay out right to left.
-    pub fn is_rtl(&self) -> bool {
-        i18n::is_rtl_locale(self.effective_locale())
-    }
-
     /// Labels the reply box of a notification.
     pub fn notification_reply_label(&self) -> &'static str {
         t!(self.tr(), "notification.reply")

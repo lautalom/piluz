@@ -9,12 +9,6 @@
       "label": "English"
     },
     {
-      "id": "ar",
-      "tag": "ar",
-      "label": "العربية",
-      "rtl": true
-    },
-    {
       "id": "bg",
       "tag": "bg",
       "label": "Български"
@@ -58,12 +52,6 @@
       "id": "fr",
       "tag": "fr",
       "label": "Français"
-    },
-    {
-      "id": "he",
-      "tag": "he",
-      "label": "עברית",
-      "rtl": true
     },
     {
       "id": "hi",

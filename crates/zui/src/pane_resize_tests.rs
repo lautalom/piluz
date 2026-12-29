@@ -3,7 +3,7 @@
 use rune::{Cursor, Key, Runtime, TextEdit};
 use zmodel::{AppState, ChannelId, ConnectionState};
 
-use crate::i18n::{reachable_locales, translated_and_english_locales};
+use crate::i18n::{supported_locales, translated_and_english_locales};
 use crate::layout_tests::{
     SHORT, TILED, assert_apart, assert_audit_clean, element, press, resize, settle, show, sized,
     within,
@@ -37,7 +37,7 @@ fn widths(rt: &Window) -> Vec<(String, [f32; 4])> {
 }
 
 /// Where the guide line would put the divider's left edge, while there is one. The line is two
-/// points wide and starts with the divider: on the right in RTL.
+/// points wide and starts with the divider.
 fn guide(rt: &Window) -> Option<f32> {
     let mut lines = rt
         .elements()
@@ -53,11 +53,7 @@ fn guide(rt: &Window) -> Option<f32> {
             "from top to bottom"
         );
         assert_eq!(e.fill, dark().accent);
-        if rt.state.is_rtl() {
-            e.rect[0] + 1.0
-        } else {
-            e.rect[0]
-        }
+        e.rect[0]
     })
 }
 
@@ -96,11 +92,10 @@ fn inbox(locale: &str) -> PiluzViewState {
 }
 
 /// Holds `handle`, moves it by `dx`, and checks that only the guide line goes there until the
-/// release, when `pane` gets `dx` wider, or narrower in RTL.
-fn assert_previews_then_commits(locale: &str, pane: &str, handle: &str, dx: f32) {
-    let what = format!("{locale} {pane} {dx}");
-    let mut rt = sized(inbox(locale), WIDE);
-    let outward = if rt.state.is_rtl() { -1.0 } else { 1.0 };
+/// release, when `pane` gets `dx` wider.
+fn assert_previews_then_commits(pane: &str, handle: &str, dx: f32) {
+    let what = format!("{pane} {dx}");
+    let mut rt = sized(inbox("en"), WIDE);
     let before = width_of(&rt, pane);
     let [edge, ..] = element(&rt, handle.trim_end_matches("/resize-handle")).rect;
     let drawn = widths(&rt);
@@ -119,7 +114,7 @@ fn assert_previews_then_commits(locale: &str, pane: &str, handle: &str, dx: f32)
 
     release(&mut rt, x + dx, y);
     assert_eq!(guide(&rt), None, "{what}: let go");
-    let after = before + outward * dx;
+    let after = before + dx;
     assert_eq!(width_of(&rt, pane), after, "{what}: at once");
     let [now, ..] = element(&rt, handle.trim_end_matches("/resize-handle")).rect;
     assert_eq!(now, edge + dx, "{what}: the edge is where the line was");
@@ -135,33 +130,29 @@ fn assert_previews_then_commits(locale: &str, pane: &str, handle: &str, dx: f32)
 
 #[test]
 fn a_drag_moves_a_guide_line_and_the_release_resizes_the_pane() {
-    for locale in ["en", "ar"] {
-        for dx in [60.0, -48.0] {
-            assert_previews_then_commits(locale, "panes/sidebar", SIDEBAR, dx);
-            assert_previews_then_commits(locale, "dm-inbox/dm-list", DM_LIST, dx);
-        }
+    for dx in [60.0, -48.0] {
+        assert_previews_then_commits("panes/sidebar", SIDEBAR, dx);
+        assert_previews_then_commits("dm-inbox/dm-list", DM_LIST, dx);
     }
 }
 
 #[test]
 fn a_pane_stops_at_its_narrowest_and_widest() {
-    for (locale, outward) in [("en", 1.0), ("he", -1.0)] {
-        for (handle, pane, widest) in [
-            (SIDEBAR, "panes/sidebar", 480.0),
-            // 1400, less the sidebar's 252 and 420 for the thread, is more than the most it gets.
-            (DM_LIST, "dm-inbox/dm-list", 480.0),
-        ] {
-            let mut rt = sized(inbox(locale), WIDE);
-            let [edge, ..] = element(&rt, handle.trim_end_matches("/resize-handle")).rect;
-            let start = width_of(&rt, pane) + 1.0;
-            for (dx, width) in [(900.0, widest), (-900.0, PANE_MIN_WIDTH)] {
-                let (x, y) = grab(&mut rt, handle);
-                drag_to(&mut rt, x + outward * dx, y);
-                let line = edge + outward * (width - start);
-                assert_eq!(guide(&rt), Some(line), "{locale} {pane} {dx}");
-                release(&mut rt, x + outward * dx, y);
-                assert_eq!(width_of(&rt, pane), width - 1.0, "{locale} {pane} {dx}");
-            }
+    for (handle, pane, widest) in [
+        (SIDEBAR, "panes/sidebar", 480.0),
+        // 1400, less the sidebar's 252 and 420 for the thread, is more than the most it gets.
+        (DM_LIST, "dm-inbox/dm-list", 480.0),
+    ] {
+        let mut rt = sized(inbox("en"), WIDE);
+        let [edge, ..] = element(&rt, handle.trim_end_matches("/resize-handle")).rect;
+        let start = width_of(&rt, pane) + 1.0;
+        for (dx, width) in [(900.0, widest), (-900.0, PANE_MIN_WIDTH)] {
+            let (x, y) = grab(&mut rt, handle);
+            drag_to(&mut rt, x + dx, y);
+            let line = edge + (width - start);
+            assert_eq!(guide(&rt), Some(line), "{pane} {dx}");
+            release(&mut rt, x + dx, y);
+            assert_eq!(width_of(&rt, pane), width - 1.0, "{pane} {dx}");
         }
     }
 }
@@ -370,7 +361,7 @@ fn rows_stay_on_one_line_at_the_least_width_in_every_locale() {
     // Tall, so that every row of the sidebar is laid out in view.
     let size = (WIDE.0, 1600.0);
     let mut rt = sized(PiluzViewState::default(), size);
-    for locale in reachable_locales() {
+    for locale in supported_locales() {
         let mut states = vec![
             ("channels", long_view(&daily, locale)),
             ("inbox", long_view(&dms, locale)),

@@ -662,7 +662,7 @@ fn debug_prints_neither_the_search_nor_the_people() {
 
 #[test]
 fn the_open_picker_passes_the_audit() {
-    for locale in ["en", "es", "ar", "he"] {
+    for locale in ["en", "es", "it", "pt"] {
         let mut v = in_locale(PiluzViewState::from_app_state(&app()), locale);
         v.dm_picker = Some(DmPickerState::new());
         assert_clean(&format!("picker {locale}"), v.clone());

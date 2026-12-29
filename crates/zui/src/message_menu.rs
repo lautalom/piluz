@@ -204,8 +204,8 @@ fn menu_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     let step = match ev.key {
-        Key::Right => Some(if v.is_rtl() { -1 } else { 1 }),
-        Key::Left => Some(if v.is_rtl() { 1 } else { -1 }),
+        Key::Right => Some(1),
+        Key::Left => Some(-1),
         _ => menu_step(ev),
     };
     let (Some(delta), Some(menu)) = (step, v.message_menu) else {

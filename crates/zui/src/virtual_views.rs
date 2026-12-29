@@ -621,7 +621,6 @@ pub(crate) fn shortcuts_help<S: HasViewState>(p: &Palette, v: &PiluzViewState) -
                     .key("keys")
                     .font(MONO)
                     .color(p.text)
-                    .dir(Direction::Ltr)
                     .w(150.0),
             )
             .child(

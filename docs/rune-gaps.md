@@ -133,9 +133,9 @@ Gaps in `anomalyco/rune` at pinned commit `f89a243c4c26616d73d5c2773ac441ced71c4
 
 ## Gap 17: `rune-i18n` and RTL layout caveats
 
-- What we needed: per-view locale isolation across 36 CLDR locales, pseudo-locale filtering on OS preferred languages, mirrored directional glyphs, and per-span bidi direction in rich text.
+- What we needed: per-view locale isolation across the CLDR locales, pseudo-locale filtering on OS preferred languages, mirrored directional glyphs, and per-span bidi direction in rich text.
 - What is missing: `I18n::format_args` reads the global locale rather than an explicit locale argument; `rune_i18n::negotiate` filters `en-XA`/`ar-XB` pseudo-locales only from the supported list (not the preferred list); Rune does not mirror text glyphs automatically under `Direction::Rtl`; rich text spans have no per-span `dir` attribute.
-- Workaround: `crates/zui/src/i18n.rs` formats per-view ICU strings through cached `OnceLock<LocaleFormats>` and strips pseudo-locale tags before calling `negotiate` (stopping at BCP 47 singletons like `-x-`). `zui` picks chevrons by direction and wraps inline code, bare URLs, and inline math in Unicode LRI/PDI isolates in RTL locales.
+- Workaround: `crates/zui/src/i18n.rs` formats per-view ICU strings through cached `OnceLock<LocaleFormats>` and strips pseudo-locale tags before calling `negotiate` (stopping at BCP 47 singletons like `-x-`). `zui` has had no RTL locale since 0.9.0, so its window is never mirrored; before that it picked chevrons by direction and wrapped inline code, bare URLs, and inline math in Unicode LRI/PDI isolates.
 - Upstream status: not drafted yet.
 
 ## Gap 18: Desktop URL opening and app-ID metadata

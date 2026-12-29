@@ -1807,7 +1807,7 @@ impl AppHost {
         self.load_demo_scene(None, PiluzViewState::demo_login_sso());
     }
 
-    /// The `m5-rtl` scene: a demo Organization drawn in Arabic, right to left.
+    /// The `m5-rtl` scene: a demo Organization with Arabic messages, which read right to left.
     #[cfg(any(debug_assertions, test, feature = "scenes"))]
     pub fn show_demo_rtl(&mut self) {
         self.load_demo_scene(Some(zui::demo_rtl_app_state()), PiluzViewState::demo_rtl());

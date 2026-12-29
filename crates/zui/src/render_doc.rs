@@ -135,9 +135,6 @@ struct RichText<'a> {
     tr: Tr,
     /// The text of another Organization's row, see [`DocCx::foreign`].
     foreign: bool,
-    /// The window lays out right to left, so inline code and bare URLs are isolated as
-    /// left-to-right runs, keeping `-p zui` or a trailing `/` where they belong.
-    isolate_ltr: bool,
     text: String,
     spans: Vec<Span>,
     strikes: Vec<Range<usize>>,
@@ -154,7 +151,6 @@ impl<'a> RichText<'a> {
             p,
             tr: view.tr(),
             foreign: false,
-            isolate_ltr: view.is_rtl(),
             text: String::new(),
             spans: Vec::new(),
             strikes: Vec::new(),
@@ -202,17 +198,6 @@ impl<'a> RichText<'a> {
         start..end
     }
 
-    /// Pushes `s` as one run, wrapped in LRI and PDI when the window is right to left.
-    fn ltr_run(&mut self, s: &str, style: RunStyle) -> Range<usize> {
-        if !self.isolate_ltr {
-            return self.run(s, style);
-        }
-        self.text.push(LRI);
-        let range = self.run(s, style);
-        self.text.push(PDI);
-        range
-    }
-
     fn link(&mut self, range: Range<usize>, href: &str) {
         if !range.is_empty() {
             self.links.push((range, href.to_owned()));
@@ -258,7 +243,7 @@ impl<'a> RichText<'a> {
                 },
             ),
             Inline::Code(t) => {
-                self.ltr_run(
+                self.run(
                     t,
                     RunStyle {
                         mono: true,
@@ -272,17 +257,10 @@ impl<'a> RichText<'a> {
                     color: Some(p.accent),
                     ..style
                 };
-                // A bare URL, where the link text is the address itself, stays left to right.
-                let bare_url = matches!(&content[..], [Inline::Text(t)] if t == href);
-                if bare_url {
-                    let range = self.ltr_run(href, look);
-                    self.link(range, href);
-                } else {
-                    let start = self.text.len();
-                    self.inlines(content, look);
-                    let end = self.text.len();
-                    self.link(start..end, href);
-                }
+                let start = self.text.len();
+                self.inlines(content, look);
+                let end = self.text.len();
+                self.link(start..end, href);
             }
             Inline::Mention { silent, label, .. } => {
                 let look = if *silent {
@@ -388,7 +366,7 @@ impl<'a> RichText<'a> {
                 );
             }
             Inline::MathInline { tex } => {
-                let range = self.ltr_run(
+                let range = self.run(
                     tex,
                     RunStyle {
                         mono: true,
@@ -855,11 +833,7 @@ impl<'a> DocCx<'a> {
             label.run(t!(self.tr, "doc.spoiler"), RunStyle::default());
             name = t!(self.tr, "doc.spoiler").to_owned();
         }
-        let chevron = match (open, self.view.is_rtl()) {
-            (true, _) => "▾",
-            (false, false) => "▸",
-            (false, true) => "◂",
-        };
+        let chevron = if open { "▾" } else { "▸" };
         let header_row = row()
             .key("header")
             .w_full()

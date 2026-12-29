@@ -76,6 +76,13 @@ fn inline_math_is_typeset_in_every_kind_of_line() {
     }
     let heading = live.rt.find_all_by_role_in("m105/body", "heading", "");
     assert!(heading.is_empty(), "the heading is named by its text");
+    let spoiler = live
+        .rt
+        .elements()
+        .into_iter()
+        .filter_map(|e| e.label)
+        .find(|label| label.starts_with("hidden "));
+    assert_eq!(spoiler.as_deref(), Some("hidden $\\frac{a_8}{b}$"));
     crate::a11y_tests::assert_clean("inline math", live.rt.state.clone());
 }
 
@@ -188,15 +195,13 @@ fn hostile_messages_draw_no_markup_of_their_own() {
 }
 
 #[test]
-fn math_is_typeset_right_to_left_too() {
+fn math_is_typeset_in_an_arabic_message() {
     let client = MathClient::default();
     let html = format!(
         "<p>\u{0645}\u{0639} {} \u{0648}<code>-p</code></p>",
         katex("r_1")
     );
     let mut live = Live::new(with_body(&html));
-    live.rt.update(|s, _| s.set_locale("ar"));
-    settle(&mut live.rt);
     wait_for_pictures(&mut live, &client, 1);
     assert!(shown(&live).contains("$r_1$"));
 }

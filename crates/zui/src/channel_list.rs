@@ -42,12 +42,6 @@ static CHEVRON_RIGHT: Icon = Icon {
     body: r#"<path d="M6.25 4.5L9.75 8L6.25 11.5" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
-static CHEVRON_LEFT: Icon = Icon {
-    name: "piluz-chevron-left",
-    view: 16.0,
-    body: r#"<path d="M9.75 4.5L6.25 8L9.75 11.5" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
-
 /// The row under a Channel's Topics that lists more or fewer of them.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum More {
@@ -818,8 +812,6 @@ fn muted_toggle<S: HasViewState>(
     let shown = t!(v.tr(), "sidebar.muted_channels", count = count);
     let chevron = if unfolded {
         &CHEVRON_DOWN
-    } else if v.is_rtl() {
-        &CHEVRON_LEFT
     } else {
         &CHEVRON_RIGHT
     };
