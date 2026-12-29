@@ -4,6 +4,8 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-29
+
 ### Added
 
 - AI agents such as Claude Code and Codex can save Drafts in Piluz over the Model Context Protocol, with `piluz --mcp`. You review a Draft and send it yourself. An agent sees the names of your Conversations, never their messages, and cannot send. The README says how to set it up.
