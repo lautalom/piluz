@@ -25,7 +25,7 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ### Removed
 
-- Piluz is now translated into English, Spanish, Arabic and Hebrew only. The other 17 translations are gone: those languages show English text and keep their own date and number formats. If you had picked one of them in Settings, Piluz follows the system's language.
+- Piluz is now translated into English, Spanish, Italian and Portuguese only. The other 17 translations are gone: those languages show English text and keep their own date and number formats, except Arabic and Hebrew, which use English for everything. If you had picked one of them in Settings, Piluz follows the system's language.
 
 ## [0.8.0] - 2026-12-29
 

@@ -106,8 +106,8 @@ impl SettingsSection {
 pub(crate) const LANGUAGES: &[(&str, &str)] = &[
     ("en", "English"),
     ("es", "Español"),
-    ("he", "עברית"),
-    ("ar", "العربية"),
+    ("it", "Italiano"),
+    ("pt", "Português"),
 ];
 
 pub fn offers_language(id: &str) -> bool {

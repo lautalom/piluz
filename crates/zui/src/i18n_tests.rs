@@ -12,8 +12,8 @@ use crate::{
 
 /// The locales with full translations in `i18n/app/`.
 const TRANSLATED: &[(&str, &str)] = &[
-    ("ar", include_str!("../i18n/app/ar.json")),
-    ("he", include_str!("../i18n/app/he.json")),
+    ("it", include_str!("../i18n/app/it.json")),
+    ("pt", include_str!("../i18n/app/pt.json")),
     ("es", include_str!("../i18n/app/es.json")),
 ];
 
@@ -96,10 +96,8 @@ fn plurals_follow_each_locale() {
     assert_eq!(status("en", 1234), "1,234 votes");
     assert_eq!(status("es", 1), "1 voto");
     assert_eq!(status("es", 2), "2 votos");
-    assert_eq!(status("ar", 3), "3 أصوات");
-    assert_eq!(status("ar", 11), "11 صوتًا");
-    assert_eq!(status("he", 2), "שני קולות");
-    assert!(status("ar", 2).contains("صوتان"), "{}", status("ar", 2));
+    assert_eq!(status("it", 2), "2 voti");
+    assert_eq!(status("pt", 1), "1 voto");
 }
 
 #[test]
@@ -109,8 +107,6 @@ fn negotiation_matches_exact_regional_and_script_tags() {
     assert_eq!(negotiate_locale(&langs(&["zh-TW"])), "zh-Hant");
     assert_eq!(negotiate_locale(&langs(&["zh-HK"])), "zh-Hant");
     assert_eq!(negotiate_locale(&langs(&["zh-CN"])), "zh-Hans");
-    assert_eq!(negotiate_locale(&langs(&["he-IL"])), "he");
-    assert_eq!(negotiate_locale(&langs(&["ar-EG"])), "ar");
     assert_eq!(negotiate_locale(&langs(&["de-AT", "fr"])), "de");
     assert_eq!(negotiate_locale(&langs(&["xx-YY", "ja-JP"])), "ja");
     // Pseudo-locales never match, so the next preference wins.
@@ -121,6 +117,15 @@ fn negotiation_matches_exact_regional_and_script_tags() {
     assert_eq!(negotiate_locale(&langs(&["de-u-xa-xb"])), "de");
     assert_eq!(negotiate_locale(&langs(&["tlh"])), "en");
     assert_eq!(negotiate_locale(&[]), "en");
+}
+
+#[test]
+fn untranslated_right_to_left_languages_never_mirror_english_text() {
+    for tag in ["ar", "ar-EG", "he", "he-IL"] {
+        assert_eq!(negotiate_locale(&langs(&[tag])), "en", "{tag}");
+        assert_eq!(negotiate_locale(&langs(&[tag, "pt-BR"])), "pt", "{tag}");
+        assert_eq!(negotiate_locale(&langs(&["es", tag])), "es", "{tag}");
+    }
 }
 
 #[test]
@@ -136,8 +141,8 @@ fn set_locale_normalizes_and_falls_back_to_english() {
     assert_eq!(v.locale, "zh-Hant");
     v.set_locale("not a locale");
     assert_eq!(v.locale, "en");
-    v.set_locale_from_languages(&langs(&["he-IL", "en-US"]));
-    assert_eq!(v.locale, "he");
+    v.set_locale_from_languages(&langs(&["pt-BR", "en-US"]));
+    assert_eq!(v.locale, "pt");
     v.locale = String::new();
     assert_eq!(
         v.effective_locale(),
@@ -197,39 +202,23 @@ fn rect_of(rt: &Runtime<PiluzViewState>, suffix: &str) -> [f32; 4] {
         .unwrap_or_else(|| panic!("no element {suffix:?}"))
 }
 
-fn in_script(s: &str, range: std::ops::RangeInclusive<char>) -> bool {
-    s.chars().any(|c| range.contains(&c))
-}
-
 #[test]
 fn translated_strings_appear_in_the_window() {
-    let rt = runtime(PiluzViewState::demo_rtl());
-    let channels = text_of(&rt, "channels-label");
-    assert!(
-        in_script(&channels, '\u{0600}'..='\u{06ff}'),
-        "{channels:?}"
-    );
-    let mut offline = PiluzViewState::demo_rtl();
-    offline.status.connection = ConnectionState::Offline;
-    assert!(in_script(
-        &text_of(&runtime(offline), "status-bar/connection/label"),
-        '\u{0600}'..='\u{06ff}'
-    ));
-
-    let mut he = PiluzViewState::demo_rtl();
-    he.set_locale("he");
-    let rt = runtime(he);
-    let channels = text_of(&rt, "channels-label");
-    assert!(
-        in_script(&channels, '\u{0590}'..='\u{05ff}'),
-        "{channels:?}"
-    );
-
-    let mut es = PiluzViewState::from_app_state(&AppState::default());
-    es.open_login_if_empty();
-    es.set_locale("es");
-    let title = text_of(&runtime(es), "intro/title");
-    assert_eq!(title, "Añadir una organización");
+    for (locale, title, offline) in [
+        ("es", "Añadir una organización", "Sin conexión"),
+        ("it", "Aggiungi un’organizzazione", "Offline"),
+        ("pt", "Adicionar uma organização", "Offline"),
+    ] {
+        let mut v = PiluzViewState::from_app_state(&AppState::default());
+        v.open_login_if_empty();
+        v.set_locale(locale);
+        assert_eq!(text_of(&runtime(v), "intro/title"), title);
+        let mut v = PiluzViewState::demo_daily_driver();
+        v.set_locale(locale);
+        v.status.connection = ConnectionState::Offline;
+        let label = text_of(&runtime(v), "status-bar/connection/label");
+        assert!(label.contains(offline), "{locale}: {label:?}");
+    }
 }
 
 /// The left edges of the sidebar and the Conversation pane.

@@ -227,9 +227,8 @@ mod tests {
         let mut host = host(dir.path());
         host.set_languages(&french());
         assert_eq!(host.view.effective_locale(), "fr");
-        change(&mut host, SettingsChange::Locale(Some("ar".to_owned())));
-        assert_eq!(host.view.effective_locale(), "ar");
-        assert!(host.view.is_rtl());
+        change(&mut host, SettingsChange::Locale(Some("pt".to_owned())));
+        assert_eq!(host.view.effective_locale(), "pt");
         change(&mut host, SettingsChange::Locale(None));
         assert_eq!(host.view.effective_locale(), "fr");
         assert_eq!(AppSettings::load(dir.path())?.locale, None);
@@ -276,8 +275,9 @@ mod tests {
         for (saved, kept) in [
             ("en", true),
             ("es", true),
-            ("he", true),
-            ("ar", true),
+            ("it", true),
+            ("pt", true),
+            ("ar", false),
             ("de", false),
             ("nb", false),
         ] {
