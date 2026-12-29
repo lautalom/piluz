@@ -18,8 +18,7 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const EMAIL: &str = "search@zune.test";
 const API_KEY: &str = "X1searchKEYq1w2e3r4t5y6u7i8o9p0a";
-/// How long a late answer is held back.
-const LATE: Duration = Duration::from_millis(400);
+const UNTIL_THE_TEST_ENDS_IT: Duration = Duration::from_secs(3600);
 
 /// The Channel "planning" and the user "Zoe Quill" on the first server. On the second they have
 /// each other's numbers from [`SECOND`], where these belong to someone and something else.
@@ -149,9 +148,33 @@ impl Bench {
 
     fn search_while_the_servers_are_slow(&mut self, query: &str) {
         for org in &self.orgs {
-            org.server.push_fault_for_message_search(Fault::Delay(LATE));
+            org.server
+                .push_fault_for_message_search(Fault::Delay(UNTIL_THE_TEST_ENDS_IT));
         }
         self.search(query);
+    }
+
+    fn search_with_held_org(&mut self, org: usize, query: &str) -> TestResult {
+        self.orgs[org]
+            .server
+            .push_fault_for_message_search(Fault::Delay(UNTIL_THE_TEST_ENDS_IT));
+        self.search(query);
+        self.wait_until_search_fault_consumed(org)
+    }
+
+    fn wait_until_search_fault_consumed(&mut self, org: usize) -> TestResult {
+        let server = &self.orgs[org].server;
+        wait(&mut self.host, "the held search", |_| {
+            server.pending_faults() == 0
+        })
+    }
+
+    fn release_both_servers(&mut self) -> TestResult {
+        for org in 0..self.orgs.len() {
+            self.wait_until_search_fault_consumed(org)?;
+            self.orgs[org].server.end_running_delays();
+        }
+        Ok(())
     }
 
     fn wait(&mut self, what: &str, done: impl Fn(&AppHost) -> bool) -> TestResult {
@@ -254,6 +277,7 @@ fn every_server_is_asked_for_its_own_channel_and_user() -> TestResult {
     b.search_while_the_servers_are_slow("channel:planning sender:\"zoe quill\" walrus");
     assert!(b.hits()?.is_empty(), "no cache has a message yet");
     assert!(active(&b.host)?.feed_loading);
+    b.release_both_servers()?;
     b.wait_servers([ServerSearch::Done; 2])?;
     let hits = b.sorted_hits()?;
     assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), [0, 1]);
@@ -301,6 +325,7 @@ fn server_results_join_the_cached_ones_without_repeating_them() -> TestResult {
     let cached = b.sorted_hits()?;
     assert_eq!(cached, [(0, recent[0]), (1, recent[1])], "shown at once");
 
+    b.release_both_servers()?;
     b.wait_servers([ServerSearch::Done; 2])?;
     let hits = b.sorted_hits()?;
     assert_eq!(hits.len(), 4, "{hits:?}");
@@ -363,36 +388,32 @@ fn a_late_answer_to_an_earlier_search_is_dropped() -> TestResult {
         post(server, ids.zoe, ids.planning, "old", "walrus");
         post(server, ids.zoe, ids.planning, "old", "otter");
     })?;
-    let hold = |b: &Bench| {
-        let server = &b.orgs[1].server;
-        server.push_fault_for_message_search(Fault::Delay(LATE));
-    };
-    hold(&b);
-    b.search("walrus");
+    b.search_with_held_org(1, "walrus")?;
     b.wait_servers([ServerSearch::Done, ServerSearch::Waiting])?;
     b.search_online("otter")?;
     let otters = b.hits()?;
     assert_eq!(otters.len(), 2);
-    b.poll_for(LATE * 2);
+    b.orgs[1].server.end_running_delays();
+    b.poll_for(Duration::from_millis(200));
     assert_eq!(b.hits()?, otters);
 
     // Another view.
-    hold(&b);
-    b.search("walrus");
+    b.search_with_held_org(1, "walrus")?;
     b.wait_servers([ServerSearch::Done, ServerSearch::Waiting])?;
     b.act(UiAction::OpenView(ActiveView::Starred));
-    b.poll_for(LATE * 2);
+    b.orgs[1].server.end_running_delays();
+    b.poll_for(Duration::from_millis(200));
     let acct = active(&b.host)?;
     assert_eq!(acct.active_view, Some(ActiveView::Starred));
     assert!(acct.all_org_hits.is_empty() && acct.feed_messages.is_empty());
 
     // An Organization that is gone.
-    hold(&b);
     b.act(UiAction::SelectAccount(b.orgs[0].account.clone()));
-    b.search("walrus");
+    b.search_with_held_org(1, "walrus")?;
     b.wait_servers([ServerSearch::Done, ServerSearch::Waiting])?;
     b.act(UiAction::RemoveAccount(b.orgs[1].account.clone()));
-    b.poll_for(LATE * 2);
+    b.orgs[1].server.end_running_delays();
+    b.poll_for(Duration::from_millis(200));
     assert_eq!(b.host.app_state.accounts.len(), 1);
     let acct = active(&b.host)?;
     assert!(acct.all_org_hits.is_empty(), "an ordinary search now");

@@ -7495,8 +7495,8 @@ mod tests {
         let mut m = media_host()?;
         let (a, foreign) = (m.a.clone(), m.foreign.clone());
         m.res(&a).media.put(&foreign, &large_bmp(1))?;
-        m.host.media_dirty = true;
-        m.host.poll_once();
+        m.host.request_media();
+        m.host.media_dirty = false;
         assert_eq!(m.host.pending_images.len(), 1);
         // Not an image, so it counts as large.
         let part = vec![0; DEFERRED_BYTES_CAP / 2];
