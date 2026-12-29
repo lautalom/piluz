@@ -584,6 +584,71 @@ def check_new_topic(state):
     return f"{topic!r} opened with its message, is in the sidebar and on the server"
 
 
+def pick_in_message_menu(state, message, item):
+    tap(state, {"key": f"message-menu-{message}"})
+    wait_for(state, {"key": item, "within": "message-menu"}, 5)
+    tap(state, {"key": item, "within": "message-menu"})
+
+
+def check_message_menu(state):
+    open_welcome(state)
+    rows, _ = server_messages(state, "check-message-menu-before")
+    message = next(row["id"] for row in reversed(rows) if row["content"] == "<p>third</p>")
+
+    def on_server():
+        answer = server_get(
+            state, "/api/v1/messages?anchor=newest&num_before=20&num_after=0&narrow=%5B%5D")
+        return next(m for m in answer["messages"] if m["id"] == message)
+
+    def wait_on_server(holds, failure):
+        deadline = time.monotonic() + 5
+        while not holds(on_server()):
+            expect(time.monotonic() < deadline, failure)
+            time.sleep(0.2)
+
+    pick_in_message_menu(state, message, "react-tada")
+    wait_on_server(lambda m: any(r["emoji_name"] == "tada" for r in m["reactions"]),
+                   "the server has no reaction")
+    tap(state, {"key": "mark-read", "within": "conversation-header"})
+    wait_on_server(lambda m: "read" in m["flags"], "Mark read did not reach the server")
+    pick_in_message_menu(state, message, "mark-unread")
+    wait_on_server(lambda m: "read" not in m["flags"], "the server still has the message as read")
+
+    tap(state, {"key": f"message-menu-{message}"})
+    wait_for(state, {"key": "remind", "within": "message-menu"}, 5)
+    snap(state, "check-message-menu-open")
+    tap(state, {"key": "remind", "within": "message-menu"})
+    wait_for(state, {"key": "remind-1-hour"}, 5)
+    snap(state, "check-message-menu-times")
+    asked = time.time()
+    tap(state, {"key": "remind-1-hour"})
+    wait_for(state, {"key": "reminder-set"}, 10)
+    snap(state, "check-message-menu-reminder")
+    reminders = server_get(state, "/api/v1/reminders")["reminders"]
+    expect(len(reminders) == 1 and reminders[0]["reminder_target_message_id"] == message
+           and abs(reminders[0]["scheduled_delivery_timestamp"] - asked - 3600) < 30,
+           f"the server holds the reminders {reminders}")
+    tap(state, {"key": "dismiss", "within": "reminder-set"})
+    wait_gone(state, {"key": "reminder-set"})
+
+    pick_in_message_menu(state, message, "forward")
+    wait_for(state, {"key": "forward-search"}, 5)
+    type_text(state, "Mock Friend")
+    wait_for(state, {"key": "forward-to-0", "label": "Mock Friend"}, 5)
+    snap(state, "check-message-menu-forward")
+    press(state, "Enter")
+    wait_gone(state, {"key": "forward-search"})
+    wait_for(state, COMPOSER, 5)
+    draft = composer_text(state)
+    expect("[said](" in draft and f"/near/{message})" in draft and "third" in draft,
+           f"the composer holds {draft!r}")
+    snap(state, "check-message-menu-forwarded")
+    after, _ = server_messages(state, "check-message-menu-after")
+    expect(len(after) == len(rows), "forwarding sent a message by itself")
+    open_welcome(state)
+    return "a reaction, unread, and a reminder reached the server; forwarding only wrote a Draft"
+
+
 def open_help(state):
     press(state, "?")
     return wait_for(state, HELP, 5)
@@ -700,7 +765,8 @@ def check_offline(state):
 
 
 CHECKS = {"settings": check_settings, "signin": check_signin, "send": check_send, "edit": check_edit,
-          "new-topic": check_new_topic, "help": check_help, "offline": check_offline}
+          "message-menu": check_message_menu, "new-topic": check_new_topic, "help": check_help,
+          "offline": check_offline}
 
 
 def run_check(name, state):
@@ -721,7 +787,7 @@ def cmd_check(args):
     try:
         signed_in = run_check("signin", state)
         results.append(signed_in)
-        for name in ("send", "edit", "new-topic", "help", "offline"):
+        for name in [name for name in CHECKS if name not in ("settings", "signin")]:
             results.append(signed_in and run_check(name, state))
     finally:
         evidence = stop_instance()["evidence"]

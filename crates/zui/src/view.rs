@@ -12,12 +12,14 @@ use zmodel::{ActiveView, ConversationKey, UiAction};
 
 use crate::channel_browser::channel_browser;
 use crate::channel_list::{channel_menu, channels_section};
-use crate::composer::{self, ComposerMode, EmojiPickerTarget, action_button, focus_body};
+use crate::composer::{self, ComposerMode, action_button, focus_body};
 use crate::dm_inbox::{dm_inbox, header_button, person_name, presence_dot, with_presence};
 use crate::dm_picker;
+use crate::forward::forward_dialog;
 use crate::i18n::{Tr, t};
-use crate::icons::{COPY, NOT_SENT, PANEL, PENCIL, QUOTE, REACT, STAR, STAR_FILLED, TRASH};
+use crate::icons::{COPY, DOTS, NOT_SENT, PANEL, PENCIL, QUOTE, REACT, STAR, STAR_FILLED, TRASH};
 use crate::login::login_view;
+use crate::message_menu;
 use crate::org_switcher::{TRIGGER, org_switcher, switcher_trigger};
 use crate::pane_resize::sidebar_divider;
 use crate::render_doc::{decode_unicode_emoji, render_doc};
@@ -90,7 +92,9 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
         .flatten();
     let switcher = org_switcher::<S>(&p, v, sidebar_shown);
     let help = v.show_shortcuts_help.then(|| shortcuts_help::<S>(&p, v));
+    let message_menu = message_menu::message_menu::<S>(&p, v);
     let picker = dm_picker::dm_picker::<S>(&p, v);
+    let forward = forward_dialog::<S>(&p, v);
     let browser = channel_browser::<S>(&p, v);
     let settings = settings_dialog::<S>(&p, v);
     let settings_menu = frequency_menu::<S>(&p, v);
@@ -125,8 +129,10 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
         .children(update_error::<S>(&p, v))
         .children(status_bar::<S>(&p, v))
         .children(menu)
+        .children(message_menu)
         .children(switcher)
         .children(picker)
+        .children(forward)
         .children(browser)
         .children(settings)
         .children(settings_menu)
@@ -233,7 +239,6 @@ pub(crate) fn civil_time(epoch_ms: i64, tz: TimeZone) -> LocalTime {
 /// When a message was sent, for a reader at `now_secs` in `tz`: the time alone for a message
 /// from today, with the weekday, month, and day for another day of this year, and with the year
 /// for any other year.
-#[cfg(test)]
 pub(crate) fn format_message_time(
     tr: Tr,
     timestamp_secs: i64,
@@ -744,7 +749,7 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState, touch: bool) -> El 
 /// A button of a message, drawn as a picture.
 fn message_button(
     p: &Palette,
-    key: &'static str,
+    key: impl Into<String>,
     label: &str,
     picture: &'static Icon,
     ink: Color,
@@ -800,9 +805,7 @@ fn message_actions<S: HasViewState>(p: &Palette, v: &PiluzViewState, m: &Message
     .on_press(push_action::<S>(UiAction::ToggleStar(id)));
     let react = message_button(p, "react", t!(tr, "message.react"), &REACT, ink).on_press(
         move |s: &mut S, tx: &mut Tx| {
-            s.view_state_mut()
-                .open_emoji_picker(EmojiPickerTarget::Reaction(id));
-            tx.focus_when_shown("emoji-search", false);
+            message_menu::react_to(s.view_state_mut(), id, tx);
         },
     );
     // `AccountState` has no realm message-editing policy yet, so Edit shows on every own
@@ -828,6 +831,11 @@ fn message_actions<S: HasViewState>(p: &Palette, v: &PiluzViewState, m: &Message
             },
         )
     });
+    let open = v.message_menu.is_some_and(|menu| menu.message == id);
+    let key = message_menu::menu_button_key(id);
+    let more = message_button(p, key, t!(tr, "message.more_actions"), &DOTS, ink)
+        .expanded(open)
+        .on_press(message_menu::open_menu::<S>(id));
     actions
         .child(star)
         .child(react)
@@ -835,6 +843,7 @@ fn message_actions<S: HasViewState>(p: &Palette, v: &PiluzViewState, m: &Message
         .child(copy)
         .children(edit)
         .children(delete)
+        .child(more)
 }
 
 fn confirm_delete_row<S: HasViewState>(p: &Palette, tr: Tr, id: zmodel::MessageId) -> El {
@@ -1004,6 +1013,7 @@ fn message_row<S: HasViewState>(
         .selected_message_index
         .and_then(|i| v.conversation.messages.get(i))
         .is_some_and(|s| s.id == m.id && s.origin == m.origin);
+    let menu_open = v.message_menu.is_some_and(|menu| m.is_own(menu.message));
     // What sits on the row differs from it, selected or not.
     let surface = if selected { p.window } else { p.raised };
     let header = row()
@@ -1037,10 +1047,14 @@ fn message_row<S: HasViewState>(
                 .shrink_by(0.0)
         }))
         .child(el().key("spacer").grow(1.0))
-        .child(
-            message_actions::<S>(p, v, m)
-                .group_opacity(if selected || touch { 1.0 } else { 0.0 }, 1.0),
-        );
+        .child(message_actions::<S>(p, v, m).group_opacity(
+            if selected || touch || menu_open {
+                1.0
+            } else {
+                0.0
+            },
+            1.0,
+        ));
     let reactions = (!m.reactions.is_empty()).then(|| {
         row().key("reactions").flex_wrap().gap(6.0).children(
             m.reactions
@@ -1573,10 +1587,20 @@ pub(crate) fn pane_overlays<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
         .map(|banner| overlay("signed-out-overlay").child(banner));
     let jump = (conv.key.is_some() && conv.detached)
         .then(|| overlay("jump-overlay").child(jump_to_latest_row::<S>(p, tr)));
-    [jump, typing, picker, signed_out, load_error, write_error]
-        .into_iter()
-        .flatten()
-        .collect()
+    let reminder = composer::reminder_banner::<S>(p, v)
+        .map(|banner| overlay("reminder-overlay").child(banner));
+    [
+        jump,
+        typing,
+        picker,
+        signed_out,
+        load_error,
+        reminder,
+        write_error,
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 fn conversation<S: HasViewState>(

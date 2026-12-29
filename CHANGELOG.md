@@ -4,6 +4,14 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Added
+
+- Each message has a "More actions" button with a menu: five quick reactions, "Forward message", "Mark unread from here", "Remind me", "Follow topic", "Copy link to message", "Copy text", and "Star message". Forwarding puts a quote with a link in the Draft of the Conversation you pick and sends nothing by itself. Reminders need Zulip 11 or later.
+
+### Changed
+
+- Messages you mark as unread stay unread while you scroll past them, until you open another view or mark the Conversation as read.
+
 ## [0.7.0] - 2026-12-28
 
 ### Added

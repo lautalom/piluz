@@ -202,14 +202,14 @@ impl PiluzViewState {
 /// A button with only a picture, which keeps its `size` however little room there is.
 pub(crate) fn icon_button(
     p: &Palette,
-    key: &'static str,
+    key: impl Into<String>,
     label: &str,
     help: &str,
     picture: &'static Icon,
     ink: Color,
     size: (f32, f32),
 ) -> El {
-    el().key(key)
+    el().key(key.into())
         .role("button")
         .label(label.to_owned())
         .help(help.to_owned())

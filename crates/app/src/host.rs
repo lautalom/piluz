@@ -798,6 +798,11 @@ fn simple_signal_input(id: &AccountId, signal: SyncSignal) -> SimpleSignal {
             message_id,
             result,
         },
+        SyncSignal::ReminderCreated { deliver_at, result } => ModelInput::ReminderCreated {
+            account: id.clone(),
+            deliver_at,
+            result,
+        },
         other => return SimpleSignal::Other(other),
     };
     SimpleSignal::Input(input)
@@ -2856,7 +2861,8 @@ impl AppHost {
             | SyncSignal::AvatarUpdated { .. }
             | SyncSignal::UserTopicUpdated { .. }
             | SyncSignal::ChannelMuteUpdated { .. }
-            | SyncSignal::SubmessagePosted { .. } => {
+            | SyncSignal::SubmessagePosted { .. }
+            | SyncSignal::ReminderCreated { .. } => {
                 unreachable!("handled by simple_signal_input")
             }
         }
@@ -3574,6 +3580,21 @@ impl AppHost {
                     self.send_or_fail(account, command, |account| ModelInput::SubmessagePosted {
                         account,
                         message_id,
+                        result: Err(OFFLINE_WRITE.to_owned()),
+                    });
+                }
+                Effect::CreateReminder {
+                    account,
+                    message_id,
+                    deliver_at,
+                } => {
+                    let command = SyncCommand::CreateReminder {
+                        message_id,
+                        deliver_at,
+                    };
+                    self.send_or_fail(account, command, |account| ModelInput::ReminderCreated {
+                        account,
+                        deliver_at,
                         result: Err(OFFLINE_WRITE.to_owned()),
                     });
                 }

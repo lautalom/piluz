@@ -22,11 +22,13 @@ mod dm_inbox;
 mod dm_picker;
 mod emoji;
 mod fold;
+mod forward;
 mod i18n;
 mod icons;
 mod inline_math;
 mod login;
 mod menu;
+mod message_menu;
 mod org_switcher;
 mod pane_resize;
 mod profile;
@@ -58,6 +60,8 @@ mod i18n_tests;
 mod inline_math_tests;
 #[cfg(test)]
 mod layout_tests;
+#[cfg(test)]
+mod message_menu_tests;
 #[cfg(test)]
 mod names_tests;
 #[cfg(test)]
@@ -98,9 +102,11 @@ pub use demo::{
 };
 pub use dm_picker::{DM_PICKER_LIMIT, DmPickerState, DmPickerUser};
 pub use emoji::{CustomEmojiEntry, EmojiEntry, UNICODE_EMOJI, UnicodeEmoji, search_emoji};
+pub use forward::ForwardState;
 pub use i18n::{
     DEFAULT_LOCALE, is_rtl_locale, negotiate_locale, resolve_locale, supported_locales,
 };
+pub use message_menu::MessageMenuState;
 pub use profile::ProfileView;
 pub use rune_i18n::TimeZone;
 pub use rune_kit::math::Client as MathClient;

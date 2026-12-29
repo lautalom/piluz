@@ -1098,6 +1098,8 @@ pub struct AccountState {
     pub avatar_update_state: AvatarUpdateState,
     /// The last write that failed outside the composer and the edit box, shown until dismissed.
     pub write_error: Option<String>,
+    pub reminder_set_for: Option<i64>,
+    pub keeps_unread_until_view_changes: bool,
     /// Set while this client has told the server the user is typing.
     pub outgoing_typing: Option<OutgoingTypingState>,
     /// When each user was last seen. [`AccountState::presence_status`] interprets it.
@@ -1116,6 +1118,8 @@ pub struct AccountState {
     /// named its time.
     pub server_clock_offset_secs: Option<i64>,
 }
+
+const REMINDERS_FEATURE_LEVEL: u32 = 381;
 
 macro_rules! debug_struct_exhaustive {
     ($self:expr, $f:expr, $name:ident { $($field:ident $(=> $label:literal : $expr:expr)?),* $(,)? }) => {{
@@ -1198,6 +1202,8 @@ impl fmt::Debug for AccountState {
             avatar_changes_disabled,
             avatar_update_state,
             write_error,
+            reminder_set_for,
+            keeps_unread_until_view_changes,
             outgoing_typing,
             presence,
             presence_offline_threshold_secs,
@@ -1274,6 +1280,8 @@ impl AccountState {
             avatar_changes_disabled: false,
             avatar_update_state: AvatarUpdateState::Idle,
             write_error: None,
+            reminder_set_for: None,
+            keeps_unread_until_view_changes: false,
             outgoing_typing: None,
             presence: BTreeMap::new(),
             presence_offline_threshold_secs: DEFAULT_PRESENCE_OFFLINE_THRESHOLD_SECS,
@@ -1281,6 +1289,10 @@ impl AccountState {
             user_presence_enabled: true,
             server_clock_offset_secs: None,
         }
+    }
+
+    pub fn supports_reminders(&self) -> bool {
+        self.feature_level >= REMINDERS_FEATURE_LEVEL
     }
 
     /// The Organization's name, or the host of its URL until the server has sent a name.

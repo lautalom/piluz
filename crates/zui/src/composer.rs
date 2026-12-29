@@ -31,6 +31,7 @@ use crate::i18n::{Tr, t};
 use crate::shortcuts::modifier_name;
 use crate::state::{HasViewState, PiluzViewState, SignInPrompt, SignInReason, display_topic};
 use crate::theme::{BODY, HEADING, Palette, SMALL};
+use crate::view::{current_unix_secs, format_message_time, push_action};
 
 /// Rows the autocomplete popup lists.
 pub const AUTOCOMPLETE_LIMIT: usize = 8;
@@ -150,6 +151,7 @@ pub struct ComposerState {
     pub upload_state: UploadState,
     /// A failed edit, delete, or reaction, until dismissed.
     pub write_error: Option<String>,
+    pub reminder_set_for: Option<i64>,
     /// The file picker could not open.
     pub attach_error: Option<String>,
     /// The file picker is on screen, or about to be. Only one opens at a time.
@@ -161,7 +163,7 @@ pub struct ComposerState {
     loaded_key: Option<DraftKey>,
     draft_revision: u64,
     /// The model's Drafts as of `draft_revision`, kept current with the edits sent since.
-    drafts: BTreeMap<DraftKey, String>,
+    pub(crate) drafts: BTreeMap<DraftKey, String>,
     topic_names: BTreeMap<ChannelId, String>,
     sources_signature: u64,
     /// Start byte of a trigger the user dismissed with Escape; it stays closed until the
@@ -189,6 +191,7 @@ impl fmt::Debug for ComposerState {
                 &matches!(self.upload_state, UploadState::Failed { .. }),
             )
             .field("has_write_error", &self.write_error.is_some())
+            .field("reminder_set_for", &self.reminder_set_for)
             .field("file_dialog_open", &self.file_dialog_open)
             .field("autocomplete", &self.autocomplete)
             .field("sources", &self.sources)
@@ -335,11 +338,19 @@ fn push_quoted(blocks: &[Block], out: &mut String) {
 }
 
 /// A Zulip quote of `body`, which `sender` wrote. The mention is silent.
-fn quote_block(sender: &str, sender_id: UserId, body: &RenderDoc) -> String {
+pub(crate) fn quote_block(sender: &str, sender_id: UserId, said: &str, body: &RenderDoc) -> String {
     let mut text = String::new();
     push_quoted(&body.blocks, &mut text);
     let quote = fenced("quote", &text);
-    format!("@_**{sender}|{}** said:\n{quote}", sender_id.0)
+    format!("@_**{sender}|{}** {said}:\n{quote}", sender_id.0)
+}
+
+pub(crate) fn with_quote(mut draft: String, quote: &str) -> String {
+    if !draft.is_empty() && !draft.ends_with('\n') {
+        draft.push('\n');
+    }
+    draft.push_str(quote);
+    draft
 }
 
 impl PiluzViewState {
@@ -513,12 +524,8 @@ impl PiluzViewState {
         let Some(m) = self.conversation.messages.iter().find(|m| m.is_own(id)) else {
             return false;
         };
-        let quote = quote_block(&m.sender, m.sender_id, &m.body);
-        let mut text = self.composer.body.text.clone();
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&quote);
+        let quote = quote_block(&m.sender, m.sender_id, "said", &m.body);
+        let text = with_quote(self.composer.body.text.clone(), &quote);
         let end = text.len();
         self.composer.body.replace_text_recorded(text);
         self.composer.body.set_caret(end);
@@ -599,7 +606,7 @@ impl PiluzViewState {
     }
 
     /// Fills the body and Topic name from the mirrored Drafts for the active Draft key.
-    fn load_composer_text(&mut self) {
+    pub(crate) fn load_composer_text(&mut self) {
         let key = self.active_draft_key();
         let c = &mut self.composer;
         let body = key
@@ -743,6 +750,7 @@ impl PiluzViewState {
         if c.write_error != acct.write_error {
             c.write_error.clone_from(&acct.write_error);
         }
+        c.reminder_set_for = acct.reminder_set_for;
         let signature = sources_signature(acct, tr);
         if rebuild_sources || account_changed || c.sources_signature != signature {
             let sources = build_sources(acct, tr);
@@ -766,6 +774,7 @@ impl PiluzViewState {
     /// load, so one must never show what another one downloaded.
     fn clear_account_ui(&mut self) {
         self.channel_menu = None;
+        self.message_menu = None;
         self.list_epoch = self.list_epoch.wrapping_add(1);
         self.emoji_picker = None;
         self.composer.attach_error = None;
@@ -978,6 +987,21 @@ pub(crate) fn write_error_banner<S: HasViewState>(p: &Palette, v: &PiluzViewStat
                 .push(UiAction::DismissWriteError);
         }),
     ))
+}
+
+pub(crate) fn reminder_banner<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
+    let at = v.composer.reminder_set_for?;
+    let tr = v.tr();
+    let now = v.timestamp_now_secs.unwrap_or_else(current_unix_secs);
+    let time = format_message_time(tr, at, now, v.timestamp_tz);
+    let dismiss = t!(tr, "composer.dismiss");
+    let message = t!(tr, "message.reminder_set", time = time);
+    Some(
+        banner(p, "reminder-set", "status", &message, false).child(
+            small_button(p, "dismiss", dismiss, dismiss, false)
+                .on_press(push_action::<S>(UiAction::DismissReminderNotice)),
+        ),
+    )
 }
 
 /// A failed fetch with its Retry button. Shown only while connected: offline the button could
