@@ -1275,8 +1275,6 @@ pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
         "emoji-search",
         t!(tr, "composer.search_emoji"),
     )
-    // Emoji names are ASCII shortcodes (`tada`, `thumbs_up`) in every locale.
-    .dir(Direction::Ltr)
     .on_edit_opt(picker_search::<S>)
     .on_submit(|s: &mut S, tx: &mut Tx| {
         let v = s.view_state_mut();

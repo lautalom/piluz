@@ -1,4 +1,4 @@
-//! The 36-locale catalog, locale negotiation, and right-to-left layout.
+//! The 34-locale catalog and locale negotiation.
 
 use rune::Runtime;
 use rune_i18n::Key;
@@ -6,9 +6,7 @@ use zmodel::{AppState, ConnectionState};
 
 use crate::i18n::{KEYS, Tr};
 use crate::tests::runtime;
-use crate::{
-    PiluzViewState, StatusView, is_rtl_locale, negotiate_locale, resolve_locale, supported_locales,
-};
+use crate::{PiluzViewState, StatusView, negotiate_locale, resolve_locale, supported_locales};
 
 /// The locales with full translations in `i18n/app/`.
 const TRANSLATED: &[(&str, &str)] = &[
@@ -26,14 +24,14 @@ fn key(name: &str) -> Key {
 }
 
 #[test]
-fn catalog_lists_36_locales_with_english_first() {
+fn catalog_lists_34_locales_with_english_first() {
     let ids = supported_locales();
-    assert_eq!(ids.len(), 36, "{ids:?}");
+    assert_eq!(ids.len(), 34, "{ids:?}");
     assert_eq!(ids[0], "en");
     for id in [
-        "en", "ar", "bg", "ca", "cs", "da", "de", "el", "es", "fi", "fr", "he", "hi", "hr", "hu",
-        "id", "it", "ja", "ko", "lt", "ms", "nb", "nl", "pl", "pt", "ro", "ru", "sk", "sr", "sv",
-        "th", "tr", "uk", "vi", "zh-Hans", "zh-Hant",
+        "en", "bg", "ca", "cs", "da", "de", "el", "es", "fi", "fr", "hi", "hr", "hu", "id", "it",
+        "ja", "ko", "lt", "ms", "nb", "nl", "pl", "pt", "ro", "ru", "sk", "sr", "sv", "th", "tr",
+        "uk", "vi", "zh-Hans", "zh-Hant",
     ] {
         assert!(ids.contains(&id), "{id} missing");
     }
@@ -120,7 +118,7 @@ fn negotiation_matches_exact_regional_and_script_tags() {
 }
 
 #[test]
-fn untranslated_right_to_left_languages_never_mirror_english_text() {
+fn arabic_and_hebrew_systems_get_the_next_language_or_english() {
     for tag in ["ar", "ar-EG", "he", "he-IL"] {
         assert_eq!(negotiate_locale(&langs(&[tag])), "en", "{tag}");
         assert_eq!(negotiate_locale(&langs(&[tag, "pt-BR"])), "pt", "{tag}");
@@ -149,23 +147,6 @@ fn set_locale_normalizes_and_falls_back_to_english() {
         "en",
         "an empty locale draws in English"
     );
-    v.locale = "klingon".to_owned();
-    assert!(!v.is_rtl());
-}
-
-#[test]
-fn only_arabic_and_hebrew_are_rtl() {
-    for id in supported_locales() {
-        assert_eq!(is_rtl_locale(id), matches!(*id, "ar" | "he"), "{id}");
-    }
-    assert!(is_rtl_locale("ar-SA"));
-    assert!(is_rtl_locale("he-IL"));
-    assert!(!is_rtl_locale("nope"));
-    let mut v = PiluzViewState::default();
-    for (locale, rtl) in [("ar", true), ("he", true), ("en", false), ("ja", false)] {
-        v.set_locale(locale);
-        assert_eq!(v.is_rtl(), rtl, "{locale}");
-    }
 }
 
 #[test]
@@ -221,61 +202,14 @@ fn translated_strings_appear_in_the_window() {
     }
 }
 
-/// The left edges of the sidebar and the Conversation pane.
-fn pane_xs(state: PiluzViewState) -> (f32, f32) {
-    let rt = runtime(state);
-    (
-        rect_of(&rt, "panes/sidebar")[0],
-        rect_of(&rt, "conversation")[0],
-    )
-}
-
 #[test]
-fn rtl_locales_mirror_the_window() {
-    let (sidebar, conversation) = pane_xs(PiluzViewState::demo_rich());
-    assert!(sidebar < conversation, "LTR: {sidebar} {conversation}");
-    let mut english = PiluzViewState::demo_rtl();
-    english.set_locale("en");
-    let (sidebar, conversation) = pane_xs(english);
-    assert!(sidebar < conversation, "en");
-
-    for locale in ["ar", "he"] {
-        let mut v = PiluzViewState::demo_rtl();
-        v.set_locale(locale);
-        assert!(v.is_rtl());
-        let (sidebar, conversation) = pane_xs(v);
-        assert!(
-            sidebar > conversation,
-            "{locale}: sidebar {sidebar}, conversation {conversation}"
-        );
-    }
-}
-
-#[test]
-fn code_blocks_stay_left_to_right_in_rtl() {
-    for locale in ["ar", "he"] {
-        let mut v = PiluzViewState::demo_rtl();
-        v.set_locale(locale);
-        let rt = runtime(v);
-        // The language pill sits at the start of the code block: its left in an LTR island.
-        let block = rect_of(&rt, "m202/body/b1");
-        let pill = rect_of(&rt, "m202/body/b1/lang/pill");
-        let from_left = pill[0] - block[0];
-        let from_right = (block[0] + block[2]) - (pill[0] + pill[2]);
-        assert!(
-            from_left < from_right,
-            "{locale}: pill {pill:?} in block {block:?}"
-        );
-        // An Arabic message's sender sits at the right of its row, as the window flows.
-        let row = rect_of(&rt, "m201/meta");
-        let sender = rect_of(&rt, "m201/meta/sender");
-        let gap_right = (row[0] + row[2]) - (sender[0] + sender[2]);
-        let gap_left = sender[0] - row[0];
-        assert!(
-            gap_right < gap_left,
-            "{locale}: sender {sender:?} in row {row:?}"
-        );
-    }
+fn a_code_block_in_an_arabic_message_stays_left_to_right() {
+    let rt = runtime(PiluzViewState::demo_rtl());
+    let block = rect_of(&rt, "m202/body/b1");
+    let pill = rect_of(&rt, "m202/body/b1/lang/pill");
+    let from_left = pill[0] - block[0];
+    let from_right = (block[0] + block[2]) - (pill[0] + pill[2]);
+    assert!(from_left < from_right, "pill {pill:?} in block {block:?}");
 }
 
 fn all_texts(rt: &Runtime<PiluzViewState>) -> Vec<String> {

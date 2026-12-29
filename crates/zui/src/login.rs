@@ -4,7 +4,7 @@
 //! through a `zulip://` link, so its buttons stay disabled until the user lets Piluz handle
 //! those links; Piluz never claims the scheme on its own.
 
-use rune::{Align, Autofill, Direction, El, TextEdit, Tx, col, el, icon, row, text, text_input};
+use rune::{Align, Autofill, El, TextEdit, Tx, col, el, icon, row, text, text_input};
 
 use crate::brand;
 use crate::i18n::{Tr, t};
@@ -107,7 +107,6 @@ fn field_input<S: HasViewState>(
     autofill: Autofill,
     bind: fn(&mut LoginFormState) -> &mut TextEdit,
 ) -> El {
-    // URLs, email addresses, and API keys read left to right in every locale.
     let input = text_input(edit, BODY)
         .autofill(autofill)
         .key("input")
@@ -115,7 +114,6 @@ fn field_input<S: HasViewState>(
         .label(label)
         .placeholder(placeholder, p.text_faint)
         .color(p.text)
-        .dir(Direction::Ltr)
         .px(10.0)
         .align_y(Align::Center)
         .on_edit(move |s: &mut S| bind(&mut s.view_state_mut().login))
@@ -206,9 +204,7 @@ fn server_url_field<S: HasViewState>(p: &Palette, tr: Tr, edit: &TextEdit) -> El
                     .a11y_hidden(),
             )
     });
-    // The box, not the text alone, reads left to right, so the prefix stays on the left.
     let boxed = field_box(p, row().key("input-box"))
-        .dir(Direction::Ltr)
         .clip_rounded(6.0)
         .children(prefix)
         .child(input.grow(1.0).min_w(0.0).h_full());

@@ -562,7 +562,6 @@ pub(crate) fn person_name(
                 .key("disambiguator")
                 .font(font)
                 .color(p.text_muted)
-                .dir(Direction::Ltr)
                 .shrink_by(0.0)
                 .a11y_hidden()
         }))
@@ -1250,7 +1249,7 @@ fn dm_thread_header<S: HasViewState>(
                 shortcuts::open_view(s.view_state_mut(), ActiveView::Inbox { selected: None });
             })
             .child(
-                text(if v.is_rtl() { "→" } else { "←" })
+                text("←")
                     .key("arrow")
                     .font(TITLE)
                     .color(p.text)

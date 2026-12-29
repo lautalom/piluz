@@ -9,7 +9,7 @@ use zmodel::{
 
 use crate::dm_inbox::format_compact_time;
 use crate::i18n::Tr;
-use crate::i18n::reachable_locales;
+use crate::i18n::supported_locales;
 use crate::layout_tests::{
     SHORT, TILED, assert_apart, assert_audit_clean, element, press, resize, settle, show, sized,
     type_text,
@@ -133,7 +133,7 @@ fn layout_states(locale: &str) -> Vec<(&'static str, PiluzViewState)> {
 fn assert_inbox_fits(size: (f32, f32)) {
     let split = size == SHORT;
     let mut rt = sized(view_of(&demo_in(INBOX)), size);
-    for locale in reachable_locales() {
+    for locale in supported_locales() {
         for (state, v) in layout_states(locale) {
             let what = format!("{size:?} {locale} {state}");
             let open = v.conversation.key.is_some();
@@ -191,7 +191,7 @@ fn assert_inbox_fits(size: (f32, f32)) {
 fn assert_unread_fits(size: (f32, f32)) {
     let base = view_of(&demo_in(ActiveView::Unread));
     let mut rt = sized(base.clone(), size);
-    for locale in reachable_locales() {
+    for locale in supported_locales() {
         let mut v = base.clone();
         v.set_locale(locale);
         show(&mut rt, v);
@@ -821,7 +821,7 @@ fn each_organization_remembers_whether_its_people_are_unfolded() {
 #[test]
 fn the_unfolded_people_pass_the_audit_in_every_locale() {
     let mut rt = sized(view_of(&large_organization()), TALL);
-    for locale in reachable_locales() {
+    for locale in supported_locales() {
         let app = large_organization();
         for unfolded in [false, true] {
             let mut v = view_of(&app);
@@ -1084,7 +1084,7 @@ fn show_more_passes_its_focus_to_the_first_new_row() {
 fn show_more_fits_in_every_locale() {
     let app = a_hundred_dms();
     let mut rt = sized(view_of(&app), TALL);
-    for locale in reachable_locales() {
+    for locale in supported_locales() {
         let mut v = view_of(&app);
         v.set_locale(locale);
         v.sync_from_app_state(&app);
@@ -1557,7 +1557,7 @@ fn compact_times_stay_short() {
         assert_eq!(shown("en", ago), text, "{ago}");
     }
     assert_eq!(shown("es", 5 * 60), "5 min");
-    for locale in reachable_locales() {
+    for locale in supported_locales() {
         for ago in [0, 59 * 60, 23 * HOUR, 6 * DAY, 30 * DAY, 300 * DAY] {
             let text = shown(locale, ago);
             assert!((1..=14).contains(&text.chars().count()), "{locale}: {text}");

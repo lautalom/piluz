@@ -424,54 +424,45 @@ fn assert_told_apart(rt: &Window, row: &str, id: u64) {
         "{row}: {:?} in {within_row:?}",
         number.rect
     );
-    let apart = if rt.state.is_rtl() {
-        number.rect[0] + number.rect[2] <= name.rect[0] + 0.5
-    } else {
-        name.rect[0] + name.rect[2] <= number.rect[0] + 0.5
-    };
+    let apart = name.rect[0] + name.rect[2] <= number.rect[0] + 0.5;
     assert!(apart, "{row}: {:?} {:?}", name.rect, number.rect);
 }
 
 #[test]
 fn people_who_share_a_long_name_keep_their_numbers_in_sight() {
     let (app, name) = namesakes();
-    for locale in ["en", "ar"] {
-        for size in [WIDE, TILED] {
-            let mut v = PiluzViewState::from_app_state(&app);
-            v.set_locale(locale);
-            v.sidebar_open = Some(true);
-            v.list_all_people(true);
-            // An unread count takes room from the name, too.
-            for person in &mut v.sidebar.people {
-                person.unread = 120;
-            }
-            let rt = sized(v.clone(), size);
-            for id in NAMESAKES {
-                assert_told_apart(&rt, &format!("sidebar-lists/person-{id}"), id);
-                let label = element(&rt, &format!("person-{id}")).label;
-                let full = format!("{name} (#{id})");
-                assert!(label.is_some_and(|l| l.starts_with(&full)), "{full}");
-            }
-            assert!(!has(&rt, "person-9003/full-name/disambiguator"));
-            if locale == "en" {
-                assert_audit_clean(&rt, "the sidebar");
-            }
-
-            v.sidebar_open = None;
-            v.dm_picker = Some(DmPickerState {
-                selected: NAMESAKES.map(UserId).to_vec(),
-                search: rune::TextEdit::new("maxi"),
-            });
-            let rt = sized(v, size);
-            for id in NAMESAKES {
-                assert_told_apart(&rt, &format!("dm-picker-list/dm-user-{id}"), id);
-                assert_told_apart(&rt, &format!("dm-picker-selected/dm-chip-{id}"), id);
-                let label = element(&rt, &format!("dm-user-{id}")).label;
-                assert_eq!(label, Some(format!("{name} (#{id})")));
-            }
-            assert!(!has(&rt, "dm-user-9003/full-name/disambiguator"));
-            assert_audit_clean(&rt, "the picker");
+    for size in [WIDE, TILED] {
+        let mut v = PiluzViewState::from_app_state(&app);
+        v.sidebar_open = Some(true);
+        v.list_all_people(true);
+        // An unread count takes room from the name, too.
+        for person in &mut v.sidebar.people {
+            person.unread = 120;
         }
+        let rt = sized(v.clone(), size);
+        for id in NAMESAKES {
+            assert_told_apart(&rt, &format!("sidebar-lists/person-{id}"), id);
+            let label = element(&rt, &format!("person-{id}")).label;
+            let full = format!("{name} (#{id})");
+            assert!(label.is_some_and(|l| l.starts_with(&full)), "{full}");
+        }
+        assert!(!has(&rt, "person-9003/full-name/disambiguator"));
+        assert_audit_clean(&rt, "the sidebar");
+
+        v.sidebar_open = None;
+        v.dm_picker = Some(DmPickerState {
+            selected: NAMESAKES.map(UserId).to_vec(),
+            search: rune::TextEdit::new("maxi"),
+        });
+        let rt = sized(v, size);
+        for id in NAMESAKES {
+            assert_told_apart(&rt, &format!("dm-picker-list/dm-user-{id}"), id);
+            assert_told_apart(&rt, &format!("dm-picker-selected/dm-chip-{id}"), id);
+            let label = element(&rt, &format!("dm-user-{id}")).label;
+            assert_eq!(label, Some(format!("{name} (#{id})")));
+        }
+        assert!(!has(&rt, "dm-user-9003/full-name/disambiguator"));
+        assert_audit_clean(&rt, "the picker");
     }
 }
 
@@ -480,22 +471,19 @@ fn the_inbox_keeps_the_numbers_of_namesakes_in_sight() {
     let (mut app, name) = namesakes();
     let inbox = UiAction::OpenView(ActiveView::Inbox { selected: None });
     reduce(&mut app, ModelInput::Ui(inbox));
-    for locale in ["en", "ar"] {
-        for size in [WIDE, TILED] {
-            let mut v = PiluzViewState::from_app_state(&app);
-            v.set_locale(locale);
-            v.dm_inbox_search = rune::TextEdit::new("maxi");
-            v.refresh_dm_inbox();
-            let rt = sized(v, size);
-            for id in NAMESAKES {
-                let row = format!("dm-inbox-rows/dm-inbox-person-{id}");
-                let text = format!("{row}/text");
-                assert_told_apart(&rt, &text, id);
-                let label = element(&rt, &row).label.unwrap_or_default();
-                assert!(label.starts_with(&format!("{name} (#{id})")), "{label}");
-            }
-            assert_audit_clean(&rt, "the Inbox");
+    for size in [WIDE, TILED] {
+        let mut v = PiluzViewState::from_app_state(&app);
+        v.dm_inbox_search = rune::TextEdit::new("maxi");
+        v.refresh_dm_inbox();
+        let rt = sized(v, size);
+        for id in NAMESAKES {
+            let row = format!("dm-inbox-rows/dm-inbox-person-{id}");
+            let text = format!("{row}/text");
+            assert_told_apart(&rt, &text, id);
+            let label = element(&rt, &row).label.unwrap_or_default();
+            assert!(label.starts_with(&format!("{name} (#{id})")), "{label}");
         }
+        assert_audit_clean(&rt, "the Inbox");
     }
 }
 

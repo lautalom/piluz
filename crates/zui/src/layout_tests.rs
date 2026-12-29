@@ -10,7 +10,7 @@ use zmodel::{
 use crate::a11y_tests::UPDATE_INSTALLS;
 use crate::all_org_search_tests::{noted_views, searched_view};
 use crate::composer::EMOJI_PICKER_MIN_HEIGHT;
-use crate::i18n::{reachable_locales, translated_and_english_locales};
+use crate::i18n::{supported_locales, translated_and_english_locales};
 use crate::shortcuts::SHORTCUTS;
 use crate::tests::{frames, tap};
 use crate::theme::NARROW_WINDOW;
@@ -91,7 +91,7 @@ fn busy_header(locale: &str) -> PiluzViewState {
 fn header_controls_fit_side_by_side_in_every_locale() {
     for size in [SHORT, NARROW] {
         let mut rt = sized(busy_header("en"), size);
-        for locale in reachable_locales() {
+        for locale in supported_locales() {
             show(&mut rt, busy_header(locale));
             let header = element(&rt, "conversation-header").rect;
             let mut parts: Vec<(&str, [f32; 4])> = [
@@ -349,7 +349,7 @@ fn tiled(locale: &str) -> PiluzViewState {
 fn everything_fits_in_a_tiled_window_in_every_locale() {
     let window = [0.0, 0.0, TILED.0, TILED.1];
     let mut rt = sized(tiled("en"), TILED);
-    for locale in reachable_locales() {
+    for locale in supported_locales() {
         show(&mut rt, tiled(locale));
         assert!(rt.find("panes/sidebar").is_none(), "{locale}");
         assert_apart(
@@ -435,7 +435,7 @@ fn tiled_with_failures(locale: &str) -> PiluzViewState {
 fn failures_and_the_way_back_to_the_newest_fit_in_a_tiled_window_in_every_locale() {
     let window = [0.0, 0.0, TILED.0, TILED.1];
     let mut rt = sized(tiled_with_failures("en"), TILED);
-    for locale in reachable_locales() {
+    for locale in supported_locales() {
         show(&mut rt, tiled_with_failures(locale));
         assert_apart(
             &rt,
@@ -648,7 +648,7 @@ fn a_window_with_nothing_open_fits_in_every_locale() {
     app.accounts[0].realm_name = "An Organization with a rather long name ".repeat(3);
     let base = PiluzViewState::from_app_state(&app);
     let mut rt = sized(base.clone(), TILED);
-    for locale in reachable_locales() {
+    for locale in supported_locales() {
         let mut v = base.clone();
         v.set_locale(locale);
         rt.set_viewport(TILED, 1.0);
@@ -916,7 +916,7 @@ fn a_new_topic_fits_in_a_tiled_window_in_every_locale() {
         &"long-name-".repeat(6),
     ] {
         let mut rt = sized(PiluzViewState::demo_daily_driver(), TILED);
-        for locale in reachable_locales() {
+        for locale in supported_locales() {
             let mut v = PiluzViewState::demo_daily_driver();
             v.set_locale(locale);
             v.enter_new_topic(ChannelId(3), channel.to_owned());
@@ -1176,7 +1176,7 @@ fn search_and_reply_keys_leave_a_covering_sidebar() {
 fn an_all_organizations_search_fits_in_every_locale() {
     for size in [TILED, SHORT] {
         let mut rt = sized(searched_view(), size);
-        for locale in reachable_locales() {
+        for locale in supported_locales() {
             let what = format!("{size:?} {locale}");
             let mut v = searched_view();
             v.set_locale(locale);
@@ -1236,7 +1236,7 @@ fn an_all_organizations_search_fits_in_every_locale() {
 fn the_notes_of_a_local_search_fit_in_every_locale() {
     for size in [TILED, SHORT] {
         let mut rt = sized(PiluzViewState::demo_daily_driver(), size);
-        for locale in reachable_locales() {
+        for locale in supported_locales() {
             let what = format!("{size:?} {locale}");
             let window = [0.0, 0.0, size.0, size.1];
             let [mut noted, mut no_words] = noted_views();

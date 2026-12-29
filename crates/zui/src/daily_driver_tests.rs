@@ -8,7 +8,7 @@ use zmodel::{
 };
 
 use crate::demo::DEMO_REALM;
-use crate::i18n::{reachable_locales, translated_and_english_locales};
+use crate::i18n::{supported_locales, translated_and_english_locales};
 use crate::layout_tests::{
     NARROW, SHORT, TILED, assert_apart, assert_audit_clean, element, press, resize, scroll_to_top,
     settle, show, sized, type_text, within,
@@ -728,7 +728,7 @@ fn the_mute_button_leaves_mark_read_whole_in_every_locale() {
         .add_channel_message(MessageId(107), GENERAL, "M1 demo");
     for size in [SHORT, TILED] {
         let mut rt = sized(view_of(&app), size);
-        for locale in reachable_locales() {
+        for locale in supported_locales() {
             let base = in_locale(&app, locale);
             for muted in [false, true] {
                 let what = format!("{size:?} {locale} {muted}");
@@ -1096,7 +1096,7 @@ fn the_sidebar_of_settings_shows_one_section_at_a_time() {
 fn settings_offer_every_translated_language_once() {
     let mut offered: Vec<&str> = LANGUAGES.iter().map(|(id, _)| *id).collect();
     offered.sort_unstable();
-    let mut translated: Vec<&str> = reachable_locales()
+    let mut translated: Vec<&str> = supported_locales()
         .iter()
         .copied()
         .filter(|id| {
@@ -1469,7 +1469,7 @@ fn message_actions_stay_on_the_senders_line_in_every_locale() {
     let inbox = crate::demo_dm_inbox_app_state();
     for size in [SHORT, NARROW, TILED, (840.0, 600.0), (940.0, 600.0)] {
         let mut rt = sized(view_of(&app), size);
-        for locale in reachable_locales() {
+        for locale in supported_locales() {
             for (app, pane) in [(&app, "panes/conversation"), (&inbox, "dm-inbox/dm-thread")] {
                 let what = format!("{size:?} {locale} {pane}");
                 show(&mut rt, in_locale(app, locale));

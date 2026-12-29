@@ -103,11 +103,6 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
         .key("window")
         .role("window")
         .label(t!(v.tr(), "app.name"))
-        .dir(if v.is_rtl() {
-            Direction::Rtl
-        } else {
-            Direction::Ltr
-        })
         .lang(v.effective_locale())
         .w_full()
         .h_full()
@@ -1087,7 +1082,6 @@ fn message_row<S: HasViewState>(
             text(format_message_time_at(tr, m.timestamp, now, v.timestamp_tz))
                 .key("time")
                 .help(full_message_time(tr, m.timestamp, v.timestamp_tz))
-                .dir(Direction::Auto)
                 .font(SMALL)
                 .color(p.text_faint)
                 .shrink_by(0.0),
@@ -1402,7 +1396,6 @@ fn outbox_row<S: HasViewState>(
                         v.timestamp_tz,
                     ))
                     .key("time")
-                    .dir(Direction::Auto)
                     .font(SMALL)
                     .color(p.text_faint)
                     .shrink_by(0.0),

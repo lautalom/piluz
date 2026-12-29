@@ -3,7 +3,7 @@
 //! A drag moves only a guide line. The pane keeps its width until the pointer lets go, so its rows
 //! are laid out again once and not on every move.
 
-use rune::{Cursor, Direction, Drag, El, Orientation, Phase, Transition, el};
+use rune::{Cursor, Drag, El, Orientation, Phase, Transition, el};
 
 use crate::i18n::t;
 use crate::settings::SettingsChange;
@@ -113,7 +113,6 @@ fn divider<S: HasViewState>(
     max: f32,
     label: &'static str,
 ) -> El {
-    // Rune mirrors the offset in RTL, where a wider pane reaches farther left.
     let guide = v.pane_drag.filter(|drag| drag.pane == pane).map(|drag| {
         el().key("resize-guide")
             .absolute(drag.width - width, 0.0)
@@ -147,14 +146,8 @@ fn divider<S: HasViewState>(
             if d.phase == Phase::Down {
                 d.data = width;
             }
-            // The pointer's travel is not mirrored.
-            let outward = if d.direction() == Direction::Rtl {
-                -1.0
-            } else {
-                1.0
-            };
             // From the width on screen, so a press that does not move changes nothing.
-            let next = clamp(d.data + outward * d.dx, max);
+            let next = clamp(d.data + d.dx, max);
             if d.phase != Phase::Up {
                 let drag = Some(PaneDrag { pane, width: next });
                 if v.pane_drag == drag {

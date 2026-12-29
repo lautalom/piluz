@@ -567,20 +567,8 @@ fn removing_an_organization_passes_the_audit() {
 }
 
 #[test]
-fn rtl_demos_pass_the_audit() {
-    assert_clean("demo_rtl ar", PiluzViewState::demo_rtl());
-    let mut he = PiluzViewState::demo_rtl();
-    he.set_locale("he");
-    assert_clean("demo_rtl he", he);
-
-    let mut daily_ar = PiluzViewState::demo_daily_driver();
-    daily_ar.set_locale("ar");
-    daily_ar.show_shortcuts_help = true;
-    assert_clean("demo_daily_driver ar shortcuts help", daily_ar);
-
-    let mut login_he = PiluzViewState::demo_login_sso();
-    login_he.set_locale("he");
-    assert_clean("login SSO he", login_he);
+fn arabic_messages_pass_the_audit() {
+    assert_clean("demo_rtl", PiluzViewState::demo_rtl());
 }
 
 /// The locales with real translations, so their text, not the English fallback, is audited.

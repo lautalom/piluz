@@ -1483,7 +1483,7 @@ fn redirects_share_one_request_timeout() -> TestResult {
 }
 
 #[test]
-fn locale_wiring_and_rtl_scenes() {
+fn locale_wiring_and_m5_scenes() {
     log_capture();
     let data = tempfile::tempdir().expect("tempdir");
     let new_host = || {
@@ -1494,30 +1494,29 @@ fn locale_wiring_and_rtl_scenes() {
     };
     let mut host = new_host();
     assert_eq!(host.view.locale, "en", "test hosts ignore the OS language");
-    for (langs, locale, rtl) in [
-        (&["ar-EG"][..], "en", false),
-        (&["he-IL"], "en", false),
-        (&["pt-BR"], "pt", false),
-        (&["xx-YY", "ar-EG", "es"], "es", false),
-        (&["xx-YY"], "en", false),
-        (&[], "en", false),
+    for (langs, locale) in [
+        (&["ar-EG"][..], "en"),
+        (&["he-IL"], "en"),
+        (&["pt-BR"], "pt"),
+        (&["xx-YY", "ar-EG", "es"], "es"),
+        (&["xx-YY"], "en"),
+        (&[], "en"),
     ] {
         let langs: Vec<String> = langs.iter().map(|&l| l.to_owned()).collect();
         host.set_languages(&langs);
         assert_eq!(host.view.effective_locale(), locale, "{langs:?}");
-        assert_eq!(host.view.is_rtl(), rtl, "{langs:?}");
         // A poll re-projects the view and keeps the locale.
         host.poll_once();
         assert_eq!(host.view.effective_locale(), locale, "{langs:?}");
     }
 
     type Scene = fn(&mut AppHost);
-    let scenes: [(&str, Scene, &str); 3] = [
-        ("login-sso", AppHost::show_demo_login_sso, "en"),
-        ("m5-rtl", AppHost::show_demo_rtl, "ar"),
-        ("login", AppHost::show_login, "en"),
+    let scenes: [(&str, Scene); 3] = [
+        ("login-sso", AppHost::show_demo_login_sso),
+        ("m5-rtl", AppHost::show_demo_rtl),
+        ("login", AppHost::show_login),
     ];
-    for (name, scene, locale) in scenes {
+    for (name, scene) in scenes {
         let mut host = new_host();
         host.set_languages(&["he-IL".to_owned()]);
         scene(&mut host);
@@ -1532,8 +1531,7 @@ fn locale_wiring_and_rtl_scenes() {
             ui.settle_all();
             ui.frame(1.0 / 60.0);
         }
-        assert_eq!(ui.state.view.effective_locale(), locale, "{name}");
-        assert_eq!(ui.state.view.is_rtl(), locale == "ar", "{name}");
+        assert_eq!(ui.state.view.effective_locale(), "en", "{name}");
         let issues: Vec<String> = ui
             .a11y_audit_with(&A11yAuditOptions::all())
             .iter()

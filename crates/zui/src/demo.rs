@@ -698,14 +698,14 @@ const RTL_CODE_HTML: &str = concat!(
     "<span class=\"p\">()</span><span class=\"w\"> </span><span class=\"p\">{</span>\n",
     "<span class=\"w\">    </span><span class=\"n\">view</span><span class=\"p\">.</span>",
     "<span class=\"n\">set_locale</span><span class=\"p\">(</span>",
-    "<span class=\"s\">\"ar\"</span><span class=\"p\">);</span>",
+    "<span class=\"s\">\"es\"</span><span class=\"p\">);</span>",
     "<span class=\"w\"> </span><span class=\"c1\">// RTL</span>\n",
     "<span class=\"p\">}</span>\n</code></pre></div>",
 );
 
 /// An English message in the Arabic Organization, which keeps its own direction.
 const RTL_ENGLISH_HTML: &str =
-    "<p>Thanks! I checked the layout in Hebrew too, and the sidebar mirrors correctly.</p>";
+    "<p>Thanks! I checked the messages in Hebrew too, and they read correctly.</p>";
 
 /// A right-to-left demo model: an Arabic Organization with Arabic Channel and Topic names,
 /// and messages that mix Arabic with English, inline code, a URL, and a code block.
@@ -877,10 +877,9 @@ impl PiluzViewState {
         Self::demo_with_avatars(&app)
     }
 
-    /// [`demo_rtl_app_state`] drawn right to left, as in Arabic.
+    /// [`demo_rtl_app_state`], with its Arabic messages right to left in the English window.
     pub fn demo_rtl() -> Self {
         let mut view = Self::default();
-        view.set_locale("ar");
         view.sync_from_app_state(&demo_rtl_app_state());
         view.with_demo_clock()
     }
