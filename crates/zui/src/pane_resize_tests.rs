@@ -3,7 +3,7 @@
 use rune::{Cursor, Key, Runtime, TextEdit};
 use zmodel::{AppState, ChannelId, ConnectionState};
 
-use crate::i18n::translated_and_english_locales;
+use crate::i18n::{reachable_locales, translated_and_english_locales};
 use crate::layout_tests::{
     SHORT, TILED, assert_apart, assert_audit_clean, element, press, resize, settle, show, sized,
     within,
@@ -12,7 +12,7 @@ use crate::tests::frames;
 use crate::theme::{CONVERSATION_MIN_WIDTH, PANE_MIN_WIDTH, dark};
 use crate::{
     ChannelTopicFilterState, PiluzViewState, SettingsChange, demo_daily_driver_app_state,
-    demo_dm_inbox_app_state, supported_locales,
+    demo_dm_inbox_app_state,
 };
 
 type Window = Runtime<PiluzViewState>;
@@ -370,7 +370,7 @@ fn rows_stay_on_one_line_at_the_least_width_in_every_locale() {
     // Tall, so that every row of the sidebar is laid out in view.
     let size = (WIDE.0, 1600.0);
     let mut rt = sized(PiluzViewState::default(), size);
-    for locale in supported_locales() {
+    for locale in reachable_locales() {
         let mut states = vec![
             ("channels", long_view(&daily, locale)),
             ("inbox", long_view(&dms, locale)),

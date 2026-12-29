@@ -36,6 +36,18 @@ pub fn supported_locales() -> &'static [&'static str] {
     IDS.get_or_init(|| locales().iter().map(LocaleInfo::id).collect())
 }
 
+#[cfg(test)]
+pub(crate) fn reachable_locales() -> &'static [&'static str] {
+    static IDS: OnceLock<Box<[&'static str]>> = OnceLock::new();
+    IDS.get_or_init(|| {
+        supported_locales()
+            .iter()
+            .copied()
+            .filter(|id| !mirrors_english_text(id))
+            .collect()
+    })
+}
+
 /// `en`, and every locale with a message of its own. The others draw the whole UI in English and
 /// differ only in how they format dates, numbers and plurals.
 #[cfg(test)]
@@ -48,7 +60,7 @@ pub(crate) fn translated_and_english_locales() -> &'static [&'static str] {
                 .map(|name| Key::named(KEYS, name))
                 .any(|key| tr.text(key) != english.text(key))
         };
-        supported_locales()
+        reachable_locales()
             .iter()
             .copied()
             .filter(|id| *id == DEFAULT_LOCALE || own_message(Tr::new(id)))
@@ -112,9 +124,14 @@ pub fn resolve_locale(locale: &str) -> &'static str {
 /// The catalog locale ID that best matches the user's languages, most preferred first, or
 /// `"en"` when none matches.
 pub fn negotiate_locale(langs: &[String]) -> &'static str {
-    negotiate_index(langs.iter().map(String::as_str))
+    let wanted = langs.iter().map(String::as_str);
+    negotiate_index(wanted.filter(|tag| !mirrors_english_text(tag)))
         .and_then(|i| locales().get(i))
         .map_or(DEFAULT_LOCALE, LocaleInfo::id)
+}
+
+fn mirrors_english_text(locale: &str) -> bool {
+    is_rtl_locale(locale) && !crate::settings::offers_language(resolve_locale(locale))
 }
 
 /// Whether `locale` resolves to a right-to-left catalog locale (Arabic or Hebrew).

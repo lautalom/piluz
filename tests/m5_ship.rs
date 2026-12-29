@@ -1495,10 +1495,10 @@ fn locale_wiring_and_rtl_scenes() {
     let mut host = new_host();
     assert_eq!(host.view.locale, "en", "test hosts ignore the OS language");
     for (langs, locale, rtl) in [
-        (&["ar-EG"][..], "ar", true),
-        (&["he-IL"], "he", true),
+        (&["ar-EG"][..], "en", false),
+        (&["he-IL"], "en", false),
         (&["pt-BR"], "pt", false),
-        (&["xx-YY", "ar-EG", "en"], "ar", true),
+        (&["xx-YY", "ar-EG", "es"], "es", false),
         (&["xx-YY"], "en", false),
         (&[], "en", false),
     ] {

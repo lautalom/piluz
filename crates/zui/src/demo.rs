@@ -877,7 +877,7 @@ impl PiluzViewState {
         Self::demo_with_avatars(&app)
     }
 
-    /// [`demo_rtl_app_state`] drawn in Arabic, right to left.
+    /// [`demo_rtl_app_state`] drawn right to left, as in Arabic.
     pub fn demo_rtl() -> Self {
         let mut view = Self::default();
         view.set_locale("ar");
