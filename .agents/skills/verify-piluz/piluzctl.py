@@ -852,6 +852,23 @@ def ask_mcp(state, tool, **arguments):
     return text
 
 
+def check_agent_send(state):
+    text = f"verify agent send {time.strftime('%H%M%S')}"
+    open_welcome(state)
+    fill(state, COMPOSER, "still typing")
+    found = json.loads(ask_mcp(state, "find_conversations", query="general welcome"))
+    ask_mcp(state, "send_message", conversation=found["conversations"][0]["conversation"], text=text)
+    wait_for(state, {"within": "messages", "text": text}, 10)
+    snap(state, "check-agent-send")
+    rows, _ = server_messages(state, "check-agent-send")
+    expect(sum(text in row["content"] for row in rows) == 1, "the message was not sent once")
+    expect(composer_text(state) == "still typing", f"the composer holds {composer_text(state)!r}")
+    tap(state, COMPOSER)
+    press(state, "Enter", cmd=True)
+    wait_for(state, {"within": "messages", "text": "still typing"}, 10)
+    return "`piluz --mcp` sent a message once and left the typed text alone"
+
+
 def check_agent_draft(state):
     text = f"verify agent draft {time.strftime('%H%M%S')}"
     open_welcome(state)
@@ -895,6 +912,7 @@ def check_agent_draft(state):
 CHECKS = {"settings": check_settings, "signin": check_signin, "send": check_send, "edit": check_edit,
           "message-menu": check_message_menu, "new-topic": check_new_topic, "help": check_help,
           "quick-keys": check_quick_keys, "agent-draft": check_agent_draft,
+          "agent-send": check_agent_send,
           "offline": check_offline}
 
 

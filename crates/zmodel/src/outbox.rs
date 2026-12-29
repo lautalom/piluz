@@ -290,33 +290,9 @@ pub(crate) fn submit(acct: &mut AccountState, key: DraftKey, now: Now, fx: &mut 
             ConversationKey::channel_topic(*channel_id, topic)
         }
     };
-    let (local_id, idempotency_key) = match (new_uuid_v4(), new_uuid_v4()) {
-        (Ok(local_id), Ok(key)) => (local_id, key),
-        (Err(err), _) | (_, Err(err)) => return refuse_draft(acct, key, err.to_string()),
-    };
     acct.refused_draft = None;
-    acct.outbox.push(OutboxEntry {
-        seq: acct.outbox.last().map_or(1, |e| e.seq + 1),
-        local_id: local_id.clone(),
-        idempotency_key,
-        draft_key: key.clone(),
-        conversation: conversation.clone(),
-        body,
-        created_at: now.unix_secs,
-        state: OutboxState::Queued,
-        sent_at: None,
-        keyed: false,
-        after_id: None,
-        attempts: 0,
-        retry_at_ms: None,
-    });
-    drain(acct, now, fx);
-    // An entry that is on its way was saved as such. The text leaves the Draft afterwards, so a
-    // crash in between leaves it in both places and not in none.
-    if let Some(i) = position(acct, &local_id)
-        && acct.outbox[i].state == OutboxState::Queued
-    {
-        save(acct, i, fx);
+    if let Err(error) = queue(acct, key.clone(), conversation.clone(), body, now, fx) {
+        return refuse_draft(acct, key, error);
     }
     acct.drafts.remove(&key);
     acct.draft_revision += 1;
@@ -347,6 +323,44 @@ pub(crate) fn submit(acct: &mut AccountState, key: DraftKey, now: Now, fx: &mut 
     if acct.detached_from_live && acct.active_conversation.as_ref() == Some(&conversation) {
         jump_to_latest(acct, fx);
     }
+}
+
+pub(crate) fn queue(
+    acct: &mut AccountState,
+    draft_key: DraftKey,
+    conversation: ConversationKey,
+    body: String,
+    now: Now,
+    fx: &mut Vec<Effect>,
+) -> Result<(), String> {
+    let (local_id, idempotency_key) = match (new_uuid_v4(), new_uuid_v4()) {
+        (Ok(local_id), Ok(key)) => (local_id, key),
+        (Err(err), _) | (_, Err(err)) => return Err(err.to_string()),
+    };
+    acct.outbox.push(OutboxEntry {
+        seq: acct.outbox.last().map_or(1, |e| e.seq + 1),
+        local_id: local_id.clone(),
+        idempotency_key,
+        draft_key,
+        conversation,
+        body,
+        created_at: now.unix_secs,
+        state: OutboxState::Queued,
+        sent_at: None,
+        keyed: false,
+        after_id: None,
+        attempts: 0,
+        retry_at_ms: None,
+    });
+    drain(acct, now, fx);
+    // An entry that is on its way was saved as such. The text leaves the Draft afterwards, so a
+    // crash in between leaves it in both places and not in none.
+    if let Some(i) = position(acct, &local_id)
+        && acct.outbox[i].state == OutboxState::Queued
+    {
+        save(acct, i, fx);
+    }
+    Ok(())
 }
 
 /// Sends the first entry that waits, unless one is on its way or being looked for.

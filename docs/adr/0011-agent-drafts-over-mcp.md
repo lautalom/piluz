@@ -1,5 +1,7 @@
 # Let AI agents save Drafts over MCP, and only the user send them
 
+Superseded in part by [ADR 0012](0012-agents-send-messages.md), which lets agents send too.
+
 `piluz --mcp` is a Model Context Protocol server on stdin and stdout. It has two tools: `find_conversations` lists Conversations by name, and `save_draft` leaves a text in one of them. The text becomes a Draft in the running app. No tool sends a message or reads one.
 
 An agent acts on text it did not write, such as a web page or an issue, and that text can tell it what to do. A message that is sent under the user's name cannot be taken back, so a person looks at each one first. Message text is left out of the answers for the same reason: an agent that can read private messages can be talked into repeating them elsewhere.

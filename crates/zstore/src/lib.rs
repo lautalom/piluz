@@ -32,8 +32,8 @@ use zmodel::{
 };
 
 pub use incoming::{
-    IncomingDraft, incoming_draft_files, leave_incoming_draft, read_incoming_draft,
-    remove_incoming_drafts_of, set_aside_incoming_draft,
+    IncomingDraft, claim_incoming_draft, incoming_draft_files, leave_incoming_draft,
+    read_incoming_draft, remove_incoming_drafts_of, set_aside_incoming_draft,
 };
 pub use index::{AccountIndex, AccountIndexEntry};
 pub use media::{DEFAULT_MEDIA_CAPACITY_BYTES, MediaCache};

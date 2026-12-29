@@ -4,6 +4,10 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Added
+
+- AI agents can send messages over the Model Context Protocol, with the new tool `send_message`. Your agent asks you before it uses a tool, or not, depending on what you allowed there; Piluz does not ask again. Saving a Draft is still a tool of its own.
+
 ## [0.11.0] - 2026-12-29
 
 ### Added

@@ -10,6 +10,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use app::AppHost;
@@ -20,7 +21,7 @@ use zmodel::{
     UiAction,
 };
 use zplatform::{MemorySecretStore, StoredCredentials, store_credentials};
-use zstore::{AccountIndex, OutboxStore, outbox_db_path};
+use zstore::{AccountIndex, AccountStore, OutboxStore, account_db_path, outbox_db_path};
 use zui::OutboxStatus;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -246,6 +247,67 @@ fn a_queued_message_that_is_taken_back_is_never_sent() -> TestResult {
     bench.assert_sent_once(&mut host, &["keep"])?;
     let draft = active(&host).and_then(|a| a.drafts.get(&topic_key()));
     assert_eq!(draft.map(|d| d.0.as_str()), Some("take back"));
+    Ok(())
+}
+
+fn ask_agent_tool_to_send(data: &Path, link: String, text: &str) -> JoinHandle<String> {
+    let params = serde_json::json!({
+        "name": "send_message",
+        "arguments": {"conversation": link, "text": text},
+    });
+    let request = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params,
+    });
+    let data = data.to_owned();
+    std::thread::spawn(move || {
+        let mut reply = Vec::new();
+        match app::mcp::serve(&data, request.to_string().as_bytes(), &mut reply) {
+            Ok(()) => String::from_utf8_lossy(&reply).into_owned(),
+            Err(err) => err.to_string(),
+        }
+    })
+}
+
+#[test]
+fn an_agents_message_is_sent_once_online_or_after_an_outage_and_leaves_typed_text() -> TestResult {
+    let bench = Bench::new(FEATURE_LEVEL_13_5)?;
+    let mut host = bench.connect()?;
+    host.view.composer.body.replace_text("still typing");
+    let index = AccountIndex::load(bench.data.path())?;
+    let account = index
+        .entries()
+        .first()
+        .ok_or("no Account")?
+        .account_id
+        .clone();
+    let link = format!(
+        "piluz://conversation/{}/channel/{}/topic/{TOPIC}",
+        account.0, CHANNEL.0
+    );
+    let cache = account_db_path(bench.data.path(), &account)?;
+    wait(&mut host, "the Channels in the cache", |_| {
+        AccountStore::load_sidebar_snapshot_read_only(&cache).is_ok_and(|c| !c.channels.is_empty())
+    });
+    let mut sent = Vec::new();
+    for text in ["while online", "while offline"] {
+        let offline = text == "while offline";
+        if offline {
+            bench.go_offline(&mut host);
+        }
+        let agent = ask_agent_tool_to_send(bench.data.path(), link.clone(), text);
+        wait(&mut host, "the answer to the agent", |_| {
+            agent.is_finished()
+        });
+        let answer = agent.join().map_err(|_| "the tool panicked")?;
+        assert!(answer.contains("Piluz is sending the message"), "{answer}");
+        if offline {
+            assert_eq!(saved(bench.data.path())?, [text]);
+            bench.server.set_blackout(None);
+        }
+        sent.push(text);
+        bench.assert_sent_once(&mut host, &sent)?;
+        assert_eq!(host.view.composer.body.text, "still typing");
+    }
     Ok(())
 }
 
