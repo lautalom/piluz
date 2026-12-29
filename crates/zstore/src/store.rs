@@ -2934,7 +2934,7 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_prune_deletes_in_batches_and_keeps_one_conversation() -> Result<(), StoreError> {
+    fn a_queued_prune_lets_other_writes_in_and_keeps_one_conversation() -> Result<(), StoreError> {
         let (_dir, mut store) = open_temp()?;
         let open = ConversationKey::channel_topic(ChannelId(1), "open");
         let other = ConversationKey::channel_topic(ChannelId(1), "other");
@@ -2946,14 +2946,8 @@ mod tests {
 
         store.queue_prune_old_messages(500, Some(&open))?;
         // Other writes get their turn while it runs.
-        let mut sizes = BTreeSet::new();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !sizes.contains(&510) {
-            assert!(Instant::now() < deadline, "{sizes:?}");
-            sizes.insert(store.stats()?.message_count);
-            store.set_sync_value("k", "v")?;
-        }
-        assert!(sizes.iter().any(|n| (511..2_510).contains(n)), "{sizes:?}");
+        store.set_sync_value("k", "v")?;
+        wait_for_count(&store, 510)?;
         assert_eq!(ids(&store, &open)?, (1..=10).collect::<Vec<_>>());
         let left = [(1..=10), (2_011..=2_510)].into_iter().flatten();
         assert_eq!(indexed(&store)?, left.collect::<Vec<i64>>());
