@@ -36,6 +36,7 @@
   "sidebar.filter_topics": "Filtruj wątki",
   "sidebar.filter_clear": "Wyczyść filtr",
   "sidebar.filter_empty": "Brak pasujących kanałów i wątków.",
+  "sidebar.filter_topics_empty": "Brak pasujących wątków.",
   "sidebar.muted_channels": "Wyciszone kanały ({count})",
   "sidebar.mute_channel": "Wycisz kanał",
   "sidebar.unmute_channel": "Wyłącz wyciszenie kanału",

@@ -36,6 +36,7 @@
   "sidebar.filter_topics": "Onderwerpen filteren",
   "sidebar.filter_clear": "Filter wissen",
   "sidebar.filter_empty": "Geen kanaal of onderwerp komt overeen.",
+  "sidebar.filter_topics_empty": "Geen onderwerp komt overeen.",
   "sidebar.muted_channels": "Gedempte kanalen ({count})",
   "sidebar.mute_channel": "Kanaal dempen",
   "sidebar.unmute_channel": "Dempen van kanaal opheffen",

@@ -36,6 +36,7 @@
   "sidebar.filter_topics": "Lọc chủ đề",
   "sidebar.filter_clear": "Xóa bộ lọc",
   "sidebar.filter_empty": "Không có kênh hoặc chủ đề nào khớp.",
+  "sidebar.filter_topics_empty": "Không có chủ đề nào khớp.",
   "sidebar.muted_channels": "Kênh đã tắt tiếng ({count})",
   "sidebar.mute_channel": "Tắt tiếng kênh",
   "sidebar.unmute_channel": "Bật tiếng kênh",

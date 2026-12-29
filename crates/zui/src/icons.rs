@@ -78,6 +78,12 @@ line_icon!(
 );
 
 line_icon!(
+    SEARCH,
+    "piluz-search",
+    r#"<circle cx="7" cy="7" r="4.5"/><path d="M10.25 10.25L13.5 13.5"/>"#
+);
+
+line_icon!(
     NOT_SENT,
     "piluz-not-sent",
     r#"<circle cx="8" cy="8" r="5.5"/><path d="M8 5V8.5M8 10.9V11"/>"#

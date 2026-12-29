@@ -16,9 +16,9 @@ use crate::settings::{LANGUAGES, SettingsSection};
 use crate::tests::frames;
 use crate::theme::dark;
 use crate::{
-    ChannelBrowserState, DmPickerState, PiluzViewState, SIDEBAR_TOPIC_PREVIEW, SettingsChange,
-    UpdateFrequency, UpdateInstall, UpdateNotice, UrlSchemeAction, demo_channels_app_state,
-    supported_locales,
+    ChannelBrowserState, ChannelTopicFilterState, DmPickerState, PiluzViewState,
+    SIDEBAR_TOPIC_PREVIEW, SettingsChange, UpdateFrequency, UpdateInstall, UpdateNotice,
+    UrlSchemeAction, demo_channels_app_state, supported_locales,
 };
 
 type Window = Runtime<PiluzViewState>;
@@ -88,6 +88,7 @@ fn copied(board: &rune::clipboard::MemoryClipboard) -> Option<String> {
 
 pub(crate) fn filter(rt: &mut Window, query: &str) {
     rt.state.sidebar_channel_filter = TextEdit::new(query);
+    rt.state.sidebar_channel_filter_open = !query.is_empty();
     settle(rt);
 }
 
@@ -185,6 +186,7 @@ fn the_filter_finds_channels_and_all_of_their_topics() {
     let mut rt = sized(view_of(&app), TALL);
     click(&mut rt, "channel-3/header/toggle");
     assert!(topics(&rt, GENERAL).is_empty(), "collapsed");
+    click(&mut rt, "toggle-channel-filter");
     click(&mut rt, "sidebar-channel-filter");
     type_text(&mut rt, "Onboarding");
     settle(&mut rt);
@@ -223,7 +225,9 @@ fn the_filter_finds_channels_and_all_of_their_topics() {
     assert_audit_clean(&rt, "no matches");
     click(&mut rt, "sidebar-channel-filter-clear");
     assert_eq!(rt.state.sidebar_channel_filter.text, "");
+    assert!(!rt.state.sidebar_channel_filter_open);
     assert!(!has(&rt, "sidebar-channel-filter-clear"));
+    assert!(!has(&rt, "sidebar-channel-filter"), "the bar closes");
     assert!(topics(&rt, GENERAL).is_empty(), "collapsed as before");
 
     // It belongs to one Organization.
@@ -265,6 +269,7 @@ fn a_broad_filter_lists_five_topics_per_channel_until_asked_for_all() {
     let rows = |rt: &Window| -> usize { ids.iter().map(|&id| topics(rt, id).len()).sum() };
     assert_eq!(rows(&rt), 5 * 50 + 1, "without a filter");
 
+    click(&mut rt, "toggle-channel-filter");
     click(&mut rt, "sidebar-channel-filter");
     let start = std::time::Instant::now();
     type_text(&mut rt, "PLAN");
@@ -321,6 +326,7 @@ fn a_broad_filter_lists_five_topics_per_channel_until_asked_for_all() {
 #[test]
 fn escape_clears_the_channel_filter_and_then_leaves_it() {
     let mut rt = sized(view_of(&demo_channels_app_state()), SHORT);
+    click(&mut rt, "toggle-channel-filter");
     click(&mut rt, "sidebar-channel-filter");
     type_text(&mut rt, "ran");
     // The dialogs go first.
@@ -333,7 +339,9 @@ fn escape_clears_the_channel_filter_and_then_leaves_it() {
 
     click(&mut rt, "sidebar-channel-filter");
     press(&mut rt, Key::Escape);
+    settle(&mut rt);
     assert!(!rt.state.sidebar_channel_filter.focused);
+    assert!(!has(&rt, "sidebar-channel-filter"));
 
     // From another field Escape is that field's; from nowhere the filter goes before the search.
     filter(&mut rt, "ran");
@@ -426,6 +434,7 @@ fn browse_channels_is_there_without_any_subscription() {
     let mut rt = sized(view_of(&app), SHORT);
     assert!(has(&rt, "channels-empty"));
     assert!(!has(&rt, "sidebar-channel-filter"), "nothing to filter");
+    assert!(!has(&rt, "toggle-channel-filter"), "nothing to filter");
     click(&mut rt, "browse-channels");
     type_text(&mut rt, "FRANCOIS");
     settle(&mut rt);
@@ -1276,6 +1285,40 @@ fn the_sidebar_channels_fit_in_every_locale() {
                 ];
                 assert_apart(&rt, &what, window, &header);
             }
+            // The filters themselves, both empty and finding nothing.
+            for (topics_of, query) in [
+                (None, ""),
+                (Some(GENERAL), ""),
+                (Some(GENERAL), "o"),
+                (Some(GENERAL), "zzz"),
+            ] {
+                let what = format!("{size:?} {locale} filter over {topics_of:?}: {query:?}");
+                let mut v = in_locale(&app, locale);
+                v.sidebar_open = Some(true);
+                v.sidebar_channel_filter_open = topics_of.is_none();
+                v.channel_topic_filter = topics_of.map(|channel_id| ChannelTopicFilterState {
+                    channel_id,
+                    query: TextEdit::new(query),
+                });
+                let rt = sized(v, size);
+                let (row, field, clear) = match topics_of {
+                    None => (
+                        "sidebar-lists/channel-filter",
+                        "sidebar-channel-filter",
+                        "sidebar-channel-filter-clear",
+                    ),
+                    Some(_) => (
+                        "channel-3/channel-topic-filter",
+                        "channel-topic-filter-input",
+                        "channel-topic-filter-clear",
+                    ),
+                };
+                assert_apart(&rt, &what, element(&rt, row).rect, &[field, clear]);
+                assert_eq!(has(&rt, "channel-topics-no-matches"), query == "zzz");
+                let whole = ["channel-topics-no-matches", "show-all-topics/text"];
+                assert_inside(&rt, &what, "panes/sidebar", &whole);
+                assert_audit_clean(&rt, &what);
+            }
         }
     });
 }
@@ -1478,14 +1521,26 @@ fn a_highlighted_row_leaves_the_sidebars_edge_whole() {
 fn debug_output_quotes_no_filter_channel_or_search() {
     let mut v = PiluzViewState::demo_channel_browser();
     v.sidebar_channel_filter = TextEdit::new("secret filter");
+    v.channel_topic_filter = Some(ChannelTopicFilterState {
+        channel_id: GENERAL,
+        query: TextEdit::new("secret topic"),
+    });
     if let Some(browser) = &mut v.channel_browser {
         browser.search = TextEdit::new("secret search");
     }
-    let out = format!("{v:?} {:?} {:?}", v.all_channels, v.channel_browser);
+    let out = format!(
+        "{v:?} {:?} {:?} {:?}",
+        v.all_channels, v.channel_browser, v.channel_topic_filter
+    );
     for private in ["secret", "Planning", "leads", "random", "retreat"] {
         assert!(!out.contains(private), "{private:?} in {out}");
     }
     assert!(out.contains("sidebar_channel_filter_len: 13"), "{out}");
+    assert!(out.contains("sidebar_channel_filter_open: false"), "{out}");
+    assert!(
+        out.contains("channel_id: ChannelId(3), query_len: 12"),
+        "{out}"
+    );
     assert!(out.contains("search_len: 13"), "{out}");
 }
 

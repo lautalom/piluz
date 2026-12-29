@@ -1,19 +1,21 @@
-//! The sidebar's Channels section: the filter, each Channel with its newest Topics, the muted
-//! Channels folded at the end, and the way into the "Browse channels" dialog.
+//! The sidebar's Channels section: the filter over all Channels, each Channel with its newest Topics
+//! and the filter over those, the muted Channels folded at the end, and the way into the "Browse
+//! channels" dialog.
 
-use rune::{Align, El, Icon, Key, KeyEvent, Side, TextEdit, Tx, col, el, icon, row, text};
+use rune::{Align, Color, El, Icon, Key, KeyEvent, Side, TextEdit, Tx, col, el, icon, row, text};
 use zmodel::{ChannelId, ConversationKey, UiAction};
 
 use crate::channel_browser;
 use crate::channel_filter::{self, ChannelFilter};
 use crate::composer::{self, action_button};
+use crate::fold::SearchQuery;
 use crate::i18n::{Tr, t};
-use crate::icons::{CHEVRON_DOWN, COLLAPSE_ALL, DOTS, EXPAND_ALL};
+use crate::icons::{CHEVRON_DOWN, COLLAPSE_ALL, DOTS, EXPAND_ALL, SEARCH};
 use crate::menu::{focus_step, menu_step, menu_text_item};
 use crate::shortcuts::handle_global_chord;
 use crate::state::{
-    ChannelRow, HasViewState, PiluzViewState, SIDEBAR_TOPIC_CAP, SIDEBAR_TOPIC_PREVIEW, TopicRow,
-    display_topic,
+    ChannelRow, ChannelTopicFilterState, HasViewState, PiluzViewState, SIDEBAR_TOPIC_CAP,
+    SIDEBAR_TOPIC_PREVIEW, TopicRow, display_topic,
 };
 use crate::theme::{BODY, Palette, SECTION, SMALL};
 use crate::view::{
@@ -29,6 +31,10 @@ const MUTE: &str = "toggle-channel-mute";
 
 /// Key of the field that filters the Channels.
 pub(crate) const CHANNEL_FILTER: &str = "sidebar-channel-filter";
+/// Key of the button that shows and hides that field.
+const TOGGLE_FILTER: &str = "toggle-channel-filter";
+/// Key of the field that filters the Topics of one Channel.
+pub(crate) const TOPIC_FILTER_INPUT: &str = "channel-topic-filter-input";
 
 static CHEVRON_RIGHT: Icon = Icon {
     name: "piluz-chevron-right",
@@ -54,13 +60,15 @@ struct Shown<'a> {
     channel: &'a ChannelRow,
     /// The Topics listed, by index into the Channel's.
     topics: Vec<usize>,
-    /// How many Topics there are to list: those the filter finds, or else all.
+    /// How many Topics there are to list: those a filter finds, or else all.
     count: usize,
     more: Option<More>,
     /// The user has the Channel expanded. The filter lists the Topics it finds either way.
     expanded: bool,
     /// The filter found the Channel only with typos.
     has_typos: bool,
+    /// The filter over this Channel's Topics finds none.
+    no_matching_topics: bool,
 }
 
 impl Shown<'_> {
@@ -76,6 +84,35 @@ impl PiluzViewState {
     /// Whether the filter over the Channels looks for anything.
     fn filters_channels(&self) -> bool {
         channel_filter::trimmed(&self.sidebar_channel_filter.text).is_some()
+    }
+
+    /// Whether the field that filters the Channels is on screen.
+    pub(crate) fn shows_channel_filter(&self) -> bool {
+        self.sidebar_channel_filter_open || !self.sidebar_channel_filter.text.is_empty()
+    }
+
+    fn close_channel_filter(&mut self) {
+        self.sidebar_channel_filter.replace_text(String::new());
+        self.sidebar_channel_filter_open = false;
+    }
+
+    /// Whether the filter over the Topics of `channel` is open.
+    fn filters_topics_of(&self, channel: ChannelId) -> bool {
+        self.channel_topic_filter
+            .as_ref()
+            .is_some_and(|f| f.channel_id == channel)
+    }
+
+    /// Opens an empty filter over the Topics of Channel `id`, in place of any other filter.
+    pub(crate) fn open_channel_topic_filter(&mut self, id: ChannelId, tx: &mut Tx) {
+        self.close_channel_filter();
+        self.channel_menu = None;
+        self.emoji_picker = None;
+        self.channel_topic_filter = Some(ChannelTopicFilterState {
+            channel_id: id,
+            query: TextEdit::default(),
+        });
+        tx.focus_when_shown(TOPIC_FILTER_INPUT, true);
     }
 
     fn lists_all_topics(&self, channel: ChannelId) -> bool {
@@ -109,20 +146,25 @@ impl PiluzViewState {
             .active_account()
             .and_then(|account| self.muted_channels_expanded.get(account))
             .is_some_and(|unfolded| *unfolded);
-        // An open muted Channel holds the section open.
+        // A muted Channel that is open, or whose Topics are filtered, holds the section open.
+        let holds = |id: ChannelId| {
+            id == channel || self.sidebar.channels.iter().any(|c| c.muted && c.id == id)
+        };
         let held = matches!(
             &self.conversation.key,
-            Some(ConversationKey::ChannelTopic { channel_id, .. })
-                if *channel_id == channel
-                    || self.sidebar.channels.iter().any(|c| c.muted && c.id == *channel_id)
-        );
+            Some(ConversationKey::ChannelTopic { channel_id, .. }) if holds(*channel_id)
+        ) || self
+            .channel_topic_filter
+            .as_ref()
+            .is_some_and(|f| holds(f.channel_id));
         !unfolded && !held && !self.filters_channels()
     }
 
-    /// Expands `channel` and shows it, whatever the filter or the fold of the muted Channels hid.
+    /// Expands `channel` and shows it, whatever the filters or the fold of the muted Channels hid.
     /// Returns its newest Topic.
     pub(crate) fn reveal_channel(&mut self, channel: ChannelId) -> Option<ConversationKey> {
-        self.sidebar_channel_filter.replace_text(String::new());
+        self.close_channel_filter();
+        self.channel_topic_filter = None;
         if let Some(account) = self.active_account().cloned()
             && self.is_channel_collapsed(&account, channel)
         {
@@ -156,6 +198,19 @@ impl PiluzViewState {
             browsed |= found.all_topics;
             has_typos = found.has_typos;
         }
+        let mut no_matching_topics = false;
+        let topic_filter = self.channel_topic_filter.as_ref();
+        if let Some(f) = topic_filter.filter(|f| f.channel_id == channel.id) {
+            let typed = f.query.text.trim();
+            browsed = typed.is_empty();
+            if !browsed {
+                if topics.is_empty() {
+                    topics.extend(0..channel.topics.len());
+                }
+                topics = self.matching_topics(channel, &topics, typed);
+                no_matching_topics = topics.is_empty();
+            }
+        }
         let stays = |topic: &TopicRow| topic.active || topic.has_unsent;
         if topics.is_empty() && browsed {
             topics.extend(
@@ -188,25 +243,71 @@ impl PiluzViewState {
             more,
             expanded,
             has_typos,
+            no_matching_topics,
         })
+    }
+
+    /// Those of the Topics `among` whose name matches `typed`, with the ones that match only with
+    /// typos last.
+    fn matching_topics(&self, channel: &ChannelRow, among: &[usize], typed: &str) -> Vec<usize> {
+        let query = SearchQuery::new(typed);
+        let (mut found, mut close) = (Vec::new(), Vec::new());
+        for &i in among {
+            let name = display_topic(self.tr(), &channel.topics[i].name);
+            match query.match_name(name) {
+                Some(matched) if matched.has_typos() => close.push(i),
+                Some(_) => found.push(i),
+                None => {}
+            }
+        }
+        found.append(&mut close);
+        found
     }
 }
 
-/// Empties the filter, or takes focus out of it when it is empty already. Returns false when
-/// Escape means something else: the filter is empty and unfocused, or another field has focus.
+/// Escape in the sidebar: empties the filter that has focus, and closes it when it is empty already.
+/// Without focus it closes the open filter at once. Returns false when Escape means something else:
+/// no filter is open, or another field has focus.
 pub(crate) fn escape_channel_filter(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
+    if !v.sidebar_open.unwrap_or(!v.narrow_window) {
+        return false;
+    }
+    if let Some(f) = &mut v.channel_topic_filter {
+        let focused = tx.focus_within(TOPIC_FILTER_INPUT);
+        if tx.text_focused() && !focused {
+            return false;
+        }
+        if focused && !f.query.text.is_empty() {
+            f.query.replace_text(String::new());
+            return true;
+        }
+        v.channel_topic_filter = None;
+        if focused {
+            tx.blur();
+        }
+        return true;
+    }
     let focused = tx.focus_within(CHANNEL_FILTER);
-    if !v.sidebar_open.unwrap_or(!v.narrow_window) || (tx.text_focused() && !focused) {
+    if tx.text_focused() && !focused {
         return false;
     }
     if !v.sidebar_channel_filter.text.is_empty() {
         v.sidebar_channel_filter.replace_text(String::new());
+        if !focused {
+            v.sidebar_channel_filter_open = false;
+        }
         return true;
     }
-    if focused {
-        tx.blur();
+    if v.sidebar_channel_filter_open || focused {
+        v.sidebar_channel_filter_open = false;
+        if focused {
+            // The field is gone by the time Rune takes focus from it, so this is not told.
+            v.sidebar_channel_filter.focused = false;
+            tx.blur();
+        }
+        return true;
     }
-    focused
+    false
 }
 
 /// A row of a Channel that is not a Topic, in line with the Topics.
@@ -291,8 +392,112 @@ fn more_row<S: HasViewState>(p: &Palette, tr: Tr, ch: &ChannelRow, count: usize,
     })
 }
 
-/// A Channel with its header and its Topics. What can be done with it is in a menu that the
-/// header's button opens, shown while the pointer or keyboard focus is on the header.
+/// A 24 pt button with a magnifying glass that shows and hides a filter.
+fn filter_button(p: &Palette, key: String, label: String, help: &'static str, open: bool) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .help(help)
+        .expanded(open)
+        .size(24.0, 24.0)
+        .shrink_by(0.0)
+        .radius(6.0)
+        .center()
+        .fill(if open { p.raised } else { Color::TRANSPARENT })
+        .child(
+            icon(&SEARCH, 16.0)
+                .key("icon")
+                .color(if open { p.text } else { p.text_muted })
+                .a11y_hidden(),
+        )
+}
+
+/// Opens the filter over the Topics of Channel `id`, or closes it. It shows on hover, and `always`
+/// when it has to be seen without it.
+fn filter_topics_button<S: HasViewState>(
+    p: &Palette,
+    tr: Tr,
+    id: ChannelId,
+    hashed: &str,
+    filtering_this: bool,
+    always: bool,
+) -> El {
+    let shown = t!(tr, "sidebar.filter_topics");
+    filter_button(
+        p,
+        filter_button_key(id),
+        name_for(shown, hashed),
+        shown,
+        filtering_this,
+    )
+    .hover(p.hairline)
+    .group_opacity(if filtering_this || always { 1.0 } else { 0.0 }, 1.0)
+    .on_press(move |s: &mut S, tx: &mut Tx| {
+        let v = s.view_state_mut();
+        if filtering_this {
+            v.channel_topic_filter = None;
+        } else {
+            v.open_channel_topic_filter(id, tx);
+        }
+    })
+}
+
+/// The field under a Channel's header that filters its Topics, and the button that closes it.
+fn topic_filter_field<S: HasViewState>(
+    p: &Palette,
+    tr: Tr,
+    f: &ChannelTopicFilterState,
+    hashed: &str,
+) -> El {
+    let id = f.channel_id;
+    let shown = t!(tr, "sidebar.filter_topics");
+    let clear_label = if f.query.text.is_empty() {
+        name_for(t!(tr, "help.close"), hashed)
+    } else {
+        name_for(t!(tr, "sidebar.filter_clear"), hashed)
+    };
+    row()
+        .key("channel-topic-filter")
+        .role("search")
+        .label(name_for(shown, hashed))
+        .w_full()
+        .pl(24.0)
+        .pr(12.0)
+        .pt(2.0)
+        .pb(4.0)
+        .gap(4.0)
+        .center_y()
+        .child(
+            single_line_input(p, &f.query, SMALL, TOPIC_FILTER_INPUT, shown, shown)
+                .label(name_for(shown, hashed))
+                .grow(1.0)
+                .min_w(0.0)
+                .h(26.0)
+                .px(8.0)
+                .radius(13.0)
+                .fill(p.window)
+                .on_edit_opt(|s: &mut S| {
+                    let f = s.view_state_mut().channel_topic_filter.as_mut();
+                    f.map(|f| &mut f.query)
+                }),
+        )
+        .child(
+            action_button(p, "channel-topic-filter-clear", "×", &clear_label)
+                .shrink_by(0.0)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    s.view_state_mut().channel_topic_filter = None;
+                    tx.focus_in(
+                        format!("channel-{}", id.0),
+                        filter_button_key(id),
+                        tx.focus_visible(),
+                    );
+                }),
+        )
+}
+
+/// A Channel with its header and its Topics. The header has a button that filters the Topics and
+/// one that opens a menu with what else can be done with the Channel, both shown while the pointer
+/// or keyboard focus is on the header.
 fn channel_row<S: HasViewState>(
     p: &Palette,
     v: &PiluzViewState,
@@ -310,8 +515,24 @@ fn channel_row<S: HasViewState>(
     let more = shown
         .more
         .map(|more| more_row::<S>(p, tr, ch, shown.count, more));
-    let hides_unsent = shown.hides_unsent();
+    let filtering_this = v.filters_topics_of(id);
     let open = v.channel_menu == Some(id);
+    // The menu takes the hover from the header, which would fade this button out next to it.
+    let always = open || touch;
+    let filter_topics = filter_topics_button::<S>(p, tr, id, &hashed, filtering_this, always);
+    let topic_filter = v.channel_topic_filter.as_ref().filter(|_| filtering_this);
+    let filter_field = topic_filter.map(|f| topic_filter_field::<S>(p, tr, f, &hashed));
+    let no_matches = shown.no_matching_topics.then(|| {
+        empty_label(
+            p,
+            "channel-topics-no-matches",
+            t!(tr, "sidebar.filter_topics_empty"),
+        )
+        .pl(36.0)
+        .pr(12.0)
+        .role("status")
+    });
+    let hides_unsent = shown.hides_unsent();
     let actions_label = t!(tr, "sidebar.channel_actions");
     // Each Channel's button has its own key, which the menu anchors to.
     let actions = el()
@@ -325,7 +546,7 @@ fn channel_row<S: HasViewState>(
         .radius(6.0)
         .center()
         .hover(p.hairline)
-        .group_opacity(if open || touch { 1.0 } else { 0.0 }, 1.0)
+        .group_opacity(if always { 1.0 } else { 0.0 }, 1.0)
         .on_press(move |s: &mut S, tx: &mut Tx| {
             let v = s.view_state_mut();
             v.emoji_picker = None;
@@ -338,7 +559,7 @@ fn channel_row<S: HasViewState>(
                 .color(p.text_muted)
                 .a11y_hidden(),
         );
-    // The expand toggle and the menu button sit side by side in a plain row: a button inside
+    // The expand toggle and the two buttons sit side by side in a plain row: a button inside
     // another button is not reachable on its own by assistive technology.
     let toggle = row()
         .key("toggle")
@@ -348,7 +569,7 @@ fn channel_row<S: HasViewState>(
             with_unread(tr, &hashed, ch.unread),
             hides_unsent,
         ))
-        .expanded(shown.expanded || !shown.topics.is_empty())
+        .expanded(shown.expanded || !shown.topics.is_empty() || filtering_this)
         .h_full()
         .grow(1.0)
         .min_w(0.0)
@@ -379,13 +600,21 @@ fn channel_row<S: HasViewState>(
                 .hover(p.raised)
                 .hover_group()
                 .child(toggle)
+                .child(filter_topics)
                 .child(actions)
                 .children(unsent_mark(p, hides_unsent))
                 // Last, so it lines up with the Topics' counts.
                 .children(unread_badge(p, ch.unread)),
         )
+        .children(filter_field)
+        .children(no_matches)
         .children(topics)
         .children(more)
+}
+
+/// Key of the button that filters a Channel's Topics.
+fn filter_button_key(id: ChannelId) -> String {
+    format!("channel-filter-{}", id.0)
 }
 
 /// Key of the button that opens a Channel's menu.
@@ -454,15 +683,10 @@ pub(crate) fn channel_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
             v.enter_new_topic(id, name.clone());
             tx.focus_when_shown("topic-name", true);
         });
-    let scope = format!("{hashed} > ");
     let filter_topics =
         channel_menu_item(p, FILTER_TOPICS, t!(tr, "sidebar.filter_topics"), &hashed).on_press(
             move |s: &mut S, tx: &mut Tx| {
-                let v = s.view_state_mut();
-                v.channel_menu = None;
-                // This leaves the cursor at the end.
-                v.sidebar_channel_filter.replace_text(scope.clone());
-                tx.focus_when_shown(CHANNEL_FILTER, true);
+                s.view_state_mut().open_channel_topic_filter(id, tx);
             },
         );
     let mark_read = (ch.unread > 0).then(|| {
@@ -532,24 +756,25 @@ pub(crate) fn color_dot(color: Option<&str>) -> Option<El> {
 }
 
 fn filter_text<S: HasViewState>(s: &mut S) -> &mut TextEdit {
-    &mut s.view_state_mut().sidebar_channel_filter
+    let v = s.view_state_mut();
+    v.sidebar_channel_filter_open = true;
+    &mut v.sidebar_channel_filter
 }
 
 fn filter_field<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
     let label = t!(tr, "sidebar.filter");
-    let clear = (!v.sidebar_channel_filter.text.is_empty()).then(|| {
-        action_button(
-            p,
-            "sidebar-channel-filter-clear",
-            "×",
-            t!(tr, "sidebar.filter_clear"),
-        )
+    let clear_label = if v.sidebar_channel_filter.text.is_empty() {
+        name_for(t!(tr, "help.close"), label)
+    } else {
+        t!(tr, "sidebar.filter_clear").to_owned()
+    };
+    let clear = action_button(p, "sidebar-channel-filter-clear", "×", &clear_label)
+        .shrink_by(0.0)
         .on_press(|s: &mut S, tx: &mut Tx| {
-            filter_text(s).replace_text(String::new());
-            tx.focus(CHANNEL_FILTER, false);
-        })
-    });
+            s.view_state_mut().close_channel_filter();
+            tx.focus(TOGGLE_FILTER, tx.focus_visible());
+        });
     row()
         .key("channel-filter")
         .role("search")
@@ -577,7 +802,7 @@ fn filter_field<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
             .fill(p.window)
             .on_edit(filter_text::<S>),
         )
-        .children(clear)
+        .child(clear)
 }
 
 /// Folds or unfolds the muted Channels under it. While they are `held` open a press does nothing: it
@@ -634,9 +859,10 @@ fn muted_toggle<S: HasViewState>(
         .children(unsent_mark(p, hides_unsent))
 }
 
-/// The Channels heading, with the [`toggle_all_button`] at its end when there is one. The row is
-/// as high without the button, or the filter under it would jump as it is typed in.
-fn channels_header(p: &Palette, tr: Tr, button: Option<El>) -> El {
+/// The Channels heading, with the [`toggle_filter_button`] and the [`toggle_all_button`] at its end
+/// when there are any. The row is as high without them, or the filter under it would jump as it is
+/// typed in.
+fn channels_header(p: &Palette, tr: Tr, buttons: impl IntoIterator<Item = El>) -> El {
     let heading = t!(tr, "sidebar.channels");
     row()
         .key("channels-header")
@@ -660,7 +886,25 @@ fn channels_header(p: &Palette, tr: Tr, button: Option<El>) -> El {
                 .truncate()
                 .help_when_truncated(heading),
         )
-        .children(button)
+        .children(buttons)
+}
+
+/// Shows the field that filters the Channels, or empties and hides it.
+fn toggle_filter_button<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let label = t!(v.tr(), "sidebar.filter");
+    let open = v.shows_channel_filter();
+    filter_button(p, TOGGLE_FILTER.to_owned(), label.to_owned(), label, open)
+        .hover(if open { p.hairline } else { p.raised })
+        .on_press(|s: &mut S, tx: &mut Tx| {
+            let v = s.view_state_mut();
+            if v.shows_channel_filter() {
+                v.close_channel_filter();
+            } else {
+                v.channel_topic_filter = None;
+                v.sidebar_channel_filter_open = true;
+                tx.focus_when_shown(CHANNEL_FILTER, true);
+            }
+        })
 }
 
 /// Collapses every Channel, or expands them with `expand`. `folds_away` says that collapsing leaves
@@ -724,8 +968,12 @@ pub(crate) fn channels_section<S: HasViewState>(
         shown.into_iter().partition(|shown| shown.channel.muted);
     let open = v.conversation.key.as_ref();
     let has_open = |shown: &Shown<'_>| matches!(open, Some(ConversationKey::ChannelTopic { channel_id, .. }) if *channel_id == shown.channel.id);
+    let held_without_topic_filter = filter.is_some() || muted.iter().any(has_open);
     // The muted Channels cannot be folded now.
-    let held = filter.is_some() || muted.iter().any(has_open);
+    let held = held_without_topic_filter
+        || muted
+            .iter()
+            .any(|shown| v.filters_topics_of(shown.channel.id));
     let unfolded = held
         || v.active_account()
             .and_then(|account| v.muted_channels_expanded.get(account))
@@ -739,12 +987,16 @@ pub(crate) fn channels_section<S: HasViewState>(
         .peekable();
     let toggle_all = visible.peek().is_some().then(|| {
         let expand = !visible.any(|shown| shown.expanded);
-        let folds_away = !held && !listed.iter().any(|shown| has_topics(&shown));
+        // Collapsing them all closes the filter over one Channel's Topics.
+        let folds_away =
+            !held_without_topic_filter && !listed.iter().any(|shown| has_topics(&shown));
         toggle_all_button::<S>(p, tr, expand, folds_away)
     });
 
-    let mut out = vec![channels_header(p, tr, toggle_all)];
-    if !channels.is_empty() {
+    let toggle_filter = (!channels.is_empty()).then(|| toggle_filter_button::<S>(p, v));
+    let buttons = toggle_filter.into_iter().chain(toggle_all);
+    let mut out = vec![channels_header(p, tr, buttons)];
+    if !channels.is_empty() && v.shows_channel_filter() {
         out.push(filter_field::<S>(p, v));
     }
     out.extend(

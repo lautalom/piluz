@@ -36,6 +36,7 @@
   "sidebar.filter_topics": "トピックを絞り込む",
   "sidebar.filter_clear": "絞り込みをクリア",
   "sidebar.filter_empty": "一致するチャンネルやトピックはありません。",
+  "sidebar.filter_topics_empty": "一致するトピックはありません。",
   "sidebar.muted_channels": "ミュート中のチャンネル（{count}）",
   "sidebar.mute_channel": "チャンネルをミュート",
   "sidebar.unmute_channel": "チャンネルのミュートを解除",

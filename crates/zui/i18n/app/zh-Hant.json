@@ -36,6 +36,7 @@
   "sidebar.filter_topics": "篩選主題",
   "sidebar.filter_clear": "清除篩選",
   "sidebar.filter_empty": "沒有符合的頻道或主題。",
+  "sidebar.filter_topics_empty": "沒有符合的主題。",
   "sidebar.muted_channels": "已靜音的頻道（{count}）",
   "sidebar.mute_channel": "將頻道靜音",
   "sidebar.unmute_channel": "取消頻道靜音",

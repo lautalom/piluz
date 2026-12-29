@@ -36,6 +36,7 @@
   "sidebar.filter_topics": "Filtrer les sujets",
   "sidebar.filter_clear": "Effacer le filtre",
   "sidebar.filter_empty": "Aucun canal ni sujet ne correspond.",
+  "sidebar.filter_topics_empty": "Aucun sujet ne correspond.",
   "sidebar.muted_channels": "Canaux en sourdine ({count})",
   "sidebar.mute_channel": "Mettre le canal en sourdine",
   "sidebar.unmute_channel": "Réactiver le canal",

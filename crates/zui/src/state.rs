@@ -1023,6 +1023,22 @@ impl LoginFormState {
     }
 }
 
+/// The inline topic filter open under one Channel in the sidebar. `Debug` omits the query text.
+#[derive(Clone, PartialEq)]
+pub struct ChannelTopicFilterState {
+    pub channel_id: ChannelId,
+    pub query: TextEdit,
+}
+
+impl fmt::Debug for ChannelTopicFilterState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChannelTopicFilterState")
+            .field("channel_id", &self.channel_id)
+            .field("query_len", &self.query.text.len())
+            .finish()
+    }
+}
+
 /// Everything the views draw, derived from [`AppState`], plus UI-local state that survives
 /// re-projection.
 ///
@@ -1137,6 +1153,10 @@ pub struct PiluzViewState {
     pub sidebar_people_expanded: BTreeMap<AccountId, bool>,
     /// The field over the sidebar's Channels, which filters them and their Topics.
     pub sidebar_channel_filter: TextEdit,
+    /// Whether the user opened that field. It also shows while it has text.
+    pub sidebar_channel_filter_open: bool,
+    /// The field under one Channel that filters its Topics.
+    pub channel_topic_filter: Option<ChannelTopicFilterState>,
     /// Every Channel the "Browse channels" dialog lists, by name: subscribed or not, without the
     /// archived ones.
     pub all_channels: Vec<BrowseChannelRow>,
@@ -1327,6 +1347,8 @@ impl Default for PiluzViewState {
             muted_channels_expanded: BTreeMap::new(),
             sidebar_people_expanded: BTreeMap::new(),
             sidebar_channel_filter: TextEdit::default(),
+            sidebar_channel_filter_open: false,
+            channel_topic_filter: None,
             all_channels: Vec::new(),
             channel_browser: None,
             pending_join: BTreeSet::new(),
@@ -1483,6 +1505,11 @@ impl fmt::Debug for PiluzViewState {
                 "sidebar_channel_filter_len",
                 &self.sidebar_channel_filter.text.len(),
             )
+            .field(
+                "sidebar_channel_filter_open",
+                &self.sidebar_channel_filter_open,
+            )
+            .field("channel_topic_filter", &self.channel_topic_filter)
             .field("all_channels", &self.all_channels.len())
             .field("channel_browser", &self.channel_browser)
             .field("pending_join", &self.pending_join)
@@ -1859,6 +1886,9 @@ impl PiluzViewState {
         };
         let active_view = acct.and_then(|a| a.active_view.clone());
         self.sidebar = sidebar;
+        let channels = &self.sidebar.channels;
+        self.channel_topic_filter
+            .take_if(|f| !channels.iter().any(|c| c.id == f.channel_id));
         self.unread_rows = acct
             .map(|a| project_unread(a, self.tr()))
             .unwrap_or_default();
@@ -2007,12 +2037,15 @@ impl PiluzViewState {
 
     /// Drops UI state tied to the Organization being left: the Direct Message picker, the "Browse
     /// channels" dialog, the Channels being joined, search text, the Inbox's search, filter, and
-    /// pages, the Channel filter, widget drafts, the selected message, and messages seen but not yet drained.
+    /// pages, the Channel and Topic filters, widget drafts, the selected message, and messages seen
+    /// but not yet drained.
     pub(crate) fn clear_virtual_view_ui(&mut self) {
         self.dm_picker = None;
         self.channel_browser = None;
         self.pending_join.clear();
         self.sidebar_channel_filter.replace_text(String::new());
+        self.sidebar_channel_filter_open = false;
+        self.channel_topic_filter = None;
         self.dm_inbox_search.replace_text(String::new());
         self.dm_inbox_unread_only = false;
         self.dm_inbox_limit = DM_INBOX_PREVIEW;
@@ -2390,7 +2423,8 @@ impl PiluzViewState {
             .is_some_and(|c| c.contains(&channel))
     }
 
-    /// Collapses or expands `channel` in the Organization on screen.
+    /// Collapses or expands `channel` in the Organization on screen. Collapsing also closes the
+    /// filter over its Topics.
     pub(crate) fn toggle_channel(&mut self, channel: ChannelId) {
         let Some(account) = self.active_account().cloned() else {
             return;
@@ -2399,6 +2433,8 @@ impl PiluzViewState {
         let expanded = collapsed.remove(&channel);
         if !expanded {
             collapsed.insert(channel);
+            self.channel_topic_filter
+                .take_if(|f| f.channel_id == channel);
         }
         for row in &mut self.sidebar.channels {
             if row.id == channel {
@@ -2408,8 +2444,9 @@ impl PiluzViewState {
     }
 
     /// Collapses or expands every Channel in the Organization on screen, whether it is listed now
-    /// or not. Collapsing also folds the muted Channels and goes back to the newest Topics of each
-    /// Channel, for when it is expanded again. Expanding leaves the muted Channels folded.
+    /// or not. Collapsing also folds the muted Channels, closes the filter over one Channel's
+    /// Topics, and goes back to the newest Topics of each Channel, for when it is expanded again.
+    /// Expanding leaves the muted Channels folded.
     pub(crate) fn set_all_channels_expanded(&mut self, expanded: bool) {
         let Some(account) = self.active_account().cloned() else {
             return;
@@ -2426,6 +2463,7 @@ impl PiluzViewState {
         if !expanded {
             self.expanded_all_topics.remove(&account);
             self.muted_channels_expanded.insert(account, false);
+            self.channel_topic_filter = None;
         }
     }
 

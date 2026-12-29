@@ -36,6 +36,7 @@
   "sidebar.filter_topics": "Фильтр тем",
   "sidebar.filter_clear": "Очистить фильтр",
   "sidebar.filter_empty": "Нет подходящих каналов и тем.",
+  "sidebar.filter_topics_empty": "Нет подходящих тем.",
   "sidebar.muted_channels": "Заглушённые каналы ({count})",
   "sidebar.mute_channel": "Заглушить канал",
   "sidebar.unmute_channel": "Включить уведомления канала",

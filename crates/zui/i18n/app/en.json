@@ -36,6 +36,7 @@
   "sidebar.filter_topics": "Filter topics",
   "sidebar.filter_clear": "Clear filter",
   "sidebar.filter_empty": "No channels or topics match.",
+  "sidebar.filter_topics_empty": "No topics match.",
   "sidebar.muted_channels": "Muted channels ({count})",
   "sidebar.mute_channel": "Mute channel",
   "sidebar.unmute_channel": "Unmute channel",
