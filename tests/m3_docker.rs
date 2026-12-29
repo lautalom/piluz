@@ -320,7 +320,7 @@ fn m3_writes_reach_another_user_against_docker_zulip() {
         });
         listed && sent(a, &new_key)
     }));
-    pair.alice.view.leave_new_topic();
+    pair.open_both(&topic);
 
     // 4. A PNG attached, uploaded, linked, and sent; Bob downloads and decodes it.
     let png = files.path().join(UPLOAD_NAME);
