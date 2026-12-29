@@ -36,6 +36,7 @@
   "sidebar.filter_topics": "تصفية المواضيع",
   "sidebar.filter_clear": "مسح التصفية",
   "sidebar.filter_empty": "لا توجد قنوات أو مواضيع مطابقة.",
+  "sidebar.filter_topics_empty": "لا توجد مواضيع مطابقة.",
   "sidebar.muted_channels": "القنوات المكتومة ({count})",
   "sidebar.mute_channel": "كتم القناة",
   "sidebar.unmute_channel": "إلغاء كتم القناة",

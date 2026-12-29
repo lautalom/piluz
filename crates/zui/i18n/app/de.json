@@ -36,6 +36,7 @@
   "sidebar.filter_topics": "Themen filtern",
   "sidebar.filter_clear": "Filter löschen",
   "sidebar.filter_empty": "Keine passenden Kanäle oder Themen.",
+  "sidebar.filter_topics_empty": "Keine passenden Themen.",
   "sidebar.muted_channels": "Stummgeschaltete Kanäle ({count})",
   "sidebar.mute_channel": "Kanal stummschalten",
   "sidebar.unmute_channel": "Stummschaltung aufheben",

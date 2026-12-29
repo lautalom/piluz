@@ -10,8 +10,8 @@ use crate::layout_tests::{
 use crate::tests::frames;
 use crate::theme::{CONVERSATION_MIN_WIDTH, PANE_MIN_WIDTH, dark};
 use crate::{
-    PiluzViewState, SettingsChange, demo_daily_driver_app_state, demo_dm_inbox_app_state,
-    supported_locales,
+    ChannelTopicFilterState, PiluzViewState, SettingsChange, demo_daily_driver_app_state,
+    demo_dm_inbox_app_state, supported_locales,
 };
 
 type Window = Runtime<PiluzViewState>;
@@ -380,6 +380,17 @@ fn assert_one_line_at_the_least_width(locales: &[&'static str]) {
         let mut scoped = long_view(&daily, locale);
         scoped.sidebar_channel_filter = TextEdit::new("#Wolfeschlegelsteinhausen > e");
         states.push(("scoped filter", scoped));
+        for (state, query) in [("topic filter", ""), ("no topics match", "zzzzzzzz")] {
+            let mut topics = long_view(&daily, locale);
+            topics.channel_topic_filter = Some(ChannelTopicFilterState {
+                channel_id: ChannelId(3),
+                query: TextEdit::new(query),
+            });
+            states.push((state, topics));
+        }
+        let mut open = long_view(&daily, locale);
+        open.sidebar_channel_filter_open = true;
+        states.push(("empty filter", open));
         let mut nothing = long_view(&dms, locale);
         nothing.sidebar_channel_filter = TextEdit::new("nothing is called this");
         nothing.dm_inbox_search = TextEdit::new("nobody is called this");
@@ -411,13 +422,29 @@ fn assert_one_line_at_the_least_width(locales: &[&'static str]) {
                 ],
             );
             assert!(within(element(&rt, "org-switcher-trigger").rect, header));
-            if matches!(state, "channels" | "collapsed" | "scoped filter") {
+            if !list && state != "skeleton" {
                 let heading = element(&rt, "channels-header").rect;
-                let parts = ["channels-label", "toggle-all-channels"];
+                let parts = [
+                    "channels-label",
+                    "toggle-channel-filter",
+                    "toggle-all-channels",
+                ];
                 assert_apart(&rt, &what, heading, &parts);
-                let button = element(&rt, "toggle-all-channels");
-                assert_eq!(button.rect[2..], [24.0, 24.0], "{what}");
-                assert_eq!(button.help, button.label, "{what}");
+                for key in &parts[1..] {
+                    let button = element(&rt, key);
+                    assert_eq!(button.rect[2..], [24.0, 24.0], "{what}");
+                    assert_eq!(button.help, button.label, "{what}");
+                }
+            }
+            if matches!(state, "topic filter" | "no topics match") {
+                let header = element(&rt, "channel-3/header").rect;
+                let parts = ["header/toggle", "channel-filter-3", "channel-actions-3"];
+                assert_apart(&rt, &what, header, &parts);
+                let row = element(&rt, "channel-topic-filter").rect;
+                let parts = ["channel-topic-filter-input", "channel-topic-filter-clear"];
+                assert_apart(&rt, &what, row, &parts);
+                let none = rt.find("channel-topics-no-matches").is_some();
+                assert_eq!(none, state == "no topics match", "{what}");
             }
             if list {
                 assert_eq!(width_of(&rt, "dm-inbox/dm-list"), PANE_MIN_WIDTH - 1.0);

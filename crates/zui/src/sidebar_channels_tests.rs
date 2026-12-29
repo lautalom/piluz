@@ -1,16 +1,18 @@
 //! The sidebar's Channels: collapsing and expanding them all, and the filter over Channels and
 //! Topics. What the filter matches is tested in `channel_filter.rs`.
 
-use rune::{Key, Runtime};
-use zmodel::{AccountId, ActiveView, AppState, ChannelId, MessageId, TopicSummary};
+use rune::{Key, Runtime, TextEdit};
+use zmodel::{AccountId, ActiveView, AppState, ChannelId, MessageId, TopicSummary, UiAction};
 
 use crate::a11y_tests::{TRANSLATED, focused, tab_to};
 use crate::daily_driver_tests::{
     TALL, channels, click, filter, has, in_every_locale, in_locale, sync, text_of, topic, topics,
     view_of,
 };
-use crate::layout_tests::{SHORT, assert_audit_clean, element, press, settle, sized, type_text};
-use crate::{PiluzViewState, demo_channels_app_state};
+use crate::layout_tests::{
+    SHORT, assert_audit_clean, element, press, settle, sized, type_text, within,
+};
+use crate::{ChannelTopicFilterState, PiluzViewState, demo_channels_app_state};
 
 type Window = Runtime<PiluzViewState>;
 
@@ -19,6 +21,11 @@ const DESIGN: ChannelId = ChannelId(9);
 const RANDOM: ChannelId = ChannelId(21);
 const LEADS: ChannelId = ChannelId(23);
 const TOGGLE_ALL: &str = "toggle-all-channels";
+const TOGGLE_FILTER: &str = "toggle-channel-filter";
+const FIELD: &str = "sidebar-channel-filter";
+const TOPIC_INPUT: &str = "channel-topic-filter-input";
+const TOPIC_CLEAR: &str = "channel-topic-filter-clear";
+const NO_TOPICS: &str = "channel-topics-no-matches";
 const COLLAPSE: &str = "Collapse all channels";
 const EXPAND: &str = "Expand all channels";
 
@@ -43,6 +50,26 @@ fn toggle_label(rt: &Window) -> String {
     assert_eq!((button.role, &button.help), ("button", &button.label));
     assert_eq!(button.rect[2..], [24.0, 24.0]);
     button.label.unwrap_or_default()
+}
+
+/// The Channel whose Topics are filtered, and what was typed.
+fn topic_filter(rt: &Window) -> Option<(ChannelId, &str)> {
+    let filter = rt.state.channel_topic_filter.as_ref()?;
+    Some((filter.channel_id, filter.query.text.as_str()))
+}
+
+/// Types over what the open Topic filter has.
+fn filter_topics(rt: &mut Window, query: &str) {
+    if let Some(filter) = &mut rt.state.channel_topic_filter {
+        filter.query = TextEdit::new(query);
+    }
+    settle(rt);
+}
+
+/// Presses Escape and waits for what it closes to be gone.
+fn escape(rt: &mut Window) {
+    press(rt, Key::Escape);
+    settle(rt);
 }
 
 fn summaries(names: impl Iterator<Item = String>) -> Vec<TopicSummary> {
@@ -294,7 +321,7 @@ fn a_scoped_filter_lists_topics_of_collapsed_channels() {
 }
 
 #[test]
-fn filter_topics_in_the_menu_starts_a_scoped_filter() {
+fn filter_topics_in_the_menu_opens_the_filter_under_the_channel() {
     let mut rt = sized(view_of(&demo_channels_app_state()), TALL);
     click(&mut rt, TOGGLE_ALL);
     click(&mut rt, "channel-actions-3");
@@ -304,16 +331,17 @@ fn filter_topics_in_the_menu_starts_a_scoped_filter() {
     click(&mut rt, "channel-menu/filter-topics");
     assert_eq!(rt.state.channel_menu, None);
     assert!(rt.state.pending_actions.is_empty());
-    assert_eq!(rt.state.sidebar_channel_filter.text, "#general > ");
-    assert!(focused(&rt).ends_with("sidebar-channel-filter"));
-    assert_eq!(channels(&rt), [3]);
+    assert_eq!(rt.state.sidebar_channel_filter.text, "");
+    assert_eq!(topic_filter(&rt), Some((GENERAL, "")));
+    assert!(focused(&rt).ends_with(TOPIC_INPUT), "{}", focused(&rt));
+    assert_eq!(channels(&rt), [3, 9, 23], "the others stay");
     assert_eq!(topics(&rt, GENERAL).len(), 5);
 
     type_text(&mut rt, "onb");
     settle(&mut rt);
-    let text = rt.state.sidebar_channel_filter.text.as_str();
-    assert_eq!(text, "#general > onb", "typed at the end");
+    assert_eq!(topic_filter(&rt), Some((GENERAL, "onb")));
     assert_eq!(topics(&rt, GENERAL), ["onboarding notes"]);
+    assert_eq!(channels(&rt), [3, 9, 23]);
 }
 
 #[test]
@@ -336,8 +364,9 @@ fn the_arrows_reach_filter_topics() {
     assert!(focused(&rt).ends_with("filter-topics"), "{}", focused(&rt));
     press(&mut rt, Key::Enter);
     settle(&mut rt);
-    assert_eq!(rt.state.sidebar_channel_filter.text, "#design > ");
-    assert!(focused(&rt).ends_with("sidebar-channel-filter"));
+    assert_eq!(topic_filter(&rt), Some((DESIGN, "")));
+    assert!(focused(&rt).ends_with(TOPIC_INPUT), "{}", focused(&rt));
+    assert_eq!(channels(&rt), [3, 9, 23]);
 }
 
 #[test]
@@ -364,5 +393,422 @@ fn the_button_and_the_menu_item_fit_in_every_locale() {
             assert!(!labels.contains(&Some(COLLAPSE.to_owned())), "{locale}");
             assert!(!labels.contains(&Some(EXPAND.to_owned())), "{locale}");
         }
+    });
+}
+
+#[test]
+fn the_magnifying_glass_shows_and_hides_the_channel_filter() {
+    let mut rt = sized(view_of(&demo_channels_app_state()), TALL);
+    assert!(!has(&rt, FIELD), "hidden at first");
+    let button = element(&rt, TOGGLE_FILTER);
+    assert_eq!((button.role, button.expanded), ("button", Some(false)));
+    assert_eq!(button.label.as_deref(), Some("Filter channels and topics"));
+    assert_eq!(button.help, button.label);
+    assert!(button.rect[0] < element(&rt, TOGGLE_ALL).rect[0]);
+
+    click(&mut rt, TOGGLE_FILTER);
+    assert!(rt.state.sidebar_channel_filter_open);
+    assert!(focused(&rt).ends_with(FIELD), "{}", focused(&rt));
+    assert_eq!(element(&rt, TOGGLE_FILTER).expanded, Some(true));
+    let clear = "sidebar-channel-filter-clear";
+    assert_eq!(
+        element(&rt, clear).label.as_deref(),
+        Some("Close, Filter channels and topics")
+    );
+    type_text(&mut rt, "p");
+    settle(&mut rt);
+    assert_eq!(element(&rt, clear).label.as_deref(), Some("Clear filter"));
+    press(&mut rt, Key::Backspace);
+    settle(&mut rt);
+    assert_eq!(rt.state.sidebar_channel_filter.text, "");
+    assert!(focused(&rt).ends_with(FIELD), "still there to type in");
+
+    // Both the button and the `×` empty and close it.
+    for close in [TOGGLE_FILTER, clear] {
+        if !has(&rt, FIELD) {
+            click(&mut rt, TOGGLE_FILTER);
+        }
+        type_text(&mut rt, "pets");
+        settle(&mut rt);
+        assert_eq!(channels(&rt), [21], "{close}");
+        click(&mut rt, close);
+        assert_eq!(rt.state.sidebar_channel_filter.text, "", "{close}");
+        assert!(!rt.state.sidebar_channel_filter_open, "{close}");
+        assert!(!has(&rt, FIELD), "{close}");
+        assert_eq!(channels(&rt), [3, 9, 23], "{close}");
+        assert!(focused(&rt).ends_with(TOGGLE_FILTER), "{}", focused(&rt));
+    }
+}
+
+#[test]
+fn only_one_filter_is_open_at_a_time() {
+    let mut rt = sized(view_of(&demo_channels_app_state()), TALL);
+    click(&mut rt, "channel-filter-3");
+    assert_eq!(topic_filter(&rt), Some((GENERAL, "")));
+    click(&mut rt, TOGGLE_FILTER);
+    assert_eq!(topic_filter(&rt), None);
+    assert!(has(&rt, FIELD) && !has(&rt, TOPIC_INPUT));
+    type_text(&mut rt, "design");
+    settle(&mut rt);
+    assert_eq!(channels(&rt), [9]);
+    click(&mut rt, "channel-filter-9");
+    assert_eq!(rt.state.sidebar_channel_filter.text, "");
+    assert!(!has(&rt, FIELD) && has(&rt, "channel-9/channel-topic-filter"));
+    assert!(focused(&rt).ends_with(TOPIC_INPUT), "{}", focused(&rt));
+    assert_eq!(channels(&rt), [3, 9, 23]);
+}
+
+#[test]
+fn escape_empties_and_closes_the_channel_filter() {
+    let mut rt = sized(view_of(&demo_channels_app_state()), TALL);
+    click(&mut rt, TOGGLE_FILTER);
+    type_text(&mut rt, "pets");
+    escape(&mut rt);
+    assert_eq!(rt.state.sidebar_channel_filter.text, "");
+    assert!(focused(&rt).ends_with(FIELD), "{}", focused(&rt));
+    escape(&mut rt);
+    assert!(!rt.state.sidebar_channel_filter_open);
+    assert!(!has(&rt, FIELD));
+    assert_eq!(focused(&rt), "");
+
+    for query in ["pets", ""] {
+        click(&mut rt, TOGGLE_FILTER);
+        type_text(&mut rt, query);
+        click(&mut rt, "composer/body");
+        escape(&mut rt);
+        assert_eq!(rt.state.sidebar_channel_filter.text, query, "not its own");
+        assert!(has(&rt, FIELD));
+        click(&mut rt, "conversation-header/heading");
+        escape(&mut rt);
+        assert_eq!(rt.state.sidebar_channel_filter.text, "");
+        assert!(!has(&rt, FIELD), "{query:?}: at once");
+    }
+}
+
+#[test]
+fn a_hidden_sidebar_leaves_escape_to_others() {
+    let mut rt = sized(view_of(&demo_channels_app_state()), TALL);
+    for topics in [false, true] {
+        click(
+            &mut rt,
+            if topics {
+                "channel-filter-3"
+            } else {
+                TOGGLE_FILTER
+            },
+        );
+        click(&mut rt, "conversation-header/heading");
+        rt.state.sidebar_open = Some(false);
+        settle(&mut rt);
+        escape(&mut rt);
+        assert_eq!(rt.state.sidebar_channel_filter_open, !topics);
+        assert_eq!(rt.state.channel_topic_filter.is_some(), topics);
+        rt.state.sidebar_open = None;
+        settle(&mut rt);
+    }
+}
+
+#[test]
+fn both_filters_belong_to_one_organization() {
+    let mut app = demo_channels_app_state();
+    let labs = AccountId("labs".to_owned());
+    let mut second = app.accounts[0].clone();
+    second.id = labs.clone();
+    app.accounts[1] = second;
+    let mut rt = sized(view_of(&app), TALL);
+    for (key, other) in [(TOGGLE_FILTER, labs), ("channel-filter-3", demo())] {
+        click(&mut rt, key);
+        type_text(&mut rt, "o");
+        app.active_account = Some(other);
+        sync(&mut rt, &app);
+        assert_eq!(rt.state.sidebar_channel_filter.text, "", "{key}");
+        assert!(!rt.state.sidebar_channel_filter_open, "{key}");
+        assert_eq!(topic_filter(&rt), None, "{key}");
+        assert!(!has(&rt, FIELD) && !has(&rt, TOPIC_INPUT), "{key}");
+    }
+}
+
+#[test]
+fn a_channels_magnifying_glass_opens_a_filter_under_it() {
+    let mut rt = sized(view_of(&demo_channels_app_state()), TALL);
+    click(&mut rt, "channel-3/header/toggle");
+    assert!(topics(&rt, GENERAL).is_empty(), "collapsed");
+    let button = element(&rt, "channel-filter-3");
+    assert_eq!((button.role, button.expanded), ("button", Some(false)));
+    assert_eq!(button.label.as_deref(), Some("Filter topics, #general"));
+    assert_eq!(button.help.as_deref(), Some("Filter topics"));
+    assert_eq!(button.rect[2..], [24.0, 24.0]);
+    assert!(button.path.ends_with("header/channel-filter-3"));
+    assert!(button.rect[0] < element(&rt, "channel-actions-3").rect[0]);
+
+    click(&mut rt, "channel-filter-3");
+    assert!(focused(&rt).ends_with(TOPIC_INPUT), "{}", focused(&rt));
+    assert_eq!(element(&rt, "channel-filter-3").expanded, Some(true));
+    assert_eq!(element(&rt, "channel-3/header/toggle").expanded, Some(true));
+    let input = element(&rt, TOPIC_INPUT);
+    assert_eq!(input.label.as_deref(), Some("Filter topics, #general"));
+    assert_eq!(topics(&rt, GENERAL).len(), 5, "to choose from");
+    assert_eq!(text_of(&rt, "show-all-topics/text"), "Show all topics (10)");
+    assert_eq!(collapsed(&rt, &demo()), [3], "as the user left it");
+    let clear = |rt: &Window| element(rt, TOPIC_CLEAR).label.unwrap_or_default();
+    assert_eq!(clear(&rt), "Close, #general");
+
+    let design = topics(&rt, DESIGN);
+    type_text(&mut rt, "onb");
+    settle(&mut rt);
+    assert_eq!(clear(&rt), "Clear filter, #general");
+    assert_eq!(topics(&rt, GENERAL), ["onboarding notes"]);
+    assert_eq!(channels(&rt), [3, 9, 23]);
+    assert_eq!(topics(&rt, DESIGN), design, "only that Channel's");
+
+    click(&mut rt, TOPIC_CLEAR);
+    assert_eq!(topic_filter(&rt), None);
+    assert!(!has(&rt, TOPIC_INPUT));
+    let at = focused(&rt);
+    assert!(at.ends_with("channel-filter-3"), "{at}");
+    assert!(topics(&rt, GENERAL).is_empty(), "collapsed again");
+
+    // The same button closes it, and another Channel's takes it over.
+    click(&mut rt, "channel-filter-3");
+    type_text(&mut rt, "onb");
+    click(&mut rt, "channel-filter-3");
+    assert_eq!(topic_filter(&rt), None);
+    click(&mut rt, "channel-filter-3");
+    type_text(&mut rt, "onb");
+    click(&mut rt, "channel-filter-9");
+    assert_eq!(topic_filter(&rt), Some((DESIGN, "")));
+    assert!(has(&rt, "channel-9/channel-topic-filter"));
+    assert!(!has(&rt, "channel-3/channel-topic-filter"));
+    assert!(focused(&rt).ends_with(TOPIC_INPUT), "{}", focused(&rt));
+    type_text(&mut rt, "x");
+    assert_eq!(topic_filter(&rt), Some((DESIGN, "x")));
+}
+
+#[test]
+fn a_topic_filter_searches_every_topic_of_its_channel() {
+    let mut app = with_many_topics();
+    let mut rt = sized(view_of(&app), TALL);
+    click(&mut rt, "channel-filter-3");
+    for (query, found) in [
+        ("ticket 199", "ticket 199"),
+        ("  TICKET 199 ", "ticket 199"),
+        ("ANOS", "Años de garantía"),
+        ("garnatia", "Años de garantía"),
+    ] {
+        filter_topics(&mut rt, query);
+        assert_eq!(topics(&rt, GENERAL), [found], "{query}");
+        assert!(!has(&rt, NO_TOPICS), "{query}");
+    }
+    filter_topics(&mut rt, "ticket");
+    assert_eq!(topics(&rt, GENERAL).len(), 5);
+    assert_eq!(
+        text_of(&rt, "show-all-topics/text"),
+        "Show all topics (199)"
+    );
+    click(&mut rt, "show-all-topics");
+    assert_eq!(topics(&rt, GENERAL).len(), 199);
+    rt.state.expanded_all_topics.clear();
+
+    // The open Topic is listed only while it matches.
+    let old = ActiveView::Conversation(topic(GENERAL, "ticket 150"));
+    app.accounts[0].set_active_view(Some(old));
+    sync(&mut rt, &app);
+    assert_eq!(topic_filter(&rt), Some((GENERAL, "ticket")), "a poll");
+    assert_eq!(
+        topics(&rt, GENERAL).last().map(String::as_str),
+        Some("ticket 150")
+    );
+    filter_topics(&mut rt, "garantia");
+    assert_eq!(topics(&rt, GENERAL), ["Años de garantía"]);
+
+    filter_topics(&mut rt, "nothing like it");
+    assert!(topics(&rt, GENERAL).is_empty());
+    assert!(!has(&rt, "channel-3/show-all-topics"));
+    let none = element(&rt, NO_TOPICS);
+    assert_eq!(
+        (none.role, none.text.as_deref()),
+        ("status", Some("No topics match."))
+    );
+    assert_eq!(channels(&rt), [3, 9, 23]);
+    assert!(!has(&rt, "channels-no-matches"));
+    assert_audit_clean(&rt, "no Topics");
+}
+
+#[test]
+fn a_topic_filter_puts_typos_last_and_finds_the_unnamed_topic() {
+    let mut app = demo_channels_app_state();
+    let names = [
+        "relaese party",
+        "travel",
+        "",
+        "release checklist",
+        "release",
+    ];
+    let general = summaries(names.into_iter().map(str::to_owned));
+    app.accounts[0].apply_topics(GENERAL, general);
+    let mut rt = sized(view_of(&app), TALL);
+    click(&mut rt, "channel-filter-3");
+    filter_topics(&mut rt, "release");
+    assert_eq!(
+        topics(&rt, GENERAL),
+        ["release checklist", "release", "relaese party"]
+    );
+    filter_topics(&mut rt, "general chat");
+    assert_eq!(topics(&rt, GENERAL), ["general chat"]);
+    click(&mut rt, "channel-3/topic-2");
+    assert_eq!(
+        rt.state.pending_actions,
+        [UiAction::OpenConversation(topic(GENERAL, ""))]
+    );
+}
+
+#[test]
+fn escape_empties_and_closes_the_topic_filter() {
+    let mut rt = sized(view_of(&demo_channels_app_state()), TALL);
+    click(&mut rt, "channel-filter-3");
+    type_text(&mut rt, "onb");
+    escape(&mut rt);
+    assert_eq!(topic_filter(&rt), Some((GENERAL, "")));
+    assert!(focused(&rt).ends_with(TOPIC_INPUT), "{}", focused(&rt));
+    escape(&mut rt);
+    assert_eq!(topic_filter(&rt), None);
+    assert_eq!(focused(&rt), "");
+
+    click(&mut rt, "channel-filter-3");
+    type_text(&mut rt, "onb");
+    click(&mut rt, "composer/body");
+    escape(&mut rt);
+    assert_eq!(topic_filter(&rt), Some((GENERAL, "onb")), "the composer's");
+    click(&mut rt, "conversation-header/heading");
+    escape(&mut rt);
+    assert_eq!(topic_filter(&rt), None, "at once");
+}
+
+#[test]
+fn a_topic_filter_holds_the_muted_channels_open() {
+    let mut rt = sized(view_of(&demo_channels_app_state()), TALL);
+    let toggle = "muted-channels-toggle";
+    click(&mut rt, toggle);
+    click(&mut rt, "channel-filter-21");
+    click(&mut rt, toggle);
+    assert_eq!(channels(&rt), [3, 9, 23, 22, 21], "held");
+    rt.state.muted_channels_expanded.clear();
+    settle(&mut rt);
+    assert_eq!(channels(&rt), [3, 9, 23, 22, 21]);
+    assert_eq!(element(&rt, toggle).expanded, Some(true));
+    filter_topics(&mut rt, "pets");
+    assert_eq!(topics(&rt, RANDOM), ["pets"]);
+    click(&mut rt, TOPIC_CLEAR);
+    assert_eq!(channels(&rt), [3, 9, 23], "folded again");
+}
+
+#[test]
+fn muting_a_channel_with_a_topic_filter_keeps_focus_on_it() {
+    let mut app = demo_channels_app_state();
+    let mut rt = sized(view_of(&app), TALL);
+    click(&mut rt, "channel-filter-3");
+    click(&mut rt, "channel-actions-3");
+    click(&mut rt, "channel-menu/toggle-channel-mute");
+    if let Some(general) = app.accounts[0].channels.get_mut(&GENERAL) {
+        general.muted = true;
+    }
+    sync(&mut rt, &app);
+    assert!(channels(&rt).contains(&3), "held open");
+    let at = focused(&rt);
+    assert!(at.ends_with("channel-actions-3"), "{at}");
+}
+
+#[test]
+fn collapsing_closes_the_topic_filter() {
+    let mut rt = sized(view_of(&demo_channels_app_state()), TALL);
+    click(&mut rt, "channel-filter-3");
+    click(&mut rt, "channel-9/header/toggle");
+    assert_eq!(topic_filter(&rt), Some((GENERAL, "")), "another Channel");
+    click(&mut rt, "channel-3/header/toggle");
+    assert_eq!(topic_filter(&rt), None);
+    assert!(topics(&rt, GENERAL).is_empty());
+
+    // Expanding the Channel leaves it open.
+    click(&mut rt, "channel-filter-3");
+    click(&mut rt, "channel-3/header/toggle");
+    assert_eq!(topic_filter(&rt), Some((GENERAL, "")));
+    assert_eq!(collapsed(&rt, &demo()), [9]);
+
+    assert_eq!(toggle_label(&rt), COLLAPSE);
+    click(&mut rt, TOGGLE_ALL);
+    assert_eq!(topic_filter(&rt), None);
+    assert!(topics(&rt, GENERAL).is_empty());
+    click(&mut rt, "channel-filter-3");
+    click(&mut rt, TOGGLE_ALL);
+    assert_eq!(topic_filter(&rt), Some((GENERAL, "")), "expanding all");
+}
+
+#[test]
+fn collapsing_all_from_a_filtered_muted_channel_keeps_focus_in_the_list() {
+    let mut app = demo_channels_app_state();
+    for id in [GENERAL, DESIGN, LEADS] {
+        app.accounts[0].apply_topics(id, Vec::new());
+    }
+    let mut rt = sized(view_of(&app), TALL);
+    click(&mut rt, "muted-channels-toggle");
+    click(&mut rt, "channel-filter-21");
+    click(&mut rt, TOGGLE_ALL);
+    assert!(!has(&rt, TOGGLE_ALL), "nothing left to collapse");
+    let at = focused(&rt);
+    assert!(at.ends_with("muted-channels-toggle"), "{at}");
+}
+
+#[test]
+fn a_channel_that_goes_away_takes_its_topic_filter_along() {
+    let mut app = demo_channels_app_state();
+    let mut rt = sized(view_of(&app), TALL);
+    click(&mut rt, "channel-filter-3");
+    for (id, left) in [(DESIGN, Some((GENERAL, ""))), (GENERAL, None)] {
+        if let Some(channel) = app.accounts[0].channels.get_mut(&id) {
+            channel.subscribed = false;
+        }
+        sync(&mut rt, &app);
+        assert_eq!(topic_filter(&rt), left, "{id:?}");
+    }
+}
+
+#[test]
+fn a_revealed_channel_closes_both_filters() {
+    let mut v = view_of(&demo_channels_app_state());
+    v.sidebar_channel_filter_open = true;
+    v.channel_topic_filter = Some(ChannelTopicFilterState {
+        channel_id: GENERAL,
+        query: TextEdit::new("onb"),
+    });
+    assert!(v.reveal_channel(DESIGN).is_some());
+    assert!(!v.shows_channel_filter() && v.channel_topic_filter.is_none());
+}
+
+#[test]
+fn the_filter_buttons_and_the_empty_row_fit_in_every_locale() {
+    let app = demo_channels_app_state();
+    in_every_locale(|locale| {
+        let mut v = in_locale(&app, locale);
+        v.sidebar_width = Some(180);
+        v.channel_topic_filter = Some(ChannelTopicFilterState {
+            channel_id: DESIGN,
+            query: TextEdit::new("zzzzzzzz"),
+        });
+        let rt = sized(v, TALL);
+        let sidebar = element(&rt, "panes/sidebar").rect;
+        for key in [TOGGLE_FILTER, "channel-filter-9"] {
+            let button = element(&rt, key);
+            assert_eq!(button.rect[2..], [24.0, 24.0], "{locale} {key}");
+            assert!(within(button.rect, sidebar), "{locale} {key}");
+            assert!(button.help.is_some_and(|help| !help.is_empty()), "{locale}");
+        }
+        let none = element(&rt, NO_TOPICS);
+        assert!(within(none.rect, sidebar), "{locale}: {:?}", none.rect);
+        assert!(none.rect[3] < 32.0, "{locale}: one line, {:?}", none.rect);
+        assert_eq!(none.help, none.text, "{locale}: the tooltip has all of it");
+        if TRANSLATED.contains(&locale) {
+            assert_ne!(none.text.as_deref(), Some("No topics match."), "{locale}");
+        }
+        assert_audit_clean(&rt, locale);
     });
 }

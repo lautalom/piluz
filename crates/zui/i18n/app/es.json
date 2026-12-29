@@ -36,6 +36,7 @@
   "sidebar.filter_topics": "Filtrar temas",
   "sidebar.filter_clear": "Borrar filtro",
   "sidebar.filter_empty": "No coincide ningún canal ni tema.",
+  "sidebar.filter_topics_empty": "No coincide ningún tema.",
   "sidebar.muted_channels": "Canales silenciados ({count})",
   "sidebar.mute_channel": "Silenciar canal",
   "sidebar.unmute_channel": "Reactivar canal",

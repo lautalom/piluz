@@ -36,6 +36,7 @@
   "sidebar.filter_topics": "Φιλτράρισμα θεμάτων",
   "sidebar.filter_clear": "Απαλοιφή φίλτρου",
   "sidebar.filter_empty": "Δεν ταιριάζει κανένα κανάλι ή θέμα.",
+  "sidebar.filter_topics_empty": "Δεν ταιριάζει κανένα θέμα.",
   "sidebar.muted_channels": "Κανάλια σε σίγαση ({count})",
   "sidebar.mute_channel": "Σίγαση καναλιού",
   "sidebar.unmute_channel": "Κατάργηση σίγασης καναλιού",

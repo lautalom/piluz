@@ -36,6 +36,7 @@
   "sidebar.filter_topics": "विषय फ़िल्टर करें",
   "sidebar.filter_clear": "फ़िल्टर साफ़ करें",
   "sidebar.filter_empty": "कोई चैनल या विषय मेल नहीं खाता।",
+  "sidebar.filter_topics_empty": "कोई विषय मेल नहीं खाता।",
   "sidebar.muted_channels": "म्यूट किए गए चैनल ({count})",
   "sidebar.mute_channel": "चैनल म्यूट करें",
   "sidebar.unmute_channel": "चैनल अनम्यूट करें",

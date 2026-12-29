@@ -36,6 +36,7 @@
   "sidebar.filter_topics": "筛选话题",
   "sidebar.filter_clear": "清除筛选",
   "sidebar.filter_empty": "没有匹配的频道或话题。",
+  "sidebar.filter_topics_empty": "没有匹配的话题。",
   "sidebar.muted_channels": "已静音的频道（{count}）",
   "sidebar.mute_channel": "将频道静音",
   "sidebar.unmute_channel": "取消频道静音",

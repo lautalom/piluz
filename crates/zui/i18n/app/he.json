@@ -36,6 +36,7 @@
   "sidebar.filter_topics": "סינון נושאים",
   "sidebar.filter_clear": "ניקוי הסינון",
   "sidebar.filter_empty": "אין ערוצים או נושאים תואמים.",
+  "sidebar.filter_topics_empty": "אין נושאים תואמים.",
   "sidebar.muted_channels": "ערוצים מושתקים ({count})",
   "sidebar.mute_channel": "השתקת הערוץ",
   "sidebar.unmute_channel": "ביטול השתקת הערוץ",

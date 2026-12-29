@@ -36,6 +36,7 @@
   "sidebar.filter_topics": "กรองหัวข้อ",
   "sidebar.filter_clear": "ล้างตัวกรอง",
   "sidebar.filter_empty": "ไม่มีช่องหรือหัวข้อที่ตรงกัน",
+  "sidebar.filter_topics_empty": "ไม่มีหัวข้อที่ตรงกัน",
   "sidebar.muted_channels": "ช่องที่ปิดเสียง ({count})",
   "sidebar.mute_channel": "ปิดเสียงช่อง",
   "sidebar.unmute_channel": "เปิดเสียงช่อง",

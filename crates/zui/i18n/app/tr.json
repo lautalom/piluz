@@ -36,6 +36,7 @@
   "sidebar.filter_topics": "Konuları filtrele",
   "sidebar.filter_clear": "Filtreyi temizle",
   "sidebar.filter_empty": "Eşleşen kanal veya konu yok.",
+  "sidebar.filter_topics_empty": "Eşleşen konu yok.",
   "sidebar.muted_channels": "Sessize alınan kanallar ({count})",
   "sidebar.mute_channel": "Kanalı sessize al",
   "sidebar.unmute_channel": "Kanalın sesini aç",

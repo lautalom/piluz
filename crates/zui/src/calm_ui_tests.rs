@@ -10,8 +10,8 @@ use crate::layout_tests::{
 use crate::settings::SettingsSection;
 use crate::tests::{frames, runtime, tap};
 use crate::{
-    PiluzViewState, SettingsChange, SignInPrompt, SignInReason, UpdateFrequency, UpdateInstall,
-    UpdateNotice, supported_locales,
+    ChannelTopicFilterState, PiluzViewState, SettingsChange, SignInPrompt, SignInReason,
+    UpdateFrequency, UpdateInstall, UpdateNotice, supported_locales,
 };
 
 type Window = Runtime<PiluzViewState>;
@@ -487,17 +487,35 @@ fn the_channel_button_shows_on_hover_and_always_without_hover() {
     let mut v = PiluzViewState::demo_daily_driver();
     let (id, _) = channels(&mut v);
     let mut rt = runtime(v.clone());
-    let button = format!("channel-actions-{}", id.0);
-    assert_eq!(element(&rt, &button).opacity, 0.0);
+    let buttons = [
+        format!("channel-actions-{}", id.0),
+        format!("channel-filter-{}", id.0),
+    ];
+    let opacities = |rt: &Window| buttons.each_ref().map(|key| element(rt, key).opacity);
+    assert_eq!(opacities(&rt), [0.0, 0.0]);
     let header = element(&rt, &format!("channel-{}/header", id.0)).rect;
     rt.pointer_move(header[0] + 20.0, header[1] + header[3] / 2.0);
     settle(&mut rt);
-    assert_eq!(element(&rt, &button).opacity, 1.0);
+    assert_eq!(opacities(&rt), [1.0, 1.0]);
 
-    let mut rt = runtime(v);
+    let mut rt = runtime(v.clone());
     rt.set_touch_controls(true);
     settle(&mut rt);
-    assert_eq!(element(&rt, &button).opacity, 1.0);
+    assert_eq!(opacities(&rt), [1.0, 1.0]);
+
+    v.channel_menu = Some(id);
+    let mut rt = runtime(v.clone());
+    settle(&mut rt);
+    assert_eq!(opacities(&rt), [1.0, 1.0], "beside the open menu");
+    v.channel_menu = None;
+
+    v.channel_topic_filter = Some(ChannelTopicFilterState {
+        channel_id: id,
+        query: TextEdit::default(),
+    });
+    let mut rt = runtime(v);
+    settle(&mut rt);
+    assert_eq!(opacities(&rt), [0.0, 1.0], "while it filters the Topics");
 }
 
 /// The opacity of the newest message's row of actions.

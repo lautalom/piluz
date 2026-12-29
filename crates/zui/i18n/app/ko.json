@@ -36,6 +36,7 @@
   "sidebar.filter_topics": "토픽 필터",
   "sidebar.filter_clear": "필터 지우기",
   "sidebar.filter_empty": "일치하는 채널이나 토픽이 없습니다.",
+  "sidebar.filter_topics_empty": "일치하는 토픽이 없습니다.",
   "sidebar.muted_channels": "음소거한 채널({count})",
   "sidebar.mute_channel": "채널 음소거",
   "sidebar.unmute_channel": "채널 음소거 해제",
