@@ -4,6 +4,12 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-29
+
+### Removed
+
+- The unused code that mirrored the window for right-to-left languages. Nothing changes on screen, and messages in Arabic or Hebrew still read right to left.
+
 ## [0.9.0] - 2026-12-29
 
 ### Added
