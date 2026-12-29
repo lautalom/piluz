@@ -128,7 +128,7 @@ fn signing_in_again_does_not_offer_to_add_an_organization() {
 
 #[test]
 fn the_login_title_is_translated_for_both_uses() {
-    for locale in ["en", "es", "ar", "ja"] {
+    for locale in ["en", "es", "ar", "he"] {
         let mut v = in_locale(signed_out(), locale);
         let tr = v.tr();
         v.open_login_for("https://chat.zune.test/");
@@ -390,7 +390,7 @@ fn the_first_message_hint_fits_in_every_locale() {
         }
     }
     assert_eq!(
-        translated, 20,
+        translated, 3,
         "all but English and the untranslated locales"
     );
 }

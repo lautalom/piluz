@@ -571,6 +571,13 @@ fn help_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     close
 }
 
+fn arrow_name(tr: Tr, arrow: ArrowKey) -> &'static str {
+    match arrow {
+        ArrowKey::Down => t!(tr, "key.down"),
+        ArrowKey::Up => t!(tr, "key.up"),
+    }
+}
+
 fn shortcut_keys(tr: Tr, keys: ShortcutKeys) -> String {
     match keys {
         ShortcutKeys::Literal(s) => s.to_owned(),
@@ -587,16 +594,14 @@ fn shortcut_keys(tr: Tr, keys: ShortcutKeys) -> String {
                 modifier = modifier_name(tr, cfg!(target_os = "macos"))
             )
         ),
+        ShortcutKeys::Command(key) => shortcuts::command_chord(tr, key),
         ShortcutKeys::Enter => t!(tr, "key.enter").to_owned(),
         ShortcutKeys::SendChord => send_chord(tr),
         ShortcutKeys::ShiftM => t!(tr, "key.shift_m").to_owned(),
         ShortcutKeys::LetterOr(letter, arrow) => {
-            let arrow = match arrow {
-                ArrowKey::Down => t!(tr, "key.down"),
-                ArrowKey::Up => t!(tr, "key.up"),
-            };
-            format!("{letter} / {arrow}")
+            format!("{letter} / {}", arrow_name(tr, arrow))
         }
+        ShortcutKeys::Arrow(arrow) => arrow_name(tr, arrow).to_owned(),
         ShortcutKeys::CloseHelp => format!("q / {}", t!(tr, "key.escape")),
         ShortcutKeys::Escape => t!(tr, "key.escape").to_owned(),
     }

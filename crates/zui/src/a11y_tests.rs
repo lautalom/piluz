@@ -583,96 +583,85 @@ fn rtl_demos_pass_the_audit() {
     assert_clean("login SSO he", login_he);
 }
 
-/// The 20 locales with real translations, so their text, not the English fallback, is audited.
-pub(crate) const TRANSLATED: [&str; 20] = [
-    "ar", "he", "es", "fr", "de", "pt", "ja", "zh-Hans", "zh-Hant", "ko", "ru", "uk", "pl", "it",
-    "nl", "tr", "hi", "el", "th", "vi",
-];
+/// The locales with real translations, so their text, not the English fallback, is audited.
+pub(crate) const TRANSLATED: [&str; 3] = ["ar", "he", "es"];
 
 pub(crate) fn in_locale(mut v: PiluzViewState, locale: &str) -> PiluzViewState {
     v.set_locale(locale);
     v
 }
 
-fn assert_translated_states(locales: &[&str]) {
-    for &locale in locales {
-        let states = [
-            ("demo_live", PiluzViewState::demo_live()),
-            ("login SSO", PiluzViewState::demo_login_sso()),
-            ("login SSO allowed", {
-                let mut v = PiluzViewState::demo_login_sso();
-                v.login.zulip_scheme_opted_in = true;
-                v
+fn assert_translated_states(locale: &str) {
+    let states = [
+        ("demo_live", PiluzViewState::demo_live()),
+        ("login SSO", PiluzViewState::demo_login_sso()),
+        ("login SSO allowed", {
+            let mut v = PiluzViewState::demo_login_sso();
+            v.login.zulip_scheme_opted_in = true;
+            v
+        }),
+        ("login SSO waiting", {
+            let mut v = PiluzViewState::demo_login_sso();
+            v.login.zulip_scheme_opted_in = true;
+            v.login.sso_in_progress = Some("GitHub".to_owned());
+            v
+        }),
+        ("demo_rich open spoiler, images decoded", rich_decoded()),
+        ("demo_write autocomplete", PiluzViewState::demo_write()),
+        ("demo_daily_driver channel menu", channel_menu_open()),
+        ("demo_daily_driver message menu", message_menu_open()),
+        ("Settings update frequency menu", frequency_menu_open()),
+        ("demo_write emoji picker", {
+            let mut v = PiluzViewState::demo_write();
+            v.open_emoji_picker(EmojiPickerTarget::Composer);
+            v
+        }),
+        ("demo_write delete confirmation", {
+            let mut v = PiluzViewState::demo_write();
+            v.confirm_delete = Some(MessageId(107));
+            v
+        }),
+        ("demo_write new topic", {
+            let mut v = PiluzViewState::demo_write();
+            v.enter_new_topic(zmodel::ChannelId(3), "general".to_owned());
+            v
+        }),
+        ("demo_daily_driver Unread", daily_view(ActiveView::Unread)),
+        (
+            "demo_daily_driver Search",
+            daily_view(ActiveView::Search {
+                query: "offsite".to_owned(),
             }),
-            ("login SSO waiting", {
-                let mut v = PiluzViewState::demo_login_sso();
-                v.login.zulip_scheme_opted_in = true;
-                v.login.sso_in_progress = Some("GitHub".to_owned());
-                v
-            }),
-            ("demo_rich open spoiler, images decoded", rich_decoded()),
-            ("demo_write autocomplete", PiluzViewState::demo_write()),
-            ("demo_daily_driver channel menu", channel_menu_open()),
-            ("demo_daily_driver message menu", message_menu_open()),
-            ("Settings update frequency menu", frequency_menu_open()),
-            ("demo_write emoji picker", {
-                let mut v = PiluzViewState::demo_write();
-                v.open_emoji_picker(EmojiPickerTarget::Composer);
-                v
-            }),
-            ("demo_write delete confirmation", {
-                let mut v = PiluzViewState::demo_write();
-                v.confirm_delete = Some(MessageId(107));
-                v
-            }),
-            ("demo_write new topic", {
-                let mut v = PiluzViewState::demo_write();
-                v.enter_new_topic(zmodel::ChannelId(3), "general".to_owned());
-                v
-            }),
-            ("demo_daily_driver Unread", daily_view(ActiveView::Unread)),
-            (
-                "demo_daily_driver Search",
-                daily_view(ActiveView::Search {
-                    query: "offsite".to_owned(),
-                }),
-            ),
-            ("demo_daily_driver shortcuts help", {
-                let mut v = PiluzViewState::demo_daily_driver();
-                v.show_shortcuts_help = true;
-                v.available_update = Some(UpdateNotice {
-                    version: "0.2.0".to_owned(),
-                    notes_url: None,
-                    install: UpdateInstall::Manual,
-                });
-                v
-            }),
-        ];
-        for (name, v) in states {
-            assert_clean(&format!("{name} {locale}"), in_locale(v, locale));
-        }
+        ),
+        ("demo_daily_driver shortcuts help", {
+            let mut v = PiluzViewState::demo_daily_driver();
+            v.show_shortcuts_help = true;
+            v.available_update = Some(UpdateNotice {
+                version: "0.2.0".to_owned(),
+                notes_url: None,
+                install: UpdateInstall::Manual,
+            });
+            v
+        }),
+    ];
+    for (name, v) in states {
+        assert_clean(&format!("{name} {locale}"), in_locale(v, locale));
     }
 }
 
-// Split across four tests so nextest schedules the 20 locales in parallel instead of on one thread.
 #[test]
-fn translated_states_pass_the_audit_1() {
-    assert_translated_states(&TRANSLATED[0..5]);
+fn arabic_states_pass_the_audit() {
+    assert_translated_states("ar");
 }
 
 #[test]
-fn translated_states_pass_the_audit_2() {
-    assert_translated_states(&TRANSLATED[5..10]);
+fn hebrew_states_pass_the_audit() {
+    assert_translated_states("he");
 }
 
 #[test]
-fn translated_states_pass_the_audit_3() {
-    assert_translated_states(&TRANSLATED[10..15]);
-}
-
-#[test]
-fn translated_states_pass_the_audit_4() {
-    assert_translated_states(&TRANSLATED[15..20]);
+fn spanish_states_pass_the_audit() {
+    assert_translated_states("es");
 }
 
 #[test]

@@ -236,8 +236,8 @@ fn a_number_chord_switches_from_the_shortcuts_help() {
 
 #[test]
 fn the_modifier_is_named_for_the_platform() {
-    assert_eq!(modifier_name(Tr::new("de"), true), "Cmd");
-    assert_eq!(modifier_name(Tr::new("de"), false), "Strg");
+    assert_eq!(modifier_name(Tr::new("es"), true), "Cmd");
+    assert_eq!(modifier_name(Tr::new("es"), false), "Ctrl");
     assert_eq!(modifier_name(Tr::new("en"), false), "Ctrl");
 }
 

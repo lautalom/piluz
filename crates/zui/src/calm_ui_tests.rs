@@ -606,3 +606,35 @@ fn a_healthy_window_has_no_status_bar_and_each_exception_draws_one() {
     assert!(shown(&rt, "status-bar/status-right/update-available"));
     assert!(!shown(&rt, "status-bar/connection"));
 }
+
+#[test]
+fn the_settings_chord_opens_settings_from_anywhere_and_keeps_the_draft() {
+    let mut rt = daily();
+    chord(&mut rt, ',', true);
+    assert!(!rt.state.show_settings, "Shift makes it another chord");
+
+    rt.click("composer/body");
+    text_key(&mut rt, "x");
+    let draft = rt.state.composer.body.text.clone();
+    chord(&mut rt, ',', false);
+    assert!(shown(&rt, "settings"));
+    assert_eq!(rt.state.composer.body.text, draft);
+    chord(&mut rt, ',', false);
+    assert!(rt.state.show_settings, "a second press keeps it open");
+    press(&mut rt, Key::Escape);
+    frames(&mut rt, 3);
+    assert!(!rt.state.show_settings);
+    assert!(focused(&rt).ends_with("composer/body"), "{}", focused(&rt));
+
+    chord(&mut rt, 'o', true);
+    assert!(shown(&rt, "org-switcher"));
+    chord(&mut rt, ',', false);
+    assert!(rt.state.show_settings && !rt.state.show_org_switcher);
+    press(&mut rt, Key::Escape);
+    frames(&mut rt, 3);
+
+    rt.state.show_shortcuts_help = true;
+    frames(&mut rt, 3);
+    chord(&mut rt, ',', false);
+    assert!(rt.state.show_settings && !rt.state.show_shortcuts_help);
+}

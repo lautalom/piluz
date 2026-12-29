@@ -4,6 +4,27 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Added
+
+- Hovering a reaction shows who reacted, with "You" first. More than 20 names end in a count of the rest.
+- Cmd+, on macOS and Ctrl+, elsewhere opens Settings, also from a text field or a dialog. The tooltip of the Settings button and the shortcuts list show it.
+- Cmd+K or Ctrl+K opens "Go to a Conversation", which finds a Topic or a person by name.
+- `n` opens the next unread Conversation, leaving out muted ones.
+- `s`, `e`, `+` and `>` star, edit, react to and quote the message selected with `j` and `k`.
+- The up arrow in an empty message field edits your last message.
+- Cmd or Ctrl with `=`, `-` and `0` makes the font larger, smaller, and its default size again.
+- Pointing at a message's time shows its full date.
+- Pressing a sender's name opens a Direct Message with them.
+- A "New messages" line marks the first message that was unread when you opened the Conversation, or that came while Piluz was offline.
+
+### Changed
+
+- `j` and `k` keep the selected message in view, and start from the messages on screen instead of the oldest one loaded.
+
+### Removed
+
+- Piluz is now translated into English, Spanish, Arabic and Hebrew only. The other 17 translations are gone: those languages show English text and keep their own date and number formats. If you had picked one of them in Settings, Piluz follows the system's language.
+
 ## [0.8.0] - 2026-12-29
 
 ### Added

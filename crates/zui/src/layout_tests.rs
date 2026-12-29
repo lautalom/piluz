@@ -752,8 +752,8 @@ fn a_delete_question_fits_in_a_tiled_window_in_every_locale() {
             &["confirm/text", "confirm-delete", "cancel-delete"],
         );
         assert_audit_clean(&rt, locale);
-        if *locale == "el" {
-            println!("delete, el: {:?}", element(&rt, "m107/confirm").rect);
+        if *locale == "es" {
+            println!("delete, es: {:?}", element(&rt, "m107/confirm").rect);
             rt.click("cancel-delete");
             assert_eq!(rt.state.confirm_delete, None);
         } else {
@@ -942,8 +942,8 @@ fn a_new_topic_fits_in_a_tiled_window_in_every_locale() {
                 "{locale}: {title:?}"
             );
             assert_audit_clean(&rt, locale);
-            if *locale == "de" {
-                println!("{channel}, de: topic field {field:?}");
+            if *locale == "es" {
+                println!("{channel}, es: topic field {field:?}");
             }
         }
     }

@@ -85,6 +85,7 @@ fn reactions(n: u64) -> Vec<ReactionPill> {
         image_url: None,
         count: 2,
         reacted_by_me: true,
+        reactors: "You, Iago".to_owned(),
     }];
     if n.is_multiple_of(2) {
         pills.push(ReactionPill {
@@ -94,6 +95,7 @@ fn reactions(n: u64) -> Vec<ReactionPill> {
             image_url: None,
             count: 5,
             reacted_by_me: false,
+            reactors: "You, Iago".to_owned(),
         });
     }
     pills

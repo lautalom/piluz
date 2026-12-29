@@ -14,9 +14,13 @@ pub(super) fn load(data_dir: &Path) -> AppSettings {
         AppSettings::default()
     });
     // A later version can have languages that this one does not.
-    let known = |id: &String| zui::supported_locales().contains(&id.as_str());
-    if settings.locale.take_if(|id| !known(id)).is_some() {
-        tracing::warn!("the saved language is not one of this version's, following the system");
+    if let Some(value) = settings.locale.take_if(|id| !zui::offers_language(id)) {
+        tracing::warn!(
+            setting = "locale",
+            value,
+            used = "the system's language",
+            "the saved language is not one of this version's"
+        );
     }
     for (setting, width) in [
         ("sidebar_width", settings.sidebar_width),
@@ -262,6 +266,39 @@ mod tests {
         assert_eq!(later.view.locale_choice, None);
         later.set_languages(&french());
         assert_eq!(later.view.effective_locale(), "fr");
+        Ok(())
+    }
+
+    #[test]
+    fn a_language_no_longer_offered_is_logged_and_the_other_settings_stay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        for (saved, kept) in [
+            ("en", true),
+            ("es", true),
+            ("he", true),
+            ("ar", true),
+            ("de", false),
+            ("nb", false),
+        ] {
+            fs::write(
+                dir.path().join(AppSettings::FILE_NAME),
+                format!(r#"{{"notifications_muted": true, "locale": "{saved}"}}"#),
+            )?;
+            let log = dir.path().join("log");
+            let subscriber = zplatform::logging::build_redacting_subscriber(
+                fs::File::create(&log)?,
+                tracing::level_filters::LevelFilter::WARN,
+            );
+            let settings = tracing::subscriber::with_default(subscriber, || load(dir.path()));
+            assert!(settings.notifications_muted);
+            assert_eq!(settings.locale.as_deref(), kept.then_some(saved));
+            let log = fs::read_to_string(log)?;
+            assert_eq!(log.lines().count(), usize::from(!kept), "{log}");
+            let warned =
+                format!("setting=\"locale\" value=\"{saved}\" used=\"the system's language\"");
+            assert_eq!(log.contains(&warned), !kept, "{log}");
+        }
         Ok(())
     }
 

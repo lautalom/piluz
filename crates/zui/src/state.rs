@@ -295,6 +295,7 @@ pub struct ReactionPill {
     pub image_url: Option<String>,
     pub count: usize,
     pub reacted_by_me: bool,
+    pub reactors: String,
 }
 
 impl fmt::Debug for ReactionPill {
@@ -1231,6 +1232,7 @@ pub struct PiluzViewState {
     /// The message `j`, `k`, and the arrow keys moved to, by index into
     /// `conversation.messages`.
     pub selected_message_index: Option<usize>,
+    pub(crate) new_messages_start: Option<MessageId>,
     pub show_shortcuts_help: bool,
     /// Whether the user opened or closed the sidebar. `None` shows it when the window is wide
     /// enough.
@@ -1392,6 +1394,7 @@ impl Default for PiluzViewState {
             search: TextEdit::default(),
             search_synced: None,
             selected_message_index: None,
+            new_messages_start: None,
             show_shortcuts_help: false,
             sidebar_open: None,
             sidebar_before_remove: None,
@@ -1547,6 +1550,7 @@ impl fmt::Debug for PiluzViewState {
             .field("auto_mark_read", &self.auto_mark_read)
             .field("search_len", &self.search.text.len())
             .field("selected_message_index", &self.selected_message_index)
+            .field("new_messages_start", &self.new_messages_start)
             .field("show_shortcuts_help", &self.show_shortcuts_help)
             .field("sidebar_open", &self.sidebar_open)
             .field("sidebar_before_remove", &self.sidebar_before_remove)
@@ -1748,6 +1752,13 @@ impl PiluzViewState {
         self.close_settings();
     }
 
+    pub(crate) fn open_settings(&mut self) {
+        self.emoji_picker = None;
+        self.show_shortcuts_help = false;
+        self.close_dialogs();
+        self.show_settings = true;
+    }
+
     /// Closes Settings and any menu over it.
     pub(crate) fn close_settings(&mut self) {
         self.show_settings = false;
@@ -1857,6 +1868,7 @@ impl PiluzViewState {
     /// takes the model's query only when that query changes, and empties when the user leaves
     /// the search results.
     pub fn sync_from_app_state(&mut self, app: &AppState) {
+        let was_connected = self.status.connection == ConnectionState::Connected;
         self.organizations = app
             .accounts
             .iter()
@@ -1982,6 +1994,17 @@ impl PiluzViewState {
         }
         self.active_view = active_view;
         self.conversation = conversation;
+        let unread_list_was_stale = !was_connected && self.new_messages_start.is_none();
+        if view_changed || unread_list_was_stale {
+            let first_unread = acct
+                .zip(self.conversation.key.as_ref())
+                .and_then(|(a, key)| a.unread.unread_ids(key).first().copied());
+            if view_changed {
+                self.new_messages_start = first_unread;
+            } else {
+                self.start_new_messages_at(first_unread);
+            }
+        }
         let menu_message = self.message_menu.map(|menu| menu.message);
         if view_changed || menu_message.is_some_and(|id| self.own_message(id).is_none()) {
             self.drop_message_menu();
@@ -2244,6 +2267,27 @@ impl PiluzViewState {
         )
     }
 
+    pub(crate) fn start_new_messages_at(&mut self, id: Option<MessageId>) {
+        if self.new_messages_start != id {
+            self.new_messages_start = id;
+            let drawn_version = self.messages_version;
+            self.messages_version = drawn_version.wrapping_add(1);
+            let same_rows = self.last_visible_rows.as_mut();
+            if let Some((version, _)) = same_rows.filter(|(v, _)| *v == drawn_version) {
+                *version = self.messages_version;
+            }
+        }
+    }
+
+    fn messages_in_full_view(&self) -> Option<(usize, usize)> {
+        let (_, rows) = self.last_visible_rows.as_ref()?;
+        let load_older_rows = 1;
+        let first = rows.fully_visible.start.max(load_older_rows) - load_older_rows;
+        let last = rows.fully_visible.end.checked_sub(load_older_rows + 1)?;
+        let last = last.min(self.conversation.messages.len().checked_sub(1)?);
+        (first <= last).then_some((first, last))
+    }
+
     /// Moves the selected message by `delta`, clamped to the list, and redraws the rows.
     pub fn move_message_selection(&mut self, delta: isize) {
         let n = self.conversation.messages.len();
@@ -2251,8 +2295,8 @@ impl PiluzViewState {
             return;
         }
         let next = match self.selected_message_index {
-            None if delta < 0 => n - 1,
-            None => 0,
+            None if delta < 0 => self.messages_in_full_view().map_or(n - 1, |(_, last)| last),
+            None => self.messages_in_full_view().map_or(0, |(first, _)| first),
             Some(i) => i.saturating_add_signed(delta).min(n - 1),
         };
         if self.selected_message_index != Some(next) {
@@ -3093,6 +3137,24 @@ fn conversation_label(acct: &AccountState, tr: Tr, key: &ConversationKey) -> Str
     }
 }
 
+const REACTOR_NAMES_SHOWN: usize = 20;
+
+fn reactor_names(acct: &AccountState, tr: Tr, user_ids: &[UserId]) -> String {
+    let (me, others): (Vec<UserId>, Vec<UserId>) =
+        user_ids.iter().partition(|id| acct.user_id == Some(**id));
+    let mut names: Vec<String> = me
+        .iter()
+        .map(|_| t!(tr, "people.you").to_owned())
+        .chain(others.iter().map(|id| user_name(acct, tr, *id).to_owned()))
+        .take(REACTOR_NAMES_SHOWN)
+        .collect();
+    let hidden = user_ids.len() - names.len();
+    if hidden > 0 {
+        names.push(format!("+{hidden}"));
+    }
+    names.join(", ")
+}
+
 fn project_message(acct: &AccountState, tr: Tr, m: &MessageView) -> MessageRow {
     MessageRow {
         id: m.id,
@@ -3117,6 +3179,7 @@ fn project_message(acct: &AccountState, tr: Tr, m: &MessageView) -> MessageRow {
                 ),
                 count: r.user_ids.len(),
                 reacted_by_me: acct.user_id.is_some_and(|me| r.user_ids.contains(&me)),
+                reactors: reactor_names(acct, tr, &r.user_ids),
             })
             .collect(),
         starred: acct.starred_ids.contains(&m.id),

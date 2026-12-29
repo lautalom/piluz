@@ -267,6 +267,15 @@ pub(crate) fn format_message_time_at(
     tr.date_time(sent_ms, skeleton, tz)
 }
 
+fn full_message_time(tr: Tr, timestamp_secs: i64, tz: TimeZone) -> String {
+    let sent_ms = timestamp_secs.saturating_mul(1000);
+    format!(
+        "{}, {}",
+        tr.date_time(sent_ms, DateSkeleton::YMMMMEEEEd, tz),
+        tr.date_time(sent_ms, DateSkeleton::Jm, tz)
+    )
+}
+
 /// Shows or hides the sidebar, which `shown` says it is now.
 pub(crate) fn sidebar_toggle<S: HasViewState>(p: &Palette, tr: Tr, shown: bool) -> El {
     let label = t!(tr, "sidebar.label");
@@ -813,12 +822,7 @@ fn message_actions<S: HasViewState>(p: &Palette, v: &PiluzViewState, m: &Message
     let edit = m.is_mine.then(|| {
         message_button(p, "edit", t!(tr, "message.edit_label"), &PENCIL, ink).on_press(
             move |s: &mut S, tx: &mut Tx| {
-                s.view_state_mut()
-                    .pending_actions
-                    .push(UiAction::BeginEditMessage(id));
-                // Any key pressed while the text loads drops this request, so `app` asks again when
-                // `take_focus_edit_input` says the box has opened.
-                tx.focus_when_shown(shortcuts::EDIT_INPUT, false);
+                shortcuts::begin_edit(s.view_state_mut(), id, tx);
             },
         )
     });
@@ -1001,6 +1005,63 @@ fn edit_area<S: HasViewState>(p: &Palette, v: &PiluzViewState, surface: Color) -
         )
 }
 
+fn sender_name<S: HasViewState>(p: &Palette, v: &PiluzViewState, m: &MessageRow) -> El {
+    let name = |key: &'static str| {
+        text(m.sender.clone())
+            .key(key)
+            .font(HEADING)
+            .color(p.text)
+            .dir(Direction::Auto)
+            .shrink()
+            .min_w(0.0)
+            .truncate()
+    };
+    let me = v.current_user.filter(|_| !m.is_mine && !m.is_foreign());
+    let Some(me) = me else {
+        return name("sender");
+    };
+    let conversation = ConversationKey::direct_message([m.sender_id, me]);
+    row()
+        .key("sender")
+        .role("button")
+        .label(m.sender.clone())
+        .help(t!(v.tr(), "composer.message_to", title = m.sender))
+        .h(24.0)
+        .min_w(24.0)
+        .shrink()
+        .center_y()
+        .radius(4.0)
+        .hover(p.hairline)
+        .focus_ring(2.0, 0.0, p.accent)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            go_to_conversation(s.view_state_mut(), conversation.clone());
+            tx.focus_when_shown_in("composer", "body", false);
+        })
+        .child(name("name").a11y_hidden())
+}
+
+fn new_messages_divider(p: &Palette, tr: Tr) -> El {
+    let line = |key: &'static str| el().key(key).h(1.0).grow(1.0).fill(p.accent);
+    let label = t!(tr, "message.new_messages");
+    row()
+        .key("new-messages")
+        .role("separator")
+        .label(label)
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(line("before"))
+        .child(
+            text(label)
+                .key("text")
+                .font(SMALL)
+                .color(p.text)
+                .shrink_by(0.0)
+                .a11y_hidden(),
+        )
+        .child(line("after"))
+}
+
 fn message_row<S: HasViewState>(
     p: &Palette,
     v: &PiluzViewState,
@@ -1021,19 +1082,11 @@ fn message_row<S: HasViewState>(
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(
-            text(m.sender.clone())
-                .key("sender")
-                .font(HEADING)
-                .color(p.text)
-                .dir(Direction::Auto)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        )
+        .child(sender_name::<S>(p, v, m))
         .child(
             text(format_message_time_at(tr, m.timestamp, now, v.timestamp_tz))
                 .key("time")
+                .help(full_message_time(tr, m.timestamp, v.timestamp_tz))
                 .dir(Direction::Auto)
                 .font(SMALL)
                 .color(p.text_faint)
@@ -1076,6 +1129,8 @@ fn message_row<S: HasViewState>(
     let badge = v
         .is_feed_view()
         .then(|| conversation_badge::<S>(p, tr, m, surface));
+    let starts_new = v.conversation.key.is_some() && v.new_messages_start == Some(m.id);
+    let divider = starts_new.then(|| new_messages_divider(p, tr));
     let article = col()
         .key(format!("msg-{}", m.id.0))
         .role("article")
@@ -1091,6 +1146,7 @@ fn message_row<S: HasViewState>(
         } else {
             Color::TRANSPARENT
         })
+        .children(divider)
         .children(badge)
         .child(header)
         .children(confirm)
@@ -1167,7 +1223,10 @@ fn reaction_pill<S: HasViewState>(
             count = r.count
         )
     };
-    let pill = row().key(format!("rx-{i}")).label(label);
+    let pill = row()
+        .key(format!("rx-{i}"))
+        .label(label)
+        .help(format!(":{}: {}", r.emoji_name, r.reactors));
     let pill = if m.is_foreign() {
         pill.role("img")
     } else {

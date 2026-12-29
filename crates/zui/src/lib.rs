@@ -71,6 +71,8 @@ mod polish_tests;
 #[cfg(test)]
 mod profile_tests;
 #[cfg(test)]
+mod quick_keys_tests;
+#[cfg(test)]
 mod remove_org_tests;
 #[cfg(test)]
 mod scroll_tests;
@@ -110,7 +112,7 @@ pub use message_menu::MessageMenuState;
 pub use profile::ProfileView;
 pub use rune_i18n::TimeZone;
 pub use rune_kit::math::Client as MathClient;
-pub use settings::SettingsChange;
+pub use settings::{SettingsChange, offers_language};
 pub use state::{
     CachedOrgs, ChannelRow, ChannelTopicFilterState, ConversationView, DM_INBOX_PAGE,
     DM_INBOX_PEOPLE_CAP, DM_INBOX_PREVIEW, DM_INBOX_RECENT_AVATAR_CAP, DmRow, FONT_SIZE_DEFAULT,

@@ -19,14 +19,14 @@ const LIST_HEIGHT: f32 = 320.0;
 
 #[derive(Clone)]
 pub struct ForwardState {
-    pub quote: String,
+    pub quote: Option<String>,
     pub search: TextEdit,
 }
 
 impl fmt::Debug for ForwardState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ForwardState")
-            .field("quote_len", &self.quote.len())
+            .field("quote_len", &self.quote.as_ref().map(String::len))
             .field("search_len", &self.search.text.len())
             .finish()
     }
@@ -35,10 +35,26 @@ impl fmt::Debug for ForwardState {
 pub(crate) fn open(v: &mut PiluzViewState, m: &MessageRow, tx: &mut Tx) {
     let said = format!("[said]({})", v.message_link(m));
     v.forward = Some(ForwardState {
-        quote: quote_block(&m.sender, m.sender_id, &said, &m.body),
+        quote: Some(quote_block(&m.sender, m.sender_id, &said, &m.body)),
         search: TextEdit::default(),
     });
     tx.focus_when_shown(SEARCH, false);
+}
+
+pub(crate) fn open_jump(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
+    if v.login.open || !v.organizations.iter().any(|o| o.active) {
+        return false;
+    }
+    v.close_dialogs();
+    v.emoji_picker = None;
+    v.show_shortcuts_help = false;
+    v.close_remove_question();
+    v.forward = Some(ForwardState {
+        quote: None,
+        search: TextEdit::default(),
+    });
+    tx.focus_when_shown(SEARCH, false);
+    true
 }
 
 fn targets(v: &PiluzViewState, query: &str) -> Vec<(ConversationKey, String)> {
@@ -81,9 +97,14 @@ impl PiluzViewState {
             return;
         };
         self.collect_composer_edits();
+        let Some(quote) = forward.quote else {
+            go_to_conversation(self, key);
+            tx.focus_when_shown_in("composer", "body", false);
+            return;
+        };
         let draft = DraftKey::Conversation(key.clone());
         let written = self.composer.drafts.remove(&draft).unwrap_or_default();
-        let text = with_quote(written, &forward.quote);
+        let text = with_quote(written, &quote);
         self.composer.drafts.insert(draft.clone(), text.clone());
         self.pending_actions.push(UiAction::EditDraft {
             key: draft.clone(),
@@ -100,7 +121,11 @@ impl PiluzViewState {
 pub(crate) fn forward_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
     let forward = v.forward.as_ref()?;
     let tr = v.tr();
-    let title = t!(tr, "message.forward");
+    let title = if forward.quote.is_some() {
+        t!(tr, "message.forward")
+    } else {
+        t!(tr, "jump.title")
+    };
     let close = |s: &mut S| s.view_state_mut().forward = None;
     let search = modal_search_input(p, &forward.search, SEARCH, t!(tr, "forward.search"))
         .on_edit_opt(|s: &mut S| s.view_state_mut().forward.as_mut().map(|f| &mut f.search))

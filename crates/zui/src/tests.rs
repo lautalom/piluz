@@ -3993,11 +3993,18 @@ mod daily_driver {
         let n = live.rt.state.conversation.messages.len();
         let v0 = live.rt.state.messages_version;
         type_text(&mut live.rt, "j");
-        assert_eq!(live.rt.state.selected_message_index, Some(0));
+        let on_screen = live.rt.state.selected_message_index;
+        assert!(
+            on_screen.is_some_and(|i| i > 0 && i + 1 < n),
+            "starts at the first message in view, not at the oldest: {on_screen:?}"
+        );
         assert_ne!(live.rt.state.messages_version, v0, "rows redraw the accent");
         press(&mut live.rt, Key::Down);
-        assert_eq!(live.rt.state.selected_message_index, Some(1));
-        type_text(&mut live.rt, "kk");
+        assert_eq!(
+            live.rt.state.selected_message_index,
+            on_screen.map(|i| i + 1)
+        );
+        type_text(&mut live.rt, &"k".repeat(n));
         press(&mut live.rt, Key::Up);
         assert_eq!(live.rt.state.selected_message_index, Some(0), "clamped");
         for _ in 0..n + 2 {
@@ -4380,7 +4387,7 @@ mod daily_driver {
         assert!(live.rt.state.composer.autocomplete.is_some());
         assert!(live.rt.find("autocomplete").is_some());
         type_text(&mut live.rt, "j");
-        assert_eq!(live.rt.state.selected_message_index, Some(0));
+        assert!(live.rt.state.selected_message_index.is_some());
         ctrl(&mut live.rt, '2');
         assert_eq!(take(&mut live.rt), [UiAction::SelectAccount(labs())]);
         type_text(&mut live.rt, "u");
@@ -4550,4 +4557,41 @@ mod daily_driver {
         live.sync();
         assert!(live.rt.state.drain_seen_messages().is_empty());
     }
+}
+
+#[test]
+fn a_reaction_tooltip_names_who_reacted_with_the_current_user_first() {
+    let mut live = Live::new(demo_app_state());
+    let react = |m: &mut MessageView, user| {
+        m.add_reaction("unicode_emoji", "1f44d", "thumbs_up", user);
+    };
+    let tooltip = |live: &Live| {
+        live.rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.path.ends_with("m105/reactions/rx-0"))
+            .and_then(|e| e.help)
+    };
+    live.message(105, |m| {
+        react(m, IAGO);
+        react(m, ME);
+    });
+    assert_eq!(tooltip(&live).as_deref(), Some(":thumbs_up: You, Iago"),);
+
+    live.change(|acct| {
+        if let Some(iago) = acct.users.get_mut(&IAGO) {
+            iago.full_name = "Iago Renamed".to_owned();
+        }
+    });
+    assert_eq!(
+        tooltip(&live).as_deref(),
+        Some(":thumbs_up: You, Iago Renamed"),
+    );
+
+    let names_in = |live: &Live| tooltip(live).unwrap_or_default().split(", ").count();
+    live.message(105, |m| (1000..1018).for_each(|id| react(m, UserId(id))));
+    assert_eq!(names_in(&live), 20);
+    assert!(!tooltip(&live).unwrap_or_default().contains('+'));
+    live.message(105, |m| react(m, UserId(1018)));
+    assert!(tooltip(&live).unwrap_or_default().ends_with(", +1"));
 }
