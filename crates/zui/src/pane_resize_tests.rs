@@ -3,6 +3,7 @@
 use rune::{Cursor, Key, Runtime, TextEdit};
 use zmodel::{AppState, ChannelId, ConnectionState};
 
+use crate::i18n::translated_and_english_locales;
 use crate::layout_tests::{
     SHORT, TILED, assert_apart, assert_audit_clean, element, press, resize, settle, show, sized,
     within,
@@ -362,13 +363,14 @@ fn row_heights(rt: &Window, pane: &str) -> Vec<(String, f32)> {
         .collect()
 }
 
-fn assert_one_line_at_the_least_width(locales: &[&'static str]) {
+#[test]
+fn rows_stay_on_one_line_at_the_least_width_in_every_locale() {
     let daily = long_names(demo_daily_driver_app_state());
     let dms = long_names(demo_dm_inbox_app_state());
     // Tall, so that every row of the sidebar is laid out in view.
     let size = (WIDE.0, 1600.0);
     let mut rt = sized(PiluzViewState::default(), size);
-    for locale in locales {
+    for locale in supported_locales() {
         let mut states = vec![
             ("channels", long_view(&daily, locale)),
             ("inbox", long_view(&dms, locale)),
@@ -488,19 +490,11 @@ fn assert_one_line_at_the_least_width(locales: &[&'static str]) {
 }
 
 #[test]
-fn rows_stay_on_one_line_at_the_least_width_in_every_locale() {
-    let locales = supported_locales();
-    std::thread::scope(|scope| {
-        for part in locales.chunks(locales.len().div_ceil(6)) {
-            scope.spawn(|| assert_one_line_at_the_least_width(part));
-        }
-    });
-}
-
-#[test]
 fn the_question_about_removing_an_organization_can_be_read_at_the_least_width() {
-    for locale in supported_locales() {
-        let mut v = PiluzViewState::demo_daily_driver();
+    let base = PiluzViewState::demo_daily_driver();
+    let mut rt = sized(base.clone(), WIDE);
+    for locale in translated_and_english_locales() {
+        let mut v = base.clone();
         v.set_locale(locale);
         v.sidebar_width = Some(PANE_MIN_WIDTH as u16);
         v.confirm_remove = v
@@ -508,7 +502,7 @@ fn the_question_about_removing_an_organization_can_be_read_at_the_least_width() 
             .iter()
             .find(|o| o.active)
             .map(|o| o.account_id.clone());
-        let rt = sized(v, WIDE);
+        show(&mut rt, v);
         let panel = element(&rt, "confirm-remove").rect;
         assert!(
             within(panel, element(&rt, "panes/sidebar").rect),

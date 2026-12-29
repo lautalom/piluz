@@ -8,10 +8,11 @@ use zmodel::{
 };
 
 use crate::demo::DEMO_REALM;
+use crate::i18n::translated_and_english_locales;
 use crate::layout_tests::{
     SHORT, TILED, assert_audit_clean, element, press, settle, show, sized, within,
 };
-use crate::{PiluzViewState, demo_channels_app_state, supported_locales};
+use crate::{PiluzViewState, demo_channels_app_state};
 
 type Window = Runtime<PiluzViewState>;
 
@@ -304,7 +305,7 @@ fn the_picture_section_fits_in_every_locale() {
     ];
     for size in [SHORT, TILED] {
         let mut rt = sized(settings(&app()), size);
-        for locale in supported_locales() {
+        for locale in translated_and_english_locales() {
             for (disabled, connection, update) in &states {
                 let mut app = app();
                 let acct = &mut app.accounts[0];

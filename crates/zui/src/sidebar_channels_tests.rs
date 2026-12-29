@@ -6,11 +6,11 @@ use zmodel::{AccountId, ActiveView, AppState, ChannelId, MessageId, TopicSummary
 
 use crate::a11y_tests::{TRANSLATED, focused, tab_to};
 use crate::daily_driver_tests::{
-    TALL, channels, click, filter, has, in_every_locale, in_locale, sync, text_of, topic, topics,
-    view_of,
+    TALL, channels, click, filter, has, in_locale, sync, text_of, topic, topics, view_of,
 };
+use crate::i18n::translated_and_english_locales;
 use crate::layout_tests::{
-    SHORT, assert_audit_clean, element, press, settle, sized, type_text, within,
+    SHORT, assert_audit_clean, element, press, settle, show, sized, type_text, within,
 };
 use crate::{ChannelTopicFilterState, PiluzViewState, demo_channels_app_state};
 
@@ -372,14 +372,16 @@ fn the_arrows_reach_filter_topics() {
 #[test]
 fn the_button_and_the_menu_item_fit_in_every_locale() {
     let app = demo_channels_app_state();
-    in_every_locale(|locale| {
+    let mut rt = sized(view_of(&app), TALL);
+    for locale in translated_and_english_locales() {
+        let base = in_locale(&app, locale);
         let mut labels = Vec::new();
         for expanded in [true, false] {
-            let mut v = in_locale(&app, locale);
+            let mut v = base.clone();
             v.sidebar_width = Some(180);
             v.set_all_channels_expanded(expanded);
             v.channel_menu = Some(DESIGN);
-            let rt = sized(v, TALL);
+            show(&mut rt, v);
             let button = element(&rt, TOGGLE_ALL);
             assert_eq!(button.help, button.label, "{locale}");
             labels.push(button.label);
@@ -389,11 +391,11 @@ fn the_button_and_the_menu_item_fit_in_every_locale() {
             assert_audit_clean(&rt, locale);
         }
         assert_ne!(labels[0], labels[1], "{locale}");
-        if TRANSLATED.contains(&locale) {
+        if TRANSLATED.contains(locale) {
             assert!(!labels.contains(&Some(COLLAPSE.to_owned())), "{locale}");
             assert!(!labels.contains(&Some(EXPAND.to_owned())), "{locale}");
         }
-    });
+    }
 }
 
 #[test]
@@ -787,14 +789,15 @@ fn a_revealed_channel_closes_both_filters() {
 #[test]
 fn the_filter_buttons_and_the_empty_row_fit_in_every_locale() {
     let app = demo_channels_app_state();
-    in_every_locale(|locale| {
+    let mut rt = sized(view_of(&app), TALL);
+    for locale in translated_and_english_locales() {
         let mut v = in_locale(&app, locale);
         v.sidebar_width = Some(180);
         v.channel_topic_filter = Some(ChannelTopicFilterState {
             channel_id: DESIGN,
             query: TextEdit::new("zzzzzzzz"),
         });
-        let rt = sized(v, TALL);
+        show(&mut rt, v);
         let sidebar = element(&rt, "panes/sidebar").rect;
         for key in [TOGGLE_FILTER, "channel-filter-9"] {
             let button = element(&rt, key);
@@ -806,9 +809,9 @@ fn the_filter_buttons_and_the_empty_row_fit_in_every_locale() {
         assert!(within(none.rect, sidebar), "{locale}: {:?}", none.rect);
         assert!(none.rect[3] < 32.0, "{locale}: one line, {:?}", none.rect);
         assert_eq!(none.help, none.text, "{locale}: the tooltip has all of it");
-        if TRANSLATED.contains(&locale) {
+        if TRANSLATED.contains(locale) {
             assert_ne!(none.text.as_deref(), Some("No topics match."), "{locale}");
         }
         assert_audit_clean(&rt, locale);
-    });
+    }
 }

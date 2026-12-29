@@ -129,14 +129,15 @@ fn layout_states(locale: &str) -> Vec<(&'static str, PiluzViewState)> {
     ]
 }
 
-fn assert_inbox_fits(size: (f32, f32), locales: &[&'static str]) {
+fn assert_inbox_fits(size: (f32, f32)) {
     let split = size == SHORT;
-    for locale in locales {
+    let mut rt = sized(view_of(&demo_in(INBOX)), size);
+    for locale in supported_locales() {
         for (state, v) in layout_states(locale) {
             let what = format!("{size:?} {locale} {state}");
             let open = v.conversation.key.is_some();
             let has_query = !v.dm_inbox_search.text.is_empty();
-            let rt = sized(v, size);
+            show(&mut rt, v);
             assert_inside_the_pane(&rt, &what);
             assert_audit_clean(&rt, &what);
             assert_eq!(rt.find("dm-list").is_some(), split || !open, "{what}");
@@ -186,11 +187,13 @@ fn assert_inbox_fits(size: (f32, f32), locales: &[&'static str]) {
     }
 }
 
-fn assert_unread_fits(size: (f32, f32), locales: &[&'static str]) {
-    for locale in locales {
-        let mut v = view_of(&demo_in(ActiveView::Unread));
+fn assert_unread_fits(size: (f32, f32)) {
+    let base = view_of(&demo_in(ActiveView::Unread));
+    let mut rt = sized(base.clone(), size);
+    for locale in supported_locales() {
+        let mut v = base.clone();
         v.set_locale(locale);
-        let rt = sized(v, size);
+        show(&mut rt, v);
         let what = format!("{size:?} {locale}");
         assert_audit_clean(&rt, &what);
         let pane = element(&rt, "panes/conversation").rect;
@@ -201,32 +204,20 @@ fn assert_unread_fits(size: (f32, f32), locales: &[&'static str]) {
     }
 }
 
-/// `f` on every locale, on several threads: one locale takes a second or two.
-fn in_every_locale(f: impl Fn(&[&'static str]) + Sync) {
-    let locales = supported_locales();
-    std::thread::scope(|scope| {
-        for part in locales.chunks(locales.len().div_ceil(6)) {
-            scope.spawn(|| f(part));
-        }
-    });
-}
-
 #[test]
 fn the_split_inbox_fits_in_every_locale() {
-    in_every_locale(|locales| assert_inbox_fits(SHORT, locales));
+    assert_inbox_fits(SHORT);
 }
 
 #[test]
 fn the_inbox_fits_in_a_tiled_window_in_every_locale() {
-    in_every_locale(|locales| assert_inbox_fits(TILED, locales));
+    assert_inbox_fits(TILED);
 }
 
 #[test]
 fn the_unread_view_fits_in_small_windows_in_every_locale() {
-    in_every_locale(|locales| {
-        assert_unread_fits(SHORT, locales);
-        assert_unread_fits(TILED, locales);
-    });
+    assert_unread_fits(SHORT);
+    assert_unread_fits(TILED);
 }
 
 #[test]
@@ -1091,16 +1082,15 @@ fn show_more_passes_its_focus_to_the_first_new_row() {
 #[test]
 fn show_more_fits_in_every_locale() {
     let app = a_hundred_dms();
-    in_every_locale(|locales| {
-        for locale in locales {
-            let mut v = view_of(&app);
-            v.set_locale(locale);
-            v.sync_from_app_state(&app);
-            let rt = sized(v, TALL);
-            assert!(!element(&rt, "dm-inbox-more/text").text_cut, "{locale}");
-            assert_audit_clean(&rt, locale);
-        }
-    });
+    let mut rt = sized(view_of(&app), TALL);
+    for locale in supported_locales() {
+        let mut v = view_of(&app);
+        v.set_locale(locale);
+        v.sync_from_app_state(&app);
+        show(&mut rt, v);
+        assert!(!element(&rt, "dm-inbox-more/text").text_cut, "{locale}");
+        assert_audit_clean(&rt, locale);
+    }
 }
 
 /// Six people, of whom those in `with_dm` have a Direct Message, the last of them the newest.

@@ -9,6 +9,7 @@ Run `scripts/ci-local.sh` before pushing. It runs these checks from `.github/wor
 - YAML parse of `.github/workflows/*.yml` (skipped with a message without PyYAML)
 - `appstreamcli validate --no-net` on the Linux metainfo (skipped with a message without `appstreamcli`)
 - `cargo metadata --locked --format-version 1 >/dev/null`
+- `python3 scripts/check_ci_scope.py`
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`
 - `cargo test --locked --workspace`
@@ -16,9 +17,11 @@ Run `scripts/ci-local.sh` before pushing. It runs these checks from `.github/wor
 - Dependency DAG checks (`zui` must not reach `reqwest`, `tokio`, `rusqlite`, `zsync`, or `zstore`; `zapi` must not reach `rune*` or `rusqlite`)
 - Headless `--snap` checks with `--features scenes`
 
-CI also builds and packages releases and runs on Linux, macOS and Windows, which the script does not. CI runs the tests, except `self_update`, with `cargo nextest` in two shards (`zui` and the rest), each cut into two slices on Linux and Windows, with the overrides in `.config/nextest.toml`; the script uses `cargo test`.
+CI also builds and packages releases and runs on Linux, macOS and Windows, which the script does not. CI runs the tests in two shards. The `zui` shard is one `cargo test --locked -p zui` process, so its tests share the system fonts Rune loads once per process. The other shard runs everything else, except `self_update`, with `cargo nextest` and the overrides in `.config/nextest.toml`, in two slices on Linux and Windows. The script uses `cargo test` for all of it.
 
 Pull requests run Linux only, unless `scope` in `ci.yml` finds platform-specific code or packaging changes, or the pull request has the `ci:all-os` label when it is opened, reopened or pushed to. Pushes to `main` run all three systems. When you add a platform `cfg` to a file, add its path to `platform_path` in that job.
+
+Pull requests test only the crates they change and the crates that depend on those, directly or not. `scope` works this out from its `workspace_graph`. A changed file outside the crates, `tests/`, `docs/`, `site/` and the top-level `*.md` files runs every test, and so does a push to `main`. When you add a crate, a dependency between workspace crates, or a test outside its crate's directory, update `workspace_graph`; `scripts/check_ci_scope.py` fails until it matches `cargo metadata`.
 
 ## Lint rules that break CI
 

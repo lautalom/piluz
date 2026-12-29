@@ -39,6 +39,9 @@ fi
 echo "== lockfile metadata"
 cargo metadata --locked --format-version 1 >/dev/null
 
+echo "== CI scope graph"
+python3 scripts/check_ci_scope.py
+
 echo "== cargo fmt"
 cargo fmt --all -- --check
 

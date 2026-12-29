@@ -6,13 +6,11 @@ use zmodel::{AccountId, ChannelId, ConnectionState, MessageId, UiAction};
 
 use crate::a11y_tests::UPDATE_INSTALLS;
 use crate::all_org_search_tests::searched_view;
-use crate::i18n::Tr;
+use crate::i18n::{Tr, translated_and_english_locales};
 use crate::layout_tests::{SHORT, TILED, element, press, resize, settle, show, sized, within};
 use crate::shortcuts::modifier_name;
 use crate::tests::{frames, runtime, switcher_click};
-use crate::{
-    EmojiPickerTarget, PiluzViewState, UpdateNotice, demo_daily_driver_app_state, supported_locales,
-};
+use crate::{EmojiPickerTarget, PiluzViewState, UpdateNotice, demo_daily_driver_app_state};
 
 type Window = Runtime<PiluzViewState>;
 
@@ -245,8 +243,11 @@ fn the_modifier_is_named_for_the_platform() {
 
 #[test]
 fn a_narrow_status_bar_keeps_the_connection_text_whole_beside_an_update() {
-    let mut rt = sized(PiluzViewState::demo_daily_driver(), TILED);
-    for locale in supported_locales() {
+    let demo = PiluzViewState::demo_daily_driver();
+    let mut rt = sized(demo.clone(), TILED);
+    for locale in translated_and_english_locales() {
+        let mut base = demo.clone();
+        base.set_locale(locale);
         for install in UPDATE_INSTALLS {
             for connection in [
                 ConnectionState::Offline,
@@ -256,8 +257,7 @@ fn a_narrow_status_bar_keeps_the_connection_text_whole_beside_an_update() {
                     retry_in_ms: 30_000,
                 },
             ] {
-                let mut v = PiluzViewState::demo_daily_driver();
-                v.set_locale(locale);
+                let mut v = base.clone();
                 v.status.connection = connection;
                 v.available_update = Some(UpdateNotice {
                     version: "0.2.0".to_owned(),

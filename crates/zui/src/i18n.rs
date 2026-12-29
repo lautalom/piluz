@@ -36,6 +36,26 @@ pub fn supported_locales() -> &'static [&'static str] {
     IDS.get_or_init(|| locales().iter().map(LocaleInfo::id).collect())
 }
 
+/// `en`, and every locale with a message of its own. The others draw the whole UI in English and
+/// differ only in how they format dates, numbers and plurals.
+#[cfg(test)]
+pub(crate) fn translated_and_english_locales() -> &'static [&'static str] {
+    static IDS: OnceLock<Box<[&'static str]>> = OnceLock::new();
+    IDS.get_or_init(|| {
+        let english = Tr::new(DEFAULT_LOCALE);
+        let own_message = |tr: Tr| {
+            KEYS.iter()
+                .map(|name| Key::named(KEYS, name))
+                .any(|key| tr.text(key) != english.text(key))
+        };
+        supported_locales()
+            .iter()
+            .copied()
+            .filter(|id| *id == DEFAULT_LOCALE || own_message(Tr::new(id)))
+            .collect()
+    })
+}
+
 fn same_locale_tag(a: &str, b: &str) -> bool {
     a.len() == b.len()
         && a.bytes().zip(b.bytes()).all(|(x, y)| {

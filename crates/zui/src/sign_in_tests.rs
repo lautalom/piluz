@@ -6,13 +6,14 @@ use zmodel::{
     AccountId, ActiveView, AppState, ConnectionState, ConversationKey, MessageId, UserId,
 };
 
+use crate::i18n::translated_and_english_locales;
 use crate::layout_tests::{
     SHORT, TILED, assert_audit_clean, element, press, settle, show, sized, type_text,
 };
 use crate::state::{display_realm_for_input, has_web_scheme};
 use crate::{
     PendingSsoCheck, PiluzViewState, SignInPrompt, SignInReason, demo_dm_inbox_app_state,
-    normalize_server_url, supported_locales,
+    normalize_server_url,
 };
 
 type Window = Runtime<PiluzViewState>;
@@ -206,12 +207,14 @@ fn the_status_and_the_banner_fit_in_every_locale() {
         let state = signed_out(ActiveView::CombinedFeed, REASONS[0].0);
         (size, sized(state, size))
     });
-    for locale in supported_locales() {
+    let app = offline_app(ActiveView::CombinedFeed);
+    let banners = REASONS.map(|(reason, _)| signed_out(ActiveView::CombinedFeed, reason));
+    for locale in translated_and_english_locales() {
         for (size, rt) in &mut windows {
-            for (reason, _) in REASONS {
-                let mut v = signed_out(ActiveView::CombinedFeed, reason);
+            for banner in &banners {
+                let mut v = banner.clone();
                 v.set_locale(locale);
-                v.sync_from_app_state(&offline_app(ActiveView::CombinedFeed));
+                v.sync_from_app_state(&app);
                 show(rt, v);
                 assert!(
                     !element(rt, "signed-out/text").text_cut,
