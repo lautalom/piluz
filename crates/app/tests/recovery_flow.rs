@@ -491,9 +491,14 @@ fn refused_flag_and_visibility_changes_are_undone() {
     let refused =
         |host: &mut AppHost, path: &str, action: UiAction, changed: fn(&AppHost) -> bool| {
             assert!(!changed(host), "{path}: changed before the action");
-            bench.server.push_fault_for(path, Fault::Status(400));
+            bench.server.push_fault_for(path, Fault::HeldStatus(400));
             act(host, action);
             assert!(changed(host), "{path}: the change shows at once");
+            wait(host, "the held request", |_| {
+                bench.server.pending_faults() == 0
+            });
+            assert!(changed(host), "{path}: the change stays until the answer");
+            bench.server.end_running_delays();
             wait(host, path, |h| active(h).write_error.is_some());
             assert!(!changed(host), "{path}: the refused change stayed");
             act(host, UiAction::DismissWriteError);

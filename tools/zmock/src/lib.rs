@@ -64,12 +64,17 @@ pub enum Fault {
     LoseAnswer,
     /// Answer with this status and a Zulip-style JSON error body.
     Status(u16),
+    HeldStatus(u16),
     /// Answer with this status and an HTML body, as a reverse proxy in front of Zulip would.
     GatewayStatus(u16),
     /// Answer 302 with this `Location`, as a proxy does to show a maintenance or sign-in page.
-    Redirect { location: String },
+    Redirect {
+        location: String,
+    },
     /// Answer 429 with a `Retry-After` header and a `retry-after` body field.
-    RateLimit { retry_after_secs: u64 },
+    RateLimit {
+        retry_after_secs: u64,
+    },
     /// Wait, then handle the request normally.
     Delay(Duration),
     /// Answer the next `GET /events` with HTTP 400 `BAD_EVENT_QUEUE_ID`, whatever the queue.
