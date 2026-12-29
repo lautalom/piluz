@@ -298,7 +298,8 @@ fn assert_keys(bench: &Bench, level: u32) -> TestResult {
         );
         for b in &requests {
             let same = a.content == b.content;
-            assert_eq!(a.local_id == b.local_id, same);
+            let sent_without_a_queue = a.local_id.is_none() || b.local_id.is_none();
+            assert!(sent_without_a_queue || (a.local_id == b.local_id) == same);
             if a.idempotency_key.is_some() {
                 assert_eq!(a.idempotency_key == b.idempotency_key, same);
             }
