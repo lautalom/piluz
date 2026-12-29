@@ -27,6 +27,7 @@ COMPOSER = {"role": "textbox", "label": "Message"}
 TOPIC_NAME = {"role": "textbox", "label": "Topic name"}
 EDIT_BOX = {"role": "textbox", "label": "Edit message"}
 HELP = {"role": "dialog", "label": "Keyboard shortcuts"}
+SETTINGS = {"role": "dialog", "label": "Settings"}
 SUPPORTED_SMALL_WINDOWS = ((941, 508), (461, 508))
 CONNECTION_TROUBLE = {"key": "status-bar"}
 QUEUED_OFFLINE = "Queued (offline)"
@@ -473,7 +474,7 @@ def composer_text(state):
 def check_signin(state):
     sign_in(state)
     wait_for(state, {"key": "heading", "within": "conversation-header", "label": "#general"}, 10)
-    wait_for(state, {"role": "button", "label": "Mock Friend"}, 10)
+    wait_for(state, {"role": "button", "label": "Mock Friend", "within": "sidebar-lists"}, 10)
     snap(state, "check-signin")
     return f"signed in to {ORGANIZATION}; #general and Mock Friend are listed"
 
@@ -676,6 +677,21 @@ def check_help(state):
     expect(find(state, HELP).get("matched"), "Shift+Q closed the shortcuts help")
     press(state, "Escape")
     wait_gone(state, HELP)
+    open_help(state)
+    press(state, ",", cmd=True)
+    wait_for(state, SETTINGS, 5)
+    wait_gone(state, HELP)
+    press(state, "Escape")
+    wait_gone(state, SETTINGS)
+    tap(state, COMPOSER)
+    before = composer_text(state)
+    press(state, ",", cmd=True)
+    wait_for(state, SETTINGS, 5)
+    snap(state, "check-help-settings-chord")
+    press(state, "Escape")
+    wait_gone(state, SETTINGS)
+    expect(composer_text(state) == before, "the Settings chord typed into the composer")
+    tap(state, {"key": "heading", "within": "conversation-header"})
     try:
         for width, height in SUPPORTED_SMALL_WINDOWS:
             rpc(state, "window.resize", {"width": width, "height": height})
@@ -688,7 +704,65 @@ def check_help(state):
                    f"rect {[x, y, card_width, card_height]}")
     finally:
         rpc(state, "window.resize", {"width": 1024, "height": 680})
-    return "opens with ?, closes four ways, Shift+Q keeps it, fits 941x508 and 461x508"
+    return "opens with ?, closes four ways, Shift+Q keeps it, fits 941x508 and 461x508; the Settings chord works"
+
+
+def check_quick_keys(state):
+    open_welcome(state)
+    snap(state, "check-quick-keys-new-messages")
+    text = f"quick keys {time.strftime('%H%M%S')}"
+    fill(state, COMPOSER, text)
+    press(state, "Enter", cmd=True)
+    wait_for(state, {"within": "messages", "text": text}, 10)
+    press(state, "Up")
+    wait_for(state, EDIT_BOX, 5)
+    snap(state, "check-quick-keys-edit-last")
+    press(state, "Escape")
+    wait_gone(state, EDIT_BOX)
+
+    tap(state, {"key": "heading", "within": "conversation-header"})
+    press(state, "k")
+    press(state, "s")
+
+    def starred():
+        answer = server_get(
+            state, "/api/v1/messages?anchor=newest&num_before=20&num_after=0&narrow=%5B%5D")
+        return [m["id"] for m in answer["messages"] if "starred" in m["flags"]]
+
+    deadline = time.monotonic() + 5
+    while not starred():
+        expect(time.monotonic() < deadline, "the server has no starred message after s")
+        time.sleep(0.2)
+    press(state, "+")
+    wait_for(state, {"key": "emoji-picker"}, 5)
+    snap(state, "check-quick-keys-react")
+    press(state, "Escape")
+    wait_gone(state, {"key": "emoji-picker"})
+
+    width = must_find(state, {"key": "open-settings"})["rect"][2]
+    press(state, "=", cmd=True)
+    time.sleep(0.5)
+    larger = must_find(state, {"key": "open-settings"})["rect"][2]
+    press(state, "0", cmd=True)
+    time.sleep(0.5)
+    reset = must_find(state, {"key": "open-settings"})["rect"][2]
+    expect(larger > width and abs(reset - width) < 0.1,
+           f"the font size chords drew {width}, {larger}, {reset}")
+
+    press(state, "k", cmd=True)
+    wait_for(state, {"key": "forward-search"}, 5)
+    type_text(state, "Mock Friend")
+    wait_for(state, {"key": "forward-to-0", "label": "Mock Friend"}, 5)
+    snap(state, "check-quick-keys-jump")
+    press(state, "Enter")
+    wait_gone(state, {"key": "forward-search"})
+    direct_message = {"role": "heading", "label": "Mock Friend"}
+    wait_for(state, direct_message, 5)
+    open_welcome(state)
+    tap(state, {"key": "sender", "role": "button", "label": "Mock Friend", "nth": 0})
+    wait_for(state, direct_message, 5)
+    open_welcome(state)
+    return "edit last, star, react, font size and jump work by key, and a sender opens their messages"
 
 
 def check_settings(_state):
@@ -766,6 +840,7 @@ def check_offline(state):
 
 CHECKS = {"settings": check_settings, "signin": check_signin, "send": check_send, "edit": check_edit,
           "message-menu": check_message_menu, "new-topic": check_new_topic, "help": check_help,
+          "quick-keys": check_quick_keys,
           "offline": check_offline}
 
 

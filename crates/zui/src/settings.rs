@@ -15,7 +15,7 @@ use crate::i18n::{Tr, t};
 use crate::icons::{CHECK, CHEVRON_DOWN};
 use crate::menu::{focus_step, menu_step, menu_text_item};
 use crate::profile::picture;
-use crate::shortcuts::{handle_global_chord, layer_key};
+use crate::shortcuts::{handle_global_chord, layer_key, settings_chord};
 use crate::state::{
     FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP, HasViewState, PiluzViewState,
     UpdateCheck, UpdateFrequency, UrlSchemeAction,
@@ -104,28 +104,15 @@ impl SettingsSection {
 
 /// The translated locales with the name each language has for itself, in that order.
 pub(crate) const LANGUAGES: &[(&str, &str)] = &[
-    ("de", "Deutsch"),
     ("en", "English"),
     ("es", "Español"),
-    ("fr", "Français"),
-    ("it", "Italiano"),
-    ("nl", "Nederlands"),
-    ("pl", "Polski"),
-    ("pt", "Português"),
-    ("vi", "Tiếng Việt"),
-    ("tr", "Türkçe"),
-    ("el", "Ελληνικά"),
-    ("ru", "Русский"),
-    ("uk", "Українська"),
     ("he", "עברית"),
     ("ar", "العربية"),
-    ("hi", "हिन्दी"),
-    ("th", "ไทย"),
-    ("ko", "한국어"),
-    ("ja", "日本語"),
-    ("zh-Hans", "中文（简体）"),
-    ("zh-Hant", "中文（繁體）"),
 ];
+
+pub fn offers_language(id: &str) -> bool {
+    LANGUAGES.iter().any(|(offered, _)| *offered == id)
+}
 
 static BELL: Icon = Icon {
     name: "piluz-bell",
@@ -179,9 +166,12 @@ impl PiluzViewState {
             .push(SettingsChange::UpdateFrequency(frequency));
     }
 
-    fn choose_font_size(&mut self, percent: u16) {
+    pub(crate) fn choose_font_size(&mut self, percent: u16) {
         let clamped = percent.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
         let choice = (clamped != FONT_SIZE_DEFAULT).then_some(clamped);
+        if choice == self.font_size_percent {
+            return;
+        }
         self.font_size_percent = choice;
         self.pending_settings.push(SettingsChange::FontSize(choice));
     }
@@ -266,25 +256,22 @@ pub(crate) fn notifications_button<S: HasViewState>(p: &Palette, v: &PiluzViewSt
 
 /// Opens Settings.
 pub(crate) fn settings_button<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
-    let shown = t!(v.tr(), "settings.title");
+    let tr = v.tr();
+    let shown = t!(tr, "settings.title");
+    let help = format!("{shown} ({})", settings_chord(tr));
     let ink = p.text_muted;
     icon_button(
         p,
         "open-settings",
         shown,
-        shown,
+        &help,
         &SLIDERS,
         ink,
         HEADER_BUTTON,
     )
     .radius(6.0)
     .checked(v.show_settings)
-    .on_press(|s: &mut S| {
-        let v = s.view_state_mut();
-        v.emoji_picker = None;
-        v.close_dialogs();
-        v.show_settings = true;
-    })
+    .on_press(|s: &mut S| s.view_state_mut().open_settings())
 }
 
 /// A titled part of the dialog.

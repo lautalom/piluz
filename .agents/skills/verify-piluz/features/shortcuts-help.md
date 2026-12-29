@@ -9,6 +9,8 @@ A user presses `?` to see the keyboard shortcuts in an overlay, and closes it wi
 - `help-close-escape` (check `help`) closes it with Escape.
 - `help-close-button` (check `help`) closes it with the `Close shortcuts` button.
 - `help-shift-q` (check `help`) stays open on Shift+Q.
+- `help-settings-chord` (check `help`) opens Settings with Cmd+, (Ctrl+, off macOS) over the help and from the composer, and types nothing.
+- `quick-keys` (check `quick-keys`) edits the last message with the up arrow, stars and reacts with `s` and `+`, changes the font size, and goes to a Conversation with Cmd+K.
 - `help-fits` (check `help`) keeps the card inside 941x508 and 461x508 windows.
 - `help-scroll` (judge) in a short window, the rows scroll under a header that stays, and the last row can be reached. Criterion: in `check-help-941x508.png` the header and Close button are fully visible and no row is cut by the card's edge without a scrollable rest.
 

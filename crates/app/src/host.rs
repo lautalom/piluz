@@ -5571,14 +5571,14 @@ mod tests {
     #[test]
     fn notification_replies_are_labelled_in_the_language_of_the_app() {
         let (mut host, notifier, id) = notify_host();
-        host.view.set_locale("de");
+        host.view.set_locale("es");
         host.run_effects(vec![Effect::Notify {
             account: id,
             conversation: ConversationKey::channel_topic(ChannelId(5), ""),
             message_id: MessageId(9),
         }]);
         let label = notifier.sent().pop().and_then(|r| r.reply_label);
-        assert_eq!(label.as_deref(), Some("Antworten"));
+        assert_eq!(label.as_deref(), Some("Responder"));
     }
 
     #[test]

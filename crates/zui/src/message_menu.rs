@@ -242,7 +242,10 @@ fn press<S: HasViewState>(id: MessageId, key: &'static str) -> impl Fn(&mut S, &
         match key {
             ADD_REACTION => react_to(v, id, tx),
             FORWARD => forward::open(v, &m, tx),
-            MARK_UNREAD => v.pending_actions.push(UiAction::MarkUnreadFrom(id)),
+            MARK_UNREAD => {
+                v.start_new_messages_at(Some(id));
+                v.pending_actions.push(UiAction::MarkUnreadFrom(id));
+            }
             COPY_LINK => tx.copy(v.message_link(&m)),
             COPY_TEXT => tx.copy(m.body.plain_text()),
             TOGGLE_STAR => v.pending_actions.push(UiAction::ToggleStar(id)),

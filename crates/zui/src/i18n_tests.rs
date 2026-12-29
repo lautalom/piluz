@@ -15,23 +15,6 @@ const TRANSLATED: &[(&str, &str)] = &[
     ("ar", include_str!("../i18n/app/ar.json")),
     ("he", include_str!("../i18n/app/he.json")),
     ("es", include_str!("../i18n/app/es.json")),
-    ("fr", include_str!("../i18n/app/fr.json")),
-    ("de", include_str!("../i18n/app/de.json")),
-    ("pt", include_str!("../i18n/app/pt.json")),
-    ("ja", include_str!("../i18n/app/ja.json")),
-    ("zh-Hans", include_str!("../i18n/app/zh-Hans.json")),
-    ("zh-Hant", include_str!("../i18n/app/zh-Hant.json")),
-    ("ko", include_str!("../i18n/app/ko.json")),
-    ("ru", include_str!("../i18n/app/ru.json")),
-    ("uk", include_str!("../i18n/app/uk.json")),
-    ("pl", include_str!("../i18n/app/pl.json")),
-    ("it", include_str!("../i18n/app/it.json")),
-    ("nl", include_str!("../i18n/app/nl.json")),
-    ("tr", include_str!("../i18n/app/tr.json")),
-    ("hi", include_str!("../i18n/app/hi.json")),
-    ("el", include_str!("../i18n/app/el.json")),
-    ("th", include_str!("../i18n/app/th.json")),
-    ("vi", include_str!("../i18n/app/vi.json")),
 ];
 
 fn langs(tags: &[&str]) -> Vec<String> {
@@ -111,11 +94,11 @@ fn plurals_follow_each_locale() {
     assert_eq!(status("en", 1), "1 vote");
     assert_eq!(status("en", 2), "2 votes");
     assert_eq!(status("en", 1234), "1,234 votes");
-    assert_eq!(status("ru", 1), "1 голос");
-    assert_eq!(status("ru", 3), "3 голоса");
-    assert_eq!(status("ru", 5), "5 голосов");
-    assert_eq!(status("pl", 2), "2 głosy");
-    assert_eq!(status("pl", 5), "5 głosów");
+    assert_eq!(status("es", 1), "1 voto");
+    assert_eq!(status("es", 2), "2 votos");
+    assert_eq!(status("ar", 3), "3 أصوات");
+    assert_eq!(status("ar", 11), "11 صوتًا");
+    assert_eq!(status("he", 2), "שני קולות");
     assert!(status("ar", 2).contains("صوتان"), "{}", status("ar", 2));
 }
 
@@ -193,8 +176,8 @@ fn status_label_has_a_localized_variant() {
     assert_eq!(status.label(), "Reconnecting in 5 s");
     assert_eq!(status.label_in("en"), status.label());
     assert_eq!(status.label_in("unknown"), status.label());
-    assert_ne!(status.label_in("de"), status.label());
-    assert!(status.label_in("de").contains('5'));
+    assert_ne!(status.label_in("es"), status.label());
+    assert!(status.label_in("es").contains('5'));
 }
 
 /// The text of the live element whose key path ends with `suffix`.
@@ -242,18 +225,11 @@ fn translated_strings_appear_in_the_window() {
         "{channels:?}"
     );
 
-    let mut ja = PiluzViewState::demo_daily_driver();
-    ja.set_locale("ja");
-    let rt = runtime(ja);
-    let inbox = text_of(&rt, "view-inbox/name");
-    assert!(in_script(&inbox, '\u{3040}'..='\u{9fff}'), "{inbox:?}");
-
-    let mut zh = PiluzViewState::from_app_state(&AppState::default());
-    zh.open_login_if_empty();
-    zh.set_locale("zh-Hans");
-    let rt = runtime(zh);
-    let title = text_of(&rt, "intro/title");
-    assert!(in_script(&title, '\u{4e00}'..='\u{9fff}'), "{title:?}");
+    let mut es = PiluzViewState::from_app_state(&AppState::default());
+    es.open_login_if_empty();
+    es.set_locale("es");
+    let title = text_of(&runtime(es), "intro/title");
+    assert_eq!(title, "Añadir una organización");
 }
 
 /// The left edges of the sidebar and the Conversation pane.
@@ -324,31 +300,29 @@ fn all_texts(rt: &Runtime<PiluzViewState>) -> Vec<String> {
 #[test]
 fn shortcut_keys_and_autocomplete_details_are_translated() {
     let mut v = PiluzViewState::demo_daily_driver();
-    v.set_locale("de");
+    v.set_locale("es");
     v.show_shortcuts_help = true;
     let texts = all_texts(&runtime(v));
     let org_chord = if cfg!(target_os = "macos") {
         "Cmd+1 … Cmd+9"
     } else {
-        "Strg+1 … Strg+9"
+        "Ctrl+1 … Ctrl+9"
     };
-    for want in [org_chord, "Umschalt+M"] {
+    for want in [org_chord, "Mayús+M"] {
         assert!(texts.iter().any(|t| t == want), "{want:?} in {texts:?}");
     }
-    assert!(!texts.iter().any(|t| t.contains("Ctrl+1")), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == "Shift+M"), "{texts:?}");
 
     // `@a` offers the `all` wildcard; its detail line follows the locale.
     let mut v = PiluzViewState::demo_write();
-    v.set_locale("fr");
+    v.set_locale("es");
     v.composer.body.replace_text("@al");
     let end = v.composer.body.text.len();
     v.composer.body.set_caret(end);
     v.refresh_autocomplete();
     let texts = all_texts(&runtime(v));
     assert!(
-        texts
-            .iter()
-            .any(|t| t == "Notifier tout le monde dans le canal"),
+        texts.iter().any(|t| t == "Avisar a todos en el canal"),
         "{texts:?}"
     );
     assert!(

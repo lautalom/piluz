@@ -1106,7 +1106,7 @@ fn settings_offer_every_translated_language_once() {
         .collect();
     translated.sort_unstable();
     assert_eq!(offered, translated);
-    assert_eq!(offered.len(), 21);
+    assert_eq!(offered, ["ar", "en", "es", "he"]);
 }
 
 #[test]
@@ -1336,7 +1336,7 @@ fn settings_fit_in_every_locale() {
                 (SettingsSection::Account, "settings-allow-links"),
                 (SettingsSection::Messages, "settings-editing/keys"),
                 (SettingsSection::Notifications, "settings-mute"),
-                (SettingsSection::Language, "language-zh-Hant"),
+                (SettingsSection::Language, "language-ar"),
                 (SettingsSection::About, "settings-shortcuts"),
             ] {
                 let what = format!("{size:?} {locale} {section:?}");

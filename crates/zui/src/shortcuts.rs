@@ -18,16 +18,22 @@
 //!   or `j` into a text field, or while an edit box is still loading, never fires them.
 
 use rune::{Key, KeyEvent, Tx};
-use zmodel::{ActiveView, ConversationKey, UiAction, VisibilityPolicy};
+use zmodel::{ActiveView, ConversationKey, MessageId, UiAction, VisibilityPolicy};
 
 use crate::channel_browser::cancel_leave;
 use crate::channel_list::escape_channel_filter;
-use crate::composer::{ComposerMode, autocomplete_key, close_emoji_picker};
+use crate::composer::{ComposerMode, autocomplete_key, close_emoji_picker, focus_body};
 use crate::dm_inbox::DM_INBOX_SEARCH;
+use crate::forward;
 use crate::i18n::{KEYS, Tr, t};
+use crate::message_menu::react_to;
 use crate::org_switcher::toggle_org_switcher;
-use crate::state::{HasViewState, PiluzViewState};
-use crate::view::cancel_remove;
+use crate::state::{
+    FONT_SIZE_DEFAULT, FONT_SIZE_STEP, HasViewState, MESSAGE_LIST, MessageRow, PiluzViewState,
+};
+use crate::view::{cancel_remove, go_to_conversation};
+
+const SETTINGS_KEY: &str = ",";
 
 /// Key of the search field in the Conversation pane header.
 pub(crate) const SEARCH_INPUT: &str = "search-input";
@@ -43,6 +49,7 @@ pub(crate) enum ShortcutKeys {
     OrgChord,
     /// `Ctrl+Shift+O / o`, with the localized names of Ctrl and Shift.
     Switcher,
+    Command(&'static str),
     /// The localized name of Enter.
     Enter,
     /// `Ctrl+Enter`, with the localized names of Ctrl and Enter.
@@ -53,6 +60,7 @@ pub(crate) enum ShortcutKeys {
     CloseHelp,
     /// A letter, then the localized name of an arrow key.
     LetterOr(&'static str, ArrowKey),
+    Arrow(ArrowKey),
     Escape,
 }
 
@@ -73,12 +81,28 @@ pub(crate) const SHORTCUTS: &[(ShortcutKeys, rune_i18n::Key)] = &[
         rune_i18n::Key::named(KEYS, "shortcut.org_switcher"),
     ),
     (
+        ShortcutKeys::Command("K"),
+        rune_i18n::Key::named(KEYS, "jump.title"),
+    ),
+    (
+        ShortcutKeys::Command(SETTINGS_KEY),
+        rune_i18n::Key::named(KEYS, "settings.title"),
+    ),
+    (
+        ShortcutKeys::Command("= / - / 0"),
+        rune_i18n::Key::named(KEYS, "settings.font_size"),
+    ),
+    (
         ShortcutKeys::Literal("i"),
         rune_i18n::Key::named(KEYS, "shortcut.inbox"),
     ),
     (
         ShortcutKeys::Literal("u"),
         rune_i18n::Key::named(KEYS, "shortcut.unread"),
+    ),
+    (
+        ShortcutKeys::Literal("n"),
+        rune_i18n::Key::named(KEYS, "shortcut.next_unread"),
     ),
     (
         ShortcutKeys::Literal("a"),
@@ -107,6 +131,26 @@ pub(crate) const SHORTCUTS: &[(ShortcutKeys, rune_i18n::Key)] = &[
     (
         ShortcutKeys::Literal("r"),
         rune_i18n::Key::named(KEYS, "shortcut.reply"),
+    ),
+    (
+        ShortcutKeys::Literal(">"),
+        rune_i18n::Key::named(KEYS, "message.quote_label"),
+    ),
+    (
+        ShortcutKeys::Literal("+"),
+        rune_i18n::Key::named(KEYS, "message.react"),
+    ),
+    (
+        ShortcutKeys::Literal("s"),
+        rune_i18n::Key::named(KEYS, "message.star"),
+    ),
+    (
+        ShortcutKeys::Literal("e"),
+        rune_i18n::Key::named(KEYS, "message.edit_label"),
+    ),
+    (
+        ShortcutKeys::Arrow(ArrowKey::Up),
+        rune_i18n::Key::named(KEYS, "shortcut.edit_last"),
     ),
     (
         ShortcutKeys::Literal("c"),
@@ -153,6 +197,33 @@ pub(crate) fn account_chord(ev: &KeyEvent) -> Option<usize> {
 /// `Cmd/Ctrl+Shift+O`, which shows or hides the Organization switcher.
 pub(crate) fn is_switcher_chord(ev: &KeyEvent) -> bool {
     ev.is_command('o') && ev.mods.shift && !ev.mods.alt
+}
+
+fn font_size_chord(v: &PiluzViewState, ev: &KeyEvent) -> Option<u16> {
+    if ev.mods.alt {
+        return None;
+    }
+    let current = v.font_size_percent.unwrap_or(FONT_SIZE_DEFAULT);
+    if ev.is_command('=') || ev.is_command('+') {
+        Some(current.saturating_add(FONT_SIZE_STEP))
+    } else if ev.is_command('-') {
+        Some(current.saturating_sub(FONT_SIZE_STEP))
+    } else {
+        ev.is_command('0').then_some(FONT_SIZE_DEFAULT)
+    }
+}
+
+pub(crate) fn settings_chord(tr: Tr) -> String {
+    command_chord(tr, SETTINGS_KEY)
+}
+
+pub(crate) fn command_chord(tr: Tr, key: &str) -> String {
+    t!(
+        tr,
+        "key.ctrl_n",
+        modifier = modifier_name(tr, cfg!(target_os = "macos")),
+        n = key
+    )
 }
 
 pub(crate) fn select_account(v: &mut PiluzViewState, index: usize) -> bool {
@@ -290,6 +361,18 @@ pub(crate) fn handle_global_chord(
         toggle_org_switcher(v, tx, true);
         return Some(true);
     }
+    let plain_command = !(ev.mods.alt || ev.mods.shift);
+    if plain_command && ev.is_command(',') {
+        v.open_settings();
+        return Some(true);
+    }
+    if plain_command && ev.is_command('k') {
+        return Some(forward::open_jump(v, tx));
+    }
+    if let Some(percent) = font_size_chord(v, ev) {
+        v.choose_font_size(percent);
+        return Some(true);
+    }
     None
 }
 
@@ -302,7 +385,99 @@ pub(crate) fn preview_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx
     if ev.key == Key::Escape && !has_command_mods(ev) && escape(v, tx) {
         return true;
     }
-    autocomplete_key(v, ev)
+    autocomplete_key(v, ev) || (ev.key == Key::Up && edit_last_message(v, ev, tx))
+}
+
+fn edit_last_message(v: &mut PiluzViewState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let in_empty_reply = v.composer.body.focused
+        && v.composer.body.text.is_empty()
+        && matches!(v.composer.mode, Some(ComposerMode::Reply(_)));
+    if has_command_mods(ev)
+        || ev.mods.shift
+        || !in_empty_reply
+        || v.emoji_picker.is_some()
+        || v.edit_box_shown()
+        || v.conversation.detached
+    {
+        return false;
+    }
+    let own = |m: &&MessageRow| m.is_mine && !m.is_foreign();
+    let Some(last) = v.conversation.messages.iter().rev().find(own) else {
+        return false;
+    };
+    let id = last.id;
+    scroll_to_message(last, tx);
+    begin_edit(v, id, tx);
+    true
+}
+
+pub(crate) fn begin_edit(v: &mut PiluzViewState, id: MessageId, tx: &mut Tx) {
+    v.pending_actions.push(UiAction::BeginEditMessage(id));
+    // Any key pressed while the text loads drops this request, so `app` asks again when
+    // `take_focus_edit_input` says the box has opened.
+    tx.focus_when_shown(EDIT_INPUT, false);
+}
+
+fn move_selection(v: &mut PiluzViewState, delta: isize, tx: &mut Tx) {
+    v.move_message_selection(delta);
+    let messages = &v.conversation.messages;
+    match v.selected_message_index {
+        Some(i) if i + 1 == messages.len() => tx.scroll_to_bottom(MESSAGE_LIST),
+        Some(i) => {
+            if let Some(m) = messages.get(i) {
+                scroll_to_message(m, tx);
+            }
+        }
+        None => {}
+    }
+}
+
+fn scroll_to_message(m: &MessageRow, tx: &mut Tx) {
+    tx.release_stick_bottom(MESSAGE_LIST);
+    tx.scroll_into_view_in(MESSAGE_LIST, m.list_key());
+}
+
+fn act_on_selected_message(v: &mut PiluzViewState, key: &str, tx: &mut Tx) -> bool {
+    if v.sidebar_covers_conversation() {
+        return false;
+    }
+    let selected = v.selected_message_index;
+    let Some(m) = selected
+        .and_then(|i| v.conversation.messages.get(i))
+        .filter(|m| !m.is_foreign())
+    else {
+        return false;
+    };
+    let (id, is_mine) = (m.id, m.is_mine);
+    match key {
+        "s" => v.pending_actions.push(UiAction::ToggleStar(id)),
+        "e" if is_mine => begin_edit(v, id, tx),
+        "+" => react_to(v, id, tx),
+        ">" if v.quote_message(id) => focus_body(tx),
+        _ => return false,
+    }
+    true
+}
+
+fn open_next_unread(v: &mut PiluzViewState) {
+    let open = v.conversation.key.as_ref();
+    let at = v
+        .unread_rows
+        .iter()
+        .position(|row| Some(&row.conversation) == open);
+    let after_open = at.map_or(0, |i| i + 1);
+    let next = v
+        .unread_rows
+        .iter()
+        .cycle()
+        .skip(after_open)
+        .take(v.unread_rows.len())
+        .map(|row| &row.conversation)
+        .find(|key| Some(*key) != open)
+        .cloned();
+    if let Some(key) = next {
+        go_to_conversation(v, key);
+    }
 }
 
 pub(crate) fn has_command_mods(ev: &KeyEvent) -> bool {
@@ -338,8 +513,8 @@ pub(crate) fn layer_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) 
         return false;
     }
     match &ev.key {
-        Key::Down if !ev.mods.shift => v.move_message_selection(1),
-        Key::Up if !ev.mods.shift => v.move_message_selection(-1),
+        Key::Down if !ev.mods.shift => move_selection(v, 1, tx),
+        Key::Up if !ev.mods.shift => move_selection(v, -1, tx),
         Key::Text(t) => return single_key(v, t, ev.mods.shift, tx),
         _ => return false,
     }
@@ -356,8 +531,10 @@ fn single_key(v: &mut PiluzViewState, key: &str, shift: bool, tx: &mut Tx) -> bo
         "/" if matches!(v.active_view, Some(ActiveView::Inbox { .. })) => search_dm_inbox(v, tx),
         "/" if uncover_conversation(v) => tx.focus_when_shown(SEARCH_INPUT, true),
         "/" => tx.focus(SEARCH_INPUT, true),
-        "j" => v.move_message_selection(1),
-        "k" => v.move_message_selection(-1),
+        "j" => move_selection(v, 1, tx),
+        "k" => move_selection(v, -1, tx),
+        "n" => open_next_unread(v),
+        "s" | "e" | "+" | ">" => return act_on_selected_message(v, key, tx),
         "r" => reply(v, tx),
         "c" => return new_topic(v, tx),
         // With Caps Lock on, `m` alone arrives as `M` too.

@@ -10,7 +10,9 @@ use crate::brand;
 use crate::i18n::t;
 use crate::icons::{CHECK, CHEVRON_DOWN, NEW_WINDOW};
 use crate::menu::{focus_step_from, menu_item, menu_step, menu_text_item};
-use crate::shortcuts::{account_chord, is_switcher_chord, modifier_name, select_account};
+use crate::shortcuts::{
+    account_chord, handle_global_chord, is_switcher_chord, modifier_name, select_account,
+};
 use crate::state::{HasViewState, OrgRailItem, PiluzViewState};
 use crate::theme::{BODY, HEADING, Palette, SMALL};
 use crate::view::{badge_count, with_unread};
@@ -287,6 +289,9 @@ fn switcher_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool 
     if is_switcher_chord(ev) || plain_o || ev.key == rune::Key::Escape {
         close(v, tx);
         return true;
+    }
+    if let Some(handled) = handle_global_chord(v, ev, tx) {
+        return handled;
     }
     let Some(delta) = menu_step(ev) else {
         return false;
