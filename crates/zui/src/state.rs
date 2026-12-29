@@ -1846,6 +1846,10 @@ impl PiluzViewState {
         t!(self.tr(), "notification.reply_failed")
     }
 
+    pub fn notification_draft_received(&self) -> &'static str {
+        t!(self.tr(), "notification.draft_received")
+    }
+
     pub(crate) fn tr(&self) -> Tr {
         if self.tr_cached.matches(&self.locale) {
             self.tr_cached

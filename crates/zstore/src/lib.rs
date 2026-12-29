@@ -11,6 +11,7 @@
 //! creates is 0700 too. One that was already there keeps its mode until Piluz opens it with
 //! `accounts.json`, `accounts/`, or `media/` in it.
 
+mod incoming;
 mod index;
 mod media;
 mod outbox;
@@ -30,6 +31,10 @@ use zmodel::{
     VisibilityPolicy,
 };
 
+pub use incoming::{
+    IncomingDraft, incoming_draft_files, leave_incoming_draft, read_incoming_draft,
+    remove_incoming_drafts_of, set_aside_incoming_draft,
+};
 pub use index::{AccountIndex, AccountIndexEntry};
 pub use media::{DEFAULT_MEDIA_CAPACITY_BYTES, MediaCache};
 pub use outbox::{OUTBOX_SCHEMA_VERSION, OutboxStore};

@@ -51,6 +51,7 @@ Each feature file starts with an H1 title and one paragraph on the user-visible 
 - [Start a new Topic](./new-topic.md) covers the Channel menu entry, the first message, and the Topic opening once it is sent.
 - [Shortcuts help](./shortcuts-help.md) covers opening the overlay with `?` and closing it with `q`, Escape and the Close button.
 - [Saved settings](./settings-file.md) covers a `settings.json` with one invalid value.
+- [Drafts from an AI agent](./agent-drafts.md) covers a Draft that an MCP client leaves with `piluz --mcp`.
 - [Write offline](./offline-send.md) covers messages submitted without a connection: the queue, Cancel, and delivery after the reconnect.
 
 ## Verified elsewhere

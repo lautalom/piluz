@@ -351,5 +351,6 @@
   "login.sso_cancel": "Cancel browser sign-in",
   "login.api_key_title": "Or sign in with an API key",
   "notification.reply": "Reply",
+  "notification.draft_received": "A draft from an AI agent is waiting for you to review and send.",
   "notification.reply_failed": "Your reply could not be sent."
 }

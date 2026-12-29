@@ -33,6 +33,7 @@ CONNECTION_TROUBLE = {"key": "status-bar"}
 QUEUED_OFFLINE = "Queued (offline)"
 WAIT_FOR_OFFLINE_SECONDS = 20
 WAIT_FOR_DELIVERY_SECONDS = 90
+WAIT_FOR_CACHE_SECONDS = 10
 
 
 class InspectError(Exception):
@@ -838,9 +839,49 @@ def check_offline(state):
             "was marked in the sidebar, and after the reconnect the server holds each once, in order")
 
 
+def ask_mcp(state, tool, **arguments):
+    version = {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": tool, "arguments": arguments, "_meta": version}}
+    answer = subprocess.run(
+        [str(PILUZ), "--mcp"], input=json.dumps(request) + "\n", capture_output=True, text=True,
+        env=dict(os.environ, PILUZ_DATA_DIR=str(Path(state["run_dir"]) / "data")), timeout=20)
+    result = json.loads(answer.stdout)["result"]
+    text = result["content"][0]["text"]
+    expect(not result["isError"], f"{tool} failed: {text}")
+    return text
+
+
+def check_agent_draft(state):
+    text = f"verify agent draft {time.strftime('%H%M%S')}"
+    open_welcome(state)
+    fill(state, COMPOSER, "typed first")
+    links, deadline = [], time.monotonic() + WAIT_FOR_CACHE_SECONDS
+    while not links and time.monotonic() < deadline:
+        found = json.loads(ask_mcp(state, "find_conversations", query="general welcome"))
+        links = [one["conversation"] for one in found["conversations"]]
+    expect(len(links) == 1, f"find_conversations returned {found}")
+    ask_mcp(state, "save_draft", conversation=links[0], text=text)
+    both = f"typed first\n\n{text}"
+    deadline = time.monotonic() + 10
+    while composer_text(state) != both and time.monotonic() < deadline:
+        time.sleep(0.2)
+    expect(composer_text(state) == both,
+           f"the composer holds {composer_text(state)!r}, expected {both!r}")
+    snap(state, "check-agent-draft")
+    rows, _ = server_messages(state, "check-agent-draft-waiting")
+    expect(not any(text in row["content"] for row in rows), "the Draft was sent without the user")
+    tap(state, COMPOSER)
+    press(state, "Enter", cmd=True)
+    wait_for(state, {"within": "messages", "text": text}, 10)
+    rows, _ = server_messages(state, "check-agent-draft-sent")
+    expect(sum(text in row["content"] for row in rows) == 1, "the Draft was not sent once")
+    return "a Draft from `piluz --mcp` went below typed text and left only when the user sent it"
+
+
 CHECKS = {"settings": check_settings, "signin": check_signin, "send": check_send, "edit": check_edit,
           "message-menu": check_message_menu, "new-topic": check_new_topic, "help": check_help,
-          "quick-keys": check_quick_keys,
+          "quick-keys": check_quick_keys, "agent-draft": check_agent_draft,
           "offline": check_offline}
 
 
