@@ -25,6 +25,36 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/require-ci-pass.sh
 
+  build-signer-uncached:
+    name: build rune-update-sign (uncached)
+    runs-on: ${{ vars.RELEASE_PUBLISH_RUNNER || 'ubuntu-22.04' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # check_rune_pins.py needs tomllib, and Ubuntu 22.04 has Python 3.10.
+      - name: Install Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Rust 1.99.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.99.1
+
+      - name: Build rune-update-sign at the pinned Rune revision
+        run: |
+          rev="$(python3 -c 'import sys; sys.path.insert(0, "scripts"); import check_rune_pins as c; print(c.PINNED_REV)')"
+          cargo install --locked --git https://github.com/anomalyco/rune --rev "$rev" \
+            --features manifest-sign --bin rune-update-sign --root "$RUNNER_TEMP/signer" rune-update
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rune-update-sign
+          if-no-files-found: error
+          path: ${{ runner.temp }}/signer/bin/rune-update-sign
+
   build:
     name: build (${{ matrix.platform }})
     # Runs in parallel with ci-passed so tagged builds do not wait for the whole CI run to finish.
@@ -44,15 +74,6 @@ jobs:
     env:
       HAS_MAC_CERT: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}
       HAS_NOTARY: ${{ secrets.APPLE_ID != '' }}
-      # Only the macOS build reads this. Keep it equal to LSMinimumSystemVersion in
-      # packaging/macos/Info.plist.in.
-      MACOSX_DEPLOYMENT_TARGET: "13.0"
-      # Only the Windows build reads this: crates/app/build.rs fails when it cannot embed the icon.
-      PILUZ_REQUIRE_WIN_ICON: "1"
-      CARGO_INCREMENTAL: 0
-      # Parallel thin LTO avoids the single-threaded 5-8 min fat-LTO tail on each platform.
-      CARGO_PROFILE_RELEASE_LTO: thin
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -81,45 +102,32 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -o Acquire::Languages=none
-          sudo apt-get install -y --no-install-recommends libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers zstd mold || \
-            sudo apt-get install -y --no-install-recommends libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers zstd
-          if command -v mold >/dev/null 2>&1; then
-            echo 'RUSTFLAGS=-C link-arg=-fuse-ld=mold' >>"$GITHUB_ENV"
-          else
-            echo "::warning::mold not found, linking with default linker"
-          fi
-
-      # The linker variable leaves the rustflags in .cargo/config.toml in effect.
-      - name: Use lld-link (Windows)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          lld='C:/Program Files/LLVM/bin/lld-link.exe'
-          if [[ -x "$lld" ]]; then
-            "$lld" --version
-            echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" >>"$GITHUB_ENV"
-          else
-            echo "::warning::$lld not found, linking with link.exe"
-          fi
+          sudo apt-get install -y --no-install-recommends libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers zstd
 
       - name: Install zstd
         if: runner.os == 'macOS'
         run: command -v zstd || brew install zstd
 
-      # check_rune_pins.py needs tomllib, and Ubuntu 22.04 has Python 3.10.
+      # check_rune_pins.py needs tomllib, and Ubuntu 22.04 has Python 3.10. The
+      # PKG_CONFIG_PATH that setup-python exports would make Cargo build aws-lc-sys again.
       - name: Install Python 3.12
+        id: python
         if: runner.os == 'Linux'
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
+          update-environment: false
 
-      - name: Install Rust 1.99.1
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: ./.github/actions/setup-release-build
         with:
-          toolchain: 1.99.1
+          save-cache: 'false'
 
       - name: Rune pins
-        run: python3 scripts/check_rune_pins.py
+        shell: bash
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path || 'python3' }}
+        run: |
+          "$PYTHON" scripts/check_rune_pins.py
 
       # Repository variables. Without both, the build never checks for updates.
       - name: Release build
@@ -210,7 +218,7 @@ jobs:
 
   publish:
     name: checksums, update manifest, draft release
-    needs: [ci-passed, build]
+    needs: [ci-passed, build, build-signer-uncached]
     runs-on: ${{ vars.RELEASE_PUBLISH_RUNNER || 'ubuntu-22.04' }}
     permissions:
       contents: write
@@ -229,24 +237,18 @@ jobs:
           merge-multiple: true
           path: dist
 
-      - name: Install Python 3.12
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         if: env.HAS_UPDATE_KEY == 'true'
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: '3.12'
+          name: rune-update-sign
+          path: ${{ runner.temp }}/signer
 
-      - name: Install Rust 1.99.1
-        if: env.HAS_UPDATE_KEY == 'true'
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: 1.99.1
-
-      - name: Build rune-update-sign at the pinned Rune revision
+      # Artifacts do not keep the executable bit.
+      - name: Put rune-update-sign on PATH
         if: env.HAS_UPDATE_KEY == 'true'
         run: |
-          rev="$(python3 -c 'import sys; sys.path.insert(0, "scripts"); import check_rune_pins as c; print(c.PINNED_REV)')"
-          cargo install --locked --git https://github.com/anomalyco/rune --rev "$rev" \
-            --features manifest-sign --bin rune-update-sign rune-update
+          chmod +x "$RUNNER_TEMP/signer/rune-update-sign"
+          echo "$RUNNER_TEMP/signer" >>"$GITHUB_PATH"
 
       - name: Sign the update manifest
         if: env.HAS_UPDATE_KEY == 'true'
