@@ -1,6 +1,6 @@
-# Drafts from an AI agent
+# Drafts and messages from an AI agent
 
-An AI agent such as Claude Code starts `piluz --mcp`, finds a Conversation and leaves a Draft in it. The text appears in the message field of the running app, below anything the user typed. It is sent only when the user sends it.
+An AI agent such as Claude Code starts `piluz --mcp`, finds a Conversation and leaves a Draft in it. The text appears in the message field of the running app, below anything the user typed. A Draft is sent only when the user sends it; `send_message` sends at once.
 
 ## Sub-features
 
@@ -8,6 +8,7 @@ An AI agent such as Claude Code starts `piluz --mcp`, finds a Conversation and l
 - `agent-draft-save` (check `agent-draft`) puts the text below what the user typed, and the server gets nothing.
 - `agent-draft-send` (check `agent-draft`) sends the Draft once, with the send chord.
 - `agent-draft-list` (check `agent-draft`) finds a Draft for a Topic that does not exist yet under Drafts in the sidebar and opens it.
+- `agent-send` (check `agent-send`) sends a message once with `send_message` and leaves the typed text alone.
 - `agent-draft-look` (judge) Criterion: in `check-agent-draft.png` the message field shows the typed text, an empty line and the agent's text, and no message row holds that text.
 
 ## How to get to it (user POV)

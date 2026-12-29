@@ -19,6 +19,8 @@ pub struct IncomingDraft {
     pub account: AccountId,
     pub conversation: ConversationKey,
     pub text: DraftText,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_before_unix_ms: Option<i64>,
 }
 
 impl fmt::Debug for IncomingDraft {
@@ -26,11 +28,12 @@ impl fmt::Debug for IncomingDraft {
         f.debug_struct("IncomingDraft")
             .field("account", &self.account)
             .field("text", &self.text)
+            .field("send_before_unix_ms", &self.send_before_unix_ms)
             .finish_non_exhaustive()
     }
 }
 
-pub fn leave_incoming_draft(data_dir: &Path, draft: &IncomingDraft) -> Result<(), StoreError> {
+pub fn leave_incoming_draft(data_dir: &Path, draft: &IncomingDraft) -> Result<PathBuf, StoreError> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = data_dir.join(INCOMING_DIR);
     private::create_dir_all(&dir)?;
@@ -44,11 +47,17 @@ pub fn leave_incoming_draft(data_dir: &Path, draft: &IncomingDraft) -> Result<()
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed),
     );
-    private::write_atomic(
-        &dir.join(name_in_order_of_arrival),
-        &serde_json::to_vec(draft)?,
-    )?;
-    Ok(())
+    let file = dir.join(name_in_order_of_arrival);
+    private::write_atomic(&file, &serde_json::to_vec(draft)?)?;
+    Ok(file)
+}
+
+pub fn claim_incoming_draft(file: &Path) -> Result<bool, StoreError> {
+    match fs::remove_file(file) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 pub fn incoming_draft_files(data_dir: &Path) -> Result<Vec<PathBuf>, StoreError> {
@@ -94,6 +103,7 @@ mod tests {
             account: AccountId(account.to_owned()),
             conversation,
             text: DraftText(text.to_owned()),
+            send_before_unix_ms: None,
         }
     }
 
@@ -117,6 +127,33 @@ mod tests {
             .collect::<Result<_, _>>()?;
         assert_eq!(read, left);
         assert!(!format!("{read:?}").contains("second"));
+        Ok(())
+    }
+
+    #[test]
+    fn only_one_side_can_claim_a_file() -> Result<(), StoreError> {
+        let data = tempfile::tempdir()?;
+        let dm = ConversationKey::direct_message([UserId(10)]);
+        let file = leave_incoming_draft(data.path(), &draft("acct-a", dm, "text"))?;
+        assert!(claim_incoming_draft(&file)?);
+        assert!(!claim_incoming_draft(&file)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_draft_from_0_11_has_no_send_time_and_0_11_can_read_one_that_has()
+    -> Result<(), Box<dyn std::error::Error>> {
+        #[derive(Deserialize)]
+        struct IncomingDraftIn011 {
+            text: DraftText,
+        }
+        let mut one = draft("a", ConversationKey::direct_message([UserId(1)]), "hi");
+        let json = serde_json::to_string(&one)?;
+        assert!(!json.contains("send_before"), "{json}");
+        assert_eq!(serde_json::from_str::<IncomingDraft>(&json)?, one);
+        one.send_before_unix_ms = Some(5);
+        let read: IncomingDraftIn011 = serde_json::from_str(&serde_json::to_string(&one)?)?;
+        assert_eq!(read.text, one.text);
         Ok(())
     }
 

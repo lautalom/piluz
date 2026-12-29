@@ -388,6 +388,11 @@ pub enum ModelInput {
     Ui(UiAction),
     DraftLoaded(DraftLoaded),
     DraftReceived(DraftLoaded),
+    MessageReceived {
+        account: AccountId,
+        conversation: ConversationKey,
+        text: DraftText,
+    },
     SendFinished(SendFinished),
     /// The answer to an [`Effect::FindSent`]: the ID of the message, or `None` if the server does
     /// not have it.
@@ -618,6 +623,11 @@ impl fmt::Debug for ModelInput {
             Self::Ui(a) => f.debug_tuple("Ui").field(a).finish(),
             Self::DraftLoaded(d) => f.debug_tuple("DraftLoaded").field(d).finish(),
             Self::DraftReceived(d) => f.debug_tuple("DraftReceived").field(d).finish(),
+            Self::MessageReceived { account, text, .. } => f
+                .debug_struct("MessageReceived")
+                .field("account", account)
+                .field("text", text)
+                .finish_non_exhaustive(),
             Self::SendFinished(s) => f.debug_tuple("SendFinished").field(s).finish(),
             Self::SentLookedUp {
                 account,
@@ -1566,22 +1576,26 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
                 acct.draft_revision += 1;
             }
         }
-        ModelInput::DraftReceived(DraftLoaded { account, key, text }) => {
-            if let Some(acct) = state.account_mut(&account) {
-                let draft = acct.drafts.entry(key.clone()).or_default();
-                let received = text.0;
-                let below_typed_text = format!("\n\n{received}");
-                if draft.0 != received && !draft.0.ends_with(&below_typed_text) {
-                    if draft.0.trim().is_empty() {
-                        draft.0 = received;
-                    } else {
-                        draft.0.truncate(draft.0.trim_end().len());
-                        draft.0.push_str(&below_typed_text);
-                    }
-                    let text = draft.clone();
-                    acct.draft_revision += 1;
-                    fx.push(Effect::PersistDraft { account, key, text });
-                }
+        ModelInput::DraftReceived(received) => receive_draft(state, received, &mut fx),
+        ModelInput::MessageReceived {
+            account,
+            conversation,
+            text,
+        } => {
+            let now = state.now();
+            let key = DraftKey::Conversation(conversation.clone());
+            if let Some(acct) = state.account_mut(&account)
+                && outbox::queue(
+                    acct,
+                    key.clone(),
+                    conversation,
+                    text.0.clone(),
+                    now,
+                    &mut fx,
+                )
+                .is_err()
+            {
+                receive_draft(state, DraftLoaded { account, key, text }, &mut fx);
             }
         }
         ModelInput::SendFinished(s) => {
@@ -3743,6 +3757,27 @@ fn fetch_feed(acct: &mut AccountState, view: ActiveView, narrow: Vec<NarrowTerm>
         view,
         generation: acct.feed_generation,
         query,
+    }
+}
+
+fn receive_draft(state: &mut AppState, received: DraftLoaded, fx: &mut Vec<Effect>) {
+    let DraftLoaded { account, key, text } = received;
+    let Some(acct) = state.account_mut(&account) else {
+        return;
+    };
+    let draft = acct.drafts.entry(key.clone()).or_default();
+    let received = text.0;
+    let below_typed_text = format!("\n\n{received}");
+    if draft.0 != received && !draft.0.ends_with(&below_typed_text) {
+        if draft.0.trim().is_empty() {
+            draft.0 = received;
+        } else {
+            draft.0.truncate(draft.0.trim_end().len());
+            draft.0.push_str(&below_typed_text);
+        }
+        let text = draft.clone();
+        acct.draft_revision += 1;
+        fx.push(Effect::PersistDraft { account, key, text });
     }
 }
 

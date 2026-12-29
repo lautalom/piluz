@@ -812,7 +812,7 @@ fn simple_signal_input(id: &AccountId, signal: SyncSignal) -> SimpleSignal {
 }
 
 /// The current time in milliseconds since the Unix epoch.
-fn current_epoch_ms() -> i64 {
+pub(crate) fn current_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -3925,9 +3925,27 @@ impl AppHost {
                 account,
                 conversation,
                 text,
+                send_before_unix_ms,
             } = draft;
             if !self.accounts.contains_key(&account) {
                 tracing::warn!(account = %account, "an incoming draft waits for an account that is not open");
+                continue;
+            }
+            if send_before_unix_ms.is_some_and(|limit| current_epoch_ms() <= limit) {
+                match zstore::claim_incoming_draft(&file) {
+                    Ok(true) => {
+                        self.reduce_and_run(ModelInput::MessageReceived {
+                            account,
+                            conversation,
+                            text,
+                        });
+                        changed = true;
+                    }
+                    Ok(false) => tracing::info!("an agent withdrew its message"),
+                    Err(err) => {
+                        tracing::warn!(account = %account, error = %err, "did not send a message that could not be claimed");
+                    }
+                }
                 continue;
             }
             self.reduce_and_run(ModelInput::DraftReceived(DraftLoaded {
@@ -5686,6 +5704,7 @@ mod tests {
                     account: account.clone(),
                     conversation: ConversationKey::channel_topic(ChannelId(5), "images"),
                     text: zmodel::DraftText(text.to_owned()),
+                    send_before_unix_ms: None,
                 },
             )
         };
@@ -5743,6 +5762,7 @@ mod tests {
                 account: m.a.clone(),
                 conversation: conversation.clone(),
                 text: zmodel::DraftText("hello".to_owned()),
+                send_before_unix_ms: None,
             },
         )?;
         let deadline = Instant::now() + INCOMING_DRAFTS_CHECK_INTERVAL * 10;
@@ -5753,6 +5773,34 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(zstore::incoming_draft_files(&data_dir)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_message_whose_time_to_send_is_over_becomes_a_draft()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let data_dir = m.host.data_dir.clone().unwrap_or_default();
+        let conversation = ConversationKey::direct_message([UserId(10), UserId(11)]);
+        let an_hour = 3_600_000;
+        for (text, limit) in [("late", -1), ("in time", an_hour)] {
+            zstore::leave_incoming_draft(
+                &data_dir,
+                &IncomingDraft {
+                    account: m.a.clone(),
+                    conversation: conversation.clone(),
+                    text: zmodel::DraftText(text.to_owned()),
+                    send_before_unix_ms: Some(current_epoch_ms() + limit),
+                },
+            )?;
+        }
+        assert!(m.host.handle_event(HostEvent::DraftsWaiting));
+        assert!(zstore::incoming_draft_files(&data_dir)?.is_empty());
+        let acct = &m.host.app_state.accounts[0];
+        let queued: Vec<_> = acct.outbox.iter().map(|e| e.body.as_str()).collect();
+        assert_eq!(queued, ["in time"]);
+        let draft = acct.drafts.get(&DraftKey::Conversation(conversation));
+        assert_eq!(draft.map(|d| d.0.as_str()), Some("late"));
         Ok(())
     }
 

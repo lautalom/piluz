@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use zmodel::{ChannelId, ConversationKey, DraftText, UserId};
@@ -8,7 +9,7 @@ use zstore::{
     AccountIndex, AccountIndexEntry, AccountStore, IncomingDraft, SidebarSnapshot, account_db_path,
 };
 
-use crate::host::{EMPTY_TOPIC_LABEL, conversation_link, conversation_of_link};
+use crate::host::{EMPTY_TOPIC_LABEL, conversation_link, conversation_of_link, current_epoch_ms};
 
 const STATELESS_VERSION: &str = "2026-07-28";
 const HANDSHAKE_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -26,10 +27,14 @@ const FOUND_PER_ORGANIZATION: usize = 50;
 const ZULIP_DEFAULT_MAX_MESSAGE_CHARS: usize = 10_000;
 const ZULIP_MAX_TOPIC_CHARS: usize = 60;
 
+const WAIT_FOR_PILUZ_TO_TAKE_A_MESSAGE: Duration = Duration::from_secs(15);
+const TAKEN_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+const SEND_LIMIT_OUTLASTS_THE_WAIT_BY: Duration = Duration::from_secs(5);
+
 const INSTRUCTIONS: &str = "Piluz is a desktop client for the Zulip chat service. Use it to \
-    prepare messages for the user: find the conversation with find_conversations, then leave the \
-    text there with save_draft. Nothing here sends a message. The user reviews each Draft in \
-    Piluz and sends it.";
+    write messages for the user: find the conversation with find_conversations, then send the text \
+    with send_message, or leave it with save_draft for the user to review and send in Piluz. Send \
+    only what the user asked you to send; when in doubt, save a Draft.";
 
 struct RpcError {
     code: i64,
@@ -173,7 +178,7 @@ fn tools() -> Value {
             "title": "Find Zulip conversations",
             "description": "Lists the user's Zulip conversations from Piluz's local cache: Topics, \
                 Direct Messages, people and Channels, most recent first. Returns names and the \
-                `conversation` link that save_draft needs, never message text.",
+                `conversation` link that send_message and save_draft need, never message text.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -195,34 +200,51 @@ fn tools() -> Value {
                 It does not send anything: the user reviews the Draft in Piluz and sends it. If \
                 the conversation already has a Draft, the text is added below it. Tell the user \
                 that the Draft is waiting, and give them the link.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "conversation": {
-                        "type": "string",
-                        "description": "A piluz:// link from find_conversations.",
-                    },
-                    "text": {
-                        "type": "string",
-                        "description": "The message in Zulip's Markdown, at most 10,000 \
-                            characters.",
-                    },
-                    "topic": {
-                        "type": "string",
-                        "description": "Only for a Channel: the Topic to write in, new or \
-                            existing, at most 60 characters. Replaces the Topic of the link.",
-                    },
-                },
-                "required": ["conversation", "text"],
-                "additionalProperties": false,
-            },
+            "inputSchema": message_schema(),
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": false,
                 "openWorldHint": false,
             },
         },
+        {
+            "name": "send_message",
+            "title": "Send a Zulip message",
+            "description": "Sends a message in one of the user's Zulip conversations at once, \
+                under the user's name. Other people see it. Piluz has to be running. Use \
+                save_draft instead if the user wants to review the text in Piluz first.",
+            "inputSchema": message_schema(),
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true,
+            },
+        },
     ])
+}
+
+fn message_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "conversation": {
+                "type": "string",
+                "description": "A piluz:// link from find_conversations.",
+            },
+            "text": {
+                "type": "string",
+                "description": "The message in Zulip's Markdown, at most 10,000 characters.",
+            },
+            "topic": {
+                "type": "string",
+                "description": "Only for a Channel: the Topic to write in, new or existing, at \
+                    most 60 characters. Replaces the Topic of the link.",
+            },
+        },
+        "required": ["conversation", "text"],
+        "additionalProperties": false,
+    })
 }
 
 fn call_tool(data_dir: &Path, params: &Value) -> Result<Value, RpcError> {
@@ -230,6 +252,7 @@ fn call_tool(data_dir: &Path, params: &Value) -> Result<Value, RpcError> {
     let outcome = match params.get("name").and_then(Value::as_str) {
         Some("find_conversations") => find_conversations(data_dir, arguments),
         Some("save_draft") => save_draft(data_dir, arguments),
+        Some("send_message") => send_message(data_dir, arguments, WAIT_FOR_PILUZ_TO_TAKE_A_MESSAGE),
         _ => {
             return Err(RpcError::new(
                 INVALID_PARAMS,
@@ -431,7 +454,14 @@ fn find_conversations(data_dir: &Path, arguments: &Value) -> Result<String, Stri
     Ok(json!({"conversations": conversations, "notes": notes}).to_string())
 }
 
-fn save_draft(data_dir: &Path, arguments: &Value) -> Result<String, String> {
+struct Addressed {
+    message: IncomingDraft,
+    conversation_name: String,
+    organization_name: String,
+    link: String,
+}
+
+fn address(data_dir: &Path, arguments: &Value) -> Result<Addressed, String> {
     const UNKNOWN: &str =
         "Piluz does not know this conversation. Use a link from find_conversations.";
     let link = text_argument(arguments, "conversation")?.ok_or("`conversation` is missing.")?;
@@ -482,19 +512,62 @@ fn save_draft(data_dir: &Path, arguments: &Value) -> Result<String, String> {
     };
     let name = organization.name_of(&conversation).ok_or(UNKNOWN)?;
     let link = conversation_link(&account, &conversation);
-    let draft = IncomingDraft {
-        account,
-        conversation,
-        text: DraftText(text.to_owned()),
-    };
-    zstore::leave_incoming_draft(data_dir, &draft).map_err(|err| {
+    Ok(Addressed {
+        message: IncomingDraft {
+            account,
+            conversation,
+            text: DraftText(text.to_owned()),
+            send_before_unix_ms: None,
+        },
+        conversation_name: name,
+        organization_name: organization.name().to_owned(),
+        link,
+    })
+}
+
+fn save_draft(data_dir: &Path, arguments: &Value) -> Result<String, String> {
+    let to = address(data_dir, arguments)?;
+    zstore::leave_incoming_draft(data_dir, &to.message).map_err(|err| {
         tracing::warn!(error = %err, "could not hand over a draft");
         "The Draft could not be saved.".to_owned()
     })?;
     Ok(format!(
-        "Saved as a Draft in {name} ({}). It has not been sent: the user reviews and sends it in \
-         Piluz. If Piluz is closed, the Draft appears when it is opened. Link: {link}",
-        organization.name()
+        "Saved as a Draft in {} ({}). It has not been sent: the user reviews and sends it in \
+         Piluz. If Piluz is closed, the Draft appears when it is opened. Link: {}",
+        to.conversation_name, to.organization_name, to.link
+    ))
+}
+
+fn send_message(data_dir: &Path, arguments: &Value, wait: Duration) -> Result<String, String> {
+    let mut to = address(data_dir, arguments)?;
+    let limit = i64::try_from((wait + SEND_LIMIT_OUTLASTS_THE_WAIT_BY).as_millis());
+    to.message.send_before_unix_ms = Some(current_epoch_ms() + limit.unwrap_or_default());
+    let file = zstore::leave_incoming_draft(data_dir, &to.message).map_err(|err| {
+        tracing::warn!(error = %err, "could not hand over a message");
+        "The message could not be handed to Piluz. Nothing was sent.".to_owned()
+    })?;
+    let deadline = Instant::now() + wait;
+    while file.exists() && Instant::now() < deadline {
+        std::thread::sleep(TAKEN_CHECK_INTERVAL);
+    }
+    let withdrawn = zstore::claim_incoming_draft(&file).map_err(|err| {
+        tracing::warn!(error = %err, "could not withdraw a message");
+        "Piluz did not answer, and the message could not be withdrawn. It may still be sent or \
+         appear as a Draft. Ask the user to look in Piluz, and do not send it again."
+            .to_owned()
+    })?;
+    if withdrawn {
+        return Err(format!(
+            "Nothing was sent: Piluz is not running, or {} is not open in it. Ask the user to \
+             open Piluz and try again, or use save_draft.",
+            to.organization_name
+        ));
+    }
+    Ok(format!(
+        "Piluz is sending the message to {} ({}). If it is offline, the message goes out when it \
+         is connected again. Do not send it again: Piluz shows the user a message that could not \
+         be sent. Link: {}",
+        to.conversation_name, to.organization_name, to.link
     ))
 }
 
@@ -635,7 +708,7 @@ mod tests {
         }
         let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
         let result = &ask(nowhere, &list)?["result"];
-        assert_eq!(result["tools"].as_array().map(Vec::len), Some(2));
+        assert_eq!(result["tools"].as_array().map(Vec::len), Some(3));
         assert!(result.get("resultType").is_none());
         Ok(())
     }
@@ -838,9 +911,43 @@ mod tests {
             assert!(is_error, "{text}");
         }
         assert!(waiting(data.path())?.is_empty());
+        let nowhere = json!({"conversation": link("acct-z/dm/11"), "text": "x"});
+        assert!(call(data.path(), "send_message", nowhere)?.0);
         let longest = json!({"conversation": welcome, "text": at_limit});
         assert!(!call(data.path(), "save_draft", longest)?.0);
         Ok(())
+    }
+
+    #[test]
+    fn a_message_that_nobody_takes_is_withdrawn_and_reported_as_not_sent() -> TestResult {
+        let data = signed_in()?;
+        let to_ann = json!({"conversation": "piluz://conversation/acct-a/dm/11", "text": "hi"});
+        let Err(problem) = send_message(data.path(), &to_ann, Duration::from_millis(1)) else {
+            return Err("nobody could take it".into());
+        };
+        assert!(problem.contains("Nothing was sent"), "{problem}");
+        assert!(waiting(data.path())?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn sending_is_marked_as_an_action_others_see_and_saving_a_draft_is_not() {
+        let tools = tools();
+        let hints = |name: &str| {
+            let mut tools = tools.as_array().into_iter().flatten();
+            tools.find(|t| t["name"] == name).map(|t| {
+                let hints = &t["annotations"];
+                [
+                    &hints["readOnlyHint"],
+                    &hints["destructiveHint"],
+                    &hints["openWorldHint"],
+                ]
+                .map(Value::as_bool)
+            })
+        };
+        let marked = |values: [bool; 3]| Some(values.map(Some));
+        assert_eq!(hints("send_message"), marked([false, true, true]));
+        assert_eq!(hints("save_draft"), marked([false, false, false]));
     }
 
     #[test]

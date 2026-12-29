@@ -22,9 +22,9 @@ The browser returns to Piluz through a `zulip://` link. Piluz handles those link
 
 To sign in without the browser, enter your email address and your API key. The key is in Zulip's settings, under Account & privacy.
 
-## Drafts from AI agents
+## Messages from AI agents
 
-Claude Code, Codex and other programs that speak the [Model Context Protocol](https://modelcontextprotocol.io) can write messages for you in Piluz. The agent finds a Topic or a person and leaves the text there as a Draft. It cannot send. You review the Draft in Piluz, change what you want, and send it yourself.
+Claude Code, Codex and other programs that speak the [Model Context Protocol](https://modelcontextprotocol.io) can write messages for you in Piluz. The agent finds a Topic or a person and sends the message under your name, or leaves it there as a Draft for you to review, change and send.
 
 Sign in to Piluz first, then add it to the agent. In Claude Code on macOS:
 
@@ -40,7 +40,9 @@ command = "/Applications/Piluz.app/Contents/MacOS/piluz"
 args = ["--mcp"]
 ```
 
-On Linux and Windows, use the path of your `piluz` or `piluz.exe`. Other agents need the same command and argument. Then ask, for example, "draft a message to Ann in Zulip that the deploy is done".
+On Linux and Windows, use the path of your `piluz` or `piluz.exe`. Other agents need the same command and argument. Then ask, for example, "draft a message to Ann in Zulip that the deploy is done", or "tell Ann in Zulip that the deploy is done".
+
+Your agent decides whether to ask you before it sends, and Piluz does not ask again. The tools are `find_conversations`, `save_draft` and `send_message`, so you can allow the first two and still be asked about the last. An agent that may send without asking can be talked into it by a web page or an issue it reads. Piluz has to be running to send; if it is not, nothing is sent and the agent is told so.
 
 A Draft shows up within a few seconds, with a notification that opens its Conversation, and stays under Drafts in the sidebar until you send or delete it. If Piluz is closed, it shows up at the next start. If the message field already has text, the new text goes below it.
 
