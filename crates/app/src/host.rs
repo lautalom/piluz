@@ -503,6 +503,7 @@ pub struct AppHost {
     accounts: BTreeMap<AccountId, AccountRes>,
     runtime: Option<tokio::runtime::Runtime>,
     waker: Option<Waker>,
+    poll_waker: Option<Waker>,
     image_cache: Option<ImageCache>,
     events_tx: mpsc::UnboundedSender<HostEvent>,
     events_rx: mpsc::UnboundedReceiver<HostEvent>,
@@ -1366,6 +1367,7 @@ impl AppHost {
             accounts: BTreeMap::new(),
             runtime: None,
             waker: None,
+            poll_waker: None,
             image_cache: None,
             events_tx,
             events_rx,
@@ -1452,6 +1454,14 @@ impl AppHost {
     /// How long seen messages wait before they are marked read (500 ms by default).
     pub fn set_seen_debounce(&mut self, debounce: Duration) {
         self.seen_debounce = debounce;
+    }
+
+    pub fn set_poll_waker(&mut self, waker: Waker) {
+        self.poll_waker = Some(waker);
+    }
+
+    pub fn take_poll_waker(&mut self) -> Option<Waker> {
+        self.poll_waker.take()
     }
 
     /// Wakes the UI thread when a math render finishes.

@@ -220,3 +220,10 @@ Gaps in `anomalyco/rune` at pinned commit `f89a243c4c26616d73d5c2773ac441ced71c4
   - A Piluz window does not get there by default: Rune keeps a window on its CPU painter when WARP is the only adapter, and no view opens such a group while it changes. `RUNE_CPU_FIRST=off` puts a window on WARP.
   - The pixel test checks both shaders, and only the small ones on WARP. Take that exception out after a pin bump past `27b38252`.
 - Upstream status: fixed by [#10431](https://github.com/anomalyco/rune/pull/10431) (`d48b4569`, 2026-12-20), which draws the contents of such a group with its opacity and clip when `layer-effects` is off. The pinned commit is older. After a pin bump past it, the feature only decides whether overlapping paints in a fading group blend as one.
+
+## Gap 27: A Wayland window that is not shown never polls
+
+- What happened: up to 0.12.0, Piluz stopped while its window was on a hidden workspace. Network events, notifications, queued messages and Drafts from AI agents waited until the window was shown again.
+- What is missing: at `f89a243c`, the `Waker` that `setup` gets asks for a redraw, and `AppSpec::poll` runs with the next frame. On Wayland a redraw waits for `wl_callback.done` (`FrameCallbackState::can_redraw` in `crates/rune-window/src/unix/wayland/window/state.rs`), and a compositor does not send it to a window that it does not show.
+- Workaround: the network runtime gets `waker_that_polls_without_a_frame` (`crates/app/src/main.rs`) in place of Rune's waker. It runs `poll` through `AppHandle::update_if`, which Rune handles with the wake event itself. Wakes that arrive before that poll share it.
+- Two tests in `crates/app/src/main.rs` cover the waker without a window. CI has no Wayland compositor. To check the real thing, run Piluz in `sway` with `WLR_BACKENDS=headless`, go to another workspace with `swaymsg workspace 2`, and save a Draft with `piluz --mcp`: its file has to leave `incoming-drafts` within a few seconds.
