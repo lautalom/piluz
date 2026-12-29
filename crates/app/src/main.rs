@@ -415,8 +415,16 @@ mod tests {
     }
 
     fn window_with(data: &std::path::Path, secrets: Arc<zplatform::MemorySecretStore>) -> Window {
-        let mut host = AppHost::new_offline(data.to_path_buf(), secrets);
-        host.start_runtime(Some(Arc::new(|| {})));
+        let mut ui = unconnected_window_with(data, secrets);
+        ui.state.start_runtime(Some(Arc::new(|| {})));
+        ui
+    }
+
+    fn unconnected_window_with(
+        data: &std::path::Path,
+        secrets: Arc<zplatform::MemorySecretStore>,
+    ) -> Window {
+        let host = AppHost::new_offline(data.to_path_buf(), secrets);
         Runtime::new(host, app::view, (1100.0, 760.0), Env::new(true, 1.0))
     }
 
@@ -876,13 +884,14 @@ mod tests {
             post(&server, &format!("new {i}"), &[]);
         }
 
-        let mut ui = window_with(data.path(), secrets);
+        let mut ui = unconnected_window_with(data.path(), secrets);
         let expected = Some(format!("m{}", place.0));
         let first = |ui: &Window| first_in_view(ui).map(|(key, _)| key);
         ui.state.set_window_focused(true);
         turn(&mut ui);
         assert_eq!(first(&ui), expected, "the first frame, from the cache");
         assert_eq!(first_in_view(&ui).map(|(_, y)| y.round()), Some(0.0));
+        ui.state.start_runtime(Some(Arc::new(|| {})));
         // The newest page replaces the cached messages, and older ones are loaded back to the place.
         wait_for(&mut ui, "the place", |ui| {
             let messages = &ui.state.view.conversation.messages;
