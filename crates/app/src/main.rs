@@ -6,6 +6,7 @@
 
 use std::ffi::OsString;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use app::{APP_TITLE, AppHost, RuneUrlSchemeController, UPDATE_CHANNEL, WindowRequest};
 use rune::{App, AppSpec, Chrome, ColorScheme, SharedWindowSpec, Tx, Waker};
@@ -23,6 +24,7 @@ fn setup(host: &mut AppHost, waker: Waker) {
     if host.offline_scene || rune::is_headless() {
         return;
     }
+    let waker = host.take_poll_waker().unwrap_or(waker);
     host.start_runtime(Some(waker));
     host.install_notification_click_handler();
     host.install_notification_reply_handler();
@@ -183,6 +185,24 @@ fn poll(host: &mut AppHost, _now: f64, tx: &mut Tx) -> bool {
         tx.quit();
     }
     host_changed || math_changed
+}
+
+type HostUpdate = Box<dyn FnOnce(&mut AppHost, &mut Tx) -> bool + Send>;
+
+fn waker_that_polls_without_a_frame(
+    run_on_ui_thread: impl Fn(HostUpdate) + Send + Sync + 'static,
+) -> Waker {
+    let queued = Arc::new(AtomicBool::new(false));
+    Arc::new(move || {
+        if queued.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let queued = queued.clone();
+        run_on_ui_thread(Box::new(move |host, tx| {
+            queued.store(false, Ordering::Release);
+            poll(host, 0.0, tx)
+        }));
+    })
 }
 
 /// Opens and focuses the windows the host asked for.
@@ -376,6 +396,10 @@ fn main() {
     // Outside a `--scene` run, cached state from SQLite, painted before any network call.
     app.init(move || {
         let mut host = initial_host();
+        let ui = handle.clone();
+        host.set_poll_waker(waker_that_polls_without_a_frame(move |update| {
+            ui.update_if(update);
+        }));
         host.set_url_scheme_controller(Arc::new(RuneUrlSchemeController::new(handle)));
         host
     })
@@ -800,6 +824,67 @@ mod tests {
     }
 
     const HISTORY: u64 = 140;
+
+    #[test]
+    fn a_window_that_draws_no_frames_signs_in_and_receives_messages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rt = tokio::runtime::Runtime::new()?;
+        let mut config = MockConfig::new(FEATURE_LEVEL_13_5);
+        config.poll_wait = Duration::from_millis(500);
+        let (email, api_key) = (config.username.clone(), config.api_key.clone());
+        let server = rt.block_on(MockServer::spawn(config))?;
+        let data = tempfile::tempdir()?;
+        let mut ui =
+            unconnected_window_with(data.path(), Arc::new(zplatform::MemorySecretStore::new()));
+        let (to_ui_thread, updates) = std::sync::mpsc::channel::<HostUpdate>();
+        let waker = waker_that_polls_without_a_frame(move |update| {
+            let _ = to_ui_thread.send(update);
+        });
+        ui.state.start_runtime(Some(waker.clone()));
+        let run_until = |ui: &mut Window, what: &str, done: &dyn Fn(&Window) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done(ui) {
+                assert!(Instant::now() < deadline, "{what}: timed out");
+                if let Ok(update) = updates.recv_timeout(Duration::from_millis(100)) {
+                    ui.update_if(update);
+                }
+            }
+        };
+        submit_login(&mut ui, server.url().as_str(), email, api_key);
+        waker();
+        run_until(&mut ui, "sign-in", &is_live);
+        let id = MessageId(post(&server, "while hidden", &[]));
+        run_until(&mut ui, "the new message", &|ui| {
+            let acct = ui.state.app_state.active();
+            acct.is_some_and(|a| a.unread.is_unread(id))
+        });
+        ui.state.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn wakes_before_the_poll_share_it_and_a_later_one_gets_its_own() {
+        let (to_ui_thread, updates) = std::sync::mpsc::channel::<HostUpdate>();
+        let waker = waker_that_polls_without_a_frame(move |update| {
+            let _ = to_ui_thread.send(update);
+        });
+        let mut ui = Runtime::new(
+            AppHost::new_scene(),
+            app::view,
+            (1100.0, 760.0),
+            Env::new(true, 1.0),
+        );
+        for _ in 0..2 {
+            for _ in 0..3 {
+                waker();
+            }
+            let queued: Vec<_> = updates.try_iter().collect();
+            assert_eq!(queued.len(), 1);
+            for update in queued {
+                ui.update_if(update);
+            }
+        }
+    }
 
     /// The key and the distance from the top of the list of the first message in view.
     fn first_in_view(ui: &Window) -> Option<(String, f32)> {

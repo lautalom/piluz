@@ -4,6 +4,10 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Fixed
+
+- On Wayland, Piluz stopped while its window was on a workspace you were not looking at. New messages, notifications, queued messages and Drafts from AI agents waited until you went back to it.
+
 ## [0.12.0] - 2026-12-29
 
 ### Added
