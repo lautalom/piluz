@@ -24,7 +24,7 @@ To sign in without the browser, enter your email address and your API key. The k
 
 ## Messages from AI agents
 
-Claude Code, Codex and other programs that speak the [Model Context Protocol](https://modelcontextprotocol.io) can write messages for you in Piluz. The agent finds a Topic or a person and sends the message under your name, or leaves it there as a Draft for you to review, change and send.
+Claude Code, Codex, opencode, Antigravity and other programs that speak the [Model Context Protocol](https://modelcontextprotocol.io) can write messages for you in Piluz. The agent finds a Topic or a person and sends the message under your name, or leaves it there as a Draft for you to review, change and send.
 
 Sign in to Piluz first, then add it to the agent. In Claude Code on macOS:
 
@@ -38,6 +38,37 @@ In Codex, add this to `~/.codex/config.toml`:
 [mcp_servers.piluz]
 command = "/Applications/Piluz.app/Contents/MacOS/piluz"
 args = ["--mcp"]
+```
+
+In opencode, add this to `opencode.jsonc`. By default opencode runs these tools without asking you, so keep the rule that makes it ask before it sends:
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "piluz": {
+        "type": "local",
+        "command": ["/Applications/Piluz.app/Contents/MacOS/piluz", "--mcp"]
+      }
+    }
+  },
+  "permissions": [
+    { "action": "piluz_send_message", "resource": "*", "effect": "ask" }
+  ]
+}
+```
+
+In Antigravity, add this to `~/.gemini/config/mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "piluz": {
+      "command": "/Applications/Piluz.app/Contents/MacOS/piluz",
+      "args": ["--mcp"]
+    }
+  }
+}
 ```
 
 On Linux and Windows, use the path of your `piluz` or `piluz.exe`. Other agents need the same command and argument. Then ask, for example, "draft a message to Ann in Zulip that the deploy is done", or "tell Ann in Zulip that the deploy is done".

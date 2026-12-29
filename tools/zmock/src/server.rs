@@ -1171,7 +1171,7 @@ fn message_id(message: &Value) -> u64 {
 fn fault_outcome(fault: &Fault, req: &Request) -> Outcome {
     match fault {
         Fault::DropConnection | Fault::LoseAnswer => Outcome::Drop,
-        Fault::Status(status) => {
+        Fault::Status(status) | Fault::HeldStatus(status) => {
             Outcome::Respond(error_json(*status, "MOCK_FAULT", "injected fault"))
         }
         Fault::GatewayStatus(status) => Outcome::Respond(Response::html(*status)),
@@ -1332,6 +1332,13 @@ impl Shared {
                     _ = delays_ended.changed() => {}
                     _ = shutdown.changed() => return Outcome::Drop,
                 }
+            }
+            Some(fault @ Fault::HeldStatus(_)) => {
+                let mut shutdown = self.shutdown.clone();
+                return tokio::select! {
+                    _ = delays_ended.changed() => fault_outcome(&fault, req),
+                    _ = shutdown.changed() => Outcome::Drop,
+                };
             }
             Some(Fault::LoseAnswer) => {
                 self.route(req).await;
