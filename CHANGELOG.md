@@ -4,6 +4,17 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-28
+
+### Added
+
+- Each Channel header has a magnifying glass button (shown on hover, focus, touch, or while active) that opens an inline "Filter topics" field directly under that Channel without hiding other Channels. "Filter topics" in a Channel's menu opens the same field.
+
+### Changed
+
+- The global "Filter channels and topics" field is hidden behind a magnifying glass button beside the collapse-all button in the Channels heading so it no longer takes vertical space when unused.
+- CI and release workflows run release builds in parallel with `ci-passed`, use thin LTO with `mold`/`lld-link`, fix `rust-cache` keys, skip the `ui` shard when `zui` is unaffected, and split slow accessibility tests.
+
 ## [0.6.0] - 2026-12-28
 
 ### Added
