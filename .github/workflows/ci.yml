@@ -206,9 +206,7 @@ jobs:
 
       # Temporary: prints why Cargo builds aws-lc-sys again on Windows after an exact cache hit.
       - name: Clippy
-        env:
-          CARGO_LOG: ${{ runner.os == 'Windows' && 'cargo::core::compiler::fingerprint=info' || '' }}
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: cargo clippy ${{ runner.os == 'Windows' && '-v' || '' }} --locked --workspace --all-targets -- -D warnings
 
   test:
     name: test (${{ matrix.os }}, ${{ matrix.shard }} ${{ matrix.slice }}/${{ matrix.total }})
