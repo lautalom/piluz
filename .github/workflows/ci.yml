@@ -204,9 +204,8 @@ jobs:
 
       - uses: ./.github/actions/setup-test-build
 
-      # Temporary: prints why Cargo builds aws-lc-sys again on Windows after an exact cache hit.
       - name: Clippy
-        run: cargo clippy ${{ runner.os == 'Windows' && '-v' || '' }} --locked --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   test:
     name: test (${{ matrix.os }}, ${{ matrix.shard }} ${{ matrix.slice }}/${{ matrix.total }})

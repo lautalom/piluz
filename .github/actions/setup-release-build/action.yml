@@ -58,6 +58,17 @@ runs:
           echo "::warning::$lld not found, linking with link.exe"
         fi
 
+    # aws-lc-sys records the 8.3 name of its directory, such as AWS-LC~2.0. Windows numbers those names
+    # in the order the directories are made, so after a cache restore the path was gone, and Cargo built
+    # aws-lc-sys and seven crates that depend on it again.
+    - name: Turn off short file names (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        fsutil 8dot3name set C: 1
+        if ($LASTEXITCODE -ne 0) { Write-Output "::warning::short file names are still on" }
+        exit 0
+
     - name: Install Rust 1.99.1
       uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
       with:
@@ -76,6 +87,7 @@ runs:
       with:
         prefix-key: "release"
         add-job-id-key: false
-        key: ${{ steps.manifest.outputs.key }}
+        # The suffix leaves behind the Windows caches made with short file names.
+        key: ${{ steps.manifest.outputs.key }}${{ runner.os == 'Windows' && '-long-names' || '' }}
         save-if: ${{ inputs.save-cache }}
         lookup-only: ${{ inputs.lookup-only }}
