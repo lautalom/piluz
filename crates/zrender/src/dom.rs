@@ -702,17 +702,14 @@ mod tests {
         const SLOWDOWN_BELOW_QUADRATIC: u32 = 10;
 
         let wrappers = "<span>".repeat(MAX_DEPTH + 1);
-        let best_of_three = |html: &str, name: &str| {
-            let mut best = Duration::MAX;
-            for _ in 0..3 {
-                let started = Instant::now();
-                let nodes = parse(html);
-                best = best.min(started.elapsed());
-                let mut text = String::new();
-                collect_text(&nodes, &mut text);
-                assert_eq!(text, "", "{name}");
-            }
-            best
+        let measure = |html: &str, name: &str| {
+            let started = Instant::now();
+            let nodes = parse(html);
+            let elapsed = started.elapsed();
+            let mut text = String::new();
+            collect_text(&nodes, &mut text);
+            assert_eq!(text, "", "{name}");
+            elapsed
         };
         for (name, opening) in [
             ("no such element", "<svg>"),
@@ -729,8 +726,13 @@ mod tests {
                 let (starts, ends) = ("<i>".repeat(tags), "</u>".repeat(tags));
                 format!("{wrappers}{opening}{starts}{ends}LEAK")
             };
-            let few = best_of_three(&html(TAGS), name);
-            let many = best_of_three(&html(TAGS * TIMES_MORE_TAGS), name);
+            let few_html = html(TAGS);
+            let many_html = html(TAGS * TIMES_MORE_TAGS);
+            let (mut few, mut many) = (Duration::MAX, Duration::MAX);
+            for _ in 0..3 {
+                few = few.min(measure(&few_html, name));
+                many = many.min(measure(&many_html, name));
+            }
             assert!(
                 many < few * SLOWDOWN_BELOW_QUADRATIC,
                 "{name}: {few:?} for {TAGS} tags, {many:?} for {TIMES_MORE_TAGS} times as many"

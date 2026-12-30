@@ -50,10 +50,24 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Linux libraries
-        timeout-minutes: 5
+        timeout-minutes: 10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers
+          apt_opts=(
+            -o Acquire::Languages=none
+            -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false
+            -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
+            -o Acquire::http::Timeout=30
+            -o Acquire::Retries=3
+          )
+          for attempt in 1 2 3; do
+            if sudo apt-get "${apt_opts[@]}" update && sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends --fix-missing libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers; then
+              exit 0
+            fi
+            if ((attempt < 3)); then
+              sleep 5
+            fi
+          done
+          exit 1
 
       - name: Install Rust 1.99.1
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
