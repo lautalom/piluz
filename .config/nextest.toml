@@ -7,3 +7,7 @@ threads-required = "num-test-threads"
 [[profile.default.overrides]]
 filter = 'package(zui) & test(=view_switch_tests::a_faded_group_draws_its_own_pixels_and_no_emoji)'
 success-output = "final"
+
+[[profile.default.overrides]]
+filter = 'package(zrender) & test(=dom::tests::unmatched_end_tags_in_a_discarded_subtree_are_linear)'
+threads-required = "num-test-threads"
