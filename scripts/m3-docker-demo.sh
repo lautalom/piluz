@@ -6,6 +6,7 @@
 # and Bob's client must see each write within 1 s. On exit the proxy stops and the
 # containers are stopped; the volumes stay, so the next run skips initialization. Destroy
 # everything with docker/zulip/teardown.sh.
+# ZUNE_KEEP_RUNNING=1 leaves the containers running for the next script.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -25,8 +26,10 @@ cleanup() {
         kill "$proxy_pid" 2>/dev/null || true
         wait "$proxy_pid" 2>/dev/null || true
     fi
-    echo "== stopping the Docker Zulip containers (volumes kept)"
-    "${COMPOSE[@]}" stop || true
+    if [[ "${ZUNE_KEEP_RUNNING:-}" != 1 ]]; then
+        echo "== stopping the Docker Zulip containers (volumes kept)"
+        "${COMPOSE[@]}" stop || true
+    fi
     exit "$status"
 }
 trap cleanup EXIT

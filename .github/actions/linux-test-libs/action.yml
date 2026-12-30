@@ -1,0 +1,45 @@
+name: Install Linux test libraries
+description: >-
+  Starts installing mold and the libraries the tests need, in the background. The packages come from
+  a cache made on main for this runner image, or from the Ubuntu mirror when there is none. Run
+  `scripts/wait-linux-test-libs.sh` before the first Cargo command.
+inputs:
+  save-cache:
+    description: Whether to save the downloaded packages. Only one job on main should.
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    # The packages must match what the image has installed, so each image version has its own cache.
+    - name: Name the package cache
+      id: image
+      shell: bash
+      run: echo "key=linux-test-libs-v1-$ImageOS-$ImageVersion" >>"$GITHUB_OUTPUT"
+
+    - name: Restore the packages
+      id: packages
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      continue-on-error: true
+      with:
+        path: ~/.cache/linux-test-libs
+        key: ${{ steps.image.outputs.key }}
+
+    - name: Start installing
+      shell: bash
+      run: scripts/install-linux-test-libs.sh >"$RUNNER_TEMP/apt.log" 2>&1 </dev/null &
+
+    # Waits for the install, so only the job that saves pays for it.
+    - name: Wait for the packages to save
+      if: inputs.save-cache == 'true' && steps.packages.outputs.cache-hit != 'true'
+      shell: bash
+      run: scripts/wait-linux-test-libs.sh
+
+    - name: Save the packages
+      if: inputs.save-cache == 'true' && steps.packages.outputs.cache-hit != 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      continue-on-error: true
+      with:
+        path: ~/.cache/linux-test-libs
+        key: ${{ steps.image.outputs.key }}
