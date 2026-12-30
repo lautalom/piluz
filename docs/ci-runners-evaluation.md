@@ -22,7 +22,7 @@ The repository is public, so GitHub bills $0. For a private repository at GitHub
 
 The repository held 11 to 14 caches totaling 10.7 to 14.4 GB, over the 10 GB default limit. Evicted caches caused cold builds: `test (macos-latest)` went from 7m02s to 17m45s, and `test (ubuntu-latest)` from 5m21s to 15m43s (run 52114221021 on `main`) and 22m52s (PR #7, run 52115910233).
 
-A run for one tag cannot restore a cache made by a run for another tag. It can restore caches from the default branch ([GitHub caching reference](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching)). `release.yml` restores the cache that the `release` jobs of `ci.yml` save on `main`.
+A run for one tag cannot restore a cache made by a run for another tag. It can restore caches from the default branch ([GitHub caching reference](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching)). `release.yml` restores the cache that the `release-cache` jobs of `ci.yml` save on `main`.
 
 The 10 GB limit is a default. The owner of a personal repository can raise it and pay for the extra storage. GitHub's example price for 50 GB is $2.80 per month. This addresses eviction without changing runners or ownership.
 
@@ -96,7 +96,7 @@ gh variable delete RELEASE_MACOS_RUNNER -R ORG/piluz
 gh variable delete RELEASE_WINDOWS_RUNNER -R ORG/piluz
 ```
 
-The `RELEASE_*` build runners also apply to the `release` jobs of `ci.yml`, which fill the cache for `release.yml`.
+The `RELEASE_*` build runners also apply to the `release` and `release-cache` jobs of `ci.yml`. The latter fill the cache for `release.yml`.
 
 `RELEASE_PUBLISH_RUNNER` also exists, for `publish` and `build-signer-uncached`. Both are short jobs, so there is little reason to set it.
 

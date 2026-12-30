@@ -20,7 +20,7 @@ echo "== workflow YAML"
 if python3 -c 'import yaml' 2>/dev/null; then
     python3 -c '
 import glob, yaml
-for path in sorted(glob.glob(".github/workflows/*.yml")):
+for path in sorted(glob.glob(".github/workflows/*.yml") + glob.glob(".github/actions/*/action.yml")):
     with open(path, encoding="utf-8") as fh:
         yaml.safe_load(fh)
     print(f"yaml ok: {path}")

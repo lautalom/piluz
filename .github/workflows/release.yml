@@ -98,15 +98,10 @@ jobs:
           if [[ "$version" == *-* ]]; then channel=beta; fi
           echo "PILUZ_UPDATE_CHANNEL=$channel" >>"$GITHUB_ENV"
 
-      - name: Install Linux libraries
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -o Acquire::Languages=none
-          sudo apt-get install -y --no-install-recommends libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers zstd
-
-      - name: Install zstd
-        if: runner.os == 'macOS'
-        run: command -v zstd || brew install zstd
+      # The updater downloads the .tar.zst. The Linux image comes with zstd.
+      - name: Check for zstd
+        if: runner.os != 'Windows'
+        run: command -v zstd || { [[ "$RUNNER_OS" == macOS ]] && brew install zstd; }
 
       # check_rune_pins.py needs tomllib, and Ubuntu 22.04 has Python 3.10. The
       # PKG_CONFIG_PATH that setup-python exports would make Cargo build aws-lc-sys again.

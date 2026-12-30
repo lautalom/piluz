@@ -194,8 +194,6 @@ jobs:
     defaults:
       run:
         shell: bash
-    env:
-      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -204,44 +202,12 @@ jobs:
         with:
           tool: mold
 
-      # Linux only: on Windows, RUSTFLAGS would replace the crt-static flag in .cargo/config.toml.
-      - name: Link with mold (Linux)
-        if: runner.os == 'Linux'
-        run: echo 'RUSTFLAGS=-C link-arg=-fuse-ld=mold' >>"$GITHUB_ENV"
+      - uses: ./.github/actions/setup-test-build
 
-      # The linker variable leaves the rustflags in .cargo/config.toml in effect.
-      - name: Use lld-link (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          lld='C:/Program Files/LLVM/bin/lld-link.exe'
-          if [[ -x "$lld" ]]; then
-            "$lld" --version
-            echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" >>"$GITHUB_ENV"
-          else
-            echo "::warning::$lld not found, linking with link.exe"
-          fi
-
-      - name: Install Rust 1.99.1
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: 1.99.1
-          components: clippy
-
-      # rust-cache does not hash the root manifest, where a feature change can leave Cargo.lock as is.
-      - name: Hash the workspace manifest without its version
-        id: manifest
-        run: |
-          key="$(awk '/^\[workspace\.package\]/{p=1} /^\[/{if (!/^\[workspace\.package\]/) p=0} !(p && /^version *=/) {print}' Cargo.toml | tr -d '\r' | git hash-object --stdin)"
-          echo "key=${key:0:16}" >>"$GITHUB_OUTPUT"
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          prefix-key: "clippy-and-test"
-          add-job-id-key: false
-          key: ${{ steps.manifest.outputs.key }}
-          save-if: false
-
+      # Temporary: prints why Cargo builds aws-lc-sys again on Windows after an exact cache hit.
       - name: Clippy
+        env:
+          CARGO_LOG: ${{ runner.os == 'Windows' && 'cargo::core::compiler::fingerprint=info' || '' }}
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   test:
@@ -260,75 +226,29 @@ jobs:
       run:
         shell: bash
     env:
-      CARGO_INCREMENTAL: 0
       LINUX_SNAPSHOT_FEATURES: --features app/scenes
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      # Runs in the background while Rust, nextest and rust-cache set up; waited for before Cargo runs.
-      - name: Start installing Linux libraries and mold
+      # Installs in the background while Rust, nextest and rust-cache set up; waited for before Cargo runs.
+      - uses: ./.github/actions/linux-test-libs
         if: runner.os == 'Linux'
-        run: |
-          # Set before rust-cache, which keys on RUSTFLAGS. Linux only: on Windows, RUSTFLAGS would
-          # replace the crt-static flag in .cargo/config.toml.
-          echo 'RUSTFLAGS=-C link-arg=-fuse-ld=mold' >>"$GITHUB_ENV"
-          (
-            set +e
-            update() {
-              sudo apt-get update -o Acquire::Languages=none \
-                -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
-                -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
-            }
-            { update || { sleep 5 && update; }; } &&
-              sudo apt-get install -y --no-install-recommends libxkbcommon0 libwayland-client0 libxkbcommon-x11-0 mesa-vulkan-drivers mold
-            echo "$?" >"$RUNNER_TEMP/apt-status"
-          ) >"$RUNNER_TEMP/apt.log" 2>&1 < /dev/null &
-
-      # The linker variable leaves the rustflags in .cargo/config.toml in effect.
-      - name: Use lld-link (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          lld='C:/Program Files/LLVM/bin/lld-link.exe'
-          if [[ -x "$lld" ]]; then
-            "$lld" --version
-            echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" >>"$GITHUB_ENV"
-          else
-            echo "::warning::$lld not found, linking with link.exe"
-          fi
-
-      - name: Install Rust 1.99.1
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: 1.99.1
-          components: clippy
+          save-cache: ${{ github.ref == 'refs/heads/main' && matrix.shard == 'workspace-without-zui' && matrix.slice == 1 }}
 
       - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         if: matrix.shard != 'zui'
         with:
           tool: nextest
 
-      - name: Hash the workspace manifest without its version
-        id: manifest
-        run: |
-          key="$(awk '/^\[workspace\.package\]/{p=1} /^\[/{if (!/^\[workspace\.package\]/) p=0} !(p && /^version *=/) {print}' Cargo.toml | tr -d '\r' | git hash-object --stdin)"
-          echo "key=${key:0:16}" >>"$GITHUB_OUTPUT"
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        id: cache
+      - uses: ./.github/actions/setup-test-build
+        id: setup
         with:
-          prefix-key: "clippy-and-test"
-          add-job-id-key: false
-          key: ${{ steps.manifest.outputs.key }}
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 'workspace-without-zui' && matrix.slice == 1 }}
+          save-cache: ${{ github.ref == 'refs/heads/main' && matrix.shard == 'workspace-without-zui' && matrix.slice == 1 }}
 
       - name: Finish installing Linux libraries and mold
         if: runner.os == 'Linux'
-        timeout-minutes: 5
-        run: |
-          for _ in $(seq 280); do test -s "$RUNNER_TEMP/apt-status" && break; sleep 1; done
-          cat "$RUNNER_TEMP/apt.log"
-          test -s "$RUNNER_TEMP/apt-status" || { echo "::error::apt did not finish in 280s" >&2; exit 1; }
-          exit "$(cat "$RUNNER_TEMP/apt-status")"
+        run: scripts/wait-linux-test-libs.sh
 
       - name: Test (zui)
         if: matrix.shard == 'zui'
@@ -373,7 +293,7 @@ jobs:
           done
 
       - name: Add the dependencies of clippy and zui to a new cache
-        if: github.ref == 'refs/heads/main' && matrix.shard == 'workspace-without-zui' && matrix.slice == 1 && steps.cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && matrix.shard == 'workspace-without-zui' && matrix.slice == 1 && steps.setup.outputs.cache-hit != 'true'
         run: |
           cargo clippy --locked --workspace --all-targets
           cargo test --locked -p zui --no-run
@@ -394,8 +314,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      # Without LTO, which takes most of a release build. `release-cache` and release.yml build with it.
       - uses: ./.github/actions/setup-release-build
         with:
+          lto: 'off'
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Release build and binary size
@@ -404,7 +326,7 @@ jobs:
           bin=target/release/piluz
           if [[ "$RUNNER_OS" == Windows ]]; then bin+=.exe; fi
           size="$(wc -c <"$bin" | tr -d '[:space:]')"
-          echo "release binary: $size bytes"
+          echo "release binary without LTO: $size bytes"
           # mold names itself in .comment; this fails if another linker was used.
           if [[ "$RUNNER_OS" == Linux ]]; then readelf -p .comment "$bin" | grep -F mold; fi
 
@@ -426,6 +348,40 @@ jobs:
           retention-days: 3
           if-no-files-found: error
           path: dist/windows/*
+
+  # Fills the cache that release.yml restores: a tag can only restore caches made on main. Does the
+  # build, with the LTO of release.yml, only when that cache is missing. `ci-pass` does not wait for it.
+  release-cache:
+    name: release cache (${{ matrix.os }})
+    runs-on: ${{ matrix.os == 'ubuntu-22.04' && (vars.RELEASE_LINUX_RUNNER || 'ubuntu-22.04') || (matrix.os == 'macos-15' && (vars.RELEASE_MACOS_RUNNER || 'macos-15') || (vars.RELEASE_WINDOWS_RUNNER || 'windows-2022')) }}
+    if: github.ref == 'refs/heads/main'
+    timeout-minutes: 45
+    concurrency:
+      group: release-cache-${{ matrix.os }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-15, windows-2022]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: ./.github/actions/setup-release-build
+        id: probe
+        with:
+          lookup-only: 'true'
+
+      - uses: ./.github/actions/setup-release-build
+        if: steps.probe.outputs.cache-hit != 'true'
+        with:
+          save-cache: 'true'
+
+      - name: Release build
+        if: steps.probe.outputs.cache-hit != 'true'
+        run: cargo build --locked --release -p app
 
   ci-pass:
     name: ci-pass

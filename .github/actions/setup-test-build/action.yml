@@ -1,0 +1,68 @@
+name: Setup test build
+description: >-
+  Linker, Rust toolchain and Cargo cache for clippy and the tests. Every job that uses it computes the
+  same cache key, so the one job on main that saves the cache fills it for all of them.
+inputs:
+  save-cache:
+    description: Whether to save the Cargo cache.
+    required: false
+    default: 'false'
+outputs:
+  cache-hit:
+    description: Whether the Cargo cache was restored with an exact key.
+    value: ${{ steps.cache.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    # Set before rust-cache, which keys on both. Linux only: on Windows, RUSTFLAGS would replace the
+    # crt-static flag in .cargo/config.toml.
+    - name: Configure the build
+      shell: bash
+      run: |
+        echo 'CARGO_INCREMENTAL=0' >>"$GITHUB_ENV"
+        if [[ "$RUNNER_OS" == Linux ]]; then
+          echo 'RUSTFLAGS=-C link-arg=-fuse-ld=mold' >>"$GITHUB_ENV"
+        fi
+
+    # The linker variable leaves the rustflags in .cargo/config.toml in effect.
+    - name: Use lld-link (Windows)
+      if: runner.os == 'Windows'
+      shell: bash
+      run: |
+        lld='C:/Program Files/LLVM/bin/lld-link.exe'
+        if [[ -x "$lld" ]]; then
+          "$lld" --version
+          echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" >>"$GITHUB_ENV"
+        else
+          echo "::warning::$lld not found, linking with link.exe"
+        fi
+
+    - name: Install Rust 1.99.1
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      with:
+        toolchain: 1.99.1
+        components: clippy
+
+    # rust-cache does not hash the root manifest, where a feature change can leave Cargo.lock as is.
+    - name: Hash the workspace manifest without its version
+      id: manifest
+      shell: bash
+      run: |
+        key="$(awk '/^\[workspace\.package\]/{p=1} /^\[/{if (!/^\[workspace\.package\]/) p=0} !(p && /^version *=/) {print}' Cargo.toml | tr -d '\r' | git hash-object --stdin)"
+        echo "key=${key:0:16}" >>"$GITHUB_OUTPUT"
+
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      id: cache
+      with:
+        prefix-key: "clippy-and-test"
+        add-job-id-key: false
+        key: ${{ steps.manifest.outputs.key }}
+        save-if: ${{ inputs.save-cache }}
+
+    # Compiles and links our crates about a fifth faster. Panics still name their file and line;
+    # backtraces lose theirs. Set after rust-cache, which would key on it: the cached dependencies
+    # have no debug info either way.
+    - name: Build without debug info
+      shell: bash
+      run: echo 'CARGO_PROFILE_DEV_DEBUG=0' >>"$GITHUB_ENV"
