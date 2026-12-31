@@ -502,6 +502,18 @@ impl<'a> RichText<'a> {
     }
 }
 
+/// The lines of text past which an open spoiler gets a button at its end.
+const LONG_SPOILER_LINES: usize = 10;
+
+/// Whether `content` takes enough room that its spoiler's header can be out of view at its end.
+fn is_long(content: &[Block]) -> bool {
+    let mut text = String::new();
+    for block in content {
+        block.push_text(&mut text);
+    }
+    text.lines().count() > LONG_SPOILER_LINES
+}
+
 /// Counts the spoilers in `blocks`, including nested ones, so a closed spoiler still advances
 /// the spoiler index of those after it.
 fn count_spoilers(blocks: &[Block]) -> usize {
@@ -847,6 +859,7 @@ impl<'a> DocCx<'a> {
             name = t!(self.tr, "doc.spoiler").to_owned();
         }
         let chevron = if open { "▾" } else { "▸" };
+        let toggled = foreign.clone();
         let header_row = row()
             .key("header")
             .w_full()
@@ -860,7 +873,7 @@ impl<'a> DocCx<'a> {
             .hover(p.raised)
             .on_press(move |s: &mut S| {
                 let v = s.view_state_mut();
-                if let Some(key) = &foreign {
+                if let Some(key) = &toggled {
                     if !v.open_foreign_spoilers.remove(key) {
                         v.open_foreign_spoilers.insert(key.clone());
                     }
@@ -882,6 +895,37 @@ impl<'a> DocCx<'a> {
                     .min_w(0.0)
                     .child(label.finish::<S>(HEADING, p.text, false)),
             );
+        // A long one can be folded from its end, without scrolling back to its header.
+        let hide = (open && is_long(content)).then(|| {
+            let foreign = foreign.clone();
+            let shown = t!(self.tr, "doc.hide_spoiler");
+            row()
+                .key("hide")
+                .role("button")
+                .label(shown)
+                .w_full()
+                .h(28.0)
+                .center()
+                .hover(p.raised)
+                .on_press(move |s: &mut S| {
+                    let v = s.view_state_mut();
+                    match &foreign {
+                        Some(key) => {
+                            v.open_foreign_spoilers.remove(key);
+                        }
+                        None => {
+                            v.open_spoilers.remove(&key);
+                        }
+                    }
+                })
+                .child(
+                    text(shown)
+                        .key("text")
+                        .font(SMALL)
+                        .color(p.text_muted)
+                        .a11y_hidden(),
+                )
+        });
         let body = if open {
             Some(
                 col()
@@ -902,6 +946,7 @@ impl<'a> DocCx<'a> {
             .border(1.0, p.hairline)
             .child(header_row)
             .children(body)
+            .children(hide)
     }
 
     /// An image that opens its link. `placeholder` says that `src` is the spinner Zulip sends

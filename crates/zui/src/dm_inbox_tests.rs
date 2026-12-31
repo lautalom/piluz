@@ -629,6 +629,10 @@ fn the_sidebar_lists_ten_people_until_asked_for_more() {
     settle(&mut rt);
     assert_eq!(sidebar_people(&rt), all);
     assert_eq!(label_of(&rt, "show-fewer-people"), "Show fewer");
+    let top = |key: String| element(&rt, &key).rect[1];
+    let person = |i: usize| top(format!("person-{}", all[i]));
+    let fewer = top("show-fewer-people".to_owned());
+    assert!(person(SIDEBAR_PEOPLE_PREVIEW - 1) < fewer && fewer < person(SIDEBAR_PEOPLE_PREVIEW));
     assert!(!has(&rt, "show-more-people") && has(&rt, "/more-people"));
     // The choice outlives what the server sends.
     rt.update(move |v, _| v.sync_from_app_state(&app));
@@ -890,6 +894,8 @@ fn a_thousand_direct_messages_build_few_rows() {
         rt.frame(1.0 / 60.0);
     }
     settle(&mut rt);
+    // Without the search's "Show fewer" bar under it, the list is taller than it was.
+    let list = element(&rt, "dm-inbox-list").rect;
     let last = rt.state.dm_inbox_people.last().map(|p| p.id.0);
     let last = format!("dm-inbox-person-{}", last.unwrap_or_default());
     let person = element(&rt, &last).rect;
@@ -988,6 +994,11 @@ fn show_fewer_collapses_an_expanded_inbox() {
     settle(&mut rt);
     assert_eq!(listed(&rt.state).len(), 10);
     assert!(!has(&rt, "dm-inbox-more") && has(&rt, "dm-inbox-fewer"));
+    let (list, fewer) = (
+        element(&rt, "dm-inbox-list").rect,
+        element(&rt, "dm-inbox-fewer").rect,
+    );
+    assert!(fewer[1] >= list[1] + list[3], "under the list, not in it");
     rt.click("dm-inbox-fewer");
     settle(&mut rt);
     assert_eq!(listed(&rt.state).len(), DM_INBOX_PREVIEW);

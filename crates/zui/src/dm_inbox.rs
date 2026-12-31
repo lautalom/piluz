@@ -392,13 +392,9 @@ impl PiluzViewState {
             return Some(ListItem::NoDms);
         };
         let has_more = self.dm_inbox_has_more;
-        let can_collapse = self.dm_inbox_can_collapse();
-        let controls = usize::from(has_more) + usize::from(can_collapse);
+        let controls = usize::from(has_more);
         if has_more && after == 0 {
             return Some(ListItem::MoreDms);
-        }
-        if can_collapse && after == usize::from(has_more) {
-            return Some(ListItem::FewerDms);
         }
         if !self.dm_inbox_lists_people() {
             return None;
@@ -416,8 +412,7 @@ impl PiluzViewState {
         } else {
             0
         };
-        let controls =
-            usize::from(self.dm_inbox_has_more) + usize::from(self.dm_inbox_can_collapse());
+        let controls = usize::from(self.dm_inbox_has_more);
         self.dm_inbox_matches.len().max(1) + controls + people
     }
 
@@ -559,8 +554,6 @@ enum ListItem<'a> {
     NoDms,
     /// Lists older Direct Messages.
     MoreDms,
-    /// Collapses the list back to the newest [`DM_INBOX_PREVIEW`] Direct Messages.
-    FewerDms,
     PeopleHeading,
     Person(&'a PersonRow),
 }
@@ -1056,7 +1049,6 @@ fn list_item_key<S: HasViewState>(s: &S, i: usize) -> Cow<'_, str> {
         Some(ListItem::Dm(_)) => Cow::Owned(format!("dm-inbox-row-{i}")),
         Some(ListItem::NoDms) => Cow::Borrowed("dm-inbox-no-rows"),
         Some(ListItem::MoreDms) => Cow::Borrowed("dm-inbox-more"),
-        Some(ListItem::FewerDms) => Cow::Borrowed("dm-inbox-fewer"),
         Some(ListItem::PeopleHeading) => Cow::Borrowed("dm-inbox-people"),
         Some(ListItem::Person(person)) => Cow::Owned(format!("dm-inbox-person-{}", person.id.0)),
         None => Cow::Owned(format!("dm-inbox-gone-{i}")),
@@ -1070,7 +1062,6 @@ fn list_item<S: HasViewState>(s: &S, p: Palette, i: usize, now_secs: i64) -> El 
         Some(ListItem::Dm(dm)) => dm_row::<S>(&p, v, i, dm, now_secs),
         Some(ListItem::Person(person)) => person_row::<S>(&p, v, person),
         Some(ListItem::MoreDms) => more_dms_row::<S>(&p, tr),
-        Some(ListItem::FewerDms) => fewer_dms_row::<S>(&p, tr),
         Some(ListItem::PeopleHeading) => {
             let total_dms = v
                 .sidebar
@@ -1203,8 +1194,8 @@ fn more_dms_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
         )
 }
 
-/// Collapses the Direct Messages back to the top [`DM_INBOX_PREVIEW`]. Focus moves to the expand
-/// button that takes its place.
+/// Collapses the Direct Messages back to the top [`DM_INBOX_PREVIEW`]. It sits under the list, so
+/// it is in reach wherever the list is scrolled. Focus moves to the expand button.
 fn fewer_dms_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
     let shown = t!(tr, "sidebar.show_fewer_people");
     row()
@@ -1216,9 +1207,11 @@ fn fewer_dms_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
         .shrink_by(0.0)
         .px(12.0)
         .center()
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.hairline)
         .hover(p.raised)
         .on_press(|s: &mut S, tx: &mut Tx| {
             s.view_state_mut().list_fewer_dms();
+            tx.scroll_into_view_in("dm-inbox-list", "dm-inbox-more");
             tx.focus("dm-inbox-more", tx.focus_visible());
         })
         .child(
@@ -1271,6 +1264,7 @@ fn dm_list_pane<S: HasViewState>(p: &Palette, v: &PiluzViewState, sidebar_shown:
                         ),
                 ),
         )
+        .children(v.dm_inbox_can_collapse().then(|| fewer_dms_row::<S>(p, tr)))
 }
 
 /// A speech bubble in a circle, for the empty thread.

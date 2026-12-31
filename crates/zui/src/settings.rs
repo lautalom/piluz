@@ -54,6 +54,8 @@ pub enum SettingsChange {
     Background(BackgroundStyle),
     /// How strongly the background shows through panes.
     BackgroundStrength(BackgroundStrength),
+    /// Whether the view of a Channel lists each Topic on one line.
+    CompactTopics(bool),
     /// Whether Piluz looks for releases by itself.
     AutomaticUpdates(bool),
     UpdateFrequency(UpdateFrequency),
@@ -74,6 +76,7 @@ impl SettingsChange {
             Self::ThemePreset(preset) => prefs.theme_preset = *preset,
             Self::Background(style) => prefs.background = *style,
             Self::BackgroundStrength(strength) => prefs.background_strength = *strength,
+            Self::CompactTopics(compact) => prefs.compact_topics = *compact,
             Self::AutomaticUpdates(automatic) => {
                 prefs.update_mode = if *automatic {
                     UpdateMode::Automatic
@@ -190,6 +193,10 @@ impl PiluzViewState {
 
     fn add_line_with_enter_in_edits(&mut self, adds_line: bool) {
         self.queue_setting(SettingsChange::EditEnterAddsLine(adds_line));
+    }
+
+    pub(crate) fn list_topics_compactly(&mut self, compact: bool) {
+        self.queue_setting(SettingsChange::CompactTopics(compact));
     }
 
     fn update_automatically(&mut self, automatic: bool) {
@@ -1403,6 +1410,21 @@ fn font_family_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     )
 }
 
+fn topic_list_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let tr = v.tr();
+    let on = v.shared.prefs.compact_topics;
+    section(p, "settings-topic-list", t!(tr, "channel.topics")).child(
+        switch_row(
+            p,
+            "settings-compact-topics",
+            t!(tr, "settings.compact_topics"),
+            t!(tr, "settings.compact_topics_hint"),
+            on,
+        )
+        .on_press(move |s: &mut S| s.view_state_mut().list_topics_compactly(!on)),
+    )
+}
+
 fn languages<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
     section(p, "settings-language", t!(tr, "settings.language")).child(
@@ -1501,6 +1523,7 @@ pub(crate) fn settings_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
             background_section::<S>(p, v),
             font_size_section::<S>(p, v),
             font_family_section::<S>(p, v),
+            topic_list_section::<S>(p, v),
         ],
         SettingsSection::Language => vec![languages::<S>(p, v)],
         SettingsSection::About => vec![updates::<S>(p, v), about::<S>(p, v)],

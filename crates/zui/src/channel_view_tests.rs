@@ -6,6 +6,7 @@ use zmodel::{
     ActiveView, AppState, ChannelId, ConnectionState, ConversationKey, UiAction, VisibilityPolicy,
 };
 
+use crate::channel_view::topic_key;
 use crate::daily_driver_tests::{
     TALL, click, has, in_locale, sync, text_of, topic, topics, view_of,
 };
@@ -366,4 +367,133 @@ fn the_view_fits_small_windows_and_passes_the_audit_in_every_language() {
             }
         }
     }
+}
+
+#[test]
+fn the_compact_list_has_one_line_for_each_topic() {
+    let mut app = demo_channel_view_app_state();
+    open(&mut app, ActiveView::Channel(GENERAL));
+    let mut rt = sized(view_of(&app), TALL);
+    let row = "topic-rows/topic-metrics dashboard";
+    let classic = element(&rt, row).rect[3];
+
+    click(&mut rt, "compact-topics");
+    assert!(rt.state.shared.prefs.compact_topics);
+    assert_eq!(element(&rt, row).rect[3], 36.0);
+    assert!(classic > 36.0, "{classic}");
+    let line = text_of(&rt, "topic-metrics dashboard/preview");
+    assert!(line.contains(": "), "who, then what: {line}");
+    assert_audit_clean(&rt, "compact");
+
+    click(&mut rt, row);
+    assert_eq!(
+        opened(&mut rt),
+        [ActiveView::for_conversation(topic(
+            GENERAL,
+            "metrics dashboard"
+        ))]
+    );
+    click(&mut rt, "compact-topics");
+    assert_eq!(element(&rt, row).rect[3], classic);
+}
+
+/// The compact list of `GENERAL`, as the window has it after "Compact" is pressed.
+fn compact(app: &mut AppState, size: (f32, f32)) -> Window {
+    open(app, ActiveView::Channel(GENERAL));
+    let mut rt = sized(view_of(app), size);
+    click(&mut rt, "compact-topics");
+    rt
+}
+
+#[test]
+fn the_compact_list_shows_the_selection_and_acts_on_no_hidden_message() {
+    let mut app = demo_channel_view_app_state();
+    let mut rt = compact(&mut app, TALL);
+    press(&mut rt, Key::Text("j".to_owned()));
+    let at = rt.state.selected_message_index;
+    let selected = at.and_then(|i| rt.state.conversation.messages.get(i));
+    let Some(ConversationKey::ChannelTopic { topic: name, .. }) =
+        selected.map(|m| m.conversation.clone())
+    else {
+        panic!("j selects a Topic");
+    };
+    let row = format!("topic-rows/{}", topic_key(&name));
+    let other = "topic-rows/topic-hiring";
+    assert_ne!(row, other);
+    assert_ne!(
+        element(&rt, &row).fill,
+        element(&rt, other).fill,
+        "highlighted"
+    );
+    drain_ui_actions(&mut rt.state);
+    for key in ["s", "e", "+", ">"] {
+        press(&mut rt, Key::Text(key.to_owned()));
+    }
+    assert!(drain_ui_actions(&mut rt.state).is_empty());
+    assert!(rt.state.emoji_picker.is_none());
+    press(&mut rt, Key::Text("l".to_owned()));
+    assert_eq!(
+        opened(&mut rt),
+        [ActiveView::for_conversation(topic(GENERAL, &name))]
+    );
+}
+
+#[test]
+fn a_compact_preview_keeps_a_spoiler_closed() {
+    let mut app = demo_channel_view_app_state();
+    open(&mut app, ActiveView::Channel(GENERAL));
+    let name = "metrics dashboard";
+    let zmodel::TopicStart::Message(message) = app.accounts[0].topic_starts.get(GENERAL, name)
+    else {
+        panic!("the demo has its first message");
+    };
+    let mut message = message.clone();
+    message.body = std::sync::Arc::new(zrender::parse_zulip_html(
+        "<div class=\"spoiler-block\"><div class=\"spoiler-header\"><p>Ending</p></div>\
+         <div class=\"spoiler-content\" aria-hidden=\"true\"><p>The butler did it</p></div></div>",
+        "",
+    ));
+    app.accounts[0]
+        .topic_starts
+        .set(GENERAL, name, Some(message));
+    let rt = compact(&mut app, TALL);
+    let row = format!("topic-rows/topic-{name}");
+    let line = text_of(&rt, &format!("topic-{name}/preview"));
+    let label = element(&rt, &row).label.unwrap_or_default();
+    assert!(line.ends_with(": Ending"), "{line}");
+    assert!(
+        label.contains("Ending") && !label.contains("butler"),
+        "{label}"
+    );
+}
+
+#[test]
+fn switching_the_topic_list_keeps_its_place() {
+    let mut app = demo_channel_view_app_state();
+    let names = (0..80).map(|i| format!("ticket {i}"));
+    let topics = names.zip(0u32..).map(|(name, i)| zmodel::TopicSummary {
+        name,
+        max_message_id: zmodel::MessageId(10_000 - u64::from(i)),
+    });
+    app.accounts[0].apply_topics(GENERAL, topics.collect());
+    open(&mut app, ActiveView::Channel(GENERAL));
+    let mut rt = sized(view_of(&app), SHORT);
+    let list = element(&rt, "/messages").rect;
+    let (x, y) = (list[0] + 50.0, list[1] + 50.0);
+    rt.pointer_move(x, y);
+    for _ in 0..10 {
+        rt.wheel(x, y, -200.0);
+        rt.frame(1.0 / 60.0);
+    }
+    settle(&mut rt);
+    let first = |rt: &Window| {
+        let shown = rt.state.visible_topics.as_ref();
+        shown.map_or(0, |rows| rows.overlapping.start)
+    };
+    let was = first(&rt);
+    assert!(was > 3, "scrolled: {was}");
+    click(&mut rt, "compact-topics");
+    assert!(first(&rt).abs_diff(was) <= 1, "{} then {was}", first(&rt));
+    click(&mut rt, "compact-topics");
+    assert!(first(&rt).abs_diff(was) <= 1, "{} then {was}", first(&rt));
 }

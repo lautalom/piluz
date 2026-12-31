@@ -815,3 +815,45 @@ fn the_filter_buttons_and_the_empty_row_fit_in_every_locale() {
         assert_audit_clean(&rt, locale);
     }
 }
+
+#[test]
+fn a_long_list_of_topics_folds_from_its_end_too() {
+    let mut app = with_many_topics();
+    let mut rt = sized(view_of(&app), TALL);
+    click(&mut rt, "show-all-topics");
+    assert!(has(&rt, "show-fewer-topics") && has(&rt, "show-fewer-topics-end"));
+    click(&mut rt, "show-fewer-topics-end");
+    assert_eq!(topics(&rt, GENERAL).len(), 5);
+    assert!(!has(&rt, "show-fewer-topics-end"));
+
+    // A short list has the one button.
+    app.accounts[0].apply_topics(GENERAL, summaries((0..10).map(|i| format!("t {i}"))));
+    sync(&mut rt, &app);
+    click(&mut rt, "show-all-topics");
+    assert!(has(&rt, "show-fewer-topics") && !has(&rt, "show-fewer-topics-end"));
+}
+
+#[test]
+fn show_fewer_takes_the_place_of_show_all_among_topics_that_stay() {
+    let mut app = demo_channels_app_state();
+    let ninth = app.accounts[0].topics[&GENERAL][8].name.clone();
+    app.accounts[0].set_active_view(Some(ActiveView::Conversation(topic(GENERAL, &ninth))));
+    let mut rt = sized(view_of(&app), TALL);
+    let top = |rt: &Window, key: &str| element(rt, key).rect[1];
+    let was = top(&rt, "channel-3/show-all-topics");
+    click(&mut rt, "show-all-topics");
+    assert_eq!(top(&rt, "channel-3/show-fewer-topics"), was);
+}
+
+#[test]
+fn a_long_muted_section_folds_from_its_end() {
+    let mut app = demo_channels_app_state();
+    let random = ChannelId(21);
+    app.accounts[0].apply_topics(random, summaries((0..30).map(|i| format!("t {i}"))));
+    let mut rt = sized(view_of(&app), TALL);
+    click(&mut rt, "muted-channels-toggle");
+    assert!(!has(&rt, "hide-muted-channels"), "a short section");
+    click(&mut rt, "channel-21/show-all-topics");
+    click(&mut rt, "hide-muted-channels");
+    assert!(!has(&rt, "channel-21") && !has(&rt, "hide-muted-channels"));
+}

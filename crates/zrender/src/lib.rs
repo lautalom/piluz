@@ -32,6 +32,16 @@ impl RenderDoc {
         }
         out.trim_end().to_owned()
     }
+
+    /// Like [`RenderDoc::plain_text`], for a preview anyone looking at a list reads: a spoiler
+    /// gives its header only, or `unnamed_spoiler` when it has none.
+    pub fn preview_text(&self, unnamed_spoiler: &str) -> String {
+        let mut out = String::new();
+        for block in &self.blocks {
+            block.push_lines(&mut out, Some(unnamed_spoiler));
+        }
+        out.trim_end().to_owned()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +99,11 @@ pub enum Block {
 impl Block {
     /// Adds the block's lines of [`RenderDoc::plain_text`], each with its newline.
     pub fn push_text(&self, out: &mut String) {
+        self.push_lines(out, None);
+    }
+
+    /// `hidden_spoiler` leaves out what spoilers hide, and stands for a header they lack.
+    fn push_lines(&self, out: &mut String, hidden_spoiler: Option<&str>) {
         match self {
             Block::Paragraph(inlines) | Block::Heading { inlines, .. } => {
                 push_inlines(inlines, out);
@@ -102,7 +117,7 @@ impl Block {
             }
             Block::Quote(blocks) => {
                 for b in blocks {
-                    b.push_text(out);
+                    b.push_lines(out, hidden_spoiler);
                 }
             }
             Block::Spoiler { header, content } => {
@@ -110,14 +125,21 @@ impl Block {
                     push_inlines(header, out);
                     out.push('\n');
                 }
-                for b in content {
-                    b.push_text(out);
+                if let Some(unnamed) = hidden_spoiler {
+                    if header.is_empty() {
+                        out.push_str(unnamed);
+                        out.push('\n');
+                    }
+                } else {
+                    for b in content {
+                        b.push_text(out);
+                    }
                 }
             }
             Block::List { items, .. } => {
                 for item in items {
                     for b in item {
-                        b.push_text(out);
+                        b.push_lines(out, hidden_spoiler);
                     }
                 }
             }
@@ -254,4 +276,27 @@ pub enum MentionKind {
 pub struct CodeSpan {
     pub text: String,
     pub class: Option<String>,
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::parse_zulip_html;
+
+    #[test]
+    fn a_preview_leaves_out_what_a_spoiler_hides() {
+        let spoiler = |header: &str| {
+            format!(
+                "<blockquote><div class=\"spoiler-block\"><div class=\"spoiler-header\">{header}</div>\
+                 <div class=\"spoiler-content\" aria-hidden=\"true\"><p>secret</p></div></div></blockquote>"
+            )
+        };
+        let named = parse_zulip_html(&spoiler("<p>Ending</p>"), "");
+        assert_eq!(named.preview_text("Spoiler"), "Ending");
+        assert!(
+            named.plain_text().contains("secret"),
+            "search still finds it"
+        );
+        let unnamed = parse_zulip_html(&spoiler(""), "");
+        assert_eq!(unnamed.preview_text("Spoiler"), "Spoiler");
+    }
 }

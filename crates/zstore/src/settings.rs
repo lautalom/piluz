@@ -163,6 +163,12 @@ struct RawAppSettings {
         skip_serializing_if = "is_default"
     )]
     background_strength: BackgroundStrength,
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "is_default"
+    )]
+    compact_topics: bool,
     #[serde(default, deserialize_with = "or_default")]
     update_mode: UpdateMode,
     #[serde(default, deserialize_with = "or_default")]
@@ -195,6 +201,7 @@ impl Serialize for AppSettings {
             theme_preset: self.prefs.theme_preset,
             background: self.prefs.background,
             background_strength: self.prefs.background_strength,
+            compact_topics: self.prefs.compact_topics,
             update_mode: self.prefs.update_mode,
             update_frequency: self.prefs.update_frequency,
             last_update_check_unix: self.last_update_check_unix,
@@ -220,6 +227,7 @@ impl<'de> Deserialize<'de> for AppSettings {
                 theme_preset: raw.theme_preset,
                 background: raw.background,
                 background_strength: raw.background_strength,
+                compact_topics: raw.compact_topics,
                 update_mode: raw.update_mode,
                 update_frequency: raw.update_frequency,
             },
@@ -358,6 +366,7 @@ mod tests {
                     theme_preset: ThemePreset::Grove,
                     background: BackgroundStyle::Mesh,
                     background_strength: BackgroundStrength::Vivid,
+                    compact_topics: true,
                     update_mode: UpdateMode::Manual,
                     update_frequency: UpdateFrequency::SevenDays,
                 },

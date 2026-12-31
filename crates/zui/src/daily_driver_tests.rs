@@ -142,6 +142,12 @@ fn a_channel_lists_its_five_newest_topics_until_asked_for_all() {
     assert_eq!(topics(&rt, GENERAL), all);
     assert!(!has(&rt, "show-all-topics"));
     assert_eq!(text_of(&rt, "show-fewer-topics/text"), "Show fewer topics");
+    let top = |rt: &Window, key: &str| element(rt, key).rect[1];
+    assert!(
+        top(&rt, "channel-3/topic-4") < top(&rt, "show-fewer-topics")
+            && top(&rt, "show-fewer-topics") < top(&rt, "channel-3/topic-5"),
+        "where \"Show all\" was"
+    );
     sync(&mut rt, &app);
     assert_eq!(topics(&rt, GENERAL), all, "a poll keeps them");
     click(&mut rt, "show-fewer-topics");
@@ -1725,4 +1731,38 @@ fn q_does_nothing_without_the_shortcuts_help_and_question_mark_types_in_a_field(
     key(&mut rt, "q", Mods::default());
     assert!(!rt.state.is_shortcuts_help_open());
     assert_eq!(rt.state.search.text, "?q");
+}
+
+#[test]
+fn a_long_spoiler_can_be_hidden_from_its_end() {
+    let lines = |n: usize| {
+        (0..n)
+            .map(|i| format!("<p>line {i}</p>"))
+            .collect::<String>()
+    };
+    for (content, long) in [(lines(3), false), (lines(30), true)] {
+        let mut app = demo_channels_app_state();
+        let Some(mut m) = app.accounts[0].messages.iter().last().cloned() else {
+            panic!("no messages");
+        };
+        m.id = MessageId(108);
+        let html = spoiler("<p>Log</p>", &content);
+        m.body = std::sync::Arc::new(zrender::parse_zulip_html(&html, DEMO_REALM));
+        app.accounts[0].messages.upsert(m);
+        let mut rt = sized(view_of(&app), (1024.0, 20_000.0));
+        let Some(header) = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.label.as_deref() == Some("Log") && e.role == "button")
+        else {
+            panic!("no spoiler header");
+        };
+        click(&mut rt, &header.path);
+        assert!(!rt.state.open_spoilers.is_empty(), "open");
+        assert_eq!(has(&rt, "/hide"), long);
+        if long {
+            click(&mut rt, "hide");
+            assert!(rt.state.open_spoilers.is_empty());
+        }
+    }
 }
