@@ -122,8 +122,13 @@
 
           <div class="app-nav-group" data-demo-views></div>
 
-          <div class="app-section-label">Channels</div>
-          <input class="app-filter" type="search" placeholder="Filter channels" aria-label="Filter channels" data-demo-filter>
+          <div class="app-section-head">
+            <span class="app-section-label">Channels</span>
+            <button class="app-icon-btn app-icon-btn--sm" type="button" data-demo-filter-toggle aria-label="Filter channels and topics" aria-expanded="false" title="Filter channels and topics">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="7" cy="7" r="4.25"/><path d="m10.2 10.2 3.1 3.1" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+          <input class="app-filter" type="search" placeholder="Filter channels & topics" aria-label="Filter channels and topics" data-demo-filter hidden>
           <div class="app-channels" data-demo-channels></div>
           <button class="app-browse-btn" type="button" data-demo-browse>Browse channels</button>
 
