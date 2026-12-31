@@ -4,6 +4,13 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-31
+
+### Added
+
+- Clicking anywhere on a Topic row in Channel view opens that Topic, not only pressing its title.
+- Keyboard shortcuts `l` / `Right` / `Enter` open the selected Topic or Conversation from Channel and feed views, and `h` / `Left` go back from a Topic to its Channel. Returning to the Channel keeps that Topic selected so pressing `l` again re-opens it.
+
 ## [0.13.0] - 2026-12-31
 
 ### Added

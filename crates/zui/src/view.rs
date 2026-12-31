@@ -1548,10 +1548,7 @@ fn pane_title<S: HasViewState>(p: &Palette, v: &PiluzViewState, title: String) -
             .dir(Direction::Auto)
             .truncate()
     };
-    let Some(ConversationKey::ChannelTopic { channel_id, topic }) = &v.conversation.key else {
-        return line(title);
-    };
-    let Some(name) = v.channel_name(*channel_id) else {
+    let Some((channel_id, name, topic)) = crate::channel_view::parent_channel(v) else {
         return line(title);
     };
     let hashed = format!("#{name}");
@@ -1576,7 +1573,7 @@ fn pane_title<S: HasViewState>(p: &Palette, v: &PiluzViewState, title: String) -
                 .center_y()
                 .radius(6.0)
                 .hover(p.raised)
-                .on_press(back_to_channel::<S>(*channel_id))
+                .on_press(back_to_channel::<S>(channel_id))
                 .child(
                     text(hashed)
                         .key("name")

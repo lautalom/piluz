@@ -297,7 +297,7 @@
   "shortcut.search": "Pesquisar",
   "shortcut.next": "Próxima mensagem",
   "shortcut.previous": "Mensagem anterior",
-  "shortcut.open_topic": "Abrir o tópico ou a conversa selecionada",
+  "shortcut.open_selected": "Abrir o tópico ou a conversa selecionada",
   "shortcut.back_to_channel": "Voltar ao canal",
   "shortcut.reply": "Abrir a conversa da mensagem selecionada ou responder",
   "shortcut.edit_last": "Editar sua última mensagem (com o campo de mensagem vazio)",
