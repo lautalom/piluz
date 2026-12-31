@@ -121,12 +121,17 @@ impl Block {
                 }
             }
             Block::Spoiler { header, content } => {
-                if !header.is_empty() {
-                    push_inlines(header, out);
+                let start = out.len();
+                push_inlines(header, out);
+                // A header of only spaces names nothing.
+                let named = !out[start..].trim().is_empty();
+                if named {
                     out.push('\n');
+                } else {
+                    out.truncate(start);
                 }
                 if let Some(unnamed) = hidden_spoiler {
-                    if header.is_empty() {
+                    if !named {
                         out.push_str(unnamed);
                         out.push('\n');
                     }
@@ -298,5 +303,11 @@ mod preview_tests {
         );
         let unnamed = parse_zulip_html(&spoiler(""), "");
         assert_eq!(unnamed.preview_text("Spoiler"), "Spoiler");
+        let blank = parse_zulip_html(
+            "<div class=\"spoiler-block\"><div class=\"spoiler-header\"><p><strong> </strong></p>\
+             </div><div class=\"spoiler-content\" aria-hidden=\"true\"><p>Hidden</p></div></div>",
+            "",
+        );
+        assert_eq!(blank.preview_text("Spoiler"), "Spoiler");
     }
 }

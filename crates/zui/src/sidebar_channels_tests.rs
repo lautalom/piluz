@@ -822,6 +822,8 @@ fn a_long_list_of_topics_folds_from_its_end_too() {
     let mut rt = sized(view_of(&app), TALL);
     click(&mut rt, "show-all-topics");
     assert!(has(&rt, "show-fewer-topics") && has(&rt, "show-fewer-topics-end"));
+    let name = |key: &str| element(&rt, key).label.unwrap_or_default();
+    assert_ne!(name("show-fewer-topics"), name("show-fewer-topics-end"));
     click(&mut rt, "show-fewer-topics-end");
     assert_eq!(topics(&rt, GENERAL).len(), 5);
     assert!(!has(&rt, "show-fewer-topics-end"));

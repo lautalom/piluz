@@ -505,13 +505,35 @@ impl<'a> RichText<'a> {
 /// The lines of text past which an open spoiler gets a button at its end.
 const LONG_SPOILER_LINES: usize = 10;
 
-/// Whether `content` takes enough room that its spoiler's header can be out of view at its end.
-fn is_long(content: &[Block]) -> bool {
-    let mut text = String::new();
-    for block in content {
-        block.push_text(&mut text);
+/// The lines of text `blocks` show. A closed spoiler shows its header only. `next` is the index
+/// of the next spoiler, as `count_spoilers` counts them, and `is_open` takes one.
+fn shown_lines(blocks: &[Block], next: &mut usize, is_open: &dyn Fn(usize) -> bool) -> usize {
+    let mut lines = 0;
+    for block in blocks {
+        lines += match block {
+            Block::Quote(inner) => shown_lines(inner, next, is_open),
+            Block::List { items, .. } => items
+                .iter()
+                .map(|item| shown_lines(item, next, is_open))
+                .sum(),
+            Block::Spoiler { content, .. } => {
+                let index = *next;
+                *next += 1;
+                if is_open(index) {
+                    1 + shown_lines(content, next, is_open)
+                } else {
+                    *next += count_spoilers(content);
+                    1
+                }
+            }
+            other => {
+                let mut text = String::new();
+                other.push_text(&mut text);
+                text.lines().count()
+            }
+        };
     }
-    text.lines().count() > LONG_SPOILER_LINES
+    lines
 }
 
 /// Counts the spoilers in `blocks`, including nested ones, so a closed spoiler still advances
@@ -896,7 +918,16 @@ impl<'a> DocCx<'a> {
                     .child(label.finish::<S>(HEADING, p.text, false)),
             );
         // A long one can be folded from its end, without scrolling back to its header.
-        let hide = (open && is_long(content)).then(|| {
+        // Its end can be that far from its header.
+        let is_open = |nested: usize| match &self.foreign {
+            Some(account) => {
+                let key = ((*account).clone(), self.msg, nested);
+                self.view.open_foreign_spoilers.contains(&key)
+            }
+            None => self.view.open_spoilers.contains(&(self.msg, nested)),
+        };
+        let long = open && shown_lines(content, &mut (index + 1), &is_open) > LONG_SPOILER_LINES;
+        let hide = long.then(|| {
             let foreign = foreign.clone();
             let shown = t!(self.tr, "doc.hide_spoiler");
             row()

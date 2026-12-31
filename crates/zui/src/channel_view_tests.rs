@@ -18,7 +18,10 @@ use crate::layout_tests::{
 };
 use crate::state::MESSAGE_LIST;
 use crate::theme::dark;
-use crate::{ComposerMode, PiluzViewState, demo_channel_view_app_state, demo_channels_app_state};
+use crate::{
+    ComposerMode, EmojiPickerTarget, PiluzViewState, demo_channel_view_app_state,
+    demo_channels_app_state,
+};
 
 type Window = Runtime<PiluzViewState>;
 
@@ -496,4 +499,37 @@ fn switching_the_topic_list_keeps_its_place() {
     assert!(first(&rt).abs_diff(was) <= 1, "{} then {was}", first(&rt));
     click(&mut rt, "compact-topics");
     assert!(first(&rt).abs_diff(was) <= 1, "{} then {was}", first(&rt));
+}
+
+#[test]
+fn the_compact_list_drops_what_was_about_a_message_it_no_longer_draws() {
+    let mut app = demo_channel_view_app_state();
+    open(&mut app, ActiveView::Channel(GENERAL));
+    let mut rt = sized(view_of(&app), TALL);
+    let Some(id) = rt.state.conversation.messages.first().map(|m| m.id) else {
+        panic!("the demo lists Topics");
+    };
+    rt.update(move |v, _| {
+        v.edit_box.message_id = Some(id);
+        v.confirm_delete = Some(id);
+        v.open_emoji_picker(EmojiPickerTarget::Reaction(id));
+    });
+    assert!(rt.state.edit_box_shown());
+
+    rt.update(|v, _| v.list_topics_compactly(true));
+    settle(&mut rt);
+    assert!(rt.state.emoji_picker.is_none() && rt.state.confirm_delete.is_none());
+    assert!(!rt.state.edit_box_shown());
+    assert_eq!(rt.state.edit_box.message_id, Some(id), "the edit is kept");
+    press(&mut rt, Key::Text("j".to_owned()));
+    assert!(rt.state.selected_message_index.is_some(), "keys still work");
+
+    // Another window changed the setting.
+    rt.update(move |v, _| {
+        let prefs = v.shared.prefs.clone();
+        v.shared.prefs.compact_topics = false;
+        v.confirm_delete = Some(id);
+        v.apply_preferences(&prefs, &[]);
+    });
+    assert!(rt.state.confirm_delete.is_none());
 }

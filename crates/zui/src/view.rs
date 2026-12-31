@@ -495,11 +495,14 @@ fn fold_people_row<S: HasViewState>(p: &Palette, tr: Tr, expanded: bool) -> El {
 /// more" is scrolled to and takes focus.
 fn fewer_people_at_end_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
     let label = t!(tr, "sidebar.show_fewer_people");
-    sidebar_action_row(p, "show-fewer-people-end", label).on_press(|s: &mut S, tx: &mut Tx| {
-        s.view_state_mut().list_all_people(false);
-        tx.scroll_into_view_in("sidebar-lists", "show-more-people");
-        tx.focus("show-more-people", tx.focus_visible());
-    })
+    sidebar_action_row(p, "show-fewer-people-end", label)
+        // Told apart from the one further up, its sibling.
+        .label(name_for(label, t!(tr, "sidebar.end_of_list")))
+        .on_press(|s: &mut S, tx: &mut Tx| {
+            s.view_state_mut().list_all_people(false);
+            tx.scroll_into_view_in("sidebar-lists", "show-more-people");
+            tx.focus("show-more-people", tx.focus_visible());
+        })
 }
 
 /// A row under the people or sidebar lists that runs an action.

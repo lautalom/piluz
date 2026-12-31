@@ -1740,7 +1740,8 @@ fn a_long_spoiler_can_be_hidden_from_its_end() {
             .map(|i| format!("<p>line {i}</p>"))
             .collect::<String>()
     };
-    for (content, long) in [(lines(3), false), (lines(30), true)] {
+    let folded = lines(3) + &spoiler("<p>More</p>", &lines(30));
+    for (content, long) in [(lines(3), false), (folded, false), (lines(30), true)] {
         let mut app = demo_channels_app_state();
         let Some(mut m) = app.accounts[0].messages.iter().last().cloned() else {
             panic!("no messages");

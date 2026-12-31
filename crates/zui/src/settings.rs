@@ -12,7 +12,7 @@ use zmodel::{
     BackgroundError, BackgroundStrength, BackgroundStyle, ThemeMode, ThemePreset, UiAction,
 };
 
-use crate::composer::{action_button, send_chord, small_button};
+use crate::composer::{EmojiPickerTarget, action_button, send_chord, small_button};
 use crate::i18n::{Tr, t};
 use crate::icons::{CHECK, CHEVRON_DOWN};
 use crate::intent::{HostIntent, UpdateIntent};
@@ -197,6 +197,23 @@ impl PiluzViewState {
 
     pub(crate) fn list_topics_compactly(&mut self, compact: bool) {
         self.queue_setting(SettingsChange::CompactTopics(compact));
+        self.close_what_asks_about_a_hidden_message();
+    }
+
+    /// The compact Topic list draws no message, so a reaction picker or a delete question has
+    /// nothing to be about there.
+    pub(crate) fn close_what_asks_about_a_hidden_message(&mut self) {
+        if !self.lists_topics_compactly() {
+            return;
+        }
+        self.confirm_delete = None;
+        let reacting = self
+            .emoji_picker
+            .as_ref()
+            .is_some_and(|p| matches!(p.target, EmojiPickerTarget::Reaction(_)));
+        if reacting {
+            self.emoji_picker = None;
+        }
     }
 
     fn update_automatically(&mut self, automatic: bool) {

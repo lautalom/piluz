@@ -326,7 +326,9 @@ fn stays_listed(topic: &TopicRow) -> bool {
 fn fewer_at_end_row<S: HasViewState>(p: &Palette, tr: Tr, ch: &ChannelRow) -> El {
     let id = ch.id;
     let shown = t!(tr, "sidebar.show_fewer_topics");
-    let label = name_for(shown, &format!("#{}", ch.name));
+    // Told apart from the one further up, its sibling.
+    let target = format!("#{}, {}", ch.name, t!(tr, "sidebar.end_of_list"));
+    let label = name_for(shown, &target);
     small_row(p, "show-fewer-topics-end", shown, label).on_press(move |s: &mut S, tx: &mut Tx| {
         s.view_state_mut().list_all_topics(id, false);
         tx.scroll_into_view_in("sidebar-lists", format!("channel-{}", id.0));

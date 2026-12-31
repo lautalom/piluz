@@ -634,6 +634,10 @@ fn the_sidebar_lists_ten_people_until_asked_for_more() {
     let fewer = top("show-fewer-people".to_owned());
     assert!(person(SIDEBAR_PEOPLE_PREVIEW - 1) < fewer && fewer < person(SIDEBAR_PEOPLE_PREVIEW));
     assert!(!has(&rt, "show-more-people") && has(&rt, "/more-people"));
+    assert_eq!(
+        label_of(&rt, "show-fewer-people-end"),
+        "Show fewer, end of list"
+    );
     // The choice outlives what the server sends.
     rt.update(move |v, _| v.sync_from_app_state(&app));
     settle(&mut rt);
@@ -1793,5 +1797,19 @@ fn folding_a_scrolled_inbox_goes_back_to_the_newest() {
     assert!(
         crate::layout_tests::within(newest, list),
         "{newest:?} in {list:?}"
+    );
+}
+
+#[test]
+fn folding_the_inbox_keeps_focus_where_there_is_no_room_for_more() {
+    let mut rt = sized(view_of(&a_hundred_dms()), (800.0, 260.0));
+    rt.update(|v, _| v.list_more_dms());
+    settle(&mut rt);
+    rt.click("dm-inbox-fewer");
+    settle(&mut rt);
+    let focused = rt.elements().into_iter().find(|e| e.focused && !e.exiting);
+    assert_eq!(
+        focused.and_then(|e| e.key).as_deref(),
+        Some("dm-inbox-row-0")
     );
 }

@@ -1195,7 +1195,7 @@ fn more_dms_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
 }
 
 /// Collapses the Direct Messages back to the top [`DM_INBOX_PREVIEW`]. It sits under the list, so
-/// it is in reach wherever the list is scrolled. Focus moves to the expand button.
+/// it is in reach wherever the list is scrolled. Focus moves to the newest one.
 fn fewer_dms_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
     let shown = t!(tr, "sidebar.show_fewer_people");
     row()
@@ -1211,9 +1211,10 @@ fn fewer_dms_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
         .hover(p.raised)
         .on_press(|s: &mut S, tx: &mut Tx| {
             s.view_state_mut().list_fewer_dms();
-            // From the top, so that the newest are in view and not only the row for more.
+            // From the top, so that the newest are in view and not only the row for more. The
+            // newest takes focus, as a short window has no room for that row.
             tx.scroll_into_view_in("dm-inbox-list", "dm-inbox-row-0");
-            tx.focus("dm-inbox-more", tx.focus_visible());
+            tx.focus("dm-inbox-row-0", tx.focus_visible());
         })
         .child(
             text(shown)

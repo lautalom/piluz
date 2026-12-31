@@ -379,10 +379,12 @@ impl PiluzViewState {
         Some((self.composer.account.clone()?, self.active_draft_key()?))
     }
 
-    /// Whether the message being edited is in the open list, with its text loaded or not, and no
-    /// sidebar covers the list. The model keeps an edit open when the user moves to another view.
+    /// Whether the message being edited is in the open list, with its text loaded or not, the list
+    /// draws messages, and no sidebar covers it. The model keeps an edit open when the user moves
+    /// to another view.
     pub(crate) fn edit_box_shown(&self) -> bool {
         !self.sidebar_covers_conversation()
+            && !self.lists_topics_compactly()
             && self
                 .edit_box
                 .message_id

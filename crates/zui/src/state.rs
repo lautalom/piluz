@@ -1821,6 +1821,7 @@ impl PiluzViewState {
             }
             None => self.set_locale_from_languages(system_languages),
         }
+        self.close_what_asks_about_a_hidden_message();
     }
 
     /// Drains all one-shot Rune `Tx` commands produced since the last frame.
