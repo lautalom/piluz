@@ -178,6 +178,8 @@ pub struct UserPreferences {
     pub background: BackgroundStyle,
     /// How strongly the background shows through panes.
     pub background_strength: BackgroundStrength,
+    /// Whether the view of a Channel lists each Topic on one line, without its first message.
+    pub compact_topics: bool,
     pub update_mode: UpdateMode,
     pub update_frequency: UpdateFrequency,
 }

@@ -4,14 +4,20 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
-### Fixed
+### Added
 
-- "Delete latest message" is no longer offered on a Direct Message whose preview is older than its latest message, which could ask to delete the other person's message.
-- A refused delete in an archived Channel says that the Channel is archived, and one of somebody else's message says you lack permission. A delete that fails for any other reason now says that the delete failed.
+- Compact view for a Channel's Topic list: one line per Topic with its name, the sender and start of its first message, when it started, and the unread count. Spoiler text stays hidden. Switch it with "Compact" in the Channel's header or under Settings → Appearance.
+- A "Hide spoiler" button at the end of a long open spoiler, and "Hide muted channels" at the end of a long unfolded muted section.
 
 ### Changed
 
 - A refused message delete now says why: the message is already gone, the time limit may have passed, or you lack permission.
+- "Show fewer" no longer sits only at the far end of an expanded list. In the sidebar's Topics and people it stays where "Show all" or "Show more" was pressed, with a second one at the end of a long list, and in the Inbox it is pinned under the list.
+
+### Fixed
+
+- "Delete latest message" is no longer offered on a Direct Message whose preview is older than its latest message, which could ask to delete the other person's message.
+- A refused delete in an archived Channel says that the Channel is archived, and one of somebody else's message says you lack permission. A delete that fails for any other reason now says that the delete failed.
 
 ## [0.15.0] - 2026-12-31
 

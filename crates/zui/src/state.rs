@@ -39,6 +39,9 @@ pub const SIDEBAR_TOPIC_CAP: usize = 50;
 /// listed as well when it is older.
 pub const SIDEBAR_TOPIC_PREVIEW: usize = 5;
 
+/// With more rows than this under its button, a long sidebar list can be folded from its end too.
+pub(crate) const SIDEBAR_FOLD_AT_END: usize = 10;
+
 /// People listed in the sidebar.
 pub const SIDEBAR_PEOPLE_CAP: usize = 50;
 
@@ -1818,6 +1821,7 @@ impl PiluzViewState {
             }
             None => self.set_locale_from_languages(system_languages),
         }
+        self.close_what_asks_about_a_hidden_message();
     }
 
     /// Drains all one-shot Rune `Tx` commands produced since the last frame.
@@ -2375,7 +2379,12 @@ impl PiluzViewState {
     pub(crate) fn note_visible_topics(&mut self, rows: VisibleRows) -> bool {
         let topics = &self.conversation.topics;
         let shown = topics.get(rows.overlapping.clone()).unwrap_or_default();
-        let messages = shown.iter().filter_map(ChannelTopicRow::message).collect();
+        // The compact list draws no message, so it needs none of their pictures.
+        let messages = if self.shared.prefs.compact_topics {
+            Vec::new()
+        } else {
+            shown.iter().filter_map(ChannelTopicRow::message).collect()
+        };
         self.visible_topics = Some(rows);
         self.note_media_on_screen(messages)
     }
