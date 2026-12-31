@@ -237,7 +237,7 @@ impl AppHost {
     /// Saves where the user is, for [`Self::begin_restore`]. A scripted scene saves nothing. Runs
     /// with the main window's state.
     pub(super) fn remember_place(&mut self) {
-        if self.offline_scene || self.data_dir.is_none() {
+        if self.offline_scene || self.vault.data_dir().is_none() {
             return;
         }
         let place = self.place();
@@ -320,7 +320,7 @@ mod tests {
     }
 
     fn act(host: &mut AppHost, action: UiAction) {
-        host.view.pending_actions.push(action);
+        host.view.push_action(action);
         host.poll_once();
     }
 
@@ -387,7 +387,9 @@ mod tests {
         let data = two_accounts()?;
         let mut first = host(data.path());
         act(&mut first, UiAction::OpenView(ActiveView::Unread));
-        first.view.pending_new_window = Some(id("b"));
+        first
+            .view
+            .push_intent(zui::HostIntent::OpenOrgWindow(id("b")));
         first.poll_once();
         first.enter_window(Some(&crate::window_key(&id("b"))));
         assert_eq!(first.app_state.active_account, Some(id("b")));
@@ -482,7 +484,7 @@ mod tests {
             let messages = &next.view.conversation.messages;
             assert_eq!(messages.first().map(|m| m.id), Some(MessageId(oldest)));
             assert_eq!(next.view.selected_message(), Some(MessageId(top + 2)));
-            let revealed = next.view.take_reveal_row();
+            let revealed = next.view.take_frame_commands().reveal_row;
             assert_eq!(revealed, Some(format!("m{top}")));
             assert!(!next.is_looking_for_place());
             // Quitting before a frame was drawn keeps the place.
@@ -537,7 +539,7 @@ mod tests {
             let linked = ActiveView::Conversation(topic(name));
             assert_eq!(open(&next), (Some(id(account)), Some(linked)));
             assert!(next.restore.is_none());
-            assert_eq!(next.view.take_reveal_row(), None);
+            assert_eq!(next.view.take_frame_commands().reveal_row, None);
             assert_eq!(next.view.selected_message(), None);
         }
         Ok(())

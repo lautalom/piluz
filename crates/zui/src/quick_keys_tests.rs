@@ -12,7 +12,7 @@ const FROM_IAGO: MessageId = MessageId(105);
 fn live() -> Live {
     let mut live = Live::new(demo_app_state());
     live.change(|acct| acct.connection = ConnectionState::Connected);
-    live.rt.state.pending_actions.clear();
+    live.rt.state.drain_intents();
     live
 }
 
@@ -33,7 +33,7 @@ fn type_key(live: &mut Live, key: &str) {
 }
 
 fn taken(live: &mut Live) -> Vec<UiAction> {
-    std::mem::take(&mut live.rt.state.pending_actions)
+    crate::intent::test_support::drain_ui_actions(&mut live.rt.state)
 }
 
 fn select(live: &mut Live, id: MessageId) {
@@ -81,7 +81,7 @@ fn the_jump_chord_finds_a_conversation_and_leaves_drafts_alone() {
     type_key(&mut live, "iago");
     press(&mut live.rt, Key::Enter);
     settle(&mut live.rt);
-    assert!(live.rt.state.forward.is_none());
+    assert!(live.rt.state.forward().is_none());
     let actions = taken(&mut live);
     assert!(
         matches!(
@@ -98,7 +98,7 @@ fn the_jump_chord_finds_a_conversation_and_leaves_drafts_alone() {
     settle(&mut live.rt);
     command(&mut live, 'k');
     assert!(
-        live.rt.state.forward.is_none(),
+        live.rt.state.forward().is_none(),
         "nothing to go to over the login form"
     );
 }
@@ -180,23 +180,29 @@ fn font_size_chords_step_reset_and_stop_at_the_limits() {
     let mut live = live();
     command(&mut live, '=');
     command(&mut live, '+');
-    assert_eq!(live.rt.state.font_size_percent, Some(110));
+    assert_eq!(live.rt.state.shared.prefs.font_size_percent, Some(110));
     command(&mut live, '-');
-    assert_eq!(live.rt.state.font_size_percent, Some(105));
+    assert_eq!(live.rt.state.shared.prefs.font_size_percent, Some(105));
     command(&mut live, '0');
-    assert_eq!(live.rt.state.font_size_percent, None);
-    assert_eq!(live.rt.state.pending_settings.len(), 4);
+    assert_eq!(live.rt.state.shared.prefs.font_size_percent, None);
+    assert_eq!(
+        crate::intent::test_support::settings_changes(&live.rt.state).len(),
+        4
+    );
 
     for (key, limit) in [('=', FONT_SIZE_MAX), ('-', FONT_SIZE_MIN)] {
-        live.rt.state.font_size_percent = Some(limit);
-        live.rt.state.pending_settings.clear();
+        live.rt.state.shared.prefs.font_size_percent = Some(limit);
+        live.rt.state.drain_intents();
         command(&mut live, key);
-        assert_eq!(live.rt.state.font_size_percent, Some(limit));
-        assert!(live.rt.state.pending_settings.is_empty(), "nothing changed");
+        assert_eq!(live.rt.state.shared.prefs.font_size_percent, Some(limit));
+        assert!(
+            crate::intent::test_support::settings_changes(&live.rt.state).is_empty(),
+            "nothing changed"
+        );
         let back = if key == '=' { '-' } else { '=' };
         command(&mut live, back);
         assert!(matches!(
-            live.rt.state.pending_settings[..],
+            crate::intent::test_support::settings_changes(&live.rt.state)[..],
             [SettingsChange::FontSize(Some(_))]
         ));
     }
@@ -216,7 +222,7 @@ fn n_goes_through_the_unread_conversations_and_skips_the_open_one() {
         acct.unread.add_message(MessageId(9002), &open);
         acct.unread.add_message(MessageId(9001), &topic("oldest"));
     });
-    live.rt.state.pending_actions.clear();
+    live.rt.state.drain_intents();
     type_key(&mut live, "n");
     assert_eq!(
         taken(&mut live),

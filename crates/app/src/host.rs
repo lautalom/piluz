@@ -2,109 +2,77 @@
 //! stores, and the sync supervisors.
 
 mod avatar;
-mod image_size;
-mod jpeg;
-mod org_icon;
 mod place;
-mod png;
 mod settings;
 mod ship;
 mod windows;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rune::{Image, ImageCache, ImageError, ImageLimits, LocalTime, Waker};
+use rune::{LocalTime, Waker};
 use tokio::sync::mpsc;
 use url::Url;
-use zapi::{
-    Anchor, ApiError, ChannelTopicDto, Credentials, DisplayRecipient, FlagOp,
-    FlagsForNarrowRequest, MessageDto, RegisterRequest, RegisterResponse, SecretString,
-    SubmessageDto, ZulipClient, ZulipEvent, ZulipEventEnvelope,
-};
+use zapi::{Anchor, FlagOp, MessageDto, SubmessageDto, ZulipEvent, ZulipEventEnvelope};
 use zmodel::{
-    ALL_ORGS_SEARCH_LIMIT, AccountId, AccountState, ActiveView, AllOrgSearch, AppState,
-    AvatarError, CachedMessagesLoaded, ChannelId, ConnectionChanged, ConnectionState,
-    ConversationKey, CrossOrgHit, CustomEmoji, DraftKey, DraftLoaded, Effect, HISTORY_PAGE,
-    HistoryLoaded, MessageId, MessageView, ModelInput, OutboxEntry, OutboxState, QueueReset,
-    SendFailure, SendFinished, SidebarChange, TopicSummary, TopicsLoaded, UiAction, UserId,
-    UserPresence, VisibilityPolicy, conversation_of, next_outbox_retry, parse_search_query, reduce,
+    ALL_ORGS_SEARCH_LIMIT, AccountId, AccountRequest, AccountResponse, AccountSignedIn,
+    AccountState, ActiveView, AllOrgSearch, AppState, AvatarError, CachedMessagesLoaded, ChannelId,
+    ConnectionChanged, ConnectionState, ConversationKey, CrossOrgHit, DraftKey, DraftLoaded,
+    Effect, HISTORY_PAGE, MessageId, MessageView, ModelInput, OutboxState, QueueReset,
+    SidebarChange, UiAction, UserId, UserPresence, next_outbox_retry, parse_search_query, reduce,
     reply_request,
 };
 use zplatform::{
     DeepLinkTarget, MemoryNotifier, MemorySecretStore, MemoryTrayController, NotificationReply,
     NotificationRequest, Notifier, PlatformError, SecretStore, StoredCredentials, TrayController,
-    UpdateInfo, Updater,
+    UpdateInfo,
 };
 use zstore::{
-    AccountIndex, AccountIndexEntry, AccountStore, AppSettings, CachedDmConversation,
-    DEFAULT_MAX_CACHED_MESSAGES, IncomingDraft, MediaCache, OutboxStore, SidebarSnapshot,
-    StoreError, StoredMessage, StoredSubmessage, account_db_path, outbox_db_path,
-    remove_account_db,
+    AccountIndexEntry, AccountStore, AppSettings, CachedDmConversation, IncomingDraft, OutboxStore,
+    SidebarSnapshot, StoreError, StoredMessage, StoredSubmessage,
 };
-use zsync::{
-    AccountSupervisor, MediaFetchErrorKind, SignalSender, SyncCommand, SyncConfig, SyncSignal,
-};
+use zsync::{SignalSender, SyncCommand, SyncSignal};
 use zui::{
-    HasViewState, LoginFormState, MediaPlaceholder, PendingUpload, PiluzViewState, SignInPrompt,
-    SignInReason, UpdateProgress,
+    HasViewState, HostIntent, LoginFormState, LoginSubmission, MediaPlaceholder, PendingUpload,
+    PiluzViewState, SignInPrompt, SignInReason, UpdateProgress,
 };
 
-use self::image_size::{is_large_image_source, upright_dimensions};
-use self::jpeg::sanitize_jpeg_empty_dht;
-use self::org_icon::OrgIcon;
 use self::place::Restore;
-use self::png::trim_png_trailing_bytes;
 pub use self::ship::UrlOpener;
-use self::ship::{
-    ActiveSsoAttempt, CheckedSso, OfferedUpdate, SchemeUpdate, SsoChecked, Staging, UpdateSchedule,
-};
 pub use self::windows::{APP_TITLE, MAIN_WINDOW, WindowRequest, window_key};
 use self::windows::{SecondaryWindow, WindowState};
-use crate::url_scheme::UrlSchemeController;
-use crate::{derive_account_id, resolve_data_dir, resolve_external_url, validate_realm_url};
+use crate::accounts::{
+    ACTIVE_CONVERSATION_KEY, AUTO_MARK_READ_KEY, AccountClient, AccountVault, CompletedLogin,
+    LoginSuccess, OpenedCachedAccount, ReadyCachedAccount, SavedAccountInput, VaultEvent,
+    prune_cache,
+};
+use crate::media::{MediaPipeline, RuneImageDecoder};
+use crate::sso_controller::{SchemeUpdate, SsoChecked, SsoController};
+use crate::update_controller::{OfferedUpdate, UpdateController};
+use crate::{resolve_data_dir, resolve_external_url, validate_realm_url};
 
-/// `sync_state` key holding the open Conversation as JSON.
-const ACTIVE_CONVERSATION_KEY: &str = "active_conversation";
-/// `sync_state` key holding the auto-mark-read setting: `"1"` or `"0"`.
-const AUTO_MARK_READ_KEY: &str = "auto_mark_read";
 /// How long messages must stay seen, with no newer ones scrolling in, before they are marked
 /// read.
 const DEFAULT_SEEN_DEBOUNCE: Duration = Duration::from_millis(500);
 /// Shown in a notification title for Zulip's empty "general chat" Topic.
 pub(crate) const EMPTY_TOPIC_LABEL: &str = "general chat";
-/// The shortest time between two [`SyncCommand::ReportActivity`] for one Account.
-const ACTIVITY_REPORT_INTERVAL: Duration = Duration::from_secs(30);
 const INCOMING_DRAFTS_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 /// How often the host checks who has gone idle or offline by saying nothing.
 const DEFAULT_PRESENCE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// Longest typing wakeup timer. A later expiry is re-armed by the poll after the wakeup.
 const MAX_MODEL_WAKEUP_MS: u64 = 3_600_000;
-/// Upper bound for stopping every supervisor (each deletes its queue with a 5 s limit).
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
 /// Shown when a file is attached while the Account has no live connection.
 const OFFLINE_UPLOAD: &str = "Offline. Connect to upload files.";
-/// Shown when a sign-in has nowhere to save the Organization.
-const NO_DATA_DIR: &str = "There is no data directory to save this Organization in.";
-/// Shown when a sign-in would take over the cache and API key of another Account.
-const ID_TAKEN: &str = "This Organization cannot be added: its local ID is already in use.";
 /// Shown when a write could not be handed to the Account's supervisor.
 const OFFLINE_WRITE: &str = "Offline. Connect and try again.";
 /// The reason recorded for a fetch that could not be handed to the Account's supervisor.
 const OFFLINE_FETCH: &str = "Offline.";
-const MEDIA_SCALE: f32 = 2.0;
-/// How many bytes of images waiting to be decoded are held because they are not on disk.
-const DEFERRED_BYTES_CAP: usize = 32 * 1024 * 1024;
-/// How many bytes of decoded emoji and avatars [`AppHost::small_images`] holds: about 600 still
-/// emoji.
-const SMALL_IMAGES_CAP: usize = 4 * 1024 * 1024;
 /// Shown when removing an Organization could not be saved, so it may come back.
 const LIST_NOT_SAVED: &str = "Could not save the list of Organizations.";
 /// Shown in an Organization whose database or image cache does not open.
@@ -113,248 +81,10 @@ const CACHE_UNREADABLE: &str =
 /// Name sent for an attachment whose file name is not valid UTF-8.
 const FALLBACK_UPLOAD_NAME: &str = "upload.bin";
 
-type UserTopics = Vec<(ChannelId, String, VisibilityPolicy)>;
-
-/// Local resources of one Account.
-struct AccountRes {
-    store: AccountStore,
-    outbox: OutboxStore,
-    media: MediaCache,
-    realm: Option<Url>,
-    /// Topic visibility policies, kept here because the unread tracker does not list them and
-    /// the sidebar snapshot stores them.
-    user_topics: UserTopics,
-    supervisor: Option<AccountSupervisor>,
-    /// The queue of the newest `Registered` signal.
-    last_queue_id: Option<String>,
-    /// Image URLs handed to `supervisor` that have not come back yet.
-    media_inflight: BTreeSet<String>,
-    /// Display slot requested for each in-flight image URL.
-    media_slots: BTreeMap<String, zui::MediaSlot>,
-    /// Image URLs the server refused or whose bytes do not decode. They are not tried again.
-    media_failed: BTreeSet<String>,
-    /// Image URLs that failed for a passing reason, such as a lost connection. They are tried
-    /// again after the next connection or registration, or on `RetryFailedFetches`.
-    media_retry: BTreeSet<String>,
-    /// Requests to mark every message in a narrow, with the messages the model changed for each.
-    /// The first one is on its way. They go one at a time because their results do not say which
-    /// request they answer.
-    narrow_flags: VecDeque<(Vec<MessageId>, FlagsForNarrowRequest)>,
-    /// The Organization's logo on its way to [`PiluzViewState::org_icons`].
-    icon: OrgIcon,
-    /// When `supervisor` was last told that the user is active.
-    activity_reported: Option<Instant>,
-}
-
-impl AccountRes {
-    fn new(stores: AccountStores, realm_url: &str) -> Self {
-        let AccountStores {
-            store,
-            outbox,
-            media,
-        } = stores;
-        Self {
-            store,
-            outbox,
-            media,
-            realm: Url::parse(realm_url).ok(),
-            user_topics: Vec::new(),
-            supervisor: None,
-            last_queue_id: None,
-            media_inflight: BTreeSet::new(),
-            media_slots: BTreeMap::new(),
-            media_failed: BTreeSet::new(),
-            media_retry: BTreeSet::new(),
-            narrow_flags: VecDeque::new(),
-            icon: OrgIcon::default(),
-            activity_reported: None,
-        }
-    }
-
-    /// Forgets the image requests of a supervisor that will not answer them any more.
-    fn forget_media_requests(&mut self) {
-        self.media_inflight.clear();
-        self.media_slots.clear();
-        self.icon.forget_request();
-    }
-}
-
-/// What an event changes in the cached sidebar, worked out before the model applies it.
-enum SidebarSave {
-    /// A new message: its Conversation's newest ID, and the users and the Channel it names for
-    /// the first time.
-    Message {
-        conversation: ConversationKey,
-        users: Vec<UserId>,
-        channel: Option<ChannelId>,
-    },
-    TopicPolicy(ChannelId, String, VisibilityPolicy),
-    /// The custom emoji before the event.
-    Emoji(Vec<CustomEmoji>),
-    /// More than single rows can express.
-    Snapshot,
-}
-
-impl SidebarSave {
-    fn of(acct: &AccountState, event: &ZulipEvent) -> Option<Self> {
-        match event {
-            ZulipEvent::Message { message, .. } => {
-                let conversation = conversation_of(message)?;
-                let recipients = match &message.display_recipient {
-                    DisplayRecipient::Users(users) => users.as_slice(),
-                    DisplayRecipient::Channel(_) => &[],
-                };
-                let mut users: Vec<UserId> = recipients
-                    .iter()
-                    .map(|u| UserId(u.id))
-                    .chain([UserId(message.sender_id)])
-                    .filter(|id| !acct.users.contains_key(id))
-                    .collect();
-                users.sort_unstable();
-                users.dedup();
-                let channel = match &conversation {
-                    ConversationKey::ChannelTopic { channel_id, .. } => Some(*channel_id),
-                    ConversationKey::DirectMessage(_) => None,
-                }
-                .filter(|id| !acct.channels.contains_key(id));
-                Some(Self::Message {
-                    conversation,
-                    users,
-                    channel,
-                })
-            }
-            ZulipEvent::UserTopic(t) => Some(Self::TopicPolicy(
-                ChannelId(t.stream_id),
-                t.topic_name.clone(),
-                VisibilityPolicy::try_from(t.visibility_policy).unwrap_or(VisibilityPolicy::None),
-            )),
-            ZulipEvent::RealmEmoji(_) => Some(Self::Emoji(acct.custom_emoji.clone())),
-            ZulipEvent::Subscription { .. } | ZulipEvent::DeleteMessage { .. } => {
-                Some(Self::Snapshot)
-            }
-            ZulipEvent::UpdateMessage {
-                subject,
-                new_stream_id,
-                ..
-            } => (subject.is_some() || new_stream_id.is_some()).then_some(Self::Snapshot),
-            _ => None,
-        }
-    }
-}
-
-/// The largest decoded image kept, and the size from which an animation is decoded as it plays.
-/// A 2048 px square takes 16 MiB, a quarter of [`zui::MEDIA_BYTE_CAP`].
-fn image_limits() -> ImageLimits {
-    ImageLimits::new()
-        .with_max_side(2048)
-        .with_max_pixels(2048 * 2048)
-        .with_max_alloc(16 * 1024 * 1024)
-        .with_stream_animations_over(4 * 1024 * 1024)
-}
-
-/// [`image_limits`] for an image that is scaled down as it is decoded. The source may be larger,
-/// so a photo from a phone shows, and a small file that claims a huge canvas still fails.
-///
-/// Rune holds most sources whole while it scales them down, a JPEG at three bytes a pixel and other
-/// formats at up to four, so 256 MiB admits 50 megapixels in any format. A progressive JPEG also
-/// needs its coefficients, two bytes for each colour sample, which Rune does not count towards the
-/// 256 MiB: without chroma subsampling 50 megapixels take 450 MB in all. That is why
-/// [`AppHost::decode_media`] decodes large sources one at a time.
-fn scaled_image_limits() -> ImageLimits {
-    image_limits()
-        .with_max_source_side(8192)
-        .with_max_source_pixels(50_000_000)
-        .with_max_source_alloc(256 * 1024 * 1024)
-        .with_gpu_only(!rune::is_headless())
-}
-
-/// What a failed decode may log. Rune's messages for an image given as bytes name a format, a size,
-/// or a limit, except that a panic adds its own text, which can quote the file.
-fn decode_error(err: &ImageError) -> &str {
-    const PANIC: &str = "image decoder panicked";
-    if err.0.starts_with(PANIC) {
-        PANIC
-    } else {
-        &err.0
-    }
-}
-
-/// A login that passed every server check, with the API key already in the secret store.
-struct LoginSuccess {
-    entry: AccountIndexEntry,
-    register: RegisterResponse,
-    client: ZulipClient,
-    /// Held since before the API key was written. See [`AppHost::key_writes`].
-    key_guard: tokio::sync::OwnedMutexGuard<()>,
-}
-
-/// The background half of removing an Account: stopping its supervisor and deleting its API key.
-struct Removal {
-    account: AccountId,
-    /// Set when the user signed in to the Account again before its key was deleted.
-    keep_key: Arc<AtomicBool>,
-    /// Returns whether nothing of the Account is left, as in [`HostEvent::RemovalFinished`].
-    task: tokio::task::JoinHandle<bool>,
-}
-
-/// An image being decoded, with the Account it was loaded for.
-struct PendingImage {
-    account: AccountId,
-    url: String,
-    slot: zui::MediaSlot,
-    image: Image,
-    /// Whether [`is_large_image_source`] holds for it.
-    large: bool,
-}
-
-/// A large image waiting until the one being decoded is done.
-struct DeferredImage {
-    account: AccountId,
-    url: String,
-    slot: zui::MediaSlot,
-    /// The file, unless it can be read from the image cache again.
-    fallback_bytes: Option<Vec<u8>>,
-}
-
-/// Deletes an Account's API key, and logs a failure by kind only. Returns whether the key is gone,
-/// which it also is when there was none.
-fn delete_credentials(store: &dyn SecretStore, id: &AccountId) -> bool {
-    let Err(err) = store.delete(id.as_str()) else {
-        return true;
-    };
-    let kind = match err {
-        PlatformError::Unavailable(_) => "unavailable",
-        PlatformError::Backend(_) => "backend",
-        PlatformError::Logging(_) => "logging",
-        PlatformError::Poisoned => "poisoned",
-        PlatformError::UpdateRolledBack => "update rolled back",
-        PlatformError::UpdateCancelled => "update cancelled",
-    };
-    tracing::warn!(account = %id, error = kind, "could not delete the stored sign-in");
-    false
-}
-
-/// Has the store's writer thread delete messages past the cache limit, except those of `keep`.
-fn prune_cache(id: &AccountId, store: &AccountStore, keep: Option<&ConversationKey>) {
-    if let Err(err) = store.queue_prune_old_messages(DEFAULT_MAX_CACHED_MESSAGES, keep) {
-        tracing::warn!(account = %id, error = %err, "could not delete old cached messages");
-    }
-}
-
 /// Results that background tasks hand back to the UI thread.
 enum HostEvent {
-    Sync(AccountId, SyncSignal),
-    ClientReady {
-        account: AccountId,
-        client: ZulipClient,
-    },
-    /// The Account has no sign-in to connect with, or none that can be read.
-    CredentialsUnavailable {
-        account: AccountId,
-        reason: SignInReason,
-    },
-    LoginSucceeded(Box<LoginSuccess>),
-    LoginFailed(String),
+    Sync(AccountId, Box<SyncSignal>),
+    Vault(VaultEvent),
     /// An attachment read off the UI thread. The error text names no path or file.
     FileRead {
         account: AccountId,
@@ -376,12 +106,6 @@ enum HostEvent {
     SsoChecked(SsoChecked),
     /// The `zulip://` handler after a change or the startup look.
     SchemeUpdated(SchemeUpdate),
-    /// The API key of a removed Account was deleted, or could not be. `completed` when that worked
-    /// and its files are gone too. Sent before a sign-in can write a new key.
-    RemovalFinished {
-        account: AccountId,
-        completed: bool,
-    },
     /// The newer release, if any. The error text holds no URL query or credentials.
     UpdateChecked(Result<Option<OfferedUpdate>, String>),
     /// How far the download that began as number `attempt` has come.
@@ -494,45 +218,25 @@ pub struct AppHost {
     pub offline_scene: bool,
     /// Whether clicked links go to the OS opener. Off in tests.
     pub allow_external_open: bool,
-    data_dir: Option<PathBuf>,
     settings: AppSettings,
     /// The languages the OS lists, most wanted first, for when the user picked none.
     system_languages: Vec<String>,
-    secret_store: Arc<dyn SecretStore>,
-    index: Option<AccountIndex>,
-    accounts: BTreeMap<AccountId, AccountRes>,
+    /// Credentials, `accounts.json`, per-Account stores, removals, and sync supervisors.
+    vault: AccountVault,
     runtime: Option<tokio::runtime::Runtime>,
     waker: Option<Waker>,
     poll_waker: Option<Waker>,
-    image_cache: Option<ImageCache>,
     events_tx: mpsc::UnboundedSender<HostEvent>,
     events_rx: mpsc::UnboundedReceiver<HostEvent>,
     signals_tx: Option<SignalSender>,
-    /// Images being decoded, at most one of them large.
-    pending_images: Vec<PendingImage>,
-    /// Large images of the Accounts on screen waiting for that one, each once.
-    deferred_large_images: VecDeque<DeferredImage>,
-    /// The emoji and avatars decoded last, newest at the back. A view drops its images when the user
-    /// leaves it, and decoding them again takes until the next frame, which would draw the names of
-    /// the emoji. While one is held here, Rune answers a request for the same bytes at once.
-    small_images: VecDeque<(AccountId, String, Image)>,
-    media_dirty: bool,
+    /// Image caches, decode queues, small-image retention, and Organization logos.
+    media: MediaPipeline,
     /// Accounts whose sidebar changed in ways only a full snapshot can save, mapped to when the
     /// change was first queued so `snapshot_of` runs at most once per `SNAPSHOT_DEBOUNCE`.
     dirty_snapshots: BTreeMap<AccountId, Instant>,
-    /// Removed Accounts whose supervisor is still stopping or whose API key is still there.
-    removals: Vec<Removal>,
-    /// Held to delete the API key of a removed Account, and by a sign-in from writing its key
-    /// until [`Self::finish_login`]. Signing in to a removed Organization again thus either
-    /// writes its key after the deletion or calls the deletion off.
-    key_writes: Arc<tokio::sync::Mutex<()>>,
     /// Accounts that just connected, so their unread messages on screen are queued again:
     /// messages seen offline were not marked read.
     recheck_seen: BTreeSet<AccountId>,
-    /// The open emoji picker's search text when its images were last requested.
-    picker_search: Option<String>,
-    /// What the search fields and the Inbox filter held at the last poll.
-    typed: TypedInput,
     /// Origin of the model clock passed in [`ModelInput::Tick`].
     started_at: Instant,
     /// The typing deadline (model time) the pending wakeup timer is set for, and the handle
@@ -543,8 +247,6 @@ pub struct AppHost {
     /// connected Organization has presence and the Inbox is closed.
     presence_wakeup: WakeupTimer<Instant>,
     presence_check_interval: Duration,
-    /// How long after a passing failure an Organization's logo is asked for again.
-    org_icon_retry_delay: Duration,
     notifier: Arc<dyn Notifier>,
     tray: Box<dyn TrayController>,
     /// Math renders for all windows.
@@ -563,21 +265,12 @@ pub struct AppHost {
     seen_wakeup: WakeupTimer<Instant>,
     /// Replaces the OS opener for browser URLs.
     url_opener: Option<UrlOpener>,
-    url_schemes: Option<Arc<dyn UrlSchemeController>>,
-    /// A registration job is running; the next one waits for it.
-    scheme_job_running: bool,
-    /// Counts server checks, so only the newest one's result is applied.
-    sso_check_generation: u64,
-    checked_sso: Option<CheckedSso>,
-    pending_sso: Option<ActiveSsoAttempt>,
-    updater: Option<Arc<dyn Updater>>,
-    update_check_running: bool,
-    update_schedule: UpdateSchedule,
-    /// The download of an update that is running and was not cancelled.
-    staging: Option<Staging>,
-    staging_attempts: u64,
-    /// An update was just made ready, and Piluz restarts into it once nothing would be lost.
-    restart_when_idle: bool,
+    /// Browser SSO sign-in and `zulip://` URL-scheme state machine.
+    sso: SsoController,
+    /// Scheduled/manual update checks, staging downloads, and idle restarts.
+    updates: UpdateController,
+    /// Next scheduled update check timer.
+    update_wakeup: WakeupTimer<Instant>,
     /// The place of the last run that is still being opened again.
     restore: Option<Restore>,
     /// [`Self::poll_once`] is applying events and actions. All-Organizations searches wait until
@@ -585,53 +278,14 @@ pub struct AppHost {
     in_poll: bool,
     /// The searches that wait, with the results to read again: the newest one per viewer.
     pending_all_org_searches: Vec<(AllOrgSearch, Vec<(AccountId, MessageId)>)>,
-    /// The update helper is waiting for Piluz to exit.
-    quit_requested: bool,
     /// [`Self::shutdown`] has run.
     shut_down: bool,
     /// The local calendar day (year, month, day) of the last poll. Message times leave out
     /// the date for today's messages, so the message list redraws when this changes.
     last_local_day: Option<(i32, u32, u32)>,
-    /// How many of the next attempts to save the Account list fail, for unit tests.
-    #[cfg(test)]
-    failing_index_saves: u32,
     /// How often the caches of all Accounts were searched, for unit tests.
     #[cfg(test)]
     all_org_searches: usize,
-    /// Commands that found no supervisor, kept so unit tests can see what the model asked
-    /// for while offline.
-    #[cfg(test)]
-    dropped_commands: Vec<SyncCommand>,
-    /// Commands handed to a supervisor, for unit tests.
-    #[cfg(test)]
-    sent_commands: Vec<SyncCommand>,
-}
-
-/// What the user types or opens that reaches the host through no [`UiAction`].
-#[derive(Default, PartialEq, Eq)]
-struct TypedInput {
-    show_settings: bool,
-    search: String,
-    dm_inbox_search: String,
-    dm_inbox_unread_only: bool,
-}
-
-impl TypedInput {
-    fn is_in(&self, view: &PiluzViewState) -> bool {
-        self.show_settings == view.show_settings
-            && self.search == view.search.text
-            && self.dm_inbox_search == view.dm_inbox_search.text
-            && self.dm_inbox_unread_only == view.dm_inbox_unread_only
-    }
-
-    fn of(view: &PiluzViewState) -> Self {
-        Self {
-            show_settings: view.show_settings,
-            search: view.search.text.clone(),
-            dm_inbox_search: view.dm_inbox_search.text.clone(),
-            dm_inbox_unread_only: view.dm_inbox_unread_only,
-        }
-    }
 }
 
 /// Counts only: no URLs, names, or message content.
@@ -641,15 +295,15 @@ impl fmt::Debug for AppHost {
             .field("accounts", &self.app_state.accounts.len())
             .field("offline_scene", &self.offline_scene)
             .field("runtime", &self.runtime.is_some())
-            .field("pending_images", &self.pending_images.len())
+            .field("pending_images", &self.media.pending_count())
             .field("window_focused", &self.window_focused)
             .field("secondary_windows", &self.secondary_windows.len())
             .field(
                 "pending_seen",
                 &self.pending_seen.as_ref().map_or(0, |p| p.1.len()),
             )
-            .field("pending_sso", &self.pending_sso.is_some())
-            .field("has_updater", &self.updater.is_some())
+            .field("pending_sso", &self.sso.is_pending())
+            .field("has_updater", &self.updates.has_updater())
             .finish_non_exhaustive()
     }
 }
@@ -674,7 +328,7 @@ impl HasViewState for AppHost {
     /// An image dropped for the memory cap scrolled back on screen. This too runs after the
     /// round's poll, so wake up for another.
     fn on_media_needed(&mut self) {
-        self.media_dirty = true;
+        self.media.mark_dirty();
         wake(&self.waker);
     }
 }
@@ -689,127 +343,6 @@ pub(super) fn send_event<E>(tx: &mpsc::UnboundedSender<E>, waker: &Option<Waker>
     if tx.send(event).is_ok() {
         wake(waker);
     }
-}
-
-pub(super) fn sanitize_image_bytes(bytes: Vec<u8>) -> Vec<u8> {
-    trim_png_trailing_bytes(sanitize_jpeg_empty_dht(bytes))
-}
-
-pub(super) fn read_media_cache(media: &MediaCache, url: &str) -> Option<Vec<u8>> {
-    match media.get(url) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            tracing::warn!(error = %err, "media cache read failed");
-            None
-        }
-    }
-}
-
-/// The files of one Account.
-struct AccountStores {
-    store: AccountStore,
-    outbox: OutboxStore,
-    media: MediaCache,
-}
-
-impl AccountStores {
-    fn open(data_dir: &Path, id: &AccountId) -> Result<Self, StoreError> {
-        Ok(Self {
-            store: AccountStore::open(account_db_path(data_dir, id)?)?,
-            outbox: OutboxStore::new(outbox_db_path(data_dir, id)?),
-            media: MediaCache::open(data_dir, id)?,
-        })
-    }
-}
-
-enum SimpleSignal {
-    Input(ModelInput),
-    Other(SyncSignal),
-}
-
-fn simple_signal_input(id: &AccountId, signal: SyncSignal) -> SimpleSignal {
-    let input = match signal {
-        SyncSignal::SendFinished { local_id, result } => ModelInput::SendFinished(SendFinished {
-            account: id.clone(),
-            local_id,
-            result,
-        }),
-        SyncSignal::SentLookedUp { local_id, result } => ModelInput::SentLookedUp {
-            account: id.clone(),
-            local_id,
-            result,
-        },
-        SyncSignal::RawMessageLoaded { message_id, result } => ModelInput::RawMessageLoaded {
-            account: id.clone(),
-            message_id,
-            result,
-        },
-        SyncSignal::EditMessageFinished { message_id, result } => ModelInput::EditMessageFinished {
-            account: id.clone(),
-            message_id,
-            result,
-        },
-        SyncSignal::DeleteMessageFinished { message_id, result } => {
-            ModelInput::DeleteMessageFinished {
-                account: id.clone(),
-                message_id,
-                result,
-            }
-        }
-        SyncSignal::ReactionFinished { message_id, result } => ModelInput::ReactionFinished {
-            account: id.clone(),
-            message_id,
-            result,
-        },
-        SyncSignal::FileUploaded {
-            key,
-            filename,
-            result,
-        } => ModelInput::FileUploaded {
-            account: id.clone(),
-            key,
-            filename,
-            result,
-        },
-        SyncSignal::AvatarUpdated { result } => ModelInput::AvatarUpdated {
-            account: id.clone(),
-            result: result.map_err(AvatarError::Request),
-        },
-        SyncSignal::UserTopicUpdated {
-            channel_id,
-            topic,
-            previous_policy,
-            result,
-        } => ModelInput::TopicVisibilityUpdated {
-            account: id.clone(),
-            channel_id,
-            topic,
-            previous_policy,
-            result,
-        },
-        SyncSignal::ChannelMuteUpdated {
-            channel_id,
-            previous_muted,
-            result,
-        } => ModelInput::ChannelMuteUpdated {
-            account: id.clone(),
-            channel_id,
-            previous_muted,
-            result,
-        },
-        SyncSignal::SubmessagePosted { message_id, result } => ModelInput::SubmessagePosted {
-            account: id.clone(),
-            message_id,
-            result,
-        },
-        SyncSignal::ReminderCreated { deliver_at, result } => ModelInput::ReminderCreated {
-            account: id.clone(),
-            deliver_at,
-            result,
-        },
-        other => return SimpleSignal::Other(other),
-    };
-    SimpleSignal::Input(input)
 }
 
 /// The current time in milliseconds since the Unix epoch.
@@ -1010,19 +543,7 @@ fn read_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ReadError> {
     Ok(bytes)
 }
 
-fn user_topics_of(reg: &RegisterResponse) -> UserTopics {
-    reg.user_topics
-        .iter()
-        .flatten()
-        .filter_map(|t| {
-            let policy = VisibilityPolicy::try_from(t.visibility_policy).ok()?;
-            (policy != VisibilityPolicy::None)
-                .then(|| (ChannelId(t.stream_id), t.topic_name.clone(), policy))
-        })
-        .collect()
-}
-
-fn snapshot_of(acct: &AccountState, user_topics: &UserTopics) -> SidebarSnapshot {
+fn snapshot_of(acct: &AccountState) -> SidebarSnapshot {
     SidebarSnapshot {
         realm_name: acct.realm_name.clone(),
         user_id: acct.user_id,
@@ -1030,7 +551,7 @@ fn snapshot_of(acct: &AccountState, user_topics: &UserTopics) -> SidebarSnapshot
         users: acct.users.values().cloned().collect(),
         channels: acct.channels.values().cloned().collect(),
         topics: acct.topics.iter().map(|(c, t)| (*c, t.clone())).collect(),
-        user_topics: user_topics.clone(),
+        user_topics: acct.unread.topic_policies(),
         dm_conversations: acct
             .dm_conversations
             .iter()
@@ -1046,8 +567,8 @@ fn snapshot_of(acct: &AccountState, user_topics: &UserTopics) -> SidebarSnapshot
     }
 }
 
-/// Fills `acct` from a cached sidebar snapshot and returns its Topic visibility policies.
-fn apply_snapshot(acct: &mut AccountState, snap: SidebarSnapshot) -> UserTopics {
+/// Fills `acct` from a cached sidebar snapshot.
+fn apply_snapshot(acct: &mut AccountState, snap: SidebarSnapshot) {
     acct.realm_name = snap.realm_name;
     if snap.user_id.is_some() {
         acct.user_id = snap.user_id;
@@ -1071,7 +592,6 @@ fn apply_snapshot(acct: &mut AccountState, snap: SidebarSnapshot) -> UserTopics 
         );
     }
     acct.set_custom_emoji(snap.custom_emoji);
-    snap.user_topics
 }
 
 /// The cached Topic or Direct Message with the newest message.
@@ -1097,104 +617,6 @@ fn newest_cached_conversation(acct: &AccountState) -> Option<ConversationKey> {
         .flatten()
         .max_by_key(|(id, _)| *id)
         .map(|(_, key)| key)
-}
-
-/// Text for the login form, with keys, emails, and message bodies redacted.
-fn login_error(err: &ApiError) -> String {
-    match err {
-        ApiError::UnsupportedFeatureLevel { found, minimum } => format!(
-            "This server is too old: feature level {found}. Piluz needs Zulip 9.0 or later \
-             (feature level {minimum})."
-        ),
-        ApiError::Unauthorized | ApiError::Http { status: 401, .. } => {
-            "The server did not accept this email and API key.".to_owned()
-        }
-        // Transport errors can quote server text, so the message goes through the log
-        // redactor before the form shows it.
-        other => zplatform::logging::redact_str(&format!("Could not sign in: {other}")),
-    }
-}
-
-/// The ID for the Account `user_id` on `realm_url`: the one in `index` when it was added before,
-/// so that signing in again finds its cache and keychain entry, else a new one. Fails when
-/// another Account owns the new one.
-fn account_id_for(
-    index: &AccountIndex,
-    realm_url: &str,
-    user_id: UserId,
-) -> Result<AccountId, String> {
-    if let Some(entry) = index.find_by_realm_user(realm_url, user_id) {
-        return Ok(entry.account_id.clone());
-    }
-    let id = derive_account_id(realm_url, user_id.0);
-    if index.entries().iter().any(|e| e.account_id == id) {
-        return Err(ID_TAKEN.to_owned());
-    }
-    Ok(id)
-}
-
-/// Checks the server, registers once to learn the user and initial state, deletes that queue
-/// so the supervisor owns the live one, and stores the credentials. `index` is the Account list
-/// as saved, which decides the Account's ID before anything is written.
-///
-/// The plain key lives only inside `creds`, which clears it on drop; the client gets its own
-/// copy as a `SecretString`.
-async fn login(
-    realm_url: Url,
-    creds: StoredCredentials,
-    store: Arc<dyn SecretStore>,
-    key_writes: Arc<tokio::sync::Mutex<()>>,
-    index: AccountIndex,
-) -> Result<LoginSuccess, String> {
-    let client = ZulipClient::new(Credentials {
-        realm_url,
-        username: creds.username.clone(),
-        api_key: SecretString::new(creds.api_key.clone()),
-    })
-    .map_err(|e| login_error(&e))?;
-    let settings = client
-        .server_settings()
-        .await
-        .map_err(|e| login_error(&e))?;
-    zapi::check_feature_level(settings.zulip_feature_level).map_err(|e| login_error(&e))?;
-    let register = client
-        .register(&RegisterRequest::piluz())
-        .await
-        .map_err(|e| login_error(&e))?;
-    if let Err(err) = client.delete_queue(&register.queue_id).await {
-        tracing::debug!(error = %err, "could not delete the login event queue");
-    }
-    let user_id = register
-        .user_id
-        .ok_or_else(|| "The server did not report your user ID.".to_owned())?;
-    let realm = client.realm_url().to_string();
-    let account_id = account_id_for(&index, &realm, UserId(user_id))?;
-    let display_name = register
-        .realm_users
-        .iter()
-        .flatten()
-        .find(|u| u.user_id == user_id)
-        .map(|u| u.full_name.clone())
-        .or_else(|| register.realm_name.clone())
-        .unwrap_or_else(|| realm.clone());
-    let key = account_id.0.clone();
-    let key_guard = key_writes.lock_owned().await;
-    tokio::task::spawn_blocking(move || zplatform::store_credentials(store.as_ref(), &key, &creds))
-        .await
-        .map_err(|_| "Saving the API key was interrupted.".to_owned())?
-        .map_err(|e| format!("Could not save the API key in the system keychain: {e}"))?;
-    Ok(LoginSuccess {
-        entry: AccountIndexEntry {
-            account_id,
-            realm_url: realm,
-            display_name,
-            user_id: UserId(user_id),
-            realm_icon_url: None,
-        },
-        register,
-        client,
-        key_guard,
-    })
 }
 
 /// What the update helper sets for the version it starts. `RUNE_UPDATE_*` keys that a later Rune
@@ -1359,34 +781,22 @@ impl AppHost {
             window_requests: Vec::new(),
             offline_scene: false,
             allow_external_open: false,
-            data_dir,
             settings: AppSettings::default(),
             system_languages: Vec::new(),
-            secret_store,
-            index: None,
-            accounts: BTreeMap::new(),
+            vault: AccountVault::new(data_dir, secret_store),
             runtime: None,
             waker: None,
             poll_waker: None,
-            image_cache: None,
             events_tx,
             events_rx,
             signals_tx: None,
-            pending_images: Vec::new(),
-            small_images: VecDeque::new(),
-            deferred_large_images: VecDeque::new(),
-            media_dirty: true,
+            media: MediaPipeline::new(),
             dirty_snapshots: BTreeMap::new(),
-            removals: Vec::new(),
-            key_writes: Arc::default(),
             recheck_seen: BTreeSet::new(),
-            picker_search: None,
-            typed: TypedInput::default(),
             started_at: Instant::now(),
             model_wakeup: WakeupTimer::new(),
             presence_wakeup: WakeupTimer::new(),
             presence_check_interval: DEFAULT_PRESENCE_CHECK_INTERVAL,
-            org_icon_retry_delay: org_icon::RETRY_AFTER,
             notifier: Arc::new(MemoryNotifier::new()),
             tray: Box::new(MemoryTrayController::new()),
             math: zui::MathClient::default(),
@@ -1396,31 +806,16 @@ impl AppHost {
             pending_seen: None,
             seen_wakeup: WakeupTimer::new(),
             url_opener: None,
-            url_schemes: None,
-            scheme_job_running: false,
-            sso_check_generation: 0,
-            checked_sso: None,
-            pending_sso: None,
-            updater: None,
-            update_check_running: false,
-            update_schedule: UpdateSchedule::default(),
-            staging: None,
-            staging_attempts: 0,
-            restart_when_idle: false,
+            sso: SsoController::new(),
+            updates: UpdateController::new(),
+            update_wakeup: WakeupTimer::new(),
             restore: None,
             in_poll: false,
             pending_all_org_searches: Vec::new(),
-            quit_requested: false,
             shut_down: false,
             last_local_day: None,
             #[cfg(test)]
-            failing_index_saves: 0,
-            #[cfg(test)]
             all_org_searches: 0,
-            #[cfg(test)]
-            dropped_commands: Vec::new(),
-            #[cfg(test)]
-            sent_commands: Vec::new(),
         }
     }
 
@@ -1482,18 +877,7 @@ impl AppHost {
     pub fn new_offline(data_dir: PathBuf, secret_store: Arc<dyn SecretStore>) -> Self {
         let started = Instant::now();
         let mut host = Self::empty(Some(data_dir.clone()), secret_store);
-        host.index = match AccountIndex::load(&data_dir) {
-            Ok(index) => Some(index),
-            Err(err) => {
-                tracing::warn!(error = %err, "could not read the account list");
-                None
-            }
-        };
-        let entries: Vec<AccountIndexEntry> = host
-            .index
-            .as_ref()
-            .map(|i| i.entries().to_vec())
-            .unwrap_or_default();
+        let entries = host.vault.load_index();
         let mut messages = 0usize;
         for entry in &entries {
             messages += host.load_cached_account(entry);
@@ -1584,10 +968,10 @@ impl AppHost {
             return false;
         };
         let sent = reply_request(acct, &conversation, &reply.text).is_some_and(|request| {
-            let command = SyncCommand::SendReply {
+            let command = SyncCommand::Request(AccountRequest::SendReply {
                 conversation: conversation.clone(),
                 request,
-            };
+            });
             self.send_command(&id, command)
         });
         if !sent {
@@ -1641,46 +1025,36 @@ impl AppHost {
     /// Opens one cached Account and returns how many messages it loaded. An Account whose cache does
     /// not open is still listed, without resources, so that the user can remove it.
     fn load_cached_account(&mut self, entry: &AccountIndexEntry) -> usize {
-        let Some(data_dir) = &self.data_dir else {
+        if self.vault.data_dir().is_none() {
             return 0;
-        };
+        }
         let id = entry.account_id.clone();
-        let opened = AccountStores::open(data_dir, &id);
         let mut acct = AccountState::new(id.clone(), entry.realm_url.clone());
         acct.user_id = Some(entry.user_id);
         acct.realm_icon_url = entry.realm_icon_url.clone();
-        let mut stores = match opened {
-            Ok(stores) => stores,
-            Err(err) => {
-                tracing::warn!(account = %id, error = %err, "could not open the account cache");
-                acct.realm_name = entry.display_name.clone();
-                acct.write_error = Some(CACHE_UNREADABLE.to_owned());
-                self.app_state.accounts.push(acct);
-                return 0;
-            }
+        let OpenedCachedAccount::Ready(ready) = self.vault.open_cached_account(entry) else {
+            acct.realm_name = entry.display_name.clone();
+            acct.write_error = Some(CACHE_UNREADABLE.to_owned());
+            self.app_state.accounts.push(acct);
+            return 0;
         };
-        let user_topics = match stores.store.load_sidebar_snapshot() {
-            Ok(snap) => apply_snapshot(&mut acct, snap),
-            Err(err) => {
-                tracing::warn!(account = %id, error = %err, "could not read the sidebar cache");
-                Vec::new()
-            }
-        };
+        let ReadyCachedAccount {
+            snapshot,
+            saved_active,
+            saved_input,
+            media,
+        } = *ready;
+        if let Some(snap) = snapshot {
+            apply_snapshot(&mut acct, snap);
+        }
         acct.defer_dm_previews();
-        let active = stores
-            .store
-            .sync_value(ACTIVE_CONVERSATION_KEY)
-            .ok()
-            .flatten()
-            .and_then(|json| serde_json::from_str::<ConversationKey>(&json).ok())
-            .or_else(|| newest_cached_conversation(&acct));
+        let active = saved_active.or_else(|| newest_cached_conversation(&acct));
         self.app_state.accounts.push(acct);
-        self.restore_saved_input(&id, &mut stores);
+        self.apply_saved_input(&id, saved_input);
         // After the Drafts are read, which would give up a queued prune.
-        prune_cache(&id, &stores.store, active.as_ref());
-        let mut res = AccountRes::new(stores, &entry.realm_url);
-        res.user_topics = user_topics;
-        self.accounts.insert(id.clone(), res);
+        self.vault.prune_account_cache(&id, active.as_ref());
+        self.media
+            .attach_account(id.clone(), media, &entry.realm_url);
         let Some(conv) = active else {
             return 0;
         };
@@ -1691,53 +1065,37 @@ impl AppHost {
         self.load_cached_messages(&id, &conv, None)
     }
 
-    /// Loads the auto-mark-read setting, the Drafts, and the outbox saved in `stores` into the
-    /// Account's model state, so they show at once, before any network call.
-    fn restore_saved_input(&mut self, id: &AccountId, stores: &mut AccountStores) {
-        let AccountStores { store, outbox, .. } = stores;
-        match store.sync_value(AUTO_MARK_READ_KEY) {
-            Ok(Some(value)) if value == "1" || value == "0" => {
-                reduce(
-                    &mut self.app_state,
-                    ModelInput::AutoMarkReadLoaded {
-                        account: id.clone(),
-                        enabled: value == "1",
-                    },
-                );
-            }
-            Ok(_) => {}
-            Err(err) => {
-                tracing::warn!(account = %id, error = %err, "could not read the auto-mark-read setting");
-            }
+    /// Applies the auto-mark-read setting, Drafts, and outbox read from local storage into the
+    /// Account's model state, so they show at once before any network call.
+    fn apply_saved_input(&mut self, id: &AccountId, saved: SavedAccountInput) {
+        if let Some(enabled) = saved.auto_mark_read {
+            reduce(
+                &mut self.app_state,
+                ModelInput::AutoMarkReadLoaded {
+                    account: id.clone(),
+                    enabled,
+                },
+            );
         }
-        match store.load_drafts() {
-            Ok(drafts) => {
-                for (key, text) in drafts {
-                    reduce(
-                        &mut self.app_state,
-                        ModelInput::DraftLoaded(DraftLoaded {
-                            account: id.clone(),
-                            key,
-                            text,
-                        }),
-                    );
-                }
-            }
-            Err(err) => tracing::warn!(account = %id, error = %err, "could not read drafts"),
+        for (key, text) in saved.drafts {
+            reduce(
+                &mut self.app_state,
+                ModelInput::DraftLoaded(DraftLoaded {
+                    account: id.clone(),
+                    key,
+                    text,
+                }),
+            );
         }
-        match outbox.load() {
-            Ok(entries) if entries.is_empty() => {}
-            Ok(entries) => {
-                // Nothing is sent yet: the Account is not connected.
-                reduce(
-                    &mut self.app_state,
-                    ModelInput::OutboxLoaded {
-                        account: id.clone(),
-                        entries,
-                    },
-                );
-            }
-            Err(err) => tracing::warn!(account = %id, error = %err, "could not read the outbox"),
+        if !saved.outbox.is_empty() {
+            // Nothing is sent yet: the Account is not connected.
+            reduce(
+                &mut self.app_state,
+                ModelInput::OutboxLoaded {
+                    account: id.clone(),
+                    entries: saved.outbox,
+                },
+            );
         }
     }
 
@@ -1763,13 +1121,13 @@ impl AppHost {
         conv: &ConversationKey,
         before: Option<MessageId>,
     ) -> usize {
-        let (Some(res), Some(acct)) = (self.accounts.get(id), self.app_state.account(id)) else {
+        let (Some(store), Some(acct)) = (self.vault.store(id), self.app_state.account(id)) else {
             return 0;
         };
         let limit = HISTORY_PAGE as usize;
         let rows = match before {
-            None => res.store.load_recent_messages(conv, limit),
-            Some(before_id) => res.store.load_messages_before(conv, before_id, limit),
+            None => store.load_recent_messages(conv, limit),
+            Some(before_id) => store.load_messages_before(conv, before_id, limit),
         };
         let rows = match rows {
             Ok(rows) => rows,
@@ -1783,7 +1141,7 @@ impl AppHost {
             .map(|m| stored_to_view(m, &acct.realm_url))
             .collect();
         let count = messages.len();
-        let found_oldest = match starts_at_the_first_message(&res.store, conv, &rows, limit) {
+        let found_oldest = match starts_at_the_first_message(store, conv, &rows, limit) {
             Ok(found) => found,
             Err(err) => {
                 tracing::warn!(account = %id, error = %err, "could not read the history state");
@@ -1818,17 +1176,14 @@ impl AppHost {
     pub fn reset_offline_scene(&mut self) {
         self.shutdown();
         self.close_secondary_windows();
-        self.accounts.clear();
-        self.index = None;
+        self.vault.reset_offline();
         self.app_state = AppState::default();
         self.settings = AppSettings::default();
         self.view = PiluzViewState::from_app_state(&self.app_state);
         self.view.login.open = false;
         self.offline_scene = true;
-        self.checked_sso = None;
-        self.pending_images.clear();
-        self.deferred_large_images.clear();
-        self.small_images.clear();
+        self.sso.clear_checked();
+        self.media.reset_all();
     }
 
     /// Loads one offline demo scene into the host.
@@ -1882,9 +1237,11 @@ impl AppHost {
                 return;
             }
         };
-        self.image_cache = waker
-            .clone()
-            .map(|w| ImageCache::new(w).with_default_limits(image_limits()));
+        self.media.set_decoder(
+            waker
+                .clone()
+                .map(|w| Box::new(RuneImageDecoder::new(w)) as Box<dyn crate::media::ImageDecoder>),
+        );
         self.waker = waker;
 
         let (signals_tx, mut signals_rx) = mpsc::unbounded_channel::<(AccountId, SyncSignal)>();
@@ -1892,14 +1249,17 @@ impl AppHost {
         let forward_waker = self.waker.clone();
         runtime.spawn(async move {
             while let Some((account, signal)) = signals_rx.recv().await {
-                if events.send(HostEvent::Sync(account, signal)).is_err() {
+                if events
+                    .send(HostEvent::Sync(account, Box::new(signal)))
+                    .is_err()
+                {
                     break;
                 }
                 wake(&forward_waker);
             }
         });
         self.signals_tx = Some(signals_tx);
-        if let Some(data_dir) = self.data_dir.clone() {
+        if let Some(data_dir) = self.vault.data_dir().map(Path::to_path_buf) {
             runtime.spawn(announce_incoming_drafts(
                 data_dir,
                 self.events_tx.clone(),
@@ -1907,111 +1267,40 @@ impl AppHost {
             ));
         }
 
-        // An Account whose cache did not open has nowhere to keep what a supervisor fetches.
-        let with_store = |acct: &&AccountState| self.accounts.contains_key(&acct.id);
-        for acct in self.app_state.accounts.iter().filter(with_store) {
-            let account = acct.id.clone();
-            let realm_url = acct.realm_url.clone();
-            let store = self.secret_store.clone();
-            let events = self.events_tx.clone();
-            let waker = self.waker.clone();
-            runtime.spawn(async move {
-                let unavailable = |account: AccountId, reason: SignInReason| {
-                    send_event(&events, &waker, HostEvent::CredentialsUnavailable { account, reason });
-                };
-                let key = account.0.clone();
-                let loaded = tokio::task::spawn_blocking(move || {
-                    zplatform::load_credentials(store.as_ref(), &key)
-                })
-                .await;
-                let mut creds = match loaded {
-                    Ok(Ok(Some(creds))) => creds,
-                    Ok(Ok(None)) => {
-                        tracing::info!(account = %account, "no stored credentials; staying offline");
-                        unavailable(account, SignInReason::MissingCredentials);
-                        return;
-                    }
-                    Ok(Err(err)) => {
-                        tracing::warn!(account = %account, error = %err, "could not read credentials");
-                        unavailable(account, SignInReason::KeychainError);
-                        return;
-                    }
-                    Err(_) => {
-                        tracing::warn!(account = %account, "reading credentials did not finish");
-                        unavailable(account, SignInReason::KeychainError);
-                        return;
-                    }
-                };
-                let client = Url::parse(&realm_url)
-                    .map_err(|e| ApiError::InvalidUrl(e.to_string()))
-                    .and_then(|realm_url| {
-                        ZulipClient::new(Credentials {
-                            realm_url,
-                            // Taken rather than cloned: `StoredCredentials` clears what is
-                            // left when it drops.
-                            username: std::mem::take(&mut creds.username),
-                            api_key: SecretString::new(std::mem::take(&mut creds.api_key)),
-                        })
-                    });
-                match client {
-                    Ok(client) => send_event(&events, &waker, HostEvent::ClientReady { account, client }),
-                    // The keychain answered. A new sign-in replaces what cannot be used, such as
-                    // a damaged URL.
-                    Err(err) => {
-                        tracing::warn!(account = %account, error = %err, "could not build the client");
-                        unavailable(account, SignInReason::MissingCredentials);
-                    }
-                }
-            });
-        }
+        let accounts: Vec<(AccountId, String)> = self
+            .app_state
+            .accounts
+            .iter()
+            .map(|acct| (acct.id.clone(), acct.realm_url.clone()))
+            .collect();
+        let emit = self.vault_emitter();
+        self.vault
+            .spawn_credential_loads(accounts, &runtime, emit.clone());
         self.runtime = Some(runtime);
-        self.media_dirty = true;
-        self.retry_removals();
+        self.media.mark_dirty();
+        self.vault.retry_removals(self.runtime.as_ref(), emit);
     }
 
-    /// Deletes what earlier runs left of removed Accounts, such as an API key in a keychain that
-    /// was locked.
-    fn retry_removals(&mut self) {
-        let Some(index) = &self.index else {
-            return;
-        };
-        let listed = |id: &AccountId| index.entries().iter().any(|e| e.account_id == *id);
-        let pending = index.pending_removals().iter();
-        let unfinished: Vec<AccountId> = pending.filter(|id| !listed(id)).cloned().collect();
-        for id in unfinished {
-            let files_deleted = self.delete_files(&id, None);
-            self.delete_sign_in(&id, None, files_deleted);
-        }
+    fn vault_emitter(&self) -> impl Fn(VaultEvent) + Send + Sync + Clone + 'static {
+        let events = self.events_tx.clone();
+        let waker = self.waker.clone();
+        move |event| send_event(&events, &waker, HostEvent::Vault(event))
     }
 
-    fn spawn_supervisor(&mut self, id: &AccountId, client: ZulipClient) {
-        let (Some(runtime), Some(signals)) = (&self.runtime, &self.signals_tx) else {
-            return;
-        };
-        let Some(res) = self.accounts.get_mut(id) else {
-            return;
-        };
-        let _guard = runtime.enter();
-        let supervisor = AccountSupervisor::spawn(
-            id.clone(),
-            client,
-            RegisterRequest::piluz(),
-            SyncConfig::default(),
-            signals.clone(),
-        );
-        if let Some(old) = res.supervisor.replace(supervisor) {
-            let _ = old.send(SyncCommand::Shutdown);
+    fn spawn_supervisor(&mut self, id: &AccountId, client: AccountClient) {
+        if self
+            .vault
+            .spawn_supervisor(id, client, self.runtime.as_ref(), self.signals_tx.as_ref())
+        {
+            // The old supervisor reports nothing for the requests it drops.
+            self.media.forget_inflight(id);
         }
-        // The old supervisor reports nothing for the requests it drops.
-        res.forget_media_requests();
-        res.narrow_flags.clear();
-        res.activity_reported = None;
     }
 
     /// The event queue ID of the newest registration for `id`, once the supervisor has
     /// registered.
     pub fn last_queue_id(&self, id: &AccountId) -> Option<&str> {
-        self.accounts.get(id)?.last_queue_id.as_deref()
+        self.vault.last_queue_id(id)
     }
 
     /// Advances the model clock to `now_ms` (never backwards) and drops expired typing
@@ -2112,18 +1401,41 @@ impl AppHost {
         // Typed text goes first: a finished upload or send changes the Draft, and an edit handed
         // over after that would put the old text back.
         self.for_each_window(|host| {
-            host.view.collect_composer_edits();
-            let typed = !host.typed.is_in(&host.view);
-            if typed || !host.view.pending_actions.is_empty() {
+            host.view.collect_pending_ui_intents();
+            let pre = host.view.take_intents_matching(|intent| {
+                matches!(
+                    intent,
+                    HostIntent::Ui(_)
+                        | HostIntent::OpenOrgWindow(_)
+                        | HostIntent::UserActivity
+                        | HostIntent::MediaDirty
+                )
+            });
+            let mut actions = Vec::new();
+            let mut saw_activity = false;
+            let mut new_windows = Vec::new();
+            for intent in pre {
+                match intent {
+                    HostIntent::Ui(action) => {
+                        saw_activity = true;
+                        actions.push(action);
+                    }
+                    HostIntent::OpenOrgWindow(id) => new_windows.push(id),
+                    HostIntent::UserActivity => saw_activity = true,
+                    HostIntent::MediaDirty => host.media.mark_dirty(),
+                    _ => {}
+                }
+            }
+            if saw_activity {
                 host.report_activity();
             }
             let here = (host.window.clone(), host.app_state.active_account.clone());
-            let (acted, text_only) = host.drain_actions();
+            let (acted, text_only) = host.apply_ui_actions(actions);
             if acted {
                 acted_in.push(here);
                 full |= !text_only;
             }
-            if let Some(id) = host.view.pending_new_window.take() {
+            for id in new_windows {
                 host.request_window(&id);
                 full = true;
             }
@@ -2135,11 +1447,8 @@ impl AppHost {
         }
         let events_touched_view = self.messages_versions() != versions_before_events;
         full |= self.collect_shared_requests();
-        full |= self.drain_login();
-        full |= self.drain_sso();
-        self.for_each_window(|host| full |= host.drain_uploads());
-        full |= self.drain_settings();
         self.for_each_window(|host| {
+            full |= host.dispatch_deferred_intents();
             host.ingest_seen();
             full |= host.mark_due_seen();
         });
@@ -2147,10 +1456,7 @@ impl AppHost {
         self.in_poll = false;
         full |= self.presence_went_stale();
         full |= self.run_pending_all_org_searches();
-        self.for_each_window(Self::drain_open_urls);
-        self.drain_open_update();
-        full |= self.drain_install_update();
-        full |= self.drain_update_check();
+        full |= self.poll_update_lifecycle();
         let mut changed = new_day || full || !acted_in.is_empty() || events_touched_view;
         if full {
             self.sync_windows();
@@ -2179,17 +1485,12 @@ impl AppHost {
             }
             // Turning auto-mark-read on re-queues the rows on screen during the projection.
             host.ingest_seen();
-            // Opening the emoji picker or searching in it lists other custom emoji.
-            let picker = host.view.emoji_picker.as_ref();
-            if picker.map(|p| p.search.text.as_str()) != host.picker_search.as_deref() {
-                host.picker_search = picker.map(|p| p.search.text.clone());
-                host.media_dirty = true;
-            }
-            // A search in the Inbox lists other people, and so does its filter. Settings shows the
-            // user's own avatar.
-            if !host.typed.is_in(&host.view) {
-                host.typed = TypedInput::of(&host.view);
-                host.media_dirty = true;
+            host.view.collect_pending_ui_intents();
+            let dirty = host
+                .view
+                .take_intents_matching(|i| matches!(i, HostIntent::MediaDirty));
+            if !dirty.is_empty() {
+                host.media.mark_dirty();
             }
         });
         if has_math != self.had_math {
@@ -2201,11 +1502,13 @@ impl AppHost {
             }
         }
         self.had_math = has_math;
-        self.media_dirty |= self.retry_due_org_icons();
+        if self.media.retry_due_org_icons() {
+            self.media.mark_dirty();
+        }
         let mut icons_changed = false;
         // Text edits never change which images the messages reference.
-        if full || self.media_dirty {
-            self.media_dirty = false;
+        if full || self.media.is_dirty() {
+            self.media.clear_dirty();
             let versions = self.messages_versions();
             self.for_each_window(Self::request_media);
             icons_changed |= self.request_org_icons();
@@ -2213,7 +1516,7 @@ impl AppHost {
             changed |= self.messages_versions() != versions;
         }
         changed |= self.poll_pending_images();
-        icons_changed |= self.poll_org_icons();
+        icons_changed |= self.media.poll_org_icons(&mut self.view.shared.org_icons);
         if icons_changed {
             self.share_with_windows();
             changed = true;
@@ -2235,9 +1538,74 @@ impl AppHost {
     /// to another Account or a window closes. Neither names the Account it was meant for.
     fn drain_all_windows(&mut self) {
         self.for_each_window(|host| {
-            host.view.collect_composer_edits();
-            host.drain_actions();
+            host.view.collect_pending_ui_intents();
+            let actions = host
+                .view
+                .take_intents_matching(|i| matches!(i, HostIntent::Ui(_)))
+                .into_iter()
+                .filter_map(|i| match i {
+                    HostIntent::Ui(action) => Some(action),
+                    _ => None,
+                })
+                .collect();
+            host.apply_ui_actions(actions);
         });
+    }
+
+    /// Dispatches all remaining queued intents on the current window in exact order.
+    pub(super) fn dispatch_deferred_intents(&mut self) -> bool {
+        let intents = self.view.drain_intents();
+        if intents.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let mut settings_batch = Vec::new();
+        let mut deferred_scheme = None;
+        for (idx, intent) in intents.iter().enumerate() {
+            // A Start superseded by a later Cancel, Check, or Login in the same poll never opens
+            // the browser.
+            if matches!(intent, HostIntent::Sso(zui::SsoIntent::Start(_)))
+                && intents[idx + 1..].iter().any(|later| {
+                    matches!(
+                        later,
+                        HostIntent::Sso(zui::SsoIntent::Cancel | zui::SsoIntent::Check(_))
+                            | HostIntent::Login(_)
+                    )
+                })
+            {
+                continue;
+            }
+            match intent.clone() {
+                HostIntent::Settings(change) => settings_batch.push(change),
+                HostIntent::Login(sub) => changed |= self.handle_login(sub),
+                HostIntent::Sso(sso) => changed |= self.handle_sso_intent(sso),
+                HostIntent::UrlScheme(action) => {
+                    if self.sso.is_scheme_job_running() {
+                        deferred_scheme = Some(action);
+                    } else {
+                        changed |= self.handle_scheme_action(action);
+                    }
+                }
+                HostIntent::Update(update) => changed |= self.handle_update_intent(update),
+                HostIntent::Upload(upload) => changed |= self.handle_upload(upload),
+                HostIntent::OpenUrl(raw) => self.handle_open_url(&raw),
+                HostIntent::Ui(action) => {
+                    let (acted, _) = self.apply_ui_actions(vec![action]);
+                    changed |= acted;
+                }
+                HostIntent::OpenOrgWindow(id) => {
+                    self.request_window(&id);
+                    changed = true;
+                }
+                HostIntent::UserActivity => self.report_activity(),
+                HostIntent::MediaDirty => self.media.mark_dirty(),
+            }
+        }
+        if let Some(action) = deferred_scheme {
+            self.view.push_intent(HostIntent::UrlScheme(action));
+        }
+        changed |= self.apply_settings_changes(&settings_batch);
+        changed
     }
 
     /// Reads the previews the Inbox shows or searches that are still only in the cache, and projects
@@ -2246,7 +1614,7 @@ impl AppHost {
         let Some(id) = &self.app_state.active_account else {
             return false;
         };
-        let Some(store) = self.accounts.get(id).map(|res| &res.store) else {
+        let Some(store) = self.vault.store(id) else {
             return false;
         };
         let account = self.app_state.accounts.iter_mut().find(|a| a.id == *id);
@@ -2276,18 +1644,8 @@ impl AppHost {
         let Some(id) = self.app_state.active_account.clone() else {
             return;
         };
-        let due = |res: &AccountRes| {
-            res.supervisor.is_some()
-                && res
-                    .activity_reported
-                    .is_none_or(|at| at.elapsed() >= ACTIVITY_REPORT_INTERVAL)
-        };
-        if self.window_focused
-            && self.accounts.get(&id).is_some_and(due)
-            && self.send_command(&id, SyncCommand::ReportActivity)
-            && let Some(res) = self.accounts.get_mut(&id)
-        {
-            res.activity_reported = Some(Instant::now());
+        if self.window_focused {
+            self.vault.maybe_report_activity(&id);
         }
     }
 
@@ -2344,17 +1702,28 @@ impl AppHost {
 
     fn handle_event(&mut self, event: HostEvent) -> bool {
         match event {
-            HostEvent::Sync(account, signal) => self.on_signal(account, signal),
-            HostEvent::ClientReady { account, client } => {
-                self.on_client_ready(&account, client);
-                true
-            }
-            HostEvent::CredentialsUnavailable { account, reason } => {
-                self.on_credentials_unavailable(&account, reason);
-                true
-            }
-            HostEvent::LoginSucceeded(success) => {
-                self.finish_login(*success);
+            HostEvent::Sync(account, signal) => self.on_signal(account, *signal),
+            HostEvent::Vault(vault_event) => {
+                match vault_event {
+                    VaultEvent::ClientReady { account, client } => {
+                        self.on_client_ready(&account, *client);
+                    }
+                    VaultEvent::CredentialsUnavailable { account, reason } => {
+                        self.on_credentials_unavailable(&account, reason);
+                    }
+                    VaultEvent::LoginSucceeded(success) => {
+                        self.finish_login(*success);
+                    }
+                    VaultEvent::LoginFailed(reason) => {
+                        tracing::info!("sign-in failed");
+                        self.fail_login(reason);
+                    }
+                    VaultEvent::RemovalFinished { account, completed } => {
+                        if completed {
+                            self.vault.forget_removals(&[account]);
+                        }
+                    }
+                }
                 true
             }
             HostEvent::NotificationClicked(link) => {
@@ -2372,12 +1741,6 @@ impl AppHost {
                 false
             }
             HostEvent::DraftsWaiting => self.take_incoming_drafts(),
-            HostEvent::RemovalFinished { account, completed } => {
-                if completed {
-                    self.forget_removals(&[account]);
-                }
-                true
-            }
             HostEvent::SsoChecked(checked) => {
                 self.on_sso_checked(checked);
                 true
@@ -2399,15 +1762,9 @@ impl AppHost {
                 true
             }
             HostEvent::MediaCached { account } => {
-                if self.is_shown(&account) {
-                    self.media_dirty = true;
-                }
+                let shown = self.is_shown(&account);
+                self.media.on_media_cached(shown);
                 false
-            }
-            HostEvent::LoginFailed(reason) => {
-                tracing::info!("sign-in failed");
-                self.fail_login(reason);
-                true
             }
             HostEvent::PictureRead { account, result } => {
                 self.on_picture_read(account, result);
@@ -2458,78 +1815,55 @@ impl AppHost {
         self.run_effects(fx);
     }
 
-    /// Applies a page of messages of Account `id`, and saves the sidebar when the page named users
-    /// or Channels not known before, so their names survive an offline restart.
-    fn reduce_and_save_names(&mut self, id: &AccountId, input: ModelInput) {
-        let known = |app: &AppState| app.account(id).map(|a| (a.users.len(), a.channels.len()));
-        let before = known(&self.app_state);
-        let fx = reduce(&mut self.app_state, input);
-        if known(&self.app_state) > before {
-            self.mark_snapshot_dirty(id.clone());
-        }
-        self.run_effects(fx);
-    }
-
-    /// Starts uploading the files attached since the last round, each to the Account it was
-    /// attached in, active or not. A file whose Account is gone is dropped.
+    /// Starts uploading one file attached to a Draft. A file whose Account is gone is dropped.
     /// Each file is read on a blocking thread of the network runtime and comes back as
     /// [`HostEvent::FileRead`]. Only the file name, never the directory, is kept or sent.
-    /// Returns whether any attachment was handled.
-    fn drain_uploads(&mut self) -> bool {
-        let uploads = self.view.drain_uploads();
-        if uploads.is_empty() {
-            return false;
-        }
-        for upload in uploads {
-            let PendingUpload {
-                account: id,
-                key,
-                path,
-            } = upload;
-            let filename = upload_filename(&path);
-            let Some(acct) = self.app_state.account(&id) else {
-                tracing::info!(account = %id, "dropped an attachment of a removed account");
-                continue;
-            };
-            let limit_mib = acct.max_file_upload_size_mib;
-            let max_bytes = limit_mib.saturating_mul(1024 * 1024);
-            let online = acct.connection == ConnectionState::Connected
-                && self
-                    .accounts
-                    .get(&id)
-                    .is_some_and(|r| r.supervisor.is_some());
-            let runtime = self.runtime.as_ref().filter(|_| online);
-            let Some(runtime) = runtime else {
-                self.reduce_and_run(ModelInput::FileUploaded {
-                    account: id.clone(),
-                    key,
-                    filename,
-                    result: Err(OFFLINE_UPLOAD.to_owned()),
-                });
-                continue;
-            };
-            let events = self.events_tx.clone();
-            let waker = self.waker.clone();
-            let account = id.clone();
-            let task_key = key.clone();
-            runtime.spawn_blocking(move || {
-                let result = read_upload(&path, max_bytes, limit_mib);
-                send_event(
-                    &events,
-                    &waker,
-                    HostEvent::FileRead {
-                        account,
-                        key: task_key,
-                        filename,
-                        result,
-                    },
-                );
-            });
-            self.reduce_and_run(ModelInput::UploadStarted {
+    fn handle_upload(&mut self, upload: PendingUpload) -> bool {
+        let PendingUpload {
+            account: id,
+            key,
+            path,
+        } = upload;
+        let filename = upload_filename(&path);
+        let Some(acct) = self.app_state.account(&id) else {
+            tracing::info!(account = %id, "dropped an attachment of a removed account");
+            return true;
+        };
+        let limit_mib = acct.max_file_upload_size_mib;
+        let max_bytes = limit_mib.saturating_mul(1024 * 1024);
+        let online =
+            acct.connection == ConnectionState::Connected && self.vault.has_supervisor(&id);
+        let runtime = self.runtime.as_ref().filter(|_| online);
+        let Some(runtime) = runtime else {
+            self.reduce_and_run(ModelInput::FileUploaded {
                 account: id.clone(),
                 key,
+                filename,
+                result: Err(OFFLINE_UPLOAD.to_owned()),
             });
-        }
+            return true;
+        };
+        let events = self.events_tx.clone();
+        let waker = self.waker.clone();
+        let account = id.clone();
+        let task_key = key.clone();
+        runtime.spawn_blocking(move || {
+            let result = read_upload(&path, max_bytes, limit_mib);
+            send_event(
+                &events,
+                &waker,
+                HostEvent::FileRead {
+                    account,
+                    key: task_key,
+                    filename,
+                    result,
+                },
+            );
+        });
+        self.reduce_and_run(ModelInput::UploadStarted {
+            account: id.clone(),
+            key,
+        });
         true
     }
 
@@ -2550,29 +1884,29 @@ impl AppHost {
                     .map(|a| (a.unread.total_unread_count(), a.realm_name.clone()))
                     != rail_before.as_ref().and_then(Clone::clone)
         };
-        let signal = match simple_signal_input(&id, signal) {
-            SimpleSignal::Input(
-                input @ (ModelInput::SendFinished(_) | ModelInput::SentLookedUp { .. }),
-            ) => {
-                self.reduce_and_run(input);
-                return true;
-            }
-            SimpleSignal::Input(input) => {
-                self.reduce_and_run(input);
-                return true;
-            }
-            SimpleSignal::Other(signal) => signal,
-        };
         match signal {
+            SyncSignal::Response(response) => {
+                self.handle_account_response(id, response, rail_changed)
+            }
+            SyncSignal::FileUploaded {
+                key,
+                filename,
+                result,
+            } => {
+                self.reduce_and_run(ModelInput::FileUploaded {
+                    account: id,
+                    key,
+                    filename,
+                    result,
+                });
+                true
+            }
             SyncSignal::Registered {
                 response,
                 planned_replacement,
             } => {
-                if let Some(res) = self.accounts.get_mut(&id) {
-                    res.user_topics = user_topics_of(&response);
-                    res.last_queue_id = Some(response.queue_id.clone());
-                }
-                self.view.sign_in_required.remove(&id);
+                self.vault.set_last_queue_id(&id, response.queue_id.clone());
+                self.view.shared.sign_in_required.remove(&id);
                 for view in self.views_of(&id) {
                     view.clear_external_media_placeholders();
                 }
@@ -2585,80 +1919,14 @@ impl AppHost {
                         planned_replacement,
                     }),
                 );
-                self.mark_snapshot_dirty(id.clone());
                 self.save_realm_icon(&id);
                 self.run_effects(fx);
-                if !planned_replacement && let Some(res) = self.accounts.get(&id) {
+                if !planned_replacement && let Some(store) = self.vault.store(&id) {
                     let acct = self.app_state.account(&id);
                     let open = acct.and_then(|a| a.active_conversation.as_ref());
-                    prune_cache(&id, &res.store, open);
+                    prune_cache(&id, store, open);
                 }
                 true
-            }
-            SyncSignal::TopicsLoaded { channel_id, topics } => {
-                self.on_topics(&id, channel_id, topics);
-                rail_changed(self, &id)
-            }
-            SyncSignal::HistoryLoaded {
-                conversation,
-                before_id,
-                response,
-            } => {
-                let input = ModelInput::HistoryLoaded(HistoryLoaded {
-                    account: id.clone(),
-                    conversation,
-                    messages: response.messages,
-                    before_id,
-                    found_oldest: response.found_oldest,
-                    found_newest: response.found_newest,
-                });
-                self.reduce_and_save_names(&id, input);
-                self.note_page(&id);
-                rail_changed(self, &id)
-            }
-            SyncSignal::ReplyFinished {
-                conversation,
-                result,
-            } => {
-                if result.is_err() {
-                    // The server's error may name the Channel, so it is not logged.
-                    tracing::info!(account = %id, "a notification reply failed");
-                    self.announce_failed_reply(&id, &conversation);
-                }
-                false
-            }
-            SyncSignal::HistoryFailed {
-                conversation,
-                before_id,
-                error,
-            } => {
-                tracing::debug!(account = %id, error = %error, "history fetch failed");
-                self.history_failed(id.clone(), conversation, before_id, error);
-                self.note_page(&id);
-                rail_changed(self, &id)
-            }
-            SyncSignal::FeedFailed {
-                view,
-                generation,
-                error,
-            } => {
-                tracing::debug!(account = %id, error = %error, "feed fetch failed");
-                self.reduce_and_run(ModelInput::FeedFailed {
-                    account: id,
-                    view,
-                    generation,
-                    error,
-                });
-                true
-            }
-            SyncSignal::TopicsFailed { channel_id, error } => {
-                tracing::debug!(account = %id, error = %error, "topics fetch failed");
-                self.reduce_and_run(ModelInput::TopicsFailed {
-                    account: id.clone(),
-                    channel_id,
-                    error,
-                });
-                rail_changed(self, &id)
             }
             SyncSignal::Event(envelope) => {
                 self.on_event(id, envelope);
@@ -2681,196 +1949,57 @@ impl AppHost {
                 true
             }
             SyncSignal::MediaFetched { url, result } => {
-                let Some(res) = self.accounts.get_mut(&id) else {
-                    return false;
-                };
-                let for_view = res.media_inflight.remove(&url);
-                let slot = res
-                    .media_slots
-                    .remove(&url)
-                    .unwrap_or(zui::MediaSlot::BlockImage);
-                let for_icon = res.icon.is_requested(&url);
-                match result {
-                    Ok(bytes) => {
-                        let cached_on_disk = if let Some(runtime) = &self.runtime {
-                            let cache = res.media.clone();
-                            let key = url.clone();
-                            let data = bytes.clone();
-                            let events = self.events_tx.clone();
-                            let waker = self.waker.clone();
-                            let account = id.clone();
-                            runtime.spawn_blocking(move || match cache.put(&key, &data) {
-                                Ok(()) => {
-                                    send_event(&events, &waker, HostEvent::MediaCached { account });
-                                }
-                                Err(err) => {
-                                    tracing::warn!(error = %err, "media cache write failed");
-                                }
-                            });
-                            false
-                        } else {
-                            let cached = res.media.put(&url, &bytes);
-                            if let Err(err) = &cached {
+                let is_shown = self.is_shown(&id);
+                let async_cache = self.runtime.is_some();
+                let outcome = self.media.on_fetched(
+                    &id,
+                    url,
+                    result,
+                    is_shown,
+                    async_cache,
+                    &mut self.view.shared.org_icons,
+                );
+                if let Some(write) = outcome.disk_write
+                    && let Some(runtime) = &self.runtime
+                {
+                    let events = self.events_tx.clone();
+                    let waker = self.waker.clone();
+                    runtime.spawn_blocking(move || {
+                        match write.cache.put(&write.url, &write.bytes) {
+                            Ok(()) => {
+                                send_event(
+                                    &events,
+                                    &waker,
+                                    HostEvent::MediaCached {
+                                        account: write.account,
+                                    },
+                                );
+                            }
+                            Err(err) => {
                                 tracing::warn!(error = %err, "media cache write failed");
                             }
-                            cached.is_ok()
-                        };
-                        let mut icon_removed = false;
-                        if for_icon {
-                            icon_removed = self.decode_org_icon(&id, bytes.clone());
                         }
-                        // The view has no use for a logo that no message shows.
-                        if for_view || !for_icon {
-                            self.decode_media_for_slot(&id, url, slot, bytes, cached_on_disk);
-                        }
-                        if icon_removed {
-                            return true;
-                        }
-                    }
-                    Err(err) => {
-                        tracing::debug!(account = %id, error = %err.message, "media fetch failed");
-                        if for_icon {
-                            let icon_removed = self.org_icon_failed(&id, err.kind);
-                            if !for_view {
-                                return icon_removed;
-                            }
-                            if icon_removed {
-                                let Some(res) = self.accounts.get_mut(&id) else {
-                                    return true;
-                                };
-                                match err.kind {
-                                    MediaFetchErrorKind::Permanent => {
-                                        res.media_failed.insert(url.clone());
-                                        self.image_unavailable(&id, &url);
-                                    }
-                                    MediaFetchErrorKind::Transient => {
-                                        res.media_retry.insert(url);
-                                    }
-                                }
-                                return true;
-                            }
-                        }
-                        let Some(res) = self.accounts.get_mut(&id) else {
-                            return false;
-                        };
-                        match err.kind {
-                            MediaFetchErrorKind::Permanent => {
-                                res.media_failed.insert(url.clone());
-                                self.image_unavailable(&id, &url);
-                            }
-                            MediaFetchErrorKind::Transient => {
-                                res.media_retry.insert(url);
-                            }
-                        }
+                    });
+                }
+                if let Some((url, dims)) = outcome.dimensions {
+                    for view in self.views_of(&id) {
+                        view.note_media_dimensions(&url, dims);
                     }
                 }
-                false
+                if let Some(url) = outcome.view_unavailable {
+                    self.image_unavailable(&id, &url);
+                }
+                outcome.icon_removed
             }
             SyncSignal::QueueExpired => {
                 tracing::info!(account = %id, "event queue expired; re-registering");
                 // The supervisor dropped its fetches without reporting them.
-                if let Some(res) = self.accounts.get_mut(&id) {
-                    res.forget_media_requests();
-                }
+                self.media.forget_inflight(&id);
                 false
             }
             SyncSignal::Error(summary) => {
                 tracing::warn!(account = %id, error = %summary, "sync error");
                 false
-            }
-            SyncSignal::FeedLoaded {
-                view,
-                generation,
-                response,
-            } => {
-                let input = ModelInput::FeedLoaded {
-                    account: id.clone(),
-                    view,
-                    generation,
-                    messages: response.messages,
-                    found_oldest: response.found_oldest,
-                    found_newest: response.found_newest,
-                };
-                self.reduce_and_save_names(&id, input);
-                true
-            }
-            SyncSignal::AllOrgSearchFetched { search, response } => {
-                let input = ModelInput::AllOrgSearchFetched {
-                    account: id.clone(),
-                    search,
-                    messages: response.messages,
-                };
-                self.reduce_and_save_names(&id, input);
-                true
-            }
-            SyncSignal::AllOrgSearchFetchFailed { search, error } => {
-                tracing::warn!(account = %id, %error, "the server did not answer a search");
-                self.reduce_and_run(ModelInput::AllOrgSearchFetchFailed {
-                    account: id,
-                    search,
-                });
-                true
-            }
-            SyncSignal::FlagsUpdated {
-                message_ids,
-                op,
-                flag,
-                result,
-            } => {
-                // Only a narrow's result comes without IDs; the queue knows which ones it had.
-                let narrow = message_ids.is_empty();
-                let ids = if narrow {
-                    self.accounts
-                        .get_mut(&id)
-                        .and_then(|r| r.narrow_flags.pop_front())
-                        .map(|(ids, _)| ids)
-                        .unwrap_or_default()
-                } else {
-                    message_ids
-                };
-                self.reduce_and_run(ModelInput::FlagsUpdated {
-                    account: id.clone(),
-                    ids,
-                    flag,
-                    op,
-                    result,
-                });
-                if narrow {
-                    self.send_next_narrow_flags(&id);
-                }
-                true
-            }
-            SyncSignal::ChannelSubscriptionFinished {
-                channel_id,
-                subscribed,
-                result,
-            } => {
-                self.note_join_result(&id, channel_id, subscribed, &result);
-                self.reduce_and_run(ModelInput::ChannelSubscriptionFinished {
-                    account: id,
-                    channel_id,
-                    subscribed,
-                    result,
-                });
-                true
-            }
-            SyncSignal::RecentDmsLoaded { response } => {
-                let input = ModelInput::RecentDmsLoaded {
-                    account: id.clone(),
-                    messages: response.messages,
-                };
-                self.reduce_and_save_names(&id, input);
-                // Conversations nobody has opened yet are in the snapshot only.
-                self.mark_snapshot_dirty(id.clone());
-                rail_changed(self, &id)
-            }
-            // Only previews are missing then, so the user is not told.
-            SyncSignal::RecentDmsFailed { error } => {
-                tracing::warn!(account = %id, error = %error, "recent DMs fetch failed");
-                self.reduce_and_run(ModelInput::RecentDmsFailed {
-                    account: id.clone(),
-                });
-                rail_changed(self, &id)
             }
             SyncSignal::PresenceUpdated { response } => {
                 // Servers that ignore `slim_presence` key them by email address.
@@ -2907,39 +2036,141 @@ impl AppHost {
                     });
                 is_shown && (any_presence_diff || offset_changed)
             }
-            SyncSignal::SendFinished { .. }
-            | SyncSignal::SentLookedUp { .. }
-            | SyncSignal::RawMessageLoaded { .. }
-            | SyncSignal::EditMessageFinished { .. }
-            | SyncSignal::DeleteMessageFinished { .. }
-            | SyncSignal::ReactionFinished { .. }
-            | SyncSignal::FileUploaded { .. }
-            | SyncSignal::AvatarUpdated { .. }
-            | SyncSignal::UserTopicUpdated { .. }
-            | SyncSignal::ChannelMuteUpdated { .. }
-            | SyncSignal::SubmessagePosted { .. }
-            | SyncSignal::ReminderCreated { .. } => {
-                unreachable!("handled by simple_signal_input")
+        }
+    }
+
+    /// Applies one [`AccountResponse`] (either from `zsync` or synthesized offline), handling
+    /// host-side side effects (cached-history fallback, fresh-Account auto-open, failed
+    /// notification reply alerts, and join button reset).
+    fn handle_account_response(
+        &mut self,
+        id: AccountId,
+        response: AccountResponse,
+        rail_changed: impl FnOnce(&Self, &AccountId) -> bool,
+    ) -> bool {
+        match response {
+            AccountResponse::ReplyFinished {
+                conversation,
+                result,
+            } => {
+                if result.is_err() {
+                    // The server's error may name the Channel, so it is not logged.
+                    tracing::info!(account = %id, "a notification reply failed");
+                    self.announce_failed_reply(&id, &conversation);
+                }
+                false
+            }
+            AccountResponse::TopicsLoaded { channel_id, topics } => {
+                let newest = topics
+                    .iter()
+                    .max_by_key(|t| t.max_message_id)
+                    .map(|t| ConversationKey::channel_topic(channel_id, t.name.clone()));
+                self.reduce_and_run(ModelInput::Response {
+                    account: id.clone(),
+                    response: AccountResponse::TopicsLoaded { channel_id, topics },
+                });
+                // A fresh Account has nothing open yet: open its newest Topic so its last page of
+                // messages loads without a click. A virtual view opened meanwhile is left alone.
+                let idle = self
+                    .app_state
+                    .account(&id)
+                    .is_some_and(|a| a.active_view.is_none());
+                if idle && let Some(conv) = newest {
+                    self.in_window_showing(&id, |host| host.open_conversation(conv));
+                }
+                rail_changed(self, &id)
+            }
+            AccountResponse::HistoryLoaded { .. } => {
+                self.reduce_and_run(ModelInput::Response {
+                    account: id.clone(),
+                    response,
+                });
+                self.note_page(&id);
+                rail_changed(self, &id)
+            }
+            AccountResponse::HistoryFailed {
+                conversation,
+                before_id,
+                error,
+            } => {
+                tracing::debug!(account = %id, error = %error, "history fetch failed");
+                if let Some(before_id) = before_id {
+                    self.load_older_cached(&id, &conversation, before_id);
+                }
+                self.reduce_and_run(ModelInput::Response {
+                    account: id.clone(),
+                    response: AccountResponse::HistoryFailed {
+                        conversation,
+                        before_id,
+                        error,
+                    },
+                });
+                self.note_page(&id);
+                rail_changed(self, &id)
+            }
+            AccountResponse::FeedFailed { ref error, .. } => {
+                tracing::debug!(account = %id, error = %error, "feed fetch failed");
+                self.reduce_and_run(ModelInput::Response {
+                    account: id,
+                    response,
+                });
+                true
+            }
+            AccountResponse::TopicsFailed { ref error, .. } => {
+                tracing::debug!(account = %id, error = %error, "topics fetch failed");
+                self.reduce_and_run(ModelInput::Response {
+                    account: id.clone(),
+                    response,
+                });
+                rail_changed(self, &id)
+            }
+            AccountResponse::RecentDmsLoaded { .. } => {
+                self.reduce_and_run(ModelInput::Response {
+                    account: id.clone(),
+                    response,
+                });
+                rail_changed(self, &id)
+            }
+            AccountResponse::RecentDmsFailed { ref error } => {
+                tracing::warn!(account = %id, error = %error, "recent DMs fetch failed");
+                self.reduce_and_run(ModelInput::Response {
+                    account: id.clone(),
+                    response,
+                });
+                rail_changed(self, &id)
+            }
+            AccountResponse::AllOrgSearchFetchFailed { ref error, .. } => {
+                tracing::warn!(account = %id, %error, "the server did not answer a search");
+                self.reduce_and_run(ModelInput::Response {
+                    account: id,
+                    response,
+                });
+                true
+            }
+            AccountResponse::ChannelSubscriptionFinished {
+                channel_id,
+                subscribed,
+                ref result,
+            } => {
+                self.note_join_result(&id, channel_id, subscribed, result);
+                self.reduce_and_run(ModelInput::Response {
+                    account: id,
+                    response,
+                });
+                true
+            }
+            other => {
+                self.reduce_and_run(ModelInput::Response {
+                    account: id,
+                    response: other,
+                });
+                true
             }
         }
     }
 
-    /// Applies one server event and saves what it changed in the sidebar.
+    /// Applies one server event and updates any host-level caches affected by it.
     fn on_event(&mut self, id: AccountId, envelope: ZulipEventEnvelope) {
-        let save = self
-            .app_state
-            .account(&id)
-            .and_then(|acct| SidebarSave::of(acct, &envelope.event));
-        if let (Some(SidebarSave::TopicPolicy(channel, topic, policy)), Some(res)) =
-            (&save, self.accounts.get_mut(&id))
-        {
-            let topic_lower = topic.to_lowercase();
-            res.user_topics
-                .retain(|(c, name, _)| !(c == channel && name.to_lowercase() == topic_lower));
-            if *policy != VisibilityPolicy::None {
-                res.user_topics.push((*channel, topic.clone(), *policy));
-            }
-        }
         let is_realm_event = matches!(envelope.event, ZulipEvent::Realm(_));
         let clears_external_media = matches!(
             envelope.event,
@@ -2954,116 +2185,22 @@ impl AppHost {
                 view.clear_external_media_placeholders();
             }
         }
-        if let Some(save) = save {
-            self.save_sidebar(&id, save);
-        }
-    }
-
-    /// Queues the rows `save` names, as they are in the model now, for the store's writer thread.
-    fn save_sidebar(&mut self, id: &AccountId, save: SidebarSave) {
-        let (Some(acct), Some(res)) = (self.app_state.account(id), self.accounts.get(id)) else {
-            return;
-        };
-        let store = &res.store;
-        let saved = match save {
-            SidebarSave::Message {
-                conversation,
-                users,
-                channel,
-            } => {
-                let names = users
-                    .iter()
-                    .filter_map(|u| acct.users.get(u))
-                    .try_for_each(|u| store.upsert_user(u))
-                    .and_then(|()| {
-                        channel
-                            .and_then(|c| acct.channels.get(&c))
-                            .map_or(Ok(()), |c| store.upsert_channel(c))
-                    });
-                names.and_then(|()| match &conversation {
-                    ConversationKey::ChannelTopic { channel_id, topic } => acct
-                        .topics
-                        .get(channel_id)
-                        .and_then(|topics| topics.iter().find(|t| t.name == *topic))
-                        .map_or(Ok(()), |t| store.upsert_topic_meta(*channel_id, t)),
-                    ConversationKey::DirectMessage(user_ids) => acct
-                        .dm_conversations
-                        .iter()
-                        .find(|d| d.key == conversation)
-                        .map_or(Ok(()), |d| {
-                            store.upsert_dm_meta(&CachedDmConversation {
-                                user_ids: user_ids.clone(),
-                                max_message_id: d.max_message_id,
-                            })
-                        }),
-                })
-            }
-            SidebarSave::TopicPolicy(channel, topic, policy) => {
-                store.upsert_user_topic_policy(channel, &topic, policy)
-            }
-            // There is no single-row removal.
-            SidebarSave::Emoji(before)
-                if before
-                    .iter()
-                    .any(|b| !acct.custom_emoji.iter().any(|e| e.id == b.id)) =>
-            {
-                self.mark_snapshot_dirty(id.clone());
-                Ok(())
-            }
-            SidebarSave::Emoji(before) => acct
-                .custom_emoji
-                .iter()
-                .filter(|e| !before.contains(e))
-                .try_for_each(|e| store.upsert_custom_emoji(e)),
-            SidebarSave::Snapshot => {
-                self.mark_snapshot_dirty(id.clone());
-                Ok(())
-            }
-        };
-        if let Err(err) = saved {
-            tracing::warn!(account = %id, error = %err, "could not cache a sidebar change");
-        }
-    }
-
-    /// Applies a failed history page. Cached rows stand in for an older page until the model
-    /// fetches it again.
-    fn history_failed(
-        &mut self,
-        account: AccountId,
-        conversation: ConversationKey,
-        before_id: Option<MessageId>,
-        error: String,
-    ) {
-        if let Some(before_id) = before_id {
-            self.load_older_cached(&account, &conversation, before_id);
-        }
-        self.reduce_and_run(ModelInput::HistoryFailed {
-            account,
-            conversation,
-            before_id,
-            error,
-        });
     }
 
     /// Lets images that failed for a passing reason be requested again.
     fn retry_media(&mut self, id: &AccountId) {
-        if let Some(res) = self.accounts.get_mut(id) {
-            res.media_retry.clear();
-            res.icon.retry();
-            self.media_dirty = true;
-        }
+        self.media.retry_account(id);
     }
 
     /// Whether a supervisor of the Account is running.
     fn is_supervised(&self, id: &AccountId) -> bool {
-        let supervisor = self.accounts.get(id).and_then(|r| r.supervisor.as_ref());
-        supervisor.is_some_and(|s| !s.is_stopped())
+        self.vault.is_supervised(id)
     }
 
     /// Connects the Account with the credentials saved for it, unless the user signed in again or
     /// removed it while they were being read.
-    fn on_client_ready(&mut self, id: &AccountId, client: ZulipClient) {
-        if !self.accounts.contains_key(id) || self.is_supervised(id) {
+    fn on_client_ready(&mut self, id: &AccountId, client: AccountClient) {
+        if !self.vault.contains(id) || self.is_supervised(id) {
             tracing::debug!(account = %id, "ignoring saved credentials that were read too late");
             return;
         }
@@ -3084,7 +2221,7 @@ impl AppHost {
                 realm_url: acct.realm_url.clone(),
                 reason,
             };
-            self.view.sign_in_required.insert(id.clone(), prompt);
+            self.view.shared.sign_in_required.insert(id.clone(), prompt);
         }
     }
 
@@ -3092,76 +2229,13 @@ impl AppHost {
     /// and has the view ask to sign in again.
     fn on_auth_failed(&mut self, id: &AccountId, error: &str) {
         // A supervisor started since, by signing in again, is not the one that failed.
-        if self.is_supervised(id) {
+        if self.is_supervised(id) || !self.vault.contains(id) {
             return;
         }
-        let Some(res) = self.accounts.get_mut(id) else {
-            return;
-        };
         tracing::warn!(account = %id, error = %error, "the server refused the stored sign-in");
-        res.supervisor = None;
-        res.forget_media_requests();
+        self.vault.clear_supervisor(id);
+        self.media.forget_inflight(id);
         self.require_sign_in(id, SignInReason::AuthRejected);
-    }
-
-    /// Sends the first waiting request to mark a narrow, if any. Requests that cannot be sent
-    /// fail at once.
-    fn send_next_narrow_flags(&mut self, id: &AccountId) {
-        while let Some((_, request)) = self.accounts.get(id).and_then(|r| r.narrow_flags.front()) {
-            let request = request.clone();
-            let (op, flag) = (request.op, request.flag.clone());
-            if self.send_command(id, SyncCommand::MarkFlagsForNarrow { request }) {
-                return;
-            }
-            let Some((ids, _)) = self
-                .accounts
-                .get_mut(id)
-                .and_then(|r| r.narrow_flags.pop_front())
-            else {
-                return;
-            };
-            self.reduce_and_run(ModelInput::FlagsUpdated {
-                account: id.clone(),
-                ids,
-                flag,
-                op,
-                result: Err(OFFLINE_WRITE.to_owned()),
-            });
-        }
-    }
-
-    fn on_topics(&mut self, id: &AccountId, channel_id: ChannelId, topics: Vec<ChannelTopicDto>) {
-        let topics: Vec<TopicSummary> = topics
-            .into_iter()
-            .map(|t| TopicSummary {
-                name: t.name,
-                max_message_id: MessageId(t.max_id),
-            })
-            .collect();
-        let newest = topics
-            .iter()
-            .max_by_key(|t| t.max_message_id)
-            .map(|t| ConversationKey::channel_topic(channel_id, t.name.clone()));
-        self.reduce_and_run(ModelInput::TopicsLoaded(TopicsLoaded {
-            account: id.clone(),
-            channel_id,
-            topics,
-        }));
-        if let (Some(acct), Some(res)) = (self.app_state.account(id), self.accounts.get(id)) {
-            let list = acct.topics.get(&channel_id).cloned().unwrap_or_default();
-            if let Err(err) = res.store.queue_replace_channel_topics(channel_id, list) {
-                tracing::warn!(account = %id, error = %err, "could not cache channel topics");
-            }
-        }
-        // A fresh Account has nothing open yet: open its newest Topic so its last page of
-        // messages loads without a click. A virtual view opened meanwhile is left alone.
-        let idle = self
-            .app_state
-            .account(id)
-            .is_some_and(|a| a.active_view.is_none());
-        if idle && let Some(conv) = newest {
-            self.in_window_showing(id, |host| host.open_conversation(conv));
-        }
     }
 
     /// Carries out model effects: fetches and writes go to the supervisor, Drafts, settings,
@@ -3173,6 +2247,23 @@ impl AppHost {
         let mut emptied = Vec::new();
         for effect in fx {
             match effect {
+                Effect::Request { account, request } => {
+                    if let AccountRequest::FetchHistory {
+                        conversation,
+                        query,
+                    } = &request
+                        && !matches!(query.anchor, Anchor::Message(_))
+                        && self.shows_nothing_of(&account, conversation)
+                    {
+                        emptied.push((account.clone(), conversation.clone()));
+                    }
+                    if !self.send_command(&account, SyncCommand::Request(request.clone()))
+                        && let Some(response) =
+                            request.into_offline_failure(OFFLINE_FETCH, OFFLINE_WRITE)
+                    {
+                        self.handle_account_response(account, response, |_, _| false);
+                    }
+                }
                 Effect::PersistDraft { account, key, text } => {
                     self.with_store(&account, "save draft", |s| {
                         s.save_draft_debounced(&key, &text)
@@ -3187,151 +2278,13 @@ impl AppHost {
                 Effect::DeleteOutboxEntry { account, local_id } => {
                     self.with_outbox(&account, "forget a sent message", |o| o.delete(&local_id));
                 }
-                Effect::SendMessage { account, request } => {
-                    let local_id = request.local_id.clone().unwrap_or_default();
-                    self.send_or_fail(account, SyncCommand::Send { request }, |account| {
-                        ModelInput::SendFinished(SendFinished {
-                            account,
-                            local_id,
-                            result: Err(SendFailure::NotSent {
-                                error: OFFLINE_WRITE.to_owned(),
-                                retry_after_secs: None,
-                            }),
-                        })
-                    });
-                }
-                Effect::FindSent { account, lookup } => {
-                    let local_id = lookup.local_id.clone();
-                    self.send_or_fail(account, SyncCommand::FindSent { lookup }, |account| {
-                        ModelInput::SentLookedUp {
-                            account,
-                            local_id,
-                            result: Err(OFFLINE_WRITE.to_owned()),
-                        }
-                    });
-                }
-                Effect::FetchRawMessage {
-                    account,
-                    message_id,
-                } => {
-                    self.send_or_fail(
-                        account,
-                        SyncCommand::FetchRawMessage { message_id },
-                        |account| ModelInput::RawMessageLoaded {
-                            account,
-                            message_id,
-                            result: Err(OFFLINE_WRITE.to_owned()),
-                        },
-                    );
-                }
-                Effect::EditMessage {
-                    account,
-                    message_id,
-                    request,
-                } => {
-                    let command = SyncCommand::EditMessage {
-                        message_id,
-                        request,
-                    };
-                    self.send_or_fail(account, command, |account| {
-                        ModelInput::EditMessageFinished {
-                            account,
-                            message_id,
-                            result: Err(OFFLINE_WRITE.to_owned()),
-                        }
-                    });
-                }
-                Effect::DeleteMessage {
-                    account,
-                    message_id,
-                } => {
-                    self.send_or_fail(
-                        account,
-                        SyncCommand::DeleteMessage { message_id },
-                        |account| ModelInput::DeleteMessageFinished {
-                            account,
-                            message_id,
-                            result: Err(OFFLINE_WRITE.to_owned()),
-                        },
-                    );
-                }
-                Effect::ToggleReaction {
-                    account,
-                    message_id,
-                    add,
-                    request,
-                } => {
-                    let command = SyncCommand::ToggleReaction {
-                        message_id,
-                        add,
-                        request,
-                    };
-                    self.send_or_fail(account, command, |account| ModelInput::ReactionFinished {
-                        account,
-                        message_id,
-                        result: Err(OFFLINE_WRITE.to_owned()),
-                    });
-                }
                 Effect::UploadAvatar { account, path } => self.start_avatar_upload(account, path),
-                Effect::ResetAvatar { account } => {
-                    self.send_avatar_command(account, SyncCommand::ResetAvatar);
-                }
-                Effect::SetTyping { account, request } => {
-                    self.send_command(&account, SyncCommand::SetTyping { request });
-                }
-                Effect::FetchHistory {
-                    account,
-                    conversation,
-                    query,
-                } => {
-                    let before_id = match query.anchor {
-                        Anchor::Message(id) => Some(MessageId(id)),
-                        _ => None,
-                    };
-                    if before_id.is_none() && self.shows_nothing_of(&account, &conversation) {
-                        emptied.push((account.clone(), conversation.clone()));
-                    }
-                    let command = SyncCommand::FetchHistory {
-                        conversation: conversation.clone(),
-                        query,
-                    };
-                    if !self.send_command(&account, command) {
-                        self.history_failed(
-                            account,
-                            conversation,
-                            before_id,
-                            OFFLINE_FETCH.to_owned(),
-                        );
-                    }
-                }
                 Effect::OpenedConversation {
                     account,
                     conversation,
                 } => {
                     self.remember_open(&account, &conversation);
-                    self.media_dirty = true;
-                }
-                Effect::FetchChannelTopics {
-                    account,
-                    channel_id,
-                    allow_empty_topic_name,
-                } => {
-                    let command = SyncCommand::FetchChannelTopics {
-                        channel_id,
-                        allow_empty_topic_name,
-                    };
-                    self.send_or_fail(account, command, |account| ModelInput::TopicsFailed {
-                        account,
-                        channel_id,
-                        error: OFFLINE_FETCH.to_owned(),
-                    });
-                }
-                Effect::FetchRecentDms { account, query } => {
-                    // The failure ends the wait, so the model stops keeping events to replay over
-                    // a page that never comes.
-                    self.send_or_fail(account, SyncCommand::FetchRecentDms { query }, |account| {
-                        ModelInput::RecentDmsFailed { account }
-                    });
+                    self.media.mark_dirty();
                 }
                 Effect::FetchMedia { account, url } => {
                     self.send_command(&account, SyncCommand::FetchMedia { url });
@@ -3461,24 +2414,6 @@ impl AppHost {
                         store.append_submessage(&stored)
                     });
                 }
-                Effect::FetchFeed {
-                    account,
-                    view,
-                    generation,
-                    query,
-                } => {
-                    let command = SyncCommand::FetchFeed {
-                        view: view.clone(),
-                        generation,
-                        query,
-                    };
-                    self.send_or_fail(account, command, |account| ModelInput::FeedFailed {
-                        account,
-                        view,
-                        generation,
-                        error: OFFLINE_FETCH.to_owned(),
-                    });
-                }
                 Effect::SearchLocal { account, query } => {
                     let messages = self.search_local(&account, &query);
                     self.reduce_and_run(ModelInput::LocalSearchLoaded {
@@ -3496,163 +2431,6 @@ impl AppHost {
                     } else {
                         self.run_all_org_search(search, reread);
                     }
-                }
-                Effect::FetchAllOrgSearch {
-                    account,
-                    search,
-                    request,
-                } => {
-                    let command = SyncCommand::FetchAllOrgSearch {
-                        search: search.clone(),
-                        request,
-                    };
-                    self.send_or_fail(account, command, |account| {
-                        ModelInput::AllOrgSearchFetchFailed { account, search }
-                    });
-                }
-                Effect::MarkFlags {
-                    account,
-                    message_ids,
-                    op,
-                    flag,
-                } => {
-                    let command = SyncCommand::MarkFlags {
-                        message_ids: message_ids.clone(),
-                        op,
-                        flag: flag.clone(),
-                    };
-                    self.send_or_fail(account, command, |account| ModelInput::FlagsUpdated {
-                        account,
-                        ids: message_ids,
-                        flag,
-                        op,
-                        result: Err(OFFLINE_WRITE.to_owned()),
-                    });
-                }
-                Effect::MarkFlagsForNarrow {
-                    account,
-                    message_ids,
-                    request,
-                } => {
-                    let Some(res) = self.accounts.get_mut(&account) else {
-                        self.reduce_and_run(ModelInput::FlagsUpdated {
-                            account,
-                            ids: message_ids,
-                            flag: request.flag,
-                            op: request.op,
-                            result: Err(OFFLINE_WRITE.to_owned()),
-                        });
-                        continue;
-                    };
-                    res.narrow_flags.push_back((message_ids, request));
-                    if res.narrow_flags.len() == 1 {
-                        self.send_next_narrow_flags(&account);
-                    }
-                }
-                Effect::UpdateUserTopic {
-                    account,
-                    channel_id,
-                    topic,
-                    policy,
-                    previous_policy,
-                } => {
-                    let command = SyncCommand::UpdateUserTopic {
-                        channel_id,
-                        topic: topic.clone(),
-                        policy,
-                        previous_policy,
-                    };
-                    self.send_or_fail(account, command, |account| {
-                        ModelInput::TopicVisibilityUpdated {
-                            account,
-                            channel_id,
-                            topic,
-                            previous_policy,
-                            result: Err(OFFLINE_WRITE.to_owned()),
-                        }
-                    });
-                }
-                Effect::SubscribeChannel {
-                    account,
-                    channel_id,
-                    name,
-                } => {
-                    let command = SyncCommand::SubscribeChannel { channel_id, name };
-                    if !self.send_command(&account, command) {
-                        let result = Err(OFFLINE_WRITE.to_owned());
-                        self.note_join_result(&account, channel_id, true, &result);
-                        self.reduce_and_run(ModelInput::ChannelSubscriptionFinished {
-                            account,
-                            channel_id,
-                            subscribed: true,
-                            result,
-                        });
-                    }
-                }
-                Effect::UnsubscribeChannel {
-                    account,
-                    channel_id,
-                    name,
-                } => {
-                    let command = SyncCommand::UnsubscribeChannel { channel_id, name };
-                    self.send_or_fail(account, command, |account| {
-                        ModelInput::ChannelSubscriptionFinished {
-                            account,
-                            channel_id,
-                            subscribed: false,
-                            result: Err(OFFLINE_WRITE.to_owned()),
-                        }
-                    });
-                }
-                Effect::SetChannelMuted {
-                    account,
-                    channel_id,
-                    muted,
-                    previous_muted,
-                } => {
-                    let command = SyncCommand::SetChannelMuted {
-                        channel_id,
-                        muted,
-                        previous_muted,
-                    };
-                    self.send_or_fail(account, command, |account| ModelInput::ChannelMuteUpdated {
-                        account,
-                        channel_id,
-                        previous_muted,
-                        result: Err(OFFLINE_WRITE.to_owned()),
-                    });
-                }
-                Effect::PostSubmessage {
-                    account,
-                    message_id,
-                    msg_type,
-                    content,
-                } => {
-                    let command = SyncCommand::PostSubmessage {
-                        message_id,
-                        msg_type,
-                        content,
-                    };
-                    self.send_or_fail(account, command, |account| ModelInput::SubmessagePosted {
-                        account,
-                        message_id,
-                        result: Err(OFFLINE_WRITE.to_owned()),
-                    });
-                }
-                Effect::CreateReminder {
-                    account,
-                    message_id,
-                    deliver_at,
-                } => {
-                    let command = SyncCommand::CreateReminder {
-                        message_id,
-                        deliver_at,
-                    };
-                    self.send_or_fail(account, command, |account| ModelInput::ReminderCreated {
-                        account,
-                        deliver_at,
-                        result: Err(OFFLINE_WRITE.to_owned()),
-                    });
                 }
                 Effect::PersistAutoMarkRead { account, enabled } => {
                     let value = if enabled { "1" } else { "0" };
@@ -3704,8 +2482,13 @@ impl AppHost {
         })
     }
 
-    /// Queues one changed sidebar row for the store's writer thread.
+    /// Queues one changed sidebar row (or coalesced snapshot request) for the store's writer
+    /// thread.
     fn persist_sidebar_change(&mut self, id: &AccountId, change: SidebarChange) {
+        if matches!(change, SidebarChange::RequestSnapshot) {
+            self.mark_snapshot_dirty(id.clone());
+            return;
+        }
         // An archived Channel loses its Topic list along with its place in the sidebar, and
         // removing the row is what drops the cached Topics.
         let drops_topics = match &change {
@@ -3715,19 +2498,36 @@ impl AppHost {
                 .is_some_and(|a| a.topics.get(&channel.id).is_none_or(Vec::is_empty)),
             _ => false,
         };
-        self.with_store(id, "cache a sidebar change", |store| match &change {
-            SidebarChange::UpsertUser(user) => store.upsert_user(user),
-            SidebarChange::RemoveUser(id) => store.remove_user(*id),
+        self.with_store(id, "cache a sidebar change", |store| match change {
+            SidebarChange::UpsertUser(user) => store.upsert_user(&user),
+            SidebarChange::RemoveUser(id) => store.remove_user(id),
             SidebarChange::UpsertChannel(channel) => {
                 if drops_topics {
                     store.remove_channel(channel.id)?;
                 }
-                store.upsert_channel(channel)
+                store.upsert_channel(&channel)
             }
-            SidebarChange::RemoveChannel(id) => store.remove_channel(*id),
+            SidebarChange::RemoveChannel(id) => store.remove_channel(id),
             SidebarChange::UpsertTopicMeta(channel, topic) => {
-                store.upsert_topic_meta(*channel, topic)
+                store.upsert_topic_meta(channel, &topic)
             }
+            SidebarChange::ReplaceChannelTopics(channel, list) => {
+                store.queue_replace_channel_topics(channel, list)
+            }
+            SidebarChange::UpsertDm {
+                user_ids,
+                max_message_id,
+            } => store.upsert_dm_meta(&CachedDmConversation {
+                user_ids,
+                max_message_id,
+            }),
+            SidebarChange::SetTopicPolicy {
+                channel_id,
+                topic,
+                policy,
+            } => store.upsert_user_topic_policy(channel_id, &topic, policy),
+            SidebarChange::UpsertCustomEmoji(emoji) => store.upsert_custom_emoji(&emoji),
+            SidebarChange::RequestSnapshot => Ok(()),
         });
     }
 
@@ -3739,10 +2539,10 @@ impl AppHost {
         what: &'static str,
         write: impl FnOnce(&mut AccountStore) -> Result<(), zstore::StoreError>,
     ) {
-        let Some(res) = self.accounts.get_mut(id) else {
+        let Some(store) = self.vault.store_mut(id) else {
             return;
         };
-        if let Err(err) = write(&mut res.store) {
+        if let Err(err) = write(store) {
             tracing::warn!(account = %id, error = %err, "could not {what}");
         }
     }
@@ -3754,51 +2554,18 @@ impl AppHost {
         what: &'static str,
         write: impl FnOnce(&mut OutboxStore) -> Result<(), StoreError>,
     ) {
-        let Some(res) = self.accounts.get_mut(id) else {
+        let Some(outbox) = self.vault.outbox_mut(id) else {
             return;
         };
-        if let Err(err) = write(&mut res.outbox) {
+        if let Err(err) = write(outbox) {
             tracing::warn!(account = %id, error = %err, "could not {what}");
-        }
-    }
-
-    /// Runs one command on `account`'s supervisor, or feeds `on_fail()` into the model when
-    /// offline so it never waits on a result that cannot come.
-    fn send_or_fail(
-        &mut self,
-        account: AccountId,
-        command: SyncCommand,
-        on_fail: impl FnOnce(AccountId) -> ModelInput,
-    ) {
-        if !self.send_command(&account, command) {
-            self.reduce_and_run(on_fail(account));
         }
     }
 
     /// Hands `command` to the Account's supervisor. Returns false when there is none or it
     /// has stopped, in which case the command is dropped.
     fn send_command(&mut self, id: &AccountId, command: SyncCommand) -> bool {
-        match self.accounts.get(id).and_then(|r| r.supervisor.as_ref()) {
-            Some(supervisor) => {
-                #[cfg(test)]
-                let logged = command.clone();
-                let sent = supervisor.send(command).is_ok();
-                #[cfg(test)]
-                if sent {
-                    self.sent_commands.push(logged);
-                }
-                if !sent {
-                    tracing::debug!(account = %id, "supervisor stopped; command dropped");
-                }
-                sent
-            }
-            None => {
-                tracing::debug!(account = %id, "offline; command dropped");
-                #[cfg(test)]
-                self.dropped_commands.push(command);
-                false
-            }
-        }
+        self.vault.send_command(id, command)
     }
 
     fn persist_messages(&mut self, id: &AccountId, messages: &[MessageDto], views: &[MessageView]) {
@@ -3889,7 +2656,7 @@ impl AppHost {
 
     /// Shows `req` unless the user muted notifications.
     fn post_notification(&self, account: &AccountId, req: NotificationRequest) {
-        if self.settings.notifications_muted {
+        if self.settings.prefs.notifications_muted {
             return;
         }
         if let Err(err) = self.notifier.notify(req) {
@@ -3908,7 +2675,7 @@ impl AppHost {
     }
 
     fn take_incoming_drafts(&mut self) -> bool {
-        let Some(data_dir) = self.data_dir.clone() else {
+        let Some(data_dir) = self.vault.data_dir().map(Path::to_path_buf) else {
             return false;
         };
         let files = zstore::incoming_draft_files(&data_dir).unwrap_or_else(|err| {
@@ -3937,7 +2704,7 @@ impl AppHost {
                 text,
                 send_before_unix_ms,
             } = draft;
-            if !self.accounts.contains_key(&account) {
+            if !self.vault.contains(&account) {
                 tracing::warn!(account = %account, "an incoming draft waits for an account that is not open");
                 continue;
             }
@@ -3965,9 +2732,9 @@ impl AppHost {
             }));
             changed = true;
             let saved = self
-                .accounts
-                .get(&account)
-                .map_or(Ok(()), |res| res.store.flush_drafts());
+                .vault
+                .store(&account)
+                .map_or(Ok(()), |store| store.flush_drafts());
             if let Err(err) = saved.and_then(|()| Ok(std::fs::remove_file(&file)?)) {
                 tracing::warn!(account = %account, error = %err, "could not finish taking an incoming draft");
             }
@@ -4014,7 +2781,7 @@ impl AppHost {
         limit: usize,
         reread: &[MessageId],
     ) -> Option<Vec<StoredMessage>> {
-        let store = &self.accounts.get(&acct.id)?.store;
+        let store = self.vault.store(&acct.id)?;
         let parsed = parse_search_query(query, acct);
         let found = store
             .search_messages(&parsed, acct, limit)
@@ -4224,19 +2991,18 @@ impl AppHost {
     }
 
     fn queue_snapshot_for(&mut self, id: &AccountId) {
-        let (Some(acct), Some(res)) = (self.app_state.account(id), self.accounts.get(id)) else {
+        let (Some(acct), Some(store)) = (self.app_state.account(id), self.vault.store(id)) else {
             return;
         };
-        let snapshot = snapshot_of(acct, &res.user_topics);
-        if let Err(err) = res.store.save_snapshot_async(snapshot) {
+        let snapshot = snapshot_of(acct);
+        if let Err(err) = store.save_snapshot_async(snapshot) {
             tracing::warn!(account = %id, error = %err, "could not cache the sidebar");
         }
     }
 
-    /// Applies the view's queued intents. Returns whether there were any, and whether all of
+    /// Applies `actions` in order. Returns whether there were any, and whether all of
     /// them were text edits (see [`is_text_edit`]).
-    fn drain_actions(&mut self) -> (bool, bool) {
-        let actions = std::mem::take(&mut self.view.pending_actions);
+    fn apply_ui_actions(&mut self, actions: Vec<UiAction>) -> (bool, bool) {
         let acted = !actions.is_empty();
         let text_only = actions.iter().all(is_text_edit);
         // Whether the Organization on screen was removed. Until the view is projected again, the
@@ -4291,9 +3057,9 @@ impl AppHost {
     fn select_account(&mut self, id: AccountId) {
         if self.app_state.active_account.as_ref() != Some(&id) {
             if let Some(prev) = self.app_state.active_account.clone()
-                && let Some(res) = self.accounts.get(&prev)
+                && let Some(store) = self.vault.store(&prev)
             {
-                res.store.shrink_memory();
+                store.shrink_memory();
             }
             self.clear_pending_seen();
         }
@@ -4306,7 +3072,7 @@ impl AppHost {
     /// removals, for [`Self::retry_removals`]. Its own window closes. Returns whether this window
     /// showed it.
     fn remove_account(&mut self, id: AccountId) -> bool {
-        if !self.accounts.contains_key(&id) && self.app_state.account(&id).is_none() {
+        if !self.vault.contains(&id) && self.app_state.account(&id).is_none() {
             return false;
         }
         let was_active = self.app_state.active_account.as_ref() == Some(&id);
@@ -4318,47 +3084,16 @@ impl AppHost {
     /// [`Self::remove_account`] with the main window's state, once the Account's own window is
     /// gone.
     fn remove_account_from_main(&mut self, id: AccountId) {
-        let res = self.accounts.remove(&id);
-        // The list goes first, so a crash halfway does not bring back an emptied Account.
-        let mut saved = true;
-        if let Some(data_dir) = &self.data_dir {
-            if self.index.is_none() {
-                self.index = AccountIndex::load(data_dir).ok();
-            }
-            if let Some(index) = self.index.as_mut()
-                && let Err(err) = index.mark_pending_removal(id.clone())
-            {
-                // No files or keychain entry can have an ID like this.
-                tracing::warn!(account = %id, error = %err, "could not record the removal");
-                index.remove(&id);
-            }
-            saved = self.save_index();
-        }
-        let (supervisor, media) = match res {
-            Some(res) => {
-                // Its file goes below, which Windows allows only once it is closed.
-                drop(res.outbox);
-                // Dropping the store joins its writer thread, which then has nothing to write.
-                if let Err(err) = res.store.flush_drafts() {
-                    tracing::warn!(account = %id, error = %err, "could not flush drafts");
-                }
-                (res.supervisor, Some(res.media))
-            }
-            None => (None, None),
-        };
-        let files_deleted = self.delete_files(&id, media);
-        // Deleting the files may have made the room that was missing.
-        saved = saved || self.save_index();
-        self.delete_sign_in(&id, supervisor, files_deleted);
+        let media = self.media.detach_account(&id);
+        let emit = self.vault_emitter();
+        let saved = self
+            .vault
+            .remove_account(&id, media, self.runtime.as_ref(), emit);
 
         let was_active = self.app_state.active_account.as_ref() == Some(&id);
         if was_active || self.pending_seen.as_ref().is_some_and(|p| p.0 == id) {
             self.clear_pending_seen();
         }
-        // Rune may not stop a decode it has started, so a large one counts until it is done.
-        self.pending_images.retain(|p| p.large || p.account != id);
-        self.deferred_large_images.retain(|d| d.account != id);
-        self.small_images.retain(|(account, ..)| *account != id);
         self.dirty_snapshots.remove(&id);
         self.for_each_window(|host| host.view.forget_account(&id));
         // The projection that follows drops the decoded images and the open spoilers, as it does
@@ -4366,7 +3101,7 @@ impl AppHost {
         self.reduce_and_run(ModelInput::Ui(UiAction::RemoveAccount(id.clone())));
         if self.app_state.accounts.is_empty() {
             // A sign-in under way keeps its form.
-            if !self.view.login.submitting && self.pending_sso.is_none() {
+            if !self.view.login.submitting && !self.sso.is_pending() {
                 self.reset_login_form();
             }
             self.view.open_login();
@@ -4382,126 +3117,9 @@ impl AppHost {
         tracing::info!(account = %id, "organization removed");
     }
 
-    /// Saves the Account list. Returns whether it is saved; a failure is logged.
-    fn save_index(&mut self) -> bool {
-        #[cfg(test)]
-        if self.failing_index_saves > 0 {
-            self.failing_index_saves -= 1;
-            return false;
-        }
-        match self.index.as_ref().map(AccountIndex::save) {
-            Some(Ok(())) => true,
-            Some(Err(err)) => {
-                tracing::warn!(error = %err, "could not save the account list");
-                false
-            }
-            None => {
-                tracing::warn!("no account list to save");
-                false
-            }
-        }
-    }
-
-    /// Deletes the database and the images of an Account whose store is closed. Returns whether
-    /// both are gone.
-    fn delete_files(&self, id: &AccountId, media: Option<MediaCache>) -> bool {
-        let Some(data_dir) = &self.data_dir else {
-            return true;
-        };
-        let db = remove_account_db(data_dir, id);
-        if let Err(err) = &db {
-            tracing::warn!(account = %id, error = %err, "could not delete the message cache");
-        }
-        let incoming = zstore::remove_incoming_drafts_of(data_dir, id);
-        if let Err(err) = &incoming {
-            tracing::warn!(account = %id, error = %err, "could not delete incoming drafts");
-        }
-        let images = match media {
-            Some(media) => media.remove_all(),
-            None => MediaCache::open(data_dir, id).and_then(MediaCache::remove_all),
-        };
-        if let Err(err) = &images {
-            tracing::warn!(account = %id, error = %err, "could not delete the image cache");
-        }
-        db.is_ok() && incoming.is_ok() && images.is_ok()
-    }
-
-    /// Takes Accounts of which nothing is left out of the pending removals. If that is not saved,
-    /// the next start finds nothing to delete and clears them.
-    fn forget_removals(&mut self, ids: &[AccountId]) {
-        let Some(index) = self.index.as_mut() else {
-            return;
-        };
-        let mut changed = false;
-        for id in ids {
-            changed |= index.clear_pending_removal(id);
-        }
-        if changed {
-            self.save_index();
-        }
-    }
-
-    /// Stops the supervisor of a removed Account, which deletes its event queue, and deletes the
-    /// Account's API key. Both can take long, so they run on the network runtime, and
-    /// [`Self::shutdown`] waits for them. The removal is complete once the key is deleted, if the
-    /// files are gone too.
-    fn delete_sign_in(
-        &mut self,
-        id: &AccountId,
-        supervisor: Option<AccountSupervisor>,
-        files_deleted: bool,
-    ) {
-        let Some(runtime) = &self.runtime else {
-            if delete_credentials(self.secret_store.as_ref(), id) && files_deleted {
-                self.forget_removals(std::slice::from_ref(id));
-            }
-            return;
-        };
-        let keep_key = Arc::new(AtomicBool::new(false));
-        let keep = keep_key.clone();
-        let key_writes = self.key_writes.clone();
-        let store = self.secret_store.clone();
-        let account = id.clone();
-        let events = self.events_tx.clone();
-        let waker = self.waker.clone();
-        let delete_key = async move {
-            let guard = key_writes.lock_owned().await;
-            tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                if keep.load(Ordering::SeqCst) {
-                    return false;
-                }
-                let completed = delete_credentials(store.as_ref(), &account) && files_deleted;
-                // Under the lock, so that it arrives before the result of any later sign-in.
-                send_event(
-                    &events,
-                    &waker,
-                    HostEvent::RemovalFinished { account, completed },
-                );
-                completed
-            })
-            .await
-            .unwrap_or(false)
-        };
-        let stop = async move {
-            if let Some(supervisor) = supervisor {
-                supervisor.shutdown().await;
-            }
-        };
-        let task = runtime.spawn(async move { tokio::join!(delete_key, stop).0 });
-        self.removals.retain(|r| !r.task.is_finished());
-        self.removals.push(Removal {
-            account: id.clone(),
-            keep_key,
-            task,
-        });
-    }
-
     /// Whether the Account has a supervisor that is not connected right now.
     fn is_reconnecting(&self, id: &AccountId) -> bool {
-        self.accounts
-            .get(id)
-            .is_some_and(|r| r.supervisor.is_some())
+        self.vault.has_supervisor(id)
             && self
                 .app_state
                 .account(id)
@@ -4514,11 +3132,11 @@ impl AppHost {
 
     /// Saves `conv` as the Conversation that Account `id` opens with at the next start.
     fn remember_open(&self, id: &AccountId, conv: &ConversationKey) {
-        if let Some(res) = self.accounts.get(id) {
+        if let Some(store) = self.vault.store(id) {
             let saved = serde_json::to_string(conv)
                 .map_err(|e| e.to_string())
                 .and_then(|json| {
-                    res.store
+                    store
                         .set_sync_value(ACTIVE_CONVERSATION_KEY, &json)
                         .map_err(|e| e.to_string())
                 });
@@ -4533,13 +3151,9 @@ impl AppHost {
         self.view.login.error = Some(reason);
     }
 
-    fn drain_login(&mut self) -> bool {
-        let Some(sub) = self.view.pending_login.take() else {
-            return false;
-        };
+    fn handle_login(&mut self, sub: LoginSubmission) -> bool {
         // The email form replaces a browser sign-in, so a late callback finds nobody waiting.
-        self.pending_sso = None;
-        self.view.login.sso_in_progress = None;
+        self.sso.on_email_login_started(&mut self.view.login);
         let realm_url = match validate_realm_url(&sub.realm_url) {
             Ok(url) => url,
             Err(reason) => {
@@ -4554,132 +3168,35 @@ impl AppHost {
 
     /// Signs in with `creds` in the background, for the email form and for browser sign-in.
     fn spawn_login(&mut self, realm_url: Url, creds: StoredCredentials) {
-        let Some(runtime) = &self.runtime else {
-            self.fail_login("Signing in is not available in this offline preview.".to_owned());
-            return;
-        };
-        // Read again rather than shared with `self.index`, which stays on this thread.
-        let index = match self.data_dir.as_deref().map(AccountIndex::load) {
-            Some(Ok(index)) => index,
-            Some(Err(err)) => {
-                tracing::warn!(error = %err, "could not read the account list");
-                self.fail_login("Could not read the list of Organizations.".to_owned());
-                return;
-            }
-            None => {
-                self.fail_login(NO_DATA_DIR.to_owned());
-                return;
-            }
-        };
-        let store = self.secret_store.clone();
-        let key_writes = self.key_writes.clone();
-        let events = self.events_tx.clone();
-        let waker = self.waker.clone();
-        runtime.spawn(async move {
-            let event = match login(realm_url, creds, store, key_writes, index).await {
-                Ok(success) => HostEvent::LoginSucceeded(Box::new(success)),
-                Err(reason) => HostEvent::LoginFailed(reason),
-            };
-            send_event(&events, &waker, event);
-        });
+        let emit = self.vault_emitter();
+        if let Err(reason) = self
+            .vault
+            .start_login(realm_url, creds, self.runtime.as_ref(), emit)
+        {
+            self.fail_login(reason);
+        }
     }
 
     fn finish_login(&mut self, success: LoginSuccess) {
-        let LoginSuccess {
-            entry,
+        let id = success.entry.account_id.clone();
+        let existing_media = self.media.detach_account(&id);
+        let CompletedLogin {
+            account_id: id,
+            realm_url,
+            realm_icon_url,
             register,
+            saved_input,
+            media,
             client,
-            key_guard: _key_guard,
-        } = success;
-        let Some(data_dir) = self.data_dir.clone() else {
-            self.fail_login(NO_DATA_DIR.to_owned());
-            return;
-        };
-        let id = entry.account_id.clone();
-        if self.index.is_none() {
-            self.index = AccountIndex::load(&data_dir).ok();
-        }
-        // The logo from before stays until the server says otherwise, which it may leave out.
-        let mut entry = entry;
-        entry.realm_icon_url = self
-            .index
-            .as_ref()
-            .and_then(|i| i.entries().iter().find(|e| e.account_id == id))
-            .and_then(|e| e.realm_icon_url.clone());
-        // What an unfinished removal left would come back as this Account's messages and Drafts.
-        // An ID waiting for removal belongs to no Account in the list.
-        let unfinished = !self.accounts.contains_key(&id)
-            && self
-                .index
-                .as_ref()
-                .is_some_and(|index| index.pending_removals().contains(&id));
-        if unfinished && !self.delete_files(&id, None) {
-            self.fail_login("Could not delete this Organization's old local cache.".to_owned());
-            return;
-        }
-        // Checked before anything of the Account is touched: a server picks its users' IDs, so
-        // it could aim for the ID of another Organization's Account.
-        let saved = match self.index.as_mut() {
-            Some(index) => index
-                .upsert_checked(entry.clone())
-                .and_then(|()| index.save())
-                .map_err(|e| match e {
-                    StoreError::AccountIdCollision => ID_TAKEN.to_owned(),
-                    e => format!("Could not save this Organization locally: {e}"),
-                }),
-            None => Err("Could not read the list of Organizations.".to_owned()),
-        };
-        if let Err(reason) = saved {
-            self.fail_login(reason);
-            return;
-        }
-        for removal in self.removals.iter().filter(|r| r.account == id) {
-            removal.keep_key.store(true, Ordering::SeqCst);
-        }
-        // Signing in again keeps the Account's open store, which may hold writes in its queue.
-        let opened = match self.accounts.remove(&id) {
-            Some(old) => {
-                if let Some(supervisor) = old.supervisor {
-                    let _ = supervisor.send(SyncCommand::Shutdown);
-                }
-                if let Err(err) = old.store.flush_drafts() {
-                    tracing::warn!(account = %id, error = %err, "could not flush drafts");
-                }
-                Ok(AccountStores {
-                    store: old.store,
-                    outbox: old.outbox,
-                    media: old.media,
-                })
-            }
-            None => AccountStores::open(&data_dir, &id),
-        };
-        let mut stores = match opened {
-            Ok(stores) => stores,
-            Err(err) => {
-                self.fail_login(format!("Could not save this Organization locally: {err}"));
+        } = match self.vault.complete_login(success, existing_media) {
+            Ok(completed) => completed,
+            Err(reason) => {
+                self.fail_login(reason);
                 return;
             }
         };
-        let mut acct = AccountState::new(id.clone(), entry.realm_url.clone());
-        acct.realm_icon_url = entry.realm_icon_url.clone();
-        match self.app_state.account_mut(&id) {
-            Some(old) => {
-                acct.new_topic_names = std::mem::take(&mut old.new_topic_names);
-                // The composer reloads its text when this changes.
-                acct.draft_revision = old.draft_revision + 1;
-                // Kept from memory, where also an entry is that could not be saved. The supervisor
-                // that was sending one is stopping.
-                let outbox = std::mem::take(&mut old.outbox);
-                acct.outbox = outbox.into_iter().map(OutboxEntry::after_restart).collect();
-                *old = acct;
-            }
-            None => self.app_state.accounts.push(acct),
-        }
-        self.restore_saved_input(&id, &mut stores);
-        let mut res = AccountRes::new(stores, &entry.realm_url);
-        res.user_topics = user_topics_of(&register);
-        self.accounts.insert(id.clone(), res);
-        self.view.sign_in_required.remove(&id);
+        self.media.attach_account(id.clone(), media, &realm_url);
+        self.view.shared.sign_in_required.remove(&id);
         self.for_each_window(|host| {
             if host.window.is_none() || host.app_state.active_account.as_ref() == Some(&id) {
                 host.view.clear_external_media_placeholders();
@@ -4690,86 +3207,51 @@ impl AppHost {
         let own = self.window_of(&id);
         if own.is_some() {
             self.request_focus(own.as_deref());
-        } else {
-            reduce(
-                &mut self.app_state,
-                ModelInput::Ui(UiAction::SelectAccount(id.clone())),
-            );
         }
-        let pending_outbox = self
-            .app_state
-            .account_mut(&id)
-            .map(|a| std::mem::take(&mut a.outbox))
-            .unwrap_or_default();
-        let mut fx = reduce(
+        let fx = reduce(
             &mut self.app_state,
-            ModelInput::QueueReset(QueueReset {
+            ModelInput::AccountSignedIn(AccountSignedIn {
                 account: id.clone(),
+                realm_url,
+                realm_icon_url,
                 register: Box::new(register),
-                planned_replacement: false,
+                select_account: own.is_none(),
+                auto_mark_read: saved_input.auto_mark_read,
+                drafts: saved_input.drafts,
+                saved_outbox: saved_input.outbox,
             }),
         );
-        // The supervisor spawned below registers its own live queue right away and its
-        // `Registered` signal runs `QueueReset` again. Dropping network fetches here avoids
-        // racing two topic/history fetches against early writes.
-        fx.retain(|e| {
-            !matches!(
-                e,
-                Effect::FetchChannelTopics { .. }
-                    | Effect::FetchHistory { .. }
-                    | Effect::FetchFeed { .. }
-                    | Effect::FetchRecentDms { .. }
-            )
-        });
-        if let Some(acct) = self.app_state.account_mut(&id) {
-            acct.outbox = pending_outbox;
-        }
-        self.mark_snapshot_dirty(id.clone());
         self.save_realm_icon(&id);
-        self.pending_sso = None;
-        self.checked_sso = None;
+        self.sso.on_login_finished();
         self.reset_login_form();
         self.spawn_supervisor(&id, client);
         self.run_effects(fx);
         tracing::info!(account = %id, "organization added");
     }
 
-    /// Closes and empties the login form. Who handles `zulip://` did not change.
+    /// Closes and empties the login form. Who handles `zulip://` lives in `shared` and stays.
     fn reset_login_form(&mut self) {
-        self.view.login = LoginFormState {
-            zulip_scheme_opted_in: self.view.login.zulip_scheme_opted_in,
-            zulip_scheme_owned_by_other: self.view.login.zulip_scheme_owned_by_other,
-            ..LoginFormState::default()
-        };
+        self.view.login = LoginFormState::default();
     }
 
-    fn drain_open_urls(&mut self) {
-        let urls = std::mem::take(&mut self.view.pending_open_urls);
-        if urls.is_empty() {
-            return;
-        }
+    fn handle_open_url(&mut self, raw: &str) {
         let realm = self.app_state.active().map(|a| a.realm_url.clone());
-        for raw in urls {
-            match resolve_external_url(&raw, realm.as_deref()) {
-                Some(url) => {
-                    self.open_in_browser(&url);
-                }
-                None => tracing::info!("refused to open a link with an unsupported scheme"),
+        match resolve_external_url(raw, realm.as_deref()) {
+            Some(url) => {
+                self.open_in_browser(&url);
             }
+            None => tracing::info!("refused to open a link with an unsupported scheme"),
         }
     }
 
     /// Decodes an image loaded for Account `id`. The image of an Account that no window shows is
     /// dropped: it is in the disk cache for when that Account opens.
-    ///
-    /// Large images go one at a time, because each can take hundreds of megabytes while it is
-    /// decoded. The others wait in `deferred_large_images`, as their URL alone when `cached_on_disk`
-    /// says that the file can be read again.
     #[cfg(test)]
     fn decode_media(&mut self, id: &AccountId, url: String, bytes: Vec<u8>, cached_on_disk: bool) {
         self.decode_media_for_slot(id, url, zui::MediaSlot::BlockImage, bytes, cached_on_disk);
     }
 
+    #[cfg(test)]
     fn decode_media_for_slot(
         &mut self,
         id: &AccountId,
@@ -4778,204 +3260,61 @@ impl AppHost {
         bytes: Vec<u8>,
         cached_on_disk: bool,
     ) {
-        if !self.is_shown(id) {
-            return;
-        }
-        // The placeholder takes the size of the image now. A decode can take a while, and the
-        // image would push the messages under it down when it is done.
-        if let Some(dimensions) = upright_dimensions(&bytes, scaled_image_limits()) {
+        let is_shown = self.is_shown(id);
+        if let Some(dimensions) =
+            self.media
+                .decode_media_for_slot(id, url.clone(), slot, bytes, cached_on_disk, is_shown)
+        {
             for view in self.views_of(id) {
                 view.note_media_dimensions(&url, dimensions);
             }
         }
-        let large = is_large_image_source(&bytes);
-        if !large || !self.is_decoding_large_image() {
-            self.start_decode(id.clone(), url, slot, bytes, large);
-            return;
-        }
-        if self.is_deferred(id, &url) {
-            return;
-        }
-        let fallback_bytes = (!cached_on_disk).then_some(bytes);
-        let held = self.deferred_large_images.iter();
-        let held: usize = held
-            .filter_map(|d| d.fallback_bytes.as_ref())
-            .chain(&fallback_bytes)
-            .map(Vec::len)
-            .sum();
-        if fallback_bytes.is_some() && held > DEFERRED_BYTES_CAP {
-            tracing::debug!(account = %id, "too many images wait to be decoded");
-            if let Some(res) = self.accounts.get_mut(id) {
-                res.media_retry.insert(url);
-            }
-            return;
-        }
-        self.deferred_large_images.push_back(DeferredImage {
-            account: id.clone(),
-            url,
-            slot,
-            fallback_bytes,
-        });
     }
 
-    fn is_decoding_large_image(&self) -> bool {
-        self.pending_images.iter().any(|p| p.large)
-    }
-
-    fn is_deferred(&self, id: &AccountId, url: &str) -> bool {
-        self.deferred_large_images
-            .iter()
-            .any(|d| d.account == *id && d.url == url)
-    }
-
-    fn start_decode(
-        &mut self,
-        account: AccountId,
-        url: String,
-        slot: zui::MediaSlot,
-        bytes: Vec<u8>,
-        large: bool,
-    ) {
-        if let Some(cache) = &self.image_cache {
-            let bytes = sanitize_image_bytes(bytes);
-            let image = cache.load_resized_with_limits(
-                bytes,
-                slot.max_pt(),
-                MEDIA_SCALE,
-                rune::SurfaceFit::Fit,
-                scaled_image_limits(),
-            );
-            self.pending_images.push(PendingImage {
-                account,
-                url,
-                slot,
-                image,
-                large,
-            });
-        }
-    }
-
-    /// Drops the waiting images of Accounts that no window shows any more, then starts on the next
-    /// one unless a large image is still being decoded.
-    fn decode_next_large_image(&mut self) {
-        let mut deferred = std::mem::take(&mut self.deferred_large_images);
-        deferred.retain(|d| self.is_shown(&d.account));
-        self.deferred_large_images = deferred;
-        while !self.is_decoding_large_image()
-            && let Some(next) = self.deferred_large_images.pop_front()
-        {
-            let bytes = next.fallback_bytes.or_else(|| {
-                let res = self.accounts.get(&next.account)?;
-                res.media.get(&next.url).ok().flatten()
-            });
-            match bytes {
-                Some(bytes) => {
-                    self.start_decode(next.account, next.url, next.slot, bytes, true);
-                    // A decode that is over at once wakes nobody.
-                    let done = |p: &PendingImage| p.image.is_ready() || p.image.error().is_some();
-                    if self.pending_images.last().is_some_and(done) {
-                        wake(&self.waker);
-                    }
-                }
-                // The disk cache has dropped it since. The next poll requests it again.
-                None => self.on_media_needed(),
-            }
-        }
-    }
-
-    /// Requests every image the open Conversation or emoji picker shows that is not decoded
-    /// yet, and the avatars in the Inbox and Settings: from the disk cache when present, from the
-    /// server for same-origin uploads and avatars, or without credentials for the Organization's
-    /// custom emoji and the avatars it keeps on another host. Any other URL, such as an external
-    /// image in a message body, is never requested.
-    ///
-    /// Also tells the view which images will not load, offline and before the runtime starts too.
+    /// Requests every image the active window references that is not decoded yet.
     fn request_media(&mut self) {
         let Some(id) = self.app_state.active_account.clone() else {
             return;
         };
-        let mut fetches = Vec::new();
-        let mut allowed_emoji = None;
-        let mut allowed_avatars = None;
-        let shown_avatars: BTreeSet<String> = self.view.shown_avatar_urls().into_iter().collect();
-        for (url, slot) in self.view.referenced_media_slots() {
-            let Some(res) = self.accounts.get(&id) else {
-                return;
-            };
-            if self.view.media.contains_key(&url)
-                || self.view.media_placeholder(&url) == Some(MediaPlaceholder::External)
-            {
-                continue;
-            }
-            if res.media_failed.contains(&url) {
-                self.view
-                    .set_media_placeholder(url, MediaPlaceholder::Unavailable);
-                continue;
-            }
-            if res.media_inflight.contains(&url)
-                || res.media_retry.contains(&url)
-                || self.is_deferred(&id, &url)
-                || self
-                    .pending_images
-                    .iter()
-                    .any(|p| p.account == id && p.url == url)
-            {
-                continue;
-            }
-            let command = res.realm.as_ref().and_then(|realm| {
-                if ZulipClient::is_authorized_media_url(realm, &url) {
-                    return Some(SyncCommand::FetchMedia { url: url.clone() });
-                }
-                let allowed_emoji = allowed_emoji.get_or_insert_with(|| {
-                    self.app_state
-                        .account(&id)
-                        .map(AccountState::allowed_custom_emoji_urls)
-                        .unwrap_or_default()
-                });
-                // Listing the avatars of thousands of users is left to views that show one.
-                let mut is_avatar = || {
-                    shown_avatars.contains(&url)
-                        && allowed_avatars
-                            .get_or_insert_with(|| {
-                                self.app_state
-                                    .account(&id)
-                                    .map(AccountState::allowed_avatar_urls)
-                                    .unwrap_or_default()
-                            })
-                            .contains(&url)
-                };
-                ((allowed_emoji.contains(&url) || is_avatar())
-                    && ZulipClient::is_public_media_url(realm, &url))
-                .then(|| SyncCommand::FetchPublicMedia { url: url.clone() })
-            });
-            if command.is_some() && self.image_cache.is_none() {
-                continue;
-            }
-            if let Some(bytes) = read_media_cache(&res.media, &url) {
-                self.view.clear_media_placeholder(&url);
-                self.decode_media_for_slot(&id, url, slot, bytes, true);
-                continue;
-            }
-            let Some(command) = command else {
-                self.view
-                    .set_media_placeholder(url, MediaPlaceholder::External);
-                continue;
-            };
-            // It may have had another caption, before its emoji was added or a new sign-in.
-            self.view.clear_media_placeholder(&url);
-            if res.supervisor.is_some() {
-                fetches.push((url, slot, command));
+        let has_supervisor = self.vault.has_supervisor(&id);
+        let acct_state = self.app_state.account(&id);
+        let vault = &mut self.vault;
+        let learned = self.media.request_window_media(
+            &id,
+            acct_state,
+            &mut self.view,
+            has_supervisor,
+            |command| vault.send_command(&id, command),
+        );
+        for (url, dims) in learned {
+            for view in self.views_of(&id) {
+                view.note_media_dimensions(&url, dims);
             }
         }
-        for (url, slot, command) in fetches {
-            // A command that was not sent never reports back, so it must not count as in flight.
-            if self.send_command(&id, command)
-                && let Some(res) = self.accounts.get_mut(&id)
-            {
-                res.media_slots.insert(url.clone(), slot);
-                res.media_inflight.insert(url);
-            }
-        }
+    }
+
+    /// Starts loading each Organization's logo that is new or was not loaded yet.
+    fn request_org_icons(&mut self) -> bool {
+        let icons: Vec<(AccountId, Option<String>)> = self
+            .app_state
+            .accounts
+            .iter()
+            .map(|a| (a.id.clone(), a.resolved_realm_icon_url()))
+            .collect();
+        let vault = &mut self.vault;
+        self.media
+            .request_org_icons(&icons, &mut self.view.shared.org_icons, |id, command| {
+                vault.send_command(id, command)
+            })
+    }
+
+    /// Saves the logo URL of Account `id` in the Account list if it changed, so the logo shows on
+    /// the next start before the Account connects.
+    fn save_realm_icon(&mut self, id: &AccountId) {
+        let Some(url) = self.app_state.account(id).map(|a| a.realm_icon_url.clone()) else {
+            return;
+        };
+        self.vault.save_realm_icon(id, url);
     }
 
     /// Has the views of Account `id` say that the image at `url` cannot be shown.
@@ -4985,67 +3324,30 @@ impl AppHost {
         }
     }
 
-    /// Keeps `image` decoded for the next view that shows it.
-    fn hold_small_image(&mut self, account: AccountId, url: String, image: Image) {
-        let held = &mut self.small_images;
-        held.retain(|(a, u, _)| (a, u) != (&account, &url));
-        held.push_back((account, url, image));
-        self.trim_small_images(SMALL_IMAGES_CAP);
-    }
-
-    /// Lets go of the emoji and avatars shown longest ago until the others hold at most `cap` bytes.
-    fn trim_small_images(&mut self, cap: usize) {
-        let held = &mut self.small_images;
-        let mut bytes: usize = held.iter().map(|(.., i)| i.decoded_bytes()).sum();
-        while bytes > cap
-            && let Some((.., oldest)) = held.pop_front()
-        {
-            bytes = bytes.saturating_sub(oldest.decoded_bytes());
-        }
-    }
-
     /// Moves decoded images into the views of their Account, dropping those that no window shows
     /// any more, and starts on the next large image. Returns whether a view changed.
     fn poll_pending_images(&mut self) -> bool {
+        let shown = self.shown_accounts();
+        let outcome = self.media.poll_pending_images(&shown);
         let mut changed = false;
-        for pending in std::mem::take(&mut self.pending_images) {
-            let error = pending.image.error();
-            let failed = error.is_some();
-            let ready = pending.image.is_ready();
-            if !self.is_shown(&pending.account) {
-                // Rune may not stop a decode it has started, so a large one counts until it is
-                // done.
-                if pending.large && !failed && !ready {
-                    self.pending_images.push(pending);
-                }
-            } else if let Some(err) = error {
-                tracing::warn!(error = %decode_error(err), "media decode failed");
-                if let Some(res) = self.accounts.get_mut(&pending.account) {
-                    res.media_failed.insert(pending.url.clone());
-                }
-                self.image_unavailable(&pending.account, &pending.url);
-                changed = true;
-            } else if ready {
-                let (url, image) = (pending.url, pending.image);
-                let mut dropped = false;
-                for view in self.views_of(&pending.account) {
-                    let pixels = image.pixels().clone();
-                    view.insert_media(url.clone(), pixels, image.decoded_bytes());
-                    // Making room may have dropped a smaller image that is still on screen.
-                    dropped |= view.wants_dropped_media();
-                }
-                changed = true;
-                if dropped {
-                    self.on_media_needed();
-                }
-                if pending.slot <= zui::MediaSlot::Avatar {
-                    self.hold_small_image(pending.account, url, image);
-                }
-            } else {
-                self.pending_images.push(pending);
-            }
+        for (account, url) in outcome.failed {
+            self.image_unavailable(&account, &url);
+            changed = true;
         }
-        self.decode_next_large_image();
+        let mut any_dropped = false;
+        for (account, url, pixels, decoded_bytes) in outcome.decoded {
+            for view in self.views_of(&account) {
+                view.insert_media(url.clone(), pixels.clone(), decoded_bytes);
+                // Making room may have dropped a smaller image that is still on screen.
+                any_dropped |= view.wants_dropped_media();
+            }
+            changed = true;
+        }
+        if any_dropped {
+            self.on_media_needed();
+        } else if outcome.wake_ui {
+            wake(&self.waker);
+        }
         changed
     }
 
@@ -5058,92 +3360,44 @@ impl AppHost {
             return;
         }
         self.in_window(None, Self::remember_place);
-        self.cancel_staging();
-        self.restart_when_idle = false;
-        self.update_schedule.stop();
+        self.updates.on_shutdown();
+        self.update_wakeup.cancel();
         self.model_wakeup.cancel();
         self.presence_wakeup.cancel();
         self.clear_all_pending_seen();
-        self.pending_sso = None;
-        self.scheme_job_running = false;
-        self.update_check_running = false;
+        self.sso.on_shutdown();
         self.flush_dirty_snapshots();
         // A clean exit commits debounced Drafts and sidebar changes now rather than leaving them
         // to the writer thread's timer, and makes up for outbox writes that failed.
-        for (id, res) in &mut self.accounts {
-            if let Err(err) = res.store.flush_drafts() {
-                tracing::warn!(account = %id, error = %err, "could not save drafts and the sidebar");
-            }
-            if let Some(acct) = self.app_state.account(id)
-                && let Err(err) = res.outbox.flush(&acct.outbox)
-            {
-                tracing::warn!(account = %id, error = %err, "could not save the outbox");
-            }
-        }
-        let supervisors: Vec<AccountSupervisor> = self
-            .accounts
-            .values_mut()
-            .filter_map(|a| a.supervisor.take())
-            .collect();
+        self.vault.flush_all(&self.app_state);
+        let supervisors = self.vault.take_supervisors();
         self.signals_tx = None;
-        self.image_cache = None;
-        self.small_images.clear();
+        self.media.shutdown();
         let Some(runtime) = self.runtime.take() else {
             return;
         };
-        if tokio::runtime::Handle::try_current().is_ok() {
-            // Blocking is not allowed inside another runtime: ask the loops to stop and let
-            // the runtime cancel what is left.
-            for supervisor in &supervisors {
-                let _ = supervisor.send(SyncCommand::Shutdown);
-            }
-            runtime.shutdown_background();
-            return;
-        }
-        let started = Instant::now();
-        // A sign-in nobody will finish must not hold up the deletion of an API key. Its result
-        // holds the lock for that, also when it is sent only after this loop.
-        self.events_rx.close();
-        let mut removed = Vec::new();
-        while let Ok(event) = self.events_rx.try_recv() {
-            if let HostEvent::RemovalFinished {
-                account,
-                completed: true,
-            } = event
-            {
-                removed.push(account);
-            }
-        }
-        let handles: Vec<_> = supervisors
-            .into_iter()
-            .map(|s| runtime.spawn(s.shutdown()))
-            .collect();
-        let finished = runtime.block_on(async {
-            tokio::time::timeout(SHUTDOWN_TIMEOUT, async {
-                for removal in std::mem::take(&mut self.removals) {
-                    let completed = removal.task.await.unwrap_or(false);
-                    // Not if the Account has been added again since.
-                    if completed && !removal.keep_key.load(Ordering::SeqCst) {
-                        removed.push(removal.account);
+        let events_rx = &mut self.events_rx;
+        let login_submitting = self.view.login.submitting;
+        self.vault.shutdown_runtime(
+            runtime,
+            supervisors,
+            move || {
+                // A sign-in nobody will finish must not hold up the deletion of an API key. Its
+                // result holds the lock for that, also when it is sent only after this loop.
+                events_rx.close();
+                let mut removed = Vec::new();
+                while let Ok(event) = events_rx.try_recv() {
+                    if let HostEvent::Vault(VaultEvent::RemovalFinished {
+                        account,
+                        completed: true,
+                    }) = event
+                    {
+                        removed.push(account);
                     }
                 }
-                for handle in handles {
-                    let _ = handle.await;
-                }
-            })
-            .await
-            .is_ok()
-        });
-        runtime.shutdown_timeout(Duration::from_millis(500));
-        // A sign-in cut short may have written its key after the old one was deleted. The next
-        // start then deletes that one.
-        if !self.view.login.submitting {
-            self.forget_removals(&removed);
-        }
-        tracing::info!(
-            shutdown_ms = elapsed_ms(started),
-            clean = finished,
-            "network stopped"
+                removed
+            },
+            login_submitting,
         );
     }
 }
@@ -5155,12 +3409,15 @@ impl Drop for AppHost {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::atomic::AtomicUsize;
+pub(crate) mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use zmodel::TypingEntry;
+    use zapi::{Credentials, SecretString, ZulipClient};
+    use zmodel::{OutboxEntry, SendFailure, TopicSummary, TypingEntry};
+    use zstore::{AccountIndex, account_db_path};
 
     use super::*;
+    use crate::accounts::{ACTIVITY_REPORT_INTERVAL, AccountRes, AccountStores, ID_TAKEN};
 
     fn typing_host() -> (AppHost, Arc<AtomicUsize>) {
         let mut host = AppHost::empty(None, Arc::new(MemorySecretStore::new()));
@@ -5294,10 +3551,11 @@ mod tests {
     }
 
     fn typing_ops(host: &AppHost) -> Vec<zapi::TypingOp> {
-        host.dropped_commands
+        host.vault
+            .dropped_commands
             .iter()
             .filter_map(|c| match c {
-                SyncCommand::SetTyping { request } => Some(request.op),
+                SyncCommand::Request(AccountRequest::SetTyping { request }) => Some(request.op),
                 _ => None,
             })
             .collect()
@@ -5312,7 +3570,7 @@ mod tests {
         acct.connection = ConnectionState::Connected;
         acct.typing_stopped_wait_ms = 150;
         let conv = ConversationKey::channel_topic(ChannelId(1), "typing");
-        host.view.pending_actions.push(UiAction::EditDraft {
+        host.view.push_action(UiAction::EditDraft {
             key: DraftKey::Conversation(conv),
             text: zmodel::DraftText("h".to_owned()),
         });
@@ -5358,7 +3616,7 @@ mod tests {
         let id = host.app_state.accounts[0].id.clone();
         host.app_state.active_account = Some(id);
         host.app_state.accounts[0].connection = ConnectionState::Connected;
-        host.view.pending_actions.push(UiAction::EditDraft {
+        host.view.push_action(UiAction::EditDraft {
             key: DraftKey::Conversation(ConversationKey::channel_topic(ChannelId(1), "t")),
             text: zmodel::DraftText("h".to_owned()),
         });
@@ -5404,6 +3662,7 @@ mod tests {
         );
         assert!(
             !host
+                .vault
                 .dropped_commands
                 .iter()
                 .any(|c| matches!(c, SyncCommand::UploadFile { .. })),
@@ -5418,14 +3677,16 @@ mod tests {
         host.app_state.active_account = Some(id.clone());
         host.app_state.accounts[0].connection = ConnectionState::Connected;
         let key = DraftKey::Conversation(ConversationKey::channel_topic(ChannelId(1), "t"));
-        host.view.pending_actions.extend([
+        for action in [
             UiAction::EditDraft {
                 key: key.clone(),
                 text: zmodel::DraftText("body".to_owned()),
             },
             UiAction::SendDraft(key.clone()),
             UiAction::BeginEditMessage(MessageId(4)),
-        ]);
+        ] {
+            host.view.push_action(action);
+        }
         host.poll_once();
         let acct = &host.app_state.accounts[0];
         assert_eq!(acct.send_state, zmodel::SendState::Idle);
@@ -5452,11 +3713,11 @@ mod tests {
         let id = host.app_state.accounts[0].id.clone();
         host.app_state.active_account = Some(id.clone());
         let key = DraftKey::Conversation(ConversationKey::channel_topic(ChannelId(1), "t"));
-        host.view.pending_uploads.push(PendingUpload {
+        host.view.push_intent(HostIntent::Upload(PendingUpload {
             account: id,
             key,
             path: PathBuf::from("/home/someone/private/plans.pdf"),
-        });
+        }));
         assert!(host.poll_once());
         match &host.app_state.accounts[0].upload_state {
             zmodel::UploadState::Failed { reason } => {
@@ -5489,15 +3750,15 @@ mod tests {
                 .collect()
         };
         // Its Account is gone, so nothing is uploaded, and nobody sees an error about it.
-        host.view
-            .pending_uploads
-            .push(upload(AccountId("acct-removed".to_owned())));
+        host.view.push_intent(HostIntent::Upload(upload(AccountId(
+            "acct-removed".to_owned(),
+        ))));
         host.poll_once();
-        assert!(host.view.pending_uploads.is_empty());
+        assert!(!host.view.has_pending_uploads());
         assert_eq!(states(&host), [true, true]);
 
         // Offline, the failure shows in the Account it was attached in, which is not active.
-        host.view.pending_uploads.push(upload(first));
+        host.view.push_intent(HostIntent::Upload(upload(first)));
         host.poll_once();
         assert_eq!(states(&host), [false, true]);
     }
@@ -5673,13 +3934,15 @@ mod tests {
                 deep_link: format!("piluz://conversation/{}/dm/10,11", id.0),
                 text: text.to_owned(),
             });
-            m.host.sent_commands.clear();
+            m.host.vault.sent_commands.clear();
             send_event(&m.host.events_tx, &m.host.waker, event);
             m.host.poll_once();
             assert_eq!(m.host.app_state.active_account.as_ref(), Some(&a));
-            let sent = m.host.sent_commands.iter();
+            let sent = m.host.vault.sent_commands.iter();
             sent.filter_map(|c| match c {
-                SyncCommand::SendReply { request, .. } => Some(request.content.clone()),
+                SyncCommand::Request(AccountRequest::SendReply { request, .. }) => {
+                    Some(request.content.clone())
+                }
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -5705,7 +3968,12 @@ mod tests {
         let mut m = media_host()?;
         let notifier = MemoryNotifier::new();
         m.host.notifier = Arc::new(notifier.clone());
-        let data_dir = m.host.data_dir.clone().unwrap_or_default();
+        let data_dir = m
+            .host
+            .vault
+            .data_dir()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
         let key = DraftKey::Conversation(ConversationKey::channel_topic(ChannelId(5), "images"));
         let leave = |account: &AccountId, text: &str| {
             zstore::leave_incoming_draft(
@@ -5764,7 +4032,12 @@ mod tests {
     fn a_running_host_notices_a_draft_that_another_process_leaves()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut m = media_host()?;
-        let data_dir = m.host.data_dir.clone().unwrap_or_default();
+        let data_dir = m
+            .host
+            .vault
+            .data_dir()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
         let conversation = ConversationKey::direct_message([UserId(10), UserId(11)]);
         zstore::leave_incoming_draft(
             &data_dir,
@@ -5790,7 +4063,12 @@ mod tests {
     fn a_message_whose_time_to_send_is_over_becomes_a_draft()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut m = media_host()?;
-        let data_dir = m.host.data_dir.clone().unwrap_or_default();
+        let data_dir = m
+            .host
+            .vault
+            .data_dir()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
         let conversation = ConversationKey::direct_message([UserId(10), UserId(11)]);
         let an_hour = 3_600_000;
         for (text, limit) in [("late", -1), ("in time", an_hour)] {
@@ -5844,7 +4122,7 @@ mod tests {
         };
         let mute = |host: &mut AppHost, muted| {
             let change = zui::SettingsChange::NotificationsMuted(muted);
-            host.view.pending_settings.push(change);
+            host.view.push_intent(zui::HostIntent::Settings(change));
             assert!(host.poll_once(), "drawn again");
         };
         mute(&mut host, true);
@@ -5866,10 +4144,12 @@ mod tests {
         host.view.pending_join = [ChannelId(5), ChannelId(6)].into();
         let pending =
             |host: &AppHost| -> Vec<u64> { host.view.pending_join.iter().map(|id| id.0).collect() };
-        let finished = |channel, result| SyncSignal::ChannelSubscriptionFinished {
-            channel_id: ChannelId(channel),
-            subscribed: true,
-            result,
+        let finished = |channel, result| {
+            SyncSignal::Response(AccountResponse::ChannelSubscriptionFinished {
+                channel_id: ChannelId(channel),
+                subscribed: true,
+                result,
+            })
         };
         if let Some(general) = host.app_state.accounts[0].channels.get_mut(&ChannelId(5)) {
             general.subscribed = false;
@@ -5893,10 +4173,12 @@ mod tests {
 
         // Without a connection to send it over, there is nothing to wait for.
         host.view.pending_join.insert(ChannelId(6));
-        host.run_effects(vec![Effect::SubscribeChannel {
+        host.run_effects(vec![Effect::Request {
             account: id,
-            channel_id: ChannelId(6),
-            name: "random".to_owned(),
+            request: AccountRequest::SubscribeChannel {
+                channel_id: ChannelId(6),
+                name: "random".to_owned(),
+            },
         }]);
         assert!(pending(&host).is_empty());
     }
@@ -5921,10 +4203,11 @@ mod tests {
         assert!(!host.view.login.open);
 
         // The Account is active already, so no switch closes the picker.
-        host.view.dm_picker = Some(zui::DmPickerState::new());
-        host.view.show_settings = true;
+        host.view
+            .open_overlay(zui::ActiveOverlay::DmPicker(zui::DmPickerState::new()));
+        host.view.open_settings();
         assert!(host.handle_deep_link(&link));
-        assert!(host.view.dm_picker.is_none() && !host.view.show_settings);
+        assert!(host.view.dm_picker().is_none() && !host.view.is_settings_open());
         // In a narrow window an open sidebar would cover the Conversation.
         host.view.sidebar_open = Some(true);
         assert!(host.handle_deep_link(&link));
@@ -5995,7 +4278,9 @@ mod tests {
             if back {
                 actions.extend([UiAction::SelectAccount(b.clone()), edit(&m, "for B")]);
             }
-            m.host.view.pending_actions = actions;
+            for action in actions {
+                m.host.view.push_action(action);
+            }
             m.host.poll_once();
             assert_eq!(m.host.app_state.accounts.len(), 1);
             let drafts: Vec<_> = m.host.app_state.accounts[0].drafts.values().collect();
@@ -6011,12 +4296,12 @@ mod tests {
         let mut m = media_host()?;
         let (a, b) = (m.a.clone(), m.b.clone());
         let link = |id: &AccountId| format!("piluz://conversation/{}/channel/5/topic/images", id.0);
-        m.host.view.pending_actions = vec![UiAction::RemoveAccount(a.clone())];
+        m.host.view.push_action(UiAction::RemoveAccount(a.clone()));
         assert!(!m.host.handle_deep_link(&link(&a)));
         assert_eq!(m.host.app_state.active_account, Some(b.clone()));
         assert_eq!(m.host.view.organizations.len(), 1);
 
-        m.host.view.pending_actions = vec![UiAction::RemoveAccount(b.clone())];
+        m.host.view.push_action(UiAction::RemoveAccount(b.clone()));
         assert!(!m.host.handle_deep_link(&link(&b)));
         assert!(m.host.view.login.open, "the login form stays");
         Ok(())
@@ -6028,9 +4313,9 @@ mod tests {
         for signs_in in [false, true] {
             let mut m = media_host()?;
             let a = m.a.clone();
-            m.host.secret_store.set(a.as_str(), "key")?;
+            m.host.vault.secret_store().set(a.as_str(), "key")?;
             // The sign-in holds this from before it writes its key.
-            let key_guard = m.host.key_writes.clone().try_lock_owned()?;
+            let key_guard = m.host.vault.key_writes().try_lock_owned()?;
             m.host.remove_account(a.clone());
             if signs_in {
                 let register = r#"{"result":"success","msg":"","queue_id":"q","last_event_id":-1,
@@ -6044,21 +4329,24 @@ mod tests {
                         realm_icon_url: None,
                     },
                     register: serde_json::from_str(register)?,
-                    client: ZulipClient::new(Credentials {
+                    client: AccountClient::zulip(ZulipClient::new(Credentials {
                         realm_url: m.realm.clone(),
                         username: "media@zune.test".to_owned(),
                         api_key: SecretString::new("M5mediaKEYq1w2e3r4t5y6u7i8o9p0ZX".to_owned()),
-                    })?,
+                    })?),
                     key_guard,
                 });
                 assert_eq!(m.host.view.login.error, None);
             } else {
-                assert!(m.host.secret_store.get(a.as_str())?.is_some());
+                assert!(m.host.vault.secret_store().get(a.as_str())?.is_some());
                 drop(key_guard);
             }
             // Waits for the removal.
             m.host.shutdown();
-            assert_eq!(m.host.secret_store.get(a.as_str())?.is_some(), signs_in);
+            assert_eq!(
+                m.host.vault.secret_store().get(a.as_str())?.is_some(),
+                signs_in
+            );
         }
         Ok(())
     }
@@ -6105,7 +4393,7 @@ mod tests {
                 });
             }
             store.upsert_messages(&messages)?;
-            store.save_sidebar_snapshot(&snapshot_of(&acct, &Vec::new()))?;
+            store.save_sidebar_snapshot(&snapshot_of(&acct))?;
             // An old one is open.
             let open = serde_json::to_string(&with(103))?;
             store.set_sync_value(ACTIVE_CONVERSATION_KEY, &open)?;
@@ -6174,7 +4462,7 @@ mod tests {
             zplatform::store_credentials(secrets.as_ref(), id.as_str(), &creds)?;
 
             let mut host = AppHost::new_offline(data.path().to_path_buf(), secrets.clone());
-            assert!(host.accounts.is_empty());
+            assert!(host.vault.is_empty());
             assert_eq!(host.view.organizations.len(), 1);
             let [acct] = host.app_state.accounts.as_slice() else {
                 panic!("the Account is not listed");
@@ -6192,7 +4480,7 @@ mod tests {
                 // `MediaCache` refuses a file where its directory should be.
                 std::fs::remove_file(&media)?;
             }
-            host.view.pending_actions = vec![UiAction::RemoveAccount(id.clone())];
+            host.view.push_action(UiAction::RemoveAccount(id.clone()));
             host.poll_once();
             assert!(!db.exists() && !media.exists());
             assert!(host.app_state.accounts.is_empty() && host.view.login.open);
@@ -6216,25 +4504,7 @@ mod tests {
             })?;
         }
         index.save()?;
-        m.host.index = Some(index);
-        Ok(())
-    }
-
-    #[test]
-    fn the_account_list_is_saved_again_after_the_files_are_deleted()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut m = media_host()?;
-        list_accounts(&mut m)?;
-        let (a, b) = (m.a.clone(), m.b.clone());
-        // As on a full disk, until the files are gone.
-        m.host.failing_index_saves = 1;
-        m.host.view.pending_actions = vec![UiAction::RemoveAccount(a.clone())];
-        m.host.poll_once();
-        assert_eq!(m.host.failing_index_saves, 0);
-        assert_eq!(m.host.app_state.accounts[0].write_error, None);
-        let index = AccountIndex::load(m._data.path())?;
-        assert_eq!(index.entries().len(), 1);
-        assert_eq!(index.entries()[0].account_id, b);
+        m.host.vault.set_index(index);
         Ok(())
     }
 
@@ -6249,7 +4519,7 @@ mod tests {
         std::fs::create_dir(&file)?;
         assert!(!LIST_NOT_SAVED.contains(['/', '\\']));
 
-        m.host.view.pending_actions = vec![UiAction::RemoveAccount(a)];
+        m.host.view.push_action(UiAction::RemoveAccount(a));
         m.host.poll_once();
         let next = &m.host.app_state.accounts[0];
         assert_eq!(
@@ -6262,7 +4532,7 @@ mod tests {
         );
         assert_eq!(m.host.view.login.error, None);
 
-        m.host.view.pending_actions = vec![UiAction::RemoveAccount(b)];
+        m.host.view.push_action(UiAction::RemoveAccount(b));
         m.host.poll_once();
         assert!(m.host.app_state.accounts.is_empty() && m.host.view.login.open);
         assert_eq!(m.host.view.login.error.as_deref(), Some(LIST_NOT_SAVED));
@@ -6274,17 +4544,22 @@ mod tests {
     fn shutting_down_saves_a_changed_sidebar() -> Result<(), Box<dyn std::error::Error>> {
         let mut m = media_host()?;
         let a = m.a.clone();
-        let topics = vec![ChannelTopicDto {
+        let topics = vec![TopicSummary {
             name: "late news".to_owned(),
-            max_id: 9,
+            max_message_id: MessageId(9),
         }];
-        let signal = SyncSignal::TopicsLoaded {
+        let signal = SyncSignal::Response(AccountResponse::TopicsLoaded {
             channel_id: ChannelId(5),
             topics,
-        };
+        });
         m.host.on_signal(a.clone(), signal);
         m.host.shutdown();
-        let data_dir = m.host.data_dir.clone().unwrap_or_default();
+        let data_dir = m
+            .host
+            .vault
+            .data_dir()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
         let store = AccountStore::open(account_db_path(&data_dir, &a)?)?;
         let saved = TopicSummary {
             name: "late news".to_owned(),
@@ -6302,11 +4577,14 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let mut m = media_host()?;
         let a = m.a.clone();
-        m.res(&a).user_topics = vec![
-            (ChannelId(5), "Équipe".to_owned(), VisibilityPolicy::Muted),
-            (ChannelId(5), "Release".to_owned(), VisibilityPolicy::Muted),
-            (ChannelId(6), "Release".to_owned(), VisibilityPolicy::Muted),
-        ];
+        if let Some(acct) = m.host.app_state.account_mut(&a) {
+            acct.unread
+                .set_topic_policy(ChannelId(5), "Équipe", zmodel::VisibilityPolicy::Muted);
+            acct.unread
+                .set_topic_policy(ChannelId(5), "Release", zmodel::VisibilityPolicy::Muted);
+            acct.unread
+                .set_topic_policy(ChannelId(6), "Release", zmodel::VisibilityPolicy::Muted);
+        }
         for (id, topic, policy) in [(1, "équipe", 3), (2, "RELEASE", 0)] {
             let envelope = serde_json::from_value(serde_json::json!({
                 "id": id, "type": "user_topic", "stream_id": 5, "topic_name": topic,
@@ -6316,7 +4594,12 @@ mod tests {
         }
         m.host.mark_snapshot_dirty(a.clone());
         m.host.shutdown();
-        let data_dir = m.host.data_dir.clone().unwrap_or_default();
+        let data_dir = m
+            .host
+            .vault
+            .data_dir()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
         let store = AccountStore::open(account_db_path(&data_dir, &a)?)?;
         assert_eq!(
             store.load_sidebar_snapshot()?.user_topics,
@@ -6324,9 +4607,13 @@ mod tests {
                 (
                     ChannelId(5),
                     "équipe".to_owned(),
-                    VisibilityPolicy::Followed
+                    zmodel::VisibilityPolicy::Followed
                 ),
-                (ChannelId(6), "release".to_owned(), VisibilityPolicy::Muted),
+                (
+                    ChannelId(6),
+                    "release".to_owned(),
+                    zmodel::VisibilityPolicy::Muted
+                ),
             ]
         );
         Ok(())
@@ -6472,15 +4759,16 @@ mod tests {
             let a = m.a.clone();
             m.connect(&a)?;
             let conv = ConversationKey::channel_topic(ChannelId(5), "images");
-            m.host
-                .reduce_and_run(ModelInput::HistoryLoaded(HistoryLoaded {
-                    account: a.clone(),
+            m.host.reduce_and_run(ModelInput::Response {
+                account: a.clone(),
+                response: AccountResponse::HistoryLoaded {
                     conversation: conv,
                     messages: vec![dto(1, "Mock Friend")],
                     before_id: None,
                     found_oldest: true,
                     found_newest: true,
-                }));
+                },
+            });
             assert!(!m.host.app_state.accounts[0].messages.is_awaiting_resync());
             m.host.on_signal(a.clone(), registered(planned)?);
             let resyncs = m.host.app_state.accounts[0].messages.is_awaiting_resync();
@@ -6489,13 +4777,15 @@ mod tests {
             m.host
                 .reduce_and_run(ModelInput::Ui(UiAction::OpenView(ActiveView::CombinedFeed)));
             let generation = m.host.app_state.accounts[0].feed_generation;
-            m.host.reduce_and_run(ModelInput::FeedLoaded {
+            m.host.reduce_and_run(ModelInput::Response {
                 account: a.clone(),
-                view: ActiveView::CombinedFeed,
-                generation,
-                messages: vec![dto(1, "Mock Friend")],
-                found_oldest: true,
-                found_newest: true,
+                response: AccountResponse::FeedLoaded {
+                    view: ActiveView::CombinedFeed,
+                    generation,
+                    messages: vec![dto(1, "Mock Friend")],
+                    found_oldest: true,
+                    found_newest: true,
+                },
             });
             m.host.on_signal(a, registered(planned)?);
             let acct = &m.host.app_state.accounts[0];
@@ -6512,29 +4802,32 @@ mod tests {
         host.app_state.active_account = Some(id.clone());
         host.app_state.accounts[0].connection = ConnectionState::Connected;
         host.view
-            .pending_actions
-            .push(UiAction::OpenView(ActiveView::Starred));
+            .push_action(UiAction::OpenView(ActiveView::Starred));
         host.poll_once();
         let acct = &host.app_state.accounts[0];
         assert_eq!(acct.active_view, Some(ActiveView::Starred));
         assert!(!acct.feed_loading, "offline feed stuck loading");
 
-        host.run_effects(vec![Effect::MarkFlags {
+        host.run_effects(vec![Effect::Request {
             account: id.clone(),
-            message_ids: vec![MessageId(1)],
-            op: FlagOp::Add,
-            flag: "read".to_owned(),
+            request: AccountRequest::MarkFlags {
+                message_ids: vec![MessageId(1)],
+                op: FlagOp::Add,
+                flag: "read".to_owned(),
+            },
         }]);
         assert_eq!(
             host.app_state.accounts[0].write_error.as_deref(),
             Some(OFFLINE_WRITE)
         );
         host.app_state.accounts[0].write_error = None;
-        host.run_effects(vec![Effect::PostSubmessage {
+        host.run_effects(vec![Effect::Request {
             account: id,
-            message_id: MessageId(1),
-            msg_type: "widget".to_owned(),
-            content: "{}".to_owned(),
+            request: AccountRequest::PostSubmessage {
+                message_id: MessageId(1),
+                msg_type: "widget".to_owned(),
+                content: "{}".to_owned(),
+            },
         }]);
         assert_eq!(
             host.app_state.accounts[0].write_error.as_deref(),
@@ -6577,7 +4870,7 @@ mod tests {
                 avatar_url: None,
             },
         );
-        let snap = snapshot_of(&acct, &Vec::new());
+        let snap = snapshot_of(&acct);
         let mut restored = AccountState::new(acct.id.clone(), "https://chat.zune.test/");
         apply_snapshot(&mut restored, snap);
         assert_eq!(restored.custom_emoji, [emoji("1", false), emoji("2", true)]);
@@ -6589,8 +4882,8 @@ mod tests {
     #[test]
     fn a_scene_host_has_no_data_directory_and_never_starts() {
         let mut host = AppHost::new_scene();
-        assert!(host.data_dir.is_none() && host.index.is_none());
-        assert!(host.offline_scene && host.accounts.is_empty());
+        assert!(host.vault.data_dir().is_none() && !host.vault.has_index());
+        assert!(host.offline_scene && host.vault.is_empty());
         assert!(host.app_state.accounts.is_empty());
         host.start_runtime(Some(Arc::new(|| {})));
         assert!(host.runtime.is_none());
@@ -6643,7 +4936,7 @@ mod tests {
     }
 
     /// A 1x1 PNG.
-    pub(super) const PNG: &[u8] = &[
+    pub(crate) const PNG: &[u8] = &[
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
         0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
         0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
@@ -6701,8 +4994,14 @@ mod tests {
                 submessages: Vec::new(),
             });
             host.app_state.accounts.push(acct);
-            let res = AccountRes::new(AccountStores::open(data.path(), id)?, realm.as_str());
-            host.accounts.insert(id.clone(), res);
+            let AccountStores {
+                store,
+                outbox,
+                media,
+            } = AccountStores::open(data.path(), id)?;
+            host.vault
+                .insert_res(id.clone(), AccountRes::new(store, outbox));
+            host.media.attach_account(id.clone(), media, realm.as_str());
         }
         host.app_state.active_account = Some(a.clone());
         host.view.sync_from_app_state(&host.app_state);
@@ -6736,7 +5035,7 @@ mod tests {
         }
 
         fn res(&mut self, id: &AccountId) -> &mut AccountRes {
-            match self.host.accounts.get_mut(id) {
+            match self.host.vault.res_mut(id) {
                 Some(res) => res,
                 None => panic!("no Account {id}"),
             }
@@ -6746,18 +5045,17 @@ mod tests {
         fn select(&mut self, id: &AccountId) {
             self.host
                 .view
-                .pending_actions
-                .push(UiAction::SelectAccount(id.clone()));
+                .push_action(UiAction::SelectAccount(id.clone()));
             self.host.poll_once();
             assert_eq!(self.host.app_state.active_account.as_ref(), Some(id));
         }
 
         fn supervise(&mut self, id: &AccountId) -> Result<(), Box<dyn std::error::Error>> {
-            let client = ZulipClient::new(Credentials {
+            let client = AccountClient::zulip(ZulipClient::new(Credentials {
                 realm_url: self.realm.clone(),
                 username: "media@zune.test".to_owned(),
                 api_key: SecretString::new("M5mediaKEYq1w2e3r4t5y6u7i8o9p0ZX".to_owned()),
-            })?;
+            })?);
             self.host.spawn_supervisor(id, client);
             Ok(())
         }
@@ -6782,7 +5080,7 @@ mod tests {
             Ok(())
         }
 
-        fn fail_fetch(&mut self, id: &AccountId, kind: MediaFetchErrorKind) {
+        fn fail_fetch(&mut self, id: &AccountId, kind: zsync::MediaFetchErrorKind) {
             let url = self.upload.clone();
             self.host.on_signal(
                 id.clone(),
@@ -6801,7 +5099,7 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
                 self.host.poll_once();
-                if self.host.view.media.contains_key(url) {
+                if self.host.view.media.contains(url) {
                     return true;
                 }
                 std::thread::sleep(Duration::from_millis(2));
@@ -6816,9 +5114,9 @@ mod tests {
         // Account B has the image on disk.
         let mut m = media_host()?;
         let (a, b, upload) = (m.a.clone(), m.b.clone(), m.upload.clone());
-        m.fail_fetch(&a, MediaFetchErrorKind::Permanent);
-        assert!(m.res(&a).media_failed.contains(&upload));
-        m.res(&b).media.put(&upload, PNG)?;
+        m.fail_fetch(&a, zsync::MediaFetchErrorKind::Permanent);
+        assert!(m.host.media.is_failed(&a, &upload));
+        m.host.media.cache_put(&b, &upload, PNG)?;
         m.select(&b);
         assert!(m.shows(&upload), "Account B reads its own cache");
 
@@ -6827,14 +5125,14 @@ mod tests {
             let mut m = media_host()?;
             let (a, b, upload) = (m.a.clone(), m.b.clone(), m.upload.clone());
             if fail {
-                m.fail_fetch(&a, MediaFetchErrorKind::Permanent);
+                m.fail_fetch(&a, zsync::MediaFetchErrorKind::Permanent);
             } else {
-                m.res(&a).media_inflight.insert(upload.clone());
+                m.host.media.insert_inflight_for_test(&a, upload.clone());
             }
             m.supervise(&b)?;
             m.select(&b);
-            assert!(m.res(&b).media_inflight.contains(&upload));
-            assert!(m.res(&b).media_failed.is_empty());
+            assert!(m.host.media.is_inflight(&b, &upload));
+            assert_eq!(m.host.media.failed_len(&b), 0);
         }
         Ok(())
     }
@@ -6844,27 +5142,30 @@ mod tests {
         let connected = SyncSignal::ConnectionState(ConnectionState::Connected);
         let retry = UiAction::RetryFailedFetches;
         for kind in [
-            MediaFetchErrorKind::Transient,
-            MediaFetchErrorKind::Permanent,
+            zsync::MediaFetchErrorKind::Transient,
+            zsync::MediaFetchErrorKind::Permanent,
         ] {
             for reconnect in [true, false] {
                 let mut m = media_host()?;
                 let (a, upload) = (m.a.clone(), m.upload.clone());
                 m.supervise(&a)?;
                 m.fail_fetch(&a, kind);
-                m.host.media_dirty = true;
+                m.host.media.mark_dirty();
                 m.host.poll_once();
-                assert!(m.res(&a).media_inflight.is_empty(), "{kind:?}: at once");
+                assert!(
+                    m.host.media.inflight_urls(&a).is_empty(),
+                    "{kind:?}: at once"
+                );
 
                 if reconnect {
                     m.host.on_signal(a.clone(), connected.clone());
                 } else {
-                    m.host.view.pending_actions.push(retry.clone());
+                    m.host.view.push_action(retry.clone());
                 }
                 m.host.poll_once();
                 assert_eq!(
-                    m.res(&a).media_inflight.contains(&upload),
-                    kind == MediaFetchErrorKind::Transient,
+                    m.host.media.is_inflight(&a, &upload),
+                    kind == zsync::MediaFetchErrorKind::Transient,
                     "{kind:?}: reconnected {reconnect}"
                 );
             }
@@ -6877,7 +5178,7 @@ mod tests {
             .decode_media(&a, upload.clone(), b"not an image".to_vec(), false);
         wait_for_failed_decode(&mut m, &a);
         m.host.on_signal(a.clone(), connected);
-        assert!(m.res(&a).media_failed.contains(&upload));
+        assert!(m.host.media.is_failed(&a, &upload));
         Ok(())
     }
 
@@ -6885,7 +5186,7 @@ mod tests {
     fn wait_for_failed_decode(m: &mut MediaHost, id: &AccountId) {
         let upload = m.upload.clone();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !m.res(id).media_failed.contains(&upload) {
+        while !m.host.media.is_failed(id, &upload) {
             assert!(Instant::now() < deadline, "the decode did not fail");
             m.host.poll_once();
             std::thread::sleep(Duration::from_millis(2));
@@ -6899,14 +5200,17 @@ mod tests {
         let (a, upload) = (m.a.clone(), m.upload.clone());
         let bytes = [PNG, &[0; 55_250]].concat();
         m.host.decode_media(&a, upload.clone(), bytes, false);
-        assert!(m.shows(&upload), "{:?}", m.res(&a).media_failed);
-        assert_eq!(m.host.view.media[&upload].size(), (1, 1));
+        assert!(m.shows(&upload));
+        assert_eq!(
+            m.host.view.media.pixels(&upload).map(rune::Pixels::size),
+            Some((1, 1))
+        );
         Ok(())
     }
 
     #[test]
     fn an_image_has_its_size_before_it_is_decoded() -> Result<(), Box<dyn std::error::Error>> {
-        use super::jpeg::samples::BASELINE;
+        use crate::media::jpeg::samples::BASELINE;
         for fetched in [true, false] {
             let mut m = media_host()?;
             let (a, b, upload) = (m.a.clone(), m.b.clone(), m.upload.clone());
@@ -6929,19 +5233,19 @@ mod tests {
             };
             // Another Account's image says nothing about this one's.
             loaded(&mut m, &b);
-            assert!(m.host.view.media_dimensions.is_empty());
+            assert_eq!(m.host.view.media.dimensions_len(), 0);
             assert_eq!(m.host.view.messages_version, version);
 
             if fetched {
                 loaded(&mut m, &a);
             } else {
-                m.res(&a).media.put(&upload, BASELINE)?;
+                m.host.media.cache_put(&a, &upload, BASELINE)?;
                 m.host.request_media();
             }
             // Only a poll takes the decoded image.
             assert!(m.host.view.media.is_empty());
-            let known = m.host.view.media_dimensions.get(&upload);
-            assert_eq!(known, Some(&(16, 16)), "fetched {fetched}");
+            let known = m.host.view.media.dimensions(&upload);
+            assert_eq!(known, Some((16, 16)), "fetched {fetched}");
             assert!(m.host.view.messages_version > version);
 
             let version = m.host.view.messages_version;
@@ -6954,15 +5258,17 @@ mod tests {
     /// Zulip's thumbnails can hold `FF C4 00 02`, which Rune's decoder refuses.
     #[test]
     fn jpegs_with_empty_huffman_tables_are_shown() -> Result<(), Box<dyn std::error::Error>> {
-        use super::jpeg::samples::{BASELINE, EMPTY_DHT, PROGRESSIVE, before_every_scan};
+        use crate::media::jpeg::samples::{BASELINE, EMPTY_DHT, PROGRESSIVE, before_every_scan};
         for jpeg in [BASELINE, PROGRESSIVE] {
             let mut shown = Vec::new();
             for bytes in [jpeg.to_vec(), before_every_scan(jpeg, EMPTY_DHT)] {
                 let mut m = media_host()?;
                 let (a, upload) = (m.a.clone(), m.upload.clone());
                 m.host.decode_media(&a, upload.clone(), bytes, false);
-                assert!(m.shows(&upload), "{:?}", m.res(&a).media_failed);
-                let image = &m.host.view.media[&upload];
+                assert!(m.shows(&upload));
+                let Some(image) = m.host.view.media.pixels(&upload) else {
+                    return Err("decoded image missing".into());
+                };
                 assert_eq!(image.size(), (16, 16));
                 shown.push(image.clone());
             }
@@ -6973,20 +5279,20 @@ mod tests {
 
     #[test]
     fn images_that_will_not_load_say_so() -> Result<(), Box<dyn std::error::Error>> {
-        const EXTERNAL: Option<&MediaPlaceholder> = Some(&MediaPlaceholder::External);
-        const UNAVAILABLE: Option<&MediaPlaceholder> = Some(&MediaPlaceholder::Unavailable);
+        const EXTERNAL: Option<MediaPlaceholder> = Some(MediaPlaceholder::External);
+        const UNAVAILABLE: Option<MediaPlaceholder> = Some(MediaPlaceholder::Unavailable);
         // Offline, and without a runtime to decode with.
         for runtime in [true, false] {
             let mut m = media_host()?;
             let (a, upload, foreign) = (m.a.clone(), m.upload.clone(), m.foreign.clone());
             if !runtime {
-                m.host.image_cache = None;
+                m.host.media.set_decoder(None);
             }
-            m.host.media_dirty = true;
+            m.host.media.mark_dirty();
             assert!(m.host.poll_once(), "the captions are redrawn");
-            assert_eq!(m.host.view.media_placeholders.get(&foreign), EXTERNAL);
-            assert_eq!(m.host.view.media_placeholders.get(&upload), None);
-            assert!(m.res(&a).media_inflight.is_empty());
+            assert_eq!(m.host.view.media.placeholder(&foreign), EXTERNAL);
+            assert_eq!(m.host.view.media.placeholder(&upload), None);
+            assert!(m.host.media.inflight_urls(&a).is_empty());
         }
 
         // Online, only the upload is fetched.
@@ -6994,36 +5300,33 @@ mod tests {
         let (a, b) = (m.a.clone(), m.b.clone());
         let (upload, foreign) = (m.upload.clone(), m.foreign.clone());
         m.connect(&a)?;
-        m.host.media_dirty = true;
+        m.host.media.mark_dirty();
         m.host.poll_once();
         assert_eq!(
-            m.res(&a).media_inflight.iter().collect::<Vec<_>>(),
-            [&upload]
+            m.host.media.inflight_urls(&a),
+            std::slice::from_ref(&upload)
         );
-        assert_eq!(m.host.view.media_placeholders.get(&foreign), EXTERNAL);
-        assert_eq!(m.host.view.media_placeholders.get(&upload), None);
+        assert_eq!(m.host.view.media.placeholder(&foreign), EXTERNAL);
+        assert_eq!(m.host.view.media.placeholder(&upload), None);
 
         // A failure that may pass keeps the image loading, one that will not does not.
-        m.fail_fetch(&a, MediaFetchErrorKind::Transient);
-        assert_eq!(m.host.view.media_placeholders.get(&upload), None);
-        m.fail_fetch(&a, MediaFetchErrorKind::Permanent);
-        assert_eq!(m.host.view.media_placeholders.get(&upload), UNAVAILABLE);
-        m.host
-            .view
-            .pending_actions
-            .push(UiAction::RetryFailedFetches);
+        m.fail_fetch(&a, zsync::MediaFetchErrorKind::Transient);
+        assert_eq!(m.host.view.media.placeholder(&upload), None);
+        m.fail_fetch(&a, zsync::MediaFetchErrorKind::Permanent);
+        assert_eq!(m.host.view.media.placeholder(&upload), UNAVAILABLE);
+        m.host.view.push_action(UiAction::RetryFailedFetches);
         m.host.poll_once();
-        assert_eq!(m.host.view.media_placeholders.get(&upload), UNAVAILABLE);
+        assert_eq!(m.host.view.media.placeholder(&upload), UNAVAILABLE);
 
         // The other Organization has not failed, and this one still has on return.
         m.select(&b);
-        assert_eq!(m.host.view.media_placeholders.get(&upload), None);
-        assert_eq!(m.host.view.media_placeholders.get(&foreign), EXTERNAL);
+        assert_eq!(m.host.view.media.placeholder(&upload), None);
+        assert_eq!(m.host.view.media.placeholder(&foreign), EXTERNAL);
         // A failure that arrives for the Organization in the background is not shown.
-        m.fail_fetch(&a, MediaFetchErrorKind::Permanent);
-        assert_eq!(m.host.view.media_placeholders.get(&upload), None);
+        m.fail_fetch(&a, zsync::MediaFetchErrorKind::Permanent);
+        assert_eq!(m.host.view.media.placeholder(&upload), None);
         m.select(&a);
-        assert_eq!(m.host.view.media_placeholders.get(&upload), UNAVAILABLE);
+        assert_eq!(m.host.view.media.placeholder(&upload), UNAVAILABLE);
 
         // Bytes that are no image.
         let mut m = media_host()?;
@@ -7031,7 +5334,7 @@ mod tests {
         m.host
             .decode_media(&a, m.upload.clone(), b"not an image".to_vec(), false);
         wait_for_failed_decode(&mut m, &a);
-        assert_eq!(m.host.view.media_placeholders.get(&m.upload), UNAVAILABLE);
+        assert_eq!(m.host.view.media.placeholder(&m.upload), UNAVAILABLE);
         Ok(())
     }
 
@@ -7053,9 +5356,9 @@ mod tests {
         }
         m.host.view.sync_from_app_state(&m.host.app_state);
         m.connect(&a)?;
-        m.host.media_dirty = true;
+        m.host.media.mark_dirty();
         m.host.poll_once();
-        assert!(m.res(&a).media_inflight.is_empty());
+        assert!(m.host.media.inflight_urls(&a).is_empty());
 
         let shown = |view: &PiluzViewState| {
             let env = rune::Env::new(true, 1.0);
@@ -7069,19 +5372,19 @@ mod tests {
             rt.elements().into_iter().find_map(caption).flatten()
         };
         assert_eq!(shown(&m.host.view).as_deref(), Some("Loading image..."));
-        assert!(m.host.view.media_placeholders.is_empty());
+        assert_eq!(m.host.view.media.placeholders_len(), 0);
         Ok(())
     }
 
     #[test]
     fn decode_errors_never_quote_the_file() {
-        let error = |text: &str| ImageError(text.to_owned());
+        let error = |text: &str| rune::ImageError(text.to_owned());
         assert_eq!(
-            decode_error(&error("image decoder panicked: index 5 of [83, 69]")),
+            crate::media::decode_error(&error("image decoder panicked: index 5 of [83, 69]")),
             "image decoder panicked"
         );
         assert_eq!(
-            decode_error(&error("invalid Huffman table")),
+            crate::media::decode_error(&error("invalid Huffman table")),
             "invalid Huffman table"
         );
     }
@@ -7099,7 +5402,7 @@ mod tests {
         };
         // The way signals arrive, so that the view is redrawn after them.
         let deliver = |m: &mut MediaHost, signal| {
-            let event = HostEvent::Sync(m.a.clone(), signal);
+            let event = HostEvent::Sync(m.a.clone(), Box::new(signal));
             assert!(m.host.events_tx.send(event).is_ok());
             m.host.poll_once();
         };
@@ -7126,10 +5429,10 @@ mod tests {
         m.host.view.composer.body.replace_text(draft);
         deliver(
             &mut m,
-            SyncSignal::SendFinished {
+            SyncSignal::Response(AccountResponse::SendFinished {
                 local_id: first,
                 result: Ok(MessageId(2)),
-            },
+            }),
         );
         assert_eq!(m.host.view.composer.body.text, draft);
         assert_eq!(
@@ -7145,20 +5448,17 @@ mod tests {
         m.host.poll_once();
         let second = m.sending();
         let other = ConversationKey::channel_topic(ChannelId(5), "elsewhere");
-        m.host
-            .view
-            .pending_actions
-            .push(UiAction::OpenConversation(other));
+        m.host.view.push_action(UiAction::OpenConversation(other));
         m.host.poll_once();
         m.host.view.composer.body.replace_text("elsewhere");
         deliver(
             &mut m,
-            SyncSignal::SendFinished {
+            SyncSignal::Response(AccountResponse::SendFinished {
                 local_id: second.clone(),
                 result: Err(SendFailure::Refused {
                     error: "HTTP 400".to_owned(),
                 }),
-            },
+            }),
         );
         assert_eq!(m.host.view.composer.body.text, "elsewhere");
         let acct = &m.host.app_state.accounts[0];
@@ -7170,10 +5470,7 @@ mod tests {
         let DraftKey::Conversation(conv) = key else {
             panic!("a reply was expected");
         };
-        m.host
-            .view
-            .pending_actions
-            .push(UiAction::OpenConversation(conv));
+        m.host.view.push_action(UiAction::OpenConversation(conv));
         m.host.poll_once();
         let row = &m.host.view.conversation.outbox;
         assert!(row.iter().any(|r| r.local_id == second && r.text == draft));
@@ -7222,19 +5519,22 @@ mod tests {
                 "id": 1, "type": "message", "flags": ["read"], "message": message,
                 "local_message_id": local_id
             }))?);
-            let finished = SyncSignal::SendFinished {
+            let finished = SyncSignal::Response(AccountResponse::SendFinished {
                 local_id,
                 result: Ok(MessageId(50)),
-            };
-            let page = SyncSignal::HistoryLoaded {
+            });
+            let page = SyncSignal::Response(AccountResponse::HistoryLoaded {
                 conversation: launch.clone(),
                 before_id: None,
-                response: serde_json::from_value(serde_json::json!({
-                    "messages": [message], "found_oldest": true, "found_newest": true
-                }))?,
-            };
+                messages: vec![serde_json::from_value(message.clone())?],
+                found_oldest: true,
+                found_newest: true,
+            });
             let deliver = |m: &mut MediaHost, signal| {
-                let sent = m.host.events_tx.send(HostEvent::Sync(a.clone(), signal));
+                let sent = m
+                    .host
+                    .events_tx
+                    .send(HostEvent::Sync(a.clone(), Box::new(signal)));
                 assert!(sent.is_ok());
                 m.host.poll_once();
             };
@@ -7297,12 +5597,12 @@ mod tests {
         let local_id = m.sending();
         m.host.events_tx.send(HostEvent::Sync(
             a.clone(),
-            SyncSignal::SendFinished {
+            Box::new(SyncSignal::Response(AccountResponse::SendFinished {
                 local_id: local_id.clone(),
                 result: Err(SendFailure::Refused {
                     error: "HTTP 400".to_owned(),
                 }),
-            },
+            })),
         ))?;
         m.host.poll_once();
         let launch = ConversationKey::channel_topic(ChannelId(5), "launch");
@@ -7312,7 +5612,7 @@ mod tests {
 
         // Cancel leaves the text in the new Topic's composer.
         let cancel = UiAction::CancelOutboxEntry(local_id);
-        m.host.view.pending_actions.push(cancel);
+        m.host.view.push_action(cancel);
         m.host.poll_once();
         assert_eq!(m.host.view.composer.body.text, "first post");
         assert!(m.host.view.conversation.outbox.is_empty());
@@ -7321,8 +5621,8 @@ mod tests {
     }
 
     #[test]
-    fn narrow_marks_go_one_at_a_time_and_each_undoes_its_own_messages()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn narrow_marks_carry_their_own_messages_for_rollback() -> Result<(), Box<dyn std::error::Error>>
+    {
         let mut m = media_host()?;
         let a = m.a.clone();
         m.connect(&a)?;
@@ -7339,41 +5639,41 @@ mod tests {
         }
         let unread = |m: &MediaHost| m.host.app_state.accounts[0].unread.unread_message_ids();
         assert!(unread(&m).is_empty());
-        assert_eq!(m.res(&a).narrow_flags.len(), 2);
-        // The Channel of each request sent so far.
-        let sent = |m: &MediaHost| -> Vec<Option<zapi::NarrowTerm>> {
-            let commands = m.host.sent_commands.iter();
-            commands
-                .filter_map(|c| match c {
-                    SyncCommand::MarkFlagsForNarrow { request } => {
-                        Some(request.narrow.first().cloned())
-                    }
-                    _ => None,
-                })
-                .collect()
-        };
-        let [first, second] = [5, 6].map(|id| Some(zapi::NarrowTerm::channel(id)));
+        // Each request carries its own channel narrow and rollback message IDs.
+        let sent: Vec<(Option<zapi::NarrowTerm>, Vec<MessageId>)> = m
+            .host
+            .vault
+            .sent_commands
+            .iter()
+            .filter_map(|c| match c {
+                SyncCommand::Request(AccountRequest::MarkFlagsForNarrow {
+                    message_ids,
+                    request,
+                }) => Some((request.narrow.first().cloned(), message_ids.clone())),
+                _ => None,
+            })
+            .collect();
         assert_eq!(
-            sent(&m),
-            std::slice::from_ref(&first),
-            "the second one waits"
+            sent,
+            [
+                (Some(zapi::NarrowTerm::channel(5)), vec![MessageId(11)]),
+                (Some(zapi::NarrowTerm::channel(6)), vec![MessageId(12)]),
+            ]
         );
 
-        let finish = |m: &mut MediaHost, result| {
-            let signal = SyncSignal::FlagsUpdated {
-                message_ids: Vec::new(),
+        let finish = |m: &mut MediaHost, message_ids: Vec<MessageId>, result| {
+            let signal = SyncSignal::Response(AccountResponse::FlagsUpdated {
+                message_ids,
                 op: FlagOp::Add,
                 flag: "read".to_owned(),
                 result,
-            };
+            });
             m.host.on_signal(a.clone(), signal);
         };
-        finish(&mut m, Ok(()));
+        finish(&mut m, vec![MessageId(11)], Ok(()));
         assert!(unread(&m).is_empty());
-        assert_eq!(sent(&m), [first, second]);
-        finish(&mut m, Err("HTTP 400".to_owned()));
+        finish(&mut m, vec![MessageId(12)], Err("HTTP 400".to_owned()));
         assert_eq!(unread(&m), [MessageId(12)], "the second request's message");
-        assert!(m.res(&m.a.clone()).narrow_flags.is_empty());
         Ok(())
     }
 
@@ -7385,12 +5685,12 @@ mod tests {
         m.supervise(&a)?;
         m.host.on_signal(a.clone(), refused());
         assert!(m.res(&a).supervisor.is_some());
-        assert!(m.host.view.sign_in_required.is_empty());
+        assert!(m.host.view.shared.sign_in_required.is_empty());
 
         m.res(&a).supervisor = None;
         m.host.on_signal(a.clone(), refused());
         assert_eq!(
-            m.host.view.sign_in_required.get(&a),
+            m.host.view.shared.sign_in_required.get(&a),
             Some(&SignInPrompt {
                 realm_url: m.realm.to_string(),
                 reason: SignInReason::AuthRejected,
@@ -7405,9 +5705,11 @@ mod tests {
     {
         let mut m = media_host()?;
         let a = m.a.clone();
-        let event = |account: &AccountId, reason| HostEvent::CredentialsUnavailable {
-            account: account.clone(),
-            reason,
+        let event = |account: &AccountId, reason| {
+            HostEvent::Vault(VaultEvent::CredentialsUnavailable {
+                account: account.clone(),
+                reason,
+            })
         };
         // The user signed in by hand meanwhile, or removed the Account.
         m.supervise(&a)?;
@@ -7416,11 +5718,11 @@ mod tests {
         let gone = AccountId("gone".to_owned());
         m.host
             .handle_event(event(&gone, SignInReason::KeychainError));
-        assert!(m.host.view.sign_in_required.is_empty());
+        assert!(m.host.view.shared.sign_in_required.is_empty());
 
         m.res(&a).supervisor = None;
         m.host.handle_event(event(&a, SignInReason::KeychainError));
-        let asked: Vec<_> = m.host.view.sign_in_required.iter().collect();
+        let asked: Vec<_> = m.host.view.shared.sign_in_required.iter().collect();
         let prompt = SignInPrompt {
             realm_url: m.realm.to_string(),
             reason: SignInReason::KeychainError,
@@ -7435,14 +5737,14 @@ mod tests {
         let mut m = media_host()?;
         let (a, b, realm) = (m.a.clone(), m.b.clone(), m.realm.clone());
         let ready = |account: &AccountId| -> Result<HostEvent, zapi::ApiError> {
-            Ok(HostEvent::ClientReady {
+            Ok(HostEvent::Vault(VaultEvent::ClientReady {
                 account: account.clone(),
-                client: ZulipClient::new(Credentials {
+                client: Box::new(AccountClient::zulip(ZulipClient::new(Credentials {
                     realm_url: realm.clone(),
                     username: "old@zune.test".to_owned(),
                     api_key: SecretString::new("M5mediaKEYq1w2e3r4t5y6u7i8o9p0ZX".to_owned()),
-                })?,
-            })
+                })?)),
+            }))
         };
         // The user signed in by hand meanwhile. A new supervisor would clear
         // `activity_reported`.
@@ -7458,9 +5760,9 @@ mod tests {
         assert!(m.host.is_supervised(&b));
 
         // Removed meanwhile.
-        m.host.accounts.remove(&b);
+        m.host.vault.remove_res(&b);
         m.host.handle_event(ready(&b)?);
-        assert!(!m.host.accounts.contains_key(&b) && !m.host.is_supervised(&b));
+        assert!(!m.host.vault.contains(&b) && !m.host.is_supervised(&b));
         Ok(())
     }
 
@@ -7478,21 +5780,27 @@ mod tests {
                 api_key: "M5mediaKEYq1w2e3r4t5y6u7i8o9p0ZX".to_owned(),
             };
             zplatform::store_credentials(secrets.as_ref(), id.as_str(), &creds)?;
-            let res = AccountRes::new(AccountStores::open(data.path(), id)?, url);
-            host.accounts.insert(id.clone(), res);
+            let AccountStores {
+                store,
+                outbox,
+                media,
+            } = AccountStores::open(data.path(), id)?;
+            host.vault
+                .insert_res(id.clone(), AccountRes::new(store, outbox));
+            host.media.attach_account(id.clone(), media, url);
             host.app_state
                 .accounts
                 .push(AccountState::new(id.clone(), *url));
         }
         host.start_runtime(Some(Arc::new(|| {})));
         let deadline = Instant::now() + Duration::from_secs(10);
-        while host.view.sign_in_required.len() < ids.len() {
+        while host.view.shared.sign_in_required.len() < ids.len() {
             assert!(Instant::now() < deadline, "nobody asked for a sign-in");
             host.poll_once();
             std::thread::sleep(Duration::from_millis(2));
         }
         for (id, _) in &ids {
-            let reason = host.view.sign_in_required.get(id).map(|p| p.reason);
+            let reason = host.view.shared.sign_in_required.get(id).map(|p| p.reason);
             assert_eq!(reason, Some(SignInReason::MissingCredentials), "{id}");
         }
         Ok(())
@@ -7504,7 +5812,12 @@ mod tests {
     {
         let mut m = media_host()?;
         let a = m.a.clone();
-        let data_dir = m.host.data_dir.clone().unwrap_or_default();
+        let data_dir = m
+            .host
+            .vault
+            .data_dir()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
         let mut index = AccountIndex::load(&data_dir)?;
         let owner = AccountIndexEntry {
             account_id: a.clone(),
@@ -7526,12 +5839,12 @@ mod tests {
                 ..owner.clone()
             },
             register: serde_json::from_str(register)?,
-            client: ZulipClient::new(Credentials {
+            client: AccountClient::zulip(ZulipClient::new(Credentials {
                 realm_url: m.realm.clone(),
                 username: "media@zune.test".to_owned(),
                 api_key: SecretString::new("M5mediaKEYq1w2e3r4t5y6u7i8o9p0ZX".to_owned()),
-            })?,
-            key_guard: m.host.key_writes.clone().try_lock_owned()?,
+            })?),
+            key_guard: m.host.vault.key_writes().try_lock_owned()?,
         });
         assert_eq!(m.host.view.login.error.as_deref(), Some(ID_TAKEN));
         assert_eq!(AccountIndex::load(&data_dir)?.entries(), [owner]);
@@ -7553,9 +5866,9 @@ mod tests {
         if let Some(message) = messages.get_mut(MessageId(1)) {
             message.body = Arc::new(zrender::parse_zulip_html(&html, &realm));
         }
-        m.res(&a).media.put(&emoji, PNG)?;
+        m.host.media.cache_put(&a, &emoji, PNG)?;
         m.host.view.sync_from_app_state(&m.host.app_state);
-        m.host.media_dirty = true;
+        m.host.media.mark_dirty();
         assert!(m.shows(&emoji));
         Ok((m, emoji))
     }
@@ -7571,29 +5884,8 @@ mod tests {
             m.select(&b);
             assert!(m.host.view.media.is_empty(), "nothing of the other Account");
             m.select(&a);
-            assert!(m.host.view.media.contains_key(&emoji));
+            assert!(m.host.view.media.contains(&emoji));
         }
-        Ok(())
-    }
-
-    #[test]
-    fn the_small_images_shown_longest_ago_are_let_go_first()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (mut m, emoji) = emoji_host()?;
-        let (_, _, image) = m.host.small_images[0].clone();
-        let bytes = image.decoded_bytes();
-        assert!(bytes > 0);
-        for url in ["second", "third", emoji.as_str()] {
-            let (a, image) = (m.a.clone(), image.clone());
-            m.host.hold_small_image(a, url.to_owned(), image);
-        }
-        let held = |m: &MediaHost| -> Vec<String> {
-            let urls = m.host.small_images.iter().map(|(_, url, _)| url.clone());
-            urls.collect()
-        };
-        assert_eq!(held(&m), ["second", "third", emoji.as_str()]);
-        m.host.trim_small_images(2 * bytes);
-        assert_eq!(held(&m), ["third", emoji.as_str()]);
         Ok(())
     }
 
@@ -7603,16 +5895,16 @@ mod tests {
         let (a, b) = (m.a.clone(), m.b.clone());
         let (upload, foreign) = (m.upload.clone(), m.foreign.clone());
         // Account A may show the foreign image; to Account B it is only a URL in a message.
-        m.res(&a).media.put(&foreign, PNG)?;
-        m.host.media_dirty = true;
+        m.host.media.cache_put(&a, &foreign, PNG)?;
+        m.host.media.mark_dirty();
         assert!(m.shows(&foreign));
         // Still decoding when the switch happens.
         m.host.decode_media(&a, upload.clone(), PNG.to_vec(), false);
-        assert_eq!(m.host.pending_images.len(), 1);
+        assert_eq!(m.host.media.pending_count(), 1);
 
         m.select(&b);
         assert!(m.host.view.media.is_empty());
-        assert!(m.host.pending_images.is_empty(), "the decode is dropped");
+        assert_eq!(m.host.media.pending_count(), 0, "the decode is dropped");
         // A download Account A started finishes after the switch.
         let signal = SyncSignal::MediaFetched {
             url: upload.clone(),
@@ -7638,15 +5930,15 @@ mod tests {
         let mut m = media_host()?;
         let (a, b, upload) = (m.a.clone(), m.b.clone(), m.upload.clone());
         m.host.poll_once();
-        m.host.media_dirty = false;
-        m.res(&a).media.put(&upload, PNG)?;
+        m.host.media.clear_dirty();
+        m.host.media.cache_put(&a, &upload, PNG)?;
 
         assert!(!m.host.handle_event(HostEvent::MediaCached { account: b }));
-        assert!(!m.host.media_dirty);
-        assert!(!m.host.view.media.contains_key(&upload));
+        assert!(!m.host.media.is_dirty());
+        assert!(!m.host.view.media.contains(&upload));
 
         assert!(!m.host.handle_event(HostEvent::MediaCached { account: a }));
-        assert!(m.host.media_dirty);
+        assert!(m.host.media.is_dirty());
         assert!(m.shows(&upload));
         Ok(())
     }
@@ -7674,15 +5966,15 @@ mod tests {
     /// at a time meanwhile.
     fn decode_all(m: &mut MediaHost, urls: &[String]) {
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !urls.iter().all(|u| m.host.view.media.contains_key(u)) {
+        while !urls.iter().all(|u| m.host.view.media.contains(u)) {
             assert!(Instant::now() < deadline, "not every image was decoded");
             m.host.poll_once();
-            let large = m.host.pending_images.iter().filter(|p| p.large).count();
+            let large = m.host.media.pending_large_count();
             assert!(large <= 1, "{large} large images at once");
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert!(m.host.pending_images.is_empty());
-        assert!(m.host.deferred_large_images.is_empty());
+        assert_eq!(m.host.media.pending_count(), 0);
+        assert_eq!(m.host.media.deferred_count(), 0);
     }
 
     #[test]
@@ -7695,11 +5987,11 @@ mod tests {
             let (a, b, upload) = (m.a.clone(), m.b.clone(), m.upload.clone());
             for (shade, url) in (10..).zip(&urls) {
                 if on_disk {
-                    m.res(&a).media.put(url, &large_bmp(shade))?;
+                    m.host.media.cache_put(&a, url, &large_bmp(shade))?;
                 }
                 // Twice, and only one of them counts.
                 for _ in 0..2 {
-                    if !m.host.pending_images.iter().any(|p| p.url == *url) {
+                    if !m.host.media.has_pending_url(url) {
                         m.host
                             .decode_media(&a, url.clone(), large_bmp(shade), on_disk);
                     }
@@ -7707,16 +5999,9 @@ mod tests {
             }
             // A small image does not wait.
             m.host.decode_media(&a, upload.clone(), PNG.to_vec(), false);
-            let large = |m: &MediaHost| -> Vec<bool> {
-                m.host.pending_images.iter().map(|p| p.large).collect()
-            };
-            assert_eq!(large(&m), [true, false]);
-            let waiting = m.host.deferred_large_images.iter();
-            let waiting: Vec<_> = waiting
-                .map(|d| (d.url.as_str(), d.fallback_bytes.is_some()))
-                .collect();
+            assert_eq!(m.host.media.pending_large_flags(), [true, false]);
             let expected: Vec<_> = urls[1..].iter().map(|u| (u.as_str(), !on_disk)).collect();
-            assert_eq!(waiting, expected);
+            assert_eq!(m.host.media.deferred_summary(), expected);
             decode_all(&mut m, &[urls.clone(), vec![upload]].concat());
 
             // Neither a switch nor a removal starts a second one next to one that is running, and
@@ -7730,22 +6015,24 @@ mod tests {
                     m.host
                         .decode_media(&a, url.clone(), large_bmp(shade), false);
                 }
-                let running = m.host.pending_images[0].image.clone();
-                assert_eq!(m.host.deferred_large_images.len(), 3);
-                m.host.view.pending_actions = vec![if remove {
+                assert_eq!(m.host.media.deferred_count(), 3);
+                m.host.view.push_action(if remove {
                     UiAction::RemoveAccount(a.clone())
                 } else {
                     UiAction::SelectAccount(b.clone())
-                }];
+                });
                 m.host.poll_once();
                 assert_eq!(m.host.app_state.active_account.as_ref(), Some(&b));
-                assert!(m.host.deferred_large_images.is_empty());
-                let decoding = m.host.pending_images.len();
-                assert!(decoding == 1 || running.is_ready(), "it was forgotten");
+                assert_eq!(m.host.media.deferred_count(), 0);
+                let decoding = m.host.media.pending_count();
+                assert!(
+                    decoding == 1 || m.host.media.first_pending_is_ready(),
+                    "it was forgotten"
+                );
                 m.host
                     .decode_media(&b, urls[0].clone(), large_bmp(40), false);
-                assert!(large(&m).len() <= 1);
-                assert_eq!(m.host.deferred_large_images.len(), decoding);
+                assert!(m.host.media.pending_large_count() <= 1);
+                assert_eq!(m.host.media.deferred_count(), decoding);
                 decode_all(&mut m, &urls[..1]);
                 assert_eq!(m.host.view.media.len(), 1, "only the image of the new one");
                 if !remove {
@@ -7753,46 +6040,6 @@ mod tests {
                 }
             }
         }
-        Ok(())
-    }
-
-    #[test]
-    fn waiting_images_that_are_not_on_disk_hold_a_bounded_amount()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut m = media_host()?;
-        let (a, foreign) = (m.a.clone(), m.foreign.clone());
-        m.res(&a).media.put(&foreign, &large_bmp(1))?;
-        m.host.request_media();
-        m.host.media_dirty = false;
-        assert_eq!(m.host.pending_images.len(), 1);
-        // Not an image, so it counts as large.
-        let part = vec![0; DEFERRED_BYTES_CAP / 2];
-        for n in 0..3 {
-            m.host
-                .decode_media(&a, format!("held-{n}"), part.clone(), false);
-        }
-        assert_eq!(m.host.deferred_large_images.len(), 2);
-        // The third is fetched again later instead.
-        assert!(m.res(&a).media_retry.contains("held-2"));
-        // One that is on disk takes nothing.
-        m.host.decode_media(&a, "cached".to_owned(), part, true);
-        assert_eq!(m.host.deferred_large_images.len(), 3);
-        let held = m.host.deferred_large_images.iter();
-        let held: usize = held
-            .filter_map(|d| d.fallback_bytes.as_ref())
-            .map(Vec::len)
-            .sum();
-        assert_eq!(held, DEFERRED_BYTES_CAP);
-        // It has left the disk cache by the time it is due, and the others do not decode.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !m.host.deferred_large_images.is_empty() || !m.host.pending_images.is_empty() {
-            assert!(Instant::now() < deadline, "an image got stuck");
-            m.host.poll_once();
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(m.host.view.media.contains_key(&foreign));
-        assert_eq!(m.res(&a).media_failed.len(), 2);
-        assert!(m.host.media_dirty, "the next poll requests it again");
         Ok(())
     }
 
@@ -7817,12 +6064,15 @@ mod tests {
             m.host
                 .decode_media_for_slot(&a, url.to_owned(), slot, big.clone(), false);
             let deadline = Instant::now() + Duration::from_secs(30);
-            while !m.host.view.media.contains_key(url) {
+            while !m.host.view.media.contains(url) {
                 assert!(Instant::now() < deadline, "{url} did not decode");
                 m.host.poll_once();
                 std::thread::sleep(Duration::from_millis(1));
             }
-            let size = m.host.view.media[url].size();
+            let Some(pixels) = m.host.view.media.pixels(url) else {
+                return Err("decoded image missing".into());
+            };
+            let size = pixels.size();
             assert!(
                 size.0 <= max_px && size.1 <= max_px,
                 "{slot:?} decoded to {size:?}, expected <= {max_px}"
@@ -7854,8 +6104,10 @@ mod tests {
         m.host.view.sync_from_app_state(&m.host.app_state);
         m.host.poll_once();
         let wanted = |m: &mut MediaHost| -> Vec<bool> {
-            let inflight = &m.res(&a).media_inflight;
-            vec![inflight.contains(&parrot), inflight.contains(&cdn)]
+            vec![
+                m.host.media.is_inflight(&a, &parrot),
+                m.host.media.is_inflight(&a, &cdn),
+            ]
         };
         assert_eq!(wanted(&mut m), [false, false], "the picker is closed");
 
@@ -7885,29 +6137,29 @@ mod tests {
             m.res(&a)
                 .supervisor
                 .as_ref()
-                .is_some_and(|s| s.send(SyncCommand::Shutdown).is_err())
+                .is_some_and(|s| !s.send(SyncCommand::Shutdown))
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         while !stopped(&mut m) {
             assert!(Instant::now() < deadline, "the supervisor did not stop");
             std::thread::sleep(Duration::from_millis(5));
         }
-        m.host.media_dirty = true;
+        m.host.media.mark_dirty();
         m.host.poll_once();
-        assert!(m.res(&a).media_inflight.is_empty());
+        assert!(m.host.media.inflight_urls(&a).is_empty());
 
         // The next supervisor gets the request.
         m.supervise(&a)?;
-        m.host.media_dirty = true;
+        m.host.media.mark_dirty();
         m.host.poll_once();
-        assert!(m.res(&a).media_inflight.contains(&upload));
+        assert!(m.host.media.is_inflight(&a, &upload));
 
         // Replacing a supervisor, or losing its event queue, drops its fetches silently.
         m.supervise(&a)?;
-        assert!(m.res(&a).media_inflight.is_empty());
-        m.res(&a).media_inflight.insert(upload);
+        assert!(m.host.media.inflight_urls(&a).is_empty());
+        m.host.media.insert_inflight_for_test(&a, upload);
         m.host.on_signal(a.clone(), SyncSignal::QueueExpired);
-        assert!(m.res(&a).media_inflight.is_empty());
+        assert!(m.host.media.inflight_urls(&a).is_empty());
         Ok(())
     }
 
@@ -7919,10 +6171,10 @@ mod tests {
         let b = m.b.clone();
         let media_event = HostEvent::Sync(
             a.clone(),
-            SyncSignal::MediaFetched {
+            Box::new(SyncSignal::MediaFetched {
                 url: m.upload.clone(),
                 result: Ok(PNG.to_vec()),
-            },
+            }),
         );
         assert!(!m.host.handle_event(media_event));
 
@@ -7939,19 +6191,19 @@ mod tests {
         };
         let first = HostEvent::Sync(
             a.clone(),
-            SyncSignal::PresenceUpdated {
+            Box::new(SyncSignal::PresenceUpdated {
                 response: response.clone(),
-            },
+            }),
         );
         assert!(m.host.handle_event(first));
         let unchanged = HostEvent::Sync(
             a.clone(),
-            SyncSignal::PresenceUpdated {
+            Box::new(SyncSignal::PresenceUpdated {
                 response: response.clone(),
-            },
+            }),
         );
         assert!(!m.host.handle_event(unchanged));
-        let inactive = HostEvent::Sync(b, SyncSignal::PresenceUpdated { response });
+        let inactive = HostEvent::Sync(b, Box::new(SyncSignal::PresenceUpdated { response }));
         assert!(!m.host.handle_event(inactive));
         Ok(())
     }
@@ -8000,26 +6252,26 @@ mod tests {
             m.supervise(&a)?;
             let url = m.realm.join("/user_avatars/2/realm/icon.png")?.to_string();
             let dummy = rune::Pixels::from_rgba(1, 1, vec![0, 0, 0, 255]);
-            m.host.view.org_icons.insert(a.clone(), dummy);
+            m.host.view.shared.org_icons.insert(a.clone(), dummy);
             if let Some(acct) = m.host.app_state.account_mut(&a) {
                 acct.realm_icon_url = Some(url.clone());
             }
             m.host.request_org_icons();
-            assert!(m.res(&a).icon.is_requested(&url));
+            assert!(m.host.media.is_org_icon_requested(&a, &url));
             let result = if oversized {
                 Ok(large_bmp(1))
             } else {
                 Err(zsync::MediaFetchError {
-                    kind: MediaFetchErrorKind::Permanent,
+                    kind: zsync::MediaFetchErrorKind::Permanent,
                     message: "HTTP 404".to_owned(),
                 })
             };
             m.host.events_tx.send(HostEvent::Sync(
                 a.clone(),
-                SyncSignal::MediaFetched { url, result },
+                Box::new(SyncSignal::MediaFetched { url, result }),
             ))?;
             assert!(m.host.poll_once());
-            assert!(!m.host.view.org_icons.contains_key(&a));
+            assert!(!m.host.view.shared.org_icons.contains_key(&a));
         }
         Ok(())
     }
@@ -8077,19 +6329,15 @@ mod tests {
             submessages: Vec::new(),
             avatar_url: None,
         };
-        let response = zapi::GetMessagesResponse {
-            messages: vec![dto],
-            found_anchor: true,
-            found_oldest: true,
-            found_newest: true,
-        };
         m.host.events_tx.send(HostEvent::Sync(
             b,
-            SyncSignal::HistoryLoaded {
+            Box::new(SyncSignal::Response(AccountResponse::HistoryLoaded {
                 conversation: conv,
                 before_id: None,
-                response,
-            },
+                messages: vec![dto],
+                found_oldest: true,
+                found_newest: true,
+            })),
         ))?;
         assert!(m.host.poll_once());
         assert!(
@@ -8102,7 +6350,7 @@ mod tests {
 
     /// The [`SyncCommand::ReportActivity`] handed to supervisors so far.
     fn activity_reports(host: &AppHost) -> usize {
-        let commands = host.sent_commands.iter();
+        let commands = host.vault.sent_commands.iter();
         commands
             .filter(|c| matches!(c, SyncCommand::ReportActivity))
             .count()
@@ -8117,7 +6365,7 @@ mod tests {
         m.connect(&b)?;
         let act = |m: &mut MediaHost| {
             let action = UiAction::OpenView(ActiveView::Unread);
-            m.host.view.pending_actions.push(action);
+            m.host.view.push_action(action);
             m.host.poll_once();
         };
         act(&mut m);
@@ -8159,11 +6407,21 @@ mod tests {
         let id = host.app_state.accounts[0].id.clone();
         host.app_state.active_account = Some(id);
         host.poll_once();
-        assert!(host.typed.is_in(&host.view) && !host.media_dirty);
+        assert!(host.view.pending_intents().is_empty() && !host.media.is_dirty());
         host.view.dm_inbox_unread_only = true;
-        assert!(!host.typed.is_in(&host.view));
+        host.view.collect_pending_ui_intents();
+        assert!(
+            host.view
+                .pending_intents()
+                .contains(&HostIntent::MediaDirty)
+        );
+        assert!(
+            host.view
+                .pending_intents()
+                .contains(&HostIntent::UserActivity)
+        );
         host.poll_once();
-        assert!(host.typed.is_in(&host.view));
+        assert!(host.view.pending_intents().is_empty() && !host.media.is_dirty());
     }
 
     /// Two people, seen `ago` seconds before the server time 1,800,000,000.
@@ -8282,7 +6540,7 @@ mod tests {
         );
 
         let open = |host: &mut AppHost, view: ActiveView| {
-            host.view.pending_actions.push(UiAction::OpenView(view));
+            host.view.push_action(UiAction::OpenView(view));
             host.poll_once();
         };
         open(&mut host, ActiveView::Inbox { selected: None });
@@ -8307,7 +6565,10 @@ mod tests {
     fn a_waiting_logo_is_asked_for_again_without_a_new_connection()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut m = media_host()?;
-        assert_eq!(m.host.org_icon_retry_delay, Duration::from_secs(300));
+        assert_eq!(
+            m.host.media.org_icon_retry_delay(),
+            Duration::from_secs(300)
+        );
         let a = m.a.clone();
         m.supervise(&a)?;
         let url = m.realm.join("/user_avatars/2/realm/icon.png")?.to_string();
@@ -8323,25 +6584,33 @@ mod tests {
         let asked = |host: &AppHost| {
             let logo =
                 |c: &&SyncCommand| matches!(c, SyncCommand::FetchMedia { url: u } if *u == url);
-            host.sent_commands.iter().filter(logo).count()
+            host.vault.sent_commands.iter().filter(logo).count()
         };
         m.host.request_org_icons();
         assert_eq!(asked(&m.host), 1);
-        m.host
-            .org_icon_failed(&a, zsync::MediaFetchErrorKind::Transient);
-        m.host.media_dirty = true;
+        m.host.media.org_icon_failed(
+            &a,
+            zsync::MediaFetchErrorKind::Transient,
+            &mut m.host.view.shared.org_icons,
+        );
+        m.host.media.mark_dirty();
         m.host.poll_once();
         assert_eq!(asked(&m.host), 1, "too soon");
 
-        m.host.org_icon_retry_delay = Duration::from_millis(50);
+        m.host
+            .media
+            .set_org_icon_retry_delay(Duration::from_millis(50));
         std::thread::sleep(Duration::from_millis(60));
         m.host.poll_once();
         assert_eq!(asked(&m.host), 2);
         m.host.poll_once();
         assert_eq!(asked(&m.host), 2, "once");
 
-        m.host
-            .org_icon_failed(&a, zsync::MediaFetchErrorKind::Permanent);
+        m.host.media.org_icon_failed(
+            &a,
+            zsync::MediaFetchErrorKind::Permanent,
+            &mut m.host.view.shared.org_icons,
+        );
         std::thread::sleep(Duration::from_millis(60));
         m.host.poll_once();
         assert_eq!(asked(&m.host), 2, "refused for good");
@@ -8353,22 +6622,31 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let mut m = media_host()?;
         let a = m.a.clone();
-        let fetch = |account: &AccountId| Effect::FetchRecentDms {
+        let fetch = |account: &AccountId| Effect::Request {
             account: account.clone(),
-            query: zapi::GetMessagesQuery::newest(vec![zapi::NarrowTerm::is("dm")], 10),
+            request: AccountRequest::FetchRecentDms {
+                query: zapi::GetMessagesQuery::newest(vec![zapi::NarrowTerm::is("dm")], 10),
+            },
         };
         let asked = |commands: &[SyncCommand]| {
-            let recent = |c: &&SyncCommand| matches!(c, SyncCommand::FetchRecentDms { .. });
+            let recent = |c: &&SyncCommand| {
+                matches!(
+                    c,
+                    SyncCommand::Request(AccountRequest::FetchRecentDms { .. })
+                )
+            };
             commands.iter().filter(recent).count()
         };
         m.host.run_effects(vec![fetch(&a)]);
-        assert_eq!(asked(&m.host.dropped_commands), 1);
+        assert_eq!(asked(&m.host.vault.dropped_commands), 1);
         m.supervise(&a)?;
         m.host.run_effects(vec![fetch(&a)]);
-        assert_eq!(asked(&m.host.sent_commands), 1);
+        assert_eq!(asked(&m.host.vault.sent_commands), 1);
         let error = "HTTP 503".to_owned();
-        m.host
-            .on_signal(a.clone(), SyncSignal::RecentDmsFailed { error });
+        m.host.on_signal(
+            a.clone(),
+            SyncSignal::Response(AccountResponse::RecentDmsFailed { error }),
+        );
         let acct = m.host.app_state.account(&a).ok_or("no Account")?;
         assert_eq!(acct.write_error, None);
         assert!(acct.dm_conversations.is_empty());
@@ -8381,7 +6659,12 @@ mod tests {
         const ICON: &str = "/user_avatars/2/realm/icon.png";
         let mut m = media_host()?;
         let a = m.a.clone();
-        let data_dir = m.host.data_dir.clone().unwrap_or_default();
+        let data_dir = m
+            .host
+            .vault
+            .data_dir()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
         let mut index = AccountIndex::load(&data_dir)?;
         index.upsert(AccountIndexEntry {
             realm_icon_url: Some(ICON.to_owned()),
@@ -8396,12 +6679,12 @@ mod tests {
             m.host.finish_login(LoginSuccess {
                 entry: index_entry(&a, m.realm.as_str()),
                 register: serde_json::from_str(&register)?,
-                client: ZulipClient::new(Credentials {
+                client: AccountClient::zulip(ZulipClient::new(Credentials {
                     realm_url: m.realm.clone(),
                     username: "media@zune.test".to_owned(),
                     api_key: SecretString::new("M5mediaKEYq1w2e3r4t5y6u7i8o9p0ZX".to_owned()),
-                })?,
-                key_guard: m.host.key_writes.clone().try_lock_owned()?,
+                })?),
+                key_guard: m.host.vault.key_writes().try_lock_owned()?,
             });
             assert_eq!(m.host.view.login.error, None);
             let acct = m.host.app_state.account(&a).ok_or("no Account")?;
@@ -8517,7 +6800,7 @@ mod tests {
             m.res(&id).store.upsert_messages(&[message])?;
             m.host.set_seen_debounce(Duration::ZERO);
             let search = UiAction::SearchAllOrganizations("walrusword".to_owned());
-            m.host.view.pending_actions.push(search);
+            m.host.view.push_action(search);
             m.host.poll_once();
             assert_eq!(m.host.view.conversation.messages.len(), 1);
             let mut ui = rune::Runtime::new(
@@ -8554,14 +6837,25 @@ mod tests {
             let host = &ui.state;
             assert_eq!(host.app_state.active_account.as_ref(), Some(&m.a));
             // The search itself asks both servers.
-            let search = |c: &&SyncCommand| matches!(c, SyncCommand::FetchAllOrgSearch { .. });
-            let dropped = host.dropped_commands.iter();
+            let search = |c: &&SyncCommand| {
+                matches!(
+                    c,
+                    SyncCommand::Request(AccountRequest::FetchAllOrgSearch { .. })
+                )
+            };
+            let dropped = host.vault.dropped_commands.iter();
             assert_eq!(dropped.clone().filter(search).count(), 2);
             let commands: Vec<_> = dropped.filter(|c| !search(c)).collect();
             if sends {
                 // The presses and the window's focus do reach the active Account's own message.
                 let marks = |name: &str| {
-                    let mark = |c: &&SyncCommand| matches!(c, SyncCommand::MarkFlags { flag, .. } if flag == name);
+                    let mark = |c: &&SyncCommand| {
+                        matches!(
+                            c,
+                            SyncCommand::Request(AccountRequest::MarkFlags { flag, .. })
+                                if flag == name
+                        )
+                    };
                     commands.iter().any(mark)
                 };
                 assert!(marks("read") && marks("starred"));
@@ -8604,7 +6898,8 @@ mod tests {
         }
         for id in [&b, &a] {
             let search = UiAction::SearchAllOrganizations("walrusword".to_owned());
-            m.host.view.pending_actions = vec![UiAction::SelectAccount(id.clone()), search];
+            m.host.view.push_action(UiAction::SelectAccount(id.clone()));
+            m.host.view.push_action(search);
             m.host.poll_once();
         }
         Ok(m)
@@ -8618,7 +6913,10 @@ mod tests {
         let before = m.host.all_org_searches;
         let event = |body: serde_json::Value| -> Result<HostEvent, serde_json::Error> {
             let envelope = serde_json::from_value(body)?;
-            Ok(HostEvent::Sync(m.b.clone(), SyncSignal::Event(envelope)))
+            Ok(HostEvent::Sync(
+                m.b.clone(),
+                Box::new(SyncSignal::Event(envelope)),
+            ))
         };
         for i in 0..EVENTS {
             m.host.events_tx.send(event(serde_json::json!({
@@ -8656,7 +6954,8 @@ mod tests {
 
     /// Opens the window of the Account `id` as [`AppHost::request_window`] and Rune do.
     fn open_window(host: &mut AppHost, id: &AccountId) -> String {
-        host.view.pending_new_window = Some(id.clone());
+        host.view
+            .push_intent(zui::HostIntent::OpenOrgWindow(id.clone()));
         assert!(host.poll_once());
         let key = window_key(id);
         let requests = host.take_window_requests();
@@ -8677,7 +6976,9 @@ mod tests {
             }
         };
         name(&mut m, &b, "Labs");
-        m.host.view.pending_new_window = Some(b.clone());
+        m.host
+            .view
+            .push_intent(zui::HostIntent::OpenOrgWindow(b.clone()));
         m.host.poll_once();
         let open = WindowRequest::Open {
             key: window_key(&b),
@@ -8716,7 +7017,7 @@ mod tests {
         m.host.enter_window(Some(&key));
         assert_eq!(m.host.app_state.active_account, None);
         m.host.set_window_focused(false);
-        m.host.view.pending_actions.push(UiAction::RemoveAccount(a));
+        m.host.view.push_action(UiAction::RemoveAccount(a));
         m.host.poll_once();
         m.host.window_closed(&key);
         m.host.leave_window();
@@ -8730,11 +7031,11 @@ mod tests {
     fn images_go_to_the_windows_of_their_account() -> Result<(), Box<dyn std::error::Error>> {
         let mut m = media_host()?;
         let (a, b, upload) = (m.a.clone(), m.b.clone(), m.upload.clone());
-        m.res(&b).media.put(&upload, PNG)?;
+        m.host.media.cache_put(&b, &upload, PNG)?;
         let key = open_window(&mut m.host, &b);
         let deadline = Instant::now() + Duration::from_secs(10);
         let in_second = |host: &mut AppHost| {
-            host.in_window(Some(&key), |host| host.view.media.contains_key(&upload))
+            host.in_window(Some(&key), |host| host.view.media.contains(&upload))
         };
         while !in_second(&mut m.host) && Instant::now() < deadline {
             m.host.poll_once();
@@ -8750,11 +7051,11 @@ mod tests {
                 result: Ok(PNG.to_vec()),
             },
         );
-        while !m.host.view.media.contains_key(&upload) && Instant::now() < deadline {
+        while !m.host.view.media.contains(&upload) && Instant::now() < deadline {
             m.host.poll_once();
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert!(m.host.view.media.contains_key(&upload));
+        assert!(m.host.view.media.contains(&upload));
         Ok(())
     }
 
@@ -8764,16 +7065,17 @@ mod tests {
         let mut m = walrus_host()?;
         let b = m.b.clone();
         let leave = UiAction::OpenView(ActiveView::Unread);
-        m.host.view.pending_actions = vec![leave];
+        m.host.view.push_action(leave);
         let key = open_window(&mut m.host, &b);
         let before = m.host.all_org_searches;
         let envelope = serde_json::from_value(serde_json::json!({
             "id": 1, "type": "reaction", "op": "add", "message_id": 7, "user_id": 100,
             "emoji_name": "tada", "emoji_code": "1f389", "reaction_type": "unicode_emoji"
         }))?;
-        m.host
-            .events_tx
-            .send(HostEvent::Sync(m.a.clone(), SyncSignal::Event(envelope)))?;
+        m.host.events_tx.send(HostEvent::Sync(
+            m.a.clone(),
+            Box::new(SyncSignal::Event(envelope)),
+        ))?;
         assert!(m.host.poll_once());
         assert_eq!(m.host.all_org_searches, before + 1);
         let reactions = m.host.in_window(Some(&key), |host| {
@@ -8813,12 +7115,16 @@ mod tests {
         let mut m = walrus_host()?;
         let before = m.host.all_org_searches;
         let search = |q: &str| UiAction::SearchAllOrganizations(q.to_owned());
-        m.host.view.pending_actions = vec![search("first"), search("walrusword")];
+        m.host.view.push_action(search("first"));
+        m.host.view.push_action(search("walrusword"));
         m.host.poll_once();
         assert_eq!(m.host.all_org_searches, before + 1, "only the newest query");
         assert_eq!(m.host.view.conversation.messages.len(), 2);
 
-        m.host.view.pending_actions = vec![search("first"), UiAction::OpenView(ActiveView::Unread)];
+        m.host.view.push_action(search("first"));
+        m.host
+            .view
+            .push_action(UiAction::OpenView(ActiveView::Unread));
         m.host.poll_once();
         assert_eq!(m.host.all_org_searches, before + 1);
 
@@ -8852,7 +7158,7 @@ mod tests {
             ]
         );
         // One that did not open.
-        m.host.accounts.remove(&m.b);
+        m.host.vault.remove_res(&m.b);
         let (hits, skipped) = m.host.search_all_orgs("walrusword", &[]);
         assert_eq!((hits.len(), skipped), (1, vec![m.b.clone()]));
         Ok(())
@@ -8886,7 +7192,9 @@ mod tests {
                 "reaction_type": "unicode_emoji"}),
         ] {
             let event = SyncSignal::Event(serde_json::from_value(body)?);
-            m.host.events_tx.send(HostEvent::Sync(b.clone(), event))?;
+            m.host
+                .events_tx
+                .send(HostEvent::Sync(b.clone(), Box::new(event)))?;
             m.host.poll_once();
             // The rows run by Account ID when their times and IDs are equal.
             assert_eq!(names(&m), ["Old Name", "New Name"]);
@@ -8907,31 +7215,35 @@ mod tests {
             }
             m.host.request_org_icons();
             let dummy = rune::Pixels::from_rgba(1, 1, vec![0, 0, 0, 255]);
-            m.host.view.org_icons.insert(a.clone(), dummy);
+            m.host.view.shared.org_icons.insert(a.clone(), dummy);
             let bytes = if unreadable {
                 b"not an image".to_vec()
             } else {
                 large_bmp(7)
             };
-            m.host.decode_org_icon(&a, bytes);
+            m.host
+                .media
+                .decode_org_icon(&a, bytes, &mut m.host.view.shared.org_icons);
             if unreadable {
                 let deadline = Instant::now() + Duration::from_secs(5);
-                while m.host.view.org_icons.contains_key(&a) && Instant::now() < deadline {
-                    m.host.poll_org_icons();
+                while m.host.view.shared.org_icons.contains_key(&a) && Instant::now() < deadline {
+                    m.host
+                        .media
+                        .poll_org_icons(&mut m.host.view.shared.org_icons);
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
             assert!(
-                !m.host.view.org_icons.contains_key(&a),
+                !m.host.view.shared.org_icons.contains_key(&a),
                 "unreadable={unreadable}"
             );
-            assert!(m.host.pending_images.is_empty());
-            let before = m.host.sent_commands.len();
-            m.host.org_icon_retry_delay = Duration::ZERO;
-            m.host.retry_due_org_icons();
+            assert_eq!(m.host.media.pending_count(), 0);
+            let before = m.host.vault.sent_commands.len();
+            m.host.media.set_org_icon_retry_delay(Duration::ZERO);
+            m.host.media.retry_due_org_icons();
             m.host.request_org_icons();
             assert_eq!(
-                m.host.sent_commands.len(),
+                m.host.vault.sent_commands.len(),
                 before,
                 "unreadable={unreadable}"
             );
@@ -8951,20 +7263,32 @@ mod tests {
                 .expanded_all_topics
                 .insert(id.clone(), BTreeSet::from([ChannelId(5)]));
             m.host.view.muted_channels_expanded.insert(id.clone(), true);
-            m.host.view.pending_uploads.push(PendingUpload {
+            m.host.view.push_intent(HostIntent::Upload(PendingUpload {
                 account: id.clone(),
                 key: key.clone(),
                 path: PathBuf::from("a.png"),
-            });
+            }));
         }
 
         m.host.remove_account(a.clone());
         assert!(!m.host.view.expanded_all_topics.contains_key(&a));
         assert!(!m.host.view.muted_channels_expanded.contains_key(&a));
-        assert!(m.host.view.pending_uploads.iter().all(|u| u.account != a));
+        assert!(
+            m.host
+                .view
+                .pending_intents()
+                .iter()
+                .all(|i| !matches!(i, HostIntent::Upload(u) if u.account == a))
+        );
         assert!(m.host.view.expanded_all_topics.contains_key(&b));
         assert!(m.host.view.muted_channels_expanded.contains_key(&b));
-        assert!(m.host.view.pending_uploads.iter().any(|u| u.account == b));
+        assert!(
+            m.host
+                .view
+                .pending_intents()
+                .iter()
+                .any(|i| matches!(i, HostIntent::Upload(u) if u.account == b))
+        );
 
         m.host.view.login.submitting = true;
         m.host.view.login.realm_url.replace_text("chat.new.test");
@@ -8983,7 +7307,7 @@ mod tests {
         let make_presence = |ts: f64| {
             HostEvent::Sync(
                 a.clone(),
-                SyncSignal::PresenceUpdated {
+                Box::new(SyncSignal::PresenceUpdated {
                     response: zapi::UpdatePresenceResponse {
                         presences: BTreeMap::from([(
                             "11".to_owned(),
@@ -8995,7 +7319,7 @@ mod tests {
                         presence_last_update_id: Some(1),
                         server_timestamp: Some(ts),
                     },
-                },
+                }),
             )
         };
         assert!(m.host.handle_event(make_presence(1_700_000_000.0)));
@@ -9036,14 +7360,16 @@ mod tests {
             .view
             .active_draft_key()
             .unwrap_or_else(|| panic!("no Draft to write in"));
-        m.host.view.pending_actions = vec![
+        for action in [
             UiAction::RemoveAccount(a.clone()),
             UiAction::SelectAccount(a),
             UiAction::EditDraft {
                 key,
                 text: zmodel::DraftText("stale".to_owned()),
             },
-        ];
+        ] {
+            m.host.view.push_action(action);
+        }
         m.host.poll_once();
         assert!(
             m.host
@@ -9055,13 +7381,15 @@ mod tests {
         let mut m2 = media_host()?;
         let (a2, b2) = (m2.a.clone(), m2.b.clone());
         let conv = ConversationKey::channel_topic(ChannelId(5), "images");
-        m2.host.view.pending_actions = vec![
+        for action in [
             UiAction::RemoveAccount(a2),
             UiAction::OpenCrossOrgConversation {
                 account: b2.clone(),
                 conversation: conv.clone(),
             },
-        ];
+        ] {
+            m2.host.view.push_action(action);
+        }
         m2.host.poll_once();
         assert_eq!(m2.host.app_state.active_account, Some(b2.clone()));
         assert_eq!(
@@ -9075,7 +7403,7 @@ mod tests {
     }
 
     #[test]
-    fn queued_narrow_marks_roll_back_if_supervisor_drops_mid_queue()
+    fn narrow_marks_roll_back_immediately_when_supervisor_is_absent()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut m = media_host()?;
         let a = m.a.clone();
@@ -9087,22 +7415,22 @@ mod tests {
                 "t",
             );
         }
-        for channel in [5, 6, 7] {
+        m.host
+            .reduce_and_run(ModelInput::Ui(UiAction::MarkChannelRead(ChannelId(5))));
+        m.res(&a).supervisor = None;
+        for channel in [6, 7] {
             let action = UiAction::MarkChannelRead(ChannelId(channel));
             m.host.reduce_and_run(ModelInput::Ui(action));
         }
-        assert_eq!(m.res(&a).narrow_flags.len(), 3);
-        m.res(&a).supervisor = None;
         m.host.on_signal(
-            a.clone(),
-            SyncSignal::FlagsUpdated {
-                message_ids: Vec::new(),
+            a,
+            SyncSignal::Response(AccountResponse::FlagsUpdated {
+                message_ids: vec![MessageId(11)],
                 op: FlagOp::Add,
                 flag: "read".to_owned(),
                 result: Ok(()),
-            },
+            }),
         );
-        assert!(m.res(&a).narrow_flags.is_empty());
         assert_eq!(
             m.host.app_state.accounts[0].unread.unread_message_ids(),
             [MessageId(12), MessageId(13)]

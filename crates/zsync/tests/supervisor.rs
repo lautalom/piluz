@@ -12,7 +12,9 @@ use zapi::{
 use zmock::{
     FEATURE_LEVEL_8_0, FEATURE_LEVEL_9_0, FEATURE_LEVEL_13_5, Fault, MockConfig, MockServer,
 };
-use zmodel::{AccountId, ChannelId, ConversationKey};
+use zmodel::{
+    AccountId, AccountRequest, AccountResponse, ChannelId, ConversationKey, MessageId, TopicSummary,
+};
 use zsync::{
     AccountSupervisor, ConnectionState, MediaFetchError, MediaFetchErrorKind, SyncCommand,
     SyncConfig, SyncSignal,
@@ -129,29 +131,30 @@ async fn concurrent_fetches_do_not_restart_the_long_poll(feature_level: u32) -> 
     let poll_started = Instant::now();
 
     let conversation = ConversationKey::channel_topic(ChannelId(CANNED_CHANNEL), "welcome");
-    sup.send(SyncCommand::FetchHistory {
+    sup.send(SyncCommand::Request(AccountRequest::FetchHistory {
         conversation: conversation.clone(),
         query: GetMessagesQuery::newest(vec![NarrowTerm::channel(CANNED_CHANNEL)], 50),
-    })?;
-    sup.send(SyncCommand::FetchChannelTopics {
+    }))?;
+    sup.send(SyncCommand::Request(AccountRequest::FetchChannelTopics {
         channel_id: ChannelId(CANNED_CHANNEL),
         allow_empty_topic_name: feature_level >= 334,
-    })?;
+    }))?;
 
     let mut history = None;
     let mut topics = None;
     while history.is_none() || topics.is_none() {
         next_matching(&mut rx, |signal| {
             match signal {
-                SyncSignal::HistoryLoaded {
+                SyncSignal::Response(AccountResponse::HistoryLoaded {
                     conversation: c,
                     before_id: None,
-                    response,
-                } => history = Some((c, response)),
-                SyncSignal::TopicsLoaded {
+                    messages,
+                    ..
+                }) => history = Some((c, messages)),
+                SyncSignal::Response(AccountResponse::TopicsLoaded {
                     channel_id,
                     topics: t,
-                } => {
+                }) => {
                     topics = Some((channel_id, t));
                 }
                 SyncSignal::Event(e) => panic!("long-poll answered early with {e:?}"),
@@ -167,11 +170,11 @@ async fn concurrent_fetches_do_not_restart_the_long_poll(feature_level: u32) -> 
         elapsed < Duration::from_millis(1500),
         "fetches took {elapsed:?}, as long as the long-poll"
     );
-    let Some((c, response)) = history else {
+    let Some((c, messages)) = history else {
         return Err("no history".into());
     };
     assert_eq!(c, conversation);
-    let ids: Vec<u64> = response.messages.iter().map(|m| m.id).collect();
+    let ids: Vec<u64> = messages.iter().map(|m| m.id).collect();
     assert_eq!(ids, [100, 101, 102]);
     let Some((channel_id, topics)) = topics else {
         return Err("no topics".into());
@@ -179,9 +182,9 @@ async fn concurrent_fetches_do_not_restart_the_long_poll(feature_level: u32) -> 
     assert_eq!(channel_id, ChannelId(CANNED_CHANNEL));
     assert_eq!(
         topics,
-        vec![zapi::ChannelTopicDto {
+        vec![TopicSummary {
             name: "welcome".to_owned(),
-            max_id: 102
+            max_message_id: MessageId(102)
         }]
     );
     // Only the two fetches reached the server: the waiting GET /events was not re-issued.
@@ -415,10 +418,10 @@ async fn shutdown_does_not_wait_for_a_hung_fetch() -> TestResult {
     let (s, sup, mut rx) = start(MockConfig::new(FEATURE_LEVEL_13_5)).await?;
     registered(&mut rx).await?;
     s.push_fault_for("/api/v1/messages", Fault::Delay(Duration::from_secs(30)));
-    sup.send(SyncCommand::FetchHistory {
+    sup.send(SyncCommand::Request(AccountRequest::FetchHistory {
         conversation: ConversationKey::channel_topic(ChannelId(CANNED_CHANNEL), "welcome"),
         query: GetMessagesQuery::newest(vec![], 10),
-    })?;
+    }))?;
     tokio::time::sleep(Duration::from_millis(100)).await;
     let started = Instant::now();
     tokio::time::timeout(WAIT, sup.shutdown()).await?;

@@ -29,18 +29,16 @@ use tokio::sync::mpsc;
 use tokio::task::{self, JoinError, JoinHandle, JoinSet};
 use tokio::time::Instant;
 use zapi::{
-    Anchor, ApiError, ChannelTopicDto, FlagOp, FlagsForNarrowRequest, GetMessagesQuery,
-    GetMessagesResponse, IDEMPOTENCY_KEY_FEATURE_LEVEL, IDEMPOTENCY_KEY_IN_USE,
-    PresenceStatusParam, RawEvent, ReactionRequest, RegisterRequest, RegisterResponse,
-    SendMessageRequest, TypingRequest, UpdateMessageRequest, UpdatePresenceRequest,
+    Anchor, ApiError, FlagsForNarrowRequest, IDEMPOTENCY_KEY_FEATURE_LEVEL, IDEMPOTENCY_KEY_IN_USE,
+    PresenceStatusParam, RawEvent, RegisterRequest, RegisterResponse, UpdatePresenceRequest,
     UpdatePresenceResponse, ZulipClient, ZulipEvent, ZulipEventEnvelope,
 };
 use zmodel::{
-    AccountId, ActiveView, AllOrgSearch, ChannelId, ConversationKey, DraftKey, MessageId,
-    SendFailure, SentLookup, VisibilityPolicy,
+    AccountId, AccountRequest, AccountResponse, AvatarError, DraftKey, MessageId, SendFailure,
+    TopicSummary, history_before_id,
 };
 
-pub use zmodel::ConnectionState;
+pub use zmodel::{AccountRequest as SyncRequest, AccountResponse as SyncResponse, ConnectionState};
 
 /// How long shutdown waits for `DELETE /events` before giving up on it.
 const DELETE_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -155,73 +153,14 @@ impl Default for SyncConfig {
 /// the length of the message.
 #[derive(Clone, PartialEq)]
 pub enum SyncCommand {
-    /// `GET /messages` for a Conversation. Reports [`SyncSignal::HistoryLoaded`] or
-    /// [`SyncSignal::HistoryFailed`].
-    FetchHistory {
-        conversation: ConversationKey,
-        query: GetMessagesQuery,
-    },
-    /// `GET /messages` for a feed view such as the Combined Feed, Starred, Mentions, or a
-    /// search. Reports [`SyncSignal::FeedLoaded`] or [`SyncSignal::FeedFailed`] with the same
-    /// `view` and `generation`, so the caller can tell an answer to an earlier request for the
-    /// view from the answer to the latest one.
-    FetchFeed {
-        view: ActiveView,
-        generation: u64,
-        query: GetMessagesQuery,
-    },
-    /// `GET /messages` for the newest Direct Messages of every Conversation. Reports
-    /// [`SyncSignal::RecentDmsLoaded`] or [`SyncSignal::RecentDmsFailed`].
-    FetchRecentDms { query: GetMessagesQuery },
-    /// `GET /messages` for a search of all Organizations, which can be in the view of another
-    /// Account. Reports [`SyncSignal::AllOrgSearchFetched`] or
-    /// [`SyncSignal::AllOrgSearchFetchFailed`] with the same `search`.
-    FetchAllOrgSearch {
-        search: AllOrgSearch,
-        request: GetMessagesQuery,
-    },
-    /// `GET /users/me/{channel_id}/topics`. Reports [`SyncSignal::TopicsLoaded`] or
-    /// [`SyncSignal::TopicsFailed`]. Set `allow_empty_topic_name` only for servers at FL 334 or
-    /// later.
-    FetchChannelTopics {
-        channel_id: ChannelId,
-        allow_empty_topic_name: bool,
-    },
+    /// One per-Account RPC request. Reports [`SyncSignal::Response`] (except fire-and-forget
+    /// `SetTyping`, which only logs failures).
+    Request(AccountRequest),
     /// Downloads `/user_uploads/...` or `/user_avatars/...` with the Account's credentials.
     FetchMedia { url: String },
     /// Downloads an absolute media URL, such as a custom emoji on a CDN, without the Account's
     /// credentials. Reports [`SyncSignal::MediaFetched`].
     FetchPublicMedia { url: String },
-    /// `POST /messages`. Reports [`SyncSignal::SendFinished`] with the request's `local_id`. The
-    /// supervisor fills in the `queue_id`, so that the message's event names the `local_id`, and
-    /// drops the `idempotency_key` for a server that does not honour it.
-    Send { request: SendMessageRequest },
-    /// Looks for a message that may have been sent. Reports [`SyncSignal::SentLookedUp`].
-    FindSent { lookup: SentLookup },
-    /// `POST /messages` for text that is in no Draft, such as a reply typed into a notification.
-    /// Reports [`SyncSignal::ReplyFinished`] with the same `conversation`. A separate command,
-    /// because a [`SyncCommand::Send`] belongs to an outbox entry and a reply has none.
-    SendReply {
-        conversation: ConversationKey,
-        request: SendMessageRequest,
-    },
-    /// `GET /messages/{id}` for the Markdown source. Reports
-    /// [`SyncSignal::RawMessageLoaded`].
-    FetchRawMessage { message_id: MessageId },
-    /// `PATCH /messages/{id}`. Reports [`SyncSignal::EditMessageFinished`].
-    EditMessage {
-        message_id: MessageId,
-        request: UpdateMessageRequest,
-    },
-    /// `DELETE /messages/{id}`. Reports [`SyncSignal::DeleteMessageFinished`].
-    DeleteMessage { message_id: MessageId },
-    /// Adds the reaction when `add` is true and removes it otherwise. Reports
-    /// [`SyncSignal::ReactionFinished`].
-    ToggleReaction {
-        message_id: MessageId,
-        add: bool,
-        request: ReactionRequest,
-    },
     /// `POST /user_uploads`. Reports [`SyncSignal::FileUploaded`] with the same `key` and
     /// `filename`.
     UploadFile {
@@ -230,55 +169,8 @@ pub enum SyncCommand {
         bytes: Vec<u8>,
     },
     /// `POST /users/me/avatar`: makes `bytes` the user's profile picture. Reports
-    /// [`SyncSignal::AvatarUpdated`].
+    /// [`SyncSignal::Response`] (`AccountResponse::AvatarUpdated`).
     UploadAvatar { filename: String, bytes: Vec<u8> },
-    /// `DELETE /users/me/avatar`: removes the picture the user uploaded. Reports
-    /// [`SyncSignal::AvatarUpdated`].
-    ResetAvatar,
-    /// `POST /typing`. Reports nothing; a failure is only logged.
-    SetTyping { request: TypingRequest },
-    /// `POST /messages/flags`. Reports [`SyncSignal::FlagsUpdated`].
-    MarkFlags {
-        message_ids: Vec<MessageId>,
-        op: FlagOp,
-        flag: String,
-    },
-    /// `POST /messages/flags/narrow`, repeated for up to 20 pages while the server reports
-    /// more matching messages after the last one it processed. Pages after the first start
-    /// just after that message. Reports one [`SyncSignal::FlagsUpdated`].
-    MarkFlagsForNarrow { request: FlagsForNarrowRequest },
-    /// `POST /user_topics`. Reports [`SyncSignal::UserTopicUpdated`] with the same
-    /// `previous_policy`, which is what the caller goes back to when the server refuses.
-    UpdateUserTopic {
-        channel_id: ChannelId,
-        topic: String,
-        policy: VisibilityPolicy,
-        previous_policy: VisibilityPolicy,
-    },
-    /// `POST /users/me/subscriptions` for the Channel called `name`. Reports
-    /// [`SyncSignal::ChannelSubscriptionFinished`] with `subscribed: true`.
-    SubscribeChannel { channel_id: ChannelId, name: String },
-    /// `DELETE /users/me/subscriptions` for the Channel called `name`. Reports
-    /// [`SyncSignal::ChannelSubscriptionFinished`] with `subscribed: false`.
-    UnsubscribeChannel { channel_id: ChannelId, name: String },
-    /// `POST /users/me/subscriptions/properties`. Reports [`SyncSignal::ChannelMuteUpdated`] with
-    /// the same `previous_muted`, which is what the caller goes back to when the server refuses.
-    SetChannelMuted {
-        channel_id: ChannelId,
-        muted: bool,
-        previous_muted: bool,
-    },
-    /// `POST /submessage` for a poll or todo widget; `content` is a JSON string. Reports
-    /// [`SyncSignal::SubmessagePosted`].
-    PostSubmessage {
-        message_id: MessageId,
-        msg_type: String,
-        content: String,
-    },
-    CreateReminder {
-        message_id: MessageId,
-        deliver_at: i64,
-    },
     /// The user interacted with the app just now, so the next presence reports say `active`. Sends
     /// no request of its own and reports nothing.
     ReportActivity,
@@ -326,60 +218,12 @@ fn redacted_len_result(result: &Result<String, String>) -> Result<usize, &str> {
 impl fmt::Debug for SyncCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::FetchHistory {
-                conversation,
-                query,
-            } => zsync_dbg_struct!(f, FetchHistory, exhaustive, conversation, query),
-            Self::FetchFeed {
-                view,
-                generation,
-                query,
-            } => {
-                zsync_dbg_struct!(f, FetchFeed, non_exhaustive, view, generation, query => "anchor": &query.anchor, query => "num_before": &query.num_before, query => "num_after": &query.num_after, query => "narrow_len": query.narrow.len())
-            }
-            Self::FetchAllOrgSearch { search, request } => {
-                zsync_dbg_struct!(f, FetchAllOrgSearch, non_exhaustive, search, request => "anchor": &request.anchor, request => "num_before": &request.num_before, request => "num_after": &request.num_after, request => "narrow_len": request.narrow.len())
-            }
-            Self::FetchRecentDms { query } => {
-                zsync_dbg_struct!(f, FetchRecentDms, non_exhaustive, query => "anchor": &query.anchor, query => "num_before": &query.num_before, query => "num_after": &query.num_after, query => "narrow_len": query.narrow.len())
-            }
-            Self::FetchChannelTopics {
-                channel_id,
-                allow_empty_topic_name,
-            } => zsync_dbg_struct!(
-                f,
-                FetchChannelTopics,
-                exhaustive,
-                channel_id,
-                allow_empty_topic_name
-            ),
+            Self::Request(req) => f.debug_tuple("Request").field(req).finish(),
             Self::FetchMedia { url } => {
                 zsync_dbg_struct!(f, FetchMedia, non_exhaustive, url => "url_len": url.len())
             }
             Self::FetchPublicMedia { .. } => {
                 f.debug_struct("FetchPublicMedia").finish_non_exhaustive()
-            }
-            Self::Send { request } => zsync_dbg_struct!(f, Send, exhaustive, request),
-            Self::FindSent { lookup } => zsync_dbg_struct!(f, FindSent, exhaustive, lookup),
-            Self::SendReply { request, .. } => {
-                zsync_dbg_struct!(f, SendReply, non_exhaustive, request => "content_len": request.content.len())
-            }
-            Self::FetchRawMessage { message_id } => {
-                zsync_dbg_struct!(f, FetchRawMessage, exhaustive, message_id)
-            }
-            Self::EditMessage {
-                message_id,
-                request,
-            } => zsync_dbg_struct!(f, EditMessage, exhaustive, message_id, request),
-            Self::DeleteMessage { message_id } => {
-                zsync_dbg_struct!(f, DeleteMessage, exhaustive, message_id)
-            }
-            Self::ToggleReaction {
-                message_id,
-                add,
-                request,
-            } => {
-                zsync_dbg_struct!(f, ToggleReaction, non_exhaustive, message_id, add, request => "emoji_name": &request.emoji_name)
             }
             Self::UploadFile {
                 key,
@@ -391,57 +235,6 @@ impl fmt::Debug for SyncCommand {
             Self::UploadAvatar { filename, bytes } => {
                 zsync_dbg_struct!(f, UploadAvatar, exhaustive, filename => "filename_len": filename.len(), bytes => "bytes_len": bytes.len())
             }
-            Self::ResetAvatar => f.write_str("ResetAvatar"),
-            Self::SetTyping { request } => {
-                zsync_dbg_struct!(f, SetTyping, non_exhaustive, request => "op": &request.op)
-            }
-            Self::MarkFlags {
-                message_ids,
-                op,
-                flag,
-            } => {
-                zsync_dbg_struct!(f, MarkFlags, exhaustive, message_ids => "messages": message_ids.len(), op, flag)
-            }
-            Self::MarkFlagsForNarrow { request } => {
-                zsync_dbg_struct!(f, MarkFlagsForNarrow, non_exhaustive, request => "anchor": &request.anchor, request => "num_before": &request.num_before, request => "num_after": &request.num_after, request => "narrow_len": request.narrow.len(), request => "op": &request.op, request => "flag": &request.flag)
-            }
-            Self::UpdateUserTopic {
-                channel_id,
-                topic,
-                policy,
-                previous_policy,
-            } => {
-                zsync_dbg_struct!(f, UpdateUserTopic, exhaustive, channel_id, topic => "topic_len": topic.len(), policy, previous_policy)
-            }
-            Self::SubscribeChannel { channel_id, name } => {
-                zsync_dbg_struct!(f, SubscribeChannel, exhaustive, channel_id, name => "name_len": name.len())
-            }
-            Self::UnsubscribeChannel { channel_id, name } => {
-                zsync_dbg_struct!(f, UnsubscribeChannel, exhaustive, channel_id, name => "name_len": name.len())
-            }
-            Self::SetChannelMuted {
-                channel_id,
-                muted,
-                previous_muted,
-            } => zsync_dbg_struct!(
-                f,
-                SetChannelMuted,
-                exhaustive,
-                channel_id,
-                muted,
-                previous_muted
-            ),
-            Self::PostSubmessage {
-                message_id,
-                msg_type,
-                content,
-            } => {
-                zsync_dbg_struct!(f, PostSubmessage, exhaustive, message_id, msg_type, content => "content_len": content.len())
-            }
-            Self::CreateReminder {
-                message_id,
-                deliver_at,
-            } => zsync_dbg_struct!(f, CreateReminder, exhaustive, message_id, deliver_at),
             Self::ReportActivity => f.write_str("ReportActivity"),
             Self::Shutdown => f.write_str("Shutdown"),
         }
@@ -503,29 +296,10 @@ impl From<&ApiError> for MediaFetchError {
     }
 }
 
-/// Prints a Conversation's IDs and the length of its Topic name.
-struct ConversationIds<'a>(&'a ConversationKey);
-
-impl fmt::Debug for ConversationIds<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            ConversationKey::ChannelTopic { channel_id, topic } => f
-                .debug_struct("ChannelTopic")
-                .field("channel_id", channel_id)
-                .field("topic_len", &topic.len())
-                .finish(),
-            ConversationKey::DirectMessage(users) => {
-                f.debug_tuple("DirectMessage").field(users).finish()
-            }
-        }
-    }
-}
-
 /// Reports from a supervisor, tagged with the Account on the shared channel.
 ///
 /// `Debug` prints sizes and IDs only: no media or upload URLs, no bytes, no filenames, no message
-/// content, no search queries, and no keys of a presence answer. `HistoryLoaded`, the failed-fetch
-/// signals, and `UserTopicUpdated` also leave out the Topic name. Every error text comes from
+/// content, no search queries, and no keys of a presence answer. Every error text comes from
 /// [`safe_write_error`] or is fixed.
 #[derive(Clone, PartialEq)]
 // `Event` (about 360 bytes) is the largest variant and also the most frequent one, so
@@ -545,101 +319,17 @@ pub enum SyncSignal {
         planned_replacement: bool,
     },
     Event(ZulipEventEnvelope),
-    /// The result of [`SyncCommand::FetchHistory`] for `conversation`. `before_id` is the
-    /// message the query was anchored at: `Some` for an older page, `None` for the newest one.
-    HistoryLoaded {
-        conversation: ConversationKey,
-        before_id: Option<MessageId>,
-        response: GetMessagesResponse,
-    },
-    /// A [`SyncCommand::FetchHistory`] for `conversation` failed. `before_id` is as in
-    /// `HistoryLoaded`.
-    HistoryFailed {
-        conversation: ConversationKey,
-        before_id: Option<MessageId>,
-        error: String,
-    },
-    /// The result of [`SyncCommand::FetchFeed`] for `view`.
-    FeedLoaded {
-        view: ActiveView,
-        generation: u64,
-        response: GetMessagesResponse,
-    },
-    /// A [`SyncCommand::FetchFeed`] for `view` failed.
-    FeedFailed {
-        view: ActiveView,
-        generation: u64,
-        error: String,
-    },
-    /// The result of [`SyncCommand::FetchRecentDms`].
-    RecentDmsLoaded {
-        response: GetMessagesResponse,
-    },
-    /// A [`SyncCommand::FetchRecentDms`] failed.
-    RecentDmsFailed {
-        error: String,
-    },
-    /// The result of [`SyncCommand::FetchAllOrgSearch`] for `search`.
-    AllOrgSearchFetched {
-        search: AllOrgSearch,
-        response: GetMessagesResponse,
-    },
-    /// A [`SyncCommand::FetchAllOrgSearch`] for `search` failed.
-    AllOrgSearchFetchFailed {
-        search: AllOrgSearch,
-        error: String,
-    },
+    /// The answer to a [`SyncCommand::Request`] (or [`SyncCommand::UploadAvatar`]).
+    Response(AccountResponse),
     /// The answer to a periodic presence report: who was seen since the previous one, or everyone
     /// the server knows of after a registration without `presences`.
     PresenceUpdated {
         response: UpdatePresenceResponse,
     },
-    TopicsLoaded {
-        channel_id: ChannelId,
-        topics: Vec<ChannelTopicDto>,
-    },
-    /// A [`SyncCommand::FetchChannelTopics`] for `channel_id` failed.
-    TopicsFailed {
-        channel_id: ChannelId,
-        error: String,
-    },
     /// The result of [`SyncCommand::FetchMedia`] or [`SyncCommand::FetchPublicMedia`].
     MediaFetched {
         url: String,
         result: Result<Vec<u8>, MediaFetchError>,
-    },
-    /// The result of [`SyncCommand::Send`]: the new message's ID.
-    SendFinished {
-        local_id: String,
-        result: Result<MessageId, SendFailure>,
-    },
-    /// The result of [`SyncCommand::FindSent`]: the ID of the message, or `None` if it is not
-    /// there.
-    SentLookedUp {
-        local_id: String,
-        result: Result<Option<MessageId>, String>,
-    },
-    /// The result of [`SyncCommand::SendReply`]: the new message's ID.
-    ReplyFinished {
-        conversation: ConversationKey,
-        result: Result<MessageId, String>,
-    },
-    /// The result of [`SyncCommand::FetchRawMessage`]: the message's Markdown source.
-    RawMessageLoaded {
-        message_id: MessageId,
-        result: Result<String, String>,
-    },
-    EditMessageFinished {
-        message_id: MessageId,
-        result: Result<(), String>,
-    },
-    DeleteMessageFinished {
-        message_id: MessageId,
-        result: Result<(), String>,
-    },
-    ReactionFinished {
-        message_id: MessageId,
-        result: Result<(), String>,
     },
     /// The result of [`SyncCommand::UploadFile`]: the upload's URL, usually relative to the
     /// realm. `filename` is the one given in the command; the error text never holds it.
@@ -647,48 +337,6 @@ pub enum SyncSignal {
         key: DraftKey,
         filename: String,
         result: Result<String, String>,
-    },
-    /// The result of [`SyncCommand::UploadAvatar`] or [`SyncCommand::ResetAvatar`]: the URL of the
-    /// user's profile picture from now on, usually relative to the realm.
-    AvatarUpdated {
-        result: Result<Option<String>, String>,
-    },
-    /// The result of [`SyncCommand::MarkFlags`] or [`SyncCommand::MarkFlagsForNarrow`].
-    /// `message_ids` is empty for the latter, whose messages only the server knows.
-    FlagsUpdated {
-        message_ids: Vec<MessageId>,
-        op: FlagOp,
-        flag: String,
-        result: Result<(), String>,
-    },
-    /// The result of [`SyncCommand::UpdateUserTopic`].
-    UserTopicUpdated {
-        channel_id: ChannelId,
-        topic: String,
-        previous_policy: VisibilityPolicy,
-        result: Result<(), String>,
-    },
-    /// The result of [`SyncCommand::SubscribeChannel`] or [`SyncCommand::UnsubscribeChannel`];
-    /// `subscribed` tells which. The change itself arrives as a `subscription` event.
-    ChannelSubscriptionFinished {
-        channel_id: ChannelId,
-        subscribed: bool,
-        result: Result<(), String>,
-    },
-    /// The result of [`SyncCommand::SetChannelMuted`].
-    ChannelMuteUpdated {
-        channel_id: ChannelId,
-        previous_muted: bool,
-        result: Result<(), String>,
-    },
-    /// The result of [`SyncCommand::PostSubmessage`].
-    SubmessagePosted {
-        message_id: MessageId,
-        result: Result<(), String>,
-    },
-    ReminderCreated {
-        deliver_at: i64,
-        result: Result<(), String>,
     },
     /// The queue was garbage-collected, or is being replaced after a server restart. A new
     /// `Registered` follows once re-registration succeeds, and state derived from the old queue
@@ -717,85 +365,12 @@ impl fmt::Debug for SyncSignal {
                 zsync_dbg_struct!(f, Registered, non_exhaustive, response => "zulip_feature_level": &response.zulip_feature_level, response => "last_event_id": &response.last_event_id, planned_replacement)
             }
             Self::Event(e) => f.debug_tuple("Event").field(e).finish(),
-            Self::HistoryLoaded {
-                conversation,
-                before_id,
-                response,
-            } => {
-                zsync_dbg_struct!(f, HistoryLoaded, exhaustive, conversation => ConversationIds(conversation), before_id, response => "messages": response.messages.len(), response => "found_oldest": &response.found_oldest, response => "found_newest": &response.found_newest)
-            }
-            Self::HistoryFailed {
-                conversation,
-                before_id,
-                error,
-            } => {
-                zsync_dbg_struct!(f, HistoryFailed, exhaustive, conversation => ConversationIds(conversation), before_id, error)
-            }
-            Self::FeedFailed {
-                view,
-                generation,
-                error,
-            } => {
-                let mut out = f.debug_struct("FeedFailed");
-                match view {
-                    ActiveView::Conversation(conv) => out.field("view", &ConversationIds(conv)),
-                    other => out.field("view", other),
-                };
-                out.field("generation", generation)
-                    .field("error", error)
-                    .finish()
-            }
-            Self::TopicsFailed { channel_id, error } => {
-                zsync_dbg_struct!(f, TopicsFailed, exhaustive, channel_id, error)
-            }
-            Self::FeedLoaded {
-                view,
-                generation,
-                response,
-            } => {
-                zsync_dbg_struct!(f, FeedLoaded, exhaustive, view, generation, response => "messages": response.messages.len(), response => "found_oldest": &response.found_oldest, response => "found_newest": &response.found_newest)
-            }
-            Self::RecentDmsLoaded { response } => {
-                zsync_dbg_struct!(f, RecentDmsLoaded, exhaustive, response => "messages": response.messages.len(), response => "found_oldest": &response.found_oldest, response => "found_newest": &response.found_newest)
-            }
-            Self::RecentDmsFailed { error } => {
-                zsync_dbg_struct!(f, RecentDmsFailed, exhaustive, error)
-            }
-            Self::AllOrgSearchFetched { search, response } => {
-                zsync_dbg_struct!(f, AllOrgSearchFetched, exhaustive, search, response => "messages": response.messages.len(), response => "found_oldest": &response.found_oldest, response => "found_newest": &response.found_newest)
-            }
-            Self::AllOrgSearchFetchFailed { search, error } => {
-                zsync_dbg_struct!(f, AllOrgSearchFetchFailed, exhaustive, search, error)
-            }
+            Self::Response(resp) => f.debug_tuple("Response").field(resp).finish(),
             Self::PresenceUpdated { response } => {
                 zsync_dbg_struct!(f, PresenceUpdated, exhaustive, response => "presences": response.presences.len(), response => "presence_last_update_id": &response.presence_last_update_id, response => "server_timestamp": &response.server_timestamp)
             }
-            Self::TopicsLoaded { channel_id, topics } => {
-                zsync_dbg_struct!(f, TopicsLoaded, exhaustive, channel_id, topics => "topics": topics.len())
-            }
             Self::MediaFetched { url, result } => {
                 zsync_dbg_struct!(f, MediaFetched, exhaustive, url => "url_len": url.len(), result => "result_bytes": result.as_ref().map(Vec::len))
-            }
-            Self::SendFinished { local_id, result } => {
-                zsync_dbg_struct!(f, SendFinished, exhaustive, local_id, result)
-            }
-            Self::SentLookedUp { local_id, result } => {
-                zsync_dbg_struct!(f, SentLookedUp, exhaustive, local_id, result)
-            }
-            Self::ReplyFinished { result, .. } => {
-                zsync_dbg_struct!(f, ReplyFinished, non_exhaustive, result)
-            }
-            Self::RawMessageLoaded { message_id, result } => {
-                zsync_dbg_struct!(f, RawMessageLoaded, exhaustive, message_id, result => "raw_content_len": redacted_len_result(result))
-            }
-            Self::EditMessageFinished { message_id, result } => {
-                zsync_dbg_struct!(f, EditMessageFinished, exhaustive, message_id, result)
-            }
-            Self::DeleteMessageFinished { message_id, result } => {
-                zsync_dbg_struct!(f, DeleteMessageFinished, exhaustive, message_id, result)
-            }
-            Self::ReactionFinished { message_id, result } => {
-                zsync_dbg_struct!(f, ReactionFinished, exhaustive, message_id, result)
             }
             Self::FileUploaded {
                 key,
@@ -803,55 +378,6 @@ impl fmt::Debug for SyncSignal {
                 result,
             } => {
                 zsync_dbg_struct!(f, FileUploaded, exhaustive, key, filename => "filename_len": filename.len(), result => "url_len": redacted_len_result(result))
-            }
-            Self::AvatarUpdated { result } => {
-                zsync_dbg_struct!(f, AvatarUpdated, exhaustive, result => "has_avatar": result.as_ref().map(Option::is_some))
-            }
-            Self::FlagsUpdated {
-                message_ids,
-                op,
-                flag,
-                result,
-            } => {
-                zsync_dbg_struct!(f, FlagsUpdated, exhaustive, message_ids => "messages": message_ids.len(), op, flag, result)
-            }
-            Self::UserTopicUpdated {
-                channel_id,
-                topic,
-                previous_policy,
-                result,
-            } => {
-                zsync_dbg_struct!(f, UserTopicUpdated, exhaustive, channel_id, topic => "topic_len": topic.len(), previous_policy, result)
-            }
-            Self::ChannelSubscriptionFinished {
-                channel_id,
-                subscribed,
-                result,
-            } => zsync_dbg_struct!(
-                f,
-                ChannelSubscriptionFinished,
-                exhaustive,
-                channel_id,
-                subscribed,
-                result
-            ),
-            Self::ChannelMuteUpdated {
-                channel_id,
-                previous_muted,
-                result,
-            } => zsync_dbg_struct!(
-                f,
-                ChannelMuteUpdated,
-                exhaustive,
-                channel_id,
-                previous_muted,
-                result
-            ),
-            Self::SubmessagePosted { message_id, result } => {
-                zsync_dbg_struct!(f, SubmessagePosted, exhaustive, message_id, result)
-            }
-            Self::ReminderCreated { deliver_at, result } => {
-                zsync_dbg_struct!(f, ReminderCreated, exhaustive, deliver_at, result)
             }
             Self::QueueExpired => f.write_str("QueueExpired"),
             Self::Error(err) => f.debug_tuple("Error").field(err).finish(),
@@ -1335,163 +861,40 @@ struct Loop {
     unconfirmed_401s: u32,
 }
 
-/// The message a history query is anchored at, which is the oldest one loaded when it asks for an
-/// older page.
-fn before_id(query: &GetMessagesQuery) -> Option<MessageId> {
-    match query.anchor {
-        Anchor::Message(id) => Some(MessageId(id)),
-        _ => None,
-    }
-}
-
 /// The signal that reports `command` as failed with `error`, or `None` for the commands that
 /// report nothing.
 fn failure(command: &SyncCommand, error: &str) -> Option<SyncSignal> {
-    let err = || error.to_owned();
-    Some(match command {
-        SyncCommand::FetchHistory {
-            conversation,
-            query,
-        } => SyncSignal::HistoryFailed {
-            conversation: conversation.clone(),
-            before_id: before_id(query),
-            error: err(),
-        },
-        SyncCommand::FetchFeed {
-            view, generation, ..
-        } => SyncSignal::FeedFailed {
-            view: view.clone(),
-            generation: *generation,
-            error: err(),
-        },
-        SyncCommand::FetchRecentDms { .. } => SyncSignal::RecentDmsFailed { error: err() },
-        SyncCommand::FetchAllOrgSearch { search, .. } => SyncSignal::AllOrgSearchFetchFailed {
-            search: search.clone(),
-            error: err(),
-        },
-        SyncCommand::FetchChannelTopics { channel_id, .. } => SyncSignal::TopicsFailed {
-            channel_id: *channel_id,
-            error: err(),
-        },
+    match command {
+        SyncCommand::Request(req) => req
+            .into_failure(error.to_owned(), false)
+            .map(SyncSignal::Response),
         SyncCommand::FetchMedia { url } | SyncCommand::FetchPublicMedia { url } => {
-            SyncSignal::MediaFetched {
+            Some(SyncSignal::MediaFetched {
                 url: url.clone(),
                 result: Err(MediaFetchError::transient(error)),
-            }
+            })
         }
-        SyncCommand::Send { request } => SyncSignal::SendFinished {
-            local_id: request.local_id.clone().unwrap_or_default(),
-            result: Err(SendFailure::NotSent {
-                error: err(),
-                retry_after_secs: None,
-            }),
-        },
-        SyncCommand::FindSent { lookup } => SyncSignal::SentLookedUp {
-            local_id: lookup.local_id.clone(),
-            result: Err(err()),
-        },
-        SyncCommand::SendReply { conversation, .. } => SyncSignal::ReplyFinished {
-            conversation: conversation.clone(),
-            result: Err(err()),
-        },
-        SyncCommand::FetchRawMessage { message_id } => SyncSignal::RawMessageLoaded {
-            message_id: *message_id,
-            result: Err(err()),
-        },
-        SyncCommand::EditMessage { message_id, .. } => SyncSignal::EditMessageFinished {
-            message_id: *message_id,
-            result: Err(err()),
-        },
-        SyncCommand::DeleteMessage { message_id } => SyncSignal::DeleteMessageFinished {
-            message_id: *message_id,
-            result: Err(err()),
-        },
-        SyncCommand::ToggleReaction { message_id, .. } => SyncSignal::ReactionFinished {
-            message_id: *message_id,
-            result: Err(err()),
-        },
-        SyncCommand::UploadFile { key, filename, .. } => SyncSignal::FileUploaded {
+        SyncCommand::UploadFile { key, filename, .. } => Some(SyncSignal::FileUploaded {
             key: key.clone(),
             filename: filename.clone(),
-            result: Err(err()),
-        },
-        SyncCommand::UploadAvatar { .. } | SyncCommand::ResetAvatar => {
-            SyncSignal::AvatarUpdated { result: Err(err()) }
+            result: Err(error.to_owned()),
+        }),
+        SyncCommand::UploadAvatar { .. } => {
+            Some(SyncSignal::Response(AccountResponse::AvatarUpdated {
+                result: Err(AvatarError::Request(error.to_owned())),
+            }))
         }
-        SyncCommand::MarkFlags {
-            message_ids,
-            op,
-            flag,
-        } => SyncSignal::FlagsUpdated {
-            message_ids: message_ids.clone(),
-            op: *op,
-            flag: flag.clone(),
-            result: Err(err()),
-        },
-        SyncCommand::MarkFlagsForNarrow { request } => SyncSignal::FlagsUpdated {
-            message_ids: Vec::new(),
-            op: request.op,
-            flag: request.flag.clone(),
-            result: Err(err()),
-        },
-        SyncCommand::UpdateUserTopic {
-            channel_id,
-            topic,
-            previous_policy,
-            ..
-        } => SyncSignal::UserTopicUpdated {
-            channel_id: *channel_id,
-            topic: topic.clone(),
-            previous_policy: *previous_policy,
-            result: Err(err()),
-        },
-        SyncCommand::SubscribeChannel { channel_id, .. } => {
-            SyncSignal::ChannelSubscriptionFinished {
-                channel_id: *channel_id,
-                subscribed: true,
-                result: Err(err()),
-            }
-        }
-        SyncCommand::UnsubscribeChannel { channel_id, .. } => {
-            SyncSignal::ChannelSubscriptionFinished {
-                channel_id: *channel_id,
-                subscribed: false,
-                result: Err(err()),
-            }
-        }
-        SyncCommand::SetChannelMuted {
-            channel_id,
-            previous_muted,
-            ..
-        } => SyncSignal::ChannelMuteUpdated {
-            channel_id: *channel_id,
-            previous_muted: *previous_muted,
-            result: Err(err()),
-        },
-        SyncCommand::PostSubmessage { message_id, .. } => SyncSignal::SubmessagePosted {
-            message_id: *message_id,
-            result: Err(err()),
-        },
-        SyncCommand::CreateReminder { deliver_at, .. } => SyncSignal::ReminderCreated {
-            deliver_at: *deliver_at,
-            result: Err(err()),
-        },
-        SyncCommand::SetTyping { .. } | SyncCommand::ReportActivity | SyncCommand::Shutdown => {
-            return None;
-        }
-    })
+        SyncCommand::ReportActivity | SyncCommand::Shutdown => None,
+    }
 }
 
 /// [`failure`] for a `command` that was started and then stopped. A message can have reached the
 /// server by then.
 fn cut_off_while_running(command: &SyncCommand) -> Option<SyncSignal> {
     match command {
-        SyncCommand::Send { request } => Some(SyncSignal::SendFinished {
-            local_id: request.local_id.clone().unwrap_or_default(),
-            result: Err(SendFailure::Unknown {
-                error: CUT_OFF.to_owned(),
-            }),
-        }),
+        SyncCommand::Request(req) => req
+            .into_failure(CUT_OFF.to_owned(), true)
+            .map(SyncSignal::Response),
         _ => failure(command, CUT_OFF),
     }
 }
@@ -1540,89 +943,113 @@ async fn run_fetch(
     command: SyncCommand,
 ) -> Option<RateLimit> {
     let (signal, err) = match command {
-        SyncCommand::FetchHistory {
+        SyncCommand::Request(AccountRequest::FetchHistory {
             conversation,
             query,
-        } => match client.get_messages(&query).await {
+        }) => match client.get_messages(&query).await {
             Ok(response) => (
-                SyncSignal::HistoryLoaded {
+                SyncSignal::Response(AccountResponse::HistoryLoaded {
                     conversation,
-                    before_id: before_id(&query),
-                    response,
-                },
+                    before_id: history_before_id(&query),
+                    messages: response.messages,
+                    found_oldest: response.found_oldest,
+                    found_newest: response.found_newest,
+                }),
                 None,
             ),
             Err(err) => (
-                SyncSignal::HistoryFailed {
+                SyncSignal::Response(AccountResponse::HistoryFailed {
                     conversation,
-                    before_id: before_id(&query),
+                    before_id: history_before_id(&query),
                     error: safe_write_error(&err),
-                },
+                }),
                 Some(err),
             ),
         },
-        SyncCommand::FetchFeed {
+        SyncCommand::Request(AccountRequest::FetchFeed {
             view,
             generation,
             query,
-        } => match client.get_messages(&query).await {
+        }) => match client.get_messages(&query).await {
             Ok(response) => (
-                SyncSignal::FeedLoaded {
+                SyncSignal::Response(AccountResponse::FeedLoaded {
                     view,
                     generation,
-                    response,
-                },
+                    messages: response.messages,
+                    found_oldest: response.found_oldest,
+                    found_newest: response.found_newest,
+                }),
                 None,
             ),
             Err(err) => (
-                SyncSignal::FeedFailed {
+                SyncSignal::Response(AccountResponse::FeedFailed {
                     view,
                     generation,
                     error: safe_write_error(&err),
-                },
+                }),
                 Some(err),
             ),
         },
-        SyncCommand::FetchRecentDms { query } => match client.get_messages(&query).await {
-            Ok(response) => (SyncSignal::RecentDmsLoaded { response }, None),
-            Err(err) => (
-                SyncSignal::RecentDmsFailed {
-                    error: safe_write_error(&err),
-                },
-                Some(err),
-            ),
-        },
-        SyncCommand::FetchAllOrgSearch { search, request } => {
-            match client.get_messages(&request).await {
-                Ok(response) => (SyncSignal::AllOrgSearchFetched { search, response }, None),
+        SyncCommand::Request(AccountRequest::FetchRecentDms { query }) => {
+            match client.get_messages(&query).await {
+                Ok(response) => (
+                    SyncSignal::Response(AccountResponse::RecentDmsLoaded {
+                        messages: response.messages,
+                    }),
+                    None,
+                ),
                 Err(err) => (
-                    SyncSignal::AllOrgSearchFetchFailed {
-                        search,
+                    SyncSignal::Response(AccountResponse::RecentDmsFailed {
                         error: safe_write_error(&err),
-                    },
+                    }),
                     Some(err),
                 ),
             }
         }
-        SyncCommand::FetchChannelTopics {
+        SyncCommand::Request(AccountRequest::FetchAllOrgSearch { search, query }) => {
+            match client.get_messages(&query).await {
+                Ok(response) => (
+                    SyncSignal::Response(AccountResponse::AllOrgSearchFetched {
+                        search,
+                        messages: response.messages,
+                    }),
+                    None,
+                ),
+                Err(err) => (
+                    SyncSignal::Response(AccountResponse::AllOrgSearchFetchFailed {
+                        search,
+                        error: safe_write_error(&err),
+                    }),
+                    Some(err),
+                ),
+            }
+        }
+        SyncCommand::Request(AccountRequest::FetchChannelTopics {
             channel_id,
             allow_empty_topic_name,
-        } => match client
+        }) => match client
             .get_channel_topics(channel_id.0, allow_empty_topic_name)
             .await
         {
             Ok(resp) => (
-                SyncSignal::TopicsLoaded {
+                SyncSignal::Response(AccountResponse::TopicsLoaded {
                     channel_id,
-                    topics: resp.topics,
-                },
+                    topics: resp
+                        .topics
+                        .into_iter()
+                        .map(|t| TopicSummary {
+                            name: t.name,
+                            max_message_id: MessageId(t.max_id),
+                        })
+                        .collect(),
+                }),
                 None,
             ),
             Err(err) => (
-                SyncSignal::TopicsFailed {
+                SyncSignal::Response(AccountResponse::TopicsFailed {
                     channel_id,
                     error: safe_write_error(&err),
-                },
+                }),
                 Some(err),
             ),
         },
@@ -1702,78 +1129,6 @@ async fn run_write(
 ) -> Option<RateLimit> {
     let write_err = |err: ApiError| safe_write_error(&err);
     let signal = match command {
-        SyncCommand::Send { request } => {
-            let result = client
-                .send_message(&request)
-                .await
-                .map(|resp| MessageId(resp.id))
-                .map_err(|err| send_failure(&err));
-            SyncSignal::SendFinished {
-                local_id: request.local_id.unwrap_or_default(),
-                result,
-            }
-        }
-        SyncCommand::FindSent { lookup } => {
-            let result = client.get_messages(&lookup.query).await;
-            SyncSignal::SentLookedUp {
-                result: result.map_err(write_err).map(|page| {
-                    page.messages
-                        .iter()
-                        .find(|m| lookup.matches(MessageId(m.id), m.timestamp, &m.content))
-                        .map(|m| MessageId(m.id))
-                }),
-                local_id: lookup.local_id,
-            }
-        }
-        SyncCommand::SendReply {
-            conversation,
-            request,
-        } => {
-            let result = client
-                .send_message(&request)
-                .await
-                .map(|resp| MessageId(resp.id))
-                .map_err(write_err);
-            SyncSignal::ReplyFinished {
-                conversation,
-                result,
-            }
-        }
-        SyncCommand::FetchRawMessage { message_id } => {
-            let result = client
-                .get_raw_message(message_id.0)
-                .await
-                .map(|resp| resp.raw_content)
-                .map_err(write_err);
-            SyncSignal::RawMessageLoaded { message_id, result }
-        }
-        SyncCommand::EditMessage {
-            message_id,
-            request,
-        } => {
-            let result = client
-                .update_message(message_id.0, &request)
-                .await
-                .map_err(write_err);
-            SyncSignal::EditMessageFinished { message_id, result }
-        }
-        SyncCommand::DeleteMessage { message_id } => {
-            let result = client.delete_message(message_id.0).await.map_err(write_err);
-            SyncSignal::DeleteMessageFinished { message_id, result }
-        }
-        SyncCommand::ToggleReaction {
-            message_id,
-            add,
-            request,
-        } => {
-            let result = if add {
-                client.add_reaction(message_id.0, &request).await
-            } else {
-                client.remove_reaction(message_id.0, &request).await
-            }
-            .map_err(write_err);
-            SyncSignal::ReactionFinished { message_id, result }
-        }
         SyncCommand::UploadFile {
             key,
             filename,
@@ -1795,124 +1150,207 @@ async fn run_write(
                 .upload_avatar(&filename, bytes)
                 .await
                 .map(|resp| resp.avatar_url)
-                .map_err(write_err);
-            SyncSignal::AvatarUpdated { result }
+                .map_err(|err| AvatarError::Request(write_err(err)));
+            SyncSignal::Response(AccountResponse::AvatarUpdated { result })
         }
-        SyncCommand::ResetAvatar => {
-            let result = client
-                .delete_avatar()
-                .await
-                .map(|resp| resp.avatar_url)
-                .map_err(write_err);
-            SyncSignal::AvatarUpdated { result }
-        }
-        SyncCommand::SetTyping { request } => {
-            if let Err(err) = client.set_typing(&request).await {
-                tracing::debug!(error = %write_err(err), "typing notification failed");
+        SyncCommand::Request(req) => match req {
+            AccountRequest::SendMessage { request } => {
+                let result = client
+                    .send_message(&request)
+                    .await
+                    .map(|resp| MessageId(resp.id))
+                    .map_err(|err| send_failure(&err));
+                SyncSignal::Response(AccountResponse::SendFinished {
+                    local_id: request.local_id.unwrap_or_default(),
+                    result,
+                })
             }
-            return None;
-        }
-        SyncCommand::MarkFlags {
-            message_ids,
-            op,
-            flag,
-        } => {
-            let ids: Vec<u64> = message_ids.iter().map(|id| id.0).collect();
-            let result = client
-                .update_message_flags(&ids, op, &flag)
-                .await
+            AccountRequest::FindSent { lookup } => {
+                let result = client.get_messages(&lookup.query).await;
+                SyncSignal::Response(AccountResponse::SentLookedUp {
+                    result: result.map_err(write_err).map(|page| {
+                        page.messages
+                            .iter()
+                            .find(|m| lookup.matches(MessageId(m.id), m.timestamp, &m.content))
+                            .map(|m| MessageId(m.id))
+                    }),
+                    local_id: lookup.local_id,
+                })
+            }
+            AccountRequest::SendReply {
+                conversation,
+                request,
+            } => {
+                let result = client
+                    .send_message(&request)
+                    .await
+                    .map(|resp| MessageId(resp.id))
+                    .map_err(write_err);
+                SyncSignal::Response(AccountResponse::ReplyFinished {
+                    conversation,
+                    result,
+                })
+            }
+            AccountRequest::FetchRawMessage { message_id } => {
+                let result = client
+                    .get_raw_message(message_id.0)
+                    .await
+                    .map(|resp| resp.raw_content)
+                    .map_err(write_err);
+                SyncSignal::Response(AccountResponse::RawMessageLoaded { message_id, result })
+            }
+            AccountRequest::EditMessage {
+                message_id,
+                request,
+            } => {
+                let result = client
+                    .update_message(message_id.0, &request)
+                    .await
+                    .map_err(write_err);
+                SyncSignal::Response(AccountResponse::EditMessageFinished { message_id, result })
+            }
+            AccountRequest::DeleteMessage { message_id } => {
+                let result = client.delete_message(message_id.0).await.map_err(write_err);
+                SyncSignal::Response(AccountResponse::DeleteMessageFinished { message_id, result })
+            }
+            AccountRequest::ToggleReaction {
+                message_id,
+                add,
+                request,
+            } => {
+                let result = if add {
+                    client.add_reaction(message_id.0, &request).await
+                } else {
+                    client.remove_reaction(message_id.0, &request).await
+                }
                 .map_err(write_err);
-            SyncSignal::FlagsUpdated {
+                SyncSignal::Response(AccountResponse::ReactionFinished { message_id, result })
+            }
+            AccountRequest::ResetAvatar => {
+                let result = client
+                    .delete_avatar()
+                    .await
+                    .map(|resp| resp.avatar_url)
+                    .map_err(|err| AvatarError::Request(write_err(err)));
+                SyncSignal::Response(AccountResponse::AvatarUpdated { result })
+            }
+            AccountRequest::SetTyping { request } => {
+                if let Err(err) = client.set_typing(&request).await {
+                    tracing::debug!(error = %write_err(err), "typing notification failed");
+                }
+                return None;
+            }
+            AccountRequest::MarkFlags {
                 message_ids,
                 op,
                 flag,
-                result,
+            } => {
+                let ids: Vec<u64> = message_ids.iter().map(|id| id.0).collect();
+                let result = client
+                    .update_message_flags(&ids, op, &flag)
+                    .await
+                    .map_err(write_err);
+                SyncSignal::Response(AccountResponse::FlagsUpdated {
+                    message_ids,
+                    op,
+                    flag,
+                    result,
+                })
             }
-        }
-        SyncCommand::MarkFlagsForNarrow { request } => {
-            let op = request.op;
-            let flag = request.flag.clone();
-            let result = mark_flags_for_narrow(&client, request)
-                .await
-                .map_err(write_err);
-            SyncSignal::FlagsUpdated {
-                message_ids: Vec::new(),
-                op,
-                flag,
-                result,
+            AccountRequest::MarkFlagsForNarrow {
+                message_ids,
+                request,
+            } => {
+                let op = request.op;
+                let flag = request.flag.clone();
+                let result = mark_flags_for_narrow(&client, request)
+                    .await
+                    .map_err(write_err);
+                SyncSignal::Response(AccountResponse::FlagsUpdated {
+                    message_ids,
+                    op,
+                    flag,
+                    result,
+                })
             }
-        }
-        SyncCommand::UpdateUserTopic {
-            channel_id,
-            topic,
-            policy,
-            previous_policy,
-        } => {
-            let result = client
-                .update_user_topic(channel_id.0, &topic, policy.as_api())
-                .await
-                .map_err(write_err);
-            SyncSignal::UserTopicUpdated {
+            AccountRequest::UpdateUserTopic {
                 channel_id,
                 topic,
+                policy,
                 previous_policy,
-                result,
+            } => {
+                let result = client
+                    .update_user_topic(channel_id.0, &topic, policy.as_api())
+                    .await
+                    .map_err(write_err);
+                SyncSignal::Response(AccountResponse::TopicVisibilityUpdated {
+                    channel_id,
+                    topic,
+                    previous_policy,
+                    result,
+                })
             }
-        }
-        cmd @ (SyncCommand::SubscribeChannel { .. } | SyncCommand::UnsubscribeChannel { .. }) => {
-            let (channel_id, name, subscribed) = match cmd {
-                SyncCommand::SubscribeChannel { channel_id, name } => (channel_id, name, true),
-                SyncCommand::UnsubscribeChannel { channel_id, name } => (channel_id, name, false),
-                _ => return None,
-            };
-            let result = if subscribed {
-                client.subscribe_channel(&name).await
-            } else {
-                client.unsubscribe_channel(&name).await
-            }
-            .map_err(write_err);
-            SyncSignal::ChannelSubscriptionFinished {
-                channel_id,
-                subscribed,
-                result,
-            }
-        }
-        SyncCommand::SetChannelMuted {
-            channel_id,
-            muted,
-            previous_muted,
-        } => {
-            let result = client
-                .set_channel_muted(channel_id.0, muted)
-                .await
+            req @ (AccountRequest::SubscribeChannel { .. }
+            | AccountRequest::UnsubscribeChannel { .. }) => {
+                let (channel_id, name, subscribed) = match req {
+                    AccountRequest::SubscribeChannel { channel_id, name } => {
+                        (channel_id, name, true)
+                    }
+                    AccountRequest::UnsubscribeChannel { channel_id, name } => {
+                        (channel_id, name, false)
+                    }
+                    _ => return None,
+                };
+                let result = if subscribed {
+                    client.subscribe_channel(&name).await
+                } else {
+                    client.unsubscribe_channel(&name).await
+                }
                 .map_err(write_err);
-            SyncSignal::ChannelMuteUpdated {
+                SyncSignal::Response(AccountResponse::ChannelSubscriptionFinished {
+                    channel_id,
+                    subscribed,
+                    result,
+                })
+            }
+            AccountRequest::SetChannelMuted {
                 channel_id,
+                muted,
                 previous_muted,
-                result,
+            } => {
+                let result = client
+                    .set_channel_muted(channel_id.0, muted)
+                    .await
+                    .map_err(write_err);
+                SyncSignal::Response(AccountResponse::ChannelMuteUpdated {
+                    channel_id,
+                    previous_muted,
+                    result,
+                })
             }
-        }
-        SyncCommand::PostSubmessage {
-            message_id,
-            msg_type,
-            content,
-        } => {
-            let result = client
-                .post_submessage(message_id.0, &msg_type, &content)
-                .await
-                .map_err(write_err);
-            SyncSignal::SubmessagePosted { message_id, result }
-        }
-        SyncCommand::CreateReminder {
-            message_id,
-            deliver_at,
-        } => {
-            let result = client
-                .create_reminder(message_id.0, deliver_at)
-                .await
-                .map_err(write_err);
-            SyncSignal::ReminderCreated { deliver_at, result }
-        }
+            AccountRequest::PostSubmessage {
+                message_id,
+                msg_type,
+                content,
+            } => {
+                let result = client
+                    .post_submessage(message_id.0, &msg_type, &content)
+                    .await
+                    .map_err(write_err);
+                SyncSignal::Response(AccountResponse::SubmessagePosted { message_id, result })
+            }
+            AccountRequest::CreateReminder {
+                message_id,
+                deliver_at,
+            } => {
+                let result = client
+                    .create_reminder(message_id.0, deliver_at)
+                    .await
+                    .map_err(write_err);
+                SyncSignal::Response(AccountResponse::ReminderCreated { deliver_at, result })
+            }
+            _ => return None,
+        },
         _ => return None,
     };
     let _ = signals.send((account, signal));
@@ -2014,7 +1452,7 @@ impl Loop {
             )
         };
         let write = |mut command| {
-            if let SyncCommand::Send { request } = &mut command {
+            if let SyncCommand::Request(AccountRequest::SendMessage { request }) = &mut command {
                 request.queue_id.clone_from(&self.queue_id);
                 if self
                     .feature_level
@@ -2075,37 +1513,25 @@ impl Loop {
                 self.presence.note_activity();
                 return Flow::Continue;
             }
-            SyncCommand::FetchHistory { .. }
-            | SyncCommand::FetchFeed { .. }
-            | SyncCommand::FetchRecentDms { .. }
-            | SyncCommand::FetchAllOrgSearch { .. } => &mut self.pages,
             SyncCommand::FetchMedia { .. } | SyncCommand::FetchPublicMedia { .. } => {
                 &mut self.media
             }
-            SyncCommand::FetchChannelTopics { .. } => &mut self.topics,
-            SyncCommand::MarkFlags { flag, .. } if flag == "starred" => &mut self.star_writes,
-            SyncCommand::MarkFlagsForNarrow { request } if request.flag == "starred" => {
-                &mut self.star_writes
-            }
-            SyncCommand::Send { .. }
-            | SyncCommand::SendReply { .. }
-            | SyncCommand::FindSent { .. }
-            | SyncCommand::FetchRawMessage { .. }
-            | SyncCommand::EditMessage { .. }
-            | SyncCommand::DeleteMessage { .. }
-            | SyncCommand::ToggleReaction { .. }
-            | SyncCommand::UploadFile { .. }
-            | SyncCommand::UploadAvatar { .. }
-            | SyncCommand::ResetAvatar
-            | SyncCommand::SetTyping { .. }
-            | SyncCommand::MarkFlags { .. }
-            | SyncCommand::MarkFlagsForNarrow { .. }
-            | SyncCommand::PostSubmessage { .. }
-            | SyncCommand::CreateReminder { .. } => &mut self.writes,
-            SyncCommand::UpdateUserTopic { .. }
-            | SyncCommand::SubscribeChannel { .. }
-            | SyncCommand::UnsubscribeChannel { .. }
-            | SyncCommand::SetChannelMuted { .. } => &mut self.channel_writes,
+            SyncCommand::UploadFile { .. } | SyncCommand::UploadAvatar { .. } => &mut self.writes,
+            SyncCommand::Request(req) => match req {
+                AccountRequest::FetchChannelTopics { .. } => &mut self.topics,
+                r if r.is_read() => &mut self.pages,
+                AccountRequest::MarkFlags { flag, .. } if flag == "starred" => {
+                    &mut self.star_writes
+                }
+                AccountRequest::MarkFlagsForNarrow { request, .. } if request.flag == "starred" => {
+                    &mut self.star_writes
+                }
+                AccountRequest::UpdateUserTopic { .. }
+                | AccountRequest::SubscribeChannel { .. }
+                | AccountRequest::UnsubscribeChannel { .. }
+                | AccountRequest::SetChannelMuted { .. } => &mut self.channel_writes,
+                _ => &mut self.writes,
+            },
         };
         if lane.is_full() {
             tracing::warn!("too many pending requests; refusing a command");

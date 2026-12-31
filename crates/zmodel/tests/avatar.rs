@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use common::{BaseClient, test_account_id};
 use serde_json::{Value, json};
 use zmodel::{
-    AvatarError, AvatarUpdateState, ConnectionState, Effect, ModelInput, UiAction, UserId,
+    AccountRequest, AccountResponse, AvatarError, AvatarUpdateState, ConnectionState, Effect,
+    ModelInput, UiAction, UserId,
 };
 
 const ME: u64 = 10;
@@ -54,9 +55,11 @@ fn picked() -> PathBuf {
 }
 
 fn answer(client: &mut BaseClient, result: Result<Option<&str>, AvatarError>) {
-    let effects = client.run(ModelInput::AvatarUpdated {
+    let effects = client.run(ModelInput::Response {
         account: test_account_id(),
-        result: result.map(|url| url.map(str::to_owned)),
+        response: AccountResponse::AvatarUpdated {
+            result: result.map(|url| url.map(str::to_owned)),
+        },
     });
     assert!(effects.is_empty(), "{effects:?}");
 }
@@ -110,8 +113,9 @@ fn a_reset_needs_an_uploaded_picture_and_ends_with_none() {
     let mut client = client(json!(UPLOADED), json!({}));
     assert_eq!(
         client.run(ModelInput::Ui(UiAction::ResetAvatar)),
-        [Effect::ResetAvatar {
+        [Effect::Request {
             account: test_account_id(),
+            request: AccountRequest::ResetAvatar,
         }]
     );
     answer(&mut client, Ok(Some(GRAVATAR)));
@@ -124,7 +128,11 @@ fn a_reset_needs_an_uploaded_picture_and_ends_with_none() {
 fn a_failure_keeps_the_picture_and_the_next_change_clears_it() {
     let mut client = client(json!(UPLOADED), json!({}));
     client.run(ModelInput::Ui(upload()));
-    answer(&mut client, Err(AvatarError::TooLarge));
+    let effects = client.run(ModelInput::AvatarUpdated {
+        account: test_account_id(),
+        result: Err(AvatarError::TooLarge),
+    });
+    assert!(effects.is_empty(), "{effects:?}");
     assert_eq!(
         client.acct().avatar_update_state,
         AvatarUpdateState::Failed(AvatarError::TooLarge)
@@ -204,6 +212,10 @@ fn debug_output_names_no_file_and_no_url() {
         account: test_account_id(),
         result,
     };
+    let responded = |result| ModelInput::Response {
+        account: test_account_id(),
+        response: AccountResponse::AvatarUpdated { result },
+    };
     let mut client = client(json!(UPLOADED), json!({}));
     client.run(ModelInput::Ui(upload()));
     for text in [
@@ -218,6 +230,8 @@ fn debug_output_names_no_file_and_no_url() {
         ),
         format!("{:?}", updated(Ok(Some(UPLOADED.to_owned())))),
         format!("{:?}", updated(Err(AvatarError::Unreadable))),
+        format!("{:?}", responded(Ok(Some(UPLOADED.to_owned())))),
+        format!("{:?}", responded(Err(AvatarError::Unreadable))),
         format!("{:?}", client.acct()),
     ] {
         assert!(

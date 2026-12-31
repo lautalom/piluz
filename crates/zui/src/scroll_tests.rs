@@ -350,7 +350,7 @@ fn poll(
     let out = held.clone();
     rt.update(move |s, tx| {
         host(s);
-        if let Some(row) = s.take_scroll_anchor() {
+        if let Some(row) = s.take_frame_commands().scroll_anchor {
             tx.keep_on_screen(&row);
             tx.instant();
             out.replace(Some(row));
@@ -381,7 +381,11 @@ fn an_image_of_unknown_size_across_the_top_edge_moves_nothing_below_it() {
             assert_still(&mut rt, before, &what);
             let grown = image_row(&rt).zip(row).map(|(now, was)| now - was);
             assert_eq!(grown, Some(140.0), "{what}");
-            assert_eq!(rt.state.take_scroll_anchor(), None, "asked for once");
+            assert_eq!(
+                rt.state.take_frame_commands().scroll_anchor,
+                None,
+                "asked for once"
+            );
 
             // Nothing is left of the hold to take part in the next scroll.
             wheel(&mut rt, 30.0, 1);
@@ -557,7 +561,11 @@ fn a_hold_does_not_outlive_its_view() {
         rt
     };
     assert_eq!(
-        anchored().state.take_scroll_anchor().as_deref(),
+        anchored()
+            .state
+            .take_frame_commands()
+            .scroll_anchor
+            .as_deref(),
         Some("m31")
     );
 
@@ -567,7 +575,11 @@ fn a_hold_does_not_outlive_its_view() {
     app.accounts[0].messages.reset(None);
     let mut rt = anchored();
     rt.state.sync_from_app_state(&app);
-    assert_eq!(rt.state.take_scroll_anchor(), None, "another view");
+    assert_eq!(
+        rt.state.take_frame_commands().scroll_anchor,
+        None,
+        "another view"
+    );
 
     // Another Organization with the same Conversation open.
     let mut app = demo_app_state();
@@ -578,7 +590,11 @@ fn a_hold_does_not_outlive_its_view() {
     assert_eq!(open_conversation(&app), conv);
     let mut rt = anchored();
     rt.state.sync_from_app_state(&app);
-    assert_eq!(rt.state.take_scroll_anchor(), None, "another Account");
+    assert_eq!(
+        rt.state.take_frame_commands().scroll_anchor,
+        None,
+        "another Account"
+    );
 }
 
 #[test]
@@ -600,7 +616,7 @@ fn an_image_whose_size_is_known_moves_nothing_when_it_is_decoded_or_dropped() {
             Pixels::from_rgba(1, 1, vec![0; 4]),
             crate::MEDIA_BYTE_CAP + 1,
         );
-        s.media_dimensions.insert(IMAGE.to_owned(), IMAGE_SIZE);
+        s.note_media_dimensions(IMAGE, IMAGE_SIZE);
     });
     assert!(rt.state.media.is_empty());
     assert_still(&mut rt, before, "dropped");

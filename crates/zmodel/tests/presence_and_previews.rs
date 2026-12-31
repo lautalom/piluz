@@ -11,9 +11,9 @@ use common::BaseClient;
 use serde_json::{Value, json};
 use zapi::{Anchor, MessageDto, NarrowTerm};
 use zmodel::{
-    AccountId, ActiveView, ChannelId, ConnectionChanged, ConnectionState, ConversationKey,
-    DmPreview, Effect, HistoryLoaded, MessageId, ModelInput, PresenceStatus, UiAction, UserId,
-    UserPresence, dm_preview_snippet,
+    AccountId, AccountRequest, AccountResponse, ActiveView, ChannelId, ConnectionChanged,
+    ConnectionState, ConversationKey, DmPreview, Effect, MessageId, ModelInput, PresenceStatus,
+    UiAction, UserId, UserPresence, dm_preview_snippet,
 };
 
 const REGISTER: &str = include_str!("../../../fixtures/zulip-13.5/register.json");
@@ -85,25 +85,32 @@ impl Client {
     }
 
     fn history(&mut self, page: Vec<MessageDto>, before: Option<u64>, found_newest: bool) {
-        self.run(ModelInput::HistoryLoaded(HistoryLoaded {
+        self.run(ModelInput::Response {
             account: id(),
-            conversation: alice(),
-            messages: page,
-            before_id: before.map(MessageId),
-            found_oldest: false,
-            found_newest,
-        }));
+            response: AccountResponse::HistoryLoaded {
+                conversation: alice(),
+                messages: page,
+                before_id: before.map(MessageId),
+                found_oldest: false,
+                found_newest,
+            },
+        });
     }
 
     fn recent_dms(&mut self, messages: Vec<MessageDto>) -> Vec<Effect> {
-        self.run(ModelInput::RecentDmsLoaded {
+        self.run(ModelInput::Response {
             account: id(),
-            messages,
+            response: AccountResponse::RecentDmsLoaded { messages },
         })
     }
 
     fn recent_dms_failed(&mut self) -> Vec<Effect> {
-        self.run(ModelInput::RecentDmsFailed { account: id() })
+        self.run(ModelInput::Response {
+            account: id(),
+            response: AccountResponse::RecentDmsFailed {
+                error: "failed".to_owned(),
+            },
+        })
     }
 
     /// Opens the Conversation with Alice at message 1049 and pages back until the window has
@@ -191,9 +198,15 @@ fn cached(id: u64, text: &str) -> DmPreview {
 }
 
 fn asks_for_dms(effects: &[Effect]) -> bool {
-    effects
-        .iter()
-        .any(|e| matches!(e, Effect::FetchRecentDms { .. }))
+    effects.iter().any(|e| {
+        matches!(
+            e,
+            Effect::Request {
+                request: AccountRequest::FetchRecentDms { .. },
+                ..
+            }
+        )
+    })
 }
 
 // Presence
@@ -619,7 +632,10 @@ fn a_new_queue_asks_for_recent_dms_unless_the_previews_are_current() {
 
     let fx = client.register(false, |_| {});
     let query = fx.iter().find_map(|e| match e {
-        Effect::FetchRecentDms { query, .. } => Some(query),
+        Effect::Request {
+            request: AccountRequest::FetchRecentDms { query },
+            ..
+        } => Some(query),
         _ => None,
     });
     let query = query.expect("a queue that missed events asks again");
@@ -789,7 +805,14 @@ fn recent_dms_fill_the_previews_and_the_cache() {
     let fx = client.recent_dms(vec![dm(26, "older"), dm(27, "newest"), topic]);
     assert_eq!(client.preview(&alice()), Some((27, "newest")));
     assert_eq!(client.preview(&bot()), None);
-    let [Effect::PersistMessages { messages, .. }] = &fx[..] else {
+    let [
+        Effect::PersistMessages { messages, .. },
+        Effect::PersistSidebarChange {
+            change: zmodel::SidebarChange::RequestSnapshot,
+            ..
+        },
+    ] = &fx[..]
+    else {
         panic!("{fx:?}");
     };
     let ids: Vec<_> = messages.iter().map(|m| m.id).collect();
@@ -926,7 +949,15 @@ fn a_direct_message_opens_in_the_inbox_and_a_topic_on_its_own() {
         let fx = client.run(ModelInput::Ui(open));
         assert_eq!(client.acct().active_view, Some(inbox.clone()));
         assert_eq!(client.acct().active_conversation, Some(alice()));
-        let fetches = |e: &Effect| matches!(e, Effect::FetchHistory { .. });
+        let fetches = |e: &Effect| {
+            matches!(
+                e,
+                Effect::Request {
+                    request: AccountRequest::FetchHistory { .. },
+                    ..
+                }
+            )
+        };
         assert!(fx.iter().any(fetches), "{fx:?}");
     }
 
@@ -982,14 +1013,16 @@ fn a_new_direct_message_finds_its_oldest_message_only_when_its_page_arrives() {
     assert_eq!(window.conversation.as_ref(), Some(&new));
     assert!(window.is_empty() && !window.found_oldest(), "loading");
 
-    client.run(ModelInput::HistoryLoaded(HistoryLoaded {
+    client.run(ModelInput::Response {
         account: id(),
-        conversation: new.clone(),
-        messages: Vec::new(),
-        before_id: None,
-        found_oldest: true,
-        found_newest: true,
-    }));
+        response: AccountResponse::HistoryLoaded {
+            conversation: new.clone(),
+            messages: Vec::new(),
+            before_id: None,
+            found_oldest: true,
+            found_newest: true,
+        },
+    });
     let window = &client.acct().messages;
     assert_eq!(window.conversation.as_ref(), Some(&new));
     assert!(window.is_empty() && window.found_oldest(), "loaded");

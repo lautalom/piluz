@@ -73,7 +73,7 @@ fn active(host: &AppHost) -> &AccountState {
 }
 
 fn push(host: &mut AppHost, action: UiAction) {
-    host.view.pending_actions.push(action);
+    host.view.push_action(action);
 }
 
 /// Signs `email` in through the login form and waits for the Channel list.
@@ -87,7 +87,7 @@ fn sign_in(data_dir: &Path, realm_url: &str, email: &str, api_key: &str) -> AppH
     login.api_key.replace_text(api_key);
     let submission = login.submission().expect("form complete");
     login.submitting = true;
-    host.view.pending_login = Some(submission);
+    host.view.push_intent(zui::HostIntent::Login(submission));
     let deadline = Instant::now() + SETUP_TIMEOUT;
     while Instant::now() < deadline {
         host.poll_once();

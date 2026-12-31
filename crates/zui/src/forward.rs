@@ -8,6 +8,7 @@ use crate::composer::{action_button, quote_block, with_quote};
 use crate::dm_picker::picker_names;
 use crate::fold::SearchQuery;
 use crate::i18n::t;
+use crate::overlay::ActiveOverlay;
 use crate::shortcuts::layer_key;
 use crate::state::{HasViewState, MessageRow, PiluzViewState, display_topic};
 use crate::theme::{BODY, Palette};
@@ -34,10 +35,10 @@ impl fmt::Debug for ForwardState {
 
 pub(crate) fn open(v: &mut PiluzViewState, m: &MessageRow, tx: &mut Tx) {
     let said = format!("[said]({})", v.message_link(m));
-    v.forward = Some(ForwardState {
+    v.open_overlay(ActiveOverlay::Forward(ForwardState {
         quote: Some(quote_block(&m.sender, m.sender_id, &said, &m.body)),
         search: TextEdit::default(),
-    });
+    }));
     tx.focus_when_shown(SEARCH, false);
 }
 
@@ -45,14 +46,10 @@ pub(crate) fn open_jump(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
     if v.login.open || !v.organizations.iter().any(|o| o.active) {
         return false;
     }
-    v.close_dialogs();
-    v.emoji_picker = None;
-    v.show_shortcuts_help = false;
-    v.close_remove_question();
-    v.forward = Some(ForwardState {
+    v.open_overlay(ActiveOverlay::Forward(ForwardState {
         quote: None,
         search: TextEdit::default(),
-    });
+    }));
     tx.focus_when_shown(SEARCH, false);
     true
 }
@@ -93,7 +90,7 @@ fn targets(v: &PiluzViewState, query: &str) -> Vec<(ConversationKey, String)> {
 
 impl PiluzViewState {
     fn forward_to(&mut self, key: ConversationKey, tx: &mut Tx) {
-        let Some(forward) = self.forward.take() else {
+        let Some(forward) = self.take_forward() else {
             return;
         };
         self.collect_composer_edits();
@@ -106,7 +103,7 @@ impl PiluzViewState {
         let written = self.composer.drafts.remove(&draft).unwrap_or_default();
         let text = with_quote(written, &quote);
         self.composer.drafts.insert(draft.clone(), text.clone());
-        self.pending_actions.push(UiAction::EditDraft {
+        self.push_action(UiAction::EditDraft {
             key: draft.clone(),
             text: DraftText(text),
         });
@@ -119,19 +116,19 @@ impl PiluzViewState {
 }
 
 pub(crate) fn forward_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
-    let forward = v.forward.as_ref()?;
+    let forward = v.forward()?;
     let tr = v.tr();
     let title = if forward.quote.is_some() {
         t!(tr, "message.forward")
     } else {
         t!(tr, "jump.title")
     };
-    let close = |s: &mut S| s.view_state_mut().forward = None;
+    let close = |s: &mut S| s.view_state_mut().close_overlay();
     let search = modal_search_input(p, &forward.search, SEARCH, t!(tr, "forward.search"))
-        .on_edit_opt(|s: &mut S| s.view_state_mut().forward.as_mut().map(|f| &mut f.search))
+        .on_edit_opt(|s: &mut S| s.view_state_mut().forward_mut().map(|f| &mut f.search))
         .on_submit(|s: &mut S, tx: &mut Tx| {
             let v = s.view_state_mut();
-            let typed = v.forward.as_ref().map(|f| f.search.text.clone());
+            let typed = v.forward().map(|f| f.search.text.clone());
             let first = typed.and_then(|typed| targets(v, &typed).into_iter().next());
             if let Some((key, _)) = first {
                 v.forward_to(key, tx);

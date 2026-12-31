@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use zapi::{GetMessagesQuery, NarrowTerm, RegisterRequest, ZulipClient, ZulipEvent};
 use zmock::{FEATURE_LEVEL_13_5, Fault, MockConfig, MockServer};
-use zmodel::{AccountId, ChannelId, ConversationKey};
+use zmodel::{AccountId, AccountRequest, AccountResponse, ChannelId, ConversationKey};
 use zsync::{
     AccountSupervisor, ConnectionState, SyncCommand, SyncConfig, SyncSignal, backoff_delay,
 };
@@ -429,14 +429,14 @@ async fn fifty_messages_survive_a_mixed_fault_storm() -> TestResult {
                 // A slow fetch must not hold up events.
                 s.push_fault_for("/api/v1/messages", Fault::Delay(Duration::from_millis(200)));
             }
-            sup.send(SyncCommand::FetchHistory {
+            sup.send(SyncCommand::Request(AccountRequest::FetchHistory {
                 conversation: ConversationKey::channel_topic(ChannelId(CHANNEL), "chaos"),
                 query: GetMessagesQuery::newest(vec![NarrowTerm::channel(CHANNEL)], 50),
-            })?;
-            sup.send(SyncCommand::FetchChannelTopics {
+            }))?;
+            sup.send(SyncCommand::Request(AccountRequest::FetchChannelTopics {
                 channel_id: ChannelId(CHANNEL),
                 allow_empty_topic_name: true,
-            })?;
+            }))?;
             history_asks += 1;
             topic_asks += 1;
         }
@@ -458,8 +458,18 @@ async fn fifty_messages_survive_a_mixed_fault_storm() -> TestResult {
     .await?;
     let signals = rec
         .wait_until("fetch results", WAIT, |sig| {
-            let h = count(sig, |s| matches!(s, SyncSignal::HistoryLoaded { .. }));
-            let t = count(sig, |s| matches!(s, SyncSignal::TopicsLoaded { .. }));
+            let h = count(sig, |s| {
+                matches!(
+                    s,
+                    SyncSignal::Response(AccountResponse::HistoryLoaded { .. })
+                )
+            });
+            let t = count(sig, |s| {
+                matches!(
+                    s,
+                    SyncSignal::Response(AccountResponse::TopicsLoaded { .. })
+                )
+            });
             (h == history_asks && t == topic_asks).then(|| sig.to_vec())
         })
         .await?;
@@ -532,10 +542,10 @@ async fn queue_expiry_drops_stale_fetches() -> TestResult {
     connected(&rec).await?;
     s.push_fault_for("/api/v1/messages", Fault::Delay(Duration::from_millis(600)));
     let requests_before = s.request_count();
-    sup.send(SyncCommand::FetchHistory {
+    sup.send(SyncCommand::Request(AccountRequest::FetchHistory {
         conversation: ConversationKey::channel_topic(ChannelId(CHANNEL), "chaos"),
         query: GetMessagesQuery::newest(vec![], 10),
-    })?;
+    }))?;
     // Expire only once the fetch has reached the server and is sitting in its delay: a new
     // request arrived and it took the delay rule.
     rec.wait_until("the fetch to reach the server", WAIT, |_| {
@@ -551,7 +561,10 @@ async fn queue_expiry_drops_stale_fetches() -> TestResult {
     tokio::time::sleep(Duration::from_millis(900)).await;
     let signals = rec.snapshot();
     assert_eq!(
-        count(&signals, |s| matches!(s, SyncSignal::HistoryLoaded { .. })),
+        count(&signals, |s| matches!(
+            s,
+            SyncSignal::Response(AccountResponse::HistoryLoaded { .. })
+        )),
         0
     );
     let expired_at = signals

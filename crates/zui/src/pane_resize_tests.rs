@@ -109,7 +109,10 @@ fn assert_previews_then_commits(pane: &str, handle: &str, dx: f32) {
         assert_eq!(guide(&rt), Some(edge + moved.round()), "{what}");
         assert!(widths(&rt) == drawn, "{what}: nothing else moves");
         assert_eq!(rt.cursor(), Cursor::ResizeColumn, "{what}");
-        assert!(rt.state.pending_settings.is_empty(), "{what}");
+        assert!(
+            crate::intent::test_support::settings_changes(&rt.state).is_empty(),
+            "{what}"
+        );
     }
 
     release(&mut rt, x + dx, y);
@@ -125,7 +128,11 @@ fn assert_previews_then_commits(pane: &str, handle: &str, dx: f32) {
     } else {
         SettingsChange::DmListWidth(saved)
     };
-    assert_eq!(rt.state.pending_settings, [change], "{what}");
+    assert_eq!(
+        crate::intent::test_support::settings_changes(&rt.state),
+        [change],
+        "{what}"
+    );
 }
 
 #[test]
@@ -162,21 +169,21 @@ fn a_small_window_leaves_room_for_the_conversation() {
     // (window, what the sidebar gets at most)
     for (window, widest) in [(700.0, 280.0), (941.0, 423.0), (1024.0, 460.0)] {
         let mut v = PiluzViewState::demo_daily_driver();
-        v.sidebar_width = Some(u16::MAX);
+        v.shared.prefs.sidebar_width = Some(u16::MAX);
         let mut rt = sized(v, (window, 680.0));
         assert_eq!(width_of(&rt, "panes/sidebar"), widest - 1.0, "{window}");
         assert!(width_of(&rt, "panes/conversation") >= CONVERSATION_MIN_WIDTH);
         assert_audit_clean(&rt, "widest sidebar");
         // A press alone keeps the width chosen for a bigger window.
         drag(&mut rt, SIDEBAR, 0.0);
-        assert_eq!(rt.state.sidebar_width, Some(u16::MAX));
+        assert_eq!(rt.state.shared.prefs.sidebar_width, Some(u16::MAX));
         resize(&mut rt, WIDE);
         assert_eq!(width_of(&rt, "panes/sidebar"), 479.0);
     }
 
     let mut v = inbox("en");
-    v.dm_list_width = Some(u16::MAX);
-    v.sidebar_width = Some(0);
+    v.shared.prefs.dm_list_width = Some(u16::MAX);
+    v.shared.prefs.sidebar_width = Some(0);
     let rt = sized(v, SHORT);
     assert_eq!(width_of(&rt, "panes/sidebar"), PANE_MIN_WIDTH - 1.0);
     assert_eq!(width_of(&rt, "dm-inbox/dm-thread"), CONVERSATION_MIN_WIDTH);
@@ -203,7 +210,10 @@ fn escape_and_a_lost_press_keep_the_width() {
             release(&mut rt, x + 90.0, y);
             assert_eq!(guide(&rt), None, "{pane} {escape}");
             assert!(widths(&rt) == drawn, "{pane} {escape}");
-            assert!(rt.state.pending_settings.is_empty(), "{pane} {escape}");
+            assert!(
+                crate::intent::test_support::settings_changes(&rt.state).is_empty(),
+                "{pane} {escape}"
+            );
         }
     }
 }
@@ -231,7 +241,10 @@ fn a_handle_that_goes_away_while_held_leaves_no_guide_line() {
             assert_eq!(guide(&rt), None, "{what} {released_after}");
             release(&mut rt, x + 40.0, y);
             assert_eq!(width_of(&rt, "panes/sidebar"), 251.0, "{what}");
-            assert!(rt.state.pending_settings.is_empty(), "{what}");
+            assert!(
+                crate::intent::test_support::settings_changes(&rt.state).is_empty(),
+                "{what}"
+            );
         }
     }
 }
@@ -245,16 +258,22 @@ fn a_double_click_goes_back_to_the_default_width() {
         let mut rt = sized(inbox("en"), WIDE);
         drag(&mut rt, handle, 70.0);
         assert_eq!(width_of(&rt, pane), default + 70.0);
-        rt.state.pending_settings.clear();
+        rt.state.drain_intents();
         // Long enough ago not to be the first click of the two.
         frames(&mut rt, 120);
         drag(&mut rt, handle, 0.0);
         assert_eq!(width_of(&rt, pane), default + 70.0, "one click");
         drag(&mut rt, handle, 0.0);
         assert_eq!(width_of(&rt, pane), default, "two clicks");
-        assert_eq!(rt.state.pending_settings.len(), 1);
         assert_eq!(
-            (rt.state.sidebar_width, rt.state.dm_list_width),
+            crate::intent::test_support::settings_changes(&rt.state).len(),
+            1
+        );
+        assert_eq!(
+            (
+                rt.state.shared.prefs.sidebar_width,
+                rt.state.shared.prefs.dm_list_width
+            ),
             (None, None)
         );
     }
@@ -308,8 +327,8 @@ fn long_view(app: &AppState, locale: &str) -> PiluzViewState {
     let mut v = PiluzViewState::from_app_state(app);
     v.set_locale(locale);
     v.sync_from_app_state(app);
-    v.sidebar_width = Some(PANE_MIN_WIDTH as u16);
-    v.dm_list_width = Some(PANE_MIN_WIDTH as u16);
+    v.shared.prefs.sidebar_width = Some(PANE_MIN_WIDTH as u16);
+    v.shared.prefs.dm_list_width = Some(PANE_MIN_WIDTH as u16);
     v
 }
 
@@ -472,7 +491,10 @@ fn rows_stay_on_one_line_at_the_least_width_in_every_locale() {
                 &["panes/sidebar"]
             };
             let narrow: Vec<_> = panes.iter().map(|pane| row_heights(&rt, pane)).collect();
-            rt.update(|s, _| (s.sidebar_width, s.dm_list_width) = (Some(480), Some(480)));
+            rt.update(|s, _| {
+                (s.shared.prefs.sidebar_width, s.shared.prefs.dm_list_width) =
+                    (Some(480), Some(480))
+            });
             settle(&mut rt);
             let wide: Vec<_> = panes.iter().map(|pane| row_heights(&rt, pane)).collect();
             assert_eq!(narrow, wide, "{what}");
@@ -487,7 +509,7 @@ fn the_question_about_removing_an_organization_can_be_read_at_the_least_width() 
     for locale in translated_and_english_locales() {
         let mut v = base.clone();
         v.set_locale(locale);
-        v.sidebar_width = Some(PANE_MIN_WIDTH as u16);
+        v.shared.prefs.sidebar_width = Some(PANE_MIN_WIDTH as u16);
         v.confirm_remove = v
             .organizations
             .iter()

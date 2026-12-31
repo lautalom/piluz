@@ -125,7 +125,7 @@ fn formatting_and_links_work_beside_math() {
             panic!("{name:?}: {err}");
         }
     }
-    let opened = &live.rt.state.pending_open_urls;
+    let opened = &crate::intent::test_support::open_urls(&live.rt.state);
     assert_eq!(opened.len(), 2, "{opened:?}");
     assert_eq!(opened[0], "https://zulip.com/help/?a=1&b=(2)");
     assert!(opened[1].ends_with("/#narrow/channel/9-design"));

@@ -17,8 +17,11 @@ fn asked() -> Runtime<PiluzViewState> {
     frames(&mut rt, 2);
     assert_eq!(rt.state.confirm_remove, Some(id("demo")));
     assert!(rt.find("confirm-remove").is_some());
-    assert!(!rt.state.show_org_switcher, "the question replaces it");
-    assert!(rt.state.pending_actions.is_empty(), "nothing removed yet");
+    assert!(!rt.state.is_org_switcher_open(), "the question replaces it");
+    assert!(
+        crate::intent::test_support::ui_actions(&rt.state).is_empty(),
+        "nothing removed yet"
+    );
     rt
 }
 
@@ -27,8 +30,7 @@ fn assert_withdrawn(rt: &mut Runtime<PiluzViewState>) {
     assert_eq!(rt.state.confirm_remove, None);
     assert!(rt.find("confirm-remove").is_none());
     assert!(
-        !rt.state
-            .pending_actions
+        !crate::intent::test_support::ui_actions(&rt.state)
             .iter()
             .any(|a| matches!(a, UiAction::RemoveAccount(_)))
     );
@@ -66,7 +68,7 @@ fn remove_is_queued_only_after_the_question() {
     assert_eq!(question, Some(format!("Remove {name}?")));
     rt.click("confirm-remove-org");
     assert_eq!(
-        rt.state.pending_actions,
+        crate::intent::test_support::ui_actions(&rt.state),
         [UiAction::RemoveAccount(id("demo"))]
     );
     assert_eq!(rt.state.confirm_remove, None);
@@ -81,15 +83,15 @@ fn typed_text_is_queued_before_the_removal() {
     rt.click("confirm-remove-org");
     assert!(
         matches!(
-            rt.state.pending_actions.as_slice(),
+            crate::intent::test_support::ui_actions(&rt.state).as_slice(),
             [UiAction::EditDraft { .. }, UiAction::RemoveAccount(_)]
         ),
         "{:?}",
-        rt.state.pending_actions
+        crate::intent::test_support::ui_actions(&rt.state)
     );
-    rt.state.pending_actions.clear();
+    rt.state.drain_intents();
     rt.state.collect_composer_edits();
-    assert!(rt.state.pending_actions.is_empty());
+    assert!(crate::intent::test_support::ui_actions(&rt.state).is_empty());
 }
 
 #[test]
@@ -103,7 +105,7 @@ fn cancel_and_escape_withdraw_the_question() {
     let mut rt = asked();
     press(&mut rt, Key::Escape);
     assert_withdrawn(&mut rt);
-    assert!(rt.state.pending_actions.is_empty());
+    assert!(crate::intent::test_support::ui_actions(&rt.state).is_empty());
 
     // Also while typing in the composer, which keeps its text and focus.
     let mut rt = asked();
@@ -169,7 +171,7 @@ fn leaving_the_organization_withdraws_the_question() {
     });
     assert_withdrawn(&mut rt);
     assert_eq!(
-        rt.state.pending_actions,
+        crate::intent::test_support::ui_actions(&rt.state),
         [UiAction::SelectAccount(id("labs"))]
     );
 
@@ -199,7 +201,7 @@ fn hiding_the_sidebar_withdraws_the_question() {
     rt.set_viewport((461.0, 508.0), 1.0);
     frames(&mut rt, 3);
     assert!(rt.find("panes/sidebar").is_none());
-    rt.state.show_shortcuts_help = false;
+    rt.state.close_overlay();
     rt.state.search.replace_text("words");
     press(&mut rt, Key::Escape);
     assert_eq!(rt.state.search.text, "", "Escape was not swallowed");
@@ -211,7 +213,7 @@ fn after_a_removal_the_next_organization_shows_and_then_the_empty_window() {
     let mut rt = asked();
     rt.click("confirm-remove-org");
     for (left, active) in [(1, Some("labs")), (0, None)] {
-        for action in std::mem::take(&mut rt.state.pending_actions) {
+        for action in crate::intent::test_support::drain_ui_actions(&mut rt.state) {
             reduce(&mut app, ModelInput::Ui(action));
         }
         sync(&mut rt, &app);

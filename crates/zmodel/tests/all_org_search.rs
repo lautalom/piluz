@@ -7,10 +7,10 @@
 use serde_json::{Value, json};
 use zapi::{GetMessagesQuery, MessageDto, NarrowTerm, ZulipEventEnvelope};
 use zmodel::{
-    ALL_ORGS_SEARCH_LIMIT, ALL_ORGS_SERVER_LIMIT, AccountId, AccountState, ActiveView,
-    AllOrgSearch, AppState, ChannelId, ChannelSummary, ConnectionState, ConversationKey,
-    CrossOrgHit, Effect, HistoryLoaded, MessageId, MessageView, ModelInput, ServerSearch, UiAction,
-    UserId, UserSummary, reduce,
+    ALL_ORGS_SEARCH_LIMIT, ALL_ORGS_SERVER_LIMIT, AccountId, AccountRequest, AccountResponse,
+    AccountState, ActiveView, AllOrgSearch, AppState, ChannelId, ChannelSummary, ConnectionState,
+    ConversationKey, CrossOrgHit, Effect, MessageId, MessageView, ModelInput, ServerSearch,
+    UiAction, UserId, UserSummary, reduce,
 };
 
 const QUERY: &str = "release";
@@ -143,7 +143,10 @@ fn runs(fx: &[Effect]) -> Vec<&str> {
 /// The Accounts whose servers `fx` ask for an all-Organizations search.
 fn asked(fx: &[Effect]) -> Vec<&str> {
     let accounts = fx.iter().filter_map(|e| match e {
-        Effect::FetchAllOrgSearch { account, .. } => Some(account.as_str()),
+        Effect::Request {
+            account,
+            request: AccountRequest::FetchAllOrgSearch { .. },
+        } => Some(account.as_str()),
         _ => None,
     });
     accounts.collect()
@@ -220,7 +223,16 @@ fn with_one_account_it_is_an_ordinary_search() {
     ] {
         let mut state = accounts(&["a"]);
         let fx = ui(&mut state, action);
-        assert!(matches!(&fx[..], [Effect::FetchFeed { .. }]), "{fx:?}");
+        assert!(
+            matches!(
+                &fx[..],
+                [Effect::Request {
+                    request: AccountRequest::FetchFeed { .. },
+                    ..
+                }]
+            ),
+            "{fx:?}"
+        );
         let query = QUERY.to_owned();
         let view = &acct(&state, "a").active_view;
         assert_eq!(view, &Some(ActiveView::Search { query }));
@@ -251,8 +263,13 @@ fn opening_a_result_switches_to_its_organization_and_conversation() {
     let view = Some(ActiveView::Conversation(topic()));
     assert_eq!(acct(&state, "b").active_view, view);
     assert!(
-        fx.iter()
-            .any(|e| matches!(e, Effect::FetchHistory { account, .. } if account == &id("b"))),
+        fx.iter().any(|e| matches!(
+            e,
+            Effect::Request {
+                account,
+                request: AccountRequest::FetchHistory { .. }
+            } if account == &id("b")
+        )),
         "{fx:?}"
     );
     // The search waits where it was left.
@@ -270,7 +287,19 @@ fn removing_an_account_drops_its_results_at_once() {
 
     // One Organization is left, so there is nothing to search across.
     let fx = ui(&mut state, remove("c"));
-    assert!(matches!(&fx[..], [Effect::FetchFeed { .. }, ..]), "{fx:?}");
+    assert!(
+        matches!(
+            &fx[..],
+            [
+                Effect::Request {
+                    request: AccountRequest::FetchFeed { .. },
+                    ..
+                },
+                ..
+            ]
+        ),
+        "{fx:?}"
+    );
     let query = QUERY.to_owned();
     let view = &acct(&state, "a").active_view;
     assert_eq!(view, &Some(ActiveView::Search { query }));
@@ -445,14 +474,16 @@ fn removing_the_active_account_runs_the_search_that_takes_its_place() {
 }
 
 fn page(account: &str, before: Option<u64>, ids: &[u64], found_oldest: bool) -> ModelInput {
-    ModelInput::HistoryLoaded(HistoryLoaded {
+    ModelInput::Response {
         account: id(account),
-        conversation: topic(),
-        messages: ids.iter().map(|i| dto(*i, "from the server")).collect(),
-        before_id: before.map(MessageId),
-        found_oldest,
-        found_newest: before.is_none(),
-    })
+        response: AccountResponse::HistoryLoaded {
+            conversation: topic(),
+            messages: ids.iter().map(|i| dto(*i, "from the server")).collect(),
+            before_id: before.map(MessageId),
+            found_oldest,
+            found_newest: before.is_none(),
+        },
+    }
 }
 
 /// `names` searching with "a" active, and "b" with the Topic of its result open.
@@ -624,7 +655,16 @@ fn an_offline_search_applies_the_operators_it_can() {
         }
         assert!(acct(&state, "a").search_is_local && !acct(&state, "a").feed_loading);
         let fx = connect(&mut state, "a", ConnectionState::Connected);
-        assert!(matches!(&fx[..], [Effect::FetchFeed { .. }]), "{fx:?}");
+        assert!(
+            matches!(
+                &fx[..],
+                [Effect::Request {
+                    request: AccountRequest::FetchFeed { .. },
+                    ..
+                }]
+            ),
+            "{fx:?}"
+        );
         assert!(!acct(&state, "a").search_is_local);
     }
 }
@@ -677,10 +717,12 @@ fn debug_output_has_no_query_or_message_text() {
     assert_eq!(asked(&effects), ["a", "b"]);
     let ticket = ticket(&state, "a", &query);
     loaded(&mut state, "a", &query, hits.clone());
-    let fetched = ModelInput::AllOrgSearchFetched {
+    let fetched = ModelInput::Response {
         account: id("b"),
-        search: ticket.clone(),
-        messages: vec![dto(8, "swordfish")],
+        response: AccountResponse::AllOrgSearchFetched {
+            search: ticket.clone(),
+            messages: vec![dto(8, "swordfish")],
+        },
     };
     let fetched_text = format!("{fetched:?}");
     let stored = reduce(&mut state, fetched);
@@ -821,18 +863,23 @@ fn all_flag_events_propagate_to_other_accounts_all_org_hits_and_clear_unstar() {
 /// The answer of the server of `account` to `search`.
 fn answer(state: &mut AppState, account: &str, search: &AllOrgSearch, ids: &[u64]) -> Vec<Effect> {
     let messages = ids.iter().map(|i| dto(*i, "from the server")).collect();
-    let input = ModelInput::AllOrgSearchFetched {
+    let input = ModelInput::Response {
         account: id(account),
-        search: search.clone(),
-        messages,
+        response: AccountResponse::AllOrgSearchFetched {
+            search: search.clone(),
+            messages,
+        },
     };
     reduce(state, input)
 }
 
 fn refuse(state: &mut AppState, account: &str, search: &AllOrgSearch) -> Vec<Effect> {
-    let input = ModelInput::AllOrgSearchFetchFailed {
+    let input = ModelInput::Response {
         account: id(account),
-        search: search.clone(),
+        response: AccountResponse::AllOrgSearchFetchFailed {
+            search: search.clone(),
+            error: "failed".to_owned(),
+        },
     };
     reduce(state, input)
 }
@@ -904,9 +951,10 @@ fn every_server_gets_the_query_in_its_own_ids() {
     let requests: Vec<_> = fx
         .iter()
         .filter_map(|e| match e {
-            Effect::FetchAllOrgSearch {
-                account, request, ..
-            } => Some((account.as_str(), request.clone())),
+            Effect::Request {
+                account,
+                request: AccountRequest::FetchAllOrgSearch { query, .. },
+            } => Some((account.as_str(), query.clone())),
             _ => None,
         })
         .collect();
@@ -943,10 +991,22 @@ fn answers_join_the_cached_results_and_replace_their_copies() {
 
     let fx = answer(&mut state, "b", &search, &[6, 7]);
     assert_eq!(shown(&state), ["b7*", "a7", "b6*", "c5", "b4"]);
-    // They go into the cache of their own Account.
+    // They go into the cache of their own Account (plus sidebar snapshot for newly learned names).
     assert!(
-        matches!(&fx[..], [Effect::PersistMessages { account, messages, views }]
-            if account == &id("b") && messages.len() == 2 && views.len() == 2),
+        matches!(
+            &fx[..],
+            [
+                Effect::PersistSidebarChange {
+                    change: zmodel::SidebarChange::RequestSnapshot,
+                    ..
+                },
+                Effect::PersistMessages {
+                    account,
+                    messages,
+                    views
+                }
+            ] if account == &id("b") && messages.len() == 2 && views.len() == 2
+        ),
         "{fx:?}"
     );
     assert_eq!(answer(&mut state, "c", &search, &[]), []);
@@ -1040,7 +1100,11 @@ fn an_edit_that_overtakes_an_answer_leaves_the_match_to_the_cache() {
         event(&mut state, "b", edit.clone());
         let fx = answer(&mut state, "b", &search, &[7, 8]);
         assert_eq!(shown(&state), on_screen, "{query}");
-        match fx.as_slice() {
+        let non_sidebar: Vec<&Effect> = fx
+            .iter()
+            .filter(|e| !matches!(e, Effect::PersistSidebarChange { .. }))
+            .collect();
+        match non_sidebar.as_slice() {
             [
                 Effect::PersistMessages { .. },
                 Effect::SearchAllOrganizations { reread, .. },

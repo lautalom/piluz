@@ -116,7 +116,7 @@ fn a_hidden_channel_menu_does_not_come_back() {
     open_menu(&mut rt, id);
     resize(&mut rt, TILED);
     resize(&mut rt, SHORT);
-    assert_eq!(rt.state.channel_menu, None);
+    assert_eq!(rt.state.channel_menu(), None);
     assert!(rt.find("channel-menu").is_none());
 
     open_menu(&mut rt, id);
@@ -127,7 +127,7 @@ fn a_hidden_channel_menu_does_not_come_back() {
     rt.state.sync_from_app_state(&without);
     rt.state.sync_from_app_state(&app);
     settle(&mut rt);
-    assert_eq!(rt.state.channel_menu, None);
+    assert_eq!(rt.state.channel_menu(), None);
 }
 
 #[test]
@@ -151,14 +151,12 @@ fn muting_a_channel_that_folds_away_focuses_the_muted_toggle() {
     open_menu(&mut rt, id);
     rt.click("channel-menu/toggle-channel-mute");
     frames(&mut rt, 2);
-    assert!(
-        rt.state
-            .pending_actions
-            .contains(&UiAction::SetChannelMuted {
-                channel_id: id,
-                muted: true,
-            })
-    );
+    assert!(crate::intent::test_support::ui_actions(&rt.state).contains(
+        &UiAction::SetChannelMuted {
+            channel_id: id,
+            muted: true,
+        }
+    ));
     for c in &mut rt.state.sidebar.channels {
         if c.id == id {
             c.muted = true;
@@ -214,22 +212,21 @@ fn o_leaves_an_open_picker_or_question_alone_and_the_chord_does_not() {
         rt.update(|_, tx| tx.blur());
         frames(&mut rt, 2);
         press(&mut rt, Key::Text("o".to_owned()));
-        assert!(!rt.state.show_org_switcher);
+        assert!(!rt.state.is_org_switcher_open());
         command(&mut rt, 'o', true);
-        assert!(rt.state.show_org_switcher);
+        assert!(rt.state.is_org_switcher_open());
     }
 }
 
 #[test]
 fn a_number_chord_switches_from_the_shortcuts_help() {
     let mut v = PiluzViewState::demo_daily_driver();
-    v.show_shortcuts_help = true;
+    v.open_shortcuts_help();
     let second = v.organizations[1].account_id.clone();
     let mut rt = runtime(v);
     command(&mut rt, '2', false);
     assert!(
-        rt.state
-            .pending_actions
+        crate::intent::test_support::ui_actions(&rt.state)
             .contains(&UiAction::SelectAccount(second))
     );
 }
@@ -259,7 +256,7 @@ fn a_narrow_status_bar_keeps_the_connection_text_whole_beside_an_update() {
             ] {
                 let mut v = base.clone();
                 v.status.connection = connection;
-                v.available_update = Some(UpdateNotice {
+                v.shared.available_update = Some(UpdateNotice {
                     version: "0.2.0".to_owned(),
                     notes_url: Some("https://example.com/notes".to_owned()),
                     install,

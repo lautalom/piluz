@@ -292,7 +292,7 @@ fn m2_live_events_against_docker_zulip() {
     login.api_key.replace_text(&bob_key);
     let submission = login.submission().expect("form complete");
     login.submitting = true;
-    host.view.pending_login = Some(submission);
+    host.view.push_intent(zui::HostIntent::Login(submission));
     let ready = poll_until(&mut host, SETUP_TIMEOUT, |h| {
         h.view.sidebar.channels.iter().any(|c| c.name == CHANNEL)
     });
@@ -317,8 +317,7 @@ fn m2_live_events_against_docker_zulip() {
     actors.bob_user_topic(0);
     let seed = actors.send("m2 docker seed: the live-m2 Topic exists");
     host.view
-        .pending_actions
-        .push(UiAction::OpenConversation(conv.clone()));
+        .push_action(UiAction::OpenConversation(conv.clone()));
     let opened = poll_until(&mut host, SETUP_TIMEOUT, |h| {
         h.view.conversation.key.as_ref() == Some(&conv)
             && row(h, seed).is_some()

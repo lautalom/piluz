@@ -272,7 +272,7 @@ fn type_draft(host: &mut AppHost, text: &str) {
 }
 
 fn push(host: &mut AppHost, action: UiAction) {
-    host.view.pending_actions.push(action);
+    host.view.push_action(action);
 }
 
 /// Polls SQLite through a second connection until the stored Drafts match `expected` or the
@@ -309,7 +309,7 @@ fn connect(server: &MockServer, data_dir: &Path, seed: u64) -> (AppHost, Account
     login.api_key.replace_text(API_KEY);
     let submission = login.submission().expect("form complete");
     login.submitting = true;
-    host.view.pending_login = Some(submission);
+    host.view.push_intent(zui::HostIntent::Login(submission));
     let ready = poll_until(&mut host, SETUP_TIMEOUT, |h| {
         let id = h.app_state.active_account.clone();
         h.view.conversation.key == Some(topic())
@@ -561,15 +561,16 @@ fn uploads_round_trip_and_refuse_oversize_and_non_regular_files() {
     std::fs::write(&png, PNG).expect("write png");
     type_draft(&mut host, UPLOAD_NOTE);
     let started = Instant::now();
-    host.view.pending_uploads.push(PendingUpload {
-        account: host
-            .app_state
-            .active_account
-            .clone()
-            .expect("active account"),
-        key: topic_key(),
-        path: png.clone(),
-    });
+    host.view
+        .push_intent(zui::HostIntent::Upload(PendingUpload {
+            account: host
+                .app_state
+                .active_account
+                .clone()
+                .expect("active account"),
+            key: topic_key(),
+            path: png.clone(),
+        }));
     host.poll_once();
     assert_eq!(upload_state(&host), UploadState::Uploading);
     wait_live(&mut host, "file upload", started, |h| {
@@ -603,15 +604,16 @@ fn uploads_round_trip_and_refuse_oversize_and_non_regular_files() {
     host.app_state.accounts[0].max_file_upload_size_mib = 1;
     let big = private.join(OVERSIZE_NAME);
     std::fs::write(&big, vec![7u8; 1024 * 1024 + 1]).expect("write big file");
-    host.view.pending_uploads.push(PendingUpload {
-        account: host
-            .app_state
-            .active_account
-            .clone()
-            .expect("active account"),
-        key: topic_key(),
-        path: big.clone(),
-    });
+    host.view
+        .push_intent(zui::HostIntent::Upload(PendingUpload {
+            account: host
+                .app_state
+                .active_account
+                .clone()
+                .expect("active account"),
+            key: topic_key(),
+            path: big.clone(),
+        }));
     let refused = poll_until(&mut host, SETUP_TIMEOUT, |h| upload_error(h).is_some());
     assert!(refused, "oversize file not refused");
     let reason = upload_error(&host).expect("reason");
@@ -625,15 +627,16 @@ fn uploads_round_trip_and_refuse_oversize_and_non_regular_files() {
     );
 
     // A directory is not a regular file.
-    host.view.pending_uploads.push(PendingUpload {
-        account: host
-            .app_state
-            .active_account
-            .clone()
-            .expect("active account"),
-        key: topic_key(),
-        path: private.clone(),
-    });
+    host.view
+        .push_intent(zui::HostIntent::Upload(PendingUpload {
+            account: host
+                .app_state
+                .active_account
+                .clone()
+                .expect("active account"),
+            key: topic_key(),
+            path: private.clone(),
+        }));
     let refused = poll_until(&mut host, SETUP_TIMEOUT, |h| {
         upload_error(h).is_some_and(|r| r != reason)
     });

@@ -6,9 +6,9 @@ use common::BaseClient;
 use serde_json::{Value, json};
 use zapi::{Anchor, SendMessageRequest};
 use zmodel::{
-    AccountId, ChannelId, ConnectionChanged, ConnectionState, ConversationKey, DraftKey, DraftText,
-    Effect, HistoryLoaded, MessageId, ModelInput, OutboxEntry, OutboxError, OutboxState,
-    SendFailure, SendFinished, SendState, SentLookup, UiAction, next_outbox_retry,
+    AccountId, AccountRequest, AccountResponse, ChannelId, ConnectionChanged, ConnectionState,
+    ConversationKey, DraftKey, DraftText, Effect, MessageId, ModelInput, OutboxEntry, OutboxError,
+    OutboxState, SendFailure, SendState, SentLookup, UiAction, next_outbox_retry,
 };
 
 const REGISTER: &str = include_str!("../../../fixtures/zulip-13.5/register.json");
@@ -43,7 +43,10 @@ fn at(now_ms: u64) -> ModelInput {
 fn requests(fx: &[Effect]) -> Vec<&SendMessageRequest> {
     fx.iter()
         .filter_map(|e| match e {
-            Effect::SendMessage { request, .. } => Some(request),
+            Effect::Request {
+                request: AccountRequest::SendMessage { request },
+                ..
+            } => Some(request),
             _ => None,
         })
         .collect()
@@ -74,7 +77,10 @@ fn deleted(fx: &[Effect]) -> Vec<&str> {
 fn lookups(fx: &[Effect]) -> Vec<&SentLookup> {
     fx.iter()
         .filter_map(|e| match e {
-            Effect::FindSent { lookup, .. } => Some(lookup),
+            Effect::Request {
+                request: AccountRequest::FindSent { lookup },
+                ..
+            } => Some(lookup),
             _ => None,
         })
         .collect()
@@ -162,20 +168,24 @@ impl Client {
     }
 
     fn finish(&mut self, local_id: &str, result: Result<u64, SendFailure>) -> Vec<Effect> {
-        self.0.run(ModelInput::SendFinished(SendFinished {
+        self.0.run(ModelInput::Response {
             account: id(),
-            local_id: local_id.to_owned(),
-            result: result.map(MessageId),
-        }))
+            response: AccountResponse::SendFinished {
+                local_id: local_id.to_owned(),
+                result: result.map(MessageId),
+            },
+        })
     }
 
     fn looked_up(&mut self, local_id: &str, result: Result<Option<u64>, &str>) -> Vec<Effect> {
-        self.0.run(ModelInput::SentLookedUp {
+        self.0.run(ModelInput::Response {
             account: id(),
-            local_id: local_id.to_owned(),
-            result: result
-                .map(|found| found.map(MessageId))
-                .map_err(str::to_owned),
+            response: AccountResponse::SentLookedUp {
+                local_id: local_id.to_owned(),
+                result: result
+                    .map(|found| found.map(MessageId))
+                    .map_err(str::to_owned),
+            },
         })
     }
 
@@ -191,14 +201,16 @@ impl Client {
 
     fn history(&mut self, name: &str, ids: &[u64]) -> Result<Vec<Effect>, serde_json::Error> {
         let messages: Vec<Value> = ids.iter().map(|id| message_json(name, *id)).collect();
-        Ok(self.0.run(ModelInput::HistoryLoaded(HistoryLoaded {
+        Ok(self.0.run(ModelInput::Response {
             account: id(),
-            conversation: topic(name),
-            messages: serde_json::from_value(json!(messages))?,
-            before_id: None,
-            found_oldest: false,
-            found_newest: true,
-        })))
+            response: AccountResponse::HistoryLoaded {
+                conversation: topic(name),
+                messages: serde_json::from_value(json!(messages))?,
+                before_id: None,
+                found_oldest: false,
+                found_newest: true,
+            },
+        }))
     }
 
     fn tick(&mut self, after_ms: u64) -> Vec<Effect> {
@@ -245,9 +257,9 @@ fn a_submitted_message_leaves_the_draft_and_is_saved_before_it_is_sent() -> Test
         assert!(
             matches!(&fx[..], [
                 Effect::SaveOutboxEntry { entry: saved, .. },
-                Effect::SendMessage { request, .. },
+                Effect::Request { request: AccountRequest::SendMessage { request }, .. },
                 Effect::ClearDraft { .. },
-                Effect::SetTyping { .. },
+                Effect::Request { request: AccountRequest::SetTyping { .. }, .. },
             ] if *saved == entry && request.local_id.as_ref() == Some(&entry.local_id)),
             "{fx:?}"
         );
@@ -750,7 +762,11 @@ fn debug_shows_neither_text_topic_nor_key() -> TestResult {
     fx.retain(|e| {
         matches!(
             e,
-            Effect::SaveOutboxEntry { .. } | Effect::SendMessage { .. } | Effect::FindSent { .. }
+            Effect::SaveOutboxEntry { .. }
+                | Effect::Request {
+                    request: AccountRequest::SendMessage { .. } | AccountRequest::FindSent { .. },
+                    ..
+                }
         )
     });
     let input = ModelInput::OutboxLoaded {

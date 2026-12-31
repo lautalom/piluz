@@ -799,7 +799,8 @@ impl PiluzViewState {
             view.insert_media(url, demo_image(seed), 0);
         }
         for (seed, org) in (3..).zip(&view.organizations) {
-            view.org_icons
+            view.shared
+                .org_icons
                 .insert(org.account_id.clone(), demo_image(seed));
         }
         view
@@ -819,7 +820,8 @@ impl PiluzViewState {
         let (id, realm_url) = (acct.id.clone(), acct.realm_url.clone());
         let mut view = Self::demo_with_avatars(&app);
         let reason = SignInReason::MissingCredentials;
-        view.sign_in_required
+        view.shared
+            .sign_in_required
             .insert(id, SignInPrompt { realm_url, reason });
         view
     }
@@ -842,10 +844,12 @@ impl PiluzViewState {
     pub fn demo_channel_browser() -> Self {
         let mut view = Self::demo_channels();
         view.pending_join = [ChannelId(24)].into();
-        view.channel_browser = Some(ChannelBrowserState {
-            confirm_leave: Some(ChannelId(23)),
-            ..ChannelBrowserState::default()
-        });
+        view.open_overlay(crate::overlay::ActiveOverlay::ChannelBrowser(
+            ChannelBrowserState {
+                confirm_leave: Some(ChannelId(23)),
+                ..ChannelBrowserState::default()
+            },
+        ));
         view
     }
 
@@ -856,8 +860,8 @@ impl PiluzViewState {
             me.avatar_url = Some("/user_avatars/2/me.png".to_owned());
         }
         let mut view = Self::demo_channels();
-        view.notifications_muted = true;
-        view.show_settings = true;
+        view.shared.prefs.notifications_muted = true;
+        view.open_settings();
         view.sync_from_app_state(&app);
         for url in view.shown_avatar_urls() {
             view.insert_media(url, demo_image(4), 0);
@@ -903,7 +907,7 @@ impl PiluzViewState {
         })
         .to_vec();
         view.login.sso_checked_url = Some("https://chat.example.org".to_owned());
-        view.login.zulip_scheme_owned_by_other = true;
+        view.shared.zulip_scheme.owned_by_other = true;
         view
     }
 }

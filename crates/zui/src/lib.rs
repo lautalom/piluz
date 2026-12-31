@@ -26,10 +26,13 @@ mod forward;
 mod i18n;
 mod icons;
 mod inline_math;
+mod intent;
 mod login;
+mod media;
 mod menu;
 mod message_menu;
 mod org_switcher;
+mod overlay;
 mod pane_resize;
 mod profile;
 mod render_doc;
@@ -108,7 +111,12 @@ pub use dm_picker::{DM_PICKER_LIMIT, DmPickerState, DmPickerUser};
 pub use emoji::{CustomEmojiEntry, EmojiEntry, UNICODE_EMOJI, UnicodeEmoji, search_emoji};
 pub use forward::ForwardState;
 pub use i18n::{DEFAULT_LOCALE, negotiate_locale, resolve_locale, supported_locales};
+pub use intent::{FrameCommands, HostIntent, SsoIntent, UpdateIntent};
+pub use media::{
+    MEDIA_BYTE_CAP, MEDIA_DIMENSIONS_CAP, MediaPlaceholder, MediaSlot, ViewMediaStore,
+};
 pub use message_menu::MessageMenuState;
+pub use overlay::{ActiveOverlay, SettingsMenu, SettingsOverlay};
 pub use profile::ProfileView;
 pub use rune_i18n::TimeZone;
 pub use rune_kit::math::Client as MathClient;
@@ -117,12 +125,13 @@ pub use state::{
     CachedOrgs, ChannelRow, ChannelTopicFilterState, ConversationView, DM_INBOX_PAGE,
     DM_INBOX_PEOPLE_CAP, DM_INBOX_PREVIEW, DM_INBOX_RECENT_AVATAR_CAP, DmRow, DraftRow,
     FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN, HasViewState, HitOrigin, LoginFormState,
-    LoginSubmission, MEDIA_BYTE_CAP, MEDIA_DIMENSIONS_CAP, MESSAGE_LIST, MediaPlaceholder,
-    MediaSlot, MessageRow, OrgRailItem, OutboxRow, OutboxStatus, PendingSsoCheck, PendingSsoStart,
-    PersonRow, PiluzViewState, ReactionPill, ReadingPlace, SIDEBAR_PEOPLE_CAP,
-    SIDEBAR_PEOPLE_PREVIEW, SIDEBAR_TOPIC_CAP, SIDEBAR_TOPIC_PREVIEW, SidebarView, SignInPrompt,
-    SignInReason, SsoMethodItem, StatusView, TopicRow, UnreadRow, UpdateCheck, UpdateFrequency,
-    UpdateInstall, UpdateNotice, UpdateProgress, UpdateStep, UrlSchemeAction, normalize_server_url,
+    LoginSubmission, MESSAGE_LIST, MessageRow, OrgRailItem, OutboxRow, OutboxStatus,
+    PendingSsoCheck, PendingSsoStart, PersonRow, PiluzViewState, ReactionPill, ReadingPlace,
+    SIDEBAR_PEOPLE_CAP, SIDEBAR_PEOPLE_PREVIEW, SIDEBAR_TOPIC_CAP, SIDEBAR_TOPIC_PREVIEW,
+    SharedWindowState, SidebarView, SignInPrompt, SignInReason, SsoMethodItem, StatusView,
+    TopicRow, UnreadRow, UpdateCheck, UpdateFrequency, UpdateInstall, UpdateMode, UpdateNotice,
+    UpdateProgress, UpdateStep, UrlSchemeAction, UserPreferences, ZulipSchemeView,
+    normalize_server_url,
 };
 pub use theme::{PANE_MAX_WIDTH, PANE_MIN_WIDTH};
 pub use view::view;

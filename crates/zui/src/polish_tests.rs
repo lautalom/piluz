@@ -3,7 +3,7 @@
 
 use rune::{Key, Runtime};
 use zmodel::{
-    AccountId, ActiveView, AppState, ChannelId, ConversationKey, HistoryLoaded, ModelInput,
+    AccountId, AccountResponse, ActiveView, AppState, ChannelId, ConversationKey, ModelInput,
     UiAction, UserId, UserSummary, reduce,
 };
 
@@ -29,7 +29,7 @@ fn demo() -> PiluzViewState {
 /// The demo after its server refused the saved sign-in.
 fn signed_out() -> PiluzViewState {
     let mut v = demo();
-    v.sign_in_required.insert(
+    v.shared.sign_in_required.insert(
         AccountId("demo".to_owned()),
         SignInPrompt {
             realm_url: "https://chat.zune.test/".to_owned(),
@@ -151,7 +151,7 @@ fn the_login_view_keeps_settings_in_reach_and_has_no_sidebar_to_toggle() {
         assert_eq!((w, h), (28.0, 28.0));
         assert!(x + w <= size.0 && x > size.0 - 64.0 && y < 32.0, "{x} {y}");
         rt.click("open-settings");
-        assert!(rt.state.show_settings);
+        assert!(rt.state.is_settings_open());
     }
 }
 
@@ -246,7 +246,7 @@ fn the_sidebar_is_out_of_reach_while_the_login_form_is_open() {
         settle(&mut rt);
         assert!(!rt.state.login.open, "a switcher row closes the form");
         assert!(matches!(
-            rt.state.pending_actions.last(),
+            crate::intent::test_support::ui_actions(&rt.state).last().cloned(),
             Some(UiAction::SelectAccount(id)) if id.0 == "labs"
         ));
     }
@@ -268,9 +268,9 @@ fn escape_closes_settings_opened_from_login_without_closing_login() {
     rt.click("server-url/input-box/input");
     type_text(&mut rt, "chat.example.test");
     rt.click("open-settings");
-    assert!(rt.state.show_settings && rt.state.login.open);
+    assert!(rt.state.is_settings_open() && rt.state.login.open);
     press(&mut rt, Key::Escape);
-    assert!(!rt.state.show_settings && rt.state.login.open);
+    assert!(!rt.state.is_settings_open() && rt.state.login.open);
     assert_eq!(rt.state.login.realm_url.text, "chat.example.test");
     press(&mut rt, Key::Escape);
     assert!(!rt.state.login.open);
@@ -281,9 +281,9 @@ fn escape_closes_settings_opened_from_login_without_closing_login() {
     rt.click("server-url/input-box/input");
     type_text(&mut rt, "first.example.test");
     rt.click("open-settings");
-    assert!(rt.state.show_settings && rt.state.login.open);
+    assert!(rt.state.is_settings_open() && rt.state.login.open);
     press(&mut rt, Key::Escape);
-    assert!(!rt.state.show_settings && rt.state.login.open);
+    assert!(!rt.state.is_settings_open() && rt.state.login.open);
     assert_eq!(rt.state.login.realm_url.text, "first.example.test");
     press(&mut rt, Key::Escape);
     assert!(rt.state.login.open);
@@ -314,14 +314,16 @@ fn load_nothing(app: &mut AppState, conversation: ConversationKey) {
     let account = app.accounts[0].id.clone();
     reduce(
         app,
-        ModelInput::HistoryLoaded(HistoryLoaded {
+        ModelInput::Response {
             account,
-            conversation,
-            messages: Vec::new(),
-            before_id: None,
-            found_oldest: true,
-            found_newest: true,
-        }),
+            response: AccountResponse::HistoryLoaded {
+                conversation,
+                messages: Vec::new(),
+                before_id: None,
+                found_oldest: true,
+                found_newest: true,
+            },
+        },
     );
 }
 
@@ -450,10 +452,10 @@ fn people_who_share_a_long_name_keep_their_numbers_in_sight() {
         assert_audit_clean(&rt, "the sidebar");
 
         v.sidebar_open = None;
-        v.dm_picker = Some(DmPickerState {
+        v.open_overlay(crate::ActiveOverlay::DmPicker(DmPickerState {
             selected: NAMESAKES.map(UserId).to_vec(),
             search: rune::TextEdit::new("maxi"),
-        });
+        }));
         let rt = sized(v, size);
         for id in NAMESAKES {
             assert_told_apart(&rt, &format!("dm-picker-list/dm-user-{id}"), id);
@@ -539,7 +541,7 @@ fn the_picker_stays_in_place_while_its_list_gets_shorter() {
 
         // Chips leave the top where it is.
         rt.update(|v, _| {
-            if let Some(picker) = &mut v.dm_picker {
+            if let Some(picker) = v.dm_picker_mut() {
                 picker.selected = (500..506).map(UserId).collect();
             }
         });
@@ -553,10 +555,10 @@ fn the_picker_stays_in_place_while_its_list_gets_shorter() {
 fn the_picker_draws_check_boxes() {
     let p = crate::theme::dark();
     let mut v = demo();
-    v.dm_picker = Some(DmPickerState {
+    v.open_overlay(crate::ActiveOverlay::DmPicker(DmPickerState {
         selected: vec![UserId(8)],
         ..DmPickerState::new()
-    });
+    }));
     let rt = sized(v, WIDE);
     let on = element(&rt, "dm-user-8/box");
     let off = element(&rt, "dm-user-9/box");

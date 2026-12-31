@@ -38,7 +38,9 @@ pub use incoming::{
 pub use index::{AccountIndex, AccountIndexEntry};
 pub use media::{DEFAULT_MEDIA_CAPACITY_BYTES, MediaCache};
 pub use outbox::{OUTBOX_SCHEMA_VERSION, OutboxStore};
-pub use settings::{AppSettings, SavedPlace, SavedView, UpdateFrequency, UpdateMode};
+pub use settings::{
+    AppSettings, SavedPlace, SavedView, UpdateFrequency, UpdateMode, UserPreferences,
+};
 pub use sha256::{sha256, sha256_hex};
 pub use store::{
     AccountStore, CACHE_SIZE_KIB, DEFAULT_MAX_CACHED_MESSAGES, DRAFT_DEBOUNCE, SCHEMA_VERSION,

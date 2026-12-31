@@ -66,7 +66,7 @@ fn submit_widget_draft(v: &mut PiluzViewState, message_id: MessageId, kind: AddK
         return;
     }
     draft.replace_text(String::new());
-    v.pending_actions.push(match kind {
+    v.push_action(match kind {
         AddKind::PollOption => UiAction::PollAddOption {
             message_id,
             option_text: entry,
@@ -204,7 +204,7 @@ fn poll_card<S: HasViewState>(p: &Palette, tr: Tr, cx: &CardCx, poll: &PollView)
                 .role("button")
                 .checked(voted_by_me)
                 .hover(p.hairline)
-                .on_press(move |s: &mut S| s.view_state_mut().pending_actions.push(vote.clone()))
+                .on_press(move |s: &mut S| s.view_state_mut().push_action(vote.clone()))
         };
         option
             .child(
@@ -323,7 +323,7 @@ fn todo_card<S: HasViewState>(p: &Palette, tr: Tr, cx: &CardCx, todo: &TodoView)
             task
         } else {
             task.hover(p.hairline)
-                .on_press(move |s: &mut S| s.view_state_mut().pending_actions.push(toggle.clone()))
+                .on_press(move |s: &mut S| s.view_state_mut().push_action(toggle.clone()))
         };
         task.child(check_box(p, t.completed)).child(
             col()

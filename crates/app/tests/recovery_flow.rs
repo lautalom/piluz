@@ -102,7 +102,7 @@ impl Bench {
         login.api_key.replace_text(API_KEY);
         let submission = login.submission().expect("form complete");
         login.submitting = true;
-        host.view.pending_login = Some(submission);
+        host.view.push_intent(zui::HostIntent::Login(submission));
     }
 
     /// A signed-in host with the Topic open and its newest messages loaded.
@@ -168,7 +168,7 @@ fn poll_for(host: &mut AppHost, duration: Duration) {
 }
 
 fn act(host: &mut AppHost, action: UiAction) {
-    host.view.pending_actions.push(action);
+    host.view.push_action(action);
     host.poll_once();
 }
 
@@ -417,7 +417,7 @@ fn an_image_the_server_could_not_send_is_loaded_on_retry() {
     assert!(host.view.media.is_empty());
 
     act(&mut host, UiAction::RetryFailedFetches);
-    wait(&mut host, "the image", |h| h.view.media.contains_key(&url));
+    wait(&mut host, "the image", |h| h.view.media.contains(&url));
 }
 
 #[test]
@@ -690,7 +690,7 @@ fn avatars_on_another_host_load_without_credentials() {
         UiAction::OpenView(ActiveView::Inbox { selected: None }),
     );
     wait(&mut host, "both images", |h| {
-        h.view.media.contains_key(&own) && h.view.media.contains_key(&cdn)
+        h.view.media.contains(&own) && h.view.media.contains(&cdn)
     });
     // An image in a message body on that host is nobody's avatar.
     let body = format!("<p><img src=\"{stranger}\"></p>");
@@ -700,8 +700,8 @@ fn avatars_on_another_host_load_without_credentials() {
     act(&mut host, UiAction::OpenConversation(friend_dm()));
     wait(&mut host, "the message", |h| shown(h).contains(&id));
     poll_for(&mut host, Duration::from_millis(200));
-    assert!(!host.view.media.contains_key(&insecure));
-    assert!(!host.view.media.contains_key(&stranger));
+    assert!(!host.view.media.contains(&insecure));
+    assert!(!host.view.media.contains(&stranger));
     let requests = bench.server.public_emoji_requests();
     assert_eq!(requests.len(), 1, "{requests:?}");
     assert!(requests[0].path.ends_with("/cdn.gif") && !requests[0].had_authorization);
@@ -709,7 +709,7 @@ fn avatars_on_another_host_load_without_credentials() {
 
 /// The width of the logo in the rail, by Account.
 fn icon_widths(host: &AppHost) -> Vec<(AccountId, u32)> {
-    let icons = host.view.org_icons.iter();
+    let icons = host.view.shared.org_icons.iter();
     icons.map(|(id, px)| (id.clone(), px.size().0)).collect()
 }
 
@@ -760,7 +760,7 @@ fn every_organization_shows_its_own_logo_offline_too() {
     let cdn = format!("{}public_emoji/logo.gif", bench.realm());
     bench.server.add_public_emoji("logo.gif", gif(20, 1));
     bench.server.set_realm_icon(&cdn, "U");
-    let width = |h: &AppHost| h.view.org_icons.get(&first).map(|px| px.size().0);
+    let width = |h: &AppHost| h.view.shared.org_icons.get(&first).map(|px| px.size().0);
     wait(&mut host, "the new logo", |h| width(h) == Some(20));
     assert_eq!(saved_icon(&bench, &first), Some(cdn));
     let requests = bench.server.public_emoji_requests();
@@ -771,9 +771,9 @@ fn every_organization_shows_its_own_logo_offline_too() {
     wait(&mut host, "the initials", |h| width(h).is_none());
     assert_eq!(saved_icon(&bench, &first), None);
 
-    assert!(host.view.org_icons.contains_key(&second));
+    assert!(host.view.shared.org_icons.contains_key(&second));
     act(&mut host, UiAction::RemoveAccount(second));
-    assert!(host.view.org_icons.is_empty());
+    assert!(host.view.shared.org_icons.is_empty());
 }
 
 #[test]
@@ -789,11 +789,11 @@ fn a_logo_that_failed_for_a_passing_reason_loads_after_reconnecting() {
         bench.server.pending_faults() == 0
     });
     poll_for(&mut host, Duration::from_millis(200));
-    assert!(host.view.org_icons.is_empty());
+    assert!(host.view.shared.org_icons.is_empty());
     go_offline(&bench, &mut host);
     bench.server.set_blackout(None);
     wait(&mut host, "the logo", |h| {
-        h.view.org_icons.contains_key(&id)
+        h.view.shared.org_icons.contains_key(&id)
     });
 }
 
@@ -1015,11 +1015,11 @@ fn a_refused_sign_in_asks_to_sign_in_again() {
     let (mut host, id) = bench.connect();
     bench.server.set_blackout(Some(Fault::Status(401)));
     wait(&mut host, "the refusal", |h| {
-        h.view.sign_in_required.contains_key(&id)
+        h.view.shared.sign_in_required.contains_key(&id)
             && active(h).connection == ConnectionState::Offline
     });
     assert_eq!(
-        host.view.sign_in_required.get(&id),
+        host.view.shared.sign_in_required.get(&id),
         Some(&prompt(&bench, SignInReason::AuthRejected))
     );
     assert!(!shown(&host).is_empty(), "saved messages stay readable");
@@ -1027,7 +1027,7 @@ fn a_refused_sign_in_asks_to_sign_in_again() {
     bench.server.set_blackout(None);
     bench.sign_in(&mut host);
     wait(&mut host, "the new sign-in", settled);
-    assert!(host.view.sign_in_required.is_empty());
+    assert!(host.view.shared.sign_in_required.is_empty());
 }
 
 /// A window on `host`, whose state [`wait`] can go on polling.
@@ -1064,10 +1064,10 @@ fn a_start_without_a_sign_in_leads_back(
     let mut host = bench.host_with(secrets);
     assert!(!shown(&host).is_empty(), "saved messages, at once");
     wait(&mut host, "the prompt", |h| {
-        h.view.sign_in_required.contains_key(id)
+        h.view.shared.sign_in_required.contains_key(id)
     });
     assert_eq!(
-        host.view.sign_in_required.get(id),
+        host.view.shared.sign_in_required.get(id),
         Some(&prompt(bench, reason))
     );
     assert_eq!(active(&host).connection, ConnectionState::Offline);
@@ -1090,7 +1090,7 @@ fn a_start_without_a_sign_in_leads_back(
     settle(&mut ui);
     ui.click("sign-in");
     wait(&mut ui.state, "the new sign-in", settled);
-    assert!(ui.state.view.sign_in_required.is_empty());
+    assert!(ui.state.view.shared.sign_in_required.is_empty());
     assert_eq!(active(&ui.state).id, *id, "the same Account");
     settle(&mut ui);
     assert!(ui.find("signed-out").is_none());
@@ -1114,7 +1114,7 @@ fn a_start_without_the_saved_sign_in_asks_for_it() {
     // It is saved again, so the next start connects by itself.
     let mut host = bench.host();
     wait(&mut host, "the connection", settled);
-    assert!(host.view.sign_in_required.is_empty());
+    assert!(host.view.shared.sign_in_required.is_empty());
 }
 
 #[test]
@@ -1162,9 +1162,9 @@ fn only_the_organization_without_a_sign_in_asks_for_one() {
     let mut host = bench.host();
     act(&mut host, UiAction::SelectAccount(second.clone()));
     wait(&mut host, "one prompt and one connection", |h| {
-        settled(h) && h.view.sign_in_required.contains_key(&first)
+        settled(h) && h.view.shared.sign_in_required.contains_key(&first)
     });
-    assert_eq!(host.view.sign_in_required.len(), 1);
+    assert_eq!(host.view.shared.sign_in_required.len(), 1);
     let mut ui = window(host);
     assert!(ui.find("signed-out").is_none());
     assert!(ui.find("status-bar").is_none(), "connected, nothing to say");
@@ -1175,7 +1175,7 @@ fn only_the_organization_without_a_sign_in_asks_for_one() {
     // Signing in to it leaves the other one connected, and a removed one takes its prompt along.
     bench.sign_in(&mut ui.state);
     wait(&mut ui.state, "the new sign-in", |h| {
-        settled(h) && active(h).id == first && h.view.sign_in_required.is_empty()
+        settled(h) && active(h).id == first && h.view.shared.sign_in_required.is_empty()
     });
     assert_eq!(
         ui.state.app_state.account(&second).map(|a| a.connection),
@@ -1487,7 +1487,7 @@ fn scrolling_back_to_a_dropped_image_wakes_the_host_to_decode_it() {
     ui.update(|host, _tx| {
         host.poll_once();
     });
-    let has = |h: &AppHost, n: u64| h.view.media.contains_key(&upload_url(n));
+    let has = |h: &AppHost, n: u64| h.view.media.contains(&upload_url(n));
     // Everything asked for is decoded, and some of it was dropped to make room.
     let settled = |h: &AppHost| {
         let kept = h.view.media.len();
@@ -1538,7 +1538,7 @@ fn a_new_image_that_pushes_out_a_small_one_on_screen_wakes_the_host() {
     for n in [1, 3] {
         media.put(&upload_url(n), &gif(8, 1)).expect("cached");
     }
-    let has = |h: &AppHost, n: u64| h.view.media.contains_key(&upload_url(n));
+    let has = |h: &AppHost, n: u64| h.view.media.contains(&upload_url(n));
     act(&mut ui.state, UiAction::OpenConversation(topic()));
     // No frame is drawn, so only the host itself can notice.
     let run = |host: &mut AppHost, n: u64| {
@@ -1797,11 +1797,16 @@ fn a_24_megapixel_photo_is_scaled_down_and_shown() {
         host.start_runtime(Some(Arc::new(|| {})));
         // An image that fails to decode is never tried again, so this would time out.
         wait(&mut host, &format!("the {kind} photo"), |h| {
-            h.view.media.contains_key(&upload_url(1))
+            h.view.media.contains(&upload_url(1))
         });
         let bytes = host.view.media_bytes();
         assert!(bytes <= 16 << 20, "{kind}: {bytes} bytes");
-        let (width, height, rgba) = host.view.media[&upload_url(1)].to_rgba().expect("pixels");
+        let (width, height, rgba) = host
+            .view
+            .media
+            .pixels(&upload_url(1))
+            .and_then(rune::Pixels::to_rgba)
+            .expect("pixels");
         assert!((640..=2048).contains(&width), "{width} x {height}");
         assert!((width * 2).abs_diff(height * 3) <= 3, "{width} x {height}");
         // The whole photo is there: black at the top, 249 at the bottom.
@@ -1826,7 +1831,7 @@ fn a_67_megapixel_photo_is_refused_and_the_next_one_shows() {
         Arc::new(MemorySecretStore::new()),
     );
     host.start_runtime(Some(Arc::new(|| {})));
-    let has = |h: &AppHost, n: u64| h.view.media.contains_key(&upload_url(n));
+    let has = |h: &AppHost, n: u64| h.view.media.contains(&upload_url(n));
     // Large images are decoded in order, so the first one has failed by then.
     wait(&mut host, "the smaller photo", |h| has(h, 2));
     poll_for(&mut host, Duration::from_millis(100));
@@ -1902,6 +1907,7 @@ fn removing_an_organization_leaves_nothing_of_it() {
     host.view.open_spoilers.insert((MessageId(1), 0));
     for id in [&first, &second] {
         host.view
+            .shared
             .sign_in_required
             .insert(id.clone(), prompt(&bench, SignInReason::AuthRejected));
         host.view.sidebar_people_expanded.insert(id.clone(), true);
@@ -1925,11 +1931,11 @@ fn removing_an_organization_leaves_nothing_of_it() {
     assert_eq!(shown(&host), kept, "the other one is open");
     assert!(host.view.composer.body.text.is_empty());
     assert!(host.view.media.is_empty() && host.view.open_spoilers.is_empty());
-    assert!(!host.view.sign_in_required.contains_key(&first));
+    assert!(!host.view.shared.sign_in_required.contains_key(&first));
     assert!(!host.view.collapsed_channels.contains_key(&first));
     assert!(!host.view.sidebar_people_expanded.contains_key(&first));
     assert!(host.view.sidebar_people_expanded.contains_key(&second));
-    assert!(host.view.sign_in_required.contains_key(&second));
+    assert!(host.view.shared.sign_in_required.contains_key(&second));
     assert!(host.view.collapsed_channels.contains_key(&second));
     assert!(!host.view.login.open);
 

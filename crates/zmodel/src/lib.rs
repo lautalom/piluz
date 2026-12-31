@@ -10,7 +10,9 @@ mod narrow;
 mod outbox;
 mod pages;
 mod pending;
+mod prefs;
 mod reduce;
+mod rpc;
 mod state;
 mod unread;
 mod widget;
@@ -25,11 +27,15 @@ pub use outbox::{
     OutboxEntry, OutboxError, OutboxState, SendFailure, SentLookup, next_outbox_retry,
 };
 pub use pages::HistoryPage;
-pub use reduce::{
-    CachedMessagesLoaded, ConnectionChanged, DraftLoaded, Effect, HISTORY_PAGE, HistoryLoaded,
-    LocalMessageUpdate, ModelInput, QueueReset, SendFinished, SidebarChange, TopicsLoaded,
-    UiAction, reduce, reply_request,
+pub use prefs::{
+    FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP, PANE_MAX_WIDTH,
+    PANE_MIN_WIDTH, UpdateFrequency, UpdateMode, UserPreferences,
 };
+pub use reduce::{
+    AccountSignedIn, CachedMessagesLoaded, ConnectionChanged, DraftLoaded, Effect, HISTORY_PAGE,
+    LocalMessageUpdate, ModelInput, QueueReset, SidebarChange, UiAction, reduce, reply_request,
+};
+pub use rpc::{AccountRequest, AccountResponse, history_before_id};
 pub use state::{
     AccountState, ActiveView, AppState, AvatarError, AvatarUpdateState, ChannelSummary,
     ConnectionState, CrossOrgHit, CustomEmoji, DEFAULT_MAX_AVATAR_FILE_SIZE_MIB,

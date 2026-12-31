@@ -451,7 +451,7 @@ impl PiluzViewState {
 
     /// The avatars on screen: those of the Inbox, and the user's own while Settings is open.
     pub fn shown_avatar_urls(&self) -> Vec<String> {
-        let own = self.profile.as_ref().filter(|_| self.show_settings);
+        let own = self.profile.as_ref().filter(|_| self.is_settings_open());
         let mut urls = self.dm_inbox_avatar_urls();
         urls.extend(own.and_then(|p| p.avatar_url.clone()));
         urls
@@ -713,7 +713,7 @@ fn dm_row<S: HasViewState>(
         label.push_str(", ");
         label.push_str(part);
     }
-    let pixels = dm.avatar_url.as_ref().and_then(|url| v.media.get(url));
+    let pixels = dm.avatar_url.as_ref().and_then(|url| v.media.pixels(url));
     let surface = if dm.active { p.raised } else { p.content };
     let top = row()
         .key("top")
@@ -788,7 +788,10 @@ fn person_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, person: &PersonR
         &with_presence(tr, &person.label(), presence),
         person.unread,
     );
-    let pixels = person.avatar_url.as_ref().and_then(|url| v.media.get(url));
+    let pixels = person
+        .avatar_url
+        .as_ref()
+        .and_then(|url| v.media.pixels(url));
     let surface = if person.active { p.raised } else { p.content };
     let status = presence.map(|status| {
         text(presence_label(tr, status))
@@ -1263,7 +1266,7 @@ fn dm_thread_header<S: HasViewState>(
             .color(p.text_muted)
             .truncate()
     });
-    let pixels = dm.avatar_url.as_ref().and_then(|url| v.media.get(url));
+    let pixels = dm.avatar_url.as_ref().and_then(|url| v.media.pixels(url));
     let mark_read = (conv.unread > 0).then(|| {
         let shown = t!(tr, "sidebar.mark_read");
         header_button(p, "mark-read", shown, &name_for(shown, &conv.title)).on_press(

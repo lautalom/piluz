@@ -1807,14 +1807,25 @@ impl AccountState {
     /// yet, for example a private Channel the user left. Known entries are never changed.
     /// Returns whether anything was added.
     pub fn learn_names_from_message(&mut self, dto: &MessageDto) -> bool {
-        let known = self.channels.len() + self.users.len();
+        self.learn_names_into(dto, &mut Vec::new())
+    }
+
+    /// Like [`Self::learn_names_from_message`], also pushing `UpsertChannel` / `UpsertUser` into
+    /// `changes` for every newly learned entry.
+    pub(crate) fn learn_names_into(
+        &mut self,
+        dto: &MessageDto,
+        changes: &mut Vec<crate::SidebarChange>,
+    ) -> bool {
+        let before = changes.len();
         match &dto.display_recipient {
             DisplayRecipient::Channel(name) => {
                 if let Some(id) = dto.stream_id.map(ChannelId)
                     && dto.is_channel_message()
                     && !name.is_empty()
+                    && !self.channels.contains_key(&id)
                 {
-                    self.channels.entry(id).or_insert_with(|| ChannelSummary {
+                    let channel = ChannelSummary {
                         id,
                         name: name.clone(),
                         subscribed: false,
@@ -1823,28 +1834,37 @@ impl AccountState {
                         color: None,
                         description: String::new(),
                         invite_only: false,
-                    });
+                    };
+                    self.channels.insert(id, channel.clone());
+                    changes.push(crate::SidebarChange::UpsertChannel(channel));
                 }
             }
             DisplayRecipient::Users(users) => {
                 for u in users {
-                    self.learn_user(UserId(u.id), &u.full_name);
+                    self.learn_user_into(UserId(u.id), &u.full_name, changes);
                 }
             }
         }
-        self.learn_user(UserId(dto.sender_id), &dto.sender_full_name);
-        self.channels.len() + self.users.len() > known
+        self.learn_user_into(UserId(dto.sender_id), &dto.sender_full_name, changes);
+        changes.len() > before
     }
 
-    fn learn_user(&mut self, id: UserId, full_name: &str) {
-        if !full_name.is_empty() {
-            self.users.entry(id).or_insert_with(|| UserSummary {
+    fn learn_user_into(
+        &mut self,
+        id: UserId,
+        full_name: &str,
+        changes: &mut Vec<crate::SidebarChange>,
+    ) {
+        if !full_name.is_empty() && !self.users.contains_key(&id) {
+            let user = UserSummary {
                 id,
                 full_name: full_name.to_owned(),
                 is_bot: false,
                 is_active: false,
                 avatar_url: None,
-            });
+            };
+            self.users.insert(id, user.clone());
+            changes.push(crate::SidebarChange::UpsertUser(user));
         }
     }
 

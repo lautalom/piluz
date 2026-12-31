@@ -117,7 +117,7 @@ fn submit_login(host: &mut AppHost, realm_url: &str) {
     login.api_key.replace_text(API_KEY);
     let submission = login.submission().expect("form complete");
     login.submitting = true;
-    host.view.pending_login = Some(submission);
+    host.view.push_intent(zui::HostIntent::Login(submission));
 }
 
 /// Polls `host` until `done` holds or `timeout` passes.
@@ -195,7 +195,7 @@ fn m1_login_sync_media_and_offline_cold_start() {
                 .messages
                 .iter()
                 .all(|m| m.id != MessageId(22) || matches!(m.widget, Some(WidgetView::Poll(_))))
-            && h.view.media.contains_key(&img)
+            && h.view.media.contains(&img)
     });
     assert!(
         synced,
@@ -265,18 +265,16 @@ fn m1_login_sync_media_and_offline_cold_start() {
         }
     };
     assert_eq!(cached.as_deref(), Some(PNG));
-    assert!(
-        host.view.media.contains_key(&img),
-        "decoded image in the view"
-    );
+    assert!(host.view.media.contains(&img), "decoded image in the view");
 
     // Clicked links never reach the OS opener in tests, and unsafe schemes are dropped.
     assert!(!host.allow_external_open);
     host.view
-        .pending_open_urls
-        .extend(["javascript:alert(1)".to_owned(), "/help".to_owned()]);
+        .push_intent(zui::HostIntent::OpenUrl("javascript:alert(1)".to_owned()));
+    host.view
+        .push_intent(zui::HostIntent::OpenUrl("/help".to_owned()));
     host.poll_once();
-    assert!(host.view.pending_open_urls.is_empty());
+    assert!(host.view.pending_intents().is_empty());
 
     // Persisted state.
     let index = AccountIndex::load(&data_dir).expect("accounts.json");

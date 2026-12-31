@@ -69,7 +69,8 @@ fn signed_out(view: ActiveView, reason: SignInReason) -> PiluzViewState {
     let app = offline_app(view);
     let mut v = PiluzViewState::from_app_state(&app);
     let acct = &app.accounts[0];
-    v.sign_in_required
+    v.shared
+        .sign_in_required
         .insert(acct.id.clone(), prompt(&acct.realm_url, reason));
     v
 }
@@ -151,7 +152,7 @@ fn a_missing_sign_in_is_said_once_and_without_a_status_bar() {
     };
 
     // Without a prompt the same window is offline, and grey.
-    rt.state.sign_in_required.clear();
+    rt.state.shared.sign_in_required.clear();
     settle(&mut rt);
     assert_eq!(text_of(&rt, "status-bar/connection/label"), "Offline");
     assert!(
@@ -167,7 +168,7 @@ fn a_missing_sign_in_is_said_once_and_without_a_status_bar() {
 fn a_prompt_of_another_organization_shows_only_there() {
     let app = offline_app(ActiveView::CombinedFeed);
     let mut v = PiluzViewState::from_app_state(&app);
-    v.sign_in_required.insert(
+    v.shared.sign_in_required.insert(
         AccountId("labs".to_owned()),
         prompt("https://labs.zune.test/", SignInReason::MissingCredentials),
     );
@@ -233,7 +234,7 @@ fn signing_in_again_drops_what_the_form_held_about_another_server() {
     let mut v = signed_out(ActiveView::CombinedFeed, SignInReason::MissingCredentials);
     v.login = PiluzViewState::demo_login_sso().login;
     v.login.open = false;
-    v.login.zulip_scheme_opted_in = true;
+    v.shared.zulip_scheme.opted_in = true;
     v.login.error = Some("old error".to_owned());
     v.login.sso_error = Some("old SSO error".to_owned());
     v.login.sso_in_progress = Some("GitHub".to_owned());
@@ -244,8 +245,11 @@ fn signing_in_again_drops_what_the_form_held_about_another_server() {
     assert!(login.error.is_none() && login.sso_error.is_none());
     assert!(login.sso_methods.is_empty() && login.sso_checked_url.is_none());
     assert!(login.sso_in_progress.is_none());
-    assert!(rt.state.pending_sso_cancel);
-    assert!(login.zulip_scheme_opted_in, "that is not about the server");
+    assert!(crate::intent::test_support::has_sso_cancel(&rt.state));
+    assert!(
+        rt.state.shared.zulip_scheme.opted_in,
+        "that is not about the server"
+    );
     assert!(!has(&rt, "sso-method-0"));
 
     // The methods of the same server stay, however its URL was spelled.
@@ -258,7 +262,7 @@ fn signing_in_again_drops_what_the_form_held_about_another_server() {
     let login = &rt.state.login;
     assert!(login.error.is_none() && login.sso_error.is_none());
     assert_eq!(login.sso_methods.len(), 4);
-    assert!(!rt.state.pending_sso_cancel);
+    assert!(!crate::intent::test_support::has_sso_cancel(&rt.state));
     assert!(has(&rt, "sso-method-0"));
 }
 
@@ -293,7 +297,7 @@ fn credentials_typed_for_another_server_are_never_offered_to_this_one() {
     assert_eq!(rt.state.login.email.text, "");
     assert_eq!(rt.state.login.api_key.text, "");
     rt.click("sign-in");
-    assert!(rt.state.pending_login.is_none());
+    assert!(crate::intent::test_support::last_login(&rt.state).is_none());
     assert!(rt.state.login.error.is_some());
     // The new edit is the one the field shows.
     rt.click("api-key/input");
@@ -317,7 +321,7 @@ fn credentials_typed_for_another_server_are_never_offered_to_this_one() {
 fn a_server_that_is_not_https_keeps_its_scheme_in_the_form() {
     let app = offline_app(ActiveView::CombinedFeed);
     let mut v = PiluzViewState::from_app_state(&app);
-    v.sign_in_required.insert(
+    v.shared.sign_in_required.insert(
         app.accounts[0].id.clone(),
         prompt("http://127.0.0.1:9991/", SignInReason::MissingCredentials),
     );
@@ -460,11 +464,12 @@ fn a_bare_host_is_checked_and_signed_in_to() {
     type_text(&mut rt, "chat.zune.test:8443/zulip");
     press(&mut rt, Key::Enter);
     assert_eq!(
-        rt.state.pending_sso_check.take(),
+        crate::intent::test_support::last_sso_check(&rt.state),
         Some(PendingSsoCheck {
             realm_url: "chat.zune.test:8443/zulip".to_owned()
         })
     );
+    rt.state.drain_intents();
     rt.state.login.sso_checking = false;
     settle(&mut rt);
     rt.click("email/input");
@@ -472,9 +477,9 @@ fn a_bare_host_is_checked_and_signed_in_to() {
     rt.click("api-key/input");
     type_text(&mut rt, "k3y");
     press(&mut rt, Key::Enter);
-    let sent = rt.state.pending_login.as_ref();
+    let sent = crate::intent::test_support::last_login(&rt.state);
     assert_eq!(
-        sent.map(|login| login.realm_url.as_str()),
+        sent.as_ref().map(|login| login.realm_url.as_str()),
         Some("chat.zune.test:8443/zulip")
     );
 }
@@ -482,7 +487,7 @@ fn a_bare_host_is_checked_and_signed_in_to() {
 #[test]
 fn methods_found_for_a_bare_host_belong_to_the_https_server() {
     let mut v = PiluzViewState::demo_login_sso();
-    v.login.zulip_scheme_opted_in = true;
+    v.shared.zulip_scheme.opted_in = true;
     for (typed, same) in [
         ("chat.example.org", true),
         ("https://chat.example.org/", true),

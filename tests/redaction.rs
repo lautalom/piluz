@@ -17,11 +17,12 @@ use zapi::{
     ZulipEvent, build_sso_login_url, encrypt_sso_api_key, parse_sso_callback,
 };
 use zmodel::{
-    AccountId, AccountState, ActiveView, AllOrgSearch, AppState, ChannelId, ChannelSummary,
-    ConnectionState, ConversationKey, CrossOrgHit, DmPreview, DraftKey, DraftText,
-    EditMessageState, Effect, LocalMessageUpdate, MessageId, MessageView, ModelInput, OutboxEntry,
-    OutboxState, QueueReset, SendFailure, SendState, SidebarChange, UiAction, UserId, UserPresence,
-    UserSummary, parse_search_query, reduce,
+    AccountId, AccountRequest, AccountResponse, AccountSignedIn, AccountState, ActiveView,
+    AllOrgSearch, AppState, ChannelId, ChannelSummary, ConnectionState, ConversationKey,
+    CrossOrgHit, DmPreview, DraftKey, DraftText, EditMessageState, Effect, LocalMessageUpdate,
+    MessageId, MessageView, ModelInput, OutboxEntry, OutboxState, QueueReset, SendFailure,
+    SendState, SidebarChange, UiAction, UserId, UserPresence, UserSummary, parse_search_query,
+    reduce,
 };
 use zplatform::logging::{TRUNCATED, build_redacting_subscriber, make_redacting_writer};
 use zstore::{AccountIndexEntry, StoredMessage};
@@ -285,10 +286,12 @@ fn m3_edits_and_uploads_never_reach_the_log() {
         error: Some("swordfish error detail".to_owned()),
     };
     let account = AccountId("acct-1".to_owned());
-    let loaded = ModelInput::RawMessageLoaded {
+    let loaded = ModelInput::Response {
         account: account.clone(),
-        message_id: MessageId(42),
-        result: Ok(BODY.to_owned()),
+        response: AccountResponse::RawMessageLoaded {
+            message_id: MessageId(42),
+            result: Ok(BODY.to_owned()),
+        },
     };
     let uploaded = ModelInput::FileUploaded {
         account: account.clone(),
@@ -298,12 +301,14 @@ fn m3_edits_and_uploads_never_reach_the_log() {
         filename: "swordfish-payroll.pdf".to_owned(),
         result: Ok("/user_uploads/2/ab/swordfish-payroll.pdf".to_owned()),
     };
-    let edit = Effect::EditMessage {
+    let edit = Effect::Request {
         account,
-        message_id: MessageId(42),
-        request: UpdateMessageRequest {
-            content: Some(BODY.to_owned()),
-            ..Default::default()
+        request: AccountRequest::EditMessage {
+            message_id: MessageId(42),
+            request: UpdateMessageRequest {
+                content: Some(BODY.to_owned()),
+                ..Default::default()
+            },
         },
     };
 
@@ -453,7 +458,7 @@ fn notification_replies_never_reach_the_log() {
         reply_label: Some("Reply".to_owned()),
     };
     let conversation = ConversationKey::channel_topic(ChannelId(9), "swordfish launch");
-    let command = zsync::SyncCommand::SendReply {
+    let command = zsync::SyncCommand::Request(AccountRequest::SendReply {
         conversation: conversation.clone(),
         request: SendMessageRequest {
             to: zapi::MessageDestination::Channel {
@@ -466,11 +471,11 @@ fn notification_replies_never_reach_the_log() {
             read_by_sender: None,
             idempotency_key: None,
         },
-    };
-    let finished = zsync::SyncSignal::ReplyFinished {
+    });
+    let finished = zsync::SyncSignal::Response(AccountResponse::ReplyFinished {
         conversation,
         result: Err("HTTP 400".to_owned()),
-    };
+    });
     let forbidden = [
         "swordfish",
         "secret plan",
@@ -507,7 +512,13 @@ fn m4_searches_and_widget_writes_never_reach_the_log() {
         unix_secs: 0,
     };
     let search_fx = reduce(&mut state, ModelInput::Ui(UiAction::Search(query.clone())));
-    assert!(matches!(search_fx.as_slice(), [Effect::FetchFeed { .. }]));
+    assert!(matches!(
+        search_fx.as_slice(),
+        [Effect::Request {
+            request: AccountRequest::FetchFeed { .. },
+            ..
+        }]
+    ));
     if let Some(a) = state.accounts.first_mut() {
         a.connection = ConnectionState::Offline;
     }
@@ -546,27 +557,34 @@ fn m4_searches_and_widget_writes_never_reach_the_log() {
             task: "swordfish task".to_owned(),
             desc: "launch codes desc".to_owned(),
         }),
-        ModelInput::FeedLoaded {
+        ModelInput::Response {
             account: account.clone(),
-            view: view.clone(),
-            generation: 1,
-            messages: vec![message_dto()],
-            found_oldest: true,
-            found_newest: true,
+            response: AccountResponse::FeedLoaded {
+                view: view.clone(),
+                generation: 1,
+                messages: vec![message_dto()],
+                found_oldest: true,
+                found_newest: true,
+            },
         },
         ModelInput::LocalSearchLoaded {
             account: account.clone(),
             query: query.clone(),
             messages: Vec::new(),
         },
-        ModelInput::AllOrgSearchFetched {
+        ModelInput::Response {
             account: account.clone(),
-            search: search.clone(),
-            messages: vec![message_dto()],
+            response: AccountResponse::AllOrgSearchFetched {
+                search: search.clone(),
+                messages: vec![message_dto()],
+            },
         },
-        ModelInput::AllOrgSearchFetchFailed {
+        ModelInput::Response {
             account: account.clone(),
-            search: search.clone(),
+            response: AccountResponse::AllOrgSearchFetchFailed {
+                search: search.clone(),
+                error: "HTTP 500".to_owned(),
+            },
         },
         ModelInput::AllOrganizationsSearchLoaded {
             search: search.clone(),
@@ -580,11 +598,13 @@ fn m4_searches_and_widget_writes_never_reach_the_log() {
         },
     ];
     let effects = [
-        Effect::FetchFeed {
+        Effect::Request {
             account: account.clone(),
-            view,
-            generation: 1,
-            query: GetMessagesQuery::newest(parsed.terms.clone(), 50),
+            request: AccountRequest::FetchFeed {
+                view,
+                generation: 1,
+                query: GetMessagesQuery::newest(parsed.terms.clone(), 50),
+            },
         },
         Effect::SearchLocal {
             account: account.clone(),
@@ -594,35 +614,41 @@ fn m4_searches_and_widget_writes_never_reach_the_log() {
             search: search.clone(),
             reread: vec![(account.clone(), MessageId(42))],
         },
-        Effect::FetchAllOrgSearch {
+        Effect::Request {
             account: account.clone(),
-            search: search.clone(),
-            request: GetMessagesQuery::newest(parsed.terms.clone(), 200),
+            request: AccountRequest::FetchAllOrgSearch {
+                search: search.clone(),
+                query: GetMessagesQuery::newest(parsed.terms.clone(), 200),
+            },
         },
         Effect::SetConversationFoundOldest {
             account: account.clone(),
             conversation: ConversationKey::channel_topic(ChannelId(9), "swordfish"),
             oldest_message_id: Some(MessageId(42)),
         },
-        Effect::MarkFlagsForNarrow {
+        Effect::Request {
             account: account.clone(),
-            message_ids: Vec::new(),
-            request: FlagsForNarrowRequest {
-                anchor: Anchor::Oldest,
-                include_anchor: true,
-                num_before: 0,
-                num_after: 10,
-                narrow: parsed.terms.clone(),
-                op: FlagOp::Add,
-                flag: "read".to_owned(),
+            request: AccountRequest::MarkFlagsForNarrow {
+                message_ids: Vec::new(),
+                request: FlagsForNarrowRequest {
+                    anchor: Anchor::Oldest,
+                    include_anchor: true,
+                    num_before: 0,
+                    num_after: 10,
+                    narrow: parsed.terms.clone(),
+                    op: FlagOp::Add,
+                    flag: "read".to_owned(),
+                },
             },
         },
-        Effect::PostSubmessage {
+        Effect::Request {
             account: account.clone(),
-            message_id: MessageId(42),
-            msg_type: "widget".to_owned(),
-            content: r#"{"type":"new_task","key":0,"task":"swordfish","desc":"launch codes","completed":false}"#
-                .to_owned(),
+            request: AccountRequest::PostSubmessage {
+                message_id: MessageId(42),
+                msg_type: "widget".to_owned(),
+                content: r#"{"type":"new_task","key":0,"task":"swordfish","desc":"launch codes","completed":false}"#
+                    .to_owned(),
+            },
         },
     ];
     let forbidden = ["swordfish", "launch codes", OWNER];
@@ -685,20 +711,20 @@ fn all_organizations_search_commands_and_answers_never_reach_the_log()
     response.messages.push(dto);
     let forbidden = ["swordfish", "launch", "Alice"];
     assert_debug_and_log_clean(&search, &forbidden, "query_len: 24");
-    let command = zsync::SyncCommand::FetchAllOrgSearch {
+    let command = zsync::SyncCommand::Request(AccountRequest::FetchAllOrgSearch {
         search: search.clone(),
-        request: GetMessagesQuery::newest(terms, 200),
-    };
+        query: GetMessagesQuery::newest(terms, 200),
+    });
     assert_debug_and_log_clean(&command, &forbidden, "narrow_len: 3");
-    let fetched = zsync::SyncSignal::AllOrgSearchFetched {
+    let fetched = zsync::SyncSignal::Response(AccountResponse::AllOrgSearchFetched {
         search: search.clone(),
-        response,
-    };
+        messages: response.messages,
+    });
     assert_debug_and_log_clean(&fetched, &forbidden, "messages: 1");
-    let failed = zsync::SyncSignal::AllOrgSearchFetchFailed {
+    let failed = zsync::SyncSignal::Response(AccountResponse::AllOrgSearchFetchFailed {
         search,
         error: "HTTP 500".to_owned(),
-    };
+    });
     assert_debug_and_log_clean(&failed, &forbidden, "query_len: 24");
     Ok(())
 }
@@ -926,19 +952,20 @@ fn escaped_quote_in_debug_json_does_not_end_the_value() {
 }
 
 #[test]
-fn fetched_history_never_names_its_topic() -> Result<(), serde_json::Error> {
-    let response = serde_json::json!({"messages": [], "found_oldest": true});
+fn fetched_history_never_names_its_topic() {
     let conversation = ConversationKey::channel_topic(ChannelId(5), "swordfish plans");
-    let loaded = zsync::SyncSignal::HistoryLoaded {
+    let loaded = zsync::SyncSignal::Response(AccountResponse::HistoryLoaded {
         conversation: conversation.clone(),
         before_id: Some(MessageId(42)),
-        response: serde_json::from_value(response)?,
-    };
-    let failed = zsync::SyncSignal::HistoryFailed {
+        messages: Vec::new(),
+        found_oldest: true,
+        found_newest: false,
+    });
+    let failed = zsync::SyncSignal::Response(AccountResponse::HistoryFailed {
         conversation,
         before_id: Some(MessageId(42)),
         error: "HTTP 500".to_owned(),
-    };
+    });
     // Checked before the log pipeline too, so its scrubbing cannot hide a leak.
     for signal in [loaded, failed] {
         let direct = format!("{signal:?}");
@@ -949,7 +976,6 @@ fn fetched_history_never_names_its_topic() -> Result<(), serde_json::Error> {
             assert!(shown.contains("MessageId(42)"), "{shown}");
         }
     }
-    Ok(())
 }
 
 #[test]
@@ -1005,26 +1031,30 @@ fn dm_previews_and_recent_dms_never_reach_the_log() -> Result<(), serde_json::Er
     assert!(acct.dm_conversations[0].preview.is_some());
     assert_debug_and_log_clean(&acct.dm_conversations, &forbidden, "MessageId(42)");
 
-    let loaded = ModelInput::RecentDmsLoaded {
+    let loaded = ModelInput::Response {
         account: account.clone(),
-        messages: vec![dto.clone()],
+        response: AccountResponse::RecentDmsLoaded {
+            messages: vec![dto.clone()],
+        },
     };
-    assert_debug_and_log_clean(&loaded, &forbidden, "messages_len: 1");
-    let mut response: zapi::GetMessagesResponse =
-        serde_json::from_value(serde_json::json!({"messages": []}))?;
-    response.messages.push(dto);
-    let signal = zsync::SyncSignal::RecentDmsLoaded { response };
+    assert_debug_and_log_clean(&loaded, &forbidden, "messages: 1");
+    let signal = zsync::SyncSignal::Response(AccountResponse::RecentDmsLoaded {
+        messages: vec![dto],
+    });
     assert_debug_and_log_clean(&signal, &forbidden, "RecentDmsLoaded");
 
     let query = GetMessagesQuery::newest(
         vec![NarrowTerm::is("dm"), NarrowTerm::search("swordfish")],
         100,
     );
-    let command = zsync::SyncCommand::FetchRecentDms {
+    let command = zsync::SyncCommand::Request(AccountRequest::FetchRecentDms {
         query: query.clone(),
-    };
+    });
     assert_debug_and_log_clean(&command, &forbidden, "FetchRecentDms");
-    let effect = Effect::FetchRecentDms { account, query };
+    let effect = Effect::Request {
+        account,
+        request: AccountRequest::FetchRecentDms { query },
+    };
     assert_debug_and_log_clean(&effect, &forbidden, "narrow_len: 2");
     Ok(())
 }
@@ -1131,6 +1161,20 @@ fn organization_icon_urls_never_reach_the_log() -> Result<(), serde_json::Error>
         planned_replacement: false,
     });
     assert_debug_and_log_clean(&reset, &forbidden, "QueueReset");
+    let signed_in = ModelInput::AccountSignedIn(AccountSignedIn {
+        account: acct.id.clone(),
+        realm_url: "https://icons.zune.test/".to_owned(),
+        realm_icon_url: Some(ICON.to_owned()),
+        register: Box::new(register.clone()),
+        select_account: true,
+        auto_mark_read: Some(true),
+        drafts: vec![(
+            DraftKey::Conversation(ConversationKey::channel_topic(ChannelId(1), "a1b2c3")),
+            DraftText("SIGVALUE1".to_owned()),
+        )],
+        saved_outbox: Vec::new(),
+    });
+    assert_debug_and_log_clean(&signed_in, &forbidden, "AccountSignedIn");
     let registered = zsync::SyncSignal::Registered {
         response: Box::new(register),
         planned_replacement: false,
@@ -1211,49 +1255,55 @@ fn channel_changes_never_name_the_channel_in_the_log() {
     let channel_id = ChannelId(5);
     let failed = || Err::<(), _>("HTTP 400".to_owned());
     let with_name: [&dyn std::fmt::Debug; 4] = [
-        &SyncCommand::SubscribeChannel {
+        &SyncCommand::Request(AccountRequest::SubscribeChannel {
             channel_id,
             name: name(),
-        },
-        &SyncCommand::UnsubscribeChannel {
+        }),
+        &SyncCommand::Request(AccountRequest::UnsubscribeChannel {
             channel_id,
             name: name(),
-        },
-        &Effect::SubscribeChannel {
+        }),
+        &Effect::Request {
             account: account(),
-            channel_id,
-            name: name(),
+            request: AccountRequest::SubscribeChannel {
+                channel_id,
+                name: name(),
+            },
         },
-        &Effect::UnsubscribeChannel {
+        &Effect::Request {
             account: account(),
-            channel_id,
-            name: name(),
+            request: AccountRequest::UnsubscribeChannel {
+                channel_id,
+                name: name(),
+            },
         },
     ];
     for value in with_name {
         assert_debug_and_log_clean(value, &["swordfish", "merger"], "name_len: 16");
     }
     let without_name: [&dyn std::fmt::Debug; 9] = [
-        &SyncCommand::SetChannelMuted {
+        &SyncCommand::Request(AccountRequest::SetChannelMuted {
             channel_id,
             muted: true,
             previous_muted: false,
-        },
-        &SyncSignal::ChannelSubscriptionFinished {
+        }),
+        &SyncSignal::Response(AccountResponse::ChannelSubscriptionFinished {
             channel_id,
             subscribed: true,
             result: failed(),
-        },
-        &SyncSignal::ChannelMuteUpdated {
+        }),
+        &SyncSignal::Response(AccountResponse::ChannelMuteUpdated {
             channel_id,
             previous_muted: false,
             result: failed(),
-        },
-        &Effect::SetChannelMuted {
+        }),
+        &Effect::Request {
             account: account(),
-            channel_id,
-            muted: true,
-            previous_muted: false,
+            request: AccountRequest::SetChannelMuted {
+                channel_id,
+                muted: true,
+                previous_muted: false,
+            },
         },
         &UiAction::SubscribeChannel(channel_id),
         &UiAction::UnsubscribeChannel(channel_id),
@@ -1261,23 +1311,32 @@ fn channel_changes_never_name_the_channel_in_the_log() {
             channel_id,
             muted: true,
         },
-        &ModelInput::ChannelSubscriptionFinished {
+        &ModelInput::Response {
             account: account(),
-            channel_id,
-            subscribed: false,
-            result: failed(),
+            response: AccountResponse::ChannelSubscriptionFinished {
+                channel_id,
+                subscribed: false,
+                result: failed(),
+            },
         },
-        &ModelInput::ChannelMuteUpdated {
+        &ModelInput::Response {
             account: account(),
-            channel_id,
-            previous_muted: true,
-            result: failed(),
+            response: AccountResponse::ChannelMuteUpdated {
+                channel_id,
+                previous_muted: true,
+                result: failed(),
+            },
         },
     ];
     for value in without_name {
         assert_debug_and_log_clean(value, &["swordfish"], "ChannelId(5)");
     }
-    let dms = ModelInput::RecentDmsFailed { account: account() };
+    let dms = ModelInput::Response {
+        account: account(),
+        response: AccountResponse::RecentDmsFailed {
+            error: "HTTP 503".to_owned(),
+        },
+    };
     assert_debug_and_log_clean(&dms, &["swordfish"], "acct-1");
 }
 
@@ -1341,9 +1400,9 @@ fn the_inbox_and_its_people_never_reach_the_log() {
 
     view.dm_inbox_search.replace_text("mandrake");
     view.refresh_dm_inbox();
-    let pixels = zui::PiluzViewState::demo_dm_inbox().org_icons;
+    let pixels = zui::PiluzViewState::demo_dm_inbox().shared.org_icons;
     let pixels = pixels.into_values().next().expect("a demo logo");
-    view.org_icons.insert(account, pixels);
+    view.shared.org_icons.insert(account, pixels);
     assert_debug_and_log_clean(&view, &forbidden, "dm_inbox_search_len: 8");
     assert_debug_and_log_clean(&view, &forbidden, "org_icons: 1");
 }
@@ -1379,7 +1438,7 @@ fn channel_filters_and_the_channel_browser_never_reach_the_log() {
     let mut browser = zui::ChannelBrowserState::default();
     browser.search.replace_text("mandrake");
     assert_debug_and_log_clean(&browser, &forbidden, "search_len: 8");
-    view.channel_browser = Some(browser);
+    view.open_overlay(zui::ActiveOverlay::ChannelBrowser(browser));
     view.sidebar_channel_filter.replace_text("wolfsbane");
     assert_debug_and_log_clean(&view, &forbidden, "sidebar_channel_filter_len: 9");
     assert_debug_and_log_clean(&view, &forbidden, "search_len: 8");

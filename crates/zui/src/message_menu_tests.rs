@@ -47,7 +47,7 @@ fn focused(rt: &Window) -> String {
 }
 
 fn taken(rt: &mut Window) -> Vec<UiAction> {
-    std::mem::take(&mut rt.state.pending_actions)
+    crate::intent::test_support::drain_ui_actions(&mut rt.state)
 }
 
 fn picked(app: &AppState, item: &str) -> Vec<UiAction> {
@@ -261,7 +261,7 @@ fn the_menu_goes_with_its_message() {
     let mut rt = open(&app);
     app.accounts[0].messages.remove(NEWEST);
     sync(&mut rt, &app);
-    assert_eq!(rt.state.message_menu, None);
+    assert_eq!(rt.state.message_menu(), None);
     assert!(!has(&rt, "message-menu"));
 }
 
@@ -292,7 +292,7 @@ fn forwarding_quotes_into_the_chosen_draft_and_sends_nothing() {
     taken(&mut rt);
     press(&mut rt, Key::Enter);
     settle(&mut rt);
-    assert!(rt.state.forward.is_none());
+    assert!(rt.state.forward().is_none());
     let actions = taken(&mut rt);
     let edits = edits(&actions);
     assert_eq!(edits.len(), 1, "{actions:?}");
@@ -339,8 +339,8 @@ fn the_forward_dialog_says_when_nothing_matches_and_escape_closes_it() {
     settle(&mut rt);
     assert!(has(&rt, "forward-list/text"));
     press(&mut rt, Key::Enter);
-    assert!(rt.state.forward.is_some(), "there is nothing to pick");
+    assert!(rt.state.forward().is_some(), "there is nothing to pick");
     press(&mut rt, Key::Escape);
     settle(&mut rt);
-    assert!(rt.state.forward.is_none());
+    assert!(rt.state.forward().is_none());
 }

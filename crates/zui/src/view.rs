@@ -18,6 +18,7 @@ use crate::dm_picker;
 use crate::forward::forward_dialog;
 use crate::i18n::{Tr, t};
 use crate::icons::{COPY, DOTS, NOT_SENT, PANEL, PENCIL, QUOTE, REACT, STAR, STAR_FILLED, TRASH};
+use crate::intent::{HostIntent, UpdateIntent};
 use crate::login::login_view;
 use crate::message_menu;
 use crate::org_switcher::{TRIGGER, org_switcher, switcher_trigger};
@@ -91,7 +92,9 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
         .then(|| channel_menu::<S>(&p, v))
         .flatten();
     let switcher = org_switcher::<S>(&p, v, sidebar_shown);
-    let help = v.show_shortcuts_help.then(|| shortcuts_help::<S>(&p, v));
+    let help = v
+        .is_shortcuts_help_open()
+        .then(|| shortcuts_help::<S>(&p, v));
     let message_menu = message_menu::message_menu::<S>(&p, v);
     let picker = dm_picker::dm_picker::<S>(&p, v);
     let forward = forward_dialog::<S>(&p, v);
@@ -136,7 +139,7 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
 }
 
 pub(crate) fn push_action<S: HasViewState>(action: UiAction) -> impl Fn(&mut S) + 'static {
-    move |s: &mut S| s.view_state_mut().pending_actions.push(action.clone())
+    move |s: &mut S| s.view_state_mut().push_action(action.clone())
 }
 
 /// Opens `key` from the sidebar. A new Topic in progress goes back to a reply, even when `key`
@@ -167,7 +170,7 @@ pub(crate) fn leave_for(v: &mut PiluzViewState, open: UiAction) {
         v.leave_new_topic();
     }
     v.leave_sidebar();
-    v.pending_actions.push(open);
+    v.push_action(open);
 }
 
 /// A control's accessible name: its visible text first (WCAG 2.5.3, label in name), then what it
@@ -666,7 +669,7 @@ fn confirm_remove_panel<S: HasViewState>(p: &Palette, tr: Tr, org: &OrgRailItem)
             // Typed text names no Account, so it has to be queued before another
             // one becomes active.
             v.collect_composer_edits();
-            v.pending_actions.push(UiAction::RemoveAccount(id.clone()));
+            v.push_action(UiAction::RemoveAccount(id.clone()));
         }),
         action_button(
             p,
@@ -830,7 +833,7 @@ fn message_actions<S: HasViewState>(p: &Palette, v: &PiluzViewState, m: &Message
             },
         )
     });
-    let open = v.message_menu.is_some_and(|menu| menu.message == id);
+    let open = v.message_menu().is_some_and(|menu| menu.message == id);
     let key = message_menu::menu_button_key(id);
     let more = message_button(p, key, t!(tr, "message.more_actions"), &DOTS, ink)
         .expanded(open)
@@ -878,9 +881,7 @@ fn confirm_delete_row<S: HasViewState>(p: &Palette, tr: Tr, id: zmodel::MessageI
             )
             .on_press(move |s: &mut S| {
                 clear(s);
-                s.view_state_mut()
-                    .pending_actions
-                    .push(UiAction::DeleteMessage(id));
+                s.view_state_mut().push_action(UiAction::DeleteMessage(id));
             }),
         )
         .child(
@@ -915,7 +916,7 @@ fn edit_area<S: HasViewState>(p: &Palette, v: &PiluzViewState, surface: Color) -
             return;
         }
         v.collect_composer_edits();
-        v.pending_actions.push(UiAction::SaveEditMessage);
+        v.push_action(UiAction::SaveEditMessage);
     };
     let error = eb.error.as_ref().map(|e| {
         text(e.clone())
@@ -953,7 +954,7 @@ fn edit_area<S: HasViewState>(p: &Palette, v: &PiluzViewState, surface: Color) -
                 .key(shortcuts::EDIT_INPUT)
                 .label(t!(tr, "message.edit_label"))
                 .help(edit_keys(v))
-                .return_inserts_newline(v.edit_enter_adds_line)
+                .return_inserts_newline(v.shared.prefs.edit_enter_adds_line)
                 .dir(Direction::Auto)
                 .color(p.text)
                 .w_full()
@@ -1069,7 +1070,7 @@ fn message_row<S: HasViewState>(
         .selected_message_index
         .and_then(|i| v.conversation.messages.get(i))
         .is_some_and(|s| s.id == m.id && s.origin == m.origin);
-    let menu_open = v.message_menu.is_some_and(|menu| m.is_own(menu.message));
+    let menu_open = v.message_menu().is_some_and(|menu| m.is_own(menu.message));
     // What sits on the row differs from it, selected or not.
     let surface = if selected { p.window } else { p.raised };
     let header = row()
@@ -1173,7 +1174,7 @@ fn reaction_emoji(r: &ReactionPill) -> String {
 /// [`reaction_emoji`].
 fn reaction_glyph(p: &Palette, v: &PiluzViewState, m: &MessageRow, r: &ReactionPill) -> El {
     let url = r.image_url.as_deref().filter(|_| !m.is_foreign());
-    match url.and_then(|url| v.media.get(url)) {
+    match url.and_then(|url| v.media.pixels(url)) {
         Some(px) => el()
             .key("emoji-img")
             .size(16.0, 16.0)
@@ -1279,7 +1280,7 @@ fn load_older_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
                         return;
                     };
                     let before_id = first.id;
-                    v.pending_actions.push(UiAction::LoadOlderMessages {
+                    v.push_action(UiAction::LoadOlderMessages {
                         conversation,
                         before_id,
                     });
@@ -1779,9 +1780,9 @@ pub(crate) fn update_button<S: HasViewState>(p: &Palette, tr: Tr, update: &Updat
     pill.hover(p.mention_text).on_press(move |s: &mut S| {
         let v = s.view_state_mut();
         if manual {
-            v.pending_open_update = true;
+            v.push_intent(HostIntent::Update(UpdateIntent::OpenNotes));
         } else {
-            v.pending_install_update = true;
+            v.push_intent(HostIntent::Update(UpdateIntent::Install));
         }
     })
 }
@@ -1851,8 +1852,10 @@ pub(crate) fn update_cancel_button<S: HasViewState>(
     let shown = t!(tr, "composer.cancel");
     let named = t!(tr, "status.update", version = update.version);
     Some(
-        action_button(p, "update-cancel", shown, &name_for(shown, &named))
-            .on_press(|s: &mut S| s.view_state_mut().pending_cancel_update = true),
+        action_button(p, "update-cancel", shown, &name_for(shown, &named)).on_press(|s: &mut S| {
+            s.view_state_mut()
+                .push_intent(HostIntent::Update(UpdateIntent::CancelDownload));
+        }),
     )
 }
 
@@ -1867,19 +1870,21 @@ pub(crate) fn update_notes_button<S: HasViewState>(
     }
     let label = t!(tr, "status.update_notes");
     Some(
-        action_button(p, "update-notes", label, label)
-            .on_press(|s: &mut S| s.view_state_mut().pending_open_update = true),
+        action_button(p, "update-notes", label, label).on_press(|s: &mut S| {
+            s.view_state_mut()
+                .push_intent(HostIntent::Update(UpdateIntent::OpenNotes));
+        }),
     )
 }
 
 /// Why the update is not installed, until the user dismisses it.
 pub(crate) fn update_error_message(v: &PiluzViewState) -> Option<String> {
-    let update = v.available_update.as_ref()?;
+    let update = v.shared.available_update.as_ref()?;
     let version = &update.version;
     match update.install {
         UpdateInstall::Failed => Some(t!(v.tr(), "status.update_failed").to_owned()),
         UpdateInstall::RestartFailed => Some(t!(v.tr(), "status.update_restart_failed").to_owned()),
-        UpdateInstall::RolledBack if v.dismissed_rollback.as_ref() != Some(version) => {
+        UpdateInstall::RolledBack if v.shared.dismissed_rollback.as_ref() != Some(version) => {
             Some(t!(v.tr(), "status.update_rolled_back", version = version))
         }
         _ => None,
@@ -1888,7 +1893,8 @@ pub(crate) fn update_error_message(v: &PiluzViewState) -> Option<String> {
 
 /// The update to announce under the panes: none before the first sign-in or over the login form.
 fn announced_update(v: &PiluzViewState) -> Option<&UpdateNotice> {
-    v.available_update
+    v.shared
+        .available_update
         .as_ref()
         .filter(|_| v.status.has_accounts && !v.login.open)
 }
@@ -1903,7 +1909,7 @@ fn update_error<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> 
         composer::small_button(p, "dismiss", dismiss, dismiss, false).on_press(|s: &mut S| {
             let v = s.view_state_mut();
             v.dismiss_update_error();
-            v.pending_dismiss_update_error = true;
+            v.push_intent(HostIntent::Update(UpdateIntent::DismissError));
         }),
     );
     Some(

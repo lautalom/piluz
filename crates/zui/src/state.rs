@@ -1,6 +1,6 @@
 //! The UI projection of the model.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -14,17 +14,20 @@ use zmodel::{
 };
 use zrender::{Block, Inline, RenderDoc};
 
-use crate::channel_browser::{BrowseChannelRow, ChannelBrowserState, project_channels};
-use crate::composer::{ComposerMode, ComposerState, EditBoxState, EmojiPickerState, PendingUpload};
-use crate::dm_picker::{DmPickerState, DmPickerUser};
+use crate::channel_browser::{BrowseChannelRow, project_channels};
+use crate::composer::{ComposerMode, ComposerState, EditBoxState, EmojiPickerState};
+use crate::dm_picker::DmPickerUser;
 use crate::emoji::EmojiEntry;
-use crate::forward::ForwardState;
 use crate::i18n::{self, DEFAULT_LOCALE, Tr, t};
-use crate::message_menu::MessageMenuState;
+use crate::intent::{FrameCommands, HostIntent, SsoIntent};
+#[cfg(test)]
+use crate::media::MEDIA_DIMENSIONS_CAP;
+pub use crate::media::{MEDIA_BYTE_CAP, MediaPlaceholder, MediaSlot, ViewMediaStore};
+use crate::overlay::ActiveOverlay;
 use crate::pane_resize::PaneDrag;
 use crate::profile::ProfileView;
 use crate::render_doc::{INLINE_IMAGE_MAX, LINK_THUMB, UNKNOWN_IMAGE, fit_within};
-use crate::settings::{SettingsChange, SettingsSection};
+use crate::settings::SettingsSection;
 use crate::theme::IMAGE_MAX;
 
 /// Topics the sidebar lists per Channel at most, most recent first, and the open one when it is
@@ -50,32 +53,14 @@ pub const DM_INBOX_PREVIEW: usize = 6;
 /// How many more Direct Messages each "Show more" click adds in the Inbox.
 pub const DM_INBOX_PAGE: usize = 40;
 
-/// Default, minimum, and maximum UI font size percentage.
-pub const FONT_SIZE_DEFAULT: u16 = 100;
-pub const FONT_SIZE_MIN: u16 = 80;
-pub const FONT_SIZE_MAX: u16 = 150;
-pub const FONT_SIZE_STEP: u16 = 5;
+pub use zmodel::{
+    FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP, UpdateFrequency, UpdateMode,
+    UserPreferences,
+};
 
 /// How many Direct Message rows of the Inbox load an avatar, from the top of the list. The rest
 /// draw initials.
 pub const DM_INBOX_RECENT_AVATAR_CAP: usize = 40;
-
-/// How many bytes of decoded pixels [`PiluzViewState::media`] keeps, counting each image as
-/// [`PiluzViewState::insert_media`] was told.
-pub const MEDIA_BYTE_CAP: usize = 64 * 1024 * 1024;
-
-/// How many image sizes [`PiluzViewState::media_dimensions`] keeps.
-pub const MEDIA_DIMENSIONS_CAP: usize = 2048;
-
-/// Why an image in a message has no pixels and will not get any. An image without an entry in
-/// [`PiluzViewState::media_placeholders`] is still loading.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MediaPlaceholder {
-    /// It is on another host, which Piluz does not contact.
-    External,
-    /// The server refused it, or it does not decode.
-    Unavailable,
-}
 
 /// Gives the views access to the [`PiluzViewState`] inside whatever state type the window runs
 /// on, so [`crate::view`] works with `AppSpec<PiluzViewState>` and with a larger app host alike.
@@ -350,29 +335,6 @@ impl fmt::Debug for HitOrigin {
             .field("user", &self.user)
             .field("foreign", &self.foreign)
             .finish_non_exhaustive()
-    }
-}
-
-/// Display slot bounding the decoded pixel dimensions of a fetched image.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum MediaSlot {
-    Emoji,
-    Avatar,
-    LinkThumb,
-    InlineImage,
-    BlockImage,
-}
-
-impl MediaSlot {
-    /// Maximum logical width and height in points for this display slot.
-    pub const fn max_pt(self) -> [f32; 2] {
-        match self {
-            Self::Emoji => [20.0, 20.0],
-            Self::Avatar => [36.0, 36.0],
-            Self::LinkThumb => [64.0, 64.0],
-            Self::InlineImage => [200.0, 150.0],
-            Self::BlockImage => [480.0, 320.0],
-        }
     }
 }
 
@@ -847,13 +809,75 @@ pub enum UpdateCheck {
     Unavailable,
 }
 
-/// How often Piluz looks for a release by itself.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum UpdateFrequency {
-    #[default]
-    OneDay,
-    ThreeDays,
-    SevenDays,
+/// Who handles `zulip://` links, shared across every window. `Debug` omits the status message.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ZulipSchemeView {
+    /// Piluz handles `zulip://` links because the user allowed it.
+    pub opted_in: bool,
+    /// Another app, such as Zulip Desktop, handles `zulip://` links now.
+    pub owned_by_other: bool,
+    /// The result of the last opt-in or restore, when `app` has one to show.
+    pub status: Option<String>,
+}
+
+impl fmt::Debug for ZulipSchemeView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ZulipSchemeView")
+            .field("opted_in", &self.opted_in)
+            .field("owned_by_other", &self.owned_by_other)
+            .field("has_status", &self.status.is_some())
+            .finish()
+    }
+}
+
+/// Window-independent state copied from the main window to every secondary Organization window.
+///
+/// `Debug` omits decoded pixels and `zulip://` status text.
+#[derive(Clone)]
+pub struct SharedWindowState {
+    pub prefs: UserPreferences,
+    /// The resolved catalog locale the views draw in, `"en"` by default.
+    pub locale: String,
+    /// Decoded Organization logos, kept outside [`MEDIA_BYTE_CAP`] and across inactive Accounts.
+    pub org_icons: BTreeMap<AccountId, Pixels>,
+    /// Accounts without a sign-in the server accepts, with their Organization's URL and reason.
+    pub sign_in_required: BTreeMap<AccountId, SignInPrompt>,
+    /// A newer release for the status bar and Settings to announce.
+    pub available_update: Option<UpdateNotice>,
+    /// The version whose [`UpdateInstall::RolledBack`] banner the user dismissed.
+    pub dismissed_rollback: Option<String>,
+    pub update_check: UpdateCheck,
+    pub zulip_scheme: ZulipSchemeView,
+}
+
+impl Default for SharedWindowState {
+    fn default() -> Self {
+        Self {
+            prefs: UserPreferences::default(),
+            locale: DEFAULT_LOCALE.to_owned(),
+            org_icons: BTreeMap::new(),
+            sign_in_required: BTreeMap::new(),
+            available_update: None,
+            dismissed_rollback: None,
+            update_check: UpdateCheck::default(),
+            zulip_scheme: ZulipSchemeView::default(),
+        }
+    }
+}
+
+impl fmt::Debug for SharedWindowState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedWindowState")
+            .field("prefs", &self.prefs)
+            .field("locale", &self.locale)
+            .field("org_icons", &self.org_icons.len())
+            .field("sign_in_required", &self.sign_in_required.len())
+            .field("available_update", &self.available_update)
+            .field("dismissed_rollback", &self.dismissed_rollback)
+            .field("update_check", &self.update_check)
+            .field("zulip_scheme", &self.zulip_scheme)
+            .finish()
+    }
 }
 
 /// How far installing an [`UpdateNotice`] has come.
@@ -960,12 +984,6 @@ pub struct LoginFormState {
     /// The display name of the method waiting for its browser callback.
     pub sso_in_progress: Option<String>,
     pub sso_error: Option<String>,
-    /// Piluz handles `zulip://` links because the user allowed it.
-    pub zulip_scheme_opted_in: bool,
-    /// Another app, such as Zulip Desktop, handles `zulip://` links now.
-    pub zulip_scheme_owned_by_other: bool,
-    /// The result of the last opt-in or restore, when `app` has one to show.
-    pub zulip_scheme_status: Option<String>,
 }
 
 impl Default for LoginFormState {
@@ -983,9 +1001,6 @@ impl Default for LoginFormState {
             sso_checked_url: None,
             sso_in_progress: None,
             sso_error: None,
-            zulip_scheme_opted_in: false,
-            zulip_scheme_owned_by_other: false,
-            zulip_scheme_status: None,
         }
     }
 }
@@ -1008,15 +1023,6 @@ impl fmt::Debug for LoginFormState {
             )
             .field("sso_in_progress", &self.sso_in_progress.is_some())
             .field("has_sso_error", &self.sso_error.is_some())
-            .field("zulip_scheme_opted_in", &self.zulip_scheme_opted_in)
-            .field(
-                "zulip_scheme_owned_by_other",
-                &self.zulip_scheme_owned_by_other,
-            )
-            .field(
-                "has_zulip_scheme_status",
-                &self.zulip_scheme_status.is_some(),
-            )
             .finish()
     }
 }
@@ -1060,6 +1066,17 @@ impl fmt::Debug for ChannelTopicFilterState {
     }
 }
 
+/// Snapshot of UI-local search, filter, and dialog fields so `zui` can emit `UserActivity` and
+/// `MediaDirty` intents without `app` polling diffs across the seam.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct UiInputSnapshot {
+    show_settings: bool,
+    search: String,
+    dm_inbox_search: String,
+    dm_inbox_unread_only: bool,
+    picker_search: Option<String>,
+}
+
 /// Everything the views draw, derived from [`AppState`], plus UI-local state that survives
 /// re-projection.
 ///
@@ -1071,38 +1088,11 @@ pub struct PiluzViewState {
     pub sidebar: SidebarView,
     pub conversation: ConversationView,
     pub status: StatusView,
-    /// Decoded images keyed by the URL string a [`RenderDoc`] carries. `app` fills it through
-    /// [`PiluzViewState::insert_media`], which keeps it under [`MEDIA_BYTE_CAP`].
-    pub media: BTreeMap<String, Pixels>,
-    /// When each image in `media` was last inserted or on screen, on `media_clock`. An image
-    /// missing here counts as the oldest.
-    media_used: BTreeMap<String, u64>,
-    /// The decoded size of each image in `media`, as given to
-    /// [`PiluzViewState::insert_media`]. An image missing here counts four bytes a pixel.
-    media_sizes: BTreeMap<String, usize>,
-    media_clock: u64,
-    /// Images in the messages last seen on screen, decoded or not.
-    media_on_screen: BTreeSet<String>,
-    /// Images still referenced but dropped for [`MEDIA_BYTE_CAP`], with their decoded size.
-    /// Asking for them again at once would only push others out, so they wait until their
-    /// message is on screen, and stay listed until they are inserted again.
-    media_over_cap: BTreeMap<String, usize>,
-    /// The images of `media_over_cap` the last visible rows asked for again.
-    media_wanted: BTreeSet<String>,
-    /// Width and height of images by URL, from their files. The placeholder of an image whose
-    /// message does not say its size takes it from here, so the messages under it stay in place
-    /// when the image is decoded, dropped for [`MEDIA_BYTE_CAP`], or decoded again. `app` fills it
-    /// through [`PiluzViewState::note_media_dimensions`] and [`PiluzViewState::insert_media`],
-    /// which keep at most [`MEDIA_DIMENSIONS_CAP`], the last ones learned.
-    pub media_dimensions: BTreeMap<String, (u32, u32)>,
-    /// The URLs in `media_dimensions`, first learned first.
-    media_dimensions_order: VecDeque<String>,
-    /// Images that will not load, by URL, with the reason their placeholder shows. `app` sets them
-    /// through [`PiluzViewState::set_media_placeholder`].
-    pub media_placeholders: BTreeMap<String, MediaPlaceholder>,
-    /// Accounts without a sign-in the server accepts, with their Organization's URL and what went
-    /// wrong. `app` keeps the list; the Conversation pane offers to sign in again.
-    pub sign_in_required: BTreeMap<AccountId, SignInPrompt>,
+    /// Decoded media pixels, byte-cap accounting, remembered image sizes, and placeholder reasons
+    /// for the active Account.
+    pub media: ViewMediaStore,
+    /// State shared across the main window and every secondary Organization window.
+    pub shared: SharedWindowState,
     /// Spoilers the user opened, by message and spoiler position in that message.
     pub open_spoilers: BTreeSet<(MessageId, usize)>,
     /// The same for rows of other Accounts in an all-Organizations search, whose message IDs can
@@ -1114,15 +1104,12 @@ pub struct PiluzViewState {
     /// `AccountState::new_topics_opened` of each Account as of the last sync.
     pub(crate) new_topics_seen: BTreeMap<AccountId, u64>,
     pub login: LoginFormState,
-    /// Intents raised by handlers since `app` last drained them.
-    pub pending_actions: Vec<UiAction>,
-    /// A login the user submitted, waiting for `app` to run it.
-    pub pending_login: Option<LoginSubmission>,
-    /// Links the user clicked, waiting for `app` to open them.
-    pub pending_open_urls: Vec<String>,
-    /// The Organization the user asked to see in a window of its own, waiting for `app` to open or
-    /// focus that window.
-    pub pending_new_window: Option<AccountId>,
+    /// Ordered outbound intents raised by handlers since `app` last drained them.
+    pending_intents: Vec<HostIntent>,
+    /// One-shot Rune `Tx` commands drained once per poll by `main.rs`.
+    pub(crate) frame_commands: FrameCommands,
+    /// Last seen UI-local search/filter/picker values for emitting `UserActivity` / `MediaDirty`.
+    ui_input_snapshot: UiInputSnapshot,
     /// Changes whenever the Conversation or its messages change; keys the virtual list.
     pub messages_version: u64,
     /// Changes whenever the message list shows another view or another Organization's.
@@ -1135,22 +1122,15 @@ pub struct PiluzViewState {
     pub confirm_delete: Option<MessageId>,
     /// The Organization whose Remove button asked for confirmation: always the one on screen.
     pub confirm_remove: Option<AccountId>,
-    /// The Organization switcher is open.
-    pub show_org_switcher: bool,
-    /// The Channel whose actions menu is open.
-    pub channel_menu: Option<ChannelId>,
-    pub message_menu: Option<MessageMenuState>,
-    pub forward: Option<ForwardState>,
-    /// Files attached since `app` last called [`PiluzViewState::drain_uploads`].
-    pub pending_uploads: Vec<PendingUpload>,
+    /// Mutually exclusive window-level overlay (switcher, dialog, menu, Settings, shortcuts help).
+    pub overlay: Option<ActiveOverlay>,
+    /// Last Settings tab visited so reopening Settings lands on the same section.
+    pub(crate) last_settings_section: SettingsSection,
     /// What the main pane shows, as the model last said.
     pub active_view: Option<ActiveView>,
     /// Unread Conversations for the Unread view, newest unread first.
     pub unread_rows: Vec<UnreadRow>,
     pub draft_rows: Vec<DraftRow>,
-    /// Decoded Organization logos. `app` keeps them, for inactive Accounts too, so they are
-    /// neither counted against [`MEDIA_BYTE_CAP`] nor dropped with the images in `media`.
-    pub org_icons: BTreeMap<AccountId, Pixels>,
     /// The search field over the Inbox's Direct Message list. After changing it from code, call
     /// [`PiluzViewState::refresh_dm_inbox`].
     pub dm_inbox_search: TextEdit,
@@ -1184,36 +1164,11 @@ pub struct PiluzViewState {
     /// Every Channel the "Browse channels" dialog lists, by name: subscribed or not, without the
     /// archived ones.
     pub all_channels: Vec<BrowseChannelRow>,
-    /// The open "Browse channels" dialog.
-    pub channel_browser: Option<ChannelBrowserState>,
     /// The active Account's Channels the user asked to join whose `subscription` event has not
     /// arrived. Closing the dialog does not end the wait.
     pub pending_join: BTreeSet<ChannelId>,
-    /// The Settings dialog is open.
-    pub show_settings: bool,
-    pub(crate) settings_section: SettingsSection,
-    pub edit_enter_adds_line: bool,
-    /// Piluz shows no desktop notifications. `app` keeps it in step with its saved settings.
-    pub notifications_muted: bool,
-    /// The catalog locale the user picked in Settings, or `None` to follow the system.
-    pub locale_choice: Option<String>,
-    /// The width the user gave the sidebar, in points, or `None` for the default. The view keeps it
-    /// within what the window has room for.
-    pub sidebar_width: Option<u16>,
-    /// The width in points of the Inbox's list beside the open Direct Message.
-    pub dm_list_width: Option<u16>,
-    /// The UI font size as a percentage (`None` means [`FONT_SIZE_DEFAULT`], 100%).
-    pub font_size_percent: Option<u16>,
-    /// The chosen system font family name, or `None` for the default font.
-    pub font_family: Option<String>,
-    /// Whether the font family picker menu in Settings is open.
-    pub font_family_menu: bool,
-    /// Pending font family CSS update `(sans, mono)` for `app` to apply via `tx.set_font_families`.
-    pub(crate) pending_font_family: Option<(String, String)>,
     /// The pane whose edge the user is dragging.
     pub(crate) pane_drag: Option<PaneDrag>,
-    /// Settings the user changed, waiting for `app` to apply and save them.
-    pub pending_settings: Vec<SettingsChange>,
     /// The signed-in user of the active Organization, for the profile picture in Settings.
     pub profile: Option<ProfileView>,
     /// The file picker for a profile picture could not open.
@@ -1252,7 +1207,6 @@ pub struct PiluzViewState {
     /// `conversation.messages`.
     pub selected_message_index: Option<usize>,
     pub(crate) new_messages_start: Option<MessageId>,
-    pub show_shortcuts_help: bool,
     /// Whether the user opened or closed the sidebar. `None` shows it when the window is wide
     /// enough.
     pub sidebar_open: Option<bool>,
@@ -1273,52 +1227,10 @@ pub struct PiluzViewState {
     /// The messages in `last_visible_rows` are in other rows since the last sync, and the list has
     /// not been drawn with them yet.
     visible_rows_moved: bool,
-    /// The element key of the message row to hold in place, for
-    /// [`PiluzViewState::take_scroll_anchor`].
-    pending_scroll_anchor: Option<String>,
-    /// The element key of the message row to scroll to, for
-    /// [`PiluzViewState::take_reveal_row`].
-    pending_reveal: Option<String>,
     reading_place: ReadingPlace,
-    /// The catalog locale the views draw in, `"en"` by default. Set it with
-    /// [`PiluzViewState::set_locale`]; an unknown value draws in English.
-    pub locale: String,
     tr_cached: Tr,
-    /// A "Check server" click waiting for `app` to fetch the server's sign-in methods.
-    pub pending_sso_check: Option<PendingSsoCheck>,
-    /// A browser sign-in waiting for `app` to open its login URL.
-    pub pending_sso_start: Option<PendingSsoStart>,
-    /// The user cancelled the browser sign-in in progress.
-    pub pending_sso_cancel: bool,
-    /// A `zulip://` handler change the user asked for.
-    pub pending_url_scheme_action: Option<UrlSchemeAction>,
-    /// A newer release for the status bar to announce.
-    pub available_update: Option<UpdateNotice>,
-    /// The version whose [`UpdateInstall::RolledBack`] banner the user dismissed.
-    pub dismissed_rollback: Option<String>,
-    /// The user asked for the release notes. `app` opens the notice's release notes after
-    /// checking the URL, so an unchecked URL never reaches `pending_open_urls`.
-    pub pending_open_update: bool,
-    /// The user clicked "Install update" or "Restart to update". `app` takes the step that
-    /// [`UpdateNotice::install`] allows.
-    pub pending_install_update: bool,
-    /// The user cancelled [`UpdateInstall::Downloading`].
-    pub pending_cancel_update: bool,
-    /// The user dismissed why the update is not installed. `app` dismisses it in every window.
-    pub pending_dismiss_update_error: bool,
-    /// The user clicked "Check for updates".
-    pub pending_update_check: bool,
-    pub update_check: UpdateCheck,
-    /// Piluz looks for releases by itself. `app` keeps this and `update_frequency` in step with its
-    /// saved settings.
-    pub automatic_updates: bool,
-    pub update_frequency: UpdateFrequency,
-    /// Whether the menu of [`PiluzViewState::update_frequency`] is open, over Settings.
-    pub update_frequency_menu: bool,
     /// The people the Direct Message picker lists, by name: active users and the current user.
     pub active_users: Vec<DmPickerUser>,
-    /// The open "New direct message" picker.
-    pub dm_picker: Option<DmPickerState>,
     /// The time zone message times are shown in.
     pub timestamp_tz: TimeZone,
     /// What message times take as the current time, in Unix seconds. `None` reads the clock.
@@ -1332,26 +1244,16 @@ impl Default for PiluzViewState {
             sidebar: SidebarView::default(),
             conversation: ConversationView::default(),
             status: StatusView::default(),
-            media: BTreeMap::new(),
-            media_used: BTreeMap::new(),
-            media_sizes: BTreeMap::new(),
-            media_clock: 0,
-            media_on_screen: BTreeSet::new(),
-            media_over_cap: BTreeMap::new(),
-            media_wanted: BTreeSet::new(),
-            media_dimensions: BTreeMap::new(),
-            media_dimensions_order: VecDeque::new(),
-            media_placeholders: BTreeMap::new(),
-            sign_in_required: BTreeMap::new(),
+            media: ViewMediaStore::default(),
+            shared: SharedWindowState::default(),
             open_spoilers: BTreeSet::new(),
             open_foreign_spoilers: BTreeSet::new(),
             collapsed_channels: BTreeMap::new(),
             new_topics_seen: BTreeMap::new(),
             login: LoginFormState::default(),
-            pending_actions: Vec::new(),
-            pending_login: None,
-            pending_open_urls: Vec::new(),
-            pending_new_window: None,
+            pending_intents: Vec::new(),
+            frame_commands: FrameCommands::default(),
+            ui_input_snapshot: UiInputSnapshot::default(),
             messages_version: 0,
             list_epoch: 0,
             composer: ComposerState::default(),
@@ -1359,15 +1261,11 @@ impl Default for PiluzViewState {
             emoji_picker: None,
             confirm_delete: None,
             confirm_remove: None,
-            show_org_switcher: false,
-            channel_menu: None,
-            message_menu: None,
-            forward: None,
-            pending_uploads: Vec::new(),
+            overlay: None,
+            last_settings_section: SettingsSection::default(),
             active_view: None,
             unread_rows: Vec::new(),
             draft_rows: Vec::new(),
-            org_icons: BTreeMap::new(),
             dm_inbox_search: TextEdit::default(),
             dm_inbox_unread_only: false,
             dm_inbox_people: Vec::new(),
@@ -1381,21 +1279,8 @@ impl Default for PiluzViewState {
             sidebar_channel_filter_open: false,
             channel_topic_filter: None,
             all_channels: Vec::new(),
-            channel_browser: None,
             pending_join: BTreeSet::new(),
-            show_settings: false,
-            settings_section: SettingsSection::default(),
-            edit_enter_adds_line: false,
-            notifications_muted: false,
-            locale_choice: None,
-            sidebar_width: None,
-            dm_list_width: None,
-            font_size_percent: None,
-            font_family: None,
-            font_family_menu: false,
-            pending_font_family: None,
             pane_drag: None,
-            pending_settings: Vec::new(),
             profile: None,
             picture_picker_failed: false,
             avatar_urls: HashMap::new(),
@@ -1415,7 +1300,6 @@ impl Default for PiluzViewState {
             search_synced: None,
             selected_message_index: None,
             new_messages_start: None,
-            show_shortcuts_help: false,
             sidebar_open: None,
             sidebar_before_remove: None,
             narrow_window: false,
@@ -1424,28 +1308,9 @@ impl Default for PiluzViewState {
             widget_drafts: BTreeMap::new(),
             last_visible_rows: None,
             visible_rows_moved: false,
-            pending_scroll_anchor: None,
-            pending_reveal: None,
             reading_place: ReadingPlace::Unknown,
-            locale: DEFAULT_LOCALE.to_owned(),
             tr_cached: Tr::new(DEFAULT_LOCALE),
-            pending_sso_check: None,
-            pending_sso_start: None,
-            pending_sso_cancel: false,
-            pending_url_scheme_action: None,
-            available_update: None,
-            dismissed_rollback: None,
-            pending_open_update: false,
-            pending_install_update: false,
-            pending_cancel_update: false,
-            pending_dismiss_update_error: false,
-            pending_update_check: false,
-            update_check: UpdateCheck::default(),
-            automatic_updates: true,
-            update_frequency: UpdateFrequency::default(),
-            update_frequency_menu: false,
             active_users: Vec::new(),
-            dm_picker: None,
             timestamp_tz: TimeZone::Local,
             timestamp_now_secs: None,
         }
@@ -1498,31 +1363,21 @@ impl fmt::Debug for PiluzViewState {
             .field("conversation_key", &self.conversation.key.is_some())
             .field("messages", &self.conversation.messages)
             .field("status", &self.status)
-            .field("media", &self.media.len())
-            .field("media_over_cap", &self.media_over_cap.len())
-            .field("media_dimensions", &self.media_dimensions.len())
-            .field("media_placeholders", &self.media_placeholders.len())
-            .field("sign_in_required", &self.sign_in_required.len())
+            .field("media", &self.media)
+            .field("shared", &self.shared)
             .field("open_spoilers", &self.open_spoilers.len())
             .field("open_foreign_spoilers", &self.open_foreign_spoilers.len())
             .field("collapsed_channels", &self.collapsed_channels)
             .field("new_topics_seen", &self.new_topics_seen)
             .field("login", &self.login)
-            .field("pending_actions", &self.pending_actions.len())
-            .field("pending_login", &self.pending_login)
-            .field("pending_open_urls", &self.pending_open_urls.len())
-            .field("pending_new_window", &self.pending_new_window)
+            .field("pending_intents", &self.pending_intents)
             .field("messages_version", &self.messages_version)
             .field("composer", &self.composer)
             .field("edit_box", &self.edit_box)
             .field("emoji_picker", &self.emoji_picker)
             .field("confirm_delete", &self.confirm_delete)
             .field("confirm_remove", &self.confirm_remove)
-            .field("show_org_switcher", &self.show_org_switcher)
-            .field("channel_menu", &self.channel_menu)
-            .field("message_menu", &self.message_menu)
-            .field("forward", &self.forward)
-            .field("pending_uploads", &self.pending_uploads)
+            .field("overlay", &self.overlay)
             .field(
                 "active_view",
                 &self.active_view.as_ref().map(DebugActiveView),
@@ -1530,7 +1385,6 @@ impl fmt::Debug for PiluzViewState {
             .field("unread_rows", &self.unread_rows)
             .field("draft_rows", &self.draft_rows)
             .field("people", &self.sidebar.people.len())
-            .field("org_icons", &self.org_icons.len())
             .field("dm_inbox_search_len", &self.dm_inbox_search.text.len())
             .field("dm_inbox_unread_only", &self.dm_inbox_unread_only)
             .field("dm_inbox_people", &self.dm_inbox_people.len())
@@ -1550,17 +1404,8 @@ impl fmt::Debug for PiluzViewState {
             )
             .field("channel_topic_filter", &self.channel_topic_filter)
             .field("all_channels", &self.all_channels.len())
-            .field("channel_browser", &self.channel_browser)
             .field("pending_join", &self.pending_join)
-            .field("show_settings", &self.show_settings)
-            .field("settings_section", &self.settings_section)
-            .field("edit_enter_adds_line", &self.edit_enter_adds_line)
-            .field("notifications_muted", &self.notifications_muted)
-            .field("locale_choice", &self.locale_choice)
-            .field("sidebar_width", &self.sidebar_width)
-            .field("dm_list_width", &self.dm_list_width)
             .field("pane_drag", &self.pane_drag)
-            .field("pending_settings", &self.pending_settings)
             .field("profile", &self.profile)
             .field("picture_picker_failed", &self.picture_picker_failed)
             .field("feed_loading", &self.feed_loading)
@@ -1573,36 +1418,12 @@ impl fmt::Debug for PiluzViewState {
             .field("search_len", &self.search.text.len())
             .field("selected_message_index", &self.selected_message_index)
             .field("new_messages_start", &self.new_messages_start)
-            .field("show_shortcuts_help", &self.show_shortcuts_help)
             .field("sidebar_open", &self.sidebar_open)
             .field("sidebar_before_remove", &self.sidebar_before_remove)
             .field("narrow_window", &self.narrow_window)
             .field("pending_seen_messages", &self.pending_seen_messages.len())
             .field("widget_drafts", &self.widget_drafts.len())
-            .field("locale", &self.locale)
-            .field("pending_sso_check", &self.pending_sso_check)
-            .field("pending_sso_start", &self.pending_sso_start)
-            .field("pending_sso_cancel", &self.pending_sso_cancel)
-            .field("pending_url_scheme_action", &self.pending_url_scheme_action)
-            .field("available_update", &self.available_update)
-            .field("dismissed_rollback", &self.dismissed_rollback)
-            .field("pending_open_update", &self.pending_open_update)
-            .field("pending_install_update", &self.pending_install_update)
-            .field("pending_cancel_update", &self.pending_cancel_update)
-            .field(
-                "pending_dismiss_update_error",
-                &self.pending_dismiss_update_error,
-            )
-            .field("pending_update_check", &self.pending_update_check)
-            .field("update_check", &self.update_check)
-            .field("automatic_updates", &self.automatic_updates)
-            .field("update_frequency", &self.update_frequency)
-            .field("update_frequency_menu", &self.update_frequency_menu)
-            .field("font_size_percent", &self.font_size_percent)
-            .field("font_family", &self.font_family)
-            .field("font_family_menu", &self.font_family_menu)
             .field("active_users", &self.active_users.len())
-            .field("dm_picker", &self.dm_picker)
             .field("timestamp_tz", &self.timestamp_tz)
             .field("timestamp_now_secs", &self.timestamp_now_secs)
             .finish()
@@ -1643,14 +1464,6 @@ pub(crate) struct RowsNoted {
     pub seen_queued: bool,
     /// An image dropped for the cap is wanted again.
     pub media_needed: bool,
-}
-
-/// What an image with one frame takes, at four bytes a pixel.
-fn pixel_bytes(pixels: &Pixels) -> usize {
-    let (width, height) = pixels.size();
-    (width as usize)
-        .saturating_mul(height as usize)
-        .saturating_mul(4)
 }
 
 pub(crate) fn user_name(acct: &AccountState, tr: Tr, id: UserId) -> &str {
@@ -1702,8 +1515,77 @@ impl PiluzViewState {
         view
     }
 
-    /// Closes the login form. A browser sign-in still waiting for its callback is cancelled
-    /// (`pending_sso_cancel`), and the form's error messages are cleared.
+    /// Queues an outbound intent for `AppHost`.
+    pub fn push_intent(&mut self, intent: HostIntent) {
+        self.pending_intents.push(intent);
+    }
+
+    /// Queues a domain [`UiAction`] intent for `AppHost`.
+    pub fn push_action(&mut self, action: UiAction) {
+        self.pending_intents.push(HostIntent::Ui(action));
+    }
+
+    /// Inspects queued outbound intents without draining them.
+    pub fn pending_intents(&self) -> &[HostIntent] {
+        &self.pending_intents
+    }
+
+    /// Drains all queued outbound intents in the exact order they were raised.
+    pub fn drain_intents(&mut self) -> Vec<HostIntent> {
+        std::mem::take(&mut self.pending_intents)
+    }
+
+    /// Extracts every queued intent matching `pred`, preserving order among both extracted and
+    /// remaining intents.
+    pub fn take_intents_matching(&mut self, pred: impl Fn(&HostIntent) -> bool) -> Vec<HostIntent> {
+        let mut taken = Vec::new();
+        let mut kept = Vec::new();
+        for intent in self.pending_intents.drain(..) {
+            if pred(&intent) {
+                taken.push(intent);
+            } else {
+                kept.push(intent);
+            }
+        }
+        self.pending_intents = kept;
+        taken
+    }
+
+    /// Whether any file attachment upload is queued in this window.
+    pub fn has_pending_uploads(&self) -> bool {
+        self.pending_intents
+            .iter()
+            .any(|i| matches!(i, HostIntent::Upload(_)))
+    }
+
+    /// Collects composer edits and UI-local filter/dialog changes into `pending_intents`.
+    pub fn collect_pending_ui_intents(&mut self) {
+        self.collect_composer_edits();
+        let settings_open = self.is_settings_open();
+        let typed_changed = self.ui_input_snapshot.show_settings != settings_open
+            || self.ui_input_snapshot.search != self.search.text
+            || self.ui_input_snapshot.dm_inbox_search != self.dm_inbox_search.text
+            || self.ui_input_snapshot.dm_inbox_unread_only != self.dm_inbox_unread_only;
+        let picker_text = self.emoji_picker.as_ref().map(|p| p.search.text.as_str());
+        let picker_changed = picker_text != self.ui_input_snapshot.picker_search.as_deref();
+        if typed_changed {
+            self.ui_input_snapshot.show_settings = settings_open;
+            self.ui_input_snapshot.search.clone_from(&self.search.text);
+            self.ui_input_snapshot
+                .dm_inbox_search
+                .clone_from(&self.dm_inbox_search.text);
+            self.ui_input_snapshot.dm_inbox_unread_only = self.dm_inbox_unread_only;
+            self.pending_intents.push(HostIntent::UserActivity);
+            self.pending_intents.push(HostIntent::MediaDirty);
+        }
+        if picker_changed {
+            self.ui_input_snapshot.picker_search = picker_text.map(str::to_owned);
+            self.pending_intents.push(HostIntent::MediaDirty);
+        }
+    }
+
+    /// Closes the login form. A browser sign-in still waiting for its callback is cancelled,
+    /// and the form's error messages are cleared.
     pub fn close_login(&mut self) {
         let login = &mut self.login;
         login.open = false;
@@ -1711,7 +1593,8 @@ impl PiluzViewState {
         login.error = None;
         login.sso_error = None;
         if login.sso_in_progress.take().is_some() {
-            self.pending_sso_cancel = true;
+            self.pending_intents
+                .push(HostIntent::Sso(SsoIntent::Cancel));
         }
     }
 
@@ -1737,7 +1620,8 @@ impl PiluzViewState {
             login.sso_methods.clear();
             login.sso_checked_url = None;
             if login.sso_in_progress.take().is_some() {
-                self.pending_sso_cancel = true;
+                self.pending_intents
+                    .push(HostIntent::Sso(SsoIntent::Cancel));
             }
         }
         self.login
@@ -1762,36 +1646,15 @@ impl PiluzViewState {
         }
     }
 
-    /// Closes the Direct Message picker, the "Browse channels" dialog, Settings, the Organization
-    /// switcher, and a Channel's menu.
+    /// Closes whichever window-level dialog, menu, or overlay is open.
     pub fn close_dialogs(&mut self) {
-        self.show_org_switcher = false;
-        self.channel_menu = None;
-        self.drop_message_menu();
-        self.forward = None;
-        self.dm_picker = None;
-        self.channel_browser = None;
-        self.close_settings();
-    }
-
-    pub(crate) fn open_settings(&mut self) {
-        self.emoji_picker = None;
-        self.show_shortcuts_help = false;
-        self.close_dialogs();
-        self.show_settings = true;
-    }
-
-    /// Closes Settings and any menu over it.
-    pub(crate) fn close_settings(&mut self) {
-        self.show_settings = false;
-        self.update_frequency_menu = false;
-        self.font_family_menu = false;
+        self.close_overlay();
     }
 
     /// The zoom factor applied to the root view for the configured font size percentage.
     pub(crate) fn zoom_factor(&self) -> f32 {
-        self.font_size_percent.map_or(1.0, |pct| {
-            let clamped = pct.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
+        self.shared.prefs.font_size_percent.map_or(1.0, |pct| {
+            let clamped = UserPreferences::clamp_font_size(pct);
             f32::from(clamped) / 100.0
         })
     }
@@ -1799,6 +1662,8 @@ impl PiluzViewState {
     /// The `(sans, mono)` CSS family lists for `font_family`.
     pub(crate) fn font_family_css(&self) -> (String, String) {
         let sans = match self
+            .shared
+            .prefs
             .font_family
             .as_deref()
             .map(str::trim)
@@ -1815,15 +1680,33 @@ impl PiluzViewState {
 
     /// Sets the configured font family and queues a font family update for `app` when it changes.
     pub fn set_font_family(&mut self, family: Option<String>) {
-        if self.font_family != family {
-            self.font_family = family;
-            self.pending_font_family = Some(self.font_family_css());
+        if self.shared.prefs.font_family != family {
+            self.shared.prefs.font_family = family;
+            self.frame_commands.font_families = Some(self.font_family_css());
         }
     }
 
-    /// Takes a pending font family change for `app` to apply with `tx.set_font_families`.
-    pub fn take_font_family_update(&mut self) -> Option<(String, String)> {
-        self.pending_font_family.take()
+    /// Copies user preferences into the view, updating the resolved locale and queueing a font
+    /// family update when changed.
+    pub fn apply_preferences(&mut self, prefs: &UserPreferences, system_languages: &[String]) {
+        let font_changed = self.shared.prefs.font_family != prefs.font_family;
+        self.shared.prefs.clone_from(prefs);
+        if font_changed {
+            self.frame_commands.font_families = Some(self.font_family_css());
+        }
+        match &self.shared.prefs.locale {
+            Some(locale) => {
+                let locale = locale.clone();
+                self.set_locale(&locale);
+            }
+            None => self.set_locale_from_languages(system_languages),
+        }
+    }
+
+    /// Drains all one-shot Rune `Tx` commands produced since the last frame.
+    pub fn take_frame_commands(&mut self) -> FrameCommands {
+        self.visible_rows_moved = false;
+        std::mem::take(&mut self.frame_commands)
     }
 
     /// Opens the login form when no Organization exists, for first start.
@@ -1833,10 +1716,10 @@ impl PiluzViewState {
         }
     }
 
-    /// The catalog locale the views draw in: [`PiluzViewState::locale`] resolved against the
+    /// The catalog locale the views draw in: [`SharedWindowState::locale`] resolved against the
     /// catalog, `"en"` when it is empty or unknown.
     pub fn effective_locale(&self) -> &'static str {
-        i18n::resolve_locale(&self.locale)
+        i18n::resolve_locale(&self.shared.locale)
     }
 
     /// Switches the views to `locale`, matched against the catalog (`pt-BR` draws in `pt`,
@@ -1845,8 +1728,8 @@ impl PiluzViewState {
     /// [`PiluzViewState::sync_from_app_state`].
     pub fn set_locale(&mut self, locale: &str) {
         let id = i18n::resolve_locale(locale);
-        if self.locale != id {
-            self.locale = id.to_owned();
+        if self.shared.locale != id {
+            self.shared.locale = id.to_owned();
             self.tr_cached = Tr::new(id);
             self.messages_version = self.messages_version.wrapping_add(1);
         }
@@ -1873,10 +1756,10 @@ impl PiluzViewState {
     }
 
     pub(crate) fn tr(&self) -> Tr {
-        if self.tr_cached.matches(&self.locale) {
+        if self.tr_cached.matches(&self.shared.locale) {
             self.tr_cached
         } else {
-            Tr::new(&self.locale)
+            Tr::new(&self.shared.locale)
         }
     }
 
@@ -1961,7 +1844,7 @@ impl PiluzViewState {
             .map(|(channel, topic, _)| (channel, topic))
             .collect();
         self.profile = acct.map(|a| self.project_profile(a));
-        if let Some(picker) = &mut self.dm_picker {
+        if let Some(ActiveOverlay::DmPicker(picker)) = &mut self.overlay {
             // Someone deactivated while selected can no longer be messaged.
             let users = &self.active_users;
             picker
@@ -2026,7 +1909,7 @@ impl PiluzViewState {
                 self.start_new_messages_at(first_unread);
             }
         }
-        let menu_message = self.message_menu.map(|menu| menu.message);
+        let menu_message = self.message_menu().map(|menu| menu.message);
         if view_changed || menu_message.is_some_and(|id| self.own_message(id).is_none()) {
             self.drop_message_menu();
         }
@@ -2101,7 +1984,7 @@ impl PiluzViewState {
         };
         let typed = self.search.text.trim();
         let query = if typed.is_empty() { shown } else { typed }.to_owned();
-        self.pending_actions.push(if self.shows_all_orgs_search() {
+        self.push_action(if self.shows_all_orgs_search() {
             UiAction::Search(query)
         } else {
             UiAction::SearchAllOrganizations(query)
@@ -2113,9 +1996,7 @@ impl PiluzViewState {
     /// pages, the Channel and Topic filters, widget drafts, the selected message, and messages seen
     /// but not yet drained.
     pub(crate) fn clear_virtual_view_ui(&mut self) {
-        self.dm_picker = None;
-        self.forward = None;
-        self.channel_browser = None;
+        self.clear_account_overlays();
         self.pending_join.clear();
         self.sidebar_channel_filter.replace_text(String::new());
         self.sidebar_channel_filter_open = false;
@@ -2147,8 +2028,8 @@ impl PiluzViewState {
     fn forget_visible_rows(&mut self) {
         self.last_visible_rows = None;
         self.visible_rows_moved = false;
-        self.pending_scroll_anchor = None;
-        self.pending_reveal = None;
+        self.frame_commands.scroll_anchor = None;
+        self.frame_commands.reveal_row = None;
         self.reading_place = ReadingPlace::Unknown;
     }
 
@@ -2175,7 +2056,7 @@ impl PiluzViewState {
         messages.first().filter(|m| m.id <= id)?;
         let row = messages.iter().find(|m| m.id >= id).or(messages.last())?;
         let revealed = row.id;
-        self.pending_reveal = Some(row.list_key());
+        self.frame_commands.reveal_row = Some(row.list_key());
         self.reading_place = ReadingPlace::Unknown;
         Some(revealed)
     }
@@ -2187,13 +2068,7 @@ impl PiluzViewState {
 
     /// Calls off a [`Self::reveal_message`] that was not drawn yet.
     pub fn cancel_reveal(&mut self) {
-        self.pending_reveal = None;
-    }
-
-    /// The element key of the row to scroll to in [`MESSAGE_LIST`]. Call it once in every poll,
-    /// before the frame.
-    pub fn take_reveal_row(&mut self) -> Option<String> {
-        self.pending_reveal.take()
+        self.frame_commands.reveal_row = None;
     }
 
     /// Closes a sidebar the user opened, which in a narrow window covers the Conversation. A
@@ -2212,13 +2087,13 @@ impl PiluzViewState {
     /// Forgets an open Channel menu once its Channel or the sidebar is gone, so that the menu does
     /// not come back with them and take focus.
     pub(crate) fn drop_hidden_channel_menu(&mut self) {
-        let Some(id) = self.channel_menu else {
+        let Some(id) = self.channel_menu() else {
             return;
         };
         if !self.sidebar_open.unwrap_or(!self.narrow_window)
             || !self.sidebar.channels.iter().any(|c| c.id == id)
         {
-            self.channel_menu = None;
+            self.close_overlay();
         }
     }
 
@@ -2575,20 +2450,10 @@ impl PiluzViewState {
     /// An image that takes another size than its placeholder can set the row that
     /// [`PiluzViewState::take_scroll_anchor`] returns.
     pub fn insert_media(&mut self, url: String, pixels: Pixels, decoded_bytes: usize) {
-        let bytes = match decoded_bytes {
-            0 => pixel_bytes(&pixels),
-            bytes => bytes,
-        };
         let across = self.image_sizes_across_the_top(&url);
-        self.media_clock += 1;
-        self.media_over_cap.remove(&url);
-        self.media_wanted.remove(&url);
-        self.media_placeholders.remove(&url);
-        self.media_used.insert(url.clone(), self.media_clock);
-        self.media_sizes.insert(url.clone(), bytes);
-        self.store_media_dimensions(&url, pixels.size());
-        self.media.insert(url.clone(), pixels);
-        self.enforce_media_cap(MEDIA_BYTE_CAP);
+        let chrome = self.media_outside_messages();
+        self.media
+            .insert(url.clone(), pixels, decoded_bytes, &chrome, MEDIA_BYTE_CAP);
         self.hold_if_resized(&url, &across);
         self.messages_version = self.messages_version.wrapping_add(1);
     }
@@ -2602,8 +2467,8 @@ impl PiluzViewState {
     /// [`PiluzViewState::insert_media`] does.
     pub fn note_media_dimensions(&mut self, url: &str, dimensions: (u32, u32)) {
         let drawn = |(w, h): (u32, u32)| fit_within(w as f32, h as f32, IMAGE_MAX);
-        let same = self.media_dimensions.get(url).is_some_and(|known| {
-            let (known, new) = (drawn(*known), drawn(dimensions));
+        let same = self.media.dimensions(url).is_some_and(|known| {
+            let (known, new) = (drawn(known), drawn(dimensions));
             (known.0 - new.0).abs() < 1.0 && (known.1 - new.1).abs() < 1.0
         });
         if same {
@@ -2611,7 +2476,7 @@ impl PiluzViewState {
         }
         let across = self.image_sizes_across_the_top(url);
         let shown = self.image_sizes(&self.conversation.messages, url);
-        if !self.store_media_dimensions(url, dimensions) {
+        if !self.media.store_dimensions(url, dimensions) {
             return;
         }
         if resized(&shown, &self.image_sizes(&self.conversation.messages, url)) {
@@ -2623,8 +2488,8 @@ impl PiluzViewState {
     /// The sizes that `messages` draw the image at `url` with, in order. One in a link card or a
     /// line of text has no size until it is decoded, and an emoji never changes that of its line.
     fn image_sizes(&self, messages: &[MessageRow], url: &str) -> Vec<(f32, f32)> {
-        let pixels = self.media.get(url).map(Pixels::size);
-        let known = self.media_dimensions.get(url).copied();
+        let pixels = self.media.pixels(url).map(Pixels::size);
+        let known = self.media.dimensions(url);
         let fit = |(w, h): (u32, u32), max| fit_within(w as f32, h as f32, max);
         let mut sizes = Vec::new();
         for m in messages.iter().filter(|m| !m.is_foreign()) {
@@ -2676,48 +2541,19 @@ impl PiluzViewState {
         if resized(before, &self.image_sizes_across_the_top(url))
             && let Some([_, below]) = self.rows_across_the_top()
         {
-            self.pending_scroll_anchor = Some(below.list_key());
+            self.frame_commands.scroll_anchor = Some(below.list_key());
         }
-    }
-
-    /// The element key of the message row to hold in place while the next frame is laid out. Set
-    /// when an image in the row across the top edge of the list takes another size: Rune holds the
-    /// top of that row, so everything below the image would move (`docs/rune-gaps.md`, Gap 24).
-    /// Rows entirely above the view need no help. Call it once in every poll, before the frame.
-    pub fn take_scroll_anchor(&mut self) -> Option<String> {
-        self.visible_rows_moved = false;
-        self.pending_scroll_anchor.take()
-    }
-
-    /// Returns false for an image without pixels, whose size is not kept.
-    fn store_media_dimensions(&mut self, url: &str, dimensions: (u32, u32)) -> bool {
-        if dimensions.0 == 0 || dimensions.1 == 0 {
-            return false;
-        }
-        let known = self.media_dimensions.insert(url.to_owned(), dimensions);
-        if known.is_none() {
-            self.media_dimensions_order.push_back(url.to_owned());
-            if self.media_dimensions_order.len() > MEDIA_DIMENSIONS_CAP
-                && let Some(oldest) = self.media_dimensions_order.pop_front()
-            {
-                self.media_dimensions.remove(&oldest);
-            }
-        }
-        true
     }
 
     /// The placeholder reason recorded for `url`, if any.
     pub fn media_placeholder(&self, url: &str) -> Option<MediaPlaceholder> {
-        self.media_placeholders.get(url).copied()
+        self.media.placeholder(url)
     }
 
     /// Clears all [`MediaPlaceholder::External`] entries so newly authorized emoji or avatar URLs
     /// are checked again on the next media pass.
     pub fn clear_external_media_placeholders(&mut self) {
-        let before = self.media_placeholders.len();
-        self.media_placeholders
-            .retain(|_, kind| *kind != MediaPlaceholder::External);
-        if self.media_placeholders.len() != before {
+        if self.media.clear_external_placeholders() {
             self.messages_version = self.messages_version.wrapping_add(1);
         }
     }
@@ -2725,79 +2561,30 @@ impl PiluzViewState {
     /// Has the placeholder of the image at `url` say why it does not load. Bumps
     /// `messages_version` when that is a change.
     pub fn set_media_placeholder(&mut self, url: String, kind: MediaPlaceholder) {
-        if self.media_placeholders.insert(url, kind) != Some(kind) {
+        if self.media.set_placeholder(url, kind) {
             self.messages_version = self.messages_version.wrapping_add(1);
         }
     }
 
     /// Has the placeholder of the image at `url` say again that it is loading.
     pub fn clear_media_placeholder(&mut self, url: &str) {
-        if self.media_placeholders.remove(url).is_some() {
+        if self.media.clear_placeholder(url) {
             self.messages_version = self.messages_version.wrapping_add(1);
         }
     }
 
     /// What the images in `media` hold in memory, as counted against [`MEDIA_BYTE_CAP`].
     pub fn media_bytes(&self) -> usize {
-        self.media
-            .keys()
-            .fold(0_usize, |sum, url| sum.saturating_add(self.media_size(url)))
-    }
-
-    /// The decoded size of an image in `media`, or 0 for one that is not there.
-    fn media_size(&self, url: &str) -> usize {
-        self.media.get(url).map_or(0, |px| {
-            self.media_sizes
-                .get(url)
-                .copied()
-                .unwrap_or_else(|| pixel_bytes(px))
-        })
-    }
-
-    /// Drops images until `media` holds at most `cap` bytes: first those that could never fit,
-    /// so that they do not push the others out, then the least recently used off screen, then
-    /// those on screen, then those in the open emoji picker and the avatars of the Inbox's list.
-    fn enforce_media_cap(&mut self, cap: usize) {
-        let mut total = self.media_bytes();
-        if total <= cap {
-            return;
-        }
-        let chrome = self.media_outside_messages();
-        let mut images: Vec<(bool, bool, bool, u64, String, usize)> = self
-            .media
-            .keys()
-            .map(|url| {
-                let bytes = self.media_size(url);
-                (
-                    bytes <= cap,
-                    chrome.contains(url),
-                    self.media_on_screen.contains(url),
-                    self.media_used.get(url).copied().unwrap_or(0),
-                    url.clone(),
-                    bytes,
-                )
-            })
-            .collect();
-        images.sort_unstable();
-        for (.., url, bytes) in images {
-            if total <= cap {
-                break;
-            }
-            total = total.saturating_sub(bytes);
-            self.media.remove(&url);
-            self.media_used.remove(&url);
-            self.media_sizes.remove(&url);
-            self.media_over_cap.insert(url, bytes);
-        }
+        self.media.total_bytes()
     }
 
     /// Drops the images no message on this view references any more, and why others among them do
     /// not load. The disk cache in `app` has the images if the user comes back, and
-    /// `media_dimensions` still has their sizes.
+    /// `media` still keeps their remembered dimensions.
     fn prune_media(&mut self) {
         if self.media.is_empty()
-            && self.media_over_cap.is_empty()
-            && self.media_placeholders.is_empty()
+            && self.media.over_cap_len() == 0
+            && self.media.placeholders_len() == 0
         {
             return;
         }
@@ -2806,14 +2593,7 @@ impl PiluzViewState {
             .into_iter()
             .map(|(url, _)| url)
             .collect();
-        self.media.retain(|url, _| referenced.contains(url));
-        self.media_used.retain(|url, _| referenced.contains(url));
-        self.media_sizes.retain(|url, _| referenced.contains(url));
-        self.media_over_cap
-            .retain(|url, _| referenced.contains(url));
-        self.media_wanted.retain(|url| referenced.contains(url));
-        self.media_placeholders
-            .retain(|url, _| referenced.contains(url));
+        self.media.prune(&referenced);
     }
 
     /// The state another window starts from: what [`Self::adopt_shared`] copies, and how the user
@@ -2834,43 +2614,27 @@ impl PiluzViewState {
     }
 
     /// Copies from `main`, the view of the main window, what every window shows alike but the model
-    /// does not hold: the saved settings, the logos, who has to sign in again, the update notice,
-    /// and who handles `zulip://` links.
+    /// does not hold: the saved preferences, the resolved locale, the logos, who has to sign in
+    /// again, the update notice, and who handles `zulip://` links.
     pub fn adopt_shared(&mut self, main: &Self) {
-        self.notifications_muted = main.notifications_muted;
-        self.locale_choice.clone_from(&main.locale_choice);
-        self.sidebar_width = main.sidebar_width;
-        self.dm_list_width = main.dm_list_width;
-        self.edit_enter_adds_line = main.edit_enter_adds_line;
-        self.set_locale(&main.locale);
-        self.org_icons.clone_from(&main.org_icons);
-        self.sign_in_required.clone_from(&main.sign_in_required);
-        self.available_update.clone_from(&main.available_update);
-        self.dismissed_rollback.clone_from(&main.dismissed_rollback);
-        self.update_check = main.update_check;
-        self.automatic_updates = main.automatic_updates;
-        self.update_frequency = main.update_frequency;
-        let (login, shared) = (&mut self.login, &main.login);
-        login.zulip_scheme_opted_in = shared.zulip_scheme_opted_in;
-        login.zulip_scheme_owned_by_other = shared.zulip_scheme_owned_by_other;
-        login
-            .zulip_scheme_status
-            .clone_from(&shared.zulip_scheme_status);
+        let font_changed = self.shared.prefs.font_family != main.shared.prefs.font_family;
+        let locale_changed = self.shared.locale != main.shared.locale;
+        self.shared.clone_from(&main.shared);
+        if font_changed {
+            self.frame_commands.font_families = Some(self.font_family_css());
+        }
+        if locale_changed {
+            self.tr_cached = Tr::new(&self.shared.locale);
+            self.messages_version = self.messages_version.wrapping_add(1);
+        }
     }
 
     /// Hands what the user asked for in this window, but that the main window carries out, to
-    /// `main`: changed settings, the update notice's buttons, a change of the `zulip://` handler,
-    /// and the login form. Returns whether the main window has to come forward for the form.
+    /// `main`: changed settings, update actions, `zulip://` handler changes, and the login form.
+    /// Returns whether the main window has to come forward for the form.
     pub fn hand_over_to_main(&mut self, main: &mut Self) -> bool {
-        main.pending_settings.append(&mut self.pending_settings);
-        main.pending_open_update |= std::mem::take(&mut self.pending_open_update);
-        main.pending_install_update |= std::mem::take(&mut self.pending_install_update);
-        main.pending_cancel_update |= std::mem::take(&mut self.pending_cancel_update);
-        main.pending_update_check |= std::mem::take(&mut self.pending_update_check);
-        main.pending_dismiss_update_error |= std::mem::take(&mut self.pending_dismiss_update_error);
-        if let Some(action) = self.pending_url_scheme_action.take() {
-            main.pending_url_scheme_action = Some(action);
-        }
+        let forwarded = self.take_intents_matching(HostIntent::routes_to_main);
+        main.pending_intents.extend(forwarded);
         if !self.login.open {
             return false;
         }
@@ -2890,11 +2654,13 @@ impl PiluzViewState {
     /// Stops saying why the update is not installed. The release is still offered, except after a
     /// rollback.
     pub fn dismiss_update_error(&mut self) {
-        let Some(update) = &mut self.available_update else {
+        let Some(update) = &mut self.shared.available_update else {
             return;
         };
         match update.install {
-            UpdateInstall::RolledBack => self.dismissed_rollback = Some(update.version.clone()),
+            UpdateInstall::RolledBack => {
+                self.shared.dismissed_rollback = Some(update.version.clone());
+            }
             UpdateInstall::RestartFailed => update.install = UpdateInstall::Ready,
             UpdateInstall::Failed => update.install = UpdateInstall::Available,
             _ => {}
@@ -2903,33 +2669,22 @@ impl PiluzViewState {
 
     /// Drops every piece of per-Account UI state kept outside `AppState`.
     pub fn forget_account(&mut self, id: &AccountId) {
-        self.sign_in_required.remove(id);
-        self.org_icons.remove(id);
+        self.shared.sign_in_required.remove(id);
+        self.shared.org_icons.remove(id);
         self.collapsed_channels.remove(id);
         self.new_topics_seen.remove(id);
         self.expanded_all_topics.remove(id);
         self.muted_channels_expanded.remove(id);
         self.sidebar_people_expanded.remove(id);
-        self.pending_uploads.retain(|u| u.account != *id);
+        self.pending_intents
+            .retain(|i| !matches!(i, HostIntent::Upload(u) if u.account == *id));
         self.open_foreign_spoilers.retain(|(acct, _, _)| acct != id);
     }
 
     /// Forgets every decoded image, the sizes of images, and why others do not load. Returns
     /// whether any of it was drawn.
     pub(crate) fn clear_media(&mut self) -> bool {
-        let had_media = !self.media.is_empty()
-            || !self.media_placeholders.is_empty()
-            || !self.media_dimensions.is_empty();
-        self.media_placeholders.clear();
-        self.media_dimensions.clear();
-        self.media_dimensions_order.clear();
-        self.media.clear();
-        self.media_used.clear();
-        self.media_sizes.clear();
-        self.media_over_cap.clear();
-        self.media_wanted.clear();
-        self.media_on_screen.clear();
-        had_media
+        self.media.clear()
     }
 
     /// Marks the images of the messages in `rows` as used now. Returns whether one dropped for
@@ -2941,45 +2696,16 @@ impl PiluzViewState {
             .filter_map(|i| self.conversation.messages.get(i.checked_sub(1)?))
             .flat_map(|m| message_media_slots(m).into_iter().map(|(url, _)| url))
             .collect();
-        self.media_clock += 1;
-        for url in &urls {
-            if self.media.contains_key(url) {
-                self.media_used.insert(url.clone(), self.media_clock);
-            }
-        }
-        self.media_on_screen = urls;
-        let wanted = self.wanted_over_cap();
-        let needed = !wanted.is_subset(&self.media_wanted);
-        self.media_wanted = wanted;
-        needed
+        let chrome = self.media_outside_messages();
+        self.media.note_on_screen(urls, &chrome, MEDIA_BYTE_CAP)
     }
 
     /// The images dropped for [`MEDIA_BYTE_CAP`] that would stay if they were decoded again:
     /// those in the open emoji picker and the Inbox's list, then those on screen, as long as they
     /// fit beside the images of either kind that are still decoded.
     fn wanted_over_cap(&self) -> BTreeSet<String> {
-        let mut wanted = BTreeSet::new();
-        if self.media_over_cap.is_empty() {
-            return wanted;
-        }
         let chrome = self.media_outside_messages();
-        let on_screen: BTreeSet<String> =
-            self.media_on_screen.difference(&chrome).cloned().collect();
-        let mut total = 0_usize;
-        for urls in [&chrome, &on_screen] {
-            for url in urls {
-                total = total.saturating_add(self.media_size(url));
-            }
-            for url in urls {
-                if let Some(&bytes) = self.media_over_cap.get(url)
-                    && total.saturating_add(bytes) <= MEDIA_BYTE_CAP
-                {
-                    total += bytes;
-                    wanted.insert(url.clone());
-                }
-            }
-        }
-        wanted
+        self.media.wanted_over_cap(&chrome, MEDIA_BYTE_CAP)
     }
 
     /// Whether an image dropped for [`MEDIA_BYTE_CAP`] is in
@@ -3016,7 +2742,7 @@ impl PiluzViewState {
     pub fn referenced_media_slots(&self) -> Vec<(String, MediaSlot)> {
         let wanted = self.wanted_over_cap();
         let mut slots = self.all_media_slots();
-        slots.retain(|(url, _)| !self.media_over_cap.contains_key(url) || wanted.contains(url));
+        slots.retain(|(url, _)| !self.media.is_over_cap(url) || wanted.contains(url));
         slots
     }
 
@@ -3696,14 +3422,6 @@ mod tests {
         view
     }
 
-    fn kept(view: &PiluzViewState) -> Vec<&str> {
-        view.media.keys().map(String::as_str).collect()
-    }
-
-    fn media_bytes(view: &PiluzViewState) -> usize {
-        view.media.values().map(pixel_bytes).sum()
-    }
-
     /// Message `i` alone on screen, below the "Load older" row.
     fn showing(i: usize) -> VisibleRows {
         VisibleRows {
@@ -3734,12 +3452,13 @@ mod tests {
         }
         assert!(view.media_bytes() <= MEDIA_BYTE_CAP);
         for url in &avatars {
-            assert!(view.media.contains_key(url), "{url} in {:?}", kept(&view));
+            assert!(view.media.contains(url), "{url} in {:?}", view.media.keys());
         }
-        assert!(!view.media.contains_key("u1"), "a photo went");
+        assert!(!view.media.contains("u1"), "a photo went");
 
         // An avatar that was dropped all the same is decoded again before a photo is.
-        view.enforce_media_cap(0);
+        let chrome = view.media_outside_messages();
+        view.media.enforce_cap(&chrome, 0);
         view.note_media_on_screen(&showing(1));
         let wanted = view.referenced_media_urls();
         for url in avatars.iter().chain([&"u1".to_owned()]) {
@@ -3760,8 +3479,7 @@ mod tests {
         let version = view.messages_version;
         view.sync_from_app_state(&app);
         assert_eq!(view.media.len(), shown.len());
-        assert_eq!(view.media_used.len(), shown.len());
-        assert!(!view.media.contains_key("gone"));
+        assert!(!view.media.contains("gone"));
         assert_eq!(view.messages_version, version, "nothing drawn changed");
 
         // Another Conversation in the same Organization keeps none of them.
@@ -3769,105 +3487,7 @@ mod tests {
         app.accounts[0].active_conversation = Some(dm.clone());
         app.accounts[0].messages.reset(Some(dm));
         view.sync_from_app_state(&app);
-        assert!(view.media.is_empty() && view.media_used.is_empty());
-    }
-
-    #[test]
-    fn decoded_images_stay_under_the_byte_cap() {
-        // 16 MiB each, so four fit.
-        let mut view = view_with_images(6);
-        for i in 1..=5 {
-            view.insert_media(format!("u{i}"), square(2048), 0);
-            assert!(media_bytes(&view) <= MEDIA_BYTE_CAP);
-        }
-        assert_eq!(kept(&view), ["u2", "u3", "u4", "u5"], "the oldest goes");
-
-        // On screen counts as used.
-        view.record_visible_rows(showing(2));
-        view.insert_media("u6".to_owned(), square(2048), 0);
-        assert_eq!(kept(&view), ["u2", "u4", "u5", "u6"]);
-
-        // Images arriving for messages off screen never replace the one on screen.
-        for url in ["u1", "u3", "u4", "u5"] {
-            view.insert_media(url.to_owned(), square(2048), 0);
-        }
-        assert_eq!(kept(&view), ["u2", "u3", "u4", "u5"]);
-
-        // One image over the cap does not push out the others.
-        view.insert_media("u1".to_owned(), square(4097), 0);
-        assert_eq!(kept(&view), ["u2", "u3", "u4", "u5"]);
-        assert!(media_bytes(&view) <= MEDIA_BYTE_CAP);
-    }
-
-    #[test]
-    fn an_image_dropped_for_the_cap_is_asked_for_again_on_screen() {
-        let mut view = view_with_images(5);
-        assert_eq!(view.referenced_media_urls(), ["u1", "u2", "u3", "u4", "u5"]);
-        for i in 1..=5 {
-            view.insert_media(format!("u{i}"), square(2048), 0);
-        }
-        let wanted = |view: &PiluzViewState| view.referenced_media_urls().contains(&"u1".into());
-        assert!(!wanted(&view), "or `app` would decode it on every event");
-        view.record_visible_rows(showing(5));
-        view.prune_media();
-        assert!(!wanted(&view));
-        view.record_visible_rows(showing(1));
-        assert!(wanted(&view));
-        view.insert_media("u1".to_owned(), square(2048), 0);
-        assert_eq!(kept(&view), ["u1", "u3", "u4", "u5"]);
-
-        // An image that can never fit is not asked for again.
-        view.insert_media("u2".to_owned(), square(4097), 0);
-        view.record_visible_rows(showing(2));
-        assert!(!view.referenced_media_urls().contains(&"u2".to_owned()));
-
-        view.clear_media();
-        assert_eq!(view.referenced_media_urls().len(), 5);
-    }
-
-    #[test]
-    fn an_animation_counts_every_frame_against_the_cap() {
-        let mut view = view_with_images(3);
-        let megabytes = |n: usize| n * 1024 * 1024;
-        view.insert_media("u1".to_owned(), square(8), megabytes(40));
-        view.insert_media("u2".to_owned(), square(8), megabytes(20));
-        assert_eq!(view.media_bytes(), megabytes(60));
-        view.insert_media("u3".to_owned(), square(8), megabytes(30));
-        assert_eq!(kept(&view), ["u2", "u3"]);
-        assert_eq!(view.media_bytes(), megabytes(50));
-
-        // Its real size decides whether it can come back, too.
-        view.record_visible_rows(showing(1));
-        assert!(view.referenced_media_urls().contains(&"u1".to_owned()));
-        view.insert_media("u1".to_owned(), square(8), megabytes(70));
-        view.record_visible_rows(showing(1));
-        assert!(!view.referenced_media_urls().contains(&"u1".to_owned()));
-        assert!(!view.wants_dropped_media());
-    }
-
-    #[test]
-    fn a_dropped_image_is_wanted_until_it_is_back() {
-        let mut view = view_with_images(5);
-        for i in 1..=5 {
-            view.insert_media(format!("u{i}"), square(2048), 0);
-        }
-        assert!(!view.wants_dropped_media());
-        let noted = view.record_visible_rows(showing(1));
-        assert!(noted.media_needed, "the host has to hear about it");
-        assert!(view.wants_dropped_media());
-
-        // The rows are measured again before the image is decoded.
-        assert!(!view.record_visible_rows(showing(1)).media_needed);
-        assert!(view.referenced_media_urls().contains(&"u1".to_owned()));
-
-        // It leaves the screen, so decoding it would push out an image that is needed more.
-        assert!(!view.record_visible_rows(showing(5)).media_needed);
-        assert!(!view.referenced_media_urls().contains(&"u1".to_owned()));
-        assert!(view.record_visible_rows(showing(1)).media_needed);
-
-        view.insert_media("u1".to_owned(), square(2048), 0);
-        assert!(!view.wants_dropped_media());
-        assert!(view.media.contains_key("u1"));
+        assert!(view.media.is_empty());
     }
 
     #[test]
@@ -3894,55 +3514,20 @@ mod tests {
         for i in 1..=5 {
             view.insert_media(format!("u{i}"), square(2048), 0);
         }
-        assert!(view.media.contains_key(&emoji(0)) && view.media.contains_key(&emoji(1)));
-        assert!(view.media.contains_key("u1"), "on screen");
+        assert!(view.media.contains(&emoji(0)) && view.media.contains(&emoji(1)));
+        assert!(view.media.contains("u1"), "on screen");
 
         // Reopened after its images were dropped, the picker asks for them again.
         let picker = view.emoji_picker.take();
         view.insert_media("u2".to_owned(), square(2048), 0);
         view.insert_media("u3".to_owned(), square(2048), 0);
         view.insert_media("u4".to_owned(), square(2048), 0);
-        assert!(!view.media.contains_key(&emoji(0)));
+        assert!(!view.media.contains(&emoji(0)));
         assert!(!view.wants_dropped_media());
         view.emoji_picker = picker;
         assert!(view.wants_dropped_media());
         let urls = view.referenced_media_urls();
         assert!(urls.contains(&emoji(0)) && urls.contains(&emoji(1)));
-    }
-
-    #[test]
-    fn full_viewport_does_not_thrash_and_byte_accounting_stays_exact() {
-        let mut view = view_with_images(5);
-        for i in 1..=5 {
-            view.insert_media(format!("u{i}"), square(2048), 0);
-        }
-        assert_eq!(view.media_bytes(), MEDIA_BYTE_CAP);
-        assert!(!view.media.contains_key("u1"));
-        assert!(view.media_over_cap.contains_key("u1"));
-
-        let all_five = VisibleRows {
-            overlapping: 1..6,
-            fully_visible: 1..6,
-        };
-        let noted = view.record_visible_rows(all_five);
-        assert!(!noted.media_needed);
-        assert!(!view.wants_dropped_media());
-        assert!(!view.referenced_media_urls().contains(&"u1".to_owned()));
-
-        // Halving u2 leaves 8 MiB free, still less than u1's 16 MiB.
-        view.insert_media("u2".to_owned(), square(1024), 8 * 1024 * 1024);
-        assert_eq!(view.media_bytes(), 56 * 1024 * 1024);
-        assert_eq!(view.media_sizes.len(), view.media.len());
-        assert_eq!(view.media_used.len(), view.media.len());
-        assert!(!view.wants_dropped_media());
-
-        // Halving u3 frees another 8 MiB (16 MiB total), so u1 now fits without evicting.
-        view.insert_media("u3".to_owned(), square(1024), 8 * 1024 * 1024);
-        assert_eq!(view.media_bytes(), 48 * 1024 * 1024);
-        assert_eq!(view.media_sizes.len(), view.media.len());
-        assert_eq!(view.media_used.len(), view.media.len());
-        assert!(view.wants_dropped_media());
-        assert!(view.referenced_media_urls().contains(&"u1".to_owned()));
     }
 
     #[test]
@@ -3979,19 +3564,21 @@ mod tests {
 
     #[test]
     fn forget_account_prunes_open_foreign_spoilers_and_per_account_maps() {
+        use crate::composer::PendingUpload;
         let mut view = PiluzViewState::default();
         let a = AccountId("a".to_owned());
         let b = AccountId("b".to_owned());
         let key = zmodel::DraftKey::Conversation(ConversationKey::channel_topic(ChannelId(5), "t"));
         for id in [&a, &b] {
-            view.sign_in_required.insert(
+            view.shared.sign_in_required.insert(
                 id.clone(),
                 SignInPrompt {
                     realm_url: "https://chat.zune.test".to_owned(),
                     reason: SignInReason::AuthRejected,
                 },
             );
-            view.org_icons
+            view.shared
+                .org_icons
                 .insert(id.clone(), Pixels::from_rgba(1, 1, vec![0, 0, 0, 255]));
             view.collapsed_channels
                 .insert(id.clone(), BTreeSet::from([ChannelId(5)]));
@@ -3999,36 +3586,44 @@ mod tests {
                 .insert(id.clone(), BTreeSet::from([ChannelId(5)]));
             view.muted_channels_expanded.insert(id.clone(), true);
             view.sidebar_people_expanded.insert(id.clone(), true);
-            view.pending_uploads.push(PendingUpload {
+            view.push_intent(HostIntent::Upload(PendingUpload {
                 account: id.clone(),
                 key: key.clone(),
                 path: std::path::PathBuf::from("a.png"),
-            });
+            }));
             view.open_foreign_spoilers
                 .insert((id.clone(), MessageId(1), 0));
         }
 
         view.forget_account(&a);
-        assert!(!view.sign_in_required.contains_key(&a));
-        assert!(!view.org_icons.contains_key(&a));
+        assert!(!view.shared.sign_in_required.contains_key(&a));
+        assert!(!view.shared.org_icons.contains_key(&a));
         assert!(!view.collapsed_channels.contains_key(&a));
         assert!(!view.expanded_all_topics.contains_key(&a));
         assert!(!view.muted_channels_expanded.contains_key(&a));
         assert!(!view.sidebar_people_expanded.contains_key(&a));
-        assert!(view.pending_uploads.iter().all(|u| u.account != a));
+        assert!(
+            view.pending_intents()
+                .iter()
+                .all(|i| !matches!(i, HostIntent::Upload(u) if u.account == a))
+        );
         assert!(
             view.open_foreign_spoilers
                 .iter()
                 .all(|(acct, _, _)| acct != &a)
         );
 
-        assert!(view.sign_in_required.contains_key(&b));
-        assert!(view.org_icons.contains_key(&b));
+        assert!(view.shared.sign_in_required.contains_key(&b));
+        assert!(view.shared.org_icons.contains_key(&b));
         assert!(view.collapsed_channels.contains_key(&b));
         assert!(view.expanded_all_topics.contains_key(&b));
         assert!(view.muted_channels_expanded.contains_key(&b));
         assert!(view.sidebar_people_expanded.contains_key(&b));
-        assert!(view.pending_uploads.iter().any(|u| u.account == b));
+        assert!(
+            view.pending_intents()
+                .iter()
+                .any(|i| matches!(i, HostIntent::Upload(u) if u.account == b))
+        );
         assert!(
             view.open_foreign_spoilers
                 .iter()
@@ -4078,7 +3673,8 @@ mod tests {
         view.insert_media("u1".to_owned(), pixels(), 0);
 
         // For the cap.
-        view.enforce_media_cap(0);
+        let chrome = view.media_outside_messages();
+        view.media.enforce_cap(&chrome, 0);
         assert!(view.media.is_empty());
         assert_eq!(placeholder_size(&view), (300.0, 320.0));
 
@@ -4086,7 +3682,7 @@ mod tests {
         view.insert_media("u1".to_owned(), pixels(), 0);
         let shown = std::mem::take(&mut view.conversation.messages);
         view.prune_media();
-        assert!(view.media.is_empty() && view.media_over_cap.is_empty());
+        assert!(view.media.is_empty() && view.media.over_cap_len() == 0);
         view.conversation.messages = shown;
         assert_eq!(placeholder_size(&view), (300.0, 320.0));
 
@@ -4106,7 +3702,7 @@ mod tests {
         view.note_media_dimensions("elsewhere", (100, 50));
         view.note_media_dimensions("u1", (0, 50));
         assert_eq!(view.messages_version, version);
-        assert_eq!(view.media_dimensions.get("u1"), None);
+        assert_eq!(view.media.dimensions("u1"), None);
 
         view.note_media_dimensions("u1", (6000, 4000));
         assert_eq!(view.messages_version, version + 1);
@@ -4134,7 +3730,7 @@ mod tests {
         let version = view.messages_version;
         view.note_media_dimensions("u", (6000, 4000));
         assert_eq!(view.messages_version, version);
-        assert_eq!(view.media_dimensions.get("u"), Some(&(6000, 4000)));
+        assert_eq!(view.media.dimensions("u"), Some((6000, 4000)));
 
         // One image without a size is enough, also inside other blocks.
         let row = &mut view.conversation.messages[1];
@@ -4156,26 +3752,23 @@ mod tests {
             // Learned again, it stays as old as it was.
             view.note_media_dimensions("u0", (400, 1));
         }
-        assert_eq!(view.media_dimensions.len(), MEDIA_DIMENSIONS_CAP);
-        assert_eq!(view.media_dimensions_order.len(), MEDIA_DIMENSIONS_CAP);
+        assert_eq!(view.media.dimensions_len(), MEDIA_DIMENSIONS_CAP);
         let last = format!("u{}", MEDIA_DIMENSIONS_CAP + 9);
-        assert!(view.media_dimensions.contains_key(&last));
-        assert!(!view.media_dimensions.contains_key("u1"));
+        assert!(view.media.dimensions(&last).is_some());
+        assert!(view.media.dimensions("u1").is_none());
 
         view.sync_from_app_state(&app);
-        assert!(!view.media_dimensions.is_empty(), "the same Account");
+        assert!(view.media.dimensions_len() > 0, "the same Account");
         let mut other = app.accounts[0].clone();
         other.id = AccountId("other".to_owned());
         app.active_account = Some(other.id.clone());
         app.accounts.push(other);
         view.sync_from_app_state(&app);
-        assert!(view.media_dimensions.is_empty(), "another Account");
-        assert!(view.media_dimensions_order.is_empty());
+        assert_eq!(view.media.dimensions_len(), 0, "another Account");
 
         view.note_media_dimensions("u1", (1, 1));
         view.sync_from_app_state(&AppState::default());
-        assert!(view.media_dimensions.is_empty(), "signed out");
-        assert!(view.media_dimensions_order.is_empty());
+        assert_eq!(view.media.dimensions_len(), 0, "signed out");
     }
 
     #[test]

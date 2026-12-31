@@ -123,14 +123,16 @@ fn ask(org: &mut AccountState, search: &AllOrgSearch, fx: &mut Vec<Effect>) -> S
     let Some(terms) = terms else {
         return ServerSearch::Done;
     };
-    let mut request = GetMessagesQuery::newest(terms, ALL_ORGS_SERVER_LIMIT);
-    request.allow_empty_topic_name = org.feature_level >= 334;
+    let mut query = GetMessagesQuery::newest(terms, ALL_ORGS_SERVER_LIMIT);
+    query.allow_empty_topic_name = org.feature_level >= 334;
     org.page_fetches
         .begin_all_org_search(&search.viewer, search.generation);
-    fx.push(Effect::FetchAllOrgSearch {
+    fx.push(Effect::Request {
         account: org.id.clone(),
-        search: search.clone(),
-        request,
+        request: crate::AccountRequest::FetchAllOrgSearch {
+            search: search.clone(),
+            query,
+        },
     });
     ServerSearch::Waiting
 }
@@ -246,9 +248,13 @@ pub(crate) fn server_answered(
         .flat_map(LiveChange::text_or_place_changed)
         .collect();
     let mut views = Vec::with_capacity(messages.len());
+    let mut learned = false;
     for dto in &messages {
-        org.learn_names_from_message(dto);
+        learned |= org.learn_names_from_message(dto);
         views.extend(MessageView::from_dto(dto, &org.realm_url));
+    }
+    if learned {
+        crate::reduce::persist_sidebar(org, crate::SidebarChange::RequestSnapshot, fx);
     }
     let Some(viewer) = search.viewer_mut(state) else {
         return;

@@ -2,7 +2,8 @@
 
 use std::path::Path;
 
-use zstore::{AppSettings, UpdateFrequency, UpdateMode};
+use zmodel::UserPreferences;
+use zstore::AppSettings;
 use zui::SettingsChange;
 
 use super::AppHost;
@@ -14,7 +15,11 @@ pub(super) fn load(data_dir: &Path) -> AppSettings {
         AppSettings::default()
     });
     // A later version can have languages that this one does not.
-    if let Some(value) = settings.locale.take_if(|id| !zui::offers_language(id)) {
+    if let Some(value) = settings
+        .prefs
+        .locale
+        .take_if(|id| !zui::offers_language(id))
+    {
         tracing::warn!(
             setting = "locale",
             value,
@@ -23,17 +28,17 @@ pub(super) fn load(data_dir: &Path) -> AppSettings {
         );
     }
     for (setting, width) in [
-        ("sidebar_width", settings.sidebar_width),
-        ("dm_list_width", settings.dm_list_width),
+        ("sidebar_width", settings.prefs.sidebar_width),
+        ("dm_list_width", settings.prefs.dm_list_width),
     ] {
         let Some(value) = width else { continue };
-        let used = f32::from(value).clamp(zui::PANE_MIN_WIDTH, zui::PANE_MAX_WIDTH);
+        let used = UserPreferences::clamp_pane_width(value);
         if used != f32::from(value) {
             tracing::warn!(setting, value, used, "a saved pane width is out of range");
         }
     }
-    if let Some(pct) = settings.font_size_percent {
-        let used = pct.clamp(zui::FONT_SIZE_MIN, zui::FONT_SIZE_MAX);
+    if let Some(pct) = settings.prefs.font_size_percent {
+        let used = UserPreferences::clamp_font_size(pct);
         if used != pct {
             tracing::warn!(
                 setting = "font_size_percent",
@@ -44,22 +49,6 @@ pub(super) fn load(data_dir: &Path) -> AppSettings {
         }
     }
     settings
-}
-
-fn shown(frequency: UpdateFrequency) -> zui::UpdateFrequency {
-    match frequency {
-        UpdateFrequency::OneDay => zui::UpdateFrequency::OneDay,
-        UpdateFrequency::ThreeDays => zui::UpdateFrequency::ThreeDays,
-        UpdateFrequency::SevenDays => zui::UpdateFrequency::SevenDays,
-    }
-}
-
-fn saved(frequency: zui::UpdateFrequency) -> UpdateFrequency {
-    match frequency {
-        zui::UpdateFrequency::OneDay => UpdateFrequency::OneDay,
-        zui::UpdateFrequency::ThreeDays => UpdateFrequency::ThreeDays,
-        zui::UpdateFrequency::SevenDays => UpdateFrequency::SevenDays,
-    }
 }
 
 impl AppHost {
@@ -74,60 +63,24 @@ impl AppHost {
 
     /// Copies the settings into the view. The labels the projection builds follow with it.
     pub(super) fn apply_settings(&mut self) {
-        self.view.notifications_muted = self.settings.notifications_muted;
-        self.view.automatic_updates = self.settings.update_mode == UpdateMode::Automatic;
-        self.view.update_frequency = shown(self.settings.update_frequency);
-        self.view.locale_choice.clone_from(&self.settings.locale);
-        self.view.sidebar_width = self.settings.sidebar_width;
-        self.view.dm_list_width = self.settings.dm_list_width;
-        self.view.font_size_percent = self.settings.font_size_percent;
-        self.view.set_font_family(self.settings.font_family.clone());
-        self.view.edit_enter_adds_line = self.settings.edit_enter_adds_line;
-        match &self.settings.locale {
-            Some(locale) => self.view.set_locale(locale),
-            None => self.view.set_locale_from_languages(&self.system_languages),
-        }
+        self.view
+            .apply_preferences(&self.settings.prefs, &self.system_languages);
     }
 
-    /// Applies what the user changed in Settings, the sidebar's header, or by dragging a pane's
-    /// edge, and saves it. Returns whether there
-    /// was anything, so that the caller projects the view again.
-    pub(super) fn drain_settings(&mut self) -> bool {
-        let changes = std::mem::take(&mut self.view.pending_settings);
+    /// Applies settings changes drained from the view and saves them.
+    pub(super) fn apply_settings_changes(&mut self, changes: &[SettingsChange]) -> bool {
         if changes.is_empty() {
             return false;
         }
         let before = self.settings.clone();
         for change in changes {
-            match change {
-                SettingsChange::NotificationsMuted(muted) => {
-                    self.settings.notifications_muted = muted;
-                }
-                SettingsChange::Locale(locale) => self.settings.locale = locale,
-                SettingsChange::SidebarWidth(width) => self.settings.sidebar_width = width,
-                SettingsChange::DmListWidth(width) => self.settings.dm_list_width = width,
-                SettingsChange::FontSize(pct) => self.settings.font_size_percent = pct,
-                SettingsChange::FontFamily(family) => self.settings.font_family = family,
-                SettingsChange::EditEnterAddsLine(adds_line) => {
-                    self.settings.edit_enter_adds_line = adds_line;
-                }
-                SettingsChange::AutomaticUpdates(automatic) => {
-                    self.settings.update_mode = if automatic {
-                        UpdateMode::Automatic
-                    } else {
-                        UpdateMode::Manual
-                    };
-                }
-                SettingsChange::UpdateFrequency(frequency) => {
-                    self.settings.update_frequency = saved(frequency);
-                }
-            }
+            change.apply_to(&mut self.settings.prefs);
         }
         self.apply_settings();
         // A scripted scene leaves the user's files alone.
         if self.settings != before
             && !self.offline_scene
-            && let Some(data_dir) = &self.data_dir
+            && let Some(data_dir) = self.vault.data_dir()
             && let Err(err) = self.settings.save(data_dir)
         {
             tracing::warn!(error = %err, "could not save the settings");
@@ -138,7 +91,7 @@ impl AppHost {
     /// Saves what the settings record by themselves, and nothing the user chose.
     pub(super) fn save_records(&self) {
         if !self.offline_scene
-            && let Some(data_dir) = &self.data_dir
+            && let Some(data_dir) = self.vault.data_dir()
             && let Err(err) = self.settings.save_records(data_dir)
         {
             tracing::warn!(error = %err, "could not save the last place and update check");
@@ -153,6 +106,7 @@ mod tests {
 
     use zplatform::MemorySecretStore;
     use zstore::StoreError;
+    use zui::{HostIntent, SettingsChange};
 
     use super::*;
 
@@ -161,7 +115,7 @@ mod tests {
     }
 
     fn change(host: &mut AppHost, change: SettingsChange) {
-        host.view.pending_settings.push(change);
+        host.view.push_intent(HostIntent::Settings(change));
         assert!(host.poll_once(), "drawn again");
     }
 
@@ -173,7 +127,7 @@ mod tests {
     fn changes_are_saved_and_loaded_at_the_next_start() -> Result<(), StoreError> {
         let dir = tempfile::tempdir()?;
         let mut first = host(dir.path());
-        assert!(!first.view.notifications_muted);
+        assert!(!first.view.shared.prefs.notifications_muted);
         assert!(!dir.path().join(AppSettings::FILE_NAME).exists());
         change(&mut first, SettingsChange::NotificationsMuted(true));
         change(&mut first, SettingsChange::Locale(Some("es".to_owned())));
@@ -188,6 +142,25 @@ mod tests {
         assert_eq!(
             AppSettings::load(dir.path())?,
             AppSettings {
+                prefs: UserPreferences {
+                    notifications_muted: true,
+                    locale: Some("es".to_owned()),
+                    sidebar_width: Some(311),
+                    dm_list_width: Some(205),
+                    font_size_percent: Some(115),
+                    font_family: Some("DejaVu Sans".to_owned()),
+                    edit_enter_adds_line: true,
+                    ..UserPreferences::default()
+                },
+                ..AppSettings::default()
+            }
+        );
+        drop(first);
+
+        let mut second = host(dir.path());
+        assert_eq!(
+            second.view.shared.prefs,
+            UserPreferences {
                 notifications_muted: true,
                 locale: Some("es".to_owned()),
                 sidebar_width: Some(311),
@@ -195,14 +168,9 @@ mod tests {
                 font_size_percent: Some(115),
                 font_family: Some("DejaVu Sans".to_owned()),
                 edit_enter_adds_line: true,
-                ..AppSettings::default()
+                ..UserPreferences::default()
             }
         );
-        drop(first);
-
-        let mut second = host(dir.path());
-        assert!(second.view.notifications_muted);
-        assert_eq!(second.view.locale_choice.as_deref(), Some("es"));
         assert_eq!(second.view.effective_locale(), "es");
         second.set_languages(&french());
         assert_eq!(
@@ -210,9 +178,21 @@ mod tests {
             "es",
             "the user's choice wins"
         );
-        assert_eq!(second.view.sidebar_width, Some(311));
-        assert_eq!(second.view.dm_list_width, Some(205));
-        assert!(second.view.edit_enter_adds_line);
+
+        // Secondary Organization windows inherit every preference, including font size and family.
+        let mut secondary = second.view.for_new_window();
+        assert_eq!(secondary.shared.prefs, second.view.shared.prefs);
+        change(
+            &mut second,
+            SettingsChange::FontFamily(Some("Noto Sans".to_owned())),
+        );
+        change(&mut second, SettingsChange::FontSize(Some(125)));
+        secondary.adopt_shared(&second.view);
+        assert_eq!(secondary.shared.prefs, second.view.shared.prefs);
+        assert!(
+            secondary.take_frame_commands().font_families.is_some(),
+            "secondary window queues font family update when adopted"
+        );
 
         // Back to the default width leaves nothing in the file.
         change(&mut second, SettingsChange::SidebarWidth(None));
@@ -231,7 +211,7 @@ mod tests {
         assert_eq!(host.view.effective_locale(), "pt");
         change(&mut host, SettingsChange::Locale(None));
         assert_eq!(host.view.effective_locale(), "fr");
-        assert_eq!(AppSettings::load(dir.path())?.locale, None);
+        assert_eq!(AppSettings::load(dir.path())?.prefs.locale, None);
         Ok(())
     }
 
@@ -246,7 +226,7 @@ mod tests {
         assert!(broken.view.login.open, "the app started");
         assert_eq!(fs::read_to_string(&file)?, "{ not json", "left as it was");
         change(&mut broken, SettingsChange::NotificationsMuted(true));
-        assert!(AppSettings::load(dir.path())?.notifications_muted);
+        assert!(AppSettings::load(dir.path())?.prefs.notifications_muted);
         drop(broken);
 
         // A directory in its place can be neither read nor replaced.
@@ -255,14 +235,17 @@ mod tests {
         let mut blocked = host(dir.path());
         assert_eq!(blocked.settings, AppSettings::default());
         change(&mut blocked, SettingsChange::NotificationsMuted(true));
-        assert!(blocked.view.notifications_muted, "kept until the app quits");
+        assert!(
+            blocked.view.shared.prefs.notifications_muted,
+            "kept until the app quits"
+        );
         drop(blocked);
 
         fs::remove_dir(&file)?;
         fs::write(&file, r#"{"notifications_muted": true, "locale": "tlh"}"#)?;
         let mut later = host(dir.path());
-        assert!(later.view.notifications_muted);
-        assert_eq!(later.view.locale_choice, None);
+        assert!(later.view.shared.prefs.notifications_muted);
+        assert_eq!(later.view.shared.prefs.locale, None);
         later.set_languages(&french());
         assert_eq!(later.view.effective_locale(), "fr");
         Ok(())
@@ -291,8 +274,8 @@ mod tests {
                 tracing::level_filters::LevelFilter::WARN,
             );
             let settings = tracing::subscriber::with_default(subscriber, || load(dir.path()));
-            assert!(settings.notifications_muted);
-            assert_eq!(settings.locale.as_deref(), kept.then_some(saved));
+            assert!(settings.prefs.notifications_muted);
+            assert_eq!(settings.prefs.locale.as_deref(), kept.then_some(saved));
             let log = fs::read_to_string(log)?;
             assert_eq!(log.lines().count(), usize::from(!kept), "{log}");
             let warned =
@@ -321,14 +304,14 @@ mod tests {
                     tracing::level_filters::LevelFilter::WARN,
                 );
                 let settings = tracing::subscriber::with_default(subscriber, || load(dir.path()));
-                assert!(settings.notifications_muted);
-                assert_eq!(settings.locale.as_deref(), Some("es"));
+                assert!(settings.prefs.notifications_muted);
+                assert_eq!(settings.prefs.locale.as_deref(), Some("es"));
                 Ok((settings, fs::read_to_string(log)?))
             };
 
         let (settings, log) = load_logged("180", "480")?;
         assert_eq!(
-            (settings.sidebar_width, settings.dm_list_width),
+            (settings.prefs.sidebar_width, settings.prefs.dm_list_width),
             (Some(180), Some(480))
         );
         assert_eq!(log, "");
@@ -340,8 +323,8 @@ mod tests {
             ("180", "481", "setting=\"dm_list_width\" value=481 used=480"),
         ] {
             let (settings, log) = load_logged(sidebar, dm_list)?;
-            assert_eq!(settings.sidebar_width, sidebar.parse().ok());
-            assert_eq!(settings.dm_list_width, dm_list.parse().ok());
+            assert_eq!(settings.prefs.sidebar_width, sidebar.parse().ok());
+            assert_eq!(settings.prefs.dm_list_width, dm_list.parse().ok());
             assert_eq!(log.lines().count(), 1, "{log}");
             assert!(log.contains(warned), "{log}");
         }
@@ -349,7 +332,7 @@ mod tests {
         for invalid in ["300.5", "-1", "\"300\"", "70000"] {
             let (settings, log) = load_logged(invalid, "205")?;
             assert_eq!(
-                (settings.sidebar_width, settings.dm_list_width),
+                (settings.prefs.sidebar_width, settings.prefs.dm_list_width),
                 (None, Some(205))
             );
             assert_eq!(log.lines().count(), 1, "{log}");
@@ -374,8 +357,8 @@ mod tests {
             tracing::level_filters::LevelFilter::WARN,
         );
         let settings = tracing::subscriber::with_default(subscriber, || load(dir.path()));
-        assert!(!settings.edit_enter_adds_line);
-        assert_eq!(settings.sidebar_width, Some(311));
+        assert!(!settings.prefs.edit_enter_adds_line);
+        assert_eq!(settings.prefs.sidebar_width, Some(311));
         let log = fs::read_to_string(log)?;
         assert_eq!(log.lines().count(), 1, "{log}");
         assert!(

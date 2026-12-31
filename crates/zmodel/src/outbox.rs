@@ -415,9 +415,9 @@ pub(crate) fn drain(acct: &mut AccountState, now: Now, fx: &mut Vec<Effect>) {
     };
     // On disk first: after a crash, a request nobody knows of would be sent again.
     save(acct, i, fx);
-    fx.push(Effect::SendMessage {
+    fx.push(Effect::Request {
         account: acct.id.clone(),
-        request,
+        request: crate::AccountRequest::SendMessage { request },
     });
 }
 
@@ -447,14 +447,16 @@ fn look_for(acct: &mut AccountState, i: usize, fx: &mut Vec<Effect>) {
     }
     query.apply_markdown = false;
     query.allow_empty_topic_name = acct.feature_level >= 334;
-    fx.push(Effect::FindSent {
+    fx.push(Effect::Request {
         account: acct.id.clone(),
-        lookup: SentLookup {
-            local_id: entry.local_id.clone(),
-            query,
-            content: entry.body.clone(),
-            after_id: entry.after_id,
-            sent_at: entry.sent_at.unwrap_or(entry.created_at),
+        request: crate::AccountRequest::FindSent {
+            lookup: SentLookup {
+                local_id: entry.local_id.clone(),
+                query,
+                content: entry.body.clone(),
+                after_id: entry.after_id,
+                sent_at: entry.sent_at.unwrap_or(entry.created_at),
+            },
         },
     });
     acct.outbox[i].state = OutboxState::Unconfirmed;

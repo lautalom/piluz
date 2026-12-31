@@ -14,8 +14,8 @@ use zapi::{
 };
 use zmock::{FEATURE_LEVEL_13_5, Fault, MockConfig, MockServer};
 use zmodel::{
-    AccountId, ActiveView, ChannelId, ConversationKey, DraftKey, MessageId, SendFailure,
-    VisibilityPolicy,
+    AccountId, AccountRequest, AccountResponse, ActiveView, ChannelId, ConversationKey, DraftKey,
+    MessageId, SendFailure, VisibilityPolicy,
 };
 use zsync::{ConnectionState, MediaFetchErrorKind, SyncCommand, SyncConfig, SyncSignal};
 
@@ -141,7 +141,7 @@ fn draft_key(topic: &str) -> DraftKey {
 }
 
 fn send(topic: &str) -> SyncCommand {
-    SyncCommand::Send {
+    SyncCommand::Request(AccountRequest::SendMessage {
         request: SendMessageRequest {
             to: MessageDestination::Channel {
                 channel_id: CHANNEL,
@@ -153,21 +153,21 @@ fn send(topic: &str) -> SyncCommand {
             read_by_sender: None,
             idempotency_key: None,
         },
-    }
+    })
 }
 
 fn fetch_history(topic: &str) -> SyncCommand {
-    SyncCommand::FetchHistory {
+    SyncCommand::Request(AccountRequest::FetchHistory {
         conversation: topic_key(topic),
         query: GetMessagesQuery::newest(vec![NarrowTerm::channel(CHANNEL)], 10),
-    }
+    })
 }
 
 fn fetch_topics(channel_id: u64) -> SyncCommand {
-    SyncCommand::FetchChannelTopics {
+    SyncCommand::Request(AccountRequest::FetchChannelTopics {
         channel_id: ChannelId(channel_id),
         allow_empty_topic_name: true,
-    }
+    })
 }
 
 /// Not the prefix `/api/v1/users/me/`, which presence reports share.
@@ -217,7 +217,10 @@ async fn a_server_upgrade_keeps_writes_live_and_replaces_the_queue_later() -> Te
 
     s.sup.send(send("before"))?;
     s.wait_for(1, |s| {
-        matches!(s, SyncSignal::SendFinished { result: Ok(_), .. })
+        matches!(
+            s,
+            SyncSignal::Response(AccountResponse::SendFinished { result: Ok(_), .. })
+        )
     })
     .await?;
     // A write that is running while the queue is replaced still reports its own result.
@@ -231,7 +234,10 @@ async fn a_server_upgrade_keeps_writes_live_and_replaces_the_queue_later() -> Te
             if response.zulip_feature_level == UPGRADED)
     );
     s.wait_for(2, |s| {
-        matches!(s, SyncSignal::SendFinished { result: Ok(_), .. })
+        matches!(
+            s,
+            SyncSignal::Response(AccountResponse::SendFinished { result: Ok(_), .. })
+        )
     })
     .await?;
     let id = s
@@ -604,38 +610,43 @@ async fn a_zulip_401_reports_every_unfinished_command_before_stopping() -> TestR
     ] {
         s.server.push_fault_for(path, HANG);
     }
-    s.sup.send(SyncCommand::DeleteMessage {
-        message_id: MessageId(100),
-    })?;
-    s.sup.send(SyncCommand::MarkFlags {
+    s.sup
+        .send(SyncCommand::Request(AccountRequest::DeleteMessage {
+            message_id: MessageId(100),
+        }))?;
+    s.sup.send(SyncCommand::Request(AccountRequest::MarkFlags {
         message_ids: vec![MessageId(101)],
         op: FlagOp::Add,
         flag: "read".to_owned(),
-    })?;
+    }))?;
     s.sup.send(SyncCommand::UploadFile {
         key: draft_key("upload"),
         filename: "plan.pdf".to_owned(),
         bytes: vec![1, 2, 3],
     })?;
-    s.sup.send(SyncCommand::UpdateUserTopic {
-        channel_id: ChannelId(CHANNEL),
-        topic: "t".to_owned(),
-        policy: VisibilityPolicy::Muted,
-        previous_policy: VisibilityPolicy::Followed,
-    })?;
-    s.sup.send(SyncCommand::SubscribeChannel {
-        channel_id: ChannelId(30),
-        name: "design".to_owned(),
-    })?;
-    s.sup.send(SyncCommand::UnsubscribeChannel {
-        channel_id: ChannelId(CHANNEL),
-        name: "general".to_owned(),
-    })?;
-    s.sup.send(SyncCommand::SetChannelMuted {
-        channel_id: ChannelId(CHANNEL),
-        muted: false,
-        previous_muted: true,
-    })?;
+    s.sup
+        .send(SyncCommand::Request(AccountRequest::UpdateUserTopic {
+            channel_id: ChannelId(CHANNEL),
+            topic: "t".to_owned(),
+            policy: VisibilityPolicy::Muted,
+            previous_policy: VisibilityPolicy::Followed,
+        }))?;
+    s.sup
+        .send(SyncCommand::Request(AccountRequest::SubscribeChannel {
+            channel_id: ChannelId(30),
+            name: "design".to_owned(),
+        }))?;
+    s.sup
+        .send(SyncCommand::Request(AccountRequest::UnsubscribeChannel {
+            channel_id: ChannelId(CHANNEL),
+            name: "general".to_owned(),
+        }))?;
+    s.sup
+        .send(SyncCommand::Request(AccountRequest::SetChannelMuted {
+            channel_id: ChannelId(CHANNEL),
+            muted: false,
+            previous_muted: true,
+        }))?;
     s.sup.send(fetch_topics(CHANNEL))?;
     s.sup.send(SyncCommand::FetchMedia {
         url: "/user_uploads/1/a.png".to_owned(),
@@ -649,12 +660,12 @@ async fn a_zulip_401_reports_every_unfinished_command_before_stopping() -> TestR
         s.sup.send(send(&format!("send {n}")))?;
     }
     // Reports nothing, before or after.
-    s.sup.send(SyncCommand::SetTyping {
+    s.sup.send(SyncCommand::Request(AccountRequest::SetTyping {
         request: TypingRequest {
             op: TypingOp::Start,
             to: MessageDestination::Direct { user_ids: vec![11] },
         },
-    })?;
+    }))?;
     let deadline = Instant::now() + WAIT;
     while s.server.pending_faults() > 11 {
         assert!(Instant::now() < deadline, "29 sends did not start");
@@ -678,53 +689,53 @@ async fn a_zulip_401_reports_every_unfinished_command_before_stopping() -> TestR
                 retry_after_secs: None,
             }
         };
-        let expected = SyncSignal::SendFinished {
+        let expected = SyncSignal::Response(AccountResponse::SendFinished {
             local_id: format!("send {n}"),
             result: Err(failure),
-        };
+        });
         assert_eq!(s.count(|s| *s == expected), 1, "send {n}");
     }
     for expected in [
-        SyncSignal::DeleteMessageFinished {
+        SyncSignal::Response(AccountResponse::DeleteMessageFinished {
             message_id: MessageId(100),
             result: cut_off(),
-        },
-        SyncSignal::FlagsUpdated {
+        }),
+        SyncSignal::Response(AccountResponse::FlagsUpdated {
             message_ids: vec![MessageId(101)],
             op: FlagOp::Add,
             flag: "read".to_owned(),
             result: cut_off(),
-        },
+        }),
         SyncSignal::FileUploaded {
             key: draft_key("upload"),
             filename: "plan.pdf".to_owned(),
             result: Err(CUT_OFF.to_owned()),
         },
-        SyncSignal::UserTopicUpdated {
+        SyncSignal::Response(AccountResponse::TopicVisibilityUpdated {
             channel_id: ChannelId(CHANNEL),
             topic: "t".to_owned(),
             previous_policy: VisibilityPolicy::Followed,
             result: cut_off(),
-        },
-        SyncSignal::ChannelSubscriptionFinished {
+        }),
+        SyncSignal::Response(AccountResponse::ChannelSubscriptionFinished {
             channel_id: ChannelId(30),
             subscribed: true,
             result: cut_off(),
-        },
-        SyncSignal::ChannelSubscriptionFinished {
+        }),
+        SyncSignal::Response(AccountResponse::ChannelSubscriptionFinished {
             channel_id: ChannelId(CHANNEL),
             subscribed: false,
             result: cut_off(),
-        },
-        SyncSignal::ChannelMuteUpdated {
+        }),
+        SyncSignal::Response(AccountResponse::ChannelMuteUpdated {
             channel_id: ChannelId(CHANNEL),
             previous_muted: true,
             result: cut_off(),
-        },
-        SyncSignal::TopicsFailed {
+        }),
+        SyncSignal::Response(AccountResponse::TopicsFailed {
             channel_id: ChannelId(CHANNEL),
             error: CUT_OFF.to_owned(),
-        },
+        }),
     ] {
         assert_eq!(s.count(|s| *s == expected), 1, "{expected:?}");
     }
@@ -739,10 +750,12 @@ async fn a_zulip_401_reports_every_unfinished_command_before_stopping() -> TestR
     // in again comes just before `Offline`.
     let error = SyncSignal::Error("unauthorized".to_owned());
     let error_at = s.seen.iter().position(|s| *s == error);
-    let first_failure = s
-        .seen
-        .iter()
-        .position(|s| matches!(s, SyncSignal::SendFinished { .. }));
+    let first_failure = s.seen.iter().position(|s| {
+        matches!(
+            s,
+            SyncSignal::Response(AccountResponse::SendFinished { .. })
+        )
+    });
     assert!(error_at.is_some() && error_at < first_failure);
     assert_eq!(
         s.seen[s.seen.len() - 2..],
@@ -764,14 +777,20 @@ async fn a_finished_write_is_not_reported_again_when_the_supervisor_stops() -> T
     for n in 0..20 {
         s.sup.send(send(&format!("send {n}")))?;
     }
-    s.wait_for(5, |s| matches!(s, SyncSignal::SendFinished { .. }))
-        .await?;
+    s.wait_for(5, |s| {
+        matches!(
+            s,
+            SyncSignal::Response(AccountResponse::SendFinished { .. })
+        )
+    })
+    .await?;
     s.server.set_blackout(Some(Fault::Status(401)));
     s.wait_for_end().await?;
     for n in 0..20 {
         let id = format!("send {n}");
-        let reports =
-            s.count(|s| matches!(s, SyncSignal::SendFinished { local_id, .. } if *local_id == id));
+        let reports = s.count(|s| {
+            matches!(s, SyncSignal::Response(AccountResponse::SendFinished { local_id, .. }) if *local_id == id)
+        });
         assert_eq!(reports, 1, "send {n}");
     }
     s.stop().await
@@ -786,11 +805,17 @@ async fn commands_sent_while_registering_fail_when_the_supervisor_stops() -> Tes
     s.sup.send(fetch_history("early"))?;
     s.wait_for_end().await?;
     assert_eq!(
-        s.count(|s| matches!(s, SyncSignal::SendFinished { result: Err(_), .. })),
+        s.count(|s| matches!(
+            s,
+            SyncSignal::Response(AccountResponse::SendFinished { result: Err(_), .. })
+        )),
         1
     );
     assert_eq!(
-        s.count(|s| matches!(s, SyncSignal::HistoryFailed { .. })),
+        s.count(|s| matches!(
+            s,
+            SyncSignal::Response(AccountResponse::HistoryFailed { .. })
+        )),
         1
     );
     s.stop().await
@@ -801,36 +826,48 @@ async fn failed_fetches_name_what_failed() -> TestResult {
     let mut s = Session::connected(fast()).await?;
     s.server.push_fault_for(MESSAGES, Fault::Status(500));
     s.sup.send(fetch_history("secret plan"))?;
-    s.wait_for(1, |s| matches!(s, SyncSignal::HistoryFailed { .. }))
-        .await?;
+    s.wait_for(1, |s| {
+        matches!(
+            s,
+            SyncSignal::Response(AccountResponse::HistoryFailed { .. })
+        )
+    })
+    .await?;
     s.server.push_fault_for(MESSAGES, Fault::DropConnection);
-    s.sup.send(SyncCommand::FetchFeed {
+    s.sup.send(SyncCommand::Request(AccountRequest::FetchFeed {
         view: ActiveView::Starred,
         generation: 7,
         query: GetMessagesQuery::newest(vec![NarrowTerm::is("starred")], 10),
-    })?;
-    s.wait_for(1, |s| matches!(s, SyncSignal::FeedFailed { .. }))
-        .await?;
+    }))?;
+    s.wait_for(1, |s| {
+        matches!(s, SyncSignal::Response(AccountResponse::FeedFailed { .. }))
+    })
+    .await?;
     s.server
         .push_fault_for(&topics_path(CHANNEL), Fault::Status(503));
     s.sup.send(fetch_topics(CHANNEL))?;
-    s.wait_for(1, |s| matches!(s, SyncSignal::TopicsFailed { .. }))
-        .await?;
+    s.wait_for(1, |s| {
+        matches!(
+            s,
+            SyncSignal::Response(AccountResponse::TopicsFailed { .. })
+        )
+    })
+    .await?;
     for expected in [
-        SyncSignal::HistoryFailed {
+        SyncSignal::Response(AccountResponse::HistoryFailed {
             conversation: topic_key("secret plan"),
             before_id: None,
             error: "HTTP 500 (MOCK_FAULT)".to_owned(),
-        },
-        SyncSignal::FeedFailed {
+        }),
+        SyncSignal::Response(AccountResponse::FeedFailed {
             view: ActiveView::Starred,
             generation: 7,
             error: "network error".to_owned(),
-        },
-        SyncSignal::TopicsFailed {
+        }),
+        SyncSignal::Response(AccountResponse::TopicsFailed {
             channel_id: ChannelId(CHANNEL),
             error: "HTTP 503 (MOCK_FAULT)".to_owned(),
-        },
+        }),
     ] {
         assert_eq!(s.count(|s| *s == expected), 1, "{expected:?}");
         assert!(!format!("{expected:?}").contains("secret plan"));
@@ -838,24 +875,27 @@ async fn failed_fetches_name_what_failed() -> TestResult {
     // An older page names the message it was asked for, whether it fails or not.
     s.server.push_fault_for(MESSAGES, Fault::Status(500));
     for _ in 0..2 {
-        s.sup.send(SyncCommand::FetchHistory {
-            conversation: topic_key("secret plan"),
-            query: GetMessagesQuery {
-                anchor: Anchor::Message(101),
-                ..GetMessagesQuery::newest(Vec::new(), 10)
-            },
-        })?;
+        s.sup
+            .send(SyncCommand::Request(AccountRequest::FetchHistory {
+                conversation: topic_key("secret plan"),
+                query: GetMessagesQuery {
+                    anchor: Anchor::Message(101),
+                    ..GetMessagesQuery::newest(Vec::new(), 10)
+                },
+            }))?;
         s.collect_for(Duration::from_millis(200)).await?;
     }
     let anchor = Some(MessageId(101));
     s.wait_for(
         1,
-        |s| matches!(s, SyncSignal::HistoryLoaded { before_id, .. } if *before_id == anchor),
+        |s| matches!(s, SyncSignal::Response(AccountResponse::HistoryLoaded { before_id, .. }) if *before_id == anchor),
     )
     .await?;
     assert_eq!(
-        s.count(|s| matches!(s, SyncSignal::HistoryFailed { before_id, .. }
-            if *before_id == anchor)),
+        s.count(
+            |s| matches!(s, SyncSignal::Response(AccountResponse::HistoryFailed { before_id, .. })
+            if *before_id == anchor)
+        ),
         1
     );
     assert_eq!(s.count(|s| matches!(s, SyncSignal::Error(_))), 0);
@@ -864,18 +904,20 @@ async fn failed_fetches_name_what_failed() -> TestResult {
 
 #[test]
 fn failed_fetch_debug_hides_topics_and_queries() {
-    let failed = |view| SyncSignal::FeedFailed {
-        view,
-        generation: 1,
-        error: "HTTP 500".to_owned(),
+    let failed = |view| {
+        SyncSignal::Response(AccountResponse::FeedFailed {
+            view,
+            generation: 1,
+            error: "HTTP 500".to_owned(),
+        })
     };
     for (signal, shown) in [
         (
-            SyncSignal::HistoryFailed {
+            SyncSignal::Response(AccountResponse::HistoryFailed {
                 conversation: topic_key("swordfish"),
                 before_id: Some(MessageId(9)),
                 error: "HTTP 500".to_owned(),
-            },
+            }),
             "topic_len: 9",
         ),
         (
@@ -962,12 +1004,29 @@ async fn opening_a_conversation_does_not_wait_for_topic_lists() -> TestResult {
     s.faults_taken().await?;
     let started = Instant::now();
     s.sup.send(fetch_history("welcome"))?;
-    s.wait_for(1, |s| matches!(s, SyncSignal::HistoryLoaded { .. }))
-        .await?;
+    s.wait_for(1, |s| {
+        matches!(
+            s,
+            SyncSignal::Response(AccountResponse::HistoryLoaded { .. })
+        )
+    })
+    .await?;
     assert!(started.elapsed() < Duration::from_secs(5));
     // None was refused, and none beyond the four hanging ones was sent.
-    assert_eq!(s.count(|s| matches!(s, SyncSignal::TopicsFailed { .. })), 0);
-    assert_eq!(s.count(|s| matches!(s, SyncSignal::TopicsLoaded { .. })), 0);
+    assert_eq!(
+        s.count(|s| matches!(
+            s,
+            SyncSignal::Response(AccountResponse::TopicsFailed { .. })
+        )),
+        0
+    );
+    assert_eq!(
+        s.count(|s| matches!(
+            s,
+            SyncSignal::Response(AccountResponse::TopicsLoaded { .. })
+        )),
+        0
+    );
     s.stop().await
 }
 
@@ -982,8 +1041,13 @@ async fn a_rate_limited_fetch_holds_back_the_others_until_retry_after() -> TestR
         },
     );
     s.sup.send(fetch_topics(CHANNEL))?;
-    s.wait_for(1, |s| matches!(s, SyncSignal::TopicsFailed { .. }))
-        .await?;
+    s.wait_for(1, |s| {
+        matches!(
+            s,
+            SyncSignal::Response(AccountResponse::TopicsFailed { .. })
+        )
+    })
+    .await?;
     let limited = Instant::now();
     // Give the loop a moment to see that the task has ended.
     s.collect_for(Duration::from_millis(50)).await?;
@@ -999,16 +1063,29 @@ async fn a_rate_limited_fetch_holds_back_the_others_until_retry_after() -> TestR
     // Writes and events go on, and the Account stays connected.
     s.sup.send(send("welcome"))?;
     s.wait_for(1, |s| {
-        matches!(s, SyncSignal::SendFinished { result: Ok(_), .. })
+        matches!(
+            s,
+            SyncSignal::Response(AccountResponse::SendFinished { result: Ok(_), .. })
+        )
     })
     .await?;
     assert!(limited.elapsed() < Duration::from_millis(1900));
 
-    s.wait_for(1, |s| matches!(s, SyncSignal::HistoryLoaded { .. }))
-        .await?;
+    s.wait_for(1, |s| {
+        matches!(
+            s,
+            SyncSignal::Response(AccountResponse::HistoryLoaded { .. })
+        )
+    })
+    .await?;
     assert!(limited.elapsed() >= Duration::from_millis(1900));
-    s.wait_for(1, |s| matches!(s, SyncSignal::TopicsLoaded { .. }))
-        .await?;
+    s.wait_for(1, |s| {
+        matches!(
+            s,
+            SyncSignal::Response(AccountResponse::TopicsLoaded { .. })
+        )
+    })
+    .await?;
     s.wait_for(1, |s| matches!(s, SyncSignal::MediaFetched { .. }))
         .await?;
     assert_eq!(s.count(is_backoff), 0);
@@ -1044,10 +1121,20 @@ async fn a_rate_limited_emoji_host_does_not_hold_back_the_realm() -> TestResult 
         url: "/user_uploads/1/a.png".to_owned(),
     })?;
     s.sup.send(public("2.png"))?;
-    s.wait_for(1, |s| matches!(s, SyncSignal::HistoryLoaded { .. }))
-        .await?;
-    s.wait_for(1, |s| matches!(s, SyncSignal::TopicsLoaded { .. }))
-        .await?;
+    s.wait_for(1, |s| {
+        matches!(
+            s,
+            SyncSignal::Response(AccountResponse::HistoryLoaded { .. })
+        )
+    })
+    .await?;
+    s.wait_for(1, |s| {
+        matches!(
+            s,
+            SyncSignal::Response(AccountResponse::TopicsLoaded { .. })
+        )
+    })
+    .await?;
     s.wait_for(2, |s| {
         matches!(s, SyncSignal::MediaFetched { result: Ok(_), .. })
     })
@@ -1124,11 +1211,10 @@ async fn fatal_error_during_planned_replacement_stops_and_deletes_old_queue() ->
         .position(|sig| matches!(sig, SyncSignal::ConnectionState(ConnectionState::Offline)))
         .ok_or("missing Offline")?;
     assert!(auth_pos < offline_pos, "{:?}", s.seen);
-    assert!(
-        s.seen
-            .iter()
-            .any(|sig| matches!(sig, SyncSignal::HistoryFailed { .. }))
-    );
+    assert!(s.seen.iter().any(|sig| matches!(
+        sig,
+        SyncSignal::Response(AccountResponse::HistoryFailed { .. })
+    )));
     assert!(
         s.server.live_queues().is_empty(),
         "{:?}",

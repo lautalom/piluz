@@ -73,24 +73,24 @@ fn the_switcher_opens_by_click_chord_and_key_and_closes_by_each() {
     assert_eq!(element(&rt, "org-switcher-trigger").expanded, Some(true));
     press(&mut rt, Key::Escape);
     frames(&mut rt, 3);
-    assert!(!rt.state.show_org_switcher);
+    assert!(!rt.state.is_org_switcher_open());
     let at = focused(&rt);
     assert!(at.ends_with("org-switcher-trigger"), "{at}");
 
     chord(&mut rt, 'o', true);
     assert!(shown(&rt, "org-switcher"));
     chord(&mut rt, 'o', true);
-    assert!(!rt.state.show_org_switcher);
+    assert!(!rt.state.is_org_switcher_open());
 
     text_key(&mut rt, "o");
     assert!(shown(&rt, "org-switcher"));
     text_key(&mut rt, "o");
-    assert!(!rt.state.show_org_switcher);
+    assert!(!rt.state.is_org_switcher_open());
 
     rt.click("org-switcher-trigger");
     frames(&mut rt, 3);
     click_outside(&mut rt);
-    assert!(!rt.state.show_org_switcher);
+    assert!(!rt.state.is_org_switcher_open());
 }
 
 #[test]
@@ -98,19 +98,22 @@ fn the_chord_opens_the_switcher_from_a_text_field_and_a_dialog_but_o_does_not() 
     let mut rt = daily();
     rt.click("composer/body");
     text_key(&mut rt, "o");
-    assert!(!rt.state.show_org_switcher, "typed, not a command");
+    assert!(!rt.state.is_org_switcher_open(), "typed, not a command");
     assert!(rt.state.composer.body.text.ends_with('o'));
     chord(&mut rt, 'o', true);
-    assert!(rt.state.show_org_switcher);
+    assert!(rt.state.is_org_switcher_open());
     press(&mut rt, Key::Escape);
 
     rt.click("open-settings");
     frames(&mut rt, 3);
     text_key(&mut rt, "o");
-    assert!(!rt.state.show_org_switcher, "a dialog is open");
+    assert!(!rt.state.is_org_switcher_open(), "a dialog is open");
     chord(&mut rt, 'o', true);
-    assert!(rt.state.show_org_switcher);
-    assert!(!rt.state.show_settings, "the switcher replaces the dialog");
+    assert!(rt.state.is_org_switcher_open());
+    assert!(
+        !rt.state.is_settings_open(),
+        "the switcher replaces the dialog"
+    );
 }
 
 #[test]
@@ -135,20 +138,20 @@ fn arrows_and_j_k_move_through_the_switcher_and_a_number_switches() {
     press(&mut rt, Key::Up);
     press(&mut rt, Key::Up);
     at(&rt, "org-switcher-org-labs");
-    rt.state.pending_actions.clear();
+    rt.state.drain_intents();
     text_key(&mut rt, " ");
-    assert!(!rt.state.show_org_switcher);
+    assert!(!rt.state.is_org_switcher_open());
     assert_eq!(
-        rt.state.pending_actions,
+        crate::intent::test_support::ui_actions(&rt.state),
         [UiAction::SelectAccount(AccountId("labs".to_owned()))]
     );
 
     let mut rt = daily();
     chord(&mut rt, 'o', true);
     chord(&mut rt, '2', false);
-    assert!(!rt.state.show_org_switcher);
+    assert!(!rt.state.is_org_switcher_open());
     assert_eq!(
-        rt.state.pending_actions,
+        crate::intent::test_support::ui_actions(&rt.state),
         [UiAction::SelectAccount(AccountId("labs".to_owned()))]
     );
 }
@@ -162,15 +165,21 @@ fn the_button_beside_an_organization_asks_for_a_window() {
     let button = element(&rt, "org-switcher-new-window-labs");
     assert_eq!(button.rect[2..], [24.0, 24.0]);
     assert!(!button.path.contains("org-switcher-org-labs"), "a sibling");
-    rt.state.pending_actions.clear();
+    rt.state.drain_intents();
     rt.click("org-switcher-new-window-labs");
     frames(&mut rt, 3);
-    assert_eq!(rt.state.pending_new_window, Some(labs.clone()));
-    assert!(!rt.state.show_org_switcher);
-    assert!(rt.state.pending_actions.is_empty(), "it switches nothing");
+    assert_eq!(
+        crate::intent::test_support::last_new_window(&rt.state),
+        Some(labs.clone())
+    );
+    assert!(!rt.state.is_org_switcher_open());
+    assert!(
+        crate::intent::test_support::ui_actions(&rt.state).is_empty(),
+        "it switches nothing"
+    );
 
     // With the keyboard: Tab goes on to the button, and the arrows leave it for the next row.
-    rt.state.pending_new_window = None;
+    rt.state.drain_intents();
     chord(&mut rt, 'o', true);
     let at = |rt: &Window, key: &str| {
         let at = focused(rt);
@@ -189,16 +198,23 @@ fn the_button_beside_an_organization_asks_for_a_window() {
     press(&mut rt, Key::Tab);
     press(&mut rt, Key::Enter);
     frames(&mut rt, 3);
-    assert_eq!(rt.state.pending_new_window.take(), Some(labs));
-    assert!(!rt.state.show_org_switcher);
+    assert_eq!(
+        crate::intent::test_support::last_new_window(&rt.state),
+        Some(labs)
+    );
+    rt.state.drain_intents();
+    assert!(!rt.state.is_org_switcher_open());
 
     chord(&mut rt, 'o', true);
     press(&mut rt, Key::Tab);
     press(&mut rt, Key::Escape);
     frames(&mut rt, 3);
-    assert!(!rt.state.show_org_switcher);
+    assert!(!rt.state.is_org_switcher_open());
     at(&rt, "org-switcher-trigger");
-    assert_eq!(rt.state.pending_new_window, None);
+    assert_eq!(
+        crate::intent::test_support::last_new_window(&rt.state),
+        None
+    );
 }
 
 #[test]
@@ -245,27 +261,47 @@ fn the_window_buttons_fit_and_are_named_in_every_locale() {
 fn another_window_starts_with_the_settings_and_hands_back_what_it_changes() {
     let mut main = PiluzViewState::demo_daily_driver();
     main.set_locale("de");
-    main.notifications_muted = true;
-    main.sidebar_width = Some(300);
-    main.show_settings = true;
+    main.shared.prefs.notifications_muted = true;
+    main.shared.prefs.sidebar_width = Some(300);
+    main.open_settings();
     let mut other = main.for_new_window();
     assert_eq!(other.effective_locale(), "de");
-    assert!(other.notifications_muted && !other.show_settings);
-    assert_eq!(other.sidebar_width, Some(300));
+    assert!(other.shared.prefs.notifications_muted && !other.is_settings_open());
+    assert_eq!(other.shared.prefs.sidebar_width, Some(300));
 
     let change = SettingsChange::SidebarWidth(Some(250));
-    other.pending_settings.push(change.clone());
-    other.pending_open_update = true;
-    other.pending_cancel_update = true;
-    other.pending_update_check = true;
-    other.pending_dismiss_update_error = true;
+    other.push_intent(crate::HostIntent::Settings(change.clone()));
+    other.push_intent(crate::HostIntent::Update(crate::UpdateIntent::OpenNotes));
+    other.push_intent(crate::HostIntent::Update(
+        crate::UpdateIntent::CancelDownload,
+    ));
+    other.push_intent(crate::HostIntent::Update(crate::UpdateIntent::CheckNow));
+    other.push_intent(crate::HostIntent::Update(crate::UpdateIntent::DismissError));
     assert!(!other.hand_over_to_main(&mut main));
-    assert!(main.pending_cancel_update && !other.pending_cancel_update);
-    assert!(main.pending_update_check && !other.pending_update_check);
-    assert!(main.pending_dismiss_update_error && !other.pending_dismiss_update_error);
-    assert_eq!(main.pending_settings, [change]);
-    assert!(other.pending_settings.is_empty());
-    assert!(main.pending_open_update && !other.pending_open_update);
+    assert!(
+        crate::intent::test_support::has_update(&main, crate::UpdateIntent::CancelDownload)
+            && !crate::intent::test_support::has_update(
+                &other,
+                crate::UpdateIntent::CancelDownload
+            )
+    );
+    assert!(
+        crate::intent::test_support::has_update(&main, crate::UpdateIntent::CheckNow)
+            && !crate::intent::test_support::has_update(&other, crate::UpdateIntent::CheckNow)
+    );
+    assert!(
+        crate::intent::test_support::has_update(&main, crate::UpdateIntent::DismissError)
+            && !crate::intent::test_support::has_update(&other, crate::UpdateIntent::DismissError)
+    );
+    assert_eq!(
+        crate::intent::test_support::settings_changes(&main),
+        [change]
+    );
+    assert!(crate::intent::test_support::settings_changes(&other).is_empty());
+    assert!(
+        crate::intent::test_support::has_update(&main, crate::UpdateIntent::OpenNotes)
+            && !crate::intent::test_support::has_update(&other, crate::UpdateIntent::OpenNotes)
+    );
 
     // The form opens in the main window, but not over a sign-in that is under way there.
     other.open_login();
@@ -336,7 +372,7 @@ fn the_channel_menu_offers_what_applies_under_its_own_button() {
         let button = format!("channel-actions-{}", id.0);
         rt.click(&button);
         frames(&mut rt, 3);
-        assert_eq!(rt.state.channel_menu, Some(id));
+        assert_eq!(rt.state.channel_menu(), Some(id));
         assert!(shown(&rt, "channel-menu/new-topic"));
         assert!(shown(&rt, "channel-menu/toggle-channel-mute"));
         assert_eq!(shown(&rt, "channel-menu/mark-read"), has_unread);
@@ -352,22 +388,22 @@ fn the_channel_menu_offers_what_applies_under_its_own_button() {
 
         press(&mut rt, Key::Escape);
         frames(&mut rt, 3);
-        assert_eq!(rt.state.channel_menu, None);
+        assert_eq!(rt.state.channel_menu(), None);
         let at = focused(&rt);
         assert!(at.ends_with(&button), "{at}");
 
         rt.click(&button);
         frames(&mut rt, 3);
         click_outside(&mut rt);
-        assert_eq!(rt.state.channel_menu, None);
+        assert_eq!(rt.state.channel_menu(), None);
     }
 }
 
 /// Settings, with the menu of the update frequency open in it.
 fn frequency_menu() -> Window {
     let mut v = PiluzViewState::demo_daily_driver();
-    v.show_settings = true;
-    v.settings_section = SettingsSection::About;
+    v.open_settings();
+    v.open_settings_at(SettingsSection::About);
     let mut rt = runtime(v);
     open_frequency_menu(&mut rt);
     rt
@@ -407,7 +443,7 @@ fn the_update_frequency_is_a_menu_of_three_intervals() {
     rt.click("updates-three-days");
     frames(&mut rt, 3);
     assert!(!shown(&rt, "update-frequency-menu"));
-    assert!(rt.state.show_settings);
+    assert!(rt.state.is_settings_open());
     let button = element(&rt, "update-frequency");
     assert_eq!(button.label.as_deref(), Some("3 days, How often to check"));
     assert_eq!(button.expanded, Some(false));
@@ -416,7 +452,7 @@ fn the_update_frequency_is_a_menu_of_three_intervals() {
         Some("3 days")
     );
     assert_eq!(
-        rt.state.pending_settings,
+        crate::intent::test_support::settings_changes(&rt.state),
         [SettingsChange::UpdateFrequency(UpdateFrequency::ThreeDays)]
     );
 
@@ -442,11 +478,23 @@ fn the_keyboard_picks_an_update_frequency() {
         let at = focused(&rt);
         assert!(at.ends_with(row), "{at}, not {row}");
     }
-    assert!(rt.state.pending_settings.is_empty(), "moving picks nothing");
+    assert!(
+        crate::intent::test_support::settings_changes(&rt.state).is_empty(),
+        "moving picks nothing"
+    );
     press(&mut rt, Key::Enter);
     frames(&mut rt, 3);
-    assert_eq!(rt.state.update_frequency, UpdateFrequency::SevenDays);
-    assert!(rt.state.show_settings && !rt.state.update_frequency_menu);
+    assert_eq!(
+        rt.state.shared.prefs.update_frequency,
+        UpdateFrequency::SevenDays
+    );
+    assert!(
+        rt.state.is_settings_open()
+            && !rt
+                .state
+                .settings_overlay()
+                .is_some_and(|s| s.menu == Some(crate::SettingsMenu::UpdateFrequency))
+    );
     let at = focused(&rt);
     assert!(at.ends_with("update-frequency"), "{at}");
 }
@@ -458,19 +506,26 @@ fn closing_the_update_frequency_menu_leaves_settings_open() {
     press(&mut rt, Key::Escape);
     frames(&mut rt, 3);
     assert!(!shown(&rt, "update-frequency-menu"));
-    assert!(rt.state.show_settings, "one Escape closes one thing");
+    assert!(rt.state.is_settings_open(), "one Escape closes one thing");
     let at = focused(&rt);
     assert!(at.ends_with("update-frequency"), "{at}");
 
     open_frequency_menu(&mut rt);
     click_outside(&mut rt);
-    assert!(!rt.state.update_frequency_menu);
-    assert!(rt.state.show_settings);
-    assert!(rt.state.pending_settings.is_empty());
-    assert_eq!(rt.state.update_frequency, UpdateFrequency::OneDay);
+    assert!(
+        !rt.state
+            .settings_overlay()
+            .is_some_and(|s| s.menu == Some(crate::SettingsMenu::UpdateFrequency))
+    );
+    assert!(rt.state.is_settings_open());
+    assert!(crate::intent::test_support::settings_changes(&rt.state).is_empty());
+    assert_eq!(
+        rt.state.shared.prefs.update_frequency,
+        UpdateFrequency::OneDay
+    );
 
     press(&mut rt, Key::Escape);
-    assert!(!rt.state.show_settings);
+    assert!(!rt.state.is_settings_open());
 }
 
 #[test]
@@ -478,7 +533,13 @@ fn the_update_frequency_menu_closes_with_settings() {
     let mut rt = frequency_menu();
     // Another Organization closes every dialog.
     chord(&mut rt, '2', false);
-    assert!(!rt.state.show_settings && !rt.state.update_frequency_menu);
+    assert!(
+        !rt.state.is_settings_open()
+            && !rt
+                .state
+                .settings_overlay()
+                .is_some_and(|s| s.menu == Some(crate::SettingsMenu::UpdateFrequency))
+    );
     assert!(!shown(&rt, "update-frequency-menu"));
     rt.click("open-settings");
     frames(&mut rt, 3);
@@ -507,11 +568,11 @@ fn the_channel_button_shows_on_hover_and_always_without_hover() {
     settle(&mut rt);
     assert_eq!(opacities(&rt), [1.0, 1.0]);
 
-    v.channel_menu = Some(id);
+    v.open_overlay(crate::ActiveOverlay::ChannelMenu(id));
     let mut rt = runtime(v.clone());
     settle(&mut rt);
     assert_eq!(opacities(&rt), [1.0, 1.0], "beside the open menu");
-    v.channel_menu = None;
+    v.close_overlay();
 
     v.channel_topic_filter = Some(ChannelTopicFilterState {
         channel_id: id,
@@ -550,7 +611,9 @@ fn message_actions_show_on_hover_keyboard_selection_and_touch() {
     let mut rt = daily();
     tap(&mut rt, "m107/meta/actions/star");
     assert!(matches!(
-        rt.state.pending_actions.last(),
+        crate::intent::test_support::ui_actions(&rt.state)
+            .last()
+            .cloned(),
         Some(UiAction::ToggleStar(_))
     ));
 }
@@ -582,7 +645,7 @@ fn a_healthy_window_has_no_status_bar_and_each_exception_draws_one() {
         assert!(!shown(&rt, "composer/offline"), "said once");
     }
 
-    v.available_update = Some(UpdateNotice {
+    v.shared.available_update = Some(UpdateNotice {
         version: "1.4.0".to_owned(),
         notes_url: None,
         install: UpdateInstall::Ready,
@@ -594,7 +657,7 @@ fn a_healthy_window_has_no_status_bar_and_each_exception_draws_one() {
     // A refused sign-in has its banner. The bar keeps to the update.
     v.status.connection = ConnectionState::Offline;
     let account = AccountId("demo".to_owned());
-    v.sign_in_required.insert(
+    v.shared.sign_in_required.insert(
         account,
         SignInPrompt {
             realm_url: "https://chat.zune.test/".to_owned(),
@@ -611,7 +674,7 @@ fn a_healthy_window_has_no_status_bar_and_each_exception_draws_one() {
 fn the_settings_chord_opens_settings_from_anywhere_and_keeps_the_draft() {
     let mut rt = daily();
     chord(&mut rt, ',', true);
-    assert!(!rt.state.show_settings, "Shift makes it another chord");
+    assert!(!rt.state.is_settings_open(), "Shift makes it another chord");
 
     rt.click("composer/body");
     text_key(&mut rt, "x");
@@ -620,21 +683,21 @@ fn the_settings_chord_opens_settings_from_anywhere_and_keeps_the_draft() {
     assert!(shown(&rt, "settings"));
     assert_eq!(rt.state.composer.body.text, draft);
     chord(&mut rt, ',', false);
-    assert!(rt.state.show_settings, "a second press keeps it open");
+    assert!(rt.state.is_settings_open(), "a second press keeps it open");
     press(&mut rt, Key::Escape);
     frames(&mut rt, 3);
-    assert!(!rt.state.show_settings);
+    assert!(!rt.state.is_settings_open());
     assert!(focused(&rt).ends_with("composer/body"), "{}", focused(&rt));
 
     chord(&mut rt, 'o', true);
     assert!(shown(&rt, "org-switcher"));
     chord(&mut rt, ',', false);
-    assert!(rt.state.show_settings && !rt.state.show_org_switcher);
+    assert!(rt.state.is_settings_open() && !rt.state.is_org_switcher_open());
     press(&mut rt, Key::Escape);
     frames(&mut rt, 3);
 
-    rt.state.show_shortcuts_help = true;
+    rt.state.open_shortcuts_help();
     frames(&mut rt, 3);
     chord(&mut rt, ',', false);
-    assert!(rt.state.show_settings && !rt.state.show_shortcuts_help);
+    assert!(rt.state.is_settings_open() && !rt.state.is_shortcuts_help_open());
 }

@@ -70,7 +70,7 @@ fn only(account: &str) -> AppState {
 }
 
 fn take(live: &mut Live) -> Vec<UiAction> {
-    std::mem::take(&mut live.rt.state.pending_actions)
+    crate::intent::test_support::drain_ui_actions(&mut live.rt.state)
 }
 
 fn press(live: &mut Live, key: Key) {
@@ -625,7 +625,7 @@ fn a_link_of_another_organization_opens_only_with_its_own_host() {
                 let mut live = Live::new(app);
                 tap(&mut live.rt, "body/b0");
                 let expected: &[&str] = if opens { &[url] } else { &[] };
-                let queued = &live.rt.state.pending_open_urls;
+                let queued = &crate::intent::test_support::open_urls(&live.rt.state);
                 assert_eq!(queued, expected, "{account} block {i} {url:?}");
             }
         }

@@ -35,7 +35,7 @@ fn set_picture(acct: &mut AccountState, url: Option<&str>) {
 
 fn settings(app: &AppState) -> PiluzViewState {
     let mut v = PiluzViewState::from_app_state(app);
-    v.show_settings = true;
+    v.open_settings();
     v
 }
 
@@ -92,13 +92,13 @@ fn a_picked_file_is_uploaded_and_a_cancel_changes_nothing() {
     }
     assert!(rt.resolve_file_dialog(Some("/tmp/me.png".into())).is_ok());
     settle(&mut rt);
-    let actions = std::mem::take(&mut rt.state.pending_actions);
+    let actions = crate::intent::test_support::drain_ui_actions(&mut rt.state);
     assert_eq!(actions, [upload(account, "/tmp/me.png")]);
 
     click(&mut rt, CHANGE);
     assert!(rt.resolve_file_dialog(None).is_ok());
     settle(&mut rt);
-    assert!(rt.state.pending_actions.is_empty());
+    assert!(crate::intent::test_support::ui_actions(&rt.state).is_empty());
     assert!(!rt.state.composer.file_dialog_open);
 }
 
@@ -127,7 +127,10 @@ fn a_file_picked_after_switching_organization_goes_to_the_first_one() {
     settle(&mut rt);
     assert!(rt.resolve_file_dialog(Some("/tmp/me.png".into())).is_ok());
     settle(&mut rt);
-    assert_eq!(rt.state.pending_actions, [upload(first, "/tmp/me.png")]);
+    assert_eq!(
+        crate::intent::test_support::ui_actions(&rt.state),
+        [upload(first, "/tmp/me.png")]
+    );
 }
 
 #[test]
@@ -178,7 +181,7 @@ fn only_an_uploaded_picture_can_be_removed() {
     let mut app = app();
     let mut rt = sized(settings(&app), SHORT);
     click(&mut rt, REMOVE);
-    let actions = std::mem::take(&mut rt.state.pending_actions);
+    let actions = crate::intent::test_support::drain_ui_actions(&mut rt.state);
     assert_eq!(actions, [UiAction::ResetAvatar]);
 
     // The button goes away with the picture, and the dialog still takes the keyboard.
@@ -188,7 +191,7 @@ fn only_an_uploaded_picture_can_be_removed() {
     assert!(has(&rt, CHANGE) && !has(&rt, REMOVE));
     press(&mut rt, Key::Escape);
     settle(&mut rt);
-    assert!(!rt.state.show_settings);
+    assert!(!rt.state.is_settings_open());
 }
 
 #[test]
@@ -200,7 +203,7 @@ fn the_buttons_wait_while_a_change_runs() {
         click(&mut rt, button);
     }
     assert!(rt.file_dialog().is_none());
-    assert!(rt.state.pending_actions.is_empty());
+    assert!(crate::intent::test_support::ui_actions(&rt.state).is_empty());
 }
 
 #[test]
@@ -214,7 +217,9 @@ fn offline_and_forbidden_changes_are_explained() {
     assert_eq!(error(&rt), None, "said once");
     click(&mut rt, CHANGE);
     click(&mut rt, REMOVE);
-    assert!(rt.file_dialog().is_none() && rt.state.pending_actions.is_empty());
+    assert!(
+        rt.file_dialog().is_none() && crate::intent::test_support::ui_actions(&rt.state).is_empty()
+    );
 
     let rt = window(|a| a.avatar_changes_disabled = true);
     assert!(!has(&rt, CHANGE) && !has(&rt, REMOVE));
@@ -262,7 +267,7 @@ fn settings_asks_for_the_users_own_avatar_only_while_open() {
     let url = format!("{}{PICTURE}", DEMO_REALM.trim_end_matches('/'));
     assert_eq!(v.shown_avatar_urls(), std::slice::from_ref(&url));
     assert!(v.referenced_media_urls().contains(&url));
-    v.show_settings = false;
+    v.close_settings();
     assert!(v.shown_avatar_urls().is_empty());
     assert!(!v.referenced_media_urls().contains(&url));
 }
@@ -270,7 +275,7 @@ fn settings_asks_for_the_users_own_avatar_only_while_open() {
 #[test]
 fn nobody_signed_in_has_no_picture_section() {
     let mut v = PiluzViewState::default();
-    v.show_settings = true;
+    v.open_settings();
     assert!(!has(&sized(v, SHORT), "/settings-picture"));
     let rt = window(|a| a.user_id = None);
     assert!(!has(&rt, "/settings-picture"));

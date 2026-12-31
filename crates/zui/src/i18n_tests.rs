@@ -129,19 +129,19 @@ fn arabic_and_hebrew_systems_get_the_next_language_or_english() {
 #[test]
 fn set_locale_normalizes_and_falls_back_to_english() {
     let mut v = PiluzViewState::default();
-    assert_eq!(v.locale, "en");
+    assert_eq!(v.shared.locale, "en");
     assert_eq!(v.effective_locale(), "en");
     let version = v.messages_version;
     v.set_locale("pt-BR");
-    assert_eq!(v.locale, "pt");
+    assert_eq!(v.shared.locale, "pt");
     assert_ne!(v.messages_version, version, "rows redraw in the new locale");
     v.set_locale("zh_tw");
-    assert_eq!(v.locale, "zh-Hant");
+    assert_eq!(v.shared.locale, "zh-Hant");
     v.set_locale("not a locale");
-    assert_eq!(v.locale, "en");
+    assert_eq!(v.shared.locale, "en");
     v.set_locale_from_languages(&langs(&["pt-BR", "en-US"]));
-    assert_eq!(v.locale, "pt");
-    v.locale = String::new();
+    assert_eq!(v.shared.locale, "pt");
+    v.shared.locale = String::new();
     assert_eq!(
         v.effective_locale(),
         "en",
@@ -224,7 +224,7 @@ fn all_texts(rt: &Runtime<PiluzViewState>) -> Vec<String> {
 fn shortcut_keys_and_autocomplete_details_are_translated() {
     let mut v = PiluzViewState::demo_daily_driver();
     v.set_locale("es");
-    v.show_shortcuts_help = true;
+    v.open_shortcuts_help();
     let texts = all_texts(&runtime(v));
     let org_chord = if cfg!(target_os = "macos") {
         "Cmd+1 … Cmd+9"
