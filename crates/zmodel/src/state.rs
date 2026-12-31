@@ -222,6 +222,46 @@ pub struct TopicSummary {
     pub max_message_id: MessageId,
 }
 
+/// Local-only Inbox state for Direct Message conversations (not synced to Zulip).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DmInboxFlags {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pinned: BTreeSet<ConversationKey>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub archived: BTreeSet<ConversationKey>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub muted: BTreeSet<ConversationKey>,
+}
+
+impl DmInboxFlags {
+    /// Sets or clears whether `key` is pinned. Returns whether the state changed.
+    pub fn set_pinned(&mut self, key: ConversationKey, pinned: bool) -> bool {
+        if pinned {
+            self.pinned.insert(key)
+        } else {
+            self.pinned.remove(&key)
+        }
+    }
+
+    /// Sets or clears whether `key` is archived. Returns whether the state changed.
+    pub fn set_archived(&mut self, key: ConversationKey, archived: bool) -> bool {
+        if archived {
+            self.archived.insert(key)
+        } else {
+            self.archived.remove(&key)
+        }
+    }
+
+    /// Sets or clears whether `key` is muted. Returns whether the state changed.
+    pub fn set_muted(&mut self, key: ConversationKey, muted: bool) -> bool {
+        if muted {
+            self.muted.insert(key)
+        } else {
+            self.muted.remove(&key)
+        }
+    }
+}
+
 /// One Direct Message Conversation in the sidebar list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DmSummary {
@@ -1063,6 +1103,8 @@ pub struct AccountState {
     pub(crate) channel_mute_writes: BTreeMap<ChannelId, PendingWrites<bool>>,
     /// Mark messages read as they are shown. Persisted per Account.
     pub auto_mark_read: bool,
+    /// Local-only pin, archive, and mute flags for Direct Message conversations. Persisted per Account.
+    pub dm_inbox_flags: DmInboxFlags,
     pub drafts: BTreeMap<DraftKey, DraftText>,
     /// Whether a message is on its way to the server, or why the last Draft could not be
     /// submitted. [`crate::reduce`] keeps it in step with `outbox`.
@@ -1108,6 +1150,10 @@ pub struct AccountState {
     /// The last write that failed outside the composer and the edit box, shown until dismissed.
     pub write_error: Option<String>,
     pub reminder_set_for: Option<i64>,
+    pub scheduled_set_for: Option<i64>,
+    /// In-flight `POST /scheduled_messages` requests by Draft key, holding the trimmed content sent.
+    /// Prevents duplicate schedule/send submits and ensures a late `Ok` only clears unchanged text.
+    pub pending_schedules: BTreeMap<DraftKey, String>,
     pub keeps_unread_until_view_changes: bool,
     /// Set while this client has told the server the user is typing.
     pub outgoing_typing: Option<OutgoingTypingState>,
@@ -1192,6 +1238,7 @@ impl fmt::Debug for AccountState {
             policy_writes,
             channel_mute_writes,
             auto_mark_read,
+            dm_inbox_flags,
             drafts,
             send_state,
             outbox,
@@ -1213,6 +1260,8 @@ impl fmt::Debug for AccountState {
             avatar_update_state,
             write_error,
             reminder_set_for,
+            scheduled_set_for,
+            pending_schedules => "pending_schedules_len": pending_schedules.len(),
             keeps_unread_until_view_changes,
             outgoing_typing,
             presence,
@@ -1271,6 +1320,7 @@ impl AccountState {
             policy_writes: BTreeMap::new(),
             channel_mute_writes: BTreeMap::new(),
             auto_mark_read: true,
+            dm_inbox_flags: DmInboxFlags::default(),
             drafts: BTreeMap::new(),
             send_state: SendState::Idle,
             outbox: Vec::new(),
@@ -1292,6 +1342,8 @@ impl AccountState {
             avatar_update_state: AvatarUpdateState::Idle,
             write_error: None,
             reminder_set_for: None,
+            scheduled_set_for: None,
+            pending_schedules: BTreeMap::new(),
             keeps_unread_until_view_changes: false,
             outgoing_typing: None,
             presence: BTreeMap::new(),

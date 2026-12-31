@@ -15,8 +15,8 @@ use zapi::{
 };
 
 use crate::{
-    ActiveView, AllOrgSearch, AvatarError, ChannelId, ConversationKey, MessageId, SendFailure,
-    SentLookup, TopicSummary, VisibilityPolicy,
+    ActiveView, AllOrgSearch, AvatarError, ChannelId, ConversationKey, DraftKey, MessageId,
+    RedactedDraftKey, SendFailure, SentLookup, TopicSummary, VisibilityPolicy,
 };
 
 /// Prints a Conversation as IDs, without its Topic name.
@@ -163,6 +163,12 @@ pub enum AccountRequest {
     /// `POST /reminders`.
     CreateReminder {
         message_id: MessageId,
+        deliver_at: i64,
+    },
+    /// `POST /scheduled_messages`.
+    CreateScheduledMessage {
+        draft_key: DraftKey,
+        request: SendMessageRequest,
         deliver_at: i64,
     },
 }
@@ -318,6 +324,15 @@ impl AccountRequest {
                 result: Err(error),
             },
             Self::CreateReminder { deliver_at, .. } => AccountResponse::ReminderCreated {
+                deliver_at: *deliver_at,
+                result: Err(error),
+            },
+            Self::CreateScheduledMessage {
+                draft_key,
+                deliver_at,
+                ..
+            } => AccountResponse::ScheduledMessageCreated {
+                draft_key: draft_key.clone(),
                 deliver_at: *deliver_at,
                 result: Err(error),
             },
@@ -516,6 +531,16 @@ impl fmt::Debug for AccountRequest {
                 .field("message_id", message_id)
                 .field("deliver_at", deliver_at)
                 .finish(),
+            Self::CreateScheduledMessage {
+                draft_key,
+                request,
+                deliver_at,
+            } => f
+                .debug_struct("CreateScheduledMessage")
+                .field("draft_key", &RedactedDraftKey(draft_key))
+                .field("request", request)
+                .field("deliver_at", deliver_at)
+                .finish(),
         }
     }
 }
@@ -639,6 +664,11 @@ pub enum AccountResponse {
         result: Result<(), String>,
     },
     ReminderCreated {
+        deliver_at: i64,
+        result: Result<(), String>,
+    },
+    ScheduledMessageCreated {
+        draft_key: DraftKey,
         deliver_at: i64,
         result: Result<(), String>,
     },
@@ -836,6 +866,16 @@ impl fmt::Debug for AccountResponse {
                 .finish(),
             Self::ReminderCreated { deliver_at, result } => f
                 .debug_struct("ReminderCreated")
+                .field("deliver_at", deliver_at)
+                .field("result", result)
+                .finish(),
+            Self::ScheduledMessageCreated {
+                draft_key,
+                deliver_at,
+                result,
+            } => f
+                .debug_struct("ScheduledMessageCreated")
+                .field("draft_key", &RedactedDraftKey(draft_key))
                 .field("deliver_at", deliver_at)
                 .field("result", result)
                 .finish(),

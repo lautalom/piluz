@@ -1,7 +1,7 @@
 //! Window-level mutually exclusive overlays managed as a single state machine on
 //! [`PiluzViewState`].
 
-use zmodel::ChannelId;
+use zmodel::{ChannelId, ConversationKey};
 
 use crate::channel_browser::ChannelBrowserState;
 use crate::dm_picker::DmPickerState;
@@ -24,12 +24,21 @@ pub struct SettingsOverlay {
     pub menu: Option<SettingsMenu>,
 }
 
+/// State of the Inbox DM right-click context menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmMenuState {
+    pub conversation: ConversationKey,
+    pub confirming_delete: Option<zmodel::MessageId>,
+}
+
 /// Mutually exclusive window-level overlay shown above the main panes.
 #[derive(Debug, Clone)]
 pub enum ActiveOverlay {
     OrgSwitcher,
     ChannelMenu(ChannelId),
+    DmMenu(DmMenuState),
     MessageMenu(MessageMenuState),
+    ScheduleMenu,
     Forward(ForwardState),
     DmPicker(DmPickerState),
     ChannelBrowser(ChannelBrowserState),
@@ -43,7 +52,9 @@ impl ActiveOverlay {
         matches!(
             self,
             Self::ChannelMenu(_)
+                | Self::DmMenu(_)
                 | Self::MessageMenu(_)
+                | Self::ScheduleMenu
                 | Self::Forward(_)
                 | Self::DmPicker(_)
                 | Self::ChannelBrowser(_)
@@ -159,11 +170,36 @@ impl PiluzViewState {
         }
     }
 
+    pub fn dm_menu(&self) -> Option<&ConversationKey> {
+        match &self.overlay {
+            Some(ActiveOverlay::DmMenu(state)) => Some(&state.conversation),
+            _ => None,
+        }
+    }
+
+    pub fn dm_menu_state(&self) -> Option<&DmMenuState> {
+        match &self.overlay {
+            Some(ActiveOverlay::DmMenu(state)) => Some(state),
+            _ => None,
+        }
+    }
+
+    pub fn open_dm_menu(&mut self, conversation: ConversationKey) {
+        self.open_overlay(ActiveOverlay::DmMenu(DmMenuState {
+            conversation,
+            confirming_delete: None,
+        }));
+    }
+
     pub fn message_menu(&self) -> Option<MessageMenuState> {
         match self.overlay {
             Some(ActiveOverlay::MessageMenu(menu)) => Some(menu),
             _ => None,
         }
+    }
+
+    pub fn is_schedule_menu_open(&self) -> bool {
+        matches!(self.overlay, Some(ActiveOverlay::ScheduleMenu))
     }
 
     pub fn forward(&self) -> Option<&ForwardState> {

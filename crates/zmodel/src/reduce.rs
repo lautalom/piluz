@@ -21,10 +21,10 @@ use crate::state::{conversation_of, custom_realm_icon, normalize_flags};
 use crate::topic_starts;
 use crate::{
     AccountId, AccountState, ActiveView, AppState, AvatarError, AvatarUpdateState, ChannelId,
-    ChannelSummary, ConnectionState, ConversationKey, CrossOrgHit, CustomEmoji, DmPreview,
-    DraftKey, DraftText, EditMessageState, MessageId, MessageView, OutboxEntry,
-    OutgoingTypingState, ServerSearch, TopicSummary, TypingEntry, UploadState, UserId,
-    UserPresence, UserSummary, VisibilityPolicy, WidgetView, dm_preview_snippet, outbox,
+    ChannelSummary, ConnectionState, ConversationKey, CrossOrgHit, CustomEmoji, DmInboxFlags,
+    DmPreview, DraftKey, DraftText, EditMessageState, MessageId, MessageView, OutboxEntry,
+    OutgoingTypingState, RedactedDraftKey, ServerSearch, TopicSummary, TypingEntry, UploadState,
+    UserId, UserPresence, UserSummary, VisibilityPolicy, WidgetView, dm_preview_snippet, outbox,
     parse_search_query,
 };
 
@@ -145,8 +145,31 @@ pub enum UiAction {
         deliver_at: i64,
     },
     DismissReminderNotice,
+    /// Schedule the Draft at `key` for delivery at `deliver_at` (Unix seconds).
+    ScheduleDraft {
+        key: DraftKey,
+        deliver_at: i64,
+    },
+    DismissScheduledNotice,
     /// Mark every message in the Channel read, muted Topics included.
     MarkChannelRead(ChannelId),
+    /// Mark a Direct Message conversation unread from its latest known message.
+    MarkConversationUnread(ConversationKey),
+    /// Pin or unpin a Direct Message conversation locally in the Inbox.
+    SetDmPinned {
+        conversation: ConversationKey,
+        pinned: bool,
+    },
+    /// Archive or unarchive a Direct Message conversation locally in the Inbox.
+    SetDmArchived {
+        conversation: ConversationKey,
+        archived: bool,
+    },
+    /// Mute or unmute a Direct Message conversation locally (suppresses notifications).
+    SetDmMuted {
+        conversation: ConversationKey,
+        muted: bool,
+    },
     SetAutoMarkRead(bool),
     /// Vote for a poll option, or take the vote back if the user already voted for it.
     PollVote {
@@ -287,7 +310,25 @@ impl fmt::Debug for UiAction {
                 deliver_at,
             } => dbg_struct_arm!(f, CreateReminder, exhaustive, message_id, deliver_at),
             Self::DismissReminderNotice => f.write_str("DismissReminderNotice"),
+            Self::ScheduleDraft { key, deliver_at } => f
+                .debug_struct("ScheduleDraft")
+                .field("key", &RedactedDraftKey(key))
+                .field("deliver_at", deliver_at)
+                .finish(),
+            Self::DismissScheduledNotice => f.write_str("DismissScheduledNotice"),
             Self::MarkChannelRead(id) => f.debug_tuple("MarkChannelRead").field(id).finish(),
+            Self::MarkConversationUnread(_) => f.write_str("MarkConversationUnread(..)"),
+            Self::SetDmPinned { pinned, .. } => f
+                .debug_struct("SetDmPinned")
+                .field("pinned", pinned)
+                .finish(),
+            Self::SetDmArchived { archived, .. } => f
+                .debug_struct("SetDmArchived")
+                .field("archived", archived)
+                .finish(),
+            Self::SetDmMuted { muted, .. } => {
+                f.debug_struct("SetDmMuted").field("muted", muted).finish()
+            }
             Self::SetAutoMarkRead(on) => f.debug_tuple("SetAutoMarkRead").field(on).finish(),
             Self::PollVote {
                 message_id,
@@ -470,6 +511,11 @@ pub enum ModelInput {
         account: AccountId,
         enabled: bool,
     },
+    /// The persisted local-only DM Inbox flags (pinned, archived, muted).
+    DmInboxFlagsLoaded {
+        account: AccountId,
+        flags: DmInboxFlags,
+    },
 }
 
 impl fmt::Debug for ModelInput {
@@ -537,6 +583,9 @@ impl fmt::Debug for ModelInput {
             }
             Self::AutoMarkReadLoaded { account, enabled } => {
                 dbg_struct_arm!(f, AutoMarkReadLoaded, exhaustive, account, enabled)
+            }
+            Self::DmInboxFlagsLoaded { account, flags } => {
+                dbg_struct_arm!(f, DmInboxFlagsLoaded, exhaustive, account, flags)
             }
         }
     }
@@ -792,6 +841,10 @@ pub enum Effect {
         account: AccountId,
         enabled: bool,
     },
+    PersistDmInboxFlags {
+        account: AccountId,
+        flags: DmInboxFlags,
+    },
 }
 
 impl fmt::Debug for Effect {
@@ -942,6 +995,9 @@ impl fmt::Debug for Effect {
             }
             Self::PersistAutoMarkRead { account, enabled } => {
                 dbg_struct_arm!(f, PersistAutoMarkRead, exhaustive, account, enabled)
+            }
+            Self::PersistDmInboxFlags { account, flags } => {
+                dbg_struct_arm!(f, PersistDmInboxFlags, exhaustive, account, flags)
             }
         }
     }
@@ -1160,6 +1216,11 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
         ModelInput::AutoMarkReadLoaded { account, enabled } => {
             if let Some(acct) = state.account_mut(&account) {
                 acct.auto_mark_read = enabled;
+            }
+        }
+        ModelInput::DmInboxFlagsLoaded { account, flags } => {
+            if let Some(acct) = state.account_mut(&account) {
+                acct.dm_inbox_flags = flags;
             }
         }
     }
@@ -1505,6 +1566,35 @@ fn reduce_response(
                 }
             }
         }
+        AccountResponse::ScheduledMessageCreated {
+            draft_key,
+            deliver_at,
+            result,
+        } => {
+            if let Some(acct) = state.account_mut(&account) {
+                let sent = acct.pending_schedules.remove(&draft_key);
+                match result {
+                    Ok(()) => {
+                        acct.scheduled_set_for = Some(deliver_at);
+                        let unchanged = sent.as_deref().is_some_and(|s| {
+                            acct.drafts.get(&draft_key).is_some_and(|d| d.0.trim() == s)
+                        });
+                        if unchanged {
+                            acct.drafts.remove(&draft_key);
+                            acct.draft_revision = acct.draft_revision.wrapping_add(1);
+                            if let DraftKey::NewTopic { channel_id } = &draft_key {
+                                acct.new_topic_names.remove(channel_id);
+                            }
+                            fx.push(Effect::ClearDraft {
+                                account: acct.id.clone(),
+                                key: draft_key,
+                            });
+                        }
+                    }
+                    Err(e) => acct.write_error = Some(e),
+                }
+            }
+        }
     }
 }
 
@@ -1706,6 +1796,9 @@ fn drop_deleted_previews(acct: &mut AccountState, deleted: &[MessageId]) {
                 .filter(|w| w.conversation.as_ref() == Some(&dm.key))
                 .and_then(|w| w.iter().next_back())
                 .map(DmPreview::from);
+        }
+        if deleted.contains(&dm.max_message_id) {
+            dm.max_message_id = dm.preview.as_ref().map_or(MessageId(0), |p| p.message_id);
         }
     }
 }
@@ -2719,7 +2812,7 @@ fn message_event(
     let notify = unread
         && Some(UserId(message.sender_id)) != acct.user_id
         && match &conv {
-            ConversationKey::DirectMessage(_) => true,
+            ConversationKey::DirectMessage(_) => !acct.dm_inbox_flags.muted.contains(&conv),
             ConversationKey::ChannelTopic { channel_id, topic } => {
                 has_flag(&message.flags, "mentioned")
                     || acct.unread.topic_policy(*channel_id, topic) == VisibilityPolicy::Followed
@@ -4116,6 +4209,61 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
             }
         }
         UiAction::DismissReminderNotice => acct.reminder_set_for = None,
+        UiAction::ScheduleDraft { key, deliver_at } => {
+            if acct.pending_schedules.contains_key(&key) {
+                return;
+            }
+            let content = acct
+                .drafts
+                .get(&key)
+                .map(|d| d.0.trim().to_owned())
+                .unwrap_or_default();
+            if content.is_empty() {
+                return;
+            }
+            if !require_online(acct, "Offline. Connect to schedule messages.") {
+                return;
+            }
+            let conv = match &key {
+                DraftKey::Conversation(conv) => conv.clone(),
+                DraftKey::NewTopic { channel_id } => {
+                    let topic = acct
+                        .new_topic_names
+                        .get(channel_id)
+                        .map(|t| t.trim())
+                        .unwrap_or_default();
+                    if topic.is_empty() && acct.feature_level < 334 {
+                        acct.write_error = Some("Enter a topic name first.".to_owned());
+                        return;
+                    }
+                    let topic = acct
+                        .listed_topic(*channel_id, topic)
+                        .map_or(topic, |t| t.name.as_str());
+                    ConversationKey::channel_topic(*channel_id, topic)
+                }
+            };
+            let Some(to) = destination(acct, &conv) else {
+                return;
+            };
+            acct.pending_schedules.insert(key.clone(), content.clone());
+            let request = SendMessageRequest {
+                to,
+                content,
+                queue_id: None,
+                local_id: None,
+                read_by_sender: None,
+                idempotency_key: None,
+            };
+            fx.push(Effect::Request {
+                account: acct.id.clone(),
+                request: AccountRequest::CreateScheduledMessage {
+                    draft_key: key,
+                    request,
+                    deliver_at,
+                },
+            });
+        }
+        UiAction::DismissScheduledNotice => acct.scheduled_set_for = None,
         UiAction::MarkChannelRead(channel) => {
             if !require_online(acct, "Offline. Connect to mark channels as read.") {
                 return;
@@ -4139,6 +4287,80 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
                     },
                 },
             });
+        }
+        UiAction::MarkConversationUnread(conversation) => {
+            if !matches!(conversation, ConversationKey::DirectMessage(_)) {
+                return;
+            }
+            let Some(last_id) = acct
+                .dm_conversations
+                .iter()
+                .find(|dm| dm.key == conversation)
+                .map(|dm| dm.max_message_id)
+                .filter(|id| id.0 > 0)
+            else {
+                return;
+            };
+            if !require_online(acct, "Offline. Connect to mark messages as unread.") {
+                return;
+            }
+            if acct.active_conversation.as_ref() == Some(&conversation) {
+                acct.keeps_unread_until_view_changes = true;
+            }
+            fx.push(Effect::Request {
+                account: acct.id.clone(),
+                request: AccountRequest::MarkFlagsForNarrow {
+                    message_ids: vec![last_id],
+                    request: FlagsForNarrowRequest {
+                        anchor: Anchor::Message(last_id.0),
+                        include_anchor: true,
+                        num_before: 0,
+                        num_after: 5000,
+                        narrow: narrow_for(acct, &conversation),
+                        op: FlagOp::Remove,
+                        flag: "read".to_owned(),
+                    },
+                },
+            });
+        }
+        UiAction::SetDmPinned {
+            conversation,
+            pinned,
+        } => {
+            if matches!(conversation, ConversationKey::DirectMessage(_))
+                && acct.dm_inbox_flags.set_pinned(conversation, pinned)
+            {
+                fx.push(Effect::PersistDmInboxFlags {
+                    account: acct.id.clone(),
+                    flags: acct.dm_inbox_flags.clone(),
+                });
+            }
+        }
+        UiAction::SetDmArchived {
+            conversation,
+            archived,
+        } => {
+            if matches!(conversation, ConversationKey::DirectMessage(_))
+                && acct.dm_inbox_flags.set_archived(conversation, archived)
+            {
+                fx.push(Effect::PersistDmInboxFlags {
+                    account: acct.id.clone(),
+                    flags: acct.dm_inbox_flags.clone(),
+                });
+            }
+        }
+        UiAction::SetDmMuted {
+            conversation,
+            muted,
+        } => {
+            if matches!(conversation, ConversationKey::DirectMessage(_))
+                && acct.dm_inbox_flags.set_muted(conversation, muted)
+            {
+                fx.push(Effect::PersistDmInboxFlags {
+                    account: acct.id.clone(),
+                    flags: acct.dm_inbox_flags.clone(),
+                });
+            }
         }
         UiAction::SetAutoMarkRead(enabled) => {
             acct.auto_mark_read = enabled;
@@ -8310,5 +8532,270 @@ mod tests {
         assert_eq!(acct.outbox[1].local_id, "mem-2");
         assert_eq!(acct.outbox[1].state, crate::OutboxState::Unconfirmed);
         Ok(())
+    }
+
+    #[test]
+    fn dm_inbox_flags_persist_load_and_suppress_notifications() {
+        let (mut state, id) = app();
+        let dm = ConversationKey::direct_message([UserId(1), UserId(2)]);
+
+        let fx = ui(
+            &mut state,
+            UiAction::SetDmPinned {
+                conversation: dm.clone(),
+                pinned: true,
+            },
+        );
+        assert_eq!(fx.len(), 1);
+        assert!(matches!(
+            &fx[0],
+            Effect::PersistDmInboxFlags { flags, .. } if flags.pinned.contains(&dm)
+        ));
+        assert!(
+            ui(
+                &mut state,
+                UiAction::SetDmPinned {
+                    conversation: dm.clone(),
+                    pinned: true,
+                },
+            )
+            .is_empty()
+        );
+
+        let fx = ui(
+            &mut state,
+            UiAction::SetDmArchived {
+                conversation: dm.clone(),
+                archived: true,
+            },
+        );
+        assert!(matches!(
+            &fx[0],
+            Effect::PersistDmInboxFlags { flags, .. } if flags.archived.contains(&dm)
+        ));
+
+        let fx = ui(
+            &mut state,
+            UiAction::SetDmMuted {
+                conversation: dm.clone(),
+                muted: true,
+            },
+        );
+        assert!(matches!(
+            &fx[0],
+            Effect::PersistDmInboxFlags { flags, .. } if flags.muted.contains(&dm)
+        ));
+
+        let fx = server(
+            &mut state,
+            &id,
+            serde_json::json!({
+                "id": 1,
+                "type": "message",
+                "message": {
+                    "id": 500,
+                    "sender_id": 2,
+                    "sender_full_name": "Alice",
+                    "type": "private",
+                    "display_recipient": [{"id": 1}, {"id": 2}],
+                    "subject": "",
+                    "content": "<p>hi</p>",
+                    "timestamp": 100
+                },
+                "flags": []
+            }),
+        );
+        assert!(
+            !fx.iter().any(|e| matches!(e, Effect::Notify { .. })),
+            "muted DM must not notify: {fx:?}"
+        );
+
+        let mut loaded = DmInboxFlags::default();
+        loaded.set_pinned(dm.clone(), true);
+        reduce(
+            &mut state,
+            ModelInput::DmInboxFlagsLoaded {
+                account: id,
+                flags: loaded.clone(),
+            },
+        );
+        assert_eq!(acct(&state).dm_inbox_flags, loaded);
+    }
+
+    #[test]
+    fn mark_conversation_unread_requests_remove_read_flag_from_latest_message() {
+        let (mut state, _id) = app();
+        let dm = ConversationKey::direct_message([UserId(1), UserId(2)]);
+        acct_mut(&mut state)
+            .dm_conversations
+            .push(crate::DmSummary {
+                key: dm.clone(),
+                max_message_id: MessageId(77),
+                preview: None,
+            });
+        acct_mut(&mut state).active_conversation = Some(dm.clone());
+
+        let fx = ui(&mut state, UiAction::MarkConversationUnread(dm));
+        assert!(acct(&state).keeps_unread_until_view_changes);
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            Effect::Request {
+                request: AccountRequest::MarkFlagsForNarrow {
+                    message_ids,
+                    request,
+                },
+                ..
+            } if message_ids == &[MessageId(77)]
+                && request.op == FlagOp::Remove
+                && request.flag == "read"
+                && request.anchor == Anchor::Message(77)
+        )));
+    }
+
+    #[test]
+    fn schedule_draft_sends_request_and_clears_draft_on_ok() {
+        let (mut state, id) = app();
+        let dm = ConversationKey::direct_message([UserId(1), UserId(2)]);
+        let key = DraftKey::Conversation(dm);
+        acct_mut(&mut state)
+            .drafts
+            .insert(key.clone(), DraftText("later message".to_owned()));
+
+        let fx = ui(
+            &mut state,
+            UiAction::ScheduleDraft {
+                key: key.clone(),
+                deliver_at: 1_900_000_000,
+            },
+        );
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            Effect::Request {
+                request: AccountRequest::CreateScheduledMessage {
+                    draft_key,
+                    request,
+                    deliver_at: 1_900_000_000,
+                },
+                ..
+            } if draft_key == &key && request.content == "later message"
+        )));
+
+        let fx = reduce(
+            &mut state,
+            ModelInput::Response {
+                account: id.clone(),
+                response: AccountResponse::ScheduledMessageCreated {
+                    draft_key: key.clone(),
+                    deliver_at: 1_900_000_000,
+                    result: Ok(()),
+                },
+            },
+        );
+        assert_eq!(acct(&state).scheduled_set_for, Some(1_900_000_000));
+        assert!(!acct(&state).drafts.contains_key(&key));
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            Effect::ClearDraft {
+                key: cleared_key,
+                ..
+            } if cleared_key == &key
+        )));
+
+        ui(&mut state, UiAction::DismissScheduledNotice);
+        assert_eq!(acct(&state).scheduled_set_for, None);
+
+        // Duplicate submit is blocked while pending, newer typed text survives Ok, and Err keeps draft.
+        acct_mut(&mut state)
+            .drafts
+            .insert(key.clone(), DraftText("first".to_owned()));
+        let first_fx = ui(
+            &mut state,
+            UiAction::ScheduleDraft {
+                key: key.clone(),
+                deliver_at: 1_900_000_100,
+            },
+        );
+        assert_eq!(first_fx.len(), 1);
+        assert!(
+            ui(
+                &mut state,
+                UiAction::ScheduleDraft {
+                    key: key.clone(),
+                    deliver_at: 1_900_000_200,
+                },
+            )
+            .is_empty()
+        );
+        assert!(ui(&mut state, UiAction::SendDraft(key.clone())).is_empty());
+
+        acct_mut(&mut state)
+            .drafts
+            .insert(key.clone(), DraftText("newer text".to_owned()));
+        let fx = reduce(
+            &mut state,
+            ModelInput::Response {
+                account: id.clone(),
+                response: AccountResponse::ScheduledMessageCreated {
+                    draft_key: key.clone(),
+                    deliver_at: 1_900_000_100,
+                    result: Ok(()),
+                },
+            },
+        );
+        assert!(fx.is_empty(), "must not clear edited draft: {fx:?}");
+        assert_eq!(
+            acct(&state).drafts.get(&key).map(|d| d.0.as_str()),
+            Some("newer text")
+        );
+
+        ui(
+            &mut state,
+            UiAction::ScheduleDraft {
+                key: key.clone(),
+                deliver_at: 1_900_000_300,
+            },
+        );
+        reduce(
+            &mut state,
+            ModelInput::Response {
+                account: id,
+                response: AccountResponse::ScheduledMessageCreated {
+                    draft_key: key.clone(),
+                    deliver_at: 1_900_000_300,
+                    result: Err("boom".to_owned()),
+                },
+            },
+        );
+        assert_eq!(acct(&state).write_error.as_deref(), Some("boom"));
+        assert!(acct(&state).pending_schedules.is_empty());
+        assert_eq!(
+            acct(&state).drafts.get(&key).map(|d| d.0.as_str()),
+            Some("newer text")
+        );
+    }
+
+    #[test]
+    fn drop_deleted_previews_updates_max_message_id() {
+        let (mut state, _id) = app();
+        let dm = ConversationKey::direct_message([UserId(1), UserId(2)]);
+        acct_mut(&mut state)
+            .dm_conversations
+            .push(crate::DmSummary {
+                key: dm,
+                max_message_id: MessageId(99),
+                preview: Some(DmPreview {
+                    message_id: MessageId(99),
+                    sender_id: UserId(1),
+                    sender_name: "Me".to_owned(),
+                    preview_text: "hi".to_owned(),
+                    timestamp: 100,
+                }),
+            });
+        drop_deleted_previews(acct_mut(&mut state), &[MessageId(99)]);
+        assert_eq!(
+            acct(&state).dm_conversations[0].max_message_id,
+            MessageId(0)
+        );
+        assert!(acct(&state).dm_conversations[0].preview.is_none());
     }
 }

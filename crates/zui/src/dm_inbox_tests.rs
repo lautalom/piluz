@@ -1593,3 +1593,132 @@ fn debug_output_names_nobody_and_quotes_nothing() {
     assert!(out.contains("dm_inbox_search_len: 13"), "{out}");
     assert!(out.contains("org_icons: 2"), "{out}");
 }
+
+#[test]
+fn pinned_dms_float_to_top_and_archived_dms_are_filtered() {
+    let mut app = demo_dm_inbox_app_state();
+    let Some(acct) = app.accounts.first_mut() else {
+        panic!("expected demo account");
+    };
+    let Some(third) = acct.dm_conversations.get(2).map(|d| d.key.clone()) else {
+        panic!("expected at least 3 DMs");
+    };
+    let Some(first) = acct.dm_conversations.first().map(|d| d.key.clone()) else {
+        panic!("expected first DM");
+    };
+    acct.dm_inbox_flags.set_pinned(third.clone(), true);
+    acct.dm_inbox_flags.set_archived(first.clone(), true);
+
+    let mut v = view_of(&app);
+    v.refresh_dm_inbox();
+    let listed: Vec<&ConversationKey> = v.dm_inbox_rows().map(|dm| &dm.key).collect();
+    assert_eq!(listed.first().copied(), Some(&third));
+    assert!(!listed.contains(&&first));
+
+    v.dm_inbox_archived_only = true;
+    v.refresh_dm_inbox();
+    let archived: Vec<&ConversationKey> = v.dm_inbox_rows().map(|dm| &dm.key).collect();
+    assert_eq!(archived, vec![&first]);
+}
+
+#[test]
+fn dm_context_menu_actions_queue_expected_ui_actions() {
+    let mut app = demo_dm_inbox_app_state();
+    let Some(acct) = app.accounts.first_mut() else {
+        panic!("expected demo account");
+    };
+    let me = acct.user_id.unwrap_or(UserId(1));
+    let Some(dm) = acct.dm_conversations.first_mut() else {
+        panic!("expected DM");
+    };
+    dm.max_message_id = zmodel::MessageId(42);
+    dm.preview = Some(zmodel::DmPreview {
+        message_id: zmodel::MessageId(42),
+        sender_id: me,
+        sender_name: "Me".to_owned(),
+        preview_text: "hello".to_owned(),
+        timestamp: 100,
+    });
+    let dm = dm.clone();
+    let mut v = view_of(&app);
+    v.open_dm_menu(dm.key.clone());
+    let mut rt = sized(v, (1280.0, 800.0));
+
+    assert!(has(&rt, "dm-menu"));
+    for item in [
+        "dm-menu-pin",
+        "dm-menu-read",
+        "dm-menu-mute",
+        "dm-menu-archive",
+        "dm-menu-delete",
+    ] {
+        assert!(has(&rt, item), "missing {item}");
+    }
+
+    rt.click("dm-menu-pin");
+    assert!(rt.state.dm_menu().is_none());
+    assert!(
+        crate::intent::test_support::ui_actions(&rt.state).contains(&UiAction::SetDmPinned {
+            conversation: dm.key.clone(),
+            pinned: true,
+        })
+    );
+
+    rt.state.open_dm_menu(dm.key.clone());
+    rt.update(|_, _| {});
+    rt.click("dm-menu-mute");
+    assert!(
+        crate::intent::test_support::ui_actions(&rt.state).contains(&UiAction::SetDmMuted {
+            conversation: dm.key.clone(),
+            muted: true,
+        })
+    );
+
+    rt.state.open_dm_menu(dm.key.clone());
+    rt.update(|_, _| {});
+    rt.click("dm-menu-archive");
+    assert!(crate::intent::test_support::ui_actions(&rt.state).contains(
+        &UiAction::SetDmArchived {
+            conversation: dm.key.clone(),
+            archived: true,
+        }
+    ));
+
+    // Delete requires two-step confirmation.
+    rt.state.open_dm_menu(dm.key.clone());
+    rt.update(|_, _| {});
+    rt.click("dm-menu-delete");
+    assert!(has(&rt, "dm-menu-delete-confirm"));
+    assert!(
+        !crate::intent::test_support::ui_actions(&rt.state)
+            .contains(&UiAction::DeleteMessage(dm.max_message_id))
+    );
+    rt.click("dm-menu-delete-confirm");
+    assert!(
+        crate::intent::test_support::ui_actions(&rt.state)
+            .contains(&UiAction::DeleteMessage(dm.max_message_id))
+    );
+}
+
+#[test]
+fn dm_menu_closes_when_its_row_is_filtered_out() {
+    let app = demo_dm_inbox_app_state();
+    let Some(dm) = app.accounts[0].dm_conversations.first() else {
+        panic!("expected DM");
+    };
+    let mut v = view_of(&app);
+    v.open_dm_menu(dm.key.clone());
+    assert!(v.dm_menu().is_some());
+    v.dm_inbox_archived_only = true;
+    v.refresh_dm_inbox();
+    assert!(v.dm_menu().is_none());
+}
+
+#[test]
+fn suggested_heading_has_resize_handle_when_multiple_dms_exist() {
+    let app = demo_dm_inbox_app_state();
+    let v = view_of(&app);
+    let rt = sized(v, (1280.0, 800.0));
+    assert!(has(&rt, "dm-inbox-people"));
+    assert!(has(&rt, "dm-suggested-resize"));
+}

@@ -262,6 +262,9 @@ fn refuse_draft(acct: &mut AccountState, key: DraftKey, error: String) {
 /// outbox, online or not. The first message of a new Topic opens that Topic, where the entry is
 /// shown.
 pub(crate) fn submit(acct: &mut AccountState, key: DraftKey, now: Now, fx: &mut Vec<Effect>) {
+    if acct.pending_schedules.contains_key(&key) {
+        return;
+    }
     let Some(body) = acct
         .drafts
         .get(&key)

@@ -7,18 +7,22 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 use rune::{
-    Align, Color, Direction, El, GrowthSpec, Pixels, ScrollSpec, SurfaceFit, TextEdit, TextStyle,
-    Tx, col, el, row, text,
+    Align, Color, Cursor, Direction, Drag, El, GrowthSpec, Key, KeyEvent, Orientation, Phase,
+    Pixels, ScrollSpec, Side, SurfaceFit, TextEdit, TextStyle, Tx, col, el, row, text,
 };
 use rune_i18n::{DateSkeleton, TimeZone};
-use zmodel::{AccountState, ActiveView, ConversationKey, PresenceStatus, UiAction, UserId};
+use zmodel::{
+    AccountState, ActiveView, ConversationKey, MessageId, PresenceStatus, UiAction, UserId,
+};
 
 use crate::composer::{self, ComposerMode, action_button};
 use crate::dm_picker::{self, DmPickerUser};
-use crate::fold::{NameMatch, SearchQuery};
+use crate::fold::SearchQuery;
 use crate::i18n::{Tr, t};
+use crate::menu::{focus_step, menu_step, menu_text_item};
+use crate::overlay::ActiveOverlay;
 use crate::pane_resize::dm_list_divider;
-use crate::shortcuts;
+use crate::shortcuts::{self, handle_global_chord};
 use crate::state::{
     DM_INBOX_PAGE, DM_INBOX_PEOPLE_CAP, DM_INBOX_PREVIEW, DM_INBOX_RECENT_AVATAR_CAP, DmRow,
     HasViewState, PersonRow, PiluzViewState, SIDEBAR_PEOPLE_CAP, group_initials, initials,
@@ -253,6 +257,11 @@ impl PiluzViewState {
         let people = self.person_rows(me, dms, &people, self.conversation.key.as_ref());
         self.dm_inbox_people = people;
         (self.dm_inbox_matches, self.dm_inbox_has_more) = self.find_dms();
+        if let Some(open_menu) = self.dm_menu()
+            && !self.dm_inbox_rows().any(|dm| &dm.key == open_menu)
+        {
+            self.close_overlay();
+        }
     }
 
     /// The Direct Messages the Inbox lists, by index, and whether it leaves out older ones.
@@ -267,17 +276,38 @@ impl PiluzViewState {
     /// would otherwise leave the list as it is read.
     fn find_dms(&self) -> (Vec<usize>, bool) {
         let text = self.dm_inbox_search.text.trim();
-        let dms = || self.sidebar.direct_messages.iter().enumerate();
-        let stays = |dm: &DmRow| dm.unread > 0 || dm.active || dm.has_unsent;
+        let archived_only = self.dm_inbox_archived_only;
+        let in_bucket = |dm: &DmRow| dm.archived == archived_only;
+        let dms = || {
+            self.sidebar
+                .direct_messages
+                .iter()
+                .enumerate()
+                .filter(|(_, dm)| in_bucket(dm))
+        };
+        let stays = |dm: &DmRow| dm.unread > 0 || dm.active || dm.has_unsent || dm.pinned;
         if text.is_empty() {
-            let limit = if self.dm_inbox_unread_only {
-                0
+            let limit = if self.dm_inbox_unread_only || archived_only {
+                usize::MAX
             } else {
                 self.dm_inbox_limit
             };
-            let listed = dms().filter(|(i, dm)| *i < limit || stays(dm));
-            let listed: Vec<usize> = listed.map(|(i, _)| i).collect();
-            let has_more = !self.dm_inbox_unread_only && listed.len() < dms().len();
+            let mut listed: Vec<(usize, &DmRow)> = dms()
+                .enumerate()
+                .filter(|(pos, (_, dm))| {
+                    if self.dm_inbox_unread_only {
+                        dm.unread > 0 || dm.active || dm.has_unsent
+                    } else {
+                        *pos < limit || stays(dm)
+                    }
+                })
+                .map(|(_, entry)| entry)
+                .collect();
+            listed.sort_by_key(|(_, dm)| !dm.pinned);
+            let total_in_bucket = dms().count();
+            let listed: Vec<usize> = listed.into_iter().map(|(i, _)| i).collect();
+            let has_more =
+                !self.dm_inbox_unread_only && !archived_only && listed.len() < total_in_bucket;
             return (listed, has_more);
         }
         let query = SearchQuery::new(text);
@@ -292,9 +322,12 @@ impl PiluzViewState {
                 found.then_some((true, None))
             }
         };
-        let mut found: Vec<((bool, Option<NameMatch>), usize)> = dms()
+        let mut found: Vec<_> = dms()
             .filter(|(_, dm)| !self.dm_inbox_unread_only || stays(dm))
-            .filter_map(|(i, dm)| Some((rank(dm)?, i)))
+            .filter_map(|(i, dm)| {
+                let (in_body, name_match) = rank(dm)?;
+                Some(((!dm.pinned, in_body, name_match), i))
+            })
             .collect();
         found.sort_unstable();
         (found.into_iter().map(|(_, i)| i).collect(), false)
@@ -316,9 +349,16 @@ impl PiluzViewState {
     /// collapsed back.
     pub(crate) fn dm_inbox_can_collapse(&self) -> bool {
         !self.dm_inbox_unread_only
+            && !self.dm_inbox_archived_only
             && self.dm_inbox_search.text.trim().is_empty()
             && self.dm_inbox_limit > DM_INBOX_PREVIEW
-            && self.sidebar.direct_messages.len() > DM_INBOX_PREVIEW
+            && self
+                .sidebar
+                .direct_messages
+                .iter()
+                .filter(|dm| !dm.archived)
+                .count()
+                > DM_INBOX_PREVIEW
     }
 
     /// The Direct Messages whose newest message the Inbox shows or searches: those it lists, or all
@@ -385,6 +425,7 @@ impl PiluzViewState {
     /// unread messages.
     fn dm_inbox_lists_people(&self) -> bool {
         !self.dm_inbox_people.is_empty()
+            && !self.dm_inbox_archived_only
             && !(self.dm_inbox_unread_only && self.dm_inbox_search.text.trim().is_empty())
     }
 
@@ -422,7 +463,12 @@ impl PiluzViewState {
             preview_text: None,
             preview_snippet: None,
             last_timestamp: None,
+            max_message_id: MessageId(0),
+            last_sender_id: None,
             has_unsent: false,
+            pinned: false,
+            archived: false,
+            muted: false,
         })
     }
 
@@ -714,6 +760,24 @@ fn dm_row<S: HasViewState>(
     }
     let pixels = dm.avatar_url.as_ref().and_then(|url| v.media.pixels(url));
     let surface = if dm.active { p.raised } else { p.pane_content };
+    let row_key = format!("dm-inbox-row-{i}");
+    let menu_key = dm.key.clone();
+    let pin_mark = dm.pinned.then(|| {
+        text(t!(tr, "dm_inbox.pinned"))
+            .key("pinned")
+            .font(SMALL)
+            .color(p.text_faint)
+            .shrink_by(0.0)
+            .a11y_hidden()
+    });
+    let mute_mark = dm.muted.then(|| {
+        text(t!(tr, "dm_inbox.muted"))
+            .key("muted")
+            .font(SMALL)
+            .color(p.text_faint)
+            .shrink_by(0.0)
+            .a11y_hidden()
+    });
     let top = row()
         .key("top")
         .w_full()
@@ -723,13 +787,15 @@ fn dm_row<S: HasViewState>(
             text(dm.label.clone())
                 .key("name")
                 .font(if dm.unread > 0 { BODY_STRONG } else { BODY })
-                .color(p.text)
+                .color(if dm.muted { p.text_muted } else { p.text })
                 .dir(Direction::Auto)
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate()
                 .a11y_hidden(),
         )
+        .children(pin_mark)
+        .children(mute_mark)
         .children(time.map(|time| {
             text(time)
                 .key("time")
@@ -748,7 +814,11 @@ fn dm_row<S: HasViewState>(
             text(dm.preview_text.clone().unwrap_or_default())
                 .key("preview")
                 .font(SMALL)
-                .color(if dm.unread > 0 { p.text } else { p.text_muted })
+                .color(if dm.unread > 0 && !dm.muted {
+                    p.text
+                } else {
+                    p.text_muted
+                })
                 .dir(Direction::Auto)
                 .grow(1.0)
                 .min_w(0.0)
@@ -757,8 +827,12 @@ fn dm_row<S: HasViewState>(
         )
         .children(unsent_mark(p, dm.has_unsent))
         .children(unread_pill(p, dm.unread));
-    list_row(p, format!("dm-inbox-row-{i}"), label, dm.active)
+    list_row(p, row_key, label, dm.active)
         .on_press(open_dm::<S>(dm.key.clone()))
+        .on_secondary_press(move |s: &mut S, _press, tx: &mut Tx| {
+            s.view_state_mut().open_dm_menu(menu_key.clone());
+            tx.focus_when_shown(DM_MENU_PIN, tx.focus_visible());
+        })
         .child(avatar_circle(
             p,
             pixels,
@@ -933,8 +1007,25 @@ fn list_header<S: HasViewState>(p: &Palette, v: &PiluzViewState, sidebar_shown: 
         .on_press(|s: &mut S| {
             let v = s.view_state_mut();
             v.dm_inbox_unread_only = !v.dm_inbox_unread_only;
+            v.dm_inbox_archived_only = false;
             v.refresh_dm_inbox();
         });
+    let has_archived = v.sidebar.direct_messages.iter().any(|dm| dm.archived);
+    let archived_only = v.dm_inbox_archived_only;
+    let archived_filter = (has_archived || archived_only).then(|| {
+        let archived_label = t!(tr, "dm_inbox.archived");
+        toggle_button(p, "dm-inbox-archived-filter", archived_label, archived_only)
+            .label(archived_label)
+            .help(archived_label)
+            .on_press(|s: &mut S| {
+                let v = s.view_state_mut();
+                v.dm_inbox_archived_only = !v.dm_inbox_archived_only;
+                if v.dm_inbox_archived_only {
+                    v.dm_inbox_unread_only = false;
+                }
+                v.refresh_dm_inbox();
+            })
+    });
     row()
         .key("header")
         .w_full()
@@ -956,6 +1047,7 @@ fn list_header<S: HasViewState>(p: &Palette, v: &PiluzViewState, sidebar_shown: 
                 .min_w(0.0)
                 .truncate(),
         )
+        .children(archived_filter)
         .child(filter)
 }
 
@@ -979,25 +1071,88 @@ fn list_item<S: HasViewState>(s: &S, p: Palette, i: usize, now_secs: i64) -> El 
         Some(ListItem::Person(person)) => person_row::<S>(&p, v, person),
         Some(ListItem::MoreDms) => more_dms_row::<S>(&p, tr),
         Some(ListItem::FewerDms) => fewer_dms_row::<S>(&p, tr),
-        Some(ListItem::PeopleHeading) => row()
-            .key("dm-inbox-people")
-            .w_full()
-            .h(LIST_HEADING_HEIGHT)
-            .px(12.0)
-            .pt(8.0)
-            .center_y()
-            .child(
-                text(t!(tr, "dm_inbox.suggested"))
-                    .key("label")
-                    .role("heading")
-                    .font(BODY_STRONG)
-                    .color(p.text_muted)
-                    .min_w(0.0)
-                    .truncate(),
-            ),
+        Some(ListItem::PeopleHeading) => {
+            let total_dms = v
+                .sidebar
+                .direct_messages
+                .iter()
+                .filter(|dm| !dm.archived)
+                .count();
+            let resizable = !v.dm_inbox_unread_only
+                && !v.dm_inbox_archived_only
+                && v.dm_inbox_search.text.trim().is_empty()
+                && total_dms > 1;
+            let limit = v.dm_inbox_limit;
+            let handle = resizable.then(|| {
+                let resize_label = t!(tr, "dm_inbox.resize_suggested");
+                el().key("dm-suggested-resize")
+                    .role("separator")
+                    .orientation(Orientation::Horizontal)
+                    .label(resize_label)
+                    .help(resize_label)
+                    .range_value(limit as f64, 1.0, total_dms as f64)
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .cursor(Cursor::ResizeRow)
+                    .focusable(false)
+                    .on_drag(move |s: &mut S, d: &mut Drag, _tx| {
+                        let v = s.view_state_mut();
+                        if d.phase == Phase::Down {
+                            d.data = v.dm_inbox_limit as f32;
+                            return;
+                        }
+                        if d.cancelled() || d.escaped() {
+                            v.dm_inbox_limit = (d.data as usize).max(1);
+                            v.refresh_dm_inbox();
+                            return;
+                        }
+                        let max_dms = v
+                            .sidebar
+                            .direct_messages
+                            .iter()
+                            .filter(|dm| !dm.archived)
+                            .count()
+                            .max(1);
+                        if d.phase == Phase::Up && d.clicks >= 2 && d.dy.abs() <= 4.0 {
+                            v.dm_inbox_limit = DM_INBOX_PREVIEW.min(max_dms);
+                            v.refresh_dm_inbox();
+                            return;
+                        }
+                        let delta = (d.dy / LIST_ROW_HEIGHT).round() as isize;
+                        let base = d.data.round() as isize;
+                        let next = (base + delta).clamp(1, max_dms as isize) as usize;
+                        if next != v.dm_inbox_limit {
+                            v.dm_inbox_limit = next;
+                            v.refresh_dm_inbox();
+                        }
+                    })
+            });
+            row()
+                .key("dm-inbox-people")
+                .w_full()
+                .h(LIST_HEADING_HEIGHT)
+                .px(12.0)
+                .pt(8.0)
+                .center_y()
+                .border_sides(
+                    [if resizable { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+                    p.hairline,
+                )
+                .child(
+                    text(t!(tr, "dm_inbox.suggested"))
+                        .key("label")
+                        .role("heading")
+                        .font(BODY_STRONG)
+                        .color(p.text_muted)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .children(handle)
+        }
         Some(ListItem::NoDms) => {
             let why = if !v.dm_inbox_search.text.trim().is_empty() {
                 t!(tr, "dm_inbox.no_matches")
+            } else if v.dm_inbox_archived_only {
+                t!(tr, "dm_inbox.no_archived")
             } else if v.dm_inbox_unread_only {
                 t!(tr, "dm_inbox.no_unread")
             } else {
@@ -1396,4 +1551,274 @@ pub(crate) fn dm_inbox<S: HasViewState>(
         .children(split.then(|| dm_list_divider::<S>(p, v, main_width)))
         .children(show_thread.then(|| dm_thread_pane::<S>(p, v, split, sidebar_shown, touch)));
     p.apply_pane_blur(inbox)
+}
+
+const DM_MENU_PIN: &str = "dm-menu-pin";
+const DM_MENU_READ: &str = "dm-menu-read";
+const DM_MENU_MUTE: &str = "dm-menu-mute";
+const DM_MENU_ARCHIVE: &str = "dm-menu-archive";
+const DM_MENU_DELETE: &str = "dm-menu-delete";
+const DM_MENU_DELETE_CONFIRM: &str = "dm-menu-delete-confirm";
+const DM_MENU_DELETE_CANCEL: &str = "dm-menu-delete-cancel";
+
+fn can_delete_latest(v: &PiluzViewState, dm: &DmRow) -> bool {
+    dm.max_message_id.0 > 0 && dm.last_sender_id.is_some() && dm.last_sender_id == v.current_user
+}
+
+fn dm_menu_anchor(v: &PiluzViewState, key: &ConversationKey) -> Option<String> {
+    v.dm_inbox_rows()
+        .enumerate()
+        .find(|(_, dm)| &dm.key == key)
+        .map(|(i, _)| format!("dm-inbox-row-{i}"))
+}
+
+fn close_dm_menu(v: &mut PiluzViewState, tx: &mut Tx) {
+    if let Some(key) = v.dm_menu().cloned() {
+        let anchor = dm_menu_anchor(v, &key);
+        v.close_overlay();
+        if let Some(anchor) = anchor {
+            tx.focus(anchor, tx.focus_visible());
+        }
+    }
+}
+
+fn dm_menu_item_keys(v: &PiluzViewState, dm: &DmRow, confirming_delete: bool) -> Vec<String> {
+    if confirming_delete {
+        return vec![
+            DM_MENU_DELETE_CONFIRM.to_owned(),
+            DM_MENU_DELETE_CANCEL.to_owned(),
+        ];
+    }
+    [
+        Some(DM_MENU_PIN),
+        (dm.unread > 0 || dm.max_message_id.0 > 0).then_some(DM_MENU_READ),
+        Some(DM_MENU_MUTE),
+        Some(DM_MENU_ARCHIVE),
+        can_delete_latest(v, dm).then_some(DM_MENU_DELETE),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::to_owned)
+    .collect()
+}
+
+fn dm_menu_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let v = s.view_state_mut();
+    if let Some(handled) = handle_global_chord(v, ev, tx) {
+        return handled;
+    }
+    if ev.key == Key::Escape {
+        close_dm_menu(v, tx);
+        return true;
+    }
+    let Some(delta) = menu_step(ev) else {
+        return false;
+    };
+    let Some(state) = v.dm_menu_state() else {
+        return false;
+    };
+    let key = &state.conversation;
+    let confirming = state.confirming_delete.is_some();
+    let Some(dm) = v.sidebar.direct_messages.iter().find(|dm| &dm.key == key) else {
+        return false;
+    };
+    let keys = dm_menu_item_keys(v, dm, confirming);
+    focus_step(tx, &keys, delta);
+    true
+}
+
+/// Right-click context menu for an Inbox Direct Message row.
+pub(crate) fn dm_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
+    let state = v.dm_menu_state()?;
+    let key = state.conversation.clone();
+    let confirming_delete = state.confirming_delete;
+    let dm = v
+        .sidebar
+        .direct_messages
+        .iter()
+        .find(|dm| dm.key == key)?
+        .clone();
+    let anchor = dm_menu_anchor(v, &key)?;
+    let tr = v.tr();
+    let dm_label = dm.label.clone();
+
+    let menu = col()
+        .key("dm-menu")
+        .role("menu")
+        .label(name_for(t!(tr, "dm_inbox.actions"), &dm_label))
+        .modal_tx(true, |s: &mut S, tx: &mut Tx| {
+            close_dm_menu(s.view_state_mut(), tx);
+        })
+        .key_layer(dm_menu_key::<S>)
+        .w(210.0)
+        .padding(6.0)
+        .gap(2.0)
+        .radius(8.0)
+        .fill(p.sidebar)
+        .border(1.0, p.hairline);
+
+    if let Some(last_id) = confirming_delete {
+        let prompt = t!(tr, "message.confirm_delete");
+        let confirm_label = t!(tr, "message.confirm");
+        let cancel_label = t!(tr, "message.cancel");
+        let prompt_el = text(prompt)
+            .key("dm-menu-delete-prompt")
+            .font(SMALL)
+            .color(p.text_muted)
+            .px(8.0)
+            .py(4.0);
+        let confirm_item = menu_text_item(
+            p,
+            DM_MENU_DELETE_CONFIRM,
+            confirm_label,
+            name_for(confirm_label, &dm_label),
+            p.danger,
+        )
+        .autofocus()
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            let v = s.view_state_mut();
+            close_dm_menu(v, tx);
+            v.push_action(UiAction::DeleteMessage(last_id));
+        });
+        let cancel_item = menu_text_item(
+            p,
+            DM_MENU_DELETE_CANCEL,
+            cancel_label,
+            name_for(cancel_label, &dm_label),
+            p.text,
+        )
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            s.view_state_mut().open_dm_menu(key.clone());
+            tx.focus_when_shown(DM_MENU_DELETE, tx.focus_visible());
+        });
+        return Some(
+            menu.child(prompt_el)
+                .child(confirm_item)
+                .child(cancel_item)
+                .anchored_fit(anchor, Side::Bottom, Align::Start, 4.0),
+        );
+    }
+
+    let pin_shown = if dm.pinned {
+        t!(tr, "dm_inbox.unpin")
+    } else {
+        t!(tr, "dm_inbox.pin")
+    };
+    let pin_key = key.clone();
+    let pin_item = menu_text_item(
+        p,
+        DM_MENU_PIN,
+        pin_shown,
+        name_for(pin_shown, &dm_label),
+        p.text,
+    )
+    .autofocus()
+    .on_press(move |s: &mut S, tx: &mut Tx| {
+        let v = s.view_state_mut();
+        close_dm_menu(v, tx);
+        v.push_action(UiAction::SetDmPinned {
+            conversation: pin_key.clone(),
+            pinned: !dm.pinned,
+        });
+    });
+
+    let read_item = (dm.unread > 0 || dm.max_message_id.0 > 0).then(|| {
+        let is_unread = dm.unread > 0;
+        let read_shown = if is_unread {
+            t!(tr, "sidebar.mark_read")
+        } else {
+            t!(tr, "dm_inbox.mark_unread")
+        };
+        let read_key = key.clone();
+        menu_text_item(
+            p,
+            DM_MENU_READ,
+            read_shown,
+            name_for(read_shown, &dm_label),
+            p.text,
+        )
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            let v = s.view_state_mut();
+            close_dm_menu(v, tx);
+            if is_unread {
+                v.push_action(UiAction::MarkConversationRead(read_key.clone()));
+            } else {
+                v.push_action(UiAction::MarkConversationUnread(read_key.clone()));
+            }
+        })
+    });
+
+    let mute_shown = if dm.muted {
+        t!(tr, "dm_inbox.unmute")
+    } else {
+        t!(tr, "dm_inbox.mute")
+    };
+    let mute_key = key.clone();
+    let mute_item = menu_text_item(
+        p,
+        DM_MENU_MUTE,
+        mute_shown,
+        name_for(mute_shown, &dm_label),
+        p.text,
+    )
+    .on_press(move |s: &mut S, tx: &mut Tx| {
+        let v = s.view_state_mut();
+        close_dm_menu(v, tx);
+        v.push_action(UiAction::SetDmMuted {
+            conversation: mute_key.clone(),
+            muted: !dm.muted,
+        });
+    });
+
+    let archive_shown = if dm.archived {
+        t!(tr, "dm_inbox.unarchive")
+    } else {
+        t!(tr, "dm_inbox.archive")
+    };
+    let archive_key = key.clone();
+    let archive_item = menu_text_item(
+        p,
+        DM_MENU_ARCHIVE,
+        archive_shown,
+        name_for(archive_shown, &dm_label),
+        p.text,
+    )
+    .on_press(move |s: &mut S, tx: &mut Tx| {
+        let v = s.view_state_mut();
+        close_dm_menu(v, tx);
+        v.push_action(UiAction::SetDmArchived {
+            conversation: archive_key.clone(),
+            archived: !dm.archived,
+        });
+    });
+
+    let delete_item = can_delete_latest(v, &dm).then(|| {
+        let delete_shown = t!(tr, "dm_inbox.delete_latest");
+        let delete_key = key.clone();
+        let target_id = dm.max_message_id;
+        menu_text_item(
+            p,
+            DM_MENU_DELETE,
+            delete_shown,
+            name_for(delete_shown, &dm_label),
+            p.danger,
+        )
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            s.view_state_mut()
+                .open_overlay(ActiveOverlay::DmMenu(crate::overlay::DmMenuState {
+                    conversation: delete_key.clone(),
+                    confirming_delete: Some(target_id),
+                }));
+            tx.focus_when_shown(DM_MENU_DELETE_CONFIRM, tx.focus_visible());
+        })
+    });
+
+    Some(
+        menu.child(pin_item)
+            .children(read_item)
+            .child(mute_item)
+            .child(archive_item)
+            .children(delete_item)
+            .anchored_fit(anchor, Side::Bottom, Align::Start, 4.0),
+    )
 }

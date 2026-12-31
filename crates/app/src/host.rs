@@ -50,8 +50,8 @@ pub use self::windows::{APP_TITLE, MAIN_WINDOW, WindowRequest, window_key};
 use self::windows::{SecondaryWindow, WindowState};
 use crate::accounts::{
     ACTIVE_CONVERSATION_KEY, AUTO_MARK_READ_KEY, AccountClient, AccountVault, CompletedLogin,
-    LoginSuccess, OpenedCachedAccount, ReadyCachedAccount, SavedAccountInput, VaultEvent,
-    prune_cache,
+    DM_INBOX_FLAGS_KEY, LoginSuccess, OpenedCachedAccount, ReadyCachedAccount, SavedAccountInput,
+    VaultEvent, prune_cache,
 };
 use crate::media::{MediaPipeline, RuneImageDecoder};
 use crate::sso_controller::{SchemeUpdate, SsoChecked, SsoController};
@@ -1110,6 +1110,15 @@ impl AppHost {
                 ModelInput::AutoMarkReadLoaded {
                     account: id.clone(),
                     enabled,
+                },
+            );
+        }
+        if let Some(flags) = saved.dm_inbox_flags {
+            reduce(
+                &mut self.app_state,
+                ModelInput::DmInboxFlagsLoaded {
+                    account: id.clone(),
+                    flags,
                 },
             );
         }
@@ -2497,6 +2506,18 @@ impl AppHost {
                         self.run_all_org_search(search, reread);
                     }
                 }
+                Effect::PersistDmInboxFlags { account, flags } => {
+                    match serde_json::to_string(&flags) {
+                        Ok(json) => {
+                            self.with_store(&account, "save DM inbox flags", |store| {
+                                store.set_sync_value(DM_INBOX_FLAGS_KEY, &json)
+                            });
+                        }
+                        Err(err) => {
+                            tracing::warn!(account = %account, error = %err, "could not serialize DM inbox flags");
+                        }
+                    }
+                }
                 Effect::PersistAutoMarkRead { account, enabled } => {
                     let value = if enabled { "1" } else { "0" };
                     self.with_store(&account, "save the auto-mark-read setting", |store| {
@@ -3273,6 +3294,7 @@ impl AppHost {
         if own.is_some() {
             self.request_focus(own.as_deref());
         }
+        let dm_inbox_flags = saved_input.dm_inbox_flags;
         let fx = reduce(
             &mut self.app_state,
             ModelInput::AccountSignedIn(AccountSignedIn {
@@ -3286,6 +3308,15 @@ impl AppHost {
                 saved_outbox: saved_input.outbox,
             }),
         );
+        if let Some(flags) = dm_inbox_flags {
+            reduce(
+                &mut self.app_state,
+                ModelInput::DmInboxFlagsLoaded {
+                    account: id.clone(),
+                    flags,
+                },
+            );
+        }
         self.save_realm_icon(&id);
         self.sso.on_login_finished();
         self.reset_login_form();

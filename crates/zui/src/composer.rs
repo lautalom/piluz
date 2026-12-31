@@ -13,7 +13,7 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
 use rune::{
-    Align, Color, Direction, El, FileDialogOptions, Key, KeyEvent, ScrollSpec, SurfaceFit,
+    Align, Color, Direction, El, FileDialogOptions, Key, KeyEvent, ScrollSpec, Side, SurfaceFit,
     TextEdit, Tx, col, el, row, text, text_input,
 };
 use zmodel::{
@@ -156,6 +156,9 @@ pub struct ComposerState {
     /// A failed edit, delete, or reaction, until dismissed.
     pub write_error: Option<String>,
     pub reminder_set_for: Option<i64>,
+    pub scheduled_set_for: Option<i64>,
+    /// Whether the active Draft currently has an in-flight `POST /scheduled_messages` request.
+    pub pending_schedule: bool,
     /// The file picker could not open.
     pub attach_error: Option<String>,
     /// The file picker is on screen, or about to be. Only one opens at a time.
@@ -196,6 +199,8 @@ impl fmt::Debug for ComposerState {
             )
             .field("has_write_error", &self.write_error.is_some())
             .field("reminder_set_for", &self.reminder_set_for)
+            .field("scheduled_set_for", &self.scheduled_set_for)
+            .field("pending_schedule", &self.pending_schedule)
             .field("file_dialog_open", &self.file_dialog_open)
             .field("autocomplete", &self.autocomplete)
             .field("sources", &self.sources)
@@ -532,6 +537,9 @@ impl PiluzViewState {
     /// one. A Draft it does not take comes back with the next `draft_revision`.
     pub fn submit_draft(&mut self) {
         self.collect_composer_edits();
+        if self.composer.pending_schedule {
+            return;
+        }
         let Some(key) = self.active_draft_key() else {
             return;
         };
@@ -747,6 +755,11 @@ impl PiluzViewState {
             c.write_error.clone_from(&acct.write_error);
         }
         c.reminder_set_for = acct.reminder_set_for;
+        c.scheduled_set_for = acct.scheduled_set_for;
+        c.pending_schedule = c
+            .mode
+            .as_ref()
+            .is_some_and(|mode| acct.pending_schedules.contains_key(&mode.draft_key()));
         let signature = sources_signature(acct, tr);
         if rebuild_sources || account_changed || c.sources_signature != signature {
             let sources = build_sources(acct, tr);
@@ -996,6 +1009,21 @@ pub(crate) fn reminder_banner<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
         banner(p, "reminder-set", "status", &message, false).child(
             small_button(p, "dismiss", dismiss, dismiss, false)
                 .on_press(push_action::<S>(UiAction::DismissReminderNotice)),
+        ),
+    )
+}
+
+pub(crate) fn scheduled_banner<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
+    let at = v.composer.scheduled_set_for?;
+    let tr = v.tr();
+    let now = v.timestamp_now_secs.unwrap_or_else(current_unix_secs);
+    let time = format_message_time(tr, at, now, v.timestamp_tz);
+    let dismiss = t!(tr, "composer.dismiss");
+    let message = t!(tr, "composer.scheduled_set", time = time);
+    Some(
+        banner(p, "scheduled-set", "status", &message, false).child(
+            small_button(p, "dismiss", dismiss, dismiss, false)
+                .on_press(push_action::<S>(UiAction::DismissScheduledNotice)),
         ),
     )
 }
@@ -1564,6 +1592,29 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .child(
             small_button(
                 p,
+                "composer-schedule",
+                t!(tr, "composer.schedule"),
+                t!(tr, "composer.schedule_label"),
+                false,
+            )
+            .checked(v.is_schedule_menu_open())
+            .on_press(|s: &mut S, tx: &mut Tx| {
+                let v = s.view_state_mut();
+                if v.composer.pending_schedule || v.composer.body.text.trim().is_empty() {
+                    return;
+                }
+                if v.is_schedule_menu_open() {
+                    v.close_overlay();
+                    focus_body(tx);
+                } else {
+                    v.open_overlay(crate::overlay::ActiveOverlay::ScheduleMenu);
+                    tx.focus_when_shown("remind-1-hour", tx.focus_visible());
+                }
+            }),
+        )
+        .child(
+            small_button(
+                p,
                 "send",
                 t!(tr, "composer.send"),
                 t!(tr, "composer.send"),
@@ -1584,10 +1635,96 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .pb(12.0)
         .gap(6.0)
         .children(banners::<S>(p, v))
+        .children(scheduled_banner::<S>(p, v))
         .children(autocomplete_popup::<S>(p, v))
         .children(topic_row)
         .child(body)
         .child(controls)
+}
+
+fn schedule_menu_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let v = s.view_state_mut();
+    if let Some(handled) = crate::shortcuts::handle_global_chord(v, ev, tx) {
+        return handled;
+    }
+    if ev.key == Key::Escape {
+        v.close_overlay();
+        tx.focus("composer-schedule", tx.focus_visible());
+        return true;
+    }
+    let Some(delta) = crate::menu::menu_step(ev) else {
+        return false;
+    };
+    let now = v.timestamp_now_secs.unwrap_or_else(current_unix_secs);
+    let keys: Vec<String> = crate::message_menu::reminder_times(now, v.timestamp_tz)
+        .into_iter()
+        .map(|(k, _)| k.to_owned())
+        .collect();
+    crate::menu::focus_step(tx, &keys, delta);
+    true
+}
+
+/// Popover menu anchored to the composer's Schedule button with preset delivery times.
+pub(crate) fn schedule_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
+    if !v.is_schedule_menu_open() {
+        return None;
+    }
+    let draft_key = v.active_draft_key()?;
+    let tr = v.tr();
+    let now = v.timestamp_now_secs.unwrap_or_else(current_unix_secs);
+    let tz = v.timestamp_tz;
+    let items: Vec<El> = crate::message_menu::reminder_times(now, tz)
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (item_key, time))| {
+            let at = time.at(now, tz);
+            let shown = match time {
+                crate::message_menu::ReminderTime::InHours(hours) => {
+                    t!(tr, "message.remind_hours", count = hours.unsigned_abs())
+                }
+                crate::message_menu::ReminderTime::Tomorrow => {
+                    let clock =
+                        tr.date_time(at.saturating_mul(1000), rune_i18n::DateSkeleton::Jm, tz);
+                    t!(tr, "message.remind_tomorrow", time = clock)
+                }
+                crate::message_menu::ReminderTime::NextMonday => {
+                    format_message_time(tr, at, now, tz)
+                }
+            };
+            let dk = draft_key.clone();
+            let item = crate::menu::menu_text_item(p, item_key, &shown, shown.clone(), p.text)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    let v = s.view_state_mut();
+                    v.close_overlay();
+                    v.collect_composer_edits();
+                    v.push_action(UiAction::ScheduleDraft {
+                        key: dk.clone(),
+                        deliver_at: at,
+                    });
+                    focus_body(tx);
+                });
+            if idx == 0 { item.autofocus() } else { item }
+        })
+        .collect();
+    Some(
+        col()
+            .key("schedule-menu")
+            .role("menu")
+            .label(t!(tr, "composer.schedule_label"))
+            .modal_tx(true, |s: &mut S, tx: &mut Tx| {
+                s.view_state_mut().close_overlay();
+                tx.focus("composer-schedule", tx.focus_visible());
+            })
+            .key_layer(schedule_menu_key::<S>)
+            .w(240.0)
+            .padding(6.0)
+            .gap(2.0)
+            .radius(8.0)
+            .fill(p.sidebar)
+            .border(1.0, p.hairline)
+            .children(items)
+            .anchored_fit("composer-schedule", Side::Top, Align::End, 4.0),
+    )
 }
 
 #[cfg(test)]
@@ -1626,5 +1763,33 @@ mod tests {
         assert_ne!(base, with_emoji);
         renamed_emoji.custom_emoji[0].name = "shipit2".to_owned();
         assert_ne!(with_emoji, sources_signature(&renamed_emoji, en));
+    }
+
+    #[test]
+    fn submit_draft_keeps_composer_text_while_schedule_is_pending() {
+        let mut app = crate::demo_app_state();
+        let Some(conv) = app.accounts[0].active_conversation.clone() else {
+            panic!("expected active conversation");
+        };
+        let key = DraftKey::Conversation(conv);
+        app.accounts[0]
+            .drafts
+            .insert(key.clone(), DraftText("scheduled text".to_owned()));
+        app.accounts[0]
+            .pending_schedules
+            .insert(key.clone(), "scheduled text".to_owned());
+
+        let mut view = PiluzViewState::default();
+        view.sync_from_app_state(&app);
+        assert!(view.composer.pending_schedule);
+        assert_eq!(view.composer.body.text, "scheduled text");
+
+        view.submit_draft();
+        assert_eq!(view.composer.body.text, "scheduled text");
+        assert!(
+            !crate::intent::test_support::ui_actions(&view)
+                .iter()
+                .any(|a| matches!(a, UiAction::SendDraft(_)))
+        );
     }
 }
