@@ -74,8 +74,16 @@ fn topic_list_key<S: HasViewState>(s: &S, i: usize) -> Cow<'_, str> {
     Cow::Owned(topic.map_or_else(|| format!("gone-{i}"), |t| topic_key(&t.topic)))
 }
 
-/// The Topic's name, which opens it. The press takes this button away, and focus would go on to the
-/// search field, where shortcuts are text.
+/// Opens a Topic and clears focus so single-key shortcuts work right away. The press removes the
+/// Topic's row, and otherwise focus would move on to the search field.
+fn open_topic<S: HasViewState>(key: ConversationKey) -> impl Fn(&mut S, &mut Tx) + 'static {
+    move |s: &mut S, tx: &mut Tx| {
+        go_to_conversation(s.view_state_mut(), key.clone());
+        tx.blur();
+    }
+}
+
+/// The Topic's name, which opens it.
 fn topic_header<S: HasViewState>(
     p: &Palette,
     v: &PiluzViewState,
@@ -94,10 +102,7 @@ fn topic_header<S: HasViewState>(
         .gap(8.0)
         .center_y()
         .hover(p.raised)
-        .on_press(move |s: &mut S, tx: &mut Tx| {
-            go_to_conversation(s.view_state_mut(), key.clone());
-            tx.blur();
-        })
+        .on_press(open_topic::<S>(key))
         .child(
             text(name.to_owned())
                 .key("name")
@@ -145,12 +150,14 @@ fn topic_row<S: HasViewState>(
         }
         (None, _) => note(t!(tr, "feed.empty")),
     };
+    let key = ConversationKey::channel_topic(id, t.topic.clone());
     col()
         .key(topic_key(&t.topic))
         .w_full()
         .pt(4.0)
         .pb(4.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
+        .on_background_press(open_topic::<S>(key))
         .child(topic_header::<S>(&p, v, id, t))
         .child(start)
 }
