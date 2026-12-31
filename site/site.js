@@ -453,6 +453,7 @@
       channels: demoRoot.querySelector('[data-demo-channels]'),
       people: demoRoot.querySelector('[data-demo-people]'),
       filter: demoRoot.querySelector('[data-demo-filter]'),
+      filterToggle: demoRoot.querySelector('[data-demo-filter-toggle]'),
       browse: demoRoot.querySelector('[data-demo-browse]'),
       title: demoRoot.querySelector('[data-demo-title]'),
       subtitle: demoRoot.querySelector('[data-demo-subtitle]'),
@@ -468,6 +469,7 @@
     const createInitialState = () => ({
       active: { kind: 'topic', channel: 'general', topic: 'Welcome' },
       filter: '',
+      filterOpen: false,
       nextMsgId: 200,
       channels: [
         {
@@ -478,6 +480,7 @@
           joined: true,
           muted: false,
           private: false,
+          collapsed: false,
           topics: [
             {
               name: 'Welcome',
@@ -786,9 +789,15 @@
         const matchingTopics = ch.topics.filter((t) => !q || chMatch || t.name.toLowerCase().includes(q));
         if (!chMatch && matchingTopics.length === 0) continue;
 
-        const chBtn = makeEl('button', `app-row app-row--channel${ch.muted ? ' is-muted' : ''}`);
+        const isCollapsed = q ? false : Boolean(ch.collapsed);
+        const chBtn = makeEl('button', `app-row app-row--channel${ch.muted ? ' is-muted' : ''}${isCollapsed ? ' is-collapsed' : ''}`);
         chBtn.type = 'button';
+        chBtn.setAttribute('aria-expanded', String(!isCollapsed));
         const chLabel = makeEl('span', 'app-row__label');
+        const chev = makeEl('span', 'app-chevron');
+        chev.setAttribute('aria-hidden', 'true');
+        chev.innerHTML = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M2.5 4.25 6 7.75l3.5-3.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+        chLabel.appendChild(chev);
         const dot = makeEl('span', 'app-dot');
         dot.style.background = ch.muted ? '#5b6270' : ch.color;
         chLabel.appendChild(dot);
@@ -797,10 +806,12 @@
         const chCount = totalChannelUnreads(ch);
         if (chCount > 0) chBtn.appendChild(makeEl('span', 'app-badge', String(chCount)));
         chBtn.addEventListener('click', () => {
-          if (ch.topics[0]) setActive({ kind: 'topic', channel: ch.id, topic: ch.topics[0].name });
+          ch.collapsed = !ch.collapsed;
+          renderSidebar();
         });
         els.channels.appendChild(chBtn);
 
+        if (isCollapsed) continue;
         for (const t of matchingTopics) {
           const isActive = state.active.kind === 'topic'
             && state.active.channel === ch.id
@@ -1099,6 +1110,21 @@
       renderSidebar();
     });
 
+    if (els.filterToggle) {
+      els.filterToggle.addEventListener('click', () => {
+        state.filterOpen = !state.filterOpen;
+        els.filter.hidden = !state.filterOpen;
+        els.filterToggle.setAttribute('aria-expanded', String(state.filterOpen));
+        if (state.filterOpen) {
+          els.filter.focus();
+        } else {
+          state.filter = '';
+          els.filter.value = '';
+          renderSidebar();
+        }
+      });
+    }
+
     els.browse.addEventListener('click', () => setActive({ kind: 'browse' }));
 
     els.markRead.addEventListener('click', () => {
@@ -1149,6 +1175,8 @@
       els.reset.addEventListener('click', () => {
         state = createInitialState();
         els.filter.value = '';
+        els.filter.hidden = true;
+        if (els.filterToggle) els.filterToggle.setAttribute('aria-expanded', 'false');
         els.input.value = '';
         render();
       });
