@@ -9,12 +9,13 @@ use rune_i18n::TimeZone;
 use zmodel::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionState, ConversationKey,
     DmPreview, DraftKey, MessageId, MessageView, OutboxError, OutboxState, PresenceStatus,
-    RedactedDraftKey, UiAction, UserId, VisibilityPolicy, WidgetView, dm_preview_snippet,
-    parse_search_query,
+    RedactedDraftKey, TopicStart, UiAction, UserId, VisibilityPolicy, WidgetView,
+    dm_preview_snippet, parse_search_query,
 };
 use zrender::{Block, Inline, RenderDoc};
 
 use crate::channel_browser::{BrowseChannelRow, project_channels};
+use crate::channel_view::topic_key;
 use crate::composer::{ComposerMode, ComposerState, EditBoxState, EmojiPickerState};
 use crate::dm_picker::DmPickerUser;
 use crate::emoji::EmojiEntry;
@@ -78,6 +79,11 @@ pub trait HasViewState: 'static {
     /// again because its message came on screen. Scrolling alone runs no poll, so a host should
     /// request [`PiluzViewState::referenced_media_urls`] soon after.
     fn on_media_needed(&mut self) {}
+
+    /// Called from the view of a Channel when Topics came on screen that lack their first message.
+    /// Scrolling alone runs no poll, so a host should soon pass
+    /// [`PiluzViewState::topic_starts_wanted`] to the model.
+    fn on_topics_shown(&mut self) {}
 }
 
 impl HasViewState for PiluzViewState {
@@ -107,6 +113,31 @@ pub struct TopicRow {
     pub muted: bool,
     pub active: bool,
     pub has_unsent: bool,
+}
+
+/// What the view of a Channel shows under a Topic's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowStart {
+    /// The first message is not here yet.
+    Unknown,
+    /// The first message, by index into [`ConversationView::messages`].
+    Message(usize),
+    /// The Topic has no messages.
+    Empty,
+    /// The first message could not be loaded.
+    Failed,
+}
+
+/// A Topic in the view of its Channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelTopicRow {
+    pub topic: String,
+    /// 0 in a muted Topic.
+    pub unread: usize,
+    pub muted: bool,
+    pub start: RowStart,
+    /// The first message has to be fetched once the Topic is on screen.
+    pub needs_start: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -510,6 +541,16 @@ impl OutboxRow {
     }
 }
 
+impl ChannelTopicRow {
+    /// The index of the first message in [`ConversationView::messages`].
+    fn message(&self) -> Option<usize> {
+        match self.start {
+            RowStart::Message(at) => Some(at),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Debug for OutboxRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OutboxRow")
@@ -526,13 +567,19 @@ impl fmt::Debug for OutboxRow {
 pub struct ConversationView {
     pub key: Option<ConversationKey>,
     pub title: String,
+    /// In the view of a Channel, the first messages of its Topics that are loaded, in the order of
+    /// `topics`.
     pub messages: Vec<MessageRow>,
+    /// The Topics of the Channel whose view is open, the one with the newest message first.
+    pub topics: Vec<ChannelTopicRow>,
+    /// The Topic list of that Channel is loaded, so without `topics` it has none.
+    pub topics_known: bool,
     /// The messages on their way, shown after `messages`. Empty while the newest messages are not
     /// in the list.
     pub outbox: Vec<OutboxRow>,
     /// "Iago is typing…" and similar, or `None` when nobody else is typing here.
     pub typing_label: Option<String>,
-    /// Unread messages in the open Conversation; 0 in the virtual views.
+    /// Unread messages in the open Conversation or Channel; 0 in the other views.
     pub unread: usize,
     /// The open Channel Topic is muted, by its own policy or its Channel's.
     pub topic_muted: bool,
@@ -1224,6 +1271,8 @@ pub struct PiluzViewState {
     /// The message list's last visible rows and the `messages_version` they were measured at,
     /// replayed when auto-mark-read turns on without a scroll.
     last_visible_rows: Option<(u64, VisibleRows)>,
+    /// The rows of `conversation.topics` on screen in the view of a Channel.
+    pub(crate) visible_topics: Option<VisibleRows>,
     /// The messages in `last_visible_rows` are in other rows since the last sync, and the list has
     /// not been drawn with them yet.
     visible_rows_moved: bool,
@@ -1307,6 +1356,7 @@ impl Default for PiluzViewState {
             pending_seen_messages: Vec::new(),
             widget_drafts: BTreeMap::new(),
             last_visible_rows: None,
+            visible_topics: None,
             visible_rows_moved: false,
             reading_place: ReadingPlace::Unknown,
             tr_cached: Tr::new(DEFAULT_LOCALE),
@@ -1346,6 +1396,7 @@ impl fmt::Debug for DebugActiveView<'_> {
                 .field("query_len", &query.len())
                 .finish(),
             ActiveView::CombinedFeed => f.write_str("CombinedFeed"),
+            ActiveView::Channel(id) => f.debug_tuple("Channel").field(id).finish(),
             ActiveView::Unread => f.write_str("Unread"),
             ActiveView::Drafts => f.write_str("Drafts"),
             ActiveView::Starred => f.write_str("Starred"),
@@ -1856,6 +1907,7 @@ impl PiluzViewState {
         if view_changed
             || conversation.has_older != self.conversation.has_older
             || conversation.messages != self.conversation.messages
+            || conversation.topics != self.conversation.topics
             || conversation.outbox != self.conversation.outbox
         {
             self.messages_version = self.messages_version.wrapping_add(1);
@@ -1871,6 +1923,19 @@ impl PiluzViewState {
             self.confirm_delete = None;
             self.selected_message_index = None;
             self.forget_visible_rows();
+            // Going back from a Topic to its Channel ends up at that Topic.
+            if let (
+                Some(ActiveView::Channel(channel)),
+                Some(ConversationKey::ChannelTopic { channel_id, topic }),
+            ) = (&active_view, &self.conversation.key)
+                && channel == channel_id
+                && conversation
+                    .topics
+                    .iter()
+                    .any(|t| topic_key(&t.topic) == topic_key(topic))
+            {
+                self.frame_commands.reveal_row = Some(topic_key(topic));
+            }
         } else if let Some(i) = self.selected_message_index {
             // The selection follows its message.
             let selected = self.conversation.messages.get(i).map(MessageRow::identity);
@@ -2027,6 +2092,7 @@ impl PiluzViewState {
     /// Forgets where the message list was scrolled to, for a list that shows something else.
     fn forget_visible_rows(&mut self) {
         self.last_visible_rows = None;
+        self.visible_topics = None;
         self.visible_rows_moved = false;
         self.frame_commands.scroll_anchor = None;
         self.frame_commands.reveal_row = None;
@@ -2143,7 +2209,7 @@ impl PiluzViewState {
         )
     }
 
-    /// Whether the main pane has no reply composer: the Unread view, the Inbox with no Direct
+    /// Whether the main pane has no reply composer: the view of a Channel, the Unread view, the Inbox with no Direct
     /// Message open, and the read-only feeds, unless the user started a new Topic from the
     /// sidebar.
     pub fn hides_composer(&self) -> bool {
@@ -2153,7 +2219,8 @@ impl PiluzViewState {
         matches!(
             self.active_view,
             Some(
-                ActiveView::Unread
+                ActiveView::Channel(_)
+                    | ActiveView::Unread
                     | ActiveView::Drafts
                     | ActiveView::Inbox { selected: None }
                     | ActiveView::Starred
@@ -2177,6 +2244,16 @@ impl PiluzViewState {
     }
 
     fn messages_in_full_view(&self) -> Option<(usize, usize)> {
+        if let Some(rows) = &self.visible_topics {
+            let mut shown = self
+                .conversation
+                .topics
+                .get(rows.fully_visible.clone())?
+                .iter()
+                .filter_map(ChannelTopicRow::message);
+            let first = shown.next()?;
+            return Some((first, shown.next_back().unwrap_or(first)));
+        }
         let (_, rows) = self.last_visible_rows.as_ref()?;
         let load_older_rows = 1;
         let first = rows.fully_visible.start.max(load_older_rows) - load_older_rows;
@@ -2210,7 +2287,8 @@ impl PiluzViewState {
             return RowsNoted::default();
         }
         let seen_queued = self.queue_visible_rows(&rows);
-        let media_needed = self.note_media_on_screen(&rows);
+        let on_screen = rows.overlapping.clone().filter_map(|i| i.checked_sub(1));
+        let media_needed = self.note_media_on_screen(on_screen.collect());
         self.reading_place = self.place_of(&rows);
         self.last_visible_rows = Some((self.messages_version, rows));
         self.visible_rows_moved = false;
@@ -2218,6 +2296,17 @@ impl PiluzViewState {
             seen_queued,
             media_needed,
         }
+    }
+
+    /// Records the Topics on screen in the view of a Channel. The messages under them do not count
+    /// as read: a long one is cut, and the Topic goes on after it. Returns what
+    /// [`Self::note_media_on_screen`] does.
+    pub(crate) fn note_visible_topics(&mut self, rows: VisibleRows) -> bool {
+        let topics = &self.conversation.topics;
+        let shown = topics.get(rows.overlapping.clone()).unwrap_or_default();
+        let messages = shown.iter().filter_map(ChannelTopicRow::message).collect();
+        self.visible_topics = Some(rows);
+        self.note_media_on_screen(messages)
     }
 
     fn place_of(&self, rows: &VisibleRows) -> ReadingPlace {
@@ -2687,13 +2776,12 @@ impl PiluzViewState {
         self.media.clear()
     }
 
-    /// Marks the images of the messages in `rows` as used now. Returns whether one dropped for
+    /// Marks the images of the `messages` on screen, by index, as used now. Returns whether one dropped for
     /// the cap is asked for again that the last rows did not ask for.
-    fn note_media_on_screen(&mut self, rows: &VisibleRows) -> bool {
-        let urls: BTreeSet<String> = rows
-            .overlapping
-            .clone()
-            .filter_map(|i| self.conversation.messages.get(i.checked_sub(1)?))
+    fn note_media_on_screen(&mut self, messages: Vec<usize>) -> bool {
+        let urls: BTreeSet<String> = messages
+            .into_iter()
+            .filter_map(|i| self.conversation.messages.get(i))
             .flat_map(|m| message_media_slots(m).into_iter().map(|(url, _)| url))
             .collect();
         let chrome = self.media_outside_messages();
@@ -3080,12 +3168,59 @@ pub(crate) fn view_title(tr: Tr, view: &ActiveView) -> &'static str {
         ActiveView::Search { .. } | ActiveView::AllOrganizationsSearch { .. } => {
             t!(tr, "view.search_title")
         }
-        ActiveView::Conversation(_) => "",
+        // Named after the Channel, by [`ConversationView::title`].
+        ActiveView::Conversation(_) | ActiveView::Channel(_) => "",
     }
+}
+
+/// The view of `channel`: its Topics with the first messages that are loaded.
+fn project_channel(acct: &AccountState, tr: Tr, channel: ChannelId) -> ConversationView {
+    let mut view = ConversationView {
+        title: channel_label(acct, tr, channel),
+        unread: acct.unread.channel_unread_count(channel),
+        channel_muted: acct.channels.get(&channel).is_some_and(|c| c.muted),
+        ..ConversationView::default()
+    };
+    let Some(topics) = acct
+        .topics
+        .get(&channel)
+        .filter(|_| acct.channels.get(&channel).is_some_and(|c| c.subscribed))
+    else {
+        return view;
+    };
+    view.topics_known = true;
+    for topic in topics {
+        let muted = acct.unread.is_topic_muted(channel, &topic.name);
+        let start = match acct.topic_starts.get(channel, &topic.name) {
+            TopicStart::Message(message) => {
+                view.messages.push(project_message(acct, tr, message));
+                RowStart::Message(view.messages.len() - 1)
+            }
+            TopicStart::Empty => RowStart::Empty,
+            TopicStart::Failed => {
+                view.load_failed = true;
+                RowStart::Failed
+            }
+            TopicStart::Unknown => RowStart::Unknown,
+        };
+        view.topics.push(ChannelTopicRow {
+            topic: topic.name.clone(),
+            unread: if muted {
+                0
+            } else {
+                acct.unread.topic_unread_count(channel, &topic.name)
+            },
+            muted,
+            start,
+            needs_start: acct.topic_starts.needs_fetch(channel, &topic.name),
+        });
+    }
+    view
 }
 
 fn project_conversation(app: &AppState, acct: &AccountState, tr: Tr) -> ConversationView {
     match &acct.active_view {
+        Some(ActiveView::Channel(channel)) => return project_channel(acct, tr, *channel),
         Some(
             view @ (ActiveView::Unread | ActiveView::Drafts | ActiveView::Inbox { selected: None }),
         ) => {
@@ -3148,6 +3283,8 @@ fn project_conversation(app: &AppState, acct: &AccountState, tr: Tr) -> Conversa
             .iter()
             .map(|m| project_message(acct, tr, m))
             .collect(),
+        topics: Vec::new(),
+        topics_known: false,
         outbox: project_outbox(acct, tr),
         typing_label,
         unread,
@@ -3447,7 +3584,7 @@ mod tests {
             view.insert_media(url.clone(), square(80), 0);
         }
         for i in 1..=11 {
-            view.note_media_on_screen(&showing(i));
+            view.note_media_on_screen(vec![i - 1]);
             view.insert_media(format!("u{i}"), square(1280), 0);
         }
         assert!(view.media_bytes() <= MEDIA_BYTE_CAP);
@@ -3459,7 +3596,7 @@ mod tests {
         // An avatar that was dropped all the same is decoded again before a photo is.
         let chrome = view.media_outside_messages();
         view.media.enforce_cap(&chrome, 0);
-        view.note_media_on_screen(&showing(1));
+        view.note_media_on_screen(vec![0]);
         let wanted = view.referenced_media_urls();
         for url in avatars.iter().chain([&"u1".to_owned()]) {
             assert!(wanted.contains(url), "{url} in {wanted:?}");

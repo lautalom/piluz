@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use zmodel::{AccountId, ActiveView, ConversationKey, MessageId};
+use zmodel::{AccountId, ActiveView, ChannelId, ConversationKey, MessageId};
 pub use zmodel::{UpdateFrequency, UpdateMode, UserPreferences};
 
 use crate::{StoreError, private};
@@ -19,6 +19,8 @@ pub enum SavedView {
     Unread,
     Starred,
     Mentions,
+    /// Newer than 0.12.2, which reads a place with it as no place at all.
+    Channel(ChannelId),
 }
 
 impl SavedView {
@@ -34,6 +36,7 @@ impl SavedView {
             ActiveView::Unread => Self::Unread,
             ActiveView::Starred => Self::Starred,
             ActiveView::Mentions => Self::Mentions,
+            ActiveView::Channel(id) => Self::Channel(*id),
             ActiveView::Drafts
             | ActiveView::Search { .. }
             | ActiveView::AllOrganizationsSearch { .. } => return None,
@@ -50,6 +53,7 @@ impl From<SavedView> for ActiveView {
             SavedView::Unread => Self::Unread,
             SavedView::Starred => Self::Starred,
             SavedView::Mentions => Self::Mentions,
+            SavedView::Channel(id) => Self::Channel(id),
         }
     }
 }
@@ -606,6 +610,7 @@ mod tests {
             ActiveView::Unread,
             ActiveView::Starred,
             ActiveView::Mentions,
+            ActiveView::Channel(ChannelId(9)),
         ] {
             let saved = SavedView::of(&view).ok_or("not saved")?;
             let json = serde_json::to_string(&place(saved))?;

@@ -12,6 +12,7 @@ use zmodel::{ActiveView, ConversationKey, UiAction};
 
 use crate::channel_browser::channel_browser;
 use crate::channel_list::{channel_menu, channels_section};
+use crate::channel_view::{back_to_channel, channel_view, cut_start};
 use crate::composer::{self, ComposerMode, action_button, focus_body};
 use crate::dm_inbox::{dm_inbox, header_button, person_name, presence_dot, with_presence};
 use crate::dm_picker;
@@ -32,7 +33,7 @@ use crate::shortcuts;
 use crate::state::{
     HasViewState, MESSAGE_LIST, MessageRow, OrgRailItem, OutboxRow, OutboxStatus, PersonRow,
     PiluzViewState, ReactionPill, SIDEBAR_PEOPLE_PREVIEW, UpdateInstall, UpdateNotice,
-    UpdateProgress, UpdateStep, view_title,
+    UpdateProgress, UpdateStep, display_topic, view_title,
 };
 use crate::theme::{
     self, BODY, COMPACT_HEADER, HEADER_HEIGHT, HEADING, NARROW_WINDOW, Palette, SECTION,
@@ -1058,7 +1059,7 @@ fn new_messages_divider(p: &Palette, tr: Tr) -> El {
         .child(line("after"))
 }
 
-fn message_row<S: HasViewState>(
+pub(crate) fn message_row<S: HasViewState>(
     p: &Palette,
     v: &PiluzViewState,
     m: &MessageRow,
@@ -1114,6 +1115,8 @@ fn message_row<S: HasViewState>(
     let editing = v.edit_box.message_id.is_some_and(|id| m.is_own(id));
     let body = if editing {
         edit_area::<S>(p, v, surface)
+    } else if v.open_channel_view().is_some() {
+        cut_start(render_doc::<S>(v, p, m))
     } else {
         render_doc::<S>(v, p, m)
     };
@@ -1493,10 +1496,14 @@ fn note_visible_rows<S: HasViewState>(s: &mut S, rows: VisibleRows) -> bool {
     false
 }
 
-pub(crate) fn message_list<S: HasViewState>(v: &PiluzViewState, touch: bool) -> El {
-    // One clock reading for the whole list, so its rows agree on what "today" is.
+/// One clock reading for a whole list, so its rows agree on what "today" is.
+fn list_time(v: &PiluzViewState) -> LocalTime {
     let now_secs = v.timestamp_now_secs.unwrap_or_else(current_unix_secs);
-    let now = civil_time(now_secs.saturating_mul(1000), v.timestamp_tz);
+    civil_time(now_secs.saturating_mul(1000), v.timestamp_tz)
+}
+
+pub(crate) fn message_list<S: HasViewState>(v: &PiluzViewState, touch: bool) -> El {
+    let now = list_time(v);
     let list = col()
         .key(MESSAGE_LIST)
         .role("log")
@@ -1531,6 +1538,63 @@ pub(crate) fn message_list<S: HasViewState>(v: &PiluzViewState, touch: bool) -> 
         .child(list)
 }
 
+/// The title of the pane. In a Topic, the Channel's name in it goes to the Channel.
+fn pane_title<S: HasViewState>(p: &Palette, v: &PiluzViewState, title: String) -> El {
+    let line = |shown: String| {
+        text(shown)
+            .key("title")
+            .font(HEADING)
+            .color(p.text)
+            .dir(Direction::Auto)
+            .truncate()
+    };
+    let Some(ConversationKey::ChannelTopic { channel_id, topic }) = &v.conversation.key else {
+        return line(title);
+    };
+    let Some(name) = v.channel_name(*channel_id) else {
+        return line(title);
+    };
+    let hashed = format!("#{name}");
+    let help = t!(v.tr(), "channel.show_topics");
+    row()
+        .key("crumbs")
+        .w_full()
+        .center_y()
+        .child(
+            row()
+                .key("open-channel")
+                .role("link")
+                .label(hashed.clone())
+                .help(help)
+                .h(24.0)
+                .min_w(24.0)
+                .max_w_frac(0.5)
+                .shrink()
+                // The text lines up with where it is without the room for its hover.
+                .ml(-6.0)
+                .px(6.0)
+                .center_y()
+                .radius(6.0)
+                .hover(p.raised)
+                .on_press(back_to_channel::<S>(*channel_id))
+                .child(
+                    text(hashed)
+                        .key("name")
+                        .font(HEADING)
+                        .color(p.accent)
+                        .dir(Direction::Auto)
+                        .min_w(0.0)
+                        .truncate()
+                        .a11y_hidden(),
+                ),
+        )
+        .child(
+            line(format!("› {}", display_topic(v.tr(), topic)))
+                .grow(1.0)
+                .min_w(0.0),
+        )
+}
+
 /// The pane's title and controls. In a `compact` pane the search field has a line of its own.
 fn conversation_header<S: HasViewState>(
     p: &Palette,
@@ -1545,6 +1609,23 @@ fn conversation_header<S: HasViewState>(
         let shown = t!(tr, "sidebar.mark_read");
         header_button(p, "mark-read", shown, &name_for(shown, &conv.title))
             .on_press(push_action::<S>(UiAction::MarkConversationRead(key)))
+    });
+    let open_channel = v
+        .open_channel_view()
+        .filter(|id| v.channel_name(*id).is_some());
+    let mark_read = mark_read.or_else(|| {
+        let id = open_channel.filter(|_| conv.unread > 0)?;
+        let shown = t!(tr, "sidebar.mark_read");
+        let button = header_button(p, "mark-read", shown, &name_for(shown, &conv.title));
+        Some(button.on_press(push_action::<S>(UiAction::MarkChannelRead(id))))
+    });
+    let new_topic = open_channel.map(|_| {
+        let shown = t!(tr, "sidebar.new_topic");
+        header_button(p, "new-topic-here", shown, &name_for(shown, &conv.title)).on_press(
+            |s: &mut S, tx: &mut Tx| {
+                shortcuts::new_topic(s.view_state_mut(), tx);
+            },
+        )
     });
     let mute = shortcuts::topic_mute_action(v).map(|action| {
         let shown = if conv.topic_muted {
@@ -1572,15 +1653,9 @@ fn conversation_header<S: HasViewState>(
                 .label(title.clone())
                 .grow(1.0)
                 .min_w(if compact { 96.0 } else { 160.0 })
-                .child(
-                    text(title)
-                        .key("title")
-                        .font(HEADING)
-                        .color(p.text)
-                        .dir(Direction::Auto)
-                        .truncate(),
-                ),
+                .child(pane_title::<S>(p, v, title)),
         )
+        .children(new_topic)
         .children(mark_read)
         .children(mute);
     let header = if compact {
@@ -1665,6 +1740,7 @@ fn conversation<S: HasViewState>(
 ) -> El {
     let conv = &v.conversation;
     let body = match &v.active_view {
+        Some(ActiveView::Channel(id)) => channel_view::<S>(p, v, *id, list_time(v), touch),
         Some(ActiveView::Unread) => unread_view::<S>(p, v),
         Some(ActiveView::Drafts) => drafts_view::<S>(p, v),
         _ if v.is_feed_view() && conv.messages.is_empty() => feed_empty(p, v),
@@ -1703,7 +1779,7 @@ fn conversation<S: HasViewState>(
 fn conv_label(v: &PiluzViewState) -> String {
     let tr = v.tr();
     match (&v.active_view, &v.conversation.key) {
-        (_, Some(_)) => v.conversation.title.clone(),
+        (_, Some(_)) | (Some(ActiveView::Channel(_)), None) => v.conversation.title.clone(),
         (Some(view), None) => view_title(tr, view).to_owned(),
         (None, None) => t!(tr, "header.no_conversation").to_owned(),
     }

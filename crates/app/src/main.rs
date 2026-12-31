@@ -359,6 +359,12 @@ fn main() {
                 zui::PiluzViewState::demo_channels(),
             );
         }),
+        ("channel", |h| {
+            h.load_demo_scene(
+                Some(zui::demo_channel_view_app_state()),
+                zui::PiluzViewState::demo_channel_view(),
+            );
+        }),
         ("channel-browser", |h| {
             h.load_demo_scene(
                 Some(zui::demo_channels_app_state()),
@@ -1164,6 +1170,93 @@ mod tests {
                     if topic == "launch"
             ));
         }
+        Ok(())
+    }
+
+    /// The Channel's name in the sidebar opens its Topics, each with its first message, and the name
+    /// over an open Topic goes back there.
+    #[test]
+    fn a_channel_name_shows_its_topics_with_their_first_messages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const TOPICS: usize = 30;
+        let rt = tokio::runtime::Runtime::new()?;
+        let data = tempfile::tempdir()?;
+        let mut config = MockConfig::new(FEATURE_LEVEL_13_5);
+        config.poll_wait = Duration::from_millis(500);
+        let (email, api_key) = (config.username.clone(), config.api_key.clone());
+        let server = rt.block_on(MockServer::spawn(config))?;
+        for n in 0..TOPICS {
+            for text in ["opening", "answer"] {
+                let html = format!("<p>{text} {n}</p>");
+                server.post_as(11, "Mock Friend", 5, &format!("topic {n}"), &html, &[]);
+            }
+        }
+        let mut ui = window(data.path());
+        submit_login(&mut ui, server.url().as_str(), email, api_key);
+        let name = "channel-5/header/open";
+        wait_for(&mut ui, "sign-in", |ui| {
+            let account = ui.state.app_state.active();
+            account.is_some_and(|a| a.connection == ConnectionState::Connected)
+                && ui.find(name).is_some()
+        });
+
+        let drawn = |ui: &Window, text: &str| {
+            let row = "/topic-rows/";
+            let mut all = ui.elements().into_iter();
+            all.any(|e| e.path.contains(row) && e.text.as_deref() == Some(text))
+        };
+        ui.settle_all();
+        ui.click(name);
+        let newest = format!("opening {}", TOPICS - 1);
+        wait_for(&mut ui, "the first messages", |ui| drawn(ui, &newest));
+        assert!(!drawn(&ui, &format!("answer {}", TOPICS - 1)));
+        let loaded = |ui: &Window| ui.state.view.conversation.messages.len();
+        assert!(loaded(&ui) < TOPICS, "only those near the screen");
+
+        // Scrolling brings the others.
+        let (x, y) = ui.find(zui::MESSAGE_LIST).ok_or("no list")?;
+        ui.pointer_move(x, y);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        // Rows grow when their message arrives, which moves the ones below.
+        let at_the_end = |ui: &Window| {
+            let list = ui
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(zui::MESSAGE_LIST));
+            let last = ui
+                .elements()
+                .into_iter()
+                .find(|e| e.path.ends_with("topic-topic 0/open-topic"));
+            let in_view = list.zip(last).is_some_and(|(list, last)| {
+                last.rect[1] + last.rect[3] <= list.rect[1] + list.rect[3]
+            });
+            in_view && drawn(ui, "opening 0") && !drawn(ui, "Loading...")
+        };
+        while !at_the_end(&ui) {
+            assert!(Instant::now() < deadline, "the oldest topic: timed out");
+            ui.wheel(x, y, -200.0);
+            turn(&mut ui);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Neither of its messages was read there: a long first one is cut.
+        let unread = |ui: &Window| {
+            let account = ui.state.app_state.active();
+            account.map(|a| a.unread.channel_unread_count(zmodel::ChannelId(5)))
+        };
+        assert!(unread(&ui) >= Some(2 * TOPICS));
+        ui.settle_all();
+        ui.click("topic-topic 0/open-topic");
+        let crumb = "heading/crumbs/open-channel";
+        wait_for(&mut ui, "the topic", |ui| ui.find(crumb).is_some());
+        let typing = |ui: &Window| ui.elements().iter().any(|e| e.focused);
+        assert!(!typing(&ui), "keys are shortcuts, not a search");
+        ui.settle_all();
+        ui.click(crumb);
+        wait_for(&mut ui, "the channel again", |ui| drawn(ui, "opening 0"));
+        assert!(!typing(&ui), "keys are shortcuts, not a search");
+        let view = &ui.state.view.active_view;
+        assert_eq!(view, &Some(ActiveView::Channel(zmodel::ChannelId(5))));
         Ok(())
     }
 

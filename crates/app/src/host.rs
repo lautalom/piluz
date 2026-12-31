@@ -331,6 +331,11 @@ impl HasViewState for AppHost {
         self.media.mark_dirty();
         wake(&self.waker);
     }
+
+    /// The next poll asks for the first messages. This runs after the round's poll as well.
+    fn on_topics_shown(&mut self) {
+        wake(&self.waker);
+    }
 }
 
 fn wake(waker: &Option<Waker>) {
@@ -1474,6 +1479,11 @@ impl AppHost {
             self.sync_windows();
         }
         changed |= previews_loaded;
+        self.for_each_window(|host| {
+            if let Some(action) = host.view.topic_starts_wanted() {
+                host.reduce_and_run(ModelInput::Ui(action));
+            }
+        });
         changed |= self.continue_restore();
         let recheck_seen = std::mem::take(&mut self.recheck_seen);
         let mut has_math = false;
@@ -2110,6 +2120,14 @@ impl AppHost {
             }
             AccountResponse::FeedFailed { ref error, .. } => {
                 tracing::debug!(account = %id, error = %error, "feed fetch failed");
+                self.reduce_and_run(ModelInput::Response {
+                    account: id,
+                    response,
+                });
+                true
+            }
+            AccountResponse::TopicStartFailed { ref error, .. } => {
+                tracing::debug!(account = %id, error = %error, "first message of a topic failed");
                 self.reduce_and_run(ModelInput::Response {
                     account: id,
                     response,

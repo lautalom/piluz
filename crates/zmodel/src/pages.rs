@@ -40,6 +40,8 @@ enum Target {
     /// The results of an all-Organizations search, by the Account that shows it and its
     /// `all_org_generation`.
     AllOrgSearch(AccountId, u64),
+    /// The first message of a Topic.
+    TopicStart(ChannelId, String),
 }
 
 /// A change to messages, taken from an event. `Debug` prints IDs only.
@@ -140,6 +142,10 @@ impl PageFetches {
         self.begin(Target::AllOrgSearch(viewer.clone(), generation));
     }
 
+    pub fn begin_topic_start(&mut self, channel: ChannelId, topic: &str) {
+        self.begin(Target::TopicStart(channel, topic.to_owned()));
+    }
+
     fn begin(&mut self, target: Target) {
         let next = self.first + self.changes.len() as u64;
         self.in_flight.push((target, next));
@@ -186,6 +192,14 @@ impl PageFetches {
 
     pub fn fail_all_org_search(&mut self, viewer: &AccountId, generation: u64) {
         self.forget_last(&Target::AllOrgSearch(viewer.clone(), generation));
+    }
+
+    pub fn finish_topic_start(&mut self, channel: ChannelId, topic: &str) -> Vec<LiveChange> {
+        self.finish(&Target::TopicStart(channel, topic.to_owned()))
+    }
+
+    pub fn fail_topic_start(&mut self, channel: ChannelId, topic: &str) {
+        self.forget_last(&Target::TopicStart(channel, topic.to_owned()));
     }
 
     /// Ends the failed fetch of the newest Direct Messages.
