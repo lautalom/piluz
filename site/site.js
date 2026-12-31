@@ -444,4 +444,730 @@
       });
     }
   }
+
+  /* Interactive Piluz demo */
+  const demoRoot = document.querySelector('[data-demo]');
+  if (demoRoot) {
+    const els = {
+      views: demoRoot.querySelector('[data-demo-views]'),
+      channels: demoRoot.querySelector('[data-demo-channels]'),
+      people: demoRoot.querySelector('[data-demo-people]'),
+      filter: demoRoot.querySelector('[data-demo-filter]'),
+      browse: demoRoot.querySelector('[data-demo-browse]'),
+      title: demoRoot.querySelector('[data-demo-title]'),
+      subtitle: demoRoot.querySelector('[data-demo-subtitle]'),
+      body: demoRoot.querySelector('[data-demo-body]'),
+      composer: demoRoot.querySelector('[data-demo-composer]'),
+      input: demoRoot.querySelector('[data-demo-input]'),
+      markRead: demoRoot.querySelector('[data-demo-mark-read]'),
+      muteTopic: demoRoot.querySelector('[data-demo-mute-topic]'),
+      reset: document.querySelector('[data-demo-reset]'),
+      toggles: demoRoot.querySelectorAll('[data-demo-sidebar-toggle]'),
+    };
+
+    const createInitialState = () => ({
+      active: { kind: 'topic', channel: 'general', topic: 'Welcome' },
+      filter: '',
+      nextMsgId: 200,
+      channels: [
+        {
+          id: 'general',
+          name: 'general',
+          desc: 'Release coordination, build checks, and daily updates.',
+          color: '#38d9a9',
+          joined: true,
+          muted: false,
+          private: false,
+          topics: [
+            {
+              name: 'Welcome',
+              unread: 0,
+              muted: false,
+              messages: [
+                {
+                  id: 1,
+                  author: 'Ada Lovelace',
+                  time: '10:16 AM',
+                  body: '/todo Release checklist',
+                  todo: {
+                    title: 'Release checklist',
+                    items: [
+                      { text: 'Ship read-only UI', desc: 'Rune views for every block', done: true },
+                      { text: 'Wire app to zsync', desc: '', done: false },
+                      { text: 'Write release notes', desc: 'Mention the offline cache', done: false },
+                    ],
+                  },
+                  reactions: [
+                    { emoji: '🎉', count: 2, reacted: false },
+                    { emoji: ':zulip:', count: 1, reacted: false },
+                  ],
+                },
+                {
+                  id: 2,
+                  author: 'Cordelia Lear',
+                  time: '10:20 AM (edited)',
+                  body: 'Live updates are in. Reactions and typing show up without a reload.',
+                  reactions: [
+                    { emoji: ':shipit:', count: 1, reacted: false },
+                    { emoji: '🎉', count: 1, reacted: false },
+                    { emoji: '👍', count: 3, reacted: true },
+                  ],
+                },
+                {
+                  id: 3,
+                  author: 'Cordelia Lear',
+                  time: '10:40 AM',
+                  body: 'Budget check for the offsite:',
+                  math: '∑ (i=1..3) cᵢ ≤ 4200',
+                  reactions: [],
+                },
+              ],
+            },
+            {
+              name: 'getting started',
+              unread: 2,
+              muted: false,
+              messages: [
+                {
+                  id: 4,
+                  author: 'Iago',
+                  time: '9:12 AM',
+                  body: 'Welcome to the Piluz demo workspace. Click around topics, toggle reactions, or post a message below.',
+                  reactions: [{ emoji: '👋', count: 3, reacted: false }],
+                },
+                {
+                  id: 5,
+                  author: 'Zoe Quinn',
+                  time: '9:18 AM',
+                  body: 'Messages stay cached locally in SQLite so switching topics feels instant.',
+                  reactions: [],
+                },
+              ],
+            },
+            {
+              name: 'lunch',
+              unread: 0,
+              muted: false,
+              messages: [
+                {
+                  id: 6,
+                  author: 'Cordelia Lear',
+                  time: '11:55 AM',
+                  body: 'Ramen at 12:30? Reply if you want to join.',
+                  reactions: [{ emoji: '🍜', count: 2, reacted: false }],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          id: 'design',
+          name: 'design',
+          desc: 'Interface layout, typography, and icon drafts.',
+          color: '#6c8cff',
+          joined: true,
+          muted: false,
+          private: false,
+          topics: [
+            {
+              name: 'mockups',
+              unread: 2,
+              muted: false,
+              messages: [
+                {
+                  id: 7,
+                  author: 'Ada Lovelace',
+                  time: '10:05 AM',
+                  body: 'Updated the sidebar density and unread pill contrast for dark mode.',
+                  reactions: [{ emoji: '✨', count: 2, reacted: false }],
+                },
+                {
+                  id: 8,
+                  author: 'Zoe Quinn',
+                  time: '10:11 AM',
+                  body: 'Looks crisp. The channel filter keeps long workspace lists manageable.',
+                  reactions: [],
+                },
+              ],
+            },
+            {
+              name: 'icons',
+              unread: 1,
+              muted: false,
+              messages: [
+                {
+                  id: 9,
+                  author: 'Cordelia Lear',
+                  time: 'Yesterday',
+                  body: 'Exported the 512px mark as SVG and PNG for Linux, macOS, and Windows.',
+                  reactions: [],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          id: 'ops',
+          name: 'ops',
+          desc: 'Release pipelines, signing keys, and Docker test runs.',
+          color: '#e5b869',
+          joined: false,
+          muted: false,
+          private: false,
+          topics: [
+            {
+              name: 'releases',
+              unread: 0,
+              muted: false,
+              messages: [
+                {
+                  id: 10,
+                  author: 'Iago',
+                  time: 'Yesterday',
+                  body: 'Signed `latest.json` verified across all three targets.',
+                  reactions: [],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          id: 'core-team',
+          name: 'core-team',
+          desc: 'Private coordination for maintainers.',
+          color: '#a78bfa',
+          joined: true,
+          muted: true,
+          private: true,
+          topics: [
+            {
+              name: 'roadmap',
+              unread: 0,
+              muted: false,
+              messages: [
+                {
+                  id: 11,
+                  author: 'Ada Lovelace',
+                  time: 'Mon',
+                  body: 'Next milestone focuses on faster cold search and keyboard navigation.',
+                  reactions: [],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      dms: [
+        {
+          id: 'iago',
+          name: 'Iago',
+          initials: 'IA',
+          color: '#67e8f9',
+          status: 'online',
+          unread: 2,
+          messages: [
+            { id: 101, author: 'Iago', time: '10:35 AM', body: 'Did the release notes go out?', reactions: [] },
+            { id: 102, author: 'Ada Lovelace', time: '10:37 AM', body: 'Not yet. I am waiting for the macOS build.', reactions: [] },
+            { id: 103, author: 'Iago', time: '10:40 AM', body: 'Fine by me. Could you add the new `--help` flag to them?', reactions: [] },
+            { id: 104, author: 'Ada Lovelace', time: '10:50 AM', body: 'Done, it is in the second section.', reactions: [] },
+            { id: 105, author: 'Iago', time: '10:59 AM', body: 'Great. I will bring the printed copies to the review.', reactions: [] },
+          ],
+        },
+        {
+          id: 'cordelia',
+          name: 'Cordelia Lear',
+          initials: 'CL',
+          color: '#f59e0b',
+          status: 'idle',
+          unread: 0,
+          messages: [
+            { id: 106, author: 'Cordelia Lear', time: 'Yesterday', body: 'Can one of you check the dark mode contrast on the Unread view?', reactions: [] },
+          ],
+        },
+        {
+          id: 'zoe',
+          name: 'Zoe Quinn',
+          initials: 'ZQ',
+          color: '#f472b6',
+          status: 'online',
+          unread: 0,
+          messages: [
+            { id: 107, author: 'Zoe Quinn', time: '3h ago', body: 'Thanks, the crash is gone on Wayland.', reactions: [] },
+          ],
+        },
+        {
+          id: 'ada',
+          name: 'Ada Lovelace (you)',
+          initials: 'AL',
+          color: '#94a3b8',
+          status: 'online',
+          unread: 0,
+          messages: [
+            { id: 108, author: 'Ada Lovelace', time: 'Oct 6', body: 'Reading list: Notes on the offline SQLite sync loop.', reactions: [] },
+          ],
+        },
+      ],
+    });
+
+    let state = createInitialState();
+
+    const totalChannelUnreads = (ch) => (
+      ch.muted || !ch.joined ? 0 : ch.topics.reduce((sum, t) => sum + (t.muted ? 0 : t.unread), 0)
+    );
+    const totalUnread = () => (
+      state.channels.reduce((sum, c) => sum + totalChannelUnreads(c), 0)
+      + state.dms.reduce((sum, d) => sum + d.unread, 0)
+    );
+    const dmUnread = () => state.dms.reduce((sum, d) => sum + d.unread, 0);
+
+    const makeEl = (tag, className, text) => {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    };
+
+    const appendFormattedBody = (parent, text) => {
+      const parts = String(text).split(/(`[^`]+`)/g);
+      for (const part of parts) {
+        if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+          parent.appendChild(makeEl('code', '', part.slice(1, -1)));
+        } else if (part) {
+          parent.appendChild(document.createTextNode(part));
+        }
+      }
+    };
+
+    const syncSidebarAria = (open) => {
+      els.toggles.forEach((btn) => btn.setAttribute('aria-expanded', String(open)));
+    };
+
+    const setActive = (target) => {
+      state.active = target;
+      els.input.value = '';
+      if (target.kind === 'topic') {
+        const ch = state.channels.find((c) => c.id === target.channel);
+        const topic = ch && ch.topics.find((t) => t.name === target.topic);
+        if (topic) topic.unread = 0;
+      } else if (target.kind === 'dm') {
+        const dm = state.dms.find((d) => d.id === target.id);
+        if (dm) dm.unread = 0;
+      }
+      demoRoot.classList.remove('is-sidebar-open');
+      syncSidebarAria(false);
+      render();
+    };
+
+    const renderSidebar = () => {
+      while (els.views.firstChild) els.views.removeChild(els.views.firstChild);
+      const navItems = [
+        { id: 'inbox', label: 'Inbox', count: dmUnread(), accent: false },
+        { id: 'unread', label: 'Unread', count: totalUnread(), accent: true },
+        { id: 'feed', label: 'Combined Feed', count: 0, accent: false },
+        { id: 'mentions', label: 'Mentions', count: 1, accent: false },
+        { id: 'starred', label: 'Starred', count: 2, accent: false },
+      ];
+      for (const item of navItems) {
+        const btn = makeEl('button', `app-row${state.active.kind === item.id ? ' is-active' : ''}`);
+        btn.type = 'button';
+        btn.appendChild(makeEl('span', 'app-row__label', item.label));
+        if (item.count > 0) {
+          btn.appendChild(makeEl('span', `app-badge${item.accent ? ' app-badge--accent' : ''}`, String(item.count)));
+        }
+        btn.addEventListener('click', () => setActive({ kind: item.id }));
+        els.views.appendChild(btn);
+      }
+
+      while (els.channels.firstChild) els.channels.removeChild(els.channels.firstChild);
+      const q = state.filter.trim().toLowerCase();
+      for (const ch of state.channels) {
+        if (!ch.joined) continue;
+        const chMatch = !q || ch.name.toLowerCase().includes(q);
+        const matchingTopics = ch.topics.filter((t) => !q || chMatch || t.name.toLowerCase().includes(q));
+        if (!chMatch && matchingTopics.length === 0) continue;
+
+        const chBtn = makeEl('button', `app-row app-row--channel${ch.muted ? ' is-muted' : ''}`);
+        chBtn.type = 'button';
+        const chLabel = makeEl('span', 'app-row__label');
+        const dot = makeEl('span', 'app-dot');
+        dot.style.background = ch.muted ? '#5b6270' : ch.color;
+        chLabel.appendChild(dot);
+        chLabel.appendChild(document.createTextNode(`#${ch.name}`));
+        chBtn.appendChild(chLabel);
+        const chCount = totalChannelUnreads(ch);
+        if (chCount > 0) chBtn.appendChild(makeEl('span', 'app-badge', String(chCount)));
+        chBtn.addEventListener('click', () => {
+          if (ch.topics[0]) setActive({ kind: 'topic', channel: ch.id, topic: ch.topics[0].name });
+        });
+        els.channels.appendChild(chBtn);
+
+        for (const t of matchingTopics) {
+          const isActive = state.active.kind === 'topic'
+            && state.active.channel === ch.id
+            && state.active.topic === t.name;
+          const tBtn = makeEl('button', `app-row app-row--topic${isActive ? ' is-active' : ''}`);
+          tBtn.type = 'button';
+          tBtn.appendChild(makeEl('span', 'app-row__label', t.name));
+          if (t.unread > 0 && !ch.muted && !t.muted) {
+            tBtn.appendChild(makeEl('span', 'app-badge', String(t.unread)));
+          }
+          tBtn.addEventListener('click', () => setActive({ kind: 'topic', channel: ch.id, topic: t.name }));
+          els.channels.appendChild(tBtn);
+        }
+      }
+
+      els.browse.classList.toggle('is-active', state.active.kind === 'browse');
+
+      while (els.people.firstChild) els.people.removeChild(els.people.firstChild);
+      for (const dm of state.dms) {
+        const isActive = state.active.kind === 'dm' && state.active.id === dm.id;
+        const btn = makeEl('button', `app-row${isActive ? ' is-active' : ''}`);
+        btn.type = 'button';
+        const label = makeEl('span', 'app-row__label');
+        label.appendChild(makeEl('span', `app-dot app-dot--${dm.status}`));
+        label.appendChild(document.createTextNode(dm.name));
+        btn.appendChild(label);
+        if (dm.unread > 0) btn.appendChild(makeEl('span', 'app-badge', String(dm.unread)));
+        btn.addEventListener('click', () => setActive({ kind: 'dm', id: dm.id }));
+        els.people.appendChild(btn);
+      }
+    };
+
+    const renderMessage = (msg) => {
+      const wrap = makeEl('article', 'app-msg');
+      const head = makeEl('div', 'app-msg__head');
+      head.appendChild(makeEl('span', 'app-msg__author', msg.author));
+      head.appendChild(makeEl('span', 'app-msg__time', msg.time));
+      wrap.appendChild(head);
+
+      const body = makeEl('p', 'app-msg__body');
+      appendFormattedBody(body, msg.body);
+      wrap.appendChild(body);
+
+      if (msg.math) {
+        wrap.appendChild(makeEl('div', 'app-math', msg.math));
+      }
+
+      if (msg.todo) {
+        const box = makeEl('div', 'app-todo');
+        box.appendChild(makeEl('div', 'app-todo__title', msg.todo.title));
+        msg.todo.items.forEach((item) => {
+          const row = makeEl('label', `app-todo__item${item.done ? ' is-done' : ''}`);
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.checked = item.done;
+          cb.addEventListener('change', () => {
+            item.done = cb.checked;
+            render();
+          });
+          const textWrap = makeEl('span', 'app-todo__text', item.text);
+          if (item.desc) textWrap.appendChild(makeEl('span', 'app-todo__desc', item.desc));
+          row.appendChild(cb);
+          row.appendChild(textWrap);
+          box.appendChild(row);
+        });
+        const form = makeEl('form', 'app-todo__form');
+        const input = makeEl('input', 'app-todo__input');
+        input.type = 'text';
+        input.placeholder = 'Add task';
+        input.setAttribute('aria-label', 'Add task');
+        const addBtn = makeEl('button', 'btn btn--quiet btn--sm', 'Add');
+        addBtn.type = 'submit';
+        form.appendChild(input);
+        form.appendChild(addBtn);
+        form.addEventListener('submit', (e) => {
+          e.preventDefault();
+          const val = input.value.trim();
+          if (!val) return;
+          msg.todo.items.push({ text: val, desc: '', done: false });
+          render();
+        });
+        box.appendChild(form);
+        wrap.appendChild(box);
+      }
+
+      if (msg.reactions && msg.reactions.length > 0) {
+        const row = makeEl('div', 'app-reactions');
+        for (const r of msg.reactions) {
+          const btn = makeEl('button', `app-react${r.reacted ? ' is-reacted' : ''}`);
+          btn.type = 'button';
+          btn.textContent = `${r.emoji} ${r.count}`;
+          btn.setAttribute('aria-pressed', String(r.reacted));
+          btn.addEventListener('click', () => {
+            r.reacted = !r.reacted;
+            r.count += r.reacted ? 1 : -1;
+            render();
+          });
+          row.appendChild(btn);
+        }
+        wrap.appendChild(row);
+      }
+
+      return wrap;
+    };
+
+    const renderBody = () => {
+      while (els.body.firstChild) els.body.removeChild(els.body.firstChild);
+      els.composer.hidden = true;
+      els.markRead.hidden = true;
+      els.muteTopic.hidden = true;
+      els.subtitle.textContent = '';
+
+      const { active } = state;
+
+      if (active.kind === 'topic') {
+        const ch = state.channels.find((c) => c.id === active.channel);
+        const topic = ch && ch.topics.find((t) => t.name === active.topic);
+        if (!ch || !topic) return;
+        els.title.textContent = `#${ch.name} > ${topic.name}`;
+        els.subtitle.textContent = topic.muted ? 'Muted' : '';
+        els.muteTopic.hidden = false;
+        els.muteTopic.title = topic.muted ? 'Unmute topic' : 'Mute topic';
+        els.muteTopic.setAttribute('aria-label', topic.muted ? 'Unmute topic' : 'Mute topic');
+        topic.messages.forEach((m) => els.body.appendChild(renderMessage(m)));
+        els.composer.hidden = false;
+        els.input.placeholder = `Message #${ch.name} > ${topic.name}`;
+        return;
+      }
+
+      if (active.kind === 'dm') {
+        const dm = state.dms.find((d) => d.id === active.id);
+        if (!dm) return;
+        els.title.textContent = dm.name;
+        els.subtitle.textContent = dm.status === 'online' ? 'Online' : dm.status === 'idle' ? 'Idle' : '';
+        dm.messages.forEach((m) => els.body.appendChild(renderMessage(m)));
+        els.composer.hidden = false;
+        els.input.placeholder = `Message ${dm.name}`;
+        return;
+      }
+
+      if (active.kind === 'inbox') {
+        els.title.textContent = 'Inbox';
+        const list = makeEl('div', 'app-list');
+        for (const dm of state.dms) {
+          const last = dm.messages[dm.messages.length - 1];
+          const card = makeEl('button', 'app-card app-card--clickable');
+          card.type = 'button';
+          const avatar = makeEl('span', 'app-avatar', dm.initials);
+          avatar.style.background = dm.color;
+          card.appendChild(avatar);
+          const main = makeEl('div', 'app-card__main');
+          main.appendChild(makeEl('div', 'app-card__title', dm.name));
+          main.appendChild(makeEl('p', 'app-card__desc', last ? last.body : ''));
+          card.appendChild(main);
+          if (dm.unread > 0) card.appendChild(makeEl('span', 'app-badge app-badge--accent', String(dm.unread)));
+          card.addEventListener('click', () => setActive({ kind: 'dm', id: dm.id }));
+          list.appendChild(card);
+        }
+        els.body.appendChild(list);
+        return;
+      }
+
+      if (active.kind === 'unread') {
+        els.title.textContent = 'Unread';
+        const entries = [];
+        for (const ch of state.channels) {
+          if (!ch.joined || ch.muted) continue;
+          for (const t of ch.topics) {
+            if (!t.muted && t.unread > 0) {
+              entries.push({
+                title: `#${ch.name} > ${t.name}`,
+                preview: t.messages[t.messages.length - 1]?.body || '',
+                count: t.unread,
+                open: () => setActive({ kind: 'topic', channel: ch.id, topic: t.name }),
+                clear: () => { t.unread = 0; render(); },
+              });
+            }
+          }
+        }
+        for (const dm of state.dms) {
+          if (dm.unread > 0) {
+            entries.push({
+              title: dm.name,
+              preview: dm.messages[dm.messages.length - 1]?.body || '',
+              count: dm.unread,
+              open: () => setActive({ kind: 'dm', id: dm.id }),
+              clear: () => { dm.unread = 0; render(); },
+            });
+          }
+        }
+        if (entries.length === 0) {
+          els.body.appendChild(makeEl('div', 'app-empty', 'All caught up. No unread messages.'));
+          return;
+        }
+        els.markRead.hidden = false;
+        const list = makeEl('div', 'app-list');
+        for (const entry of entries) {
+          const card = makeEl('div', 'app-card');
+          const main = makeEl('div', 'app-card__main');
+          const title = makeEl('div', 'app-card__title', entry.title);
+          title.appendChild(makeEl('span', 'app-badge app-badge--accent', String(entry.count)));
+          main.appendChild(title);
+          main.appendChild(makeEl('p', 'app-card__desc', entry.preview));
+          card.appendChild(main);
+          const actions = makeEl('div', 'app-card__actions');
+          const openBtn = makeEl('button', 'btn btn--quiet btn--sm', 'Open');
+          openBtn.type = 'button';
+          openBtn.addEventListener('click', entry.open);
+          const readBtn = makeEl('button', 'btn btn--quiet btn--sm', 'Mark read');
+          readBtn.type = 'button';
+          readBtn.addEventListener('click', entry.clear);
+          actions.appendChild(openBtn);
+          actions.appendChild(readBtn);
+          card.appendChild(actions);
+          list.appendChild(card);
+        }
+        els.body.appendChild(list);
+        return;
+      }
+
+      if (active.kind === 'browse') {
+        els.title.textContent = 'Browse channels';
+        const list = makeEl('div', 'app-list');
+        for (const ch of state.channels) {
+          const card = makeEl('div', 'app-card');
+          const main = makeEl('div', 'app-card__main');
+          const title = makeEl('div', 'app-card__title');
+          const dot = makeEl('span', 'app-dot');
+          dot.style.background = ch.color;
+          title.appendChild(dot);
+          title.appendChild(document.createTextNode(`#${ch.name}${ch.private ? ' (private)' : ''}`));
+          main.appendChild(title);
+          main.appendChild(makeEl('p', 'app-card__desc', ch.desc));
+          card.appendChild(main);
+          const actions = makeEl('div', 'app-card__actions');
+          if (ch.joined) {
+            const muteBtn = makeEl('button', 'btn btn--quiet btn--sm', ch.muted ? 'Unmute' : 'Mute');
+            muteBtn.type = 'button';
+            muteBtn.addEventListener('click', () => { ch.muted = !ch.muted; render(); });
+            const leaveBtn = makeEl('button', 'btn btn--quiet btn--sm', 'Leave');
+            leaveBtn.type = 'button';
+            leaveBtn.addEventListener('click', () => { ch.joined = false; render(); });
+            actions.appendChild(muteBtn);
+            actions.appendChild(leaveBtn);
+          } else {
+            const joinBtn = makeEl('button', 'btn btn--primary btn--sm', 'Join');
+            joinBtn.type = 'button';
+            joinBtn.addEventListener('click', () => { ch.joined = true; render(); });
+            actions.appendChild(joinBtn);
+          }
+          card.appendChild(actions);
+          list.appendChild(card);
+        }
+        els.body.appendChild(list);
+        return;
+      }
+
+      if (active.kind === 'feed') {
+        els.title.textContent = 'Combined Feed';
+        for (const ch of state.channels) {
+          if (!ch.joined) continue;
+          for (const t of ch.topics) {
+            const last = t.messages[t.messages.length - 1];
+            if (last) els.body.appendChild(renderMessage({ ...last, author: `${last.author} · #${ch.name} > ${t.name}` }));
+          }
+        }
+        return;
+      }
+
+      if (active.kind === 'mentions') {
+        els.title.textContent = 'Mentions';
+        const general = state.channels.find((c) => c.id === 'general');
+        const msg = general && general.topics[0] && general.topics[0].messages[1];
+        if (msg) els.body.appendChild(renderMessage(msg));
+        return;
+      }
+
+      if (active.kind === 'starred') {
+        els.title.textContent = 'Starred';
+        const general = state.channels.find((c) => c.id === 'general');
+        const mathMsg = general && general.topics[0] && general.topics[0].messages[2];
+        const iago = state.dms.find((d) => d.id === 'iago');
+        const dmMsg = iago && iago.messages[iago.messages.length - 1];
+        if (mathMsg) els.body.appendChild(renderMessage(mathMsg));
+        if (dmMsg) els.body.appendChild(renderMessage(dmMsg));
+      }
+    };
+
+    const render = () => {
+      renderSidebar();
+      renderBody();
+    };
+
+    els.filter.addEventListener('input', () => {
+      state.filter = els.filter.value;
+      renderSidebar();
+    });
+
+    els.browse.addEventListener('click', () => setActive({ kind: 'browse' }));
+
+    els.markRead.addEventListener('click', () => {
+      for (const ch of state.channels) {
+        for (const t of ch.topics) t.unread = 0;
+      }
+      for (const dm of state.dms) dm.unread = 0;
+      render();
+    });
+
+    els.muteTopic.addEventListener('click', () => {
+      if (state.active.kind !== 'topic') return;
+      const ch = state.channels.find((c) => c.id === state.active.channel);
+      const topic = ch && ch.topics.find((t) => t.name === state.active.topic);
+      if (topic) {
+        topic.muted = !topic.muted;
+        render();
+      }
+    });
+
+    els.composer.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const text = els.input.value.trim();
+      if (!text) return;
+      const now = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+      const msg = {
+        id: state.nextMsgId++,
+        author: 'Ada Lovelace',
+        time: now,
+        body: text,
+        reactions: [],
+      };
+      if (state.active.kind === 'topic') {
+        const ch = state.channels.find((c) => c.id === state.active.channel);
+        const topic = ch && ch.topics.find((t) => t.name === state.active.topic);
+        if (topic) topic.messages.push(msg);
+      } else if (state.active.kind === 'dm') {
+        const dm = state.dms.find((d) => d.id === state.active.id);
+        if (dm) dm.messages.push(msg);
+      }
+      els.input.value = '';
+      render();
+      els.body.scrollTop = els.body.scrollHeight;
+    });
+
+    if (els.reset) {
+      els.reset.hidden = false;
+      els.reset.addEventListener('click', () => {
+        state = createInitialState();
+        els.filter.value = '';
+        els.input.value = '';
+        render();
+      });
+    }
+
+    els.toggles.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const open = demoRoot.classList.toggle('is-sidebar-open');
+        syncSidebarAria(open);
+      });
+    });
+
+    demoRoot.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && demoRoot.classList.contains('is-sidebar-open')) {
+        demoRoot.classList.remove('is-sidebar-open');
+        syncSidebarAria(false);
+      }
+    });
+
+    render();
+  }
 })();
