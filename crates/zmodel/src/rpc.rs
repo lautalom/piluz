@@ -15,8 +15,8 @@ use zapi::{
 };
 
 use crate::{
-    ActiveView, AllOrgSearch, AvatarError, ChannelId, ConversationKey, DraftKey, MessageId,
-    RedactedDraftKey, SendFailure, SentLookup, TopicSummary, VisibilityPolicy,
+    ActiveView, AllOrgSearch, AvatarError, ChannelId, ConversationKey, DeleteFailure, DraftKey,
+    MessageId, RedactedDraftKey, SendFailure, SentLookup, TopicSummary, VisibilityPolicy,
 };
 
 /// Prints a Conversation as IDs, without its Topic name.
@@ -265,7 +265,7 @@ impl AccountRequest {
             },
             Self::DeleteMessage { message_id } => AccountResponse::DeleteMessageFinished {
                 message_id: *message_id,
-                result: Err(error),
+                result: Err(DeleteFailure::Request(error)),
             },
             Self::ToggleReaction { message_id, .. } => AccountResponse::ReactionFinished {
                 message_id: *message_id,
@@ -646,7 +646,7 @@ pub enum AccountResponse {
     },
     DeleteMessageFinished {
         message_id: MessageId,
-        result: Result<(), String>,
+        result: Result<(), DeleteFailure>,
     },
     ReactionFinished {
         message_id: MessageId,

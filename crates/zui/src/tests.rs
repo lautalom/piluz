@@ -3245,7 +3245,9 @@ mod write {
                 key: open_key(),
                 error: "Message too long".to_owned(),
             };
-            acct.write_error = Some("Could not add the reaction.".to_owned());
+            acct.write_error = Some(zmodel::WriteError::Other(
+                "Could not add the reaction.".to_owned(),
+            ));
             acct.connection = ConnectionState::Offline;
         });
         assert!(live.rt.find("status-bar/connection/label").is_some());
@@ -4436,7 +4438,11 @@ mod daily_driver {
         );
         assert!(live.rt.state.emoji_picker.is_none());
 
-        live.change(|acct| acct.write_error = Some("Could not add the reaction".to_owned()));
+        live.change(|acct| {
+            acct.write_error = Some(zmodel::WriteError::Other(
+                "Could not add the reaction".to_owned(),
+            ))
+        });
         assert_eq!(
             live.text("write-error/text").as_deref(),
             Some("Could not add the reaction")

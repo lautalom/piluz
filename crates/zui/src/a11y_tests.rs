@@ -8,7 +8,7 @@
 use rune::{A11yAuditOptions, A11yAuditRule, A11yIssue, Key, KeyEvent, Mods, Runtime, TextEdit};
 use zmodel::{
     ActiveView, AppState, ConnectionState, DraftKey, DraftText, EditMessageState, MessageId,
-    MessageView, SendState, UploadState,
+    MessageView, SendState, UploadState, WriteError,
 };
 use zmodel::{ChannelId, ConversationKey};
 
@@ -277,7 +277,7 @@ fn write_demo_states_pass_the_audit() {
     acct.upload_state = UploadState::Failed {
         reason: "The file is too large.".to_owned(),
     };
-    acct.write_error = Some("The reaction did not save.".to_owned());
+    acct.write_error = Some(WriteError::Other("The reaction did not save.".to_owned()));
     let mut banners = PiluzViewState::from_app_state(&app);
     banners.composer.attach_error = Some("The file picker did not open.".to_owned());
     assert_clean("demo_write banners", banners);

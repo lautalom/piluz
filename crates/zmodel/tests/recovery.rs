@@ -12,7 +12,7 @@ use zmodel::{
     AccountId, AccountRequest, AccountResponse, ActiveView, ChannelId, ConnectionChanged,
     ConnectionState, ConversationKey, DraftKey, DraftText, Effect, HISTORY_PAGE,
     MESSAGE_WINDOW_CAPACITY, MessageId, ModelInput, OutboxState, SendFailure, SendState,
-    SidebarChange, UiAction, UserId, VisibilityPolicy, WidgetView,
+    SidebarChange, UiAction, UserId, VisibilityPolicy, WidgetView, WriteError,
 };
 
 const REGISTER: &str = include_str!("../../../fixtures/zulip-13.5/register.json");
@@ -973,7 +973,14 @@ fn a_refused_read_restores_counts_mentions_and_the_open_message() {
         client.flags_result(&fx, Err("Offline"));
         assert_eq!(client.acct().unread, before.unread);
         assert_eq!(client.acct().messages, before.messages);
-        assert_eq!(client.acct().write_error.as_deref(), Some("Offline"));
+        assert_eq!(
+            client
+                .acct()
+                .write_error
+                .as_ref()
+                .and_then(WriteError::text),
+            Some("Offline")
+        );
     }
 }
 
@@ -1075,7 +1082,14 @@ fn a_refused_visibility_change_restores_the_previous_policy() {
     assert_eq!(policy(&client), VisibilityPolicy::Followed);
     assert_eq!(client.app.total_unread(), unread);
     assert!(fx.iter().any(|e| matches!(e, Effect::SetTrayBadge { .. })));
-    assert_eq!(client.acct().write_error.as_deref(), Some("Refused"));
+    assert_eq!(
+        client
+            .acct()
+            .write_error
+            .as_ref()
+            .and_then(WriteError::text),
+        Some("Refused")
+    );
 
     // The event says the change was made, whatever the request returned.
     mute(&mut client);

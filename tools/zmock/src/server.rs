@@ -1174,6 +1174,7 @@ fn fault_outcome(fault: &Fault, req: &Request) -> Outcome {
         Fault::Status(status) | Fault::HeldStatus(status) => {
             Outcome::Respond(error_json(*status, "MOCK_FAULT", "injected fault"))
         }
+        Fault::BadRequest => Outcome::Respond(error_json(400, "BAD_REQUEST", "injected refusal")),
         Fault::GatewayStatus(status) => Outcome::Respond(Response::html(*status)),
         Fault::Redirect { location } => {
             let mut resp = Response::html(302);

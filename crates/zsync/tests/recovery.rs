@@ -14,8 +14,8 @@ use zapi::{
 };
 use zmock::{FEATURE_LEVEL_13_5, Fault, MockConfig, MockServer};
 use zmodel::{
-    AccountId, AccountRequest, AccountResponse, ActiveView, ChannelId, ConversationKey, DraftKey,
-    MessageId, SendFailure, VisibilityPolicy,
+    AccountId, AccountRequest, AccountResponse, ActiveView, ChannelId, ConversationKey,
+    DeleteFailure, DraftKey, MessageId, SendFailure, VisibilityPolicy,
 };
 use zsync::{ConnectionState, MediaFetchErrorKind, SyncCommand, SyncConfig, SyncSignal};
 
@@ -698,7 +698,7 @@ async fn a_zulip_401_reports_every_unfinished_command_before_stopping() -> TestR
     for expected in [
         SyncSignal::Response(AccountResponse::DeleteMessageFinished {
             message_id: MessageId(100),
-            result: cut_off(),
+            result: cut_off().map_err(DeleteFailure::Request),
         }),
         SyncSignal::Response(AccountResponse::FlagsUpdated {
             message_ids: vec![MessageId(101)],

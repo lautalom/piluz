@@ -119,6 +119,11 @@ fn whole_secs(now_ms: u64) -> i64 {
     i64::try_from(now_ms / 1000).unwrap_or(i64::MAX)
 }
 
+/// The server's clock at `now_ms`, `offset` seconds away from [`AppState::now_ms`].
+pub(crate) fn server_now_secs(offset: i64, now_ms: u64) -> i64 {
+    whole_secs(now_ms).saturating_add(offset)
+}
+
 /// The Organization's icon URL if somebody uploaded that icon, from the `url` and `source` the
 /// server sent. `source` is `U` for an upload and `G` for a Gravatar image generated from the
 /// Organization's email address. Without a `source`, a URL on gravatar.com counts as generated.
@@ -439,6 +444,60 @@ pub enum AvatarError {
     Unsupported,
     /// The request failed. The text names no URL or file.
     Request(String),
+}
+
+/// The server's answer to a delete that failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteFailure {
+    /// The message is deleted already, or the user can no longer see it.
+    Gone,
+    /// The message is there and the server refused to delete it. `sent_at` is when it was sent,
+    /// in seconds since the epoch. `channel` is `None` for a Direct Message.
+    Refused {
+        sent_at: Option<i64>,
+        sender: Option<UserId>,
+        channel: Option<ChannelId>,
+    },
+    /// The server refused, and asking for the message to find out why failed too.
+    Unexplained,
+    /// The request failed for another reason. The text names no URL or file.
+    Request(String),
+}
+
+/// Why the server did not delete a message. The views word it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteError {
+    /// The message is deleted already, or the user can no longer see it.
+    Gone,
+    /// The Organization's time limit for deleting it has passed.
+    TooLate,
+    /// The user may not delete it.
+    NotAllowed,
+    /// Its Channel is archived, and nothing in it can be deleted.
+    Archived,
+    /// The server refused and the reason is unknown.
+    Unexplained,
+}
+
+/// The failed write the banner shows. One value, so the newest failure replaces the one before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteError {
+    /// A delete the server turned down.
+    Delete(DeleteError),
+    /// A delete that failed for another reason, as text that names no URL or file.
+    DeleteFailed(String),
+    /// Any other failure, as text that names no URL or file.
+    Other(String),
+}
+
+impl WriteError {
+    /// The text of an [`WriteError::Other`]. The views word the rest.
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::Other(text) => Some(text),
+            Self::Delete(_) | Self::DeleteFailed(_) => None,
+        }
+    }
 }
 
 /// The Conversation this client last told the server the user is typing in.
@@ -1168,7 +1227,9 @@ pub struct AccountState {
     pub avatar_changes_disabled: bool,
     pub avatar_update_state: AvatarUpdateState,
     /// The last write that failed outside the composer and the edit box, shown until dismissed.
-    pub write_error: Option<String>,
+    pub write_error: Option<WriteError>,
+    /// From `realm_message_content_delete_limit_seconds`. `None` without a limit.
+    pub message_delete_limit_secs: Option<u64>,
     pub reminder_set_for: Option<i64>,
     pub scheduled_set_for: Option<i64>,
     /// In-flight `POST /scheduled_messages` requests by Draft key, holding the trimmed content sent.
@@ -1280,6 +1341,7 @@ impl fmt::Debug for AccountState {
             avatar_changes_disabled,
             avatar_update_state,
             write_error,
+            message_delete_limit_secs,
             reminder_set_for,
             scheduled_set_for,
             pending_schedules => "pending_schedules_len": pending_schedules.len(),
@@ -1363,6 +1425,7 @@ impl AccountState {
             avatar_changes_disabled: false,
             avatar_update_state: AvatarUpdateState::Idle,
             write_error: None,
+            message_delete_limit_secs: None,
             reminder_set_for: None,
             scheduled_set_for: None,
             pending_schedules: BTreeMap::new(),
@@ -1560,7 +1623,7 @@ impl AccountState {
         else {
             return PresenceStatus::Offline;
         };
-        let server_now = whole_secs(now_ms).saturating_add(offset);
+        let server_now = server_now_secs(offset, now_ms);
         let is_fresh = |timestamp: Option<i64>| {
             timestamp
                 .is_some_and(|t| server_now.abs_diff(t) <= self.presence_offline_threshold_secs)
@@ -1675,6 +1738,7 @@ impl AccountState {
         if let Some(mib) = reg.max_file_upload_size_mib.filter(|n| *n > 0) {
             self.max_file_upload_size_mib = mib;
         }
+        self.message_delete_limit_secs = reg.realm_message_content_delete_limit_seconds;
         if let Some(mib) = reg.max_avatar_file_size_mib.filter(|n| *n > 0) {
             self.max_avatar_file_size_mib = mib;
         }

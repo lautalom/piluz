@@ -1471,10 +1471,21 @@ fn a_new_topic_started_from_the_inbox_has_its_composer() {
 #[test]
 fn failures_show_in_the_narrow_list_too() {
     let mut app = demo_in(INBOX);
-    app.accounts[0].write_error = Some("The server refused it.".to_owned());
+    app.accounts[0].write_error = Some(zmodel::WriteError::Other(
+        "The server refused it.".to_owned(),
+    ));
     let rt = sized(view_of(&app), TILED);
     assert!(rt.find("write-error-overlay").is_some());
     assert_audit_clean(&rt, "write error");
+}
+
+#[test]
+fn a_refused_delete_is_explained() {
+    let mut app = demo_in(INBOX);
+    app.accounts[0].write_error = Some(zmodel::WriteError::Delete(zmodel::DeleteError::TooLate));
+    let rt = sized(view_of(&app), TILED);
+    assert!(rt.find("write-error-overlay").is_some());
+    assert_audit_clean(&rt, "delete error");
 }
 
 #[test]
@@ -1698,6 +1709,34 @@ fn dm_context_menu_actions_queue_expected_ui_actions() {
         crate::intent::test_support::ui_actions(&rt.state)
             .contains(&UiAction::DeleteMessage(dm.max_message_id))
     );
+}
+
+#[test]
+fn delete_latest_is_not_offered_from_a_preview_older_than_the_latest_message() {
+    let mut app = demo_dm_inbox_app_state();
+    let Some(acct) = app.accounts.first_mut() else {
+        panic!("expected demo account");
+    };
+    let me = acct.user_id.unwrap_or(UserId(1));
+    let Some(dm) = acct.dm_conversations.first_mut() else {
+        panic!("expected DM");
+    };
+    // The other person replied, and the reply's preview has not arrived yet.
+    dm.max_message_id = zmodel::MessageId(42);
+    dm.preview = Some(zmodel::DmPreview {
+        message_id: zmodel::MessageId(41),
+        sender_id: me,
+        sender_name: "Me".to_owned(),
+        preview_text: "hello".to_owned(),
+        timestamp: 100,
+    });
+    let key = dm.key.clone();
+    let mut v = view_of(&app);
+    v.open_dm_menu(key);
+    let rt = sized(v, (1280.0, 800.0));
+
+    assert!(has(&rt, "dm-menu"));
+    assert!(!has(&rt, "dm-menu-delete"));
 }
 
 #[test]

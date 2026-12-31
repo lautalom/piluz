@@ -2522,7 +2522,11 @@ impl PiluzViewState {
                     preview_text: preview.and_then(|p| preview_line(acct, tr, is_group, p)),
                     last_timestamp: preview.map(|p| p.timestamp),
                     max_message_id,
-                    last_sender_id: preview.map(|p| p.sender_id),
+                    // The preview can be older than the latest message until it is
+                    // fetched, and then says nothing about who sent that one.
+                    last_sender_id: preview
+                        .filter(|p| p.message_id == max_message_id)
+                        .map(|p| p.sender_id),
                     has_unsent: unsent.contains(key),
                     pinned,
                     archived,

@@ -34,8 +34,8 @@ use zapi::{
     UpdatePresenceResponse, ZulipClient, ZulipEvent, ZulipEventEnvelope,
 };
 use zmodel::{
-    AccountId, AccountRequest, AccountResponse, AvatarError, DraftKey, MessageId, SendFailure,
-    TopicSummary, history_before_id,
+    AccountId, AccountRequest, AccountResponse, AvatarError, ChannelId, DeleteFailure, DraftKey,
+    MessageId, SendFailure, TopicSummary, UserId, history_before_id,
 };
 
 pub use zmodel::{AccountRequest as SyncRequest, AccountResponse as SyncResponse, ConnectionState};
@@ -1140,6 +1140,39 @@ pub fn safe_write_error(err: &ApiError) -> String {
     }
 }
 
+/// Whether `err` is how Zulip turns down a request about a message: it is gone, or the user may
+/// not do that to it. Some servers answer 404 for a missing message.
+fn is_message_refusal(err: &ApiError) -> bool {
+    matches!(
+        err,
+        ApiError::Http {
+            status: 400 | 404,
+            code: Some(code),
+            ..
+        } if code == "BAD_REQUEST"
+    )
+}
+
+/// Finds out why a delete failed. Zulip answers `BAD_REQUEST` when the message is gone and when
+/// the user may not delete it, so this asks for the message to tell the two apart.
+async fn delete_failure(client: &ZulipClient, message_id: u64, err: ApiError) -> DeleteFailure {
+    if !is_message_refusal(&err) {
+        return DeleteFailure::Request(safe_write_error(&err));
+    }
+    match client.get_raw_message(message_id).await {
+        Ok(found) => {
+            let message = found.message.unwrap_or_default();
+            DeleteFailure::Refused {
+                sent_at: message.timestamp,
+                sender: message.sender_id.map(UserId),
+                channel: message.stream_id.map(ChannelId),
+            }
+        }
+        Err(lookup) if is_message_refusal(&lookup) => DeleteFailure::Gone,
+        Err(_) => DeleteFailure::Unexplained,
+    }
+}
+
 /// Runs one write and reports it. Every error text goes through [`safe_write_error`].
 /// `SetTyping` reports nothing and only logs a failure. A closed signal channel just drops the
 /// result. The return value is always `None`: rate limits hold back fetches, never writes.
@@ -1243,7 +1276,10 @@ async fn run_write(
                 SyncSignal::Response(AccountResponse::EditMessageFinished { message_id, result })
             }
             AccountRequest::DeleteMessage { message_id } => {
-                let result = client.delete_message(message_id.0).await.map_err(write_err);
+                let result = match client.delete_message(message_id.0).await {
+                    Ok(()) => Ok(()),
+                    Err(err) => Err(delete_failure(&client, message_id.0, err).await),
+                };
                 SyncSignal::Response(AccountResponse::DeleteMessageFinished { message_id, result })
             }
             AccountRequest::ToggleReaction {
