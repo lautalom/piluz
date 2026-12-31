@@ -16,8 +16,8 @@ use crate::menu::{focus_step, menu_step, menu_text_item};
 use crate::overlay::ActiveOverlay;
 use crate::shortcuts::handle_global_chord;
 use crate::state::{
-    ChannelRow, ChannelTopicFilterState, HasViewState, PiluzViewState, SIDEBAR_TOPIC_CAP,
-    SIDEBAR_TOPIC_PREVIEW, TopicRow, display_topic,
+    ChannelRow, ChannelTopicFilterState, HasViewState, PiluzViewState, SIDEBAR_FOLD_AT_END,
+    SIDEBAR_TOPIC_CAP, SIDEBAR_TOPIC_PREVIEW, TopicRow, display_topic,
 };
 use crate::theme::{BODY, Palette, SECTION, SMALL};
 use crate::view::{
@@ -218,11 +218,10 @@ impl PiluzViewState {
                 no_matching_topics = topics.is_empty();
             }
         }
-        let stays = |topic: &TopicRow| topic.active || topic.has_unsent;
         if topics.is_empty() && browsed {
             topics.extend(
                 (0..channel.topics.len())
-                    .filter(|&i| i < SIDEBAR_TOPIC_CAP || stays(&channel.topics[i])),
+                    .filter(|&i| i < SIDEBAR_TOPIC_CAP || stays_listed(&channel.topics[i])),
             );
         }
         let count = topics.len();
@@ -231,7 +230,7 @@ impl PiluzViewState {
             let mut before = 0;
             topics.retain(|&i| {
                 before += 1;
-                before <= SIDEBAR_TOPIC_PREVIEW || stays(&channel.topics[i])
+                before <= SIDEBAR_TOPIC_PREVIEW || stays_listed(&channel.topics[i])
             });
         }
         let more = if count <= SIDEBAR_TOPIC_PREVIEW {
@@ -315,6 +314,30 @@ pub(crate) fn escape_channel_filter(v: &mut PiluzViewState, tx: &mut Tx) -> bool
         return true;
     }
     false
+}
+
+/// Whether a folded list keeps `topic` past its newest.
+fn stays_listed(topic: &TopicRow) -> bool {
+    topic.active || topic.has_unsent
+}
+
+/// "Show fewer" under a long list of Topics. Folding takes the rows above it away, so the Channel
+/// is scrolled to and focus moves to "Show all".
+fn fewer_at_end_row<S: HasViewState>(p: &Palette, tr: Tr, ch: &ChannelRow) -> El {
+    let id = ch.id;
+    let shown = t!(tr, "sidebar.show_fewer_topics");
+    // Told apart from the one further up, its sibling.
+    let target = format!("#{}, {}", ch.name, t!(tr, "sidebar.end_of_list"));
+    let label = name_for(shown, &target);
+    small_row(p, "show-fewer-topics-end", shown, label).on_press(move |s: &mut S, tx: &mut Tx| {
+        s.view_state_mut().list_all_topics(id, false);
+        tx.scroll_into_view_in("sidebar-lists", format!("channel-{}", id.0));
+        tx.focus_in(
+            format!("channel-{}", id.0),
+            "show-all-topics",
+            tx.focus_visible(),
+        );
+    })
 }
 
 /// A row of a Channel that is not a Topic, in line with the Topics.
@@ -516,13 +539,32 @@ fn channel_row<S: HasViewState>(
     let ch = shown.channel;
     let id = ch.id;
     let hashed = format!("#{}", ch.name);
-    let topics = shown
+    let mut topics: Vec<El> = shown
         .topics
         .iter()
-        .filter_map(|&i| Some(topic_row::<S>(p, tr, id, i, ch.topics.get(i)?)));
-    let more = shown
-        .more
-        .map(|more| more_row::<S>(p, tr, ch, shown.count, more));
+        .filter_map(|&i| Some(topic_row::<S>(p, tr, id, i, ch.topics.get(i)?)))
+        .collect();
+    if let Some(more) = shown.more {
+        // "Show fewer" takes the place "Show all" was pressed in, so it needs no scrolling to.
+        // That is after the rows the folded list has: the newest and those that stay.
+        let at = match more {
+            More::Show => topics.len(),
+            More::Hide => {
+                let listed = shown.topics.iter().enumerate();
+                listed
+                    .filter(|&(n, &i)| {
+                        n < SIDEBAR_TOPIC_PREVIEW || ch.topics.get(i).is_some_and(stays_listed)
+                    })
+                    .count()
+            }
+        };
+        let below = topics.len().saturating_sub(at);
+        topics.insert(at, more_row::<S>(p, tr, ch, shown.count, more));
+        // Far below it, a second one saves scrolling back up.
+        if more == More::Hide && below > SIDEBAR_FOLD_AT_END {
+            topics.push(fewer_at_end_row::<S>(p, tr, ch));
+        }
+    }
     let filtering_this = v.filters_topics_of(id);
     let open = v.channel_menu() == Some(id);
     // The menu takes the hover from the header, which would fade this button out next to it.
@@ -648,7 +690,6 @@ fn channel_row<S: HasViewState>(
         .children(filter_field)
         .children(no_matches)
         .children(topics)
-        .children(more)
 }
 
 /// Key of the button that filters a Channel's Topics.
@@ -843,6 +884,18 @@ fn filter_field<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
             .on_edit(filter_text::<S>),
         )
         .child(clear)
+}
+
+/// Folds the muted Channels from the end of a long list of them.
+fn hide_muted_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
+    let shown = t!(tr, "sidebar.hide_muted_channels");
+    crate::view::sidebar_action_row(p, "hide-muted-channels", shown).on_press(
+        |s: &mut S, tx: &mut Tx| {
+            s.view_state_mut().unfold_muted_channels(false);
+            tx.scroll_into_view_in("sidebar-lists", "muted-channels-toggle");
+            tx.focus("muted-channels-toggle", tx.focus_visible());
+        },
+    )
 }
 
 /// Folds or unfolds the muted Channels under it. While they are `held` open a press does nothing: it
@@ -1074,6 +1127,10 @@ pub(crate) fn channels_section<S: HasViewState>(
                     .iter()
                     .map(|shown| channel_row::<S>(p, v, shown, touch)),
             );
+            let rows: usize = muted.iter().map(|shown| 1 + shown.topics.len()).sum();
+            if !held && rows > SIDEBAR_FOLD_AT_END {
+                out.push(hide_muted_row::<S>(p, tr));
+            }
         }
     }
     out.push(channel_browser::browse_button::<S>(p, tr));

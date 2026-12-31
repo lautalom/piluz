@@ -629,7 +629,15 @@ fn the_sidebar_lists_ten_people_until_asked_for_more() {
     settle(&mut rt);
     assert_eq!(sidebar_people(&rt), all);
     assert_eq!(label_of(&rt, "show-fewer-people"), "Show fewer");
+    let top = |key: String| element(&rt, &key).rect[1];
+    let person = |i: usize| top(format!("person-{}", all[i]));
+    let fewer = top("show-fewer-people".to_owned());
+    assert!(person(SIDEBAR_PEOPLE_PREVIEW - 1) < fewer && fewer < person(SIDEBAR_PEOPLE_PREVIEW));
     assert!(!has(&rt, "show-more-people") && has(&rt, "/more-people"));
+    assert_eq!(
+        label_of(&rt, "show-fewer-people-end"),
+        "Show fewer, end of list"
+    );
     // The choice outlives what the server sends.
     rt.update(move |v, _| v.sync_from_app_state(&app));
     settle(&mut rt);
@@ -890,6 +898,8 @@ fn a_thousand_direct_messages_build_few_rows() {
         rt.frame(1.0 / 60.0);
     }
     settle(&mut rt);
+    // Without the search's "Show fewer" bar under it, the list is taller than it was.
+    let list = element(&rt, "dm-inbox-list").rect;
     let last = rt.state.dm_inbox_people.last().map(|p| p.id.0);
     let last = format!("dm-inbox-person-{}", last.unwrap_or_default());
     let person = element(&rt, &last).rect;
@@ -988,6 +998,11 @@ fn show_fewer_collapses_an_expanded_inbox() {
     settle(&mut rt);
     assert_eq!(listed(&rt.state).len(), 10);
     assert!(!has(&rt, "dm-inbox-more") && has(&rt, "dm-inbox-fewer"));
+    let (list, fewer) = (
+        element(&rt, "dm-inbox-list").rect,
+        element(&rt, "dm-inbox-fewer").rect,
+    );
+    assert!(fewer[1] >= list[1] + list[3], "under the list, not in it");
     rt.click("dm-inbox-fewer");
     settle(&mut rt);
     assert_eq!(listed(&rt.state).len(), DM_INBOX_PREVIEW);
@@ -1760,4 +1775,41 @@ fn suggested_heading_has_resize_handle_when_multiple_dms_exist() {
     let rt = sized(v, (1280.0, 800.0));
     assert!(has(&rt, "dm-inbox-people"));
     assert!(has(&rt, "dm-suggested-resize"));
+}
+
+#[test]
+fn folding_a_scrolled_inbox_goes_back_to_the_newest() {
+    let mut rt = sized(view_of(&a_hundred_dms()), SHORT);
+    rt.click("dm-inbox-more");
+    settle(&mut rt);
+    let list = element(&rt, "dm-inbox-list").rect;
+    let (x, y) = (list[0] + 50.0, list[1] + 50.0);
+    rt.pointer_move(x, y);
+    for _ in 0..80 {
+        rt.wheel(x, y, -2_000.0);
+        rt.frame(1.0 / 60.0);
+    }
+    settle(&mut rt);
+    rt.click("dm-inbox-fewer");
+    settle(&mut rt);
+    let list = element(&rt, "dm-inbox-list").rect;
+    let newest = element(&rt, "dm-inbox-row-0").rect;
+    assert!(
+        crate::layout_tests::within(newest, list),
+        "{newest:?} in {list:?}"
+    );
+}
+
+#[test]
+fn folding_the_inbox_keeps_focus_where_there_is_no_room_for_more() {
+    let mut rt = sized(view_of(&a_hundred_dms()), (800.0, 260.0));
+    rt.update(|v, _| v.list_more_dms());
+    settle(&mut rt);
+    rt.click("dm-inbox-fewer");
+    settle(&mut rt);
+    let focused = rt.elements().into_iter().find(|e| e.focused && !e.exiting);
+    assert_eq!(
+        focused.and_then(|e| e.key).as_deref(),
+        Some("dm-inbox-row-0")
+    );
 }

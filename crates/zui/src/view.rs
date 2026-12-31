@@ -32,8 +32,8 @@ use crate::settings::{
 use crate::shortcuts;
 use crate::state::{
     HasViewState, MESSAGE_LIST, MessageRow, OrgRailItem, OutboxRow, OutboxStatus, PersonRow,
-    PiluzViewState, ReactionPill, SIDEBAR_PEOPLE_PREVIEW, UpdateInstall, UpdateNotice,
-    UpdateProgress, UpdateStep, display_topic, view_title,
+    PiluzViewState, ReactionPill, SIDEBAR_FOLD_AT_END, SIDEBAR_PEOPLE_PREVIEW, UpdateInstall,
+    UpdateNotice, UpdateProgress, UpdateStep, display_topic, view_title,
 };
 use crate::theme::{
     self, BODY, COMPACT_HEADER, HEADER_HEIGHT, HEADING, NARROW_WINDOW, Palette, SECTION,
@@ -41,7 +41,7 @@ use crate::theme::{
 };
 use crate::virtual_views::{
     conversation_badge, drafts_view, feed_empty, local_search_badge, local_search_notes,
-    search_bar, search_scope, shortcuts_help, unread_view, views_section,
+    search_bar, search_scope, shortcuts_help, toggle_button, unread_view, views_section,
 };
 use crate::widget::widget_card;
 
@@ -450,9 +450,18 @@ fn people_rows<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
         .map(|(_, person)| person_row::<S>(p, v, person))
         .collect();
     if folded < people.len() {
-        rows.push(fold_people_row::<S>(p, tr, expanded));
+        let fold = fold_people_row::<S>(p, tr, expanded);
         if !expanded {
+            rows.push(fold);
             return rows;
+        }
+        // "Show fewer" takes the place "Show more" was pressed in, so it needs no scrolling to.
+        let at = folded.min(rows.len());
+        let below = rows.len() - at;
+        rows.insert(at, fold);
+        // Far below it, a second one saves scrolling back up.
+        if below > SIDEBAR_FOLD_AT_END {
+            rows.push(fewer_people_at_end_row::<S>(p, tr));
         }
     }
     // The Inbox's search finds everyone.
@@ -482,6 +491,20 @@ fn fold_people_row<S: HasViewState>(p: &Palette, tr: Tr, expanded: bool) -> El {
         s.view_state_mut().list_all_people(!expanded);
         tx.focus(other, tx.focus_visible());
     })
+}
+
+/// "Show fewer" under a long list of people. Folding takes the rows above it away, so "Show
+/// more" is scrolled to and takes focus.
+fn fewer_people_at_end_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
+    let label = t!(tr, "sidebar.show_fewer_people");
+    sidebar_action_row(p, "show-fewer-people-end", label)
+        // Told apart from the one further up, its sibling.
+        .label(name_for(label, t!(tr, "sidebar.end_of_list")))
+        .on_press(|s: &mut S, tx: &mut Tx| {
+            s.view_state_mut().list_all_people(false);
+            tx.scroll_into_view_in("sidebar-lists", "show-more-people");
+            tx.focus("show-more-people", tx.focus_visible());
+        })
 }
 
 /// A row under the people or sidebar lists that runs an action.
@@ -1656,6 +1679,14 @@ fn conversation_header<S: HasViewState>(
             },
         )
     });
+    let density = open_channel.map(|_| {
+        let shown = t!(tr, "channel.compact");
+        let on = v.shared.prefs.compact_topics;
+        toggle_button(p, "compact-topics", shown, on)
+            .label(name_for(shown, &conv.title))
+            .help(t!(tr, "settings.compact_topics_hint"))
+            .on_press(move |s: &mut S| s.view_state_mut().list_topics_compactly(!on))
+    });
     let mute = shortcuts::topic_mute_action(v).map(|action| {
         let shown = if conv.topic_muted {
             t!(tr, "header.unmute")
@@ -1684,6 +1715,7 @@ fn conversation_header<S: HasViewState>(
                 .min_w(if compact { 96.0 } else { 160.0 })
                 .child(pane_title::<S>(p, v, title)),
         )
+        .children(density)
         .children(new_topic)
         .children(mark_read)
         .children(mute);
