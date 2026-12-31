@@ -165,7 +165,7 @@ impl Bench {
         let owner = *bench.schemes.owner.lock().unwrap();
         if owner == SchemeOwner::OtherApp {
             bench.wait("startup status", |b| {
-                b.host.view.login.zulip_scheme_owned_by_other
+                b.host.view.shared.zulip_scheme.owned_by_other
             });
         }
         bench
@@ -198,16 +198,22 @@ impl Bench {
         login.realm_url.replace_text(url);
         login.sso_error = None;
         login.sso_checking = true;
-        self.host.view.pending_sso_check = Some(PendingSsoCheck {
-            realm_url: url.to_owned(),
-        });
+        self.host
+            .view
+            .push_intent(zui::HostIntent::Sso(zui::SsoIntent::Check(
+                PendingSsoCheck {
+                    realm_url: url.to_owned(),
+                },
+            )));
     }
 
     fn scheme_action(&mut self, action: UrlSchemeAction) {
-        self.host.view.pending_url_scheme_action = Some(action);
+        self.host
+            .view
+            .push_intent(zui::HostIntent::UrlScheme(action));
         let opted_in = action == UrlSchemeAction::OptInZulipSso;
         self.wait("scheme change", |b| {
-            b.host.view.login.zulip_scheme_opted_in == opted_in
+            b.host.view.shared.zulip_scheme.opted_in == opted_in
         });
     }
 
@@ -218,11 +224,15 @@ impl Bench {
             || ("github".to_owned(), github().login_url),
             |m| (m.name, m.login_url),
         );
-        self.host.view.pending_sso_start = Some(PendingSsoStart {
-            realm_url: realm.to_owned(),
-            method_name,
-            login_url,
-        });
+        self.host
+            .view
+            .push_intent(zui::HostIntent::Sso(zui::SsoIntent::Start(
+                PendingSsoStart {
+                    realm_url: realm.to_owned(),
+                    method_name,
+                    login_url,
+                },
+            )));
         self.host.poll_once();
     }
 
@@ -338,7 +348,7 @@ fn sso_round_trip_with_zmock_and_opt_in_isolation() {
         vec![PILUZ_URL_SCHEME]
     );
     assert!(!bench.consent_store().path().exists());
-    assert!(!bench.host.view.login.zulip_scheme_opted_in);
+    assert!(!bench.host.view.shared.zulip_scheme.opted_in);
 
     // Zulip 8.0 is refused, Zulip 9.0 is the floor.
     let old = spawn(&rt, FEATURE_LEVEL_8_0);
@@ -394,8 +404,8 @@ fn sso_round_trip_with_zmock_and_opt_in_isolation() {
             restore_token: Some(RESTORE_TOKEN.to_owned()),
         }
     );
-    assert!(!bench.host.view.login.zulip_scheme_owned_by_other);
-    assert_eq!(bench.host.view.login.zulip_scheme_status, None);
+    assert!(!bench.host.view.shared.zulip_scheme.owned_by_other);
+    assert_eq!(bench.host.view.shared.zulip_scheme.status, None);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -404,11 +414,16 @@ fn sso_round_trip_with_zmock_and_opt_in_isolation() {
     }
 
     // The checked server and method are the only ones that can start.
-    bench.host.view.pending_sso_start = Some(PendingSsoStart {
-        realm_url: realm.clone(),
-        method_name: "github".to_owned(),
-        login_url: "https://evil.test/login".to_owned(),
-    });
+    bench
+        .host
+        .view
+        .push_intent(zui::HostIntent::Sso(zui::SsoIntent::Start(
+            PendingSsoStart {
+                realm_url: realm.clone(),
+                method_name: "github".to_owned(),
+                login_url: "https://evil.test/login".to_owned(),
+            },
+        )));
     bench.host.poll_once();
     assert!(!bench.host.sso_pending() && bench.opened().is_empty());
     bench.start_sso("https://other.zune.test");
@@ -436,7 +451,10 @@ fn sso_round_trip_with_zmock_and_opt_in_isolation() {
     });
     let login = &bench.host.view.login;
     assert!(!login.open && !login.submitting, "{login:?}");
-    assert!(login.zulip_scheme_opted_in, "the opt-in outlives the form");
+    assert!(
+        bench.host.view.shared.zulip_scheme.opted_in,
+        "the opt-in outlives the form"
+    );
     assert!(!bench.host.sso_pending());
 
     // The key is in the secret store and nowhere on disk.
@@ -470,8 +488,7 @@ fn sso_round_trip_with_zmock_and_opt_in_isolation() {
     bench
         .host
         .view
-        .pending_actions
-        .push(zui::UiAction::OpenConversation(topic));
+        .push_action(zui::UiAction::OpenConversation(topic));
     bench.wait("live message shown", |b| {
         !b.host.view.conversation.messages.is_empty()
     });
@@ -486,7 +503,7 @@ fn sso_round_trip_with_zmock_and_opt_in_isolation() {
         vec![Some(RESTORE_TOKEN.to_owned())]
     );
     assert_eq!(bench.consent(), UrlSchemeConsent::default());
-    assert!(bench.host.view.login.zulip_scheme_owned_by_other);
+    assert!(bench.host.view.shared.zulip_scheme.owned_by_other);
 }
 
 #[test]
@@ -538,7 +555,10 @@ fn sso_rejects_wrong_otp_cross_realm_and_unsolicited_or_cancelled_callbacks() {
     // Cancelled, then the callback arrives: after a poll, and before one.
     for poll_first in [true, false] {
         let otp = bench.start_sso_for_otp(&realm);
-        bench.host.view.pending_sso_cancel = true;
+        bench
+            .host
+            .view
+            .push_intent(zui::HostIntent::Sso(zui::SsoIntent::Cancel));
         if poll_first {
             bench.host.poll_once();
             assert!(!bench.host.sso_pending());
@@ -553,10 +573,24 @@ fn sso_rejects_wrong_otp_cross_realm_and_unsolicited_or_cancelled_callbacks() {
 
     // Start and Cancel in one round never reach the browser.
     let opened = bench.opened().len();
-    bench.host.view.pending_sso_cancel = true;
+    bench
+        .host
+        .view
+        .push_intent(zui::HostIntent::Sso(zui::SsoIntent::Start(
+            PendingSsoStart {
+                realm_url: realm.clone(),
+                method_name: "github".to_owned(),
+                login_url: "/accounts/login/social/github".to_owned(),
+            },
+        )));
+    bench
+        .host
+        .view
+        .push_intent(zui::HostIntent::Sso(zui::SsoIntent::Cancel));
     bench.host.view.login.sso_in_progress = None;
-    bench.start_sso(&realm);
+    bench.host.poll_once();
     assert_eq!(bench.opened().len(), opened);
+    assert!(!bench.host.sso_pending());
     bench.assert_nothing_persisted(&server);
 
     // piluz:// links switch Accounts and leave a waiting sign-in alone.
@@ -611,22 +645,28 @@ fn zulip_scheme_failures_and_restarts_never_fake_consent() {
         tempfile::tempdir().expect("tempdir"),
         FakeSchemes::unsupported(),
     );
-    bench.host.view.pending_url_scheme_action = Some(UrlSchemeAction::OptInZulipSso);
+    bench
+        .host
+        .view
+        .push_intent(zui::HostIntent::UrlScheme(UrlSchemeAction::OptInZulipSso));
     bench.wait("refusal", |b| {
-        b.host.view.login.zulip_scheme_status.is_some()
+        b.host.view.shared.zulip_scheme.status.is_some()
     });
-    assert!(!bench.host.view.login.zulip_scheme_opted_in);
+    assert!(!bench.host.view.shared.zulip_scheme.opted_in);
     assert!(!bench.consent_store().path().exists());
 
     // A choice that cannot be saved is undone.
     let mut bench = Bench::new();
     std::fs::create_dir(bench.consent_store().path()).expect("blocker");
-    bench.host.view.pending_url_scheme_action = Some(UrlSchemeAction::OptInZulipSso);
+    bench
+        .host
+        .view
+        .push_intent(zui::HostIntent::UrlScheme(UrlSchemeAction::OptInZulipSso));
     bench.wait("save failure", |b| {
-        b.host.view.login.zulip_scheme_status.is_some()
+        b.host.view.shared.zulip_scheme.status.is_some()
     });
-    assert!(!bench.host.view.login.zulip_scheme_opted_in);
-    assert!(bench.host.view.login.zulip_scheme_owned_by_other);
+    assert!(!bench.host.view.shared.zulip_scheme.opted_in);
+    assert!(bench.host.view.shared.zulip_scheme.owned_by_other);
     assert_eq!(
         bench.schemes.restored(),
         vec![Some(RESTORE_TOKEN.to_owned())]
@@ -639,11 +679,11 @@ fn zulip_scheme_failures_and_restarts_never_fake_consent() {
         let mut bench = Bench::with(opted_in_data(), schemes);
         if owner == SchemeOwner::ThisApp {
             bench.wait("restored opt-in", |b| {
-                b.host.view.login.zulip_scheme_opted_in
+                b.host.view.shared.zulip_scheme.opted_in
             });
-            assert!(!bench.host.view.login.zulip_scheme_owned_by_other);
+            assert!(!bench.host.view.shared.zulip_scheme.owned_by_other);
         } else {
-            assert!(!bench.host.view.login.zulip_scheme_opted_in);
+            assert!(!bench.host.view.shared.zulip_scheme.opted_in);
         }
         assert_eq!(
             bench.schemes.registered.registrations(),
@@ -673,20 +713,20 @@ fn an_unknown_zulip_handler_keeps_a_stored_opt_in_off() {
     schemes.set_faults(true, false);
     let mut bench = Bench::with(opted_in_data(), schemes);
     // A sentinel the startup result overwrites, so this waits for that result.
-    bench.host.view.login.zulip_scheme_status = Some("sentinel".to_owned());
-    bench.host.view.login.zulip_scheme_opted_in = true;
+    bench.host.view.shared.zulip_scheme.status = Some("sentinel".to_owned());
+    bench.host.view.shared.zulip_scheme.opted_in = true;
     bench.host.start_url_schemes();
     bench.wait("startup result", |b| {
-        b.host.view.login.zulip_scheme_status.is_none()
+        b.host.view.shared.zulip_scheme.status.is_none()
     });
-    assert!(!bench.host.view.login.zulip_scheme_opted_in);
+    assert!(!bench.host.view.shared.zulip_scheme.opted_in);
     assert!(bench.consent().zulip_sso_opt_in, "the stored choice stays");
 
     // Once the system answers, the stored choice counts again.
     bench.schemes.set_faults(false, false);
     bench.host.start_url_schemes();
     bench.wait("restored opt-in", |b| {
-        b.host.view.login.zulip_scheme_opted_in
+        b.host.view.shared.zulip_scheme.opted_in
     });
 }
 
@@ -701,19 +741,24 @@ fn a_failed_restore_reports_who_really_handles_zulip() {
         let schemes = FakeSchemes::new();
         schemes.set_owner(SchemeOwner::ThisApp);
         let mut bench = Bench::with(opted_in_data(), schemes);
-        bench.wait("stored opt-in", |b| b.host.view.login.zulip_scheme_opted_in);
+        bench.wait("stored opt-in", |b| {
+            b.host.view.shared.zulip_scheme.opted_in
+        });
 
         bench.schemes.set_owner(owner);
         bench.schemes.set_faults(status_fails, true);
-        bench.host.view.pending_url_scheme_action = Some(UrlSchemeAction::RestoreZulipSso);
+        bench
+            .host
+            .view
+            .push_intent(zui::HostIntent::UrlScheme(UrlSchemeAction::RestoreZulipSso));
         bench.wait("failed restore", |b| {
-            b.host.view.login.zulip_scheme_status.is_some()
+            b.host.view.shared.zulip_scheme.status.is_some()
         });
-        let login = &bench.host.view.login;
+        let scheme = &bench.host.view.shared.zulip_scheme;
         let case = format!("{owner:?}, status fails: {status_fails}");
-        assert_eq!(login.zulip_scheme_opted_in, opted_in, "{case}");
+        assert_eq!(scheme.opted_in, opted_in, "{case}");
         assert_eq!(
-            login.zulip_scheme_owned_by_other,
+            scheme.owned_by_other,
             owner == SchemeOwner::OtherApp,
             "{case}"
         );
@@ -746,11 +791,14 @@ fn one_sign_in_runs_at_a_time() {
 
     // So does the email form, even when its server URL is refused.
     let otp = bench.start_sso_for_otp(&realm);
-    bench.host.view.pending_login = Some(LoginSubmission {
-        realm_url: "http://chat.zune.test".to_owned(),
-        email: EMAIL.to_owned(),
-        api_key: API_KEY.to_owned(),
-    });
+    bench
+        .host
+        .view
+        .push_intent(zui::HostIntent::Login(LoginSubmission {
+            realm_url: "http://chat.zune.test".to_owned(),
+            email: EMAIL.to_owned(),
+            api_key: API_KEY.to_owned(),
+        }));
     bench.host.poll_once();
     assert!(bench.host.view.login.error.is_some());
     assert!(
@@ -968,7 +1016,10 @@ fn updater_transport_and_notice_wiring() -> TestResult {
     let mut bench = Bench::new();
     bench.host.trigger_update_check();
     bench.host.poll_once();
-    assert_eq!(bench.host.view.available_update, None, "no updater set");
+    assert_eq!(
+        bench.host.view.shared.available_update, None,
+        "no updater set"
+    );
 
     let updater = MemoryUpdater::new();
     bench.host.set_updater(Arc::new(updater.clone()));
@@ -993,14 +1044,18 @@ fn updater_transport_and_notice_wiring() -> TestResult {
         bench.wait("update notice", |b| {
             b.host
                 .view
+                .shared
                 .available_update
                 .as_ref()
                 .is_some_and(|u| u.version == "9.9.9" && u.notes_url.as_deref() == notes)
         });
         bench.opened.lock().unwrap().clear();
-        bench.host.view.pending_open_update = true;
+        bench
+            .host
+            .view
+            .push_intent(zui::HostIntent::Update(zui::UpdateIntent::OpenNotes));
         bench.host.poll_once();
-        assert!(!bench.host.view.pending_open_update);
+        assert!(bench.host.view.pending_intents().is_empty());
         let expected: Vec<String> = notes
             .filter(|_| opens)
             .map(str::to_owned)
@@ -1011,7 +1066,7 @@ fn updater_transport_and_notice_wiring() -> TestResult {
     updater.set_update(None)?;
     bench.host.trigger_update_check();
     bench.wait("notice withdrawn", |b| {
-        b.host.view.available_update.is_none()
+        b.host.view.shared.available_update.is_none()
     });
 
     // An offline scene never asks.
@@ -1032,16 +1087,26 @@ fn the_update_notice_installs_only_what_this_copy_can_replace() -> TestResult {
         blocked_after_rollback: false,
     });
     bench.host.set_updater(Arc::new(updater.clone()));
-    let install = |b: &Bench| b.host.view.available_update.as_ref().map(|u| u.install);
+    let install = |b: &Bench| {
+        b.host
+            .view
+            .shared
+            .available_update
+            .as_ref()
+            .map(|u| u.install)
+    };
     let check = |bench: &mut Bench, expected: UpdateInstall| {
-        bench.host.view.available_update = None;
+        bench.host.view.shared.available_update = None;
         bench.host.trigger_update_check();
         bench.wait("update notice", |b| install(b) == Some(expected));
     };
     let click = |bench: &mut Bench| {
-        bench.host.view.pending_install_update = true;
+        bench
+            .host
+            .view
+            .push_intent(zui::HostIntent::Update(zui::UpdateIntent::Install));
         bench.host.poll_once();
-        assert!(!bench.host.view.pending_install_update);
+        assert!(bench.host.view.pending_intents().is_empty());
     };
 
     // This copy cannot be replaced, so the click has nothing to do.
@@ -1082,9 +1147,9 @@ fn the_update_notice_installs_only_what_this_copy_can_replace() -> TestResult {
         blocked_after_rollback: false,
     }))?;
     check(&mut bench, UpdateInstall::Available);
-    let notice = bench.host.view.available_update.clone();
+    let notice = bench.host.view.shared.available_update.clone();
     bench.host.show_demo_login_sso();
-    bench.host.view.available_update = notice;
+    bench.host.view.shared.available_update = notice;
     click(&mut bench);
     assert_eq!(install(&bench), Some(UpdateInstall::Available));
     Ok(())
@@ -1101,19 +1166,32 @@ fn a_rolled_back_release_is_not_offered_for_install() -> TestResult {
     let updater = MemoryUpdater::with_update(offer("9.9.9", true));
     updater.set_can_self_update(true);
     bench.host.set_updater(Arc::new(updater.clone()));
-    let install = |b: &Bench| b.host.view.available_update.as_ref().map(|u| u.install);
+    let install = |b: &Bench| {
+        b.host
+            .view
+            .shared
+            .available_update
+            .as_ref()
+            .map(|u| u.install)
+    };
     let check = |bench: &mut Bench, expected: UpdateInstall| {
-        bench.host.view.available_update = None;
+        bench.host.view.shared.available_update = None;
         bench.host.trigger_update_check();
         bench.wait("update notice", |b| install(b) == Some(expected));
     };
 
     check(&mut bench, UpdateInstall::RolledBack);
-    bench.host.view.pending_install_update = true;
+    bench
+        .host
+        .view
+        .push_intent(zui::HostIntent::Update(zui::UpdateIntent::Install));
     bench.host.poll_once();
     assert_eq!(install(&bench), Some(UpdateInstall::RolledBack));
     // The release notes still open.
-    bench.host.view.pending_open_update = true;
+    bench
+        .host
+        .view
+        .push_intent(zui::HostIntent::Update(zui::UpdateIntent::OpenNotes));
     bench.host.poll_once();
     assert_eq!(bench.opened(), ["https://piluz.zune.test/releases/9.9.9"]);
 
@@ -1121,7 +1199,10 @@ fn a_rolled_back_release_is_not_offered_for_install() -> TestResult {
     updater.set_update(Some(offer("9.9.9", false)))?;
     check(&mut bench, UpdateInstall::Available);
     updater.set_update(Some(offer("9.9.9", true)))?;
-    bench.host.view.pending_install_update = true;
+    bench
+        .host
+        .view
+        .push_intent(zui::HostIntent::Update(zui::UpdateIntent::Install));
     bench.wait("the refusal", |b| {
         install(b) == Some(UpdateInstall::RolledBack)
     });
@@ -1493,7 +1574,10 @@ fn locale_wiring_and_m5_scenes() {
         )
     };
     let mut host = new_host();
-    assert_eq!(host.view.locale, "en", "test hosts ignore the OS language");
+    assert_eq!(
+        host.view.shared.locale, "en",
+        "test hosts ignore the OS language"
+    );
     for (langs, locale) in [
         (&["ar-EG"][..], "en"),
         (&["he-IL"], "en"),
@@ -1597,11 +1681,15 @@ fn m5_ship_logs_redact_sso_otp_callbacks_keys_and_restore_tokens() -> TestResult
         bench.wait("update notice", |b| {
             b.host
                 .view
+                .shared
                 .available_update
                 .as_ref()
                 .is_some_and(|u| u.notes_url.as_deref() == Some(notes.as_str()))
         });
-        bench.host.view.pending_open_update = true;
+        bench
+            .host
+            .view
+            .push_intent(zui::HostIntent::Update(zui::UpdateIntent::OpenNotes));
         bench.host.poll_once();
     }
     tracing::info!(target: "piluz", host = ?bench.host, login = ?bench.host.view.login, "state");

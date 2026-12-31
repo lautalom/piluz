@@ -8,6 +8,7 @@ use rune::{Align, Autofill, El, TextEdit, Tx, col, el, icon, row, text, text_inp
 
 use crate::brand;
 use crate::i18n::{Tr, t};
+use crate::intent::{HostIntent, SsoIntent};
 use crate::settings::settings_button;
 use crate::sso_icons::sso_icon;
 use crate::state::{
@@ -34,7 +35,7 @@ pub(crate) fn submit<S: HasViewState>(s: &mut S) {
         Some(sub) => {
             login.error = None;
             login.submitting = true;
-            v.pending_login = Some(sub);
+            v.push_intent(HostIntent::Login(sub));
         }
         None => {
             login.error = Some(t!(tr, "login.missing_fields").to_owned());
@@ -59,22 +60,25 @@ fn check_server<S: HasViewState>(s: &mut S) {
     login.sso_methods.clear();
     login.sso_checked_url = Some(normalize_server_url(&realm_url));
     login.sso_checking = true;
-    v.pending_sso_check = Some(PendingSsoCheck { realm_url });
+    v.push_intent(HostIntent::Sso(SsoIntent::Check(PendingSsoCheck {
+        realm_url,
+    })));
 }
 
 /// Whether the browser sign-in buttons are off: the `zulip://` handler is not allowed,
 /// something else is in flight, or the methods belong to a server other than the one the URL
 /// field names now.
-fn sso_methods_disabled(login: &LoginFormState) -> bool {
-    !login.zulip_scheme_opted_in || busy(login) || !login.sso_methods_current()
+fn sso_methods_disabled(login: &LoginFormState, scheme_opted_in: bool) -> bool {
+    !scheme_opted_in || busy(login) || !login.sso_methods_current()
 }
 
 /// Queues the browser sign-in for method `index` of the server the URL field names, when
 /// [`sso_methods_disabled`] allows it.
 pub(crate) fn start_sso<S: HasViewState>(s: &mut S, index: usize) {
     let v = s.view_state_mut();
+    let opted_in = v.shared.zulip_scheme.opted_in;
     let login = &mut v.login;
-    if sso_methods_disabled(login) {
+    if sso_methods_disabled(login, opted_in) {
         return;
     }
     let Some(method) = login.sso_methods.get(index) else {
@@ -87,13 +91,13 @@ pub(crate) fn start_sso<S: HasViewState>(s: &mut S, index: usize) {
     };
     login.sso_in_progress = Some(method.display_name.clone());
     login.sso_error = None;
-    v.pending_sso_start = Some(start);
+    v.push_intent(HostIntent::Sso(SsoIntent::Start(start)));
 }
 
 fn cancel_sso<S: HasViewState>(s: &mut S) {
     let v = s.view_state_mut();
     if v.login.sso_in_progress.take().is_some() {
-        v.pending_sso_cancel = true;
+        v.push_intent(HostIntent::Sso(SsoIntent::Cancel));
     }
 }
 
@@ -276,11 +280,14 @@ fn message_box(p: &Palette, key: &'static str, msg: &str, alert: bool) -> El {
 
 /// The browser sign-in section: the `zulip://` opt-in or restore control, one button per
 /// method, and the waiting message with its Cancel button.
-fn sso_section<S: HasViewState>(p: &Palette, tr: Tr, login: &LoginFormState) -> Option<El> {
+fn sso_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
+    let tr = v.tr();
+    let login = &v.login;
+    let zulip_scheme = &v.shared.zulip_scheme;
     if login.sso_methods.is_empty() || !login.sso_methods_current() {
         return None;
     }
-    let scheme = if login.zulip_scheme_opted_in {
+    let scheme = if zulip_scheme.opted_in {
         row()
             .key("zulip-scheme")
             .w_full()
@@ -305,13 +312,13 @@ fn sso_section<S: HasViewState>(p: &Palette, tr: Tr, login: &LoginFormState) -> 
                 )
                 .disabled(login.sso_in_progress.is_some())
                 .on_press(|s: &mut S| {
-                    s.view_state_mut().pending_url_scheme_action =
-                        Some(UrlSchemeAction::RestoreZulipSso);
+                    s.view_state_mut()
+                        .push_intent(HostIntent::UrlScheme(UrlSchemeAction::RestoreZulipSso));
                 }),
             )
     } else {
         let mut notice = t!(tr, "login.sso_scheme_notice").to_owned();
-        if login.zulip_scheme_owned_by_other {
+        if zulip_scheme.owned_by_other {
             notice.push(' ');
             notice.push_str(t!(tr, "login.sso_scheme_owned"));
         }
@@ -351,16 +358,16 @@ fn sso_section<S: HasViewState>(p: &Palette, tr: Tr, login: &LoginFormState) -> 
                 )
                 .w_full()
                 .on_press(|s: &mut S| {
-                    s.view_state_mut().pending_url_scheme_action =
-                        Some(UrlSchemeAction::OptInZulipSso);
+                    s.view_state_mut()
+                        .push_intent(HostIntent::UrlScheme(UrlSchemeAction::OptInZulipSso));
                 }),
             )
     };
-    let status = login
-        .zulip_scheme_status
+    let status = zulip_scheme
+        .status
         .as_deref()
         .map(|msg| message_box(p, "zulip-scheme-status", msg, false).role("status"));
-    let methods_disabled = sso_methods_disabled(login);
+    let methods_disabled = sso_methods_disabled(login, zulip_scheme.opted_in);
     let methods = login.sso_methods.iter().enumerate().map(|(i, m)| {
         let label = t!(tr, "login.sso_method", name = m.display_name);
         let mark = icon(sso_icon(m), 16.0)
@@ -460,10 +467,10 @@ pub(crate) fn login_view<S: HasViewState>(p: &Palette, view: &PiluzViewState) ->
     } else {
         t!(tr, "login.sign_in")
     };
-    let sso = sso_section::<S>(p, tr, login);
+    let sso = sso_section::<S>(p, view);
     let has_sso = sso.is_some();
     // While the `zulip://` opt-in is asked for, it is the only accented button.
-    let sign_in_primary = !has_sso || login.zulip_scheme_opted_in;
+    let sign_in_primary = !has_sso || view.shared.zulip_scheme.opted_in;
     let sign_in = button(p, "sign-in", sign_in_label, sign_in_label, sign_in_primary)
         .disabled(busy(login))
         .on_press(|s: &mut S| submit(s));

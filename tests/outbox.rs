@@ -108,7 +108,7 @@ fn submit_login(host: &mut AppHost, realm: &str) -> TestResult {
     login.api_key.replace_text(API_KEY);
     let submission = login.submission().ok_or("form incomplete")?;
     login.submitting = true;
-    host.view.pending_login = Some(submission);
+    host.view.push_intent(zui::HostIntent::Login(submission));
     Ok(())
 }
 
@@ -194,7 +194,7 @@ fn poll_for(host: &mut AppHost, duration: Duration) {
 }
 
 fn act(host: &mut AppHost, action: UiAction) {
-    host.view.pending_actions.push(action);
+    host.view.push_action(action);
     host.poll_once();
 }
 

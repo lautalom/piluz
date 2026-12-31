@@ -12,6 +12,7 @@ use crate::fold::SearchQuery;
 use crate::i18n::{Tr, t};
 use crate::icons::{CHEVRON_DOWN, COLLAPSE_ALL, DOTS, EXPAND_ALL, SEARCH};
 use crate::menu::{focus_step, menu_step, menu_text_item};
+use crate::overlay::ActiveOverlay;
 use crate::shortcuts::handle_global_chord;
 use crate::state::{
     ChannelRow, ChannelTopicFilterState, HasViewState, PiluzViewState, SIDEBAR_TOPIC_CAP,
@@ -100,7 +101,9 @@ impl PiluzViewState {
     /// Opens an empty filter over the Topics of Channel `id`, in place of any other filter.
     pub(crate) fn open_channel_topic_filter(&mut self, id: ChannelId, tx: &mut Tx) {
         self.close_channel_filter();
-        self.channel_menu = None;
+        if self.channel_menu().is_some() {
+            self.close_overlay();
+        }
         self.emoji_picker = None;
         self.channel_topic_filter = Some(ChannelTopicFilterState {
             channel_id: id,
@@ -510,7 +513,7 @@ fn channel_row<S: HasViewState>(
         .more
         .map(|more| more_row::<S>(p, tr, ch, shown.count, more));
     let filtering_this = v.filters_topics_of(id);
-    let open = v.channel_menu == Some(id);
+    let open = v.channel_menu() == Some(id);
     // The menu takes the hover from the header, which would fade this button out next to it.
     let always = open || touch;
     let filter_topics = filter_topics_button::<S>(p, tr, id, &hashed, filtering_this, always);
@@ -544,7 +547,7 @@ fn channel_row<S: HasViewState>(
         .on_press(move |s: &mut S, tx: &mut Tx| {
             let v = s.view_state_mut();
             v.emoji_picker = None;
-            v.channel_menu = Some(id);
+            v.open_overlay(ActiveOverlay::ChannelMenu(id));
             tx.focus_when_shown(NEW_TOPIC, tx.focus_visible());
         })
         .child(
@@ -618,7 +621,8 @@ fn actions_key(id: ChannelId) -> String {
 
 /// Closes a Channel's menu and hands focus back to the button that opened it.
 fn close_channel_menu(v: &mut PiluzViewState, tx: &mut Tx) {
-    if let Some(id) = v.channel_menu.take() {
+    if let Some(id) = v.channel_menu() {
+        v.close_overlay();
         tx.focus_in(
             format!("channel-{}", id.0),
             actions_key(id),
@@ -643,7 +647,7 @@ fn channel_menu_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> b
         .sidebar
         .channels
         .iter()
-        .any(|c| Some(c.id) == v.channel_menu && c.unread > 0);
+        .any(|c| Some(c.id) == v.channel_menu() && c.unread > 0);
     let keys: Vec<String> = [
         Some(NEW_TOPIC),
         Some(FILTER_TOPICS),
@@ -664,7 +668,7 @@ fn channel_menu_item(p: &Palette, key: &'static str, shown: &str, hashed: &str) 
 
 /// The open Channel menu, under that Channel's button.
 pub(crate) fn channel_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
-    let id = v.channel_menu?;
+    let id = v.channel_menu()?;
     let ch = v.sidebar.channels.iter().find(|c| c.id == id)?;
     let tr = v.tr();
     let hashed = format!("#{}", ch.name);
@@ -673,7 +677,7 @@ pub(crate) fn channel_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
         .autofocus()
         .on_press(move |s: &mut S, tx: &mut Tx| {
             let v = s.view_state_mut();
-            v.channel_menu = None;
+            v.close_overlay();
             v.enter_new_topic(id, name.clone());
             tx.focus_when_shown("topic-name", true);
         });
@@ -688,7 +692,7 @@ pub(crate) fn channel_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
             move |s: &mut S, tx: &mut Tx| {
                 let v = s.view_state_mut();
                 close_channel_menu(v, tx);
-                v.pending_actions.push(UiAction::MarkChannelRead(id));
+                v.push_action(UiAction::MarkChannelRead(id));
             },
         )
     });
@@ -702,12 +706,12 @@ pub(crate) fn channel_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
         channel_menu_item(p, MUTE, shown, &hashed).on_press(move |s: &mut S, tx: &mut Tx| {
             let v = s.view_state_mut();
             if !muted && v.folds_when_muted(id) {
-                v.channel_menu = None;
+                v.close_overlay();
                 tx.focus_when_shown("muted-channels-toggle", tx.focus_visible());
             } else {
                 close_channel_menu(v, tx);
             }
-            v.pending_actions.push(UiAction::SetChannelMuted {
+            v.push_action(UiAction::SetChannelMuted {
                 channel_id: id,
                 muted: !muted,
             });

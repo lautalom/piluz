@@ -104,10 +104,9 @@ impl AppHost {
     }
 
     pub(super) fn send_avatar_command(&mut self, account: AccountId, command: SyncCommand) {
-        self.send_or_fail(account, command, |account| ModelInput::AvatarUpdated {
-            account,
-            result: Err(AvatarError::Offline),
-        });
+        if !self.send_command(&account, command) {
+            self.avatar_failed(account, AvatarError::Offline);
+        }
     }
 
     fn avatar_failed(&mut self, account: AccountId, reason: AvatarError) {

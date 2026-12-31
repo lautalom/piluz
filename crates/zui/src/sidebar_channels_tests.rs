@@ -329,8 +329,8 @@ fn filter_topics_in_the_menu_opens_the_filter_under_the_channel() {
     assert_eq!(item.role, "menuitem");
     assert_eq!(item.label.as_deref(), Some("Filter topics, #general"));
     click(&mut rt, "channel-menu/filter-topics");
-    assert_eq!(rt.state.channel_menu, None);
-    assert!(rt.state.pending_actions.is_empty());
+    assert_eq!(rt.state.channel_menu(), None);
+    assert!(crate::intent::test_support::ui_actions(&rt.state).is_empty());
     assert_eq!(rt.state.sidebar_channel_filter.text, "");
     assert_eq!(topic_filter(&rt), Some((GENERAL, "")));
     assert!(focused(&rt).ends_with(TOPIC_INPUT), "{}", focused(&rt));
@@ -378,9 +378,9 @@ fn the_button_and_the_menu_item_fit_in_every_locale() {
         let mut labels = Vec::new();
         for expanded in [true, false] {
             let mut v = base.clone();
-            v.sidebar_width = Some(180);
+            v.shared.prefs.sidebar_width = Some(180);
             v.set_all_channels_expanded(expanded);
-            v.channel_menu = Some(DESIGN);
+            v.open_overlay(crate::ActiveOverlay::ChannelMenu(DESIGN));
             show(&mut rt, v);
             let button = element(&rt, TOGGLE_ALL);
             assert_eq!(button.help, button.label, "{locale}");
@@ -659,7 +659,7 @@ fn a_topic_filter_puts_typos_last_and_finds_the_unnamed_topic() {
     assert_eq!(topics(&rt, GENERAL), ["general chat"]);
     click(&mut rt, "channel-3/topic-2");
     assert_eq!(
-        rt.state.pending_actions,
+        crate::intent::test_support::ui_actions(&rt.state),
         [UiAction::OpenConversation(topic(GENERAL, ""))]
     );
 }
@@ -792,7 +792,7 @@ fn the_filter_buttons_and_the_empty_row_fit_in_every_locale() {
     let mut rt = sized(view_of(&app), TALL);
     for locale in translated_and_english_locales() {
         let mut v = in_locale(&app, locale);
-        v.sidebar_width = Some(180);
+        v.shared.prefs.sidebar_width = Some(180);
         v.channel_topic_filter = Some(ChannelTopicFilterState {
             channel_id: DESIGN,
             query: TextEdit::new("zzzzzzzz"),

@@ -256,7 +256,7 @@ fn connect(server: &MockServer, data_dir: &Path, seeded: &[u64]) -> (AppHost, Ac
     login.api_key.replace_text(API_KEY);
     let submission = login.submission().expect("form complete");
     login.submitting = true;
-    host.view.pending_login = Some(submission);
+    host.view.push_intent(zui::HostIntent::Login(submission));
     let ready = poll_until(&mut host, SETUP_TIMEOUT, |h| {
         let id = h.app_state.active_account.clone();
         h.view.conversation.key == Some(topic())

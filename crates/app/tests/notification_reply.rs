@@ -92,7 +92,10 @@ impl Bench {
         login
             .api_key
             .replace_text(credentials.api_key.expose_secret());
-        self.host.view.pending_login = Some(login.submission().ok_or("incomplete form")?);
+        let submission = login.submission().ok_or("incomplete form")?;
+        self.host
+            .view
+            .push_intent(zui::HostIntent::Login(submission));
         self.wait("the first sync", |h| {
             h.app_state.active_account != before
                 && h.app_state.active().is_some_and(|a| {
@@ -106,7 +109,7 @@ impl Bench {
     }
 
     fn act(&mut self, action: UiAction) {
-        self.host.view.pending_actions.push(action);
+        self.host.view.push_action(action);
         self.host.poll_once();
     }
 
@@ -331,10 +334,9 @@ fn a_reply_that_cannot_be_sent_is_announced() -> TestResult {
     assert_eq!(notifier.len(), 3);
     assert_eq!(b.last_body().as_deref(), Some(FAILED));
 
-    b.host
-        .view
-        .pending_settings
-        .push(zui::SettingsChange::NotificationsMuted(true));
+    b.host.view.push_intent(zui::HostIntent::Settings(
+        zui::SettingsChange::NotificationsMuted(true),
+    ));
     b.host.poll_once();
     assert!(!b.reply(&link, "reply: muted"));
     assert_eq!(notifier.len(), 3);

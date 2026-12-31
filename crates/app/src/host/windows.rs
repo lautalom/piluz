@@ -14,7 +14,7 @@ use rune::WindowHandle;
 use zmodel::{AccountId, AccountState, ActiveView, AppState, MessageId, ModelInput, UiAction};
 use zui::PiluzViewState;
 
-use super::{AppHost, TypedInput, WakeupTimer};
+use super::{AppHost, WakeupTimer};
 
 /// The key Rune gives the first window.
 pub const MAIN_WINDOW: &str = "main";
@@ -35,8 +35,6 @@ pub(super) struct WindowState {
     pub(super) focused: bool,
     pending_seen: Option<(AccountId, Vec<MessageId>, Instant)>,
     seen_wakeup: WakeupTimer<Instant>,
-    picker_search: Option<String>,
-    typed: TypedInput,
 }
 
 impl WindowState {
@@ -47,8 +45,6 @@ impl WindowState {
             focused: false,
             pending_seen: None,
             seen_wakeup: WakeupTimer::new(),
-            picker_search: None,
-            typed: TypedInput::default(),
         }
     }
 }
@@ -116,8 +112,6 @@ impl AppHost {
         mem::swap(&mut self.window_focused, &mut parked.focused);
         mem::swap(&mut self.pending_seen, &mut parked.pending_seen);
         mem::swap(&mut self.seen_wakeup, &mut parked.seen_wakeup);
-        mem::swap(&mut self.picker_search, &mut parked.picker_search);
-        mem::swap(&mut self.typed, &mut parked.typed);
     }
 
     /// Runs `f` with the state of the window `key`, or of the main window for `None`.
@@ -155,6 +149,18 @@ impl AppHost {
             || self
                 .parked_windows()
                 .any(|w| w.active_account.as_ref() == Some(id))
+    }
+
+    pub(super) fn shown_accounts(&self) -> std::collections::BTreeSet<AccountId> {
+        self.app_state
+            .active_account
+            .iter()
+            .chain(
+                self.parked_windows()
+                    .filter_map(|w| w.active_account.as_ref()),
+            )
+            .cloned()
+            .collect()
     }
 
     /// Whether a window shows the results of an all-Organizations search.
@@ -315,7 +321,7 @@ impl AppHost {
         self.in_window(Some(&key), |host| {
             host.view.sync_from_app_state(&host.app_state);
         });
-        self.media_dirty = true;
+        self.media.mark_dirty();
         self.window_requests
             .push(WindowRequest::Open { key, title });
     }
@@ -351,8 +357,7 @@ impl AppHost {
         }
         self.drain_all_windows();
         self.in_window(Some(key), |host| {
-            host.drain_uploads();
-            host.drain_open_urls();
+            let _ = host.dispatch_deferred_intents();
         });
         self.in_window(None, Self::collect_shared_requests);
         self.forget_window(key);

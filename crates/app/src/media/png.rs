@@ -46,7 +46,7 @@ mod tests {
 
     use super::*;
     use crate::host::tests::PNG;
-    use crate::host::{MEDIA_SCALE, scaled_image_limits};
+    use crate::media::{MEDIA_SCALE, scaled_image_limits};
 
     /// What followed the image in an upload on a real server.
     const TRAILING: usize = 55_250;

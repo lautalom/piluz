@@ -28,9 +28,9 @@ use zapi::{
     UserTopicDto, ZulipEvent, ZulipEventEnvelope,
 };
 use zmodel::{
-    AccountId, AccountState, AppState, ChannelId, ConversationKey, Effect, HISTORY_PAGE,
-    HistoryLoaded, MESSAGE_WINDOW_CAPACITY, MessageId, MessageView, ModelInput, QueueReset,
-    TopicSummary, TopicsLoaded, UiAction, UserId, reduce,
+    AccountId, AccountRequest, AccountResponse, AccountState, AppState, ChannelId, ConversationKey,
+    Effect, HISTORY_PAGE, MESSAGE_WINDOW_CAPACITY, MessageId, MessageView, ModelInput, QueueReset,
+    TopicSummary, UiAction, UserId, reduce,
 };
 
 const TRIALS: u64 = 500;
@@ -444,14 +444,14 @@ impl ReferenceServer {
         account: &AccountId,
         conv: &ConversationKey,
         before_id: Option<MessageId>,
-    ) -> HistoryLoaded {
+    ) -> HeldHistory {
         let all: Vec<&SrvMessage> = self
             .in_conversation(conv)
             .filter(|m| before_id.is_none_or(|before| m.id < before.0))
             .collect();
         let page = usize::try_from(HISTORY_PAGE).unwrap_or(50);
         let skip = all.len().saturating_sub(page);
-        HistoryLoaded {
+        HeldHistory {
             account: account.clone(),
             conversation: conv.clone(),
             messages: all[skip..].iter().map(|m| self.dto(m, true)).collect(),
@@ -466,30 +466,58 @@ impl ReferenceServer {
     }
 }
 
+struct HeldHistory {
+    account: AccountId,
+    conversation: ConversationKey,
+    messages: Vec<MessageDto>,
+    before_id: Option<MessageId>,
+    found_oldest: bool,
+    found_newest: bool,
+}
+
+impl HeldHistory {
+    fn into_input(self) -> ModelInput {
+        ModelInput::Response {
+            account: self.account,
+            response: AccountResponse::HistoryLoaded {
+                conversation: self.conversation,
+                messages: self.messages,
+                before_id: self.before_id,
+                found_oldest: self.found_oldest,
+                found_newest: self.found_newest,
+            },
+        }
+    }
+}
+
 /// Answers the fetch effects of `fx` from `server`, feeding results back into `state`. With
 /// `held`, history fetches are captured there instead of being delivered.
 fn service(
     server: &ReferenceServer,
     state: &mut AppState,
     fx: Vec<Effect>,
-    mut held: Option<&mut Vec<HistoryLoaded>>,
+    mut held: Option<&mut Vec<HeldHistory>>,
 ) {
     let mut queue: VecDeque<Effect> = fx.into();
     while let Some(effect) = queue.pop_front() {
         let input = match effect {
-            Effect::FetchChannelTopics {
+            Effect::Request {
                 account,
-                channel_id,
-                ..
-            } => ModelInput::TopicsLoaded(TopicsLoaded {
+                request: AccountRequest::FetchChannelTopics { channel_id, .. },
+            } => ModelInput::Response {
                 account,
-                channel_id,
-                topics: server.topics(channel_id.0),
-            }),
-            Effect::FetchHistory {
+                response: AccountResponse::TopicsLoaded {
+                    channel_id,
+                    topics: server.topics(channel_id.0),
+                },
+            },
+            Effect::Request {
                 account,
-                conversation,
-                query,
+                request:
+                    AccountRequest::FetchHistory {
+                        conversation,
+                        query,
+                    },
             } => {
                 let before = match query.anchor {
                     Anchor::Message(id) => Some(MessageId(id)),
@@ -500,7 +528,7 @@ fn service(
                     held.push(h);
                     continue;
                 }
-                ModelInput::HistoryLoaded(h)
+                h.into_input()
             }
             _ => continue,
         };
@@ -739,7 +767,7 @@ struct Trial {
     /// Whether [`DEEP`] has more messages than fit in the window.
     deep: bool,
     /// History pages the server has built and not sent yet, while pages arrive late.
-    late: Option<Vec<HistoryLoaded>>,
+    late: Option<Vec<HeldHistory>>,
     /// Expected typing indicators: Conversation to user to expiry.
     typing: BTreeMap<ConversationKey, BTreeMap<u64, u64>>,
     log: Vec<String>,
@@ -935,7 +963,7 @@ impl Trial {
         }
     }
 
-    fn queue_reset(&mut self, planned: bool, hold_history: bool) -> Vec<HistoryLoaded> {
+    fn queue_reset(&mut self, planned: bool, hold_history: bool) -> Vec<HeldHistory> {
         self.note(format!("QueueReset, planned {planned}"));
         self.typing.clear();
         let fx = reduce(
@@ -1004,7 +1032,7 @@ impl Trial {
         while !pages.is_empty() {
             let h = pages.remove(self.rng.index(pages.len()));
             self.note(format!("page before {:?} arrives", h.before_id));
-            self.input(ModelInput::HistoryLoaded(h));
+            self.input(h.into_input());
         }
     }
 
@@ -1596,10 +1624,13 @@ impl Trial {
             ModelInput::Ui(UiAction::MarkConversationRead(conv)),
         );
         for effect in fx {
-            if let Effect::MarkFlags {
-                message_ids,
-                op: FlagOp::Add,
-                flag,
+            if let Effect::Request {
+                request:
+                    AccountRequest::MarkFlags {
+                        message_ids,
+                        op: FlagOp::Add,
+                        flag,
+                    },
                 ..
             } = effect
                 && flag == "read"
@@ -1915,7 +1946,7 @@ impl Trial {
         }
         for h in held {
             self.note(format!("stale history for {:?}", h.conversation));
-            self.input(ModelInput::HistoryLoaded(h));
+            self.input(h.into_input());
         }
         self.note("outage ends".to_owned());
     }

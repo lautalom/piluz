@@ -16,6 +16,7 @@ use crate::channel_list::color_dot;
 use crate::composer::{action_button, write_error_banner};
 use crate::fold::SearchQuery;
 use crate::i18n::{Tr, t};
+use crate::overlay::ActiveOverlay;
 use crate::shortcuts::layer_key;
 use crate::state::{HasViewState, PiluzViewState};
 use crate::theme::{BODY, BODY_STRONG, Palette, SMALL};
@@ -118,7 +119,7 @@ impl PiluzViewState {
             self.pending_join.clear();
         }
         self.pending_join.retain(|id| !subscribed.contains(id));
-        if let Some(browser) = &mut self.channel_browser {
+        if let Some(browser) = self.channel_browser_mut() {
             browser.confirm_leave.take_if(|id| !subscribed.contains(id));
         }
     }
@@ -158,9 +159,7 @@ fn matching(channels: &[BrowseChannelRow], query: &str) -> Vec<usize> {
 /// Opens the dialog with its search field focused.
 fn open_browser<S: HasViewState>(s: &mut S, tx: &mut Tx) {
     let v = s.view_state_mut();
-    v.emoji_picker = None;
-    v.close_dialogs();
-    v.channel_browser = Some(ChannelBrowserState::default());
+    v.open_overlay(ActiveOverlay::ChannelBrowser(ChannelBrowserState::default()));
     tx.focus_when_shown(SEARCH, false);
 }
 
@@ -178,8 +177,7 @@ fn row_key(id: ChannelId) -> String {
 /// that asked. Returns whether there was a question.
 pub(crate) fn cancel_leave(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
     let Some(id) = v
-        .channel_browser
-        .as_mut()
+        .channel_browser_mut()
         .and_then(|browser| browser.confirm_leave.take())
     else {
         return false;
@@ -192,7 +190,7 @@ pub(crate) fn cancel_leave(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
 
 /// Shows a joined Channel in the sidebar and opens its newest Topic.
 fn show_channel(v: &mut PiluzViewState, id: ChannelId, tx: &mut Tx) {
-    v.channel_browser = None;
+    v.close_overlay();
     if let Some(topic) = v.reveal_channel(id) {
         go_to_conversation(v, topic);
         tx.focus_when_shown_in("composer", "body", false);
@@ -201,7 +199,7 @@ fn show_channel(v: &mut PiluzViewState, id: ChannelId, tx: &mut Tx) {
 }
 
 fn join(v: &mut PiluzViewState, id: ChannelId) {
-    v.pending_actions.push(UiAction::SubscribeChannel(id));
+    v.push_action(UiAction::SubscribeChannel(id));
     // Offline the model refuses, and nothing will come to wait for.
     if v.status.connection == ConnectionState::Connected {
         v.pending_join.insert(id);
@@ -251,8 +249,8 @@ fn actions<S: HasViewState>(p: &Palette, tr: Tr, ch: &BrowseChannelRow, joining:
                 move |s: &mut S, tx: &mut Tx| {
                     let v = s.view_state_mut();
                     if !private {
-                        v.pending_actions.push(UiAction::UnsubscribeChannel(id));
-                    } else if let Some(browser) = &mut v.channel_browser {
+                        v.push_action(UiAction::UnsubscribeChannel(id));
+                    } else if let Some(browser) = v.channel_browser_mut() {
                         browser.confirm_leave = Some(id);
                         // A second press on Return must not confirm.
                         tx.focus_in(row_key(id), "cancel-leave", tx.focus_visible());
@@ -276,10 +274,10 @@ fn confirm_leave<S: HasViewState>(p: &Palette, tr: Tr, ch: &BrowseChannelRow) ->
         action_button(p, "confirm", confirm, &name_for(confirm, &target)).on_press(
             move |s: &mut S| {
                 let v = s.view_state_mut();
-                if let Some(browser) = &mut v.channel_browser {
+                if let Some(browser) = v.channel_browser_mut() {
                     browser.confirm_leave = None;
                 }
-                v.pending_actions.push(UiAction::UnsubscribeChannel(id));
+                v.push_action(UiAction::UnsubscribeChannel(id));
             },
         ),
         action_button(p, "cancel-leave", cancel, &name_for(cancel, &target)).on_press(
@@ -338,7 +336,7 @@ fn name_line<S: HasViewState>(p: &Palette, tr: Tr, ch: &BrowseChannelRow) -> El 
 
 fn channel_row<S: HasViewState>(v: &PiluzViewState, at: usize) -> El {
     let p = crate::theme::dark();
-    let (Some(ch), Some(browser)) = (v.all_channels.get(at), &v.channel_browser) else {
+    let (Some(ch), Some(browser)) = (v.all_channels.get(at), v.channel_browser()) else {
         return el().h(0.0);
     };
     let tr = v.tr();
@@ -427,20 +425,19 @@ fn list<S: HasViewState>(p: &Palette, v: &PiluzViewState, search: &str) -> El {
 
 /// The open dialog over the window, or nothing.
 pub(crate) fn channel_browser<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
-    let browser = v.channel_browser.as_ref()?;
+    let browser = v.channel_browser()?;
     let tr = v.tr();
     let title = t!(tr, "sidebar.browse_channels");
-    let close = |s: &mut S| s.view_state_mut().channel_browser = None;
+    let close = |s: &mut S| s.view_state_mut().close_overlay();
     let search = modal_search_input(p, &browser.search, SEARCH, t!(tr, "channels.search"))
         .on_edit_opt(|s: &mut S| {
             s.view_state_mut()
-                .channel_browser
-                .as_mut()
+                .channel_browser_mut()
                 .map(|browser| &mut browser.search)
         })
         // The question about leaving a Channel is in its row, which the search may take away.
         .on_input_change(|s: &mut S, _tx: &mut Tx| {
-            if let Some(browser) = &mut s.view_state_mut().channel_browser {
+            if let Some(browser) = s.view_state_mut().channel_browser_mut() {
                 browser.confirm_leave = None;
             }
         });

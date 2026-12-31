@@ -28,6 +28,7 @@ use crate::autocomplete::{
 };
 use crate::emoji::{CustomEmojiEntry, EmojiEntry, search_emoji};
 use crate::i18n::{Tr, t};
+use crate::intent::HostIntent;
 use crate::shortcuts::modifier_name;
 use crate::state::{
     DraftRow, HasViewState, PiluzViewState, SignInPrompt, SignInReason, display_topic,
@@ -216,8 +217,6 @@ pub struct EditBoxState {
     pub text: TextEdit,
     /// The text last sent as `UpdateEditContent`, or loaded from the model.
     pub last_emitted_edit: String,
-    /// The box opened with its text and has not been given focus yet.
-    pub(crate) pending_focus: bool,
 }
 
 impl fmt::Debug for EditBoxState {
@@ -374,17 +373,6 @@ impl PiluzViewState {
         Some((self.composer.account.clone()?, self.active_draft_key()?))
     }
 
-    /// Files attached since the last call, for `app` to upload.
-    pub fn drain_uploads(&mut self) -> Vec<PendingUpload> {
-        std::mem::take(&mut self.pending_uploads)
-    }
-
-    /// Whether an edit box has opened with its text since the last call. The caller then focuses
-    /// `"edit-input"`: the text arrives between frames, where no view handler can ask for focus.
-    pub fn take_focus_edit_input(&mut self) -> bool {
-        std::mem::take(&mut self.edit_box.pending_focus)
-    }
-
     /// Whether the message being edited is in the open list, with its text loaded or not, and no
     /// sidebar covers the list. The model keeps an edit open when the user moves to another view.
     pub(crate) fn edit_box_shown(&self) -> bool {
@@ -407,10 +395,8 @@ impl PiluzViewState {
                 } else {
                     c.drafts.insert(key.clone(), c.body.text.clone());
                 }
-                self.pending_actions.push(UiAction::EditDraft {
-                    key,
-                    text: DraftText(c.body.text.clone()),
-                });
+                let text = DraftText(c.body.text.clone());
+                self.push_action(UiAction::EditDraft { key, text });
             }
         }
         if let Some(ComposerMode::NewTopic { channel_id, .. }) = self.composer.mode {
@@ -422,10 +408,8 @@ impl PiluzViewState {
                 } else {
                     c.topic_names.insert(channel_id, c.new_topic.text.clone());
                 }
-                self.pending_actions.push(UiAction::SetNewTopicName {
-                    channel_id,
-                    topic: c.new_topic.text.clone(),
-                });
+                let topic = c.new_topic.text.clone();
+                self.push_action(UiAction::SetNewTopicName { channel_id, topic });
             }
         }
         let eb = &mut self.edit_box;
@@ -437,8 +421,8 @@ impl PiluzViewState {
             && eb.text.text != eb.last_emitted_edit
         {
             eb.last_emitted_edit.clone_from(&eb.text.text);
-            self.pending_actions
-                .push(UiAction::UpdateEditContent(DraftText(eb.text.text.clone())));
+            let text = DraftText(eb.text.text.clone());
+            self.push_action(UiAction::UpdateEditContent(text));
         }
         self.refresh_autocomplete();
     }
@@ -554,7 +538,7 @@ impl PiluzViewState {
         if self.composer.body.text.trim().is_empty() {
             return;
         }
-        self.pending_actions.push(UiAction::SendDraft(key.clone()));
+        self.push_action(UiAction::SendDraft(key.clone()));
         self.composer.drafts.remove(&key);
         self.load_composer_text();
     }
@@ -585,7 +569,7 @@ impl PiluzViewState {
                 self.insert_into_composer(&format!(":{}: ", entry.name()));
             }
             EmojiPickerTarget::Reaction(message_id) => {
-                self.pending_actions.push(UiAction::ToggleReaction {
+                self.push_action(UiAction::ToggleReaction {
                     message_id,
                     emoji_name: entry.name().to_owned(),
                     emoji_code: entry.emoji_code().to_owned(),
@@ -785,8 +769,7 @@ impl PiluzViewState {
     /// can use the same message IDs. Images go because each Organization decides which URLs may
     /// load, so one must never show what another one downloaded.
     fn clear_account_ui(&mut self) {
-        self.channel_menu = None;
-        self.message_menu = None;
+        self.clear_account_overlays();
         self.list_epoch = self.list_epoch.wrapping_add(1);
         self.emoji_picker = None;
         self.composer.attach_error = None;
@@ -822,6 +805,7 @@ impl PiluzViewState {
             return;
         }
         let reload = force || eb.message_id != message_id || eb.loaded != loaded;
+        let mut focus_edit = false;
         if reload {
             let content = editing.map(|e| e.content.0.clone()).unwrap_or_default();
             if eb.text.text != content {
@@ -830,7 +814,7 @@ impl PiluzViewState {
             if loaded {
                 eb.text.set_caret(content.len());
             }
-            eb.pending_focus = loaded && error.is_none();
+            focus_edit = loaded && error.is_none();
             eb.last_emitted_edit = content;
         }
         eb.message_id = message_id;
@@ -838,6 +822,9 @@ impl PiluzViewState {
         eb.loaded = loaded;
         eb.saving = saving;
         eb.error = error;
+        if reload {
+            self.frame_commands.focus_edit_input = focus_edit;
+        }
         if message_id.is_some() {
             self.confirm_delete = None;
         }
@@ -956,8 +943,7 @@ fn banners<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
             out.push(banner(p, "send-error", "alert", error, true).child(
                 small_button(p, "retry", retry, retry, false).on_press(move |s: &mut S| {
                     s.view_state_mut()
-                        .pending_actions
-                        .push(UiAction::RetrySend(key.clone()));
+                        .push_action(UiAction::RetrySend(key.clone()));
                 }),
             ));
         }
@@ -994,9 +980,7 @@ pub(crate) fn write_error_banner<S: HasViewState>(p: &Palette, v: &PiluzViewStat
     let dismiss = t!(v.tr(), "composer.dismiss");
     Some(banner(p, "write-error", "alert", reason, true).child(
         small_button(p, "dismiss", dismiss, dismiss, false).on_press(|s: &mut S| {
-            s.view_state_mut()
-                .pending_actions
-                .push(UiAction::DismissWriteError);
+            s.view_state_mut().push_action(UiAction::DismissWriteError);
         }),
     ))
 }
@@ -1025,9 +1009,7 @@ fn shows_fetch_error(v: &PiluzViewState, failed: bool) -> bool {
 fn retry_fetches<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let retry = t!(v.tr(), "composer.retry");
     small_button(p, "retry", retry, retry, false).on_press(|s: &mut S| {
-        s.view_state_mut()
-            .pending_actions
-            .push(UiAction::RetryFailedFetches);
+        s.view_state_mut().push_action(UiAction::RetryFailedFetches);
     })
 }
 
@@ -1061,7 +1043,8 @@ pub(crate) fn topics_error_banner<S: HasViewState>(p: &Palette, v: &PiluzViewSta
 
 /// Why the Organization on screen needs a new sign-in, if it does.
 pub(crate) fn sign_in_prompt(v: &PiluzViewState) -> Option<&SignInPrompt> {
-    v.active_account().and_then(|id| v.sign_in_required.get(id))
+    v.active_account()
+        .and_then(|id| v.shared.sign_in_required.get(id))
 }
 
 /// Says why the Account needs a new sign-in. The button opens the login form with the server
@@ -1249,7 +1232,7 @@ pub(crate) fn emoji_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
         EmojiPickerTarget::Reaction(_) => t!(tr, "message.react"),
     };
     let cells = v.picker_emoji().into_iter().enumerate().map(|(i, entry)| {
-        let shown = match entry.image_url().and_then(|url| v.media.get(url)) {
+        let shown = match entry.image_url().and_then(|url| v.media.pixels(url)) {
             Some(px) => el()
                 .key("emoji-img")
                 .size(20.0, 20.0)
@@ -1391,7 +1374,7 @@ fn attach<S: HasViewState>(s: &mut S, tx: &mut Tx) {
                     .then(|| t!(v.tr(), "composer.attach_unavailable").to_owned());
             }
             if let Ok(Some(path)) = result {
-                v.pending_uploads.push(PendingUpload { account, key, path });
+                v.push_intent(HostIntent::Upload(PendingUpload { account, key, path }));
             }
         },
     );
@@ -1403,12 +1386,13 @@ pub(crate) fn drop_files<S: HasViewState>(s: &mut S, paths: &[PathBuf], _tx: &mu
     let Some((account, key)) = v.upload_target() else {
         return;
     };
-    v.pending_uploads
-        .extend(paths.iter().map(|path| PendingUpload {
+    for path in paths {
+        v.push_intent(HostIntent::Upload(PendingUpload {
             account: account.clone(),
             key: key.clone(),
             path: path.clone(),
         }));
+    }
 }
 
 /// The composer area: banners, the autocomplete popup, the Topic name in new-Topic mode, the

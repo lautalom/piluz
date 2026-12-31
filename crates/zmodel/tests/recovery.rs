@@ -9,10 +9,10 @@ use common::BaseClient;
 use serde_json::{Value, json};
 use zapi::{Anchor, MessageDestination, MessageDto};
 use zmodel::{
-    AccountId, ActiveView, ChannelId, ConnectionChanged, ConnectionState, ConversationKey,
-    DraftKey, DraftText, Effect, HISTORY_PAGE, HistoryLoaded, MESSAGE_WINDOW_CAPACITY, MessageId,
-    ModelInput, OutboxState, SendFailure, SendFinished, SendState, SidebarChange, UiAction, UserId,
-    VisibilityPolicy, WidgetView,
+    AccountId, AccountRequest, AccountResponse, ActiveView, ChannelId, ConnectionChanged,
+    ConnectionState, ConversationKey, DraftKey, DraftText, Effect, HISTORY_PAGE,
+    MESSAGE_WINDOW_CAPACITY, MessageId, ModelInput, OutboxState, SendFailure, SendState,
+    SidebarChange, UiAction, UserId, VisibilityPolicy, WidgetView,
 };
 
 const REGISTER: &str = include_str!("../../../fixtures/zulip-13.5/register.json");
@@ -76,26 +76,30 @@ impl Client {
     }
 
     fn newest(&mut self, conversation: &ConversationKey, page: Vec<MessageDto>) -> Vec<Effect> {
-        self.run(ModelInput::HistoryLoaded(HistoryLoaded {
+        self.run(ModelInput::Response {
             account: id(),
-            conversation: conversation.clone(),
-            messages: page,
-            before_id: None,
-            found_oldest: false,
-            found_newest: true,
-        }))
+            response: AccountResponse::HistoryLoaded {
+                conversation: conversation.clone(),
+                messages: page,
+                before_id: None,
+                found_oldest: false,
+                found_newest: true,
+            },
+        })
     }
 
     /// The newest page when it holds the whole Conversation.
     fn whole(&mut self, conversation: &ConversationKey, ids: impl Iterator<Item = u64>) {
-        self.run(ModelInput::HistoryLoaded(HistoryLoaded {
+        self.run(ModelInput::Response {
             account: id(),
-            conversation: conversation.clone(),
-            messages: ids.map(message).collect(),
-            before_id: None,
-            found_oldest: true,
-            found_newest: true,
-        }));
+            response: AccountResponse::HistoryLoaded {
+                conversation: conversation.clone(),
+                messages: ids.map(message).collect(),
+                before_id: None,
+                found_oldest: true,
+                found_newest: true,
+            },
+        });
     }
 
     fn found_oldest(&self) -> bool {
@@ -109,14 +113,16 @@ impl Client {
         page: Vec<MessageDto>,
         found_oldest: bool,
     ) -> Vec<Effect> {
-        self.run(ModelInput::HistoryLoaded(HistoryLoaded {
+        self.run(ModelInput::Response {
             account: id(),
-            conversation: conversation.clone(),
-            messages: page,
-            before_id: Some(MessageId(before)),
-            found_oldest,
-            found_newest: false,
-        }))
+            response: AccountResponse::HistoryLoaded {
+                conversation: conversation.clone(),
+                messages: page,
+                before_id: Some(MessageId(before)),
+                found_oldest,
+                found_newest: false,
+            },
+        })
     }
 
     fn load_older(&mut self, conversation: &ConversationKey, before: u64) -> Vec<Effect> {
@@ -129,22 +135,26 @@ impl Client {
     /// Answers the last feed fetch.
     fn feed(&mut self, view: ActiveView, messages: Vec<MessageDto>) -> Vec<Effect> {
         let generation = self.acct().feed_generation;
-        self.run(ModelInput::FeedLoaded {
+        self.run(ModelInput::Response {
             account: id(),
-            view,
-            generation,
-            messages,
-            found_oldest: true,
-            found_newest: true,
+            response: AccountResponse::FeedLoaded {
+                view,
+                generation,
+                messages,
+                found_oldest: true,
+                found_newest: true,
+            },
         })
     }
 
     fn history_failed(&mut self, conversation: &ConversationKey, before: Option<u64>) {
-        let fx = self.run(ModelInput::HistoryFailed {
+        let fx = self.run(ModelInput::Response {
             account: id(),
-            conversation: conversation.clone(),
-            before_id: before.map(MessageId),
-            error: "Timed out".to_owned(),
+            response: AccountResponse::HistoryFailed {
+                conversation: conversation.clone(),
+                before_id: before.map(MessageId),
+                error: "Timed out".to_owned(),
+            },
         });
         assert!(fx.is_empty());
     }
@@ -193,40 +203,50 @@ impl Client {
             panic!("no message on its way");
         };
         let local_id = entry.local_id.clone();
-        self.run(ModelInput::SendFinished(SendFinished {
+        self.run(ModelInput::Response {
             account: id(),
-            local_id,
-            result: result.map(MessageId).map_err(|error| SendFailure::Refused {
-                error: error.to_owned(),
-            }),
-        }))
+            response: AccountResponse::SendFinished {
+                local_id,
+                result: result.map(MessageId).map_err(|error| SendFailure::Refused {
+                    error: error.to_owned(),
+                }),
+            },
+        })
     }
 
-    /// Answers the [`Effect::MarkFlags`] among `effects`.
+    /// Answers the [`AccountRequest::MarkFlags`] among `effects`.
     fn flags_result(&mut self, effects: &[Effect], result: Result<(), &str>) {
-        let (ids, flag, op) = effects
+        let (message_ids, flag, op) = effects
             .iter()
             .find_map(|e| match e {
-                Effect::MarkFlags {
-                    message_ids,
-                    op,
-                    flag,
+                Effect::Request {
+                    request:
+                        AccountRequest::MarkFlags {
+                            message_ids,
+                            op,
+                            flag,
+                        },
                     ..
                 } => Some((message_ids.clone(), flag.clone(), *op)),
-                Effect::MarkFlagsForNarrow {
-                    message_ids,
-                    request,
+                Effect::Request {
+                    request:
+                        AccountRequest::MarkFlagsForNarrow {
+                            message_ids,
+                            request,
+                        },
                     ..
                 } => Some((message_ids.clone(), request.flag.clone(), request.op)),
                 _ => None,
             })
             .expect("a flag write");
-        self.run(ModelInput::FlagsUpdated {
+        self.run(ModelInput::Response {
             account: id(),
-            ids,
-            flag,
-            op,
-            result: result.map_err(str::to_owned),
+            response: AccountResponse::FlagsUpdated {
+                message_ids,
+                flag,
+                op,
+                result: result.map_err(str::to_owned),
+            },
         });
     }
 
@@ -280,7 +300,10 @@ fn history_fetches(effects: &[Effect]) -> Vec<Anchor> {
     effects
         .iter()
         .filter_map(|e| match e {
-            Effect::FetchHistory { query, .. } => Some(query.anchor),
+            Effect::Request {
+                request: AccountRequest::FetchHistory { query, .. },
+                ..
+            } => Some(query.anchor),
             _ => None,
         })
         .collect()
@@ -290,7 +313,10 @@ fn topic_fetches(effects: &[Effect]) -> Vec<u64> {
     effects
         .iter()
         .filter_map(|e| match e {
-            Effect::FetchChannelTopics { channel_id, .. } => Some(channel_id.0),
+            Effect::Request {
+                request: AccountRequest::FetchChannelTopics { channel_id, .. },
+                ..
+            } => Some(channel_id.0),
             _ => None,
         })
         .collect()
@@ -300,7 +326,10 @@ fn feed_generations(effects: &[Effect]) -> Vec<u64> {
     effects
         .iter()
         .filter_map(|e| match e {
-            Effect::FetchFeed { generation, .. } => Some(*generation),
+            Effect::Request {
+                request: AccountRequest::FetchFeed { generation, .. },
+                ..
+            } => Some(*generation),
             _ => None,
         })
         .collect()
@@ -327,9 +356,21 @@ fn a_restart_event_leaves_the_account_connected_and_writes_allowed() {
     let key = draft_key("release");
     client.type_draft(&key, "hello");
     let fx = client.ui(UiAction::SendDraft(key));
-    assert!(fx.iter().any(|e| matches!(e, Effect::SendMessage { .. })));
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        Effect::Request {
+            request: AccountRequest::SendMessage { .. },
+            ..
+        }
+    )));
     let fx = client.ui(UiAction::ToggleStar(MessageId(8)));
-    assert!(fx.iter().any(|e| matches!(e, Effect::MarkFlags { .. })));
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        Effect::Request {
+            request: AccountRequest::MarkFlags { .. },
+            ..
+        }
+    )));
     assert_eq!(client.acct().write_error, None);
 }
 
@@ -412,7 +453,10 @@ fn sent_to(effects: &[Effect]) -> Vec<&str> {
     effects
         .iter()
         .filter_map(|e| match e {
-            Effect::SendMessage { request, .. } => match &request.to {
+            Effect::Request {
+                request: AccountRequest::SendMessage { request },
+                ..
+            } => match &request.to {
                 MessageDestination::Channel { topic, .. } => Some(topic.as_str()),
                 _ => None,
             },
@@ -688,10 +732,12 @@ fn failed_fetches_are_retried_on_request_while_connected() {
     let mut client = Client::with_open(&conv, 100..101);
     client.load_older(&conv, 100);
     client.history_failed(&conv, Some(100));
-    client.run(ModelInput::TopicsFailed {
+    client.run(ModelInput::Response {
         account: id(),
-        channel_id: ChannelId(2),
-        error: "Rate limited".to_owned(),
+        response: AccountResponse::TopicsFailed {
+            channel_id: ChannelId(2),
+            error: "Rate limited".to_owned(),
+        },
     });
     client.connection(ConnectionState::Offline);
     assert!(client.ui(UiAction::RetryFailedFetches).is_empty());
@@ -707,11 +753,13 @@ fn failed_fetches_are_retried_on_request_while_connected() {
 
     client.ui(UiAction::OpenView(ActiveView::Mentions));
     let generation = client.acct().feed_generation;
-    client.run(ModelInput::FeedFailed {
+    client.run(ModelInput::Response {
         account: id(),
-        view: ActiveView::Mentions,
-        generation,
-        error: "Rate limited".to_owned(),
+        response: AccountResponse::FeedFailed {
+            view: ActiveView::Mentions,
+            generation,
+            error: "Rate limited".to_owned(),
+        },
     });
     let fx = client.ui(UiAction::RetryFailedFetches);
     assert_eq!(feed_generations(&fx), [generation + 1]);
@@ -738,7 +786,13 @@ fn an_offline_search_runs_on_the_server_after_reconnecting() {
     };
     let mut client = searched_offline();
     let fx = client.connection(ConnectionState::Connected);
-    assert!(matches!(&fx[..], [Effect::FetchFeed { view: v, .. }] if *v == view));
+    assert!(matches!(
+        &fx[..],
+        [Effect::Request {
+            request: AccountRequest::FetchFeed { view: v, .. },
+            ..
+        }] if *v == view
+    ));
     client.feed(view, vec![message(100)]);
     assert!(!client.acct().search_is_local);
     assert_eq!(client.acct().feed_messages.len(), 1);
@@ -754,11 +808,13 @@ fn a_failed_feed_stops_loading_and_is_fetched_again_on_reconnect() {
     let mut client = Client::new();
     client.ui(UiAction::OpenView(ActiveView::CombinedFeed));
     let generation = client.acct().feed_generation;
-    let failure = |generation| ModelInput::FeedFailed {
+    let failure = |generation| ModelInput::Response {
         account: id(),
-        view: ActiveView::CombinedFeed,
-        generation,
-        error: "Timed out".to_owned(),
+        response: AccountResponse::FeedFailed {
+            view: ActiveView::CombinedFeed,
+            generation,
+            error: "Timed out".to_owned(),
+        },
     };
     client.run(failure(generation - 1));
     assert!(client.acct().feed_loading, "an older request failed");
@@ -779,10 +835,12 @@ fn a_failed_feed_stops_loading_and_is_fetched_again_on_reconnect() {
 fn failed_topic_lists_are_fetched_again_on_reconnect() {
     let mut client = Client::new();
     for channel in [2, 3] {
-        client.run(ModelInput::TopicsFailed {
+        client.run(ModelInput::Response {
             account: id(),
-            channel_id: ChannelId(channel),
-            error: "Rate limited".to_owned(),
+            response: AccountResponse::TopicsFailed {
+                channel_id: ChannelId(channel),
+                error: "Rate limited".to_owned(),
+            },
         });
     }
     assert_eq!(client.acct().topics_errors.len(), 2);
@@ -795,31 +853,39 @@ fn failed_topic_lists_are_fetched_again_on_reconnect() {
 #[test]
 fn debug_output_of_the_failures_names_no_topic_or_query() {
     let inputs = [
-        ModelInput::HistoryFailed {
+        ModelInput::Response {
             account: id(),
-            conversation: topic("swordfish"),
-            before_id: Some(MessageId(7)),
-            error: "Timed out".to_owned(),
-        },
-        ModelInput::FeedFailed {
-            account: id(),
-            view: ActiveView::Search {
-                query: "swordfish".to_owned(),
+            response: AccountResponse::HistoryFailed {
+                conversation: topic("swordfish"),
+                before_id: Some(MessageId(7)),
+                error: "Timed out".to_owned(),
             },
-            generation: 1,
-            error: "Timed out".to_owned(),
         },
-        ModelInput::TopicsFailed {
+        ModelInput::Response {
             account: id(),
-            channel_id: ChannelId(2),
-            error: "Timed out".to_owned(),
+            response: AccountResponse::FeedFailed {
+                view: ActiveView::Search {
+                    query: "swordfish".to_owned(),
+                },
+                generation: 1,
+                error: "Timed out".to_owned(),
+            },
         },
-        ModelInput::TopicVisibilityUpdated {
+        ModelInput::Response {
             account: id(),
-            channel_id: ChannelId(2),
-            topic: "swordfish".to_owned(),
-            previous_policy: VisibilityPolicy::None,
-            result: Err("Timed out".to_owned()),
+            response: AccountResponse::TopicsFailed {
+                channel_id: ChannelId(2),
+                error: "Timed out".to_owned(),
+            },
+        },
+        ModelInput::Response {
+            account: id(),
+            response: AccountResponse::TopicVisibilityUpdated {
+                channel_id: ChannelId(2),
+                topic: "swordfish".to_owned(),
+                previous_policy: VisibilityPolicy::None,
+                result: Err("Timed out".to_owned()),
+            },
         },
     ];
     for input in inputs {
@@ -863,7 +929,13 @@ fn messages_seen_while_offline_stay_unread() {
     }
     client.connection(ConnectionState::Connected);
     let fx = client.ui(UiAction::MarkMessagesRead(ids(&[101])));
-    assert!(fx.iter().any(|e| matches!(e, Effect::MarkFlags { .. })));
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        Effect::Request {
+            request: AccountRequest::MarkFlags { .. },
+            ..
+        }
+    )));
     assert_eq!(client.app.total_unread(), unread - 1);
 }
 
@@ -886,7 +958,13 @@ fn a_refused_read_restores_counts_mentions_and_the_open_message() {
             client.acct().unread.channel_unread_ids(ChannelId(3)).len(),
             {
                 // The fixture has two unread messages in another Topic of the Channel.
-                let whole_channel = matches!(&fx[0], Effect::MarkFlagsForNarrow { .. });
+                let whole_channel = matches!(
+                    &fx[0],
+                    Effect::Request {
+                        request: AccountRequest::MarkFlagsForNarrow { .. },
+                        ..
+                    }
+                );
                 if whole_channel { 0 } else { 2 }
             }
         );
@@ -971,19 +1049,24 @@ fn a_refused_visibility_change_restores_the_previous_policy() {
         });
         assert!(fx.iter().any(|e| matches!(
             e,
-            Effect::UpdateUserTopic {
-                policy: VisibilityPolicy::Muted,
-                previous_policy: VisibilityPolicy::Followed,
+            Effect::Request {
+                request: AccountRequest::UpdateUserTopic {
+                    policy: VisibilityPolicy::Muted,
+                    previous_policy: VisibilityPolicy::Followed,
+                    ..
+                },
                 ..
             }
         )));
     };
-    let refused = || ModelInput::TopicVisibilityUpdated {
+    let refused = || ModelInput::Response {
         account: id(),
-        channel_id: channel,
-        topic: "rich-content".to_owned(),
-        previous_policy: VisibilityPolicy::Followed,
-        result: Err("Refused".to_owned()),
+        response: AccountResponse::TopicVisibilityUpdated {
+            channel_id: channel,
+            topic: "rich-content".to_owned(),
+            previous_policy: VisibilityPolicy::Followed,
+            result: Err("Refused".to_owned()),
+        },
     };
     let unread = client.app.total_unread();
     mute(&mut client);
@@ -1023,12 +1106,14 @@ fn a_new_registration_outranks_a_late_refusal() {
         }
     });
     client.flags_result(&star, Err("Timed out"));
-    client.run(ModelInput::TopicVisibilityUpdated {
+    client.run(ModelInput::Response {
         account: id(),
-        channel_id: ChannelId(4),
-        topic: "rich-content".to_owned(),
-        previous_policy: VisibilityPolicy::Followed,
-        result: Err("Timed out".to_owned()),
+        response: AccountResponse::TopicVisibilityUpdated {
+            channel_id: ChannelId(4),
+            topic: "rich-content".to_owned(),
+            previous_policy: VisibilityPolicy::Followed,
+            result: Err("Timed out".to_owned()),
+        },
     });
     assert!(client.acct().starred_ids.contains(&MessageId(100)));
     assert_eq!(
@@ -1122,7 +1207,13 @@ fn a_reaction_is_taken_back_from_a_feed_view() {
             emoji_code: code.to_owned(),
             reaction_type: "unicode_emoji".to_owned(),
         });
-        assert!(matches!(&fx[..], [Effect::ToggleReaction { add, .. }] if *add == adds));
+        assert!(matches!(
+            &fx[..],
+            [Effect::Request {
+                request: AccountRequest::ToggleReaction { add, .. },
+                ..
+            }] if *add == adds
+        ));
     }
 }
 
@@ -1812,18 +1903,43 @@ fn a_new_queue_fetches_what_is_open_before_the_topic_lists() {
     let position = |fx: &[Effect], wanted: fn(&Effect) -> bool| {
         fx.iter().position(wanted).expect("the effect")
     };
-    let first_topics =
-        |fx: &[Effect]| position(fx, |e| matches!(e, Effect::FetchChannelTopics { .. }));
+    let first_topics = |fx: &[Effect]| {
+        position(fx, |e| {
+            matches!(
+                e,
+                Effect::Request {
+                    request: AccountRequest::FetchChannelTopics { .. },
+                    ..
+                }
+            )
+        })
+    };
 
     let mut client = Client::with_open(&topic("release"), 100..101);
     let fx = client.register(false, |_| {});
-    let history = position(&fx, |e| matches!(e, Effect::FetchHistory { .. }));
+    let history = position(&fx, |e| {
+        matches!(
+            e,
+            Effect::Request {
+                request: AccountRequest::FetchHistory { .. },
+                ..
+            }
+        )
+    });
     assert!(history < first_topics(&fx));
     assert_eq!(topic_fetches(&fx), [1, 2, 3, 4]);
 
     client.ui(UiAction::OpenView(ActiveView::Mentions));
     let fx = client.register(false, |_| {});
-    let feed = position(&fx, |e| matches!(e, Effect::FetchFeed { .. }));
+    let feed = position(&fx, |e| {
+        matches!(
+            e,
+            Effect::Request {
+                request: AccountRequest::FetchFeed { .. },
+                ..
+            }
+        )
+    });
     assert!(feed < first_topics(&fx));
 }
 
@@ -1861,11 +1977,13 @@ fn a_planned_replacement_keeps_the_feed_and_the_open_messages() {
 fn a_planned_replacement_fetches_only_the_topic_lists_it_lacks() {
     let mut client = Client::new();
     let loaded = |client: &mut Client, channel| {
-        client.run(ModelInput::TopicsLoaded(zmodel::TopicsLoaded {
+        client.run(ModelInput::Response {
             account: id(),
-            channel_id: ChannelId(channel),
-            topics: Vec::new(),
-        }));
+            response: AccountResponse::TopicsLoaded {
+                channel_id: ChannelId(channel),
+                topics: Vec::new(),
+            },
+        });
     };
     assert_eq!(
         topic_fetches(&client.register(true, |_| {})),
@@ -1877,10 +1995,12 @@ fn a_planned_replacement_fetches_only_the_topic_lists_it_lacks() {
     }
     assert!(topic_fetches(&client.register(true, |_| {})).is_empty());
 
-    client.run(ModelInput::TopicsFailed {
+    client.run(ModelInput::Response {
         account: id(),
-        channel_id: ChannelId(2),
-        error: "Rate limited".to_owned(),
+        response: AccountResponse::TopicsFailed {
+            channel_id: ChannelId(2),
+            error: "Rate limited".to_owned(),
+        },
     });
     assert_eq!(topic_fetches(&client.register(true, |_| {})), [2]);
     loaded(&mut client, 2);
@@ -1902,13 +2022,15 @@ fn a_feed_page_of_an_earlier_fetch_is_dropped() {
     client.ui(UiAction::OpenView(ActiveView::Mentions));
     client.ui(UiAction::OpenView(ActiveView::CombinedFeed));
     assert_eq!(client.acct().feed_generation, stale + 2);
-    let fx = client.run(ModelInput::FeedLoaded {
+    let fx = client.run(ModelInput::Response {
         account: id(),
-        view: ActiveView::CombinedFeed,
-        generation: stale,
-        messages: vec![message(10)],
-        found_oldest: true,
-        found_newest: true,
+        response: AccountResponse::FeedLoaded {
+            view: ActiveView::CombinedFeed,
+            generation: stale,
+            messages: vec![message(10)],
+            found_oldest: true,
+            found_newest: true,
+        },
     });
     assert!(fx.is_empty());
     assert!(client.acct().feed_loading);
@@ -2440,14 +2562,16 @@ fn what_a_page_says_about_the_first_message_is_saved() {
     let conv = topic("release");
     let page = |ids: std::ops::Range<u64>| ids.map(message).collect::<Vec<_>>();
     let whole = |client: &mut Client, conv: &ConversationKey, ids| {
-        client.run(ModelInput::HistoryLoaded(HistoryLoaded {
+        client.run(ModelInput::Response {
             account: id(),
-            conversation: conv.clone(),
-            messages: page(ids),
-            before_id: None,
-            found_oldest: true,
-            found_newest: true,
-        }))
+            response: AccountResponse::HistoryLoaded {
+                conversation: conv.clone(),
+                messages: page(ids),
+                before_id: None,
+                found_oldest: true,
+                found_newest: true,
+            },
+        })
     };
     let mut client = Client::new();
     client.open(&conv);
@@ -2535,14 +2659,16 @@ fn resync_clears_found_oldest_when_an_older_message_moved_in() {
     client.register(false, |_| {});
     assert!(client.acct().messages.is_awaiting_resync());
     client.event(moved(&[50], "greetings", "release"));
-    let fx = client.run(ModelInput::HistoryLoaded(HistoryLoaded {
+    let fx = client.run(ModelInput::Response {
         account: id(),
-        conversation: conv.clone(),
-        messages: (100..110).map(message).collect(),
-        before_id: None,
-        found_oldest: true,
-        found_newest: true,
-    }));
+        response: AccountResponse::HistoryLoaded {
+            conversation: conv.clone(),
+            messages: (100..110).map(message).collect(),
+            before_id: None,
+            found_oldest: true,
+            found_newest: true,
+        },
+    });
     assert!(
         !client.found_oldest(),
         "found_oldest stayed true after resync"
@@ -2555,8 +2681,8 @@ fn resync_clears_found_oldest_when_an_older_message_moved_in() {
     assert!(
         older_fx.iter().any(|e| matches!(
             e,
-            Effect::FetchHistory {
-                query,
+            Effect::Request {
+                request: AccountRequest::FetchHistory { query, .. },
                 ..
             } if query.anchor == Anchor::Message(100)
         )),
@@ -2572,12 +2698,14 @@ fn failed_read_does_not_restore_after_delete_mark_all_queue_reset_or_unsubscribe
     client.event(message_event(10, &[]));
     client.ui(UiAction::MarkMessagesRead(vec![MessageId(10)]));
     client.event(json!({"type": "delete_message", "message_ids": [10]}));
-    client.run(ModelInput::FlagsUpdated {
+    client.run(ModelInput::Response {
         account: id(),
-        ids: vec![MessageId(10)],
-        flag: "read".to_owned(),
-        op: zapi::FlagOp::Add,
-        result: Err("500".to_owned()),
+        response: AccountResponse::FlagsUpdated {
+            message_ids: vec![MessageId(10)],
+            flag: "read".to_owned(),
+            op: zapi::FlagOp::Add,
+            result: Err("500".to_owned()),
+        },
     });
     assert!(!client.acct().unread.is_unread(MessageId(10)));
 
@@ -2589,12 +2717,14 @@ fn failed_read_does_not_restore_after_delete_mark_all_queue_reset_or_unsubscribe
         "type": "update_message_flags", "op": "add", "flag": "read",
         "all": true, "messages": []
     }));
-    client.run(ModelInput::FlagsUpdated {
+    client.run(ModelInput::Response {
         account: id(),
-        ids: vec![MessageId(10)],
-        flag: "read".to_owned(),
-        op: zapi::FlagOp::Add,
-        result: Err("500".to_owned()),
+        response: AccountResponse::FlagsUpdated {
+            message_ids: vec![MessageId(10)],
+            flag: "read".to_owned(),
+            op: zapi::FlagOp::Add,
+            result: Err("500".to_owned()),
+        },
     });
     assert!(!client.acct().unread.is_unread(MessageId(10)));
 
@@ -2607,12 +2737,14 @@ fn failed_read_does_not_restore_after_delete_mark_all_queue_reset_or_unsubscribe
         raw["unread_msgs"]["pms"] = json!([]);
         raw["unread_msgs"]["huddles"] = json!([]);
     });
-    client.run(ModelInput::FlagsUpdated {
+    client.run(ModelInput::Response {
         account: id(),
-        ids: vec![MessageId(10)],
-        flag: "read".to_owned(),
-        op: zapi::FlagOp::Add,
-        result: Err("500".to_owned()),
+        response: AccountResponse::FlagsUpdated {
+            message_ids: vec![MessageId(10)],
+            flag: "read".to_owned(),
+            op: zapi::FlagOp::Add,
+            result: Err("500".to_owned()),
+        },
     });
     assert!(!client.acct().unread.is_unread(MessageId(10)));
 
@@ -2625,12 +2757,14 @@ fn failed_read_does_not_restore_after_delete_mark_all_queue_reset_or_unsubscribe
         "stream_id": GENERAL, "new_stream_id": 999,
         "orig_subject": "release", "subject": "elsewhere"
     }));
-    client.run(ModelInput::FlagsUpdated {
+    client.run(ModelInput::Response {
         account: id(),
-        ids: vec![MessageId(10)],
-        flag: "read".to_owned(),
-        op: zapi::FlagOp::Add,
-        result: Err("500".to_owned()),
+        response: AccountResponse::FlagsUpdated {
+            message_ids: vec![MessageId(10)],
+            flag: "read".to_owned(),
+            op: zapi::FlagOp::Add,
+            result: Err("500".to_owned()),
+        },
     });
     assert!(!client.acct().unread.is_unread(MessageId(10)));
 }

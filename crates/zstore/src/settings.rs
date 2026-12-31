@@ -3,43 +3,11 @@
 use std::path::Path;
 
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zmodel::{AccountId, ActiveView, ConversationKey, MessageId};
+pub use zmodel::{UpdateFrequency, UpdateMode, UserPreferences};
 
 use crate::{StoreError, private};
-
-/// Who looks for new releases.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UpdateMode {
-    /// Piluz, as often as [`UpdateFrequency`] says.
-    #[default]
-    Automatic,
-    /// Only the user, with "Check for updates".
-    Manual,
-}
-
-/// How often [`UpdateMode::Automatic`] looks for a release.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UpdateFrequency {
-    #[default]
-    OneDay,
-    ThreeDays,
-    SevenDays,
-}
-
-impl UpdateFrequency {
-    /// The time between two checks.
-    pub fn interval_secs(self) -> i64 {
-        const DAY: i64 = 24 * 60 * 60;
-        match self {
-            Self::OneDay => DAY,
-            Self::ThreeDays => 3 * DAY,
-            Self::SevenDays => 7 * DAY,
-        }
-    }
-}
 
 /// A view that is opened again at the next start. Searches are not: their text is the user's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,66 +81,109 @@ where
 }
 
 /// Settings that belong to no Account. A setting that is missing from the file has its default.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AppSettings {
-    /// Show no desktop notifications, whatever the Account.
+    /// User-chosen preferences, serialized flat at the root of `settings.json`.
+    pub prefs: UserPreferences,
+    /// When a check last got an answer, in Unix seconds.
+    pub last_update_check_unix: Option<i64>,
+    pub last_place: Option<SavedPlace>,
+}
+
+/// Flat JSON wire representation of [`AppSettings`], keeping `settings.json` byte-compatible
+/// across rollbacks while logging and ignoring invalid individual fields.
+#[derive(Default, Serialize, Deserialize)]
+struct RawAppSettings {
     #[serde(default)]
-    pub notifications_muted: bool,
-    /// The language of the interface. `None` follows the system.
+    notifications_muted: bool,
     #[serde(
         default,
         deserialize_with = "locale_or_default",
         skip_serializing_if = "Option::is_none"
     )]
-    pub locale: Option<String>,
-    /// The sidebar's width in points. `None` is the default width.
+    locale: Option<String>,
     #[serde(
         default,
         deserialize_with = "sidebar_width_or_default",
         skip_serializing_if = "Option::is_none"
     )]
-    pub sidebar_width: Option<u16>,
-    /// The width in points of the Inbox's list beside the open Direct Message. `None` is the
-    /// default width.
+    sidebar_width: Option<u16>,
     #[serde(
         default,
         deserialize_with = "dm_list_width_or_default",
         skip_serializing_if = "Option::is_none"
     )]
-    pub dm_list_width: Option<u16>,
-    /// The UI font size as a percentage (e.g. `100` is default). `None` is the default (`100%`).
+    dm_list_width: Option<u16>,
     #[serde(
         default,
         deserialize_with = "font_size_percent_or_default",
         skip_serializing_if = "Option::is_none"
     )]
-    pub font_size_percent: Option<u16>,
-    /// The chosen system font family name. `None` uses the default font.
+    font_size_percent: Option<u16>,
     #[serde(
         default,
         deserialize_with = "font_family_or_default",
         skip_serializing_if = "Option::is_none"
     )]
-    pub font_family: Option<String>,
+    font_family: Option<String>,
     #[serde(default, deserialize_with = "edit_enter_adds_line_or_default")]
-    pub edit_enter_adds_line: bool,
+    edit_enter_adds_line: bool,
     #[serde(default, deserialize_with = "or_default")]
-    pub update_mode: UpdateMode,
+    update_mode: UpdateMode,
     #[serde(default, deserialize_with = "or_default")]
-    pub update_frequency: UpdateFrequency,
-    /// When a check last got an answer, in Unix seconds.
+    update_frequency: UpdateFrequency,
     #[serde(
         default,
         deserialize_with = "or_default",
         skip_serializing_if = "Option::is_none"
     )]
-    pub last_update_check_unix: Option<i64>,
+    last_update_check_unix: Option<i64>,
     #[serde(
         default,
         deserialize_with = "or_default",
         skip_serializing_if = "Option::is_none"
     )]
-    pub last_place: Option<SavedPlace>,
+    last_place: Option<SavedPlace>,
+}
+
+impl Serialize for AppSettings {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let raw = RawAppSettings {
+            notifications_muted: self.prefs.notifications_muted,
+            locale: self.prefs.locale.clone(),
+            sidebar_width: self.prefs.sidebar_width,
+            dm_list_width: self.prefs.dm_list_width,
+            font_size_percent: self.prefs.font_size_percent,
+            font_family: self.prefs.font_family.clone(),
+            edit_enter_adds_line: self.prefs.edit_enter_adds_line,
+            update_mode: self.prefs.update_mode,
+            update_frequency: self.prefs.update_frequency,
+            last_update_check_unix: self.last_update_check_unix,
+            last_place: self.last_place.clone(),
+        };
+        raw.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for AppSettings {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawAppSettings::deserialize(deserializer)?;
+        Ok(Self {
+            prefs: UserPreferences {
+                notifications_muted: raw.notifications_muted,
+                locale: raw.locale,
+                sidebar_width: raw.sidebar_width,
+                dm_list_width: raw.dm_list_width,
+                font_size_percent: raw.font_size_percent,
+                font_family: raw.font_family,
+                edit_enter_adds_line: raw.edit_enter_adds_line,
+                update_mode: raw.update_mode,
+                update_frequency: raw.update_frequency,
+            },
+            last_update_check_unix: raw.last_update_check_unix,
+            last_place: raw.last_place,
+        })
+    }
 }
 
 fn locale_or_default<'de, D: Deserializer<'de>>(json: D) -> Result<Option<String>, D::Error> {
@@ -219,10 +230,10 @@ impl AppSettings {
     /// How many seconds from `now_unix` the next scheduled check is due, 0 when it is now, as
     /// before the first check. `None` when the user checks by hand.
     pub fn secs_until_update_check(&self, now_unix: i64) -> Option<u64> {
-        if self.update_mode == UpdateMode::Manual {
+        if self.prefs.update_mode == UpdateMode::Manual {
             return None;
         }
-        let interval = self.update_frequency.interval_secs();
+        let interval = self.prefs.update_frequency.interval_secs();
         let due = match self.last_update_check_unix {
             // A check in the future means that the clock was set back.
             Some(last) if last <= now_unix => last.saturating_add(interval),
@@ -292,15 +303,17 @@ mod tests {
         assert!(!data_dir.exists(), "loading creates nothing");
         for settings in [
             AppSettings {
-                notifications_muted: true,
-                locale: Some("es".to_owned()),
-                sidebar_width: Some(311),
-                dm_list_width: Some(205),
-                font_size_percent: Some(115),
-                font_family: Some("DejaVu Sans".to_owned()),
-                edit_enter_adds_line: true,
-                update_mode: UpdateMode::Manual,
-                update_frequency: UpdateFrequency::SevenDays,
+                prefs: UserPreferences {
+                    notifications_muted: true,
+                    locale: Some("es".to_owned()),
+                    sidebar_width: Some(311),
+                    dm_list_width: Some(205),
+                    font_size_percent: Some(115),
+                    font_family: Some("DejaVu Sans".to_owned()),
+                    edit_enter_adds_line: true,
+                    update_mode: UpdateMode::Manual,
+                    update_frequency: UpdateFrequency::SevenDays,
+                },
                 last_update_check_unix: Some(1_798_150_343),
                 last_place: Some(place(SavedView::Conversation(
                     ConversationKey::channel_topic(ChannelId(7), "release"),
@@ -322,7 +335,7 @@ mod tests {
         fs::write(&file, "{}")?;
         assert_eq!(AppSettings::load(dir.path())?, AppSettings::default());
         fs::write(&file, r#"{"notifications_muted": true, "from_later": 1}"#)?;
-        assert!(AppSettings::load(dir.path())?.notifications_muted);
+        assert!(AppSettings::load(dir.path())?.prefs.notifications_muted);
         fs::write(&file, "not json")?;
         assert!(matches!(
             AppSettings::load(dir.path()),
@@ -344,10 +357,13 @@ mod tests {
     #[test]
     fn pane_widths_go_to_0_3_1_and_back() -> Result<(), serde_json::Error> {
         let resized = AppSettings {
-            notifications_muted: true,
-            locale: Some("es".to_owned()),
-            sidebar_width: Some(311),
-            dm_list_width: Some(205),
+            prefs: UserPreferences {
+                notifications_muted: true,
+                locale: Some("es".to_owned()),
+                sidebar_width: Some(311),
+                dm_list_width: Some(205),
+                ..UserPreferences::default()
+            },
             ..AppSettings::default()
         };
         let old: Settings031 = serde_json::from_str(&serde_json::to_string(&resized)?)?;
@@ -359,8 +375,11 @@ mod tests {
         // What 0.3.1 writes has no widths, so they are the defaults again.
         let back: AppSettings = serde_json::from_str(&serde_json::to_string(&old)?)?;
         let defaults = AppSettings {
-            sidebar_width: None,
-            dm_list_width: None,
+            prefs: UserPreferences {
+                sidebar_width: None,
+                dm_list_width: None,
+                ..resized.prefs
+            },
             ..resized
         };
         assert_eq!(back, defaults);
@@ -374,11 +393,14 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let file = dir.path().join(AppSettings::FILE_NAME);
         let saved = AppSettings {
-            notifications_muted: true,
-            locale: Some("es".to_owned()),
-            sidebar_width: Some(311),
-            dm_list_width: Some(205),
-            edit_enter_adds_line: true,
+            prefs: UserPreferences {
+                notifications_muted: true,
+                locale: Some("es".to_owned()),
+                sidebar_width: Some(311),
+                dm_list_width: Some(205),
+                edit_enter_adds_line: true,
+                ..UserPreferences::default()
+            },
             ..AppSettings::default()
         };
         let load_with = |key: &str, invalid: &str| -> Result<AppSettings, StoreError> {
@@ -389,24 +411,36 @@ mod tests {
         };
         for invalid in ["300.5", "-1", "\"300\"", "70000", "[300]", "null"] {
             let expected = AppSettings {
-                sidebar_width: None,
+                prefs: UserPreferences {
+                    sidebar_width: None,
+                    ..saved.prefs.clone()
+                },
                 ..saved.clone()
             };
             assert_eq!(load_with("sidebar_width", invalid)?, expected, "{invalid}");
             let expected = AppSettings {
-                dm_list_width: None,
+                prefs: UserPreferences {
+                    dm_list_width: None,
+                    ..saved.prefs.clone()
+                },
                 ..saved.clone()
             };
             assert_eq!(load_with("dm_list_width", invalid)?, expected, "{invalid}");
         }
         let expected = AppSettings {
-            locale: None,
+            prefs: UserPreferences {
+                locale: None,
+                ..saved.prefs.clone()
+            },
             ..saved.clone()
         };
         assert_eq!(load_with("locale", "5")?, expected);
         for invalid in ["1", "\"true\"", "[true]", "null"] {
             let expected = AppSettings {
-                edit_enter_adds_line: false,
+                prefs: UserPreferences {
+                    edit_enter_adds_line: false,
+                    ..saved.prefs.clone()
+                },
                 ..saved.clone()
             };
             let loaded = load_with("edit_enter_adds_line", invalid)?;
@@ -414,7 +448,7 @@ mod tests {
         }
         for (valid, width) in [("0", 0), ("65535", u16::MAX)] {
             assert_eq!(
-                load_with("sidebar_width", valid)?.sidebar_width,
+                load_with("sidebar_width", valid)?.prefs.sidebar_width,
                 Some(width)
             );
         }
@@ -426,13 +460,15 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let settings = AppSettings {
-            notifications_muted: true,
-            locale: Some("es".to_owned()),
-            update_mode: UpdateMode::Manual,
-            update_frequency: UpdateFrequency::ThreeDays,
+            prefs: UserPreferences {
+                notifications_muted: true,
+                locale: Some("es".to_owned()),
+                update_mode: UpdateMode::Manual,
+                update_frequency: UpdateFrequency::ThreeDays,
+                ..UserPreferences::default()
+            },
             last_update_check_unix: Some(5),
             last_place: Some(place(SavedView::Unread)),
-            ..AppSettings::default()
         };
         settings.save(dir.path())?;
         let file = dir.path().join(AppSettings::FILE_NAME);
@@ -449,14 +485,17 @@ mod tests {
         assert_eq!(
             AppSettings::load(dir.path())?,
             AppSettings {
-                notifications_muted: true,
-                locale: Some("es".to_owned()),
+                prefs: UserPreferences {
+                    notifications_muted: true,
+                    locale: Some("es".to_owned()),
+                    ..UserPreferences::default()
+                },
                 ..AppSettings::default()
             }
         );
         let defaults = AppSettings::default();
-        assert_eq!(defaults.update_mode, UpdateMode::Automatic);
-        assert_eq!(defaults.update_frequency, UpdateFrequency::OneDay);
+        assert_eq!(defaults.prefs.update_mode, UpdateMode::Automatic);
+        assert_eq!(defaults.prefs.update_frequency, UpdateFrequency::OneDay);
         Ok(())
     }
 
@@ -470,10 +509,10 @@ mod tests {
             assert_eq!(serde_json::to_string(&frequency)?, name);
             let settings: AppSettings =
                 serde_json::from_str(&format!("{{\"update_frequency\": {name}}}"))?;
-            assert_eq!(settings.update_frequency, frequency);
+            assert_eq!(settings.prefs.update_frequency, frequency);
         }
         let unknown: AppSettings = serde_json::from_str("{\"update_frequency\": \"weekly\"}")?;
-        assert_eq!(unknown.update_frequency, UpdateFrequency::OneDay);
+        assert_eq!(unknown.prefs.update_frequency, UpdateFrequency::OneDay);
         Ok(())
     }
 
@@ -493,7 +532,10 @@ mod tests {
         assert_eq!(
             AppSettings::load(dir.path())?,
             AppSettings {
-                notifications_muted: true,
+                prefs: UserPreferences {
+                    notifications_muted: true,
+                    ..UserPreferences::default()
+                },
                 ..AppSettings::default()
             }
         );
@@ -505,11 +547,13 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let file = dir.path().join(AppSettings::FILE_NAME);
         let settings = AppSettings {
-            notifications_muted: true,
+            prefs: UserPreferences {
+                notifications_muted: true,
+                sidebar_width: Some(200),
+                ..UserPreferences::default()
+            },
             last_update_check_unix: Some(5),
             last_place: Some(place(SavedView::Unread)),
-            sidebar_width: Some(200),
-            ..AppSettings::default()
         };
         fs::write(
             &file,
@@ -595,8 +639,11 @@ mod tests {
         const DAY: i64 = 86_400;
         let wait = |update_mode, update_frequency, last_update_check_unix| {
             AppSettings {
-                update_mode,
-                update_frequency,
+                prefs: UserPreferences {
+                    update_mode,
+                    update_frequency,
+                    ..UserPreferences::default()
+                },
                 last_update_check_unix,
                 ..AppSettings::default()
             }

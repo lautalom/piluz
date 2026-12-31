@@ -253,14 +253,17 @@ fn the_list_and_the_thread_take_turns_in_a_narrow_pane() {
     assert!(rt.find("dm-list").is_none());
     assert_eq!(element(&rt, "dm-inbox/dm-thread").rect[2], 461.0);
     rt.click("dm-inbox-back");
-    assert_eq!(rt.state.pending_actions, [UiAction::OpenView(INBOX)]);
+    assert_eq!(
+        crate::intent::test_support::ui_actions(&rt.state),
+        [UiAction::OpenView(INBOX)]
+    );
 
     let mut rt = sized(view_of(&demo_in(INBOX)), TILED);
     assert!(rt.find("dm-thread").is_none());
     assert_eq!(element(&rt, "dm-inbox/dm-list").rect[2], 461.0);
     rt.click("dm-inbox-row-0");
     assert_eq!(
-        rt.state.pending_actions,
+        crate::intent::test_support::ui_actions(&rt.state),
         [UiAction::OpenConversation(dm(&[IAGO]))]
     );
 }
@@ -358,11 +361,11 @@ fn search_and_filter_apply_before_the_next_sync() {
     );
     press(&mut rt, Key::Enter);
     assert_eq!(
-        rt.state.pending_actions.pop(),
+        crate::intent::test_support::drain_ui_actions(&mut rt.state).pop(),
         Some(UiAction::OpenConversation(dm(&[UserId(14)]))),
         "Return opens the first match"
     );
-    assert!(rt.state.pending_actions.is_empty());
+    assert!(crate::intent::test_support::ui_actions(&rt.state).is_empty());
 
     rt.click("dm-inbox-search-clear");
     rt.click("dm-inbox-filter");
@@ -571,7 +574,10 @@ fn a_large_organization_keeps_the_lists_and_the_avatars_bounded() {
     assert!(!has(&rt, "/more-people"), "only under the whole list");
     rt.click("show-more-people");
     rt.click("more-people");
-    assert_eq!(rt.state.pending_actions, [UiAction::OpenView(INBOX)]);
+    assert_eq!(
+        crate::intent::test_support::ui_actions(&rt.state),
+        [UiAction::OpenView(INBOX)]
+    );
 }
 
 /// The IDs of the people the sidebar draws, from the top.
@@ -633,7 +639,7 @@ fn the_sidebar_lists_ten_people_until_asked_for_more() {
     settle(&mut rt);
     assert_eq!(sidebar_people(&rt), all[..SIDEBAR_PEOPLE_PREVIEW]);
     assert!(has(&rt, "show-more-people") && !has(&rt, "/more-people"));
-    assert!(rt.state.pending_actions.is_empty());
+    assert!(crate::intent::test_support::ui_actions(&rt.state).is_empty());
 }
 
 #[test]
@@ -1161,7 +1167,7 @@ fn return_prefers_the_name_typed_to_a_direct_message_with_a_close_one() {
         type_text(&mut rt, "garcia");
         press(&mut rt, Key::Enter);
         assert_eq!(
-            rt.state.pending_actions,
+            crate::intent::test_support::ui_actions(&rt.state),
             [UiAction::OpenConversation(dm(&[UserId(opened)]))]
         );
     }
@@ -1170,7 +1176,7 @@ fn return_prefers_the_name_typed_to_a_direct_message_with_a_close_one() {
     type_text(&mut rt, "gacira");
     press(&mut rt, Key::Enter);
     assert_eq!(
-        rt.state.pending_actions,
+        crate::intent::test_support::ui_actions(&rt.state),
         [UiAction::OpenConversation(dm(&[UserId(21)]))],
         "nobody is called so"
     );
@@ -1198,7 +1204,7 @@ fn return_prefers_the_name_typed_to_a_direct_message_that_only_says_it() {
         type_text(&mut rt, typed);
         press(&mut rt, Key::Enter);
         assert_eq!(
-            rt.state.pending_actions,
+            crate::intent::test_support::ui_actions(&rt.state),
             [UiAction::OpenConversation(dm(&[UserId(opened)]))],
             "{typed} with {with_dm:?}"
         );
@@ -1328,7 +1334,7 @@ fn slash_and_escape_work_the_inbox_search() {
     assert!(rt.state.dm_inbox_search.focused);
     press(&mut rt, Key::Escape);
     assert!(!rt.state.dm_inbox_search.focused, "then left");
-    assert!(rt.state.pending_actions.is_empty());
+    assert!(crate::intent::test_support::ui_actions(&rt.state).is_empty());
 
     // Text left in the search goes from anywhere but another field.
     rt.click("dm-inbox-search");
@@ -1338,9 +1344,10 @@ fn slash_and_escape_work_the_inbox_search() {
     assert_eq!(rt.state.dm_inbox_search.text, "zoe");
 
     // Whatever is on top goes first.
-    rt.state.dm_picker = Some(DmPickerState::new());
+    rt.state
+        .open_overlay(crate::ActiveOverlay::DmPicker(DmPickerState::new()));
     press(&mut rt, Key::Escape);
-    assert!(rt.state.dm_picker.is_none());
+    assert!(rt.state.dm_picker().is_none());
     assert_eq!(rt.state.dm_inbox_search.text, "zoe");
 }
 
@@ -1350,7 +1357,7 @@ fn slash_goes_back_to_the_list_when_the_thread_took_its_place() {
     let mut rt = sized(view_of(&app), TILED);
     type_text(&mut rt, "/");
     assert_eq!(
-        std::mem::take(&mut rt.state.pending_actions),
+        crate::intent::test_support::drain_ui_actions(&mut rt.state),
         [UiAction::OpenView(INBOX)]
     );
     app.accounts[0].set_active_view(Some(INBOX));
@@ -1368,11 +1375,11 @@ fn both_new_chat_buttons_open_the_picker_ready_to_type() {
         rt.click(key);
         settle(&mut rt);
         type_text(&mut rt, "ros");
-        let picker = rt.state.dm_picker.as_ref();
+        let picker = rt.state.dm_picker();
         assert_eq!(picker.map(|p| p.search.text.as_str()), Some("ros"), "{key}");
         press(&mut rt, Key::Enter);
         assert_eq!(
-            rt.state.pending_actions,
+            crate::intent::test_support::ui_actions(&rt.state),
             [UiAction::OpenConversation(dm(&[UserId(19)]))]
         );
     }
@@ -1386,13 +1393,13 @@ fn sidebar_people_open_their_direct_message() {
     );
     rt.click("person-13");
     assert_eq!(
-        rt.state.pending_actions.pop(),
+        crate::intent::test_support::drain_ui_actions(&mut rt.state).pop(),
         Some(UiAction::OpenConversation(dm(&[PROSPERO])))
     );
     // The demo has twelve, and the user is among the first ten.
     rt.click("person-10");
     assert_eq!(
-        rt.state.pending_actions.pop(),
+        crate::intent::test_support::drain_ui_actions(&mut rt.state).pop(),
         Some(UiAction::OpenConversation(ConversationKey::direct_message(
             [ME]
         ))),
@@ -1437,7 +1444,7 @@ fn typing_goes_to_the_direct_message_just_opened() {
             let mut app = demo_in(INBOX);
             let mut rt = sized(view_of(&app), size);
             open(&mut rt);
-            let actions = std::mem::take(&mut rt.state.pending_actions);
+            let actions = crate::intent::test_support::drain_ui_actions(&mut rt.state);
             let Some(UiAction::OpenConversation(key)) = actions.last().cloned() else {
                 panic!("{size:?} {way}: {actions:?}");
             };
@@ -1490,11 +1497,12 @@ fn logos_replace_initials_and_leave_the_badge_whole() {
     let app = demo_daily_driver_app_state();
     let mut v = view_of(&app);
     let labs = AccountId("labs".to_owned());
-    v.org_icons
+    v.shared
+        .org_icons
         .insert(labs, Pixels::from_rgba(2, 2, vec![255; 16]));
     // Syncing prunes images that no message shows. Logos stay.
     v.sync_from_app_state(&app);
-    assert_eq!(v.org_icons.len(), 1);
+    assert_eq!(v.shared.org_icons.len(), 1);
     assert_eq!(v.media_bytes(), 0);
     let rt = sized(v, (1024.0, 680.0));
     let mut rt = rt;

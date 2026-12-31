@@ -74,7 +74,7 @@ fn names(rt: &Runtime<PiluzViewState>) -> Vec<String> {
 }
 
 fn opened_conversation(rt: &mut Runtime<PiluzViewState>) -> Vec<Vec<UserId>> {
-    std::mem::take(&mut rt.state.pending_actions)
+    crate::intent::test_support::drain_ui_actions(&mut rt.state)
         .into_iter()
         .filter_map(|a| match a {
             UiAction::OpenConversation(ConversationKey::DirectMessage(users)) => Some(users),
@@ -92,7 +92,7 @@ fn opens_from_the_sidebar_with_the_search_focused() {
     frames(&mut rt, 3);
     assert!(rt.state.emoji_picker.is_none());
     type_text(&mut rt, "iago");
-    let typed = rt.state.dm_picker.as_ref().map(|p| p.search.text.clone());
+    let typed = rt.state.dm_picker().map(|p| p.search.text.clone());
     assert_eq!(typed.as_deref(), Some("iago"));
 
     let mut empty = runtime(PiluzViewState::from_app_state(&AppState::default()));
@@ -122,7 +122,7 @@ fn lists_active_people_and_the_current_user_with_prefix_matches_first() {
     assert!(rt.find("dm-picker-empty").is_some());
     press(&mut rt, Key::Enter);
     assert!(opened_conversation(&mut rt).is_empty());
-    assert!(rt.state.dm_picker.is_some(), "nobody to message");
+    assert!(rt.state.dm_picker().is_some(), "nobody to message");
 }
 
 #[test]
@@ -164,7 +164,7 @@ fn return_without_a_selection_opens_the_top_match() {
     type_text(&mut rt, "co");
     press(&mut rt, Key::Enter);
     assert_eq!(opened_conversation(&mut rt), [vec![CORDELIA, ME]]);
-    assert!(rt.state.dm_picker.is_none());
+    assert!(rt.state.dm_picker().is_none());
 }
 
 #[test]
@@ -178,7 +178,7 @@ fn one_person_or_oneself_opens_from_the_button() {
     };
     assert!(!start(&rt), "disabled with nobody selected");
     rt.click("dm-picker-start");
-    assert!(rt.state.pending_actions.is_empty());
+    assert!(crate::intent::test_support::ui_actions(&rt.state).is_empty());
     rt.click("dm-user-8");
     assert!(start(&rt));
     rt.click("dm-picker-start");
@@ -204,7 +204,7 @@ fn a_group_is_built_with_chips_and_people_can_be_taken_out() {
     rt.click("dm-chip-30");
     assert!(
         rt.state
-            .dm_picker
+            .dm_picker()
             .as_ref()
             .is_some_and(|p| p.selected == [IAGO, CORDELIA])
     );
@@ -218,7 +218,7 @@ fn a_group_is_built_with_chips_and_people_can_be_taken_out() {
 
 #[test]
 fn picking_someone_clears_the_search_and_keeps_typing_in_it() {
-    let picker = |rt: &Runtime<PiluzViewState>| match &rt.state.dm_picker {
+    let picker = |rt: &Runtime<PiluzViewState>| match &rt.state.dm_picker() {
         Some(p) => (p.search.text.clone(), p.selected.clone()),
         None => panic!("the picker is open"),
     };
@@ -270,10 +270,10 @@ fn search_ignores_accents() {
         ("perez", vec![52]),
     ] {
         let mut v = PiluzViewState::from_app_state(&app);
-        v.dm_picker = Some(DmPickerState {
+        v.open_overlay(crate::ActiveOverlay::DmPicker(DmPickerState {
             search: TextEdit::new(query),
             selected: Vec::new(),
-        });
+        }));
         let rt = runtime(v);
         let mut found: Vec<String> = rows(&rt).into_iter().filter_map(|r| r.key).collect();
         found.sort();
@@ -299,10 +299,10 @@ fn found(people: &[(u64, &str)], query: &str) -> Vec<String> {
         users.insert(id, user);
     }
     let mut v = PiluzViewState::from_app_state(&app);
-    v.dm_picker = Some(DmPickerState {
+    v.open_overlay(crate::ActiveOverlay::DmPicker(DmPickerState {
         search: TextEdit::new(query),
         selected: Vec::new(),
-    });
+    }));
     names(&runtime(v))
 }
 
@@ -401,7 +401,7 @@ fn starting_a_conversation_leaves_a_new_topic_and_focuses_the_composer() {
         live.rt.state.composer.mode,
         Some(ComposerMode::NewTopic { .. })
     ));
-    let actions = std::mem::take(&mut live.rt.state.pending_actions);
+    let actions = crate::intent::test_support::drain_ui_actions(&mut live.rt.state);
     for a in actions {
         zmodel::reduce(&mut live.app, zmodel::ModelInput::Ui(a));
     }
@@ -418,26 +418,26 @@ fn starting_a_conversation_leaves_a_new_topic_and_focuses_the_composer() {
 fn escape_closes_the_picker_and_nothing_else() {
     let mut rt = opened();
     rt.state.search.replace_text("kept");
-    rt.state.show_shortcuts_help = false;
+    rt.state.close_overlay();
     let messages = rt.state.conversation.messages.len();
     let draft = rt.state.composer.body.text.clone();
     press(&mut rt, Key::Escape);
-    assert!(rt.state.dm_picker.is_none(), "with the search focused");
+    assert!(rt.state.dm_picker().is_none(), "with the search focused");
     assert_eq!(rt.state.search.text, "kept");
     assert_eq!(rt.state.conversation.messages.len(), messages);
     assert_eq!(rt.state.composer.body.text, draft);
-    assert!(rt.state.pending_actions.is_empty());
+    assert!(crate::intent::test_support::ui_actions(&rt.state).is_empty());
 
     // Also after picking someone, and by the close button.
     rt.click("new-dm");
     frames(&mut rt, 3);
     rt.click("dm-user-8");
     press(&mut rt, Key::Escape);
-    assert!(rt.state.dm_picker.is_none(), "after picking someone");
+    assert!(rt.state.dm_picker().is_none(), "after picking someone");
     rt.click("new-dm");
     frames(&mut rt, 3);
     rt.click("dm-picker-close");
-    assert!(rt.state.dm_picker.is_none());
+    assert!(rt.state.dm_picker().is_none());
     assert_eq!(rt.state.search.text, "kept");
 }
 
@@ -448,9 +448,9 @@ fn single_key_shortcuts_stay_off_while_the_picker_is_open() {
     for key in ["i", "a", "s", "m", "j", "r", "/", "?", "M"] {
         press(&mut rt, Key::Text(key.to_owned()));
     }
-    assert!(rt.state.pending_actions.is_empty());
-    assert!(!rt.state.show_shortcuts_help);
-    assert!(rt.state.dm_picker.is_some());
+    assert!(crate::intent::test_support::ui_actions(&rt.state).is_empty());
+    assert!(!rt.state.is_shortcuts_help_open());
+    assert!(rt.state.dm_picker().is_some());
 }
 
 #[test]
@@ -464,18 +464,20 @@ fn switching_organizations_and_signing_in_close_the_picker() {
         },
     });
     frames(&mut rt, 1);
-    assert!(rt.state.dm_picker.is_none());
+    assert!(rt.state.dm_picker().is_none());
     assert!(matches!(
-        rt.state.pending_actions.as_slice(),
+        crate::intent::test_support::ui_actions(&rt.state).as_slice(),
         [UiAction::SelectAccount(AccountId(id))] if id == "labs"
     ));
 
     // A switch that starts elsewhere, such as a clicked notification.
     let mut live = Live::new(app());
-    live.rt.state.dm_picker = Some(DmPickerState::new());
+    live.rt
+        .state
+        .open_overlay(crate::ActiveOverlay::DmPicker(DmPickerState::new()));
     live.app.active_account = Some(AccountId("labs".to_owned()));
     live.sync();
-    assert!(live.rt.state.dm_picker.is_none());
+    assert!(live.rt.state.dm_picker().is_none());
     assert!(
         live.rt
             .state
@@ -485,18 +487,20 @@ fn switching_organizations_and_signing_in_close_the_picker() {
     );
 
     let mut v = PiluzViewState::from_app_state(&app());
-    v.dm_picker = Some(DmPickerState::new());
+    v.open_overlay(crate::ActiveOverlay::DmPicker(DmPickerState::new()));
     v.open_login();
-    assert!(v.login.open && v.dm_picker.is_none());
+    assert!(v.login.open && v.dm_picker().is_none());
 }
 
 #[test]
 fn someone_deactivated_while_selected_leaves_the_selection() {
     let mut live = Live::new(app());
-    live.rt.state.dm_picker = Some(DmPickerState {
-        selected: vec![IAGO, BACO],
-        ..DmPickerState::new()
-    });
+    live.rt
+        .state
+        .open_overlay(crate::ActiveOverlay::DmPicker(DmPickerState {
+            selected: vec![IAGO, BACO],
+            ..DmPickerState::new()
+        }));
     live.change(|acct| {
         if let Some(u) = acct.users.get_mut(&BACO) {
             u.is_active = false;
@@ -505,7 +509,7 @@ fn someone_deactivated_while_selected_leaves_the_selection() {
     assert!(
         live.rt
             .state
-            .dm_picker
+            .dm_picker()
             .as_ref()
             .is_some_and(|p| p.selected == [IAGO])
     );
@@ -532,10 +536,10 @@ fn people_with_the_same_name_are_told_apart() {
 #[test]
 fn everything_is_reachable_in_a_short_window() {
     let mut v = PiluzViewState::from_app_state(&app());
-    v.dm_picker = Some(DmPickerState {
+    v.open_overlay(crate::ActiveOverlay::DmPicker(DmPickerState {
         selected: vec![IAGO, CORDELIA, BACO, SAM_A, SAM_B, ME],
         ..DmPickerState::new()
-    });
+    }));
     let mut rt = Runtime::new(v, crate::view, (941.0, 508.0), Env::new(true, 1.0));
     for _ in 0..6 {
         rt.settle_all();
@@ -590,10 +594,10 @@ fn a_full_list_leaves_the_search_field_its_height() {
         for count in 0..=3 {
             let case = format!("{width}x{height} with {count} selected");
             let mut v = PiluzViewState::from_app_state(&app);
-            v.dm_picker = Some(DmPickerState {
+            v.open_overlay(crate::ActiveOverlay::DmPicker(DmPickerState {
                 selected: (0..count).map(|n| UserId(500 + n)).collect(),
                 ..DmPickerState::new()
-            });
+            }));
             let mut rt = Runtime::new(v, crate::view, (width, height), Env::new(true, 1.0));
             for _ in 0..6 {
                 rt.settle_all();
@@ -652,7 +656,7 @@ fn debug_prints_neither_the_search_nor_the_people() {
     let mut picker = DmPickerState::new();
     picker.search.replace_text("secret search");
     picker.selected = vec![UserId(987_654)];
-    v.dm_picker = Some(picker);
+    v.open_overlay(crate::ActiveOverlay::DmPicker(picker));
     let shown = format!("{v:?}");
     for secret in ["secret search", "987654", "Baco Conti"] {
         assert!(!shown.contains(secret), "{secret}");
@@ -664,16 +668,16 @@ fn debug_prints_neither_the_search_nor_the_people() {
 fn the_open_picker_passes_the_audit() {
     for locale in ["en", "es", "it", "pt"] {
         let mut v = in_locale(PiluzViewState::from_app_state(&app()), locale);
-        v.dm_picker = Some(DmPickerState::new());
+        v.open_overlay(crate::ActiveOverlay::DmPicker(DmPickerState::new()));
         assert_clean(&format!("picker {locale}"), v.clone());
-        v.dm_picker = Some(DmPickerState {
+        v.open_overlay(crate::ActiveOverlay::DmPicker(DmPickerState {
             selected: vec![IAGO, SAM_A, SAM_B, ME],
             ..DmPickerState::new()
-        });
+        }));
         assert_clean(&format!("picker with chips {locale}"), v.clone());
         let mut empty = DmPickerState::new();
         empty.search.replace_text("zzz");
-        v.dm_picker = Some(empty);
+        v.open_overlay(crate::ActiveOverlay::DmPicker(empty));
         assert_clean(&format!("picker without matches {locale}"), v);
     }
 }

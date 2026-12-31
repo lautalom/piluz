@@ -158,7 +158,8 @@ fn poll(host: &mut AppHost, _now: f64, tx: &mut Tx) -> bool {
     let host_changed = host.poll_once();
     let math_changed = host.poll_math();
     run_window_requests(host, tx);
-    if let Some((sans, mono)) = host.view.take_font_family_update() {
+    let cmds = host.view.take_frame_commands();
+    if let Some((sans, mono)) = cmds.font_families {
         tx.set_font_families(sans, mono);
     }
     if let Some(title) = host.take_new_title() {
@@ -166,17 +167,17 @@ fn poll(host: &mut AppHost, _now: f64, tx: &mut Tx) -> bool {
     }
     // An image in the row across the top edge of the list changed size. The row below it is held
     // where it is, and at once: held while the image grows, it would move with the next scroll.
-    if let Some(row) = host.view.take_scroll_anchor() {
+    if let Some(row) = cmds.scroll_anchor {
         tx.keep_on_screen(row);
         tx.instant();
     }
     // Where the user was before a restart.
-    if let Some(row) = host.view.take_reveal_row() {
+    if let Some(row) = cmds.reveal_row {
         tx.release_stick_bottom(zui::MESSAGE_LIST);
         tx.scroll_key_to(row, 0.0);
     }
     // Someone who went on to type in another field keeps it.
-    if host.view.take_focus_edit_input() && !tx.text_focused() {
+    if cmds.focus_edit_input && !tx.text_focused() {
         tx.focus_when_shown("edit-input", false);
     }
     // The update helper is waiting for this process to exit.
@@ -626,7 +627,9 @@ mod tests {
         login.realm_url.replace_text(realm_url);
         login.email.replace_text(email);
         login.api_key.replace_text(api_key);
-        view.pending_login = login.submission();
+        if let Some(sub) = login.submission() {
+            view.push_intent(zui::HostIntent::Login(sub));
+        }
     }
 
     /// Signs in to a mock server and opens the edit box of the user's own newest message, whose
@@ -704,7 +707,7 @@ mod tests {
 
     fn reaches(ui: &mut Window, install: zui::UpdateInstall) {
         wait_for(ui, &format!("{install:?}"), |ui| {
-            let update = ui.state.view.available_update.as_ref();
+            let update = ui.state.view.shared.available_update.as_ref();
             update.is_some_and(|u| u.install == install)
         });
     }
@@ -921,8 +924,7 @@ mod tests {
         wait_for(&mut ui, "sign-in", is_live);
         ui.state
             .view
-            .pending_actions
-            .push(zmodel::UiAction::SetAutoMarkRead(true));
+            .push_action(zmodel::UiAction::SetAutoMarkRead(true));
         while ui.state.view.conversation.messages.len() < 100 {
             let messages = &ui.state.view.conversation.messages;
             let (len, before_id) = (messages.len(), messages[0].id);
@@ -930,8 +932,7 @@ mod tests {
             let conversation = conversation.ok_or("a Conversation is open")?;
             ui.state
                 .view
-                .pending_actions
-                .push(zmodel::UiAction::LoadOlderMessages {
+                .push_action(zmodel::UiAction::LoadOlderMessages {
                     conversation,
                     before_id,
                 });
@@ -1090,7 +1091,7 @@ mod tests {
         ui.key(KeyEvent::from(Key::Text("i".to_owned())));
         ui.frame(1.0 / 60.0);
         assert!(ui.state.view.edit_box.loading);
-        assert!(ui.state.view.pending_actions.is_empty());
+        assert!(ui.state.view.pending_intents().is_empty());
         wait_for(&mut ui, "edit text", |ui| !ui.state.view.edit_box.loading);
         assert_eq!(ui.state.view.active_view, view);
 
@@ -1199,7 +1200,7 @@ mod tests {
             .collect();
         let select = |ui: &mut Window, i: usize| {
             let action = zmodel::UiAction::SelectAccount(ids[i].clone());
-            ui.state.view.pending_actions.push(action);
+            ui.state.view.push_action(action);
             turn(ui);
             assert_eq!(ui.state.app_state.active_account.as_ref(), Some(&ids[i]));
         };
@@ -1340,7 +1341,7 @@ mod tests {
             let accounts = &ui.state.app_state.accounts;
             let ids: Vec<AccountId> = accounts.iter().map(|a| a.id.clone()).collect();
             let select = UiAction::SelectAccount(ids[0].clone());
-            ui.state.view.pending_actions.push(select);
+            ui.state.view.push_action(select);
             turn(&mut ui);
             ui.window_focus(true);
             turn(&mut ui);
@@ -1421,7 +1422,7 @@ mod tests {
             within(&mut orgs.ui, &key, active),
             Some(Some(orgs.ids[1].clone()))
         );
-        assert!(!orgs.ui.state.view.show_org_switcher);
+        assert!(!orgs.ui.state.view.is_org_switcher_open());
         let shown = orgs.ui.with_window(&key, |w| w.find("composer").is_some());
         assert_eq!(shown, Some(true));
 
@@ -1435,7 +1436,7 @@ mod tests {
         // So it does when the Organization is chosen in the main window, which stays as it is.
         orgs.ui.window_focus(true);
         let select = UiAction::SelectAccount(orgs.ids[1].clone());
-        orgs.ui.state.view.pending_actions.push(select);
+        orgs.ui.state.view.push_action(select);
         turn_all(&mut orgs.ui);
         assert_eq!(orgs.ui.focused_window_key(), Some(key.as_str()));
         assert_eq!(active(&orgs.ui.state), Some(orgs.ids[0].clone()));
@@ -1445,7 +1446,7 @@ mod tests {
         orgs.ui.with_window(&key, |w| {
             w.update(|host, _| {
                 let select = UiAction::SelectAccount(first);
-                host.view.pending_actions.push(select);
+                host.view.push_action(select);
             });
             turn(w);
         });
@@ -1511,12 +1512,14 @@ mod tests {
         orgs.ui.with_window(&key, |w| {
             w.update(|host, _| {
                 let muted = zui::SettingsChange::NotificationsMuted(true);
-                host.view.pending_settings.push(muted);
+                host.view.push_intent(zui::HostIntent::Settings(muted));
             });
         });
         turn_all(&mut orgs.ui);
-        assert!(orgs.ui.state.view.notifications_muted);
-        let muted = within(&mut orgs.ui, &key, |host| host.view.notifications_muted);
+        assert!(orgs.ui.state.view.shared.prefs.notifications_muted);
+        let muted = within(&mut orgs.ui, &key, |host| {
+            host.view.shared.prefs.notifications_muted
+        });
         assert_eq!(muted, Some(true));
         Ok(())
     }
@@ -1616,7 +1619,7 @@ mod tests {
             let key = orgs.key();
             if from_main {
                 let remove = UiAction::RemoveAccount(orgs.ids[1].clone());
-                orgs.ui.state.view.pending_actions.push(remove);
+                orgs.ui.state.view.push_action(remove);
             } else {
                 orgs.ui.with_window(&key, |w| {
                     for button in ["org-switcher-trigger", "remove-org", "confirm-remove-org"] {
@@ -1707,7 +1710,10 @@ mod tests {
     fn two_windows_on_one_organization_share_its_draft() -> Result<(), Box<dyn std::error::Error>> {
         let mut orgs = Organizations::sign_in()?;
         let key = app::window_key(&orgs.ids[0]);
-        orgs.ui.state.view.pending_new_window = Some(orgs.ids[0].clone());
+        orgs.ui
+            .state
+            .view
+            .push_intent(zui::HostIntent::OpenOrgWindow(orgs.ids[0].clone()));
         turn_all(&mut orgs.ui);
         turn_all(&mut orgs.ui);
         assert_eq!(orgs.ui.shared_window_keys(), [key.as_str()]);

@@ -6,10 +6,14 @@
 
 #![forbid(unsafe_code)]
 
+mod accounts;
 mod host;
 pub mod mcp;
+mod media;
+mod sso_controller;
 #[cfg(test)]
 mod update_channel;
+mod update_controller;
 mod update_transport;
 mod url_scheme;
 

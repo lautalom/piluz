@@ -13,12 +13,14 @@ use zmodel::UiAction;
 use crate::composer::{action_button, send_chord, small_button};
 use crate::i18n::{Tr, t};
 use crate::icons::{CHECK, CHEVRON_DOWN};
+use crate::intent::{HostIntent, UpdateIntent};
 use crate::menu::{focus_step, menu_step, menu_text_item};
+use crate::overlay::SettingsMenu;
 use crate::profile::picture;
 use crate::shortcuts::{handle_global_chord, layer_key, settings_chord};
 use crate::state::{
     FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP, HasViewState, PiluzViewState,
-    UpdateCheck, UpdateFrequency, UrlSchemeAction,
+    UpdateCheck, UpdateFrequency, UpdateMode, UrlSchemeAction, UserPreferences,
 };
 use crate::theme::{BODY, Palette, SECTION, SMALL};
 use crate::view::{
@@ -45,6 +47,29 @@ pub enum SettingsChange {
     /// Whether Piluz looks for releases by itself.
     AutomaticUpdates(bool),
     UpdateFrequency(UpdateFrequency),
+}
+
+impl SettingsChange {
+    /// Applies this single change to `prefs`.
+    pub fn apply_to(&self, prefs: &mut UserPreferences) {
+        match self {
+            Self::NotificationsMuted(muted) => prefs.notifications_muted = *muted,
+            Self::Locale(locale) => prefs.locale.clone_from(locale),
+            Self::SidebarWidth(width) => prefs.sidebar_width = *width,
+            Self::DmListWidth(width) => prefs.dm_list_width = *width,
+            Self::FontSize(pct) => prefs.font_size_percent = *pct,
+            Self::FontFamily(family) => prefs.font_family.clone_from(family),
+            Self::EditEnterAddsLine(adds_line) => prefs.edit_enter_adds_line = *adds_line,
+            Self::AutomaticUpdates(automatic) => {
+                prefs.update_mode = if *automatic {
+                    UpdateMode::Automatic
+                } else {
+                    UpdateMode::Manual
+                };
+            }
+            Self::UpdateFrequency(frequency) => prefs.update_frequency = *frequency,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -133,58 +158,47 @@ static SLIDERS: Icon = Icon {
 };
 
 impl PiluzViewState {
+    fn queue_setting(&mut self, change: SettingsChange) {
+        change.apply_to(&mut self.shared.prefs);
+        self.push_intent(HostIntent::Settings(change));
+    }
+
     /// Turns desktop notifications off or on. The view shows it at once, and `app` saves it.
     fn mute_notifications(&mut self, muted: bool) {
-        self.notifications_muted = muted;
-        self.pending_settings
-            .push(SettingsChange::NotificationsMuted(muted));
+        self.queue_setting(SettingsChange::NotificationsMuted(muted));
     }
 
     /// Picks the language of the views, or the system's with `None`. `app` applies it, as only it
     /// knows what the system's is.
     fn choose_locale(&mut self, locale: Option<&str>) {
-        self.locale_choice = locale.map(str::to_owned);
-        self.pending_settings
-            .push(SettingsChange::Locale(self.locale_choice.clone()));
+        self.queue_setting(SettingsChange::Locale(locale.map(str::to_owned)));
     }
 
     fn add_line_with_enter_in_edits(&mut self, adds_line: bool) {
-        self.edit_enter_adds_line = adds_line;
-        self.pending_settings
-            .push(SettingsChange::EditEnterAddsLine(adds_line));
+        self.queue_setting(SettingsChange::EditEnterAddsLine(adds_line));
     }
 
     fn update_automatically(&mut self, automatic: bool) {
-        self.automatic_updates = automatic;
-        self.pending_settings
-            .push(SettingsChange::AutomaticUpdates(automatic));
+        self.queue_setting(SettingsChange::AutomaticUpdates(automatic));
     }
 
     fn choose_update_frequency(&mut self, frequency: UpdateFrequency) {
-        self.update_frequency = frequency;
-        self.pending_settings
-            .push(SettingsChange::UpdateFrequency(frequency));
+        self.queue_setting(SettingsChange::UpdateFrequency(frequency));
     }
 
     pub(crate) fn choose_font_size(&mut self, percent: u16) {
-        let clamped = percent.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
-        let choice = (clamped != FONT_SIZE_DEFAULT).then_some(clamped);
-        if choice == self.font_size_percent {
+        let choice = UserPreferences::normalized_font_size(percent);
+        if choice == self.shared.prefs.font_size_percent {
             return;
         }
-        self.font_size_percent = choice;
-        self.pending_settings.push(SettingsChange::FontSize(choice));
+        self.queue_setting(SettingsChange::FontSize(choice));
     }
 
     fn choose_font_family(&mut self, family: Option<String>, tx: &mut Tx) {
-        let choice = family
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        self.font_family.clone_from(&choice);
-        self.pending_settings
-            .push(SettingsChange::FontFamily(choice));
+        let choice = UserPreferences::normalized_font_family(family);
+        self.queue_setting(SettingsChange::FontFamily(choice));
         let (sans, mono) = self.font_family_css();
-        self.pending_font_family = None;
+        self.frame_commands.font_families = None;
         tx.set_font_families(sans, mono);
     }
 }
@@ -243,7 +257,7 @@ pub(crate) const HEADER_BUTTON: (f32, f32) = (28.0, 28.0);
 /// Turns desktop notifications off and on.
 pub(crate) fn notifications_button<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
-    let muted = v.notifications_muted;
+    let muted = v.shared.prefs.notifications_muted;
     let shown = if muted {
         t!(tr, "header.unmute_notifications")
     } else {
@@ -270,7 +284,7 @@ pub(crate) fn settings_button<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
         HEADER_BUTTON,
     )
     .radius(6.0)
-    .checked(v.show_settings)
+    .checked(v.is_settings_open())
     .on_press(|s: &mut S| s.view_state_mut().open_settings())
 }
 
@@ -391,7 +405,7 @@ fn language<S: HasViewState>(
         Some(id) => format!("language-{id}"),
         None => "language-system".to_owned(),
     };
-    choice(p, key, name, v.locale_choice.as_deref() == locale)
+    choice(p, key, name, v.shared.prefs.locale.as_deref() == locale)
         .lang(locale.unwrap_or(v.effective_locale()))
         .on_press(move |s: &mut S| s.view_state_mut().choose_locale(locale))
 }
@@ -400,7 +414,8 @@ fn language<S: HasViewState>(
 fn links<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
     let login = &v.login;
-    let (key, label, action) = if login.zulip_scheme_opted_in {
+    let scheme = &v.shared.zulip_scheme;
+    let (key, label, action) = if scheme.opted_in {
         (
             "settings-restore-links",
             t!(tr, "login.sso_restore"),
@@ -413,9 +428,9 @@ fn links<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
             UrlSchemeAction::OptInZulipSso,
         )
     };
-    let status = if login.zulip_scheme_opted_in {
+    let status = if scheme.opted_in {
         t!(tr, "login.sso_scheme_ready")
-    } else if login.zulip_scheme_owned_by_other {
+    } else if scheme.owned_by_other {
         t!(tr, "login.sso_scheme_owned")
     } else {
         t!(tr, "login.sso_scheme_notice")
@@ -432,8 +447,8 @@ fn links<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     section(p, "settings-links", t!(tr, "settings.links"))
         .child(line("status", status))
         .children(
-            login
-                .zulip_scheme_status
+            scheme
+                .status
                 .as_deref()
                 .map(|result| line("result", result).color(p.text)),
         )
@@ -443,7 +458,8 @@ fn links<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                     // Giving the links away would lose the answer the browser is about to send.
                     .disabled(login.sso_in_progress.is_some())
                     .on_press(move |s: &mut S| {
-                        s.view_state_mut().pending_url_scheme_action = Some(action);
+                        s.view_state_mut()
+                            .push_intent(HostIntent::UrlScheme(action));
                     }),
             ),
         )
@@ -471,7 +487,7 @@ fn frequency_name(tr: Tr, frequency: UpdateFrequency) -> &'static str {
 fn frequency_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
     let how_often = t!(tr, "settings.updates_frequency");
-    let current = frequency_name(tr, v.update_frequency);
+    let current = frequency_name(tr, v.shared.prefs.update_frequency);
     row()
         .key("frequency")
         .w_full()
@@ -495,7 +511,10 @@ fn frequency_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 .key(FREQUENCY)
                 .role("button")
                 .label(format!("{current}, {how_often}"))
-                .expanded(v.update_frequency_menu)
+                .expanded(
+                    v.settings_overlay()
+                        .is_some_and(|s| s.menu == Some(SettingsMenu::UpdateFrequency)),
+                )
                 .h(28.0)
                 .max_w_full()
                 .px(10.0)
@@ -504,7 +523,11 @@ fn frequency_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 .radius(6.0)
                 .fill(p.raised)
                 .hover(p.hairline)
-                .on_press(|s: &mut S| s.view_state_mut().update_frequency_menu = true)
+                .on_press(|s: &mut S| {
+                    if let Some(settings) = s.view_state_mut().settings_overlay_mut() {
+                        settings.menu = Some(SettingsMenu::UpdateFrequency);
+                    }
+                })
                 .child(
                     text(current)
                         .key("name")
@@ -527,7 +550,9 @@ fn frequency_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
 
 /// Closes the menu and hands focus back to its button. Settings stays open.
 fn close_frequency_menu(v: &mut PiluzViewState, tx: &mut Tx) {
-    v.update_frequency_menu = false;
+    if let Some(settings) = v.settings_overlay_mut() {
+        settings.menu = None;
+    }
     tx.focus(FREQUENCY, tx.focus_visible());
 }
 
@@ -550,13 +575,16 @@ fn frequency_menu_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) ->
 /// The open menu under the frequency's button. It is over the Settings dialog, whose backdrop
 /// covers the window already.
 pub(crate) fn frequency_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
-    if !(v.show_settings && v.automatic_updates && v.update_frequency_menu) {
+    let open = v
+        .settings_overlay()
+        .is_some_and(|s| s.menu == Some(SettingsMenu::UpdateFrequency));
+    if !(open && v.shared.prefs.automatic_updates()) {
         return None;
     }
     let tr = v.tr();
     let rows = FREQUENCIES.map(|(key, frequency)| {
         let name = frequency_name(tr, frequency);
-        let on = v.update_frequency == frequency;
+        let on = v.shared.prefs.update_frequency == frequency;
         let row = menu_text_item(p, key, name, name.to_owned(), p.text)
             .role("menuitemradio")
             .checked(on)
@@ -600,11 +628,11 @@ pub(crate) fn frequency_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -
 /// the release it found.
 fn updates<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
-    let automatic = v.automatic_updates;
+    let automatic = v.shared.prefs.automatic_updates();
     let frequency = automatic.then(|| frequency_picker::<S>(p, v));
-    let status = match v.update_check {
+    let status = match v.shared.update_check {
         UpdateCheck::Checking => Some(t!(tr, "settings.updates_checking")),
-        UpdateCheck::UpToDate if v.available_update.is_none() => {
+        UpdateCheck::UpToDate if v.shared.available_update.is_none() => {
             Some(t!(tr, "settings.updates_current"))
         }
         UpdateCheck::Failed => Some(t!(tr, "settings.updates_check_failed")),
@@ -622,7 +650,7 @@ fn updates<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
             .wrap()
     };
     let check = t!(tr, "settings.updates_check");
-    let update = v.available_update.as_ref().map(|update| {
+    let update = v.shared.available_update.as_ref().map(|update| {
         row()
             .key("update")
             .w_full()
@@ -654,8 +682,11 @@ fn updates<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 .center_y()
                 .child(
                     small_button(p, "settings-check-updates", check, check, false)
-                        .disabled(v.update_check == UpdateCheck::Checking)
-                        .on_press(|s: &mut S| s.view_state_mut().pending_update_check = true),
+                        .disabled(v.shared.update_check == UpdateCheck::Checking)
+                        .on_press(|s: &mut S| {
+                            s.view_state_mut()
+                                .push_intent(HostIntent::Update(UpdateIntent::CheckNow));
+                        }),
                 )
                 .children(status.map(|status| line("status", status.to_owned()))),
         )
@@ -676,9 +707,7 @@ fn about<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
             .child(
                 small_button(p, "settings-shortcuts", shortcuts, shortcuts, false).on_press(
                     |s: &mut S| {
-                        let v = s.view_state_mut();
-                        v.close_settings();
-                        v.show_shortcuts_help = true;
+                        s.view_state_mut().open_shortcuts_help();
                     },
                 ),
             )
@@ -717,7 +746,7 @@ fn reading<S: HasViewState>(p: &Palette, v: &PiluzViewState, tr: Tr) -> El {
 pub(crate) fn edit_keys(v: &PiluzViewState) -> String {
     let tr = v.tr();
     let enter = t!(tr, "key.enter");
-    let (newline, save) = if v.edit_enter_adds_line {
+    let (newline, save) = if v.shared.prefs.edit_enter_adds_line {
         (enter.to_owned(), send_chord(tr))
     } else {
         (format!("Shift+{enter}"), enter.to_owned())
@@ -727,7 +756,7 @@ pub(crate) fn edit_keys(v: &PiluzViewState) -> String {
 
 fn editing<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
-    let on = v.edit_enter_adds_line;
+    let on = v.shared.prefs.edit_enter_adds_line;
     let keys = edit_keys(v);
     section(p, "settings-editing", t!(tr, "settings.editing"))
         .child(
@@ -753,7 +782,7 @@ fn editing<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
 
 fn notifications<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
-    let muted = v.notifications_muted;
+    let muted = v.shared.prefs.notifications_muted;
     section(
         p,
         "settings-notifications",
@@ -787,7 +816,9 @@ fn system_font_families() -> Vec<String> {
 }
 
 fn close_font_family_menu(v: &mut PiluzViewState, tx: &mut Tx) {
-    v.font_family_menu = false;
+    if let Some(settings) = v.settings_overlay_mut() {
+        settings.menu = None;
+    }
     tx.focus(FONT_FAMILY, tx.focus_visible());
 }
 
@@ -816,12 +847,15 @@ fn font_family_menu_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) 
 
 /// The open menu under the font family button.
 pub(crate) fn font_family_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
-    if !(v.show_settings && v.font_family_menu) {
+    if !v
+        .settings_overlay()
+        .is_some_and(|s| s.menu == Some(SettingsMenu::FontFamily))
+    {
         return None;
     }
     let tr = v.tr();
     let default_label = t!(tr, "settings.system_default");
-    let current = v.font_family.as_deref();
+    let current = v.shared.prefs.font_family.as_deref();
     let default_on = current.is_none();
     let default_row = menu_text_item(
         p,
@@ -895,7 +929,11 @@ pub(crate) fn font_family_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState)
 
 fn font_size_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
-    let current = v.font_size_percent.unwrap_or(FONT_SIZE_DEFAULT);
+    let current = v
+        .shared
+        .prefs
+        .font_size_percent
+        .unwrap_or(FONT_SIZE_DEFAULT);
     let label = t!(tr, "settings.font_size");
     let dec_disabled = current <= FONT_SIZE_MIN;
     let inc_disabled = current >= FONT_SIZE_MAX;
@@ -973,6 +1011,8 @@ fn font_family_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
     let label = t!(tr, "settings.font_family");
     let current = v
+        .shared
+        .prefs
         .font_family
         .as_deref()
         .unwrap_or_else(|| t!(tr, "settings.system_default"));
@@ -1000,7 +1040,10 @@ fn font_family_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                     .key(FONT_FAMILY)
                     .role("button")
                     .label(format!("{current}, {label}"))
-                    .expanded(v.font_family_menu)
+                    .expanded(
+                        v.settings_overlay()
+                            .is_some_and(|s| s.menu == Some(SettingsMenu::FontFamily)),
+                    )
                     .h(28.0)
                     .max_w_full()
                     .px(10.0)
@@ -1009,7 +1052,11 @@ fn font_family_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                     .radius(6.0)
                     .fill(p.raised)
                     .hover(p.hairline)
-                    .on_press(|s: &mut S| s.view_state_mut().font_family_menu = true)
+                    .on_press(|s: &mut S| {
+                        if let Some(settings) = s.view_state_mut().settings_overlay_mut() {
+                            settings.menu = Some(SettingsMenu::FontFamily);
+                        }
+                    })
                     .child(
                         text(current.to_owned())
                             .key("name")
@@ -1046,7 +1093,7 @@ fn languages<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
 
 fn section_tab<S: HasViewState>(p: &Palette, v: &PiluzViewState, section: SettingsSection) -> El {
     let name = section.name(v.tr());
-    let on = v.settings_section == section;
+    let on = v.settings_overlay().is_some_and(|s| s.section == section);
     let tab = row()
         .key(section.key())
         .role("tab")
@@ -1062,7 +1109,7 @@ fn section_tab<S: HasViewState>(p: &Palette, v: &PiluzViewState, section: Settin
         .hover(p.raised)
         .on_press(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
-            s.view_state_mut().settings_section = section;
+            s.view_state_mut().select_settings_section(section);
         })
         .child(
             text(name)
@@ -1104,13 +1151,10 @@ const DIALOG_HEIGHT_FOR_EVERY_SECTION: f32 = 420.0;
 
 /// The open dialog over the window, or nothing.
 pub(crate) fn settings_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
-    if !v.show_settings {
-        return None;
-    }
+    let shown = v.settings_overlay()?.section;
     let tr = v.tr();
     let title = t!(tr, "settings.title");
     let close = |s: &mut S| s.view_state_mut().close_settings();
-    let shown = v.settings_section;
     let groups = match shown {
         SettingsSection::Account => {
             let me = v.profile.as_ref().filter(|me| me.user_id.is_some());

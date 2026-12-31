@@ -197,25 +197,25 @@ fn referenced_media_urls_are_distinct_and_cover_every_image_kind() {
 fn sync_preserves_ui_state_and_bumps_version_only_on_message_changes() {
     let mut app = demo_app_state();
     let mut view = PiluzViewState::from_app_state(&app);
-    let v0 = view.messages_version;
 
     let demo = AccountId("demo".to_owned());
     let image = view.referenced_media_urls().remove(0);
-    view.media.insert(image, Pixels::new());
+    view.insert_media(image, Pixels::new(), 0);
+    let v0 = view.messages_version;
     view.open_spoilers.insert((MessageId(103), 0));
     view.collapsed_channels
         .insert(demo.clone(), BTreeSet::from([ChannelId(9)]));
     view.login.open = true;
     view.login.email = TextEdit::new("typed@zune.test");
-    view.pending_actions.push(UiAction::MarkConversationRead(
+    view.push_action(UiAction::MarkConversationRead(
         ConversationKey::channel_topic(ChannelId(3), "M1 demo"),
     ));
-    view.pending_login = Some(LoginSubmission {
+    view.push_intent(crate::HostIntent::Login(LoginSubmission {
         realm_url: DEMO_REALM.to_owned(),
         email: EMAIL.to_owned(),
         api_key: API_KEY.to_owned(),
-    });
-    view.pending_open_urls.push("https://zulip.com/".to_owned());
+    }));
+    view.push_intent(crate::HostIntent::OpenUrl("https://zulip.com/".to_owned()));
 
     // Same model: nothing changes, version included.
     view.sync_from_app_state(&app);
@@ -229,9 +229,9 @@ fn sync_preserves_ui_state_and_bumps_version_only_on_message_changes() {
     );
     assert!(view.login.open);
     assert_eq!(view.login.email.text, "typed@zune.test");
-    assert_eq!(view.pending_actions.len(), 1);
-    assert!(view.pending_login.is_some());
-    assert_eq!(view.pending_open_urls.len(), 1);
+    assert_eq!(crate::intent::test_support::ui_actions(&view).len(), 1);
+    assert!(crate::intent::test_support::last_login(&view).is_some());
+    assert_eq!(crate::intent::test_support::open_urls(&view).len(), 1);
 
     // An unread change touches the sidebar but not the messages.
     app.accounts[0]
@@ -302,7 +302,7 @@ fn debug_output_omits_secrets_and_message_bodies() {
 
     let mut view = PiluzViewState::demo_rich();
     view.login = form;
-    view.pending_login = Some(sub);
+    view.push_intent(crate::HostIntent::Login(sub));
     let view_dbg = format!("{view:?}");
     for secret in [
         EMAIL,
@@ -403,7 +403,7 @@ fn view_renders_demo_headlessly_and_routes_clicks() {
     assert!(scroll_into_view(&mut rt, "older/button"));
     tap(&mut rt, "older/button");
     assert_eq!(
-        rt.state.pending_actions.pop(),
+        crate::intent::test_support::drain_ui_actions(&mut rt.state).pop(),
         Some(UiAction::LoadOlderMessages {
             conversation: ConversationKey::channel_topic(ChannelId(3), "M1 demo"),
             before_id: MessageId(101),
@@ -412,7 +412,7 @@ fn view_renders_demo_headlessly_and_routes_clicks() {
 
     rt.click("channel-9/topic-0");
     assert_eq!(
-        rt.state.pending_actions.pop(),
+        crate::intent::test_support::drain_ui_actions(&mut rt.state).pop(),
         Some(UiAction::OpenConversation(ConversationKey::channel_topic(
             ChannelId(9),
             "mockups"
@@ -421,7 +421,7 @@ fn view_renders_demo_headlessly_and_routes_clicks() {
 
     rt.click("person-8");
     assert_eq!(
-        rt.state.pending_actions.pop(),
+        crate::intent::test_support::drain_ui_actions(&mut rt.state).pop(),
         Some(UiAction::OpenConversation(ConversationKey::direct_message(
             [UserId(8), UserId(10)]
         )))
@@ -444,7 +444,7 @@ fn view_renders_demo_headlessly_and_routes_clicks() {
 
     switcher_click(&mut rt, "org-switcher-org-demo");
     assert!(matches!(
-        rt.state.pending_actions.pop(),
+        crate::intent::test_support::drain_ui_actions(&mut rt.state).pop(),
         Some(UiAction::SelectAccount(_))
     ));
 
@@ -468,7 +468,7 @@ fn login_form_queues_a_trimmed_submission() {
 
     rt.click("sign-in");
     assert!(rt.state.login.error.is_some());
-    assert!(rt.state.pending_login.is_none());
+    assert!(crate::intent::test_support::last_login(&rt.state).is_none());
 
     rt.state.login.realm_url = TextEdit::new(" https://chat.zune.test ");
     rt.state.login.email = TextEdit::new(EMAIL);
@@ -478,7 +478,7 @@ fn login_form_queues_a_trimmed_submission() {
     assert!(rt.state.login.submitting);
     assert!(rt.state.login.error.is_none());
     assert_eq!(
-        rt.state.pending_login,
+        crate::intent::test_support::last_login(&rt.state),
         Some(LoginSubmission {
             realm_url: "https://chat.zune.test".to_owned(),
             email: EMAIL.to_owned(),
@@ -492,7 +492,7 @@ fn spoiler_toggles_and_media_renders_when_decoded() {
     let mut state = PiluzViewState::demo_rich();
     let png = |w: u32, h: u32| Pixels::from_rgba(w, h, vec![200; (w * h * 4) as usize]);
     for url in state.referenced_media_urls() {
-        state.media.insert(url, png(4, 3));
+        state.insert_media(url, png(4, 3), 0);
     }
     let mut rt = runtime(state);
     // The list opens at the bottom; the spoiler lives in message 103, above the fold.
@@ -529,7 +529,7 @@ fn insert_media_replaces_a_mounted_image_placeholder() {
     rt.update(move |s, _tx| s.insert_media(url, pixels, 0));
     assert_eq!(rt.state.messages_version, version + 1);
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.media.contains_key(&image_url));
+    assert!(rt.state.media.contains(&image_url));
     assert!(
         rt.find(caption).is_none(),
         "decoded image replaces the placeholder"
@@ -588,7 +588,7 @@ fn an_image_that_will_not_load_says_why() {
     tap(&mut live.rt, "m105/body/b0");
     tap(&mut live.rt, "m105/body/b1");
     assert_eq!(
-        live.rt.state.pending_open_urls,
+        crate::intent::test_support::open_urls(&live.rt.state),
         [
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_owned(),
             upload.clone()
@@ -613,13 +613,13 @@ fn an_image_that_will_not_load_says_why() {
     let url = upload.clone();
     let pixels = Pixels::from_rgba(4, 3, vec![200; 48]);
     live.rt.update(move |s, _| s.insert_media(url, pixels, 0));
-    assert_eq!(live.rt.state.media_placeholders.len(), 1);
+    assert_eq!(live.rt.state.media.placeholders_len(), 1);
     let mut other = live.app.accounts[0].clone();
     other.id = AccountId("other".to_owned());
     live.app.accounts.push(other);
     live.app.active_account = Some(AccountId("other".to_owned()));
     live.sync();
-    assert!(live.rt.state.media_placeholders.is_empty());
+    assert_eq!(live.rt.state.media.placeholders_len(), 0);
     assert_eq!(captions(&live), texts(LOADING, LOADING));
 }
 
@@ -733,7 +733,10 @@ fn a_named_image_that_will_not_load_shows_its_name_and_why() {
         }
 
         tap(&mut live.rt, "m105/body/b0");
-        assert_eq!(live.rt.state.pending_open_urls, std::slice::from_ref(&url));
+        assert_eq!(
+            crate::intent::test_support::open_urls(&live.rt.state),
+            std::slice::from_ref(&url)
+        );
     }
 }
 
@@ -1371,9 +1374,9 @@ mod write {
 
     use rune::{Key, KeyEvent, Mods, Runtime, VisibleRows};
     use zmodel::{
-        AccountId, AppState, ChannelId, ConnectionState, ConversationKey, DraftKey, DraftText,
-        EditMessageState, MessageId, ModelInput, OutboxState, SendFailure, SendFinished, SendState,
-        UiAction, UploadState, reduce,
+        AccountId, AccountRequest, AccountResponse, AppState, ChannelId, ConnectionState,
+        ConversationKey, DraftKey, DraftText, EditMessageState, MessageId, ModelInput, OutboxState,
+        SendFailure, SendState, UiAction, UploadState, reduce,
     };
 
     use super::{GENERAL, Live, channel_menu_click, frames, runtime, switcher_click};
@@ -1442,7 +1445,7 @@ mod write {
     }
 
     fn take_actions(rt: &mut Runtime<PiluzViewState>) -> Vec<UiAction> {
-        std::mem::take(&mut rt.state.pending_actions)
+        crate::intent::test_support::drain_ui_actions(&mut rt.state)
     }
 
     fn sends(actions: &[UiAction]) -> usize {
@@ -1476,8 +1479,10 @@ mod write {
         live.rt.click("composer/body");
         type_text(&mut live.rt, "hi");
         assert_eq!(
-            live.rt.state.pending_actions.last(),
-            Some(&UiAction::EditDraft {
+            crate::intent::test_support::ui_actions(&live.rt.state)
+                .last()
+                .cloned(),
+            Some(UiAction::EditDraft {
                 key: open_key(),
                 text: DraftText("hi".to_owned()),
             })
@@ -1494,7 +1499,10 @@ mod write {
         assert_eq!(body(&live.rt), "hi");
         assert_eq!(live.rt.state.messages_version, v0);
         live.rt.state.collect_composer_edits();
-        assert!(live.rt.state.pending_actions.is_empty(), "nothing re-sent");
+        assert!(
+            crate::intent::test_support::ui_actions(&live.rt.state).is_empty(),
+            "nothing re-sent"
+        );
     }
 
     #[test]
@@ -1537,7 +1545,7 @@ mod write {
         assert_eq!(body(&live.rt), "");
         live.rt.state.collect_composer_edits();
         assert!(
-            live.rt.state.pending_actions.is_empty(),
+            crate::intent::test_support::ui_actions(&live.rt.state).is_empty(),
             "the cleared text is not sent back as an edit"
         );
 
@@ -1563,7 +1571,7 @@ mod write {
         );
         assert!(live.rt.find("upload-status").is_none());
         live.rt.state.collect_composer_edits();
-        assert!(live.rt.state.pending_actions.is_empty());
+        assert!(crate::intent::test_support::ui_actions(&live.rt.state).is_empty());
 
         live.input(ModelInput::FileUploaded {
             account: account(),
@@ -1694,10 +1702,12 @@ mod write {
         type_text(&mut live.rt, "unsent");
         live.rt.click("m105/meta/actions/edit");
         live.apply_actions();
-        live.input(ModelInput::RawMessageLoaded {
+        live.input(ModelInput::Response {
             account: account(),
-            message_id: MessageId(105),
-            result: Ok("draft one".to_owned()),
+            response: AccountResponse::RawMessageLoaded {
+                message_id: MessageId(105),
+                result: Ok("draft one".to_owned()),
+            },
         });
         live.rt.click("m105/edit/edit-input");
         take_actions(&mut live.rt);
@@ -1709,13 +1719,15 @@ mod write {
     fn enter_saves_an_edit_or_adds_a_line_as_settings_say() {
         for (adds_line, by_enter, by_chord) in [(false, 1, 1), (true, 0, 1)] {
             let mut live = Live::new(demo_app_state());
-            live.rt.state.edit_enter_adds_line = adds_line;
+            live.rt.state.shared.prefs.edit_enter_adds_line = adds_line;
             live.rt.click("m105/meta/actions/edit");
             live.apply_actions();
-            live.input(ModelInput::RawMessageLoaded {
+            live.input(ModelInput::Response {
                 account: account(),
-                message_id: MessageId(105),
-                result: Ok("draft one".to_owned()),
+                response: AccountResponse::RawMessageLoaded {
+                    message_id: MessageId(105),
+                    result: Ok("draft one".to_owned()),
+                },
             });
             live.rt.click("m105/edit/edit-input");
             take_actions(&mut live.rt);
@@ -1979,10 +1991,12 @@ mod write {
         );
 
         let v1 = live.rt.state.messages_version;
-        live.input(ModelInput::RawMessageLoaded {
+        live.input(ModelInput::Response {
             account: account(),
-            message_id: MessageId(105),
-            result: Ok("/todo M1 launch checklist".to_owned()),
+            response: AccountResponse::RawMessageLoaded {
+                message_id: MessageId(105),
+                result: Ok("/todo M1 launch checklist".to_owned()),
+            },
         });
         assert!(live.rt.state.messages_version > v1);
         assert!(live.rt.find("m105/edit/edit-input").is_some());
@@ -1995,8 +2009,10 @@ mod write {
         type_text(&mut live.rt, "!");
         let v2 = live.rt.state.messages_version;
         assert_eq!(
-            live.rt.state.pending_actions.last(),
-            Some(&UiAction::UpdateEditContent(DraftText(
+            crate::intent::test_support::ui_actions(&live.rt.state)
+                .last()
+                .cloned(),
+            Some(UiAction::UpdateEditContent(DraftText(
                 "/todo M1 launch checklist!".to_owned()
             )))
         );
@@ -2016,10 +2032,12 @@ mod write {
             live.text("m105/edit/edit-actions/save/text").as_deref(),
             Some("Saving...")
         );
-        live.input(ModelInput::EditMessageFinished {
+        live.input(ModelInput::Response {
             account: account(),
-            message_id: MessageId(105),
-            result: Err("Your organization has turned off message editing.".to_owned()),
+            response: AccountResponse::EditMessageFinished {
+                message_id: MessageId(105),
+                result: Err("Your organization has turned off message editing.".to_owned()),
+            },
         });
         assert_eq!(
             live.text("m105/edit/edit-error").as_deref(),
@@ -2037,17 +2055,19 @@ mod write {
     }
 
     fn load_edit(live: &mut Live, text: &str) {
-        live.input(ModelInput::RawMessageLoaded {
+        live.input(ModelInput::Response {
             account: account(),
-            message_id: MessageId(105),
-            result: Ok(text.to_owned()),
+            response: AccountResponse::RawMessageLoaded {
+                message_id: MessageId(105),
+                result: Ok(text.to_owned()),
+            },
         });
     }
 
     /// What `app`'s poll does once the edit box has opened.
     fn focus_edit_input(live: &mut Live) {
         live.rt.update(|s, tx| {
-            if s.take_focus_edit_input() {
+            if s.take_frame_commands().focus_edit_input {
                 tx.focus_when_shown("edit-input", false);
             }
         });
@@ -2089,11 +2109,14 @@ mod write {
         live.rt.click("m105/meta/actions/edit");
         live.apply_actions();
         assert!(live.rt.state.edit_box.loading);
-        assert!(!live.rt.state.take_focus_edit_input(), "nothing to focus");
+        assert!(
+            !live.rt.state.take_frame_commands().focus_edit_input,
+            "nothing to focus"
+        );
         type_text(&mut live.rt, "ia*@jk/rcM?");
-        assert!(live.rt.state.pending_actions.is_empty());
+        assert!(crate::intent::test_support::ui_actions(&live.rt.state).is_empty());
         assert_eq!(live.rt.state.selected_message_index, None);
-        assert!(!live.rt.state.show_shortcuts_help);
+        assert!(!live.rt.state.is_shortcuts_help_open());
         assert!(!live.rt.state.search.focused && !live.rt.state.composer.body.focused);
         assert!(matches!(
             live.rt.state.composer.mode,
@@ -2106,7 +2129,10 @@ mod write {
         assert_eq!(live.rt.state.edit_box.text.text, "/todo ñandú (edited)");
         live.apply_actions();
         assert_eq!(live.rt.state.active_view, view);
-        assert!(!live.rt.state.take_focus_edit_input(), "asked for once");
+        assert!(
+            !live.rt.state.take_frame_commands().focus_edit_input,
+            "asked for once"
+        );
     }
 
     #[test]
@@ -2127,12 +2153,12 @@ mod write {
         live.rt.state.open_emoji_picker(EmojiPickerTarget::Composer);
         press(&mut live.rt, Key::Escape);
         assert!(live.rt.state.emoji_picker.is_none());
-        assert!(live.rt.state.pending_actions.is_empty());
+        assert!(crate::intent::test_support::ui_actions(&live.rt.state).is_empty());
 
         // From the composer it leaves the edit alone.
         live.rt.click("composer/body");
         press(&mut live.rt, Key::Escape);
-        assert!(live.rt.state.pending_actions.is_empty());
+        assert!(crate::intent::test_support::ui_actions(&live.rt.state).is_empty());
         live.rt.click("m105/edit/edit-input");
         press(&mut live.rt, Key::Escape);
         assert_eq!(live.apply_actions(), [UiAction::CancelEditMessage]);
@@ -2143,10 +2169,12 @@ mod write {
         let mut live = Live::new(demo_app_state());
         live.rt.click("m105/meta/actions/edit");
         live.apply_actions();
-        live.input(ModelInput::RawMessageLoaded {
+        live.input(ModelInput::Response {
             account: account(),
-            message_id: MessageId(105),
-            result: Err("Invalid message(s)".to_owned()),
+            response: AccountResponse::RawMessageLoaded {
+                message_id: MessageId(105),
+                result: Err("Invalid message(s)".to_owned()),
+            },
         });
         assert_eq!(
             live.text("m105/edit/edit-error").as_deref(),
@@ -2154,7 +2182,7 @@ mod write {
         );
         assert!(live.rt.find("edit-input").is_none(), "no empty field");
         assert!(live.rt.find("edit-actions/save").is_none());
-        assert!(!live.rt.state.take_focus_edit_input());
+        assert!(!live.rt.state.take_frame_commands().focus_edit_input);
 
         type_text(&mut live.rt, "typo");
         press(&mut live.rt, Key::Enter);
@@ -2164,10 +2192,12 @@ mod write {
             [UiAction::BeginEditMessage(MessageId(105))]
         );
         // Even a save that reaches the model does nothing.
-        live.rt.state.pending_actions.extend([
+        for action in [
             UiAction::UpdateEditContent(DraftText("typo".to_owned())),
             UiAction::SaveEditMessage,
-        ]);
+        ] {
+            live.rt.state.push_action(action);
+        }
         let editing = |live: &Live| match &live.app.accounts[0].editing {
             Some(e) => (e.saving, e.content.0.clone()),
             None => panic!("the edit is open"),
@@ -2175,8 +2205,13 @@ mod write {
         for action in take_actions(&mut live.rt) {
             let fx = reduce(&mut live.app, ModelInput::Ui(action));
             assert!(
-                !fx.iter()
-                    .any(|e| matches!(e, zmodel::Effect::EditMessage { .. })),
+                !fx.iter().any(|e| matches!(
+                    e,
+                    zmodel::Effect::Request {
+                        request: AccountRequest::EditMessage { .. },
+                        ..
+                    }
+                )),
                 "{fx:?}"
             );
         }
@@ -2209,15 +2244,27 @@ mod write {
             error: Some("Offline.".to_owned()),
         };
         app.accounts[0].editing = Some(edit.clone());
-        assert!(!PiluzViewState::from_app_state(&app).take_focus_edit_input());
+        assert!(
+            !PiluzViewState::from_app_state(&app)
+                .take_frame_commands()
+                .focus_edit_input
+        );
         // A refused save keeps the text, and coming back to it takes no focus either.
         edit.loaded = true;
         edit.content = DraftText("draft".to_owned());
         app.accounts[0].editing = Some(edit.clone());
-        assert!(!PiluzViewState::from_app_state(&app).take_focus_edit_input());
+        assert!(
+            !PiluzViewState::from_app_state(&app)
+                .take_frame_commands()
+                .focus_edit_input
+        );
         edit.error = None;
         app.accounts[0].editing = Some(edit);
-        assert!(PiluzViewState::from_app_state(&app).take_focus_edit_input());
+        assert!(
+            PiluzViewState::from_app_state(&app)
+                .take_frame_commands()
+                .focus_edit_input
+        );
     }
 
     #[test]
@@ -2232,7 +2279,10 @@ mod write {
         assert_eq!(live.rt.state.confirm_delete, None);
         frames(&mut live.rt, 30);
         assert!(live.rt.find("m105/confirm").is_none());
-        assert!(live.rt.state.pending_actions.is_empty(), "the edit is open");
+        assert!(
+            crate::intent::test_support::ui_actions(&live.rt.state).is_empty(),
+            "the edit is open"
+        );
         press(&mut live.rt, Key::Escape);
         assert_eq!(live.apply_actions(), [UiAction::CancelEditMessage]);
     }
@@ -2257,10 +2307,12 @@ mod write {
         let mut live = Live::new(demo_app_state());
         live.rt.click("m105/meta/actions/edit");
         live.apply_actions();
-        live.input(ModelInput::RawMessageLoaded {
+        live.input(ModelInput::Response {
             account: account(),
-            message_id: MessageId(105),
-            result: Ok("draft one".to_owned()),
+            response: AccountResponse::RawMessageLoaded {
+                message_id: MessageId(105),
+                result: Ok("draft one".to_owned()),
+            },
         });
         live.rt.click("m105/edit/edit-input");
         type_text(&mut live.rt, "!");
@@ -2274,20 +2326,25 @@ mod write {
         type_text(&mut live.rt, "x");
         press(&mut live.rt, Key::Enter);
         assert_eq!(live.rt.state.edit_box.text.text, "draft one!");
-        assert!(live.rt.state.pending_actions.is_empty(), "nothing queued");
+        assert!(
+            crate::intent::test_support::ui_actions(&live.rt.state).is_empty(),
+            "nothing queued"
+        );
         let mut detached = live.rt.state.clone();
         detached.edit_box.text.replace_text("changed during save");
         detached.collect_composer_edits();
         assert!(
-            detached.pending_actions.is_empty(),
+            crate::intent::test_support::ui_actions(&detached).is_empty(),
             "no UpdateEditContent while saving"
         );
 
         // The save fails; the box unlocks with the model's content and can be saved again.
-        live.input(ModelInput::EditMessageFinished {
+        live.input(ModelInput::Response {
             account: account(),
-            message_id: MessageId(105),
-            result: Err("The time limit for editing this message has passed.".to_owned()),
+            response: AccountResponse::EditMessageFinished {
+                message_id: MessageId(105),
+                result: Err("The time limit for editing this message has passed.".to_owned()),
+            },
         });
         assert!(!live.rt.state.edit_box.saving);
         assert!(live.rt.find("m105/edit/edit-error").is_some());
@@ -2342,8 +2399,7 @@ mod write {
         view.confirm_delete = Some(MessageId(104));
         view.open_spoilers.insert((MessageId(103), 0));
         view.composer.attach_error = Some("No file dialog".to_owned());
-        view.media
-            .insert("https://x.test/a.png".to_owned(), rune::Pixels::new());
+        view.insert_media("https://x.test/a.png".to_owned(), rune::Pixels::new(), 0);
         let v0 = view.messages_version;
 
         // Same ChannelId, Topic, messages, and edited message ID in both Organizations.
@@ -2359,7 +2415,10 @@ mod write {
         assert_eq!(view.edit_box.last_emitted_edit, "other edit");
         assert_eq!(view.composer.body.text, "other draft");
         view.collect_composer_edits();
-        assert!(view.pending_actions.is_empty(), "the switch is not an edit");
+        assert!(
+            crate::intent::test_support::ui_actions(&view).is_empty(),
+            "the switch is not an edit"
+        );
 
         // No active Organization: the same state clears, and the edit box closes.
         view.open_emoji_picker(EmojiPickerTarget::Composer);
@@ -2481,12 +2540,15 @@ mod write {
         assert_eq!(rt.state.confirm_delete, Some(MessageId(105)));
         assert_eq!(rt.state.messages_version, v0 + 1);
         assert!(rt.find("m105/confirm").is_some());
-        assert!(rt.state.pending_actions.is_empty(), "nothing deleted yet");
+        assert!(
+            crate::intent::test_support::ui_actions(&rt.state).is_empty(),
+            "nothing deleted yet"
+        );
 
         rt.click("m105/confirm/cancel-delete");
         assert_eq!(rt.state.confirm_delete, None);
         assert!(rt.find("m105/confirm").is_none());
-        assert!(rt.state.pending_actions.is_empty());
+        assert!(crate::intent::test_support::ui_actions(&rt.state).is_empty());
 
         rt.click("m105/meta/actions/delete");
         rt.click("m105/confirm/confirm-delete");
@@ -2513,8 +2575,10 @@ mod write {
         live.rt.click("composer/new-topic-row/topic-name");
         type_text(&mut live.rt, "launch");
         assert_eq!(
-            live.rt.state.pending_actions.last(),
-            Some(&UiAction::SetNewTopicName {
+            crate::intent::test_support::ui_actions(&live.rt.state)
+                .last()
+                .cloned(),
+            Some(UiAction::SetNewTopicName {
                 channel_id: ChannelId(9),
                 topic: "launch".to_owned(),
             })
@@ -2579,11 +2643,13 @@ mod write {
         let Some(local_id) = running.map(|e| e.local_id.clone()) else {
             panic!("nothing is being sent: {outbox:?}");
         };
-        live.input(ModelInput::SendFinished(SendFinished {
+        live.input(ModelInput::Response {
             account: account(),
-            local_id,
-            result: result.map(MessageId),
-        }));
+            response: AccountResponse::SendFinished {
+                local_id,
+                result: result.map(MessageId),
+            },
+        });
     }
 
     /// The text and the status of every message on its way that the list shows.
@@ -2603,7 +2669,7 @@ mod write {
 
     /// Hands the queued actions to the model without showing the result.
     fn reduce_pending(live: &mut Live) {
-        for action in std::mem::take(&mut live.rt.state.pending_actions) {
+        for action in crate::intent::test_support::drain_ui_actions(&mut live.rt.state) {
             reduce(&mut live.app, ModelInput::Ui(action));
         }
     }
@@ -2988,7 +3054,7 @@ mod write {
         assert_eq!(body(&live.rt), "dm draft");
         live.rt.state.collect_composer_edits();
         assert!(
-            live.rt.state.pending_actions.is_empty(),
+            crate::intent::test_support::ui_actions(&live.rt.state).is_empty(),
             "loading is not an edit"
         );
         live.change(|acct| acct.active_conversation = Some(open()));
@@ -3004,22 +3070,22 @@ mod write {
         assert!(rt.resolve_file_dialog(Some(picked.clone())).is_ok());
         frames(&mut rt, 2);
         assert_eq!(
-            rt.state.drain_uploads(),
+            crate::intent::test_support::drain_uploads(&mut rt.state),
             [PendingUpload {
                 account: account(),
                 key: open_key(),
                 path: picked,
             }]
         );
-        assert!(rt.state.drain_uploads().is_empty(), "drained once");
+        assert!(
+            crate::intent::test_support::drain_uploads(&mut rt.state).is_empty(),
+            "drained once"
+        );
 
         rt.click("composer/controls/attach");
         assert!(rt.resolve_file_dialog(None).is_ok());
         frames(&mut rt, 2);
-        assert!(
-            rt.state.pending_uploads.is_empty(),
-            "cancel attaches nothing"
-        );
+        assert!(!rt.state.has_pending_uploads(), "cancel attaches nothing");
 
         let Some(at) = rt.find("messages") else {
             panic!("message list mounted");
@@ -3027,7 +3093,7 @@ mod write {
         let dropped = vec![PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.txt")];
         rt.drop_files(dropped.clone(), Some(at));
         frames(&mut rt, 2);
-        let uploads = rt.state.drain_uploads();
+        let uploads = crate::intent::test_support::drain_uploads(&mut rt.state);
         assert_eq!(
             uploads.iter().map(|u| u.path.clone()).collect::<Vec<_>>(),
             dropped
@@ -3066,7 +3132,7 @@ mod write {
         assert!(live.rt.resolve_file_dialog(Some(picked.clone())).is_ok());
         frames(&mut live.rt, 2);
         assert_eq!(
-            live.rt.state.drain_uploads(),
+            crate::intent::test_support::drain_uploads(&mut live.rt.state),
             [PendingUpload {
                 account: account(),
                 key: open_key(),
@@ -3077,7 +3143,7 @@ mod write {
         // A dropped file belongs to the Organization on screen.
         live.rt.drop_files(vec![picked], live.rt.find("composer"));
         frames(&mut live.rt, 2);
-        let uploads = live.rt.state.drain_uploads();
+        let uploads = crate::intent::test_support::drain_uploads(&mut live.rt.state);
         assert_eq!(uploads.len(), 1);
         assert_eq!(uploads[0].account, labs());
         assert_eq!(
@@ -3130,7 +3196,10 @@ mod write {
                 .is_ok()
         );
         frames(&mut live.rt, 2);
-        assert_eq!(live.rt.state.drain_uploads().len(), 1);
+        assert_eq!(
+            crate::intent::test_support::drain_uploads(&mut live.rt.state).len(),
+            1
+        );
         // The answer lets the button work again.
         live.rt.click("composer/controls/attach");
         assert!(live.rt.file_dialog().is_some());
@@ -3218,7 +3287,7 @@ mod write {
         channel_menu_click(&mut live.rt, 9, "new-topic");
         frames(&mut live.rt, 2);
         assert!(live.rt.find("send-error").is_none());
-        assert!(live.rt.state.pending_actions.is_empty());
+        assert!(crate::intent::test_support::ui_actions(&live.rt.state).is_empty());
 
         live.rt.click("leave-new-topic");
         frames(&mut live.rt, 2);
@@ -3285,7 +3354,7 @@ mod write {
         view.sync_from_app_state(&app);
         assert_eq!(view.composer.body.text, "loaded and more");
         view.collect_composer_edits();
-        assert_eq!(view.pending_actions.len(), 1);
+        assert_eq!(crate::intent::test_support::ui_actions(&view).len(), 1);
 
         // Signing out of everything empties the composer.
         view.sync_from_app_state(&AppState::default());
@@ -3410,14 +3479,14 @@ mod write {
         if let Some(p) = view.emoji_picker.as_mut() {
             p.search.replace_text(SECRET_SEARCH);
         }
-        view.pending_uploads.push(PendingUpload {
+        view.push_intent(crate::HostIntent::Upload(PendingUpload {
             account: account(),
             key: DraftKey::Conversation(ConversationKey::channel_topic(
                 ChannelId(3),
                 "secret topic in a key",
             )),
             path: PathBuf::from(SECRET_PATH),
-        });
+        }));
         view.composer.send_state = SendState::Failed {
             key: open_key(),
             error: format!("could not send {SECRET_DRAFT}"),
@@ -3489,7 +3558,7 @@ mod daily_driver {
     }
 
     fn take(rt: &mut Runtime<PiluzViewState>) -> Vec<UiAction> {
-        std::mem::take(&mut rt.state.pending_actions)
+        crate::intent::test_support::drain_ui_actions(&mut rt.state)
     }
 
     /// Reduces the queued intents, as `app` does each turn, and re-projects.
@@ -3673,19 +3742,19 @@ mod daily_driver {
 
         // `?` toggles the help overlay; Escape closes it too.
         type_text(&mut live.rt, "?");
-        assert!(live.rt.state.show_shortcuts_help);
+        assert!(live.rt.state.is_shortcuts_help_open());
         assert!(live.rt.find("shortcuts-help").is_some());
         type_text(&mut live.rt, "?");
-        assert!(!live.rt.state.show_shortcuts_help);
+        assert!(!live.rt.state.is_shortcuts_help_open());
         frames(&mut live.rt, 30);
         assert!(live.rt.find("shortcuts-help").is_none());
         type_text(&mut live.rt, "?");
         press(&mut live.rt, Key::Escape);
-        assert!(!live.rt.state.show_shortcuts_help);
-        live.rt.state.show_shortcuts_help = true;
+        assert!(!live.rt.state.is_shortcuts_help_open());
+        live.rt.state.open_shortcuts_help();
         frames(&mut live.rt, 2);
         live.rt.click("shortcuts-help/header/close");
-        assert!(!live.rt.state.show_shortcuts_help);
+        assert!(!live.rt.state.is_shortcuts_help_open());
         frames(&mut live.rt, 30);
 
         // `/` focuses search; typing there stays text, Return searches, Escape leaves.
@@ -3787,13 +3856,17 @@ mod daily_driver {
         };
         assert!(live.rt.find("signed-out").is_none());
         // Another Organization's refusal does not show here.
-        live.rt.state.sign_in_required.insert(
+        live.rt.state.shared.sign_in_required.insert(
             AccountId("elsewhere".to_owned()),
             refused("https://b.test/"),
         );
         live.sync();
         assert!(live.rt.find("signed-out").is_none());
-        live.rt.state.sign_in_required.insert(id, refused(&realm));
+        live.rt
+            .state
+            .shared
+            .sign_in_required
+            .insert(id, refused(&realm));
         live.sync();
         live.rt.click("signed-out/sign-in-again");
         assert!(live.rt.state.login.open);
@@ -3832,13 +3905,13 @@ mod daily_driver {
         assert!(live.rt.state.emoji_picker.is_some());
         type_text(&mut live.rt, "?");
         assert!(
-            !live.rt.state.show_shortcuts_help,
+            !live.rt.state.is_shortcuts_help_open(),
             "typed into the emoji search"
         );
-        live.rt.state.show_shortcuts_help = true;
+        live.rt.state.open_shortcuts_help();
         frames(&mut live.rt, 2);
         press(&mut live.rt, Key::Escape);
-        assert!(!live.rt.state.show_shortcuts_help);
+        assert!(!live.rt.state.is_shortcuts_help_open());
         assert!(live.rt.state.emoji_picker.is_some(), "one layer per Escape");
         frames(&mut live.rt, 30);
         live.rt.click("emoji-search");
@@ -3932,7 +4005,7 @@ mod daily_driver {
             "{actions:?}"
         );
         assert_eq!(live.rt.state.selected_message_index, None);
-        assert!(!live.rt.state.show_shortcuts_help);
+        assert!(!live.rt.state.is_shortcuts_help_open());
         assert!(!live.rt.state.search.focused);
         assert!(matches!(
             live.rt.state.composer.mode,
@@ -4480,7 +4553,7 @@ mod daily_driver {
         );
         assert!(take(&mut live.rt).is_empty());
         assert_eq!(live.rt.state.selected_message_index, None);
-        assert!(!live.rt.state.show_shortcuts_help);
+        assert!(!live.rt.state.is_shortcuts_help_open());
     }
 
     #[test]

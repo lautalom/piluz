@@ -76,7 +76,7 @@ pub(crate) fn click(rt: &mut Window, suffix: &str) {
 }
 
 fn taken(rt: &mut Window) -> Vec<UiAction> {
-    std::mem::take(&mut rt.state.pending_actions)
+    crate::intent::test_support::drain_ui_actions(&mut rt.state)
 }
 
 fn picked(rt: &Window, language: &str) -> bool {
@@ -321,9 +321,10 @@ fn escape_clears_the_channel_filter_and_then_leaves_it() {
     click(&mut rt, "sidebar-channel-filter");
     type_text(&mut rt, "ran");
     // The dialogs go first.
-    rt.state.dm_picker = Some(DmPickerState::new());
+    rt.state
+        .open_overlay(crate::ActiveOverlay::DmPicker(DmPickerState::new()));
     press(&mut rt, Key::Escape);
-    assert!(rt.state.dm_picker.is_none());
+    assert!(rt.state.dm_picker().is_none());
     assert_eq!(rt.state.sidebar_channel_filter.text, "ran");
     press(&mut rt, Key::Escape);
     assert_eq!(rt.state.sidebar_channel_filter.text, "");
@@ -429,7 +430,7 @@ fn browse_channels_is_there_without_any_subscription() {
     click(&mut rt, "browse-channels");
     type_text(&mut rt, "FRANCOIS");
     settle(&mut rt);
-    let browser = rt.state.channel_browser.as_ref();
+    let browser = rt.state.channel_browser();
     assert_eq!(browser.map(|b| b.search.text.as_str()), Some("FRANCOIS"));
     assert!(has(&rt, "browse-channel-25/line/actions/join"));
     assert!(!has(&rt, "browse-channel-3"));
@@ -508,7 +509,7 @@ fn closing_browse_channels_does_not_forget_a_join() {
     let mut rt = sized(view_of(&app), TALL);
     let join = "browse-channel-24/line/actions/join";
     let start = |rt: &mut Window| {
-        rt.state.channel_browser = None;
+        rt.state.close_overlay();
         settle(rt);
         click(rt, "browse-channels");
         click(rt, join);
@@ -516,7 +517,7 @@ fn closing_browse_channels_does_not_forget_a_join() {
     };
     start(&mut rt);
     click(&mut rt, "channel-browser-close");
-    assert!(rt.state.channel_browser.is_none());
+    assert!(rt.state.channel_browser().is_none());
     sync(&mut rt, &app);
     click(&mut rt, "browse-channels");
     let joining = element(&rt, join);
@@ -567,7 +568,7 @@ fn closing_browse_channels_does_not_forget_a_join() {
 fn a_new_search_takes_back_the_question_about_leaving() {
     let mut rt = sized(view_of(&demo_channels_app_state()), TALL);
     let asked = |rt: &Window| {
-        let browser = rt.state.channel_browser.as_ref();
+        let browser = rt.state.channel_browser();
         browser.map(|browser| browser.confirm_leave)
     };
     click(&mut rt, "browse-channels");
@@ -595,7 +596,7 @@ fn leaving_a_private_channel_asks_first() {
     let leave = "browse-channel-23/line/actions/leave";
     let asked = |rt: &Window| {
         rt.state
-            .channel_browser
+            .channel_browser()
             .as_ref()
             .map(|browser| browser.confirm_leave)
     };
@@ -646,7 +647,7 @@ fn a_joined_channel_in_the_browser_shows_itself_in_the_sidebar() {
         "group"
     );
     click(&mut rt, "browse-channel-21/line/about/open");
-    assert!(rt.state.channel_browser.is_none());
+    assert!(rt.state.channel_browser().is_none());
     assert_eq!(rt.state.sidebar_channel_filter.text, "");
     assert_eq!(topics(&rt, RANDOM), ["lunch spots", "pets"], "unfolded");
     assert_eq!(
@@ -927,20 +928,20 @@ fn the_sidebar_header_mutes_notifications_and_opens_settings() {
     assert_eq!((mute.role, mute.border_color), ("button", None));
     assert_eq!(mute.rect[2..], [28.0, 28.0]);
     click(&mut rt, "mute-notifications");
-    assert!(rt.state.notifications_muted);
+    assert!(rt.state.shared.prefs.notifications_muted);
     let mute = element(&rt, "sidebar-header/mute-notifications");
     assert_eq!(mute.label.as_deref(), Some("Unmute notifications"));
     assert_eq!(mute.fill, dark().danger.alpha(0.2));
     assert_audit_clean(&rt, "muted");
 
     click(&mut rt, "open-settings");
-    assert!(rt.state.show_settings);
+    assert!(rt.state.is_settings_open());
     click(&mut rt, "settings-tab-notifications");
     assert_eq!(element(&rt, "settings-mute/track").fill, dark().accent);
     click(&mut rt, "settings-mute");
-    assert!(!rt.state.notifications_muted);
+    assert!(!rt.state.shared.prefs.notifications_muted);
     assert_eq!(
-        rt.state.pending_settings,
+        crate::intent::test_support::settings_changes(&rt.state),
         [
             SettingsChange::NotificationsMuted(true),
             SettingsChange::NotificationsMuted(false),
@@ -964,7 +965,7 @@ fn every_part_of_settings_works() {
     assert!(!picked(&rt, "language-system"));
     click(&mut rt, "language-system");
     assert_eq!(
-        rt.state.pending_settings,
+        crate::intent::test_support::settings_changes(&rt.state),
         [
             SettingsChange::Locale(Some("es".to_owned())),
             SettingsChange::Locale(None),
@@ -974,27 +975,29 @@ fn every_part_of_settings_works() {
     click(&mut rt, "settings-tab-account");
     click(&mut rt, "settings-allow-links");
     assert_eq!(
-        rt.state.pending_url_scheme_action.take(),
+        crate::intent::test_support::last_url_scheme_action(&rt.state),
         Some(UrlSchemeAction::OptInZulipSso)
     );
-    rt.state.login.zulip_scheme_opted_in = true;
+    rt.state.drain_intents();
+    rt.state.shared.zulip_scheme.opted_in = true;
     settle(&mut rt);
     click(&mut rt, "settings-restore-links");
     assert_eq!(
-        rt.state.pending_url_scheme_action.take(),
+        crate::intent::test_support::last_url_scheme_action(&rt.state),
         Some(UrlSchemeAction::RestoreZulipSso)
     );
+    rt.state.drain_intents();
 
     // Single keys stay off behind the dialog.
     type_text(&mut rt, "?");
-    assert!(!rt.state.show_shortcuts_help);
+    assert!(!rt.state.is_shortcuts_help_open());
     click(&mut rt, "settings-tab-about");
     click(&mut rt, "settings-shortcuts");
-    assert!(rt.state.show_shortcuts_help && !rt.state.show_settings);
+    assert!(rt.state.is_shortcuts_help_open() && !rt.state.is_settings_open());
 
     // Without an Account there is nothing to read, and the rest is there.
     let mut v = PiluzViewState::default();
-    v.show_settings = true;
+    v.open_settings();
     let mut rt = sized(v, SHORT);
     assert!(has(&rt, "settings-allow-links"));
     click(&mut rt, "settings-tab-messages");
@@ -1009,30 +1012,37 @@ fn every_part_of_settings_works() {
 fn appearance_settings_adjust_font_size_and_family() {
     let mut rt = sized(PiluzViewState::demo_settings(), SHORT);
     click(&mut rt, "settings-tab-appearance");
-    assert_eq!(rt.state.font_size_percent, None);
+    assert_eq!(rt.state.shared.prefs.font_size_percent, None);
     assert_eq!(rt.state.zoom_factor(), 1.0);
 
     click(&mut rt, "font-size-inc");
-    assert_eq!(rt.state.font_size_percent, Some(105));
+    assert_eq!(rt.state.shared.prefs.font_size_percent, Some(105));
     assert!((rt.state.zoom_factor() - 1.05).abs() < f32::EPSILON);
 
     click(&mut rt, "font-size-dec");
-    assert_eq!(rt.state.font_size_percent, None);
+    assert_eq!(rt.state.shared.prefs.font_size_percent, None);
 
     click(&mut rt, "font-size-115");
-    assert_eq!(rt.state.font_size_percent, Some(115));
+    assert_eq!(rt.state.shared.prefs.font_size_percent, Some(115));
     assert!(
-        rt.state
-            .pending_settings
+        crate::intent::test_support::settings_changes(&rt.state)
             .contains(&SettingsChange::FontSize(Some(115)))
     );
 
     click(&mut rt, "font-family");
-    assert!(rt.state.font_family_menu);
+    assert!(
+        rt.state
+            .settings_overlay()
+            .is_some_and(|s| s.menu == Some(crate::SettingsMenu::FontFamily))
+    );
     assert!(rt.find("font-family-menu").is_some());
     click(&mut rt, "font-family-default");
-    assert!(!rt.state.font_family_menu);
-    assert_eq!(rt.state.font_family, None);
+    assert!(
+        !rt.state
+            .settings_overlay()
+            .is_some_and(|s| s.menu == Some(crate::SettingsMenu::FontFamily))
+    );
+    assert_eq!(rt.state.shared.prefs.font_family, None);
 }
 
 #[test]
@@ -1085,8 +1095,8 @@ fn the_sidebar_of_settings_shows_one_section_at_a_time() {
         assert_eq!(shown(&rt), GROUPS[1].1, "{size:?} by keyboard");
         press(&mut rt, Key::Escape);
         settle(&mut rt);
-        assert!(!rt.state.show_settings);
-        rt.state.show_settings = true;
+        assert!(!rt.state.is_settings_open());
+        rt.state.open_settings();
         settle(&mut rt);
         assert_eq!(shown(&rt), GROUPS[1].1, "{size:?} opens where it was");
     }
@@ -1112,40 +1122,44 @@ fn settings_offer_every_translated_language_once() {
 #[test]
 fn escape_closes_the_dialogs_from_the_top() {
     let mut rt = sized(view_of(&demo_channels_app_state()), SHORT);
-    rt.state.show_shortcuts_help = true;
-    rt.state.show_settings = true;
-    rt.state.dm_picker = Some(DmPickerState::new());
     rt.state.sidebar_channel_filter = TextEdit::new("ran");
-    rt.state.channel_browser = Some(ChannelBrowserState {
-        confirm_leave: Some(LEADS),
-        ..ChannelBrowserState::default()
-    });
+    rt.state
+        .open_overlay(crate::ActiveOverlay::ChannelBrowser(ChannelBrowserState {
+            confirm_leave: Some(LEADS),
+            ..ChannelBrowserState::default()
+        }));
     settle(&mut rt);
     let open = |rt: &Window| {
         let v = &rt.state;
-        let browser = v.channel_browser.as_ref();
         (
-            v.show_shortcuts_help,
-            v.show_settings,
-            browser.map(|b| b.confirm_leave.is_some()),
-            v.dm_picker.is_some(),
+            v.channel_browser().map(|b| b.confirm_leave.is_some()),
             v.sidebar_channel_filter.text.is_empty(),
         )
     };
-    let expected = [
-        (true, true, Some(true), true, false),
-        (false, true, Some(true), true, false),
-        (false, false, Some(true), true, false),
-        (false, false, Some(false), true, false),
-        (false, false, None, true, false),
-        (false, false, None, false, false),
-        (false, false, None, false, true),
-    ];
-    for (i, state) in expected.into_iter().enumerate() {
+    for (i, state) in [
+        (Some(true), false),
+        (Some(false), false),
+        (None, false),
+        (None, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         assert_eq!(open(&rt), state, "after {i} presses");
         press(&mut rt, Key::Escape);
         settle(&mut rt);
     }
+
+    // Window-level overlays are mutually exclusive and each closes on Escape.
+    rt.state.open_shortcuts_help();
+    rt.state.open_settings();
+    assert!(rt.state.is_settings_open() && !rt.state.is_shortcuts_help_open());
+    rt.state
+        .open_overlay(crate::ActiveOverlay::DmPicker(DmPickerState::new()));
+    assert!(rt.state.dm_picker().is_some() && !rt.state.is_settings_open());
+    press(&mut rt, Key::Escape);
+    settle(&mut rt);
+    assert!(rt.state.overlay.is_none());
 }
 
 #[test]
@@ -1325,8 +1339,8 @@ fn settings_fit_in_every_locale() {
         let mut rt = sized(view_of(&app), size);
         for locale in translated_and_english_locales() {
             let mut v = in_locale(&app, locale);
-            v.show_settings = true;
-            v.available_update = Some(UpdateNotice {
+            v.open_settings();
+            v.shared.available_update = Some(UpdateNotice {
                 version: "1.4.0".to_owned(),
                 notes_url: Some("https://zune.test/notes".to_owned()),
                 install: UpdateInstall::Ready,
@@ -1385,9 +1399,9 @@ fn the_update_frequency_menu_fits_in_every_locale() {
             ] {
                 let what = format!("{size:?} {locale} {frequency:?}");
                 let mut v = base.clone();
-                v.show_settings = true;
-                v.settings_section = SettingsSection::About;
-                v.update_frequency = frequency;
+                v.open_settings();
+                v.open_settings_at(SettingsSection::About);
+                v.shared.prefs.update_frequency = frequency;
                 show(&mut rt, v);
                 // Down to the button, which is then at the bottom of the dialog.
                 let body = element(&rt, "settings-body").rect;
@@ -1435,10 +1449,10 @@ fn the_channel_browser_fits_in_every_locale() {
             for search in ["", "lead", "zzz"] {
                 let what = format!("{size:?} {locale} {search:?}");
                 let mut v = base.clone();
-                v.channel_browser = Some(ChannelBrowserState {
+                v.open_overlay(crate::ActiveOverlay::ChannelBrowser(ChannelBrowserState {
                     search: TextEdit::new(search),
                     confirm_leave: Some(LEADS),
-                });
+                }));
                 v.pending_join = [EVENTS].into();
                 show(&mut rt, v);
                 let dialog = "channel-browser-backdrop/channel-browser";
@@ -1530,12 +1544,14 @@ fn debug_output_quotes_no_filter_channel_or_search() {
         channel_id: GENERAL,
         query: TextEdit::new("secret topic"),
     });
-    if let Some(browser) = &mut v.channel_browser {
+    if let Some(browser) = v.channel_browser_mut() {
         browser.search = TextEdit::new("secret search");
     }
     let out = format!(
         "{v:?} {:?} {:?} {:?}",
-        v.all_channels, v.channel_browser, v.channel_topic_filter
+        v.all_channels,
+        v.channel_browser(),
+        v.channel_topic_filter
     );
     for private in ["secret", "Planning", "leads", "random", "retreat"] {
         assert!(!out.contains(private), "{private:?} in {out}");
@@ -1568,18 +1584,18 @@ fn question_mark_opens_the_shortcuts_help_and_q_or_escape_closes_it() {
     for mods in [Mods::default(), shift] {
         for close in [Key::Text("q".to_owned()), Key::Escape] {
             key(&mut rt, "?", mods);
-            assert!(rt.state.show_shortcuts_help, "{mods:?}");
+            assert!(rt.state.is_shortcuts_help_open(), "{mods:?}");
             assert!(has(&rt, "shortcuts-help"));
             press(&mut rt, close.clone());
-            assert!(!rt.state.show_shortcuts_help, "{close:?}");
+            assert!(!rt.state.is_shortcuts_help_open(), "{close:?}");
             settle(&mut rt);
         }
     }
     // `q` closes it even before the overlay has been drawn.
     rt.key(KeyEvent::from(Key::Text("?".to_owned())));
     rt.key(KeyEvent::from(Key::Text("q".to_owned())));
-    assert!(!rt.state.show_shortcuts_help);
-    assert!(rt.state.pending_actions.is_empty());
+    assert!(!rt.state.is_shortcuts_help_open());
+    assert!(crate::intent::test_support::ui_actions(&rt.state).is_empty());
 }
 
 #[test]
@@ -1619,31 +1635,31 @@ fn only_a_plain_q_closes_the_shortcuts_help_and_other_single_keys_stay_off() {
             ..Mods::default()
         },
     );
-    assert!(rt.state.show_shortcuts_help);
-    assert!(!rt.state.show_org_switcher);
+    assert!(rt.state.is_shortcuts_help_open());
+    assert!(!rt.state.is_org_switcher_open());
     let q_with_caps_lock_on = "Q";
     key(&mut rt, q_with_caps_lock_on, Mods::default());
-    assert!(!rt.state.show_shortcuts_help);
-    assert!(rt.state.pending_actions.is_empty());
+    assert!(!rt.state.is_shortcuts_help_open());
+    assert!(crate::intent::test_support::ui_actions(&rt.state).is_empty());
 }
 
 #[test]
 fn q_does_nothing_without_the_shortcuts_help_and_question_mark_types_in_a_field() {
     let mut rt = sized(view_of(&demo_channels_app_state()), TALL);
-    rt.state.show_settings = true;
+    rt.state.open_settings();
     settle(&mut rt);
     key(&mut rt, "q", Mods::default());
-    assert!(rt.state.show_settings && !rt.state.show_shortcuts_help);
+    assert!(rt.state.is_settings_open() && !rt.state.is_shortcuts_help_open());
     press(&mut rt, Key::Escape);
     settle(&mut rt);
     key(&mut rt, "q", Mods::default());
-    assert!(!rt.state.show_shortcuts_help);
-    assert!(rt.state.pending_actions.is_empty());
+    assert!(!rt.state.is_shortcuts_help_open());
+    assert!(crate::intent::test_support::ui_actions(&rt.state).is_empty());
 
     key(&mut rt, "/", Mods::default());
     assert!(rt.state.search.focused);
     key(&mut rt, "?", Mods::default());
     key(&mut rt, "q", Mods::default());
-    assert!(!rt.state.show_shortcuts_help);
+    assert!(!rt.state.is_shortcuts_help_open());
     assert_eq!(rt.state.search.text, "?q");
 }

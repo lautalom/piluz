@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use common::{MockSession, TestResult, WAIT, is_connected};
 use zapi::{GetMessagesQuery, NarrowTerm, UpdatePresenceResponse, UserPresenceDto};
 use zmock::{FEATURE_LEVEL_13_5, Fault, MockServer};
-use zmodel::AccountId;
+use zmodel::{AccountId, AccountRequest, AccountResponse};
 use zsync::{ConnectionState, SyncCommand, SyncConfig, SyncSignal};
 
 const PRESENCE: &str = "/api/v1/users/me/presence";
@@ -94,11 +94,17 @@ fn is_error(s: &SyncSignal) -> bool {
 }
 
 fn is_dms_loaded(s: &SyncSignal) -> bool {
-    matches!(s, SyncSignal::RecentDmsLoaded { .. })
+    matches!(
+        s,
+        SyncSignal::Response(AccountResponse::RecentDmsLoaded { .. })
+    )
 }
 
 fn is_dms_failed(s: &SyncSignal) -> bool {
-    matches!(s, SyncSignal::RecentDmsFailed { .. })
+    matches!(
+        s,
+        SyncSignal::Response(AccountResponse::RecentDmsFailed { .. })
+    )
 }
 
 fn seen_at(active: i64) -> UserPresenceDto {
@@ -109,9 +115,9 @@ fn seen_at(active: i64) -> UserPresenceDto {
 }
 
 fn fetch_dms() -> SyncCommand {
-    SyncCommand::FetchRecentDms {
+    SyncCommand::Request(AccountRequest::FetchRecentDms {
         query: GetMessagesQuery::newest(vec![NarrowTerm::is("dm")], 100),
-    }
+    })
 }
 
 #[tokio::test]
@@ -502,20 +508,23 @@ async fn recent_dms_arrive_or_say_why_not() -> TestResult {
     .await?;
     s.sup.send(fetch_dms())?;
     s.wait_for(1, is_dms_loaded).await?;
-    let Some(SyncSignal::RecentDmsLoaded { response }) = s.seen.iter().find(|s| is_dms_loaded(s))
+    let Some(SyncSignal::Response(AccountResponse::RecentDmsLoaded { messages })) =
+        s.seen.iter().find(|s| is_dms_loaded(s))
     else {
         return Err("no page".into());
     };
-    assert!(response.messages.iter().any(|m| m.id == id));
+    assert!(messages.iter().any(|m| m.id == id));
 
     s.server.push_fault_for(MESSAGES, Fault::Status(500));
     s.sup.send(fetch_dms())?;
     s.wait_for(1, is_dms_failed).await?;
-    assert!(
-        s.seen
-            .iter()
-            .any(|s| matches!(s, SyncSignal::RecentDmsFailed { error } if error.contains("500")))
-    );
+    assert!(s.seen.iter().any(|s| {
+        matches!(
+            s,
+            SyncSignal::Response(AccountResponse::RecentDmsFailed { error })
+                if error.contains("500")
+        )
+    }));
     s.stop().await
 }
 
@@ -546,11 +555,12 @@ async fn recent_dms_cut_off_by_a_rejected_key_are_reported_as_failed() -> TestRe
     s.faults_taken().await?;
     s.server.set_long_poll_fault(Some(Fault::Status(401)));
     s.wait_for(1, is_dms_failed).await?;
-    assert!(
-        s.seen
-            .iter()
-            .any(|s| matches!(s, SyncSignal::RecentDmsFailed { error } if error == CUT_OFF))
-    );
+    assert!(s.seen.iter().any(|s| {
+        matches!(
+            s,
+            SyncSignal::Response(AccountResponse::RecentDmsFailed { error }) if error == CUT_OFF
+        )
+    }));
     // Neither do reports go on.
     let reports = s.server.presence_requests().len();
     s.collect_for(Duration::from_millis(50)).await.ok();

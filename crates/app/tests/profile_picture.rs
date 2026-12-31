@@ -56,7 +56,8 @@ impl Bench {
         login.realm_url.replace_text(server.url().to_string());
         login.email.replace_text(EMAIL);
         login.api_key.replace_text(API_KEY);
-        host.view.pending_login = Some(login.submission().ok_or("incomplete form")?);
+        let submission = login.submission().ok_or("incomplete form")?;
+        host.view.push_intent(zui::HostIntent::Login(submission));
         let mut bench = Self {
             ui: Runtime::new(host, app::view, (1000.0, 1000.0), Env::new(true, 1.0)),
             data,
@@ -64,7 +65,7 @@ impl Bench {
             _rt: rt,
         };
         bench.wait("the first sync", connected_through_the_supervisors_queue)?;
-        bench.ui.state.view.show_settings = true;
+        bench.ui.state.view.open_settings();
         bench.draw();
         Ok(bench)
     }
@@ -123,9 +124,8 @@ impl Bench {
     /// Waits until the picture is decoded, and returns its URL.
     fn wait_picture(&mut self, old: Option<&str>) -> TestResult<String> {
         self.wait("the picture", |h| {
-            picture(h).is_some_and(|url| {
-                Some(&*url) != old && h.view.media.contains_key(&url) && is_idle(h)
-            })
+            picture(h)
+                .is_some_and(|url| Some(&*url) != old && h.view.media.contains(&url) && is_idle(h))
         })?;
         Ok(picture(&self.ui.state).ok_or("no picture")?)
     }
@@ -188,13 +188,13 @@ fn a_picture_is_uploaded_replaced_and_removed() -> TestResult {
     b.pick(&path)?;
     let second = b.wait_picture(Some(&first))?;
     assert_ne!(first, second);
-    assert!(!b.ui.state.view.media.contains_key(&first));
+    assert!(!b.ui.state.view.media.contains(&first));
 
     b.ui.click(REMOVE);
     b.draw();
     b.wait("the reset", |h| picture(h).is_none() && is_idle(h))?;
     assert_eq!(b.server.uploaded_avatar(), None);
-    assert!(!b.ui.state.view.media.contains_key(&second));
+    assert!(!b.ui.state.view.media.contains(&second));
     assert!(b.has(CHANGE) && !b.has(REMOVE));
     Ok(())
 }

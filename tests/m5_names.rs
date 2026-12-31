@@ -145,7 +145,7 @@ fn login(host: &mut AppHost, server: &MockServer) {
     form.api_key.replace_text(API_KEY);
     let submission = form.submission().expect("form complete");
     form.submitting = true;
-    host.view.pending_login = Some(submission);
+    host.view.push_intent(zui::HostIntent::Login(submission));
     let ready = poll_until(host, SETUP_TIMEOUT, |h| {
         h.app_state.active().is_some_and(|a| {
             a.connection == ConnectionState::Connected
@@ -256,7 +256,7 @@ fn custom_emoji_reactions_load_from_both_origins_and_other_images_never_do() {
     assert!(
         poll_until(&mut host, LIVE_TIMEOUT, |h| images
             .iter()
-            .all(|url| h.view.media.contains_key(url))),
+            .all(|url| h.view.media.contains(url))),
         "decoded {} images",
         host.view.media.len()
     );
@@ -270,7 +270,7 @@ fn custom_emoji_reactions_load_from_both_origins_and_other_images_never_do() {
     let paths: Vec<&str> = asked.iter().map(|r| r.path.as_str()).collect();
     assert_eq!(paths, ["/public_emoji/off.png", "/public_emoji/on.png"]);
     assert!(asked.iter().all(|r| !r.had_authorization));
-    assert!(foreign.iter().all(|url| !host.view.media.contains_key(url)));
+    assert!(foreign.iter().all(|url| !host.view.media.contains(url)));
 
     let ui = window(host);
     assert_eq!(count(&ui, "/emoji-img"), 4);
@@ -281,7 +281,7 @@ fn custom_emoji_reactions_load_from_both_origins_and_other_images_never_do() {
     let mut restarted = start_host(data.path());
     assert!(poll_until(&mut restarted, LIVE_TIMEOUT, |h| images
         .iter()
-        .all(|url| h.view.media.contains_key(url))));
+        .all(|url| h.view.media.contains(url))));
     assert_eq!(cdn.public_emoji_requests().len(), 2, "no second download");
     drop(restarted);
     assert_logs_clean(logs, data.path());
@@ -368,8 +368,7 @@ fn inactive_names_show_everywhere_but_are_never_offered_and_survive_a_restart() 
     // only it can have saved the names it brought.
     poll_for(&mut host, Duration::from_millis(200));
     host.view
-        .pending_actions
-        .push(UiAction::OpenView(ActiveView::Mentions));
+        .push_action(UiAction::OpenView(ActiveView::Mentions));
     assert!(poll_until(&mut host, LIVE_TIMEOUT, |h| {
         !active(h).feed_loading && active(h).feed_messages.len() == 3
     }));
@@ -398,8 +397,7 @@ fn inactive_names_show_everywhere_but_are_never_offered_and_survive_a_restart() 
     ] {
         ui.state
             .view
-            .pending_actions
-            .push(UiAction::OpenConversation(key.clone()));
+            .push_action(UiAction::OpenConversation(key.clone()));
         assert!(poll_until(&mut ui.state, LIVE_TIMEOUT, |h| {
             h.view.conversation.key.as_ref() == Some(&key)
                 && !h.view.conversation.messages.is_empty()

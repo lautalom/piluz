@@ -385,7 +385,7 @@ fn the_unnamed_topic_reads_general_chat_everywhere() {
         );
         live.rt.click("channel-3/topic-0");
         assert_eq!(
-            live.rt.state.pending_actions.pop(),
+            crate::intent::test_support::drain_ui_actions(&mut live.rt.state).pop(),
             Some(UiAction::OpenConversation(conv.clone())),
             "the empty name goes to the server"
         );

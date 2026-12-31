@@ -13,7 +13,7 @@ fn topic(name: &str) -> ConversationKey {
 }
 
 fn apply(live: &mut Live) -> Vec<UiAction> {
-    let actions = std::mem::take(&mut live.rt.state.pending_actions);
+    let actions = crate::intent::test_support::drain_ui_actions(&mut live.rt.state);
     for action in &actions {
         reduce(&mut live.app, ModelInput::Ui(action.clone()));
     }

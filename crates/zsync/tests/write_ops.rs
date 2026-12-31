@@ -13,7 +13,10 @@ use zapi::{
     TypingOp, TypingRequest, UpdateMessageRequest, ZulipEvent,
 };
 use zmock::Fault;
-use zmodel::{AccountId, ChannelId, ConversationKey, DraftKey, MessageId, SendFailure};
+use zmodel::{
+    AccountId, AccountRequest, AccountResponse, AvatarError, ChannelId, ConversationKey, DraftKey,
+    MessageId, SendFailure,
+};
 use zsync::{SyncCommand, SyncSignal};
 
 const CHANNEL: u64 = 5;
@@ -55,9 +58,9 @@ impl Harness {
         local_id: &str,
         content: &str,
     ) -> Result<MessageId, Box<dyn Error>> {
-        self.send(SyncCommand::Send {
+        self.send(SyncCommand::Request(AccountRequest::SendMessage {
             request: channel_request(local_id, content),
-        })?;
+        }))?;
         let result = self.wait_send(local_id).await?;
         result.map_err(|failure| format!("{failure:?}").into())
     }
@@ -69,10 +72,10 @@ impl Harness {
         self.rec
             .wait_until("SendFinished", |s| {
                 s.iter().find_map(|sig| match sig {
-                    SyncSignal::SendFinished {
+                    SyncSignal::Response(AccountResponse::SendFinished {
                         local_id: id,
                         result,
-                    } if id == local_id => Some(result.clone()),
+                    }) if id == local_id => Some(result.clone()),
                     _ => None,
                 })
             })
@@ -154,16 +157,16 @@ async fn send_reports_the_message_id_and_the_live_event() -> TestResult {
 async fn a_reply_reports_its_conversation_and_no_send() -> TestResult {
     let h = Harness::connected().await?;
     let conversation = ConversationKey::channel_topic(ChannelId(CHANNEL), TOPIC);
-    let reply = SyncCommand::SendReply {
+    let reply = SyncCommand::Request(AccountRequest::SendReply {
         conversation: conversation.clone(),
         request: channel_request("", "typed into a notification"),
-    };
+    });
     let results = |signals: &[SyncSignal]| -> Vec<Result<MessageId, String>> {
         let finished = signals.iter().filter_map(|s| match s {
-            SyncSignal::ReplyFinished {
+            SyncSignal::Response(AccountResponse::ReplyFinished {
                 conversation: c,
                 result,
-            } if *c == conversation => Some(result.clone()),
+            }) if *c == conversation => Some(result.clone()),
             _ => None,
         });
         finished.collect()
@@ -191,7 +194,12 @@ async fn a_reply_reports_its_conversation_and_no_send() -> TestResult {
         .await?;
     assert_eq!(both[0], Ok(MessageId(id)));
     assert_eq!(both[1], Err("HTTP 400 (MOCK_FAULT)".to_owned()));
-    let sends = |s: &&SyncSignal| matches!(s, SyncSignal::SendFinished { .. });
+    let sends = |s: &&SyncSignal| {
+        matches!(
+            s,
+            SyncSignal::Response(AccountResponse::SendFinished { .. })
+        )
+    };
     assert_eq!(h.rec.snapshot().iter().filter(sends).count(), 0);
     h.finish().await
 }
@@ -201,9 +209,9 @@ async fn send_reports_a_server_error() -> TestResult {
     let h = Harness::connected().await?;
     h.server
         .push_fault_for("/api/v1/messages", Fault::Status(500));
-    h.send(SyncCommand::Send {
+    h.send(SyncCommand::Request(AccountRequest::SendMessage {
         request: channel_request("l1", "doomed body text"),
-    })?;
+    }))?;
     let result = h.wait_send("l1").await?;
     // The server may have stored the message before it failed.
     let Err(SendFailure::Unknown { error }) = result else {
@@ -220,10 +228,14 @@ async fn raw_message_loads_markdown_and_reports_a_missing_message() -> TestResul
     let markdown = "**bold** and `code`";
     let id = h.send_message("l1", markdown).await?;
 
-    h.send(SyncCommand::FetchRawMessage { message_id: id })?;
+    h.send(SyncCommand::Request(AccountRequest::FetchRawMessage {
+        message_id: id,
+    }))?;
     let raw = h
         .wait_for("RawMessageLoaded", |s| match s {
-            SyncSignal::RawMessageLoaded { message_id, result } if *message_id == id => {
+            SyncSignal::Response(AccountResponse::RawMessageLoaded { message_id, result })
+                if *message_id == id =>
+            {
                 Some(result.clone())
             }
             _ => None,
@@ -232,12 +244,14 @@ async fn raw_message_loads_markdown_and_reports_a_missing_message() -> TestResul
     assert_eq!(raw.as_deref(), Ok(markdown));
 
     let missing = MessageId(9_999_999);
-    h.send(SyncCommand::FetchRawMessage {
+    h.send(SyncCommand::Request(AccountRequest::FetchRawMessage {
         message_id: missing,
-    })?;
+    }))?;
     let raw = h
         .wait_for("RawMessageLoaded for a missing message", |s| match s {
-            SyncSignal::RawMessageLoaded { message_id, result } if *message_id == missing => {
+            SyncSignal::Response(AccountResponse::RawMessageLoaded { message_id, result })
+                if *message_id == missing =>
+            {
                 Some(result.clone())
             }
             _ => None,
@@ -253,13 +267,15 @@ async fn edit_reports_success_with_a_live_update_and_reports_failure() -> TestRe
     let h = Harness::connected().await?;
     let id = h.send_message("l1", "first draft").await?;
 
-    h.send(SyncCommand::EditMessage {
+    h.send(SyncCommand::Request(AccountRequest::EditMessage {
         message_id: id,
         request: edit_content("second draft"),
-    })?;
+    }))?;
     let result = h
         .wait_for("EditMessageFinished", |s| match s {
-            SyncSignal::EditMessageFinished { message_id, result } if *message_id == id => {
+            SyncSignal::Response(AccountResponse::EditMessageFinished { message_id, result })
+                if *message_id == id =>
+            {
                 Some(result.clone())
             }
             _ => None,
@@ -279,13 +295,15 @@ async fn edit_reports_success_with_a_live_update_and_reports_failure() -> TestRe
     .await?;
 
     let missing = MessageId(9_999_998);
-    h.send(SyncCommand::EditMessage {
+    h.send(SyncCommand::Request(AccountRequest::EditMessage {
         message_id: missing,
         request: edit_content("never stored text"),
-    })?;
+    }))?;
     let result = h
         .wait_for("failed EditMessageFinished", |s| match s {
-            SyncSignal::EditMessageFinished { message_id, result } if *message_id == missing => {
+            SyncSignal::Response(AccountResponse::EditMessageFinished { message_id, result })
+                if *message_id == missing =>
+            {
                 Some(result.clone())
             }
             _ => None,
@@ -303,10 +321,14 @@ async fn delete_reports_success_with_a_live_delete() -> TestResult {
     let h = Harness::connected().await?;
     let id = h.send_message("l1", "short-lived").await?;
 
-    h.send(SyncCommand::DeleteMessage { message_id: id })?;
+    h.send(SyncCommand::Request(AccountRequest::DeleteMessage {
+        message_id: id,
+    }))?;
     let result = h
         .wait_for("DeleteMessageFinished", |s| match s {
-            SyncSignal::DeleteMessageFinished { message_id, result } if *message_id == id => {
+            SyncSignal::Response(AccountResponse::DeleteMessageFinished { message_id, result })
+                if *message_id == id =>
+            {
                 Some(result.clone())
             }
             _ => None,
@@ -341,18 +363,18 @@ async fn reactions_toggle_with_live_events() -> TestResult {
     ));
 
     for (add, op) in [(true, "add"), (false, "remove")] {
-        h.send(SyncCommand::ToggleReaction {
+        h.send(SyncCommand::Request(AccountRequest::ToggleReaction {
             message_id: id,
             add,
             request: thumbs_up(),
-        })?;
+        }))?;
         let finished = h
             .rec
             .wait_until("ReactionFinished", |s| {
                 let n = s
                     .iter()
                     .filter(|sig| {
-                        matches!(sig, SyncSignal::ReactionFinished { message_id, .. } if *message_id == id)
+                        matches!(sig, SyncSignal::Response(AccountResponse::ReactionFinished { message_id, .. }) if *message_id == id)
                     })
                     .count();
                 let want = if add { 1 } else { 2 };
@@ -360,7 +382,10 @@ async fn reactions_toggle_with_live_events() -> TestResult {
                     s.iter()
                         .rev()
                         .find_map(|sig| match sig {
-                            SyncSignal::ReactionFinished { result, .. } => Some(result.clone()),
+                            SyncSignal::Response(AccountResponse::ReactionFinished {
+                                result,
+                                ..
+                            }) => Some(result.clone()),
                             _ => None,
                         })
                 })
@@ -452,12 +477,14 @@ async fn upload_errors_do_not_name_the_file() -> TestResult {
 async fn avatar_result(
     h: &Harness,
     n: usize,
-) -> Result<Result<Option<String>, String>, Box<dyn Error>> {
+) -> Result<Result<Option<String>, AvatarError>, Box<dyn Error>> {
     h.rec
         .wait_until("AvatarUpdated", |s| {
             s.iter()
                 .filter_map(|sig| match sig {
-                    SyncSignal::AvatarUpdated { result } => Some(result.clone()),
+                    SyncSignal::Response(AccountResponse::AvatarUpdated { result }) => {
+                        Some(result.clone())
+                    }
                     _ => None,
                 })
                 .nth(n - 1)
@@ -476,14 +503,20 @@ fn upload_avatar(bytes: &[u8]) -> SyncCommand {
 async fn a_profile_picture_change_reports_the_new_url() -> TestResult {
     let h = Harness::connected().await?;
     h.send(upload_avatar(b"\x89PNG\r\n\x1a\npixels"))?;
-    let url = avatar_result(&h, 1).await??.ok_or("no URL")?;
+    let url = avatar_result(&h, 1)
+        .await?
+        .map_err(|err| format!("{err:?}"))?
+        .ok_or("no URL")?;
     assert!(url.starts_with("/user_avatars/"), "{url}");
     let uploaded = h.server.uploaded_avatar().ok_or("nothing uploaded")?;
     assert_eq!(uploaded.0, "avatar.png");
     assert_eq!(uploaded.1, b"\x89PNG\r\n\x1a\npixels");
 
-    h.send(SyncCommand::ResetAvatar)?;
-    let url = avatar_result(&h, 2).await??.ok_or("no URL")?;
+    h.send(SyncCommand::Request(AccountRequest::ResetAvatar))?;
+    let url = avatar_result(&h, 2)
+        .await?
+        .map_err(|err| format!("{err:?}"))?
+        .ok_or("no URL")?;
     assert!(zapi::is_gravatar_url(&url), "{url}");
     assert_eq!(h.server.uploaded_avatar(), None);
     h.finish().await
@@ -495,12 +528,16 @@ async fn a_failed_profile_picture_change_says_why() -> TestResult {
     h.server
         .push_fault_for("/api/v1/users/me/avatar", Fault::Status(500));
     h.send(upload_avatar(b"pixels"))?;
-    let err = avatar_result(&h, 1).await?.err().ok_or("should fail")?;
+    let Err(AvatarError::Request(err)) = avatar_result(&h, 1).await? else {
+        return Err("should fail with AvatarError::Request".into());
+    };
     assert!(err.contains("500") && !err.contains("avatar"), "{err}");
 
     h.server.set_avatar_changes_disabled(true);
-    h.send(SyncCommand::ResetAvatar)?;
-    let err = avatar_result(&h, 2).await?.err().ok_or("should fail")?;
+    h.send(SyncCommand::Request(AccountRequest::ResetAvatar))?;
+    let Err(AvatarError::Request(err)) = avatar_result(&h, 2).await? else {
+        return Err("should fail with AvatarError::Request".into());
+    };
     assert!(err.contains("HTTP 400"), "{err}");
     h.finish().await
 }
@@ -517,14 +554,16 @@ fn is_typing_start(signal: &SyncSignal) -> bool {
 #[tokio::test]
 async fn typing_reaches_the_server_without_blocking_events_or_reporting_errors() -> TestResult {
     let h = Harness::connected().await?;
-    let typing = |op| SyncCommand::SetTyping {
-        request: TypingRequest {
-            op,
-            to: MessageDestination::Channel {
-                channel_id: CHANNEL,
-                topic: TOPIC.to_owned(),
+    let typing = |op| {
+        SyncCommand::Request(AccountRequest::SetTyping {
+            request: TypingRequest {
+                op,
+                to: MessageDestination::Channel {
+                    channel_id: CHANNEL,
+                    topic: TOPIC.to_owned(),
+                },
             },
-        },
+        })
     };
 
     // The server holds the typing request. A message posted meanwhile must still arrive,
@@ -618,13 +657,13 @@ async fn queue_expiry_aborts_fetches_but_lets_a_send_finish() -> TestResult {
     h.server
         .push_fault_for("/api/v1/messages", Fault::Delay(delay));
 
-    h.send(SyncCommand::FetchHistory {
+    h.send(SyncCommand::Request(AccountRequest::FetchHistory {
         conversation: ConversationKey::channel_topic(ChannelId(CHANNEL), TOPIC),
         query: GetMessagesQuery::newest(vec![NarrowTerm::channel(CHANNEL)], 20),
-    })?;
-    h.send(SyncCommand::Send {
+    }))?;
+    h.send(SyncCommand::Request(AccountRequest::SendMessage {
         request: channel_request("l1", "sent across an expiry"),
-    })?;
+    }))?;
     // Both requests are now held by the server.
     h.rec
         .wait_until("both delays taken", |_| {
@@ -645,7 +684,9 @@ async fn queue_expiry_aborts_fetches_but_lets_a_send_finish() -> TestResult {
         .rec
         .wait_until("SendFinished", |s| {
             s.iter().enumerate().find_map(|(i, sig)| match sig {
-                SyncSignal::SendFinished { local_id, result } if local_id == "l1" => {
+                SyncSignal::Response(AccountResponse::SendFinished { local_id, result })
+                    if local_id == "l1" =>
+                {
                     Some((i, result.clone()))
                 }
                 _ => None,
@@ -664,7 +705,12 @@ async fn queue_expiry_aborts_fetches_but_lets_a_send_finish() -> TestResult {
     let signals = h.rec.snapshot();
     let history = signals
         .iter()
-        .filter(|s| matches!(s, SyncSignal::HistoryLoaded { .. }))
+        .filter(|s| {
+            matches!(
+                s,
+                SyncSignal::Response(AccountResponse::HistoryLoaded { .. })
+            )
+        })
         .count();
     assert_eq!(history, 0, "the stale fetch reported: {signals:?}");
 
@@ -695,13 +741,13 @@ fn debug_omits_bodies_filenames_bytes_and_urls() {
     let secret_topic = ConversationKey::channel_topic(ChannelId(CHANNEL), "SECRETTOPIC");
 
     let commands = [
-        SyncCommand::Send {
+        SyncCommand::Request(AccountRequest::SendMessage {
             request: channel_request("l1", body),
-        },
-        SyncCommand::EditMessage {
+        }),
+        SyncCommand::Request(AccountRequest::EditMessage {
             message_id: MessageId(42),
             request: edit_content(markdown),
-        },
+        }),
         SyncCommand::UploadFile {
             key: key.clone(),
             filename: filename.to_owned(),
@@ -711,7 +757,7 @@ fn debug_omits_bodies_filenames_bytes_and_urls() {
             filename: filename.to_owned(),
             bytes: file_bytes.clone(),
         },
-        SyncCommand::SendReply {
+        SyncCommand::Request(AccountRequest::SendReply {
             conversation: secret_topic.clone(),
             request: SendMessageRequest {
                 to: MessageDestination::Channel {
@@ -720,13 +766,13 @@ fn debug_omits_bodies_filenames_bytes_and_urls() {
                 },
                 ..channel_request("", body)
             },
-        },
+        }),
     ];
     let signals = [
-        SyncSignal::RawMessageLoaded {
+        SyncSignal::Response(AccountResponse::RawMessageLoaded {
             message_id: MessageId(42),
             result: Ok(markdown.to_owned()),
-        },
+        }),
         SyncSignal::FileUploaded {
             key: key.clone(),
             filename: filename.to_owned(),
@@ -737,13 +783,13 @@ fn debug_omits_bodies_filenames_bytes_and_urls() {
             filename: filename.to_owned(),
             result: Err("HTTP 413 (MOCK_FAULT)".to_owned()),
         },
-        SyncSignal::AvatarUpdated {
+        SyncSignal::Response(AccountResponse::AvatarUpdated {
             result: Ok(Some("/user_avatars/2/SECRETURL.png".to_owned())),
-        },
-        SyncSignal::ReplyFinished {
+        }),
+        SyncSignal::Response(AccountResponse::ReplyFinished {
             conversation: secret_topic,
             result: Ok(MessageId(42)),
-        },
+        }),
     ];
     let mut texts: Vec<String> = commands.iter().map(|c| format!("{c:?}")).collect();
     texts.extend(signals.iter().map(|s| format!("{s:?}")));

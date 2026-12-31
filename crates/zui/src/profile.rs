@@ -94,9 +94,7 @@ fn choose_picture<S: HasViewState>(s: &mut S, tx: &mut Tx) {
         let v = s.view_state_mut();
         v.composer.file_dialog_open = false;
         match result {
-            Ok(Some(path)) => v
-                .pending_actions
-                .push(UiAction::UploadAvatar { account, path }),
+            Ok(Some(path)) => v.push_action(UiAction::UploadAvatar { account, path }),
             Ok(None) => {}
             Err(_) if v.profile.as_ref().is_some_and(|p| p.account == account) => {
                 v.picture_picker_failed = true;
@@ -164,7 +162,10 @@ pub(crate) fn picture<S: HasViewState>(
                     .on_press(push_action::<S>(UiAction::ResetAvatar))
             }))
     });
-    let pixels = profile.avatar_url.as_ref().and_then(|url| v.media.get(url));
+    let pixels = profile
+        .avatar_url
+        .as_ref()
+        .and_then(|url| v.media.pixels(url));
     let line = |key: &'static str, line: String| {
         text(line)
             .key(key)

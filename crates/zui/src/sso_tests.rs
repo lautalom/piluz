@@ -7,8 +7,8 @@ use crate::a11y_tests::UPDATE_INSTALLS;
 use crate::tests::{frames, runtime, tap};
 use crate::{
     LoginFormState, PendingSsoCheck, PendingSsoStart, PiluzViewState, SettingsChange,
-    SsoMethodItem, UpdateCheck, UpdateFrequency, UpdateInstall, UpdateNotice, UpdateProgress,
-    UpdateStep, UrlSchemeAction,
+    SsoMethodItem, UpdateCheck, UpdateFrequency, UpdateInstall, UpdateMode, UpdateNotice,
+    UpdateProgress, UpdateStep, UrlSchemeAction,
 };
 
 const SECRET_QUERY: &str = "otp=s3cr3t-token";
@@ -29,7 +29,7 @@ fn check_server_queues_a_check_and_guards_a_blank_url() {
     v.open_login_if_empty();
     let mut rt = runtime(v);
     rt.click("check-server");
-    assert!(rt.state.pending_sso_check.is_none());
+    assert!(crate::intent::test_support::last_sso_check(&rt.state).is_none());
     assert!(
         rt.state.login.sso_error.is_some(),
         "a blank URL explains itself"
@@ -40,7 +40,7 @@ fn check_server_queues_a_check_and_guards_a_blank_url() {
     rt.frame(0.0);
     rt.click("check-server");
     assert_eq!(
-        rt.state.pending_sso_check,
+        crate::intent::test_support::last_sso_check(&rt.state),
         Some(PendingSsoCheck {
             realm_url: "https://chat.example.org".to_owned()
         })
@@ -50,10 +50,10 @@ fn check_server_queues_a_check_and_guards_a_blank_url() {
     rt.frame(0.0);
     assert!(disabled(&rt, "check-server"), "disabled while checking");
 
-    rt.state.pending_sso_check = None;
+    rt.state.drain_intents();
     rt.click("check-server");
     assert!(
-        rt.state.pending_sso_check.is_none(),
+        crate::intent::test_support::last_sso_check(&rt.state).is_none(),
         "no second check in flight"
     );
 }
@@ -65,7 +65,7 @@ fn check_server_is_disabled_while_signing_in() {
     let rt = runtime(v.clone());
     assert!(disabled(&rt, "check-server"));
     v.login.submitting = false;
-    v.login.zulip_scheme_opted_in = true;
+    v.shared.zulip_scheme.opted_in = true;
     v.login.sso_in_progress = Some("GitHub".to_owned());
     let rt = runtime(v);
     assert!(disabled(&rt, "check-server"));
@@ -85,16 +85,16 @@ fn sso_buttons_wait_for_the_zulip_scheme_opt_in() {
         assert!(disabled(&rt, key), "{key} enabled before the opt-in");
     }
     rt.click("sso-method-0");
-    assert!(rt.state.pending_sso_start.is_none());
+    assert!(crate::intent::test_support::last_sso_start(&rt.state).is_none());
     assert!(rt.state.login.sso_in_progress.is_none());
     assert!(
-        rt.state.pending_url_scheme_action.is_none(),
+        crate::intent::test_support::last_url_scheme_action(&rt.state).is_none(),
         "zulip:// is never claimed without asking"
     );
 
     rt.click("zulip-sso-opt-in");
     assert_eq!(
-        rt.state.pending_url_scheme_action,
+        crate::intent::test_support::last_url_scheme_action(&rt.state),
         Some(UrlSchemeAction::OptInZulipSso)
     );
 }
@@ -117,7 +117,7 @@ fn the_opt_in_stands_out_until_the_links_are_allowed() {
     assert!(opt_in.rect[1] + opt_in.rect[3] <= method.rect[1]);
     assert_eq!((opt_in.opacity, method.opacity), (1.0, 0.5));
 
-    v.login.zulip_scheme_opted_in = true;
+    v.shared.zulip_scheme.opted_in = true;
     let rt = runtime(v);
     assert_eq!(shown(&rt, "sso-method-0").opacity, 1.0);
     assert_eq!(shown(&rt, "sign-in").fill, accent);
@@ -184,12 +184,12 @@ fn every_sso_button_draws_its_provider_beside_the_label() {
 #[test]
 fn restore_button_gives_the_scheme_back() {
     let mut v = PiluzViewState::demo_login_sso();
-    v.login.zulip_scheme_opted_in = true;
+    v.shared.zulip_scheme.opted_in = true;
     let mut rt = runtime(v);
     assert!(rt.find("zulip-sso-opt-in").is_none());
     rt.click("zulip-sso-restore");
     assert_eq!(
-        rt.state.pending_url_scheme_action,
+        crate::intent::test_support::last_url_scheme_action(&rt.state),
         Some(UrlSchemeAction::RestoreZulipSso)
     );
 }
@@ -197,12 +197,12 @@ fn restore_button_gives_the_scheme_back() {
 #[test]
 fn an_enabled_method_starts_and_cancels_browser_sign_in() {
     let mut v = PiluzViewState::demo_login_sso();
-    v.login.zulip_scheme_opted_in = true;
+    v.shared.zulip_scheme.opted_in = true;
     let mut rt = runtime(v);
     assert!(!disabled(&rt, "sso-method-3"));
     tap(&mut rt, "sso-method-3");
     assert_eq!(
-        rt.state.pending_sso_start,
+        crate::intent::test_support::last_sso_start(&rt.state),
         Some(PendingSsoStart {
             realm_url: "chat.example.org".to_owned(),
             method_name: "saml:okta".to_owned(),
@@ -215,7 +215,7 @@ fn an_enabled_method_starts_and_cancels_browser_sign_in() {
     assert!(rt.find("sso-waiting").is_some());
 
     rt.click("sso-cancel");
-    assert!(rt.state.pending_sso_cancel);
+    assert!(crate::intent::test_support::has_sso_cancel(&rt.state));
     assert!(rt.state.login.sso_in_progress.is_none());
     rt.frame(0.0);
     assert!(rt.find("sso-cancel").is_none());
@@ -228,7 +228,7 @@ fn update_notice_shows_only_with_an_update_and_queues_opening() {
     assert!(rt.find("update-available").is_none());
 
     let mut v = PiluzViewState::demo_rich();
-    v.available_update = Some(UpdateNotice {
+    v.shared.available_update = Some(UpdateNotice {
         version: "0.2.0".to_owned(),
         notes_url: Some(format!("https://piluz.zune.test/notes?{SECRET_QUERY}")),
         install: UpdateInstall::Manual,
@@ -243,9 +243,12 @@ fn update_notice_shows_only_with_an_update_and_queues_opening() {
         .unwrap_or_default();
     assert!(label.starts_with("Update 0.2.0"), "{label:?}");
     rt.click("update-available");
-    assert!(rt.state.pending_open_update);
+    assert!(crate::intent::test_support::has_update(
+        &rt.state,
+        crate::UpdateIntent::OpenNotes
+    ));
     assert!(
-        rt.state.pending_open_urls.is_empty(),
+        crate::intent::test_support::open_urls(&rt.state).is_empty(),
         "the unchecked URL stays with the notice"
     );
 }
@@ -260,7 +263,7 @@ fn update_label(rt: &Runtime<PiluzViewState>) -> String {
 
 fn with_update(install: UpdateInstall, notes: bool) -> Runtime<PiluzViewState> {
     let mut v = PiluzViewState::demo_rich();
-    v.available_update = Some(UpdateNotice {
+    v.shared.available_update = Some(UpdateNotice {
         version: "0.2.0".to_owned(),
         notes_url: notes.then(|| format!("https://piluz.zune.test/notes?{SECRET_QUERY}")),
         install,
@@ -280,21 +283,39 @@ fn an_installable_update_is_installed_from_the_notice() {
         assert_eq!(update_label(&rt), format!("{shown}, Update 0.2.0"));
         assert!(!disabled(&rt, "update-available"), "{install:?}");
         rt.click("update-available");
-        assert!(rt.state.pending_install_update, "{install:?}");
-        assert!(!rt.state.pending_open_update, "{install:?}");
+        assert!(
+            crate::intent::test_support::has_update(&rt.state, crate::UpdateIntent::Install),
+            "{install:?}"
+        );
+        assert!(
+            !crate::intent::test_support::has_update(&rt.state, crate::UpdateIntent::OpenNotes),
+            "{install:?}"
+        );
 
         // The release notes stay one click away.
-        rt.state.pending_install_update = false;
+        rt.state.drain_intents();
         rt.click("update-notes");
-        assert!(rt.state.pending_open_update, "{install:?}");
-        assert!(!rt.state.pending_install_update, "{install:?}");
-        assert!(rt.state.pending_open_urls.is_empty(), "{install:?}");
+        assert!(
+            crate::intent::test_support::has_update(&rt.state, crate::UpdateIntent::OpenNotes),
+            "{install:?}"
+        );
+        assert!(
+            !crate::intent::test_support::has_update(&rt.state, crate::UpdateIntent::Install),
+            "{install:?}"
+        );
+        assert!(
+            crate::intent::test_support::open_urls(&rt.state).is_empty(),
+            "{install:?}"
+        );
     }
     let mut rt = with_update(UpdateInstall::Restarting, true);
     assert_eq!(update_label(&rt), "Restarting..., Update 0.2.0");
     assert!(disabled(&rt, "update-available"));
     rt.click("update-available");
-    assert!(!rt.state.pending_install_update);
+    assert!(!crate::intent::test_support::has_update(
+        &rt.state,
+        crate::UpdateIntent::Install
+    ));
     assert!(rt.find("update-notes").is_some());
     assert!(rt.find("update-cancel").is_none());
     // Nothing to link, and nothing but the notes to offer.
@@ -324,14 +345,23 @@ fn a_manual_update_is_a_button_only_with_release_notes() {
     assert_eq!(update_label(&rt), "Update 0.2.0, open the release notes");
     assert_eq!(role_of(&rt, "update-available"), "button");
     rt.click("update-available");
-    assert!(rt.state.pending_open_update);
+    assert!(crate::intent::test_support::has_update(
+        &rt.state,
+        crate::UpdateIntent::OpenNotes
+    ));
 
     let mut rt = with_update(UpdateInstall::Manual, false);
     assert_eq!(update_label(&rt), "Update 0.2.0");
     assert_eq!(role_of(&rt, "update-available"), "note");
     rt.click("update-available");
-    assert!(!rt.state.pending_open_update);
-    assert!(!rt.state.pending_install_update);
+    assert!(!crate::intent::test_support::has_update(
+        &rt.state,
+        crate::UpdateIntent::OpenNotes
+    ));
+    assert!(!crate::intent::test_support::has_update(
+        &rt.state,
+        crate::UpdateIntent::Install
+    ));
     assert!(rt.find("update-notes").is_none());
 }
 
@@ -340,15 +370,24 @@ fn a_rolled_back_update_is_explained_and_not_offered() {
     let mut rt = with_update(UpdateInstall::RolledBack, false);
     assert!(rt.find("update-notes").is_none());
     rt.click("update-available");
-    assert!(!rt.state.pending_install_update && !rt.state.pending_open_update);
+    assert!(
+        !crate::intent::test_support::has_update(&rt.state, crate::UpdateIntent::Install)
+            && !crate::intent::test_support::has_update(&rt.state, crate::UpdateIntent::OpenNotes)
+    );
 
     let mut rt = with_update(UpdateInstall::RolledBack, true);
     assert_eq!(update_label(&rt), "Update 0.2.0 skipped");
     assert_eq!(role_of(&rt, "update-available"), "note");
     rt.click("update-available");
-    assert!(!rt.state.pending_install_update && !rt.state.pending_open_update);
+    assert!(
+        !crate::intent::test_support::has_update(&rt.state, crate::UpdateIntent::Install)
+            && !crate::intent::test_support::has_update(&rt.state, crate::UpdateIntent::OpenNotes)
+    );
     rt.click("update-notes");
-    assert!(rt.state.pending_open_update);
+    assert!(crate::intent::test_support::has_update(
+        &rt.state,
+        crate::UpdateIntent::OpenNotes
+    ));
 
     let message = |rt: &Runtime<PiluzViewState>| {
         rt.elements()
@@ -364,22 +403,22 @@ fn a_rolled_back_update_is_explained_and_not_offered() {
     frames(&mut rt, 30);
     assert_eq!(message(&rt), None);
     // The release stays skipped, also when a later check finds it again.
-    let notice = rt.state.available_update.clone();
+    let notice = rt.state.shared.available_update.clone();
     assert_eq!(
         notice.as_ref().map(|u| u.install),
         Some(UpdateInstall::RolledBack)
     );
-    rt.update(|v, _| v.available_update = None);
+    rt.update(|v, _| v.shared.available_update = None);
     frames(&mut rt, 30);
     assert!(rt.find("update-available").is_none());
-    rt.update(|v, _| v.available_update = notice);
+    rt.update(|v, _| v.shared.available_update = notice);
     frames(&mut rt, 2);
     assert_eq!(update_label(&rt), "Update 0.2.0 skipped");
     assert_eq!(message(&rt), None);
 
     // Another release that fails gets its own banner.
     rt.update(|v, _| {
-        if let Some(update) = &mut v.available_update {
+        if let Some(update) = &mut v.shared.available_update {
             update.version = "0.3.0".to_owned();
         }
     });
@@ -406,9 +445,12 @@ fn a_failed_install_shows_a_banner_until_dismissed() {
         let mut rt = with_update(failed, true);
         assert!(rt.find("update-error/text").is_some());
         rt.click("update-error/dismiss");
-        let install = rt.state.available_update.as_ref().map(|u| u.install);
+        let install = rt.state.shared.available_update.as_ref().map(|u| u.install);
         assert_eq!(install, Some(dismissed));
-        assert!(!rt.state.pending_install_update);
+        assert!(!crate::intent::test_support::has_update(
+            &rt.state,
+            crate::UpdateIntent::Install
+        ));
         frames(&mut rt, 30);
         assert!(rt.find("update-error/text").is_none());
     }
@@ -445,7 +487,7 @@ fn a_download_shows_its_progress_and_can_be_cancelled() {
     };
     assert!((widths(&rt) - 0.25).abs() < 0.01, "{}", widths(&rt));
     rt.update(|v, _| {
-        if let Some(update) = &mut v.available_update {
+        if let Some(update) = &mut v.shared.available_update {
             update.install = at(UpdateStep::Downloading, Some(80));
         }
     });
@@ -463,10 +505,22 @@ fn a_download_shows_its_progress_and_can_be_cancelled() {
     }
 
     rt.click("update-available");
-    assert!(!rt.state.pending_install_update && !rt.state.pending_cancel_update);
+    assert!(
+        !crate::intent::test_support::has_update(&rt.state, crate::UpdateIntent::Install)
+            && !crate::intent::test_support::has_update(
+                &rt.state,
+                crate::UpdateIntent::CancelDownload
+            )
+    );
     rt.click("update-cancel");
-    assert!(rt.state.pending_cancel_update);
-    assert!(!rt.state.pending_install_update);
+    assert!(crate::intent::test_support::has_update(
+        &rt.state,
+        crate::UpdateIntent::CancelDownload
+    ));
+    assert!(!crate::intent::test_support::has_update(
+        &rt.state,
+        crate::UpdateIntent::Install
+    ));
 }
 
 #[test]
@@ -480,7 +534,7 @@ fn no_update_is_announced_before_the_sign_in() {
         let mut form_open = signed_in.state.clone();
         form_open.login.open = true;
         let mut signed_out = PiluzViewState::from_app_state(&zmodel::AppState::default());
-        signed_out.available_update = signed_in.state.available_update.clone();
+        signed_out.shared.available_update = signed_in.state.shared.available_update.clone();
         let mut signed_out_form = signed_out.clone();
         signed_out_form.login.open = true;
         for v in [form_open.clone(), signed_out, signed_out_form] {
@@ -505,8 +559,8 @@ fn no_update_is_announced_before_the_sign_in() {
 
 fn settings_window(change: impl FnOnce(&mut PiluzViewState)) -> Runtime<PiluzViewState> {
     let mut v = PiluzViewState::demo_rich();
-    v.show_settings = true;
-    v.settings_section = crate::settings::SettingsSection::About;
+    v.open_settings();
+    v.open_settings_at(crate::settings::SettingsSection::About);
     change(&mut v);
     runtime(v)
 }
@@ -525,21 +579,27 @@ fn settings_choose_when_to_check_for_updates() {
         rt.find("update-frequency").is_some(),
         "automatic by default"
     );
-    assert_eq!(rt.state.update_frequency, UpdateFrequency::OneDay);
+    assert_eq!(
+        rt.state.shared.prefs.update_frequency,
+        UpdateFrequency::OneDay
+    );
     rt.click("update-frequency");
     frames(&mut rt, 3);
     rt.click("updates-seven-days");
     frames(&mut rt, 3);
-    assert_eq!(rt.state.update_frequency, UpdateFrequency::SevenDays);
+    assert_eq!(
+        rt.state.shared.prefs.update_frequency,
+        UpdateFrequency::SevenDays
+    );
     rt.click("settings-automatic-updates");
-    assert!(!rt.state.automatic_updates);
+    assert!(!rt.state.shared.prefs.automatic_updates());
     frames(&mut rt, 30);
     assert!(rt.find("update-frequency").is_none(), "nothing to repeat");
     rt.click("settings-automatic-updates");
     frames(&mut rt, 30);
     assert!(rt.find("update-frequency").is_some());
     assert_eq!(
-        rt.state.pending_settings,
+        crate::intent::test_support::settings_changes(&rt.state),
         [
             SettingsChange::UpdateFrequency(UpdateFrequency::SevenDays),
             SettingsChange::AutomaticUpdates(false),
@@ -562,15 +622,23 @@ fn settings_check_for_updates_now_and_say_what_came_of_it() {
     ] {
         for automatic in [true, false] {
             let mut rt = settings_window(|v| {
-                v.update_check = check;
-                v.automatic_updates = automatic;
+                v.shared.update_check = check;
+                v.shared.prefs.update_mode = if automatic {
+                    UpdateMode::Automatic
+                } else {
+                    UpdateMode::Manual
+                };
             });
             let said = text_at(&rt, "settings-updates/check/status");
             assert_eq!(said.as_deref(), status, "{check:?}");
             let checking = check == UpdateCheck::Checking;
             assert_eq!(disabled(&rt, "settings-check-updates"), checking);
             rt.click("settings-check-updates");
-            assert_eq!(rt.state.pending_update_check, !checking, "{check:?}");
+            assert_eq!(
+                crate::intent::test_support::has_update(&rt.state, crate::UpdateIntent::CheckNow),
+                !checking,
+                "{check:?}"
+            );
             assert!(rt.find("settings-updates/update").is_none());
         }
     }
@@ -578,7 +646,7 @@ fn settings_check_for_updates_now_and_say_what_came_of_it() {
     // What to do with a release that was found is offered here as well.
     let found = |install| {
         settings_window(move |v| {
-            v.available_update = Some(UpdateNotice {
+            v.shared.available_update = Some(UpdateNotice {
                 version: "0.2.0".to_owned(),
                 notes_url: None,
                 install,
@@ -587,10 +655,16 @@ fn settings_check_for_updates_now_and_say_what_came_of_it() {
     };
     let mut rt = found(UpdateInstall::Available);
     rt.click("settings-updates/update/update-available");
-    assert!(rt.state.pending_install_update);
+    assert!(crate::intent::test_support::has_update(
+        &rt.state,
+        crate::UpdateIntent::Install
+    ));
     let mut rt = found(UpdateInstall::Downloading(UpdateProgress::default()));
     rt.click("settings-updates/update/update-cancel");
-    assert!(rt.state.pending_cancel_update);
+    assert!(crate::intent::test_support::has_update(
+        &rt.state,
+        crate::UpdateIntent::CancelDownload
+    ));
     let rt = found(UpdateInstall::RestartFailed);
     assert!(text_at(&rt, "settings-updates/error").is_some());
 }
@@ -628,16 +702,20 @@ fn debug_never_prints_sso_or_update_secrets() {
         sso_methods: vec![method],
         sso_in_progress: Some("GitHub".to_owned()),
         sso_error: Some(format!("{EMAIL} has no account")),
-        zulip_scheme_status: Some(format!("failed for {EMAIL}")),
         ..LoginFormState::default()
     };
     login.api_key.replace_text(API_KEY);
     let mut view = PiluzViewState::demo_rich();
     view.login = login.clone();
-    view.pending_sso_check = Some(check.clone());
-    view.pending_sso_start = Some(start.clone());
-    view.available_update = Some(notice.clone());
-    view.pending_url_scheme_action = Some(UrlSchemeAction::OptInZulipSso);
+    view.shared.zulip_scheme.status = Some(format!("failed for {EMAIL}"));
+    view.push_intent(crate::HostIntent::Sso(crate::SsoIntent::Check(
+        check.clone(),
+    )));
+    view.push_intent(crate::HostIntent::Sso(crate::SsoIntent::Start(
+        start.clone(),
+    )));
+    view.shared.available_update = Some(notice.clone());
+    view.push_intent(crate::HostIntent::UrlScheme(UrlSchemeAction::OptInZulipSso));
 
     for dbg in [
         format!("{check:?}"),
@@ -663,7 +741,7 @@ fn debug_never_prints_sso_or_update_secrets() {
 /// The SSO demo with `zulip://` allowed, so its methods are usable.
 fn opted_in() -> PiluzViewState {
     let mut v = PiluzViewState::demo_login_sso();
-    v.login.zulip_scheme_opted_in = true;
+    v.shared.zulip_scheme.opted_in = true;
     v
 }
 
@@ -678,26 +756,30 @@ fn methods_from_one_server_never_start_sign_in_on_another() {
         "stale methods are hidden"
     );
     crate::login::start_sso(&mut v, 0);
-    assert!(v.pending_sso_start.is_none(), "{:?}", v.pending_sso_start);
+    assert!(
+        crate::intent::test_support::last_sso_start(&v).is_none(),
+        "{:?}",
+        crate::intent::test_support::last_sso_start(&v)
+    );
     assert!(v.login.sso_in_progress.is_none());
 
     // A new check for server B drops server A's methods at once.
     rt.click("check-server");
     assert_eq!(
-        rt.state.pending_sso_check,
+        crate::intent::test_support::last_sso_check(&rt.state),
         Some(PendingSsoCheck {
             realm_url: "https://other.example.net".to_owned()
         })
     );
     assert!(rt.state.login.sso_methods.is_empty());
     crate::login::start_sso(&mut rt.state, 0);
-    assert!(rt.state.pending_sso_start.is_none());
+    assert!(crate::intent::test_support::last_sso_start(&rt.state).is_none());
 
     // The same server spelled with a trailing slash or capitals still matches.
     let mut v = opted_in();
     v.login.realm_url = TextEdit::new(" https://Chat.Example.org/ ");
     crate::login::start_sso(&mut v, 0);
-    assert!(v.pending_sso_start.is_some());
+    assert!(crate::intent::test_support::last_sso_start(&v).is_some());
 }
 
 #[test]
@@ -707,7 +789,7 @@ fn methods_wait_while_a_server_check_is_in_flight() {
     let rt = runtime(v.clone());
     assert!(disabled(&rt, "sso-method-0"));
     crate::login::start_sso(&mut v, 0);
-    assert!(v.pending_sso_start.is_none());
+    assert!(crate::intent::test_support::last_sso_start(&v).is_none());
 }
 
 #[test]
@@ -723,9 +805,15 @@ fn api_key_sign_in_waits_for_browser_sign_in_and_server_checks() {
         let mut rt = runtime(v.clone());
         assert!(disabled(&rt, "sign-in"), "{busy}");
         rt.click("sign-in");
-        assert!(rt.state.pending_login.is_none(), "{busy}");
+        assert!(
+            crate::intent::test_support::last_login(&rt.state).is_none(),
+            "{busy}"
+        );
         crate::login::submit(&mut v);
-        assert!(v.pending_login.is_none(), "{busy}");
+        assert!(
+            crate::intent::test_support::last_login(&v).is_none(),
+            "{busy}"
+        );
         assert!(!v.login.submitting, "{busy}");
     }
 }
@@ -734,7 +822,9 @@ fn api_key_sign_in_waits_for_browser_sign_in_and_server_checks() {
 /// and a browser sign-in waiting for its callback.
 fn login_over_orgs() -> PiluzViewState {
     let mut v = PiluzViewState::demo_rich();
-    v.login = opted_in().login;
+    let opted = opted_in();
+    v.login = opted.login;
+    v.shared.zulip_scheme = opted.shared.zulip_scheme;
     v.login.sso_in_progress = Some("GitHub".to_owned());
     v.login.error = Some("old error".to_owned());
     v.login.sso_error = Some("old SSO error".to_owned());
@@ -744,7 +834,7 @@ fn login_over_orgs() -> PiluzViewState {
 fn assert_closed_and_cancelled(v: &PiluzViewState, how: &str) {
     assert!(!v.login.open, "{how}");
     assert!(
-        v.pending_sso_cancel,
+        crate::intent::test_support::has_sso_cancel(v),
         "{how}: the browser sign-in is cancelled"
     );
     assert!(v.login.sso_in_progress.is_none(), "{how}");
@@ -802,12 +892,12 @@ fn return_in_the_server_url_checks_the_server_until_credentials_are_typed() {
     rt.key(rune::KeyEvent::from(rune::Key::Enter));
     frames(&mut rt, 1);
     assert_eq!(
-        rt.state.pending_sso_check,
+        crate::intent::test_support::last_sso_check(&rt.state),
         Some(PendingSsoCheck {
             realm_url: "https://chat.example.org".to_owned()
         })
     );
-    assert!(rt.state.pending_login.is_none());
+    assert!(crate::intent::test_support::last_login(&rt.state).is_none());
 
     v.login.email = TextEdit::new(EMAIL);
     v.login.api_key.replace_text(API_KEY);
@@ -815,9 +905,9 @@ fn return_in_the_server_url_checks_the_server_until_credentials_are_typed() {
     tap(&mut rt, "server-url/input-box/input");
     rt.key(rune::KeyEvent::from(rune::Key::Enter));
     frames(&mut rt, 1);
-    assert!(rt.state.pending_sso_check.is_none());
+    assert!(crate::intent::test_support::last_sso_check(&rt.state).is_none());
     assert!(
-        rt.state.pending_login.is_some(),
+        crate::intent::test_support::last_login(&rt.state).is_some(),
         "with credentials, Return signs in"
     );
 }

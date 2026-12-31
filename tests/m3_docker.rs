@@ -111,8 +111,7 @@ impl Pair {
     fn open_both(&mut self, conv: &ConversationKey) {
         for host in [&mut self.alice, &mut self.bob] {
             host.view
-                .pending_actions
-                .push(UiAction::OpenConversation(conv.clone()));
+                .push_action(UiAction::OpenConversation(conv.clone()));
         }
         let ready = |h: &AppHost| {
             h.view.conversation.key.as_ref() == Some(conv)
@@ -137,7 +136,7 @@ fn sign_in(data_dir: &Path, realm_url: &str, email: &str, api_key: &str) -> AppH
     login.api_key.replace_text(api_key);
     let submission = login.submission().expect("form complete");
     login.submitting = true;
-    host.view.pending_login = Some(submission);
+    host.view.push_intent(zui::HostIntent::Login(submission));
     let deadline = Instant::now() + SETUP_TIMEOUT;
     while Instant::now() < deadline {
         host.poll_once();
@@ -327,16 +326,18 @@ fn m3_writes_reach_another_user_against_docker_zulip() {
     std::fs::write(&png, PNG).expect("write png");
     let note = format!("m3 docker upload {nonce}");
     type_draft(&mut pair.alice, &note);
-    pair.alice.view.pending_uploads.push(PendingUpload {
-        account: pair
-            .alice
-            .app_state
-            .active_account
-            .clone()
-            .expect("active account"),
-        key: topic_key.clone(),
-        path: png,
-    });
+    pair.alice
+        .view
+        .push_intent(zui::HostIntent::Upload(PendingUpload {
+            account: pair
+                .alice
+                .app_state
+                .active_account
+                .clone()
+                .expect("active account"),
+            key: topic_key.clone(),
+            path: png,
+        }));
     let linked = pair.poll_until(SETUP_TIMEOUT, |a, _| {
         a.app_state
             .active()
@@ -392,8 +393,7 @@ fn m3_writes_reach_another_user_against_docker_zulip() {
     let msg = find_row(&pair.alice, &text).expect("edit target");
     pair.alice
         .view
-        .pending_actions
-        .push(UiAction::BeginEditMessage(MessageId(msg)));
+        .push_action(UiAction::BeginEditMessage(MessageId(msg)));
     let loaded = pair.poll_until(SETUP_TIMEOUT, |a, _| {
         a.view.edit_box.message_id == Some(MessageId(msg))
             && !a.view.edit_box.loading
@@ -408,10 +408,7 @@ fn m3_writes_reach_another_user_against_docker_zulip() {
     pair.alice.view.edit_box.text.replace_text(&edited);
     pair.alice.poll_once();
     let started = Instant::now();
-    pair.alice
-        .view
-        .pending_actions
-        .push(UiAction::SaveEditMessage);
+    pair.alice.view.push_action(UiAction::SaveEditMessage);
     latencies.push(pair.wait_live("edit", started, |a, b| {
         row_text(b, msg).contains(&edited)
             && row(b, msg).is_some_and(|m| m.last_edit_timestamp.is_some())
@@ -428,12 +425,12 @@ fn m3_writes_reach_another_user_against_docker_zulip() {
         reaction_type: "unicode_emoji".to_owned(),
     };
     let started = Instant::now();
-    pair.alice.view.pending_actions.push(thumbs_up());
+    pair.alice.view.push_action(thumbs_up());
     latencies.push(pair.wait_live("reaction_add", started, |a, b| {
         thumbs(b, msg) == Some(1) && thumbs(a, msg) == Some(1)
     }));
     let started = Instant::now();
-    pair.alice.view.pending_actions.push(thumbs_up());
+    pair.alice.view.push_action(thumbs_up());
     latencies.push(pair.wait_live("reaction_remove", started, |a, b| {
         thumbs(b, msg).is_none() && thumbs(a, msg).is_none()
     }));
@@ -442,8 +439,7 @@ fn m3_writes_reach_another_user_against_docker_zulip() {
     let started = Instant::now();
     pair.alice
         .view
-        .pending_actions
-        .push(UiAction::DeleteMessage(MessageId(msg)));
+        .push_action(UiAction::DeleteMessage(MessageId(msg)));
     latencies.push(pair.wait_live("delete", started, |a, b| {
         row(b, msg).is_none() && row(a, msg).is_none()
     }));

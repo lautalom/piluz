@@ -11,11 +11,14 @@ use std::time::Duration;
 
 use common::{MockHarness, TestResult};
 use zapi::{
-    Anchor, DisplayRecipient, FlagOp, FlagsForNarrowRequest, GetMessagesQuery, GetMessagesResponse,
-    MessageDto, NarrowTerm, RegisterRequest, ZulipEvent,
+    Anchor, DisplayRecipient, FlagOp, FlagsForNarrowRequest, GetMessagesQuery, MessageDto,
+    NarrowTerm, RegisterRequest, ZulipEvent,
 };
 use zmock::Fault;
-use zmodel::{AccountId, ActiveView, AllOrgSearch, ChannelId, MessageId, VisibilityPolicy};
+use zmodel::{
+    AccountId, AccountRequest, AccountResponse, ActiveView, AllOrgSearch, ChannelId, MessageId,
+    VisibilityPolicy,
+};
 use zsync::{SyncCommand, SyncSignal};
 
 const CHANNEL: u64 = 5;
@@ -84,30 +87,38 @@ impl Harness {
     async fn flags_updated(&self, n: usize) -> Result<Result<(), String>, Box<dyn Error>> {
         let (_, result) = self
             .wait_nth("FlagsUpdated", n, |s| match s {
-                SyncSignal::FlagsUpdated { result, .. } => Some(result.clone()),
+                SyncSignal::Response(AccountResponse::FlagsUpdated { result, .. }) => {
+                    Some(result.clone())
+                }
                 _ => None,
             })
             .await?;
         Ok(result)
     }
 
-    /// Fetches `view` with `narrow` and returns the response.
+    /// Fetches `view` with `narrow` and returns the loaded page.
     async fn fetch_feed(
         &self,
         view: ActiveView,
         narrow: Vec<NarrowTerm>,
-    ) -> Result<GetMessagesResponse, Box<dyn Error>> {
-        self.send(SyncCommand::FetchFeed {
+    ) -> Result<FeedPage, Box<dyn Error>> {
+        self.send(SyncCommand::Request(AccountRequest::FetchFeed {
             view: view.clone(),
             generation: 3,
             query: GetMessagesQuery::newest(narrow, 100),
-        })?;
+        }))?;
         self.wait_for("FeedLoaded", |s| match s {
-            SyncSignal::FeedLoaded {
+            SyncSignal::Response(AccountResponse::FeedLoaded {
                 view: v,
                 generation: 3,
-                response,
-            } if *v == view => Some(response.clone()),
+                messages,
+                found_oldest,
+                found_newest,
+            }) if *v == view => Some(FeedPage {
+                messages: messages.clone(),
+                found_oldest: *found_oldest,
+                found_newest: *found_newest,
+            }),
             _ => None,
         })
         .await
@@ -136,8 +147,14 @@ impl Harness {
     }
 }
 
-fn ids(response: &GetMessagesResponse) -> Vec<u64> {
-    response.messages.iter().map(|m| m.id).collect()
+struct FeedPage {
+    messages: Vec<MessageDto>,
+    found_oldest: bool,
+    found_newest: bool,
+}
+
+fn ids(messages: &[MessageDto]) -> Vec<u64> {
+    messages.iter().map(|m| m.id).collect()
 }
 
 /// The `update_message_flags` events seen so far, as `(op, flag, messages)`.
@@ -181,7 +198,7 @@ async fn fetch_feed_loads_combined_starred_mentions_and_search() -> TestResult {
     let found = h.post("feeds", "<p>the swordfish plan</p>", &["read"]);
 
     let combined = h.fetch_feed(ActiveView::CombinedFeed, Vec::new()).await?;
-    let combined_ids = ids(&combined);
+    let combined_ids = ids(&combined.messages);
     for id in [plain, starred, mentioned, found] {
         assert!(
             combined_ids.contains(&id.0),
@@ -211,7 +228,7 @@ async fn fetch_feed_loads_combined_starred_mentions_and_search() -> TestResult {
     ];
     for (view, narrow, want) in cases {
         let resp = h.fetch_feed(view.clone(), narrow).await?;
-        assert_eq!(ids(&resp), vec![want.0], "{view:?}");
+        assert_eq!(ids(&resp.messages), vec![want.0], "{view:?}");
         assert!(resp.found_oldest && resp.found_newest, "{view:?}");
     }
     h.finish().await
@@ -227,31 +244,35 @@ async fn an_all_organizations_search_comes_back_with_its_ticket() -> TestResult 
         query: "swordfish topic:walrus".to_owned(),
         generation,
     };
-    let command = |generation| SyncCommand::FetchAllOrgSearch {
-        search: search(generation),
-        request: GetMessagesQuery::newest(
-            vec![NarrowTerm::topic("walrus"), NarrowTerm::search("swordfish")],
-            200,
-        ),
+    let command = |generation| {
+        SyncCommand::Request(AccountRequest::FetchAllOrgSearch {
+            search: search(generation),
+            query: GetMessagesQuery::newest(
+                vec![NarrowTerm::topic("walrus"), NarrowTerm::search("swordfish")],
+                200,
+            ),
+        })
     };
     h.send(command(1))?;
-    let response = h
+    let messages = h
         .wait_for("AllOrgSearchFetched", |s| match s {
-            SyncSignal::AllOrgSearchFetched {
+            SyncSignal::Response(AccountResponse::AllOrgSearchFetched {
                 search: s,
-                response,
-            } if *s == search(1) => Some(response.clone()),
+                messages,
+            }) if *s == search(1) => Some(messages.clone()),
             _ => None,
         })
         .await?;
-    assert_eq!(ids(&response), vec![id.0]);
+    assert_eq!(ids(&messages), vec![id.0]);
 
     h.server
         .push_fault_for("/api/v1/messages", Fault::Status(400));
     h.send(command(2))?;
     let error = h
         .wait_for("AllOrgSearchFetchFailed", |s| match s {
-            SyncSignal::AllOrgSearchFetchFailed { search: s, error } if *s == search(2) => {
+            SyncSignal::Response(AccountResponse::AllOrgSearchFetchFailed { search: s, error })
+                if *s == search(2) =>
+            {
                 Some(error.clone())
             }
             _ => None,
@@ -266,11 +287,11 @@ async fn queue_expiry_aborts_a_delayed_feed_fetch() -> TestResult {
     let h = Harness::connected().await?;
     h.server
         .push_fault_for("/api/v1/messages", Fault::Delay(HOLD));
-    h.send(SyncCommand::FetchFeed {
+    h.send(SyncCommand::Request(AccountRequest::FetchFeed {
         view: ActiveView::CombinedFeed,
         generation: 1,
         query: GetMessagesQuery::newest(Vec::new(), 50),
-    })?;
+    }))?;
     h.rec
         .wait_until("delay taken", |_| {
             (h.server.pending_faults() == 0).then_some(())
@@ -292,7 +313,7 @@ async fn queue_expiry_aborts_a_delayed_feed_fetch() -> TestResult {
     let signals = h.rec.snapshot();
     let feeds = signals
         .iter()
-        .filter(|s| matches!(s, SyncSignal::FeedLoaded { .. }))
+        .filter(|s| matches!(s, SyncSignal::Response(AccountResponse::FeedLoaded { .. })))
         .count();
     assert_eq!(feeds, 0, "the stale feed fetch reported: {signals:?}");
 
@@ -307,16 +328,16 @@ async fn fetch_feed_reports_a_server_error_without_the_query() -> TestResult {
     let h = Harness::connected().await?;
     h.server
         .push_fault_for("/api/v1/messages", Fault::Status(500));
-    h.send(SyncCommand::FetchFeed {
+    h.send(SyncCommand::Request(AccountRequest::FetchFeed {
         view: ActiveView::Search {
             query: "SECRETQUERY".to_owned(),
         },
         generation: 1,
         query: GetMessagesQuery::newest(vec![NarrowTerm::search("SECRETQUERY")], 50),
-    })?;
+    }))?;
     let err = h
         .wait_for("FeedFailed", |s| match s {
-            SyncSignal::FeedFailed { view, error, .. } => {
+            SyncSignal::Response(AccountResponse::FeedFailed { view, error, .. }) => {
                 assert!(matches!(view, ActiveView::Search { query } if query == "SECRETQUERY"));
                 assert!(!format!("{s:?}").contains("SECRETQUERY"), "{s:?}");
                 Some(error.clone())
@@ -330,7 +351,7 @@ async fn fetch_feed_reports_a_server_error_without_the_query() -> TestResult {
     assert!(
         !signals
             .iter()
-            .any(|s| matches!(s, SyncSignal::FeedLoaded { .. })),
+            .any(|s| matches!(s, SyncSignal::Response(AccountResponse::FeedLoaded { .. }))),
         "a failed fetch reported a feed: {signals:?}"
     );
     // A failed fetch has its own signal and is not reported a second time.
@@ -348,11 +369,11 @@ async fn mark_flags_stars_unstars_and_marks_read() -> TestResult {
         (FlagOp::Add, "read"),
     ];
     for (n, (op, flag)) in steps.into_iter().enumerate() {
-        h.send(SyncCommand::MarkFlags {
+        h.send(SyncCommand::Request(AccountRequest::MarkFlags {
             message_ids: vec![id],
             op,
             flag: flag.to_owned(),
-        })?;
+        }))?;
         assert_eq!(h.flags_updated(n + 1).await?, Ok(()), "{op:?} {flag}");
         h.rec
             .wait_until("update_message_flags event", |s| {
@@ -376,18 +397,18 @@ async fn mark_flags_stars_unstars_and_marks_read() -> TestResult {
             } else {
                 vec![]
             };
-            assert_eq!(ids(&starred), want, "after {op:?}");
+            assert_eq!(ids(&starred.messages), want, "after {op:?}");
         }
     }
     assert!(h.unread_in(topic_narrow("flags")).await?.is_empty());
 
     h.server
         .push_fault_for("/api/v1/messages/flags", Fault::Status(500));
-    h.send(SyncCommand::MarkFlags {
+    h.send(SyncCommand::Request(AccountRequest::MarkFlags {
         message_ids: vec![id],
         op: FlagOp::Add,
         flag: "starred".to_owned(),
-    })?;
+    }))?;
     let err = h
         .flags_updated(steps.len() + 1)
         .await?
@@ -406,9 +427,10 @@ async fn mark_flags_for_narrow_marks_one_page() -> TestResult {
         .collect();
     assert_eq!(h.unread_in(topic_narrow(topic)).await?, posted);
 
-    h.send(SyncCommand::MarkFlagsForNarrow {
+    h.send(SyncCommand::Request(AccountRequest::MarkFlagsForNarrow {
+        message_ids: posted.iter().copied().map(MessageId).collect(),
         request: mark_read_request(topic_narrow(topic), 100),
-    })?;
+    }))?;
     assert_eq!(h.flags_updated(1).await?, Ok(()));
     let events = h
         .rec
@@ -442,9 +464,10 @@ async fn mark_flags_for_narrow_pages_until_found_newest() -> TestResult {
     }
     h.server.push_fault_for(path, Fault::Status(500));
 
-    h.send(SyncCommand::MarkFlagsForNarrow {
+    h.send(SyncCommand::Request(AccountRequest::MarkFlagsForNarrow {
+        message_ids: posted.iter().copied().map(MessageId).collect(),
         request: mark_read_request(topic_narrow(topic), page),
-    })?;
+    }))?;
     assert_eq!(h.flags_updated(1).await?, Ok(()));
     assert_eq!(h.server.pending_faults(), 1, "expected exactly three pages");
     h.server.clear_faults();
@@ -496,9 +519,10 @@ async fn mark_flags_for_narrow_stops_paging_when_a_page_fails() -> TestResult {
     h.server
         .push_fault_for(path, Fault::Delay(Duration::from_millis(1)));
 
-    h.send(SyncCommand::MarkFlagsForNarrow {
+    h.send(SyncCommand::Request(AccountRequest::MarkFlagsForNarrow {
+        message_ids: posted.iter().copied().map(MessageId).collect(),
         request: mark_read_request(topic_narrow(topic), 5),
-    })?;
+    }))?;
     let err = h
         .flags_updated(1)
         .await?
@@ -525,7 +549,12 @@ async fn mark_flags_for_narrow_stops_paging_when_a_page_fails() -> TestResult {
         .rec
         .snapshot()
         .iter()
-        .filter(|s| matches!(s, SyncSignal::FlagsUpdated { .. }))
+        .filter(|s| {
+            matches!(
+                s,
+                SyncSignal::Response(AccountResponse::FlagsUpdated { .. })
+            )
+        })
         .count();
     assert_eq!(results, 1);
     h.finish().await
@@ -541,20 +570,20 @@ async fn update_user_topic_reports_and_echoes_each_policy() -> TestResult {
         VisibilityPolicy::Followed,
     ];
     for (n, policy) in policies.into_iter().enumerate() {
-        h.send(SyncCommand::UpdateUserTopic {
+        h.send(SyncCommand::Request(AccountRequest::UpdateUserTopic {
             channel_id: ChannelId(CHANNEL),
             topic: topic.to_owned(),
             policy,
             previous_policy: VisibilityPolicy::None,
-        })?;
+        }))?;
         let (_, result) = h
-            .wait_nth("UserTopicUpdated", n + 1, |s| match s {
-                SyncSignal::UserTopicUpdated {
+            .wait_nth("TopicVisibilityUpdated", n + 1, |s| match s {
+                SyncSignal::Response(AccountResponse::TopicVisibilityUpdated {
                     channel_id: ChannelId(CHANNEL),
                     topic: t,
                     previous_policy: VisibilityPolicy::None,
                     result,
-                } if t == topic => Some(result.clone()),
+                }) if t == topic => Some(result.clone()),
                 _ => None,
             })
             .await?;
@@ -582,18 +611,24 @@ async fn channel_changes_report_and_echo() -> TestResult {
     const DESIGN: ChannelId = ChannelId(30);
     let h = Harness::connected().await?;
     h.server.add_channel(DESIGN.0, "design", "", false);
-    let subscribe = |name: &str| SyncCommand::SubscribeChannel {
-        channel_id: DESIGN,
-        name: name.to_owned(),
+    let subscribe = |name: &str| {
+        SyncCommand::Request(AccountRequest::SubscribeChannel {
+            channel_id: DESIGN,
+            name: name.to_owned(),
+        })
     };
-    let unsubscribe = |name: &str| SyncCommand::UnsubscribeChannel {
-        channel_id: DESIGN,
-        name: name.to_owned(),
+    let unsubscribe = |name: &str| {
+        SyncCommand::Request(AccountRequest::UnsubscribeChannel {
+            channel_id: DESIGN,
+            name: name.to_owned(),
+        })
     };
-    let mute = |muted: bool| SyncCommand::SetChannelMuted {
-        channel_id: DESIGN,
-        muted,
-        previous_muted: !muted,
+    let mute = |muted: bool| {
+        SyncCommand::Request(AccountRequest::SetChannelMuted {
+            channel_id: DESIGN,
+            muted,
+            previous_muted: !muted,
+        })
     };
     let refused = || Err("HTTP 400 (BAD_REQUEST)".to_owned());
     // Each command with its result and the `op` of the event it causes.
@@ -608,18 +643,21 @@ async fn channel_changes_report_and_echo() -> TestResult {
     ] {
         let start = h.rec.snapshot().len();
         let expected = match (subscribed, &command) {
-            (Some(subscribed), _) => SyncSignal::ChannelSubscriptionFinished {
-                channel_id: DESIGN,
-                subscribed,
-                result,
-            },
-            (None, SyncCommand::SetChannelMuted { previous_muted, .. }) => {
-                SyncSignal::ChannelMuteUpdated {
+            (Some(subscribed), _) => {
+                SyncSignal::Response(AccountResponse::ChannelSubscriptionFinished {
                     channel_id: DESIGN,
-                    previous_muted: *previous_muted,
+                    subscribed,
                     result,
-                }
+                })
             }
+            (
+                None,
+                SyncCommand::Request(AccountRequest::SetChannelMuted { previous_muted, .. }),
+            ) => SyncSignal::Response(AccountResponse::ChannelMuteUpdated {
+                channel_id: DESIGN,
+                previous_muted: *previous_muted,
+                result,
+            }),
             (None, other) => return Err(format!("{other:?}").into()),
         };
         let what = format!("{expected:?}");
@@ -648,20 +686,20 @@ async fn channel_changes_reach_the_server_in_the_order_they_were_made() -> TestR
     h.server
         .push_fault_for("/api/v1/users/me/subscriptions", slow);
     for muted in [true, false] {
-        h.send(SyncCommand::SetChannelMuted {
+        h.send(SyncCommand::Request(AccountRequest::SetChannelMuted {
             channel_id: ChannelId(CHANNEL),
             muted,
             previous_muted: !muted,
-        })?;
+        }))?;
     }
     for n in 1..=2 {
         let (_, (previous, result)) = h
             .wait_nth("ChannelMuteUpdated", n, |s| match s {
-                SyncSignal::ChannelMuteUpdated {
+                SyncSignal::Response(AccountResponse::ChannelMuteUpdated {
                     previous_muted,
                     result,
                     ..
-                } => Some((*previous_muted, result.clone())),
+                }) => Some((*previous_muted, result.clone())),
                 _ => None,
             })
             .await?;
@@ -677,15 +715,19 @@ async fn channel_changes_reach_the_server_in_the_order_they_were_made() -> TestR
     h.server.push_fault_for("/api/v1/user_topics", slow);
     let (muted, followed) = (VisibilityPolicy::Muted, VisibilityPolicy::Followed);
     for (policy, previous_policy) in [(muted, VisibilityPolicy::None), (followed, muted)] {
-        h.send(SyncCommand::UpdateUserTopic {
+        h.send(SyncCommand::Request(AccountRequest::UpdateUserTopic {
             channel_id: ChannelId(CHANNEL),
             topic: "t".to_owned(),
             policy,
             previous_policy,
-        })?;
+        }))?;
     }
-    h.wait_nth("UserTopicUpdated", 2, |s| {
-        matches!(s, SyncSignal::UserTopicUpdated { .. }).then_some(())
+    h.wait_nth("TopicVisibilityUpdated", 2, |s| {
+        matches!(
+            s,
+            SyncSignal::Response(AccountResponse::TopicVisibilityUpdated { .. })
+        )
+        .then_some(())
     })
     .await?;
     let reg = h.client.register(&RegisterRequest::default()).await?;
@@ -704,11 +746,11 @@ async fn queue_expiry_lets_delayed_channel_changes_finish() -> TestResult {
         .push_fault_for("/api/v1/users/me/subscriptions", Fault::Delay(HOLD));
     // The second one waits for the first.
     for muted in [true, false] {
-        h.send(SyncCommand::SetChannelMuted {
+        h.send(SyncCommand::Request(AccountRequest::SetChannelMuted {
             channel_id: ChannelId(CHANNEL),
             muted,
             previous_muted: !muted,
-        })?;
+        }))?;
     }
     h.rec
         .wait_until("delay taken", |_| {
@@ -725,7 +767,9 @@ async fn queue_expiry_lets_delayed_channel_changes_finish() -> TestResult {
     for n in 1..=2 {
         let (at, result) = h
             .wait_nth("ChannelMuteUpdated", n, |s| match s {
-                SyncSignal::ChannelMuteUpdated { result, .. } => Some(result.clone()),
+                SyncSignal::Response(AccountResponse::ChannelMuteUpdated { result, .. }) => {
+                    Some(result.clone())
+                }
                 _ => None,
             })
             .await?;
@@ -757,10 +801,10 @@ async fn submessage_posted(
     message_id: MessageId,
 ) -> Result<(usize, Result<(), String>), Box<dyn Error>> {
     h.wait_nth("SubmessagePosted", 1, |s| match s {
-        SyncSignal::SubmessagePosted {
+        SyncSignal::Response(AccountResponse::SubmessagePosted {
             message_id: m,
             result,
-        } if *m == message_id => Some(result.clone()),
+        }) if *m == message_id => Some(result.clone()),
         _ => None,
     })
     .await
@@ -771,16 +815,16 @@ async fn a_reminder_reaches_the_server_and_a_refused_one_reports_why() -> TestRe
     let h = Harness::connected().await?;
     let message_id = h.post("release", "<p>later</p>", &["read"]);
     for (id, deliver_at) in [(message_id, 1_900_000_000), (MessageId(9_999_997), 7)] {
-        h.send(SyncCommand::CreateReminder {
+        h.send(SyncCommand::Request(AccountRequest::CreateReminder {
             message_id: id,
             deliver_at,
-        })?;
+        }))?;
         let (_, result) = h
             .wait_nth("ReminderCreated", 1, |s| match s {
-                SyncSignal::ReminderCreated {
+                SyncSignal::Response(AccountResponse::ReminderCreated {
                     deliver_at: at,
                     result,
-                } if *at == deliver_at => Some(result.clone()),
+                }) if *at == deliver_at => Some(result.clone()),
                 _ => None,
             })
             .await?;
@@ -802,22 +846,22 @@ async fn post_submessage_votes_and_strikes_with_live_events() -> TestResult {
     let strike = r#"{"type":"strike","key":"0,canned"}"#;
 
     for (message_id, content) in [(poll, vote), (todo, strike)] {
-        h.send(SyncCommand::PostSubmessage {
+        h.send(SyncCommand::Request(AccountRequest::PostSubmessage {
             message_id,
             msg_type: "widget".to_owned(),
             content: content.to_owned(),
-        })?;
+        }))?;
         let (_, result) = submessage_posted(&h, message_id).await?;
         assert_eq!(result, Ok(()), "{message_id:?}");
         submessage_event(&h, message_id, content).await?;
     }
 
     let missing = MessageId(9_999_997);
-    h.send(SyncCommand::PostSubmessage {
+    h.send(SyncCommand::Request(AccountRequest::PostSubmessage {
         message_id: missing,
         msg_type: "widget".to_owned(),
         content: vote.to_owned(),
-    })?;
+    }))?;
     let (_, result) = submessage_posted(&h, missing).await?;
     let err = result.err().ok_or("a missing message should fail")?;
     assert!(err.contains("404"), "{err}");
@@ -832,11 +876,11 @@ async fn queue_expiry_lets_a_delayed_submessage_finish() -> TestResult {
     let vote = r#"{"type":"vote","key":"canned,0","vote":1}"#;
     h.server
         .push_fault_for("/api/v1/submessage", Fault::Delay(HOLD));
-    h.send(SyncCommand::PostSubmessage {
+    h.send(SyncCommand::Request(AccountRequest::PostSubmessage {
         message_id: poll,
         msg_type: "widget".to_owned(),
         content: vote.to_owned(),
-    })?;
+    }))?;
     h.rec
         .wait_until("delay taken", |_| {
             (h.server.pending_faults() == 0).then_some(())
@@ -877,31 +921,32 @@ fn debug_omits_queries_emails_topics_and_widget_text() {
     };
 
     let commands = [
-        SyncCommand::FetchFeed {
+        SyncCommand::Request(AccountRequest::FetchFeed {
             view: view.clone(),
             generation: 1,
             query: GetMessagesQuery::newest(narrow.clone(), 50),
-        },
-        SyncCommand::MarkFlagsForNarrow {
+        }),
+        SyncCommand::Request(AccountRequest::MarkFlagsForNarrow {
+            message_ids: vec![MessageId(7)],
             request: mark_read_request(narrow, 100),
-        },
-        SyncCommand::UpdateUserTopic {
+        }),
+        SyncCommand::Request(AccountRequest::UpdateUserTopic {
             channel_id: ChannelId(CHANNEL),
             topic: topic.to_owned(),
             policy: VisibilityPolicy::Muted,
             previous_policy: VisibilityPolicy::None,
-        },
-        SyncCommand::PostSubmessage {
+        }),
+        SyncCommand::Request(AccountRequest::PostSubmessage {
             message_id: MessageId(42),
             msg_type: "widget".to_owned(),
             content: r#"{"type":"new_option","idx":1,"option":"SECRETOPTION"}"#.to_owned(),
-        },
-        SyncCommand::PostSubmessage {
+        }),
+        SyncCommand::Request(AccountRequest::PostSubmessage {
             message_id: MessageId(43),
             msg_type: "widget".to_owned(),
             content: r#"{"type":"new_task","key":"1,10","task":"SECRETTASK","desc":"SECRETDESC"}"#
                 .to_owned(),
-        },
+        }),
     ];
     let message = MessageDto {
         id: 7,
@@ -921,32 +966,29 @@ fn debug_omits_queries_emails_topics_and_widget_text() {
         avatar_url: None,
     };
     let signals = [
-        SyncSignal::FeedLoaded {
+        SyncSignal::Response(AccountResponse::FeedLoaded {
             view,
             generation: 1,
-            response: GetMessagesResponse {
-                messages: vec![message],
-                found_anchor: false,
-                found_oldest: true,
-                found_newest: true,
-            },
-        },
-        SyncSignal::FlagsUpdated {
+            messages: vec![message],
+            found_oldest: true,
+            found_newest: true,
+        }),
+        SyncSignal::Response(AccountResponse::FlagsUpdated {
             message_ids: vec![MessageId(7)],
             op: FlagOp::Remove,
             flag: "read".to_owned(),
             result: Err("HTTP 400 (BAD_REQUEST)".to_owned()),
-        },
-        SyncSignal::UserTopicUpdated {
+        }),
+        SyncSignal::Response(AccountResponse::TopicVisibilityUpdated {
             channel_id: ChannelId(CHANNEL),
             topic: topic.to_owned(),
             previous_policy: VisibilityPolicy::Followed,
             result: Ok(()),
-        },
-        SyncSignal::SubmessagePosted {
+        }),
+        SyncSignal::Response(AccountResponse::SubmessagePosted {
             message_id: MessageId(42),
             result: Ok(()),
-        },
+        }),
     ];
     let mut texts: Vec<String> = commands.iter().map(|c| format!("{c:?}")).collect();
     texts.extend(signals.iter().map(|s| format!("{s:?}")));
@@ -989,22 +1031,22 @@ async fn rapid_three_toggle_star_reaches_server_in_fifo_order() -> TestResult {
         Fault::Delay(Duration::from_millis(120)),
     );
     for op in [FlagOp::Add, FlagOp::Remove, FlagOp::Add] {
-        h.send(SyncCommand::MarkFlags {
+        h.send(SyncCommand::Request(AccountRequest::MarkFlags {
             message_ids: vec![id],
             op,
             flag: "starred".to_owned(),
-        })?;
+        }))?;
     }
     let mut ops = Vec::new();
     for n in 1..=3 {
         let (_, op) = h
             .wait_nth("FlagsUpdated", n, |s| match s {
-                SyncSignal::FlagsUpdated {
+                SyncSignal::Response(AccountResponse::FlagsUpdated {
                     op,
                     flag,
                     result: Ok(()),
                     ..
-                } if flag == "starred" => Some(*op),
+                }) if flag == "starred" => Some(*op),
                 _ => None,
             })
             .await?;
@@ -1140,13 +1182,19 @@ async fn mark_flags_for_narrow_terminates_on_zero_num_after_stalled_cursor_and_p
     ] {
         mode.store(m, Ordering::SeqCst);
         count.store(0, Ordering::SeqCst);
-        sup.send(SyncCommand::MarkFlagsForNarrow {
+        sup.send(SyncCommand::Request(AccountRequest::MarkFlagsForNarrow {
+            message_ids: Vec::new(),
             request: req(num_after),
-        })?;
+        }))?;
         rec.wait_until(&format!("FlagsUpdated {nth}"), |s| {
             let ok = s
                 .iter()
-                .filter(|sig| matches!(sig, SyncSignal::FlagsUpdated { result: Ok(()), .. }))
+                .filter(|sig| {
+                    matches!(
+                        sig,
+                        SyncSignal::Response(AccountResponse::FlagsUpdated { result: Ok(()), .. })
+                    )
+                })
                 .count();
             (ok >= nth).then_some(())
         })

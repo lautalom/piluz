@@ -90,17 +90,16 @@ fn scan_end(bytes: &[u8], mut at: usize) -> usize {
 
 /// 16x16 test images made with libjpeg-turbo's `cjpeg -quality 75 -sample 1x1 -restart 1B`.
 #[cfg(test)]
-pub(super) mod samples {
+pub(crate) mod samples {
     /// One scan, with stuffed bytes and restart markers in it.
-    pub(in crate::host) const BASELINE: &[u8] =
-        include_bytes!("../../../../fixtures/jpeg/baseline.jpg");
+    pub(crate) const BASELINE: &[u8] = include_bytes!("../../../../fixtures/jpeg/baseline.jpg");
     /// Ten scans with Huffman tables between them.
-    pub(in crate::host) const PROGRESSIVE: &[u8] =
+    pub(crate) const PROGRESSIVE: &[u8] =
         include_bytes!("../../../../fixtures/jpeg/progressive.jpg");
-    pub(in crate::host) const EMPTY_DHT: &[u8] = &[0xff, 0xc4, 0x00, 0x02];
+    pub(crate) const EMPTY_DHT: &[u8] = &[0xff, 0xc4, 0x00, 0x02];
 
     /// `jpeg` with `segment` before every start of scan.
-    pub(in crate::host) fn before_every_scan(jpeg: &[u8], segment: &[u8]) -> Vec<u8> {
+    pub(crate) fn before_every_scan(jpeg: &[u8], segment: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut rest = jpeg;
         while let Some(at) = rest.windows(2).position(|w| w == [0xff, 0xda]) {

@@ -64,7 +64,7 @@ fn m1_against_docker_zulip() {
     login.api_key.replace_text(&api_key);
     let submission = login.submission().expect("form complete");
     login.submitting = true;
-    host.view.pending_login = Some(submission);
+    host.view.push_intent(zui::HostIntent::Login(submission));
 
     // Login, then the Channel list and the fixture Topic.
     let started = Instant::now();
@@ -93,8 +93,7 @@ fn m1_against_docker_zulip() {
 
     // Open the Topic as a click would, and wait for its last page of messages.
     host.view
-        .pending_actions
-        .push(UiAction::OpenConversation(conv.clone()));
+        .push_action(UiAction::OpenConversation(conv.clone()));
     let loaded = poll_until(&mut host, Duration::from_secs(60), |h| {
         h.view.conversation.key.as_ref() == Some(&conv) && h.view.conversation.messages.len() >= 11
     });

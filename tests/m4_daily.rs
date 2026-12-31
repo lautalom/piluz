@@ -181,7 +181,7 @@ fn poll_for(host: &mut AppHost, duration: Duration) {
 }
 
 fn push(host: &mut AppHost, action: UiAction) {
-    host.view.pending_actions.push(action);
+    host.view.push_action(action);
 }
 
 fn account<'a>(host: &'a AppHost, id: &AccountId) -> &'a AccountState {
@@ -214,7 +214,7 @@ fn login(host: &mut AppHost, server: &MockServer, email: &str, api_key: &str) ->
     form.api_key.replace_text(api_key);
     let submission = form.submission().expect("form complete");
     form.submitting = true;
-    host.view.pending_login = Some(submission);
+    host.view.push_intent(zui::HostIntent::Login(submission));
     let ready = poll_until(host, SETUP_TIMEOUT, |h| {
         h.app_state.accounts.len() == before + 1
             && h.app_state.active_account.as_ref().is_some_and(|id| {
@@ -776,10 +776,7 @@ fn auto_mark_read_waits_for_focus_and_the_debounce() {
     assert_eq!(unread_in_topic(&ui.state), off_screen + 1);
 
     // Turned off, focus no longer marks anything.
-    ui.state
-        .view
-        .pending_actions
-        .push(UiAction::SetAutoMarkRead(false));
+    ui.state.view.push_action(UiAction::SetAutoMarkRead(false));
     pump(&mut ui);
     assert!(!account(&ui.state, &id).auto_mark_read);
     ui.window_focus(true);
@@ -794,10 +791,7 @@ fn auto_mark_read_waits_for_focus_and_the_debounce() {
     // Turned back on, the rows on screen are queued during that poll and the timer marks
     // them read.
     while wakes.try_recv().is_ok() {}
-    ui.state
-        .view
-        .pending_actions
-        .push(UiAction::SetAutoMarkRead(true));
+    ui.state.view.push_action(UiAction::SetAutoMarkRead(true));
     pump(&mut ui);
     assert!(
         run_woken_until(&mut ui, &wakes, LIVE_TIMEOUT, |h| unread_in_topic(h)
@@ -822,10 +816,7 @@ fn auto_mark_read_waits_for_focus_and_the_debounce() {
     wait_server_read(&rt, &server, &seen);
 
     // The setting survives a restart.
-    ui.state
-        .view
-        .pending_actions
-        .push(UiAction::SetAutoMarkRead(false));
+    ui.state.view.push_action(UiAction::SetAutoMarkRead(false));
     pump(&mut ui);
     drop(ui);
     let restarted = AppHost::new_offline(data_dir.clone(), Arc::new(MemorySecretStore::new()));
@@ -886,19 +877,13 @@ fn pending_marks_are_dropped_on_blur_toggle_and_account_switch() {
     // Turning auto-mark-read off mid-debounce drops them too.
     ui.window_focus(true);
     pump(&mut ui);
-    ui.state
-        .view
-        .pending_actions
-        .push(UiAction::SetAutoMarkRead(false));
+    ui.state.view.push_action(UiAction::SetAutoMarkRead(false));
     pump_for(&mut ui, PAST_DEBOUNCE);
     assert_eq!(unread(&ui.state, &a), 3, "marked read after turning it off");
 
     // Turn it back on in the background, so nothing is queued.
     ui.window_focus(false);
-    ui.state
-        .view
-        .pending_actions
-        .push(UiAction::SetAutoMarkRead(true));
+    ui.state.view.push_action(UiAction::SetAutoMarkRead(true));
     pump_for(&mut ui, PAST_DEBOUNCE);
     assert!(account(&ui.state, &a).auto_mark_read);
     assert_eq!(unread(&ui.state, &a), 3);
@@ -909,15 +894,13 @@ fn pending_marks_are_dropped_on_blur_toggle_and_account_switch() {
     pump(&mut ui);
     ui.state
         .view
-        .pending_actions
-        .push(UiAction::SelectAccount(b.clone()));
+        .push_action(UiAction::SelectAccount(b.clone()));
     poll_only_for(&mut ui, PAST_DEBOUNCE);
     assert_eq!(ui.state.app_state.active_account, Some(b.clone()));
     assert_eq!(unread(&ui.state, &b), 5, "A's pending marks reached B");
     ui.state
         .view
-        .pending_actions
-        .push(UiAction::SelectAccount(a.clone()));
+        .push_action(UiAction::SelectAccount(a.clone()));
     poll_only_for(&mut ui, PAST_DEBOUNCE);
     assert_eq!(ui.state.app_state.active_account, Some(a.clone()));
     assert_eq!(
@@ -935,14 +918,12 @@ fn pending_marks_are_dropped_on_blur_toggle_and_account_switch() {
         .extend(alpha_seen.iter().copied().map(MessageId));
     ui.state
         .view
-        .pending_actions
-        .push(UiAction::SelectAccount(b.clone()));
+        .push_action(UiAction::SelectAccount(b.clone()));
     poll_only_for(&mut ui, PAST_DEBOUNCE);
     assert_eq!(unread(&ui.state, &b), 5, "A's queued rows were marked in B");
     ui.state
         .view
-        .pending_actions
-        .push(UiAction::SelectAccount(a.clone()));
+        .push_action(UiAction::SelectAccount(a.clone()));
     poll_only_for(&mut ui, PAST_DEBOUNCE);
     assert_eq!(
         unread(&ui.state, &a),
@@ -961,15 +942,13 @@ fn pending_marks_are_dropped_on_blur_toggle_and_account_switch() {
     ui.window_focus(false);
     ui.state
         .view
-        .pending_actions
-        .push(UiAction::SelectAccount(b.clone()));
+        .push_action(UiAction::SelectAccount(b.clone()));
     for _ in 0..3 {
         pump(&mut ui);
     }
     ui.state
         .view
-        .pending_actions
-        .push(UiAction::SelectAccount(a.clone()));
+        .push_action(UiAction::SelectAccount(a.clone()));
     for _ in 0..3 {
         pump(&mut ui);
     }

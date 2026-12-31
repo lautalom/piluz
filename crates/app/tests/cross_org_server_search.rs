@@ -115,7 +115,8 @@ impl Bench {
             login.realm_url.replace_text(server.url().to_string());
             login.email.replace_text(EMAIL);
             login.api_key.replace_text(API_KEY);
-            host.view.pending_login = Some(login.submission().ok_or("incomplete form")?);
+            let submission = login.submission().ok_or("incomplete form")?;
+            host.view.push_intent(zui::HostIntent::Login(submission));
             // The users arrive on the queue that later events use. The sign-in had one before it.
             wait(&mut host, "the sign-in and the users", |h| {
                 let acct = h.app_state.active().filter(|a| !known.contains(&a.id));
@@ -138,7 +139,7 @@ impl Bench {
     }
 
     fn act(&mut self, action: UiAction) {
-        self.host.view.pending_actions.push(action);
+        self.host.view.push_action(action);
         self.host.poll_once();
     }
 

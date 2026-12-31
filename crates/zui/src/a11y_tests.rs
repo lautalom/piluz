@@ -194,7 +194,7 @@ fn login_form_states_pass_the_audit() {
 
     let mut sso_error = PiluzViewState::demo_login_sso();
     sso_error.login.sso_error = Some("The server did not answer.".to_owned());
-    sso_error.login.zulip_scheme_status = Some("Another app still owns zulip:// links.".into());
+    sso_error.shared.zulip_scheme.status = Some("Another app still owns zulip:// links.".into());
     assert_clean("login SSO error", sso_error);
 
     let mut checking = PiluzViewState::demo_login_sso();
@@ -203,8 +203,8 @@ fn login_form_states_pass_the_audit() {
     assert_clean("login SSO checking", checking);
 
     let mut opted_in = PiluzViewState::demo_login_sso();
-    opted_in.login.zulip_scheme_opted_in = true;
-    opted_in.login.zulip_scheme_owned_by_other = false;
+    opted_in.shared.zulip_scheme.opted_in = true;
+    opted_in.shared.zulip_scheme.owned_by_other = false;
     assert_clean("login SSO opted in", opted_in.clone());
 
     let mut waiting = opted_in;
@@ -218,8 +218,7 @@ fn rich_decoded() -> PiluzViewState {
     let mut v = PiluzViewState::demo_rich();
     v.open_spoilers.insert((MessageId(103), 0));
     for url in v.referenced_media_urls() {
-        v.media
-            .insert(url, rune::Pixels::from_rgba(4, 3, vec![200; 4 * 3 * 4]));
+        v.insert_media(url, rune::Pixels::from_rgba(4, 3, vec![200; 4 * 3 * 4]), 0);
     }
     v
 }
@@ -410,7 +409,9 @@ fn daily_view(view: ActiveView) -> PiluzViewState {
 
 fn channel_menu_open() -> PiluzViewState {
     let mut v = PiluzViewState::demo_daily_driver();
-    v.channel_menu = v.sidebar.channels.first().map(|c| c.id);
+    if let Some(id) = v.sidebar.channels.first().map(|c| c.id) {
+        v.open_overlay(crate::ActiveOverlay::ChannelMenu(id));
+    }
     v
 }
 
@@ -423,9 +424,10 @@ fn message_menu_open() -> PiluzViewState {
 
 fn frequency_menu_open() -> PiluzViewState {
     let mut v = PiluzViewState::demo_daily_driver();
-    v.show_settings = true;
-    v.settings_section = SettingsSection::About;
-    v.update_frequency_menu = true;
+    v.open_settings_at(SettingsSection::About);
+    if let Some(settings) = v.settings_overlay_mut() {
+        settings.menu = Some(crate::SettingsMenu::UpdateFrequency);
+    }
     v
 }
 
@@ -433,7 +435,7 @@ fn frequency_menu_open() -> PiluzViewState {
 fn every_section_of_settings_passes_the_audit() {
     for section in SettingsSection::ALL {
         let mut v = PiluzViewState::demo_settings();
-        v.settings_section = section;
+        v.open_settings_at(section);
         assert_clean(section.key(), v);
     }
 }
@@ -472,13 +474,13 @@ fn daily_driver_views_pass_the_audit() {
     assert_clean("Settings update frequency menu", frequency_menu_open());
 
     let mut help = PiluzViewState::demo_daily_driver();
-    help.show_shortcuts_help = true;
+    help.open_shortcuts_help();
     assert_clean("demo_daily_driver shortcuts help", help);
 
     for install in UPDATE_INSTALLS {
         for notes in [true, false] {
             let mut update = PiluzViewState::demo_daily_driver();
-            update.available_update = Some(UpdateNotice {
+            update.shared.available_update = Some(UpdateNotice {
                 version: "0.2.0".to_owned(),
                 notes_url: notes.then(|| "https://piluz.zune.test/notes".to_owned()),
                 install,
@@ -513,7 +515,7 @@ fn failed_fetches(view: Option<ActiveView>) -> PiluzViewState {
             realm_url: realm,
             reason: SignInReason::AuthRejected,
         };
-        v.sign_in_required.insert(account, prompt);
+        v.shared.sign_in_required.insert(account, prompt);
     }
     v
 }
@@ -594,12 +596,12 @@ fn assert_translated_states(locale: &str) {
         ("login SSO", PiluzViewState::demo_login_sso()),
         ("login SSO allowed", {
             let mut v = PiluzViewState::demo_login_sso();
-            v.login.zulip_scheme_opted_in = true;
+            v.shared.zulip_scheme.opted_in = true;
             v
         }),
         ("login SSO waiting", {
             let mut v = PiluzViewState::demo_login_sso();
-            v.login.zulip_scheme_opted_in = true;
+            v.shared.zulip_scheme.opted_in = true;
             v.login.sso_in_progress = Some("GitHub".to_owned());
             v
         }),
@@ -632,8 +634,8 @@ fn assert_translated_states(locale: &str) {
         ),
         ("demo_daily_driver shortcuts help", {
             let mut v = PiluzViewState::demo_daily_driver();
-            v.show_shortcuts_help = true;
-            v.available_update = Some(UpdateNotice {
+            v.open_shortcuts_help();
+            v.shared.available_update = Some(UpdateNotice {
                 version: "0.2.0".to_owned(),
                 notes_url: None,
                 install: UpdateInstall::Manual,
@@ -757,7 +759,7 @@ fn tab_and_shift_tab_walk_the_login_form() {
     assert!(tab_to(&mut rt, "sign-in"));
     press(&mut rt, Key::Text(" ".to_owned()));
     assert!(rt.state.login.error.is_some());
-    assert!(rt.state.pending_login.is_none());
+    assert!(crate::intent::test_support::last_login(&rt.state).is_none());
 
     // Return on the focused Check server button queues the check.
     rt.state.login.realm_url = TextEdit::new("https://chat.example.org");
@@ -765,8 +767,7 @@ fn tab_and_shift_tab_walk_the_login_form() {
     assert!(tab_to(&mut rt, "check-server"));
     press(&mut rt, Key::Enter);
     assert_eq!(
-        rt.state
-            .pending_sso_check
+        crate::intent::test_support::last_sso_check(&rt.state)
             .as_ref()
             .map(|c| c.realm_url.as_str()),
         Some("https://chat.example.org")
@@ -779,17 +780,17 @@ fn keyboard_operates_the_sso_buttons() {
     assert!(tab_to(&mut rt, "zulip-sso-opt-in"), "{}", focused(&rt));
     press(&mut rt, Key::Enter);
     assert_eq!(
-        rt.state.pending_url_scheme_action,
+        crate::intent::test_support::last_url_scheme_action(&rt.state),
         Some(crate::UrlSchemeAction::OptInZulipSso)
     );
-    rt.state.login.zulip_scheme_opted_in = true;
+    rt.state.shared.zulip_scheme.opted_in = true;
     frames(&mut rt, 1);
     assert!(tab_to(&mut rt, "sso-method-3"), "{}", focused(&rt));
     press(&mut rt, Key::Text(" ".to_owned()));
     assert_eq!(rt.state.login.sso_in_progress.as_deref(), Some("SAML SSO"));
     assert!(tab_to(&mut rt, "sso-cancel"), "{}", focused(&rt));
     press(&mut rt, Key::Enter);
-    assert!(rt.state.pending_sso_cancel);
+    assert!(crate::intent::test_support::has_sso_cancel(&rt.state));
     assert!(rt.state.login.sso_in_progress.is_none());
 }
 
@@ -807,10 +808,10 @@ fn keyboard_operates_the_switcher_and_sidebar() {
     press(&mut rt, Key::Down);
     press(&mut rt, Key::Enter);
     assert!(matches!(
-        rt.state.pending_actions.pop(),
+        crate::intent::test_support::drain_ui_actions(&mut rt.state).pop(),
         Some(zmodel::UiAction::SelectAccount(id)) if id.0 == "labs"
     ));
-    assert!(!rt.state.show_org_switcher);
+    assert!(!rt.state.is_org_switcher_open());
     frames(&mut rt, 2);
     assert!(
         focused(&rt).ends_with("org-switcher-trigger"),
@@ -821,7 +822,7 @@ fn keyboard_operates_the_switcher_and_sidebar() {
     assert!(tab_to(&mut rt, "view-inbox"), "{}", focused(&rt));
     press(&mut rt, Key::Text(" ".to_owned()));
     assert_eq!(
-        rt.state.pending_actions.pop(),
+        crate::intent::test_support::drain_ui_actions(&mut rt.state).pop(),
         Some(zmodel::UiAction::OpenView(ActiveView::Inbox {
             selected: None
         }))
@@ -859,7 +860,7 @@ fn keyboard_operates_the_composer_and_message_actions() {
     );
     press(&mut rt, Key::Enter);
     assert_eq!(
-        rt.state.pending_actions.pop(),
+        crate::intent::test_support::drain_ui_actions(&mut rt.state).pop(),
         Some(zmodel::UiAction::ToggleStar(MessageId(107)))
     );
     press(&mut rt, Key::Tab);
@@ -882,7 +883,7 @@ fn keyboard_toggles_a_todo_task() {
     assert!(tab_to(&mut rt, "task-1"), "{}", focused(&rt));
     press(&mut rt, Key::Text(" ".to_owned()));
     assert!(matches!(
-        rt.state.pending_actions.pop(),
+        crate::intent::test_support::drain_ui_actions(&mut rt.state).pop(),
         Some(zmodel::UiAction::TodoToggleTask { .. })
     ));
 }
@@ -912,15 +913,14 @@ fn keyboard_opens_a_message_image() {
     assert_eq!(image.role, "link");
     assert!(image.focusable, "a pressable image is a Tab stop");
     assert!(tab_to(&mut rt, IMAGE), "{}", focused(&rt));
-    assert!(rt.state.pending_open_urls.is_empty());
+    assert!(crate::intent::test_support::open_urls(&rt.state).is_empty());
     press(&mut rt, Key::Enter);
     assert!(
-        rt.state
-            .pending_open_urls
+        crate::intent::test_support::open_urls(&rt.state)
             .iter()
             .any(|u| u.ends_with("/user_uploads/2/ab/screenshot.png")),
         "{:?}",
-        rt.state.pending_open_urls
+        crate::intent::test_support::open_urls(&rt.state)
     );
 }
 

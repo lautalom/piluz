@@ -8,6 +8,7 @@ use crate::forward;
 use crate::i18n::t;
 use crate::icons::REACT;
 use crate::menu::{focus_step, menu_step, menu_text_item};
+use crate::overlay::ActiveOverlay;
 use crate::settings::icon_button;
 use crate::shortcuts::handle_global_chord;
 use crate::state::{HasViewState, MessageRow, PiluzViewState};
@@ -129,17 +130,15 @@ impl PiluzViewState {
     }
 
     pub(crate) fn open_message_menu(&mut self, message: MessageId) {
-        self.emoji_picker = None;
-        self.message_menu = Some(MessageMenuState {
+        self.open_overlay(ActiveOverlay::MessageMenu(MessageMenuState {
             message,
             picks_reminder_time: false,
-        });
-        self.messages_version = self.messages_version.wrapping_add(1);
+        }));
     }
 
     pub(crate) fn drop_message_menu(&mut self) -> Option<MessageId> {
-        let menu = self.message_menu.take()?;
-        self.messages_version = self.messages_version.wrapping_add(1);
+        let menu = self.message_menu()?;
+        self.close_overlay();
         Some(menu.message)
     }
 
@@ -208,7 +207,7 @@ fn menu_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Left => Some(-1),
         _ => menu_step(ev),
     };
-    let (Some(delta), Some(menu)) = (step, v.message_menu) else {
+    let (Some(delta), Some(menu)) = (step, v.message_menu()) else {
         return false;
     };
     let Some(m) = v.own_message(menu.message) else {
@@ -231,10 +230,10 @@ fn press<S: HasViewState>(id: MessageId, key: &'static str) -> impl Fn(&mut S, &
             return;
         };
         if key == REMIND {
-            v.message_menu = Some(MessageMenuState {
+            v.open_overlay(ActiveOverlay::MessageMenu(MessageMenuState {
                 message: id,
                 picks_reminder_time: true,
-            });
+            }));
             tx.focus_when_shown(REMINDER_TIMES[0].0, tx.focus_visible());
             return;
         }
@@ -244,11 +243,11 @@ fn press<S: HasViewState>(id: MessageId, key: &'static str) -> impl Fn(&mut S, &
             FORWARD => forward::open(v, &m, tx),
             MARK_UNREAD => {
                 v.start_new_messages_at(Some(id));
-                v.pending_actions.push(UiAction::MarkUnreadFrom(id));
+                v.push_action(UiAction::MarkUnreadFrom(id));
             }
             COPY_LINK => tx.copy(v.message_link(&m)),
             COPY_TEXT => tx.copy(m.body.plain_text()),
-            TOGGLE_STAR => v.pending_actions.push(UiAction::ToggleStar(id)),
+            TOGGLE_STAR => v.push_action(UiAction::ToggleStar(id)),
             FOLLOW_TOPIC => {
                 let policy = if v.follows_topic(&m.conversation) {
                     VisibilityPolicy::None
@@ -256,7 +255,7 @@ fn press<S: HasViewState>(id: MessageId, key: &'static str) -> impl Fn(&mut S, &
                     VisibilityPolicy::Followed
                 };
                 if let ConversationKey::ChannelTopic { channel_id, topic } = m.conversation {
-                    v.pending_actions.push(UiAction::SetTopicVisibility {
+                    v.push_action(UiAction::SetTopicVisibility {
                         channel_id,
                         topic,
                         policy,
@@ -266,7 +265,7 @@ fn press<S: HasViewState>(id: MessageId, key: &'static str) -> impl Fn(&mut S, &
             _ => {
                 if let Some(emoji) = quick_emoji(key) {
                     let entry = EmojiEntry::Unicode(*emoji);
-                    v.pending_actions.push(UiAction::ToggleReaction {
+                    v.push_action(UiAction::ToggleReaction {
                         message_id: id,
                         emoji_name: entry.name().to_owned(),
                         emoji_code: entry.emoji_code().to_owned(),
@@ -274,7 +273,7 @@ fn press<S: HasViewState>(id: MessageId, key: &'static str) -> impl Fn(&mut S, &
                     });
                 } else if let Some((_, time)) = REMINDER_TIMES.iter().find(|(k, _)| *k == key) {
                     let deliver_at = time.at(v.now_secs(), v.timestamp_tz);
-                    v.pending_actions.push(UiAction::CreateReminder {
+                    v.push_action(UiAction::CreateReminder {
                         message_id: id,
                         deliver_at,
                     });
@@ -355,7 +354,7 @@ fn separator(p: &Palette, before: &str) -> El {
 }
 
 pub(crate) fn message_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
-    let menu = v.message_menu?;
+    let menu = v.message_menu()?;
     let id = menu.message;
     let m = v.own_message(id)?;
     let tr = v.tr();

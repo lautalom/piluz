@@ -567,7 +567,7 @@ fn submit_search<S: HasViewState>(s: &mut S, _tx: &mut Tx) {
     } else {
         v.search_action(query)
     };
-    v.pending_actions.push(action);
+    v.push_action(action);
 }
 
 /// The search field with its clear button. The header sets its width.
@@ -577,7 +577,7 @@ pub(crate) fn search_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El
         action_button(p, "search-clear", "×", t!(tr, "search.clear")).on_press(|s: &mut S| {
             let v = s.view_state_mut();
             v.search.replace_text(String::new());
-            v.pending_actions.push(UiAction::ClearSearch);
+            v.push_action(UiAction::ClearSearch);
         })
     });
     row()
@@ -653,7 +653,7 @@ fn help_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
         _ => false,
     };
     if close {
-        s.view_state_mut().show_shortcuts_help = false;
+        s.view_state_mut().close_overlay();
     }
     close
 }
@@ -720,7 +720,7 @@ pub(crate) fn shortcuts_help<S: HasViewState>(p: &Palette, v: &PiluzViewState) -
                     .wrap(),
             )
     });
-    let close = |s: &mut S| s.view_state_mut().show_shortcuts_help = false;
+    let close = |s: &mut S| s.view_state_mut().close_overlay();
     modal_backdrop("shortcuts-backdrop").child(
         modal_card(
             p,

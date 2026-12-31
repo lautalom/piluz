@@ -9,7 +9,9 @@ use zmodel::AccountId;
 use crate::brand;
 use crate::i18n::t;
 use crate::icons::{CHECK, CHEVRON_DOWN, NEW_WINDOW};
+use crate::intent::HostIntent;
 use crate::menu::{focus_step_from, menu_item, menu_step, menu_text_item};
+use crate::overlay::ActiveOverlay;
 use crate::shortcuts::{
     account_chord, handle_global_chord, is_switcher_chord, modifier_name, select_account,
 };
@@ -33,15 +35,11 @@ fn new_window_key(id: &AccountId) -> String {
 
 /// Opens the switcher over everything else that is open, or closes it.
 pub(crate) fn toggle_org_switcher(v: &mut PiluzViewState, tx: &mut Tx, ring: bool) {
-    if v.show_org_switcher {
+    if v.is_org_switcher_open() {
         close(v, tx);
         return;
     }
-    v.close_dialogs();
-    v.emoji_picker = None;
-    v.show_shortcuts_help = false;
-    v.close_remove_question();
-    v.show_org_switcher = true;
+    v.open_overlay(ActiveOverlay::OrgSwitcher);
     let first = v.organizations.iter().find(|o| o.active);
     let first = first.map_or_else(|| ADD.to_owned(), |o| row_key(&o.account_id));
     tx.scroll_into_view_in("orgs", first.clone());
@@ -50,13 +48,15 @@ pub(crate) fn toggle_org_switcher(v: &mut PiluzViewState, tx: &mut Tx, ring: boo
 
 /// Closes the switcher and hands focus back to the button that opens it.
 fn close(v: &mut PiluzViewState, tx: &mut Tx) {
-    v.show_org_switcher = false;
+    if v.is_org_switcher_open() {
+        v.close_overlay();
+    }
     tx.return_focus(TRIGGER, tx.focus_visible());
 }
 
 /// An Organization's logo once decoded, else its initials.
 fn face(p: &Palette, v: &PiluzViewState, org: &OrgRailItem) -> El {
-    match v.org_icons.get(&org.account_id) {
+    match v.shared.org_icons.get(&org.account_id) {
         Some(pixels) => el()
             .key("icon")
             .size(24.0, 24.0)
@@ -118,7 +118,7 @@ pub(crate) fn switcher_trigger<S: HasViewState>(p: &Palette, v: &PiluzViewState)
         .role("button")
         .label(label)
         .help(help)
-        .expanded(v.show_org_switcher)
+        .expanded(v.is_org_switcher_open())
         .h(36.0)
         .px(4.0)
         .gap(6.0)
@@ -267,7 +267,7 @@ fn new_window_button<S: HasViewState>(p: &Palette, v: &PiluzViewState, id: &Acco
         .on_press(move |s: &mut S, tx: &mut Tx| {
             let v = s.view_state_mut();
             close(v, tx);
-            v.pending_new_window = Some(id.clone());
+            v.push_intent(HostIntent::OpenOrgWindow(id.clone()));
         })
         .child(
             icon(&NEW_WINDOW, 14.0)
@@ -320,7 +320,7 @@ pub(crate) fn org_switcher<S: HasViewState>(
     v: &PiluzViewState,
     sidebar_shown: bool,
 ) -> Option<El> {
-    if !v.show_org_switcher {
+    if !v.is_org_switcher_open() {
         return None;
     }
     let tr = v.tr();
@@ -347,7 +347,7 @@ pub(crate) fn org_switcher<S: HasViewState>(
         menu_text_item(p, REMOVE, &label, label.clone(), p.danger).on_press(
             move |s: &mut S, tx: &mut Tx| {
                 let v = s.view_state_mut();
-                v.show_org_switcher = false;
+                v.close_overlay();
                 v.close_login();
                 // The question is under the sidebar's header, so the sidebar has to show.
                 v.sidebar_before_remove = Some(v.sidebar_open);

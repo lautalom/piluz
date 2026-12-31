@@ -11,7 +11,7 @@ use zapi::{
     SendMessageRequest, ZulipEvent,
 };
 use zmock::{FEATURE_LEVEL_13_5, Fault};
-use zmodel::{AccountId, MessageId, SendFailure, SentLookup};
+use zmodel::{AccountId, AccountRequest, AccountResponse, MessageId, SendFailure, SentLookup};
 use zsync::{SyncCommand, SyncSignal};
 
 const CHANNEL: u64 = 5;
@@ -22,7 +22,7 @@ async fn harness(feature_level: u32) -> Result<MockHarness, Box<dyn Error>> {
 }
 
 fn send(local_id: &str, content: &str) -> SyncCommand {
-    SyncCommand::Send {
+    SyncCommand::Request(AccountRequest::SendMessage {
         request: SendMessageRequest {
             to: MessageDestination::Channel {
                 channel_id: CHANNEL,
@@ -34,7 +34,7 @@ fn send(local_id: &str, content: &str) -> SyncCommand {
             read_by_sender: Some(true),
             idempotency_key: Some(KEY.to_owned()),
         },
-    }
+    })
 }
 
 /// The results for `local_id`, once there are `n`.
@@ -48,10 +48,10 @@ async fn results(
             let found: Vec<_> = s
                 .iter()
                 .filter_map(|sig| match sig {
-                    SyncSignal::SendFinished {
+                    SyncSignal::Response(AccountResponse::SendFinished {
                         local_id: id,
                         result,
-                    } if id == local_id => Some(result.clone()),
+                    }) if id == local_id => Some(result.clone()),
                     _ => None,
                 })
                 .collect();
@@ -176,30 +176,32 @@ async fn a_message_whose_answer_was_lost_can_be_looked_up() -> TestResult {
     h.sup.send(send("local-1", "**did** it arrive?"))?;
     results(&h, "local-1", 1).await?;
 
-    let lookup = |local_id: &str, content: &str| SyncCommand::FindSent {
-        lookup: SentLookup {
-            local_id: local_id.to_owned(),
-            query: GetMessagesQuery {
-                apply_markdown: false,
-                ..GetMessagesQuery::newest(
-                    vec![NarrowTerm::channel(CHANNEL), NarrowTerm::topic("outbox")],
-                    50,
-                )
+    let lookup = |local_id: &str, content: &str| {
+        SyncCommand::Request(AccountRequest::FindSent {
+            lookup: SentLookup {
+                local_id: local_id.to_owned(),
+                query: GetMessagesQuery {
+                    apply_markdown: false,
+                    ..GetMessagesQuery::newest(
+                        vec![NarrowTerm::channel(CHANNEL), NarrowTerm::topic("outbox")],
+                        50,
+                    )
+                },
+                content: content.to_owned(),
+                after_id: Some(MessageId(before)),
+                sent_at: 0,
             },
-            content: content.to_owned(),
-            after_id: Some(MessageId(before)),
-            sent_at: 0,
-        },
+        })
     };
     h.sup.send(lookup("local-1", "**did** it arrive?"))?;
     h.sup.send(lookup("local-2", "something else"))?;
     let found = |local_id: &'static str| {
         h.rec.wait_until("SentLookedUp", move |s| {
             s.iter().find_map(|sig| match sig {
-                SyncSignal::SentLookedUp {
+                SyncSignal::Response(AccountResponse::SentLookedUp {
                     local_id: id,
                     result,
-                } if id == local_id => Some(result.clone()),
+                }) if id == local_id => Some(result.clone()),
                 _ => None,
             })
         })

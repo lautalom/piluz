@@ -15,6 +15,7 @@ use crate::dm_inbox::person_name;
 use crate::fold::SearchQuery;
 use crate::i18n::{Tr, t};
 use crate::icons::CHECK;
+use crate::overlay::ActiveOverlay;
 use crate::shortcuts::layer_key;
 use crate::state::{HasViewState, PiluzViewState, label_with_id};
 use crate::theme::{BODY, Palette, SMALL};
@@ -145,7 +146,7 @@ pub(crate) fn picker_names(
 /// does not press the row again.
 fn toggle<S: HasViewState>(id: UserId) -> impl Fn(&mut S, &mut Tx) + 'static {
     move |s: &mut S, tx: &mut Tx| {
-        let Some(picker) = s.view_state_mut().dm_picker.as_mut() else {
+        let Some(picker) = s.view_state_mut().dm_picker_mut() else {
             return;
         };
         match picker.selected.iter().position(|&u| u == id) {
@@ -168,14 +169,14 @@ fn open_with(v: &mut PiluzViewState, targets: Vec<UserId>, tx: &mut Tx) {
         return;
     }
     let key = ConversationKey::direct_message(targets.into_iter().chain(v.current_user));
-    v.dm_picker = None;
+    v.close_overlay();
     go_to_conversation(v, key);
     tx.focus_when_shown_in("composer", "body", false);
 }
 
 fn start<S: HasViewState>(s: &mut S, tx: &mut Tx) {
     let v = s.view_state_mut();
-    let targets = v.dm_picker.as_ref().map(|picker| picker.selected.clone());
+    let targets = v.dm_picker().map(|picker| picker.selected.clone());
     open_with(v, targets.unwrap_or_default(), tx);
 }
 
@@ -183,7 +184,7 @@ fn start<S: HasViewState>(s: &mut S, tx: &mut Tx) {
 /// nobody is selected.
 fn submit<S: HasViewState>(s: &mut S, tx: &mut Tx) {
     let v = s.view_state_mut();
-    let Some(picker) = v.dm_picker.as_ref() else {
+    let Some(picker) = v.dm_picker() else {
         return;
     };
     let targets = if picker.selected.is_empty() {
@@ -200,8 +201,7 @@ fn submit<S: HasViewState>(s: &mut S, tx: &mut Tx) {
 /// Opens the picker with its search field focused.
 pub(crate) fn open_picker<S: HasViewState>(s: &mut S, tx: &mut Tx) {
     let v = s.view_state_mut();
-    v.emoji_picker = None;
-    v.dm_picker = Some(DmPickerState::new());
+    v.open_overlay(ActiveOverlay::DmPicker(DmPickerState::new()));
     tx.focus_when_shown(SEARCH, false);
 }
 
@@ -278,12 +278,12 @@ fn person<S: HasViewState>(p: &Palette, id: UserId, name: &PickerName, selected:
 
 /// The open picker over the window, or nothing.
 pub(crate) fn dm_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
-    let picker = v.dm_picker.as_ref()?;
+    let picker = v.dm_picker()?;
     let tr = v.tr();
     let names = picker_names(tr, &v.active_users, v.current_user);
     let nobody = PickerName::default();
     let name = |id: UserId| names.get(&id).unwrap_or(&nobody);
-    let close = |s: &mut S| s.view_state_mut().dm_picker = None;
+    let close = |s: &mut S| s.view_state_mut().close_overlay();
     let chips = (!picker.selected.is_empty()).then(|| {
         row()
             .key("dm-picker-selected")
@@ -331,8 +331,7 @@ pub(crate) fn dm_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Opt
     let search = modal_search_input(p, &picker.search, SEARCH, t!(tr, "dm_picker.search"))
         .on_edit_opt(|s: &mut S| {
             s.view_state_mut()
-                .dm_picker
-                .as_mut()
+                .dm_picker_mut()
                 .map(|picker| &mut picker.search)
         })
         .on_submit(submit::<S>);

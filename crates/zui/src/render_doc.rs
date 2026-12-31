@@ -13,6 +13,7 @@ use zrender::{Block, CodeSpan, Inline};
 
 use crate::i18n::{Tr, t};
 use crate::inline_math::{DIALECT, MathLine};
+use crate::intent::HostIntent;
 use crate::state::{HasViewState, MediaPlaceholder, MessageRow, PiluzViewState};
 use crate::theme::{BODY, HEADING, IMAGE_MAX, MONO, MONO_SMALL, Palette, SMALL};
 
@@ -205,7 +206,7 @@ impl<'a> RichText<'a> {
     }
 
     fn media(&self, src: &str) -> Option<&'a Pixels> {
-        self.view.media.get(src).filter(|_| !self.foreign)
+        self.view.media.pixels(src).filter(|_| !self.foreign)
     }
 
     fn inlines(&mut self, inlines: &[Inline], style: RunStyle) {
@@ -521,7 +522,8 @@ fn is_web_url(url: &str) -> bool {
 /// Organization, so one from another Organization's row (`foreign`) is refused.
 fn queue_url<S: HasViewState>(s: &mut S, url: &str, foreign: bool) {
     if !foreign || is_web_url(url) {
-        s.view_state_mut().pending_open_urls.push(url.to_owned());
+        s.view_state_mut()
+            .push_intent(HostIntent::OpenUrl(url.to_owned()));
     }
 }
 
@@ -551,7 +553,10 @@ impl<'a> DocCx<'a> {
     }
 
     fn media(&self, src: &str) -> Option<&'a Pixels> {
-        self.view.media.get(src).filter(|_| self.foreign.is_none())
+        self.view
+            .media
+            .pixels(src)
+            .filter(|_| self.foreign.is_none())
     }
 
     fn rich<S: HasViewState>(&self, inlines: &[Inline], font: TextStyle, color: Color) -> El {
@@ -925,14 +930,14 @@ impl<'a> DocCx<'a> {
             }
             None => {
                 // The sizes are those of the active Organization's images, like the pixels.
-                let known = || self.view.media_dimensions.get(src).copied();
+                let known = || self.view.media.dimensions(src);
                 let dimensions = dimensions.or_else(|| known().filter(|_| self.foreign.is_none()));
                 let (w, h) = dimensions.map_or(UNKNOWN_IMAGE, |(w, h)| {
                     fit_within(w as f32, h as f32, IMAGE_MAX)
                 });
                 // Nothing loads another Organization's images here, whatever the active one says
                 // about the same URL. Pressing the box opens them in the browser.
-                let reason = match self.view.media_placeholders.get(src) {
+                let reason = match self.view.media.placeholder(src) {
                     _ if self.foreign.is_some() => Some(t!(self.tr, "doc.foreign_image")),
                     _ if placeholder => None,
                     Some(MediaPlaceholder::External) => Some(t!(self.tr, "doc.external_image")),

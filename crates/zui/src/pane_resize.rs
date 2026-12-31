@@ -6,6 +6,7 @@
 use rune::{Cursor, Drag, El, Orientation, Phase, Transition, el};
 
 use crate::i18n::t;
+use crate::intent::HostIntent;
 use crate::settings::SettingsChange;
 use crate::state::{HasViewState, PiluzViewState};
 use crate::theme::{
@@ -56,25 +57,39 @@ impl PiluzViewState {
     /// How wide the sidebar is beside the main pane, its divider included. The width the user chose
     /// is kept when the window has no room for it, and comes back with the room.
     pub(crate) fn sidebar_width_in(&self, window_width: f32) -> f32 {
-        let chosen = self.sidebar_width.map_or(SIDEBAR_WIDTH, f32::from);
+        let chosen = self
+            .shared
+            .prefs
+            .sidebar_width
+            .map_or(SIDEBAR_WIDTH, f32::from);
         clamp(chosen, sidebar_max(window_width))
     }
 
     /// How wide the Inbox's list is beside the open Direct Message, its divider included.
     pub(crate) fn dm_list_width_in(&self, main_width: f32) -> f32 {
-        let chosen = self.dm_list_width.map_or(DM_LIST_WIDTH, f32::from);
+        let chosen = self
+            .shared
+            .prefs
+            .dm_list_width
+            .map_or(DM_LIST_WIDTH, f32::from);
         clamp(chosen, dm_list_max(main_width))
     }
 
     /// Gives `pane` the width the user chose, or its default with `None`. `app` saves it.
     fn set_pane_width(&mut self, pane: Pane, width: Option<u16>) {
         let (kept, change) = match pane {
-            Pane::Sidebar => (&mut self.sidebar_width, SettingsChange::SidebarWidth(width)),
-            Pane::DmList => (&mut self.dm_list_width, SettingsChange::DmListWidth(width)),
+            Pane::Sidebar => (
+                &mut self.shared.prefs.sidebar_width,
+                SettingsChange::SidebarWidth(width),
+            ),
+            Pane::DmList => (
+                &mut self.shared.prefs.dm_list_width,
+                SettingsChange::DmListWidth(width),
+            ),
         };
         if *kept != width {
             *kept = width;
-            self.pending_settings.push(change);
+            self.push_intent(HostIntent::Settings(change));
         }
     }
 }

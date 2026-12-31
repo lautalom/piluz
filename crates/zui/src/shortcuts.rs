@@ -203,7 +203,11 @@ fn font_size_chord(v: &PiluzViewState, ev: &KeyEvent) -> Option<u16> {
     if ev.mods.alt {
         return None;
     }
-    let current = v.font_size_percent.unwrap_or(FONT_SIZE_DEFAULT);
+    let current = v
+        .shared
+        .prefs
+        .font_size_percent
+        .unwrap_or(FONT_SIZE_DEFAULT);
     if ev.is_command('=') || ev.is_command('+') {
         Some(current.saturating_add(FONT_SIZE_STEP))
     } else if ev.is_command('-') {
@@ -234,7 +238,7 @@ pub(crate) fn select_account(v: &mut PiluzViewState, index: usize) -> bool {
     v.close_login();
     v.close_dialogs();
     v.close_remove_question();
-    v.pending_actions.push(UiAction::SelectAccount(id));
+    v.push_action(UiAction::SelectAccount(id));
     true
 }
 
@@ -247,26 +251,14 @@ pub(crate) fn select_account(v: &mut PiluzViewState, index: usize) -> bool {
 /// or unfocused when already empty). Returns false when none of those is open, so Escape keeps its
 /// default meaning.
 fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
-    if v.show_shortcuts_help {
-        v.show_shortcuts_help = false;
-        return true;
-    }
-    if v.show_settings {
-        v.close_settings();
-        return true;
-    }
-    if v.channel_browser.is_some() {
+    if v.channel_browser().is_some() {
         if !cancel_leave(v, tx) {
-            v.channel_browser = None;
+            v.close_overlay();
         }
         return true;
     }
-    if v.dm_picker.is_some() {
-        v.dm_picker = None;
-        return true;
-    }
-    if v.forward.is_some() {
-        v.forward = None;
+    if v.overlay.is_some() {
+        v.close_overlay();
         return true;
     }
     if v.login.open {
@@ -299,7 +291,7 @@ fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
         return true;
     }
     if v.edit_box_shown() && (tx.focus_within(EDIT_INPUT) || !tx.text_focused()) {
-        v.pending_actions.push(UiAction::CancelEditMessage);
+        v.push_action(UiAction::CancelEditMessage);
         return true;
     }
     let in_inbox = matches!(v.active_view, Some(ActiveView::Inbox { .. }));
@@ -322,7 +314,7 @@ fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
     if !v.search.text.is_empty() || in_search {
         v.search.replace_text(String::new());
         if in_search {
-            v.pending_actions.push(UiAction::ClearSearch);
+            v.push_action(UiAction::ClearSearch);
         }
         return true;
     }
@@ -412,7 +404,7 @@ fn edit_last_message(v: &mut PiluzViewState, ev: &KeyEvent, tx: &mut Tx) -> bool
 }
 
 pub(crate) fn begin_edit(v: &mut PiluzViewState, id: MessageId, tx: &mut Tx) {
-    v.pending_actions.push(UiAction::BeginEditMessage(id));
+    v.push_action(UiAction::BeginEditMessage(id));
     // Any key pressed while the text loads drops this request, so `app` asks again when
     // `take_focus_edit_input` says the box has opened.
     tx.focus_when_shown(EDIT_INPUT, false);
@@ -450,7 +442,7 @@ fn act_on_selected_message(v: &mut PiluzViewState, key: &str, tx: &mut Tx) -> bo
     };
     let (id, is_mine) = (m.id, m.is_mine);
     match key {
-        "s" => v.pending_actions.push(UiAction::ToggleStar(id)),
+        "s" => v.push_action(UiAction::ToggleStar(id)),
         "e" if is_mine => begin_edit(v, id, tx),
         "+" => react_to(v, id, tx),
         ">" if v.quote_message(id) => focus_body(tx),
@@ -499,10 +491,10 @@ pub(crate) fn layer_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) 
     }
     // An open edit box turns them off wherever focus is: it takes focus only once its text has
     // loaded, and it is read-only while a save is in flight, when `Tx::text_focused` is false.
-    let in_dialog = v.dm_picker.is_some()
-        || v.forward.is_some()
-        || v.channel_browser.is_some()
-        || v.show_settings;
+    let in_dialog = v
+        .overlay
+        .as_ref()
+        .is_some_and(crate::overlay::ActiveOverlay::blocks_single_key_shortcuts);
     if tx.text_focused() || v.login.open || in_dialog || v.edit_box_shown() {
         return false;
     }
@@ -542,9 +534,9 @@ fn single_key(v: &mut PiluzViewState, key: &str, shift: bool, tx: &mut Tx) -> bo
             let Some(action) = topic_mute_action(v) else {
                 return false;
             };
-            v.pending_actions.push(action);
+            v.push_action(action);
         }
-        "?" => v.show_shortcuts_help = !v.show_shortcuts_help,
+        "?" => v.toggle_shortcuts_help(),
         "o" => toggle_org_switcher(v, tx, true),
         _ => return false,
     }
@@ -557,7 +549,7 @@ pub(crate) fn open_view(v: &mut PiluzViewState, view: ActiveView) {
         v.leave_new_topic();
     }
     v.leave_sidebar();
-    v.pending_actions.push(UiAction::OpenView(view));
+    v.push_action(UiAction::OpenView(view));
 }
 
 /// Focuses the search over the Inbox's list, going back to the list if the open Direct Message
@@ -595,7 +587,7 @@ fn reply(v: &mut PiluzViewState, tx: &mut Tx) {
             .and_then(|i| v.conversation.messages.get(i))
     {
         let open = m.open_action();
-        v.pending_actions.push(open);
+        v.push_action(open);
         return;
     }
     if covered {

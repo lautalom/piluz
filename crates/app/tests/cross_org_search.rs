@@ -83,7 +83,7 @@ fn orgs(of: &[(&str, Vec<StoredMessage>)]) -> Orgs {
 }
 
 fn act(host: &mut AppHost, action: UiAction) {
-    host.view.pending_actions.push(action);
+    host.view.push_action(action);
     host.poll_once();
 }
 
@@ -327,13 +327,13 @@ fn an_organization_whose_cache_is_damaged_is_named() {
 fn a_result_of_an_organization_removed_in_the_same_turn_opens_nothing() {
     let mut o = two_orgs();
     search(&mut o.host);
-    o.host.view.pending_actions = vec![
-        UiAction::RemoveAccount(id("bravo")),
-        UiAction::OpenCrossOrgConversation {
-            account: id("bravo"),
-            conversation: topic("plans"),
-        },
-    ];
+    o.host
+        .view
+        .push_action(UiAction::RemoveAccount(id("bravo")));
+    o.host.view.push_action(UiAction::OpenCrossOrgConversation {
+        account: id("bravo"),
+        conversation: topic("plans"),
+    });
     o.host.poll_once();
     assert_eq!(o.host.app_state.active_account, Some(id("alpha")));
     let alpha = o.host.app_state.active().expect("alpha");

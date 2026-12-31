@@ -225,7 +225,10 @@ fn a_short_window_scrolls_the_login_card_to_the_sign_in_button() {
         "abcdEFGH1234ijklMNOP5678qrstUVWX"
     );
     tap(&mut rt, "sign-in");
-    assert!(rt.state.pending_login.is_some(), "Sign in submits the form");
+    assert!(
+        crate::intent::test_support::last_login(&rt.state).is_some(),
+        "Sign in submits the form"
+    );
 }
 
 /// Whether `inner` lies within `outer`, to half a point.
@@ -427,7 +430,7 @@ fn tiled_with_failures(locale: &str) -> PiluzViewState {
         realm_url: realm,
         reason: SignInReason::AuthRejected,
     };
-    v.sign_in_required.insert(account, prompt);
+    v.shared.sign_in_required.insert(account, prompt);
     v
 }
 
@@ -491,7 +494,7 @@ fn reconnecting_feed_fits(rt: &mut Runtime<PiluzViewState>, locale: &str) {
         attempt: 7,
     };
     v.status.total_unread = 128;
-    v.available_update = Some(UpdateNotice {
+    v.shared.available_update = Some(UpdateNotice {
         version: "10.20.30".to_owned(),
         notes_url: None,
         install: UpdateInstall::Manual,
@@ -581,7 +584,7 @@ fn assert_update_fits(
     let locale = base.effective_locale();
     let what = format!("{size:?} {locale} {install:?} notes {notes}");
     let mut v = base.clone();
-    v.available_update = Some(UpdateNotice {
+    v.shared.available_update = Some(UpdateNotice {
         version: "10.20.30".to_owned(),
         notes_url: notes.then(|| "https://piluz.zune.test/notes".to_owned()),
         install,
@@ -691,8 +694,10 @@ fn the_sidebar_takes_turns_with_the_conversation_in_a_tiled_window() {
     rt.click("toggle-sidebar");
     rt.click("view-unread");
     assert_eq!(
-        rt.state.pending_actions.last(),
-        Some(&UiAction::OpenView(ActiveView::Unread))
+        crate::intent::test_support::ui_actions(&rt.state)
+            .last()
+            .cloned(),
+        Some(UiAction::OpenView(ActiveView::Unread))
     );
     assert!(rt.find("panes/sidebar").is_none());
 
@@ -712,7 +717,7 @@ fn the_shortcuts_help_scrolls_inside_short_and_tiled_windows_in_every_locale() {
         let mut rt = sized(busy_header("en"), size);
         for locale in translated_and_english_locales() {
             let mut v = busy_header(locale);
-            v.show_shortcuts_help = true;
+            v.open_shortcuts_help();
             show(&mut rt, v);
             let what = format!("{size:?} {locale}");
             let card = element(&rt, "shortcuts-help").rect;
@@ -760,7 +765,7 @@ fn a_delete_question_fits_in_a_tiled_window_in_every_locale() {
             press(&mut rt, Key::Escape);
             assert_eq!(rt.state.confirm_delete, None, "{locale}");
         }
-        assert!(rt.state.pending_actions.is_empty());
+        assert!(crate::intent::test_support::ui_actions(&rt.state).is_empty());
     }
 }
 
@@ -1025,7 +1030,7 @@ fn many_organizations_scroll_in_the_switcher_and_leave_its_actions_in_the_window
     assert_audit_clean(&rt, "switcher");
     tap(&mut rt, last);
     assert!(matches!(
-        rt.state.pending_actions.last(),
+        crate::intent::test_support::ui_actions(&rt.state).last().cloned(),
         Some(UiAction::SelectAccount(id)) if id.0 == "extra-16"
     ));
 }
@@ -1121,18 +1126,27 @@ fn escape_closes_a_covering_sidebar_and_keeps_the_edit_behind_it() {
     press(&mut rt, Key::Escape);
     settle(&mut rt);
     assert_eq!(panes(&rt), (false, true));
-    assert!(rt.state.pending_actions.is_empty(), "the edit is kept");
+    assert!(
+        crate::intent::test_support::ui_actions(&rt.state).is_empty(),
+        "the edit is kept"
+    );
     assert_eq!(rt.state.edit_box.text.text, "a rewrite");
     // On screen again, it is what Escape cancels.
     press(&mut rt, Key::Escape);
-    assert_eq!(rt.state.pending_actions, [UiAction::CancelEditMessage]);
+    assert_eq!(
+        crate::intent::test_support::ui_actions(&rt.state),
+        [UiAction::CancelEditMessage]
+    );
 
     // Beside the Conversation the sidebar covers nothing, however it got there.
     let mut rt = edit_under_the_sidebar();
     resize(&mut rt, SHORT);
     assert_eq!(panes(&rt), (true, true));
     press(&mut rt, Key::Escape);
-    assert_eq!(rt.state.pending_actions, [UiAction::CancelEditMessage]);
+    assert_eq!(
+        crate::intent::test_support::ui_actions(&rt.state),
+        [UiAction::CancelEditMessage]
+    );
 }
 
 #[test]
@@ -1165,7 +1179,9 @@ fn search_and_reply_keys_leave_a_covering_sidebar() {
     settle(&mut rt);
     assert_eq!(panes(&rt), (false, true));
     assert!(matches!(
-        rt.state.pending_actions.last(),
+        crate::intent::test_support::ui_actions(&rt.state)
+            .last()
+            .cloned(),
         Some(UiAction::OpenConversation(_))
     ));
 }

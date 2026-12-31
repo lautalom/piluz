@@ -8,8 +8,8 @@ mod common;
 use common::BaseClient;
 use serde_json::{Value, json};
 use zmodel::{
-    AccountId, ChannelId, ChannelSummary, ConnectionState, Effect, ModelInput, SidebarChange,
-    UiAction, custom_realm_icon,
+    AccountId, AccountRequest, AccountResponse, ChannelId, ChannelSummary, ConnectionState, Effect,
+    ModelInput, SidebarChange, UiAction, custom_realm_icon,
 };
 
 /// Subscribed.
@@ -100,11 +100,13 @@ impl Client {
     }
 
     fn mute_finished(&mut self, previous_muted: bool, result: Result<(), String>) -> Vec<Effect> {
-        self.run(ModelInput::ChannelMuteUpdated {
+        self.run(ModelInput::Response {
             account: id(),
-            channel_id: GENERAL,
-            previous_muted,
-            result,
+            response: AccountResponse::ChannelMuteUpdated {
+                channel_id: GENERAL,
+                previous_muted,
+                result,
+            },
         })
     }
 }
@@ -255,11 +257,13 @@ fn muting_a_channel_shows_at_once_and_is_undone_when_refused() {
     assert!(client.muted(GENERAL));
     assert_eq!(saved(&fx), [true]);
     assert!(
-        fx.contains(&Effect::SetChannelMuted {
+        fx.contains(&Effect::Request {
             account: id(),
-            channel_id: GENERAL,
-            muted: true,
-            previous_muted: false,
+            request: AccountRequest::SetChannelMuted {
+                channel_id: GENERAL,
+                muted: true,
+                previous_muted: false,
+            },
         }),
         "{fx:?}"
     );
@@ -356,20 +360,24 @@ fn subscribing_and_leaving_name_the_channel_and_wait_for_the_event() {
     let fx = client.act(UiAction::SubscribeChannel(DESIGN));
     assert_eq!(
         fx,
-        [Effect::SubscribeChannel {
+        [Effect::Request {
             account: id(),
-            channel_id: DESIGN,
-            name: "design".to_owned(),
+            request: AccountRequest::SubscribeChannel {
+                channel_id: DESIGN,
+                name: "design".to_owned(),
+            },
         }]
     );
     assert!(!client.channel(DESIGN).subscribed);
     let fx = client.act(UiAction::UnsubscribeChannel(GENERAL));
     assert_eq!(
         fx,
-        [Effect::UnsubscribeChannel {
+        [Effect::Request {
             account: id(),
-            channel_id: GENERAL,
-            name: "general".to_owned(),
+            request: AccountRequest::UnsubscribeChannel {
+                channel_id: GENERAL,
+                name: "general".to_owned(),
+            },
         }]
     );
     assert!(client.channel(GENERAL).subscribed);
@@ -387,11 +395,13 @@ fn a_failed_subscription_change_is_reported() {
     for subscribed in [true, false] {
         let mut finish = |result| {
             client.act(UiAction::DismissWriteError);
-            client.run(ModelInput::ChannelSubscriptionFinished {
+            client.run(ModelInput::Response {
                 account: id(),
-                channel_id: DESIGN,
-                subscribed,
-                result,
+                response: AccountResponse::ChannelSubscriptionFinished {
+                    channel_id: DESIGN,
+                    subscribed,
+                    result,
+                },
             });
             client.acct().write_error.clone()
         };
@@ -430,7 +440,19 @@ fn rapid_three_toggle_channel_mute_and_idempotent_topic_policy() {
         topic: "News".to_owned(),
         policy: zmodel::VisibilityPolicy::Muted,
     });
-    assert_eq!(first.len(), 1);
+    assert!(matches!(
+        first.as_slice(),
+        [
+            Effect::PersistSidebarChange {
+                change: zmodel::SidebarChange::SetTopicPolicy { .. },
+                ..
+            },
+            Effect::Request {
+                request: AccountRequest::UpdateUserTopic { .. },
+                ..
+            }
+        ]
+    ));
     let second = client.act(UiAction::SetTopicVisibility {
         channel_id: GENERAL,
         topic: "news".to_owned(),

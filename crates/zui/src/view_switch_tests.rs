@@ -45,7 +45,7 @@ impl Window {
 
     fn faults_after_actions(&mut self) -> Vec<String> {
         let mut faults = blended(&self.rt);
-        for action in std::mem::take(&mut self.rt.state.pending_actions) {
+        for action in crate::intent::test_support::drain_ui_actions(&mut self.rt.state) {
             reduce(&mut self.app, ModelInput::Ui(action));
         }
         for acct in &mut self.app.accounts {
