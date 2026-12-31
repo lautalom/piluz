@@ -991,10 +991,17 @@ fn banners<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
 /// the Conversation pane, so it shows in the read-only views too.
 pub(crate) fn write_error_banner<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
     let tr = v.tr();
+    let failed;
     let reason = match v.composer.write_error.as_ref()? {
         WriteError::Delete(DeleteError::Gone) => t!(tr, "message.delete_gone"),
         WriteError::Delete(DeleteError::TooLate) => t!(tr, "message.delete_too_late"),
         WriteError::Delete(DeleteError::NotAllowed) => t!(tr, "message.delete_not_allowed"),
+        WriteError::Delete(DeleteError::Archived) => t!(tr, "message.delete_archived"),
+        WriteError::Delete(DeleteError::Unexplained) => t!(tr, "message.delete_unexplained"),
+        WriteError::DeleteFailed(error) => {
+            failed = t!(tr, "message.delete_failed", error = error);
+            &failed
+        }
         WriteError::Other(text) => text,
     };
     let dismiss = t!(tr, "composer.dismiss");

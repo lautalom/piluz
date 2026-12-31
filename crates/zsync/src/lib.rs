@@ -34,8 +34,8 @@ use zapi::{
     UpdatePresenceResponse, ZulipClient, ZulipEvent, ZulipEventEnvelope,
 };
 use zmodel::{
-    AccountId, AccountRequest, AccountResponse, AvatarError, DeleteFailure, DraftKey, MessageId,
-    SendFailure, TopicSummary, history_before_id,
+    AccountId, AccountRequest, AccountResponse, AvatarError, ChannelId, DeleteFailure, DraftKey,
+    MessageId, SendFailure, TopicSummary, UserId, history_before_id,
 };
 
 pub use zmodel::{AccountRequest as SyncRequest, AccountResponse as SyncResponse, ConnectionState};
@@ -1160,11 +1160,16 @@ async fn delete_failure(client: &ZulipClient, message_id: u64, err: ApiError) ->
         return DeleteFailure::Request(safe_write_error(&err));
     }
     match client.get_raw_message(message_id).await {
-        Ok(found) => DeleteFailure::Refused {
-            sent_at: found.message.and_then(|m| m.timestamp),
-        },
+        Ok(found) => {
+            let message = found.message.unwrap_or_default();
+            DeleteFailure::Refused {
+                sent_at: message.timestamp,
+                sender: message.sender_id.map(UserId),
+                channel: message.stream_id.map(ChannelId),
+            }
+        }
         Err(lookup) if is_message_refusal(&lookup) => DeleteFailure::Gone,
-        Err(_) => DeleteFailure::Request(safe_write_error(&err)),
+        Err(_) => DeleteFailure::Unexplained,
     }
 }
 

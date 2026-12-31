@@ -372,13 +372,43 @@ async fn a_failed_delete_tells_a_refusal_from_a_missing_message() -> TestResult 
             .await?;
         if refused {
             assert!(
-                matches!(result, Err(DeleteFailure::Refused { sent_at: Some(_) })),
+                matches!(
+                    result,
+                    Err(DeleteFailure::Refused {
+                        sent_at: Some(_),
+                        sender: Some(_),
+                        channel: Some(_),
+                    })
+                ),
                 "{result:?}"
             );
         } else {
             assert_eq!(result, Err(DeleteFailure::Gone));
         }
     }
+    h.finish().await
+}
+
+#[tokio::test]
+async fn a_refusal_that_cannot_be_looked_up_is_unexplained() -> TestResult {
+    let h = Harness::connected().await?;
+    let id = h.send_message("l1", "stays").await?;
+    h.server
+        .push_fault_for_method("DELETE", "/api/v1/messages", Fault::BadRequest);
+    h.server
+        .push_fault_for_method("GET", "/api/v1/messages/", Fault::Status(500));
+    h.send(SyncCommand::Request(AccountRequest::DeleteMessage {
+        message_id: id,
+    }))?;
+    let result = h
+        .wait_for("DeleteMessageFinished", |s| match s {
+            SyncSignal::Response(AccountResponse::DeleteMessageFinished { result, .. }) => {
+                Some(result.clone())
+            }
+            _ => None,
+        })
+        .await?;
+    assert_eq!(result, Err(DeleteFailure::Unexplained));
     h.finish().await
 }
 
