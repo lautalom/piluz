@@ -1116,6 +1116,12 @@ pub struct RawMessageResponse {
     pub raw_content: String,
 }
 
+/// `GET /api/v1/messages/{message_id}`, limited to the message object.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SingleMessageResponse {
+    pub message: MessageDto,
+}
+
 impl fmt::Debug for RawMessageResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RawMessageResponse")

@@ -434,6 +434,67 @@ mod tests {
         Ok(())
     }
 
+    /// Gives the Account `b` of `host` the Channel of "plans", and clicks a link to its message
+    /// 40 in the window whose turn it is.
+    fn click_link_to_40(host: &mut AppHost) {
+        for acct in &mut host.app_state.accounts {
+            acct.channels.insert(
+                ChannelId(5),
+                zmodel::ChannelSummary {
+                    id: ChannelId(5),
+                    name: "general".to_owned(),
+                    subscribed: true,
+                    muted: false,
+                    pinned: false,
+                    color: None,
+                    description: String::new(),
+                    invite_only: false,
+                },
+            );
+        }
+        let link = "https://b.zune.test/#narrow/channel/5-general/topic/plans/near/40";
+        host.view
+            .push_intent(zui::HostIntent::OpenUrl(link.to_owned()));
+    }
+
+    #[test]
+    fn an_offline_link_shows_the_cached_message() -> TestResult {
+        let data = two_accounts()?;
+        let mut host = host(data.path());
+        act(&mut host, UiAction::SelectAccount(id("b")));
+        click_link_to_40(&mut host);
+        host.poll_once();
+        assert_eq!(host.view.selected_message(), Some(MessageId(40)));
+        let last = host.view.conversation.messages.last().map(|m| m.id);
+        assert_eq!(last, Some(MessageId(40)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_link_in_another_window_stays_in_that_window() -> TestResult {
+        let data = two_accounts()?;
+        save(
+            data.path(),
+            SavedPlace {
+                account: id("a"),
+                view: Some(SavedView::Conversation(topic("plans"))),
+                top_message: Some(MessageId(1000)),
+                selected_message: None,
+            },
+        )?;
+        let mut host = host(data.path());
+        assert!(host.restore.is_some());
+        host.request_window(&id("b"));
+        host.poll_once();
+        let key = crate::window_key(&id("b"));
+        host.in_window(Some(&key), click_link_to_40);
+        host.poll_once();
+        let selected = host.in_window(Some(&key), |h| h.view.selected_message());
+        assert_eq!(selected, Some(MessageId(40)));
+        assert!(host.restore.is_some(), "the main window still looks");
+        Ok(())
+    }
+
     #[test]
     fn a_missing_account_falls_back_to_the_first_one() -> TestResult {
         let data = two_accounts()?;

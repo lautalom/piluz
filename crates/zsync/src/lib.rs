@@ -1221,6 +1221,17 @@ async fn run_write(
                     .map_err(write_err);
                 SyncSignal::Response(AccountResponse::RawMessageLoaded { message_id, result })
             }
+            AccountRequest::LocateMessage {
+                message_id,
+                allow_empty_topic_name,
+            } => {
+                let result = client
+                    .get_message(message_id.0, allow_empty_topic_name)
+                    .await
+                    .map(|resp| Box::new(resp.message))
+                    .map_err(write_err);
+                SyncSignal::Response(AccountResponse::MessageLocated { message_id, result })
+            }
             AccountRequest::EditMessage {
                 message_id,
                 request,

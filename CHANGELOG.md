@@ -4,6 +4,10 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Fixed
+
+- A link to a Channel, Topic, Direct Message or message of the open Organization now opens in Piluz instead of the browser. A message link loads the messages that lead up to it, and follows a Topic that was renamed or resolved.
+
 ## [0.15.0] - 2026-12-31
 
 ### Added

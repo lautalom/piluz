@@ -16,6 +16,7 @@ mod update_channel;
 mod update_controller;
 mod update_transport;
 mod url_scheme;
+mod zulip_link;
 
 use std::path::PathBuf;
 

@@ -56,7 +56,14 @@ use crate::accounts::{
 use crate::media::{MediaPipeline, RuneImageDecoder};
 use crate::sso_controller::{SchemeUpdate, SsoChecked, SsoController};
 use crate::update_controller::{OfferedUpdate, UpdateController};
+use crate::zulip_link::{self, ZulipLink};
 use crate::{resolve_data_dir, resolve_external_url, validate_realm_url};
+
+/// A message to scroll to in an Account's list.
+struct Seek {
+    account: AccountId,
+    message_id: MessageId,
+}
 
 /// How long messages must stay seen, with no newer ones scrolling in, before they are marked
 /// read.
@@ -293,6 +300,8 @@ pub struct AppHost {
     update_wakeup: WakeupTimer<Instant>,
     /// The place of the last run that is still being opened again.
     restore: Option<Restore>,
+    /// The message a link clicked in this window named, until its list shows it.
+    seek: Option<Seek>,
     /// [`Self::poll_once`] is applying events and actions. All-Organizations searches wait until
     /// it is done with them.
     in_poll: bool,
@@ -839,6 +848,7 @@ impl AppHost {
             updates: UpdateController::new(),
             update_wakeup: WakeupTimer::new(),
             restore: None,
+            seek: None,
             in_poll: false,
             pending_all_org_searches: Vec::new(),
             shut_down: false,
@@ -1526,6 +1536,7 @@ impl AppHost {
             }
         });
         changed |= self.continue_restore();
+        self.for_each_window(|host| changed |= host.continue_seek());
         let recheck_seen = std::mem::take(&mut self.recheck_seen);
         let mut has_math = false;
         self.for_each_window(|host| {
@@ -1648,7 +1659,7 @@ impl AppHost {
                 HostIntent::ClearBackgroundImage => {
                     changed |= self.handle_clear_background_image();
                 }
-                HostIntent::OpenUrl(raw) => self.handle_open_url(&raw),
+                HostIntent::OpenUrl(raw) => changed |= self.handle_open_url(&raw),
                 HostIntent::Ui(action) => {
                     let (acted, _) = self.apply_ui_actions(vec![action]);
                     changed |= acted;
@@ -3330,14 +3341,129 @@ impl AppHost {
         self.view.login = LoginFormState::default();
     }
 
-    fn handle_open_url(&mut self, raw: &str) {
+    /// Opens a clicked link. Returns whether that changed what Piluz shows.
+    fn handle_open_url(&mut self, raw: &str) -> bool {
         let realm = self.app_state.active().map(|a| a.realm_url.clone());
         match resolve_external_url(raw, realm.as_deref()) {
             Some(url) => {
+                if self.open_in_app(&url) {
+                    return true;
+                }
                 self.open_in_browser(&url);
             }
             None => tracing::info!("refused to open a link with an unsupported scheme"),
         }
+        false
+    }
+
+    /// Shows what a link into the active Organization names. Returns `false` for a link that has
+    /// to go to the browser.
+    fn open_in_app(&mut self, url: &Url) -> bool {
+        let Some(acct) = self.app_state.active() else {
+            return false;
+        };
+        let find = |operand: &str| {
+            let channels = acct.channels.values().map(|c| (c.id, c.name.as_str()));
+            zulip_link::find_channel(operand, channels)
+        };
+        let Some(link) = zulip_link::parse(url, &acct.realm_url, acct.user_id, find) else {
+            return false;
+        };
+        let account = acct.id.clone();
+        let (action, seek) = match link {
+            ZulipLink::Channel(channel) => (UiAction::OpenView(ActiveView::Channel(channel)), None),
+            ZulipLink::Conversation {
+                conversation,
+                near,
+                with,
+            } => match near.or(with) {
+                Some(message_id) => (
+                    UiAction::OpenMessage {
+                        conversation,
+                        message_id,
+                        at_message: near.is_some(),
+                    },
+                    near.map(|message_id| Seek {
+                        account,
+                        message_id,
+                    }),
+                ),
+                None => (UiAction::OpenConversation(conversation), None),
+            },
+        };
+        // The saved place being opened again is the main window's.
+        if self.window.is_none() {
+            self.forget_restore();
+        }
+        self.seek = seek;
+        self.view.leave_sidebar();
+        self.reduce_and_run(ModelInput::Ui(action));
+        self.load_cached_linked_message();
+        true
+    }
+
+    /// Offline, shows a linked message from the cache if it is there, with those before it.
+    fn load_cached_linked_message(&mut self) {
+        let Some(acct) = self.app_state.active() else {
+            return;
+        };
+        if acct.connection == ConnectionState::Connected || !acct.messages.is_empty() {
+            return;
+        }
+        let Some(linked) = acct.linked.as_ref().filter(|l| l.at_message) else {
+            return;
+        };
+        let (id, conv, message) = (
+            acct.id.clone(),
+            linked.conversation.clone(),
+            linked.message_id,
+        );
+        let end = MessageId(message.0.saturating_add(1));
+        let cached = self.vault.store(&id).is_some_and(|store| {
+            store
+                .load_messages_before(&conv, end, 1)
+                .is_ok_and(|rows| rows.iter().any(|row| row.id == message))
+        });
+        if cached {
+            self.load_cached_messages(&id, &conv, Some(end));
+        }
+    }
+
+    /// Scrolls to the message a link named, and selects it, once the list has it. Run after the
+    /// view was projected. Returns whether the view has to be drawn again.
+    fn continue_seek(&mut self) -> bool {
+        let Some(seek) = &self.seek else {
+            return false;
+        };
+        let id = seek.message_id;
+        let linked = self
+            .app_state
+            .active()
+            .filter(|a| a.id == seek.account)
+            .and_then(|a| {
+                let linked = a.linked.as_ref().filter(|l| l.message_id == id)?;
+                (a.active_conversation.as_ref() == Some(&linked.conversation)).then_some(linked)
+            });
+        let Some(linked) = linked else {
+            // The user went elsewhere.
+            self.seek = None;
+            return false;
+        };
+        // The list still shows what was open before.
+        if self.view.conversation.key.as_ref() != Some(&linked.conversation) {
+            return false;
+        }
+        let messages = &self.view.conversation.messages;
+        let holds = messages.iter().any(|m| m.id == id);
+        if !holds {
+            if !messages.is_empty() && !linked.locating {
+                self.seek = None;
+            }
+            return false;
+        }
+        self.seek = None;
+        self.view.select_message(id);
+        self.view.reveal_message(id).is_some()
     }
 
     /// Decodes an image loaded for Account `id`. The image of an Account that no window shows is
@@ -3915,6 +4041,19 @@ pub(crate) mod tests {
         assert_eq!(host.app_state.now_ms, 10_001);
     }
 
+    fn channel(id: u64, name: &str) -> zmodel::ChannelSummary {
+        zmodel::ChannelSummary {
+            id: ChannelId(id),
+            name: name.to_owned(),
+            subscribed: true,
+            muted: false,
+            pinned: false,
+            color: None,
+            description: String::new(),
+            invite_only: false,
+        }
+    }
+
     fn notify_host() -> (AppHost, MemoryNotifier, AccountId) {
         let notifier = MemoryNotifier::new();
         let mut host = AppHost::empty(None, Arc::new(MemorySecretStore::new()))
@@ -3922,19 +4061,7 @@ pub(crate) mod tests {
         let id = AccountId("acct-notify".to_owned());
         let mut acct = AccountState::new(id.clone(), "https://chat.zune.test/");
         acct.realm_name = "Zune".to_owned();
-        acct.channels.insert(
-            ChannelId(5),
-            zmodel::ChannelSummary {
-                id: ChannelId(5),
-                name: "general".to_owned(),
-                subscribed: true,
-                muted: false,
-                pinned: false,
-                color: None,
-                description: String::new(),
-                invite_only: false,
-            },
-        );
+        acct.channels.insert(ChannelId(5), channel(5, "general"));
         host.app_state.accounts.push(acct);
         host.app_state.active_account = Some(id.clone());
         (host, notifier, id)
@@ -3958,6 +4085,93 @@ pub(crate) mod tests {
             Ok(dto) => dto,
             Err(err) => panic!("message dto: {err}"),
         }
+    }
+
+    const LINK: &str = "https://chat.zune.test/#narrow/channel/5-general/topic/plans/near/3";
+
+    fn topic_dto(id: u64, topic: &str) -> MessageDto {
+        let mut message = dto(id, "A");
+        message.subject = topic.to_owned();
+        message
+    }
+
+    fn linked_page(topic: &str, ids: [u64; 2]) -> AccountResponse {
+        AccountResponse::HistoryLoaded {
+            conversation: ConversationKey::channel_topic(ChannelId(5), topic),
+            messages: ids.map(|id| topic_dto(id, topic)).into(),
+            before_id: Some(MessageId(4)),
+            found_oldest: true,
+            found_newest: false,
+        }
+    }
+
+    fn respond(host: &mut AppHost, account: &AccountId, response: AccountResponse) {
+        host.reduce_and_run(ModelInput::Response {
+            account: account.clone(),
+            response,
+        });
+        host.view.sync_from_app_state(&host.app_state);
+    }
+
+    fn click(host: &mut AppHost, link: &str) {
+        host.view.push_intent(HostIntent::OpenUrl(link.to_owned()));
+    }
+
+    #[test]
+    fn a_link_to_a_message_opens_it_here() {
+        let (mut host, _, id) = notify_host();
+        host.reduce_and_run(ModelInput::Ui(UiAction::OpenConversation(
+            ConversationKey::channel_topic(ChannelId(5), "elsewhere"),
+        )));
+        respond(
+            &mut host,
+            &id,
+            AccountResponse::HistoryLoaded {
+                conversation: ConversationKey::channel_topic(ChannelId(5), "elsewhere"),
+                messages: vec![topic_dto(1, "elsewhere")],
+                before_id: None,
+                found_oldest: true,
+                found_newest: true,
+            },
+        );
+        click(&mut host, LINK);
+        assert!(host.poll_once(), "the view is drawn again at once");
+        assert!(host.view.conversation.messages.is_empty());
+        assert!(host.seek.is_some(), "the page is still to come");
+
+        respond(&mut host, &id, linked_page("plans", [2, 3]));
+        host.poll_once();
+        assert_eq!(host.view.selected_message(), Some(MessageId(3)));
+        assert_eq!(
+            host.view.take_frame_commands().reveal_row.as_deref(),
+            Some("m3")
+        );
+        assert!(host.seek.is_none());
+
+        let acct = &host.app_state.accounts[0];
+        assert!(acct.detached_from_live);
+        assert!(!acct.messages.is_awaiting_resync());
+        assert!(acct.messages.found_oldest());
+    }
+
+    #[test]
+    fn a_topic_linked_in_another_case_opens_under_its_name() {
+        let (mut host, _, id) = notify_host();
+        click(&mut host, &LINK.replace("plans", "Plans"));
+        host.poll_once();
+        let mut page = linked_page("Plans", [2, 3]);
+        if let AccountResponse::HistoryLoaded { messages, .. } = &mut page {
+            for message in messages {
+                message.subject = "plans".to_owned();
+            }
+        }
+        respond(&mut host, &id, page);
+        host.poll_once();
+        assert_eq!(
+            host.app_state.accounts[0].active_conversation,
+            Some(ConversationKey::channel_topic(ChannelId(5), "plans"))
+        );
+        assert_eq!(host.view.selected_message(), Some(MessageId(3)));
     }
 
     #[test]
@@ -4836,6 +5050,39 @@ pub(crate) mod tests {
             assert!(!has(name), "{name} reached the opener");
         }
         assert!(seen.lines().any(|l| l == "PILUZ_TEST_KEPT=kept"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_linked_message_is_followed_to_its_renamed_topic() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut m = media_host()?;
+        let a = m.a.clone();
+        m.connect(&a)?;
+        m.host.app_state.accounts[0]
+            .channels
+            .insert(ChannelId(5), channel(5, "general"));
+        let link = format!("{}#narrow/channel/5-general/topic/plans/near/3", m.realm);
+        click(&mut m.host, &link);
+        m.host.poll_once();
+        // The server never answers this host, so the answers are given here. The old name has
+        // nothing left.
+        respond(
+            &mut m.host,
+            &a,
+            AccountResponse::MessageLocated {
+                message_id: MessageId(3),
+                result: Ok(Box::new(topic_dto(3, "\u{2714} plans"))),
+            },
+        );
+        respond(&mut m.host, &a, linked_page("\u{2714} plans", [2, 3]));
+        m.host.poll_once();
+        let resolved = ConversationKey::channel_topic(ChannelId(5), "\u{2714} plans");
+        assert_eq!(
+            m.host.app_state.accounts[0].active_conversation,
+            Some(resolved)
+        );
+        assert_eq!(m.host.view.selected_message(), Some(MessageId(3)));
         Ok(())
     }
 

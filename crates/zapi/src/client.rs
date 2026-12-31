@@ -18,9 +18,9 @@ use crate::{
     ApiError, ApiKeyResponse, AvatarResponse, ChannelTopicsResponse, Credentials, EventsResponse,
     FlagOp, FlagsForNarrowRequest, FlagsForNarrowResponse, GetMessagesQuery, GetMessagesResponse,
     IDEMPOTENCY_KEY_HEADER, RawMessageResponse, ReactionRequest, RegisterRequest, RegisterResponse,
-    SecretString, SendMessageRequest, SendMessageResponse, ServerSettings, TypingRequest,
-    UpdateMessageRequest, UpdatePresenceRequest, UpdatePresenceResponse, UploadResponse,
-    check_feature_level,
+    SecretString, SendMessageRequest, SendMessageResponse, ServerSettings, SingleMessageResponse,
+    TypingRequest, UpdateMessageRequest, UpdatePresenceRequest, UpdatePresenceResponse,
+    UploadResponse, check_feature_level,
 };
 
 const USER_AGENT: &str = concat!("Piluz/", env!("CARGO_PKG_VERSION"));
@@ -363,6 +363,20 @@ impl ZulipClient {
     pub async fn get_raw_message(&self, message_id: u64) -> Result<RawMessageResponse, ApiError> {
         let path = format!("messages/{message_id}");
         self.send(self.authed(Method::GET, &path)?).await
+    }
+
+    /// `GET /messages/{id}`, for where a message is now.
+    pub async fn get_message(
+        &self,
+        message_id: u64,
+        allow_empty_topic_name: bool,
+    ) -> Result<SingleMessageResponse, ApiError> {
+        let path = format!("messages/{message_id}");
+        let mut request = self.authed(Method::GET, &path)?;
+        if allow_empty_topic_name {
+            request = request.query(&[("allow_empty_topic_name", "true")]);
+        }
+        self.send(request).await
     }
 
     /// `PATCH /messages/{id}`.

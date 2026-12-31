@@ -699,6 +699,13 @@ impl MessageWindow {
         self.deleted_since_resync.clear();
     }
 
+    /// Clears the window and points it at `conversation`, for an older page that may stop short
+    /// of the newest messages. No newest page is awaited.
+    pub fn reset_detached(&mut self, conversation: ConversationKey) {
+        self.reset(Some(conversation));
+        self.awaiting_resync = false;
+    }
+
     /// Starts waiting for fresh history after a queue re-registration. The current messages
     /// stay on screen until [`Self::finish_resync`] replaces them, and so does what
     /// [`Self::found_oldest`] says about them.
@@ -995,6 +1002,17 @@ impl ServerSearch {
     }
 }
 
+/// A message a link named, and the Conversation it was last known to be in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedMessage {
+    pub conversation: ConversationKey,
+    pub message_id: MessageId,
+    /// The link asks for this message, not only for the Conversation that has it.
+    pub at_message: bool,
+    /// The server was asked where the message is now and has not answered.
+    pub locating: bool,
+}
+
 /// Everything the client knows about one Account. `Debug` says whether there is a
 /// `realm_icon_url` and leaves out the URL.
 #[derive(Clone, PartialEq, Eq)]
@@ -1029,6 +1047,8 @@ pub struct AccountState {
     /// Paging back dropped the newest messages from `messages`, so new ones are not added to
     /// it. [`crate::UiAction::JumpToLatest`] returns to them.
     pub detached_from_live: bool,
+    /// The message the last [`crate::UiAction::OpenMessage`] named, until another view is opened.
+    pub linked: Option<LinkedMessage>,
     /// Why the last history fetch of the open Conversation failed. It stays until every page that
     /// failed has arrived.
     pub history_error: Option<String>,
@@ -1212,6 +1232,7 @@ impl fmt::Debug for AccountState {
             active_view,
             messages,
             detached_from_live,
+            linked,
             history_error,
             history_retry,
             older_asked,
@@ -1294,6 +1315,7 @@ impl AccountState {
             active_view: None,
             messages: MessageWindow::default(),
             detached_from_live: false,
+            linked: None,
             history_error: None,
             history_retry: Vec::new(),
             older_asked: BTreeSet::new(),
@@ -2146,10 +2168,12 @@ impl AccountState {
                 .into_iter()
                 .filter(|m| !self.messages.contains(m.id))
                 .collect();
-            let older = self
-                .messages
-                .id_range()
-                .is_some_and(|(min, _)| new.iter().all(|m| m.id < min));
+            // An empty detached window is waiting for the page a link asked for, and the cache
+            // can stand in for it.
+            let older = match self.messages.id_range() {
+                Some((min, _)) => new.iter().all(|m| m.id < min),
+                None => self.detached_from_live,
+            };
             if older {
                 self.detached_from_live |= self.messages.insert_older(new);
             } else if !self.detached_from_live {
