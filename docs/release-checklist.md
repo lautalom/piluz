@@ -10,7 +10,7 @@ Piluz is an unofficial native desktop client for Zulip and is not affiliated wit
 
 ## Version and checks
 
-- [x] Set `version` under `[workspace.package]` in `Cargo.toml` to the release version (`0.1.0`, 2026-12-26). The release job fails if it differs from the `v*` tag.
+- [x] Set `version` under `[workspace.package]` in `Cargo.toml` to the release version (`0.1.0`, 2026-12-26). Use `scripts/release-bump.sh <patch|minor|major|X.Y.Z>` after adding notes under `## [Unreleased]` in `CHANGELOG.md` so `Cargo.toml`, `Cargo.lock`, and `CHANGELOG.md` update together. The release job fails if `Cargo.toml` differs from the `v*` tag.
 - [x] Run `./scripts/ci-local.sh` with no warnings, and confirm CI passes on Linux, macOS and Windows (2026-12-26, `955e7e6`, CI run `51990589541`).
 - The release job waits for `ci-pass` on the tagged commit (`scripts/require-ci-pass.sh`, up to an hour) and builds nothing when it failed. After a failure, rerun the failed CI jobs and then the release job, or tag a later commit.
 - [x] Check `THIRD_PARTY_NOTICES.md` against `cargo tree -p app -e normal --target all -f '{p} | {l}'` and include the license texts and copyright notices the shipped crates require (2026-12-24). Repeat after any `Cargo.lock` change.

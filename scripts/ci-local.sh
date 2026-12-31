@@ -42,6 +42,9 @@ cargo metadata --locked --format-version 1 >/dev/null
 echo "== CI scope graph"
 python3 scripts/check_ci_scope.py
 
+echo "== architecture boundaries"
+python3 scripts/check_architecture.py
+
 echo "== cargo fmt"
 cargo fmt --all -- --check
 
@@ -61,6 +64,11 @@ fi
 zapi_tree="$(cargo tree --locked -p zapi --edges normal)"
 if grep -E '\b(rune(-[a-z0-9]+)*|rusqlite) v' <<<"$zapi_tree"; then
     echo "zapi depends on a crate it must not reach" >&2
+    exit 1
+fi
+zmodel_tree="$(cargo tree --locked -p zmodel --edges normal)"
+if grep -E '\b(reqwest|tokio|rusqlite|rune(-[a-z0-9]+)*|zplatform|zstore|zsync) v' <<<"$zmodel_tree"; then
+    echo "zmodel depends on a crate it must not reach" >&2
     exit 1
 fi
 echo "DAG ok"
