@@ -1923,18 +1923,22 @@ impl PiluzViewState {
             self.confirm_delete = None;
             self.selected_message_index = None;
             self.forget_visible_rows();
-            // Going back from a Topic to its Channel ends up at that Topic.
+            // Going back from a Topic to its Channel ends up at that Topic and selects its
+            // first message when loaded so `l`/`Right`/`Enter` re-opens it.
             if let (
                 Some(ActiveView::Channel(channel)),
                 Some(ConversationKey::ChannelTopic { channel_id, topic }),
             ) = (&active_view, &self.conversation.key)
                 && channel == channel_id
-                && conversation
+                && let Some(row) = conversation
                     .topics
                     .iter()
-                    .any(|t| topic_key(&t.topic) == topic_key(topic))
+                    .find(|t| topic_key(&t.topic) == topic_key(topic))
             {
                 self.frame_commands.reveal_row = Some(topic_key(topic));
+                if let RowStart::Message(at) = row.start {
+                    self.selected_message_index = Some(at);
+                }
             }
         } else if let Some(i) = self.selected_message_index {
             // The selection follows its message.

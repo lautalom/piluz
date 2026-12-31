@@ -83,15 +83,23 @@ fn open_topic<S: HasViewState>(key: ConversationKey) -> impl Fn(&mut S, &mut Tx)
     }
 }
 
+/// The subscribed Channel that owns the open Topic, along with its name and Topic name.
+pub(crate) fn parent_channel(v: &PiluzViewState) -> Option<(ChannelId, &str, &str)> {
+    let ConversationKey::ChannelTopic { channel_id, topic } = v.conversation.key.as_ref()? else {
+        return None;
+    };
+    let name = v.channel_name(*channel_id)?;
+    Some((*channel_id, name, topic.as_str()))
+}
+
 /// The Topic's name, which opens it.
 fn topic_header<S: HasViewState>(
     p: &Palette,
     v: &PiluzViewState,
-    id: ChannelId,
     t: &ChannelTopicRow,
+    key: ConversationKey,
 ) -> El {
     let name = display_topic(v.tr(), &t.topic);
-    let key = ConversationKey::channel_topic(id, t.topic.clone());
     row()
         .key("open-topic")
         .role("button")
@@ -157,8 +165,8 @@ fn topic_row<S: HasViewState>(
         .pt(4.0)
         .pb(4.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
-        .on_background_press(open_topic::<S>(key))
-        .child(topic_header::<S>(&p, v, id, t))
+        .on_background_press(open_topic::<S>(key.clone()))
+        .child(topic_header::<S>(&p, v, t, key))
         .child(start)
 }
 

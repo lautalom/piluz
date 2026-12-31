@@ -271,7 +271,7 @@ fn keys_move_between_topics_and_open_one() {
 
     // Back to the Channel from inside a Topic, with `h` or Left arrow.
     let mut app = demo_channel_view_app_state();
-    open(&mut app, ActiveView::Conversation(key));
+    open(&mut app, ActiveView::Conversation(key.clone()));
     let mut rt = sized(view_of(&app), SHORT);
     for back_key in [Key::Text("h".to_owned()), Key::Left] {
         press(&mut rt, back_key.clone());
@@ -281,6 +281,12 @@ fn keys_move_between_topics_and_open_one() {
             "{back_key:?}"
         );
     }
+
+    // Returning to the Channel keeps that Topic selected so `l` re-opens it.
+    open(&mut app, ActiveView::Channel(channel_id));
+    sync(&mut rt, &app);
+    press(&mut rt, Key::Text("l".to_owned()));
+    assert_eq!(opened(&mut rt), [ActiveView::Conversation(key)]);
 
     // Leaving the Channel turns the shortcut off, like the breadcrumb.
     if let Some(channel) = app.accounts[0].channels.get_mut(&channel_id) {
