@@ -139,6 +139,22 @@ mod tests {
             SettingsChange::FontFamily(Some("DejaVu Sans".to_owned())),
         );
         change(&mut first, SettingsChange::EditEnterAddsLine(true));
+        change(
+            &mut first,
+            SettingsChange::ThemeMode(zmodel::ThemeMode::Light),
+        );
+        change(
+            &mut first,
+            SettingsChange::ThemePreset(zmodel::ThemePreset::Ocean),
+        );
+        change(
+            &mut first,
+            SettingsChange::Background(zmodel::BackgroundStyle::Mesh),
+        );
+        change(
+            &mut first,
+            SettingsChange::BackgroundStrength(zmodel::BackgroundStrength::Vivid),
+        );
         assert_eq!(
             AppSettings::load(dir.path())?,
             AppSettings {
@@ -150,6 +166,10 @@ mod tests {
                     font_size_percent: Some(115),
                     font_family: Some("DejaVu Sans".to_owned()),
                     edit_enter_adds_line: true,
+                    theme_mode: zmodel::ThemeMode::Light,
+                    theme_preset: zmodel::ThemePreset::Ocean,
+                    background: zmodel::BackgroundStyle::Mesh,
+                    background_strength: zmodel::BackgroundStrength::Vivid,
                     ..UserPreferences::default()
                 },
                 ..AppSettings::default()
@@ -168,6 +188,10 @@ mod tests {
                 font_size_percent: Some(115),
                 font_family: Some("DejaVu Sans".to_owned()),
                 edit_enter_adds_line: true,
+                theme_mode: zmodel::ThemeMode::Light,
+                theme_preset: zmodel::ThemePreset::Ocean,
+                background: zmodel::BackgroundStyle::Mesh,
+                background_strength: zmodel::BackgroundStrength::Vivid,
                 ..UserPreferences::default()
             }
         );

@@ -5,7 +5,10 @@ use std::path::Path;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zmodel::{AccountId, ActiveView, ChannelId, ConversationKey, MessageId};
-pub use zmodel::{UpdateFrequency, UpdateMode, UserPreferences};
+pub use zmodel::{
+    BackgroundStrength, BackgroundStyle, ThemeMode, ThemePreset, UpdateFrequency, UpdateMode,
+    UserPreferences,
+};
 
 use crate::{StoreError, private};
 
@@ -84,6 +87,10 @@ where
     Ok(T::deserialize(value).unwrap_or_default())
 }
 
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
 /// Settings that belong to no Account. A setting that is missing from the file has its default.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AppSettings {
@@ -132,6 +139,30 @@ struct RawAppSettings {
     font_family: Option<String>,
     #[serde(default, deserialize_with = "edit_enter_adds_line_or_default")]
     edit_enter_adds_line: bool,
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "is_default"
+    )]
+    theme_mode: ThemeMode,
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "is_default"
+    )]
+    theme_preset: ThemePreset,
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "is_default"
+    )]
+    background: BackgroundStyle,
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "is_default"
+    )]
+    background_strength: BackgroundStrength,
     #[serde(default, deserialize_with = "or_default")]
     update_mode: UpdateMode,
     #[serde(default, deserialize_with = "or_default")]
@@ -160,6 +191,10 @@ impl Serialize for AppSettings {
             font_size_percent: self.prefs.font_size_percent,
             font_family: self.prefs.font_family.clone(),
             edit_enter_adds_line: self.prefs.edit_enter_adds_line,
+            theme_mode: self.prefs.theme_mode,
+            theme_preset: self.prefs.theme_preset,
+            background: self.prefs.background,
+            background_strength: self.prefs.background_strength,
             update_mode: self.prefs.update_mode,
             update_frequency: self.prefs.update_frequency,
             last_update_check_unix: self.last_update_check_unix,
@@ -181,6 +216,10 @@ impl<'de> Deserialize<'de> for AppSettings {
                 font_size_percent: raw.font_size_percent,
                 font_family: raw.font_family,
                 edit_enter_adds_line: raw.edit_enter_adds_line,
+                theme_mode: raw.theme_mode,
+                theme_preset: raw.theme_preset,
+                background: raw.background,
+                background_strength: raw.background_strength,
                 update_mode: raw.update_mode,
                 update_frequency: raw.update_frequency,
             },
@@ -315,6 +354,10 @@ mod tests {
                     font_size_percent: Some(115),
                     font_family: Some("DejaVu Sans".to_owned()),
                     edit_enter_adds_line: true,
+                    theme_mode: ThemeMode::Light,
+                    theme_preset: ThemePreset::Grove,
+                    background: BackgroundStyle::Mesh,
+                    background_strength: BackgroundStrength::Vivid,
                     update_mode: UpdateMode::Manual,
                     update_frequency: UpdateFrequency::SevenDays,
                 },

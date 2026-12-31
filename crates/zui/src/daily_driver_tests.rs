@@ -1015,6 +1015,10 @@ fn appearance_settings_adjust_font_size_and_family() {
     assert_eq!(rt.state.shared.prefs.font_size_percent, None);
     assert_eq!(rt.state.zoom_factor(), 1.0);
 
+    let [x, y, w, h] = element(&rt, "settings-body").rect;
+    rt.wheel(x + w / 2.0, y + h / 2.0, -10_000.0);
+    settle(&mut rt);
+
     click(&mut rt, "font-size-inc");
     assert_eq!(rt.state.shared.prefs.font_size_percent, Some(105));
     assert!((rt.state.zoom_factor() - 1.05).abs() < f32::EPSILON);
@@ -1028,6 +1032,10 @@ fn appearance_settings_adjust_font_size_and_family() {
         crate::intent::test_support::settings_changes(&rt.state)
             .contains(&SettingsChange::FontSize(Some(115)))
     );
+
+    let [x, y, w, h] = element(&rt, "settings-body").rect;
+    rt.wheel(x + w / 2.0, y + h / 2.0, -10_000.0);
+    settle(&mut rt);
 
     click(&mut rt, "font-family");
     assert!(
@@ -1046,6 +1054,55 @@ fn appearance_settings_adjust_font_size_and_family() {
 }
 
 #[test]
+fn appearance_settings_switch_theme_and_background() {
+    let mut rt = sized(PiluzViewState::demo_settings(), TILED);
+    click(&mut rt, "settings-tab-appearance");
+
+    assert_eq!(rt.state.shared.prefs.theme_mode, crate::ThemeMode::Dark);
+    assert_eq!(
+        rt.state.shared.prefs.theme_preset,
+        crate::ThemePreset::Default
+    );
+    assert_eq!(
+        rt.state.shared.prefs.background,
+        crate::BackgroundStyle::None
+    );
+
+    click(&mut rt, "theme-mode-light");
+    assert_eq!(rt.state.shared.prefs.theme_mode, crate::ThemeMode::Light);
+    assert_eq!(
+        element(&rt, "window").fill,
+        crate::theme::palette(crate::ThemePreset::Default, false).window
+    );
+
+    click(&mut rt, "theme-preset-grove");
+    assert_eq!(
+        rt.state.shared.prefs.theme_preset,
+        crate::ThemePreset::Grove
+    );
+    assert_eq!(
+        element(&rt, "window").fill,
+        crate::theme::palette(crate::ThemePreset::Grove, false).window
+    );
+
+    click(&mut rt, "background-mesh");
+    assert_eq!(
+        rt.state.shared.prefs.background,
+        crate::BackgroundStyle::Mesh
+    );
+    assert!(has(&rt, "background-strength-vivid"));
+
+    click(&mut rt, "background-strength-vivid");
+    assert_eq!(
+        rt.state.shared.prefs.background_strength,
+        crate::BackgroundStrength::Vivid
+    );
+
+    click(&mut rt, "theme-mode-system");
+    assert_eq!(rt.state.shared.prefs.theme_mode, crate::ThemeMode::System);
+}
+
+#[test]
 fn the_sidebar_of_settings_shows_one_section_at_a_time() {
     const GROUPS: [(&str, &[&str]); 6] = [
         (
@@ -1059,7 +1116,13 @@ fn the_sidebar_of_settings_shows_one_section_at_a_time() {
         ("settings-tab-notifications", &["settings-notifications"]),
         (
             "settings-tab-appearance",
-            &["settings-font-size", "settings-font-family"],
+            &[
+                "settings-theme-mode",
+                "settings-theme-preset",
+                "settings-background",
+                "settings-font-size",
+                "settings-font-family",
+            ],
         ),
         ("settings-tab-language", &["settings-language"]),
         (

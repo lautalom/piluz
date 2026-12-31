@@ -334,8 +334,7 @@ fn name_line<S: HasViewState>(p: &Palette, tr: Tr, ch: &BrowseChannelRow) -> El 
         .on_press(move |s: &mut S, tx: &mut Tx| show_channel(s.view_state_mut(), id, tx))
 }
 
-fn channel_row<S: HasViewState>(v: &PiluzViewState, at: usize) -> El {
-    let p = crate::theme::dark();
+fn channel_row<S: HasViewState>(v: &PiluzViewState, p: Palette, at: usize) -> El {
     let (Some(ch), Some(browser)) = (v.all_channels.get(at), v.channel_browser()) else {
         return el().h(0.0);
     };
@@ -394,6 +393,7 @@ fn list<S: HasViewState>(p: &Palette, v: &PiluzViewState, search: &str) -> El {
             .wrap();
     }
     let keys = Rc::clone(&found);
+    let palette = *p;
     col()
         .key("channel-browser-list")
         .role("group")
@@ -417,7 +417,7 @@ fn list<S: HasViewState>(p: &Palette, v: &PiluzViewState, search: &str) -> El {
                     },
                     move |s: &S, i| {
                         let at = found.get(i).copied().unwrap_or(usize::MAX);
-                        channel_row::<S>(s.view_state(), at)
+                        channel_row::<S>(s.view_state(), palette, at)
                     },
                 ),
         )
@@ -442,7 +442,7 @@ pub(crate) fn channel_browser<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
             }
         });
     Some(
-        modal_backdrop("channel-browser-backdrop").child(
+        modal_backdrop(p, "channel-browser-backdrop").child(
             modal_card(p, "channel-browser", title, 10.0, close, layer_key::<S>)
                 .w_full()
                 .max_w(500.0)

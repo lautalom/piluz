@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use rune::{Color, El, ScrollSpec, TextEdit, Tx, col, row, text};
+use rune::{El, ScrollSpec, TextEdit, Tx, col, row, text};
 use zmodel::{ConversationKey, DraftKey, DraftText, UiAction};
 
 use crate::composer::{action_button, quote_block, with_quote};
@@ -194,7 +194,7 @@ pub(crate) fn forward_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) -
             .pb(16.0)
             .items_center()
             .justify_start()
-            .fill(Color::BLACK.alpha(0.4))
+            .fill(p.backdrop)
             .child(
                 modal_card(p, "forward", title, 10.0, close, layer_key::<S>)
                     .w_full()

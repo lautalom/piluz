@@ -19,8 +19,12 @@ const WINDOW_SIZE: (f32, f32) = (1024.0, 680.0);
 /// runs (`--snap`), which stay off the network, out of the keychain, and away from the OS's link
 /// handlers.
 fn setup(host: &mut AppHost, waker: Waker) {
-    // Before the early return, so an offline `--scene m4-daily` still renders math.
+    // Before the early return, so offline `--scene` windows still render math and decode picked
+    // local background images.
     host.set_math_waker(waker.clone());
+    if !rune::is_headless() {
+        host.set_image_decoder_waker(waker.clone());
+    }
     if host.offline_scene || rune::is_headless() {
         return;
     }
@@ -162,6 +166,9 @@ fn poll(host: &mut AppHost, _now: f64, tx: &mut Tx) -> bool {
     if let Some((sans, mono)) = cmds.font_families {
         tx.set_font_families(sans, mono);
     }
+    if let Some(scheme) = cmds.color_scheme {
+        tx.set_color_scheme(scheme);
+    }
     if let Some(title) = host.take_new_title() {
         tx.set_title(title);
     }
@@ -211,7 +218,8 @@ fn run_window_requests(host: &mut AppHost, tx: &mut Tx) {
     for request in host.take_window_requests() {
         match request {
             WindowRequest::Open { key, title } => {
-                let handle = tx.open_shared_window(organization_window(&key, title));
+                let scheme = host.view.color_scheme();
+                let handle = tx.open_shared_window(organization_window(&key, title, scheme));
                 host.window_opened(&key, handle);
             }
             WindowRequest::Focus(key) => tx.focus_window(key),
@@ -221,11 +229,11 @@ fn run_window_requests(host: &mut AppHost, tx: &mut Tx) {
 
 /// The window of one Organization. It shares the host with the main window and runs the same view
 /// and poll, each time with its own state (see [`AppHost::enter_window`]).
-fn organization_window(key: &str, title: String) -> SharedWindowSpec<AppHost> {
+fn organization_window(key: &str, title: String, scheme: ColorScheme) -> SharedWindowSpec<AppHost> {
     SharedWindowSpec::new(key, title, WINDOW_SIZE, app::view)
         .poll(poll)
         .chrome(window_chrome())
-        .color_scheme(ColorScheme::Dark)
+        .color_scheme(scheme)
         .on_open_failed(|_host, reason, _tx| {
             tracing::warn!(error = %reason, "could not open an organization's window");
         })
@@ -244,12 +252,36 @@ fn on_quit(host: &mut AppHost, _tx: &mut Tx) {
     host.shutdown();
 }
 
+/// Saved window color scheme read before opening the main window so Light/System mode does not
+/// flash dark on startup.
+fn initial_color_scheme() -> ColorScheme {
+    if cfg!(feature = "scenes") && launched_with("--scene") {
+        return ColorScheme::Dark;
+    }
+    let Ok(data_dir) = app::resolve_data_dir() else {
+        return ColorScheme::Dark;
+    };
+    let Ok(settings) = zstore::AppSettings::load(&data_dir) else {
+        return ColorScheme::Dark;
+    };
+    match settings.prefs.theme_mode {
+        zmodel::ThemeMode::Dark => ColorScheme::Dark,
+        zmodel::ThemeMode::Light => ColorScheme::Light,
+        zmodel::ThemeMode::System => ColorScheme::System,
+    }
+}
+
 /// The window settings and hooks of the main window, and the hooks that give each window its own
 /// state for its turns.
+#[cfg(test)]
 fn configure(app: App<AppHost>) -> App<AppHost> {
+    configure_with_scheme(app, ColorScheme::Dark)
+}
+
+fn configure_with_scheme(app: App<AppHost>, scheme: ColorScheme) -> App<AppHost> {
     app.app_id(zplatform::APP_IDENTITY_ID)
         .chrome(window_chrome())
-        .color_scheme(ColorScheme::Dark)
+        .color_scheme(scheme)
         .centered()
         .on_open_url(on_open_url)
         .on_quit(on_quit)
@@ -377,6 +409,20 @@ fn main() {
                 zui::PiluzViewState::demo_settings(),
             );
         }),
+        ("appearance", |h| {
+            h.load_demo_scene(
+                Some(zui::demo_channels_app_state()),
+                zui::PiluzViewState::demo_appearance(),
+            );
+        }),
+        ("light", |h| {
+            let mut view = zui::PiluzViewState::demo_daily_driver();
+            view.shared.prefs.theme_mode = zui::ThemeMode::Light;
+            view.shared.prefs.theme_preset = zui::ThemePreset::Paper;
+            view.shared.prefs.background = zui::BackgroundStyle::Mesh;
+            view.shared.prefs.background_strength = zui::BackgroundStrength::Balanced;
+            h.load_demo_scene(Some(zui::demo_daily_driver_app_state()), view);
+        }),
         ("login", AppHost::show_login),
         ("login-sso", AppHost::show_demo_login_sso),
         ("m5-rtl", AppHost::show_demo_rtl),
@@ -389,7 +435,7 @@ fn main() {
         poll: Some(poll),
         ..AppSpec::new(APP_TITLE, WINDOW_SIZE, initial_host, app::view)
     };
-    let app = configure(App::new(spec));
+    let app = configure_with_scheme(App::new(spec), initial_color_scheme());
     // On macOS this would replace the Dock icon that Piluz.app takes from its .icns.
     #[cfg(not(target_os = "macos"))]
     if !is_scripted_run()

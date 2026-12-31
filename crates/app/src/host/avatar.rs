@@ -18,13 +18,12 @@ pub(super) struct Picture {
     bytes: Vec<u8>,
 }
 
-/// The name to upload an image under, from its first bytes. `None` for a format that the file
-/// picker does not offer.
-fn picture_filename(bytes: &[u8]) -> Option<&'static str> {
+/// The file extension of a supported image, from its first bytes.
+pub(super) fn image_extension(bytes: &[u8]) -> Option<&'static str> {
     match bytes {
-        [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => Some("avatar.png"),
-        [0xff, 0xd8, 0xff, ..] => Some("avatar.jpg"),
-        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some("avatar.gif"),
+        [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => Some("png"),
+        [0xff, 0xd8, 0xff, ..] => Some("jpg"),
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some("gif"),
         [
             b'R',
             b'I',
@@ -39,7 +38,19 @@ fn picture_filename(bytes: &[u8]) -> Option<&'static str> {
             b'B',
             b'P',
             ..,
-        ] => Some("avatar.webp"),
+        ] => Some("webp"),
+        _ => None,
+    }
+}
+
+/// The name to upload an image under, from its first bytes. `None` for a format that the file
+/// picker does not offer.
+fn picture_filename(bytes: &[u8]) -> Option<&'static str> {
+    match image_extension(bytes)? {
+        "png" => Some("avatar.png"),
+        "jpg" => Some("avatar.jpg"),
+        "gif" => Some("avatar.gif"),
+        "webp" => Some("avatar.webp"),
         _ => None,
     }
 }

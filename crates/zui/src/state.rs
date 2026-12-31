@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use rune::{Pixels, TextEdit, VisibleRows};
+use rune::{ColorScheme, Pixels, TextEdit, VisibleRows};
 use rune_i18n::TimeZone;
 use zmodel::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionState, ConversationKey,
@@ -55,7 +55,8 @@ pub const DM_INBOX_PREVIEW: usize = 6;
 pub const DM_INBOX_PAGE: usize = 40;
 
 pub use zmodel::{
-    FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP, UpdateFrequency, UpdateMode,
+    BackgroundError, BackgroundStrength, BackgroundStyle, FONT_SIZE_DEFAULT, FONT_SIZE_MAX,
+    FONT_SIZE_MIN, FONT_SIZE_STEP, ThemeMode, ThemePreset, UpdateFrequency, UpdateMode,
     UserPreferences,
 };
 
@@ -887,6 +888,10 @@ pub struct SharedWindowState {
     pub locale: String,
     /// Decoded Organization logos, kept outside [`MEDIA_BYTE_CAP`] and across inactive Accounts.
     pub org_icons: BTreeMap<AccountId, Pixels>,
+    /// Decoded custom window background image, shared across every window.
+    pub custom_background: Option<Pixels>,
+    /// Failure reason from the last custom background image attempt.
+    pub background_error: Option<BackgroundError>,
     /// Accounts without a sign-in the server accepts, with their Organization's URL and reason.
     pub sign_in_required: BTreeMap<AccountId, SignInPrompt>,
     /// A newer release for the status bar and Settings to announce.
@@ -903,6 +908,8 @@ impl Default for SharedWindowState {
             prefs: UserPreferences::default(),
             locale: DEFAULT_LOCALE.to_owned(),
             org_icons: BTreeMap::new(),
+            custom_background: None,
+            background_error: None,
             sign_in_required: BTreeMap::new(),
             available_update: None,
             dismissed_rollback: None,
@@ -918,6 +925,8 @@ impl fmt::Debug for SharedWindowState {
             .field("prefs", &self.prefs)
             .field("locale", &self.locale)
             .field("org_icons", &self.org_icons.len())
+            .field("has_custom_background", &self.custom_background.is_some())
+            .field("has_background_error", &self.background_error.is_some())
             .field("sign_in_required", &self.sign_in_required.len())
             .field("available_update", &self.available_update)
             .field("dismissed_rollback", &self.dismissed_rollback)
@@ -1737,13 +1746,52 @@ impl PiluzViewState {
         }
     }
 
-    /// Copies user preferences into the view, updating the resolved locale and queueing a font
-    /// family update when changed.
+    /// Returns the Rune [`ColorScheme`] matching the current theme mode preference.
+    pub fn color_scheme(&self) -> ColorScheme {
+        match self.shared.prefs.theme_mode {
+            ThemeMode::Dark => ColorScheme::Dark,
+            ThemeMode::Light => ColorScheme::Light,
+            ThemeMode::System => ColorScheme::System,
+        }
+    }
+
+    /// Sets the decoded custom window background image (or clears it with `None`).
+    pub fn set_custom_background(&mut self, pixels: Option<Pixels>) {
+        self.shared.custom_background = pixels;
+        if self.shared.custom_background.is_some() {
+            self.shared.background_error = None;
+        }
+    }
+
+    /// Sets or clears the error from the last custom background image attempt.
+    pub fn set_background_error(&mut self, error: Option<BackgroundError>) {
+        self.shared.background_error = error;
+    }
+
+    /// Stable version tag for virtual lists that changes whenever the resolved theme or
+    /// background changes, ensuring cached rows repaint with the new palette.
+    pub(crate) fn theme_version(&self, dark_mode: bool) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        dark_mode.hash(&mut h);
+        self.shared.prefs.theme_preset.hash(&mut h);
+        self.shared.prefs.background.hash(&mut h);
+        self.shared.prefs.background_strength.hash(&mut h);
+        self.shared.custom_background.is_some().hash(&mut h);
+        h.finish()
+    }
+
+    /// Copies user preferences into the view, updating the resolved locale and queueing font
+    /// family and color scheme updates when changed.
     pub fn apply_preferences(&mut self, prefs: &UserPreferences, system_languages: &[String]) {
         let font_changed = self.shared.prefs.font_family != prefs.font_family;
+        let mode_changed = self.shared.prefs.theme_mode != prefs.theme_mode;
         self.shared.prefs.clone_from(prefs);
         if font_changed {
             self.frame_commands.font_families = Some(self.font_family_css());
+        }
+        if mode_changed {
+            self.frame_commands.color_scheme = Some(self.color_scheme());
         }
         match &self.shared.prefs.locale {
             Some(locale) => {
@@ -2711,10 +2759,14 @@ impl PiluzViewState {
     /// again, the update notice, and who handles `zulip://` links.
     pub fn adopt_shared(&mut self, main: &Self) {
         let font_changed = self.shared.prefs.font_family != main.shared.prefs.font_family;
+        let mode_changed = self.shared.prefs.theme_mode != main.shared.prefs.theme_mode;
         let locale_changed = self.shared.locale != main.shared.locale;
         self.shared.clone_from(&main.shared);
         if font_changed {
             self.frame_commands.font_families = Some(self.font_family_css());
+        }
+        if mode_changed {
+            self.frame_commands.color_scheme = Some(self.color_scheme());
         }
         if locale_changed {
             self.tr_cached = Tr::new(&self.shared.locale);

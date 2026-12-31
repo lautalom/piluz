@@ -259,6 +259,20 @@ struct DeferredImage {
     fallback_bytes: Option<Vec<u8>>,
 }
 
+/// Result of decoding a custom window background image.
+pub(crate) struct BackgroundDecodeOutcome {
+    pub(crate) generation: u64,
+    pub(crate) from_picker: bool,
+    pub(crate) result: Result<(Pixels, Vec<u8>), ()>,
+}
+
+struct PendingBackground {
+    generation: u64,
+    from_picker: bool,
+    bytes: Vec<u8>,
+    image: Box<dyn DecodedImage>,
+}
+
 /// Owns the image caches, decode queues, small-image retention, and Organization logo loading for
 /// all Accounts.
 pub(crate) struct MediaPipeline {
@@ -271,6 +285,12 @@ pub(crate) struct MediaPipeline {
     /// The emoji and avatars decoded last, newest at the back. While one is held here, Rune
     /// answers a request for the same bytes at once.
     small_images: VecDeque<(AccountId, String, Box<dyn DecodedImage>)>,
+    /// Custom window background image currently being decoded from the file picker.
+    pending_background: Option<PendingBackground>,
+    /// Saved `<data_dir>/background.img` currently being decoded at startup.
+    pending_saved_background: Option<PendingBackground>,
+    /// Decoded custom window background kept alive so Rune retains its texture.
+    retained_background: Option<Box<dyn DecodedImage>>,
     /// Whether media requests should be scanned on the next poll.
     dirty: bool,
     /// How long after a passing failure an Organization's logo is asked for again.
@@ -291,6 +311,9 @@ impl MediaPipeline {
             pending_images: Vec::new(),
             deferred_large_images: VecDeque::new(),
             small_images: VecDeque::new(),
+            pending_background: None,
+            pending_saved_background: None,
+            retained_background: None,
             dirty: true,
             org_icon_retry_delay: RETRY_AFTER,
         }
@@ -323,6 +346,80 @@ impl MediaPipeline {
     pub(crate) fn shutdown(&mut self) {
         self.decoder = None;
         self.small_images.clear();
+        self.pending_background = None;
+        self.pending_saved_background = None;
+        self.retained_background = None;
+    }
+
+    /// Starts decoding `bytes` as the custom window background image, scaled to fit at most
+    /// 1920×1280 points so memory stays bounded. Returns `false` if no decoder is installed.
+    pub(crate) fn decode_background(
+        &mut self,
+        generation: u64,
+        from_picker: bool,
+        bytes: Vec<u8>,
+    ) -> bool {
+        let Some(decoder) = &self.decoder else {
+            return false;
+        };
+        let sanitized = sanitize_image_bytes(bytes.clone());
+        let image = decoder.load_resized(sanitized, [1920.0, 1280.0], 1.0, scaled_image_limits());
+        let pending = PendingBackground {
+            generation,
+            from_picker,
+            bytes,
+            image,
+        };
+        if from_picker {
+            self.pending_background = Some(pending);
+        } else {
+            self.pending_saved_background = Some(pending);
+        }
+        true
+    }
+
+    /// Drops any in-flight startup saved-background decode.
+    pub(crate) fn clear_saved_background(&mut self) {
+        self.pending_saved_background = None;
+    }
+
+    /// Drops any in-flight or retained custom window background image.
+    pub(crate) fn clear_background(&mut self) {
+        self.pending_background = None;
+        self.pending_saved_background = None;
+        self.retained_background = None;
+    }
+
+    /// Polls in-flight custom window background decodes (picker and startup), returning every
+    /// completed outcome.
+    pub(crate) fn poll_background(&mut self) -> Vec<BackgroundDecodeOutcome> {
+        let mut outcomes = Vec::new();
+        for slot in [
+            &mut self.pending_background,
+            &mut self.pending_saved_background,
+        ] {
+            let Some(pending) = slot.take() else {
+                continue;
+            };
+            if pending.image.error().is_some() {
+                outcomes.push(BackgroundDecodeOutcome {
+                    generation: pending.generation,
+                    from_picker: pending.from_picker,
+                    result: Err(()),
+                });
+            } else if pending.image.is_ready() {
+                let pixels = pending.image.pixels();
+                self.retained_background = Some(pending.image);
+                outcomes.push(BackgroundDecodeOutcome {
+                    generation: pending.generation,
+                    from_picker: pending.from_picker,
+                    result: Ok((pixels, pending.bytes)),
+                });
+            } else {
+                *slot = Some(pending);
+            }
+        }
+        outcomes
     }
 
     pub(crate) fn set_decoder(&mut self, decoder: Option<Box<dyn ImageDecoder>>) {

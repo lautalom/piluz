@@ -29,8 +29,9 @@ pub use outbox::{
 };
 pub use pages::HistoryPage;
 pub use prefs::{
-    FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP, PANE_MAX_WIDTH,
-    PANE_MIN_WIDTH, UpdateFrequency, UpdateMode, UserPreferences,
+    BackgroundError, BackgroundStrength, BackgroundStyle, FONT_SIZE_DEFAULT, FONT_SIZE_MAX,
+    FONT_SIZE_MIN, FONT_SIZE_STEP, PANE_MAX_WIDTH, PANE_MIN_WIDTH, ThemeMode, ThemePreset,
+    UpdateFrequency, UpdateMode, UserPreferences,
 };
 pub use reduce::{
     AccountSignedIn, CachedMessagesLoaded, ConnectionChanged, DraftLoaded, Effect, HISTORY_PAGE,

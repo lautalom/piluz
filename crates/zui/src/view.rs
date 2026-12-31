@@ -57,7 +57,11 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
     cx.press_on_return();
     let v = state.view_state();
     cx.zoom(v.zoom_factor());
-    let p = theme::dark();
+    let p = theme::resolve(
+        &v.shared.prefs,
+        cx.system_dark(),
+        v.shared.custom_background.is_some(),
+    );
     let width = cx.window_width();
     let narrow = width < NARROW_WINDOW;
     let sidebar_shown = v.sidebar_open.unwrap_or(!narrow);
@@ -103,14 +107,22 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
     let settings = settings_dialog::<S>(&p, v);
     let settings_menu = frequency_menu::<S>(&p, v);
     let fonts_menu = font_family_menu::<S>(&p, v);
-    col()
+    let window = col()
         .key("window")
         .role("window")
         .label(t!(v.tr(), "app.name"))
         .lang(v.effective_locale())
         .w_full()
         .h_full()
-        .fill(p.window)
+        .fill(p.window);
+    let window = crate::background::apply_window_background(
+        window,
+        v.shared.prefs.background,
+        v.shared.prefs.theme_preset,
+        &p,
+        v.shared.custom_background.as_ref(),
+    );
+    window
         // Rune fades every element in and out by default, so a switch would draw the old view
         // through the new one. Everything the window gains or loses lands at once instead.
         .instant_changes()
@@ -399,7 +411,11 @@ fn person_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, person: &PersonR
         .px(16.0)
         .gap(8.0)
         .center_y()
-        .fill(if person.active { p.raised } else { p.sidebar })
+        .fill(if person.active {
+            p.raised
+        } else {
+            p.row_sidebar
+        })
         .hover(p.raised)
         .on_press(open_dm::<S>(person.dm_key.clone()))
         .children(presence.map(|status| presence_dot(p, status)))
@@ -570,14 +586,14 @@ pub(crate) fn modal_card<S: HasViewState>(
 }
 
 /// Shared backdrop covering the window behind a centered modal.
-pub(crate) fn modal_backdrop(key: &'static str) -> El {
+pub(crate) fn modal_backdrop(p: &Palette, key: &'static str) -> El {
     el().key(key)
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
         .px(16.0)
         .center()
-        .fill(Color::BLACK.alpha(0.4))
+        .fill(p.backdrop)
 }
 
 /// Shared inline danger confirmation `alertdialog` box.
@@ -724,12 +740,12 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState, touch: bool) -> El 
         people_rows::<S>(p, v)
     };
 
-    col()
+    let sidebar = col()
         .key("sidebar")
         .role("navigation")
         .label(t!(tr, "sidebar.label"))
         .h_full()
-        .fill(p.sidebar)
+        .fill(p.pane_sidebar)
         .child(header)
         .children(asking.map(|o| confirm_remove_panel::<S>(p, tr, o)))
         .child(
@@ -751,7 +767,8 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState, touch: bool) -> El 
                         .then(|| dm_picker::new_dm_button::<S>(p, tr)),
                 )
                 .children(people),
-        )
+        );
+    p.apply_pane_blur(sidebar)
 }
 
 /// A button of a message, drawn as a picture.
@@ -1429,9 +1446,14 @@ fn outbox_row<S: HasViewState>(
         )
 }
 
-fn message_list_row<S: HasViewState>(s: &S, i: usize, now: LocalTime, touch: bool) -> El {
+fn message_list_row<S: HasViewState>(
+    s: &S,
+    p: Palette,
+    i: usize,
+    now: LocalTime,
+    touch: bool,
+) -> El {
     let v = s.view_state();
-    let p = theme::dark();
     if i == 0 {
         // The list holds on to the first row in view when others are put above it. That must be a
         // message: held on to, this row would leave the reader at the oldest one just loaded.
@@ -1502,8 +1524,10 @@ fn list_time(v: &PiluzViewState) -> LocalTime {
     civil_time(now_secs.saturating_mul(1000), v.timestamp_tz)
 }
 
-pub(crate) fn message_list<S: HasViewState>(v: &PiluzViewState, touch: bool) -> El {
+pub(crate) fn message_list<S: HasViewState>(p: &Palette, v: &PiluzViewState, touch: bool) -> El {
     let now = list_time(v);
+    let palette = *p;
+    let version = v.messages_version ^ v.theme_version(palette.is_dark);
     let list = col()
         .key(MESSAGE_LIST)
         .role("log")
@@ -1522,9 +1546,9 @@ pub(crate) fn message_list<S: HasViewState>(v: &PiluzViewState, touch: bool) -> 
                     1 + v.conversation.messages.len() + v.conversation.outbox.len(),
                     ESTIMATED_ROW,
                     message_list_key::<S>,
-                    move |s: &S, i| message_list_row::<S>(s, i, now, touch),
+                    move |s: &S, i| message_list_row::<S>(s, palette, i, now, touch),
                 )
-                .virtual_rows_version(v.messages_version)
+                .virtual_rows_version(version)
                 .on_visible_rows_detail::<S>(note_visible_rows::<S>),
         );
     // Rune keeps the scroll offset and the height the rows grow from under the list's path. Each
@@ -1742,7 +1766,7 @@ fn conversation<S: HasViewState>(
         Some(ActiveView::Drafts) => drafts_view::<S>(p, v),
         _ if v.is_feed_view() && conv.messages.is_empty() => feed_empty(p, v),
         _ if conv.messages.is_empty() && conv.outbox.is_empty() => empty_state(p, v),
-        _ => message_list::<S>(v, touch),
+        _ => message_list::<S>(p, v, touch),
     };
     let local_badge = v.is_feed_view().then(|| local_search_badge(p, v)).flatten();
     let notes = if v.is_feed_view() {
@@ -1753,14 +1777,14 @@ fn conversation<S: HasViewState>(
     let scope = search_scope::<S>(p, v);
 
     let composer = (!v.hides_composer()).then(|| composer::composer::<S>(p, v));
-    col()
+    let pane = col()
         .key("conversation")
         .role("main")
         .label(conv_label(v))
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .fill(p.content)
+        .fill(p.pane_content)
         .on_drop_files(composer::drop_files::<S>)
         .child(conversation_header::<S>(p, v, compact, sidebar_shown))
         .children(scope)
@@ -1768,7 +1792,8 @@ fn conversation<S: HasViewState>(
         .children(notes)
         .child(body)
         .children(pane_overlays::<S>(p, v))
-        .children(composer)
+        .children(composer);
+    p.apply_pane_blur(pane)
 }
 
 /// The Conversation pane's accessible name: the open Conversation or view, else the pane's
@@ -2048,7 +2073,7 @@ fn status_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
             .py(2.0)
             .gap(10.0)
             .center_y()
-            .fill(p.sidebar)
+            .fill(p.pane_sidebar)
             .border_sides([1.0, 0.0, 0.0, 0.0], p.hairline)
             .children(connection)
             .child(

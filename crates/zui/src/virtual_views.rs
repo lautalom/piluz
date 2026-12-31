@@ -43,7 +43,7 @@ fn view_row<S: HasViewState>(
         .px(16.0)
         .center_y()
         .justify_between()
-        .fill(if active { p.raised } else { p.sidebar })
+        .fill(if active { p.raised } else { p.row_sidebar })
         .hover(p.raised)
         .on_press(move |s: &mut S| shortcuts::open_view(s.view_state_mut(), view.clone()))
         .child(
@@ -723,7 +723,7 @@ pub(crate) fn shortcuts_help<S: HasViewState>(p: &Palette, v: &PiluzViewState) -
             )
     });
     let close = |s: &mut S| s.view_state_mut().close_overlay();
-    modal_backdrop("shortcuts-backdrop").child(
+    modal_backdrop(p, "shortcuts-backdrop").child(
         modal_card(
             p,
             "shortcuts-help",

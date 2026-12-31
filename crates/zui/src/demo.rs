@@ -908,6 +908,17 @@ impl PiluzViewState {
         view
     }
 
+    /// Settings open on the Appearance tab in light mode with a mesh background.
+    pub fn demo_appearance() -> Self {
+        let mut view = Self::demo_settings();
+        view.shared.prefs.theme_mode = crate::ThemeMode::Light;
+        view.shared.prefs.theme_preset = crate::ThemePreset::Default;
+        view.shared.prefs.background = crate::BackgroundStyle::Mesh;
+        view.shared.prefs.background_strength = crate::BackgroundStrength::Balanced;
+        view.select_settings_section(crate::settings::SettingsSection::Appearance);
+        view
+    }
+
     /// The Unread view, for the `unread` scene.
     pub fn demo_unread() -> Self {
         Self::demo_dm_view(ActiveView::Unread)

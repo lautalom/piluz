@@ -48,6 +48,110 @@ impl UpdateFrequency {
     }
 }
 
+/// Light, dark, or system-matched appearance polarity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    /// Always use the dark variant of the active theme.
+    #[default]
+    Dark,
+    /// Always use the light variant of the active theme.
+    Light,
+    /// Follow the operating system's light or dark appearance.
+    System,
+}
+
+impl ThemeMode {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+}
+
+/// Built-in color theme preset. Every preset ships both a dark and a light palette.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreset {
+    /// Piluz's signature cool slate (dark) and crisp neutral (light).
+    #[default]
+    Default,
+    /// Warm espresso (dark) and editorial cream (light).
+    Paper,
+    /// Deep pine slate (dark) and soft botanical sage (light).
+    Grove,
+    /// Deep navy (dark) and coastal sky (light).
+    Ocean,
+    /// Obsidian bronze (dark) and sunlit linen (light).
+    Ember,
+    /// Midnight indigo (dark) and soft lavender (light).
+    Iris,
+}
+
+impl ThemePreset {
+    pub const ALL: [Self; 6] = [
+        Self::Default,
+        Self::Paper,
+        Self::Grove,
+        Self::Ocean,
+        Self::Ember,
+        Self::Iris,
+    ];
+}
+
+/// Window background personalization style.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundStyle {
+    /// Solid theme surfaces with no wallpaper.
+    #[default]
+    None,
+    /// Subtle repeating dot pattern tinted to the active theme.
+    Dots,
+    /// Subtle repeating grid pattern tinted to the active theme.
+    Grid,
+    /// Soft multi-tone ambient gradient derived from the active theme.
+    Mesh,
+    /// User-chosen local image stored in `<data_dir>/background.img`.
+    Custom,
+}
+
+impl BackgroundStyle {
+    pub const ALL: [Self; 5] = [Self::None, Self::Dots, Self::Grid, Self::Mesh, Self::Custom];
+
+    /// Whether this background style currently renders a wallpaper behind panes.
+    pub const fn is_active(self, has_custom_image: bool) -> bool {
+        match self {
+            Self::None => false,
+            Self::Custom => has_custom_image,
+            Self::Dots | Self::Grid | Self::Mesh => true,
+        }
+    }
+}
+
+/// Why a custom window background image could not be loaded or saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundError {
+    Unreadable,
+    TooLarge,
+    Unsupported,
+    DecodeFailed,
+    SaveFailed,
+}
+
+/// How strongly the background shows through translucent panes while keeping text readable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundStrength {
+    /// Very faint background behind high-opacity surfaces.
+    Subtle,
+    /// Balanced translucency with clear contrast.
+    #[default]
+    Balanced,
+    /// Stronger background visibility with tinted frosted surfaces.
+    Vivid,
+}
+
+impl BackgroundStrength {
+    pub const ALL: [Self; 3] = [Self::Subtle, Self::Balanced, Self::Vivid];
+}
+
 /// Preferences chosen by the user that apply across every Account and window.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UserPreferences {
@@ -66,6 +170,14 @@ pub struct UserPreferences {
     pub font_family: Option<String>,
     /// Whether Enter inserts a newline in the inline message edit box.
     pub edit_enter_adds_line: bool,
+    /// Light, dark, or system-matched appearance polarity.
+    pub theme_mode: ThemeMode,
+    /// Built-in color palette preset.
+    pub theme_preset: ThemePreset,
+    /// Window background wallpaper or pattern style.
+    pub background: BackgroundStyle,
+    /// How strongly the background shows through panes.
+    pub background_strength: BackgroundStrength,
     pub update_mode: UpdateMode,
     pub update_frequency: UpdateFrequency,
 }

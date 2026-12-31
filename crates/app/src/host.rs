@@ -2,6 +2,7 @@
 //! stores, and the sync supervisors.
 
 mod avatar;
+mod background;
 mod place;
 mod settings;
 mod ship;
@@ -97,6 +98,15 @@ enum HostEvent {
         account: AccountId,
         result: Result<avatar::Picture, AvatarError>,
     },
+    /// A file picked as a custom window background, or `<data_dir>/background.img` at startup,
+    /// read off the UI thread.
+    BackgroundRead {
+        generation: u64,
+        from_picker: bool,
+        result: Result<Vec<u8>, zmodel::BackgroundError>,
+    },
+    /// Completion of a serialized disk write or removal of `<data_dir>/background.img`.
+    BackgroundDiskDone(background::BackgroundDiskResult),
     /// A clicked notification's `piluz://` link, from the notification click handler.
     NotificationClicked(String),
     /// Text typed into a notification, from the notification reply handler.
@@ -231,6 +241,16 @@ pub struct AppHost {
     signals_tx: Option<SignalSender>,
     /// Image caches, decode queues, small-image retention, and Organization logos.
     media: MediaPipeline,
+    /// Monotonic counter incremented on every background pick or clear to discard stale reads,
+    /// decodes, and writes.
+    background_generation: u64,
+    /// Set once a user clears the background or commits a newly picked one, cancelling any late
+    /// startup load of the previous `<data_dir>/background.img`.
+    background_startup_cancelled: bool,
+    /// Serialized queue of `<data_dir>/background.img` writes and removals.
+    background_disk_queue: std::collections::VecDeque<background::BackgroundDiskOp>,
+    /// Whether a serialized `<data_dir>/background.img` disk operation is currently in flight.
+    background_disk_busy: bool,
     /// Accounts whose sidebar changed in ways only a full snapshot can save, mapped to when the
     /// change was first queued so `snapshot_of` runs at most once per `SNAPSHOT_DEBOUNCE`.
     dirty_snapshots: BTreeMap<AccountId, Instant>,
@@ -796,6 +816,10 @@ impl AppHost {
             events_rx,
             signals_tx: None,
             media: MediaPipeline::new(),
+            background_generation: 0,
+            background_startup_cancelled: false,
+            background_disk_queue: std::collections::VecDeque::new(),
+            background_disk_busy: false,
             dirty_snapshots: BTreeMap::new(),
             recheck_seen: BTreeSet::new(),
             started_at: Instant::now(),
@@ -867,6 +891,13 @@ impl AppHost {
     /// Wakes the UI thread when a math render finishes.
     pub fn set_math_waker(&mut self, waker: Waker) {
         self.math.set_waker(waker);
+    }
+
+    /// Installs the local image decoder so offline `--scene` windows can also decode user-picked
+    /// background images without starting the network runtime.
+    pub fn set_image_decoder_waker(&mut self, waker: Waker) {
+        self.media
+            .set_decoder(Some(Box::new(RuneImageDecoder::new(waker))));
     }
 
     /// Whether math finished rendering since the last call, so the view must redraw.
@@ -1248,6 +1279,7 @@ impl AppHost {
                 .map(|w| Box::new(RuneImageDecoder::new(w)) as Box<dyn crate::media::ImageDecoder>),
         );
         self.waker = waker;
+        self.load_saved_background();
 
         let (signals_tx, mut signals_rx) = mpsc::unbounded_channel::<(AccountId, SyncSignal)>();
         let events = self.events_tx.clone();
@@ -1527,6 +1559,9 @@ impl AppHost {
         }
         changed |= self.poll_pending_images();
         icons_changed |= self.media.poll_org_icons(&mut self.view.shared.org_icons);
+        for outcome in self.media.poll_background() {
+            changed |= self.on_background_decoded(outcome);
+        }
         if icons_changed {
             self.share_with_windows();
             changed = true;
@@ -1598,6 +1633,12 @@ impl AppHost {
                 }
                 HostIntent::Update(update) => changed |= self.handle_update_intent(update),
                 HostIntent::Upload(upload) => changed |= self.handle_upload(upload),
+                HostIntent::SetBackgroundImage(path) => {
+                    changed |= self.handle_set_background_image(path);
+                }
+                HostIntent::ClearBackgroundImage => {
+                    changed |= self.handle_clear_background_image();
+                }
                 HostIntent::OpenUrl(raw) => self.handle_open_url(&raw),
                 HostIntent::Ui(action) => {
                     let (acted, _) = self.apply_ui_actions(vec![action]);
@@ -1780,6 +1821,12 @@ impl AppHost {
                 self.on_picture_read(account, result);
                 true
             }
+            HostEvent::BackgroundRead {
+                generation,
+                from_picker,
+                result,
+            } => self.on_background_read(generation, from_picker, result),
+            HostEvent::BackgroundDiskDone(result) => self.on_background_disk_done(result),
             HostEvent::FileRead {
                 account,
                 key,
