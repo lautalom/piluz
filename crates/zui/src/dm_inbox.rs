@@ -1618,7 +1618,7 @@ fn dm_menu_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     };
     let key = &state.conversation;
-    let confirming = state.confirming_delete;
+    let confirming = state.confirming_delete.is_some();
     let Some(dm) = v.sidebar.direct_messages.iter().find(|dm| &dm.key == key) else {
         return false;
     };
@@ -1657,10 +1657,16 @@ pub(crate) fn dm_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Optio
         .fill(p.sidebar)
         .border(1.0, p.hairline);
 
-    if confirming_delete && can_delete_latest(v, &dm) {
-        let last_id = dm.max_message_id;
+    if let Some(last_id) = confirming_delete {
+        let prompt = t!(tr, "message.confirm_delete");
         let confirm_label = t!(tr, "message.confirm");
         let cancel_label = t!(tr, "message.cancel");
+        let prompt_el = text(prompt)
+            .key("dm-menu-delete-prompt")
+            .font(SMALL)
+            .color(p.text_muted)
+            .px(8.0)
+            .py(4.0);
         let confirm_item = menu_text_item(
             p,
             DM_MENU_DELETE_CONFIRM,
@@ -1685,12 +1691,12 @@ pub(crate) fn dm_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Optio
             s.view_state_mut().open_dm_menu(key.clone());
             tx.focus_when_shown(DM_MENU_DELETE, tx.focus_visible());
         });
-        return Some(menu.child(confirm_item).child(cancel_item).anchored_fit(
-            anchor,
-            Side::Bottom,
-            Align::Start,
-            4.0,
-        ));
+        return Some(
+            menu.child(prompt_el)
+                .child(confirm_item)
+                .child(cancel_item)
+                .anchored_fit(anchor, Side::Bottom, Align::Start, 4.0),
+        );
     }
 
     let pin_shown = if dm.pinned {
@@ -1789,6 +1795,7 @@ pub(crate) fn dm_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Optio
     let delete_item = can_delete_latest(v, &dm).then(|| {
         let delete_shown = t!(tr, "dm_inbox.delete_latest");
         let delete_key = key.clone();
+        let target_id = dm.max_message_id;
         menu_text_item(
             p,
             DM_MENU_DELETE,
@@ -1800,7 +1807,7 @@ pub(crate) fn dm_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Optio
             s.view_state_mut()
                 .open_overlay(ActiveOverlay::DmMenu(crate::overlay::DmMenuState {
                     conversation: delete_key.clone(),
-                    confirming_delete: true,
+                    confirming_delete: Some(target_id),
                 }));
             tx.focus_when_shown(DM_MENU_DELETE_CONFIRM, tx.focus_visible());
         })

@@ -157,6 +157,8 @@ pub struct ComposerState {
     pub write_error: Option<String>,
     pub reminder_set_for: Option<i64>,
     pub scheduled_set_for: Option<i64>,
+    /// Whether the active Draft currently has an in-flight `POST /scheduled_messages` request.
+    pub pending_schedule: bool,
     /// The file picker could not open.
     pub attach_error: Option<String>,
     /// The file picker is on screen, or about to be. Only one opens at a time.
@@ -198,6 +200,7 @@ impl fmt::Debug for ComposerState {
             .field("has_write_error", &self.write_error.is_some())
             .field("reminder_set_for", &self.reminder_set_for)
             .field("scheduled_set_for", &self.scheduled_set_for)
+            .field("pending_schedule", &self.pending_schedule)
             .field("file_dialog_open", &self.file_dialog_open)
             .field("autocomplete", &self.autocomplete)
             .field("sources", &self.sources)
@@ -534,6 +537,9 @@ impl PiluzViewState {
     /// one. A Draft it does not take comes back with the next `draft_revision`.
     pub fn submit_draft(&mut self) {
         self.collect_composer_edits();
+        if self.composer.pending_schedule {
+            return;
+        }
         let Some(key) = self.active_draft_key() else {
             return;
         };
@@ -750,6 +756,10 @@ impl PiluzViewState {
         }
         c.reminder_set_for = acct.reminder_set_for;
         c.scheduled_set_for = acct.scheduled_set_for;
+        c.pending_schedule = c
+            .mode
+            .as_ref()
+            .is_some_and(|mode| acct.pending_schedules.contains_key(&mode.draft_key()));
         let signature = sources_signature(acct, tr);
         if rebuild_sources || account_changed || c.sources_signature != signature {
             let sources = build_sources(acct, tr);
@@ -1590,7 +1600,7 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
             .checked(v.is_schedule_menu_open())
             .on_press(|s: &mut S, tx: &mut Tx| {
                 let v = s.view_state_mut();
-                if v.composer.body.text.trim().is_empty() {
+                if v.composer.pending_schedule || v.composer.body.text.trim().is_empty() {
                     return;
                 }
                 if v.is_schedule_menu_open() {
@@ -1753,5 +1763,33 @@ mod tests {
         assert_ne!(base, with_emoji);
         renamed_emoji.custom_emoji[0].name = "shipit2".to_owned();
         assert_ne!(with_emoji, sources_signature(&renamed_emoji, en));
+    }
+
+    #[test]
+    fn submit_draft_keeps_composer_text_while_schedule_is_pending() {
+        let mut app = crate::demo_app_state();
+        let Some(conv) = app.accounts[0].active_conversation.clone() else {
+            panic!("expected active conversation");
+        };
+        let key = DraftKey::Conversation(conv);
+        app.accounts[0]
+            .drafts
+            .insert(key.clone(), DraftText("scheduled text".to_owned()));
+        app.accounts[0]
+            .pending_schedules
+            .insert(key.clone(), "scheduled text".to_owned());
+
+        let mut view = PiluzViewState::default();
+        view.sync_from_app_state(&app);
+        assert!(view.composer.pending_schedule);
+        assert_eq!(view.composer.body.text, "scheduled text");
+
+        view.submit_draft();
+        assert_eq!(view.composer.body.text, "scheduled text");
+        assert!(
+            !crate::intent::test_support::ui_actions(&view)
+                .iter()
+                .any(|a| matches!(a, UiAction::SendDraft(_)))
+        );
     }
 }

@@ -28,7 +28,7 @@ pub struct SettingsOverlay {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DmMenuState {
     pub conversation: ConversationKey,
-    pub confirming_delete: bool,
+    pub confirming_delete: Option<zmodel::MessageId>,
 }
 
 /// Mutually exclusive window-level overlay shown above the main panes.
@@ -187,7 +187,7 @@ impl PiluzViewState {
     pub fn open_dm_menu(&mut self, conversation: ConversationKey) {
         self.open_overlay(ActiveOverlay::DmMenu(DmMenuState {
             conversation,
-            confirming_delete: false,
+            confirming_delete: None,
         }));
     }
 
