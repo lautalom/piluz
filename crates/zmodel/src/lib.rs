@@ -44,9 +44,9 @@ pub use state::{
     DEFAULT_MAX_FILE_UPLOAD_SIZE_MIB, DEFAULT_PRESENCE_OFFLINE_THRESHOLD_SECS,
     DEFAULT_TYPING_EXPIRY_MS, DEFAULT_TYPING_STARTED_WAIT_MS, DEFAULT_TYPING_STOPPED_WAIT_MS,
     DeleteError, DeleteFailure, DmInboxFlags, DmPreview, DmSummary, EditMessageState,
-    MESSAGE_WINDOW_CAPACITY, MessageView, MessageWindow, OutgoingTypingState, PresenceStatus,
-    ReactionView, ServerSearch, TopicSummary, TypingEntry, UploadState, UserPresence, UserSummary,
-    WriteError, conversation_of, custom_realm_icon, dm_preview_snippet,
+    LinkedMessage, MESSAGE_WINDOW_CAPACITY, MessageView, MessageWindow, OutgoingTypingState,
+    PresenceStatus, ReactionView, ServerSearch, TopicSummary, TypingEntry, UploadState,
+    UserPresence, UserSummary, WriteError, conversation_of, custom_realm_icon, dm_preview_snippet,
 };
 pub use topic_starts::{TopicStart, TopicStarts};
 pub use unread::{InboxEntry, UnreadTracker};

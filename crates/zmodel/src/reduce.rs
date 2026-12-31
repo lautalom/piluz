@@ -22,10 +22,10 @@ use crate::topic_starts;
 use crate::{
     AccountId, AccountState, ActiveView, AppState, AvatarError, AvatarUpdateState, ChannelId,
     ChannelSummary, ConnectionState, ConversationKey, CrossOrgHit, CustomEmoji, DeleteError,
-    DeleteFailure, DmInboxFlags, DmPreview, DraftKey, DraftText, EditMessageState, MessageId,
-    MessageView, OutboxEntry, OutgoingTypingState, RedactedDraftKey, ServerSearch, TopicSummary,
-    TypingEntry, UploadState, UserId, UserPresence, UserSummary, VisibilityPolicy, WidgetView,
-    WriteError, dm_preview_snippet, outbox, parse_search_query,
+    DeleteFailure, DmInboxFlags, DmPreview, DraftKey, DraftText, EditMessageState, LinkedMessage,
+    MessageId, MessageView, OutboxEntry, OutgoingTypingState, RedactedDraftKey, ServerSearch,
+    TopicSummary, TypingEntry, UploadState, UserId, UserPresence, UserSummary, VisibilityPolicy,
+    WidgetView, WriteError, dm_preview_snippet, outbox, parse_search_query,
 };
 
 /// Messages requested per history page: when a Conversation opens, when scrolling back, and
@@ -44,6 +44,15 @@ pub enum UiAction {
     /// Forget an Account. The model drops its state; `app` deletes what is stored for it.
     RemoveAccount(AccountId),
     OpenConversation(ConversationKey),
+    /// Open what a link to a message names. With `at_message`, unless the message is already
+    /// loaded, the page that ends with it replaces the newest messages; without it the
+    /// Conversation opens at its newest messages. A server that is asked then says where the
+    /// message is now, and the view follows a Topic that was moved, renamed, or resolved.
+    OpenMessage {
+        conversation: ConversationKey,
+        message_id: MessageId,
+        at_message: bool,
+    },
     /// Switch to `account` and open one of its Conversations. An unknown Account changes nothing.
     OpenCrossOrgConversation {
         account: AccountId,
@@ -230,6 +239,16 @@ impl fmt::Debug for UiAction {
             Self::SelectAccount(id) => f.debug_tuple("SelectAccount").field(id).finish(),
             Self::RemoveAccount(id) => f.debug_tuple("RemoveAccount").field(id).finish(),
             Self::OpenConversation(c) => f.debug_tuple("OpenConversation").field(c).finish(),
+            Self::OpenMessage {
+                conversation,
+                message_id,
+                at_message,
+            } => f
+                .debug_struct("OpenMessage")
+                .field("conversation", conversation)
+                .field("message_id", message_id)
+                .field("at_message", at_message)
+                .finish(),
             Self::OpenCrossOrgConversation {
                 account,
                 conversation,
@@ -1433,6 +1452,11 @@ fn reduce_response(
             // Standalone notification replies carry no Draft or outbox entry; `app` alerts on
             // failure directly.
         }
+        AccountResponse::MessageLocated { message_id, result } => {
+            if let Some(acct) = state.account_mut(&account) {
+                message_located(acct, message_id, result, fx);
+            }
+        }
         AccountResponse::RawMessageLoaded { message_id, result } => {
             if let Some(edit) = state
                 .account_mut(&account)
@@ -1883,9 +1907,10 @@ pub(crate) fn replay_over(acct: &AccountState, changes: &[LiveChange], page: &mu
     });
 }
 
-fn history_loaded(acct: &mut AccountState, h: HistoryPageLoaded, fx: &mut Vec<Effect>) {
+fn history_loaded(acct: &mut AccountState, mut h: HistoryPageLoaded, fx: &mut Vec<Effect>) {
     let page = HistoryPage::from(h.before_id);
     let changes = acct.page_fetches.finish_history(&h.conversation, page);
+    adopt_topic_case(acct, &mut h, fx);
     let page_min = h.messages.iter().map(|m| MessageId(m.id)).min();
     let mut messages = h.messages;
     replay_over(acct, &changes, &mut messages);
@@ -2965,7 +2990,11 @@ fn move_messages(
         if front.is_none_or(|front| ids.first().is_some_and(|id| *id < front)) {
             acct.messages.set_found_oldest(false);
         }
-        fx.push(fetch_history(acct, target.clone(), HistoryPage::Newest));
+        // An empty detached window waits for the page a link asked for. The newest page could
+        // not join it.
+        if !(acct.detached_from_live && acct.messages.is_empty()) {
+            fx.push(fetch_history(acct, target.clone(), HistoryPage::Newest));
+        }
     } else {
         for id in &ids {
             acct.messages.remove(*id);
@@ -3419,6 +3448,7 @@ fn leave_view(acct: &mut AccountState, next: Option<&ConversationKey>, fx: &mut 
     acct.history_retry.clear();
     acct.older_asked.clear();
     acct.detached_from_live = false;
+    acct.linked = None;
     acct.all_org_search_stale = false;
     acct.all_org_skipped.clear();
     if acct
@@ -3435,15 +3465,160 @@ pub(crate) fn open_conversation(
     conv: ConversationKey,
     fx: &mut Vec<Effect>,
 ) {
+    show_conversation(acct, conv, HistoryPage::Newest, fx);
+}
+
+/// Makes `conv` the open Conversation and fills its window with `page`. Any other page than the
+/// newest leaves the window detached from the newest messages, so live ones are not added after
+/// it.
+fn show_conversation(
+    acct: &mut AccountState,
+    conv: ConversationKey,
+    page: HistoryPage,
+    fx: &mut Vec<Effect>,
+) {
     leave_view(acct, Some(&conv), fx);
     acct.set_active_view(Some(ActiveView::for_conversation(conv.clone())));
     acct.clear_feed(false);
-    acct.messages.reset(Some(conv.clone()));
-    fx.push(fetch_history(acct, conv.clone(), HistoryPage::Newest));
+    if page == HistoryPage::Newest {
+        acct.messages.reset(Some(conv.clone()));
+    } else {
+        acct.messages.reset_detached(conv.clone());
+        acct.detached_from_live = true;
+    }
+    fx.push(fetch_history(acct, conv.clone(), page));
     fx.push(Effect::OpenedConversation {
         account: acct.id.clone(),
         conversation: conv,
     });
+}
+
+/// The page that ends with the message `id`.
+fn page_ending_with(id: MessageId) -> HistoryPage {
+    HistoryPage::Before(MessageId(id.0.saturating_add(1)))
+}
+
+/// See [`UiAction::OpenMessage`].
+fn open_message(
+    acct: &mut AccountState,
+    mut conv: ConversationKey,
+    id: MessageId,
+    at_message: bool,
+    fx: &mut Vec<Effect>,
+) {
+    if let ConversationKey::ChannelTopic { channel_id, topic } = &conv
+        && let Some(listed) = acct.listed_topic(*channel_id, topic)
+    {
+        conv = ConversationKey::channel_topic(*channel_id, listed.name.clone());
+    }
+    let loaded = acct.messages.conversation.as_ref() == Some(&conv) && acct.messages.contains(id);
+    // A Direct Message never moves.
+    let locating = !loaded
+        && acct.connection == ConnectionState::Connected
+        && matches!(conv, ConversationKey::ChannelTopic { .. });
+    // A link without a message to show opens at the newest ones, so a detached window is left.
+    let shown = loaded
+        && acct.active_conversation.as_ref() == Some(&conv)
+        && (at_message || !acct.detached_from_live);
+    if !shown {
+        let page = if at_message {
+            page_ending_with(id)
+        } else {
+            HistoryPage::Newest
+        };
+        show_conversation(acct, conv.clone(), page, fx);
+    }
+    acct.linked = Some(LinkedMessage {
+        conversation: conv,
+        message_id: id,
+        at_message,
+        locating,
+    });
+    if locating {
+        fx.push(Effect::Request {
+            account: acct.id.clone(),
+            request: AccountRequest::LocateMessage {
+                message_id: id,
+                allow_empty_topic_name: acct.feature_level >= 334,
+            },
+        });
+    }
+}
+
+/// Follows a linked message to the Conversation the server has it in, while the user still looks
+/// at the one the link named.
+fn message_located(
+    acct: &mut AccountState,
+    id: MessageId,
+    result: Result<Box<MessageDto>, String>,
+    fx: &mut Vec<Effect>,
+) {
+    let Some(mut linked) = acct.linked.take_if(|l| l.message_id == id && l.locating) else {
+        return;
+    };
+    linked.locating = false;
+    if let Ok(dto) = &result
+        && acct.learn_names_from_message(dto)
+    {
+        persist_sidebar(acct, SidebarChange::RequestSnapshot, fx);
+    }
+    let found = result.ok().and_then(|dto| conversation_of(&dto));
+    if let Some(found) = found
+        && found != linked.conversation
+        && acct.active_conversation.as_ref() == Some(&linked.conversation)
+    {
+        let page = if linked.at_message {
+            page_ending_with(id)
+        } else {
+            HistoryPage::Newest
+        };
+        show_conversation(acct, found.clone(), page, fx);
+        linked.conversation = found;
+    }
+    acct.linked = Some(linked);
+}
+
+/// Takes the server's case for the name of the open Topic. A link can name a Topic in another
+/// case, which the server takes for the same Topic and the window would not.
+fn adopt_topic_case(acct: &mut AccountState, h: &mut HistoryPageLoaded, fx: &mut Vec<Effect>) {
+    let ConversationKey::ChannelTopic { channel_id, topic } = &h.conversation else {
+        return;
+    };
+    if acct.active_conversation.as_ref() != Some(&h.conversation) {
+        return;
+    }
+    let lower = topic.to_lowercase();
+    let mut found = None;
+    for conv in h.messages.iter().filter_map(conversation_of) {
+        if conv == h.conversation {
+            return;
+        }
+        if let ConversationKey::ChannelTopic {
+            channel_id: other,
+            topic: name,
+        } = &conv
+            && other == channel_id
+            && name.to_lowercase() == lower
+        {
+            found = Some(conv);
+        }
+    }
+    let Some(found) = found else {
+        return;
+    };
+    acct.set_active_view(Some(ActiveView::for_conversation(found.clone())));
+    acct.messages.conversation = Some(found.clone());
+    for message in acct.messages.iter_mut() {
+        message.conversation = found.clone();
+    }
+    if let Some(linked) = &mut acct.linked {
+        linked.conversation = found.clone();
+    }
+    fx.push(Effect::OpenedConversation {
+        account: acct.id.clone(),
+        conversation: found.clone(),
+    });
+    h.conversation = found;
 }
 
 /// The messages an event edits, moves, deletes, or adds a reaction or submessage to.
@@ -3915,6 +4090,11 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
         | UiAction::OpenCrossOrgConversation {
             conversation: conv, ..
         } => open_conversation(acct, conv, fx),
+        UiAction::OpenMessage {
+            conversation,
+            message_id,
+            at_message,
+        } => open_message(acct, conversation, message_id, at_message, fx),
         UiAction::EditDraft { key, text } => {
             if let DraftKey::Conversation(conv) = &key {
                 note_draft_typing(acct, conv.clone(), text.0.trim().is_empty(), now_ms, fx);
@@ -3981,7 +4161,11 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
                 HistoryPage::Before(before_id),
             ));
         }
-        UiAction::JumpToLatest => jump_to_latest(acct, fx),
+        UiAction::JumpToLatest => {
+            // The user asked for another place than the linked one.
+            acct.linked = None;
+            jump_to_latest(acct, fx);
+        }
         UiAction::RetryFailedFetches => {
             if acct.connection == ConnectionState::Connected {
                 refetch_failed(acct, fx);

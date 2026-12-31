@@ -6,6 +6,7 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ### Added
 
+- Clicking an uploaded image opens it over the window instead of in the browser. Escape closes it, and a button opens the upload in the browser.
 - Compact view for a Channel's Topic list: one line per Topic with its name, the sender and start of its first message, when it started, and the unread count. Spoiler text stays hidden. Switch it with "Compact" in the Channel's header or under Settings → Appearance.
 - A "Hide spoiler" button at the end of a long open spoiler, and "Hide muted channels" at the end of a long unfolded muted section.
 
@@ -16,6 +17,7 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ### Fixed
 
+- A link to a Channel, Topic, Direct Message or message of the open Organization now opens in Piluz instead of the browser. A message link loads the messages that lead up to it, and follows a Topic that was renamed or resolved.
 - "Delete latest message" is no longer offered on a Direct Message whose preview is older than its latest message, which could ask to delete the other person's message.
 - A refused delete in an archived Channel says that the Channel is archived, and one of somebody else's message says you lack permission. A delete that fails for any other reason now says that the delete failed.
 

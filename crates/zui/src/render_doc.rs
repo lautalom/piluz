@@ -14,6 +14,7 @@ use zrender::{Block, CodeSpan, Inline};
 use crate::i18n::{Tr, t};
 use crate::inline_math::{DIALECT, MathLine};
 use crate::intent::HostIntent;
+use crate::overlay::{ActiveOverlay, ImageViewerState};
 use crate::state::{HasViewState, MediaPlaceholder, MessageRow, PiluzViewState};
 use crate::theme::{BODY, HEADING, IMAGE_MAX, MONO, MONO_SMALL, Palette, SMALL};
 
@@ -550,6 +551,23 @@ fn count_spoilers(blocks: &[Block]) -> usize {
         .sum()
 }
 
+/// Whether `url` is an upload of the Organization at `realm_url` that `app` fetches with the
+/// Account's credentials. `zapi` refuses encoded separators, so those open in the browser.
+fn is_upload(realm_url: &str, url: &str) -> bool {
+    let realm = realm_url.trim_end_matches('/');
+    let Some(path) = url
+        .strip_prefix(realm)
+        .and_then(|rest| rest.strip_prefix("/user_uploads/"))
+    else {
+        return false;
+    };
+    let path = path.to_ascii_lowercase();
+    !realm.is_empty()
+        && !["%2f", "%5c", "%25", ";", "\\"]
+            .iter()
+            .any(|refused| path.contains(refused))
+}
+
 fn is_web_url(url: &str) -> bool {
     crate::state::strip_scheme(url, "http://").is_some()
         || crate::state::strip_scheme(url, "https://").is_some()
@@ -1009,7 +1027,7 @@ impl<'a> DocCx<'a> {
                     .center()
                     .role("link")
                     .label(label.to_owned())
-                    .on_press(open_url::<S>(target, self.foreign.is_some()))
+                    .on_press(self.open_image::<S>(src, target, label, dimensions))
                     .child(el().key("pixels").size(w, h).radius(6.0).pixels(px))
             }
             None => {
@@ -1082,6 +1100,34 @@ impl<'a> DocCx<'a> {
                     .label(caption.to_owned())
                     .child(line("caption", caption, p.text_muted))
             }
+        }
+    }
+
+    /// What pressing an image does: an upload of the active Organization opens over the window,
+    /// and anything else, such as the page a preview links to, goes where links go.
+    fn open_image<S: HasViewState>(
+        &self,
+        preview: &str,
+        target: String,
+        alt: &str,
+        dimensions: Option<(u32, u32)>,
+    ) -> impl Fn(&mut S, &mut Tx) + 'static {
+        let upload = self.foreign.is_none() && is_upload(&self.view.realm_url, &target);
+        let viewer = upload.then(|| ImageViewerState {
+            preview: preview.to_owned(),
+            full: target.clone(),
+            alt: alt.to_owned(),
+            dimensions,
+        });
+        let foreign = self.foreign.is_some();
+        move |s: &mut S, tx: &mut Tx| match &viewer {
+            Some(viewer) => {
+                let v = s.view_state_mut();
+                v.open_overlay(ActiveOverlay::ImageViewer(viewer.clone()));
+                v.push_intent(HostIntent::MediaDirty);
+                tx.focus_when_shown("image-viewer-close", tx.focus_visible());
+            }
+            None => queue_url(s, &target, foreign),
         }
     }
 
@@ -1259,6 +1305,24 @@ mod tests {
         for bad in ["", "zz", "1f604-", "d800", "110000", "1f604-xyz", "1234567"] {
             assert_eq!(decode_unicode_emoji(bad, ":x:"), ":x:", "{bad:?}");
         }
+    }
+
+    #[test]
+    fn only_uploads_app_can_fetch_open_here() {
+        let realm = "https://chat.zune.test/";
+        assert!(is_upload(
+            realm,
+            "https://chat.zune.test/user_uploads/2/a.png"
+        ));
+        for url in [
+            "https://chat.zune.test/user_uploads/2/a%2Fb.png",
+            "https://chat.zune.test/user_uploads/2/a;b.png",
+            "https://chat.zune.test.evil.test/user_uploads/2/a.png",
+            "https://chat.zune.test/page",
+        ] {
+            assert!(!is_upload(realm, url), "{url}");
+        }
+        assert!(!is_upload("", "/user_uploads/2/a.png"));
     }
 
     #[test]

@@ -965,3 +965,27 @@ fn a_blank_spoiler_header_reads_spoiler() {
     assert_eq!(spoiler_name(blank_spoiler_header()), "Spoiler");
     assert_clean("blank spoiler header", blank_spoiler_header());
 }
+
+#[test]
+fn audit_is_clean_with_an_image_open() {
+    for locale in ["en", "es", "it", "pt"] {
+        for loaded in [true, false] {
+            let mut v = PiluzViewState::demo_rich();
+            v.set_locale(locale);
+            if loaded {
+                v.insert_media("u".to_owned(), rune::Pixels::from_rgba(1, 1, vec![0; 4]), 0);
+            }
+            v.open_overlay(crate::overlay::ActiveOverlay::ImageViewer(
+                crate::overlay::ImageViewerState {
+                    preview: "u".to_owned(),
+                    full: "u".to_owned(),
+                    alt: "photo.png".to_owned(),
+                    dimensions: Some((800, 600)),
+                },
+            ));
+            let rt = runtime(v);
+            let issues = audit(&rt);
+            assert!(issues.is_empty(), "{locale} {loaded}: {issues:?}");
+        }
+    }
+}

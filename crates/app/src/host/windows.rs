@@ -14,7 +14,7 @@ use rune::WindowHandle;
 use zmodel::{AccountId, AccountState, ActiveView, AppState, MessageId, ModelInput, UiAction};
 use zui::PiluzViewState;
 
-use super::{AppHost, WakeupTimer};
+use super::{AppHost, Seek, WakeupTimer};
 
 /// The key Rune gives the first window.
 pub const MAIN_WINDOW: &str = "main";
@@ -35,6 +35,7 @@ pub(super) struct WindowState {
     pub(super) focused: bool,
     pending_seen: Option<(AccountId, Vec<MessageId>, Instant)>,
     seen_wakeup: WakeupTimer<Instant>,
+    seek: Option<Seek>,
 }
 
 impl WindowState {
@@ -45,6 +46,7 @@ impl WindowState {
             focused: false,
             pending_seen: None,
             seen_wakeup: WakeupTimer::new(),
+            seek: None,
         }
     }
 }
@@ -112,6 +114,7 @@ impl AppHost {
         mem::swap(&mut self.window_focused, &mut parked.focused);
         mem::swap(&mut self.pending_seen, &mut parked.pending_seen);
         mem::swap(&mut self.seen_wakeup, &mut parked.seen_wakeup);
+        mem::swap(&mut self.seek, &mut parked.seek);
     }
 
     /// Runs `f` with the state of the window `key`, or of the main window for `None`.

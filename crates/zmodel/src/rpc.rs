@@ -108,6 +108,11 @@ pub enum AccountRequest {
     },
     /// `GET /messages/{id}` for the raw Markdown source.
     FetchRawMessage { message_id: MessageId },
+    /// `GET /messages/{id}`, to learn which Conversation a linked message is in now.
+    LocateMessage {
+        message_id: MessageId,
+        allow_empty_topic_name: bool,
+    },
     /// `PATCH /messages/{id}`.
     EditMessage {
         message_id: MessageId,
@@ -247,6 +252,10 @@ impl AccountRequest {
                 result: Err(error),
             },
             Self::FetchRawMessage { message_id } => AccountResponse::RawMessageLoaded {
+                message_id: *message_id,
+                result: Err(error),
+            },
+            Self::LocateMessage { message_id, .. } => AccountResponse::MessageLocated {
                 message_id: *message_id,
                 result: Err(error),
             },
@@ -429,6 +438,10 @@ impl fmt::Debug for AccountRequest {
                 .finish_non_exhaustive(),
             Self::FetchRawMessage { message_id } => f
                 .debug_struct("FetchRawMessage")
+                .field("message_id", message_id)
+                .finish(),
+            Self::LocateMessage { message_id, .. } => f
+                .debug_struct("LocateMessage")
                 .field("message_id", message_id)
                 .finish(),
             Self::EditMessage {
@@ -622,6 +635,11 @@ pub enum AccountResponse {
         message_id: MessageId,
         result: Result<String, String>,
     },
+    /// The message a [`AccountRequest::LocateMessage`] asked about.
+    MessageLocated {
+        message_id: MessageId,
+        result: Result<Box<MessageDto>, String>,
+    },
     EditMessageFinished {
         message_id: MessageId,
         result: Result<(), String>,
@@ -795,6 +813,11 @@ impl fmt::Debug for AccountResponse {
                 .debug_struct("RawMessageLoaded")
                 .field("message_id", message_id)
                 .field("result", &RedactedResult(result, "raw_content_len"))
+                .finish(),
+            Self::MessageLocated { message_id, result } => f
+                .debug_struct("MessageLocated")
+                .field("message_id", message_id)
+                .field("found", &result.is_ok())
                 .finish(),
             Self::EditMessageFinished { message_id, result } => f
                 .debug_struct("EditMessageFinished")

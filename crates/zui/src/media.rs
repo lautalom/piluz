@@ -37,6 +37,8 @@ pub enum MediaSlot {
     LinkThumb,
     InlineImage,
     BlockImage,
+    /// An upload opened over the window.
+    Viewer,
 }
 
 impl MediaSlot {
@@ -48,6 +50,8 @@ impl MediaSlot {
             Self::LinkThumb => [64.0, 64.0],
             Self::InlineImage => [200.0, 150.0],
             Self::BlockImage => [480.0, 320.0],
+            // Decoded at twice this, which stays well under the byte cap.
+            Self::Viewer => [1280.0, 900.0],
         }
     }
 }
@@ -59,6 +63,8 @@ impl MediaSlot {
 #[derive(Clone, Default)]
 pub struct ViewMediaStore {
     pixels: BTreeMap<String, Pixels>,
+    /// The images of `pixels` decoded for [`MediaSlot::Viewer`].
+    enlarged: BTreeSet<String>,
     /// When each image in `pixels` was last inserted or seen on screen, on `clock`.
     used: BTreeMap<String, u64>,
     /// Decoded byte size of each image in `pixels`, as given to [`Self::insert`].
@@ -103,6 +109,18 @@ impl ViewMediaStore {
     /// Number of decoded images currently kept.
     pub fn len(&self) -> usize {
         self.pixels.len()
+    }
+
+    /// Whether the pixels kept for `url` are as large as the viewer draws them.
+    pub fn is_enlarged(&self, url: &str) -> bool {
+        self.enlarged.contains(url)
+    }
+
+    /// Records that the pixels kept for `url` were decoded for [`MediaSlot::Viewer`].
+    pub fn mark_enlarged(&mut self, url: &str) {
+        if self.pixels.contains_key(url) {
+            self.enlarged.insert(url.to_owned());
+        }
     }
 
     /// Whether no decoded images are currently kept.
@@ -164,6 +182,7 @@ impl ViewMediaStore {
         self.clock += 1;
         self.over_cap.remove(&url);
         self.wanted.remove(&url);
+        self.enlarged.remove(&url);
         self.placeholders.remove(&url);
         self.used.insert(url.clone(), self.clock);
         self.sizes.insert(url.clone(), bytes);
@@ -202,6 +221,7 @@ impl ViewMediaStore {
             }
             total = total.saturating_sub(bytes);
             self.pixels.remove(&url);
+            self.enlarged.remove(&url);
             self.used.remove(&url);
             self.sizes.remove(&url);
             self.over_cap.insert(url, bytes);
@@ -298,6 +318,7 @@ impl ViewMediaStore {
             return;
         }
         self.pixels.retain(|url, _| referenced.contains(url));
+        self.enlarged.retain(|url| referenced.contains(url));
         self.used.retain(|url, _| referenced.contains(url));
         self.sizes.retain(|url, _| referenced.contains(url));
         self.over_cap.retain(|url, _| referenced.contains(url));
@@ -314,6 +335,7 @@ impl ViewMediaStore {
         self.dimensions.clear();
         self.dimensions_order.clear();
         self.pixels.clear();
+        self.enlarged.clear();
         self.used.clear();
         self.sizes.clear();
         self.over_cap.clear();

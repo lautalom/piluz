@@ -101,6 +101,7 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
         .then(|| crate::composer::schedule_menu::<S>(&p, v))
         .flatten();
     let switcher = org_switcher::<S>(&p, v, sidebar_shown);
+    let image = crate::image_viewer::image_viewer::<S>(&p, v, cx.window_size());
     let help = v
         .is_shortcuts_help_open()
         .then(|| shortcuts_help::<S>(&p, v));
@@ -155,6 +156,7 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
         .children(settings_menu)
         .children(fonts_menu)
         .children(help)
+        .children(image)
 }
 
 pub(crate) fn push_action<S: HasViewState>(action: UiAction) -> impl Fn(&mut S) + 'static {
