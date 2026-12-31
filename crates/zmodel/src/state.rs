@@ -1151,6 +1151,9 @@ pub struct AccountState {
     pub write_error: Option<String>,
     pub reminder_set_for: Option<i64>,
     pub scheduled_set_for: Option<i64>,
+    /// In-flight `POST /scheduled_messages` requests by Draft key, holding the trimmed content sent.
+    /// Prevents duplicate schedule/send submits and ensures a late `Ok` only clears unchanged text.
+    pub pending_schedules: BTreeMap<DraftKey, String>,
     pub keeps_unread_until_view_changes: bool,
     /// Set while this client has told the server the user is typing.
     pub outgoing_typing: Option<OutgoingTypingState>,
@@ -1258,6 +1261,7 @@ impl fmt::Debug for AccountState {
             write_error,
             reminder_set_for,
             scheduled_set_for,
+            pending_schedules => "pending_schedules_len": pending_schedules.len(),
             keeps_unread_until_view_changes,
             outgoing_typing,
             presence,
@@ -1339,6 +1343,7 @@ impl AccountState {
             write_error: None,
             reminder_set_for: None,
             scheduled_set_for: None,
+            pending_schedules: BTreeMap::new(),
             keeps_unread_until_view_changes: false,
             outgoing_typing: None,
             presence: BTreeMap::new(),

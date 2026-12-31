@@ -181,6 +181,8 @@ pub struct DmRow {
     pub last_timestamp: Option<i64>,
     /// The latest known message ID in this Conversation, for mark-unread and delete-latest actions.
     pub max_message_id: MessageId,
+    /// Sender of the latest preview message, if loaded.
+    pub last_sender_id: Option<UserId>,
     pub has_unsent: bool,
     /// Local-only Inbox state flags.
     pub pinned: bool,
@@ -2520,6 +2522,7 @@ impl PiluzViewState {
                     preview_text: preview.and_then(|p| preview_line(acct, tr, is_group, p)),
                     last_timestamp: preview.map(|p| p.timestamp),
                     max_message_id,
+                    last_sender_id: preview.map(|p| p.sender_id),
                     has_unsent: unsent.contains(key),
                     pinned,
                     archived,
@@ -4048,6 +4051,7 @@ mod tests {
             preview_snippet: None,
             last_timestamp: None,
             max_message_id: MessageId(0),
+            last_sender_id: None,
             has_unsent: false,
             pinned: false,
             archived: false,

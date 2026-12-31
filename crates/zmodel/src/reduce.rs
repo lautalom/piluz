@@ -1572,15 +1572,22 @@ fn reduce_response(
             result,
         } => {
             if let Some(acct) = state.account_mut(&account) {
+                let sent = acct.pending_schedules.remove(&draft_key);
                 match result {
                     Ok(()) => {
                         acct.scheduled_set_for = Some(deliver_at);
-                        if acct.drafts.remove(&draft_key).is_some() {
+                        let unchanged = sent.as_deref().is_some_and(|s| {
+                            acct.drafts.get(&draft_key).is_some_and(|d| d.0.trim() == s)
+                        });
+                        if unchanged {
+                            acct.drafts.remove(&draft_key);
                             acct.draft_revision = acct.draft_revision.wrapping_add(1);
-                            fx.push(Effect::PersistDraft {
+                            if let DraftKey::NewTopic { channel_id } = &draft_key {
+                                acct.new_topic_names.remove(channel_id);
+                            }
+                            fx.push(Effect::ClearDraft {
                                 account: acct.id.clone(),
                                 key: draft_key,
-                                text: DraftText(String::new()),
                             });
                         }
                     }
@@ -1789,6 +1796,9 @@ fn drop_deleted_previews(acct: &mut AccountState, deleted: &[MessageId]) {
                 .filter(|w| w.conversation.as_ref() == Some(&dm.key))
                 .and_then(|w| w.iter().next_back())
                 .map(DmPreview::from);
+        }
+        if deleted.contains(&dm.max_message_id) {
+            dm.max_message_id = dm.preview.as_ref().map_or(MessageId(0), |p| p.message_id);
         }
     }
 }
@@ -4200,6 +4210,9 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
         }
         UiAction::DismissReminderNotice => acct.reminder_set_for = None,
         UiAction::ScheduleDraft { key, deliver_at } => {
+            if acct.pending_schedules.contains_key(&key) {
+                return;
+            }
             let content = acct
                 .drafts
                 .get(&key)
@@ -4217,18 +4230,22 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
                     let topic = acct
                         .new_topic_names
                         .get(channel_id)
-                        .map(|t| t.trim().to_owned())
+                        .map(|t| t.trim())
                         .unwrap_or_default();
                     if topic.is_empty() && acct.feature_level < 334 {
                         acct.write_error = Some("Enter a topic name first.".to_owned());
                         return;
                     }
+                    let topic = acct
+                        .listed_topic(*channel_id, topic)
+                        .map_or(topic, |t| t.name.as_str());
                     ConversationKey::channel_topic(*channel_id, topic)
                 }
             };
             let Some(to) = destination(acct, &conv) else {
                 return;
             };
+            acct.pending_schedules.insert(key.clone(), content.clone());
             let request = SendMessageRequest {
                 to,
                 content,
@@ -8666,7 +8683,7 @@ mod tests {
         let fx = reduce(
             &mut state,
             ModelInput::Response {
-                account: id,
+                account: id.clone(),
                 response: AccountResponse::ScheduledMessageCreated {
                     draft_key: key.clone(),
                     deliver_at: 1_900_000_000,
@@ -8678,14 +8695,107 @@ mod tests {
         assert!(!acct(&state).drafts.contains_key(&key));
         assert!(fx.iter().any(|e| matches!(
             e,
-            Effect::PersistDraft {
-                key: persisted_key,
-                text,
+            Effect::ClearDraft {
+                key: cleared_key,
                 ..
-            } if persisted_key == &key && text.0.is_empty()
+            } if cleared_key == &key
         )));
 
         ui(&mut state, UiAction::DismissScheduledNotice);
         assert_eq!(acct(&state).scheduled_set_for, None);
+
+        // Duplicate submit is blocked while pending, newer typed text survives Ok, and Err keeps draft.
+        acct_mut(&mut state)
+            .drafts
+            .insert(key.clone(), DraftText("first".to_owned()));
+        let first_fx = ui(
+            &mut state,
+            UiAction::ScheduleDraft {
+                key: key.clone(),
+                deliver_at: 1_900_000_100,
+            },
+        );
+        assert_eq!(first_fx.len(), 1);
+        assert!(
+            ui(
+                &mut state,
+                UiAction::ScheduleDraft {
+                    key: key.clone(),
+                    deliver_at: 1_900_000_200,
+                },
+            )
+            .is_empty()
+        );
+        assert!(ui(&mut state, UiAction::SendDraft(key.clone())).is_empty());
+
+        acct_mut(&mut state)
+            .drafts
+            .insert(key.clone(), DraftText("newer text".to_owned()));
+        let fx = reduce(
+            &mut state,
+            ModelInput::Response {
+                account: id.clone(),
+                response: AccountResponse::ScheduledMessageCreated {
+                    draft_key: key.clone(),
+                    deliver_at: 1_900_000_100,
+                    result: Ok(()),
+                },
+            },
+        );
+        assert!(fx.is_empty(), "must not clear edited draft: {fx:?}");
+        assert_eq!(
+            acct(&state).drafts.get(&key).map(|d| d.0.as_str()),
+            Some("newer text")
+        );
+
+        ui(
+            &mut state,
+            UiAction::ScheduleDraft {
+                key: key.clone(),
+                deliver_at: 1_900_000_300,
+            },
+        );
+        reduce(
+            &mut state,
+            ModelInput::Response {
+                account: id,
+                response: AccountResponse::ScheduledMessageCreated {
+                    draft_key: key.clone(),
+                    deliver_at: 1_900_000_300,
+                    result: Err("boom".to_owned()),
+                },
+            },
+        );
+        assert_eq!(acct(&state).write_error.as_deref(), Some("boom"));
+        assert!(acct(&state).pending_schedules.is_empty());
+        assert_eq!(
+            acct(&state).drafts.get(&key).map(|d| d.0.as_str()),
+            Some("newer text")
+        );
+    }
+
+    #[test]
+    fn drop_deleted_previews_updates_max_message_id() {
+        let (mut state, _id) = app();
+        let dm = ConversationKey::direct_message([UserId(1), UserId(2)]);
+        acct_mut(&mut state)
+            .dm_conversations
+            .push(crate::DmSummary {
+                key: dm,
+                max_message_id: MessageId(99),
+                preview: Some(DmPreview {
+                    message_id: MessageId(99),
+                    sender_id: UserId(1),
+                    sender_name: "Me".to_owned(),
+                    preview_text: "hi".to_owned(),
+                    timestamp: 100,
+                }),
+            });
+        drop_deleted_previews(acct_mut(&mut state), &[MessageId(99)]);
+        assert_eq!(
+            acct(&state).dm_conversations[0].max_message_id,
+            MessageId(0)
+        );
+        assert!(acct(&state).dm_conversations[0].preview.is_none());
     }
 }

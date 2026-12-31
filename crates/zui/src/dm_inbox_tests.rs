@@ -1627,11 +1627,21 @@ fn dm_context_menu_actions_queue_expected_ui_actions() {
     let Some(acct) = app.accounts.first_mut() else {
         panic!("expected demo account");
     };
-    let Some(dm) = acct.dm_conversations.first().cloned() else {
+    let me = acct.user_id.unwrap_or(UserId(1));
+    let Some(dm) = acct.dm_conversations.first_mut() else {
         panic!("expected DM");
     };
+    dm.max_message_id = zmodel::MessageId(42);
+    dm.preview = Some(zmodel::DmPreview {
+        message_id: zmodel::MessageId(42),
+        sender_id: me,
+        sender_name: "Me".to_owned(),
+        preview_text: "hello".to_owned(),
+        timestamp: 100,
+    });
+    let dm = dm.clone();
     let mut v = view_of(&app);
-    v.open_overlay(crate::ActiveOverlay::DmMenu(dm.key.clone()));
+    v.open_dm_menu(dm.key.clone());
     let mut rt = sized(v, (1280.0, 800.0));
 
     assert!(has(&rt, "dm-menu"));
@@ -1640,11 +1650,9 @@ fn dm_context_menu_actions_queue_expected_ui_actions() {
         "dm-menu-read",
         "dm-menu-mute",
         "dm-menu-archive",
+        "dm-menu-delete",
     ] {
         assert!(has(&rt, item), "missing {item}");
-    }
-    if dm.max_message_id.0 > 0 {
-        assert!(has(&rt, "dm-menu-delete"));
     }
 
     rt.click("dm-menu-pin");
@@ -1656,8 +1664,7 @@ fn dm_context_menu_actions_queue_expected_ui_actions() {
         })
     );
 
-    rt.state
-        .open_overlay(crate::ActiveOverlay::DmMenu(dm.key.clone()));
+    rt.state.open_dm_menu(dm.key.clone());
     rt.update(|_, _| {});
     rt.click("dm-menu-mute");
     assert!(
@@ -1667,8 +1674,7 @@ fn dm_context_menu_actions_queue_expected_ui_actions() {
         })
     );
 
-    rt.state
-        .open_overlay(crate::ActiveOverlay::DmMenu(dm.key.clone()));
+    rt.state.open_dm_menu(dm.key.clone());
     rt.update(|_, _| {});
     rt.click("dm-menu-archive");
     assert!(crate::intent::test_support::ui_actions(&rt.state).contains(
@@ -1678,16 +1684,34 @@ fn dm_context_menu_actions_queue_expected_ui_actions() {
         }
     ));
 
-    if dm.max_message_id.0 > 0 {
-        rt.state
-            .open_overlay(crate::ActiveOverlay::DmMenu(dm.key.clone()));
-        rt.update(|_, _| {});
-        rt.click("dm-menu-delete");
-        assert!(
-            crate::intent::test_support::ui_actions(&rt.state)
-                .contains(&UiAction::DeleteMessage(dm.max_message_id))
-        );
-    }
+    // Delete requires two-step confirmation.
+    rt.state.open_dm_menu(dm.key.clone());
+    rt.update(|_, _| {});
+    rt.click("dm-menu-delete");
+    assert!(has(&rt, "dm-menu-delete-confirm"));
+    assert!(
+        !crate::intent::test_support::ui_actions(&rt.state)
+            .contains(&UiAction::DeleteMessage(dm.max_message_id))
+    );
+    rt.click("dm-menu-delete-confirm");
+    assert!(
+        crate::intent::test_support::ui_actions(&rt.state)
+            .contains(&UiAction::DeleteMessage(dm.max_message_id))
+    );
+}
+
+#[test]
+fn dm_menu_closes_when_its_row_is_filtered_out() {
+    let app = demo_dm_inbox_app_state();
+    let Some(dm) = app.accounts[0].dm_conversations.first() else {
+        panic!("expected DM");
+    };
+    let mut v = view_of(&app);
+    v.open_dm_menu(dm.key.clone());
+    assert!(v.dm_menu().is_some());
+    v.dm_inbox_archived_only = true;
+    v.refresh_dm_inbox();
+    assert!(v.dm_menu().is_none());
 }
 
 #[test]

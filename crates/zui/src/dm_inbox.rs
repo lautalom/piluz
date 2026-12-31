@@ -257,6 +257,11 @@ impl PiluzViewState {
         let people = self.person_rows(me, dms, &people, self.conversation.key.as_ref());
         self.dm_inbox_people = people;
         (self.dm_inbox_matches, self.dm_inbox_has_more) = self.find_dms();
+        if let Some(open_menu) = self.dm_menu()
+            && !self.dm_inbox_rows().any(|dm| &dm.key == open_menu)
+        {
+            self.close_overlay();
+        }
     }
 
     /// The Direct Messages the Inbox lists, by index, and whether it leaves out older ones.
@@ -459,6 +464,7 @@ impl PiluzViewState {
             preview_snippet: None,
             last_timestamp: None,
             max_message_id: MessageId(0),
+            last_sender_id: None,
             has_unsent: false,
             pinned: false,
             archived: false,
@@ -824,8 +830,7 @@ fn dm_row<S: HasViewState>(
     list_row(p, row_key, label, dm.active)
         .on_press(open_dm::<S>(dm.key.clone()))
         .on_secondary_press(move |s: &mut S, _press, tx: &mut Tx| {
-            s.view_state_mut()
-                .open_overlay(ActiveOverlay::DmMenu(menu_key.clone()));
+            s.view_state_mut().open_dm_menu(menu_key.clone());
             tx.focus_when_shown(DM_MENU_PIN, tx.focus_visible());
         })
         .child(avatar_circle(
@@ -1553,6 +1558,12 @@ const DM_MENU_READ: &str = "dm-menu-read";
 const DM_MENU_MUTE: &str = "dm-menu-mute";
 const DM_MENU_ARCHIVE: &str = "dm-menu-archive";
 const DM_MENU_DELETE: &str = "dm-menu-delete";
+const DM_MENU_DELETE_CONFIRM: &str = "dm-menu-delete-confirm";
+const DM_MENU_DELETE_CANCEL: &str = "dm-menu-delete-cancel";
+
+fn can_delete_latest(v: &PiluzViewState, dm: &DmRow) -> bool {
+    dm.max_message_id.0 > 0 && dm.last_sender_id.is_some() && dm.last_sender_id == v.current_user
+}
 
 fn dm_menu_anchor(v: &PiluzViewState, key: &ConversationKey) -> Option<String> {
     v.dm_inbox_rows()
@@ -1571,13 +1582,19 @@ fn close_dm_menu(v: &mut PiluzViewState, tx: &mut Tx) {
     }
 }
 
-fn dm_menu_item_keys(dm: &DmRow) -> Vec<String> {
+fn dm_menu_item_keys(v: &PiluzViewState, dm: &DmRow, confirming_delete: bool) -> Vec<String> {
+    if confirming_delete {
+        return vec![
+            DM_MENU_DELETE_CONFIRM.to_owned(),
+            DM_MENU_DELETE_CANCEL.to_owned(),
+        ];
+    }
     [
         Some(DM_MENU_PIN),
         (dm.unread > 0 || dm.max_message_id.0 > 0).then_some(DM_MENU_READ),
         Some(DM_MENU_MUTE),
         Some(DM_MENU_ARCHIVE),
-        (dm.max_message_id.0 > 0).then_some(DM_MENU_DELETE),
+        can_delete_latest(v, dm).then_some(DM_MENU_DELETE),
     ]
     .into_iter()
     .flatten()
@@ -1597,20 +1614,24 @@ fn dm_menu_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(delta) = menu_step(ev) else {
         return false;
     };
-    let Some(key) = v.dm_menu() else {
+    let Some(state) = v.dm_menu_state() else {
         return false;
     };
+    let key = &state.conversation;
+    let confirming = state.confirming_delete;
     let Some(dm) = v.sidebar.direct_messages.iter().find(|dm| &dm.key == key) else {
         return false;
     };
-    let keys = dm_menu_item_keys(dm);
+    let keys = dm_menu_item_keys(v, dm, confirming);
     focus_step(tx, &keys, delta);
     true
 }
 
 /// Right-click context menu for an Inbox Direct Message row.
 pub(crate) fn dm_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
-    let key = v.dm_menu()?.clone();
+    let state = v.dm_menu_state()?;
+    let key = state.conversation.clone();
+    let confirming_delete = state.confirming_delete;
     let dm = v
         .sidebar
         .direct_messages
@@ -1620,6 +1641,57 @@ pub(crate) fn dm_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Optio
     let anchor = dm_menu_anchor(v, &key)?;
     let tr = v.tr();
     let dm_label = dm.label.clone();
+
+    let menu = col()
+        .key("dm-menu")
+        .role("menu")
+        .label(name_for(t!(tr, "dm_inbox.actions"), &dm_label))
+        .modal_tx(true, |s: &mut S, tx: &mut Tx| {
+            close_dm_menu(s.view_state_mut(), tx);
+        })
+        .key_layer(dm_menu_key::<S>)
+        .w(210.0)
+        .padding(6.0)
+        .gap(2.0)
+        .radius(8.0)
+        .fill(p.sidebar)
+        .border(1.0, p.hairline);
+
+    if confirming_delete && can_delete_latest(v, &dm) {
+        let last_id = dm.max_message_id;
+        let confirm_label = t!(tr, "message.confirm");
+        let cancel_label = t!(tr, "message.cancel");
+        let confirm_item = menu_text_item(
+            p,
+            DM_MENU_DELETE_CONFIRM,
+            confirm_label,
+            name_for(confirm_label, &dm_label),
+            p.danger,
+        )
+        .autofocus()
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            let v = s.view_state_mut();
+            close_dm_menu(v, tx);
+            v.push_action(UiAction::DeleteMessage(last_id));
+        });
+        let cancel_item = menu_text_item(
+            p,
+            DM_MENU_DELETE_CANCEL,
+            cancel_label,
+            name_for(cancel_label, &dm_label),
+            p.text,
+        )
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            s.view_state_mut().open_dm_menu(key.clone());
+            tx.focus_when_shown(DM_MENU_DELETE, tx.focus_visible());
+        });
+        return Some(menu.child(confirm_item).child(cancel_item).anchored_fit(
+            anchor,
+            Side::Bottom,
+            Align::Start,
+            4.0,
+        ));
+    }
 
     let pin_shown = if dm.pinned {
         t!(tr, "dm_inbox.unpin")
@@ -1714,9 +1786,9 @@ pub(crate) fn dm_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Optio
         });
     });
 
-    let delete_item = (dm.max_message_id.0 > 0).then(|| {
+    let delete_item = can_delete_latest(v, &dm).then(|| {
         let delete_shown = t!(tr, "dm_inbox.delete_latest");
-        let last_id = dm.max_message_id;
+        let delete_key = key.clone();
         menu_text_item(
             p,
             DM_MENU_DELETE,
@@ -1725,28 +1797,17 @@ pub(crate) fn dm_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Optio
             p.danger,
         )
         .on_press(move |s: &mut S, tx: &mut Tx| {
-            let v = s.view_state_mut();
-            close_dm_menu(v, tx);
-            v.push_action(UiAction::DeleteMessage(last_id));
+            s.view_state_mut()
+                .open_overlay(ActiveOverlay::DmMenu(crate::overlay::DmMenuState {
+                    conversation: delete_key.clone(),
+                    confirming_delete: true,
+                }));
+            tx.focus_when_shown(DM_MENU_DELETE_CONFIRM, tx.focus_visible());
         })
     });
 
     Some(
-        col()
-            .key("dm-menu")
-            .role("menu")
-            .label(name_for(t!(tr, "dm_inbox.actions"), &dm_label))
-            .modal_tx(true, |s: &mut S, tx: &mut Tx| {
-                close_dm_menu(s.view_state_mut(), tx);
-            })
-            .key_layer(dm_menu_key::<S>)
-            .w(210.0)
-            .padding(6.0)
-            .gap(2.0)
-            .radius(8.0)
-            .fill(p.sidebar)
-            .border(1.0, p.hairline)
-            .child(pin_item)
+        menu.child(pin_item)
             .children(read_item)
             .child(mute_item)
             .child(archive_item)

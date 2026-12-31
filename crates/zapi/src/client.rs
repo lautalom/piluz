@@ -691,12 +691,20 @@ impl ZulipClient {
         req: &SendMessageRequest,
         deliver_at: i64,
     ) -> Result<(), ApiError> {
-        let mut form = req.to_form();
-        form.retain(|(k, _)| matches!(*k, "type" | "to" | "topic" | "content"));
-        form.push(("scheduled_delivery_timestamp", deliver_at.to_string()));
+        let form = scheduled_message_form(req, deliver_at);
         self.send_ok(self.authed(Method::POST, "scheduled_messages")?.form(&form))
             .await
     }
+}
+
+fn scheduled_message_form(
+    req: &SendMessageRequest,
+    deliver_at: i64,
+) -> Vec<(&'static str, String)> {
+    let mut form = req.to_form();
+    form.retain(|(k, _)| matches!(*k, "type" | "to" | "topic" | "content"));
+    form.push(("scheduled_delivery_timestamp", deliver_at.to_string()));
+    form
 }
 
 /// The settings both HTTP clients share. No redirects, bounded idle pool, and no proxy for a
@@ -1613,5 +1621,31 @@ mod tests {
             }
         ));
         Ok(())
+    }
+
+    #[test]
+    fn scheduled_message_form_sets_delivery_timestamp_and_omits_send_only_fields() {
+        let req = SendMessageRequest {
+            to: crate::MessageDestination::Channel {
+                channel_id: 7,
+                topic: "updates".to_owned(),
+            },
+            content: "hello later".to_owned(),
+            queue_id: Some("q1".to_owned()),
+            local_id: Some("l1".to_owned()),
+            read_by_sender: Some(true),
+            idempotency_key: Some("idem".to_owned()),
+        };
+        let form = scheduled_message_form(&req, 1_900_000_000);
+        assert_eq!(
+            form,
+            vec![
+                ("type", "channel".to_owned()),
+                ("to", "7".to_owned()),
+                ("topic", "updates".to_owned()),
+                ("content", "hello later".to_owned()),
+                ("scheduled_delivery_timestamp", "1900000000".to_owned()),
+            ]
+        );
     }
 }
