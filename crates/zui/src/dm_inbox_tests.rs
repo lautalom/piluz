@@ -1772,3 +1772,26 @@ fn suggested_heading_has_resize_handle_when_multiple_dms_exist() {
     assert!(has(&rt, "dm-inbox-people"));
     assert!(has(&rt, "dm-suggested-resize"));
 }
+
+#[test]
+fn folding_a_scrolled_inbox_goes_back_to_the_newest() {
+    let mut rt = sized(view_of(&a_hundred_dms()), SHORT);
+    rt.click("dm-inbox-more");
+    settle(&mut rt);
+    let list = element(&rt, "dm-inbox-list").rect;
+    let (x, y) = (list[0] + 50.0, list[1] + 50.0);
+    rt.pointer_move(x, y);
+    for _ in 0..80 {
+        rt.wheel(x, y, -2_000.0);
+        rt.frame(1.0 / 60.0);
+    }
+    settle(&mut rt);
+    rt.click("dm-inbox-fewer");
+    settle(&mut rt);
+    let list = element(&rt, "dm-inbox-list").rect;
+    let newest = element(&rt, "dm-inbox-row-0").rect;
+    assert!(
+        crate::layout_tests::within(newest, list),
+        "{newest:?} in {list:?}"
+    );
+}

@@ -1211,7 +1211,8 @@ fn fewer_dms_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
         .hover(p.raised)
         .on_press(|s: &mut S, tx: &mut Tx| {
             s.view_state_mut().list_fewer_dms();
-            tx.scroll_into_view_in("dm-inbox-list", "dm-inbox-more");
+            // From the top, so that the newest are in view and not only the row for more.
+            tx.scroll_into_view_in("dm-inbox-list", "dm-inbox-row-0");
             tx.focus("dm-inbox-more", tx.focus_visible());
         })
         .child(
