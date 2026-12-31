@@ -17,7 +17,7 @@
 //!   the single-key shortcuts, and checks [`Tx::text_focused`] and the edit box so typing `i`
 //!   or `j` into a text field, or while an edit box is still loading, never fires them.
 
-use crate::channel_view::topic_key;
+use crate::channel_view::{parent_channel, topic_key};
 use rune::{Key, KeyEvent, Tx};
 use zmodel::{ActiveView, ConversationKey, MessageId, UiAction, VisibilityPolicy};
 
@@ -32,7 +32,7 @@ use crate::org_switcher::toggle_org_switcher;
 use crate::state::{
     FONT_SIZE_DEFAULT, FONT_SIZE_STEP, HasViewState, MESSAGE_LIST, MessageRow, PiluzViewState,
 };
-use crate::view::{cancel_remove, go_to_conversation};
+use crate::view::{cancel_remove, go_to_conversation, leave_for};
 
 const SETTINGS_KEY: &str = ",";
 
@@ -133,7 +133,7 @@ pub(crate) const SHORTCUTS: &[(ShortcutKeys, rune_i18n::Key)] = &[
     ),
     (
         ShortcutKeys::LetterOr("l", ArrowKey::Right),
-        rune_i18n::Key::named(KEYS, "shortcut.open_topic"),
+        rune_i18n::Key::named(KEYS, "shortcut.open_selected"),
     ),
     (
         ShortcutKeys::LetterOr("h", ArrowKey::Left),
@@ -526,7 +526,7 @@ pub(crate) fn layer_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) 
     match &ev.key {
         Key::Down if !ev.mods.shift => move_selection(v, 1, tx),
         Key::Up if !ev.mods.shift => move_selection(v, -1, tx),
-        Key::Left if !ev.mods.shift => return back_to_channel(v),
+        Key::Left if !ev.mods.shift => return go_back_to_channel(v),
         Key::Right | Key::Enter if !ev.mods.shift => return open_selected_conversation(v),
         Key::Text(t) => return single_key(v, t, ev.mods.shift, tx),
         _ => return false,
@@ -546,7 +546,7 @@ fn single_key(v: &mut PiluzViewState, key: &str, shift: bool, tx: &mut Tx) -> bo
         "/" => tx.focus(SEARCH_INPUT, true),
         "j" => move_selection(v, 1, tx),
         "k" => move_selection(v, -1, tx),
-        "h" => return back_to_channel(v),
+        "h" => return go_back_to_channel(v),
         "l" => return open_selected_conversation(v),
         "n" => open_next_unread(v),
         "s" | "e" | "+" | ">" => return act_on_selected_message(v, key, tx),
@@ -601,14 +601,10 @@ fn uncover_conversation(v: &mut PiluzViewState) -> bool {
 }
 
 /// In a Topic whose Channel the user belongs to, goes back to the Channel's view.
-fn back_to_channel(v: &mut PiluzViewState) -> bool {
-    let Some(ConversationKey::ChannelTopic { channel_id, .. }) = &v.conversation.key else {
+fn go_back_to_channel(v: &mut PiluzViewState) -> bool {
+    let Some((channel_id, _, _)) = parent_channel(v) else {
         return false;
     };
-    let channel_id = *channel_id;
-    if v.channel_name(channel_id).is_none() {
-        return false;
-    }
     open_view(v, ActiveView::Channel(channel_id));
     true
 }
@@ -625,8 +621,7 @@ fn open_selected_conversation(v: &mut PiluzViewState) -> bool {
         return false;
     };
     let open = m.open_action();
-    uncover_conversation(v);
-    v.push_action(open);
+    leave_for(v, open);
     true
 }
 
