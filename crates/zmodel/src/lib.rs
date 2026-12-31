@@ -46,7 +46,7 @@ pub use state::{
     DeleteError, DeleteFailure, DmInboxFlags, DmPreview, DmSummary, EditMessageState,
     MESSAGE_WINDOW_CAPACITY, MessageView, MessageWindow, OutgoingTypingState, PresenceStatus,
     ReactionView, ServerSearch, TopicSummary, TypingEntry, UploadState, UserPresence, UserSummary,
-    conversation_of, custom_realm_icon, dm_preview_snippet,
+    WriteError, conversation_of, custom_realm_icon, dm_preview_snippet,
 };
 pub use topic_starts::{TopicStart, TopicStarts};
 pub use unread::{InboxEntry, UnreadTracker};

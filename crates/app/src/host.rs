@@ -26,8 +26,8 @@ use zmodel::{
     AccountState, ActiveView, AllOrgSearch, AppState, AvatarError, CachedMessagesLoaded, ChannelId,
     ConnectionChanged, ConnectionState, ConversationKey, CrossOrgHit, DraftKey, DraftLoaded,
     Effect, HISTORY_PAGE, MessageId, MessageView, ModelInput, OutboxState, QueueReset,
-    SidebarChange, UiAction, UserId, UserPresence, next_outbox_retry, parse_search_query, reduce,
-    reply_request,
+    SidebarChange, UiAction, UserId, UserPresence, WriteError, next_outbox_retry,
+    parse_search_query, reduce, reply_request,
 };
 use zplatform::{
     DeepLinkTarget, MemoryNotifier, MemorySecretStore, MemoryTrayController, NotificationReply,
@@ -1070,7 +1070,7 @@ impl AppHost {
         acct.realm_icon_url = entry.realm_icon_url.clone();
         let OpenedCachedAccount::Ready(ready) = self.vault.open_cached_account(entry) else {
             acct.realm_name = entry.display_name.clone();
-            acct.write_error = Some(CACHE_UNREADABLE.to_owned());
+            acct.write_error = Some(WriteError::Other(CACHE_UNREADABLE.to_owned()));
             self.app_state.accounts.push(acct);
             return 0;
         };
@@ -3196,7 +3196,7 @@ impl AppHost {
             let error = Some(LIST_NOT_SAVED.to_owned());
             let active = self.app_state.active_account.clone();
             match active.and_then(|id| self.app_state.account_mut(&id)) {
-                Some(acct) => acct.write_error = error,
+                Some(acct) => acct.write_error = error.map(WriteError::Other),
                 None => self.view.login.error = error,
             }
         }
@@ -4565,7 +4565,10 @@ pub(crate) mod tests {
             };
             assert_eq!((&acct.id, acct.user_id), (&id, Some(UserId(1))));
             assert_eq!(acct.realm_name, "Zune Chat");
-            assert_eq!(acct.write_error.as_deref(), Some(CACHE_UNREADABLE));
+            assert_eq!(
+                acct.write_error.as_ref().and_then(WriteError::text),
+                Some(CACHE_UNREADABLE)
+            );
             assert!(!CACHE_UNREADABLE.contains(['/', '\\']));
             // No client is made for it: nothing could keep what a supervisor fetches.
             host.start_runtime(Some(Arc::new(|| {})));
@@ -4619,11 +4622,19 @@ pub(crate) mod tests {
         m.host.poll_once();
         let next = &m.host.app_state.accounts[0];
         assert_eq!(
-            (&next.id, next.write_error.as_deref()),
+            (
+                &next.id,
+                next.write_error.as_ref().and_then(WriteError::text)
+            ),
             (&b, Some(LIST_NOT_SAVED))
         );
         assert_eq!(
-            m.host.view.composer.write_error.as_deref(),
+            m.host
+                .view
+                .composer
+                .write_error
+                .as_ref()
+                .and_then(WriteError::text),
             Some(LIST_NOT_SAVED)
         );
         assert_eq!(m.host.view.login.error, None);
@@ -4913,7 +4924,10 @@ pub(crate) mod tests {
             },
         }]);
         assert_eq!(
-            host.app_state.accounts[0].write_error.as_deref(),
+            host.app_state.accounts[0]
+                .write_error
+                .as_ref()
+                .and_then(WriteError::text),
             Some(OFFLINE_WRITE)
         );
         host.app_state.accounts[0].write_error = None;
@@ -4926,7 +4940,10 @@ pub(crate) mod tests {
             },
         }]);
         assert_eq!(
-            host.app_state.accounts[0].write_error.as_deref(),
+            host.app_state.accounts[0]
+                .write_error
+                .as_ref()
+                .and_then(WriteError::text),
             Some(OFFLINE_WRITE)
         );
     }

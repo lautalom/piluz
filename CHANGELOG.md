@@ -6,7 +6,7 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ### Changed
 
-- A refused message delete now says why: the message is already gone, the time limit has passed, or you lack permission.
+- A refused message delete now says why: the message is already gone, the time limit may have passed, or you lack permission.
 
 ## [0.15.0] - 2026-12-31
 

@@ -1471,7 +1471,9 @@ fn a_new_topic_started_from_the_inbox_has_its_composer() {
 #[test]
 fn failures_show_in_the_narrow_list_too() {
     let mut app = demo_in(INBOX);
-    app.accounts[0].write_error = Some("The server refused it.".to_owned());
+    app.accounts[0].write_error = Some(zmodel::WriteError::Other(
+        "The server refused it.".to_owned(),
+    ));
     let rt = sized(view_of(&app), TILED);
     assert!(rt.find("write-error-overlay").is_some());
     assert_audit_clean(&rt, "write error");
@@ -1480,7 +1482,7 @@ fn failures_show_in_the_narrow_list_too() {
 #[test]
 fn a_refused_delete_is_explained() {
     let mut app = demo_in(INBOX);
-    app.accounts[0].delete_error = Some(zmodel::DeleteError::TooLate);
+    app.accounts[0].write_error = Some(zmodel::WriteError::Delete(zmodel::DeleteError::TooLate));
     let rt = sized(view_of(&app), TILED);
     assert!(rt.find("write-error-overlay").is_some());
     assert_audit_clean(&rt, "delete error");

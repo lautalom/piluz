@@ -9,7 +9,7 @@ use common::BaseClient;
 use serde_json::{Value, json};
 use zmodel::{
     AccountId, AccountRequest, AccountResponse, ChannelId, ChannelSummary, ConnectionState, Effect,
-    ModelInput, SidebarChange, UiAction, custom_realm_icon,
+    ModelInput, SidebarChange, UiAction, WriteError, custom_realm_icon,
 };
 
 /// Subscribed.
@@ -271,7 +271,14 @@ fn muting_a_channel_shows_at_once_and_is_undone_when_refused() {
     let fx = client.mute_finished(false, refused());
     assert!(!client.muted(GENERAL));
     assert_eq!(saved(&fx), [false]);
-    assert_eq!(client.acct().write_error.as_deref(), Some("Refused"));
+    assert_eq!(
+        client
+            .acct()
+            .write_error
+            .as_ref()
+            .and_then(WriteError::text),
+        Some("Refused")
+    );
 
     client.act(UiAction::DismissWriteError);
     client.set_muted(GENERAL, true);
@@ -340,7 +347,14 @@ fn a_new_queue_forgets_mute_changes_in_flight() {
     }));
     assert!(client.mute_finished(false, refused()).is_empty());
     assert!(client.muted(GENERAL), "what the register said");
-    assert_eq!(client.acct().write_error.as_deref(), Some("Refused"));
+    assert_eq!(
+        client
+            .acct()
+            .write_error
+            .as_ref()
+            .and_then(WriteError::text),
+        Some("Refused")
+    );
 }
 
 #[test]
@@ -406,7 +420,10 @@ fn a_failed_subscription_change_is_reported() {
             client.acct().write_error.clone()
         };
         assert_eq!(finish(Ok(())), None);
-        assert_eq!(finish(refused()).as_deref(), Some("Refused"));
+        assert_eq!(
+            finish(refused()).as_ref().and_then(WriteError::text),
+            Some("Refused")
+        );
     }
 
     client.act(UiAction::DismissWriteError);
@@ -416,7 +433,12 @@ fn a_failed_subscription_change_is_reported() {
         UiAction::UnsubscribeChannel(GENERAL),
     ] {
         assert!(client.act(action).is_empty());
-        let error = client.acct().write_error.clone().unwrap_or_default();
+        let error = client
+            .acct()
+            .write_error
+            .as_ref()
+            .and_then(WriteError::text)
+            .unwrap_or_default();
         assert!(error.starts_with("Offline."), "{error}");
     }
 }

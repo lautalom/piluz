@@ -115,7 +115,7 @@
   "message.edited": "(editada)",
   "message.confirm_delete": "Excluir esta mensagem?",
   "message.delete_gone": "Esta mensagem já foi excluída ou você não pode mais vê-la.",
-  "message.delete_too_late": "O prazo para excluir esta mensagem terminou.",
+  "message.delete_too_late": "Você não pode mais excluir esta mensagem. O prazo pode ter terminado.",
   "message.delete_not_allowed": "Você não tem permissão para excluir esta mensagem.",
   "message.confirm": "Confirmar exclusão",
   "message.cancel": "Cancelar",

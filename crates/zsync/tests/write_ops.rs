@@ -355,7 +355,7 @@ async fn a_failed_delete_tells_a_refusal_from_a_missing_message() -> TestResult 
     let h = Harness::connected().await?;
     let kept = h.send_message("l1", "stays").await?;
     h.server
-        .push_fault_for_method("DELETE", "/api/v1/messages", Fault::Status(400));
+        .push_fault_for_method("DELETE", "/api/v1/messages", Fault::BadRequest);
 
     for (id, refused) in [(kept, true), (MessageId(9_999_999), false)] {
         h.send(SyncCommand::Request(AccountRequest::DeleteMessage {

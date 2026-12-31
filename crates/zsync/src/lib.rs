@@ -1140,26 +1140,30 @@ pub fn safe_write_error(err: &ApiError) -> String {
     }
 }
 
-/// Finds out why a delete failed. Zulip answers 400 `BAD_REQUEST` when the message is gone and
-/// when the user may not delete it, so this asks for the message to tell the two apart. A 404
-/// counts like a 400, since some servers answer that for a missing message.
-async fn delete_failure(client: &ZulipClient, message_id: u64, err: ApiError) -> DeleteFailure {
-    if !matches!(
+/// Whether `err` is how Zulip turns down a request about a message: it is gone, or the user may
+/// not do that to it. Some servers answer 404 for a missing message.
+fn is_message_refusal(err: &ApiError) -> bool {
+    matches!(
         err,
         ApiError::Http {
             status: 400 | 404,
+            code: Some(code),
             ..
-        }
-    ) {
+        } if code == "BAD_REQUEST"
+    )
+}
+
+/// Finds out why a delete failed. Zulip answers `BAD_REQUEST` when the message is gone and when
+/// the user may not delete it, so this asks for the message to tell the two apart.
+async fn delete_failure(client: &ZulipClient, message_id: u64, err: ApiError) -> DeleteFailure {
+    if !is_message_refusal(&err) {
         return DeleteFailure::Request(safe_write_error(&err));
     }
     match client.get_raw_message(message_id).await {
         Ok(found) => DeleteFailure::Refused {
             sent_at: found.message.and_then(|m| m.timestamp),
         },
-        Err(ApiError::Http {
-            status: 400 | 404, ..
-        }) => DeleteFailure::Gone,
+        Err(lookup) if is_message_refusal(&lookup) => DeleteFailure::Gone,
         Err(_) => DeleteFailure::Request(safe_write_error(&err)),
     }
 }

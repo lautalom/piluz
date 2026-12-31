@@ -464,6 +464,25 @@ pub enum DeleteError {
     NotAllowed,
 }
 
+/// The failed write the banner shows. One value, so the newest failure replaces the one before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteError {
+    /// A delete the server turned down.
+    Delete(DeleteError),
+    /// Any other failure, as text that names no URL or file.
+    Other(String),
+}
+
+impl WriteError {
+    /// The text of an [`WriteError::Other`]. The views word the rest.
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::Other(text) => Some(text),
+            Self::Delete(_) => None,
+        }
+    }
+}
+
 /// The Conversation this client last told the server the user is typing in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutgoingTypingState {
@@ -1171,9 +1190,7 @@ pub struct AccountState {
     pub avatar_changes_disabled: bool,
     pub avatar_update_state: AvatarUpdateState,
     /// The last write that failed outside the composer and the edit box, shown until dismissed.
-    pub write_error: Option<String>,
-    /// The last delete the server turned down. Cleared together with `write_error`.
-    pub delete_error: Option<DeleteError>,
+    pub write_error: Option<WriteError>,
     /// From `realm_message_content_delete_limit_seconds`. `None` without a limit.
     pub message_delete_limit_secs: Option<u64>,
     pub reminder_set_for: Option<i64>,
@@ -1286,7 +1303,6 @@ impl fmt::Debug for AccountState {
             avatar_changes_disabled,
             avatar_update_state,
             write_error,
-            delete_error,
             message_delete_limit_secs,
             reminder_set_for,
             scheduled_set_for,
@@ -1370,7 +1386,6 @@ impl AccountState {
             avatar_changes_disabled: false,
             avatar_update_state: AvatarUpdateState::Idle,
             write_error: None,
-            delete_error: None,
             message_delete_limit_secs: None,
             reminder_set_for: None,
             scheduled_set_for: None,
