@@ -4,6 +4,11 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Fixed
+
+- "Delete latest message" is no longer offered on a Direct Message whose preview is older than its latest message, which could ask to delete the other person's message.
+- A refused delete in an archived Channel says that the Channel is archived, and one of somebody else's message says you lack permission. A delete that fails for any other reason now says that the delete failed.
+
 ### Changed
 
 - A refused message delete now says why: the message is already gone, the time limit may have passed, or you lack permission.

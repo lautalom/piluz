@@ -1118,7 +1118,7 @@ impl fmt::Debug for AvatarResponse {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawMessageResponse {
     pub raw_content: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub message: Option<RawMessageDetails>,
 }
 
@@ -1128,6 +1128,11 @@ pub struct RawMessageDetails {
     /// When the message was sent, in seconds since the epoch.
     #[serde(default, deserialize_with = "lenient")]
     pub timestamp: Option<i64>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub sender_id: Option<u64>,
+    /// `None` for a Direct Message.
+    #[serde(default, deserialize_with = "lenient")]
+    pub stream_id: Option<u64>,
 }
 
 impl fmt::Debug for RawMessageResponse {
@@ -1633,12 +1638,16 @@ impl RawEvent {
     /// `avatar_changes_disabled` in its `data` counts too. `None` for every other `realm` event and
     /// when the value is not a boolean.
     pub fn parse_realm_avatar_changes_disabled(&self) -> Option<bool> {
-        const PROPERTY: &str = "avatar_changes_disabled";
+        self.realm_property("avatar_changes_disabled")?.as_bool()
+    }
+
+    /// The new value of `name`, if this `realm` event changes it.
+    fn realm_property(&self, name: &str) -> Option<&Value> {
         match self.op.as_deref()? {
-            "update" if self.fields.get("property")?.as_str() == Some(PROPERTY) => {
-                self.fields.get("value")?.as_bool()
+            "update" if self.fields.get("property")?.as_str() == Some(name) => {
+                self.fields.get("value")
             }
-            "update_dict" => self.fields.get("data")?.get(PROPERTY)?.as_bool(),
+            "update_dict" => self.fields.get("data")?.get(name),
             _ => None,
         }
     }
@@ -1647,14 +1656,7 @@ impl RawEvent {
     /// own messages. The inner `None` means there is no limit. The outer `None` is for every other
     /// `realm` event.
     pub fn parse_realm_message_delete_limit(&self) -> Option<Option<u64>> {
-        const PROPERTY: &str = "message_content_delete_limit_seconds";
-        let value = match self.op.as_deref()? {
-            "update" if self.fields.get("property")?.as_str() == Some(PROPERTY) => {
-                self.fields.get("value")?
-            }
-            "update_dict" => self.fields.get("data")?.get(PROPERTY)?,
-            _ => return None,
-        };
+        let value = self.realm_property("message_content_delete_limit_seconds")?;
         if value.is_null() {
             Some(None)
         } else {

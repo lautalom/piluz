@@ -119,6 +119,11 @@ fn whole_secs(now_ms: u64) -> i64 {
     i64::try_from(now_ms / 1000).unwrap_or(i64::MAX)
 }
 
+/// The server's clock at `now_ms`, `offset` seconds away from [`AppState::now_ms`].
+pub(crate) fn server_now_secs(offset: i64, now_ms: u64) -> i64 {
+    whole_secs(now_ms).saturating_add(offset)
+}
+
 /// The Organization's icon URL if somebody uploaded that icon, from the `url` and `source` the
 /// server sent. `source` is `U` for an upload and `G` for a Gravatar image generated from the
 /// Organization's email address. Without a `source`, a URL on gravatar.com counts as generated.
@@ -447,8 +452,14 @@ pub enum DeleteFailure {
     /// The message is deleted already, or the user can no longer see it.
     Gone,
     /// The message is there and the server refused to delete it. `sent_at` is when it was sent,
-    /// in seconds since the epoch.
-    Refused { sent_at: Option<i64> },
+    /// in seconds since the epoch. `channel` is `None` for a Direct Message.
+    Refused {
+        sent_at: Option<i64>,
+        sender: Option<UserId>,
+        channel: Option<ChannelId>,
+    },
+    /// The server refused, and asking for the message to find out why failed too.
+    Unexplained,
     /// The request failed for another reason. The text names no URL or file.
     Request(String),
 }
@@ -462,6 +473,10 @@ pub enum DeleteError {
     TooLate,
     /// The user may not delete it.
     NotAllowed,
+    /// Its Channel is archived, and nothing in it can be deleted.
+    Archived,
+    /// The server refused and the reason is unknown.
+    Unexplained,
 }
 
 /// The failed write the banner shows. One value, so the newest failure replaces the one before.
@@ -469,6 +484,8 @@ pub enum DeleteError {
 pub enum WriteError {
     /// A delete the server turned down.
     Delete(DeleteError),
+    /// A delete that failed for another reason, as text that names no URL or file.
+    DeleteFailed(String),
     /// Any other failure, as text that names no URL or file.
     Other(String),
 }
@@ -478,7 +495,7 @@ impl WriteError {
     pub fn text(&self) -> Option<&str> {
         match self {
             Self::Other(text) => Some(text),
-            Self::Delete(_) => None,
+            Self::Delete(_) | Self::DeleteFailed(_) => None,
         }
     }
 }
@@ -1584,7 +1601,7 @@ impl AccountState {
         else {
             return PresenceStatus::Offline;
         };
-        let server_now = whole_secs(now_ms).saturating_add(offset);
+        let server_now = server_now_secs(offset, now_ms);
         let is_fresh = |timestamp: Option<i64>| {
             timestamp
                 .is_some_and(|t| server_now.abs_diff(t) <= self.presence_offline_threshold_secs)

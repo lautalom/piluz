@@ -1712,6 +1712,34 @@ fn dm_context_menu_actions_queue_expected_ui_actions() {
 }
 
 #[test]
+fn delete_latest_is_not_offered_from_a_preview_older_than_the_latest_message() {
+    let mut app = demo_dm_inbox_app_state();
+    let Some(acct) = app.accounts.first_mut() else {
+        panic!("expected demo account");
+    };
+    let me = acct.user_id.unwrap_or(UserId(1));
+    let Some(dm) = acct.dm_conversations.first_mut() else {
+        panic!("expected DM");
+    };
+    // The other person replied, and the reply's preview has not arrived yet.
+    dm.max_message_id = zmodel::MessageId(42);
+    dm.preview = Some(zmodel::DmPreview {
+        message_id: zmodel::MessageId(41),
+        sender_id: me,
+        sender_name: "Me".to_owned(),
+        preview_text: "hello".to_owned(),
+        timestamp: 100,
+    });
+    let key = dm.key.clone();
+    let mut v = view_of(&app);
+    v.open_dm_menu(key);
+    let rt = sized(v, (1280.0, 800.0));
+
+    assert!(has(&rt, "dm-menu"));
+    assert!(!has(&rt, "dm-menu-delete"));
+}
+
+#[test]
 fn dm_menu_closes_when_its_row_is_filtered_out() {
     let app = demo_dm_inbox_app_state();
     let Some(dm) = app.accounts[0].dm_conversations.first() else {

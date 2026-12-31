@@ -17,7 +17,7 @@ use crate::all_orgs::{self, AllOrgSearch};
 use crate::outbox::Now;
 use crate::pages::{HistoryPage, LiveChange, arrivals, replay};
 use crate::rpc::{AccountRequest, AccountResponse, ConversationIds, RedactedResult};
-use crate::state::{conversation_of, custom_realm_icon, normalize_flags};
+use crate::state::{conversation_of, custom_realm_icon, normalize_flags, server_now_secs};
 use crate::topic_starts;
 use crate::{
     AccountId, AccountState, ActiveView, AppState, AvatarError, AvatarUpdateState, ChannelId,
@@ -1481,12 +1481,23 @@ fn reduce_response(
                             acct.editing = None;
                         }
                     }
-                    Err(DeleteFailure::Request(e)) => acct.write_error = Some(WriteError::Other(e)),
+                    Err(DeleteFailure::Request(e)) => {
+                        acct.write_error = Some(WriteError::DeleteFailed(e));
+                    }
+                    Err(DeleteFailure::Unexplained) => {
+                        acct.write_error = Some(WriteError::Delete(DeleteError::Unexplained));
+                    }
                     Err(DeleteFailure::Gone) => {
                         acct.write_error = Some(WriteError::Delete(DeleteError::Gone));
                     }
-                    Err(DeleteFailure::Refused { sent_at }) => {
-                        let reason = delete_refusal_reason(acct, sent_at, now_ms, unix_secs);
+                    Err(DeleteFailure::Refused {
+                        sent_at,
+                        sender,
+                        channel,
+                    }) => {
+                        let reason = delete_refusal_reason(
+                            acct, sent_at, sender, channel, now_ms, unix_secs,
+                        );
                         acct.write_error = Some(WriteError::Delete(reason));
                     }
                 }
@@ -3329,18 +3340,27 @@ fn upload_link(filename: &str, url: &str) -> String {
 }
 
 /// Tells why the server refused to delete a message that is still there. The server's own text
-/// cannot: it is translated, and every case has the same code. A message older than the
-/// Organization's limit was too late, and anything else is a permission. The server's clock is
-/// used when known.
+/// cannot: it is translated, and every case has the same code. An archived Channel refuses
+/// every delete, and the time limit is only for the user's own messages. The server checks
+/// permission before that limit, so [`DeleteError::TooLate`] can be either one and is worded so.
+/// The server's clock is used when known.
 fn delete_refusal_reason(
     acct: &AccountState,
     sent_at: Option<i64>,
+    sender: Option<UserId>,
+    channel: Option<ChannelId>,
     now_ms: u64,
     unix_secs: i64,
 ) -> DeleteError {
-    let now = acct.server_clock_offset_secs.map_or(unix_secs, |offset| {
-        offset.saturating_add(i64::try_from(now_ms / 1000).unwrap_or(i64::MAX))
-    });
+    if channel.is_some_and(|id| acct.archived_channels.contains_key(&id)) {
+        return DeleteError::Archived;
+    }
+    if sender.is_some() && sender != acct.user_id {
+        return DeleteError::NotAllowed;
+    }
+    let now = acct
+        .server_clock_offset_secs
+        .map_or(unix_secs, |offset| server_now_secs(offset, now_ms));
     let too_late = sent_at
         .zip(acct.message_delete_limit_secs)
         .is_some_and(|(sent, limit)| {
@@ -4095,7 +4115,10 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
         }
         UiAction::CancelEditMessage => acct.editing = None,
         UiAction::DeleteMessage(message_id) => {
-            if matches!(acct.write_error, Some(WriteError::Delete(_))) {
+            if matches!(
+                acct.write_error,
+                Some(WriteError::Delete(_) | WriteError::DeleteFailed(_))
+            ) {
                 acct.write_error = None;
             }
             if require_online(acct, "Offline. Connect to delete messages.") {
@@ -6529,8 +6552,8 @@ mod tests {
             },
         );
         assert_eq!(
-            acct(&state).write_error.as_ref().and_then(WriteError::text),
-            Some("network error")
+            acct(&state).write_error,
+            Some(WriteError::DeleteFailed("network error".to_owned()))
         );
 
         // Deleting the message being edited closes the edit box; other edits stay open.
@@ -6563,6 +6586,9 @@ mod tests {
     fn a_refused_delete_says_why() {
         let (mut state, id) = app();
         state.unix_secs = 10_000;
+        acct_mut(&mut state)
+            .archived_channels
+            .insert(ChannelId(4), true);
         let mut answer = |limit: Option<u64>, failure: DeleteFailure| {
             acct_mut(&mut state).message_delete_limit_secs = limit;
             ui(&mut state, UiAction::DismissWriteError);
@@ -6578,9 +6604,12 @@ mod tests {
             );
             acct(&state).write_error.clone()
         };
-        let sent = DeleteFailure::Refused {
+        let refused = |sender: u64, channel: Option<u64>| DeleteFailure::Refused {
             sent_at: Some(9_000),
+            sender: Some(UserId(sender)),
+            channel: channel.map(ChannelId),
         };
+        let sent = refused(1, None);
         assert_eq!(
             answer(Some(600), sent.clone()),
             Some(WriteError::Delete(DeleteError::TooLate))
@@ -6596,6 +6625,23 @@ mod tests {
         assert_eq!(
             answer(None, DeleteFailure::Gone),
             Some(WriteError::Delete(DeleteError::Gone))
+        );
+        // Somebody else's old message is about permission, never the time limit.
+        assert_eq!(
+            answer(Some(600), refused(2, None)),
+            Some(WriteError::Delete(DeleteError::NotAllowed))
+        );
+        assert_eq!(
+            answer(None, DeleteFailure::Unexplained),
+            Some(WriteError::Delete(DeleteError::Unexplained))
+        );
+        assert_eq!(
+            answer(None, DeleteFailure::Request("rate limited".to_owned())),
+            Some(WriteError::DeleteFailed("rate limited".to_owned()))
+        );
+        assert_eq!(
+            answer(Some(600), refused(1, Some(4))),
+            Some(WriteError::Delete(DeleteError::Archived))
         );
 
         // A later failure takes the banner over from the refused delete.
@@ -6613,6 +6659,26 @@ mod tests {
             acct(&state).write_error,
             Some(WriteError::Other("rate limited".to_owned()))
         );
+    }
+
+    #[test]
+    fn the_delete_time_limit_comes_from_register_and_realm_events() -> Result<(), serde_json::Error>
+    {
+        let (mut state, id) = app();
+        queue_reset(&mut state, &id, |raw| {
+            raw["realm_message_content_delete_limit_seconds"] = 600.into();
+        })?;
+        assert_eq!(acct(&state).message_delete_limit_secs, Some(600));
+        let event = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "type": "realm",
+            "op": "update_dict",
+            "property": "default",
+            "data": { "message_content_delete_limit_seconds": null },
+        }))?;
+        reduce(&mut state, ModelInput::Server(id, event));
+        assert_eq!(acct(&state).message_delete_limit_secs, None);
+        Ok(())
     }
 
     #[test]
