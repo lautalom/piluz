@@ -17,8 +17,9 @@ use rune::{
     TextEdit, Tx, col, el, row, text, text_input,
 };
 use zmodel::{
-    AccountId, AccountState, AppState, ChannelId, ConnectionState, ConversationKey, DraftKey,
-    DraftText, MessageId, RedactedDraftKey, SendState, UiAction, UploadState, UserId,
+    AccountId, AccountState, AppState, ChannelId, ConnectionState, ConversationKey, DeleteError,
+    DraftKey, DraftText, MessageId, RedactedDraftKey, SendState, UiAction, UploadState, UserId,
+    WriteError,
 };
 use zrender::{Block, RenderDoc};
 
@@ -154,7 +155,7 @@ pub struct ComposerState {
     pub send_state: SendState,
     pub upload_state: UploadState,
     /// A failed edit, delete, or reaction, until dismissed.
-    pub write_error: Option<String>,
+    pub write_error: Option<WriteError>,
     pub reminder_set_for: Option<i64>,
     pub scheduled_set_for: Option<i64>,
     /// Whether the active Draft currently has an in-flight `POST /scheduled_messages` request.
@@ -989,8 +990,14 @@ fn banners<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Vec<El> {
 /// A failed edit, delete, or reaction with its Dismiss button. Drawn above the composer by
 /// the Conversation pane, so it shows in the read-only views too.
 pub(crate) fn write_error_banner<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
-    let reason = v.composer.write_error.as_ref()?;
-    let dismiss = t!(v.tr(), "composer.dismiss");
+    let tr = v.tr();
+    let reason = match v.composer.write_error.as_ref()? {
+        WriteError::Delete(DeleteError::Gone) => t!(tr, "message.delete_gone"),
+        WriteError::Delete(DeleteError::TooLate) => t!(tr, "message.delete_too_late"),
+        WriteError::Delete(DeleteError::NotAllowed) => t!(tr, "message.delete_not_allowed"),
+        WriteError::Other(text) => text,
+    };
+    let dismiss = t!(tr, "composer.dismiss");
     Some(banner(p, "write-error", "alert", reason, true).child(
         small_button(p, "dismiss", dismiss, dismiss, false).on_press(|s: &mut S| {
             s.view_state_mut().push_action(UiAction::DismissWriteError);

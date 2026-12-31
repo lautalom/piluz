@@ -1611,6 +1611,7 @@ fn server_settings_external_auth_and_realm_emoji_debug_redact_urls()
         server_typing_started_wait_period_milliseconds: None,
         realm_emoji: Some(emoji_map),
         realm_allow_message_editing: None,
+        realm_message_content_delete_limit_seconds: None,
         starred_messages: None,
         server_presence_offline_threshold_seconds: None,
         server_presence_ping_interval_seconds: None,

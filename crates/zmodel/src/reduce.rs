@@ -21,11 +21,11 @@ use crate::state::{conversation_of, custom_realm_icon, normalize_flags};
 use crate::topic_starts;
 use crate::{
     AccountId, AccountState, ActiveView, AppState, AvatarError, AvatarUpdateState, ChannelId,
-    ChannelSummary, ConnectionState, ConversationKey, CrossOrgHit, CustomEmoji, DmInboxFlags,
-    DmPreview, DraftKey, DraftText, EditMessageState, MessageId, MessageView, OutboxEntry,
-    OutgoingTypingState, RedactedDraftKey, ServerSearch, TopicSummary, TypingEntry, UploadState,
-    UserId, UserPresence, UserSummary, VisibilityPolicy, WidgetView, dm_preview_snippet, outbox,
-    parse_search_query,
+    ChannelSummary, ConnectionState, ConversationKey, CrossOrgHit, CustomEmoji, DeleteError,
+    DeleteFailure, DmInboxFlags, DmPreview, DraftKey, DraftText, EditMessageState, MessageId,
+    MessageView, OutboxEntry, OutgoingTypingState, RedactedDraftKey, ServerSearch, TopicSummary,
+    TypingEntry, UploadState, UserId, UserPresence, UserSummary, VisibilityPolicy, WidgetView,
+    WriteError, dm_preview_snippet, outbox, parse_search_query,
 };
 
 /// Messages requested per history page: when a Conversation opens, when scrolling back, and
@@ -1469,6 +1469,7 @@ fn reduce_response(
             }
         }
         AccountResponse::DeleteMessageFinished { message_id, result } => {
+            let (now_ms, unix_secs) = (state.now_ms, state.unix_secs);
             if let Some(acct) = state.account_mut(&account) {
                 match result {
                     Ok(()) => {
@@ -1480,7 +1481,14 @@ fn reduce_response(
                             acct.editing = None;
                         }
                     }
-                    Err(e) => acct.write_error = Some(e),
+                    Err(DeleteFailure::Request(e)) => acct.write_error = Some(WriteError::Other(e)),
+                    Err(DeleteFailure::Gone) => {
+                        acct.write_error = Some(WriteError::Delete(DeleteError::Gone));
+                    }
+                    Err(DeleteFailure::Refused { sent_at }) => {
+                        let reason = delete_refusal_reason(acct, sent_at, now_ms, unix_secs);
+                        acct.write_error = Some(WriteError::Delete(reason));
+                    }
                 }
             }
         }
@@ -1488,7 +1496,7 @@ fn reduce_response(
         | AccountResponse::SubmessagePosted { result, .. }
         | AccountResponse::ChannelSubscriptionFinished { result, .. } => {
             if let (Some(acct), Err(e)) = (state.account_mut(&account), result) {
-                acct.write_error = Some(e);
+                acct.write_error = Some(WriteError::Other(e));
             }
         }
         AccountResponse::AvatarUpdated { result } => {
@@ -1505,7 +1513,7 @@ fn reduce_response(
             if let Some(acct) = state.account_mut(&account) {
                 settle_flags(acct, &message_ids, &flag, op, result.is_ok());
                 if let Err(e) = result {
-                    acct.write_error = Some(e);
+                    acct.write_error = Some(WriteError::Other(e));
                 }
             }
         }
@@ -1535,7 +1543,7 @@ fn reduce_response(
                     );
                 }
                 if let Err(e) = result {
-                    acct.write_error = Some(e);
+                    acct.write_error = Some(WriteError::Other(e));
                 }
             }
         }
@@ -1554,7 +1562,7 @@ fn reduce_response(
                     set_channel_muted(acct, channel_id, muted, fx);
                 }
                 if let Err(e) = result {
-                    acct.write_error = Some(e);
+                    acct.write_error = Some(WriteError::Other(e));
                 }
             }
         }
@@ -1562,7 +1570,7 @@ fn reduce_response(
             if let Some(acct) = state.account_mut(&account) {
                 match result {
                     Ok(()) => acct.reminder_set_for = Some(deliver_at),
-                    Err(e) => acct.write_error = Some(e),
+                    Err(e) => acct.write_error = Some(WriteError::Other(e)),
                 }
             }
         }
@@ -1591,7 +1599,7 @@ fn reduce_response(
                             });
                         }
                     }
-                    Err(e) => acct.write_error = Some(e),
+                    Err(e) => acct.write_error = Some(WriteError::Other(e)),
                 }
             }
         }
@@ -2521,6 +2529,9 @@ fn apply_event(acct: &mut AccountState, now: Now, event: ZulipEvent, fx: &mut Ve
                 acct.realm_icon_url =
                     custom_realm_icon(Some(&icon.icon_url), Some(&icon.icon_source));
             }
+            if let Some(limit) = raw.parse_realm_message_delete_limit() {
+                acct.message_delete_limit_secs = limit;
+            }
             if let Some(disabled) = raw.parse_realm_avatar_changes_disabled() {
                 acct.avatar_changes_disabled = disabled;
             }
@@ -3317,12 +3328,37 @@ fn upload_link(filename: &str, url: &str) -> String {
     format!("[{name}]({target})")
 }
 
+/// Tells why the server refused to delete a message that is still there. The server's own text
+/// cannot: it is translated, and every case has the same code. A message older than the
+/// Organization's limit was too late, and anything else is a permission. The server's clock is
+/// used when known.
+fn delete_refusal_reason(
+    acct: &AccountState,
+    sent_at: Option<i64>,
+    now_ms: u64,
+    unix_secs: i64,
+) -> DeleteError {
+    let now = acct.server_clock_offset_secs.map_or(unix_secs, |offset| {
+        offset.saturating_add(i64::try_from(now_ms / 1000).unwrap_or(i64::MAX))
+    });
+    let too_late = sent_at
+        .zip(acct.message_delete_limit_secs)
+        .is_some_and(|(sent, limit)| {
+            u64::try_from(now.saturating_sub(sent)).is_ok_and(|age| age > limit)
+        });
+    if too_late {
+        DeleteError::TooLate
+    } else {
+        DeleteError::NotAllowed
+    }
+}
+
 /// Whether a write that needs the server can start; otherwise records `offline` as the
 /// Account's write error.
 fn require_online(acct: &mut AccountState, offline: &str) -> bool {
     let online = acct.connection == ConnectionState::Connected;
     if !online {
-        acct.write_error = Some(offline.to_owned());
+        acct.write_error = Some(WriteError::Other(offline.to_owned()));
     }
     online
 }
@@ -4059,6 +4095,9 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
         }
         UiAction::CancelEditMessage => acct.editing = None,
         UiAction::DeleteMessage(message_id) => {
+            if matches!(acct.write_error, Some(WriteError::Delete(_))) {
+                acct.write_error = None;
+            }
             if require_online(acct, "Offline. Connect to delete messages.") {
                 fx.push(Effect::Request {
                     account: acct.id.clone(),
@@ -4233,7 +4272,8 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
                         .map(|t| t.trim())
                         .unwrap_or_default();
                     if topic.is_empty() && acct.feature_level < 334 {
-                        acct.write_error = Some("Enter a topic name first.".to_owned());
+                        acct.write_error =
+                            Some(WriteError::Other("Enter a topic name first.".to_owned()));
                         return;
                     }
                     let topic = acct
@@ -5935,7 +5975,7 @@ mod tests {
         let new_topic = DraftKey::NewTopic {
             channel_id: ChannelId(9),
         };
-        acct_mut(&mut state).write_error = Some("y".to_owned());
+        acct_mut(&mut state).write_error = Some(WriteError::Other("y".to_owned()));
         edit_draft(&mut state, &new_topic, "first post");
         ui(&mut state, UiAction::SendDraft(new_topic.clone()));
         let refused = SendState::Failed {
@@ -6384,7 +6424,7 @@ mod tests {
         assert!(fx.is_empty());
         assert_eq!(edit_state(&state), None);
         assert_eq!(
-            acct(&state).write_error.as_deref(),
+            acct(&state).write_error.as_ref().and_then(WriteError::text),
             Some("Offline. Connect to edit messages.")
         );
         ui(&mut state, UiAction::DismissWriteError);
@@ -6461,7 +6501,7 @@ mod tests {
         acct_mut(&mut state).connection = ConnectionState::Offline;
         assert!(ui(&mut state, UiAction::DeleteMessage(MessageId(5))).is_empty());
         assert_eq!(
-            acct(&state).write_error.as_deref(),
+            acct(&state).write_error.as_ref().and_then(WriteError::text),
             Some("Offline. Connect to delete messages.")
         );
 
@@ -6484,13 +6524,13 @@ mod tests {
                 account: id.clone(),
                 response: AccountResponse::DeleteMessageFinished {
                     message_id: MessageId(5),
-                    result: Err("You don't have permission to delete this message".to_owned()),
+                    result: Err(DeleteFailure::Request("network error".to_owned())),
                 },
             },
         );
         assert_eq!(
-            acct(&state).write_error.as_deref(),
-            Some("You don't have permission to delete this message")
+            acct(&state).write_error.as_ref().and_then(WriteError::text),
+            Some("network error")
         );
 
         // Deleting the message being edited closes the edit box; other edits stay open.
@@ -6517,6 +6557,62 @@ mod tests {
             },
         );
         assert_eq!(edit_state(&state), None);
+    }
+
+    #[test]
+    fn a_refused_delete_says_why() {
+        let (mut state, id) = app();
+        state.unix_secs = 10_000;
+        let mut answer = |limit: Option<u64>, failure: DeleteFailure| {
+            acct_mut(&mut state).message_delete_limit_secs = limit;
+            ui(&mut state, UiAction::DismissWriteError);
+            reduce(
+                &mut state,
+                ModelInput::Response {
+                    account: id.clone(),
+                    response: AccountResponse::DeleteMessageFinished {
+                        message_id: MessageId(5),
+                        result: Err(failure),
+                    },
+                },
+            );
+            acct(&state).write_error.clone()
+        };
+        let sent = DeleteFailure::Refused {
+            sent_at: Some(9_000),
+        };
+        assert_eq!(
+            answer(Some(600), sent.clone()),
+            Some(WriteError::Delete(DeleteError::TooLate))
+        );
+        assert_eq!(
+            answer(Some(6_000), sent.clone()),
+            Some(WriteError::Delete(DeleteError::NotAllowed))
+        );
+        assert_eq!(
+            answer(None, sent),
+            Some(WriteError::Delete(DeleteError::NotAllowed))
+        );
+        assert_eq!(
+            answer(None, DeleteFailure::Gone),
+            Some(WriteError::Delete(DeleteError::Gone))
+        );
+
+        // A later failure takes the banner over from the refused delete.
+        reduce(
+            &mut state,
+            ModelInput::Response {
+                account: id,
+                response: AccountResponse::ReactionFinished {
+                    message_id: MessageId(5),
+                    result: Err("rate limited".to_owned()),
+                },
+            },
+        );
+        assert_eq!(
+            acct(&state).write_error,
+            Some(WriteError::Other("rate limited".to_owned()))
+        );
     }
 
     #[test]
@@ -6605,7 +6701,7 @@ mod tests {
             },
         );
         assert_eq!(
-            acct(&state).write_error.as_deref(),
+            acct(&state).write_error.as_ref().and_then(WriteError::text),
             Some("Reaction doesn't exist.")
         );
 
@@ -6613,7 +6709,7 @@ mod tests {
         ui(&mut state, UiAction::DismissWriteError);
         assert!(toggle(&mut state, "+1", "1f44d").is_empty());
         assert_eq!(
-            acct(&state).write_error.as_deref(),
+            acct(&state).write_error.as_ref().and_then(WriteError::text),
             Some("Offline. Connect to react to messages.")
         );
         Ok(())
@@ -7802,7 +7898,10 @@ mod tests {
                 }
                 _ => {
                     reduce(&mut state, refused(&id));
-                    assert_eq!(acct(&state).write_error.as_deref(), Some("refused"));
+                    assert_eq!(
+                        acct(&state).write_error.as_ref().and_then(WriteError::text),
+                        Some("refused")
+                    );
                 }
             }
             assert!(!ui(&mut state, seen()).is_empty(), "{ends}");
@@ -7840,7 +7939,10 @@ mod tests {
             },
         };
         reduce(&mut state, finished(Err("too soon".to_owned())));
-        assert_eq!(acct(&state).write_error.as_deref(), Some("too soon"));
+        assert_eq!(
+            acct(&state).write_error.as_ref().and_then(WriteError::text),
+            Some("too soon")
+        );
         assert_eq!(acct(&state).reminder_set_for, None);
 
         reduce(&mut state, finished(Ok(())));
@@ -7950,7 +8052,10 @@ mod tests {
                 },
             },
         );
-        assert_eq!(acct(&state).write_error.as_deref(), Some("poll closed"));
+        assert_eq!(
+            acct(&state).write_error.as_ref().and_then(WriteError::text),
+            Some("poll closed")
+        );
         reduce(
             &mut state,
             ModelInput::Response {
@@ -7963,7 +8068,10 @@ mod tests {
                 },
             },
         );
-        assert_eq!(acct(&state).write_error.as_deref(), Some("rate limited"));
+        assert_eq!(
+            acct(&state).write_error.as_ref().and_then(WriteError::text),
+            Some("rate limited")
+        );
     }
 
     /// Opens a Conversation holding message 1 with a widget created by user 2.
@@ -8142,7 +8250,10 @@ mod tests {
         };
         acct_mut(&mut state).connection = ConnectionState::Offline;
         assert!(ui(&mut state, vote.clone()).is_empty());
-        assert_eq!(acct(&state).write_error.as_deref(), Some(OFFLINE_WIDGET));
+        assert_eq!(
+            acct(&state).write_error.as_ref().and_then(WriteError::text),
+            Some(OFFLINE_WIDGET)
+        );
         let a = acct_mut(&mut state);
         a.connection = ConnectionState::Connected;
         a.write_error = None;
@@ -8766,7 +8877,10 @@ mod tests {
                 },
             },
         );
-        assert_eq!(acct(&state).write_error.as_deref(), Some("boom"));
+        assert_eq!(
+            acct(&state).write_error.as_ref().and_then(WriteError::text),
+            Some("boom")
+        );
         assert!(acct(&state).pending_schedules.is_empty());
         assert_eq!(
             acct(&state).drafts.get(&key).map(|d| d.0.as_str()),

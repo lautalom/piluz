@@ -14,8 +14,8 @@ use zapi::{
 };
 use zmock::Fault;
 use zmodel::{
-    AccountId, AccountRequest, AccountResponse, AvatarError, ChannelId, ConversationKey, DraftKey,
-    MessageId, SendFailure,
+    AccountId, AccountRequest, AccountResponse, AvatarError, ChannelId, ConversationKey,
+    DeleteFailure, DraftKey, MessageId, SendFailure,
 };
 use zsync::{SyncCommand, SyncSignal};
 
@@ -347,6 +347,38 @@ async fn delete_reports_success_with_a_live_delete() -> TestResult {
         _ => None,
     })
     .await?;
+    h.finish().await
+}
+
+#[tokio::test]
+async fn a_failed_delete_tells_a_refusal_from_a_missing_message() -> TestResult {
+    let h = Harness::connected().await?;
+    let kept = h.send_message("l1", "stays").await?;
+    h.server
+        .push_fault_for_method("DELETE", "/api/v1/messages", Fault::BadRequest);
+
+    for (id, refused) in [(kept, true), (MessageId(9_999_999), false)] {
+        h.send(SyncCommand::Request(AccountRequest::DeleteMessage {
+            message_id: id,
+        }))?;
+        let result = h
+            .wait_for("DeleteMessageFinished", |s| match s {
+                SyncSignal::Response(AccountResponse::DeleteMessageFinished {
+                    message_id,
+                    result,
+                }) if *message_id == id => Some(result.clone()),
+                _ => None,
+            })
+            .await?;
+        if refused {
+            assert!(
+                matches!(result, Err(DeleteFailure::Refused { sent_at: Some(_) })),
+                "{result:?}"
+            );
+        } else {
+            assert_eq!(result, Err(DeleteFailure::Gone));
+        }
+    }
     h.finish().await
 }
 

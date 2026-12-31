@@ -65,6 +65,8 @@ pub enum Fault {
     /// Answer with this status and a Zulip-style JSON error body.
     Status(u16),
     HeldStatus(u16),
+    /// Answer 400 `BAD_REQUEST`, as Zulip does when it refuses a request about a message.
+    BadRequest,
     /// Answer with this status and an HTML body, as a reverse proxy in front of Zulip would.
     GatewayStatus(u16),
     /// Answer 302 with this `Location`, as a proxy does to show a maintenance or sign-in page.
