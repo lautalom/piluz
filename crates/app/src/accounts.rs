@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use url::Url;
 use zapi::{ApiError, Credentials, RegisterRequest, RegisterResponse, SecretString, ZulipClient};
-use zmodel::{AccountId, AppState, ConversationKey, DraftKey, DraftText, OutboxEntry, UserId};
+use zmodel::{
+    AccountId, AppState, ConversationKey, DmInboxFlags, DraftKey, DraftText, OutboxEntry, UserId,
+};
 use zplatform::{PlatformError, SecretStore, StoredCredentials};
 use zstore::{
     AccountIndex, AccountIndexEntry, AccountStore, DEFAULT_MAX_CACHED_MESSAGES, MediaCache,
@@ -27,6 +29,8 @@ use crate::derive_account_id;
 pub(crate) const ACTIVE_CONVERSATION_KEY: &str = "active_conversation";
 /// `sync_state` key holding the auto-mark-read setting: `"1"` or `"0"`.
 pub(crate) const AUTO_MARK_READ_KEY: &str = "auto_mark_read";
+/// `sync_state` key holding local-only DM Inbox flags (pinned, archived, muted) as JSON.
+pub(crate) const DM_INBOX_FLAGS_KEY: &str = "dm_inbox_flags";
 /// The shortest time between two [`SyncCommand::ReportActivity`] for one Account.
 pub(crate) const ACTIVITY_REPORT_INTERVAL: Duration = Duration::from_secs(30);
 /// Upper bound for stopping every supervisor (each deletes its queue with a 5 s limit).
@@ -243,6 +247,7 @@ impl AccountStores {
 #[derive(Default)]
 pub(crate) struct SavedAccountInput {
     pub(crate) auto_mark_read: Option<bool>,
+    pub(crate) dm_inbox_flags: Option<DmInboxFlags>,
     pub(crate) drafts: Vec<(DraftKey, DraftText)>,
     pub(crate) outbox: Vec<OutboxEntry>,
 }
@@ -1107,6 +1112,20 @@ fn read_saved_input(id: &AccountId, stores: &mut AccountStores) -> SavedAccountI
         Ok(_) => {}
         Err(err) => {
             tracing::warn!(account = %id, error = %err, "could not read the auto-mark-read setting");
+        }
+    }
+    match stores.store.sync_value(DM_INBOX_FLAGS_KEY) {
+        Ok(Some(value)) => match serde_json::from_str::<DmInboxFlags>(&value) {
+            Ok(flags) => {
+                input.dm_inbox_flags = Some(flags);
+            }
+            Err(err) => {
+                tracing::warn!(account = %id, error = %err, "could not parse DM inbox flags");
+            }
+        },
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(account = %id, error = %err, "could not read DM inbox flags");
         }
     }
     match stores.store.load_drafts() {

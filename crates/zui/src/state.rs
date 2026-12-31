@@ -179,7 +179,13 @@ pub struct DmRow {
     pub preview_snippet: Option<String>,
     /// When the newest message was sent, in Unix seconds.
     pub last_timestamp: Option<i64>,
+    /// The latest known message ID in this Conversation, for mark-unread and delete-latest actions.
+    pub max_message_id: MessageId,
     pub has_unsent: bool,
+    /// Local-only Inbox state flags.
+    pub pinned: bool,
+    pub archived: bool,
+    pub muted: bool,
 }
 
 impl fmt::Debug for DmRow {
@@ -193,6 +199,9 @@ impl fmt::Debug for DmRow {
             .field("has_preview", &self.preview_text.is_some())
             .field("last_timestamp", &self.last_timestamp)
             .field("has_unsent", &self.has_unsent)
+            .field("pinned", &self.pinned)
+            .field("archived", &self.archived)
+            .field("muted", &self.muted)
             .finish_non_exhaustive()
     }
 }
@@ -1130,6 +1139,7 @@ struct UiInputSnapshot {
     search: String,
     dm_inbox_search: String,
     dm_inbox_unread_only: bool,
+    dm_inbox_archived_only: bool,
     picker_search: Option<String>,
 }
 
@@ -1192,6 +1202,8 @@ pub struct PiluzViewState {
     pub dm_inbox_search: TextEdit,
     /// The Inbox lists only Direct Messages with unread messages.
     pub dm_inbox_unread_only: bool,
+    /// The Inbox lists only locally archived Direct Messages.
+    pub dm_inbox_archived_only: bool,
     /// The people under the Direct Messages in the Inbox, at most [`DM_INBOX_PEOPLE_CAP`]: those
     /// the search finds, or without a search, everyone who has no recent Direct Message.
     pub dm_inbox_people: Vec<PersonRow>,
@@ -1326,6 +1338,7 @@ impl Default for PiluzViewState {
             draft_rows: Vec::new(),
             dm_inbox_search: TextEdit::default(),
             dm_inbox_unread_only: false,
+            dm_inbox_archived_only: false,
             dm_inbox_people: Vec::new(),
             dm_inbox_matches: Vec::new(),
             dm_inbox_limit: DM_INBOX_PREVIEW,
@@ -1447,6 +1460,7 @@ impl fmt::Debug for PiluzViewState {
             .field("people", &self.sidebar.people.len())
             .field("dm_inbox_search_len", &self.dm_inbox_search.text.len())
             .field("dm_inbox_unread_only", &self.dm_inbox_unread_only)
+            .field("dm_inbox_archived_only", &self.dm_inbox_archived_only)
             .field("dm_inbox_people", &self.dm_inbox_people.len())
             .field("dm_inbox_matches", &self.dm_inbox_matches.len())
             .field("dm_inbox_limit", &self.dm_inbox_limit)
@@ -1625,7 +1639,8 @@ impl PiluzViewState {
         let typed_changed = self.ui_input_snapshot.show_settings != settings_open
             || self.ui_input_snapshot.search != self.search.text
             || self.ui_input_snapshot.dm_inbox_search != self.dm_inbox_search.text
-            || self.ui_input_snapshot.dm_inbox_unread_only != self.dm_inbox_unread_only;
+            || self.ui_input_snapshot.dm_inbox_unread_only != self.dm_inbox_unread_only
+            || self.ui_input_snapshot.dm_inbox_archived_only != self.dm_inbox_archived_only;
         let picker_text = self.emoji_picker.as_ref().map(|p| p.search.text.as_str());
         let picker_changed = picker_text != self.ui_input_snapshot.picker_search.as_deref();
         if typed_changed {
@@ -1635,6 +1650,7 @@ impl PiluzViewState {
                 .dm_inbox_search
                 .clone_from(&self.dm_inbox_search.text);
             self.ui_input_snapshot.dm_inbox_unread_only = self.dm_inbox_unread_only;
+            self.ui_input_snapshot.dm_inbox_archived_only = self.dm_inbox_archived_only;
             self.pending_intents.push(HostIntent::UserActivity);
             self.pending_intents.push(HostIntent::MediaDirty);
         }
@@ -2120,6 +2136,7 @@ impl PiluzViewState {
         self.channel_topic_filter = None;
         self.dm_inbox_search.replace_text(String::new());
         self.dm_inbox_unread_only = false;
+        self.dm_inbox_archived_only = false;
         self.dm_inbox_limit = DM_INBOX_PREVIEW;
         if !self.search.text.is_empty() {
             self.search.replace_text(String::new());
@@ -2471,9 +2488,9 @@ impl PiluzViewState {
         let listed_dms = acct.dm_conversations.iter();
         let direct_messages: Vec<DmRow> = unlisted
             .iter()
-            .map(|key| (*key, None))
-            .chain(listed_dms.map(|dm| (&dm.key, dm.preview.as_ref())))
-            .filter_map(|(key, preview)| {
+            .map(|key| (*key, None, MessageId(0)))
+            .chain(listed_dms.map(|dm| (&dm.key, dm.preview.as_ref(), dm.max_message_id)))
+            .filter_map(|(key, preview, max_message_id)| {
                 let ConversationKey::DirectMessage(users) = key else {
                     return None;
                 };
@@ -2481,6 +2498,9 @@ impl PiluzViewState {
                 let label = dm_label(acct, tr, users);
                 let person = only_person(users, acct.user_id);
                 let is_group = person.is_none();
+                let pinned = acct.dm_inbox_flags.pinned.contains(key);
+                let archived = acct.dm_inbox_flags.archived.contains(key);
+                let muted = acct.dm_inbox_flags.muted.contains(key);
                 Some(DmRow {
                     initials: match person {
                         Some(id) => initials(user_name(acct, tr, id)),
@@ -2499,7 +2519,11 @@ impl PiluzViewState {
                         .filter(|text| !text.is_empty()),
                     preview_text: preview.and_then(|p| preview_line(acct, tr, is_group, p)),
                     last_timestamp: preview.map(|p| p.timestamp),
+                    max_message_id,
                     has_unsent: unsent.contains(key),
+                    pinned,
+                    archived,
+                    muted,
                     key: key.clone(),
                 })
             })
@@ -4023,7 +4047,11 @@ mod tests {
             preview_text: None,
             preview_snippet: None,
             last_timestamp: None,
+            max_message_id: MessageId(0),
             has_unsent: false,
+            pinned: false,
+            archived: false,
+            muted: false,
         });
         view.refresh_dm_inbox();
         assert_eq!(

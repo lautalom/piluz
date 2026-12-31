@@ -1593,3 +1593,108 @@ fn debug_output_names_nobody_and_quotes_nothing() {
     assert!(out.contains("dm_inbox_search_len: 13"), "{out}");
     assert!(out.contains("org_icons: 2"), "{out}");
 }
+
+#[test]
+fn pinned_dms_float_to_top_and_archived_dms_are_filtered() {
+    let mut app = demo_dm_inbox_app_state();
+    let Some(acct) = app.accounts.first_mut() else {
+        panic!("expected demo account");
+    };
+    let Some(third) = acct.dm_conversations.get(2).map(|d| d.key.clone()) else {
+        panic!("expected at least 3 DMs");
+    };
+    let Some(first) = acct.dm_conversations.first().map(|d| d.key.clone()) else {
+        panic!("expected first DM");
+    };
+    acct.dm_inbox_flags.set_pinned(third.clone(), true);
+    acct.dm_inbox_flags.set_archived(first.clone(), true);
+
+    let mut v = view_of(&app);
+    v.refresh_dm_inbox();
+    let listed: Vec<&ConversationKey> = v.dm_inbox_rows().map(|dm| &dm.key).collect();
+    assert_eq!(listed.first().copied(), Some(&third));
+    assert!(!listed.contains(&&first));
+
+    v.dm_inbox_archived_only = true;
+    v.refresh_dm_inbox();
+    let archived: Vec<&ConversationKey> = v.dm_inbox_rows().map(|dm| &dm.key).collect();
+    assert_eq!(archived, vec![&first]);
+}
+
+#[test]
+fn dm_context_menu_actions_queue_expected_ui_actions() {
+    let mut app = demo_dm_inbox_app_state();
+    let Some(acct) = app.accounts.first_mut() else {
+        panic!("expected demo account");
+    };
+    let Some(dm) = acct.dm_conversations.first().cloned() else {
+        panic!("expected DM");
+    };
+    let mut v = view_of(&app);
+    v.open_overlay(crate::ActiveOverlay::DmMenu(dm.key.clone()));
+    let mut rt = sized(v, (1280.0, 800.0));
+
+    assert!(has(&rt, "dm-menu"));
+    for item in [
+        "dm-menu-pin",
+        "dm-menu-read",
+        "dm-menu-mute",
+        "dm-menu-archive",
+    ] {
+        assert!(has(&rt, item), "missing {item}");
+    }
+    if dm.max_message_id.0 > 0 {
+        assert!(has(&rt, "dm-menu-delete"));
+    }
+
+    rt.click("dm-menu-pin");
+    assert!(rt.state.dm_menu().is_none());
+    assert!(
+        crate::intent::test_support::ui_actions(&rt.state).contains(&UiAction::SetDmPinned {
+            conversation: dm.key.clone(),
+            pinned: true,
+        })
+    );
+
+    rt.state
+        .open_overlay(crate::ActiveOverlay::DmMenu(dm.key.clone()));
+    rt.update(|_, _| {});
+    rt.click("dm-menu-mute");
+    assert!(
+        crate::intent::test_support::ui_actions(&rt.state).contains(&UiAction::SetDmMuted {
+            conversation: dm.key.clone(),
+            muted: true,
+        })
+    );
+
+    rt.state
+        .open_overlay(crate::ActiveOverlay::DmMenu(dm.key.clone()));
+    rt.update(|_, _| {});
+    rt.click("dm-menu-archive");
+    assert!(crate::intent::test_support::ui_actions(&rt.state).contains(
+        &UiAction::SetDmArchived {
+            conversation: dm.key.clone(),
+            archived: true,
+        }
+    ));
+
+    if dm.max_message_id.0 > 0 {
+        rt.state
+            .open_overlay(crate::ActiveOverlay::DmMenu(dm.key.clone()));
+        rt.update(|_, _| {});
+        rt.click("dm-menu-delete");
+        assert!(
+            crate::intent::test_support::ui_actions(&rt.state)
+                .contains(&UiAction::DeleteMessage(dm.max_message_id))
+        );
+    }
+}
+
+#[test]
+fn suggested_heading_has_resize_handle_when_multiple_dms_exist() {
+    let app = demo_dm_inbox_app_state();
+    let v = view_of(&app);
+    let rt = sized(v, (1280.0, 800.0));
+    assert!(has(&rt, "dm-inbox-people"));
+    assert!(has(&rt, "dm-suggested-resize"));
+}

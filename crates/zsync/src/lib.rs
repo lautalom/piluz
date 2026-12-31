@@ -1371,6 +1371,21 @@ async fn run_write(
                     .map_err(write_err);
                 SyncSignal::Response(AccountResponse::ReminderCreated { deliver_at, result })
             }
+            AccountRequest::CreateScheduledMessage {
+                draft_key,
+                request,
+                deliver_at,
+            } => {
+                let result = client
+                    .create_scheduled_message(&request, deliver_at)
+                    .await
+                    .map_err(write_err);
+                SyncSignal::Response(AccountResponse::ScheduledMessageCreated {
+                    draft_key,
+                    deliver_at,
+                    result,
+                })
+            }
             _ => return None,
         },
         _ => return None,

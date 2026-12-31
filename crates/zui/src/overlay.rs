@@ -1,7 +1,7 @@
 //! Window-level mutually exclusive overlays managed as a single state machine on
 //! [`PiluzViewState`].
 
-use zmodel::ChannelId;
+use zmodel::{ChannelId, ConversationKey};
 
 use crate::channel_browser::ChannelBrowserState;
 use crate::dm_picker::DmPickerState;
@@ -29,7 +29,9 @@ pub struct SettingsOverlay {
 pub enum ActiveOverlay {
     OrgSwitcher,
     ChannelMenu(ChannelId),
+    DmMenu(ConversationKey),
     MessageMenu(MessageMenuState),
+    ScheduleMenu,
     Forward(ForwardState),
     DmPicker(DmPickerState),
     ChannelBrowser(ChannelBrowserState),
@@ -43,7 +45,9 @@ impl ActiveOverlay {
         matches!(
             self,
             Self::ChannelMenu(_)
+                | Self::DmMenu(_)
                 | Self::MessageMenu(_)
+                | Self::ScheduleMenu
                 | Self::Forward(_)
                 | Self::DmPicker(_)
                 | Self::ChannelBrowser(_)
@@ -159,11 +163,22 @@ impl PiluzViewState {
         }
     }
 
+    pub fn dm_menu(&self) -> Option<&ConversationKey> {
+        match &self.overlay {
+            Some(ActiveOverlay::DmMenu(key)) => Some(key),
+            _ => None,
+        }
+    }
+
     pub fn message_menu(&self) -> Option<MessageMenuState> {
         match self.overlay {
             Some(ActiveOverlay::MessageMenu(menu)) => Some(menu),
             _ => None,
         }
+    }
+
+    pub fn is_schedule_menu_open(&self) -> bool {
+        matches!(self.overlay, Some(ActiveOverlay::ScheduleMenu))
     }
 
     pub fn forward(&self) -> Option<&ForwardState> {

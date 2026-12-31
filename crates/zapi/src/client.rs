@@ -684,6 +684,19 @@ impl ZulipClient {
         self.send_ok(self.authed(Method::POST, "reminders")?.form(&form))
             .await
     }
+
+    /// `POST /scheduled_messages`.
+    pub async fn create_scheduled_message(
+        &self,
+        req: &SendMessageRequest,
+        deliver_at: i64,
+    ) -> Result<(), ApiError> {
+        let mut form = req.to_form();
+        form.retain(|(k, _)| matches!(*k, "type" | "to" | "topic" | "content"));
+        form.push(("scheduled_delivery_timestamp", deliver_at.to_string()));
+        self.send_ok(self.authed(Method::POST, "scheduled_messages")?.form(&form))
+            .await
+    }
 }
 
 /// The settings both HTTP clients share. No redirects, bounded idle pool, and no proxy for a
