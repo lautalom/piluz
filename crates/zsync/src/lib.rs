@@ -34,8 +34,8 @@ use zapi::{
     UpdatePresenceResponse, ZulipClient, ZulipEvent, ZulipEventEnvelope,
 };
 use zmodel::{
-    AccountId, AccountRequest, AccountResponse, AvatarError, DraftKey, MessageId, SendFailure,
-    TopicSummary, history_before_id,
+    AccountId, AccountRequest, AccountResponse, AvatarError, DeleteFailure, DraftKey, MessageId,
+    SendFailure, TopicSummary, history_before_id,
 };
 
 pub use zmodel::{AccountRequest as SyncRequest, AccountResponse as SyncResponse, ConnectionState};
@@ -1140,6 +1140,30 @@ pub fn safe_write_error(err: &ApiError) -> String {
     }
 }
 
+/// Finds out why a delete failed. Zulip answers 400 `BAD_REQUEST` when the message is gone and
+/// when the user may not delete it, so this asks for the message to tell the two apart. A 404
+/// counts like a 400, since some servers answer that for a missing message.
+async fn delete_failure(client: &ZulipClient, message_id: u64, err: ApiError) -> DeleteFailure {
+    if !matches!(
+        err,
+        ApiError::Http {
+            status: 400 | 404,
+            ..
+        }
+    ) {
+        return DeleteFailure::Request(safe_write_error(&err));
+    }
+    match client.get_raw_message(message_id).await {
+        Ok(found) => DeleteFailure::Refused {
+            sent_at: found.message.and_then(|m| m.timestamp),
+        },
+        Err(ApiError::Http {
+            status: 400 | 404, ..
+        }) => DeleteFailure::Gone,
+        Err(_) => DeleteFailure::Request(safe_write_error(&err)),
+    }
+}
+
 /// Runs one write and reports it. Every error text goes through [`safe_write_error`].
 /// `SetTyping` reports nothing and only logs a failure. A closed signal channel just drops the
 /// result. The return value is always `None`: rate limits hold back fetches, never writes.
@@ -1232,7 +1256,10 @@ async fn run_write(
                 SyncSignal::Response(AccountResponse::EditMessageFinished { message_id, result })
             }
             AccountRequest::DeleteMessage { message_id } => {
-                let result = client.delete_message(message_id.0).await.map_err(write_err);
+                let result = match client.delete_message(message_id.0).await {
+                    Ok(()) => Ok(()),
+                    Err(err) => Err(delete_failure(&client, message_id.0, err).await),
+                };
                 SyncSignal::Response(AccountResponse::DeleteMessageFinished { message_id, result })
             }
             AccountRequest::ToggleReaction {

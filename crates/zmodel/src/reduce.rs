@@ -21,11 +21,11 @@ use crate::state::{conversation_of, custom_realm_icon, normalize_flags};
 use crate::topic_starts;
 use crate::{
     AccountId, AccountState, ActiveView, AppState, AvatarError, AvatarUpdateState, ChannelId,
-    ChannelSummary, ConnectionState, ConversationKey, CrossOrgHit, CustomEmoji, DmInboxFlags,
-    DmPreview, DraftKey, DraftText, EditMessageState, MessageId, MessageView, OutboxEntry,
-    OutgoingTypingState, RedactedDraftKey, ServerSearch, TopicSummary, TypingEntry, UploadState,
-    UserId, UserPresence, UserSummary, VisibilityPolicy, WidgetView, dm_preview_snippet, outbox,
-    parse_search_query,
+    ChannelSummary, ConnectionState, ConversationKey, CrossOrgHit, CustomEmoji, DeleteError,
+    DeleteFailure, DmInboxFlags, DmPreview, DraftKey, DraftText, EditMessageState, MessageId,
+    MessageView, OutboxEntry, OutgoingTypingState, RedactedDraftKey, ServerSearch, TopicSummary,
+    TypingEntry, UploadState, UserId, UserPresence, UserSummary, VisibilityPolicy, WidgetView,
+    dm_preview_snippet, outbox, parse_search_query,
 };
 
 /// Messages requested per history page: when a Conversation opens, when scrolling back, and
@@ -1469,6 +1469,7 @@ fn reduce_response(
             }
         }
         AccountResponse::DeleteMessageFinished { message_id, result } => {
+            let computer_now = (state.now_ms, state.unix_secs);
             if let Some(acct) = state.account_mut(&account) {
                 match result {
                     Ok(()) => {
@@ -1480,7 +1481,12 @@ fn reduce_response(
                             acct.editing = None;
                         }
                     }
-                    Err(e) => acct.write_error = Some(e),
+                    Err(DeleteFailure::Request(e)) => acct.write_error = Some(e),
+                    Err(DeleteFailure::Gone) => acct.delete_error = Some(DeleteError::Gone),
+                    Err(DeleteFailure::Refused { sent_at }) => {
+                        let (now_ms, unix_secs) = computer_now;
+                        acct.delete_error = Some(refusal(acct, sent_at, now_ms, unix_secs));
+                    }
                 }
             }
         }
@@ -2521,6 +2527,9 @@ fn apply_event(acct: &mut AccountState, now: Now, event: ZulipEvent, fx: &mut Ve
                 acct.realm_icon_url =
                     custom_realm_icon(Some(&icon.icon_url), Some(&icon.icon_source));
             }
+            if let Some(limit) = raw.parse_realm_message_delete_limit() {
+                acct.message_delete_limit_secs = limit;
+            }
             if let Some(disabled) = raw.parse_realm_avatar_changes_disabled() {
                 acct.avatar_changes_disabled = disabled;
             }
@@ -3317,6 +3326,26 @@ fn upload_link(filename: &str, url: &str) -> String {
     format!("[{name}]({target})")
 }
 
+/// Tells why the server refused to delete a message that is still there. The server's own text
+/// cannot: it is translated, and every case has the same code. A message older than the
+/// Organization's limit was too late, and anything else is a permission. The server's clock is
+/// used when known.
+fn refusal(acct: &AccountState, sent_at: Option<i64>, now_ms: u64, unix_secs: i64) -> DeleteError {
+    let now = acct.server_clock_offset_secs.map_or(unix_secs, |offset| {
+        offset.saturating_add(i64::try_from(now_ms / 1000).unwrap_or(i64::MAX))
+    });
+    let too_late = sent_at
+        .zip(acct.message_delete_limit_secs)
+        .is_some_and(|(sent, limit)| {
+            u64::try_from(now.saturating_sub(sent)).is_ok_and(|age| age > limit)
+        });
+    if too_late {
+        DeleteError::TooLate
+    } else {
+        DeleteError::NotAllowed
+    }
+}
+
 /// Whether a write that needs the server can start; otherwise records `offline` as the
 /// Account's write error.
 fn require_online(acct: &mut AccountState, offline: &str) -> bool {
@@ -3357,6 +3386,7 @@ fn channel_to_change(acct: &AccountState, id: ChannelId) -> Option<String> {
 /// again when the user returns.
 fn leave_view(acct: &mut AccountState, next: Option<&ConversationKey>, fx: &mut Vec<Effect>) {
     acct.write_error = None;
+    acct.delete_error = None;
     acct.reminder_set_for = None;
     acct.keeps_unread_until_view_changes = false;
     acct.history_error = None;
@@ -4059,6 +4089,7 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
         }
         UiAction::CancelEditMessage => acct.editing = None,
         UiAction::DeleteMessage(message_id) => {
+            acct.delete_error = None;
             if require_online(acct, "Offline. Connect to delete messages.") {
                 fx.push(Effect::Request {
                     account: acct.id.clone(),
@@ -4096,7 +4127,10 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
                 },
             });
         }
-        UiAction::DismissWriteError => acct.write_error = None,
+        UiAction::DismissWriteError => {
+            acct.write_error = None;
+            acct.delete_error = None;
+        }
         UiAction::ResetAvatar => {
             if acct.has_custom_avatar() && begin_avatar_update(acct) {
                 fx.push(Effect::Request {
@@ -6484,14 +6518,11 @@ mod tests {
                 account: id.clone(),
                 response: AccountResponse::DeleteMessageFinished {
                     message_id: MessageId(5),
-                    result: Err("You don't have permission to delete this message".to_owned()),
+                    result: Err(DeleteFailure::Request("network error".to_owned())),
                 },
             },
         );
-        assert_eq!(
-            acct(&state).write_error.as_deref(),
-            Some("You don't have permission to delete this message")
-        );
+        assert_eq!(acct(&state).write_error.as_deref(), Some("network error"));
 
         // Deleting the message being edited closes the edit box; other edits stay open.
         ui(&mut state, UiAction::BeginEditMessage(MessageId(8)));
@@ -6517,6 +6548,37 @@ mod tests {
             },
         );
         assert_eq!(edit_state(&state), None);
+    }
+
+    #[test]
+    fn a_refused_delete_says_why() {
+        let (mut state, id) = app();
+        state.unix_secs = 10_000;
+        let mut answer = |limit: Option<u64>, failure: DeleteFailure| {
+            acct_mut(&mut state).message_delete_limit_secs = limit;
+            ui(&mut state, UiAction::DismissWriteError);
+            reduce(
+                &mut state,
+                ModelInput::Response {
+                    account: id.clone(),
+                    response: AccountResponse::DeleteMessageFinished {
+                        message_id: MessageId(5),
+                        result: Err(failure),
+                    },
+                },
+            );
+            acct(&state).delete_error
+        };
+        let sent = DeleteFailure::Refused {
+            sent_at: Some(9_000),
+        };
+        assert_eq!(answer(Some(600), sent.clone()), Some(DeleteError::TooLate));
+        assert_eq!(
+            answer(Some(6_000), sent.clone()),
+            Some(DeleteError::NotAllowed)
+        );
+        assert_eq!(answer(None, sent), Some(DeleteError::NotAllowed));
+        assert_eq!(answer(None, DeleteFailure::Gone), Some(DeleteError::Gone));
     }
 
     #[test]

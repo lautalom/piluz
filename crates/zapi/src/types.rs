@@ -365,6 +365,9 @@ pub struct RegisterResponse {
     pub realm_emoji: Option<BTreeMap<String, RealmEmojiDto>>,
     #[serde(default)]
     pub realm_allow_message_editing: Option<bool>,
+    /// How long after sending a user may delete their own message. `None` without a limit.
+    #[serde(default, deserialize_with = "lenient")]
+    pub realm_message_content_delete_limit_seconds: Option<u64>,
     /// IDs of every message the user starred. Sent with the `starred_messages` event type.
     #[serde(default)]
     pub starred_messages: Option<Vec<u64>>,
@@ -435,6 +438,7 @@ impl fmt::Debug for RegisterResponse {
             server_typing_started_wait_period_milliseconds,
             realm_emoji,
             realm_allow_message_editing,
+            realm_message_content_delete_limit_seconds,
             starred_messages,
             server_presence_offline_threshold_seconds,
             server_presence_ping_interval_seconds,
@@ -1114,6 +1118,16 @@ impl fmt::Debug for AvatarResponse {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawMessageResponse {
     pub raw_content: String,
+    #[serde(default)]
+    pub message: Option<RawMessageDetails>,
+}
+
+/// The fields of `message` in [`RawMessageResponse`] that Piluz reads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawMessageDetails {
+    /// When the message was sent, in seconds since the epoch.
+    #[serde(default, deserialize_with = "lenient")]
+    pub timestamp: Option<i64>,
 }
 
 impl fmt::Debug for RawMessageResponse {
@@ -1626,6 +1640,25 @@ impl RawEvent {
             }
             "update_dict" => self.fields.get("data")?.get(PROPERTY)?.as_bool(),
             _ => None,
+        }
+    }
+
+    /// Reads this as the body of a `realm` event that changes the time limit for deleting one's
+    /// own messages. The inner `None` means there is no limit. The outer `None` is for every other
+    /// `realm` event.
+    pub fn parse_realm_message_delete_limit(&self) -> Option<Option<u64>> {
+        const PROPERTY: &str = "message_content_delete_limit_seconds";
+        let value = match self.op.as_deref()? {
+            "update" if self.fields.get("property")?.as_str() == Some(PROPERTY) => {
+                self.fields.get("value")?
+            }
+            "update_dict" => self.fields.get("data")?.get(PROPERTY)?,
+            _ => return None,
+        };
+        if value.is_null() {
+            Some(None)
+        } else {
+            value.as_u64().map(Some)
         }
     }
 

@@ -1478,6 +1478,15 @@ fn failures_show_in_the_narrow_list_too() {
 }
 
 #[test]
+fn a_refused_delete_is_explained() {
+    let mut app = demo_in(INBOX);
+    app.accounts[0].delete_error = Some(zmodel::DeleteError::TooLate);
+    let rt = sized(view_of(&app), TILED);
+    assert!(rt.find("write-error-overlay").is_some());
+    assert_audit_clean(&rt, "delete error");
+}
+
+#[test]
 fn search_and_filter_belong_to_one_organization() {
     let mut app = demo_in(INBOX);
     let mut v = view_of(&app);

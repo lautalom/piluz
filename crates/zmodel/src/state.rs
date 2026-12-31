@@ -441,6 +441,29 @@ pub enum AvatarError {
     Request(String),
 }
 
+/// The server's answer to a delete that failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteFailure {
+    /// The message is deleted already, or the user can no longer see it.
+    Gone,
+    /// The message is there and the server refused to delete it. `sent_at` is when it was sent,
+    /// in seconds since the epoch.
+    Refused { sent_at: Option<i64> },
+    /// The request failed for another reason. The text names no URL or file.
+    Request(String),
+}
+
+/// Why the server did not delete a message. The views word it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteError {
+    /// The message is deleted already, or the user can no longer see it.
+    Gone,
+    /// The Organization's time limit for deleting it has passed.
+    TooLate,
+    /// The user may not delete it.
+    NotAllowed,
+}
+
 /// The Conversation this client last told the server the user is typing in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutgoingTypingState {
@@ -1149,6 +1172,10 @@ pub struct AccountState {
     pub avatar_update_state: AvatarUpdateState,
     /// The last write that failed outside the composer and the edit box, shown until dismissed.
     pub write_error: Option<String>,
+    /// The last delete the server turned down. Cleared together with `write_error`.
+    pub delete_error: Option<DeleteError>,
+    /// From `realm_message_content_delete_limit_seconds`. `None` without a limit.
+    pub message_delete_limit_secs: Option<u64>,
     pub reminder_set_for: Option<i64>,
     pub scheduled_set_for: Option<i64>,
     /// In-flight `POST /scheduled_messages` requests by Draft key, holding the trimmed content sent.
@@ -1259,6 +1286,8 @@ impl fmt::Debug for AccountState {
             avatar_changes_disabled,
             avatar_update_state,
             write_error,
+            delete_error,
+            message_delete_limit_secs,
             reminder_set_for,
             scheduled_set_for,
             pending_schedules => "pending_schedules_len": pending_schedules.len(),
@@ -1341,6 +1370,8 @@ impl AccountState {
             avatar_changes_disabled: false,
             avatar_update_state: AvatarUpdateState::Idle,
             write_error: None,
+            delete_error: None,
+            message_delete_limit_secs: None,
             reminder_set_for: None,
             scheduled_set_for: None,
             pending_schedules: BTreeMap::new(),
@@ -1653,6 +1684,7 @@ impl AccountState {
         if let Some(mib) = reg.max_file_upload_size_mib.filter(|n| *n > 0) {
             self.max_file_upload_size_mib = mib;
         }
+        self.message_delete_limit_secs = reg.realm_message_content_delete_limit_seconds;
         if let Some(mib) = reg.max_avatar_file_size_mib.filter(|n| *n > 0) {
             self.max_avatar_file_size_mib = mib;
         }
