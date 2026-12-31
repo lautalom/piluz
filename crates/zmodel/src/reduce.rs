@@ -2968,7 +2968,11 @@ fn move_messages(
         if front.is_none_or(|front| ids.first().is_some_and(|id| *id < front)) {
             acct.messages.set_found_oldest(false);
         }
-        fx.push(fetch_history(acct, target.clone(), HistoryPage::Newest));
+        // An empty detached window waits for the page a link asked for. The newest page could
+        // not join it.
+        if !(acct.detached_from_live && acct.messages.is_empty()) {
+            fx.push(fetch_history(acct, target.clone(), HistoryPage::Newest));
+        }
     } else {
         for id in &ids {
             acct.messages.remove(*id);
@@ -3456,7 +3460,11 @@ fn open_message(
     let locating = !loaded
         && acct.connection == ConnectionState::Connected
         && matches!(conv, ConversationKey::ChannelTopic { .. });
-    if !(loaded && acct.active_conversation.as_ref() == Some(&conv)) {
+    // A link without a message to show opens at the newest ones, so a detached window is left.
+    let shown = loaded
+        && acct.active_conversation.as_ref() == Some(&conv)
+        && (at_message || !acct.detached_from_live);
+    if !shown {
         let page = if at_message {
             page_ending_with(id)
         } else {
@@ -3493,6 +3501,11 @@ fn message_located(
         return;
     };
     linked.locating = false;
+    if let Ok(dto) = &result
+        && acct.learn_names_from_message(dto)
+    {
+        persist_sidebar(acct, SidebarChange::RequestSnapshot, fx);
+    }
     let found = result.ok().and_then(|dto| conversation_of(&dto));
     if let Some(found) = found
         && found != linked.conversation
@@ -3539,6 +3552,9 @@ fn adopt_topic_case(acct: &mut AccountState, h: &mut HistoryPageLoaded, fx: &mut
     };
     acct.set_active_view(Some(ActiveView::for_conversation(found.clone())));
     acct.messages.conversation = Some(found.clone());
+    for message in acct.messages.iter_mut() {
+        message.conversation = found.clone();
+    }
     if let Some(linked) = &mut acct.linked {
         linked.conversation = found.clone();
     }
@@ -4089,7 +4105,11 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
                 HistoryPage::Before(before_id),
             ));
         }
-        UiAction::JumpToLatest => jump_to_latest(acct, fx),
+        UiAction::JumpToLatest => {
+            // The user asked for another place than the linked one.
+            acct.linked = None;
+            jump_to_latest(acct, fx);
+        }
         UiAction::RetryFailedFetches => {
             if acct.connection == ConnectionState::Connected {
                 refetch_failed(acct, fx);

@@ -68,8 +68,8 @@ pub(crate) fn find_channel<'a>(
     operand: &str,
     channels: impl Iterator<Item = (ChannelId, &'a str)> + Clone,
 ) -> Option<ChannelId> {
-    let name = decode(operand)?;
-    let named = channels.clone().find(|(_, n)| *n == name);
+    // A slug with a plain "." in it does not decode, and can still start with the ID.
+    let named = decode(operand).and_then(|name| channels.clone().find(|(_, n)| *n == name));
     let numbered = || {
         let id = ChannelId(leading_number(operand)?);
         channels.clone().find(|(other, _)| *other == id)
@@ -161,7 +161,12 @@ mod tests {
 
     #[test]
     fn reads_channels_by_name() {
-        for (operand, id) in [("design", 9), ("2024-planning", 12), ("9", 9)] {
+        for (operand, id) in [
+            ("design", 9),
+            ("2024-planning", 12),
+            ("9", 9),
+            ("9-v1.0", 9),
+        ] {
             assert_eq!(
                 parsed(&format!(
                     "https://chat.example.test/#narrow/stream/{operand}"

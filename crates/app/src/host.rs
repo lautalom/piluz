@@ -2572,10 +2572,13 @@ impl AppHost {
     }
 
     /// Whether `conv` is open in the Account with no messages loaded, as after jumping to the
-    /// latest ones.
+    /// latest ones. A detached window waits for an older page instead, which the newest cached
+    /// messages would displace.
     fn shows_nothing_of(&self, id: &AccountId, conv: &ConversationKey) -> bool {
         self.app_state.account(id).is_some_and(|a| {
-            a.messages.conversation.as_ref() == Some(conv) && a.messages.is_empty()
+            !a.detached_from_live
+                && a.messages.conversation.as_ref() == Some(conv)
+                && a.messages.is_empty()
         })
     }
 
@@ -4152,6 +4155,17 @@ pub(crate) mod tests {
         assert!(acct.detached_from_live);
         assert!(!acct.messages.is_awaiting_resync());
         assert!(acct.messages.found_oldest());
+    }
+
+    #[test]
+    fn jumping_to_the_latest_drops_the_link() {
+        let (mut host, _, _) = notify_host();
+        click(&mut host, LINK);
+        host.poll_once();
+        host.view.push_action(UiAction::JumpToLatest);
+        host.poll_once();
+        assert!(host.app_state.accounts[0].linked.is_none());
+        assert!(host.seek.is_none());
     }
 
     #[test]

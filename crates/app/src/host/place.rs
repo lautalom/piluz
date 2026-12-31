@@ -437,6 +437,10 @@ mod tests {
     /// Gives the Account `b` of `host` the Channel of "plans", and clicks a link to its message
     /// 40 in the window whose turn it is.
     fn click_link_to_40(host: &mut AppHost) {
+        click_link_to(host, 40);
+    }
+
+    fn click_link_to(host: &mut AppHost, message: u64) {
         for acct in &mut host.app_state.accounts {
             acct.channels.insert(
                 ChannelId(5),
@@ -452,9 +456,9 @@ mod tests {
                 },
             );
         }
-        let link = "https://b.zune.test/#narrow/channel/5-general/topic/plans/near/40";
-        host.view
-            .push_intent(zui::HostIntent::OpenUrl(link.to_owned()));
+        let link =
+            format!("https://b.zune.test/#narrow/channel/5-general/topic/plans/near/{message}");
+        host.view.push_intent(zui::HostIntent::OpenUrl(link));
     }
 
     #[test]
@@ -467,6 +471,32 @@ mod tests {
         assert_eq!(host.view.selected_message(), Some(MessageId(40)));
         let last = host.view.conversation.messages.last().map(|m| m.id);
         assert_eq!(last, Some(MessageId(40)));
+        Ok(())
+    }
+
+    /// The newest cached messages would take the place of the linked page.
+    #[test]
+    fn a_message_moved_in_leaves_a_linked_window_to_its_page() -> TestResult {
+        let data = two_accounts()?;
+        let mut host = host(data.path());
+        act(&mut host, UiAction::SelectAccount(id("b")));
+        // Not cached, so the window stays empty until the server's page.
+        click_link_to(&mut host, 1000);
+        host.poll_once();
+        assert!(host.view.conversation.messages.is_empty());
+        let moved: zapi::ZulipEventEnvelope = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "type": "update_message",
+            "message_id": 1,
+            "message_ids": [1],
+            "stream_id": 6,
+            "new_stream_id": 5,
+            "orig_subject": "old",
+            "subject": "plans",
+        }))?;
+        host.on_event(id("b"), moved);
+        let acct = host.app_state.account(&id("b"));
+        assert!(acct.is_some_and(|a| a.messages.is_empty()));
         Ok(())
     }
 
