@@ -1,6 +1,6 @@
 //! Custom window background image: reading, validating, decoding via
-//! [`crate::media::MediaPipeline`], and saving into `<data_dir>/background.img` only after a
-//! successful decode.
+//! [`crate::media::MediaPipeline`], and serializing writes/removals of `<data_dir>/background.img`
+//! off the UI thread so concurrent picks or removals never race.
 
 use std::fs;
 use std::io::Write;
@@ -20,6 +20,29 @@ pub(super) const BACKGROUND_FILE: &str = "background.img";
 
 /// Largest image file accepted as a custom window background (16 MiB).
 const MAX_BACKGROUND_BYTES: u64 = 16 * 1024 * 1024;
+
+/// A serialized disk operation on `<data_dir>/background.img`.
+pub(super) enum BackgroundDiskOp {
+    Write {
+        generation: u64,
+        data_dir: PathBuf,
+        bytes: Vec<u8>,
+        pixels: Pixels,
+    },
+    Remove {
+        data_dir: PathBuf,
+    },
+}
+
+/// Completion payload returned from a serialized [`BackgroundDiskOp`].
+pub(super) enum BackgroundDiskResult {
+    Written {
+        generation: u64,
+        pixels: Pixels,
+        result: std::io::Result<()>,
+    },
+    Removed,
+}
 
 fn read_background(path: &Path) -> Result<Vec<u8>, BackgroundError> {
     let bytes = read_capped(path, MAX_BACKGROUND_BYTES).map_err(|err| match err {
@@ -43,6 +66,37 @@ fn write_background_file(data_dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
     drop(file);
     fs::rename(&tmp, &target)?;
     Ok(())
+}
+
+fn remove_background_file(data_dir: &Path) {
+    let path = data_dir.join(BACKGROUND_FILE);
+    if let Err(err) = fs::remove_file(&path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(error = %err.kind(), "could not remove custom background image");
+    }
+}
+
+fn run_disk_op(op: BackgroundDiskOp) -> BackgroundDiskResult {
+    match op {
+        BackgroundDiskOp::Write {
+            generation,
+            data_dir,
+            bytes,
+            pixels,
+        } => {
+            let result = write_background_file(&data_dir, &bytes);
+            BackgroundDiskResult::Written {
+                generation,
+                pixels,
+                result,
+            }
+        }
+        BackgroundDiskOp::Remove { data_dir } => {
+            remove_background_file(&data_dir);
+            BackgroundDiskResult::Removed
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -81,7 +135,6 @@ impl AppHost {
         let Some(runtime) = &self.runtime else {
             return;
         };
-        let generation = self.background_generation;
         let events = self.events_tx.clone();
         let waker = self.waker.clone();
         runtime.spawn_blocking(move || {
@@ -90,7 +143,7 @@ impl AppHost {
                 &events,
                 &waker,
                 HostEvent::BackgroundRead {
-                    generation,
+                    generation: 0,
                     from_picker: false,
                     result,
                 },
@@ -125,15 +178,20 @@ impl AppHost {
         self.on_background_read(generation, true, result)
     }
 
-    /// Starts decoding a background image read off the UI thread. Ignores stale reads superseded
-    /// by a later pick or removal.
+    /// Starts decoding a background image read off the UI thread. Picker reads ignore stale
+    /// generations; startup reads stay valid until cancelled by a clear or a successful new pick.
     pub(super) fn on_background_read(
         &mut self,
         generation: u64,
         from_picker: bool,
         result: Result<Vec<u8>, BackgroundError>,
     ) -> bool {
-        if generation != self.background_generation {
+        if from_picker {
+            if generation != self.background_generation {
+                return false;
+            }
+        } else if self.background_startup_cancelled || self.view.shared.custom_background.is_some()
+        {
             return false;
         }
         match result {
@@ -160,9 +218,15 @@ impl AppHost {
     }
 
     /// Handles a completed background decode. Only after a successful decode is a picked image
-    /// written to `<data_dir>/background.img` (off the UI thread) and selected in `settings.json`.
+    /// queued for serialized writing to `<data_dir>/background.img` and selected in
+    /// `settings.json`.
     pub(super) fn on_background_decoded(&mut self, outcome: BackgroundDecodeOutcome) -> bool {
-        if outcome.generation != self.background_generation {
+        if outcome.from_picker {
+            if outcome.generation != self.background_generation {
+                return false;
+            }
+        } else if self.background_startup_cancelled || self.view.shared.custom_background.is_some()
+        {
             return false;
         }
         match outcome.result {
@@ -170,6 +234,8 @@ impl AppHost {
                 if !outcome.from_picker || self.offline_scene {
                     self.view.set_custom_background(Some(pixels));
                     if outcome.from_picker {
+                        self.background_startup_cancelled = true;
+                        self.media.clear_saved_background();
                         self.apply_settings_changes(&[SettingsChange::Background(
                             BackgroundStyle::Custom,
                         )]);
@@ -178,6 +244,8 @@ impl AppHost {
                     return true;
                 }
                 let Some(data_dir) = self.vault.data_dir().map(Path::to_path_buf) else {
+                    self.background_startup_cancelled = true;
+                    self.media.clear_saved_background();
                     self.view.set_custom_background(Some(pixels));
                     self.apply_settings_changes(&[SettingsChange::Background(
                         BackgroundStyle::Custom,
@@ -185,26 +253,12 @@ impl AppHost {
                     self.share_with_windows();
                     return true;
                 };
-                if let Some(runtime) = &self.runtime {
-                    let generation = outcome.generation;
-                    let events = self.events_tx.clone();
-                    let waker = self.waker.clone();
-                    runtime.spawn_blocking(move || {
-                        let result = write_background_file(&data_dir, &bytes);
-                        send_event(
-                            &events,
-                            &waker,
-                            HostEvent::BackgroundSaved {
-                                generation,
-                                pixels,
-                                result,
-                            },
-                        );
-                    });
-                    return false;
-                }
-                let result = write_background_file(&data_dir, &bytes);
-                self.on_background_saved(outcome.generation, pixels, result)
+                self.enqueue_background_disk_op(BackgroundDiskOp::Write {
+                    generation: outcome.generation,
+                    data_dir,
+                    bytes,
+                    pixels,
+                })
             }
             Err(()) => {
                 tracing::info!("custom background image decode failed");
@@ -220,53 +274,91 @@ impl AppHost {
         }
     }
 
-    /// Commits the decoded background image and `BackgroundStyle::Custom` preference once the
-    /// off-thread write to `<data_dir>/background.img` finishes.
-    pub(super) fn on_background_saved(
-        &mut self,
-        generation: u64,
-        pixels: Pixels,
-        result: std::io::Result<()>,
-    ) -> bool {
-        if generation != self.background_generation {
+    /// Queues a serialized disk operation on `<data_dir>/background.img` and starts it if idle.
+    fn enqueue_background_disk_op(&mut self, op: BackgroundDiskOp) -> bool {
+        if matches!(op, BackgroundDiskOp::Remove { .. }) {
+            // Any write not yet started is superseded by this removal.
+            self.background_disk_queue
+                .retain(|queued| !matches!(queued, BackgroundDiskOp::Write { .. }));
+        }
+        self.background_disk_queue.push_back(op);
+        self.pump_background_disk()
+    }
+
+    /// Runs the next queued background disk operation when no other disk operation is in flight.
+    fn pump_background_disk(&mut self) -> bool {
+        if self.background_disk_busy {
             return false;
         }
+        let mut changed = false;
+        while let Some(op) = self.background_disk_queue.pop_front() {
+            if let Some(runtime) = &self.runtime {
+                self.background_disk_busy = true;
+                let events = self.events_tx.clone();
+                let waker = self.waker.clone();
+                runtime.spawn_blocking(move || {
+                    let result = run_disk_op(op);
+                    send_event(&events, &waker, HostEvent::BackgroundDiskDone(result));
+                });
+                return changed;
+            }
+            let result = run_disk_op(op);
+            changed |= self.apply_background_disk_result(result);
+        }
+        changed
+    }
+
+    /// Handles completion of a serialized disk operation and pumps the next queued one.
+    pub(super) fn on_background_disk_done(&mut self, result: BackgroundDiskResult) -> bool {
+        self.background_disk_busy = false;
+        let mut changed = self.apply_background_disk_result(result);
+        changed |= self.pump_background_disk();
+        changed
+    }
+
+    fn apply_background_disk_result(&mut self, result: BackgroundDiskResult) -> bool {
         match result {
-            Ok(()) => {
-                self.view.set_custom_background(Some(pixels));
-                self.apply_settings_changes(&[SettingsChange::Background(BackgroundStyle::Custom)]);
-                self.share_with_windows();
-                true
+            BackgroundDiskResult::Written {
+                generation,
+                pixels,
+                result,
+            } => {
+                if generation != self.background_generation {
+                    return false;
+                }
+                match result {
+                    Ok(()) => {
+                        self.background_startup_cancelled = true;
+                        self.media.clear_saved_background();
+                        self.view.set_custom_background(Some(pixels));
+                        self.apply_settings_changes(&[SettingsChange::Background(
+                            BackgroundStyle::Custom,
+                        )]);
+                        self.share_with_windows();
+                        true
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err.kind(), "could not save custom background image");
+                        self.view
+                            .set_background_error(Some(BackgroundError::SaveFailed));
+                        self.share_with_windows();
+                        true
+                    }
+                }
             }
-            Err(err) => {
-                tracing::warn!(error = %err.kind(), "could not save custom background image");
-                self.view
-                    .set_background_error(Some(BackgroundError::SaveFailed));
-                self.share_with_windows();
-                true
-            }
+            BackgroundDiskResult::Removed => false,
         }
     }
 
-    /// Cancels any in-flight pick, clears memory/UI state, and removes `<data_dir>/background.img`.
+    /// Cancels any in-flight pick or startup load, clears memory/UI state, and queues removal of
+    /// `<data_dir>/background.img` strictly after any in-flight save.
     pub(super) fn handle_clear_background_image(&mut self) -> bool {
         self.background_generation = self.background_generation.wrapping_add(1);
+        self.background_startup_cancelled = true;
         if !self.offline_scene
             && let Some(data_dir) = self.vault.data_dir().map(Path::to_path_buf)
         {
-            let remove = move || {
-                let path = data_dir.join(BACKGROUND_FILE);
-                if let Err(err) = fs::remove_file(&path)
-                    && err.kind() != std::io::ErrorKind::NotFound
-                {
-                    tracing::warn!(error = %err.kind(), "could not remove custom background image");
-                }
-            };
-            if let Some(runtime) = &self.runtime {
-                runtime.spawn_blocking(remove);
-            } else {
-                remove();
-            }
+            self.enqueue_background_disk_op(BackgroundDiskOp::Remove { data_dir });
         }
         self.media.clear_background();
         self.view.set_custom_background(None);
@@ -444,6 +536,69 @@ mod tests {
         assert!(!host.on_background_read(stale_gen, true, Ok(png_header(9))));
         assert_eq!(host.view.shared.prefs.background, BackgroundStyle::None);
         assert!(!data_dir.join(BACKGROUND_FILE).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn clear_during_in_flight_save_removes_file_after_save_finishes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let data_dir = dir.path().join("data");
+        let mut host = AppHost::new_offline(data_dir.clone(), Arc::new(MemorySecretStore::new()));
+
+        // Simulate a write currently in flight on spawn_blocking.
+        let save_gen = host.background_generation;
+        host.background_disk_busy = true;
+
+        // User presses Remove while that write is still running.
+        host.view.push_intent(HostIntent::ClearBackgroundImage);
+        assert!(host.poll_once());
+        assert_eq!(host.background_disk_queue.len(), 1);
+
+        // The in-flight write finishes and creates background.img on disk.
+        write_background_file(&data_dir, &png_header(7))?;
+        assert!(data_dir.join(BACKGROUND_FILE).is_file());
+
+        // Delivering its completion runs the queued Remove strictly afterwards.
+        host.on_background_disk_done(BackgroundDiskResult::Written {
+            generation: save_gen,
+            pixels: Pixels::from_rgba(1, 1, vec![0; 4]),
+            result: Ok(()),
+        });
+
+        assert!(!data_dir.join(BACKGROUND_FILE).exists());
+        assert_eq!(host.view.shared.prefs.background, BackgroundStyle::None);
+        assert!(host.view.shared.custom_background.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_pick_during_startup_keeps_saved_background() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let data_dir = dir.path().join("data");
+        let bad = dir.path().join("bad.txt");
+        fs::write(&bad, b"not an image")?;
+
+        let mut host = AppHost::new_offline(data_dir, Arc::new(MemorySecretStore::new()));
+        host.media
+            .set_decoder(Some(Box::new(StubDecoder { succeed: true })));
+
+        // User picks a bad file before the startup read of background.img arrives.
+        host.view.push_intent(HostIntent::SetBackgroundImage(bad));
+        assert!(host.poll_once());
+        assert_eq!(
+            host.view.shared.background_error,
+            Some(BackgroundError::Unsupported)
+        );
+
+        // The startup read of the previously saved background.img now arrives and decodes.
+        host.on_background_read(0, false, Ok(png_header(5)));
+        assert!(host.poll_once());
+        assert!(
+            host.view.shared.custom_background.is_some(),
+            "saved background should still appear after a failed pick during startup"
+        );
         Ok(())
     }
 

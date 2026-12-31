@@ -713,7 +713,7 @@ fn dm_row<S: HasViewState>(
         label.push_str(part);
     }
     let pixels = dm.avatar_url.as_ref().and_then(|url| v.media.pixels(url));
-    let surface = if dm.active { p.raised } else { p.content };
+    let surface = if dm.active { p.raised } else { p.pane_content };
     let top = row()
         .key("top")
         .w_full()
@@ -791,7 +791,11 @@ fn person_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, person: &PersonR
         .avatar_url
         .as_ref()
         .and_then(|url| v.media.pixels(url));
-    let surface = if person.active { p.raised } else { p.content };
+    let surface = if person.active {
+        p.raised
+    } else {
+        p.pane_content
+    };
     let status = presence.map(|status| {
         text(presence_label(tr, status))
             .key("status")

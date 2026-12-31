@@ -105,12 +105,8 @@ enum HostEvent {
         from_picker: bool,
         result: Result<Vec<u8>, zmodel::BackgroundError>,
     },
-    /// A decoded custom window background written to `<data_dir>/background.img` off the UI thread.
-    BackgroundSaved {
-        generation: u64,
-        pixels: rune::Pixels,
-        result: std::io::Result<()>,
-    },
+    /// Completion of a serialized disk write or removal of `<data_dir>/background.img`.
+    BackgroundDiskDone(background::BackgroundDiskResult),
     /// A clicked notification's `piluz://` link, from the notification click handler.
     NotificationClicked(String),
     /// Text typed into a notification, from the notification reply handler.
@@ -248,6 +244,13 @@ pub struct AppHost {
     /// Monotonic counter incremented on every background pick or clear to discard stale reads,
     /// decodes, and writes.
     background_generation: u64,
+    /// Set once a user clears the background or commits a newly picked one, cancelling any late
+    /// startup load of the previous `<data_dir>/background.img`.
+    background_startup_cancelled: bool,
+    /// Serialized queue of `<data_dir>/background.img` writes and removals.
+    background_disk_queue: std::collections::VecDeque<background::BackgroundDiskOp>,
+    /// Whether a serialized `<data_dir>/background.img` disk operation is currently in flight.
+    background_disk_busy: bool,
     /// Accounts whose sidebar changed in ways only a full snapshot can save, mapped to when the
     /// change was first queued so `snapshot_of` runs at most once per `SNAPSHOT_DEBOUNCE`.
     dirty_snapshots: BTreeMap<AccountId, Instant>,
@@ -814,6 +817,9 @@ impl AppHost {
             signals_tx: None,
             media: MediaPipeline::new(),
             background_generation: 0,
+            background_startup_cancelled: false,
+            background_disk_queue: std::collections::VecDeque::new(),
+            background_disk_busy: false,
             dirty_snapshots: BTreeMap::new(),
             recheck_seen: BTreeSet::new(),
             started_at: Instant::now(),
@@ -1546,7 +1552,7 @@ impl AppHost {
         }
         changed |= self.poll_pending_images();
         icons_changed |= self.media.poll_org_icons(&mut self.view.shared.org_icons);
-        if let Some(outcome) = self.media.poll_background() {
+        for outcome in self.media.poll_background() {
             changed |= self.on_background_decoded(outcome);
         }
         if icons_changed {
@@ -1813,11 +1819,7 @@ impl AppHost {
                 from_picker,
                 result,
             } => self.on_background_read(generation, from_picker, result),
-            HostEvent::BackgroundSaved {
-                generation,
-                pixels,
-                result,
-            } => self.on_background_saved(generation, pixels, result),
+            HostEvent::BackgroundDiskDone(result) => self.on_background_disk_done(result),
             HostEvent::FileRead {
                 account,
                 key,
