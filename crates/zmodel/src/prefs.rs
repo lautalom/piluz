@@ -49,7 +49,7 @@ impl UpdateFrequency {
 }
 
 /// Light, dark, or system-matched appearance polarity.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
     /// Always use the dark variant of the active theme.
@@ -66,7 +66,7 @@ impl ThemeMode {
 }
 
 /// Built-in color theme preset. Every preset ships both a dark and a light palette.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemePreset {
     /// Piluz's signature cool slate (dark) and crisp neutral (light).
@@ -96,7 +96,7 @@ impl ThemePreset {
 }
 
 /// Window background personalization style.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackgroundStyle {
     /// Solid theme surfaces with no wallpaper.
@@ -114,10 +114,29 @@ pub enum BackgroundStyle {
 
 impl BackgroundStyle {
     pub const ALL: [Self; 5] = [Self::None, Self::Dots, Self::Grid, Self::Mesh, Self::Custom];
+
+    /// Whether this background style currently renders a wallpaper behind panes.
+    pub const fn is_active(self, has_custom_image: bool) -> bool {
+        match self {
+            Self::None => false,
+            Self::Custom => has_custom_image,
+            Self::Dots | Self::Grid | Self::Mesh => true,
+        }
+    }
+}
+
+/// Why a custom window background image could not be loaded or saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundError {
+    Unreadable,
+    TooLarge,
+    Unsupported,
+    DecodeFailed,
+    SaveFailed,
 }
 
 /// How strongly the background shows through translucent panes while keeping text readable.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackgroundStrength {
     /// Very faint background behind high-opacity surfaces.

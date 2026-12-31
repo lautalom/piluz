@@ -8,7 +8,9 @@ use rune::{
     Align, Color, Direction, El, FileDialogOptions, Icon, Key, KeyEvent, ScrollSpec, Side, Tx, col,
     el, icon, row, text,
 };
-use zmodel::{BackgroundStrength, BackgroundStyle, ThemeMode, ThemePreset, UiAction};
+use zmodel::{
+    BackgroundError, BackgroundStrength, BackgroundStyle, ThemeMode, ThemePreset, UiAction,
+};
 
 use crate::composer::{action_button, send_chord, small_button};
 use crate::i18n::{Tr, t};
@@ -1145,6 +1147,16 @@ fn theme_preset_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El 
     ))
 }
 
+fn background_error_message(tr: Tr, error: BackgroundError) -> &'static str {
+    match error {
+        BackgroundError::Unreadable => t!(tr, "settings.background_unreadable"),
+        BackgroundError::TooLarge => t!(tr, "settings.background_too_large"),
+        BackgroundError::Unsupported => t!(tr, "settings.background_unsupported"),
+        BackgroundError::DecodeFailed => t!(tr, "settings.background_decode_failed"),
+        BackgroundError::SaveFailed => t!(tr, "settings.background_save_failed"),
+    }
+}
+
 fn background_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
     let label = t!(tr, "settings.background");
@@ -1185,11 +1197,7 @@ fn background_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 },
             )
         }));
-    let active = match current {
-        BackgroundStyle::None => false,
-        BackgroundStyle::Custom => has_custom,
-        BackgroundStyle::Dots | BackgroundStyle::Grid | BackgroundStyle::Mesh => true,
-    };
+    let active = current.is_active(has_custom);
     let strength_row = active.then(|| {
         let strength_label = t!(tr, "settings.background_strength");
         let cur_strength = v.shared.prefs.background_strength;
@@ -1228,8 +1236,8 @@ fn background_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                     .wrap(),
             )
     });
-    let error_line = v.shared.background_error.as_ref().map(|err| {
-        text(err.clone())
+    let error_line = v.shared.background_error.map(|err| {
+        text(background_error_message(tr, err))
             .key("background-error")
             .role("status")
             .font(SMALL)

@@ -4,6 +4,11 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Added
+
+- Light, dark, and system-matched appearance modes under Settings → Appearance, along with six built-in color themes (Default, Paper, Grove, Ocean, Ember, and Iris) that each ship light and dark palettes.
+- Built-in window backgrounds (Dots, Grid, Mesh) and custom local background images (PNG, JPEG, GIF, WebP) with adjustable visibility (Subtle, Balanced, Vivid) and tinted frosted panes to preserve text contrast.
+
 ## [0.13.1] - 2026-12-31
 
 ### Added

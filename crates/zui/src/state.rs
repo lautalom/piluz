@@ -55,8 +55,9 @@ pub const DM_INBOX_PREVIEW: usize = 6;
 pub const DM_INBOX_PAGE: usize = 40;
 
 pub use zmodel::{
-    BackgroundStrength, BackgroundStyle, FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN,
-    FONT_SIZE_STEP, ThemeMode, ThemePreset, UpdateFrequency, UpdateMode, UserPreferences,
+    BackgroundError, BackgroundStrength, BackgroundStyle, FONT_SIZE_DEFAULT, FONT_SIZE_MAX,
+    FONT_SIZE_MIN, FONT_SIZE_STEP, ThemeMode, ThemePreset, UpdateFrequency, UpdateMode,
+    UserPreferences,
 };
 
 /// How many Direct Message rows of the Inbox load an avatar, from the top of the list. The rest
@@ -889,8 +890,8 @@ pub struct SharedWindowState {
     pub org_icons: BTreeMap<AccountId, Pixels>,
     /// Decoded custom window background image, shared across every window.
     pub custom_background: Option<Pixels>,
-    /// User-visible localized error from the last custom background image attempt.
-    pub background_error: Option<String>,
+    /// Failure reason from the last custom background image attempt.
+    pub background_error: Option<BackgroundError>,
     /// Accounts without a sign-in the server accepts, with their Organization's URL and reason.
     pub sign_in_required: BTreeMap<AccountId, SignInPrompt>,
     /// A newer release for the status bar and Settings to announce.
@@ -1762,41 +1763,22 @@ impl PiluzViewState {
         }
     }
 
-    /// Sets or clears the user-visible error message for custom background loading.
-    pub fn set_background_error(&mut self, error: Option<String>) {
+    /// Sets or clears the error from the last custom background image attempt.
+    pub fn set_background_error(&mut self, error: Option<BackgroundError>) {
         self.shared.background_error = error;
     }
 
     /// Stable version tag for virtual lists that changes whenever the resolved theme or
     /// background changes, ensuring cached rows repaint with the new palette.
     pub(crate) fn theme_version(&self, dark_mode: bool) -> u64 {
-        let dark_bit = u64::from(dark_mode);
-        let preset_bits = match self.shared.prefs.theme_preset {
-            ThemePreset::Default => 0,
-            ThemePreset::Paper => 1,
-            ThemePreset::Grove => 2,
-            ThemePreset::Ocean => 3,
-            ThemePreset::Ember => 4,
-            ThemePreset::Iris => 5,
-        };
-        let bg_bits = match self.shared.prefs.background {
-            BackgroundStyle::None => 0,
-            BackgroundStyle::Dots => 1,
-            BackgroundStyle::Grid => 2,
-            BackgroundStyle::Mesh => 3,
-            BackgroundStyle::Custom => 4,
-        };
-        let strength_bits = match self.shared.prefs.background_strength {
-            BackgroundStrength::Subtle => 0,
-            BackgroundStrength::Balanced => 1,
-            BackgroundStrength::Vivid => 2,
-        };
-        let has_custom = u64::from(self.shared.custom_background.is_some());
-        (dark_bit << 40)
-            ^ (preset_bits << 42)
-            ^ (bg_bits << 46)
-            ^ (strength_bits << 50)
-            ^ (has_custom << 53)
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        dark_mode.hash(&mut h);
+        self.shared.prefs.theme_preset.hash(&mut h);
+        self.shared.prefs.background.hash(&mut h);
+        self.shared.prefs.background_strength.hash(&mut h);
+        self.shared.custom_background.is_some().hash(&mut h);
+        h.finish()
     }
 
     /// Copies user preferences into the view, updating the resolved locale and queueing font

@@ -98,10 +98,19 @@ enum HostEvent {
         account: AccountId,
         result: Result<avatar::Picture, AvatarError>,
     },
-    /// A file picked as a custom window background, read off the UI thread.
-    BackgroundRead(Result<Vec<u8>, background::BackgroundReadError>),
-    /// The saved `<data_dir>/background.img` read off the UI thread at startup.
-    SavedBackgroundRead(Result<Vec<u8>, background::BackgroundReadError>),
+    /// A file picked as a custom window background, or `<data_dir>/background.img` at startup,
+    /// read off the UI thread.
+    BackgroundRead {
+        generation: u64,
+        from_picker: bool,
+        result: Result<Vec<u8>, zmodel::BackgroundError>,
+    },
+    /// A decoded custom window background written to `<data_dir>/background.img` off the UI thread.
+    BackgroundSaved {
+        generation: u64,
+        pixels: rune::Pixels,
+        result: std::io::Result<()>,
+    },
     /// A clicked notification's `piluz://` link, from the notification click handler.
     NotificationClicked(String),
     /// Text typed into a notification, from the notification reply handler.
@@ -236,6 +245,9 @@ pub struct AppHost {
     signals_tx: Option<SignalSender>,
     /// Image caches, decode queues, small-image retention, and Organization logos.
     media: MediaPipeline,
+    /// Monotonic counter incremented on every background pick or clear to discard stale reads,
+    /// decodes, and writes.
+    background_generation: u64,
     /// Accounts whose sidebar changed in ways only a full snapshot can save, mapped to when the
     /// change was first queued so `snapshot_of` runs at most once per `SNAPSHOT_DEBOUNCE`.
     dirty_snapshots: BTreeMap<AccountId, Instant>,
@@ -801,6 +813,7 @@ impl AppHost {
             events_rx,
             signals_tx: None,
             media: MediaPipeline::new(),
+            background_generation: 0,
             dirty_snapshots: BTreeMap::new(),
             recheck_seen: BTreeSet::new(),
             started_at: Instant::now(),
@@ -1533,12 +1546,8 @@ impl AppHost {
         }
         changed |= self.poll_pending_images();
         icons_changed |= self.media.poll_org_icons(&mut self.view.shared.org_icons);
-        if let Some(result) = self.media.poll_background() {
-            match result {
-                Ok(pixels) => self.view.set_custom_background(Some(pixels)),
-                Err(err) => self.view.set_background_error(Some(err)),
-            }
-            icons_changed = true;
+        if let Some(outcome) = self.media.poll_background() {
+            changed |= self.on_background_decoded(outcome);
         }
         if icons_changed {
             self.share_with_windows();
@@ -1799,8 +1808,16 @@ impl AppHost {
                 self.on_picture_read(account, result);
                 true
             }
-            HostEvent::BackgroundRead(result) => self.on_background_read(result, true),
-            HostEvent::SavedBackgroundRead(result) => self.on_background_read(result, false),
+            HostEvent::BackgroundRead {
+                generation,
+                from_picker,
+                result,
+            } => self.on_background_read(generation, from_picker, result),
+            HostEvent::BackgroundSaved {
+                generation,
+                pixels,
+                result,
+            } => self.on_background_saved(generation, pixels, result),
             HostEvent::FileRead {
                 account,
                 key,

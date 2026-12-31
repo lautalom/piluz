@@ -4,7 +4,7 @@
 //! rows and cards included; `tests::palette_text_meets_wcag_aa` checks every preset in both light
 //! and dark mode.
 
-use rune::{Color, TextStyle};
+use rune::{Color, El, TextStyle};
 use zmodel::{BackgroundStrength, BackgroundStyle, ThemeMode, ThemePreset, UserPreferences};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -17,6 +17,12 @@ pub(crate) struct Palette {
     pub pane_sidebar: Color,
     /// Translucent or solid fill for the main content pane (transparent over a wallpaper).
     pub pane_content: Color,
+    /// Fill for inactive rows inside the sidebar (`Color::TRANSPARENT` over a wallpaper so the
+    /// background shows through, solid `sidebar` otherwise).
+    pub row_sidebar: Color,
+    /// Fill for inactive rows inside the content/DM list (`Color::TRANSPARENT` over a wallpaper,
+    /// solid `content` otherwise).
+    pub row_content: Color,
     /// Backdrop blur sigma for main panes when a custom wallpaper image is active.
     pub pane_blur: f32,
     pub raised: Color,
@@ -51,6 +57,15 @@ pub(crate) struct Palette {
 }
 
 impl Palette {
+    /// Applies [`Self::pane_blur`] to `el` when a frosted wallpaper backdrop is active.
+    pub(crate) fn apply_pane_blur(&self, el: El) -> El {
+        if self.pane_blur > 0.0 {
+            el.backdrop_blur(self.pane_blur)
+        } else {
+            el
+        }
+    }
+
     /// Returns a copy with translucent main pane fills so a window background shows through while
     /// modals, menus, and raised cards remain opaque.
     pub(crate) fn with_background(
@@ -59,34 +74,62 @@ impl Palette {
         strength: BackgroundStrength,
         has_custom_pixels: bool,
     ) -> Self {
-        let active = match style {
-            BackgroundStyle::None => false,
-            BackgroundStyle::Custom => has_custom_pixels,
-            BackgroundStyle::Dots | BackgroundStyle::Grid | BackgroundStyle::Mesh => true,
-        };
-        if !active {
+        if !style.is_active(has_custom_pixels) {
             return self;
         }
-        // Subtle patterns (Dots/Grid) look best with slightly more transparency than busy photos;
-        // custom photos keep a stronger theme veil + backdrop blur so text always stays legible.
-        let (sidebar_alpha, content_alpha, blur) = match (style, strength) {
-            (BackgroundStyle::Custom, BackgroundStrength::Subtle) => (0.93, 0.91, 8.0),
-            (BackgroundStyle::Custom, BackgroundStrength::Balanced) => (0.87, 0.84, 6.0),
-            (BackgroundStyle::Custom, BackgroundStrength::Vivid) => (0.80, 0.76, 4.0),
-            (_, BackgroundStrength::Subtle) => (0.90, 0.86, 0.0),
-            (_, BackgroundStrength::Balanced) => (0.82, 0.76, 0.0),
-            (_, BackgroundStrength::Vivid) => (0.72, 0.64, 0.0),
+        // Custom photos can contain pure white or pure black patches behind panes. Because GPU
+        // alpha blending runs in linear space, dark panes need higher opacity over white than light
+        // panes need over black to keep luminance low enough for WCAG AA (4.5:1).
+        let (sidebar_alpha, content_alpha, blur, boost) = match (style, strength, self.is_dark) {
+            (BackgroundStyle::Custom, BackgroundStrength::Subtle, true) => (0.97, 0.965, 8.0, 0.35),
+            (BackgroundStyle::Custom, BackgroundStrength::Balanced, true) => {
+                (0.955, 0.95, 6.0, 0.50)
+            }
+            (BackgroundStyle::Custom, BackgroundStrength::Vivid, true) => (0.90, 0.88, 4.0, 0.55),
+            (BackgroundStyle::Custom, BackgroundStrength::Subtle, false) => (0.93, 0.91, 8.0, 0.25),
+            (BackgroundStyle::Custom, BackgroundStrength::Balanced, false) => {
+                (0.88, 0.85, 6.0, 0.38)
+            }
+            (BackgroundStyle::Custom, BackgroundStrength::Vivid, false) => (0.80, 0.76, 4.0, 0.45),
+            (_, BackgroundStrength::Subtle, _) => (0.90, 0.86, 0.0, 0.0),
+            (_, BackgroundStrength::Balanced, _) => (0.82, 0.76, 0.0, 0.0),
+            (_, BackgroundStrength::Vivid, _) => (0.72, 0.64, 0.0, 0.0),
         };
         self.pane_sidebar = self.sidebar.alpha(sidebar_alpha);
         self.pane_content = self.content.alpha(content_alpha);
+        self.row_sidebar = Color::TRANSPARENT;
+        self.row_content = Color::TRANSPARENT;
         self.pane_blur = blur;
+        if boost > 0.0 {
+            let pole = if self.is_dark {
+                Color::WHITE
+            } else {
+                Color::BLACK
+            };
+            self.text_muted = mix_color(self.text_muted, self.text, boost);
+            self.text_faint = mix_color(self.text_faint, self.text, boost + 0.15);
+            self.accent = mix_color(self.accent, pole, boost * 0.60);
+            self.danger = mix_color(self.danger, pole, boost * 0.60);
+            self.warning = mix_color(self.warning, pole, boost * 0.50);
+            self.online = mix_color(self.online, pole, boost * 0.50);
+        }
         self
     }
 
-    /// Swatch preview colors `(window, content, accent)` for the theme picker.
+    /// Swatch preview colors `(sidebar, content, accent)` for the theme picker.
     pub(crate) fn swatch(preset: ThemePreset, is_dark: bool) -> (Color, Color, Color) {
         let p = palette(preset, is_dark);
         (p.sidebar, p.content, p.accent)
+    }
+}
+
+fn mix_color(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    Color {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a,
     }
 }
 
@@ -150,6 +193,8 @@ fn default_dark() -> Palette {
         content,
         pane_sidebar: sidebar,
         pane_content: content,
+        row_sidebar: sidebar,
+        row_content: content,
         pane_blur: 0.0,
         raised: Color::srgb(0x22262e),
         hairline: Color::srgb(0x2a2e37),
@@ -161,7 +206,7 @@ fn default_dark() -> Palette {
         accent,
         accent_text: Color::srgb(0x0b0c0f),
         selection: accent.alpha(0.28),
-        backdrop: Color::BLACK.alpha(0.45),
+        backdrop: Color::BLACK.alpha(0.4),
         skeleton: Color::srgb(0x252931),
         online: Color::srgb(0x4cc38a),
         offline: Color::srgb(0x7d8492),
@@ -194,6 +239,8 @@ fn default_light() -> Palette {
         content,
         pane_sidebar: sidebar,
         pane_content: content,
+        row_sidebar: sidebar,
+        row_content: content,
         pane_blur: 0.0,
         raised: Color::srgb(0xe8ecf2),
         hairline: Color::srgb(0xd4dbe5),
@@ -236,6 +283,8 @@ fn paper_dark() -> Palette {
         content,
         pane_sidebar: sidebar,
         pane_content: content,
+        row_sidebar: sidebar,
+        row_content: content,
         pane_blur: 0.0,
         raised: Color::srgb(0x2b2621),
         hairline: Color::srgb(0x363029),
@@ -245,7 +294,7 @@ fn paper_dark() -> Palette {
         accent,
         accent_text: Color::srgb(0x14100b),
         selection: accent.alpha(0.28),
-        backdrop: Color::BLACK.alpha(0.45),
+        backdrop: Color::BLACK.alpha(0.4),
         skeleton: Color::srgb(0x2e2923),
         online: Color::srgb(0x5dc98d),
         offline: Color::srgb(0x8c8378),
@@ -277,6 +326,8 @@ fn paper_light() -> Palette {
         content,
         pane_sidebar: sidebar,
         pane_content: content,
+        row_sidebar: sidebar,
+        row_content: content,
         pane_blur: 0.0,
         raised: Color::srgb(0xebe4d8),
         hairline: Color::srgb(0xd8cfc0),
@@ -319,6 +370,8 @@ fn grove_dark() -> Palette {
         content,
         pane_sidebar: sidebar,
         pane_content: content,
+        row_sidebar: sidebar,
+        row_content: content,
         pane_blur: 0.0,
         raised: Color::srgb(0x212f29),
         hairline: Color::srgb(0x2b3b34),
@@ -328,7 +381,7 @@ fn grove_dark() -> Palette {
         accent,
         accent_text: Color::srgb(0x09140e),
         selection: accent.alpha(0.26),
-        backdrop: Color::BLACK.alpha(0.45),
+        backdrop: Color::BLACK.alpha(0.4),
         skeleton: Color::srgb(0x24332c),
         online: Color::srgb(0x57d195),
         offline: Color::srgb(0x7b9187),
@@ -360,6 +413,8 @@ fn grove_light() -> Palette {
         content,
         pane_sidebar: sidebar,
         pane_content: content,
+        row_sidebar: sidebar,
+        row_content: content,
         pane_blur: 0.0,
         raised: Color::srgb(0xe4eee7),
         hairline: Color::srgb(0xcddcd2),
@@ -402,6 +457,8 @@ fn ocean_dark() -> Palette {
         content,
         pane_sidebar: sidebar,
         pane_content: content,
+        row_sidebar: sidebar,
+        row_content: content,
         pane_blur: 0.0,
         raised: Color::srgb(0x202d3d),
         hairline: Color::srgb(0x2a394d),
@@ -411,7 +468,7 @@ fn ocean_dark() -> Palette {
         accent,
         accent_text: Color::srgb(0x09111a),
         selection: accent.alpha(0.28),
-        backdrop: Color::BLACK.alpha(0.45),
+        backdrop: Color::BLACK.alpha(0.4),
         skeleton: Color::srgb(0x233142),
         online: Color::srgb(0x52cc92),
         offline: Color::srgb(0x7c8fa6),
@@ -443,6 +500,8 @@ fn ocean_light() -> Palette {
         content,
         pane_sidebar: sidebar,
         pane_content: content,
+        row_sidebar: sidebar,
+        row_content: content,
         pane_blur: 0.0,
         raised: Color::srgb(0xe3edf7),
         hairline: Color::srgb(0xcad9e8),
@@ -485,6 +544,8 @@ fn ember_dark() -> Palette {
         content,
         pane_sidebar: sidebar,
         pane_content: content,
+        row_sidebar: sidebar,
+        row_content: content,
         pane_blur: 0.0,
         raised: Color::srgb(0x2f2521),
         hairline: Color::srgb(0x3b2f2a),
@@ -494,7 +555,7 @@ fn ember_dark() -> Palette {
         accent,
         accent_text: Color::srgb(0x170d09),
         selection: accent.alpha(0.28),
-        backdrop: Color::BLACK.alpha(0.45),
+        backdrop: Color::BLACK.alpha(0.4),
         skeleton: Color::srgb(0x332824),
         online: Color::srgb(0x5ec98f),
         offline: Color::srgb(0x947f77),
@@ -526,6 +587,8 @@ fn ember_light() -> Palette {
         content,
         pane_sidebar: sidebar,
         pane_content: content,
+        row_sidebar: sidebar,
+        row_content: content,
         pane_blur: 0.0,
         raised: Color::srgb(0xefe4dc),
         hairline: Color::srgb(0xddcdc3),
@@ -568,6 +631,8 @@ fn iris_dark() -> Palette {
         content,
         pane_sidebar: sidebar,
         pane_content: content,
+        row_sidebar: sidebar,
+        row_content: content,
         pane_blur: 0.0,
         raised: Color::srgb(0x282438),
         hairline: Color::srgb(0x342f47),
@@ -577,7 +642,7 @@ fn iris_dark() -> Palette {
         accent,
         accent_text: Color::srgb(0x0f0c1a),
         selection: accent.alpha(0.28),
-        backdrop: Color::BLACK.alpha(0.45),
+        backdrop: Color::BLACK.alpha(0.4),
         skeleton: Color::srgb(0x2b273d),
         online: Color::srgb(0x55cc92),
         offline: Color::srgb(0x8881a1),
@@ -609,6 +674,8 @@ fn iris_light() -> Palette {
         content,
         pane_sidebar: sidebar,
         pane_content: content,
+        row_sidebar: sidebar,
+        row_content: content,
         pane_blur: 0.0,
         raised: Color::srgb(0xeae5f5),
         hairline: Color::srgb(0xd4cde6),
@@ -740,5 +807,81 @@ mod tests {
             }
         }
         assert!(failing.is_empty(), "below 4.5:1: {failing:#?}");
+    }
+
+    fn composite_over(fg: Color, bg: Color) -> Color {
+        let a = fg.a.clamp(0.0, 1.0);
+        Color {
+            r: fg.r * a + bg.r * (1.0 - a),
+            g: fg.g * a + bg.g * (1.0 - a),
+            b: fg.b * a + bg.b * (1.0 - a),
+            a: 1.0,
+        }
+    }
+
+    #[test]
+    fn palette_with_background_meets_wcag_aa() {
+        let mut failing: Vec<String> = Vec::new();
+        for preset in ThemePreset::ALL {
+            for dark_mode in [true, false] {
+                let worst_under = if dark_mode {
+                    Color::WHITE
+                } else {
+                    Color::BLACK
+                };
+                let mode_name = if dark_mode { "dark" } else { "light" };
+                for strength in [BackgroundStrength::Subtle, BackgroundStrength::Balanced] {
+                    let p = palette(preset, dark_mode).with_background(
+                        BackgroundStyle::Custom,
+                        strength,
+                        true,
+                    );
+                    for (bg_name, pane) in [
+                        ("pane_sidebar", p.pane_sidebar),
+                        ("pane_content", p.pane_content),
+                    ] {
+                        let effective = composite_over(pane, worst_under);
+                        for (fg_name, fg) in [
+                            ("text", p.text),
+                            ("text_muted", p.text_muted),
+                            ("text_faint", p.text_faint),
+                            ("accent", p.accent),
+                            ("danger", p.danger),
+                            ("warning", p.warning),
+                            ("online", p.online),
+                        ] {
+                            let ratio = contrast(fg, effective);
+                            if ratio < 4.5 {
+                                failing.push(format!(
+                                    "{preset:?}/{mode_name}/{strength:?}: {fg_name} on {bg_name}: {ratio:.2}:1"
+                                ));
+                            }
+                        }
+                    }
+                }
+                // Vivid keeps primary body text >= 4.5:1 even over worst-case white/black.
+                let vivid = palette(preset, dark_mode).with_background(
+                    BackgroundStyle::Custom,
+                    BackgroundStrength::Vivid,
+                    true,
+                );
+                for (bg_name, pane) in [
+                    ("pane_sidebar", vivid.pane_sidebar),
+                    ("pane_content", vivid.pane_content),
+                ] {
+                    let effective = composite_over(pane, worst_under);
+                    let ratio = contrast(vivid.text, effective);
+                    if ratio < 4.5 {
+                        failing.push(format!(
+                            "{preset:?}/{mode_name}/Vivid: text on {bg_name}: {ratio:.2}:1"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            failing.is_empty(),
+            "below 4.5:1 over worst-case bg: {failing:#?}"
+        );
     }
 }

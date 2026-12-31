@@ -411,7 +411,11 @@ fn person_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, person: &PersonR
         .px(16.0)
         .gap(8.0)
         .center_y()
-        .fill(if person.active { p.raised } else { p.sidebar })
+        .fill(if person.active {
+            p.raised
+        } else {
+            p.row_sidebar
+        })
         .hover(p.raised)
         .on_press(open_dm::<S>(person.dm_key.clone()))
         .children(presence.map(|status| presence_dot(p, status)))
@@ -764,11 +768,7 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState, touch: bool) -> El 
                 )
                 .children(people),
         );
-    if p.pane_blur > 0.0 {
-        sidebar.backdrop_blur(p.pane_blur)
-    } else {
-        sidebar
-    }
+    p.apply_pane_blur(sidebar)
 }
 
 /// A button of a message, drawn as a picture.
@@ -1793,11 +1793,7 @@ fn conversation<S: HasViewState>(
         .child(body)
         .children(pane_overlays::<S>(p, v))
         .children(composer);
-    if p.pane_blur > 0.0 {
-        pane.backdrop_blur(p.pane_blur)
-    } else {
-        pane
-    }
+    p.apply_pane_blur(pane)
 }
 
 /// The Conversation pane's accessible name: the open Conversation or view, else the pane's

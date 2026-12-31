@@ -259,6 +259,20 @@ struct DeferredImage {
     fallback_bytes: Option<Vec<u8>>,
 }
 
+/// Result of decoding a custom window background image.
+pub(crate) struct BackgroundDecodeOutcome {
+    pub(crate) generation: u64,
+    pub(crate) from_picker: bool,
+    pub(crate) result: Result<(Pixels, Vec<u8>), ()>,
+}
+
+struct PendingBackground {
+    generation: u64,
+    from_picker: bool,
+    bytes: Vec<u8>,
+    image: Box<dyn DecodedImage>,
+}
+
 /// Owns the image caches, decode queues, small-image retention, and Organization logo loading for
 /// all Accounts.
 pub(crate) struct MediaPipeline {
@@ -272,7 +286,7 @@ pub(crate) struct MediaPipeline {
     /// answers a request for the same bytes at once.
     small_images: VecDeque<(AccountId, String, Box<dyn DecodedImage>)>,
     /// Custom window background image currently being decoded.
-    pending_background: Option<Box<dyn DecodedImage>>,
+    pending_background: Option<PendingBackground>,
     /// Decoded custom window background kept alive so Rune retains its texture.
     retained_background: Option<Box<dyn DecodedImage>>,
     /// Whether media requests should be scanned on the next poll.
@@ -334,14 +348,25 @@ impl MediaPipeline {
     }
 
     /// Starts decoding `bytes` as the custom window background image, scaled to fit at most
-    /// 1920×1280 points so memory stays bounded.
-    pub(crate) fn decode_background(&mut self, bytes: Vec<u8>) {
+    /// 1920×1280 points so memory stays bounded. Returns `false` if no decoder is installed.
+    pub(crate) fn decode_background(
+        &mut self,
+        generation: u64,
+        from_picker: bool,
+        bytes: Vec<u8>,
+    ) -> bool {
         let Some(decoder) = &self.decoder else {
-            return;
+            return false;
         };
-        let bytes = sanitize_image_bytes(bytes);
-        let decoded = decoder.load_resized(bytes, [1920.0, 1280.0], 1.0, scaled_image_limits());
-        self.pending_background = Some(decoded);
+        let sanitized = sanitize_image_bytes(bytes.clone());
+        let image = decoder.load_resized(sanitized, [1920.0, 1280.0], 1.0, scaled_image_limits());
+        self.pending_background = Some(PendingBackground {
+            generation,
+            from_picker,
+            bytes,
+            image,
+        });
+        true
     }
 
     /// Drops any in-flight or retained custom window background image.
@@ -350,17 +375,24 @@ impl MediaPipeline {
         self.retained_background = None;
     }
 
-    /// Polls an in-flight custom window background decode, returning `Some(Ok(pixels))` once ready
-    /// or `Some(Err(reason))` if decoding failed.
-    pub(crate) fn poll_background(&mut self) -> Option<Result<Pixels, String>> {
+    /// Polls an in-flight custom window background decode, returning its outcome once finished.
+    pub(crate) fn poll_background(&mut self) -> Option<BackgroundDecodeOutcome> {
         let pending = self.pending_background.take()?;
-        if let Some(err) = pending.error() {
-            return Some(Err(err));
+        if pending.image.error().is_some() {
+            return Some(BackgroundDecodeOutcome {
+                generation: pending.generation,
+                from_picker: pending.from_picker,
+                result: Err(()),
+            });
         }
-        if pending.is_ready() {
-            let pixels = pending.pixels();
-            self.retained_background = Some(pending);
-            return Some(Ok(pixels));
+        if pending.image.is_ready() {
+            let pixels = pending.image.pixels();
+            self.retained_background = Some(pending.image);
+            return Some(BackgroundDecodeOutcome {
+                generation: pending.generation,
+                from_picker: pending.from_picker,
+                result: Ok((pixels, pending.bytes)),
+            });
         }
         self.pending_background = Some(pending);
         None

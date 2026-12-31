@@ -394,7 +394,6 @@ fn list<S: HasViewState>(p: &Palette, v: &PiluzViewState, search: &str) -> El {
     }
     let keys = Rc::clone(&found);
     let palette = *p;
-    let theme_ver = v.theme_version(palette.is_dark);
     col()
         .key("channel-browser-list")
         .role("group")
@@ -420,8 +419,7 @@ fn list<S: HasViewState>(p: &Palette, v: &PiluzViewState, search: &str) -> El {
                         let at = found.get(i).copied().unwrap_or(usize::MAX);
                         channel_row::<S>(s.view_state(), palette, at)
                     },
-                )
-                .virtual_rows_version(theme_ver),
+                ),
         )
 }
 

@@ -3,7 +3,7 @@
 //! Each pattern adapts to the active [`Palette`] so it stays harmonious in both light and dark
 //! themes, and is cached in memory per `(style, preset, is_dark)` so frames never re-render pixels.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use rune::{Color, El, Pixels, SurfaceFit};
@@ -11,35 +11,11 @@ use zmodel::{BackgroundStyle, ThemePreset};
 
 use crate::theme::Palette;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct PatternKey {
-    style: u8,
-    preset: u8,
+    style: BackgroundStyle,
+    preset: ThemePreset,
     is_dark: bool,
-}
-
-impl PatternKey {
-    fn new(style: BackgroundStyle, preset: ThemePreset, is_dark: bool) -> Option<Self> {
-        let style_id = match style {
-            BackgroundStyle::Dots => 1,
-            BackgroundStyle::Grid => 2,
-            BackgroundStyle::Mesh => 3,
-            BackgroundStyle::None | BackgroundStyle::Custom => return None,
-        };
-        let preset_id = match preset {
-            ThemePreset::Default => 0,
-            ThemePreset::Paper => 1,
-            ThemePreset::Grove => 2,
-            ThemePreset::Ocean => 3,
-            ThemePreset::Ember => 4,
-            ThemePreset::Iris => 5,
-        };
-        Some(Self {
-            style: style_id,
-            preset: preset_id,
-            is_dark,
-        })
-    }
 }
 
 /// Applies the active window background (built-in procedural pattern or decoded custom image) to
@@ -73,11 +49,16 @@ pub(crate) fn apply_window_background(
 }
 
 fn cached_pattern(style: BackgroundStyle, preset: ThemePreset, p: &Palette) -> Pixels {
-    static CACHE: OnceLock<Mutex<BTreeMap<PatternKey, Pixels>>> = OnceLock::new();
-    let Some(key) = PatternKey::new(style, preset, p.is_dark) else {
+    static CACHE: OnceLock<Mutex<HashMap<PatternKey, Pixels>>> = OnceLock::new();
+    if matches!(style, BackgroundStyle::None | BackgroundStyle::Custom) {
         return Pixels::new();
+    }
+    let key = PatternKey {
+        style,
+        preset,
+        is_dark: p.is_dark,
     };
-    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

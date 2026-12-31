@@ -248,12 +248,36 @@ fn on_quit(host: &mut AppHost, _tx: &mut Tx) {
     host.shutdown();
 }
 
+/// Saved window color scheme read before opening the main window so Light/System mode does not
+/// flash dark on startup.
+fn initial_color_scheme() -> ColorScheme {
+    if cfg!(feature = "scenes") && launched_with("--scene") {
+        return ColorScheme::Dark;
+    }
+    let Ok(data_dir) = app::resolve_data_dir() else {
+        return ColorScheme::Dark;
+    };
+    let Ok(settings) = zstore::AppSettings::load(&data_dir) else {
+        return ColorScheme::Dark;
+    };
+    match settings.prefs.theme_mode {
+        zmodel::ThemeMode::Dark => ColorScheme::Dark,
+        zmodel::ThemeMode::Light => ColorScheme::Light,
+        zmodel::ThemeMode::System => ColorScheme::System,
+    }
+}
+
 /// The window settings and hooks of the main window, and the hooks that give each window its own
 /// state for its turns.
+#[cfg(test)]
 fn configure(app: App<AppHost>) -> App<AppHost> {
+    configure_with_scheme(app, ColorScheme::Dark)
+}
+
+fn configure_with_scheme(app: App<AppHost>, scheme: ColorScheme) -> App<AppHost> {
     app.app_id(zplatform::APP_IDENTITY_ID)
         .chrome(window_chrome())
-        .color_scheme(ColorScheme::Dark)
+        .color_scheme(scheme)
         .centered()
         .on_open_url(on_open_url)
         .on_quit(on_quit)
@@ -407,7 +431,7 @@ fn main() {
         poll: Some(poll),
         ..AppSpec::new(APP_TITLE, WINDOW_SIZE, initial_host, app::view)
     };
-    let app = configure(App::new(spec));
+    let app = configure_with_scheme(App::new(spec), initial_color_scheme());
     // On macOS this would replace the Dock icon that Piluz.app takes from its .icns.
     #[cfg(not(target_os = "macos"))]
     if !is_scripted_run()

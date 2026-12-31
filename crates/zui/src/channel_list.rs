@@ -354,7 +354,7 @@ fn topic_row<S: HasViewState>(p: &Palette, tr: Tr, id: ChannelId, i: usize, t: &
         .pr(12.0)
         .center_y()
         .justify_between()
-        .fill(if t.active { p.raised } else { p.sidebar })
+        .fill(if t.active { p.raised } else { p.row_sidebar })
         .hover(p.raised)
         .on_press(open_conversation::<S>(key))
         .child(
@@ -634,7 +634,7 @@ fn channel_row<S: HasViewState>(
                 .pr(12.0)
                 .gap(4.0)
                 .center_y()
-                .fill(if active { p.raised } else { p.sidebar })
+                .fill(if active { p.raised } else { p.row_sidebar })
                 .hover(p.raised)
                 .hover_group()
                 .child(toggle)

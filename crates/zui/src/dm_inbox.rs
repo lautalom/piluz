@@ -688,7 +688,7 @@ fn list_row(p: &Palette, key: String, label: String, active: bool) -> El {
         .px(12.0)
         .gap(10.0)
         .center_y()
-        .fill(if active { p.raised } else { p.content })
+        .fill(if active { p.raised } else { p.row_content })
         .hover(p.raised)
 }
 
@@ -1079,7 +1079,6 @@ fn dm_list_pane<S: HasViewState>(p: &Palette, v: &PiluzViewState, sidebar_shown:
     let tr = v.tr();
     let now_secs = v.timestamp_now_secs.unwrap_or_else(current_unix_secs);
     let palette = *p;
-    let theme_ver = v.theme_version(palette.is_dark);
     col()
         .key("dm-list")
         .role("region")
@@ -1110,8 +1109,7 @@ fn dm_list_pane<S: HasViewState>(p: &Palette, v: &PiluzViewState, sidebar_shown:
                             LIST_ROW_HEIGHT,
                             list_item_key::<S>,
                             move |s: &S, i| list_item::<S>(s, palette, i, now_secs),
-                        )
-                        .virtual_rows_version(theme_ver),
+                        ),
                 ),
         )
 }
@@ -1393,9 +1391,5 @@ pub(crate) fn dm_inbox<S: HasViewState>(
         // Not a border of the list, whose rows would paint over it.
         .children(split.then(|| dm_list_divider::<S>(p, v, main_width)))
         .children(show_thread.then(|| dm_thread_pane::<S>(p, v, split, sidebar_shown, touch)));
-    if p.pane_blur > 0.0 {
-        inbox.backdrop_blur(p.pane_blur)
-    } else {
-        inbox
-    }
+    p.apply_pane_blur(inbox)
 }
