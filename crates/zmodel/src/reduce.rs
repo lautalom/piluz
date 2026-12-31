@@ -18,6 +18,7 @@ use crate::outbox::Now;
 use crate::pages::{HistoryPage, LiveChange, arrivals, replay};
 use crate::rpc::{AccountRequest, AccountResponse, ConversationIds, RedactedResult};
 use crate::state::{conversation_of, custom_realm_icon, normalize_flags};
+use crate::topic_starts;
 use crate::{
     AccountId, AccountState, ActiveView, AppState, AvatarError, AvatarUpdateState, ChannelId,
     ChannelSummary, ConnectionState, ConversationKey, CrossOrgHit, CustomEmoji, DmPreview,
@@ -121,6 +122,12 @@ pub enum UiAction {
     /// Switch the main pane. Opening a Conversation this way is the same as
     /// [`UiAction::OpenConversation`].
     OpenView(ActiveView),
+    /// The view shows these Topics of the Channel in [`ActiveView::Channel`] now, or is about to:
+    /// fetch the first messages that are missing. Ignored unless connected.
+    LoadTopicStarts {
+        channel_id: ChannelId,
+        topics: Vec<String>,
+    },
     /// Search for `query`; an empty query opens the Combined Feed.
     Search(String),
     /// Search the cached messages of every Account for `query`. With one Account this is the same
@@ -262,6 +269,9 @@ impl fmt::Debug for UiAction {
             }
             Self::ResetAvatar => f.write_str("ResetAvatar"),
             Self::OpenView(v) => f.debug_tuple("OpenView").field(v).finish(),
+            Self::LoadTopicStarts { channel_id, topics } => {
+                dbg_struct_arm!(f, LoadTopicStarts, exhaustive, channel_id, topics => "topics": topics.len())
+            }
             Self::Search(query) => {
                 dbg_struct_arm!(f, Search, exhaustive, query => "query_len": query.len())
             }
@@ -1324,6 +1334,22 @@ fn reduce_response(
                 );
             }
         }
+        AccountResponse::TopicStartLoaded {
+            channel_id,
+            topic,
+            messages,
+        } => {
+            if let Some(acct) = state.account_mut(&account) {
+                topic_starts::loaded(acct, channel_id, &topic, messages, fx);
+            }
+        }
+        AccountResponse::TopicStartFailed {
+            channel_id, topic, ..
+        } => {
+            if let Some(acct) = state.account_mut(&account) {
+                topic_starts::failed(acct, channel_id, &topic, fx);
+            }
+        }
         AccountResponse::TopicsFailed { channel_id, error } => {
             if let Some(acct) = state.account_mut(&account) {
                 acct.topics_pending.remove(&channel_id);
@@ -1547,6 +1573,7 @@ fn queue_reset(acct: &mut AccountState, now: Now, q: &QueueReset, fx: &mut Vec<E
     // The supervisor drops its fetches before it registers again.
     let mut stale_topics = std::mem::take(&mut acct.topics_pending);
     stale_topics.extend(std::mem::take(&mut acct.topics_errors).into_keys());
+    acct.topic_starts.queue_replaced(!q.planned_replacement);
     let mut pages = acct.page_fetches.clear(acct.active_conversation.as_ref());
     pages.append(&mut acct.history_retry);
     acct.history_error = None;
@@ -1694,6 +1721,7 @@ fn refetch_failed(acct: &mut AccountState, fx: &mut Vec<Effect>) {
     {
         start_feed(acct, view, fx);
     }
+    acct.topic_starts.clear_failed();
     let channels = std::mem::take(&mut acct.topics_errors);
     fx.extend(channels.into_keys().filter_map(|c| fetch_topics(acct, c)));
     if acct.recent_dms_stale && !acct.page_fetches.is_fetching_recent_dms() {
@@ -2181,6 +2209,7 @@ fn apply_event(acct: &mut AccountState, now: Now, event: ZulipEvent, fx: &mut Ve
                 acct.drop_from_feed(*id);
                 acct.starred_ids.remove(id);
             }
+            acct.topic_starts.forget_messages(&ids);
             drop_deleted_previews(acct, &ids);
             attach_if_empty(acct, fx);
             fx.push(Effect::DeleteMessagesLocal {
@@ -2447,7 +2476,10 @@ fn realm_user_event(acct: &mut AccountState, raw: &RawEvent, fx: &mut Vec<Effect
             let user = user.clone();
             if user.full_name != before.full_name {
                 let open = acct.messages.iter_mut().chain(&mut acct.feed_messages);
-                for view in open.filter(|v| v.sender_id == id) {
+                for view in open
+                    .chain(acct.topic_starts.messages_mut())
+                    .filter(|v| v.sender_id == id)
+                {
                     view.sender_name.clone_from(&user.full_name);
                 }
                 let previews = acct.dm_conversations.iter_mut();
@@ -2656,6 +2688,7 @@ fn message_event(
         set_mentions(acct, id, &message.flags);
     }
     acct.note_conversation(&conv, id);
+    acct.topic_starts.note_message_in(&conv, id);
     match &conv {
         ConversationKey::ChannelTopic { channel_id, topic } => {
             if let Some(meta) = acct
@@ -2830,6 +2863,10 @@ fn move_messages(
             view.conversation = target.clone();
         }
     }
+    acct.topic_starts.forget_messages(&ids);
+    if let Some(oldest) = ids.first() {
+        acct.topic_starts.note_message_in(&target, *oldest);
+    }
     let mut refresh: Vec<ChannelId> = old_channel.into_iter().collect();
     if old_channel != Some(channel) {
         refresh.push(channel);
@@ -2856,6 +2893,9 @@ fn flags_event(
             view.set_flag(flag, add);
         }
         for view in &mut acct.feed_messages {
+            view.set_flag(flag, add);
+        }
+        for view in acct.topic_starts.messages_mut() {
             view.set_flag(flag, add);
         }
     } else {
@@ -3432,6 +3472,11 @@ fn start_feed(acct: &mut AccountState, view: ActiveView, fx: &mut Vec<Effect>) {
             acct.clear_feed(false);
             return;
         }
+        ActiveView::Channel(channel) => {
+            acct.clear_feed(false);
+            topic_starts::open(acct, *channel);
+            return;
+        }
         ActiveView::CombinedFeed => Vec::new(),
         ActiveView::Starred => vec![NarrowTerm::is("starred")],
         ActiveView::Mentions => vec![NarrowTerm::is("mentioned")],
@@ -3977,6 +4022,9 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
             open_view(acct, view, fx);
         }
         UiAction::OpenView(view) => open_view(acct, view, fx),
+        UiAction::LoadTopicStarts { channel_id, topics } => {
+            topic_starts::want(acct, channel_id, topics, fx);
+        }
         UiAction::Search(query) => open_view(acct, ActiveView::Search { query }, fx),
         UiAction::ClearSearch => {
             if let Some(view) = &acct.active_view

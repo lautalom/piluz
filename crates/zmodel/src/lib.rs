@@ -14,6 +14,7 @@ mod prefs;
 mod reduce;
 mod rpc;
 mod state;
+mod topic_starts;
 mod unread;
 mod widget;
 
@@ -45,6 +46,7 @@ pub use state::{
     OutgoingTypingState, PresenceStatus, ReactionView, ServerSearch, TopicSummary, TypingEntry,
     UploadState, UserPresence, UserSummary, conversation_of, custom_realm_icon, dm_preview_snippet,
 };
+pub use topic_starts::{TopicStart, TopicStarts};
 pub use unread::{InboxEntry, UnreadTracker};
 pub use widget::{
     PollOptionView, PollView, TodoTaskView, TodoView, WidgetView, replay_submessages,

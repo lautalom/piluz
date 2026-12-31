@@ -371,8 +371,8 @@ fn the_unnamed_topic_reads_general_chat_everywhere() {
         );
         assert!(label(&live, "channel-3/topic-0").starts_with(name));
         assert_eq!(
-            live.text("heading/title").as_deref(),
-            Some(full.as_str()),
+            live.text("heading/crumbs/title"),
+            Some(format!("› {name}")),
             "{locale}: header"
         );
         assert_eq!(label(&live, "conversation-header/heading"), full);

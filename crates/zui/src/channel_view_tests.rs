@@ -1,0 +1,312 @@
+//! The view of a Channel: how it is opened from the sidebar and from a Topic, what it lists, and
+//! what can be done from it.
+
+use rune::{Key, Runtime};
+use zmodel::{
+    ActiveView, AppState, ChannelId, ConnectionState, ConversationKey, UiAction, VisibilityPolicy,
+};
+
+use crate::daily_driver_tests::{
+    TALL, click, has, in_locale, sync, text_of, topic, topics, view_of,
+};
+use crate::i18n::translated_and_english_locales;
+use crate::intent::test_support::drain_ui_actions;
+use crate::layout_tests::{
+    NARROW, SHORT, TILED, assert_audit_clean, element, press, settle, show, sized, type_text,
+    within,
+};
+use crate::state::MESSAGE_LIST;
+use crate::theme::dark;
+use crate::{ComposerMode, PiluzViewState, demo_channel_view_app_state, demo_channels_app_state};
+
+type Window = Runtime<PiluzViewState>;
+
+const GENERAL: ChannelId = ChannelId(3);
+const DESIGN: ChannelId = ChannelId(9);
+/// The name of `GENERAL` in the header of one of its Topics.
+const CRUMB: &str = "heading/crumbs/open-channel";
+
+/// Opens `view` in the model, as the host does with what the window asked for.
+fn open(app: &mut AppState, view: ActiveView) {
+    app.accounts[0].set_active_view(Some(view));
+}
+
+/// The Topics listed in the main pane, top first.
+fn listed(rt: &Window) -> Vec<String> {
+    rt.elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.path.ends_with("/open-topic/name"))
+        .filter_map(|e| e.text)
+        .collect()
+}
+
+/// Every text under the Topic `name` in the main pane.
+fn under(rt: &Window, name: &str) -> String {
+    let row = format!("/topic-rows/topic-{name}/");
+    let texts = rt.elements().into_iter().filter(|e| e.path.contains(&row));
+    texts.filter_map(|e| e.text).collect::<Vec<_>>().join(" ")
+}
+
+fn opened(rt: &mut Window) -> Vec<ActiveView> {
+    drain_ui_actions(&mut rt.state)
+        .into_iter()
+        .filter_map(|action| match action {
+            UiAction::OpenView(view) => Some(view),
+            UiAction::OpenConversation(key) => Some(ActiveView::for_conversation(key)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_channel_name_in_the_sidebar_opens_the_channel_and_the_chevron_folds_it() {
+    let mut app = demo_channels_app_state();
+    let mut rt = sized(view_of(&app), TALL);
+    let before = topics(&rt, GENERAL);
+    assert!(!before.is_empty());
+
+    click(&mut rt, "channel-3/header/open");
+    assert_eq!(opened(&mut rt), [ActiveView::Channel(GENERAL)]);
+    assert_eq!(topics(&rt, GENERAL), before, "still unfolded");
+    open(&mut app, ActiveView::Channel(GENERAL));
+    sync(&mut rt, &app);
+    assert_eq!(text_of(&rt, "heading/title"), "#general");
+    assert_eq!(element(&rt, "channel-3/header").fill, dark().raised);
+    assert_eq!(element(&rt, "channel-9/header").fill, dark().sidebar);
+
+    click(&mut rt, "channel-3/header/toggle");
+    assert!(topics(&rt, GENERAL).is_empty());
+    assert!(opened(&mut rt).is_empty());
+    assert_eq!(rt.state.active_view, Some(ActiveView::Channel(GENERAL)));
+}
+
+#[test]
+fn the_channel_name_over_a_topic_goes_back_to_the_channel() {
+    let mut app = demo_channel_view_app_state();
+    open(
+        &mut app,
+        ActiveView::Conversation(topic(GENERAL, "metrics dashboard")),
+    );
+    let mut rt = sized(view_of(&app), SHORT);
+    assert_eq!(text_of(&rt, &format!("{CRUMB}/name")), "#general");
+    assert_eq!(text_of(&rt, "heading/crumbs/title"), "› metrics dashboard");
+    click(&mut rt, CRUMB);
+    assert_eq!(opened(&mut rt), [ActiveView::Channel(GENERAL)]);
+
+    open(&mut app, ActiveView::Channel(GENERAL));
+    sync(&mut rt, &app);
+    assert!(!has(&rt, CRUMB));
+    // As the host does after a poll.
+    rt.update(|s, tx| {
+        if let Some(row) = s.take_frame_commands().reveal_row {
+            tx.scroll_into_view_in(MESSAGE_LIST, row);
+        }
+    });
+    settle(&mut rt);
+    // It ends up at the Topic that was read, below the ones that fill the window.
+    let list = element(&rt, "/messages").rect;
+    let came_from = element(&rt, "topic-metrics dashboard/open-topic").rect;
+    assert!(within(came_from, list), "{came_from:?} in {list:?}");
+
+    // Direct Messages have no Channel to go to, and neither has a Topic of one the user left.
+    if let Some(channel) = app.accounts[0].channels.get_mut(&GENERAL) {
+        channel.subscribed = false;
+    }
+    open(&mut app, ActiveView::Conversation(topic(GENERAL, "hiring")));
+    sync(&mut rt, &app);
+    assert!(!has(&rt, CRUMB));
+    assert_eq!(text_of(&rt, "heading/title"), "#general › hiring");
+}
+
+#[test]
+fn every_topic_is_listed_with_its_first_message() {
+    let mut app = demo_channel_view_app_state();
+    let mut rt = sized(view_of(&app), (1024.0, 4000.0));
+    let names: Vec<String> = app.accounts[0].topics[&GENERAL]
+        .iter()
+        .map(|t| t.name.clone())
+        .collect();
+    assert!(names.len() > 5, "more than the sidebar previews");
+    assert_eq!(listed(&rt), names, "in the order of the sidebar");
+    let hiring = under(&rt, "hiring");
+    assert!(hiring.contains("Two candidates this week."), "{hiring}");
+    assert!(hiring.contains("Hamlet Prince"), "{hiring}");
+    assert!(under(&rt, "travel").contains("No messages"));
+    assert!(!has(&rt, "/composer"), "a reply needs a Topic");
+
+    // A long message is cut, a short one is not padded to the same height.
+    let start = |name: &str, rt: &Window| {
+        let row = format!("/topic-{name}/");
+        let found = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.path.contains(&row) && e.path.ends_with("/start"));
+        found.map(|e| e.rect[3])
+    };
+    assert_eq!(start("release checklist", &rt), Some(240.0));
+    assert!(start("hiring", &rt).is_some_and(|h| h < 60.0));
+
+    click(&mut rt, "topic-hiring/open-topic");
+    let hiring = ActiveView::Conversation(topic(GENERAL, "hiring"));
+    assert_eq!(opened(&mut rt), [hiring]);
+
+    // A muted Topic shows no count.
+    let acct = &mut app.accounts[0];
+    let unread = |rt: &Window| rt.state.conversation.topics.iter().map(|t| t.unread).sum();
+    let before: usize = unread(&rt);
+    assert!(before > 0);
+    for name in &names {
+        acct.unread
+            .set_topic_policy(GENERAL, name, VisibilityPolicy::Muted);
+    }
+    sync(&mut rt, &app);
+    assert_eq!(unread(&rt), 0);
+}
+
+#[test]
+fn only_the_topics_on_screen_are_asked_for_and_none_is_marked_read() {
+    let mut app = demo_channel_view_app_state();
+    app.accounts[0].topic_starts = zmodel::TopicStarts::default();
+    app.accounts[0].set_active_view(None);
+    zmodel::reduce(
+        &mut app,
+        zmodel::ModelInput::Ui(UiAction::OpenView(ActiveView::Channel(GENERAL))),
+    );
+    let mut rt = sized(view_of(&app), (1024.0, 300.0));
+    let wanted = |rt: &Window| match rt.state.topic_starts_wanted() {
+        Some(UiAction::LoadTopicStarts { channel_id, topics }) => {
+            assert_eq!(channel_id, GENERAL);
+            topics
+        }
+        _ => Vec::new(),
+    };
+    let all = rt.state.conversation.topics.len();
+    let first = wanted(&rt);
+    assert!(!first.is_empty() && first.len() < all, "{first:?}");
+    assert_eq!(first[0], rt.state.conversation.topics[0].topic);
+    let shown = under(&rt, &first[0].to_lowercase());
+    assert!(shown.contains("Loading"), "{shown}");
+
+    let list = element(&rt, "/messages").rect;
+    let (x, y) = (list[0] + list[2] / 2.0, list[1] + list[3] / 2.0);
+    rt.pointer_move(x, y);
+    for _ in 0..20 {
+        rt.wheel(x, y, -120.0);
+        settle(&mut rt);
+    }
+    let last = wanted(&rt);
+    assert_eq!(
+        last.last(),
+        rt.state.conversation.topics.last().map(|t| &t.topic)
+    );
+    assert!(!last.contains(&first[0]), "{last:?}");
+    assert!(rt.state.drain_seen_messages().is_empty());
+
+    app.accounts[0].connection = ConnectionState::Offline;
+    sync(&mut rt, &app);
+    assert!(rt.state.topic_starts_wanted().is_none());
+}
+
+#[test]
+fn a_loaded_first_message_is_not_marked_read() {
+    let mut rt = sized(view_of(&demo_channel_view_app_state()), TALL);
+    settle(&mut rt);
+    assert!(rt.state.drain_seen_messages().is_empty());
+}
+
+#[test]
+fn keys_move_between_topics_and_open_one() {
+    let mut rt = sized(view_of(&demo_channel_view_app_state()), SHORT);
+    let conversation = |rt: &Window| {
+        let v = &rt.state;
+        let at = v.selected_message_index?;
+        Some(v.conversation.messages.get(at)?.conversation.clone())
+    };
+    press(&mut rt, Key::Text("j".to_owned()));
+    settle(&mut rt);
+    let first = conversation(&rt);
+    assert!(first.is_some());
+    press(&mut rt, Key::Text("j".to_owned()));
+    settle(&mut rt);
+    let Some(ConversationKey::ChannelTopic { channel_id, topic }) = conversation(&rt) else {
+        panic!("no message is selected");
+    };
+    assert_ne!(first, conversation(&rt));
+    let list = element(&rt, "/messages").rect;
+    let row = element(&rt, &format!("topic-{topic}/open-topic")).rect;
+    assert!(within(row, list), "{row:?} in {list:?}");
+
+    press(&mut rt, Key::Text("r".to_owned()));
+    let key = ConversationKey::ChannelTopic { channel_id, topic };
+    assert_eq!(opened(&mut rt), [ActiveView::Conversation(key)]);
+}
+
+#[test]
+fn the_header_starts_a_topic_and_marks_the_channel_read() {
+    let mut app = demo_channel_view_app_state();
+    let mut rt = sized(view_of(&app), SHORT);
+    click(&mut rt, "conversation-header/mark-read");
+    let read = UiAction::MarkChannelRead(GENERAL);
+    assert_eq!(drain_ui_actions(&mut rt.state), [read]);
+
+    click(&mut rt, "conversation-header/new-topic-here");
+    assert!(matches!(
+        rt.state.composer.mode,
+        Some(ComposerMode::NewTopic { channel_id, .. }) if channel_id == GENERAL
+    ));
+    type_text(&mut rt, "launch");
+    assert_eq!(rt.state.composer.new_topic.text, "launch");
+
+    app.accounts[0].unread = Default::default();
+    let mut rt = sized(view_of(&app), SHORT);
+    assert!(!has(&rt, "conversation-header/mark-read"));
+    press(&mut rt, Key::Text("c".to_owned()));
+    settle(&mut rt);
+    assert!(has(&rt, "composer/new-topic-row"));
+}
+
+#[test]
+fn a_view_without_topics_says_why() {
+    let mut app = demo_channel_view_app_state();
+    app.accounts[0].topics.remove(&GENERAL);
+    let mut rt = sized(view_of(&app), SHORT);
+    assert!(has(&rt, "/channel-loading"));
+    app.accounts[0].topics.insert(GENERAL, Vec::new());
+    sync(&mut rt, &app);
+    assert!(has(&rt, "/channel-empty"));
+    assert_audit_clean(&rt, "no topics");
+    if let Some(channel) = app.accounts[0].channels.get_mut(&GENERAL) {
+        channel.subscribed = false;
+    }
+    sync(&mut rt, &app);
+    assert!(has(&rt, "/channel-not-joined"));
+    assert!(!has(&rt, "conversation-header/new-topic-here"));
+}
+
+#[test]
+fn the_view_fits_small_windows_and_passes_the_audit_in_every_language() {
+    let app = demo_channel_view_app_state();
+    let mut in_topic = app.clone();
+    open(
+        &mut in_topic,
+        ActiveView::Conversation(topic(
+            DESIGN,
+            "a topic with a rather long name, to be cut short",
+        )),
+    );
+    for size in [SHORT, NARROW, TILED] {
+        let mut rt = sized(view_of(&app), size);
+        for locale in translated_and_english_locales() {
+            for (app, what) in [(&app, "channel"), (&in_topic, "topic")] {
+                show(&mut rt, in_locale(app, locale));
+                let what = format!("{what} {locale} {size:?}");
+                assert_audit_clean(&rt, &what);
+                let window = [0.0, 0.0, size.0, size.1];
+                for e in rt.elements() {
+                    let shown = !e.exiting && e.path.contains("/heading/");
+                    assert!(!shown || within(e.rect, window), "{what}: {}", e.path);
+                }
+            }
+        }
+    }
+}

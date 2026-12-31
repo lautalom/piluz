@@ -131,12 +131,12 @@ impl Default for SyncConfig {
 ///
 /// Fetches and writes run as separate tasks next to the event long-poll, so a slow request
 /// never delays events and a command never restarts the long-poll. Fetches are
-/// `FetchHistory`, `FetchFeed`, `FetchRecentDms`, `FetchAllOrgSearch`, `FetchChannelTopics`,
-/// `FetchMedia`, and `FetchPublicMedia`; every other command except `ReportActivity` and
+/// `FetchHistory`, `FetchFeed`, `FetchRecentDms`, `FetchAllOrgSearch`, `FetchTopicStart`,
+/// `FetchChannelTopics`, `FetchMedia`, and `FetchPublicMedia`; every other command except `ReportActivity` and
 /// `Shutdown` is a write. A queue expiry aborts fetches but lets writes finish and report.
 ///
-/// At most 32 message pages (history, feeds, recent Direct Messages, and all-Organizations
-/// searches), 32 media downloads, 4 Topic lists, and 32 writes run at once. `SubscribeChannel`,
+/// At most 32 message pages (history, feeds, recent Direct Messages, all-Organizations searches, and
+/// first messages of Topics), 32 media downloads, 4 Topic lists, and 32 writes run at once. `SubscribeChannel`,
 /// `UnsubscribeChannel`, `SetChannelMuted`, and `UpdateUserTopic` run one at a time in the order
 /// they were sent, so the server ends at the last one. Each kind has its own queue of up to 1024 more (4096 for
 /// Topic lists), and commands past that report an error right away. When a fetch gets HTTP 429, no
@@ -146,7 +146,7 @@ impl Default for SyncConfig {
 ///
 /// `Debug` never prints message bodies, filenames, file bytes, media URLs (they can carry signed
 /// tokens), search queries, emails in narrows, or submessage content. `FetchFeed`,
-/// `FetchRecentDms`, `FetchAllOrgSearch`, `MarkFlagsForNarrow`, and `UpdateUserTopic` also leave
+/// `FetchRecentDms`, `FetchAllOrgSearch`, `FetchTopicStart`, `MarkFlagsForNarrow`, and `UpdateUserTopic` also leave
 /// out narrow operands and Topic names, printing lengths instead, as `SubscribeChannel` and `UnsubscribeChannel` do for the
 /// Channel name. Other commands print their `ConversationKey` or
 /// `DraftKey`, which name the Topic, and `FetchHistory` prints its query. `SendReply` prints only
@@ -833,7 +833,7 @@ struct Loop {
     commands: mpsc::UnboundedReceiver<SyncCommand>,
     signals: SignalSender,
     jitter: Jitter,
-    /// `FetchHistory`, `FetchFeed`, `FetchRecentDms`, and `FetchAllOrgSearch`. A queue expiry
+    /// `FetchHistory`, `FetchFeed`, `FetchRecentDms`, `FetchAllOrgSearch`, and `FetchTopicStart`. A queue expiry
     /// aborts this lane and the two below, since their results would land after the new snapshot.
     pages: Lane,
     /// `FetchMedia` and `FetchPublicMedia`.
@@ -985,6 +985,28 @@ async fn run_fetch(
                 SyncSignal::Response(AccountResponse::FeedFailed {
                     view,
                     generation,
+                    error: safe_write_error(&err),
+                }),
+                Some(err),
+            ),
+        },
+        SyncCommand::Request(AccountRequest::FetchTopicStart {
+            channel_id,
+            topic,
+            query,
+        }) => match client.get_messages(&query).await {
+            Ok(response) => (
+                SyncSignal::Response(AccountResponse::TopicStartLoaded {
+                    channel_id,
+                    topic,
+                    messages: response.messages,
+                }),
+                None,
+            ),
+            Err(err) => (
+                SyncSignal::Response(AccountResponse::TopicStartFailed {
+                    channel_id,
+                    topic,
                     error: safe_write_error(&err),
                 }),
                 Some(err),

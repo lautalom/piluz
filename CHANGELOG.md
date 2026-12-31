@@ -4,6 +4,15 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Added
+
+- Pressing a Channel's name in the sidebar shows all of its Topics in the main pane, the most recently active one first, each with the message that started it. A long first message is cut. From there you can open a Topic, start a new one, or mark the Channel read. Scrolling through the list marks nothing as read.
+- The Channel's name above an open Topic goes back to that list, at the Topic you came from.
+
+### Changed
+
+- Only the arrow beside a Channel's name now folds and unfolds its Topics in the sidebar. Before, pressing the name did.
+
 ## [0.12.2] - 2026-12-31
 
 ### Fixed

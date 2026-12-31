@@ -97,8 +97,8 @@ The background window draws a frame only when asked, and `find` and `tree` read 
 
 Handles that exist in the signed-in window:
 
-- Sidebar: buttons `Inbox`, `Combined Feed`, `Mentions`, `Starred`, `Browse channels`, `+ New direct message`, `Settings`, `Mute notifications`; the button `Filter channels and topics` shows and hides the search field of the same name; a Channel's row is the button `#general, 1 unread`, the button `Filter topics, #general` opens a field under it that filters its Topics, and its menu is the button `Channel actions, #general`.
-- Conversation: the heading has key `heading` inside `conversation-header` and its label is `#general › welcome`; message bodies are under the key `messages`; textbox `Search messages`.
+- Sidebar: buttons `Inbox`, `Combined Feed`, `Mentions`, `Starred`, `Browse channels`, `+ New direct message`, `Settings`, `Mute notifications`; the button `Filter channels and topics` shows and hides the search field of the same name; a Channel's name is the button `#general, 1 unread`, which opens the list of its Topics, and the button `Topics, #general` before it folds them; the button `Filter topics, #general` opens a field under it that filters its Topics, and its menu is the button `Channel actions, #general`.
+- Conversation: the heading has key `heading` inside `conversation-header` and its label is `#general › welcome`; the link `#general` in it goes to the list of the Channel's Topics, where the button `welcome` (key `open-topic`) opens one; message bodies are under the key `messages`; textbox `Search messages`.
 - Composer: textbox `Message`, textbox `Topic name` (new-Topic mode only), buttons `Send`, `Attach a file`, `Emoji picker`.
 - Sign-in screen: textboxes `Server URL` and `Email`, the API key field (key `input` within `api-key`, it has no label), buttons `Check server` and `Sign in`.
 

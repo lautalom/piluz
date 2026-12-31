@@ -509,6 +509,40 @@ pub fn demo_channels_app_state() -> AppState {
     app
 }
 
+/// [`demo_channels_app_state`] with the view of its largest Channel open, for the `channel` scene:
+/// one first message is long, one is a poll, one failed to load, and some are not there yet.
+pub fn demo_channel_view_app_state() -> AppState {
+    let mut app = demo_channels_app_state();
+    let acct = &mut app.accounts[0];
+    // 2026-12-18 09:12 UTC.
+    let t = 1_797_585_120;
+    let long = STRUCTURE_HTML.repeat(3);
+    let hamlet = (UserId(12), "Hamlet Prince");
+    let iago = (IAGO, "Iago");
+    let cordelia = (CORDELIA, "Cordelia Lear");
+    let starts = [
+        (
+            TOPIC,
+            iago,
+            "<p>Which build do we ship on Friday?</p>",
+            None,
+        ),
+        ("release checklist", cordelia, long.as_str(), None),
+        ("hiring", hamlet, "<p>Two candidates this week.</p>", None),
+        ("office moves", iago, "<p>Which floor?</p>", Some(poll())),
+        ("metrics dashboard", cordelia, INLINE_HTML, None),
+    ];
+    for (id, (name, sender, html, widget)) in (30_u32..).zip(starts) {
+        let topic = ConversationKey::channel_topic(GENERAL, name);
+        let sent = t + 60 * i64::from(id);
+        let start = message(id.into(), sender, sent, &topic, html, widget);
+        acct.topic_starts.set(GENERAL, name, Some(start));
+    }
+    acct.topic_starts.set(GENERAL, "travel", None);
+    acct.set_active_view(Some(ActiveView::Channel(GENERAL)));
+    app
+}
+
 /// The other people in [`demo_dm_inbox_app_state`]: name, seconds since they were active, and
 /// seconds since a client of theirs was connected.
 const DEMO_PEOPLE: [(u64, &str, i64, i64); 9] = [
@@ -837,6 +871,11 @@ impl PiluzViewState {
         view.toggle_channel(DESIGN);
         view.toggle_channel(ChannelId(23));
         view
+    }
+
+    /// [`demo_channel_view_app_state`] for the `channel` scene.
+    pub fn demo_channel_view() -> Self {
+        Self::from_app_state(&demo_channel_view_app_state()).with_demo_clock()
     }
 
     /// "Browse channels" for the `channel-browser` scene: one Channel is being joined, and the

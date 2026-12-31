@@ -14,6 +14,7 @@ use zrender::RenderDoc;
 use crate::outbox::Now;
 use crate::pages::{HistoryPage, PageFetches};
 use crate::pending::PendingWrites;
+use crate::topic_starts::TopicStarts;
 use crate::{
     AccountId, ChannelId, ConversationKey, DraftKey, DraftText, MessageId, OutboxEntry, SendState,
     UnreadTracker, UserId, VisibilityPolicy, WidgetView, replay_submessages,
@@ -838,6 +839,9 @@ pub enum ActiveView {
     Inbox {
         selected: Option<ConversationKey>,
     },
+    /// Every Topic of a Channel, the one with the newest message first, each with its first
+    /// message from [`AccountState::topic_starts`].
+    Channel(ChannelId),
     /// Every message, newest last.
     CombinedFeed,
     /// Unread Conversations from [`UnreadTracker::inbox_entries`].
@@ -894,6 +898,7 @@ impl fmt::Debug for ActiveView {
             ActiveView::Inbox { selected } => {
                 f.debug_struct("Inbox").field("selected", selected).finish()
             }
+            ActiveView::Channel(id) => f.debug_tuple("Channel").field(id).finish(),
             ActiveView::Unread => f.write_str("Unread"),
             ActiveView::Drafts => f.write_str("Drafts"),
             ActiveView::Starred => f.write_str("Starred"),
@@ -1027,6 +1032,8 @@ pub struct AccountState {
     /// Channels whose Topic list is being fetched. The supervisor drops these fetches when it
     /// replaces its queue.
     pub(crate) topics_pending: BTreeSet<ChannelId>,
+    /// The first messages of the Topics in [`ActiveView::Channel`].
+    pub topic_starts: TopicStarts,
     /// The newest Direct Messages were asked for and have not arrived. When that fetch failed or
     /// was dropped, they are asked for again on the next change to
     /// [`ConnectionState::Connected`], by [`crate::UiAction::RetryFailedFetches`], or on the next
@@ -1174,6 +1181,7 @@ impl fmt::Debug for AccountState {
             feed_error,
             topics_errors,
             topics_pending,
+            topic_starts,
             recent_dms_stale,
             deferred_dm_previews => "deferred_dm_previews": deferred_dm_previews.len(),
             page_fetches,
@@ -1252,6 +1260,7 @@ impl AccountState {
             feed_error: None,
             topics_errors: BTreeMap::new(),
             topics_pending: BTreeSet::new(),
+            topic_starts: TopicStarts::default(),
             recent_dms_stale: false,
             deferred_dm_previews: BTreeSet::new(),
             page_fetches: PageFetches::default(),
@@ -1410,12 +1419,14 @@ impl AccountState {
         }
     }
 
-    /// A message of this Account from the open Conversation, the feed, or the results of an
-    /// all-Organizations search. Results from other Accounts are never returned.
+    /// A message of this Account from the open Conversation, the feed, the first messages of a
+    /// Channel's Topics, or the results of an all-Organizations search. Results from other Accounts
+    /// are never returned.
     pub fn open_message(&self, id: MessageId) -> Option<&MessageView> {
         self.messages
             .get(id)
             .or_else(|| self.feed_get(id))
+            .or_else(|| self.topic_starts.message(id))
             .or_else(|| {
                 self.all_org_hits
                     .iter()
@@ -1431,6 +1442,9 @@ impl AccountState {
             f(view);
         }
         if let Some(view) = self.feed_get_mut(id) {
+            f(view);
+        }
+        for view in self.topic_starts.messages_mut().filter(|m| m.id == id) {
             f(view);
         }
         for hit in &mut self.all_org_hits {

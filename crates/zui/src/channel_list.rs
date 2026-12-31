@@ -7,6 +7,7 @@ use zmodel::{ChannelId, ConversationKey, UiAction};
 
 use crate::channel_browser;
 use crate::channel_filter::{self, ChannelFilter};
+use crate::channel_view::open_channel;
 use crate::composer::{self, action_button};
 use crate::fold::SearchQuery;
 use crate::i18n::{Tr, t};
@@ -29,6 +30,9 @@ const NEW_TOPIC: &str = "new-topic";
 const FILTER_TOPICS: &str = "filter-topics";
 const MARK_READ: &str = "mark-read";
 const MUTE: &str = "toggle-channel-mute";
+
+/// Topics line up with the name of their Channel, after its chevron and colour.
+const TOPIC_INDENT: f32 = 44.0;
 
 /// Key of the field that filters the Channels.
 pub(crate) const CHANNEL_FILTER: &str = "sidebar-channel-filter";
@@ -84,6 +88,14 @@ impl PiluzViewState {
     /// Whether the field that filters the Channels is on screen.
     pub(crate) fn shows_channel_filter(&self) -> bool {
         self.sidebar_channel_filter_open || !self.sidebar_channel_filter.text.is_empty()
+    }
+
+    /// The Channel in the main pane, whole or with one of its Topics.
+    fn shown_channel_id(&self) -> Option<ChannelId> {
+        match &self.conversation.key {
+            Some(ConversationKey::ChannelTopic { channel_id, .. }) => Some(*channel_id),
+            _ => self.open_channel_view(),
+        }
     }
 
     fn close_channel_filter(&mut self) {
@@ -147,13 +159,11 @@ impl PiluzViewState {
         let holds = |id: ChannelId| {
             id == channel || self.sidebar.channels.iter().any(|c| c.muted && c.id == id)
         };
-        let held = matches!(
-            &self.conversation.key,
-            Some(ConversationKey::ChannelTopic { channel_id, .. }) if holds(*channel_id)
-        ) || self
-            .channel_topic_filter
-            .as_ref()
-            .is_some_and(|f| holds(f.channel_id));
+        let held = self.shown_channel_id().is_some_and(holds)
+            || self
+                .channel_topic_filter
+                .as_ref()
+                .is_some_and(|f| holds(f.channel_id));
         !unfolded && !held && !self.filters_channels()
     }
 
@@ -314,7 +324,7 @@ fn small_row(p: &Palette, key: &'static str, shown: &str, label: String) -> El {
         .role("button")
         .label(label)
         .h(24.0)
-        .pl(36.0)
+        .pl(TOPIC_INDENT)
         .pr(12.0)
         .center_y()
         .hover(p.raised)
@@ -340,7 +350,7 @@ fn topic_row<S: HasViewState>(p: &Palette, tr: Tr, id: ChannelId, i: usize, t: &
         .label(with_unsent(tr, with_unread(tr, name, unread), t.has_unsent))
         .checked(t.active)
         .h(24.0)
-        .pl(36.0)
+        .pl(TOPIC_INDENT)
         .pr(12.0)
         .center_y()
         .justify_between()
@@ -492,8 +502,9 @@ fn topic_filter_field<S: HasViewState>(
         )
 }
 
-/// A Channel with its header and its Topics. The header has a button that filters the Topics and
-/// one that opens a menu with what else can be done with the Channel, both shown while the pointer
+/// A Channel with its header and its Topics. In the header, the chevron folds the Topics and the
+/// name opens the view of the Channel. It also has a button that filters the Topics and one that
+/// opens a menu with what else can be done with the Channel, both shown while the pointer
 /// or keyboard focus is on the header.
 fn channel_row<S: HasViewState>(
     p: &Palette,
@@ -525,7 +536,7 @@ fn channel_row<S: HasViewState>(
             "channel-topics-no-matches",
             t!(tr, "sidebar.filter_topics_empty"),
         )
-        .pl(36.0)
+        .pl(TOPIC_INDENT)
         .pr(12.0)
         .role("status")
     });
@@ -556,24 +567,52 @@ fn channel_row<S: HasViewState>(
                 .color(p.text_muted)
                 .a11y_hidden(),
         );
-    // The expand toggle and the two buttons sit side by side in a plain row: a button inside
-    // another button is not reachable on its own by assistive technology.
-    let toggle = row()
+    // The name and the buttons sit side by side in a plain row: a button inside another button is
+    // not reachable on its own by assistive technology.
+    let topics_shown = shown.expanded || !shown.topics.is_empty() || filtering_this;
+    let toggle_label = t!(tr, "channel.topics");
+    let toggle = el()
         .key("toggle")
+        .role("button")
+        .label(name_for(toggle_label, &hashed))
+        .expanded(topics_shown)
+        .size(24.0, 24.0)
+        .shrink_by(0.0)
+        .radius(6.0)
+        .center()
+        .hover(p.hairline)
+        .on_press(move |s: &mut S| s.view_state_mut().toggle_channel(id))
+        .child(
+            icon(
+                if topics_shown {
+                    &CHEVRON_DOWN
+                } else {
+                    &CHEVRON_RIGHT
+                },
+                14.0,
+            )
+            .key("icon")
+            .color(p.text_faint)
+            .a11y_hidden(),
+        );
+    let active = v.open_channel_view() == Some(id);
+    let name = row()
+        .key("open")
         .role("button")
         .label(with_unsent(
             tr,
             with_unread(tr, &hashed, ch.unread),
             hides_unsent,
         ))
-        .expanded(shown.expanded || !shown.topics.is_empty() || filtering_this)
+        .checked(active)
         .h_full()
         .grow(1.0)
         .min_w(0.0)
-        .pl(16.0)
         .gap(8.0)
+        // The chevron has room around it already.
+        .ml(-4.0)
         .center_y()
-        .on_press(move |s: &mut S| s.view_state_mut().toggle_channel(id))
+        .on_press(open_channel::<S>(id))
         .children(color_dot(ch.color.as_deref()))
         .child(
             text(hashed)
@@ -591,12 +630,15 @@ fn channel_row<S: HasViewState>(
                 .key("header")
                 .w_full()
                 .h(28.0)
+                .pl(4.0)
                 .pr(12.0)
                 .gap(4.0)
                 .center_y()
+                .fill(if active { p.raised } else { p.sidebar })
                 .hover(p.raised)
                 .hover_group()
                 .child(toggle)
+                .child(name)
                 .child(filter_topics)
                 .child(actions)
                 .children(unsent_mark(p, hides_unsent))
@@ -962,8 +1004,8 @@ pub(crate) fn channels_section<S: HasViewState>(
     shown.sort_by_key(|shown| shown.has_typos);
     let (muted, listed): (Vec<_>, Vec<_>) =
         shown.into_iter().partition(|shown| shown.channel.muted);
-    let open = v.conversation.key.as_ref();
-    let has_open = |shown: &Shown<'_>| matches!(open, Some(ConversationKey::ChannelTopic { channel_id, .. }) if *channel_id == shown.channel.id);
+    let open = v.shown_channel_id();
+    let has_open = |shown: &Shown<'_>| open == Some(shown.channel.id);
     let held_without_topic_filter = filter.is_some() || muted.iter().any(has_open);
     // The muted Channels cannot be folded now.
     let held = held_without_topic_filter

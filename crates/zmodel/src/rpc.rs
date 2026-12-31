@@ -90,6 +90,12 @@ pub enum AccountRequest {
         channel_id: ChannelId,
         allow_empty_topic_name: bool,
     },
+    /// `GET /messages` for the first message of a Topic.
+    FetchTopicStart {
+        channel_id: ChannelId,
+        topic: String,
+        query: GetMessagesQuery,
+    },
     /// `POST /messages` for an outbox entry.
     SendMessage { request: SendMessageRequest },
     /// Looks for a message that may have been sent.
@@ -172,6 +178,7 @@ impl AccountRequest {
                 | Self::FetchRecentDms { .. }
                 | Self::FetchAllOrgSearch { .. }
                 | Self::FetchChannelTopics { .. }
+                | Self::FetchTopicStart { .. }
         )
     }
 
@@ -205,6 +212,13 @@ impl AccountRequest {
             },
             Self::FetchChannelTopics { channel_id, .. } => AccountResponse::TopicsFailed {
                 channel_id: *channel_id,
+                error,
+            },
+            Self::FetchTopicStart {
+                channel_id, topic, ..
+            } => AccountResponse::TopicStartFailed {
+                channel_id: *channel_id,
+                topic: topic.clone(),
                 error,
             },
             Self::SendMessage { request } => AccountResponse::SendFinished {
@@ -380,6 +394,13 @@ impl fmt::Debug for AccountRequest {
                 .field("channel_id", channel_id)
                 .field("allow_empty_topic_name", allow_empty_topic_name)
                 .finish(),
+            Self::FetchTopicStart {
+                channel_id, topic, ..
+            } => f
+                .debug_struct("FetchTopicStart")
+                .field("channel_id", channel_id)
+                .field("topic_len", &topic.len())
+                .finish_non_exhaustive(),
             Self::SendMessage { request } => f
                 .debug_struct("SendMessage")
                 .field("request", request)
@@ -550,6 +571,16 @@ pub enum AccountResponse {
         channel_id: ChannelId,
         error: String,
     },
+    TopicStartLoaded {
+        channel_id: ChannelId,
+        topic: String,
+        messages: Vec<MessageDto>,
+    },
+    TopicStartFailed {
+        channel_id: ChannelId,
+        topic: String,
+        error: String,
+    },
     SendFinished {
         local_id: String,
         result: Result<MessageId, SendFailure>,
@@ -694,6 +725,26 @@ impl fmt::Debug for AccountResponse {
             Self::TopicsFailed { channel_id, error } => f
                 .debug_struct("TopicsFailed")
                 .field("channel_id", channel_id)
+                .field("error", error)
+                .finish(),
+            Self::TopicStartLoaded {
+                channel_id,
+                topic,
+                messages,
+            } => f
+                .debug_struct("TopicStartLoaded")
+                .field("channel_id", channel_id)
+                .field("topic_len", &topic.len())
+                .field("messages", &messages.len())
+                .finish(),
+            Self::TopicStartFailed {
+                channel_id,
+                topic,
+                error,
+            } => f
+                .debug_struct("TopicStartFailed")
+                .field("channel_id", channel_id)
+                .field("topic_len", &topic.len())
                 .field("error", error)
                 .finish(),
             Self::SendFinished { local_id, result } => f

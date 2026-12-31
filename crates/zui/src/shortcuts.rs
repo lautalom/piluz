@@ -17,6 +17,7 @@
 //!   the single-key shortcuts, and checks [`Tx::text_focused`] and the edit box so typing `i`
 //!   or `j` into a text field, or while an edit box is still loading, never fires them.
 
+use crate::channel_view::topic_key;
 use rune::{Key, KeyEvent, Tx};
 use zmodel::{ActiveView, ConversationKey, MessageId, UiAction, VisibilityPolicy};
 
@@ -413,6 +414,14 @@ pub(crate) fn begin_edit(v: &mut PiluzViewState, id: MessageId, tx: &mut Tx) {
 fn move_selection(v: &mut PiluzViewState, delta: isize, tx: &mut Tx) {
     v.move_message_selection(delta);
     let messages = &v.conversation.messages;
+    if v.open_channel_view().is_some() {
+        if let Some(m) = v.selected_message_index.and_then(|i| messages.get(i))
+            && let ConversationKey::ChannelTopic { topic, .. } = &m.conversation
+        {
+            tx.scroll_into_view_in(MESSAGE_LIST, topic_key(topic));
+        }
+        return;
+    }
     match v.selected_message_index {
         Some(i) if i + 1 == messages.len() => tx.scroll_to_bottom(MESSAGE_LIST),
         Some(i) => {
@@ -577,11 +586,11 @@ fn uncover_conversation(v: &mut PiluzViewState) -> bool {
     covered
 }
 
-/// In a feed with a selected message, opens that message's Conversation; otherwise focuses
-/// the composer.
+/// In a feed or the view of a Channel with a selected message, opens that message's Conversation;
+/// otherwise focuses the composer.
 fn reply(v: &mut PiluzViewState, tx: &mut Tx) {
     let covered = uncover_conversation(v);
-    if v.is_feed_view()
+    if (v.is_feed_view() || v.open_channel_view().is_some())
         && let Some(m) = v
             .selected_message_index
             .and_then(|i| v.conversation.messages.get(i))
@@ -597,19 +606,16 @@ fn reply(v: &mut PiluzViewState, tx: &mut Tx) {
     }
 }
 
-/// Starts a new Topic in the open Conversation's Channel.
-fn new_topic(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
-    let Some(ConversationKey::ChannelTopic { channel_id, .. }) = &v.conversation.key else {
+/// Starts a new Topic in the open Channel, or in the open Conversation's.
+pub(crate) fn new_topic(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
+    let in_topic = match &v.conversation.key {
+        Some(ConversationKey::ChannelTopic { channel_id, .. }) => Some(*channel_id),
+        _ => None,
+    };
+    let Some(channel_id) = in_topic.or(v.open_channel_view()) else {
         return false;
     };
-    let channel_id = *channel_id;
-    let Some(name) = v
-        .sidebar
-        .channels
-        .iter()
-        .find(|c| c.id == channel_id)
-        .map(|c| c.name.clone())
-    else {
+    let Some(name) = v.channel_name(channel_id).map(str::to_owned) else {
         return false;
     };
     v.enter_new_topic(channel_id, name);
