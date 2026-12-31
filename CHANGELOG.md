@@ -4,6 +4,10 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Added
+
+- Clicking an uploaded image opens it over the window instead of in the browser. Escape closes it, and a button opens the upload in the browser.
+
 ### Fixed
 
 - A link to a Channel, Topic, Direct Message or message of the open Organization now opens in Piluz instead of the browser. A message link loads the messages that lead up to it, and follows a Topic that was renamed or resolved.

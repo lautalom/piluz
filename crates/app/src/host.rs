@@ -3560,13 +3560,29 @@ impl AppHost {
             changed = true;
         }
         let mut any_dropped = false;
-        for (account, url, pixels, decoded_bytes) in outcome.decoded {
+        let mut sharper_wanted = false;
+        for (account, slot, url, pixels, decoded_bytes) in outcome.decoded {
+            let large = slot == zui::MediaSlot::Viewer;
             for view in self.views_of(&account) {
+                let viewing = view.image_viewer().is_some_and(|v| v.full == url);
+                // Only the window that shows the large image keeps it.
+                if large && !viewing {
+                    continue;
+                }
                 view.insert_media(url.clone(), pixels.clone(), decoded_bytes);
+                if large {
+                    view.media.mark_enlarged(&url);
+                } else {
+                    // Opened while the smaller one was decoding.
+                    sharper_wanted |= viewing;
+                }
                 // Making room may have dropped a smaller image that is still on screen.
                 any_dropped |= view.wants_dropped_media();
             }
             changed = true;
+        }
+        if sharper_wanted {
+            self.media.mark_dirty();
         }
         if any_dropped {
             self.on_media_needed();

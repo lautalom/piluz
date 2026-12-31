@@ -198,7 +198,7 @@ pub(crate) struct MediaFetchedOutcome {
 /// Results of polling in-flight image decodes for the host to deliver to views.
 #[derive(Default)]
 pub(crate) struct PollMediaOutcome {
-    pub(crate) decoded: Vec<(AccountId, String, Pixels, usize)>,
+    pub(crate) decoded: Vec<(AccountId, MediaSlot, String, Pixels, usize)>,
     pub(crate) failed: Vec<(AccountId, String)>,
     pub(crate) wake_ui: bool,
 }
@@ -489,13 +489,20 @@ impl MediaPipeline {
             let Some(acct) = self.accounts.get(id) else {
                 return learned_dims;
             };
-            if view.media.contains(&url)
-                || view.media_placeholder(&url) == Some(MediaPlaceholder::External)
-            {
+            // The viewer draws an image larger than its message does.
+            let kept = view.media.contains(&url)
+                && (slot != MediaSlot::Viewer || view.media.is_enlarged(&url));
+            if kept || view.media_placeholder(&url) == Some(MediaPlaceholder::External) {
                 continue;
             }
             if acct.failed.contains(&url) {
                 view.set_media_placeholder(url, MediaPlaceholder::Unavailable);
+                continue;
+            }
+            if slot == MediaSlot::Viewer && acct.inflight.contains(&url) {
+                if let Some(acct) = self.accounts.get_mut(id) {
+                    acct.slots.insert(url, slot);
+                }
                 continue;
             }
             if acct.inflight.contains(&url)
@@ -719,6 +726,7 @@ impl MediaPipeline {
                 let (url, image) = (pending.url, pending.image);
                 outcome.decoded.push((
                     pending.account.clone(),
+                    pending.slot,
                     url.clone(),
                     image.pixels(),
                     image.decoded_bytes(),
@@ -1186,6 +1194,35 @@ mod tests {
     }
 
     #[test]
+    fn the_viewer_decodes_an_image_the_message_already_shows_smaller()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let decoder = FakeImageDecoder::new(true);
+        let (_dir, mut p, a, _b) = temp_pipeline(decoder.clone())?;
+        let url = "https://chat.zune.test/user_uploads/1/a.bmp".to_owned();
+        p.cache_put(&a, &url, &bmp_header(32, 32))?;
+        let mut view = PiluzViewState::default();
+        view.insert_media(url.clone(), Pixels::from_rgba(1, 1, vec![0; 4]), 0);
+        view.open_overlay(zui::ActiveOverlay::ImageViewer(zui::ImageViewerState {
+            preview: url.clone(),
+            full: url.clone(),
+            alt: String::new(),
+            dimensions: None,
+        }));
+        p.request_window_media(&a, None, &mut view, true, |_| true);
+        assert_eq!(decoder.call_count(), 1);
+        assert_eq!(
+            decoder.calls.borrow().first().map(|c| c.max_pt),
+            Some(MediaSlot::Viewer.max_pt())
+        );
+        // Once it has the large one, it is not decoded again.
+        view.media.mark_enlarged(&url);
+        p.poll_pending_images(&BTreeSet::from([a.clone()]));
+        p.request_window_media(&a, None, &mut view, true, |_| true);
+        assert_eq!(decoder.call_count(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn large_images_serialize_and_small_images_do_not_wait()
     -> Result<(), Box<dyn std::error::Error>> {
         let decoder = FakeImageDecoder::new(false);
@@ -1230,7 +1267,11 @@ mod tests {
         let shown = BTreeSet::from([a.clone()]);
         decoder.complete(0, 128);
         let outcome = p.poll_pending_images(&shown);
-        let delivered: Vec<String> = outcome.decoded.into_iter().map(|(_, u, _, _)| u).collect();
+        let delivered: Vec<String> = outcome
+            .decoded
+            .into_iter()
+            .map(|(_, _, u, _, _)| u)
+            .collect();
         assert_eq!(delivered, ["big-1"]);
         assert_eq!(p.deferred_count(), 0);
         assert_eq!(p.pending_large_count(), 1);

@@ -29,6 +29,7 @@ mod fold;
 mod forward;
 mod i18n;
 mod icons;
+mod image_viewer;
 mod inline_math;
 mod intent;
 mod login;
@@ -120,7 +121,7 @@ pub use media::{
     MEDIA_BYTE_CAP, MEDIA_DIMENSIONS_CAP, MediaPlaceholder, MediaSlot, ViewMediaStore,
 };
 pub use message_menu::MessageMenuState;
-pub use overlay::{ActiveOverlay, SettingsMenu, SettingsOverlay};
+pub use overlay::{ActiveOverlay, ImageViewerState, SettingsMenu, SettingsOverlay};
 pub use profile::ProfileView;
 pub use rune_i18n::TimeZone;
 pub use rune_kit::math::Client as MathClient;

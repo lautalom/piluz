@@ -2749,7 +2749,7 @@ impl PiluzViewState {
     /// Drops the images no message on this view references any more, and why others among them do
     /// not load. The disk cache in `app` has the images if the user comes back, and
     /// `media` still keeps their remembered dimensions.
-    fn prune_media(&mut self) {
+    pub(crate) fn prune_media(&mut self) {
         if self.media.is_empty()
             && self.media.over_cap_len() == 0
             && self.media.placeholders_len() == 0
@@ -2932,6 +2932,9 @@ impl PiluzViewState {
     fn media_outside_messages(&self) -> BTreeSet<String> {
         let mut urls: BTreeSet<String> = self.picker_media_urls().into_iter().collect();
         urls.extend(self.shown_avatar_urls());
+        if let Some(viewer) = self.image_viewer() {
+            urls.extend([viewer.preview.clone(), viewer.full.clone()]);
+        }
         urls
     }
 
@@ -2959,6 +2962,11 @@ impl PiluzViewState {
         }
         for url in self.picker_media_urls() {
             push(url, MediaSlot::Emoji);
+        }
+        // The preview too: its message can leave the list while the viewer is open.
+        if let Some(viewer) = self.image_viewer() {
+            push(viewer.preview.clone(), MediaSlot::BlockImage);
+            push(viewer.full.clone(), MediaSlot::Viewer);
         }
         out
     }

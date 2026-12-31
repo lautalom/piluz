@@ -1,6 +1,10 @@
 //! Window-level mutually exclusive overlays managed as a single state machine on
 //! [`PiluzViewState`].
 
+use std::fmt;
+
+use crate::intent::HostIntent;
+
 use zmodel::{ChannelId, ConversationKey};
 
 use crate::channel_browser::ChannelBrowserState;
@@ -44,6 +48,27 @@ pub enum ActiveOverlay {
     ChannelBrowser(ChannelBrowserState),
     Settings(SettingsOverlay),
     ShortcutsHelp,
+    ImageViewer(ImageViewerState),
+}
+
+/// An uploaded image shown over the window.
+///
+/// `Debug` prints nothing of it: the URLs name uploads and the text is from a message.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ImageViewerState {
+    /// The image as the message shows it, which is drawn until the upload is decoded.
+    pub preview: String,
+    /// The upload itself.
+    pub full: String,
+    pub alt: String,
+    /// The size of the upload, when the server gave it.
+    pub dimensions: Option<(u32, u32)>,
+}
+
+impl fmt::Debug for ImageViewerState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ImageViewerState(..)")
+    }
 }
 
 impl ActiveOverlay {
@@ -58,6 +83,7 @@ impl ActiveOverlay {
                 | Self::Forward(_)
                 | Self::DmPicker(_)
                 | Self::ChannelBrowser(_)
+                | Self::ImageViewer(_)
         )
     }
 
@@ -65,7 +91,11 @@ impl ActiveOverlay {
     pub fn blocks_single_key_shortcuts(&self) -> bool {
         matches!(
             self,
-            Self::DmPicker(_) | Self::Forward(_) | Self::ChannelBrowser(_) | Self::Settings(_)
+            Self::DmPicker(_)
+                | Self::Forward(_)
+                | Self::ChannelBrowser(_)
+                | Self::Settings(_)
+                | Self::ImageViewer(_)
         )
     }
 }
@@ -89,7 +119,15 @@ impl PiluzViewState {
     /// Closes whichever window-level overlay is open, if any.
     pub fn close_overlay(&mut self) {
         let had_message_menu = matches!(self.overlay, Some(ActiveOverlay::MessageMenu(_)));
+        let had_viewer = self.image_viewer().is_some();
         self.overlay = None;
+        if had_viewer {
+            // The large image goes, which can make room for one it pushed out.
+            self.prune_media();
+            if self.wants_dropped_media() {
+                self.push_intent(HostIntent::MediaDirty);
+            }
+        }
         if had_message_menu {
             self.messages_version = self.messages_version.wrapping_add(1);
         }
@@ -189,6 +227,13 @@ impl PiluzViewState {
             conversation,
             confirming_delete: None,
         }));
+    }
+
+    pub fn image_viewer(&self) -> Option<&ImageViewerState> {
+        match &self.overlay {
+            Some(ActiveOverlay::ImageViewer(state)) => Some(state),
+            _ => None,
+        }
     }
 
     pub fn message_menu(&self) -> Option<MessageMenuState> {
@@ -315,5 +360,22 @@ mod tests {
         v.open_overlay(ActiveOverlay::DmPicker(DmPickerState::new()));
         v.clear_account_overlays();
         assert!(v.overlay.is_none());
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+
+    #[test]
+    fn debug_of_the_image_viewer_names_no_upload() {
+        let overlay = ActiveOverlay::ImageViewer(ImageViewerState {
+            preview: "secret-preview".to_owned(),
+            full: "secret-full".to_owned(),
+            alt: "secret-alt".to_owned(),
+            dimensions: None,
+        });
+        let shown = format!("{overlay:?}");
+        assert!(!shown.contains("secret"), "{shown}");
     }
 }

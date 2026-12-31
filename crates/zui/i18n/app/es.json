@@ -386,6 +386,8 @@
   "doc.spoiler": "Spoiler",
   "doc.code": "Bloque de código",
   "doc.code_in": "Código {language}",
+  "image.open_in_browser": "Abrir en el navegador",
+  "image.close": "Cerrar imagen",
   "login.title": "Añadir una organización",
   "login.server_url": "URL del servidor",
   "login.email": "Correo electrónico",

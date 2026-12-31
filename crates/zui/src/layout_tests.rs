@@ -1298,3 +1298,35 @@ fn the_notes_of_a_local_search_fit_in_every_locale() {
         }
     }
 }
+
+#[test]
+fn the_image_viewer_fits_in_a_tiled_window() {
+    for (w, h) in [(40, 30), (4000, 300), (300, 4000)] {
+        let mut v = tiled("es");
+        v.insert_media("u".to_owned(), rune::Pixels::from_rgba(1, 1, vec![0; 4]), 0);
+        v.open_overlay(crate::overlay::ActiveOverlay::ImageViewer(
+            crate::overlay::ImageViewerState {
+                preview: "u".to_owned(),
+                full: "u".to_owned(),
+                alt: "a very long file name ".repeat(8),
+                dimensions: Some((w, h)),
+            },
+        ));
+        let rt = sized(v, TILED);
+        for key in ["image-viewer", "image-viewer-close", "frame/pixels"] {
+            let found = rt
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.path.ends_with(key));
+            let Some(found) = found else {
+                panic!("{key} is shown");
+            };
+            let [x, y, width, height] = found.rect;
+            assert!(
+                x >= 0.0 && y >= 0.0 && x + width <= TILED.0 && y + height <= TILED.1,
+                "{key} at {w}x{h}: {:?}",
+                found.rect
+            );
+        }
+    }
+}
