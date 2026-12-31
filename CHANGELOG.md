@@ -4,6 +4,16 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [0.12.2] - 2026-12-31
+
+### Fixed
+
+- Changing the font size now updates open secondary Organization windows as well as the main window.
+
+### Changed
+
+- Reorganized the internals across preferences, window intents, overlays, media caching, sidebar persistence, per-Account RPCs, Account lifecycle, browser sign-in, and update scheduling. On-disk files and behavior stay compatible with 0.12.1.
+
 ## [0.12.1] - 2026-12-29
 
 ### Fixed
