@@ -4,6 +4,8 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-31
+
 ### Added
 
 - Clicking anywhere on a Topic row in Channel view opens that Topic, not only pressing its title.
