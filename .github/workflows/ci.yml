@@ -146,6 +146,7 @@ jobs:
           python3 scripts/check_rune_pins.py
           python3 scripts/check_i18n.py
           python3 scripts/check_site.py
+          python3 scripts/check_architecture.py
           bash -n scripts/*.sh
           python3 -c '
           import glob, yaml
@@ -178,6 +179,11 @@ jobs:
           zapi_tree="$(cargo tree --locked -p zapi --edges normal)"
           if grep -E '\b(rune(-[a-z0-9]+)*|rusqlite) v' <<<"$zapi_tree"; then
             echo "zapi depends on a crate it must not reach" >&2
+            exit 1
+          fi
+          zmodel_tree="$(cargo tree --locked -p zmodel --edges normal)"
+          if grep -E '\b(reqwest|tokio|rusqlite|rune(-[a-z0-9]+)*|zplatform|zstore|zsync) v' <<<"$zmodel_tree"; then
+            echo "zmodel depends on a crate it must not reach" >&2
             exit 1
           fi
 

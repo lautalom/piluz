@@ -10,11 +10,12 @@ Run `scripts/ci-local.sh` before pushing. It runs these checks from `.github/wor
 - `appstreamcli validate --no-net` on the Linux metainfo (skipped with a message without `appstreamcli`)
 - `cargo metadata --locked --format-version 1 >/dev/null`
 - `python3 scripts/check_ci_scope.py`
+- `python3 scripts/check_architecture.py`
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`
 - `cargo test --locked --workspace`
 - `cargo test --locked -p app --test redaction`
-- Dependency DAG checks (`zui` must not reach `reqwest`, `tokio`, `rusqlite`, `zsync`, or `zstore`; `zapi` must not reach `rune*` or `rusqlite`)
+- Dependency DAG checks (`zui` must not reach `reqwest`, `tokio`, `rusqlite`, `zsync`, or `zstore`; `zapi` must not reach `rune*` or `rusqlite`; `zmodel` must not reach `reqwest`, `tokio`, `rusqlite`, `rune*`, `zplatform`, `zstore`, or `zsync`)
 - Headless `--snap` checks with `--features scenes`
 
 CI also builds and packages releases and runs on Linux, macOS and Windows, which the script does not. CI runs the tests in two shards. The `zui` shard is one `cargo test --locked -p zui` process, so its tests share the system fonts Rune loads once per process. The other shard runs everything else, except `self_update`, with `cargo nextest` and the overrides in `.config/nextest.toml`, in two slices on Linux and Windows. The script uses `cargo test` for all of it.
@@ -49,9 +50,23 @@ Pull requests test only the crates they change and the crates that depend on tho
 
 Do not use `.unwrap()` or `.expect()` in library, binary, or test code. Use `?`, `if let`, `let ... else`, or `match` (for tests, returning `Result` is preferred).
 
+## Module boundaries
+
+Enforced by `scripts/check_architecture.py`; read `docs/contracts.md` before changing crate interfaces or on-disk formats.
+
+- User preferences belong in `zmodel::UserPreferences` (keep `settings.json` flat via `RawAppSettings` in `zstore`); cross-window UI state belongs in `zui::SharedWindowState`.
+- View-to-host requests belong in `zui::HostIntent` (dispatched in `AppHost::dispatch_deferred_intents`); view-to-`main.rs` frame commands belong in `zui::FrameCommands`.
+- Modal dialogs, popovers, and menus belong in `zui::ActiveOverlay`.
+- View image storage and eviction belong in `zui::ViewMediaStore`; disk caches, decode workers, and Organization logos belong in `app::media::MediaPipeline`.
+- Sidebar cache mutations belong in `Effect::PersistSidebarChange` emitted by `zmodel::reduce`.
+- Per-Account Zulip RPCs belong in `zmodel::AccountRequest` and `zmodel::AccountResponse` (routed through `SyncCommand::Request` and `SyncSignal::Response`).
+- Account index, keychain, per-Account stores, removals, and supervisors belong in `app::accounts::AccountVault`; sign-in and re-auth model transitions belong in `ModelInput::AccountSignedIn`.
+- Browser SSO / `zulip://` and updater state transitions belong in sans-IO `app::sso_controller::SsoController` and `app::update_controller::UpdateController` (Tokio execution stays in `app::host::ship`).
+
 ## Other repo constraints
 
 - Demo scenes and `--snap` / `--scene` require `--features scenes`.
 - All Rune crates must use the exact git URL and rev pinned in `Cargo.toml` (`scripts/check_rune_pins.py`).
 - Never set `opt-level = 1` in Cargo profiles (see the comment in `Cargo.toml` about rustc 1.99.1 on aarch64).
 - Local schema and config changes must remain rollback-safe for the previous release (see `docs/contracts.md`).
+- Bump release versions with `scripts/release-bump.sh <patch|minor|major|X.Y.Z>` after writing notes under `## [Unreleased]` in `CHANGELOG.md`.
