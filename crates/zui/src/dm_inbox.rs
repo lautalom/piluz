@@ -25,8 +25,7 @@ use crate::state::{
     only_person,
 };
 use crate::theme::{
-    self, BODY, BODY_STRONG, DM_SPLIT_MIN_WIDTH, HEADER_HEIGHT, HEADING, Palette, SECTION, SMALL,
-    TITLE,
+    BODY, BODY_STRONG, DM_SPLIT_MIN_WIDTH, HEADER_HEIGHT, HEADING, Palette, SECTION, SMALL, TITLE,
 };
 use crate::view::{
     badge_count, civil_time, current_unix_secs, empty_state, go_to_conversation, message_list,
@@ -629,7 +628,7 @@ pub(crate) fn avatar_circle(
                     text(initials.to_owned())
                         .key("initials")
                         .font(BODY_STRONG)
-                        .color(p.text)
+                        .color(p.avatar_text)
                         .a11y_hidden(),
                 )
         }
@@ -968,9 +967,8 @@ fn list_item_key<S: HasViewState>(s: &S, i: usize) -> Cow<'_, str> {
     }
 }
 
-fn list_item<S: HasViewState>(s: &S, i: usize, now_secs: i64) -> El {
+fn list_item<S: HasViewState>(s: &S, p: Palette, i: usize, now_secs: i64) -> El {
     let v = s.view_state();
-    let p = theme::dark();
     let tr = v.tr();
     match v.dm_inbox_item(i) {
         Some(ListItem::Dm(dm)) => dm_row::<S>(&p, v, i, dm, now_secs),
@@ -1080,13 +1078,14 @@ fn fewer_dms_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
 fn dm_list_pane<S: HasViewState>(p: &Palette, v: &PiluzViewState, sidebar_shown: bool) -> El {
     let tr = v.tr();
     let now_secs = v.timestamp_now_secs.unwrap_or_else(current_unix_secs);
+    let palette = *p;
+    let theme_ver = v.theme_version(palette.is_dark);
     col()
         .key("dm-list")
         .role("region")
         .label(t!(tr, "dm_inbox.list"))
         .h_full()
         .min_w(0.0)
-        .fill(p.content)
         .child(list_header::<S>(p, v, sidebar_shown))
         .child(search_field::<S>(p, v))
         .child(
@@ -1110,8 +1109,9 @@ fn dm_list_pane<S: HasViewState>(p: &Palette, v: &PiluzViewState, sidebar_shown:
                             v.dm_inbox_item_count(),
                             LIST_ROW_HEIGHT,
                             list_item_key::<S>,
-                            move |s: &S, i| list_item::<S>(s, i, now_secs),
-                        ),
+                            move |s: &S, i| list_item::<S>(s, palette, i, now_secs),
+                        )
+                        .virtual_rows_version(theme_ver),
                 ),
         )
 }
@@ -1335,8 +1335,7 @@ fn dm_thread_pane<S: HasViewState>(
         })
         .grow(1.0)
         .min_w(0.0)
-        .h_full()
-        .fill(p.content);
+        .h_full();
     let composer = (!v.hides_composer()).then(|| composer::composer::<S>(p, v));
     let pane = match &dm {
         Some(dm) => pane
@@ -1346,7 +1345,7 @@ fn dm_thread_pane<S: HasViewState>(
                 if v.conversation.messages.is_empty() && v.conversation.outbox.is_empty() {
                     empty_state(p, v)
                 } else {
-                    message_list::<S>(v, touch)
+                    message_list::<S>(p, v, touch)
                 },
             ),
         None => pane.child(start_conversation::<S>(p, tr)),
@@ -1382,16 +1381,21 @@ pub(crate) fn dm_inbox<S: HasViewState>(
                 .children(pane_overlays::<S>(p, v)),
         )
     };
-    row()
+    let inbox = row()
         .key("dm-inbox")
         .role("main")
         .label(t!(v.tr(), "view.inbox"))
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .fill(p.content)
+        .fill(p.pane_content)
         .children(list)
         // Not a border of the list, whose rows would paint over it.
         .children(split.then(|| dm_list_divider::<S>(p, v, main_width)))
-        .children(show_thread.then(|| dm_thread_pane::<S>(p, v, split, sidebar_shown, touch)))
+        .children(show_thread.then(|| dm_thread_pane::<S>(p, v, split, sidebar_shown, touch)));
+    if p.pane_blur > 0.0 {
+        inbox.backdrop_blur(p.pane_blur)
+    } else {
+        inbox
+    }
 }

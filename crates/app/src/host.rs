@@ -2,6 +2,7 @@
 //! stores, and the sync supervisors.
 
 mod avatar;
+mod background;
 mod place;
 mod settings;
 mod ship;
@@ -97,6 +98,10 @@ enum HostEvent {
         account: AccountId,
         result: Result<avatar::Picture, AvatarError>,
     },
+    /// A file picked as a custom window background, read off the UI thread.
+    BackgroundRead(Result<Vec<u8>, background::BackgroundReadError>),
+    /// The saved `<data_dir>/background.img` read off the UI thread at startup.
+    SavedBackgroundRead(Result<Vec<u8>, background::BackgroundReadError>),
     /// A clicked notification's `piluz://` link, from the notification click handler.
     NotificationClicked(String),
     /// Text typed into a notification, from the notification reply handler.
@@ -1248,6 +1253,7 @@ impl AppHost {
                 .map(|w| Box::new(RuneImageDecoder::new(w)) as Box<dyn crate::media::ImageDecoder>),
         );
         self.waker = waker;
+        self.load_saved_background();
 
         let (signals_tx, mut signals_rx) = mpsc::unbounded_channel::<(AccountId, SyncSignal)>();
         let events = self.events_tx.clone();
@@ -1527,6 +1533,13 @@ impl AppHost {
         }
         changed |= self.poll_pending_images();
         icons_changed |= self.media.poll_org_icons(&mut self.view.shared.org_icons);
+        if let Some(result) = self.media.poll_background() {
+            match result {
+                Ok(pixels) => self.view.set_custom_background(Some(pixels)),
+                Err(err) => self.view.set_background_error(Some(err)),
+            }
+            icons_changed = true;
+        }
         if icons_changed {
             self.share_with_windows();
             changed = true;
@@ -1598,6 +1611,12 @@ impl AppHost {
                 }
                 HostIntent::Update(update) => changed |= self.handle_update_intent(update),
                 HostIntent::Upload(upload) => changed |= self.handle_upload(upload),
+                HostIntent::SetBackgroundImage(path) => {
+                    changed |= self.handle_set_background_image(path);
+                }
+                HostIntent::ClearBackgroundImage => {
+                    changed |= self.handle_clear_background_image();
+                }
                 HostIntent::OpenUrl(raw) => self.handle_open_url(&raw),
                 HostIntent::Ui(action) => {
                     let (acted, _) = self.apply_ui_actions(vec![action]);
@@ -1780,6 +1799,8 @@ impl AppHost {
                 self.on_picture_read(account, result);
                 true
             }
+            HostEvent::BackgroundRead(result) => self.on_background_read(result, true),
+            HostEvent::SavedBackgroundRead(result) => self.on_background_read(result, false),
             HostEvent::FileRead {
                 account,
                 key,

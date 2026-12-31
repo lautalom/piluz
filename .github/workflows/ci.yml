@@ -80,7 +80,7 @@ jobs:
               if [[ -n "$changed" ]]; then
                 affected="$closure"
                 packaging="$(printf '%s\n' "$changed" | grep -E '^(packaging/|scripts/package-|crates/app/build\.rs$|crates/app/src/update_channel\.rs$|\.github/actions/|\.github/workflows/release\.yml$|Cargo\.toml$|Cargo\.lock$|\.cargo/config\.toml$|rust-toolchain\.toml$|LICENSE$|THIRD_PARTY_NOTICES\.md$)' || true)"
-                platform_path="$(printf '%s\n' "$changed" | grep -E '^(\.github/actions/|\.github/workflows/ci\.yml$|crates/(zplatform|zstore)/|crates/app/src/(host|main)\.rs$|crates/zui/src/(composer|i18n_tests|org_switcher|tests|virtual_views)\.rs$|tests/(m3_write|m5_ship)\.rs$)' || true)"
+                platform_path="$(printf '%s\n' "$changed" | grep -E '^(\.github/actions/|\.github/workflows/ci\.yml$|crates/(zplatform|zstore)/|crates/app/src/(host|host/background|main)\.rs$|crates/zui/src/(composer|i18n_tests|org_switcher|tests|virtual_views)\.rs$|tests/(m3_write|m5_ship)\.rs$)' || true)"
                 if [[ -z "$packaging" ]]; then
                   release_all_os=false
                   if [[ "$ALL_OS_LABEL" != true && -z "$platform_path" && -z "$platform_code" ]]; then

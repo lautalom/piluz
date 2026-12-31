@@ -9,6 +9,7 @@
 //! or on a host type that owns one.
 
 mod autocomplete;
+mod background;
 mod brand;
 #[cfg(test)]
 mod calm_ui_tests;
@@ -125,16 +126,17 @@ pub use rune_i18n::TimeZone;
 pub use rune_kit::math::Client as MathClient;
 pub use settings::{SettingsChange, offers_language};
 pub use state::{
-    CachedOrgs, ChannelRow, ChannelTopicFilterState, ChannelTopicRow, ConversationView,
-    DM_INBOX_PAGE, DM_INBOX_PEOPLE_CAP, DM_INBOX_PREVIEW, DM_INBOX_RECENT_AVATAR_CAP, DmRow,
-    DraftRow, FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN, HasViewState, HitOrigin,
-    LoginFormState, LoginSubmission, MESSAGE_LIST, MessageRow, OrgRailItem, OutboxRow,
-    OutboxStatus, PendingSsoCheck, PendingSsoStart, PersonRow, PiluzViewState, ReactionPill,
-    ReadingPlace, RowStart, SIDEBAR_PEOPLE_CAP, SIDEBAR_PEOPLE_PREVIEW, SIDEBAR_TOPIC_CAP,
-    SIDEBAR_TOPIC_PREVIEW, SharedWindowState, SidebarView, SignInPrompt, SignInReason,
-    SsoMethodItem, StatusView, TopicRow, UnreadRow, UpdateCheck, UpdateFrequency, UpdateInstall,
-    UpdateMode, UpdateNotice, UpdateProgress, UpdateStep, UrlSchemeAction, UserPreferences,
-    ZulipSchemeView, normalize_server_url,
+    BackgroundStrength, BackgroundStyle, CachedOrgs, ChannelRow, ChannelTopicFilterState,
+    ChannelTopicRow, ConversationView, DM_INBOX_PAGE, DM_INBOX_PEOPLE_CAP, DM_INBOX_PREVIEW,
+    DM_INBOX_RECENT_AVATAR_CAP, DmRow, DraftRow, FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN,
+    HasViewState, HitOrigin, LoginFormState, LoginSubmission, MESSAGE_LIST, MessageRow,
+    OrgRailItem, OutboxRow, OutboxStatus, PendingSsoCheck, PendingSsoStart, PersonRow,
+    PiluzViewState, ReactionPill, ReadingPlace, RowStart, SIDEBAR_PEOPLE_CAP,
+    SIDEBAR_PEOPLE_PREVIEW, SIDEBAR_TOPIC_CAP, SIDEBAR_TOPIC_PREVIEW, SharedWindowState,
+    SidebarView, SignInPrompt, SignInReason, SsoMethodItem, StatusView, ThemeMode, ThemePreset,
+    TopicRow, UnreadRow, UpdateCheck, UpdateFrequency, UpdateInstall, UpdateMode, UpdateNotice,
+    UpdateProgress, UpdateStep, UrlSchemeAction, UserPreferences, ZulipSchemeView,
+    normalize_server_url,
 };
 pub use theme::{PANE_MAX_WIDTH, PANE_MIN_WIDTH};
 pub use view::view;

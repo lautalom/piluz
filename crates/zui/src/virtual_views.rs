@@ -723,7 +723,7 @@ pub(crate) fn shortcuts_help<S: HasViewState>(p: &Palette, v: &PiluzViewState) -
             )
     });
     let close = |s: &mut S| s.view_state_mut().close_overlay();
-    modal_backdrop("shortcuts-backdrop").child(
+    modal_backdrop(p, "shortcuts-backdrop").child(
         modal_card(
             p,
             "shortcuts-help",

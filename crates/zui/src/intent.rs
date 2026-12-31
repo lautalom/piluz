@@ -1,7 +1,9 @@
 //! Outbound user intents from `zui` to `app`, and one-shot Rune frame commands for `main.rs`.
 
 use std::fmt;
+use std::path::PathBuf;
 
+use rune::ColorScheme;
 use zmodel::{AccountId, UiAction};
 
 use crate::composer::PendingUpload;
@@ -38,6 +40,10 @@ pub enum HostIntent {
     UrlScheme(UrlSchemeAction),
     Update(UpdateIntent),
     Upload(PendingUpload),
+    /// User picked a local image to use as the window background.
+    SetBackgroundImage(PathBuf),
+    /// User removed their custom window background image.
+    ClearBackgroundImage,
     OpenUrl(String),
     OpenOrgWindow(AccountId),
     /// User typed or toggled a UI-local filter in a way that reports presence activity.
@@ -65,6 +71,8 @@ impl HostIntent {
         matches!(
             self,
             Self::Settings(_)
+                | Self::SetBackgroundImage(_)
+                | Self::ClearBackgroundImage
                 | Self::Login(_)
                 | Self::Sso(_)
                 | Self::UrlScheme(_)
@@ -83,6 +91,11 @@ impl fmt::Debug for HostIntent {
             Self::UrlScheme(action) => f.debug_tuple("UrlScheme").field(action).finish(),
             Self::Update(update) => f.debug_tuple("Update").field(update).finish(),
             Self::Upload(upload) => f.debug_tuple("Upload").field(upload).finish(),
+            Self::SetBackgroundImage(path) => f
+                .debug_struct("SetBackgroundImage")
+                .field("path_len", &path.as_os_str().len())
+                .finish(),
+            Self::ClearBackgroundImage => f.write_str("ClearBackgroundImage"),
             Self::OpenUrl(_) => f.debug_tuple("OpenUrl").field(&"[REDACTED]").finish(),
             Self::OpenOrgWindow(id) => f.debug_tuple("OpenOrgWindow").field(id).finish(),
             Self::UserActivity => f.write_str("UserActivity"),
@@ -95,6 +108,7 @@ impl fmt::Debug for HostIntent {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FrameCommands {
     pub font_families: Option<(String, String)>,
+    pub color_scheme: Option<ColorScheme>,
     pub scroll_anchor: Option<String>,
     pub reveal_row: Option<String>,
     pub focus_edit_input: bool,

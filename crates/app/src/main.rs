@@ -162,6 +162,9 @@ fn poll(host: &mut AppHost, _now: f64, tx: &mut Tx) -> bool {
     if let Some((sans, mono)) = cmds.font_families {
         tx.set_font_families(sans, mono);
     }
+    if let Some(scheme) = cmds.color_scheme {
+        tx.set_color_scheme(scheme);
+    }
     if let Some(title) = host.take_new_title() {
         tx.set_title(title);
     }
@@ -211,7 +214,8 @@ fn run_window_requests(host: &mut AppHost, tx: &mut Tx) {
     for request in host.take_window_requests() {
         match request {
             WindowRequest::Open { key, title } => {
-                let handle = tx.open_shared_window(organization_window(&key, title));
+                let scheme = host.view.color_scheme();
+                let handle = tx.open_shared_window(organization_window(&key, title, scheme));
                 host.window_opened(&key, handle);
             }
             WindowRequest::Focus(key) => tx.focus_window(key),
@@ -221,11 +225,11 @@ fn run_window_requests(host: &mut AppHost, tx: &mut Tx) {
 
 /// The window of one Organization. It shares the host with the main window and runs the same view
 /// and poll, each time with its own state (see [`AppHost::enter_window`]).
-fn organization_window(key: &str, title: String) -> SharedWindowSpec<AppHost> {
+fn organization_window(key: &str, title: String, scheme: ColorScheme) -> SharedWindowSpec<AppHost> {
     SharedWindowSpec::new(key, title, WINDOW_SIZE, app::view)
         .poll(poll)
         .chrome(window_chrome())
-        .color_scheme(ColorScheme::Dark)
+        .color_scheme(scheme)
         .on_open_failed(|_host, reason, _tx| {
             tracing::warn!(error = %reason, "could not open an organization's window");
         })
@@ -376,6 +380,20 @@ fn main() {
                 Some(zui::demo_channels_app_state()),
                 zui::PiluzViewState::demo_settings(),
             );
+        }),
+        ("appearance", |h| {
+            h.load_demo_scene(
+                Some(zui::demo_channels_app_state()),
+                zui::PiluzViewState::demo_appearance(),
+            );
+        }),
+        ("light", |h| {
+            let mut view = zui::PiluzViewState::demo_daily_driver();
+            view.shared.prefs.theme_mode = zui::ThemeMode::Light;
+            view.shared.prefs.theme_preset = zui::ThemePreset::Paper;
+            view.shared.prefs.background = zui::BackgroundStyle::Mesh;
+            view.shared.prefs.background_strength = zui::BackgroundStrength::Balanced;
+            h.load_demo_scene(Some(zui::demo_daily_driver_app_state()), view);
         }),
         ("login", AppHost::show_login),
         ("login-sso", AppHost::show_demo_login_sso),

@@ -373,7 +373,7 @@ pub(crate) fn dm_picker<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Opt
             .pb(16.0)
             .items_center()
             .justify_start()
-            .fill(Color::BLACK.alpha(0.4))
+            .fill(p.backdrop)
             .child(
                 modal_card(
                     p,

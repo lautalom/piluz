@@ -440,15 +440,18 @@ impl<'a> RichText<'a> {
         color: Color,
         selectable: bool,
     ) -> El {
-        static STYLE: OnceLock<rune_kit::MarkdownStyle> = OnceLock::new();
-        let style = STYLE
-            .get_or_init(|| {
-                rune_kit::MarkdownStyle::neutral(true)
-                    .paragraph_margin(0.0, 0.0)
-                    // What `El::selectable` highlights with by default.
-                    .selection(Color::WHITE.alpha(0.2))
-            })
+        static DARK_STYLE: OnceLock<rune_kit::MarkdownStyle> = OnceLock::new();
+        static LIGHT_STYLE: OnceLock<rune_kit::MarkdownStyle> = OnceLock::new();
+        let base = if self.p.is_dark {
+            DARK_STYLE
+                .get_or_init(|| rune_kit::MarkdownStyle::neutral(true).paragraph_margin(0.0, 0.0))
+        } else {
+            LIGHT_STYLE
+                .get_or_init(|| rune_kit::MarkdownStyle::neutral(false).paragraph_margin(0.0, 0.0))
+        };
+        let style = base
             .clone()
+            .selection(self.p.selection)
             .body_font(font)
             .text(color);
         let mut spans = self.spans;
@@ -625,8 +628,13 @@ impl<'a> DocCx<'a> {
                 image_url,
             } => self.link_embed::<S>(href, title, description, image_url.as_deref()),
             Block::MathDisplay { tex } => {
-                static MATH_STYLE: OnceLock<rune_kit::MarkdownStyle> = OnceLock::new();
-                let style = MATH_STYLE.get_or_init(|| rune_kit::MarkdownStyle::neutral(true));
+                static DARK_MATH_STYLE: OnceLock<rune_kit::MarkdownStyle> = OnceLock::new();
+                static LIGHT_MATH_STYLE: OnceLock<rune_kit::MarkdownStyle> = OnceLock::new();
+                let style = if self.p.is_dark {
+                    DARK_MATH_STYLE.get_or_init(|| rune_kit::MarkdownStyle::neutral(true))
+                } else {
+                    LIGHT_MATH_STYLE.get_or_init(|| rune_kit::MarkdownStyle::neutral(false))
+                };
                 col()
                     .w_full()
                     .role("math")

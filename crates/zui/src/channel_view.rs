@@ -11,7 +11,7 @@ use crate::shortcuts;
 use crate::state::{
     ChannelTopicRow, HasViewState, MESSAGE_LIST, PiluzViewState, RowStart, display_topic,
 };
-use crate::theme::{self, HEADING, Palette, SMALL};
+use crate::theme::{HEADING, Palette, SMALL};
 use crate::view::{go_to_conversation, message_row, unread_badge, with_unread};
 use crate::virtual_views::pane_message;
 
@@ -127,12 +127,12 @@ fn topic_header<S: HasViewState>(
 
 fn topic_row<S: HasViewState>(
     v: &PiluzViewState,
+    p: Palette,
     id: ChannelId,
     i: usize,
     now: LocalTime,
     touch: bool,
 ) -> El {
-    let p = theme::dark();
     let Some(t) = v.conversation.topics.get(i) else {
         return col().h(0.0);
     };
@@ -241,6 +241,8 @@ pub(crate) fn channel_view<S: HasViewState>(
         };
         return pane_message(p, key, title, body);
     }
+    let palette = *p;
+    let version = v.messages_version ^ v.theme_version(palette.is_dark);
     let list = col()
         .key(MESSAGE_LIST)
         .role("feed")
@@ -260,9 +262,9 @@ pub(crate) fn channel_view<S: HasViewState>(
                     v.conversation.topics.len(),
                     ESTIMATED_TOPIC,
                     topic_list_key::<S>,
-                    move |s: &S, i| topic_row::<S>(s.view_state(), id, i, now, touch),
+                    move |s: &S, i| topic_row::<S>(s.view_state(), palette, id, i, now, touch),
                 )
-                .virtual_rows_version(v.messages_version)
+                .virtual_rows_version(version)
                 .on_visible_rows_detail::<S>(note_visible_topics::<S>),
         );
     // Each view has its own scroll offset, as in the message list.

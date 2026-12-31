@@ -5,10 +5,10 @@
 //! [`PiluzViewState::pending_settings`] for it.
 
 use rune::{
-    Align, Color, Direction, El, Icon, Key, KeyEvent, ScrollSpec, Side, Tx, col, el, icon, row,
-    text,
+    Align, Color, Direction, El, FileDialogOptions, Icon, Key, KeyEvent, ScrollSpec, Side, Tx, col,
+    el, icon, row, text,
 };
-use zmodel::UiAction;
+use zmodel::{BackgroundStrength, BackgroundStyle, ThemeMode, ThemePreset, UiAction};
 
 use crate::composer::{action_button, send_chord, small_button};
 use crate::i18n::{Tr, t};
@@ -44,6 +44,14 @@ pub enum SettingsChange {
     /// The chosen system font family name, or `None` for the default font.
     FontFamily(Option<String>),
     EditEnterAddsLine(bool),
+    /// Light, dark, or system-matched appearance polarity.
+    ThemeMode(ThemeMode),
+    /// Built-in color theme preset.
+    ThemePreset(ThemePreset),
+    /// Window background wallpaper or pattern style.
+    Background(BackgroundStyle),
+    /// How strongly the background shows through panes.
+    BackgroundStrength(BackgroundStrength),
     /// Whether Piluz looks for releases by itself.
     AutomaticUpdates(bool),
     UpdateFrequency(UpdateFrequency),
@@ -60,6 +68,10 @@ impl SettingsChange {
             Self::FontSize(pct) => prefs.font_size_percent = *pct,
             Self::FontFamily(family) => prefs.font_family.clone_from(family),
             Self::EditEnterAddsLine(adds_line) => prefs.edit_enter_adds_line = *adds_line,
+            Self::ThemeMode(mode) => prefs.theme_mode = *mode,
+            Self::ThemePreset(preset) => prefs.theme_preset = *preset,
+            Self::Background(style) => prefs.background = *style,
+            Self::BackgroundStrength(strength) => prefs.background_strength = *strength,
             Self::AutomaticUpdates(automatic) => {
                 prefs.update_mode = if *automatic {
                     UpdateMode::Automatic
@@ -200,6 +212,36 @@ impl PiluzViewState {
         let (sans, mono) = self.font_family_css();
         self.frame_commands.font_families = None;
         tx.set_font_families(sans, mono);
+    }
+
+    fn choose_theme_mode(&mut self, mode: ThemeMode, tx: &mut Tx) {
+        if self.shared.prefs.theme_mode == mode {
+            return;
+        }
+        self.queue_setting(SettingsChange::ThemeMode(mode));
+        self.frame_commands.color_scheme = None;
+        tx.set_color_scheme(self.color_scheme());
+    }
+
+    fn choose_theme_preset(&mut self, preset: ThemePreset) {
+        if self.shared.prefs.theme_preset == preset {
+            return;
+        }
+        self.queue_setting(SettingsChange::ThemePreset(preset));
+    }
+
+    fn choose_background(&mut self, style: BackgroundStyle) {
+        if self.shared.prefs.background == style {
+            return;
+        }
+        self.queue_setting(SettingsChange::Background(style));
+    }
+
+    fn choose_background_strength(&mut self, strength: BackgroundStrength) {
+        if self.shared.prefs.background_strength == strength {
+            return;
+        }
+        self.queue_setting(SettingsChange::BackgroundStrength(strength));
     }
 }
 
@@ -927,6 +969,281 @@ pub(crate) fn font_family_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState)
     )
 }
 
+const BACKGROUND_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
+
+fn choose_background_image<S: HasViewState>(s: &mut S, tx: &mut Tx) {
+    let v = s.view_state_mut();
+    if v.composer.file_dialog_open {
+        return;
+    }
+    let tr = v.tr();
+    let options = FileDialogOptions {
+        title: t!(tr, "settings.background_choose").to_owned(),
+        ..FileDialogOptions::default()
+    }
+    .filter(t!(tr, "settings.picture_images"), &BACKGROUND_EXTENSIONS);
+    v.composer.file_dialog_open = true;
+    tx.open_file(options, move |s: &mut S, result, _: &mut Tx| {
+        let v = s.view_state_mut();
+        v.composer.file_dialog_open = false;
+        if let Ok(Some(path)) = result {
+            v.push_intent(HostIntent::SetBackgroundImage(path));
+        }
+    });
+}
+
+fn theme_mode_name(tr: Tr, mode: ThemeMode) -> &'static str {
+    match mode {
+        ThemeMode::System => t!(tr, "settings.theme_mode_system"),
+        ThemeMode::Light => t!(tr, "settings.theme_mode_light"),
+        ThemeMode::Dark => t!(tr, "settings.theme_mode_dark"),
+    }
+}
+
+fn theme_mode_key(mode: ThemeMode) -> &'static str {
+    match mode {
+        ThemeMode::System => "theme-mode-system",
+        ThemeMode::Light => "theme-mode-light",
+        ThemeMode::Dark => "theme-mode-dark",
+    }
+}
+
+fn theme_preset_name(tr: Tr, preset: ThemePreset) -> &'static str {
+    match preset {
+        ThemePreset::Default => t!(tr, "settings.theme_preset_default"),
+        ThemePreset::Paper => t!(tr, "settings.theme_preset_paper"),
+        ThemePreset::Grove => t!(tr, "settings.theme_preset_grove"),
+        ThemePreset::Ocean => t!(tr, "settings.theme_preset_ocean"),
+        ThemePreset::Ember => t!(tr, "settings.theme_preset_ember"),
+        ThemePreset::Iris => t!(tr, "settings.theme_preset_iris"),
+    }
+}
+
+fn theme_preset_key(preset: ThemePreset) -> &'static str {
+    match preset {
+        ThemePreset::Default => "theme-preset-default",
+        ThemePreset::Paper => "theme-preset-paper",
+        ThemePreset::Grove => "theme-preset-grove",
+        ThemePreset::Ocean => "theme-preset-ocean",
+        ThemePreset::Ember => "theme-preset-ember",
+        ThemePreset::Iris => "theme-preset-iris",
+    }
+}
+
+fn background_name(tr: Tr, style: BackgroundStyle) -> &'static str {
+    match style {
+        BackgroundStyle::None => t!(tr, "settings.background_none"),
+        BackgroundStyle::Dots => t!(tr, "settings.background_dots"),
+        BackgroundStyle::Grid => t!(tr, "settings.background_grid"),
+        BackgroundStyle::Mesh => t!(tr, "settings.background_mesh"),
+        BackgroundStyle::Custom => t!(tr, "settings.background_custom"),
+    }
+}
+
+fn background_key(style: BackgroundStyle) -> &'static str {
+    match style {
+        BackgroundStyle::None => "background-none",
+        BackgroundStyle::Dots => "background-dots",
+        BackgroundStyle::Grid => "background-grid",
+        BackgroundStyle::Mesh => "background-mesh",
+        BackgroundStyle::Custom => "background-custom",
+    }
+}
+
+fn background_strength_name(tr: Tr, strength: BackgroundStrength) -> &'static str {
+    match strength {
+        BackgroundStrength::Subtle => t!(tr, "settings.background_subtle"),
+        BackgroundStrength::Balanced => t!(tr, "settings.background_balanced"),
+        BackgroundStrength::Vivid => t!(tr, "settings.background_vivid"),
+    }
+}
+
+fn background_strength_key(strength: BackgroundStrength) -> &'static str {
+    match strength {
+        BackgroundStrength::Subtle => "background-strength-subtle",
+        BackgroundStrength::Balanced => "background-strength-balanced",
+        BackgroundStrength::Vivid => "background-strength-vivid",
+    }
+}
+
+fn theme_mode_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let tr = v.tr();
+    let label = t!(tr, "settings.theme_mode");
+    let current = v.shared.prefs.theme_mode;
+    section(p, "settings-theme-mode", label).child(choices("theme-modes", label).children(
+        ThemeMode::ALL.map(|mode| {
+            let on = current == mode;
+            choice(
+                p,
+                theme_mode_key(mode).to_owned(),
+                theme_mode_name(tr, mode),
+                on,
+            )
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                s.view_state_mut().choose_theme_mode(mode, tx);
+            })
+        }),
+    ))
+}
+
+fn theme_preset_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let tr = v.tr();
+    let label = t!(tr, "settings.theme_preset");
+    let current = v.shared.prefs.theme_preset;
+    section(p, "settings-theme-preset", label).child(choices("theme-presets", label).children(
+        ThemePreset::ALL.map(|preset| {
+            let on = current == preset;
+            let name = theme_preset_name(tr, preset);
+            let (bg, surface, accent) = Palette::swatch(preset, p.is_dark);
+            let swatch = row()
+                .key("swatch")
+                .gap(2.0)
+                .center_y()
+                .a11y_hidden()
+                .child(
+                    el().key("bg")
+                        .size(8.0, 8.0)
+                        .radius(4.0)
+                        .fill(bg)
+                        .border(1.0, p.hairline),
+                )
+                .child(
+                    el().key("surface")
+                        .size(8.0, 8.0)
+                        .radius(4.0)
+                        .fill(surface)
+                        .border(1.0, p.hairline),
+                )
+                .child(el().key("accent").size(8.0, 8.0).radius(4.0).fill(accent));
+            row()
+                .key(theme_preset_key(preset))
+                .role("radio")
+                .label(name)
+                .checked(on)
+                .h(28.0)
+                .max_w_full()
+                .px(10.0)
+                .gap(6.0)
+                .radius(14.0)
+                .center_y()
+                .fill(if on { p.accent.alpha(0.2) } else { p.raised })
+                .hover(p.hairline)
+                .on_press(move |s: &mut S| s.view_state_mut().choose_theme_preset(preset))
+                .child(swatch)
+                .child(
+                    text(name)
+                        .key("name")
+                        .font(SMALL)
+                        .color(p.text)
+                        .dir(Direction::Auto)
+                        .min_w(0.0)
+                        .max_w_full()
+                        .truncate()
+                        .a11y_hidden(),
+                )
+        }),
+    ))
+}
+
+fn background_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let tr = v.tr();
+    let label = t!(tr, "settings.background");
+    let current = v.shared.prefs.background;
+    let has_custom = v.shared.custom_background.is_some();
+    let style_choices = choices("backgrounds", label).children(
+        BackgroundStyle::ALL
+            .into_iter()
+            .filter(|style| *style != BackgroundStyle::Custom || has_custom)
+            .map(|style| {
+                let on = current == style;
+                choice(
+                    p,
+                    background_key(style).to_owned(),
+                    background_name(tr, style),
+                    on,
+                )
+                .on_press(move |s: &mut S| s.view_state_mut().choose_background(style))
+            }),
+    );
+    let choose_label = t!(tr, "settings.background_choose");
+    let remove_label = t!(tr, "settings.background_remove");
+    let actions = row()
+        .key("background-actions")
+        .w_full()
+        .flex_wrap()
+        .gap(8.0)
+        .center_y()
+        .child(
+            small_button(p, "background-choose", choose_label, choose_label, false)
+                .on_press(choose_background_image::<S>),
+        )
+        .children(has_custom.then(|| {
+            small_button(p, "background-remove", remove_label, remove_label, false).on_press(
+                |s: &mut S| {
+                    s.view_state_mut()
+                        .push_intent(HostIntent::ClearBackgroundImage);
+                },
+            )
+        }));
+    let active = match current {
+        BackgroundStyle::None => false,
+        BackgroundStyle::Custom => has_custom,
+        BackgroundStyle::Dots | BackgroundStyle::Grid | BackgroundStyle::Mesh => true,
+    };
+    let strength_row = active.then(|| {
+        let strength_label = t!(tr, "settings.background_strength");
+        let cur_strength = v.shared.prefs.background_strength;
+        col()
+            .key("background-strength")
+            .w_full()
+            .gap(6.0)
+            .child(
+                text(strength_label)
+                    .key("label")
+                    .font(SMALL)
+                    .color(p.text_muted)
+                    .w_full()
+                    .wrap(),
+            )
+            .child(choices("background-strengths", strength_label).children(
+                BackgroundStrength::ALL.map(|strength| {
+                    let on = cur_strength == strength;
+                    choice(
+                        p,
+                        background_strength_key(strength).to_owned(),
+                        background_strength_name(tr, strength),
+                        on,
+                    )
+                    .on_press(move |s: &mut S| {
+                        s.view_state_mut().choose_background_strength(strength);
+                    })
+                }),
+            ))
+            .child(
+                text(t!(tr, "settings.background_hint"))
+                    .key("hint")
+                    .font(SMALL)
+                    .color(p.text_faint)
+                    .w_full()
+                    .wrap(),
+            )
+    });
+    let error_line = v.shared.background_error.as_ref().map(|err| {
+        text(err.clone())
+            .key("background-error")
+            .role("status")
+            .font(SMALL)
+            .color(p.danger)
+            .w_full()
+            .wrap()
+    });
+    section(p, "settings-background", label)
+        .child(style_choices)
+        .child(actions)
+        .children(error_line)
+        .children(strength_row)
+}
+
 fn font_size_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
     let current = v
@@ -1147,7 +1464,7 @@ fn section_tabs<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
 
 const SECTION_TABS_WIDTH: f32 = 168.0;
 const DIALOG_WIDTH: f32 = 660.0;
-const DIALOG_HEIGHT_FOR_EVERY_SECTION: f32 = 420.0;
+const DIALOG_HEIGHT_FOR_EVERY_SECTION: f32 = 500.0;
 
 /// The open dialog over the window, or nothing.
 pub(crate) fn settings_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
@@ -1170,9 +1487,13 @@ pub(crate) fn settings_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
             .chain([editing::<S>(p, v)])
             .collect(),
         SettingsSection::Notifications => vec![notifications::<S>(p, v)],
-        SettingsSection::Appearance => {
-            vec![font_size_section::<S>(p, v), font_family_section::<S>(p, v)]
-        }
+        SettingsSection::Appearance => vec![
+            theme_mode_section::<S>(p, v),
+            theme_preset_section::<S>(p, v),
+            background_section::<S>(p, v),
+            font_size_section::<S>(p, v),
+            font_family_section::<S>(p, v),
+        ],
         SettingsSection::Language => vec![languages::<S>(p, v)],
         SettingsSection::About => vec![updates::<S>(p, v), about::<S>(p, v)],
     };
@@ -1199,7 +1520,7 @@ pub(crate) fn settings_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
         (row().gap(20.0), body.h_full())
     };
     Some(
-        modal_backdrop("settings-backdrop").child(
+        modal_backdrop(p, "settings-backdrop").child(
             modal_card(p, "settings", title, 12.0, close, layer_key::<S>)
                 .w_full()
                 .max_w(DIALOG_WIDTH)

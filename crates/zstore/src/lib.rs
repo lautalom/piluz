@@ -39,7 +39,8 @@ pub use index::{AccountIndex, AccountIndexEntry};
 pub use media::{DEFAULT_MEDIA_CAPACITY_BYTES, MediaCache};
 pub use outbox::{OUTBOX_SCHEMA_VERSION, OutboxStore};
 pub use settings::{
-    AppSettings, SavedPlace, SavedView, UpdateFrequency, UpdateMode, UserPreferences,
+    AppSettings, BackgroundStrength, BackgroundStyle, SavedPlace, SavedView, ThemeMode,
+    ThemePreset, UpdateFrequency, UpdateMode, UserPreferences,
 };
 pub use sha256::{sha256, sha256_hex};
 pub use store::{
