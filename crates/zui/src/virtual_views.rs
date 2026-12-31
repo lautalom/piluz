@@ -662,6 +662,8 @@ fn arrow_name(tr: Tr, arrow: ArrowKey) -> &'static str {
     match arrow {
         ArrowKey::Down => t!(tr, "key.down"),
         ArrowKey::Up => t!(tr, "key.up"),
+        ArrowKey::Left => t!(tr, "key.left"),
+        ArrowKey::Right => t!(tr, "key.right"),
     }
 }
 

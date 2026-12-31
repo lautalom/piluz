@@ -69,6 +69,8 @@ pub(crate) enum ShortcutKeys {
 pub(crate) enum ArrowKey {
     Down,
     Up,
+    Left,
+    Right,
 }
 
 /// Every shortcut with its description, for the help overlay.
@@ -128,6 +130,14 @@ pub(crate) const SHORTCUTS: &[(ShortcutKeys, rune_i18n::Key)] = &[
     (
         ShortcutKeys::LetterOr("k", ArrowKey::Up),
         rune_i18n::Key::named(KEYS, "shortcut.previous"),
+    ),
+    (
+        ShortcutKeys::LetterOr("l", ArrowKey::Right),
+        rune_i18n::Key::named(KEYS, "shortcut.open_topic"),
+    ),
+    (
+        ShortcutKeys::LetterOr("h", ArrowKey::Left),
+        rune_i18n::Key::named(KEYS, "shortcut.back_to_channel"),
     ),
     (
         ShortcutKeys::Literal("r"),
@@ -516,6 +526,8 @@ pub(crate) fn layer_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) 
     match &ev.key {
         Key::Down if !ev.mods.shift => move_selection(v, 1, tx),
         Key::Up if !ev.mods.shift => move_selection(v, -1, tx),
+        Key::Left if !ev.mods.shift => return back_to_channel(v),
+        Key::Right | Key::Enter if !ev.mods.shift => return open_selected_conversation(v),
         Key::Text(t) => return single_key(v, t, ev.mods.shift, tx),
         _ => return false,
     }
@@ -534,6 +546,8 @@ fn single_key(v: &mut PiluzViewState, key: &str, shift: bool, tx: &mut Tx) -> bo
         "/" => tx.focus(SEARCH_INPUT, true),
         "j" => move_selection(v, 1, tx),
         "k" => move_selection(v, -1, tx),
+        "h" => return back_to_channel(v),
+        "l" => return open_selected_conversation(v),
         "n" => open_next_unread(v),
         "s" | "e" | "+" | ">" => return act_on_selected_message(v, key, tx),
         "r" => reply(v, tx),
@@ -586,19 +600,43 @@ fn uncover_conversation(v: &mut PiluzViewState) -> bool {
     covered
 }
 
+/// In a Topic whose Channel the user belongs to, goes back to the Channel's view.
+fn back_to_channel(v: &mut PiluzViewState) -> bool {
+    let Some(ConversationKey::ChannelTopic { channel_id, .. }) = &v.conversation.key else {
+        return false;
+    };
+    let channel_id = *channel_id;
+    if v.channel_name(channel_id).is_none() {
+        return false;
+    }
+    open_view(v, ActiveView::Channel(channel_id));
+    true
+}
+
+/// In a feed or the view of a Channel with a selected message, opens that message's Conversation.
+fn open_selected_conversation(v: &mut PiluzViewState) -> bool {
+    if !(v.is_feed_view() || v.open_channel_view().is_some()) {
+        return false;
+    }
+    let Some(m) = v
+        .selected_message_index
+        .and_then(|i| v.conversation.messages.get(i))
+    else {
+        return false;
+    };
+    let open = m.open_action();
+    uncover_conversation(v);
+    v.push_action(open);
+    true
+}
+
 /// In a feed or the view of a Channel with a selected message, opens that message's Conversation;
 /// otherwise focuses the composer.
 fn reply(v: &mut PiluzViewState, tx: &mut Tx) {
-    let covered = uncover_conversation(v);
-    if (v.is_feed_view() || v.open_channel_view().is_some())
-        && let Some(m) = v
-            .selected_message_index
-            .and_then(|i| v.conversation.messages.get(i))
-    {
-        let open = m.open_action();
-        v.push_action(open);
+    if open_selected_conversation(v) {
         return;
     }
+    let covered = uncover_conversation(v);
     if covered {
         tx.focus_when_shown_in("composer", "body", true);
     } else {

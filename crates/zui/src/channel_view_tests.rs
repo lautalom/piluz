@@ -150,6 +150,26 @@ fn every_topic_is_listed_with_its_first_message() {
     let hiring = ActiveView::Conversation(topic(GENERAL, "hiring"));
     assert_eq!(opened(&mut rt), [hiring]);
 
+    // Clicking on the message preview or on an empty Topic's note opens the Topic too.
+    let preview = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.path.contains("/topic-hiring/") && e.path.ends_with("/start"))
+        .map(|e| e.path);
+    assert!(preview.is_some());
+    if let Some(path) = preview {
+        click(&mut rt, &path);
+        assert_eq!(
+            opened(&mut rt),
+            [ActiveView::Conversation(topic(GENERAL, "hiring"))]
+        );
+    }
+    click(&mut rt, "topic-travel/start-note");
+    assert_eq!(
+        opened(&mut rt),
+        [ActiveView::Conversation(topic(GENERAL, "travel"))]
+    );
+
     // A muted Topic shows no count.
     let acct = &mut app.accounts[0];
     let unread = |rt: &Window| rt.state.conversation.topics.iter().map(|t| t.unread).sum();
@@ -238,7 +258,38 @@ fn keys_move_between_topics_and_open_one() {
 
     press(&mut rt, Key::Text("r".to_owned()));
     let key = ConversationKey::ChannelTopic { channel_id, topic };
-    assert_eq!(opened(&mut rt), [ActiveView::Conversation(key)]);
+    assert_eq!(opened(&mut rt), [ActiveView::Conversation(key.clone())]);
+
+    for open_key in [Key::Text("l".to_owned()), Key::Right, Key::Enter] {
+        press(&mut rt, open_key.clone());
+        assert_eq!(
+            opened(&mut rt),
+            [ActiveView::Conversation(key.clone())],
+            "{open_key:?}"
+        );
+    }
+
+    // Back to the Channel from inside a Topic, with `h` or Left arrow.
+    let mut app = demo_channel_view_app_state();
+    open(&mut app, ActiveView::Conversation(key));
+    let mut rt = sized(view_of(&app), SHORT);
+    for back_key in [Key::Text("h".to_owned()), Key::Left] {
+        press(&mut rt, back_key.clone());
+        assert_eq!(
+            opened(&mut rt),
+            [ActiveView::Channel(channel_id)],
+            "{back_key:?}"
+        );
+    }
+
+    // Leaving the Channel turns the shortcut off, like the breadcrumb.
+    if let Some(channel) = app.accounts[0].channels.get_mut(&channel_id) {
+        channel.subscribed = false;
+    }
+    sync(&mut rt, &app);
+    press(&mut rt, Key::Text("h".to_owned()));
+    press(&mut rt, Key::Left);
+    assert!(opened(&mut rt).is_empty());
 }
 
 #[test]
