@@ -4,6 +4,8 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-31
+
 ### Added
 
 - Clicking an uploaded image opens it over the window instead of in the browser. Escape closes it, and a button opens the upload in the browser.
