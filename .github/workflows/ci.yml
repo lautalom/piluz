@@ -91,6 +91,20 @@ jobs:
             else
               echo "could not list changed files; running the Rust jobs on every OS" >&2
             fi
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" && "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]]; then
+            # Skip the Rust matrix on main pushes that only touch site/, docs/, or top-level *.md.
+            if files="$(gh api "repos/${{ github.repository }}/compare/${{ github.event.before }}...${{ github.sha }}" --jq '.files[]')" &&
+              changed="$(printf '%s' "$files" | jq -r '.filename, .previous_filename // empty')" &&
+              [[ -n "$changed" ]]; then
+              non_docs="$(printf '%s\n' "$changed" | grep -vE '^(site/|docs/|[^/]+\.md$)' || true)"
+              if [[ -z "$non_docs" ]] && ! printf '%s\n' "$changed" | grep -qx 'THIRD_PARTY_NOTICES.md'; then
+                affected='[]'
+                all_os=false
+                release_all_os=false
+              fi
+            else
+              echo "could not list changed files; running the Rust jobs on every OS" >&2
+            fi
           fi
           clippy_matrix='["ubuntu-latest"]'
           if [[ "$all_os" == true ]]; then
