@@ -19,8 +19,12 @@ const WINDOW_SIZE: (f32, f32) = (1024.0, 680.0);
 /// runs (`--snap`), which stay off the network, out of the keychain, and away from the OS's link
 /// handlers.
 fn setup(host: &mut AppHost, waker: Waker) {
-    // Before the early return, so an offline `--scene m4-daily` still renders math.
+    // Before the early return, so offline `--scene` windows still render math and decode picked
+    // local background images.
     host.set_math_waker(waker.clone());
+    if !rune::is_headless() {
+        host.set_image_decoder_waker(waker.clone());
+    }
     if host.offline_scene || rune::is_headless() {
         return;
     }

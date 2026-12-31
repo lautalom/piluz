@@ -893,6 +893,13 @@ impl AppHost {
         self.math.set_waker(waker);
     }
 
+    /// Installs the local image decoder so offline `--scene` windows can also decode user-picked
+    /// background images without starting the network runtime.
+    pub fn set_image_decoder_waker(&mut self, waker: Waker) {
+        self.media
+            .set_decoder(Some(Box::new(RuneImageDecoder::new(waker))));
+    }
+
     /// Whether math finished rendering since the last call, so the view must redraw.
     pub fn poll_math(&mut self) -> bool {
         self.math.changed()
