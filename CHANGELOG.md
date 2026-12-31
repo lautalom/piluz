@@ -4,6 +4,8 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-31
+
 ### Added
 
 - Right-click context menu on Direct Message rows in the Inbox with Pin/Unpin, Mark as read/unread, Mute/Unmute, Archive/Unarchive, and Delete latest message (with confirmation, for the user's own latest message). Pin, archive, and mute are saved locally per Account in `sync_state` without a schema bump; archived DMs appear under an Archived filter in the Inbox header and muted DMs suppress notifications.
