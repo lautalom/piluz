@@ -20,6 +20,14 @@ pub const FONT_SIZE_MIN: u16 = 80;
 pub const FONT_SIZE_MAX: u16 = 150;
 /// Step size when adjusting UI font size via keyboard or buttons.
 pub const FONT_SIZE_STEP: u16 = 5;
+/// Default sidebar section heading font size in points.
+pub const SIDEBAR_SECTION_FONT_SIZE_DEFAULT: u16 = 13;
+/// Smallest sidebar section heading font size in points.
+pub const SIDEBAR_SECTION_FONT_SIZE_MIN: u16 = 11;
+/// Largest sidebar section heading font size in points.
+pub const SIDEBAR_SECTION_FONT_SIZE_MAX: u16 = 20;
+/// Step size when adjusting sidebar section heading font size via buttons.
+pub const SIDEBAR_SECTION_FONT_SIZE_STEP: u16 = 1;
 
 /// Who looks for new releases.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +182,9 @@ pub struct UserPreferences {
     pub dm_list_width: Option<u16>,
     /// The UI font size as a percentage (`None` means [`FONT_SIZE_DEFAULT`], 100%).
     pub font_size_percent: Option<u16>,
+    /// The sidebar section heading font size in points (`None` means
+    /// [`SIDEBAR_SECTION_FONT_SIZE_DEFAULT`], 13 pt).
+    pub sidebar_section_font_size: Option<u16>,
     /// The chosen system font family name. `None` uses the default font.
     pub font_family: Option<String>,
     /// Whether Enter inserts a newline in the inline message edit box.
@@ -246,6 +257,18 @@ impl UserPreferences {
     pub fn normalized_font_size(percent: u16) -> Option<u16> {
         let clamped = Self::clamp_font_size(percent);
         (clamped != FONT_SIZE_DEFAULT).then_some(clamped)
+    }
+
+    /// Clamps a sidebar section heading font size into
+    /// `[SIDEBAR_SECTION_FONT_SIZE_MIN, SIDEBAR_SECTION_FONT_SIZE_MAX]`.
+    pub fn clamp_sidebar_section_font_size(size: u16) -> u16 {
+        size.clamp(SIDEBAR_SECTION_FONT_SIZE_MIN, SIDEBAR_SECTION_FONT_SIZE_MAX)
+    }
+
+    /// Normalizes a chosen sidebar section heading font size (`None` for the default 13 pt).
+    pub fn normalized_sidebar_section_font_size(size: u16) -> Option<u16> {
+        let clamped = Self::clamp_sidebar_section_font_size(size);
+        (clamped != SIDEBAR_SECTION_FONT_SIZE_DEFAULT).then_some(clamped)
     }
 
     /// Normalizes a chosen font family name (`None` when blank).

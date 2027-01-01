@@ -1127,6 +1127,45 @@ fn appearance_settings_adjust_font_size_and_family() {
 }
 
 #[test]
+fn appearance_settings_adjust_sidebar_section_font_size() {
+    let mut rt = sized(PiluzViewState::demo_settings(), SHORT);
+    click(&mut rt, "settings-tab-appearance");
+    assert_eq!(rt.state.shared.prefs.sidebar_section_font_size, None);
+    assert_eq!(rt.state.sidebar_section_font_size(), 13);
+
+    let [x, y, w, h] = element(&rt, "settings-body").rect;
+    rt.wheel(x + w / 2.0, y + h / 2.0, -10_000.0);
+    settle(&mut rt);
+
+    click(&mut rt, "sidebar-section-font-size-inc");
+    assert_eq!(rt.state.shared.prefs.sidebar_section_font_size, Some(14));
+    assert_eq!(rt.state.sidebar_section_font_size(), 14);
+
+    click(&mut rt, "sidebar-section-font-size-dec");
+    assert_eq!(rt.state.shared.prefs.sidebar_section_font_size, None);
+    assert_eq!(rt.state.sidebar_section_font_size(), 13);
+
+    click(&mut rt, "sidebar-section-font-size-17");
+    assert_eq!(rt.state.shared.prefs.sidebar_section_font_size, Some(17));
+    assert!(
+        crate::intent::test_support::settings_changes(&rt.state)
+            .contains(&SettingsChange::SidebarSectionFontSize(Some(17)))
+    );
+
+    // Sidebar section headings keep their heading role and grow when the setting increases.
+    let mut sidebar_rt = sized(PiluzViewState::demo_daily_driver(), TALL);
+    let default_channels_h = element(&sidebar_rt, "channels-label").rect[3];
+    let default_people_h = element(&sidebar_rt, "people-label").rect[3];
+    assert_eq!(element(&sidebar_rt, "channels-label").role, "heading");
+    assert_eq!(element(&sidebar_rt, "people-label").role, "heading");
+
+    sidebar_rt.state.shared.prefs.sidebar_section_font_size = Some(19);
+    settle(&mut sidebar_rt);
+    assert!(element(&sidebar_rt, "channels-label").rect[3] > default_channels_h);
+    assert!(element(&sidebar_rt, "people-label").rect[3] > default_people_h);
+}
+
+#[test]
 fn appearance_settings_switch_theme_and_background() {
     let mut rt = sized(PiluzViewState::demo_settings(), TILED);
     click(&mut rt, "settings-tab-appearance");
