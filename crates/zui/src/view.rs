@@ -1155,14 +1155,18 @@ pub(crate) fn message_row<S: HasViewState>(
                 .shrink_by(0.0)
         }))
         .child(el().key("spacer").grow(1.0))
-        .child(message_actions::<S>(p, v, m).group_opacity(
-            if selected || touch || menu_open {
-                1.0
-            } else {
-                0.0
-            },
-            1.0,
-        ));
+        .child(
+            message_actions::<S>(p, v, m)
+                .group_opacity(
+                    if selected || touch || menu_open {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    1.0,
+                )
+                .group_motion(rune::Anim::INSTANT, rune::Anim::INSTANT),
+        );
     let reactions = (!m.reactions.is_empty()).then(|| {
         row().key("reactions").flex_wrap().gap(6.0).children(
             m.reactions
@@ -1217,7 +1221,9 @@ pub(crate) fn message_row<S: HasViewState>(
     if selected {
         article
     } else {
-        article.hover(p.raised.alpha(0.35))
+        article
+            .hover(p.raised.alpha(0.35))
+            .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
     }
 }
 
@@ -1990,6 +1996,10 @@ const PULSE: Cycle = Cycle {
     fps: 30.0,
 };
 
+/// Minimum width of the update progress pill so proportional percentage digits do not shift
+/// adjacent status bar buttons while downloading or preparing.
+const UPDATE_PROGRESS_MIN_W: f32 = 240.0;
+
 /// The update notice while the release is downloaded and prepared: text over a bar that fills up,
 /// or that fades in and out without a `percent`.
 fn progress_pill(p: &Palette, shown: &str, label: &str, percent: Option<u8>) -> El {
@@ -2020,6 +2030,7 @@ fn progress_pill(p: &Palette, shown: &str, label: &str, percent: Option<u8>) -> 
         .label(label.to_owned())
         .range_value(percent.map_or(f64::NAN, f64::from), 0.0, 100.0)
         .h(24.0)
+        .min_w(UPDATE_PROGRESS_MIN_W)
         .px(10.0)
         .radius(6.0)
         .center()
