@@ -4,6 +4,8 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [0.19.0] - 2027-01-01
+
 ### Added
 
 - Choose whether others see you as online or invisible in an Organization, and set, edit, or clear your status with a text and an emoji. Both are in Settings under Account and in a dialog opened from the new last row of the sidebar, which shows your current status. Changes made in other Zulip clients show up at once.
@@ -12,10 +14,10 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 - Per-channel color picker in the sidebar Channel menu ("Customize channel"), synced with Zulip via `POST /api/v1/users/me/subscriptions/properties` with optimistic updates and rollback on failure.
 - Optional local representative emoji per Channel in the Channel customization popover (persisted per Account and Channel in `settings.json` with a Clear option).
 - Channel indicator style setting under Settings → Appearance to choose between the colored dot and colored Channel names (with automatic WCAG 2.2 AA contrast adjustment across themes and window backgrounds).
+- Default download directory setting in Settings → Messages (`download_dir` in `settings.json`, falling back to the OS Downloads folder via `user-dirs.dirs` / platform paths) and an upload save flow from the image viewer.
 
 ### Changed
 
-- "Change picture" and "Remove picture" now sit beside your picture and name in Settings, and move under them only when the dialog is too narrow.
 - Improved sidebar section heading typography ("Channels", "People") with 13 pt bold text, `text_muted` contrast, and a top hairline separator.
 - The first browser sign-in now reads as two steps. Step 1, marked required, asks to allow `zulip://` links, and Step 2 shows that the sign-in methods stay locked until then. Once the links are allowed, focus moves to the first method.
 - An info button next to Step 1 explains what allowing `zulip://` links does and where to undo it.
