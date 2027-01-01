@@ -1217,7 +1217,7 @@ pub fn reduce(state: &mut AppState, input: ModelInput) -> Vec<Effect> {
         }
         ModelInput::AvatarUpdated { account, result } => {
             if let Some(acct) = state.account_mut(&account) {
-                apply_avatar_result(acct, result);
+                apply_avatar_result(acct, true, result);
             }
         }
         ModelInput::PresenceUpdated {
@@ -1285,10 +1285,22 @@ struct HistoryPageLoaded {
     found_newest: bool,
 }
 
-fn apply_avatar_result(acct: &mut AccountState, result: Result<Option<String>, AvatarError>) {
+fn apply_avatar_result(
+    acct: &mut AccountState,
+    uploaded: bool,
+    result: Result<Option<String>, AvatarError>,
+) {
     acct.avatar_update_state = match result {
         Ok(url) => {
             if let Some(me) = acct.user_id {
+                acct.own_avatar_source = if uploaded {
+                    url.as_deref()
+                        .map(str::trim)
+                        .filter(|u| !u.is_empty())
+                        .map(|_| "U".to_owned())
+                } else {
+                    Some("G".to_owned())
+                };
                 acct.set_avatar(me, url);
             }
             AvatarUpdateState::Idle
@@ -1553,9 +1565,9 @@ fn reduce_response(
                 acct.write_error = Some(WriteError::Other(e));
             }
         }
-        AccountResponse::AvatarUpdated { result } => {
+        AccountResponse::AvatarUpdated { uploaded, result } => {
             if let Some(acct) = state.account_mut(&account) {
-                apply_avatar_result(acct, result);
+                apply_avatar_result(acct, uploaded, result);
             }
         }
         AccountResponse::PresenceEnabledUpdated { enabled, result } => {
@@ -2655,6 +2667,11 @@ fn realm_user_event(acct: &mut AccountState, raw: &RawEvent, fx: &mut Vec<Effect
             let id = UserId(update.user_id);
             if update.is_active == Some(false) {
                 acct.presence.remove(&id);
+            }
+            if acct.user_id == Some(id)
+                && let Some(source) = update.avatar_source
+            {
+                acct.own_avatar_source = Some(source);
             }
             if let Some(avatar_url) = update.avatar_url {
                 acct.set_avatar(id, avatar_url);

@@ -63,11 +63,11 @@ pub const DM_INBOX_PREVIEW: usize = 6;
 pub const DM_INBOX_PAGE: usize = 40;
 
 pub use zmodel::{
-    BackgroundError, BackgroundStrength, BackgroundStyle, ChannelIndicatorStyle, ChannelMarker,
-    FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP,
-    SIDEBAR_SECTION_FONT_SIZE_DEFAULT, SIDEBAR_SECTION_FONT_SIZE_MAX,
-    SIDEBAR_SECTION_FONT_SIZE_MIN, SIDEBAR_SECTION_FONT_SIZE_STEP, ThemeMode, ThemePreset,
-    UpdateFrequency, UpdateMode, UserPreferences,
+    AvatarCharacter, AvatarColor, AvatarShape, BackgroundError, BackgroundStrength,
+    BackgroundStyle, ChannelIndicatorStyle, ChannelMarker, FONT_SIZE_DEFAULT, FONT_SIZE_MAX,
+    FONT_SIZE_MIN, FONT_SIZE_STEP, PresetAvatar, SIDEBAR_SECTION_FONT_SIZE_DEFAULT,
+    SIDEBAR_SECTION_FONT_SIZE_MAX, SIDEBAR_SECTION_FONT_SIZE_MIN, SIDEBAR_SECTION_FONT_SIZE_STEP,
+    ThemeMode, ThemePreset, UpdateFrequency, UpdateMode, UserPreferences,
 };
 
 /// How many Direct Message rows of the Inbox load an avatar, from the top of the list. The rest
@@ -1314,6 +1314,8 @@ pub struct PiluzViewState {
     pub profile: Option<ProfileView>,
     /// The status the user is writing for that Organization.
     pub(crate) status_editor: StatusEditor,
+    /// Whether the inline character avatar picker is expanded inside the OwnStatus dialog.
+    pub(crate) avatar_picker_open: bool,
     /// The file picker for a profile picture could not open.
     pub(crate) picture_picker_failed: bool,
     /// Absolute avatar URLs by the URL the server sent, for the Account in `avatar_realm`.
@@ -1432,6 +1434,7 @@ impl Default for PiluzViewState {
             settings_drag: None,
             profile: None,
             status_editor: StatusEditor::default(),
+            avatar_picker_open: false,
             picture_picker_failed: false,
             avatar_urls: HashMap::new(),
             avatar_realm: String::new(),
@@ -3012,7 +3015,8 @@ impl PiluzViewState {
     /// order: block images, link preview thumbnails, custom emoji, inline images, and custom
     /// emoji reactions. While the emoji picker is open, the custom emoji it lists follow. The
     /// spinner Zulip sends until a thumbnail is ready is left out. The avatars that the Inbox's list
-    /// and Settings draw come first.
+    /// and the user's own profile surfaces (sidebar footer, OwnStatus dialog, and Settings) draw
+    /// come first.
     ///
     /// Images dropped for [`MEDIA_BYTE_CAP`] are left out until their message is on screen or
     /// the picker lists them, or `app` would decode them again on every event. Even then, one
@@ -3042,8 +3046,8 @@ impl PiluzViewState {
     }
 
     /// The images drawn beside the messages: those in the open emoji picker, the avatars of the
-    /// Inbox's list, and the user's own in Settings. They are small, and no message on screen should
-    /// push them out.
+    /// Inbox's list, and the signed-in user's own avatar when not replaced by a local preset. They
+    /// are small, and no message on screen should push them out.
     fn media_outside_messages(&self) -> BTreeSet<String> {
         let mut urls: BTreeSet<String> = self.picker_media_urls().into_iter().collect();
         urls.extend(self.shown_avatar_urls());

@@ -20,6 +20,7 @@ mod channel_view;
 #[cfg(test)]
 mod channel_view_tests;
 mod composer;
+mod default_avatars;
 #[cfg(any(debug_assertions, test, feature = "scenes"))]
 mod demo;
 mod dm_inbox;
@@ -141,12 +142,13 @@ pub use rune_i18n::TimeZone;
 pub use rune_kit::math::Client as MathClient;
 pub use settings::{SettingsChange, offers_language};
 pub use state::{
-    BackgroundError, BackgroundStrength, BackgroundStyle, CachedOrgs, ChannelIndicatorStyle,
-    ChannelMarker, ChannelRow, ChannelTopicFilterState, ChannelTopicRow, ConversationView,
-    DM_INBOX_PAGE, DM_INBOX_PEOPLE_CAP, DM_INBOX_PREVIEW, DM_INBOX_RECENT_AVATAR_CAP, DmRow,
-    DownloadNotice, DraftRow, FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN, HasViewState,
-    HitOrigin, LoginFormState, LoginSubmission, MESSAGE_LIST, MessageRow, OrgRailItem, OutboxRow,
-    OutboxStatus, PendingSsoCheck, PendingSsoStart, PersonRow, PiluzViewState, ReactionPill,
+    AvatarCharacter, AvatarColor, AvatarShape, BackgroundError, BackgroundStrength,
+    BackgroundStyle, CachedOrgs, ChannelIndicatorStyle, ChannelMarker, ChannelRow,
+    ChannelTopicFilterState, ChannelTopicRow, ConversationView, DM_INBOX_PAGE, DM_INBOX_PEOPLE_CAP,
+    DM_INBOX_PREVIEW, DM_INBOX_RECENT_AVATAR_CAP, DmRow, DownloadNotice, DraftRow,
+    FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN, HasViewState, HitOrigin, LoginFormState,
+    LoginSubmission, MESSAGE_LIST, MessageRow, OrgRailItem, OutboxRow, OutboxStatus,
+    PendingSsoCheck, PendingSsoStart, PersonRow, PiluzViewState, PresetAvatar, ReactionPill,
     ReadingPlace, RowStart, SIDEBAR_PEOPLE_CAP, SIDEBAR_PEOPLE_PREVIEW,
     SIDEBAR_SECTION_FONT_SIZE_DEFAULT, SIDEBAR_SECTION_FONT_SIZE_MAX,
     SIDEBAR_SECTION_FONT_SIZE_MIN, SIDEBAR_TOPIC_CAP, SIDEBAR_TOPIC_PREVIEW, SharedWindowState,

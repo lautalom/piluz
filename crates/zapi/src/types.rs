@@ -400,6 +400,9 @@ pub struct RegisterResponse {
     /// Only administrators may change profile pictures.
     #[serde(default, deserialize_with = "lenient")]
     pub realm_avatar_changes_disabled: Option<bool>,
+    /// `"U"` for an uploaded avatar, `"G"` for Gravatar, `"J"` for Jdenticon.
+    #[serde(default, deserialize_with = "lenient")]
+    pub avatar_source: Option<String>,
     /// The user's own settings. Sent with the `user_settings` event type.
     #[serde(default, deserialize_with = "lenient")]
     pub user_settings: Option<UserSettingsDto>,
@@ -455,6 +458,7 @@ impl fmt::Debug for RegisterResponse {
             realm_icon_url => "has_realm_icon": realm_icon_url.is_some(),
             realm_icon_source,
             realm_avatar_changes_disabled,
+            avatar_source,
             user_settings,
             user_status => "user_status_len": user_status.as_ref().map(BTreeMap::len),
         })
@@ -1504,6 +1508,9 @@ pub struct RealmUserUpdate {
     /// `Some(None)` when the server sent `null`, which means the client computes a Gravatar URL.
     #[serde(default, deserialize_with = "present")]
     pub avatar_url: Option<Option<String>>,
+    /// `"U"` for an uploaded avatar, `"G"` for Gravatar, `"J"` for Jdenticon.
+    #[serde(default, deserialize_with = "lenient")]
+    pub avatar_source: Option<String>,
     /// False for a deactivated user, true for a reactivated one.
     #[serde(default)]
     pub is_active: Option<bool>,
@@ -1515,6 +1522,7 @@ impl fmt::Debug for RealmUserUpdate {
             .field("user_id", &self.user_id)
             .field("full_name", &self.full_name)
             .field("has_avatar", &self.avatar_url.as_ref().map(Option::is_some))
+            .field("avatar_source", &self.avatar_source)
             .field("is_active", &self.is_active)
             .finish()
     }
@@ -2782,6 +2790,7 @@ mod tests {
             user_id: 12,
             full_name: None,
             avatar_url: None,
+            avatar_source: None,
             is_active: None,
         };
         for (person, want) in [
@@ -2803,6 +2812,7 @@ mod tests {
                 serde_json::json!({"user_id": 12, "avatar_url": null, "avatar_source": "G"}),
                 RealmUserUpdate {
                     avatar_url: Some(None),
+                    avatar_source: Some("G".to_owned()),
                     ..nothing.clone()
                 },
             ),
@@ -3300,6 +3310,7 @@ mod tests {
             user_id: 12,
             full_name: None,
             avatar_url: Some(Some("/user_avatars/2/secret.png".to_owned())),
+            avatar_source: Some("U".to_owned()),
             is_active: None,
         };
         let debug = format!("{:?}", RealmUserEvent::Update(update));

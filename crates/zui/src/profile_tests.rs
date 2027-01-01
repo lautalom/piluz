@@ -2,9 +2,10 @@
 
 use std::path::PathBuf;
 
-use rune::{Key, Runtime};
+use rune::{Key, Pixels, Runtime};
 use zmodel::{
-    AccountId, AccountState, AppState, AvatarError, AvatarUpdateState, ConnectionState, UiAction,
+    AccountId, AccountState, AppState, AvatarCharacter, AvatarColor, AvatarError, AvatarShape,
+    AvatarUpdateState, ConnectionState, PresetAvatar, UiAction,
 };
 
 use crate::demo::DEMO_REALM;
@@ -263,14 +264,36 @@ fn a_picture_that_is_too_large_names_the_limit_of_the_server() {
 }
 
 #[test]
-fn settings_asks_for_the_users_own_avatar_only_while_open() {
-    let mut v = settings(&app());
+fn own_avatar_url_is_requested_while_signed_in_unless_overridden_by_preset() {
+    let mut app = app();
+    let account = app.accounts[0].id.clone();
+    let mut v = settings(&app);
     let url = format!("{}{PICTURE}", DEMO_REALM.trim_end_matches('/'));
     assert_eq!(v.shown_avatar_urls(), std::slice::from_ref(&url));
     assert!(v.referenced_media_urls().contains(&url));
+
+    // Closing Settings still requests the user's own avatar because the sidebar footer displays it.
     v.close_settings();
+    assert_eq!(v.shown_avatar_urls(), std::slice::from_ref(&url));
+    assert!(v.referenced_media_urls().contains(&url));
+
+    // When the user has no uploaded custom picture and picks a preset, no remote avatar is needed.
+    set_picture(&mut app.accounts[0], None);
+    v.sync_from_app_state(&app);
+    v.shared.prefs.set_default_avatar(
+        &account,
+        Some(PresetAvatar {
+            character: AvatarCharacter::Cat,
+            color: AvatarColor::Teal,
+            shape: AvatarShape::Circle,
+        }),
+    );
     assert!(v.shown_avatar_urls().is_empty());
-    assert!(!v.referenced_media_urls().contains(&url));
+
+    // Signed out requests no own avatar.
+    app.accounts[0].user_id = None;
+    v.sync_from_app_state(&app);
+    assert!(v.shown_avatar_urls().is_empty());
 }
 
 #[test]
@@ -400,4 +423,136 @@ fn avatar_decode_slot_covers_profile_preview_size() {
         slot[0] >= PROFILE_AVATAR_SIZE && slot[1] >= PROFILE_AVATAR_SIZE,
         "MediaSlot::Avatar {slot:?} should cover PROFILE_AVATAR_SIZE ({PROFILE_AVATAR_SIZE})"
     );
+}
+
+#[test]
+fn preset_avatar_renders_without_custom_photo_and_uploaded_photo_wins() {
+    let mut app = app();
+    let account = app.accounts[0].id.clone();
+    let url = format!("{}{PICTURE}", DEMO_REALM.trim_end_matches('/'));
+
+    // Without an uploaded custom picture, selecting a preset renders the character portrait.
+    set_picture(&mut app.accounts[0], None);
+    let mut rt = sized(settings(&app), SHORT);
+    assert!(has(&rt, "settings-picture/profile/avatar/face/initials"));
+    assert!(!has(&rt, "settings-avatar/uploaded-note"));
+
+    click(&mut rt, "settings-avatar-char-fox");
+    click(&mut rt, "settings-avatar-color-coral");
+    click(&mut rt, "settings-avatar-shape-rounded-square");
+    let fox = PresetAvatar {
+        character: AvatarCharacter::Fox,
+        color: AvatarColor::Coral,
+        shape: AvatarShape::RoundedSquare,
+    };
+    assert_eq!(rt.state.shared.prefs.default_avatar(&account), Some(fox));
+    assert!(has(&rt, "settings-picture/profile/avatar/preset/character"));
+    assert!(!has(&rt, "settings-picture/profile/avatar/face/initials"));
+
+    // When an uploaded custom picture exists on the server, before its pixels are decoded the
+    // preset is still what renders, so the "uploaded picture is shown" note stays hidden.
+    set_picture(&mut app.accounts[0], Some(PICTURE));
+    rt.update(|s, _| s.sync_from_app_state(&app));
+    settle(&mut rt);
+    assert!(has(&rt, "settings-picture/profile/avatar/preset/character"));
+    assert!(!has(&rt, "settings-avatar/uploaded-note"));
+
+    // Once the uploaded custom picture pixels are decoded, the uploaded photo wins and Settings
+    // notes that the uploaded picture is shown instead.
+    rt.update(|s, _| {
+        s.insert_media(url.clone(), Pixels::new(), 16);
+    });
+    settle(&mut rt);
+    assert!(has(&rt, "settings-picture/profile/avatar/img"));
+    assert!(!has(&rt, "settings-picture/profile/avatar/preset"));
+    assert!(has(&rt, "settings-avatar/uploaded-note"));
+
+    // Removing the uploaded photo immediately reveals the saved preset character.
+    set_picture(&mut app.accounts[0], None);
+    rt.update(|s, _| s.sync_from_app_state(&app));
+    settle(&mut rt);
+    assert!(has(&rt, "settings-picture/profile/avatar/preset/character"));
+
+    // Pressing Enter on "Reset to initials" clears the preset and moves keyboard focus to the
+    // Initials tile rather than dropping focus to the dialog.
+    rt.update(|_, tx| tx.focus_when_shown("settings-avatar-reset", true));
+    settle(&mut rt);
+    press(&mut rt, Key::Enter);
+    settle(&mut rt);
+    assert_eq!(rt.state.shared.prefs.default_avatar(&account), None);
+    assert!(has(&rt, "settings-picture/profile/avatar/face/initials"));
+    let focused = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.focused && !e.exiting)
+        .map(|e| e.path);
+    assert!(
+        focused
+            .as_deref()
+            .is_some_and(|p| p.ends_with("/settings-avatar-char-initials")),
+        "expected focus on initials tile, got {focused:?}"
+    );
+}
+
+#[test]
+fn preset_avatar_picker_works_offline_and_when_avatar_changes_disabled() {
+    let mut rt = window(|a| {
+        set_picture(a, None);
+        a.connection = ConnectionState::Offline;
+        a.avatar_changes_disabled = true;
+    });
+    let account = app().accounts[0].id.clone();
+    assert!(!has(&rt, CHANGE) && !has(&rt, REMOVE));
+
+    click(&mut rt, "settings-avatar-char-penguin");
+    click(&mut rt, "settings-avatar-color-ocean");
+    click(&mut rt, "settings-avatar-shape-rounded-square");
+    assert_eq!(
+        rt.state.shared.prefs.default_avatar(&account),
+        Some(PresetAvatar {
+            character: AvatarCharacter::Penguin,
+            color: AvatarColor::Ocean,
+            shape: AvatarShape::RoundedSquare,
+        })
+    );
+    assert!(has(&rt, "settings-picture/profile/avatar/preset/character"));
+
+    // Clicking the Initials tile resets the preset back to None.
+    click(&mut rt, "settings-avatar-char-initials");
+    assert_eq!(rt.state.shared.prefs.default_avatar(&account), None);
+    assert!(has(&rt, "settings-picture/profile/avatar/face/initials"));
+}
+
+#[test]
+fn preset_avatar_settings_fits_narrow_and_150_zoom_in_every_locale() {
+    let narrow_380 = (380.0, 508.0);
+    for (size, zoom) in [(TILED, None), (narrow_380, Some(150))] {
+        let mut rt = sized(PiluzViewState::default(), size);
+        for locale in translated_and_english_locales() {
+            let mut app = app();
+            set_picture(&mut app.accounts[0], None);
+            let account = app.accounts[0].id.clone();
+            let mut v = settings(&app);
+            v.set_locale(locale);
+            v.shared.prefs.font_size_percent = zoom;
+            v.shared.prefs.set_default_avatar(
+                &account,
+                Some(PresetAvatar {
+                    character: AvatarCharacter::Sprout,
+                    color: AvatarColor::Forest,
+                    shape: AvatarShape::RoundedSquare,
+                }),
+            );
+            v.sync_from_app_state(&app);
+            show(&mut rt, v);
+            let what = format!("{size:?} zoom={zoom:?} {locale}");
+            let area = element(&rt, "/settings-picture").rect;
+            for e in rt.elements() {
+                if !e.exiting && e.path.contains("/settings-picture/") {
+                    assert!(within(e.rect, area), "{what}: {}", e.path);
+                }
+            }
+            assert_audit_clean(&rt, &what);
+        }
+    }
 }

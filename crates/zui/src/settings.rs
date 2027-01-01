@@ -10,7 +10,7 @@ use rune::{
 };
 use zmodel::{
     AccountId, BackgroundError, BackgroundStrength, BackgroundStyle, ChannelId,
-    ChannelIndicatorStyle, ChannelMarker, ThemeMode, ThemePreset, UiAction,
+    ChannelIndicatorStyle, ChannelMarker, PresetAvatar, ThemeMode, ThemePreset, UiAction,
 };
 
 use crate::background::preview_pattern;
@@ -79,6 +79,11 @@ pub enum SettingsChange {
         channel_id: ChannelId,
         marker: ChannelMarker,
     },
+    /// Optional local preset character avatar for an Account (`None` resets to initials).
+    DefaultAvatar {
+        account_id: AccountId,
+        preset: Option<PresetAvatar>,
+    },
     /// Whether the view of a Channel lists each Topic on one line.
     CompactTopics(bool),
     /// Whether Piluz looks for releases by itself.
@@ -116,6 +121,9 @@ impl SettingsChange {
                 channel_id,
                 marker,
             } => prefs.set_channel_marker(account_id, *channel_id, *marker),
+            Self::DefaultAvatar { account_id, preset } => {
+                prefs.set_default_avatar(account_id, *preset);
+            }
             Self::CompactTopics(compact) => prefs.compact_topics = *compact,
             Self::AutomaticUpdates(automatic) => {
                 prefs.update_mode = if *automatic {
@@ -305,6 +313,25 @@ impl PiluzViewState {
             return;
         }
         self.queue_setting(SettingsChange::ThemePreset(preset));
+    }
+
+    pub(crate) fn default_avatar_for(&self, account_id: &AccountId) -> Option<PresetAvatar> {
+        self.shared.prefs.default_avatar(account_id)
+    }
+
+    pub(crate) fn choose_default_avatar(
+        &mut self,
+        account_id: AccountId,
+        preset: Option<PresetAvatar>,
+    ) {
+        let normalized = preset.and_then(PresetAvatar::normalized);
+        if self.shared.prefs.default_avatar(&account_id) == normalized {
+            return;
+        }
+        self.queue_setting(SettingsChange::DefaultAvatar {
+            account_id,
+            preset: normalized,
+        });
     }
 
     fn choose_background(&mut self, style: BackgroundStyle) {

@@ -4,7 +4,8 @@
 use std::fmt;
 
 use rune::{
-    Align, Direction, El, Key, KeyEvent, ScrollSpec, Side, TextEdit, Tx, col, el, row, text,
+    Align, Direction, El, Key, KeyEvent, ScrollSpec, Side, TextEdit, TextStyle, Tx, col, el, row,
+    text,
 };
 use zmodel::{
     ConnectionState, OwnUpdateError, OwnUpdateState, PresenceStatus, StatusEmoji, UiAction,
@@ -12,7 +13,7 @@ use zmodel::{
 };
 
 use crate::composer::{action_button, small_button};
-use crate::dm_inbox::presence_dot;
+use crate::default_avatars::{preset_avatar_picker, user_avatar};
 use crate::emoji::{EmojiEntry, search_emoji};
 use crate::i18n::{Tr, t};
 use crate::overlay::ActiveOverlay;
@@ -20,7 +21,7 @@ use crate::profile::ProfileView;
 use crate::render_doc::decode_unicode_emoji;
 use crate::settings::{choice, choices, section};
 use crate::shortcuts::{has_command_mods, layer_key};
-use crate::state::{HasViewState, PiluzViewState};
+use crate::state::{HasViewState, PiluzViewState, initials};
 use crate::theme::{BODY, HEADING, Palette, SMALL};
 use crate::view::{
     dialog_header, modal_backdrop, modal_search_input, push_action, single_line_input,
@@ -30,6 +31,12 @@ use crate::view::{
 pub(crate) const TRIGGER: &str = "own-status";
 /// Key of the open dialog.
 pub(crate) const PANEL: &str = "own-status-panel";
+/// Diameter of the user's avatar preview in the sidebar footer card.
+pub(crate) const OWN_STATUS_ROW_AVATAR: f32 = 34.0;
+/// Diameter of the user's avatar preview in the OwnStatus dialog header.
+pub(crate) const OWN_STATUS_HEADER_AVATAR: f32 = 48.0;
+const ROW_INITIALS: TextStyle = TextStyle::new(13.0, 600.0);
+const HEADER_INITIALS: TextStyle = TextStyle::new(18.0, 600.0);
 const TEXT: &str = "status-text";
 const EMOJI: &str = "status-emoji";
 const SEARCH: &str = "status-emoji-search";
@@ -168,6 +175,7 @@ impl PiluzViewState {
     /// Drops what an earlier visit left in the editor. A status that could not be saved stays, to
     /// be tried again.
     pub(crate) fn restart_status_editor(&mut self) {
+        self.avatar_picker_open = false;
         match &self.profile {
             Some(me) if me.status_update == OwnUpdateState::Idle => {
                 self.status_editor = StatusEditor::of(&me.status);
@@ -229,17 +237,26 @@ pub(crate) fn own_status_button<S: HasViewState>(p: &Palette, v: &PiluzViewState
         status
     };
     let online = me.presence_enabled && !is_offline(v);
-    let dot = shown.is_some().then(|| {
-        presence_dot(
-            p,
-            if online {
-                PresenceStatus::Online
-            } else {
-                PresenceStatus::Offline
-            },
-        )
-        .shrink_by(0.0)
+    let presence = shown.map(|_| {
+        if online {
+            PresenceStatus::Online
+        } else {
+            PresenceStatus::Offline
+        }
     });
+    let pixels = me.avatar_url.as_ref().and_then(|url| v.media.pixels(url));
+    let avatar = user_avatar(
+        p,
+        pixels,
+        me.has_custom_picture,
+        v.default_avatar_for(&me.account),
+        &initials(&me.name),
+        me.user_id.map_or(0, |id| id.0),
+        OWN_STATUS_ROW_AVATAR,
+        ROW_INITIALS,
+        presence,
+        p.sidebar,
+    );
     let line = |key: &'static str, line: String, font, color| {
         text(line)
             .key(key)
@@ -258,10 +275,10 @@ pub(crate) fn own_status_button<S: HasViewState>(p: &Palette, v: &PiluzViewState
             .help(t!(tr, "own_status.title"))
             .expanded(v.is_own_status_open())
             .w_full()
-            .h(44.0)
+            .h(52.0)
             .shrink_by(0.0)
-            .px(16.0)
-            .gap(8.0)
+            .px(12.0)
+            .gap(10.0)
             .center_y()
             .border_sides([1.0, 0.0, 0.0, 0.0], p.hairline)
             .hover(p.raised)
@@ -273,7 +290,7 @@ pub(crate) fn own_status_button<S: HasViewState>(p: &Palette, v: &PiluzViewState
                 v.open_overlay(ActiveOverlay::OwnStatus);
                 tx.focus_when_shown(TEXT, ring);
             })
-            .children(dot)
+            .child(avatar)
             .child(
                 col()
                     .key("lines")
@@ -287,6 +304,7 @@ pub(crate) fn own_status_button<S: HasViewState>(p: &Palette, v: &PiluzViewState
 
 /// Closes the dialog and hands focus back to the row that opened it.
 fn close(v: &mut PiluzViewState, tx: &mut Tx) {
+    v.avatar_picker_open = false;
     if v.is_own_status_open() {
         v.close_overlay();
     }
@@ -355,7 +373,8 @@ pub(crate) fn own_status_panel<S: HasViewState>(
                         .key("status-sections")
                         .w_full()
                         .shrink_by(0.0)
-                        .gap(16.0)
+                        .gap(12.0)
+                        .child(profile_header::<S>(p, v, me))
                         .children(own_status_sections::<S>(p, v, me)),
                 ),
         );
@@ -364,6 +383,89 @@ pub(crate) fn own_status_panel<S: HasViewState>(
     } else {
         modal_backdrop(p, "own-status-backdrop").child(card)
     })
+}
+
+/// Profile preview header at the top of the OwnStatus dialog, with an expandable inline
+/// control to customize the local character avatar without leaving the dialog.
+fn profile_header<S: HasViewState>(p: &Palette, v: &PiluzViewState, me: &ProfileView) -> El {
+    let tr = v.tr();
+    let shown = availability(tr, v, me);
+    let online = me.presence_enabled && !is_offline(v);
+    let presence = shown.map(|_| {
+        if online {
+            PresenceStatus::Online
+        } else {
+            PresenceStatus::Offline
+        }
+    });
+    let pixels = me.avatar_url.as_ref().and_then(|url| v.media.pixels(url));
+    let avatar = user_avatar(
+        p,
+        pixels,
+        me.has_custom_picture,
+        v.default_avatar_for(&me.account),
+        &initials(&me.name),
+        me.user_id.map_or(0, |id| id.0),
+        OWN_STATUS_HEADER_AVATAR,
+        HEADER_INITIALS,
+        presence,
+        p.sidebar,
+    );
+    let customize_label = t!(tr, "avatar.customize");
+    let toggle = small_button(
+        p,
+        "own-status-avatar-toggle",
+        customize_label,
+        customize_label,
+        false,
+    )
+    .expanded(v.avatar_picker_open)
+    .on_press(|s: &mut S| {
+        let v = s.view_state_mut();
+        v.avatar_picker_open = !v.avatar_picker_open;
+    });
+
+    col()
+        .key("own-status-profile")
+        .w_full()
+        .gap(10.0)
+        .child(
+            row()
+                .key("summary")
+                .w_full()
+                .flex_wrap()
+                .gap(10.0)
+                .center_y()
+                .child(avatar)
+                .child(
+                    col()
+                        .key("who")
+                        .grow(1.0)
+                        .min_w(96.0)
+                        .gap(2.0)
+                        .child(
+                            text(me.name.clone())
+                                .key("name")
+                                .font(HEADING)
+                                .color(p.text)
+                                .dir(Direction::Auto)
+                                .w_full()
+                                .truncate(),
+                        )
+                        .children(shown.map(|shown| {
+                            text(shown)
+                                .key("availability")
+                                .font(SMALL)
+                                .color(p.text_muted)
+                                .w_full()
+                                .truncate()
+                        })),
+                )
+                .child(toggle),
+        )
+        .children(v.avatar_picker_open.then(|| {
+            preset_avatar_picker::<S>(p, v, me, "own-status-avatar", "own-status-avatar-reset")
+        }))
 }
 
 /// A line of small text under the controls: a hint or, with the role `alert`, an error.
@@ -656,7 +758,7 @@ fn picker<S: HasViewState>(p: &Palette, tr: Tr, search: &TextEdit, has_emoji: bo
             col()
                 .key("status-emoji-scroll")
                 .w_full()
-                .max_h(140.0)
+                .max_h(100.0)
                 .scroll(ScrollSpec::default())
                 .child(
                     row()

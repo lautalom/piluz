@@ -54,24 +54,33 @@ fn picked() -> PathBuf {
     PathBuf::from("/home/me/holiday-secret.png")
 }
 
-fn answer(client: &mut BaseClient, result: Result<Option<&str>, AvatarError>) {
+fn answer(client: &mut BaseClient, uploaded: bool, result: Result<Option<&str>, AvatarError>) {
     let effects = client.run(ModelInput::Response {
         account: test_account_id(),
         response: AccountResponse::AvatarUpdated {
+            uploaded,
             result: result.map(|url| url.map(str::to_owned)),
         },
     });
     assert!(effects.is_empty(), "{effects:?}");
 }
 
-fn avatar_event(client: &mut BaseClient, user: u64, url: &str) {
+fn avatar_event_with_source(client: &mut BaseClient, user: u64, url: &str, source: Option<&str>) {
+    let mut person = json!({"user_id": user, "avatar_url": url});
+    if let (Some(map), Some(src)) = (person.as_object_mut(), source) {
+        map.insert("avatar_source".to_owned(), json!(src));
+    }
     client.event(
         test_account_id(),
         json!({
             "type": "realm_user", "op": "update",
-            "person": {"user_id": user, "avatar_url": url, "avatar_source": "U"},
+            "person": person,
         }),
     );
+}
+
+fn avatar_event(client: &mut BaseClient, user: u64, url: &str) {
+    avatar_event_with_source(client, user, url, Some("U"));
 }
 
 #[test]
@@ -94,7 +103,7 @@ fn an_upload_runs_once_and_its_answer_sets_the_picture() {
     assert!(client.run(ModelInput::Ui(upload())).is_empty());
     assert!(client.run(ModelInput::Ui(UiAction::ResetAvatar)).is_empty());
 
-    answer(&mut client, Ok(Some(UPLOADED)));
+    answer(&mut client, true, Ok(Some(UPLOADED)));
     assert_eq!(client.acct().avatar_update_state, AvatarUpdateState::Idle);
     assert_eq!(avatar(&client, ME), Some(UPLOADED));
     assert!(client.acct().has_custom_avatar());
@@ -118,7 +127,7 @@ fn a_reset_needs_an_uploaded_picture_and_ends_with_none() {
             request: AccountRequest::ResetAvatar,
         }]
     );
-    answer(&mut client, Ok(Some(GRAVATAR)));
+    answer(&mut client, false, Ok(Some(GRAVATAR)));
     assert_eq!(client.acct().avatar_update_state, AvatarUpdateState::Idle);
     assert_eq!(avatar(&client, ME), None);
     assert!(!client.acct().has_custom_avatar());
@@ -214,7 +223,10 @@ fn debug_output_names_no_file_and_no_url() {
     };
     let responded = |result| ModelInput::Response {
         account: test_account_id(),
-        response: AccountResponse::AvatarUpdated { result },
+        response: AccountResponse::AvatarUpdated {
+            uploaded: true,
+            result,
+        },
     };
     let mut client = client(json!(UPLOADED), json!({}));
     client.run(ModelInput::Ui(upload()));
@@ -239,4 +251,49 @@ fn debug_output_names_no_file_and_no_url() {
             "{text}"
         );
     }
+}
+
+#[test]
+fn server_generated_avatars_are_not_treated_as_uploaded() {
+    const STATIC_DEFAULT: &str = "/static/images/default-avatar.png?version=1";
+    const JDENTICON: &str = "/user_avatars/2/jdenticon-hash.png?version=1";
+
+    // Jdenticon ("J") looks like an upload URL, but avatar_source marks it generated while
+    // keeping its URL available for display when no local preset is chosen.
+    let c = client(json!(JDENTICON), json!({"avatar_source": "J"}));
+    assert_eq!(avatar(&c, ME), Some(JDENTICON));
+    assert!(!c.acct().has_custom_avatar());
+
+    // Gravatar disabled ("G") with a /static/ default URL is generated, not uploaded.
+    let c = client(json!(STATIC_DEFAULT), json!({"avatar_source": "G"}));
+    assert_eq!(avatar(&c, ME), Some(STATIC_DEFAULT));
+    assert!(!c.acct().has_custom_avatar());
+
+    // Explicit "U" marks an uploaded avatar.
+    let c = client(json!(UPLOADED), json!({"avatar_source": "U"}));
+    assert_eq!(avatar(&c, ME), Some(UPLOADED));
+    assert!(c.acct().has_custom_avatar());
+
+    // Missing avatar_source falls back to URL inspection: /static/ and Gravatar are generated,
+    // while /user_avatars/ counts as uploaded.
+    let c_static = client(json!(STATIC_DEFAULT), json!({}));
+    assert_eq!(avatar(&c_static, ME), Some(STATIC_DEFAULT));
+    assert!(!c_static.acct().has_custom_avatar());
+    let c_uploaded = client(json!(UPLOADED), json!({}));
+    assert!(c_uploaded.acct().has_custom_avatar());
+
+    // DELETE /users/me/avatar returning a Jdenticon URL marks it non-uploaded immediately,
+    // even before the realm_user event arrives.
+    let mut c = client(json!(UPLOADED), json!({"avatar_source": "U"}));
+    assert!(c.acct().has_custom_avatar());
+    c.run(ModelInput::Ui(UiAction::ResetAvatar));
+    answer(&mut c, false, Ok(Some(JDENTICON)));
+    assert_eq!(avatar(&c, ME), Some(JDENTICON));
+    assert!(!c.acct().has_custom_avatar());
+
+    // A realm_user event with avatar_source: "J" keeps it non-uploaded; "U" restores uploaded.
+    avatar_event_with_source(&mut c, ME, JDENTICON, Some("J"));
+    assert!(!c.acct().has_custom_avatar());
+    avatar_event_with_source(&mut c, ME, UPLOADED, Some("U"));
+    assert!(c.acct().has_custom_avatar());
 }

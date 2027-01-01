@@ -350,6 +350,7 @@ impl ReferenceServer {
             user_settings: self.presence_enabled.map(|on| UserSettingsDto {
                 presence_enabled: Some(on),
             }),
+            avatar_source: None,
             subscriptions: Some(
                 self.channels
                     .iter()

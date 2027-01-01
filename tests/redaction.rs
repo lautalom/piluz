@@ -1639,6 +1639,7 @@ fn server_settings_external_auth_and_realm_emoji_debug_redact_urls()
         cross_realm_bots: None,
         realm_name: None,
         user_id: None,
+        avatar_source: None,
         max_file_upload_size_mib: None,
         max_avatar_file_size_mib: None,
         recent_private_conversations: None,

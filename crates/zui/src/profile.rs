@@ -12,7 +12,7 @@ use zmodel::{
 };
 
 use crate::composer::small_button;
-use crate::dm_inbox::avatar_circle_styled;
+use crate::default_avatars::{preset_avatar_picker, user_avatar};
 use crate::i18n::{Tr, t};
 use crate::settings::section;
 use crate::state::{HasViewState, PiluzViewState, initials, user_name};
@@ -204,11 +204,14 @@ pub(crate) fn picture<S: HasViewState>(
             row()
                 .key("profile")
                 .w_full()
+                .flex_wrap()
                 .gap(14.0)
                 .center_y()
-                .child(avatar_circle_styled(
+                .child(user_avatar(
                     p,
                     pixels,
+                    profile.has_custom_picture,
+                    v.default_avatar_for(&profile.account),
                     &initials(&profile.name),
                     profile.user_id.map_or(0, |id| id.0),
                     PROFILE_AVATAR_SIZE,
@@ -220,7 +223,7 @@ pub(crate) fn picture<S: HasViewState>(
                     col()
                         .key("who")
                         .grow(1.0)
-                        .min_w(0.0)
+                        .min_w(140.0)
                         .gap(8.0)
                         .child(
                             text(profile.name.clone())
@@ -235,4 +238,11 @@ pub(crate) fn picture<S: HasViewState>(
         )
         .children(note.map(|note| line("note", note.to_owned()).role("status")))
         .children(error.map(|error| line("error", error).role("alert").color(p.danger)))
+        .child(preset_avatar_picker::<S>(
+            p,
+            v,
+            profile,
+            "settings-avatar",
+            "settings-avatar-reset",
+        ))
 }

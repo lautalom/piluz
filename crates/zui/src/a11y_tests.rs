@@ -1054,3 +1054,37 @@ fn expressive_themes_pass_the_audit_and_toggle_theme_chrome() {
         assert_clean(&format!("expressive {preset:?}/{mode:?}"), v);
     }
 }
+
+#[test]
+fn preset_avatar_pickers_pass_a11y_audit() {
+    let app = crate::demo_channels_app_state();
+    let account = app.accounts[0].id.clone();
+    for mode in [crate::ThemeMode::Dark, crate::ThemeMode::Light] {
+        let mut own = PiluzViewState::from_app_state(&app);
+        own.shared.prefs.theme_mode = mode;
+        own.shared.prefs.set_default_avatar(
+            &account,
+            Some(crate::PresetAvatar {
+                character: crate::AvatarCharacter::Robot,
+                color: crate::AvatarColor::Teal,
+                shape: crate::AvatarShape::RoundedSquare,
+            }),
+        );
+        own.open_overlay(crate::overlay::ActiveOverlay::OwnStatus);
+        own.avatar_picker_open = true;
+        assert_clean(&format!("own-status avatar picker {mode:?}"), own);
+
+        let mut settings = PiluzViewState::from_app_state(&app);
+        settings.shared.prefs.theme_mode = mode;
+        settings.shared.prefs.set_default_avatar(
+            &account,
+            Some(crate::PresetAvatar {
+                character: crate::AvatarCharacter::Astronaut,
+                color: crate::AvatarColor::Berry,
+                shape: crate::AvatarShape::Circle,
+            }),
+        );
+        settings.open_settings();
+        assert_clean(&format!("settings avatar picker {mode:?}"), settings);
+    }
+}

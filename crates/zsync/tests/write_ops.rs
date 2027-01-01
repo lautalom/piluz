@@ -544,7 +544,7 @@ async fn avatar_result(
         .wait_until("AvatarUpdated", |s| {
             s.iter()
                 .filter_map(|sig| match sig {
-                    SyncSignal::Response(AccountResponse::AvatarUpdated { result }) => {
+                    SyncSignal::Response(AccountResponse::AvatarUpdated { result, .. }) => {
                         Some(result.clone())
                     }
                     _ => None,
@@ -846,6 +846,7 @@ fn debug_omits_bodies_filenames_bytes_and_urls() {
             result: Err("HTTP 413 (MOCK_FAULT)".to_owned()),
         },
         SyncSignal::Response(AccountResponse::AvatarUpdated {
+            uploaded: true,
             result: Ok(Some("/user_avatars/2/SECRETURL.png".to_owned())),
         }),
         SyncSignal::Response(AccountResponse::ReplyFinished {

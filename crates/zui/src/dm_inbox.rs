@@ -489,11 +489,16 @@ impl PiluzViewState {
             .collect()
     }
 
-    /// The avatars on screen: those of the Inbox, and the user's own while Settings is open.
+    /// The avatars on screen: those of the Inbox, and the user's own (shown in the sidebar footer,
+    /// OwnStatus dialog, and Settings) when not overridden by a local preset avatar.
     pub fn shown_avatar_urls(&self) -> Vec<String> {
-        let own = self.profile.as_ref().filter(|_| self.is_settings_open());
         let mut urls = self.dm_inbox_avatar_urls();
-        urls.extend(own.and_then(|p| p.avatar_url.clone()));
+        if let Some(p) = self.profile.as_ref().filter(|p| p.user_id.is_some()) {
+            let needs_photo = p.has_custom_picture || self.default_avatar_for(&p.account).is_none();
+            if needs_photo && let Some(url) = &p.avatar_url {
+                urls.push(url.clone());
+            }
+        }
         urls
     }
 
