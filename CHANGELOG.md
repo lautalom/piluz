@@ -4,6 +4,8 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [0.17.0] - 2027-01-01
+
 ### Added
 
 - Draggable vertical divider between Topic names and previews in the compact Topic list to resize the name column (double-click restores the default; saved in `settings.json` as `compact_topic_name_width`).
