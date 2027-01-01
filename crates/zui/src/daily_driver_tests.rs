@@ -1676,6 +1676,57 @@ fn the_update_frequency_menu_fits_in_every_locale() {
 }
 
 #[test]
+fn appearance_settings_use_width_cleanly_across_window_sizes() {
+    for size in [SHORT, TILED] {
+        let mut rt = sized(PiluzViewState::demo_appearance(), size);
+        let what = format!("{size:?}");
+        let body = element(&rt, "settings-body").rect;
+        let presets = [
+            "theme-preset-default",
+            "theme-preset-paper",
+            "theme-preset-grove",
+            "theme-preset-ocean",
+            "theme-preset-ember",
+            "theme-preset-iris",
+        ];
+        let preset_area = element(&rt, "settings-theme-preset").rect;
+        assert_apart(&rt, &what, preset_area, &presets);
+        // Three theme cards share the first row in both wide and tiled windows.
+        let y0 = element(&rt, presets[0]).rect[1];
+        for key in &presets[..3] {
+            let y = element(&rt, key).rect[1];
+            assert!((y - y0).abs() < 1.0, "{what}: {key} wrapped unexpectedly");
+        }
+        // Scroll to the bottom of Appearance to check font-size controls.
+        let (x, y) = (body[0] + body[2] / 2.0, body[1] + body[3] / 2.0);
+        rt.pointer_move(x, y);
+        for _ in 0..20 {
+            if within(element(&rt, "settings-font-size").rect, body) {
+                break;
+            }
+            rt.wheel(x, y, -80.0);
+            frames(&mut rt, 2);
+        }
+        let stepper = element(&rt, "font-size-stepper").rect;
+        let preset_row = element(&rt, "font-size-presets").rect;
+        assert_apart(
+            &rt,
+            &what,
+            element(&rt, "settings-font-size").rect,
+            &["font-size-stepper", "font-size-presets"],
+        );
+        if size == SHORT {
+            assert!(
+                (stepper[1] - preset_row[1]).abs() < 8.0
+                    && preset_row[0] >= stepper[0] + stepper[2] - 0.5,
+                "{what}: stepper {stepper:?} and presets {preset_row:?} should share one row"
+            );
+        }
+        assert_audit_clean(&rt, &what);
+    }
+}
+
+#[test]
 fn the_channel_browser_fits_in_every_locale() {
     let mut app = demo_channels_app_state();
     if let Some(leads) = app.accounts[0].channels.get_mut(&LEADS) {

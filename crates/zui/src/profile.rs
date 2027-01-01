@@ -5,19 +5,25 @@
 
 use std::fmt;
 
-use rune::{El, FileDialogOptions, Tx, row, text};
+use rune::{El, FileDialogOptions, TextStyle, Tx, col, row, text};
 use zmodel::{
     AccountId, AccountState, AvatarError, AvatarUpdateState, ConnectionState, OwnUpdateState,
     UiAction, UserId, UserStatus,
 };
 
 use crate::composer::small_button;
-use crate::dm_inbox::avatar_circle;
+use crate::dm_inbox::avatar_circle_styled;
 use crate::i18n::{Tr, t};
 use crate::settings::section;
-use crate::state::{HasViewState, MediaSlot, PiluzViewState, initials, user_name};
-use crate::theme::{BODY, Palette, SMALL};
+use crate::state::{HasViewState, PiluzViewState, initials, user_name};
+use crate::theme::{HEADING, Palette, SMALL};
 use crate::view::push_action;
+
+/// Diameter of the profile picture preview in Settings -> Account.
+pub(crate) const PROFILE_AVATAR_SIZE: f32 = 72.0;
+
+/// Initials typography scaled for [`PROFILE_AVATAR_SIZE`].
+const PROFILE_INITIALS: TextStyle = TextStyle::new(24.0, 600.0);
 
 /// Extensions of the image formats the file picker offers.
 const PICTURE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
@@ -195,41 +201,39 @@ pub(crate) fn picture<S: HasViewState>(
             .w_full()
             .wrap_anywhere()
     };
-    let identity = row()
-        .key("identity")
-        .w(NAME_ROOM)
-        .grow(1.0)
-        .min_w(NAME_ROOM)
-        .gap(12.0)
-        .center_y()
-        .child(avatar_circle(
-            p,
-            pixels,
-            &initials(&profile.name),
-            profile.user_id.map_or(0, |id| id.0),
-            MediaSlot::Avatar.max_pt()[0],
-            None,
-            p.content,
-        ))
-        .child(
-            text(profile.name.clone())
-                .key("user")
-                .font(BODY)
-                .color(p.text)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        );
     section(p, "settings-picture", t!(tr, "settings.picture"))
         .child(
             row()
                 .key("profile")
                 .w_full()
-                .flex_wrap()
-                .gap(12.0)
+                .gap(14.0)
                 .center_y()
-                .child(identity)
-                .children(buttons),
+                .child(avatar_circle_styled(
+                    p,
+                    pixels,
+                    &initials(&profile.name),
+                    profile.user_id.map_or(0, |id| id.0),
+                    PROFILE_AVATAR_SIZE,
+                    PROFILE_INITIALS,
+                    None,
+                    p.sidebar,
+                ))
+                .child(
+                    col()
+                        .key("who")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .child(
+                            text(profile.name.clone())
+                                .key("user")
+                                .font(HEADING)
+                                .color(p.text)
+                                .w_full()
+                                .truncate(),
+                        )
+                        .children(buttons),
+                ),
         )
         .children(note.map(|note| line("note", note.to_owned()).role("status")))
         .children(error.map(|error| line("error", error).role("alert").color(p.danger)))

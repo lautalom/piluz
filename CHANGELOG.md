@@ -16,6 +16,8 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 - Improved sidebar section heading typography ("Channels", "People") with 13 pt bold text, `text_muted` contrast, and a top hairline separator.
 - The first browser sign-in now reads as two steps. Step 1, marked required, asks to allow `zulip://` links, and Step 2 shows that the sign-in methods stay locked until then. Once the links are allowed, focus moves to the first method.
 - An info button next to Step 1 explains what allowing `zulip://` links does and where to undo it.
+- Enlarged the profile picture preview in Settings -> Account to 72 pt with scaled initials typography and a cleaner side-by-side layout for the display name and picture actions.
+- Tightened Settings dialog padding, tab sidebar width, section spacing, and Appearance control rows (wider theme preset cards, inline font-size presets, and compact background strength row) across wide and narrow windows.
 
 ## [0.18.2] - 2027-01-01
 
