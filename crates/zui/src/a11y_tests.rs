@@ -989,3 +989,44 @@ fn audit_is_clean_with_an_image_open() {
         }
     }
 }
+
+#[test]
+fn expressive_themes_pass_the_audit_and_toggle_theme_chrome() {
+    let default_rt = runtime(PiluzViewState::demo_daily_driver());
+    assert!(
+        !default_rt
+            .elements()
+            .iter()
+            .any(|e| !e.exiting && e.path.ends_with("theme-prism-rim")),
+        "Default theme should not render the top prism rim"
+    );
+
+    for (mode, preset) in [
+        (crate::ThemeMode::Dark, crate::ThemePreset::Iris),
+        (crate::ThemeMode::Light, crate::ThemePreset::Paper),
+    ] {
+        let mut v = PiluzViewState::demo_daily_driver();
+        v.shared.prefs.theme_mode = mode;
+        v.shared.prefs.theme_preset = preset;
+        v.shared.prefs.background = crate::BackgroundStyle::Mesh;
+        v.shared.prefs.background_strength = crate::BackgroundStrength::Balanced;
+        let rt = runtime(v.clone());
+        let expected = crate::theme::palette(preset, mode == crate::ThemeMode::Dark);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| !e.exiting && e.path.ends_with("theme-prism-rim")),
+            "{preset:?}/{mode:?} should render the top prism rim"
+        );
+        let active_topic = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.path.ends_with("topic-0"));
+        assert_eq!(
+            active_topic.as_ref().and_then(|e| e.border_color),
+            Some(expected.accent),
+            "{preset:?}/{mode:?} active sidebar topic should carry the accent bar"
+        );
+        assert_clean(&format!("expressive {preset:?}/{mode:?}"), v);
+    }
+}

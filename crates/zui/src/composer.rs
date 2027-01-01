@@ -1551,7 +1551,7 @@ pub(crate) fn composer<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         // Enter is a new line; `on_submit` runs for Cmd+Enter on macOS, Ctrl+Enter elsewhere.
         .return_inserts_newline(true)
         .fill(p.raised)
-        .border(1.0, Color::TRANSPARENT)
+        .border(1.0, p.composer_border)
         .focus_border(p.accent)
         .active_descendant(
             c.autocomplete

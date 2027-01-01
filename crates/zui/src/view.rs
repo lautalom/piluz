@@ -127,6 +127,15 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
         &p,
         v.shared.custom_background.as_ref(),
     );
+    let prism_rim = p.has_prism_rim.then(|| {
+        let rim = crate::background::prism_rim(v.shared.prefs.theme_preset, &p);
+        el().key("theme-prism-rim")
+            .w_full()
+            .h(2.0)
+            .shrink_by(0.0)
+            .pixels_fit(&rim, SurfaceFit::Fill)
+            .a11y_hidden()
+    });
     window
         // Rune fades every element in and out by default, so a switch would draw the old view
         // through the new one. Everything the window gains or loses lands at once instead.
@@ -141,6 +150,7 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
         })
         .on_key_preview(shortcuts::preview_key::<S>)
         .key_layer(shortcuts::layer_key::<S>)
+        .children(prism_rim)
         .child(panes)
         .children(update_error::<S>(&p, v))
         .children(status_bar::<S>(&p, v))
@@ -391,12 +401,12 @@ pub(crate) fn unread_badge(p: &Palette, count: usize) -> Option<El> {
             .px(6.0)
             .radius(9.0)
             .center()
-            .fill(p.raised)
+            .fill(p.badge_bg)
             .child(
                 text(count.to_string())
                     .key("count")
                     .font(SMALL)
-                    .color(p.text_muted),
+                    .color(p.badge_text),
             )
     })
 }
@@ -406,30 +416,27 @@ fn person_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, person: &PersonR
     let tr = v.tr();
     let presence = (!v.sidebar.presence_disabled).then_some(person.presence);
     let name = with_presence(tr, &person.label(), presence);
-    row()
-        .key(format!("person-{}", person.id.0))
-        .role("button")
-        .label(with_unsent(
-            tr,
-            with_unread(tr, &name, person.unread),
-            person.has_unsent,
-        ))
-        .checked(person.active)
-        .h(28.0)
-        .px(16.0)
-        .gap(8.0)
-        .center_y()
-        .fill(if person.active {
-            p.raised
-        } else {
-            p.row_sidebar
-        })
-        .hover(p.raised)
-        .on_press(open_dm::<S>(person.dm_key.clone()))
-        .children(presence.map(|status| presence_dot(p, status)))
-        .child(person_name(p, &person.full_name, person.disambiguator.as_deref(), BODY).grow(1.0))
-        .children(unsent_mark(p, person.has_unsent))
-        .children(unread_badge(p, person.unread))
+    p.apply_active_row(
+        row()
+            .key(format!("person-{}", person.id.0))
+            .role("button")
+            .label(with_unsent(
+                tr,
+                with_unread(tr, &name, person.unread),
+                person.has_unsent,
+            ))
+            .checked(person.active)
+            .h(28.0)
+            .px(16.0)
+            .gap(8.0)
+            .center_y(),
+        person.active,
+    )
+    .on_press(open_dm::<S>(person.dm_key.clone()))
+    .children(presence.map(|status| presence_dot(p, status)))
+    .child(person_name(p, &person.full_name, person.disambiguator.as_deref(), BODY).grow(1.0))
+    .children(unsent_mark(p, person.has_unsent))
+    .children(unread_badge(p, person.unread))
 }
 
 /// The People section's rows: the first [`SIDEBAR_PEOPLE_PREVIEW`] and the person whose Direct

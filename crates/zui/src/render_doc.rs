@@ -682,11 +682,18 @@ impl<'a> DocCx<'a> {
             Block::MathDisplay { tex } => {
                 static DARK_MATH_STYLE: OnceLock<rune_kit::MarkdownStyle> = OnceLock::new();
                 static LIGHT_MATH_STYLE: OnceLock<rune_kit::MarkdownStyle> = OnceLock::new();
-                let style = if self.p.is_dark {
+                let base = if p.is_dark {
                     DARK_MATH_STYLE.get_or_init(|| rune_kit::MarkdownStyle::neutral(true))
                 } else {
                     LIGHT_MATH_STYLE.get_or_init(|| rune_kit::MarkdownStyle::neutral(false))
                 };
+                let style = base
+                    .clone()
+                    .text(p.text)
+                    .muted(p.text_muted)
+                    .code_block(p.code_bg, p.hairline)
+                    .code_block_text(p.text)
+                    .plain_code_text(p.text);
                 col()
                     .w_full()
                     .role("math")
@@ -694,7 +701,7 @@ impl<'a> DocCx<'a> {
                     .dir(Direction::Ltr)
                     .child(
                         rune_kit::Markdown::new(math_fence(tex))
-                            .render(style)
+                            .render(&style)
                             .key("tex"),
                     )
             }

@@ -367,36 +367,37 @@ fn topic_row<S: HasViewState>(p: &Palette, tr: Tr, id: ChannelId, i: usize, t: &
     let key = ConversationKey::channel_topic(id, t.name.clone());
     let unread = if t.muted { 0 } else { t.unread };
     let name = display_topic(tr, &t.name);
-    row()
-        .key(format!("topic-{i}"))
-        .role("button")
-        .label(with_unsent(tr, with_unread(tr, name, unread), t.has_unsent))
-        .checked(t.active)
-        .h(24.0)
-        .pl(TOPIC_INDENT)
-        .pr(12.0)
-        .center_y()
-        .justify_between()
-        .fill(if t.active { p.raised } else { p.row_sidebar })
-        .hover(p.raised)
-        .on_press(open_conversation::<S>(key))
-        .child(
-            text(name.to_owned())
-                .key("name")
-                .font(SMALL)
-                .color(if t.active {
-                    p.text
-                } else if t.muted {
-                    p.text_faint
-                } else {
-                    p.text_muted
-                })
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .children(unsent_mark(p, t.has_unsent))
-        .children(unread_badge(p, unread))
+    p.apply_active_row(
+        row()
+            .key(format!("topic-{i}"))
+            .role("button")
+            .label(with_unsent(tr, with_unread(tr, name, unread), t.has_unsent))
+            .checked(t.active)
+            .h(24.0)
+            .pl(TOPIC_INDENT)
+            .pr(12.0)
+            .center_y()
+            .justify_between(),
+        t.active,
+    )
+    .on_press(open_conversation::<S>(key))
+    .child(
+        text(name.to_owned())
+            .key("name")
+            .font(SMALL)
+            .color(if t.active {
+                p.text
+            } else if t.muted {
+                p.text_faint
+            } else {
+                p.text_muted
+            })
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+    )
+    .children(unsent_mark(p, t.has_unsent))
+    .children(unread_badge(p, unread))
 }
 
 /// Lists all `count` Topics of a Channel, or of those the filter finds, or only the newest again.
@@ -668,24 +669,25 @@ fn channel_row<S: HasViewState>(
     col()
         .key(format!("channel-{}", id.0))
         .child(
-            row()
-                .key("header")
-                .w_full()
-                .h(28.0)
-                .pl(4.0)
-                .pr(12.0)
-                .gap(4.0)
-                .center_y()
-                .fill(if active { p.raised } else { p.row_sidebar })
-                .hover(p.raised)
-                .hover_group()
-                .child(toggle)
-                .child(name)
-                .child(filter_topics)
-                .child(actions)
-                .children(unsent_mark(p, hides_unsent))
-                // Last, so it lines up with the Topics' counts.
-                .children(unread_badge(p, ch.unread)),
+            p.apply_active_row(
+                row()
+                    .key("header")
+                    .w_full()
+                    .h(28.0)
+                    .pl(4.0)
+                    .pr(12.0)
+                    .gap(4.0)
+                    .center_y(),
+                active,
+            )
+            .hover_group()
+            .child(toggle)
+            .child(name)
+            .child(filter_topics)
+            .child(actions)
+            .children(unsent_mark(p, hides_unsent))
+            // Last, so it lines up with the Topics' counts.
+            .children(unread_badge(p, ch.unread)),
         )
         .children(filter_field)
         .children(no_matches)
