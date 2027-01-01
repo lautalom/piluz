@@ -4,6 +4,12 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [0.18.2] - 2027-01-01
+
+### Changed
+
+- Updated the pinned Rune revision from `f89a243` to `f4a5ac0210ff6053784247cb00e2e0fb8a9e2c93` (includes upstream scroll rounding phase fix for hover text wiggle) and updated 31 semver-compatible Cargo dependencies.
+
 ## [0.18.1] - 2027-01-01
 
 ### Fixed
