@@ -192,6 +192,10 @@ fn login_form_states_pass_the_audit() {
 
     assert_clean("login SSO", PiluzViewState::demo_login_sso());
 
+    let mut explained = PiluzViewState::demo_login_sso();
+    explained.login.sso_info_open = true;
+    assert_clean("login SSO explained", explained);
+
     let mut sso_error = PiluzViewState::demo_login_sso();
     sso_error.login.sso_error = Some("The server did not answer.".to_owned());
     sso_error.shared.zulip_scheme.status = Some("Another app still owns zulip:// links.".into());
@@ -591,61 +595,64 @@ pub(crate) fn in_locale(mut v: PiluzViewState, locale: &str) -> PiluzViewState {
 }
 
 fn assert_translated_states(locale: &str) {
-    let states = [
-        ("demo_live", PiluzViewState::demo_live()),
-        ("login SSO", PiluzViewState::demo_login_sso()),
-        ("login SSO allowed", {
-            let mut v = PiluzViewState::demo_login_sso();
-            v.shared.zulip_scheme.opted_in = true;
-            v
-        }),
-        ("login SSO waiting", {
-            let mut v = PiluzViewState::demo_login_sso();
-            v.shared.zulip_scheme.opted_in = true;
-            v.login.sso_in_progress = Some("GitHub".to_owned());
-            v
-        }),
-        ("demo_rich open spoiler, images decoded", rich_decoded()),
-        ("demo_write autocomplete", PiluzViewState::demo_write()),
-        ("demo_daily_driver channel menu", channel_menu_open()),
-        ("demo_daily_driver message menu", message_menu_open()),
-        ("Settings update frequency menu", frequency_menu_open()),
-        ("demo_write emoji picker", {
-            let mut v = PiluzViewState::demo_write();
-            v.open_emoji_picker(EmojiPickerTarget::Composer);
-            v
-        }),
-        ("demo_write delete confirmation", {
-            let mut v = PiluzViewState::demo_write();
-            v.confirm_delete = Some(MessageId(107));
-            v
-        }),
-        ("demo_write new topic", {
-            let mut v = PiluzViewState::demo_write();
-            v.enter_new_topic(zmodel::ChannelId(3), "general".to_owned());
-            v
-        }),
-        ("demo_daily_driver Unread", daily_view(ActiveView::Unread)),
-        (
-            "demo_daily_driver Search",
-            daily_view(ActiveView::Search {
-                query: "offsite".to_owned(),
-            }),
-        ),
-        ("demo_daily_driver shortcuts help", {
-            let mut v = PiluzViewState::demo_daily_driver();
-            v.open_shortcuts_help();
-            v.shared.available_update = Some(UpdateNotice {
-                version: "0.2.0".to_owned(),
-                notes_url: None,
-                install: UpdateInstall::Manual,
-            });
-            v
-        }),
-    ];
-    for (name, v) in states {
+    let check = |name: &str, v: PiluzViewState| {
         assert_clean(&format!("{name} {locale}"), in_locale(v, locale));
-    }
+    };
+    check("demo_live", PiluzViewState::demo_live());
+    check("login SSO", PiluzViewState::demo_login_sso());
+    check("login SSO explained", {
+        let mut v = PiluzViewState::demo_login_sso();
+        v.login.sso_info_open = true;
+        v
+    });
+    check("login SSO allowed", {
+        let mut v = PiluzViewState::demo_login_sso();
+        v.shared.zulip_scheme.opted_in = true;
+        v
+    });
+    check("login SSO waiting", {
+        let mut v = PiluzViewState::demo_login_sso();
+        v.shared.zulip_scheme.opted_in = true;
+        v.login.sso_in_progress = Some("GitHub".to_owned());
+        v
+    });
+    check("demo_rich open spoiler, images decoded", rich_decoded());
+    check("demo_write autocomplete", PiluzViewState::demo_write());
+    check("demo_daily_driver channel menu", channel_menu_open());
+    check("demo_daily_driver message menu", message_menu_open());
+    check("Settings update frequency menu", frequency_menu_open());
+    check("demo_write emoji picker", {
+        let mut v = PiluzViewState::demo_write();
+        v.open_emoji_picker(EmojiPickerTarget::Composer);
+        v
+    });
+    check("demo_write delete confirmation", {
+        let mut v = PiluzViewState::demo_write();
+        v.confirm_delete = Some(MessageId(107));
+        v
+    });
+    check("demo_write new topic", {
+        let mut v = PiluzViewState::demo_write();
+        v.enter_new_topic(zmodel::ChannelId(3), "general".to_owned());
+        v
+    });
+    check("demo_daily_driver Unread", daily_view(ActiveView::Unread));
+    check(
+        "demo_daily_driver Search",
+        daily_view(ActiveView::Search {
+            query: "offsite".to_owned(),
+        }),
+    );
+    check("demo_daily_driver shortcuts help", {
+        let mut v = PiluzViewState::demo_daily_driver();
+        v.open_shortcuts_help();
+        v.shared.available_update = Some(UpdateNotice {
+            version: "0.2.0".to_owned(),
+            notes_url: None,
+            install: UpdateInstall::Manual,
+        });
+        v
+    });
 }
 
 #[test]

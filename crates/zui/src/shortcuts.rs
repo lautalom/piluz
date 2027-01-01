@@ -282,6 +282,9 @@ fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
         v.mcp_hover_open = false;
         return true;
     }
+    if crate::login::close_info(v, tx) {
+        return true;
+    }
     if v.login.open {
         // As Cancel does. Without an Organization there is nothing to go back to.
         let can_cancel = !v.organizations.is_empty();

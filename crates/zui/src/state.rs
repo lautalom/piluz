@@ -1108,6 +1108,11 @@ pub struct LoginFormState {
     /// The display name of the method waiting for its browser callback.
     pub sso_in_progress: Option<String>,
     pub sso_error: Option<String>,
+    /// The explanation of `zulip://` links next to Step 1 is open.
+    pub sso_info_open: bool,
+    /// The opt-in button was pressed, so focus moves to the first method once the links are
+    /// allowed. The value says whether to draw the focus ring.
+    pub sso_focus_methods: Option<bool>,
 }
 
 impl Default for LoginFormState {
@@ -1125,6 +1130,8 @@ impl Default for LoginFormState {
             sso_checked_url: None,
             sso_in_progress: None,
             sso_error: None,
+            sso_info_open: false,
+            sso_focus_methods: None,
         }
     }
 }
@@ -1742,6 +1749,8 @@ impl PiluzViewState {
         login.reauth = false;
         login.error = None;
         login.sso_error = None;
+        login.sso_info_open = false;
+        login.sso_focus_methods = None;
         if login.sso_in_progress.take().is_some() {
             self.pending_intents
                 .push(HostIntent::Sso(SsoIntent::Cancel));
@@ -1764,6 +1773,8 @@ impl PiluzViewState {
         let login = &mut self.login;
         login.error = None;
         login.sso_error = None;
+        login.sso_info_open = false;
+        login.sso_focus_methods = None;
         if normalize_server_url(&login.realm_url.text) != normalize_server_url(realm_url) {
             login.email = TextEdit::default();
             login.api_key = TextEdit::default().secure();

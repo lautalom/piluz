@@ -2,12 +2,14 @@
 //!
 //! "Check server" asks `app` for the server's browser sign-in methods. Browser sign-in returns
 //! through a `zulip://` link, so its buttons stay disabled until the user lets Piluz handle
-//! those links; Piluz never claims the scheme on its own.
+//! those links; Piluz never claims the scheme on its own. Until then the section reads as two
+//! steps: allow the links, then sign in.
 
 use rune::{Align, Autofill, El, TextEdit, Tx, col, el, icon, row, text, text_input};
 
 use crate::brand;
 use crate::i18n::{Tr, t};
+use crate::icons::{INFO, LOCK};
 use crate::intent::{HostIntent, SsoIntent};
 use crate::settings::settings_button;
 use crate::sso_icons::sso_icon;
@@ -57,6 +59,8 @@ fn check_server<S: HasViewState>(s: &mut S) {
         return;
     }
     login.sso_error = None;
+    login.sso_info_open = false;
+    login.sso_focus_methods = None;
     login.sso_methods.clear();
     login.sso_checked_url = Some(normalize_server_url(&realm_url));
     login.sso_checking = true;
@@ -278,8 +282,147 @@ fn message_box(p: &Palette, key: &'static str, msg: &str, alert: bool) -> El {
         )
 }
 
+/// Whether the Step 1 explanation of `zulip://` links is on screen, so Escape can close it.
+fn info_shown(v: &PiluzViewState) -> bool {
+    let login = &v.login;
+    login.open
+        && login.sso_info_open
+        && !v.shared.zulip_scheme.opted_in
+        && !login.sso_methods.is_empty()
+        && login.sso_methods_current()
+}
+
+/// Closes the explanation of `zulip://` links and goes back to its button, if it is shown.
+pub(crate) fn close_info(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
+    if !info_shown(v) {
+        return false;
+    }
+    v.login.sso_info_open = false;
+    tx.focus("zulip-sso-info", tx.by_keys());
+    true
+}
+
+/// The explanation the info button discloses.
+fn scheme_info(p: &Palette, tr: Tr) -> El {
+    let line = |key: &'static str, line: &'static str| {
+        text(line)
+            .key(key)
+            .font(SMALL)
+            .color(p.text)
+            .w_full()
+            .wrap()
+    };
+    col()
+        .key("zulip-sso-info-panel")
+        .role("group")
+        .label(t!(tr, "login.sso_info_label"))
+        .w_full()
+        .gap(6.0)
+        .px(10.0)
+        .py(8.0)
+        .radius(6.0)
+        .fill(p.window)
+        .child(line("what", t!(tr, "login.sso_info_what")))
+        .child(line("only", t!(tr, "login.sso_info_only")))
+        .child(line("restore", t!(tr, "login.sso_info_restore")))
+}
+
+/// Step 1: the card that asks for `zulip://` links, which every method below waits for.
+fn opt_in_step<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let tr = v.tr();
+    let info_open = v.login.sso_info_open;
+    let mut notice = t!(tr, "login.sso_scheme_notice").to_owned();
+    if v.shared.zulip_scheme.owned_by_other {
+        notice.push(' ');
+        notice.push_str(t!(tr, "login.sso_scheme_owned"));
+    }
+    let badge = row()
+        .key("badge")
+        .px(8.0)
+        .py(2.0)
+        .radius(6.0)
+        .fill(p.accent)
+        .child(
+            text(t!(tr, "login.sso_step_required"))
+                .key("text")
+                .font(SMALL)
+                .color(p.accent_text)
+                .wrap(),
+        );
+    let info_label = t!(tr, "login.sso_info_label");
+    let info = el()
+        .key("zulip-sso-info")
+        .role("button")
+        .label(info_label)
+        .help(info_label)
+        .expanded(info_open)
+        .w(28.0)
+        .h(28.0)
+        .shrink_by(0.0)
+        .radius(6.0)
+        .center()
+        .hover(p.hairline)
+        .child(icon(&INFO, 16.0).key("icon").color(p.text).a11y_hidden())
+        .on_press(|s: &mut S| {
+            let login = &mut s.view_state_mut().login;
+            login.sso_info_open = !login.sso_info_open;
+        });
+    col()
+        .key("zulip-scheme")
+        .w_full()
+        .gap(8.0)
+        .padding(12.0)
+        .radius(8.0)
+        .fill(p.raised)
+        .border(2.0, p.accent)
+        .child(
+            row()
+                .key("step")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(badge.min_w(0.0))
+                .child(el().key("space").grow(1.0))
+                .child(info),
+        )
+        .child(
+            text(t!(tr, "login.sso_opt_in_title"))
+                .key("opt-in-title")
+                .role("heading")
+                .font(HEADING)
+                .color(p.text)
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            text(notice)
+                .key("notice")
+                .font(SMALL)
+                .color(p.text_muted)
+                .w_full()
+                .wrap(),
+        )
+        .children(info_open.then(|| scheme_info(p, tr)))
+        .child(
+            button(
+                p,
+                "zulip-sso-opt-in",
+                t!(tr, "login.sso_opt_in"),
+                t!(tr, "login.sso_opt_in"),
+                true,
+            )
+            .w_full()
+            .on_press(|s: &mut S, tx: &mut Tx| {
+                let v = s.view_state_mut();
+                v.login.sso_focus_methods = Some(tx.by_keys());
+                v.push_intent(HostIntent::UrlScheme(UrlSchemeAction::OptInZulipSso));
+            }),
+        )
+}
+
 /// The browser sign-in section: the `zulip://` opt-in or restore control, one button per
-/// method, and the waiting message with its Cancel button.
+/// method, and the waiting message with its Cancel button. Before the opt-in the control is
+/// Step 1 and the methods are Step 2, locked.
 fn sso_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
     let tr = v.tr();
     let login = &v.login;
@@ -289,10 +432,16 @@ fn sso_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
     }
     let scheme = if zulip_scheme.opted_in {
         row()
-            .key("zulip-scheme")
+            .key("zulip-scheme-ready")
             .w_full()
             .gap(8.0)
             .center_y()
+            // Mounts when the links become allowed: after Step 1, focus moves on to Step 2.
+            .on_mount(|s: &mut S, tx: &mut Tx| {
+                if let Some(ring) = s.view_state_mut().login.sso_focus_methods.take() {
+                    tx.focus("sso-method-0", ring);
+                }
+            })
             .child(
                 text(t!(tr, "login.sso_scheme_ready"))
                     .key("text")
@@ -317,64 +466,57 @@ fn sso_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
                 }),
             )
     } else {
-        let mut notice = t!(tr, "login.sso_scheme_notice").to_owned();
-        if zulip_scheme.owned_by_other {
-            notice.push(' ');
-            notice.push_str(t!(tr, "login.sso_scheme_owned"));
-        }
-        // The step to take before the method buttons work, so it stands out from them.
-        col()
-            .key("zulip-scheme")
-            .w_full()
-            .gap(8.0)
-            .padding(12.0)
-            .radius(8.0)
-            .fill(p.raised)
-            .border(1.0, p.accent)
-            .child(
-                text(t!(tr, "login.sso_opt_in_title"))
-                    .key("opt-in-title")
-                    .role("heading")
-                    .font(HEADING)
-                    .color(p.text)
-                    .w_full()
-                    .wrap(),
-            )
-            .child(
-                text(notice)
-                    .key("notice")
-                    .font(SMALL)
-                    .color(p.text_muted)
-                    .w_full()
-                    .wrap(),
-            )
-            .child(
-                button(
-                    p,
-                    "zulip-sso-opt-in",
-                    t!(tr, "login.sso_opt_in"),
-                    t!(tr, "login.sso_opt_in"),
-                    true,
-                )
-                .w_full()
-                .on_press(|s: &mut S| {
-                    s.view_state_mut()
-                        .push_intent(HostIntent::UrlScheme(UrlSchemeAction::OptInZulipSso));
-                }),
-            )
+        opt_in_step::<S>(p, v)
     };
     let status = zulip_scheme
         .status
         .as_deref()
         .map(|msg| message_box(p, "zulip-scheme-status", msg, false).role("status"));
     let methods_disabled = sso_methods_disabled(login, zulip_scheme.opted_in);
+    let gated = !zulip_scheme.opted_in;
+    let heading = if gated {
+        t!(tr, "login.sso_step_two")
+    } else {
+        t!(tr, "login.sso_title")
+    };
+    let title = text(heading)
+        .key("title")
+        .role("heading")
+        .font(HEADING)
+        .color(p.text)
+        .w_full()
+        .wrap();
+    // Says why the methods are dimmed.
+    let locked = gated.then(|| {
+        row()
+            .key("sso-locked")
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(
+                icon(&LOCK, 16.0)
+                    .key("icon")
+                    .color(p.text)
+                    .shrink_by(0.0)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(t!(tr, "login.sso_locked"))
+                    .key("text")
+                    .font(SMALL)
+                    .color(p.text)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+    });
     let methods = login.sso_methods.iter().enumerate().map(|(i, m)| {
         let label = t!(tr, "login.sso_method", name = m.display_name);
         let mark = icon(sso_icon(m), 16.0)
             .key("icon")
             .color(p.text)
             .a11y_hidden();
-        icon_button(
+        let button = icon_button(
             p,
             format!("sso-method-{i}"),
             Some(mark),
@@ -385,7 +527,12 @@ fn sso_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
         .w_full()
         .opacity(if methods_disabled { 0.5 } else { 1.0 })
         .disabled(methods_disabled)
-        .on_press(move |s: &mut S| start_sso(s, i))
+        .on_press(move |s: &mut S| start_sso(s, i));
+        if gated {
+            button.help(t!(tr, "login.sso_locked"))
+        } else {
+            button
+        }
     });
     let waiting = login.sso_in_progress.as_deref().map(|name| {
         row()
@@ -421,15 +568,16 @@ fn sso_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
             .label(t!(tr, "login.sso_title"))
             .w_full()
             .gap(6.0)
-            .child(
-                text(t!(tr, "login.sso_title"))
-                    .key("title")
-                    .role("heading")
-                    .font(HEADING)
-                    .color(p.text),
+            // While gated, Step 1 comes first and the title names Step 2 under it.
+            .children(
+                if gated {
+                    [Some(scheme), status, Some(title), locked]
+                } else {
+                    [Some(title), Some(scheme), status, None]
+                }
+                .into_iter()
+                .flatten(),
             )
-            .child(scheme)
-            .children(status)
             .child(col().key("methods").w_full().gap(6.0).children(methods))
             .children(waiting),
     )
