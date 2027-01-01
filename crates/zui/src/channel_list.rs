@@ -3,23 +3,25 @@
 //! channels" dialog.
 
 use rune::{Align, Color, El, Icon, Key, KeyEvent, Side, TextEdit, Tx, col, el, icon, row, text};
-use zmodel::{ChannelId, ConversationKey, UiAction};
+use zmodel::{ChannelId, ChannelIndicatorStyle, ConversationKey, UiAction, normalize_hex_color};
 
 use crate::channel_browser;
 use crate::channel_filter::{self, ChannelFilter};
 use crate::channel_view::open_channel;
-use crate::composer::{self, action_button};
+use crate::composer::{self, action_button, small_button};
 use crate::fold::SearchQuery;
 use crate::i18n::{Tr, t};
-use crate::icons::{CHEVRON_DOWN, COLLAPSE_ALL, DOTS, EXPAND_ALL, SEARCH};
+use crate::icons::{CHECK, CHEVRON_DOWN, COLLAPSE_ALL, DOTS, EXPAND_ALL, SEARCH};
 use crate::menu::{focus_step, menu_step, menu_text_item};
-use crate::overlay::ActiveOverlay;
+use crate::overlay::{ActiveOverlay, ChannelCustomizeState};
 use crate::shortcuts::handle_global_chord;
 use crate::state::{
     ChannelRow, ChannelTopicFilterState, HasViewState, PiluzViewState, SIDEBAR_FOLD_AT_END,
     SIDEBAR_TOPIC_CAP, SIDEBAR_TOPIC_PREVIEW, TopicRow, display_topic,
 };
-use crate::theme::{BODY, Palette, SMALL, sidebar_section_style};
+use crate::theme::{
+    BODY, Palette, SMALL, contrast_ratio, legible_channel_color, sidebar_section_style,
+};
 use crate::view::{
     empty_label, name_for, open_conversation, parse_hex_color, single_line_input, skeleton_rows,
     unread_badge, unsent_mark, with_unread, with_unsent,
@@ -29,7 +31,53 @@ use crate::view::{
 const NEW_TOPIC: &str = "new-topic";
 const FILTER_TOPICS: &str = "filter-topics";
 const MARK_READ: &str = "mark-read";
+const CUSTOMIZE: &str = "customize-channel";
 const MUTE: &str = "toggle-channel-mute";
+
+/// Standard Zulip Channel colors offered in the color picker.
+pub(crate) const CHANNEL_COLOR_PALETTE: [&str; 24] = [
+    "#76ce90", "#fae589", "#a6c7e5", "#e79ab5", "#bfd56f", "#f4ae55", "#b0a5fd", "#addfe5",
+    "#f5ce6e", "#c2726a", "#94c849", "#bd86e5", "#ee7e4a", "#a6dcbf", "#95a5fd", "#53a063",
+    "#9987e1", "#e4523d", "#c2c2c2", "#4f8de4", "#c6a8ad", "#e7cc4d", "#c8bebf", "#a47462",
+];
+
+struct EmojiCategory {
+    label_key: &'static str,
+    emojis: &'static [&'static str],
+}
+
+const CHANNEL_EMOJI_CATEGORIES: [EmojiCategory; 5] = [
+    EmojiCategory {
+        label_key: "channel.customize_emoji_places",
+        emojis: &[
+            "🏠", "🏢", "🏡", "🏫", "🏥", "🏦", "🏰", "🗼", "🌉", "🌍", "🏝️", "🏕️",
+        ],
+    },
+    EmojiCategory {
+        label_key: "channel.customize_emoji_faces",
+        emojis: &[
+            "😀", "😎", "🤔", "🥳", "🤖", "👻", "🧠", "👀", "👋", "🙌", "🔥", "❤️",
+        ],
+    },
+    EmojiCategory {
+        label_key: "channel.customize_emoji_work",
+        emojis: &[
+            "💻", "🛠️", "⚙️", "🐛", "🚀", "📦", "🧪", "📊", "📈", "📝", "📚", "🔒",
+        ],
+    },
+    EmojiCategory {
+        label_key: "channel.customize_emoji_objects",
+        emojis: &[
+            "📣", "🔔", "🎯", "💡", "📌", "📎", "🗂️", "🗓️", "🎨", "🎵", "☕", "🏆",
+        ],
+    },
+    EmojiCategory {
+        label_key: "channel.customize_emoji_symbols",
+        emojis: &[
+            "⭐", "✨", "⚡", "✅", "❓", "❗", "💬", "🔁", "🔗", "🏷️", "🧭", "🧩",
+        ],
+    },
+];
 
 /// Topics line up with the name of their Channel, after its chevron and colour.
 const TOPIC_INDENT: f32 = 44.0;
@@ -113,7 +161,7 @@ impl PiluzViewState {
     /// Opens an empty filter over the Topics of Channel `id`, in place of any other filter.
     pub(crate) fn open_channel_topic_filter(&mut self, id: ChannelId, tx: &mut Tx) {
         self.close_channel_filter();
-        if self.channel_menu().is_some() {
+        if self.channel_menu().is_some() || self.channel_customize().is_some() {
             self.close_overlay();
         }
         self.emoji_picker = None;
@@ -567,7 +615,8 @@ fn channel_row<S: HasViewState>(
         }
     }
     let filtering_this = v.filters_topics_of(id);
-    let open = v.channel_menu() == Some(id);
+    let open =
+        v.channel_menu() == Some(id) || v.channel_customize().is_some_and(|c| c.channel_id == id);
     // The menu takes the hover from the header, which would fade this button out next to it.
     let always = open || touch;
     let filter_topics = filter_topics_button::<S>(p, tr, id, &hashed, filtering_this, always);
@@ -639,6 +688,28 @@ fn channel_row<S: HasViewState>(
             .a11y_hidden(),
         );
     let active = v.open_channel_view() == Some(id);
+    let indicator_style = v.shared.prefs.channel_indicator_style;
+    let custom_emoji = v
+        .active_account()
+        .and_then(|account| v.shared.prefs.channel_emoji(account, id));
+    let indicator = if let Some(emoji) = custom_emoji {
+        Some(channel_emoji_indicator(emoji))
+    } else if indicator_style == ChannelIndicatorStyle::Dot {
+        color_dot(ch.color.as_deref())
+    } else {
+        None
+    };
+    let name_color = if ch.muted {
+        p.text_faint
+    } else if indicator_style == ChannelIndicatorStyle::ColoredName {
+        ch.color
+            .as_deref()
+            .and_then(parse_hex_color)
+            .map(|c| legible_channel_color(c, p))
+            .unwrap_or(p.text)
+    } else {
+        p.text
+    };
     let name = row()
         .key("open")
         .role("button")
@@ -656,12 +727,12 @@ fn channel_row<S: HasViewState>(
         .ml(-4.0)
         .center_y()
         .on_press(open_channel::<S>(id))
-        .children(color_dot(ch.color.as_deref()))
+        .children(indicator)
         .child(
             text(hashed)
                 .key("name")
                 .font(BODY)
-                .color(if ch.muted { p.text_faint } else { p.text })
+                .color(name_color)
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate(),
@@ -737,6 +808,7 @@ fn channel_menu_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> b
         Some(NEW_TOPIC),
         Some(FILTER_TOPICS),
         unread.then_some(MARK_READ),
+        Some(CUSTOMIZE),
         Some(MUTE),
     ]
     .into_iter()
@@ -745,6 +817,31 @@ fn channel_menu_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> b
     .collect();
     focus_step(tx, &keys, delta);
     true
+}
+
+/// Closes the Channel customization popover and hands focus back to the Channel's menu button.
+fn close_channel_customize(v: &mut PiluzViewState, tx: &mut Tx) {
+    if let Some(state) = v.channel_customize() {
+        let id = state.channel_id;
+        v.close_overlay();
+        tx.focus_in(
+            format!("channel-{}", id.0),
+            actions_key(id),
+            tx.focus_visible(),
+        );
+    }
+}
+
+fn channel_customize_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let v = s.view_state_mut();
+    if let Some(handled) = handle_global_chord(v, ev, tx) {
+        return handled;
+    }
+    if ev.key == Key::Escape {
+        close_channel_customize(v, tx);
+        return true;
+    }
+    false
 }
 
 fn channel_menu_item(p: &Palette, key: &'static str, shown: &str, hashed: &str) -> El {
@@ -781,6 +878,15 @@ pub(crate) fn channel_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
             },
         )
     });
+    let customize = channel_menu_item(p, CUSTOMIZE, t!(tr, "sidebar.customize_channel"), &hashed)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            let v = s.view_state_mut();
+            v.open_overlay(ActiveOverlay::ChannelCustomize(ChannelCustomizeState {
+                channel_id: id,
+                emoji_category: 0,
+            }));
+            tx.focus_when_shown("channel-customize-close", tx.focus_visible());
+        });
     let muted = ch.muted;
     let shown = if muted {
         t!(tr, "sidebar.unmute_channel")
@@ -820,9 +926,265 @@ pub(crate) fn channel_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
             .child(new_topic)
             .child(filter_topics)
             .children(mark_read)
+            .child(customize)
             .child(mute)
             .anchored_fit(actions_key(id), Side::Bottom, Align::Start, 4.0),
     )
+}
+
+fn category_label(tr: Tr, label_key: &'static str) -> &'static str {
+    match label_key {
+        "channel.customize_emoji_places" => t!(tr, "channel.customize_emoji_places"),
+        "channel.customize_emoji_faces" => t!(tr, "channel.customize_emoji_faces"),
+        "channel.customize_emoji_work" => t!(tr, "channel.customize_emoji_work"),
+        "channel.customize_emoji_objects" => t!(tr, "channel.customize_emoji_objects"),
+        _ => t!(tr, "channel.customize_emoji_symbols"),
+    }
+}
+
+/// The Channel customization popover: lets the user pick a Zulip-synced `#rrggbb` color and an
+/// optional local representative emoji for the Channel.
+pub(crate) fn channel_customize<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
+    let state = v.channel_customize()?;
+    let id = state.channel_id;
+    let ch = v.sidebar.channels.iter().find(|c| c.id == id)?;
+    let tr = v.tr();
+    let hashed = format!("#{}", ch.name);
+    let current_color = ch.color.as_deref().and_then(normalize_hex_color);
+    let active_account = v.active_account().cloned();
+    let current_emoji = active_account
+        .as_ref()
+        .and_then(|account| v.shared.prefs.channel_emoji(account, id));
+
+    let swatches = CHANNEL_COLOR_PALETTE.iter().enumerate().map(|(i, &hex)| {
+        let fill = parse_hex_color(hex).unwrap_or(p.accent);
+        let selected = current_color.as_deref() == Some(hex);
+        let check_ink = if contrast_ratio(Color::WHITE, fill) >= contrast_ratio(Color::BLACK, fill)
+        {
+            Color::WHITE
+        } else {
+            Color::BLACK
+        };
+        let color_str = hex.to_owned();
+        el().key(format!("channel-color-{i}"))
+            .role("radio")
+            .label(hex)
+            .checked(selected)
+            .size(24.0, 24.0)
+            .shrink_by(0.0)
+            .radius(12.0)
+            .center()
+            .fill(fill)
+            .border(
+                if selected { 2.0 } else { 1.0 },
+                if selected { p.text } else { p.hairline },
+            )
+            .on_press(move |s: &mut S| {
+                s.view_state_mut().push_action(UiAction::SetChannelColor {
+                    channel_id: id,
+                    color: color_str.clone(),
+                });
+            })
+            .children(selected.then(|| {
+                icon(&CHECK, 12.0)
+                    .key("check")
+                    .color(check_ink)
+                    .a11y_hidden()
+            }))
+    });
+
+    let cat_index = state
+        .emoji_category
+        .min(CHANNEL_EMOJI_CATEGORIES.len().saturating_sub(1));
+    let cat_tabs = CHANNEL_EMOJI_CATEGORIES.iter().enumerate().map(|(i, cat)| {
+        let label = category_label(tr, cat.label_key);
+        let on = i == cat_index;
+        el().key(format!("channel-emoji-cat-{i}"))
+            .role("tab")
+            .label(label)
+            .checked(on)
+            .focus_selected(on)
+            .h(24.0)
+            .px(8.0)
+            .radius(6.0)
+            .center()
+            .fill(if on {
+                p.accent.alpha(0.2)
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(p.raised)
+            .on_press(move |s: &mut S| {
+                if let Some(custom) = s.view_state_mut().channel_customize_mut() {
+                    custom.emoji_category = i;
+                }
+            })
+            .child(
+                text(label)
+                    .key("label")
+                    .font(SMALL)
+                    .color(if on { p.text } else { p.text_muted })
+                    .a11y_hidden(),
+            )
+    });
+
+    let active_cat = &CHANNEL_EMOJI_CATEGORIES[cat_index];
+    let active_cat_label = category_label(tr, active_cat.label_key);
+    let emoji_buttons = active_cat.emojis.iter().enumerate().map(|(i, &emoji)| {
+        let selected = current_emoji == Some(emoji);
+        let account = active_account.clone();
+        el().key(format!("channel-emoji-{i}"))
+            .role("radio")
+            .label(emoji)
+            .checked(selected)
+            .size(30.0, 30.0)
+            .shrink_by(0.0)
+            .radius(6.0)
+            .center()
+            .fill(if selected {
+                p.accent.alpha(0.2)
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(p.raised)
+            .on_press(move |s: &mut S| {
+                if let Some(account_id) = account.clone() {
+                    s.view_state_mut()
+                        .set_channel_emoji(account_id, id, Some(emoji.to_owned()));
+                }
+            })
+            .child(text(emoji).key("glyph").font(BODY).a11y_hidden())
+    });
+
+    let clear_emoji = current_emoji.is_some().then(|| {
+        let clear_label = t!(tr, "channel.customize_emoji_clear");
+        let account = active_account.clone();
+        small_button(p, "channel-emoji-clear", clear_label, clear_label, false).on_press(
+            move |s: &mut S| {
+                if let Some(account_id) = account.clone() {
+                    s.view_state_mut().set_channel_emoji(account_id, id, None);
+                }
+            },
+        )
+    });
+
+    let color_label = t!(tr, "channel.customize_color");
+    let emoji_label = t!(tr, "channel.customize_emoji");
+    let close_label = name_for(t!(tr, "help.close"), &hashed);
+
+    Some(
+        col()
+            .key("channel-customize")
+            .role("dialog")
+            .label(name_for(t!(tr, "sidebar.customize_channel"), &hashed))
+            .modal_tx(true, |s: &mut S, tx: &mut Tx| {
+                close_channel_customize(s.view_state_mut(), tx);
+            })
+            .key_layer(channel_customize_key::<S>)
+            .w(248.0)
+            .padding(10.0)
+            .gap(10.0)
+            .radius(10.0)
+            .fill(p.sidebar)
+            .border(1.0, p.hairline)
+            .child(
+                row()
+                    .key("channel-customize-header")
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .justify_between()
+                    .child(
+                        text(hashed)
+                            .key("title")
+                            .font(BODY)
+                            .color(p.text)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(
+                        action_button(p, "channel-customize-close", "×", &close_label)
+                            .autofocus()
+                            .on_press(|s: &mut S, tx: &mut Tx| {
+                                close_channel_customize(s.view_state_mut(), tx);
+                            }),
+                    ),
+            )
+            .child(
+                col()
+                    .key("channel-color-section")
+                    .w_full()
+                    .gap(6.0)
+                    .child(
+                        text(color_label)
+                            .key("label")
+                            .font(SECTION)
+                            .color(p.text_faint),
+                    )
+                    .child(
+                        row()
+                            .key("channel-color-swatches")
+                            .role("radiogroup")
+                            .label(color_label)
+                            .w_full()
+                            .flex_wrap()
+                            .gap(6.0)
+                            .children(swatches),
+                    ),
+            )
+            .child(
+                col()
+                    .key("channel-emoji-section")
+                    .w_full()
+                    .gap(6.0)
+                    .child(
+                        row()
+                            .key("channel-emoji-header")
+                            .w_full()
+                            .center_y()
+                            .justify_between()
+                            .child(
+                                text(emoji_label)
+                                    .key("label")
+                                    .font(SECTION)
+                                    .color(p.text_faint),
+                            )
+                            .children(clear_emoji),
+                    )
+                    .child(
+                        row()
+                            .key("channel-emoji-categories")
+                            .role("tablist")
+                            .label(emoji_label)
+                            .w_full()
+                            .flex_wrap()
+                            .gap(2.0)
+                            .children(cat_tabs),
+                    )
+                    .child(
+                        row()
+                            .key("channel-emoji-grid")
+                            .role("radiogroup")
+                            .label(active_cat_label)
+                            .w_full()
+                            .flex_wrap()
+                            .gap(4.0)
+                            .children(emoji_buttons),
+                    ),
+            )
+            .anchored_fit(actions_key(id), Side::Bottom, Align::Start, 4.0),
+    )
+}
+
+/// A representative emoji drawn before a Channel's name in place of the color dot.
+fn channel_emoji_indicator(emoji: &str) -> El {
+    el().key("channel-emoji")
+        .size(16.0, 16.0)
+        .shrink_by(0.0)
+        .center()
+        .a11y_hidden()
+        .child(text(emoji.to_owned()).key("glyph").font(SMALL))
 }
 
 /// A dot in a Channel's colour, if it has one that can be drawn.

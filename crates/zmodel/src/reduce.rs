@@ -101,6 +101,12 @@ pub enum UiAction {
         channel_id: ChannelId,
         muted: bool,
     },
+    /// Change a Channel's `#rrggbb` color. Ignored unless the user is subscribed to it and the
+    /// color is a valid hex color that differs from the current one.
+    SetChannelColor {
+        channel_id: ChannelId,
+        color: String,
+    },
     /// The Topic name typed for the Channel's [`DraftKey::NewTopic`] Draft.
     SetNewTopicName {
         channel_id: ChannelId,
@@ -290,6 +296,9 @@ impl fmt::Debug for UiAction {
             Self::UnsubscribeChannel(id) => f.debug_tuple("UnsubscribeChannel").field(id).finish(),
             Self::SetChannelMuted { channel_id, muted } => {
                 dbg_struct_arm!(f, SetChannelMuted, exhaustive, channel_id, muted)
+            }
+            Self::SetChannelColor { channel_id, color } => {
+                dbg_struct_arm!(f, SetChannelColor, exhaustive, channel_id, color)
             }
             Self::SetNewTopicName { channel_id, topic } => {
                 dbg_struct_arm!(f, SetNewTopicName, exhaustive, channel_id, topic)
@@ -1623,6 +1632,25 @@ fn reduce_response(
                 }
             }
         }
+        AccountResponse::ChannelColorUpdated {
+            channel_id,
+            previous_color,
+            result,
+        } => {
+            if let Some(acct) = state.account_mut(&account) {
+                if let Some(color) = crate::pending::finish_in(
+                    &mut acct.channel_color_writes,
+                    &channel_id,
+                    previous_color,
+                    result.is_ok(),
+                ) {
+                    set_channel_color(acct, channel_id, color, fx);
+                }
+                if let Err(e) = result {
+                    acct.write_error = Some(WriteError::Other(e));
+                }
+            }
+        }
         AccountResponse::ReminderCreated { deliver_at, result } => {
             if let Some(acct) = state.account_mut(&account) {
                 match result {
@@ -2731,6 +2759,7 @@ fn stream_event(acct: &mut AccountState, raw: &RawEvent, fx: &mut Vec<Effect>) {
                 acct.topics_errors.remove(&id);
                 acct.archived_channels.remove(&id);
                 acct.channel_mute_writes.remove(&id);
+                acct.channel_color_writes.remove(&id);
                 acct.unread.remove_channel(id);
                 acct.unread.set_channel_archived(id, false);
                 if acct.channels.remove(&id).is_some() {
@@ -3197,6 +3226,7 @@ fn subscribe(acct: &mut AccountState, subs: Vec<SubscriptionDto>, fx: &mut Vec<E
     for s in subs {
         let id = ChannelId(s.stream_id);
         acct.channel_mute_writes.remove(&id);
+        acct.channel_color_writes.remove(&id);
         acct.unread.set_channel_muted(id, s.is_muted);
         acct.put_channel(&s, true, s.is_muted);
         fx.extend(fetch_topics(acct, id));
@@ -3226,6 +3256,22 @@ fn set_channel_muted(acct: &mut AccountState, id: ChannelId, muted: bool, fx: &m
     }
 }
 
+/// Updates a known Channel's color and saves the change.
+fn set_channel_color(
+    acct: &mut AccountState,
+    id: ChannelId,
+    color: Option<String>,
+    fx: &mut Vec<Effect>,
+) {
+    let Some(channel) = acct.channels.get_mut(&id) else {
+        return;
+    };
+    let changed = std::mem::replace(&mut channel.color, color.clone()) != color;
+    if changed {
+        persist_channel(acct, id, fx);
+    }
+}
+
 fn update_subscription(
     acct: &mut AccountState,
     id: ChannelId,
@@ -3239,16 +3285,17 @@ fn update_subscription(
         set_channel_muted(acct, id, flag == (property == "is_muted"), fx);
         return;
     }
+    if let ("color", Some(color)) = (property, value.text.as_deref()) {
+        acct.channel_color_writes.remove(&id);
+        set_channel_color(acct, id, Some(color.to_owned()), fx);
+        return;
+    }
     let Some(ch) = acct.channels.get_mut(&id) else {
         return;
     };
     let changed = match (property, value.flag, value.text) {
         ("pin_to_top", Some(pinned), _) if ch.subscribed => {
             std::mem::replace(&mut ch.pinned, pinned) != pinned
-        }
-        ("color", _, Some(color)) => {
-            let color = Some(color);
-            std::mem::replace(&mut ch.color, color.clone()) != color
         }
         ("name", _, Some(name)) => std::mem::replace(&mut ch.name, name.clone()) != name,
         _ => false,
@@ -4291,6 +4338,37 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
                     channel_id,
                     muted,
                     previous_muted,
+                },
+            });
+        }
+        UiAction::SetChannelColor { channel_id, color } => {
+            let Some(color) = crate::normalize_hex_color(&color) else {
+                return;
+            };
+            let Some(channel) = acct.channels.get(&channel_id).filter(|c| c.subscribed) else {
+                return;
+            };
+            if channel
+                .color
+                .as_deref()
+                .and_then(crate::normalize_hex_color)
+                .as_deref()
+                == Some(color.as_str())
+            {
+                return;
+            }
+            let previous_color = channel.color.clone();
+            acct.channel_color_writes
+                .entry(channel_id)
+                .or_default()
+                .begin(previous_color.clone());
+            set_channel_color(acct, channel_id, Some(color.clone()), fx);
+            fx.push(Effect::Request {
+                account: acct.id.clone(),
+                request: AccountRequest::SetChannelColor {
+                    channel_id,
+                    color,
+                    previous_color,
                 },
             });
         }

@@ -177,6 +177,38 @@ fn mix_color(a: Color, b: Color, t: f32) -> Color {
     }
 }
 
+pub(crate) fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let (la, lb) = (a.luminance() + 0.05, b.luminance() + 0.05);
+    la.max(lb) / la.min(lb)
+}
+
+/// Adjusts a Channel's color so it remains legible (WCAG 2.2 AA, >= 4.5:1) when used as text on
+/// the sidebar's resting, hover, and active surfaces.
+pub(crate) fn legible_channel_color(color: Color, p: &Palette) -> Color {
+    const MIN_CONTRAST: f32 = 4.5;
+    let surfaces = [p.sidebar, p.raised, p.active_row];
+    let min_contrast = |c: Color| {
+        surfaces
+            .iter()
+            .map(|&bg| contrast_ratio(c, bg))
+            .fold(f32::INFINITY, f32::min)
+    };
+    if min_contrast(color) >= MIN_CONTRAST {
+        return color;
+    }
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        if min_contrast(mix_color(color, p.text, mid)) >= MIN_CONTRAST {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    mix_color(color, p.text, hi)
+}
+
 /// Whether `prefs` resolves to dark mode given the OS `system_dark` polarity.
 pub(crate) fn is_dark(prefs: &UserPreferences, system_dark: bool) -> bool {
     match prefs.theme_mode {
@@ -1174,6 +1206,43 @@ mod tests {
         assert!(
             failing.is_empty(),
             "below 4.5:1 over procedural Mesh peak: {failing:#?}"
+        );
+    }
+
+    #[test]
+    fn legible_channel_color_meets_wcag_aa_across_all_presets() {
+        let mut failing: Vec<String> = Vec::new();
+        let samples = crate::channel_list::CHANNEL_COLOR_PALETTE
+            .iter()
+            .copied()
+            .chain(["#000000", "#ffffff", "#222222", "#eeeeee"]);
+        for preset in ThemePreset::ALL {
+            for dark_mode in [true, false] {
+                let p = palette(preset, dark_mode);
+                for hex in samples.clone() {
+                    let Some(raw) = crate::view::parse_hex_color(hex) else {
+                        failing.push(format!("unparseable hex {hex}"));
+                        continue;
+                    };
+                    let adjusted = legible_channel_color(raw, &p);
+                    for (surface_name, bg) in [
+                        ("sidebar", p.sidebar),
+                        ("raised", p.raised),
+                        ("active_row", p.active_row),
+                    ] {
+                        let ratio = contrast(adjusted, bg);
+                        if ratio < 4.49 {
+                            failing.push(format!(
+                                "{preset:?} dark={dark_mode} {hex} on {surface_name}: {ratio:.2}:1"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            failing.is_empty(),
+            "low contrast channel colors: {failing:#?}"
         );
     }
 }

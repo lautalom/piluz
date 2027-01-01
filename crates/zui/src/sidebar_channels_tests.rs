@@ -355,6 +355,7 @@ fn the_arrows_reach_filter_topics() {
         "new-topic",
         "filter-topics",
         "mark-read",
+        "customize-channel",
         "toggle-channel-mute",
     ];
     for row in rows.iter().chain(&rows[..1]) {
@@ -858,4 +859,113 @@ fn a_long_muted_section_folds_from_its_end() {
     click(&mut rt, "channel-21/show-all-topics");
     click(&mut rt, "hide-muted-channels");
     assert!(!has(&rt, "channel-21") && !has(&rt, "hide-muted-channels"));
+}
+
+#[test]
+fn channel_customize_popover_changes_color_and_emoji_and_clears() {
+    let app = demo_channels_app_state();
+    let account_id = app.accounts[0].id.clone();
+    let mut rt = sized(view_of(&app), TALL);
+
+    // Initially, general shows its color dot and no custom emoji.
+    assert!(has(&rt, "channel-3/header/open/color"));
+    assert!(!has(&rt, "channel-3/header/open/channel-emoji"));
+
+    // Open Channel menu -> Customize channel.
+    click(&mut rt, "channel-actions-3");
+    click(&mut rt, "channel-menu/customize-channel");
+    assert_eq!(
+        rt.state.channel_customize(),
+        Some(crate::ChannelCustomizeState {
+            channel_id: GENERAL,
+            emoji_category: 0,
+        })
+    );
+    assert_audit_clean(&rt, "channel customize popover");
+
+    // Pick a color swatch -> emits UiAction::SetChannelColor.
+    click(&mut rt, "channel-color-5");
+    let actions = crate::intent::test_support::ui_actions(&rt.state);
+    assert!(
+        actions.contains(&zmodel::UiAction::SetChannelColor {
+            channel_id: GENERAL,
+            color: crate::channel_list::CHANNEL_COLOR_PALETTE[5].to_owned(),
+        }),
+        "{actions:?}"
+    );
+
+    // Switch to the Work emoji category (index 2) and pick an emoji (index 4 = 🚀).
+    click(&mut rt, "channel-emoji-cat-2");
+    assert_eq!(
+        rt.state.channel_customize().map(|c| c.emoji_category),
+        Some(2)
+    );
+    click(&mut rt, "channel-emoji-4");
+    assert_eq!(
+        rt.state.shared.prefs.channel_emoji(&account_id, GENERAL),
+        Some("🚀")
+    );
+    // Sidebar now renders the representative emoji in place of the color dot.
+    assert!(has(&rt, "channel-3/header/open/channel-emoji"));
+    assert!(!has(&rt, "channel-3/header/open/color"));
+    assert!(has(&rt, "channel-emoji-clear"));
+
+    // Clear the emoji -> dot returns and Clear button disappears.
+    click(&mut rt, "channel-emoji-clear");
+    assert_eq!(
+        rt.state.shared.prefs.channel_emoji(&account_id, GENERAL),
+        None
+    );
+    assert!(!has(&rt, "channel-3/header/open/channel-emoji"));
+    assert!(has(&rt, "channel-3/header/open/color"));
+    assert!(!has(&rt, "channel-emoji-clear"));
+
+    // Escape closes the popover and returns focus to the Channel's menu button.
+    press(&mut rt, Key::Escape);
+    settle(&mut rt);
+    assert_eq!(rt.state.channel_customize(), None);
+    assert!(
+        focused(&rt).ends_with("channel-actions-3"),
+        "{}",
+        focused(&rt)
+    );
+}
+
+#[test]
+fn channel_indicator_style_switches_between_dot_and_colored_name_with_emoji() {
+    let app = demo_channels_app_state();
+    let account_id = app.accounts[0].id.clone();
+    let mut rt = sized(view_of(&app), TALL);
+
+    // Default style is Dot.
+    assert_eq!(
+        rt.state.shared.prefs.channel_indicator_style,
+        crate::ChannelIndicatorStyle::Dot
+    );
+    assert!(has(&rt, "channel-3/header/open/color"));
+
+    // Open Settings -> Appearance and select Colored channel name.
+    rt.state
+        .open_settings_at(crate::settings::SettingsSection::Appearance);
+    settle(&mut rt);
+    click(&mut rt, "channel-indicator-colored-name");
+    assert_eq!(
+        rt.state.shared.prefs.channel_indicator_style,
+        crate::ChannelIndicatorStyle::ColoredName
+    );
+    rt.state.close_settings();
+    settle(&mut rt);
+
+    // Dot is gone in ColoredName mode.
+    assert!(!has(&rt, "channel-3/header/open/color"));
+    assert!(!has(&rt, "channel-3/header/open/channel-emoji"));
+    assert_audit_clean(&rt, "colored channel name mode");
+
+    // Adding a custom emoji still shows the emoji alongside the colored name.
+    rt.state
+        .set_channel_emoji(account_id, GENERAL, Some("🏠".to_owned()));
+    settle(&mut rt);
+    assert!(has(&rt, "channel-3/header/open/channel-emoji"));
+    assert!(!has(&rt, "channel-3/header/open/color"));
+    assert_audit_clean(&rt, "colored channel name mode with emoji");
 }

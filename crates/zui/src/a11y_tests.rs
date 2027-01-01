@@ -415,6 +415,19 @@ fn channel_menu_open() -> PiluzViewState {
     v
 }
 
+fn channel_customize_open() -> PiluzViewState {
+    let mut v = PiluzViewState::demo_daily_driver();
+    if let Some(id) = v.sidebar.channels.first().map(|c| c.id) {
+        v.open_overlay(crate::ActiveOverlay::ChannelCustomize(
+            crate::ChannelCustomizeState {
+                channel_id: id,
+                emoji_category: 0,
+            },
+        ));
+    }
+    v
+}
+
 fn message_menu_open() -> PiluzViewState {
     let mut v = PiluzViewState::demo_daily_driver();
     v.reminders_supported = true;
@@ -470,6 +483,10 @@ fn daily_driver_views_pass_the_audit() {
     );
 
     assert_clean("demo_daily_driver channel menu", channel_menu_open());
+    assert_clean(
+        "demo_daily_driver channel customize",
+        channel_customize_open(),
+    );
     assert_clean("demo_daily_driver message menu", message_menu_open());
     assert_clean("Settings update frequency menu", frequency_menu_open());
 

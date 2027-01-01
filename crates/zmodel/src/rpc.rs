@@ -164,6 +164,12 @@ pub enum AccountRequest {
         muted: bool,
         previous_muted: bool,
     },
+    /// `POST /users/me/subscriptions/properties`.
+    SetChannelColor {
+        channel_id: ChannelId,
+        color: String,
+        previous_color: Option<String>,
+    },
     /// `POST /submessage` for a poll or todo widget.
     PostSubmessage {
         message_id: MessageId,
@@ -339,6 +345,15 @@ impl AccountRequest {
             } => AccountResponse::ChannelMuteUpdated {
                 channel_id: *channel_id,
                 previous_muted: *previous_muted,
+                result: Err(error),
+            },
+            Self::SetChannelColor {
+                channel_id,
+                previous_color,
+                ..
+            } => AccountResponse::ChannelColorUpdated {
+                channel_id: *channel_id,
+                previous_color: previous_color.clone(),
                 result: Err(error),
             },
             Self::PostSubmessage { message_id, .. } => AccountResponse::SubmessagePosted {
@@ -561,6 +576,16 @@ impl fmt::Debug for AccountRequest {
                 .field("muted", muted)
                 .field("previous_muted", previous_muted)
                 .finish(),
+            Self::SetChannelColor {
+                channel_id,
+                color,
+                previous_color,
+            } => f
+                .debug_struct("SetChannelColor")
+                .field("channel_id", channel_id)
+                .field("color", color)
+                .field("previous_color", previous_color)
+                .finish(),
             Self::PostSubmessage {
                 message_id,
                 msg_type,
@@ -720,6 +745,11 @@ pub enum AccountResponse {
     ChannelMuteUpdated {
         channel_id: ChannelId,
         previous_muted: bool,
+        result: Result<(), String>,
+    },
+    ChannelColorUpdated {
+        channel_id: ChannelId,
+        previous_color: Option<String>,
         result: Result<(), String>,
     },
     SubmessagePosted {
@@ -935,6 +965,16 @@ impl fmt::Debug for AccountResponse {
                 .debug_struct("ChannelMuteUpdated")
                 .field("channel_id", channel_id)
                 .field("previous_muted", previous_muted)
+                .field("result", result)
+                .finish(),
+            Self::ChannelColorUpdated {
+                channel_id,
+                previous_color,
+                result,
+            } => f
+                .debug_struct("ChannelColorUpdated")
+                .field("channel_id", channel_id)
+                .field("previous_color", previous_color)
                 .field("result", result)
                 .finish(),
             Self::SubmessagePosted { message_id, result } => f

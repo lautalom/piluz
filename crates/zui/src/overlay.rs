@@ -36,11 +36,19 @@ pub struct DmMenuState {
     pub confirming_delete: Option<zmodel::MessageId>,
 }
 
+/// State of the Channel customization popover (color + representative emoji).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelCustomizeState {
+    pub channel_id: ChannelId,
+    pub emoji_category: usize,
+}
+
 /// Mutually exclusive window-level overlay shown above the main panes.
 #[derive(Debug, Clone)]
 pub enum ActiveOverlay {
     OrgSwitcher,
     ChannelMenu(ChannelId),
+    ChannelCustomize(ChannelCustomizeState),
     DmMenu(DmMenuState),
     MessageMenu(MessageMenuState),
     ScheduleMenu,
@@ -81,6 +89,7 @@ impl ActiveOverlay {
         matches!(
             self,
             Self::ChannelMenu(_)
+                | Self::ChannelCustomize(_)
                 | Self::DmMenu(_)
                 | Self::MessageMenu(_)
                 | Self::ScheduleMenu
@@ -224,6 +233,20 @@ impl PiluzViewState {
     pub fn channel_menu(&self) -> Option<ChannelId> {
         match self.overlay {
             Some(ActiveOverlay::ChannelMenu(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn channel_customize(&self) -> Option<ChannelCustomizeState> {
+        match self.overlay {
+            Some(ActiveOverlay::ChannelCustomize(state)) => Some(state),
+            _ => None,
+        }
+    }
+
+    pub fn channel_customize_mut(&mut self) -> Option<&mut ChannelCustomizeState> {
+        match &mut self.overlay {
+            Some(ActiveOverlay::ChannelCustomize(state)) => Some(state),
             _ => None,
         }
     }

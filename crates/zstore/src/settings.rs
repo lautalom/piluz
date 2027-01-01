@@ -1,13 +1,14 @@
 //! Settings of the app as a whole, `<data_dir>/settings.json`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zmodel::{AccountId, ActiveView, ChannelId, ConversationKey, MessageId};
 pub use zmodel::{
-    BackgroundStrength, BackgroundStyle, ThemeMode, ThemePreset, UpdateFrequency, UpdateMode,
-    UserPreferences,
+    BackgroundStrength, BackgroundStyle, ChannelIndicatorStyle, ThemeMode, ThemePreset,
+    UpdateFrequency, UpdateMode, UserPreferences,
 };
 
 use crate::{StoreError, private};
@@ -174,6 +175,18 @@ struct RawAppSettings {
         deserialize_with = "or_default",
         skip_serializing_if = "is_default"
     )]
+    channel_indicator_style: ChannelIndicatorStyle,
+    #[serde(
+        default,
+        deserialize_with = "channel_emojis_or_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    channel_emojis: BTreeMap<String, String>,
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "is_default"
+    )]
     compact_topics: bool,
     #[serde(
         default,
@@ -220,6 +233,8 @@ impl Serialize for AppSettings {
             theme_preset: self.prefs.theme_preset,
             background: self.prefs.background,
             background_strength: self.prefs.background_strength,
+            channel_indicator_style: self.prefs.channel_indicator_style,
+            channel_emojis: self.prefs.channel_emojis.clone(),
             compact_topics: self.prefs.compact_topics,
             compact_topic_name_width: self.prefs.compact_topic_name_width,
             update_mode: self.prefs.update_mode,
@@ -249,6 +264,8 @@ impl<'de> Deserialize<'de> for AppSettings {
                 theme_preset: raw.theme_preset,
                 background: raw.background,
                 background_strength: raw.background_strength,
+                channel_indicator_style: raw.channel_indicator_style,
+                channel_emojis: raw.channel_emojis,
                 compact_topics: raw.compact_topics,
                 compact_topic_name_width: raw.compact_topic_name_width,
                 update_mode: raw.update_mode,
@@ -301,6 +318,40 @@ fn download_dir_or_default<'de, D: Deserializer<'de>>(json: D) -> Result<Option<
 
 fn edit_enter_adds_line_or_default<'de, D: Deserializer<'de>>(json: D) -> Result<bool, D::Error> {
     valid_or_default("edit_enter_adds_line", "false", json).map(Option::unwrap_or_default)
+}
+
+fn channel_emojis_or_default<'de, D: Deserializer<'de>>(
+    json: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    let value = serde_json::Value::deserialize(json)?;
+    let Some(map) = value.as_object() else {
+        tracing::warn!(
+            setting = "channel_emojis",
+            %value,
+            used = "empty",
+            "a saved setting is not valid"
+        );
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    for (key, val) in map {
+        let valid_key = !key.is_empty() && !key.chars().any(char::is_control);
+        let normalized = val
+            .as_str()
+            .and_then(|s| UserPreferences::normalized_channel_emoji(Some(s.to_owned())));
+        match (valid_key, normalized) {
+            (true, Some(emoji)) => {
+                out.insert(key.clone(), emoji);
+            }
+            _ => {
+                tracing::warn!(
+                    setting = "channel_emojis",
+                    "ignoring an invalid saved channel emoji entry"
+                );
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn valid_or_default<'de, D: Deserializer<'de>, T: DeserializeOwned>(
@@ -407,6 +458,8 @@ mod tests {
                     theme_preset: ThemePreset::Grove,
                     background: BackgroundStyle::Mesh,
                     background_strength: BackgroundStrength::Vivid,
+                    channel_indicator_style: ChannelIndicatorStyle::ColoredName,
+                    channel_emojis: BTreeMap::from([("acct-1:7".to_owned(), "🚀".to_owned())]),
                     compact_topics: true,
                     compact_topic_name_width: Some(260),
                     update_mode: UpdateMode::Manual,
@@ -857,6 +910,60 @@ mod tests {
         fs::write(data_dir.join(private::ACCOUNTS_FILE), "{}")?;
         AppSettings::load(&data_dir)?;
         assert_eq!(mode(&data_dir)?, 0o700);
+        Ok(())
+    }
+
+    #[test]
+    fn channel_customization_settings_are_rollback_safe() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let defaults = AppSettings::default();
+        let default_json = serde_json::to_string(&defaults)?;
+        assert!(!default_json.contains("channel_indicator_style"));
+        assert!(!default_json.contains("channel_emojis"));
+
+        let mut custom = AppSettings::default();
+        custom.prefs.channel_indicator_style = ChannelIndicatorStyle::ColoredName;
+        custom.prefs.set_channel_emoji(
+            &AccountId("acct-1".to_owned()),
+            ChannelId(7),
+            Some("🏠".to_owned()),
+        );
+        let encoded = serde_json::to_string(&custom)?;
+        assert!(encoded.contains("\"channel_indicator_style\":\"colored_name\""));
+        assert!(encoded.contains("\"acct-1:7\":\"🏠\""));
+
+        // Older release ignores the new keys.
+        let old: Settings031 = serde_json::from_str(&encoded)?;
+        assert_eq!(old, Settings031::default());
+
+        // Unknown indicator style and malformed emoji entries fall back cleanly without dropping
+        // other settings.
+        let corrupted = r#"{
+            "notifications_muted": true,
+            "channel_indicator_style": "glowing_border",
+            "channel_emojis": {
+                "acct-1:7": "🚀",
+                "acct-1:8": "   ",
+                "acct-1:9": 123,
+                "": "🏠",
+                "acct-1:10": "bad\nemoji"
+            }
+        }"#;
+        let loaded: AppSettings = serde_json::from_str(corrupted)?;
+        assert!(loaded.prefs.notifications_muted);
+        assert_eq!(
+            loaded.prefs.channel_indicator_style,
+            ChannelIndicatorStyle::Dot
+        );
+        assert_eq!(
+            loaded.prefs.channel_emojis,
+            BTreeMap::from([("acct-1:7".to_owned(), "🚀".to_owned())])
+        );
+
+        let wrong_type: AppSettings =
+            serde_json::from_str(r#"{"notifications_muted": true, "channel_emojis": ["🚀"]}"#)?;
+        assert!(wrong_type.prefs.notifications_muted);
+        assert!(wrong_type.prefs.channel_emojis.is_empty());
         Ok(())
     }
 }

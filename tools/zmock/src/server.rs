@@ -462,6 +462,25 @@ impl State {
         true
     }
 
+    /// Changes a Channel's color and broadcasts the `subscription` update event. Returns false
+    /// when the mock user is not subscribed.
+    fn set_channel_color(&mut self, id: u64, color: &str) -> bool {
+        let mut subscribed = self.channels.subscribed.iter_mut();
+        let Some(channel) = subscribed.find(|c| channel_id(c) == id) else {
+            return false;
+        };
+        channel["color"] = json!(color);
+        self.channels.changed = true;
+        self.broadcast(&json!({
+            "type": "subscription",
+            "op": "update",
+            "stream_id": id,
+            "property": "color",
+            "value": color,
+        }));
+        true
+    }
+
     /// Adds the configured logo to a `POST /register` body.
     fn add_realm_icon(&self, register: &mut serde_json::Map<String, Value>) {
         for (key, value) in [
@@ -2359,13 +2378,28 @@ impl Shared {
         ok_json(json!({"removed": removed, "not_removed": not_removed}))
     }
 
-    /// `POST /users/me/subscriptions/properties`, for `is_muted` only.
+    /// `POST /users/me/subscriptions/properties`, for `is_muted` and `color`.
     fn subscription_properties(&self, req: &Request) -> Response {
+        enum PropertyChange {
+            Muted(bool),
+            Color(String),
+        }
         let entries = json_list(req, "subscription_data");
         let changes = entries.iter().flatten().map(|e| {
-            let is_muted = e.get("property")?.as_str()? == "is_muted";
-            let change = (e.get("stream_id")?.as_u64()?, e.get("value")?.as_bool()?);
-            is_muted.then_some(change)
+            let id = e.get("stream_id")?.as_u64()?;
+            let change = match e.get("property")?.as_str()? {
+                "is_muted" => PropertyChange::Muted(e.get("value")?.as_bool()?),
+                "color" => {
+                    let color = e.get("value")?.as_str()?;
+                    let hex = color.strip_prefix('#')?;
+                    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    PropertyChange::Color(color.to_ascii_lowercase())
+                }
+                _ => return None,
+            };
+            Some((id, change))
         });
         let Some(changes) = changes
             .collect::<Option<Vec<_>>>()
@@ -2380,8 +2414,15 @@ impl Shared {
                 return error_json(400, "BAD_REQUEST", &msg);
             }
         }
-        for (id, muted) in changes {
-            st.set_channel_muted(id, muted);
+        for (id, change) in changes {
+            match change {
+                PropertyChange::Muted(muted) => {
+                    st.set_channel_muted(id, muted);
+                }
+                PropertyChange::Color(color) => {
+                    st.set_channel_color(id, &color);
+                }
+            }
         }
         drop(st);
         self.notify();

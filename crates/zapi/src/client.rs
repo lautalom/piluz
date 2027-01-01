@@ -691,6 +691,18 @@ impl ZulipClient {
         .await
     }
 
+    /// `POST /users/me/subscriptions/properties`: changes the `#rrggbb` color of a Channel the
+    /// user is subscribed to.
+    pub async fn set_channel_color(&self, channel_id: u64, color: &str) -> Result<(), ApiError> {
+        let data = json!([{"stream_id": channel_id, "property": "color", "value": color}]);
+        let form = [("subscription_data", data.to_string())];
+        self.send_ok(
+            self.authed(Method::POST, "users/me/subscriptions/properties")?
+                .form(&form),
+        )
+        .await
+    }
+
     /// `POST /submessage` for poll and todo widgets. `content` is a JSON string.
     pub async fn post_submessage(
         &self,
@@ -1678,5 +1690,53 @@ mod tests {
                 ("scheduled_delivery_timestamp", "1900000000".to_owned()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn set_channel_color_posts_subscription_property() -> Result<(), Box<dyn Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return String::new();
+            };
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp_body = r#"{"result":"success","msg":""}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            req
+        });
+        let realm: Url = format!("http://{addr}/").parse()?;
+        let client = ZulipClient::new(Credentials {
+            realm_url: realm,
+            username: "bot@example.com".to_owned(),
+            api_key: SecretString::new("secret".to_owned()),
+        })?;
+        client.set_channel_color(42, "#4f8de4").await?;
+        let raw_request = server.await?;
+        assert!(
+            raw_request.starts_with("POST /api/v1/users/me/subscriptions/properties "),
+            "{raw_request}"
+        );
+        let body = raw_request.split("\r\n\r\n").nth(1).unwrap_or("");
+        let decoded: Vec<(String, String)> = url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].0, "subscription_data");
+        let parsed: serde_json::Value = serde_json::from_str(&decoded[0].1)?;
+        assert_eq!(
+            parsed,
+            json!([{"stream_id": 42, "property": "color", "value": "#4f8de4"}])
+        );
+        Ok(())
     }
 }

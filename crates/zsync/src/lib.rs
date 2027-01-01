@@ -1413,6 +1413,21 @@ async fn run_write(
                     result,
                 })
             }
+            AccountRequest::SetChannelColor {
+                channel_id,
+                color,
+                previous_color,
+            } => {
+                let result = client
+                    .set_channel_color(channel_id.0, &color)
+                    .await
+                    .map_err(write_err);
+                SyncSignal::Response(AccountResponse::ChannelColorUpdated {
+                    channel_id,
+                    previous_color,
+                    result,
+                })
+            }
             AccountRequest::PostSubmessage {
                 message_id,
                 msg_type,
@@ -1629,7 +1644,8 @@ impl Loop {
                 AccountRequest::UpdateUserTopic { .. }
                 | AccountRequest::SubscribeChannel { .. }
                 | AccountRequest::UnsubscribeChannel { .. }
-                | AccountRequest::SetChannelMuted { .. } => &mut self.channel_writes,
+                | AccountRequest::SetChannelMuted { .. }
+                | AccountRequest::SetChannelColor { .. } => &mut self.channel_writes,
                 _ => &mut self.writes,
             },
         };

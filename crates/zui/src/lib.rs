@@ -133,15 +133,18 @@ pub use media::{
     MEDIA_BYTE_CAP, MEDIA_DIMENSIONS_CAP, MediaPlaceholder, MediaSlot, ViewMediaStore,
 };
 pub use message_menu::MessageMenuState;
-pub use overlay::{ActiveOverlay, ImageViewerState, SettingsMenu, SettingsOverlay};
+pub use overlay::{
+    ActiveOverlay, ChannelCustomizeState, ImageViewerState, SettingsMenu, SettingsOverlay,
+};
 pub use profile::ProfileView;
 pub use rune_i18n::TimeZone;
 pub use rune_kit::math::Client as MathClient;
 pub use settings::{SettingsChange, offers_language};
 pub use state::{
-    BackgroundError, BackgroundStrength, BackgroundStyle, CachedOrgs, ChannelRow,
-    ChannelTopicFilterState, ChannelTopicRow, ConversationView, DM_INBOX_PAGE, DM_INBOX_PEOPLE_CAP,
-    DM_INBOX_PREVIEW, DM_INBOX_RECENT_AVATAR_CAP, DmRow, DownloadNotice, DraftRow,
+    BackgroundError, BackgroundStrength, BackgroundStyle, CachedOrgs, ChannelIndicatorStyle,
+    ChannelRow, ChannelTopicFilterState, ChannelTopicRow, ConversationView, DM_INBOX_PAGE,
+    DM_INBOX_PEOPLE_CAP, DM_INBOX_PREVIEW, DM_INBOX_RECENT_AVATAR_CAP, DmRow, DownloadNotice,
+    DraftRow,
     FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN, HasViewState, HitOrigin, LoginFormState,
     LoginSubmission, MESSAGE_LIST, MessageRow, OrgRailItem, OutboxRow, OutboxStatus,
     PendingSsoCheck, PendingSsoStart, PersonRow, PiluzViewState, ReactionPill, ReadingPlace,

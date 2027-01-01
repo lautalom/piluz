@@ -1285,6 +1285,9 @@ pub struct AccountState {
     /// Channel mute changes the server has not confirmed yet. The value is whether the Channel
     /// was muted.
     pub(crate) channel_mute_writes: BTreeMap<ChannelId, PendingWrites<bool>>,
+    /// Channel color changes the server has not confirmed yet. The value is the Channel's previous
+    /// color.
+    pub(crate) channel_color_writes: BTreeMap<ChannelId, PendingWrites<Option<String>>>,
     /// Mark messages read as they are shown. Persisted per Account.
     pub auto_mark_read: bool,
     /// Local-only pin, archive, and mute flags for Direct Message conversations. Persisted per Account.
@@ -1430,6 +1433,7 @@ impl fmt::Debug for AccountState {
             star_writes,
             policy_writes,
             channel_mute_writes,
+            channel_color_writes,
             auto_mark_read,
             dm_inbox_flags,
             drafts,
@@ -1517,6 +1521,7 @@ impl AccountState {
             star_writes: BTreeMap::new(),
             policy_writes: BTreeMap::new(),
             channel_mute_writes: BTreeMap::new(),
+            channel_color_writes: BTreeMap::new(),
             auto_mark_read: true,
             dm_inbox_flags: DmInboxFlags::default(),
             drafts: BTreeMap::new(),
@@ -1923,6 +1928,7 @@ impl AccountState {
         self.star_writes.clear();
         self.policy_writes.clear();
         self.channel_mute_writes.clear();
+        self.channel_color_writes.clear();
         if let Some(starred) = &reg.starred_messages {
             self.starred_ids = starred.iter().copied().map(MessageId).collect();
         }
