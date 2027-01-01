@@ -144,6 +144,10 @@ impl McpSetupClient {
 
     /// Copyable command or configuration snippet using the running binary's path.
     pub fn snippet(self, binary_path: &str) -> String {
+        self.snippet_for(binary_path, cfg!(target_os = "windows"))
+    }
+
+    pub(crate) fn snippet_for(self, binary_path: &str, windows: bool) -> String {
         let bin = if binary_path.trim().is_empty() {
             "piluz"
         } else {
@@ -154,7 +158,7 @@ impl McpSetupClient {
             Self::ClaudeCode => {
                 format!(
                     "claude mcp add --scope user piluz -- {} --mcp",
-                    shell_arg(bin)
+                    shell_arg_for(bin, windows)
                 )
             }
             Self::Codex => {
@@ -166,7 +170,14 @@ impl McpSetupClient {
             Self::Antigravity => format!(
                 "{{\n  \"mcpServers\": {{\n    \"piluz\": {{\n      \"command\": {json_bin},\n      \"args\": [\"--mcp\"]\n    }}\n  }}\n}}"
             ),
-            Self::Other => format!("{} --mcp", shell_arg(bin)),
+            Self::Other => {
+                let arg = if windows {
+                    windows_double_quote_arg(bin)
+                } else {
+                    shell_arg_for(bin, false)
+                };
+                format!("{arg} --mcp")
+            }
         }
     }
 }
@@ -195,17 +206,24 @@ pub(crate) fn default_mcp_binary_path() -> String {
     }
 }
 
-fn shell_arg(raw: &str) -> String {
-    shell_arg_for(raw, cfg!(target_os = "windows"))
-}
-
-pub(crate) fn shell_arg_for(raw: &str, windows: bool) -> String {
-    let safe = !raw.is_empty()
+fn is_safe_unquoted_arg(raw: &str) -> bool {
+    !raw.is_empty()
         && raw.chars().all(|c| {
             c.is_ascii_alphanumeric()
                 || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '@' | ',' | '=')
-        });
-    if safe {
+        })
+}
+
+fn windows_double_quote_arg(raw: &str) -> String {
+    if is_safe_unquoted_arg(raw) {
+        raw.to_owned()
+    } else {
+        format!("\"{}\"", raw.replace('"', "\\\""))
+    }
+}
+
+pub(crate) fn shell_arg_for(raw: &str, windows: bool) -> String {
+    if is_safe_unquoted_arg(raw) {
         return raw.to_owned();
     }
     if windows {

@@ -285,7 +285,8 @@ fn shell_arg_quotes_special_characters_for_unix_and_windows() {
         "'/tmp/$HOME/piluz'"
     );
 
-    // Windows uses PowerShell single-quoting (`'` doubled; backslash and `$` stay literal).
+    // Windows: Claude Code uses PowerShell single-quoting (`'` doubled); Other uses double
+    // quotes so cmd.exe and MCP stdio configs parse the command without PowerShell syntax.
     assert_eq!(
         shell_arg_for(r"C:\Users\alice\piluz.exe", true),
         r"'C:\Users\alice\piluz.exe'"
@@ -294,19 +295,25 @@ fn shell_arg_quotes_special_characters_for_unix_and_windows() {
         shell_arg_for(r"C:\a'b\$env:X\piluz.exe", true),
         r"'C:\a''b\$env:X\piluz.exe'"
     );
+    assert_eq!(
+        McpSetupClient::ClaudeCode.snippet_for(r"C:\Users\alice\piluz.exe", true),
+        r"claude mcp add --scope user piluz -- 'C:\Users\alice\piluz.exe' --mcp"
+    );
+    assert_eq!(
+        McpSetupClient::Other.snippet_for(r"C:\Users\alice\piluz.exe", true),
+        r#""C:\Users\alice\piluz.exe" --mcp"#
+    );
 
     let tricky = "/tmp/my's [1]{a,b}$HOME/piluz";
     let expected_quoted = "'/tmp/my'\\''s [1]{a,b}$HOME/piluz'";
-    if !cfg!(target_os = "windows") {
-        assert_eq!(
-            McpSetupClient::ClaudeCode.snippet(tricky),
-            format!("claude mcp add --scope user piluz -- {expected_quoted} --mcp")
-        );
-        assert_eq!(
-            McpSetupClient::Other.snippet(tricky),
-            format!("{expected_quoted} --mcp")
-        );
-    }
+    assert_eq!(
+        McpSetupClient::ClaudeCode.snippet_for(tricky, false),
+        format!("claude mcp add --scope user piluz -- {expected_quoted} --mcp")
+    );
+    assert_eq!(
+        McpSetupClient::Other.snippet_for(tricky, false),
+        format!("{expected_quoted} --mcp")
+    );
 }
 
 #[test]

@@ -841,11 +841,17 @@ async fn announce_mcp_clients(
 
 fn current_piluz_binary_path() -> String {
     let exe = std::env::current_exe().ok();
-    let appdir = std::env::var_os("APPDIR");
-    let appimage = std::env::var_os("APPIMAGE");
-    resolve_piluz_binary_path(exe.as_deref(), appdir.as_deref(), appimage.as_deref())
+    #[cfg(target_os = "linux")]
+    {
+        let appdir = std::env::var_os("APPDIR");
+        let appimage = std::env::var_os("APPIMAGE");
+        resolve_piluz_binary_path(exe.as_deref(), appdir.as_deref(), appimage.as_deref())
+    }
+    #[cfg(not(target_os = "linux"))]
+    resolve_piluz_binary_path(exe.as_deref(), cfg!(target_os = "macos"))
 }
 
+#[cfg(target_os = "linux")]
 fn resolve_piluz_binary_path(
     exe: Option<&Path>,
     appdir: Option<&std::ffi::OsStr>,
@@ -865,10 +871,23 @@ fn resolve_piluz_binary_path(
             return s.to_owned();
         }
     }
-    exe.and_then(|p| p.to_str())
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| "piluz".to_owned())
+    exe_path_string(exe, false)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resolve_piluz_binary_path(exe: Option<&Path>, macos: bool) -> String {
+    exe_path_string(exe, macos)
+}
+
+fn exe_path_string(exe: Option<&Path>, macos: bool) -> String {
+    let Some(s) = exe.and_then(|p| p.to_str()).filter(|s| !s.is_empty()) else {
+        return "piluz".to_owned();
+    };
+    // Avoid persisting a single-launch Gatekeeper App Translocation path on macOS.
+    if macos && s.contains("/AppTranslocation/") {
+        return "/Applications/Piluz.app/Contents/MacOS/piluz".to_owned();
+    }
+    s.to_owned()
 }
 
 fn project_mcp_clients(records: Vec<zstore::McpClientRecord>) -> Vec<zui::McpClientStatus> {
@@ -4547,6 +4566,7 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn resolves_appimage_binary_path_only_inside_its_appdir() {
         use std::ffi::OsStr;
@@ -4566,6 +4586,19 @@ pub(crate) mod tests {
                 Some(OsStr::new("/home/alice/Applications/Other.AppImage")),
             ),
             "/usr/local/bin/piluz"
+        );
+    }
+
+    #[test]
+    fn avoids_persisting_translocated_macos_path() {
+        assert_eq!(
+            exe_path_string(
+                Some(Path::new(
+                    "/private/var/folders/xx/abc/T/AppTranslocation/1234/d/Piluz.app/Contents/MacOS/piluz"
+                )),
+                true,
+            ),
+            "/Applications/Piluz.app/Contents/MacOS/piluz"
         );
     }
 

@@ -62,7 +62,9 @@ impl McpClientRecord {
 fn is_invisible_or_bidi(c: char) -> bool {
     matches!(
         c,
-        '\u{202a}'..='\u{202e}'
+        '\u{00ad}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'
             | '\u{2066}'..='\u{2069}'
             | '\u{200b}'..='\u{200f}'
             | '\u{061c}'
@@ -432,9 +434,10 @@ mod tests {
             Some("Claude Code".to_owned())
         );
         assert_eq!(
-            sanitize_mcp_field("Agent\u{202e}\u{2066}\u{200b}\u{feff}\u{200f}Name"),
+            sanitize_mcp_field("Agent\u{202e}\u{2066}\u{2060}\u{00ad}\u{200b}\u{feff}\u{200f}Name"),
             Some("AgentName".to_owned())
         );
+        assert_eq!(sanitize_mcp_field("\u{2060}\u{00ad}"), None);
         let long = "a".repeat(200);
         assert_eq!(sanitize_mcp_field(&long).map(|s| s.len()), Some(80));
     }
