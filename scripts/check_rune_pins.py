@@ -6,7 +6,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-PINNED_REV = "f89a243c4c26616d73d5c2773ac441ced71c4ae3"
+PINNED_REV = "f4a5ac0210ff6053784247cb00e2e0fb8a9e2c93"
 RUNE_URL = "github.com/anomalyco/rune"
 ROOT = Path(__file__).resolve().parent.parent
 SKIP_DIRS = {"target", ".git"}
