@@ -309,11 +309,6 @@ mod tests {
         assert!(dbg.contains("has_download_dir: true"), "{dbg}");
         assert!(!dbg.contains("secret-user"), "{dbg}");
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     #[test]
     fn sidebar_section_font_size_clamps_and_normalizes() {
