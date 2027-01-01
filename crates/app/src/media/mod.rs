@@ -324,6 +324,13 @@ impl MediaPipeline {
             .insert(id, AccountMedia::new(cache, realm_url));
     }
 
+    /// Reads cached raw bytes for `url` from `id`'s disk cache, if present.
+    pub(crate) fn cached_bytes(&self, id: &AccountId, url: &str) -> Option<Vec<u8>> {
+        self.accounts
+            .get(id)
+            .and_then(|acct| read_media_cache(&acct.cache, url))
+    }
+
     /// Removes `id` from the pipeline, dropping its non-large pending decodes, deferred decodes,
     /// and retained small images, and returns its disk cache so the caller can remove its files.
     pub(crate) fn detach_account(&mut self, id: &AccountId) -> Option<MediaCache> {

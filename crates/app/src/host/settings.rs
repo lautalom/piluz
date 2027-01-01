@@ -70,8 +70,6 @@ pub(super) fn load(data_dir: &Path) -> AppSettings {
             );
         }
     }
-    settings.prefs.download_dir =
-        UserPreferences::normalized_download_dir(settings.prefs.download_dir.take());
     settings
 }
 
@@ -89,13 +87,21 @@ impl AppHost {
     pub(super) fn apply_settings(&mut self) {
         self.view.shared.default_download_dir = zplatform::default_downloads_dir()
             .ok()
-            .map(|p| p.to_string_lossy().into_owned());
+            .and_then(|p| p.to_str().map(str::to_owned));
+        self.view.shared.download_dir_unavailable = self
+            .settings
+            .prefs
+            .download_dir
+            .as_deref()
+            .is_some_and(|raw| {
+                let p = std::path::Path::new(raw);
+                !p.is_absolute() || !p.is_dir()
+            });
         self.view
             .apply_preferences(&self.settings.prefs, &self.system_languages);
     }
 
     /// Returns the effective download directory, falling back to the OS Downloads folder.
-    #[allow(dead_code)]
     pub(crate) fn download_dir(&self) -> Result<std::path::PathBuf, zplatform::PlatformError> {
         zplatform::resolve_download_dir(self.settings.prefs.download_dir.as_deref())
     }
@@ -465,18 +471,22 @@ mod tests {
         let mut h = host(dir.path());
         let os_default = zplatform::default_downloads_dir()?;
         assert_eq!(h.download_dir()?, os_default);
+        assert!(!h.view.shared.download_dir_unavailable);
 
         change(&mut h, SettingsChange::DownloadDir(Some(custom_str)));
         assert_eq!(h.download_dir()?, custom);
+        assert!(!h.view.shared.download_dir_unavailable);
 
         change(
             &mut h,
             SettingsChange::DownloadDir(Some(dir.path().join("missing").to_string_lossy().into())),
         );
         assert_eq!(h.download_dir()?, os_default);
+        assert!(h.view.shared.download_dir_unavailable);
 
         change(&mut h, SettingsChange::DownloadDir(None));
         assert_eq!(h.download_dir()?, os_default);
+        assert!(!h.view.shared.download_dir_unavailable);
         Ok(())
     }
 }

@@ -283,6 +283,7 @@ impl PiluzViewState {
 
     pub(crate) fn set_download_dir(&mut self, dir: Option<String>) {
         let choice = UserPreferences::normalized_download_dir(dir);
+        self.shared.download_dir_unavailable = false;
         if choice == self.shared.prefs.download_dir {
             return;
         }
@@ -889,8 +890,10 @@ fn choose_download_dir<S: HasViewState>(s: &mut S, tx: &mut Tx) {
     tx.open_folder(options, move |s: &mut S, result, _: &mut Tx| {
         let v = s.view_state_mut();
         v.composer.file_dialog_open = false;
-        if let Ok(Some(path)) = result {
-            v.set_download_dir(Some(path.to_string_lossy().into_owned()));
+        if let Ok(Some(path)) = result
+            && let Some(utf8) = path.to_str()
+        {
+            v.set_download_dir(Some(utf8.to_owned()));
         }
     });
 }
@@ -898,6 +901,7 @@ fn choose_download_dir<S: HasViewState>(s: &mut S, tx: &mut Tx) {
 fn downloads<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
     let custom = v.shared.prefs.download_dir.as_deref();
+    let unavailable = custom.is_some() && v.shared.download_dir_unavailable;
     let shown_path = custom
         .or(v.shared.default_download_dir.as_deref())
         .unwrap_or_else(|| t!(tr, "settings.download_dir_default"));
@@ -909,7 +913,7 @@ fn downloads<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 .key("download-dir-path")
                 .role("status")
                 .font(SMALL)
-                .color(if custom.is_some() {
+                .color(if custom.is_some() && !unavailable {
                     p.text
                 } else {
                     p.text_muted
@@ -918,6 +922,16 @@ fn downloads<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 .px(8.0)
                 .wrap_anywhere(),
         )
+        .children(unavailable.then(|| {
+            text(t!(tr, "settings.download_dir_unavailable"))
+                .key("download-dir-unavailable")
+                .role("status")
+                .font(SMALL)
+                .color(p.danger)
+                .w_full()
+                .px(8.0)
+                .wrap()
+        }))
         .child(
             row()
                 .key("download-dir-actions")

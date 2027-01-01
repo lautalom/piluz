@@ -896,6 +896,25 @@ impl fmt::Debug for ZulipSchemeView {
     }
 }
 
+/// Result of the most recent file download attempt.
+#[derive(Clone, PartialEq, Eq)]
+pub enum DownloadNotice {
+    Saved { file_name: String },
+    Failed,
+}
+
+impl fmt::Debug for DownloadNotice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Saved { file_name } => f
+                .debug_struct("Saved")
+                .field("file_name_len", &file_name.len())
+                .finish(),
+            Self::Failed => f.write_str("Failed"),
+        }
+    }
+}
+
 /// Window-independent state copied from the main window to every secondary Organization window.
 ///
 /// `Debug` omits decoded pixels and `zulip://` status text.
@@ -904,6 +923,10 @@ pub struct SharedWindowState {
     pub prefs: UserPreferences,
     /// Resolved OS default download directory, shown when `prefs.download_dir` is `None`.
     pub default_download_dir: Option<String>,
+    /// Whether `prefs.download_dir` is set but currently missing or not a directory.
+    pub download_dir_unavailable: bool,
+    /// Outcome of the most recent attachment download.
+    pub download_notice: Option<DownloadNotice>,
     /// The resolved catalog locale the views draw in, `"en"` by default.
     pub locale: String,
     /// Decoded Organization logos, kept outside [`MEDIA_BYTE_CAP`] and across inactive Accounts.
@@ -934,6 +957,8 @@ impl Default for SharedWindowState {
         Self {
             prefs: UserPreferences::default(),
             default_download_dir: None,
+            download_dir_unavailable: false,
+            download_notice: None,
             locale: DEFAULT_LOCALE.to_owned(),
             org_icons: BTreeMap::new(),
             custom_background: None,
@@ -959,6 +984,8 @@ impl fmt::Debug for SharedWindowState {
                 "has_default_download_dir",
                 &self.default_download_dir.is_some(),
             )
+            .field("download_dir_unavailable", &self.download_dir_unavailable)
+            .field("download_notice", &self.download_notice)
             .field("locale", &self.locale)
             .field("org_icons", &self.org_icons.len())
             .field("has_custom_background", &self.custom_background.is_some())

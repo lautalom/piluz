@@ -159,7 +159,9 @@ impl BackgroundStrength {
 }
 
 /// Preferences chosen by the user that apply across every Account and window.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// `Debug` prints `has_download_dir` in place of the folder path.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct UserPreferences {
     /// Show no desktop notifications, whatever the Account.
     pub notifications_muted: bool,
@@ -193,6 +195,29 @@ pub struct UserPreferences {
     pub update_frequency: UpdateFrequency,
     /// Custom directory where downloaded files are saved. `None` uses the OS Downloads folder.
     pub download_dir: Option<String>,
+}
+
+impl std::fmt::Debug for UserPreferences {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserPreferences")
+            .field("notifications_muted", &self.notifications_muted)
+            .field("locale", &self.locale)
+            .field("sidebar_width", &self.sidebar_width)
+            .field("dm_list_width", &self.dm_list_width)
+            .field("font_size_percent", &self.font_size_percent)
+            .field("font_family", &self.font_family)
+            .field("edit_enter_adds_line", &self.edit_enter_adds_line)
+            .field("theme_mode", &self.theme_mode)
+            .field("theme_preset", &self.theme_preset)
+            .field("background", &self.background)
+            .field("background_strength", &self.background_strength)
+            .field("compact_topics", &self.compact_topics)
+            .field("compact_topic_name_width", &self.compact_topic_name_width)
+            .field("update_mode", &self.update_mode)
+            .field("update_frequency", &self.update_frequency)
+            .field("has_download_dir", &self.download_dir.is_some())
+            .finish()
+    }
 }
 
 impl UserPreferences {
@@ -230,8 +255,35 @@ impl UserPreferences {
             .filter(|s| !s.is_empty())
     }
 
-    /// Normalizes a chosen download directory path (`None` when blank).
+    /// Normalizes a chosen download directory path (`None` when all-blank; preserves valid
+    /// leading/trailing whitespace on real directory names).
     pub fn normalized_download_dir(dir: Option<String>) -> Option<String> {
-        dir.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+        dir.filter(|s| !s.trim().is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_dir_normalization_and_debug_redaction() {
+        assert_eq!(UserPreferences::normalized_download_dir(None), None);
+        assert_eq!(
+            UserPreferences::normalized_download_dir(Some("   \t ".to_owned())),
+            None
+        );
+        assert_eq!(
+            UserPreferences::normalized_download_dir(Some(" /tmp/ spaced ".to_owned())),
+            Some(" /tmp/ spaced ".to_owned())
+        );
+
+        let prefs = UserPreferences {
+            download_dir: Some("/home/secret-user/Downloads".to_owned()),
+            ..UserPreferences::default()
+        };
+        let dbg = format!("{prefs:?}");
+        assert!(dbg.contains("has_download_dir: true"), "{dbg}");
+        assert!(!dbg.contains("secret-user"), "{dbg}");
     }
 }

@@ -3,6 +3,7 @@
 
 mod avatar;
 mod background;
+mod downloads;
 mod place;
 mod settings;
 mod ship;
@@ -295,6 +296,8 @@ pub struct AppHost {
     seen_wakeup: WakeupTimer<Instant>,
     /// Replaces the OS opener for browser URLs.
     url_opener: Option<UrlOpener>,
+    /// In-flight `(account, url)` uploads requested for saving to the download directory.
+    pending_downloads: BTreeSet<(AccountId, String)>,
     /// Browser SSO sign-in and `zulip://` URL-scheme state machine.
     sso: SsoController,
     /// Scheduled/manual update checks, staging downloads, and idle restarts.
@@ -949,6 +952,7 @@ impl AppHost {
             seen_debounce: DEFAULT_SEEN_DEBOUNCE,
             pending_seen: None,
             seen_wakeup: WakeupTimer::new(),
+            pending_downloads: BTreeSet::new(),
             url_opener: None,
             sso: SsoController::new(),
             updates: UpdateController::new(),
@@ -1777,6 +1781,12 @@ impl AppHost {
                     changed |= self.handle_clear_background_image();
                 }
                 HostIntent::OpenUrl(raw) => changed |= self.handle_open_url(&raw),
+                HostIntent::DownloadUpload(url) => changed |= self.handle_download_upload(&url),
+                HostIntent::DismissDownloadNotice => {
+                    if self.view.shared.download_notice.take().is_some() {
+                        changed = true;
+                    }
+                }
                 HostIntent::Ui(action) => {
                     let (acted, _) = self.apply_ui_actions(vec![action]);
                     changed |= acted;
@@ -2152,6 +2162,7 @@ impl AppHost {
                 true
             }
             SyncSignal::MediaFetched { url, result } => {
+                let mut download_changed = self.finish_pending_download(&id, &url, &result);
                 let is_shown = self.is_shown(&id);
                 let async_cache = self.runtime.is_some();
                 let outcome = self.media.on_fetched(
@@ -2192,7 +2203,11 @@ impl AppHost {
                 if let Some(url) = outcome.view_unavailable {
                     self.image_unavailable(&id, &url);
                 }
-                outcome.icon_removed
+                download_changed |= outcome.icon_removed;
+                if download_changed && !self.secondary_windows.is_empty() {
+                    self.sync_windows();
+                }
+                download_changed
             }
             SyncSignal::QueueExpired => {
                 tracing::info!(account = %id, "event queue expired; re-registering");

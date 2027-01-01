@@ -8,7 +8,7 @@ use crate::intent::HostIntent;
 use crate::media::MediaPlaceholder;
 use crate::render_doc::fit_within;
 use crate::shortcuts::layer_key;
-use crate::state::{HasViewState, PiluzViewState};
+use crate::state::{DownloadNotice, HasViewState, PiluzViewState};
 use crate::theme::{BODY, Palette, SMALL};
 use crate::view::{modal_backdrop, modal_card};
 
@@ -22,8 +22,25 @@ pub(crate) fn image_viewer<S: HasViewState>(
 ) -> Option<El> {
     let viewer = v.image_viewer()?;
     let tr = v.tr();
-    let close = |s: &mut S| s.view_state_mut().close_overlay();
+    let close = |s: &mut S| {
+        let v = s.view_state_mut();
+        if v.shared.download_notice.is_some() {
+            v.push_intent(HostIntent::DismissDownloadNotice);
+        }
+        v.close_overlay();
+    };
     let full = viewer.full.clone();
+    let save_url = full.clone();
+    let save = action_button(
+        p,
+        "image-viewer-save",
+        t!(tr, "image.save"),
+        t!(tr, "image.save"),
+    )
+    .on_press(move |s: &mut S| {
+        s.view_state_mut()
+            .push_intent(HostIntent::DownloadUpload(save_url.clone()));
+    });
     let browser = action_button(
         p,
         "image-viewer-browser",
@@ -33,6 +50,21 @@ pub(crate) fn image_viewer<S: HasViewState>(
     .on_press(move |s: &mut S| {
         s.view_state_mut()
             .push_intent(HostIntent::OpenUrl(full.clone()));
+    });
+    let status = v.shared.download_notice.as_ref().map(|notice| {
+        let (msg, color) = match notice {
+            DownloadNotice::Saved { file_name } => (
+                t!(tr, "image.saved", file = file_name.as_str()),
+                p.text_muted,
+            ),
+            DownloadNotice::Failed => (t!(tr, "image.save_failed").to_owned(), p.danger),
+        };
+        text(msg)
+            .key("image-viewer-download-status")
+            .role("status")
+            .font(SMALL)
+            .color(color)
+            .shrink_by(0.0)
     });
     let header = row()
         .key("header")
@@ -55,6 +87,8 @@ pub(crate) fn image_viewer<S: HasViewState>(
                 .key("actions")
                 .shrink_by(0.0)
                 .gap(8.0)
+                .children(status)
+                .child(save)
                 .child(browser)
                 .child(
                     action_button(p, "image-viewer-close", "\u{d7}", t!(tr, "image.close"))
@@ -192,5 +226,35 @@ mod tests {
         view.close_overlay();
         assert!(!view.media.contains("full"));
         assert!(view.media.contains("thumbnail"));
+    }
+
+    #[test]
+    fn save_button_queues_download_upload_and_shows_notice() {
+        let realm = showing_an_image("").realm_url;
+        let upload = format!("{}/user_uploads/1/photo.png", realm.trim_end_matches('/'));
+        let mut rt = runtime(showing_an_image(&upload));
+        rt.click("m1/body/b0");
+        frames(&mut rt, 2);
+        rt.state.drain_intents();
+
+        rt.click("image-viewer-save");
+        frames(&mut rt, 1);
+        let intents = rt.state.drain_intents();
+        assert!(
+            intents
+                .iter()
+                .any(|i| matches!(i, HostIntent::DownloadUpload(u) if u == &upload)),
+            "{intents:?}"
+        );
+
+        rt.state.shared.download_notice = Some(DownloadNotice::Saved {
+            file_name: "photo.png".to_owned(),
+        });
+        crate::tests::settle(&mut rt);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| !e.exiting && e.path.ends_with("image-viewer-download-status"))
+        );
     }
 }

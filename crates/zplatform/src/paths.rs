@@ -36,7 +36,9 @@ pub fn default_data_dir() -> Result<PathBuf, PlatformError> {
 
 /// Returns the OS default Downloads directory for the current user.
 ///
-/// - Linux and other Unix: `$XDG_DOWNLOAD_DIR` if absolute, else `$HOME/Downloads`.
+/// - Linux and other Unix: `$XDG_DOWNLOAD_DIR` if absolute, else `XDG_DOWNLOAD_DIR` from
+///   `$XDG_CONFIG_HOME/user-dirs.dirs` (defaulting to `$HOME/.config/user-dirs.dirs`), else
+///   `$HOME/Downloads`.
 /// - macOS: `$HOME/Downloads`.
 /// - Windows: `%USERPROFILE%\Downloads`, else `%HOMEDRIVE%%HOMEPATH%\Downloads`, else
 ///   `%HOME%\Downloads`.
@@ -45,26 +47,79 @@ pub fn default_data_dir() -> Result<PathBuf, PlatformError> {
 pub fn default_downloads_dir() -> Result<PathBuf, PlatformError> {
     let os = current_os();
     let get = |name: &str| std::env::var_os(name);
+    let xdg_config_home = get("XDG_CONFIG_HOME");
+    let home = get("HOME");
+    let user_dirs = (os == Os::Unix)
+        .then(|| read_user_dirs(xdg_config_home.as_deref(), home.as_deref()))
+        .flatten();
     resolve_downloads_dir(
         os,
         get("XDG_DOWNLOAD_DIR").as_deref(),
-        get("HOME").as_deref(),
+        user_dirs.as_deref(),
+        home.as_deref(),
         get("USERPROFILE").as_deref(),
         get("HOMEDRIVE").as_deref(),
         get("HOMEPATH").as_deref(),
     )
 }
 
-/// Resolves the effective download directory: returns `configured` when it is non-blank and
-/// points to an existing directory, otherwise falls back to [`default_downloads_dir`].
+/// Resolves the effective download directory: returns `configured` when it is non-blank,
+/// absolute, and points to an existing directory, otherwise falls back to
+/// [`default_downloads_dir`].
 pub fn resolve_download_dir(configured: Option<&str>) -> Result<PathBuf, PlatformError> {
-    if let Some(raw) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw) = configured.filter(|s| !s.trim().is_empty()) {
         let candidate = PathBuf::from(raw);
-        if candidate.is_dir() {
+        if candidate.is_absolute() && candidate.is_dir() {
             return Ok(candidate);
         }
     }
     default_downloads_dir()
+}
+
+fn read_user_dirs(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<String> {
+    let config_dir = non_empty(xdg_config_home)
+        .filter(|x| Path::new(x).is_absolute())
+        .map(PathBuf::from)
+        .or_else(|| non_empty(home).map(|h| PathBuf::from(h).join(".config")))?;
+    let path = config_dir.join("user-dirs.dirs");
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > 64 * 1024 {
+        return None;
+    }
+    std::fs::read_to_string(&path).ok()
+}
+
+fn parse_xdg_download_dir(contents: &str, home: Option<&OsStr>) -> Option<PathBuf> {
+    for line in contents.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') || trimmed.is_empty() {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix("XDG_DOWNLOAD_DIR=") else {
+            continue;
+        };
+        let value = rest.trim();
+        let unquoted = value
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(value);
+        let expanded = if let Some(rel) = unquoted
+            .strip_prefix("$HOME/")
+            .or_else(|| unquoted.strip_prefix("${HOME}/"))
+        {
+            let h = non_empty(home)?;
+            PathBuf::from(h).join(rel)
+        } else if unquoted == "$HOME" || unquoted == "${HOME}" {
+            PathBuf::from(non_empty(home)?)
+        } else {
+            PathBuf::from(unquoted)
+        };
+        if expanded.is_absolute() {
+            return Some(expanded);
+        }
+    }
+    None
 }
 
 fn current_os() -> Os {
@@ -119,6 +174,7 @@ fn resolve_data_dir(
 fn resolve_downloads_dir(
     os: Os,
     xdg_download_dir: Option<&OsStr>,
+    user_dirs_contents: Option<&str>,
     home: Option<&OsStr>,
     user_profile: Option<&OsStr>,
     home_drive: Option<&OsStr>,
@@ -129,6 +185,9 @@ fn resolve_downloads_dir(
         Os::Unix => {
             if let Some(xdg) = non_empty(xdg_download_dir).filter(|x| Path::new(x).is_absolute()) {
                 return Ok(PathBuf::from(xdg));
+            }
+            if let Some(parsed) = user_dirs_contents.and_then(|c| parse_xdg_download_dir(c, home)) {
+                return Ok(parsed);
             }
             let home = non_empty(home).ok_or(missing)?;
             Ok(PathBuf::from(home).join("Downloads"))
@@ -241,8 +300,61 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn linux_downloads_prefers_xdg_download_dir() -> Result<(), PlatformError> {
-        let dir = resolve_downloads_dir(Os::Unix, s("/x/dl"), s("/home/u"), None, None, None)?;
+        let dir = resolve_downloads_dir(
+            Os::Unix,
+            s("/x/dl"),
+            Some("XDG_DOWNLOAD_DIR=\"$HOME/Descargas\"\n"),
+            s("/home/u"),
+            None,
+            None,
+            None,
+        )?;
         assert_eq!(dir, PathBuf::from("/x/dl"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_downloads_parses_user_dirs_file() -> Result<(), PlatformError> {
+        let contents = "\
+# Commented out:
+# XDG_DOWNLOAD_DIR=\"$HOME/Ignored\"
+XDG_DESKTOP_DIR=\"$HOME/Desktop\"
+  XDG_DOWNLOAD_DIR=\"$HOME/Descargas\"
+";
+        let dir = resolve_downloads_dir(
+            Os::Unix,
+            None,
+            Some(contents),
+            s("/home/u"),
+            None,
+            None,
+            None,
+        )?;
+        assert_eq!(dir, PathBuf::from("/home/u/Descargas"));
+
+        let abs = resolve_downloads_dir(
+            Os::Unix,
+            None,
+            Some("XDG_DOWNLOAD_DIR=\"/mnt/dl\"\n"),
+            s("/home/u"),
+            None,
+            None,
+            None,
+        )?;
+        assert_eq!(abs, PathBuf::from("/mnt/dl"));
+
+        // Relative path in user-dirs.dirs is ignored.
+        let rel = resolve_downloads_dir(
+            Os::Unix,
+            None,
+            Some("XDG_DOWNLOAD_DIR=\"relative/dir\"\n"),
+            s("/home/u"),
+            None,
+            None,
+            None,
+        )?;
+        assert_eq!(rel, PathBuf::from("/home/u/Downloads"));
         Ok(())
     }
 
@@ -250,11 +362,19 @@ mod tests {
     fn linux_downloads_falls_back_to_home_downloads() -> Result<(), PlatformError> {
         let expected = PathBuf::from("/home/u/Downloads");
         assert_eq!(
-            resolve_downloads_dir(Os::Unix, None, s("/home/u"), None, None, None)?,
+            resolve_downloads_dir(Os::Unix, None, None, s("/home/u"), None, None, None)?,
             expected
         );
         assert_eq!(
-            resolve_downloads_dir(Os::Unix, s("relative"), s("/home/u"), None, None, None)?,
+            resolve_downloads_dir(
+                Os::Unix,
+                s("relative"),
+                None,
+                s("/home/u"),
+                None,
+                None,
+                None
+            )?,
             expected
         );
         Ok(())
@@ -262,7 +382,15 @@ mod tests {
 
     #[test]
     fn macos_downloads_uses_home_downloads() -> Result<(), PlatformError> {
-        let dir = resolve_downloads_dir(Os::Mac, s("/ignored"), s("/Users/u"), None, None, None)?;
+        let dir = resolve_downloads_dir(
+            Os::Mac,
+            s("/ignored"),
+            None,
+            s("/Users/u"),
+            None,
+            None,
+            None,
+        )?;
         assert_eq!(dir, PathBuf::from("/Users/u/Downloads"));
         Ok(())
     }
@@ -274,14 +402,22 @@ mod tests {
             Os::Windows,
             None,
             None,
+            None,
             s("C:\\Users\\u"),
             Some(OsStr::new("D:")),
             Some(OsStr::new("\\other")),
         )?;
         assert_eq!(profile, PathBuf::from("C:\\Users\\u").join("Downloads"));
 
-        let drive_path =
-            resolve_downloads_dir(Os::Windows, None, None, s(""), s("C:"), s("\\Users\\u"))?;
+        let drive_path = resolve_downloads_dir(
+            Os::Windows,
+            None,
+            None,
+            None,
+            s(""),
+            s("C:"),
+            s("\\Users\\u"),
+        )?;
         assert_eq!(drive_path, PathBuf::from("C:\\Users\\u").join("Downloads"));
         Ok(())
     }
@@ -296,9 +432,17 @@ mod tests {
 
         assert_eq!(resolve_download_dir(Some(&custom_str))?, custom);
 
+        // Leading/trailing whitespace in a real directory name is preserved.
+        let spaced = dir.path().join(" spaced ");
+        std::fs::create_dir(&spaced)?;
+        let spaced_str = spaced.to_string_lossy().into_owned();
+        assert_eq!(resolve_download_dir(Some(&spaced_str))?, spaced);
+
         let fallback = default_downloads_dir()?;
         assert_eq!(resolve_download_dir(None)?, fallback);
         assert_eq!(resolve_download_dir(Some("   "))?, fallback);
+        // Relative paths are rejected even if a matching directory exists.
+        assert_eq!(resolve_download_dir(Some("crates"))?, fallback);
 
         let missing = dir.path().join("does-not-exist");
         assert_eq!(

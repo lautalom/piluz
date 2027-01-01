@@ -1071,6 +1071,14 @@ fn download_directory_setting_updates_and_resets() {
             SettingsChange::DownloadDir(None),
         ]
     );
+
+    // Unavailable custom folder shows warning until changed or reset.
+    rt.state.shared.prefs.download_dir = Some("/tmp/missing-dl-dir".to_owned());
+    rt.state.shared.download_dir_unavailable = true;
+    settle(&mut rt);
+    assert!(has(&rt, "download-dir-unavailable"));
+    click(&mut rt, "download-dir-reset");
+    assert!(!has(&rt, "download-dir-unavailable"));
 }
 
 #[test]
