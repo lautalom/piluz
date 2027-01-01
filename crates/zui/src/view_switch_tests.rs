@@ -231,6 +231,10 @@ fn a_faded_group_draws_its_own_pixels_and_no_emoji() {
     };
     let info = gpu.device.adapter_info();
     let adapter = format!("{} ({:?})", info.name, info.backend);
+    if info.backend == rune::gpu::Backend::Noop {
+        eprintln!("skipped, noop GPU adapter: {adapter}");
+        return;
+    }
     let size = (GROUP_SIZE.0 as f32, GROUP_SIZE.1 as f32);
     let mut rt = Runtime::new((), faded_group, size, Env::new(true, 1.0));
     let mut renderer = Renderer::new(&gpu.device, rune::render::OFFSCREEN_FORMAT);
