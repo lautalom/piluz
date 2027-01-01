@@ -1075,7 +1075,10 @@ fn a_start_without_a_sign_in_leads_back(
 
     let mut ui = window(host);
     assert_eq!(text(&ui, "signed-out/text").as_deref(), Some(message));
-    assert!(ui.find("status-bar").is_none(), "the banner says it once");
+    assert!(
+        ui.find("status-bar/connection").is_none(),
+        "the banner says it once"
+    );
     ui.click("signed-out/sign-in-again");
     settle(&mut ui);
     assert!(ui.state.view.login.open);
@@ -1094,7 +1097,10 @@ fn a_start_without_a_sign_in_leads_back(
     assert_eq!(active(&ui.state).id, *id, "the same Account");
     settle(&mut ui);
     assert!(ui.find("signed-out").is_none());
-    assert!(ui.find("status-bar").is_none(), "connected, nothing to say");
+    assert!(
+        ui.find("status-bar/connection").is_none(),
+        "connected, nothing to say"
+    );
 }
 
 #[test]
@@ -1167,7 +1173,10 @@ fn only_the_organization_without_a_sign_in_asks_for_one() {
     assert_eq!(host.view.shared.sign_in_required.len(), 1);
     let mut ui = window(host);
     assert!(ui.find("signed-out").is_none());
-    assert!(ui.find("status-bar").is_none(), "connected, nothing to say");
+    assert!(
+        ui.find("status-bar/connection").is_none(),
+        "connected, nothing to say"
+    );
     act(&mut ui.state, UiAction::SelectAccount(first.clone()));
     settle(&mut ui);
     assert!(ui.find("signed-out").is_some());

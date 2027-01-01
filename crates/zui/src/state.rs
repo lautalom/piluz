@@ -21,6 +21,7 @@ use crate::dm_picker::DmPickerUser;
 use crate::emoji::EmojiEntry;
 use crate::i18n::{self, DEFAULT_LOCALE, Tr, t};
 use crate::intent::{FrameCommands, HostIntent, SsoIntent};
+use crate::mcp_status::{McpBarVariant, McpClientStatus};
 #[cfg(test)]
 use crate::media::MEDIA_DIMENSIONS_CAP;
 pub use crate::media::{MEDIA_BYTE_CAP, MediaPlaceholder, MediaSlot, ViewMediaStore};
@@ -914,6 +915,12 @@ pub struct SharedWindowState {
     pub dismissed_rollback: Option<String>,
     pub update_check: UpdateCheck,
     pub zulip_scheme: ZulipSchemeView,
+    /// Currently connected `piluz --mcp` sessions.
+    pub mcp_clients: Vec<McpClientStatus>,
+    /// Path of the running `piluz` binary, used in copyable MCP setup commands.
+    pub mcp_binary_path: String,
+    /// Active visual layout variant for the MCP status bar, hover card, and click view.
+    pub mcp_variant: McpBarVariant,
 }
 
 impl Default for SharedWindowState {
@@ -929,7 +936,20 @@ impl Default for SharedWindowState {
             dismissed_rollback: None,
             update_check: UpdateCheck::default(),
             zulip_scheme: ZulipSchemeView::default(),
+            mcp_clients: Vec::new(),
+            mcp_binary_path: default_mcp_binary_path(),
+            mcp_variant: McpBarVariant::default(),
         }
+    }
+}
+
+fn default_mcp_binary_path() -> String {
+    if cfg!(target_os = "macos") {
+        "/Applications/Piluz.app/Contents/MacOS/piluz".to_owned()
+    } else if cfg!(target_os = "windows") {
+        "piluz.exe".to_owned()
+    } else {
+        "piluz".to_owned()
     }
 }
 
@@ -946,6 +966,8 @@ impl fmt::Debug for SharedWindowState {
             .field("dismissed_rollback", &self.dismissed_rollback)
             .field("update_check", &self.update_check)
             .field("zulip_scheme", &self.zulip_scheme)
+            .field("mcp_clients", &self.mcp_clients.len())
+            .field("mcp_variant", &self.mcp_variant)
             .finish()
     }
 }
@@ -1195,6 +1217,8 @@ pub struct PiluzViewState {
     pub confirm_remove: Option<AccountId>,
     /// Mutually exclusive window-level overlay (switcher, dialog, menu, Settings, shortcuts help).
     pub overlay: Option<ActiveOverlay>,
+    /// Whether the bottom MCP indicator is currently expanded via pointer hover or keyboard focus.
+    pub mcp_hover_open: bool,
     /// Last Settings tab visited so reopening Settings lands on the same section.
     pub(crate) last_settings_section: SettingsSection,
     /// What the main pane shows, as the model last said.
@@ -1337,6 +1361,7 @@ impl Default for PiluzViewState {
             confirm_delete: None,
             confirm_remove: None,
             overlay: None,
+            mcp_hover_open: false,
             last_settings_section: SettingsSection::default(),
             active_view: None,
             unread_rows: Vec::new(),

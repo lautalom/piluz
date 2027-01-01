@@ -684,6 +684,7 @@ fn shortcut_keys(tr: Tr, keys: ShortcutKeys) -> String {
                 modifier = modifier_name(tr, cfg!(target_os = "macos"))
             )
         ),
+        ShortcutKeys::Mcp => crate::mcp_status::mcp_chord(tr),
         ShortcutKeys::Command(key) => shortcuts::command_chord(tr, key),
         ShortcutKeys::Enter => t!(tr, "key.enter").to_owned(),
         ShortcutKeys::SendChord => send_chord(tr),

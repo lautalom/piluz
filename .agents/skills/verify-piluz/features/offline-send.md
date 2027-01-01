@@ -7,7 +7,7 @@ A user submits a message while Piluz has no connection. The message leaves the c
 - `offline-queue` (check `offline`) shows each submitted message at once with `Queued (offline)` and empties the composer.
 - `offline-cancel` (check `offline`) puts the text of a queued message back in the composer and removes its row.
 - `offline-deliver` (check `offline`) sends every queued message once, in the order written, after the reconnect.
-- `offline-look` (judge) Criterion: in `check-offline-queued.png` the two queued messages are the last rows, each with its status and `Cancel` under the text, and the bar at the bottom says the app is reconnecting. In `check-offline-delivered.png` neither has a status line and the bar is gone.
+- `offline-look` (judge) Criterion: in `check-offline-queued.png` the two queued messages are the last rows, each with its status and `Cancel` under the text, and the bar at the bottom says the app is reconnecting. In `check-offline-delivered.png` neither has a status line and the connection notice in the bar is gone.
 - `offline-new-topic` (check `offline`) lists a new Topic in the sidebar as `<topic>, not sent` after another Conversation is opened, and drops the mark once the message is delivered. v0.4.0 fails here: the Topic had no row until then.
 - `offline-mark-look` (judge) Criterion: in `check-offline-new-topic.png` the Topic's row, and that of `welcome`, end with an amber circled exclamation mark that does not cover the name.
 - `offline-restart` and `offline-failures` are in the README under "Verified elsewhere".
@@ -24,7 +24,7 @@ Preconditions:
 - Signed in; the heading reads `#general › welcome`.
 - `<text>` is unique to this run.
 
-- **Go offline.** Run `piluzctl server stop`, then `piluzctl wait --key status-bar --timeout 20`. The bar exists only while there is connection trouble.
+- **Go offline.** Run `piluzctl server stop`, then `piluzctl wait --key connection --within status-bar --timeout 20`. The connection notice exists only while there is connection trouble.
 - **Submit.** Run `piluzctl fill --role textbox --label "Message" "<text>"` and `piluzctl key Enter --cmd`, then `piluzctl wait --within messages --text "<text>"`. The printed path has `message-rows/echo-<id>/body`.
 - **Queued.** Run `piluzctl wait --within messages --text "Queued (offline)" --nth 0` and `piluzctl snap offline-queued`.
 - **Cancel.** Run `piluzctl tap --role button --label "Cancel, <text>"`, then `piluzctl find --role textbox --label "Message"`. Its `text` is `<text>` again and the row is gone.

@@ -33,6 +33,7 @@ mod image_viewer;
 mod inline_math;
 mod intent;
 mod login;
+mod mcp_status;
 mod media;
 mod menu;
 mod message_menu;
@@ -70,6 +71,8 @@ mod i18n_tests;
 mod inline_math_tests;
 #[cfg(test)]
 mod layout_tests;
+#[cfg(test)]
+mod mcp_status_tests;
 #[cfg(test)]
 mod message_menu_tests;
 #[cfg(test)]
@@ -117,6 +120,9 @@ pub use emoji::{CustomEmojiEntry, EmojiEntry, UNICODE_EMOJI, UnicodeEmoji, searc
 pub use forward::ForwardState;
 pub use i18n::{DEFAULT_LOCALE, negotiate_locale, resolve_locale, supported_locales};
 pub use intent::{FrameCommands, HostIntent, SsoIntent, UpdateIntent};
+pub use mcp_status::{
+    McpBarVariant, McpClientStatus, McpCopyTarget, McpPanelState, McpSetupClient,
+};
 pub use media::{
     MEDIA_BYTE_CAP, MEDIA_DIMENSIONS_CAP, MediaPlaceholder, MediaSlot, ViewMediaStore,
 };

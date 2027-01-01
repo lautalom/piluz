@@ -10,6 +10,7 @@ use zmodel::{ChannelId, ConversationKey};
 use crate::channel_browser::ChannelBrowserState;
 use crate::dm_picker::DmPickerState;
 use crate::forward::ForwardState;
+use crate::mcp_status::McpPanelState;
 use crate::message_menu::MessageMenuState;
 use crate::settings::SettingsSection;
 use crate::state::PiluzViewState;
@@ -49,6 +50,7 @@ pub enum ActiveOverlay {
     Settings(SettingsOverlay),
     ShortcutsHelp,
     ImageViewer(ImageViewerState),
+    McpPanel(McpPanelState),
 }
 
 /// An uploaded image shown over the window.
@@ -96,6 +98,7 @@ impl ActiveOverlay {
                 | Self::ChannelBrowser(_)
                 | Self::Settings(_)
                 | Self::ImageViewer(_)
+                | Self::McpPanel(_)
         )
     }
 }
@@ -199,6 +202,17 @@ impl PiluzViewState {
 
     pub fn is_shortcuts_help_open(&self) -> bool {
         matches!(self.overlay, Some(ActiveOverlay::ShortcutsHelp))
+    }
+
+    pub fn is_mcp_panel_open(&self) -> bool {
+        matches!(self.overlay, Some(ActiveOverlay::McpPanel(_)))
+    }
+
+    pub fn mcp_panel(&self) -> Option<&McpPanelState> {
+        match &self.overlay {
+            Some(ActiveOverlay::McpPanel(panel)) => Some(panel),
+            _ => None,
+        }
     }
 
     pub fn channel_menu(&self) -> Option<ChannelId> {
