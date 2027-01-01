@@ -121,7 +121,7 @@ enum HostEvent {
     NotificationReplied(NotificationReply),
     DraftsWaiting,
     /// Active `piluz --mcp` sessions changed on disk.
-    McpClientsChanged(Vec<zstore::McpClientRecord>),
+    McpClientsChanged(Vec<zui::McpClientStatus>),
     /// The sign-in methods of a checked server.
     SsoChecked(SsoChecked),
     /// The `zulip://` handler after a change or the startup look.
@@ -808,7 +808,7 @@ async fn announce_incoming_drafts(
 
 async fn announce_mcp_clients(
     data_dir: PathBuf,
-    initial: Vec<zstore::McpClientRecord>,
+    initial: Vec<zui::McpClientStatus>,
     events: mpsc::UnboundedSender<HostEvent>,
     waker: Option<Waker>,
 ) {
@@ -816,10 +816,22 @@ async fn announce_mcp_clients(
     let mut checks = tokio::time::interval(MCP_CLIENTS_CHECK_INTERVAL);
     loop {
         checks.tick().await;
-        let clients = zstore::list_active_mcp_clients(&data_dir).unwrap_or_else(|err| {
-            tracing::debug!(error = %err, "could not list active MCP clients");
-            Vec::new()
-        });
+        let scan_dir = data_dir.clone();
+        let clients = match tokio::task::spawn_blocking(move || {
+            zstore::list_active_mcp_clients(&scan_dir).map(project_mcp_clients)
+        })
+        .await
+        {
+            Ok(Ok(clients)) => clients,
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "could not list active MCP clients");
+                continue;
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "MCP presence scan task failed");
+                continue;
+            }
+        };
         if last != clients {
             last = clients.clone();
             send_event(&events, &waker, HostEvent::McpClientsChanged(clients));
@@ -828,10 +840,34 @@ async fn announce_mcp_clients(
 }
 
 fn current_piluz_binary_path() -> String {
-    std::env::current_exe()
-        .ok()
-        .map(|p| p.display().to_string())
+    let exe = std::env::current_exe().ok();
+    let appdir = std::env::var_os("APPDIR");
+    let appimage = std::env::var_os("APPIMAGE");
+    resolve_piluz_binary_path(exe.as_deref(), appdir.as_deref(), appimage.as_deref())
+}
+
+fn resolve_piluz_binary_path(
+    exe: Option<&Path>,
+    appdir: Option<&std::ffi::OsStr>,
+    appimage: Option<&std::ffi::OsStr>,
+) -> String {
+    // Only use `$APPIMAGE` when this binary actually runs inside the matching mounted `$APPDIR`
+    // (programs launched from an AppImage inherit `$APPDIR`/`$APPIMAGE` into child processes).
+    if let (Some(appdir), Some(appimage)) = (appdir, appimage) {
+        let mounted = Path::new(appdir);
+        let image = Path::new(appimage);
+        if mounted.is_absolute()
+            && mounted.parent().is_some()
+            && exe.is_some_and(|p| p.starts_with(mounted))
+            && image.is_absolute()
+            && let Some(s) = image.to_str().filter(|s| !s.is_empty())
+        {
+            return s.to_owned();
+        }
+    }
+    exe.and_then(|p| p.to_str())
         .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
         .unwrap_or_else(|| "piluz".to_owned())
 }
 
@@ -847,7 +883,6 @@ fn project_mcp_clients(records: Vec<zstore::McpClientRecord>) -> Vec<zui::McpCli
                 protocol_version: r.protocol_version,
                 connected_at_unix_ms: r.connected_at_unix_ms,
                 last_tool: r.last_tool,
-                last_tool_at_unix_ms: r.last_tool_at_unix_ms,
             }
         })
         .collect()
@@ -1369,8 +1404,10 @@ impl AppHost {
         });
         self.signals_tx = Some(signals_tx);
         if let Some(data_dir) = self.vault.data_dir().map(Path::to_path_buf) {
-            let initial_mcp = zstore::list_active_mcp_clients(&data_dir).unwrap_or_default();
-            self.view.shared.mcp_clients = project_mcp_clients(initial_mcp.clone());
+            let initial_mcp = zstore::list_active_mcp_clients(&data_dir)
+                .map(project_mcp_clients)
+                .unwrap_or_default();
+            self.view.shared.mcp_clients = initial_mcp.clone();
             runtime.spawn(announce_incoming_drafts(
                 data_dir.clone(),
                 self.events_tx.clone(),
@@ -1874,9 +1911,8 @@ impl AppHost {
             }
             HostEvent::DraftsWaiting => self.take_incoming_drafts(),
             HostEvent::McpClientsChanged(clients) => {
-                let projected = project_mcp_clients(clients);
-                if self.view.shared.mcp_clients != projected {
-                    self.view.shared.mcp_clients = projected;
+                if self.view.shared.mcp_clients != clients {
+                    self.view.shared.mcp_clients = clients;
                     self.share_with_windows();
                     true
                 } else {
@@ -4509,6 +4545,28 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         Ok(())
+    }
+
+    #[test]
+    fn resolves_appimage_binary_path_only_inside_its_appdir() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            resolve_piluz_binary_path(
+                Some(Path::new("/tmp/.mount_Piluz123/usr/bin/piluz")),
+                Some(OsStr::new("/tmp/.mount_Piluz123")),
+                Some(OsStr::new("/home/alice/Applications/Piluz.AppImage")),
+            ),
+            "/home/alice/Applications/Piluz.AppImage"
+        );
+        // Inherited $APPIMAGE from a parent process is ignored for a separate binary.
+        assert_eq!(
+            resolve_piluz_binary_path(
+                Some(Path::new("/usr/local/bin/piluz")),
+                Some(OsStr::new("/tmp/.mount_Other123")),
+                Some(OsStr::new("/home/alice/Applications/Other.AppImage")),
+            ),
+            "/usr/local/bin/piluz"
+        );
     }
 
     #[test]

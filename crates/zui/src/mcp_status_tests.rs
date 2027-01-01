@@ -8,7 +8,9 @@ use crate::i18n::translated_and_english_locales;
 use crate::layout_tests::{
     NARROW, SHORT, TILED, assert_audit_clean, element, press, settle, show, sized,
 };
-use crate::mcp_status::{HOVER_CARD, McpBarVariant, McpSetupClient, PANEL, TRIGGER};
+use crate::mcp_status::{
+    HOVER_CARD, McpBarVariant, McpClientStatus, McpSetupClient, PANEL, TRIGGER, shell_arg_for,
+};
 use crate::tests::{frames, runtime};
 
 type Window = Runtime<PiluzViewState>;
@@ -216,4 +218,112 @@ fn all_variants_and_panels_pass_audit_in_every_translated_locale() {
             }
         }
     }
+}
+
+#[test]
+fn hover_card_caps_rows_and_fits_inside_window_with_many_clients() {
+    let mut v = PiluzViewState::demo_mcp_scene(McpBarVariant::PillPopover, true, true, false);
+    v.shared.mcp_clients = (0..20)
+        .map(|i| McpClientStatus {
+            session_id: format!("s-{i}"),
+            name: Some(format!("Agent {i}")),
+            version: Some("1.0.0".to_owned()),
+            protocol_version: Some("2025-11-25".to_owned()),
+            connected_at_unix_ms: 1_700_000_000_000 + i,
+            last_tool: Some("find_conversations".to_owned()),
+        })
+        .collect();
+    let rt = sized(v, SHORT);
+    let card = element(&rt, HOVER_CARD);
+    assert!(
+        card.rect[1] >= 0.0 && card.rect[1] + card.rect[3] <= SHORT.1,
+        "hover card spilled outside window: {:?} in {:?}",
+        card.rect,
+        SHORT
+    );
+    assert!(shown(&rt, "more"), "expected +15 overflow indicator");
+    assert!(!shown(&rt, "agent-5"), "hover should cap at 5 rows");
+}
+
+#[test]
+fn hover_strips_leading_v_from_version() {
+    let mut v = PiluzViewState::demo_mcp_scene(McpBarVariant::PillPopover, true, true, false);
+    v.shared.mcp_clients[0].version = Some("v2.1.4".to_owned());
+    let rt = runtime(v);
+    let has_vv = rt
+        .elements()
+        .iter()
+        .filter_map(|e| e.text.as_deref().or(e.label.as_deref()))
+        .any(|txt| txt.contains("vv"));
+    assert!(!has_vv, "version badge doubled the leading v");
+    assert!(
+        rt.elements()
+            .iter()
+            .filter_map(|e| e.text.as_deref())
+            .any(|txt| txt.contains("v2.1.4"))
+    );
+}
+
+#[test]
+fn shell_arg_quotes_special_characters_for_unix_and_windows() {
+    assert_eq!(shell_arg_for("/opt/piluz/piluz", false), "/opt/piluz/piluz");
+    assert_eq!(
+        shell_arg_for("/tmp/my app/piluz", false),
+        "'/tmp/my app/piluz'"
+    );
+    assert_eq!(
+        shell_arg_for("/tmp/a'b/piluz", false),
+        "'/tmp/a'\\''b/piluz'"
+    );
+    assert_eq!(shell_arg_for("/tmp/a[1]/piluz", false), "'/tmp/a[1]/piluz'");
+    assert_eq!(
+        shell_arg_for("/tmp/{a,b}/piluz", false),
+        "'/tmp/{a,b}/piluz'"
+    );
+    assert_eq!(
+        shell_arg_for("/tmp/$HOME/piluz", false),
+        "'/tmp/$HOME/piluz'"
+    );
+
+    // Windows uses PowerShell single-quoting (`'` doubled; backslash and `$` stay literal).
+    assert_eq!(
+        shell_arg_for(r"C:\Users\alice\piluz.exe", true),
+        r"'C:\Users\alice\piluz.exe'"
+    );
+    assert_eq!(
+        shell_arg_for(r"C:\a'b\$env:X\piluz.exe", true),
+        r"'C:\a''b\$env:X\piluz.exe'"
+    );
+
+    let tricky = "/tmp/my's [1]{a,b}$HOME/piluz";
+    let expected_quoted = "'/tmp/my'\\''s [1]{a,b}$HOME/piluz'";
+    if !cfg!(target_os = "windows") {
+        assert_eq!(
+            McpSetupClient::ClaudeCode.snippet(tricky),
+            format!("claude mcp add --scope user piluz -- {expected_quoted} --mcp")
+        );
+        assert_eq!(
+            McpSetupClient::Other.snippet(tricky),
+            format!("{expected_quoted} --mcp")
+        );
+    }
+}
+
+#[test]
+fn readme_snippets_match_ui_snippets() -> Result<(), Box<dyn std::error::Error>> {
+    let readme = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"))?;
+    let mac_bin = "/Applications/Piluz.app/Contents/MacOS/piluz";
+    for client in [
+        McpSetupClient::ClaudeCode,
+        McpSetupClient::Codex,
+        McpSetupClient::OpenCode,
+        McpSetupClient::Antigravity,
+    ] {
+        let snippet = client.snippet(mac_bin);
+        assert!(
+            readme.contains(&snippet),
+            "README.md does not contain UI snippet for {client:?}:\n{snippet}"
+        );
+    }
+    Ok(())
 }

@@ -18,10 +18,13 @@ use crate::{StoreError, private};
 const MCP_CLIENTS_DIR: &str = "mcp-clients";
 const RECORD_EXT: &str = "json";
 const LOCK_EXT: &str = "lock";
+const TMP_EXT: &str = "tmp";
 const MAX_FIELD_CHARS: usize = 80;
 /// An orphan `.lock` without a `.json` is only removed once older than this, so a process
 /// between acquiring `.lock` and writing `.json` is never disturbed.
 const ORPHAN_LOCK_GRACE: Duration = Duration::from_secs(5);
+/// Abandoned `.tmp` files from crashed atomic writes are removed once older than this.
+const ORPHAN_TMP_GRACE: Duration = Duration::from_secs(60);
 
 /// Presence metadata written by one `piluz --mcp` process.
 ///
@@ -56,11 +59,23 @@ impl McpClientRecord {
     }
 }
 
-/// Sanitizes an external client metadata field: strips control characters, collapses whitespace,
-/// and caps length at [`MAX_FIELD_CHARS`].
+fn is_invisible_or_bidi(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{061c}'
+            | '\u{feff}'
+    )
+}
+
+/// Sanitizes an external client metadata field: strips control, bidi, and zero-width characters,
+/// collapses whitespace, and caps length at [`MAX_FIELD_CHARS`].
 pub fn sanitize_mcp_field(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .chars()
+        .filter(|&c| !is_invisible_or_bidi(c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>()
         .split_whitespace()
@@ -71,6 +86,21 @@ pub fn sanitize_mcp_field(raw: &str) -> Option<String> {
     }
     let truncated: String = cleaned.chars().take(MAX_FIELD_CHARS).collect();
     Some(truncated)
+}
+
+fn sanitize_record(mut record: McpClientRecord) -> McpClientRecord {
+    record.client_name = record.client_name.as_deref().and_then(sanitize_mcp_field);
+    record.client_title = record.client_title.as_deref().and_then(sanitize_mcp_field);
+    record.client_version = record
+        .client_version
+        .as_deref()
+        .and_then(sanitize_mcp_field);
+    record.protocol_version = record
+        .protocol_version
+        .as_deref()
+        .and_then(sanitize_mcp_field);
+    record.last_tool = record.last_tool.as_deref().and_then(sanitize_mcp_field);
+    record
 }
 
 /// Holds the active presence lock and JSON file for one `piluz --mcp` process.
@@ -100,12 +130,13 @@ impl McpPresenceGuard {
             let lock_path = dir.join(format!("{id}.{LOCK_EXT}"));
             match create_owner_only_lock(&lock_path) {
                 Ok(file) => {
-                    file.try_lock().map_err(|err| match err {
-                        TryLockError::Error(io) => StoreError::Io(io),
-                        TryLockError::WouldBlock => {
-                            StoreError::Io(std::io::Error::from(ErrorKind::WouldBlock))
-                        }
-                    })?;
+                    lock_or_cleanup(&lock_path, &file)?;
+                    // If an orphan-lock sweep unlinked `lock_path` between `create_new` and
+                    // `try_lock`, retry with a fresh session ID.
+                    if !lock_path.exists() {
+                        drop(file);
+                        continue;
+                    }
                     break (id, lock_path, file);
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
@@ -125,7 +156,8 @@ impl McpPresenceGuard {
             last_tool_at_unix_ms: None,
             pid,
         };
-        if let Err(err) = private::write_atomic(&record_path, &serde_json::to_vec(&record)?) {
+        if let Err(err) = private::write_atomic_nosync(&record_path, &serde_json::to_vec(&record)?)
+        {
             drop(lock_file);
             let _ = fs::remove_file(&lock_path);
             return Err(err.into());
@@ -165,7 +197,7 @@ impl McpPresenceGuard {
             updated.protocol_version = Some(proto);
         }
         if updated != self.record {
-            private::write_atomic(&self.record_path, &serde_json::to_vec(&updated)?)?;
+            private::write_atomic_nosync(&self.record_path, &serde_json::to_vec(&updated)?)?;
             self.record = updated;
         }
         Ok(())
@@ -179,10 +211,20 @@ impl McpPresenceGuard {
         let mut updated = self.record.clone();
         updated.last_tool = Some(tool);
         updated.last_tool_at_unix_ms = Some(at_unix_ms);
-        private::write_atomic(&self.record_path, &serde_json::to_vec(&updated)?)?;
+        private::write_atomic_nosync(&self.record_path, &serde_json::to_vec(&updated)?)?;
         self.record = updated;
         Ok(())
     }
+}
+
+fn lock_or_cleanup(lock_path: &Path, file: &File) -> Result<(), StoreError> {
+    file.try_lock().map_err(|err| {
+        let _ = fs::remove_file(lock_path);
+        match err {
+            TryLockError::Error(io) => StoreError::Io(io),
+            TryLockError::WouldBlock => StoreError::Io(std::io::Error::from(ErrorKind::WouldBlock)),
+        }
+    })
 }
 
 impl Drop for McpPresenceGuard {
@@ -216,11 +258,16 @@ pub fn list_active_mcp_clients(data_dir: &Path) -> Result<Vec<McpClientRecord>, 
 
     let mut json_paths = Vec::new();
     let mut lock_paths = Vec::new();
+    let mut tmp_paths = Vec::new();
     for entry in entries {
-        let path = entry?.path();
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
         match path.extension().and_then(|e| e.to_str()) {
             Some(RECORD_EXT) => json_paths.push(path),
             Some(LOCK_EXT) => lock_paths.push(path),
+            Some(TMP_EXT) => tmp_paths.push(path),
             _ => {}
         }
     }
@@ -231,7 +278,13 @@ pub fn list_active_mcp_clients(data_dir: &Path) -> Result<Vec<McpClientRecord>, 
         match lock_state(&lock_path) {
             LockState::Live => match fs::read(&json_path) {
                 Ok(bytes) => match serde_json::from_slice::<McpClientRecord>(&bytes) {
-                    Ok(record) => active.push(record),
+                    Ok(record) => {
+                        let record = sanitize_record(record);
+                        // Wait until `initialize` or stateless `_meta` identifies the client.
+                        if record.protocol_version.is_some() || record.display_name().is_some() {
+                            active.push(record);
+                        }
+                    }
                     Err(err) => {
                         tracing::debug!(error = %err, "ignoring unreadable MCP presence record");
                     }
@@ -259,6 +312,12 @@ pub fn list_active_mcp_clients(data_dir: &Path) -> Result<Vec<McpClientRecord>, 
         }
     }
 
+    for tmp_path in tmp_paths {
+        if is_older_than(&tmp_path, ORPHAN_TMP_GRACE) {
+            let _ = fs::remove_file(&tmp_path);
+        }
+    }
+
     active.sort_by(|a, b| {
         a.connected_at_unix_ms
             .cmp(&b.connected_at_unix_ms)
@@ -267,6 +326,7 @@ pub fn list_active_mcp_clients(data_dir: &Path) -> Result<Vec<McpClientRecord>, 
     Ok(active)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LockState {
     Live,
     Stale,
@@ -274,12 +334,12 @@ enum LockState {
 }
 
 fn lock_state(lock_path: &Path) -> LockState {
-    let file = match OpenOptions::new().read(true).write(true).open(lock_path) {
+    let file = match OpenOptions::new().read(true).open(lock_path) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return LockState::Stale,
         Err(_) => return LockState::Unknown,
     };
-    match file.try_lock() {
+    match file.try_lock_shared() {
         Err(TryLockError::WouldBlock) => LockState::Live,
         Ok(()) => {
             drop(file);
@@ -365,14 +425,100 @@ mod tests {
     }
 
     #[test]
-    fn control_chars_and_oversized_fields_are_sanitized() {
+    fn control_chars_bidi_and_oversized_fields_are_sanitized() {
         assert_eq!(sanitize_mcp_field("  \n\t  "), None);
         assert_eq!(
             sanitize_mcp_field("Claude\n\tCode\x07"),
             Some("Claude Code".to_owned())
         );
+        assert_eq!(
+            sanitize_mcp_field("Agent\u{202e}\u{2066}\u{200b}\u{feff}\u{200f}Name"),
+            Some("AgentName".to_owned())
+        );
         let long = "a".repeat(200);
         assert_eq!(sanitize_mcp_field(&long).map(|s| s.len()), Some(80));
+    }
+
+    #[test]
+    fn unidentified_sessions_are_hidden_until_client_info_or_protocol_is_set() -> TestResult {
+        let data = tempfile::tempdir()?;
+        let mut guard = McpPresenceGuard::enter(data.path(), 1_700_000_000_000)?;
+        assert!(list_active_mcp_clients(data.path())?.is_empty());
+
+        guard.set_client_info(None, None, None, Some("2025-11-25"))?;
+        assert_eq!(list_active_mcp_clients(data.path())?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn reading_presence_records_resanitizes_fields() -> TestResult {
+        let data = tempfile::tempdir()?;
+        let mut guard = McpPresenceGuard::enter(data.path(), 1_700_000_000_000)?;
+        let raw = McpClientRecord {
+            session_id: guard.record().session_id.clone(),
+            client_name: Some("claude\u{202e}\u{200b}".to_owned()),
+            client_title: Some("Claude\u{2066} Code".to_owned()),
+            client_version: Some("1.0\x07".to_owned()),
+            protocol_version: Some("2025-11-25".to_owned()),
+            connected_at_unix_ms: 1_700_000_000_000,
+            last_tool: Some("save\u{feff}_draft".to_owned()),
+            last_tool_at_unix_ms: None,
+            pid: 1,
+        };
+        std::fs::write(&guard.record_path, serde_json::to_vec(&raw)?)?;
+        let active = list_active_mcp_clients(data.path())?;
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].client_name.as_deref(), Some("claude"));
+        assert_eq!(active[0].client_title.as_deref(), Some("Claude Code"));
+        assert_eq!(active[0].client_version.as_deref(), Some("1.0"));
+        assert_eq!(active[0].last_tool.as_deref(), Some("save_draft"));
+        let _ = &mut guard;
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_shared_lock_readers_do_not_treat_stale_lock_as_live() -> TestResult {
+        let data = tempfile::tempdir()?;
+        let lock_path = data.path().join("sample.lock");
+        let writer = File::create(&lock_path)?;
+        writer.try_lock_shared()?;
+        assert_eq!(lock_state(&lock_path), LockState::Stale);
+        drop(writer);
+        let exclusive = OpenOptions::new().read(true).write(true).open(&lock_path)?;
+        exclusive.try_lock()?;
+        assert_eq!(lock_state(&lock_path), LockState::Live);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_lock_removes_newly_created_lock_file() -> TestResult {
+        let data = tempfile::tempdir()?;
+        let lock_path = data.path().join("contended.lock");
+        let holder = create_owner_only_lock(&lock_path)?;
+        holder.try_lock()?;
+        let contender = OpenOptions::new().read(true).write(true).open(&lock_path)?;
+        let res = lock_or_cleanup(&lock_path, &contender);
+        assert!(res.is_err());
+        assert!(!lock_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn stale_tmp_files_are_swept_while_fresh_ones_stay() -> TestResult {
+        let data = tempfile::tempdir()?;
+        let dir = data.path().join(MCP_CLIENTS_DIR);
+        std::fs::create_dir_all(&dir)?;
+        let stale = dir.join(".zstore-1-0.tmp");
+        let fresh = dir.join(".zstore-1-1.tmp");
+        let old_file = File::create(&stale)?;
+        old_file.set_modified(SystemTime::now() - Duration::from_secs(120))?;
+        drop(old_file);
+        File::create(&fresh)?;
+
+        let _ = list_active_mcp_clients(data.path())?;
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        Ok(())
     }
 
     #[cfg(unix)]

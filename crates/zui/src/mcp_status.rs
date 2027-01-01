@@ -16,12 +16,14 @@ use crate::dm_inbox::format_compact_time;
 use crate::i18n::{Tr, t};
 use crate::icons::{CHECK, COPY};
 use crate::overlay::ActiveOverlay;
-use crate::shortcuts::{command_chord, handle_global_chord, has_command_mods, modifier_name};
+use crate::shortcuts::{handle_global_chord, has_command_mods, modifier_name};
 use crate::state::{HasViewState, PiluzViewState};
-use crate::theme::{BODY, BODY_STRONG, HEADING, MONO_SMALL, Palette, SECTION, SMALL};
-use crate::view::{
-    current_unix_secs, dialog_header, format_message_time, modal_backdrop, modal_card, name_for,
-};
+#[cfg(any(debug_assertions, test, feature = "scenes"))]
+use crate::theme::BODY;
+use crate::theme::{BODY_STRONG, HEADING, MONO_SMALL, Palette, SECTION, SMALL};
+use crate::view::{current_unix_secs, dialog_header, format_message_time, name_for};
+#[cfg(any(debug_assertions, test, feature = "scenes"))]
+use crate::view::{modal_backdrop, modal_card};
 
 /// Element key of the bottom-bar trigger button.
 pub(crate) const TRIGGER: &str = "mcp-indicator";
@@ -30,6 +32,7 @@ pub(crate) const HOVER_CARD: &str = "mcp-hover-card";
 /// Element key of the open click setup view.
 pub(crate) const PANEL: &str = "mcp-panel";
 const CLOSE_BUTTON: &str = "mcp-close";
+const MAX_HOVER_AGENTS: usize = 5;
 
 /// One connected `piluz --mcp` session projected for `zui`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +43,6 @@ pub struct McpClientStatus {
     pub protocol_version: Option<String>,
     pub connected_at_unix_ms: i64,
     pub last_tool: Option<String>,
-    pub last_tool_at_unix_ms: Option<i64>,
 }
 
 impl McpClientStatus {
@@ -58,8 +60,20 @@ impl McpClientStatus {
 pub enum McpBarVariant {
     #[default]
     PillPopover,
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     InlineBarModal,
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
     StripDrawer,
+}
+
+#[cfg(any(debug_assertions, test, feature = "scenes"))]
+fn active_variant(v: &PiluzViewState) -> McpBarVariant {
+    v.shared.mcp_variant
+}
+
+#[cfg(not(any(debug_assertions, test, feature = "scenes")))]
+fn active_variant(_v: &PiluzViewState) -> McpBarVariant {
+    McpBarVariant::PillPopover
 }
 
 /// AI clients documented in `README.md`.
@@ -114,7 +128,13 @@ impl McpSetupClient {
 
     pub(crate) fn hint(self, tr: Tr) -> &'static str {
         match self {
-            Self::ClaudeCode => t!(tr, "mcp.hint_claude"),
+            Self::ClaudeCode => {
+                if cfg!(target_os = "windows") {
+                    t!(tr, "mcp.hint_claude_windows")
+                } else {
+                    t!(tr, "mcp.hint_claude")
+                }
+            }
             Self::Codex => t!(tr, "mcp.hint_codex"),
             Self::OpenCode => t!(tr, "mcp.hint_opencode"),
             Self::Antigravity => t!(tr, "mcp.hint_antigravity"),
@@ -165,19 +185,32 @@ pub struct McpPanelState {
     pub copied: Option<McpCopyTarget>,
 }
 
+pub(crate) fn default_mcp_binary_path() -> String {
+    if cfg!(target_os = "macos") {
+        "/Applications/Piluz.app/Contents/MacOS/piluz".to_owned()
+    } else if cfg!(target_os = "windows") {
+        "piluz.exe".to_owned()
+    } else {
+        "piluz".to_owned()
+    }
+}
+
 fn shell_arg(raw: &str) -> String {
-    let needs_quotes = raw.chars().any(|c| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '\'' | '"' | '\\' | '$' | '`' | '&' | '|' | ';' | '(' | ')'
-            )
-    });
-    if !needs_quotes {
+    shell_arg_for(raw, cfg!(target_os = "windows"))
+}
+
+pub(crate) fn shell_arg_for(raw: &str, windows: bool) -> String {
+    let safe = !raw.is_empty()
+        && raw.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '@' | ',' | '=')
+        });
+    if safe {
         return raw.to_owned();
     }
-    if cfg!(target_os = "windows") {
-        format!("\"{}\"", raw.replace('"', "\\\""))
+    if windows {
+        // PowerShell single-quoted literals preserve `$`, backticks, and wildcards verbatim.
+        format!("'{}'", raw.replace('\'', "''"))
     } else {
         format!("'{}'", raw.replace('\'', "'\\''"))
     }
@@ -319,7 +352,7 @@ pub(crate) fn mcp_indicator<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
             })
     };
 
-    match v.shared.mcp_variant {
+    match active_variant(v) {
         McpBarVariant::PillPopover => {
             let summary = compact_names_summary(tr, clients);
             let pill = row()
@@ -369,6 +402,7 @@ pub(crate) fn mcp_indicator<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
                 }));
             trigger_base(pill)
         }
+        #[cfg(any(debug_assertions, test, feature = "scenes"))]
         McpBarVariant::InlineBarModal => {
             let chips = clients.iter().take(3).enumerate().map(|(i, client)| {
                 row()
@@ -427,6 +461,7 @@ pub(crate) fn mcp_indicator<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
                 .children(inline_details);
             trigger_base(container)
         }
+        #[cfg(any(debug_assertions, test, feature = "scenes"))]
         McpBarVariant::StripDrawer => {
             let latest_tool = clients.iter().rev().find_map(|c| c.last_tool.as_deref());
             let summary = compact_names_summary(tr, clients);
@@ -487,6 +522,7 @@ pub(crate) fn mcp_indicator<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
     }
 }
 
+#[cfg(any(debug_assertions, test, feature = "scenes"))]
 fn inline_hover_details(p: &Palette, v: &PiluzViewState, tr: Tr) -> El {
     let clients = &v.shared.mcp_clients;
     let body = col()
@@ -512,24 +548,38 @@ fn inline_hover_details(p: &Palette, v: &PiluzViewState, tr: Tr) -> El {
             .a11y_hidden(),
         );
     }
-    body.children(clients.iter().enumerate().map(|(i, c)| {
-        let ver = c
-            .version
-            .as_deref()
-            .map(|ver| format!(" {}", t!(tr, "mcp.version", version = ver)))
-            .unwrap_or_default();
-        let line = format!(
-            "{}{} | {} | {}",
-            c.display_name(tr),
-            ver,
-            connected_since_text(v, tr, c.connected_at_unix_ms),
-            last_tool_text(tr, c)
-        );
-        text(line)
-            .key(format!("agent-{i}"))
+    let extra = clients.len().saturating_sub(MAX_HOVER_AGENTS);
+    body.children(
+        clients
+            .iter()
+            .take(MAX_HOVER_AGENTS)
+            .enumerate()
+            .map(|(i, c)| {
+                let ver = c
+                    .version
+                    .as_deref()
+                    .map(|ver| format!(" {}", format_version(tr, ver)))
+                    .unwrap_or_default();
+                let line = format!(
+                    "{}{} | {} | {}",
+                    c.display_name(tr),
+                    ver,
+                    connected_since_text(v, tr, c.connected_at_unix_ms),
+                    last_tool_text(tr, c)
+                );
+                text(line)
+                    .key(format!("agent-{i}"))
+                    .font(SMALL)
+                    .color(p.text_muted)
+                    .truncate()
+                    .a11y_hidden()
+            }),
+    )
+    .children((extra > 0).then(|| {
+        text(t!(tr, "mcp.more", count = extra))
+            .key("more")
             .font(SMALL)
-            .color(p.text_muted)
-            .truncate()
+            .color(p.text_faint)
             .a11y_hidden()
     }))
 }
@@ -539,12 +589,14 @@ pub(crate) fn mcp_hover_overlay(p: &Palette, v: &PiluzViewState) -> Option<El> {
     if !v.mcp_hover_open || v.is_mcp_panel_open() || !v.status.has_accounts || v.login.open {
         return None;
     }
-    if v.shared.mcp_variant == McpBarVariant::InlineBarModal {
+    let variant = active_variant(v);
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
+    if variant == McpBarVariant::InlineBarModal {
         return None;
     }
     let tr = v.tr();
     let clients = &v.shared.mcp_clients;
-    match v.shared.mcp_variant {
+    match variant {
         McpBarVariant::PillPopover => {
             let card = col()
                 .key(HOVER_CARD)
@@ -575,6 +627,7 @@ pub(crate) fn mcp_hover_overlay(p: &Palette, v: &PiluzViewState) -> Option<El> {
                     ),
                 )
             } else {
+                let extra = clients.len().saturating_sub(MAX_HOVER_AGENTS);
                 Some(
                     card.child(
                         text(t!(tr, "mcp.connected_title"))
@@ -585,9 +638,16 @@ pub(crate) fn mcp_hover_overlay(p: &Palette, v: &PiluzViewState) -> Option<El> {
                     .children(
                         clients
                             .iter()
+                            .take(MAX_HOVER_AGENTS)
                             .enumerate()
                             .map(|(i, c)| hover_agent_row(p, v, tr, i, c)),
                     )
+                    .children((extra > 0).then(|| {
+                        text(t!(tr, "mcp.more", count = extra))
+                            .key("more")
+                            .font(SMALL)
+                            .color(p.text_muted)
+                    }))
                     .child(
                         text(t!(tr, "mcp.no_agents_hint"))
                             .key("click-hint")
@@ -598,6 +658,7 @@ pub(crate) fn mcp_hover_overlay(p: &Palette, v: &PiluzViewState) -> Option<El> {
                 )
             }
         }
+        #[cfg(any(debug_assertions, test, feature = "scenes"))]
         McpBarVariant::StripDrawer => {
             let card = col()
                 .key(HOVER_CARD)
@@ -638,42 +699,64 @@ pub(crate) fn mcp_hover_overlay(p: &Palette, v: &PiluzViewState) -> Option<El> {
                 .child(col_cell(t!(tr, "mcp.col_version"), 60.0, true, p))
                 .child(col_cell(t!(tr, "mcp.col_since"), 82.0, true, p))
                 .child(col_cell(t!(tr, "mcp.col_tool"), 145.0, true, p));
-            let rows = clients.iter().enumerate().map(|(i, c)| {
-                let now_secs = v.timestamp_now_secs.unwrap_or_else(current_unix_secs);
-                let since = format_message_time(
-                    tr,
-                    c.connected_at_unix_ms / 1000,
-                    now_secs,
-                    v.timestamp_tz,
-                );
-                let version = c
-                    .version
-                    .as_deref()
-                    .map(|ver| t!(tr, "mcp.version", version = ver))
-                    .unwrap_or_else(|| "—".to_owned());
-                let tool = c.last_tool.as_deref().unwrap_or("—").to_owned();
-                row()
-                    .key(format!("row-{i}"))
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(col_cell(&c.display_name(tr), 115.0, false, p))
-                    .child(col_cell(&version, 60.0, false, p))
-                    .child(col_cell(&since, 82.0, false, p))
-                    .child(col_cell(&tool, 145.0, false, p))
-            });
-            Some(card.child(header).children(rows))
+            let extra = clients.len().saturating_sub(MAX_HOVER_AGENTS);
+            let rows = clients
+                .iter()
+                .take(MAX_HOVER_AGENTS)
+                .enumerate()
+                .map(|(i, c)| {
+                    let now_secs = v.timestamp_now_secs.unwrap_or_else(current_unix_secs);
+                    let since = format_message_time(
+                        tr,
+                        c.connected_at_unix_ms / 1000,
+                        now_secs,
+                        v.timestamp_tz,
+                    );
+                    let version = c
+                        .version
+                        .as_deref()
+                        .map(|ver| format_version(tr, ver))
+                        .unwrap_or_else(|| "—".to_owned());
+                    let tool = c.last_tool.as_deref().unwrap_or("—").to_owned();
+                    row()
+                        .key(format!("row-{i}"))
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(col_cell(&c.display_name(tr), 115.0, false, p))
+                        .child(col_cell(&version, 60.0, false, p))
+                        .child(col_cell(&since, 82.0, false, p))
+                        .child(col_cell(&tool, 145.0, false, p))
+                });
+            Some(
+                card.child(header)
+                    .children(rows)
+                    .children((extra > 0).then(|| {
+                        text(t!(tr, "mcp.more", count = extra))
+                            .key("more")
+                            .font(SMALL)
+                            .color(p.text_muted)
+                    })),
+            )
         }
+        #[cfg(any(debug_assertions, test, feature = "scenes"))]
         McpBarVariant::InlineBarModal => None,
     }
 }
 
+#[cfg(any(debug_assertions, test, feature = "scenes"))]
 fn col_cell(value: &str, width: f32, header: bool, p: &Palette) -> El {
     text(value.to_owned())
         .font(if header { SECTION } else { MONO_SMALL })
         .color(if header { p.text_faint } else { p.text })
         .w(width)
         .truncate()
+}
+
+fn format_version(tr: Tr, raw: &str) -> String {
+    let stripped = raw.trim_start_matches(['v', 'V']);
+    let clean = if stripped.is_empty() { raw } else { stripped };
+    t!(tr, "mcp.version", version = clean)
 }
 
 fn hover_agent_row(
@@ -683,10 +766,7 @@ fn hover_agent_row(
     index: usize,
     client: &McpClientStatus,
 ) -> El {
-    let ver = client
-        .version
-        .as_deref()
-        .map(|ver| t!(tr, "mcp.version", version = ver));
+    let ver = client.version.as_deref().map(|ver| format_version(tr, ver));
     let meta = format!(
         "{}, {}",
         connected_since_text(v, tr, client.connected_at_unix_ms),
@@ -745,9 +825,13 @@ fn mcp_panel_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool
         Key::Right | Key::Down if !has_command_mods(ev) => Some(1isize),
         _ => None,
     };
+    #[cfg(any(debug_assertions, test, feature = "scenes"))]
+    let tabs_navigable = active_variant(v) != McpBarVariant::StripDrawer;
+    #[cfg(not(any(debug_assertions, test, feature = "scenes")))]
+    let tabs_navigable = true;
     if let Some(delta) = delta
         && let Some(ActiveOverlay::McpPanel(panel)) = &mut v.overlay
-        && v.shared.mcp_variant != McpBarVariant::StripDrawer
+        && tabs_navigable
         && tx.focus_within("mcp-client-tabs")
     {
         let all = McpSetupClient::ALL;
@@ -768,7 +852,7 @@ pub(crate) fn mcp_panel<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Opt
     let close_btn =
         action_button(p, CLOSE_BUTTON, t!(tr, "help.close"), t!(tr, "mcp.close")).on_press(close);
 
-    match v.shared.mcp_variant {
+    match active_variant(v) {
         McpBarVariant::PillPopover => {
             let content = col()
                 .key("body")
@@ -806,6 +890,7 @@ pub(crate) fn mcp_panel<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Opt
                     .child(content),
             )
         }
+        #[cfg(any(debug_assertions, test, feature = "scenes"))]
         McpBarVariant::InlineBarModal => {
             let tabs = McpSetupClient::ALL.into_iter().map(|client| {
                 let selected = panel.client == client;
@@ -895,6 +980,7 @@ pub(crate) fn mcp_panel<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Opt
             );
             Some(modal_backdrop(p, "mcp-backdrop").child(card))
         }
+        #[cfg(any(debug_assertions, test, feature = "scenes"))]
         McpBarVariant::StripDrawer => {
             let cards = McpSetupClient::ALL
                 .into_iter()
@@ -1229,10 +1315,4 @@ fn troubleshooting_section(p: &Palette, tr: Tr) -> El {
         .child(hint_line("signin", t!(tr, "mcp.troubleshooting_signin")))
         .child(hint_line("restart", t!(tr, "mcp.troubleshooting_restart")))
         .child(hint_line("path", t!(tr, "mcp.troubleshooting_path")))
-}
-
-/// Ensures `status.rs` / `shortcuts.rs` helpers are referenced from non-test sources cleanly.
-#[allow(dead_code)]
-pub(crate) fn mcp_shortcut_display(tr: Tr) -> String {
-    command_chord(tr, "Shift+M")
 }

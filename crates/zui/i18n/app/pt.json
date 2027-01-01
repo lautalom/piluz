@@ -453,6 +453,7 @@
   "mcp.client_antigravity": "Antigravity",
   "mcp.client_other": "Outros",
   "mcp.hint_claude": "Execute no terminal para adicionar o Piluz para o seu usuário:",
+  "mcp.hint_claude_windows": "Execute no PowerShell para adicionar o Piluz para o seu usuário:",
   "mcp.hint_codex": "Adicione a ~/.codex/config.toml:",
   "mcp.hint_opencode": "Adicione a opencode.jsonc (mantém a confirmação antes de enviar):",
   "mcp.hint_antigravity": "Adicione a ~/.gemini/config/mcp_config.json:",

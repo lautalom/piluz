@@ -983,7 +983,6 @@ impl PiluzViewState {
                     protocol_version: Some("2025-11-25".to_owned()),
                     connected_at_unix_ms: (DEMO_NOW_SECS - 14 * 60) * 1000,
                     last_tool: Some("save_draft".to_owned()),
-                    last_tool_at_unix_ms: Some((DEMO_NOW_SECS - 2 * 60) * 1000),
                 },
                 McpClientStatus {
                     session_id: "demo-codex".to_owned(),
@@ -992,7 +991,6 @@ impl PiluzViewState {
                     protocol_version: Some("2026-07-28".to_owned()),
                     connected_at_unix_ms: (DEMO_NOW_SECS - 4 * 60) * 1000,
                     last_tool: Some("find_conversations".to_owned()),
-                    last_tool_at_unix_ms: Some((DEMO_NOW_SECS - 60) * 1000),
                 },
             ]
         } else {
