@@ -27,8 +27,6 @@ const PROFILE_INITIALS: TextStyle = TextStyle::new(24.0, 600.0);
 
 /// Extensions of the image formats the file picker offers.
 const PICTURE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
-/// What the avatar and the name take before the buttons go under them.
-const NAME_ROOM: f32 = 120.0;
 
 /// The signed-in user of one Account, as Settings shows them. `Debug` leaves out the name, the
 /// user's ID, and the picture's URL.
