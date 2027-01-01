@@ -6661,7 +6661,7 @@ pub(crate) mod tests {
             (
                 "https://chat.zune.test/avatar.bmp",
                 zui::MediaSlot::Avatar,
-                72u32,
+                144u32,
             ),
             (
                 "https://chat.zune.test/emoji.bmp",
